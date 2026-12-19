@@ -3191,20 +3191,30 @@ def test_proxy_shutdown_abort_transport_error_completes_teardown_and_raises(monk
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("retry_outcome", ["drains", "worker_dies"])
-def test_proxy_shutdown_remote_mpi_sentinel_exhaustion_raises_timeout_after_teardown(
-    monkeypatch, retry_outcome
+@pytest.mark.parametrize("sender_stuck", [False, True])
+def test_proxy_shutdown_remote_mpi_sentinel_exhaustion_closes_or_raises_if_sender_stuck(
+    monkeypatch, sender_stuck
 ):
-    """Remote MPI backpressure timeout preserves retriable sentinel until peer drains or dies."""
+    """Remote MPI bounded sentinel exhaustion settles quit without cross-call retry.
+
+    - When rank 0 never connects and no sender thread holds the lane, the first
+      shutdown() logs the error, closes request_queue, and completes; a second
+      shutdown() returns immediately without retrying.
+    - When a sender thread still holds the lane, the first shutdown() raises
+      TimeoutError, and the next call closes the lane immediately once the
+      sender exits without burning another remote sentinel retry window.
+    """
+    import time
+
     import zmq
 
     from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionClient
     from tensorrt_llm.llmapi.engine_client import proxy as proxy_module
 
     attempts = 0
-    peer_writable = False
-    worker_error: BaseException | None = None
     events: list[str] = []
+    logged_errors: list[str] = []
+    sender_alive = sender_stuck
 
     class _FlakyRemoteQueue:
         def put_interruptible(self, payload, should_stop):
@@ -3216,9 +3226,7 @@ def test_proxy_shutdown_remote_mpi_sentinel_exhaustion_raises_timeout_after_tear
             nonlocal attempts
             if payload is None:
                 attempts += 1
-                if not peer_writable:
-                    raise zmq.Again("HWM full")
-                events.append("sentinel_delivered")
+                raise zmq.Again("peer not connected")
 
         def transfer_thread_ownership(self):
             pass
@@ -3229,13 +3237,26 @@ def test_proxy_shutdown_remote_mpi_sentinel_exhaustion_raises_timeout_after_tear
         def close(self):
             events.append("request_queue_closed")
 
+    class _StuckSender:
+        def close(self, timeout=None, *, send_sentinel=True):
+            del timeout, send_sentinel
+            return False
+
+        def is_alive(self):
+            return sender_alive
+
+        def consume_shutdown_sentinel_error(self):
+            return None
+
     remote_session = object.__new__(RemoteMpiCommSessionClient)
     remote_session.shutdown = lambda wait=True: None  # type: ignore[method-assign]
-    remote_session.check_worker_error = lambda: worker_error  # type: ignore[method-assign]
+    remote_session.check_worker_error = lambda: None  # type: ignore[method-assign]
 
     proxy = _bare_proxy()
     proxy.workers_started = True
     proxy._engine_dead = False
+    proxy._remote_worker_dead = False
+    proxy._rank0_process_identity = None
     proxy._fatal_error = None
     proxy._error_queue = queue.Queue()
     proxy._serve_engine_wire_mode = "off"
@@ -3245,7 +3266,7 @@ def test_proxy_shutdown_remote_mpi_sentinel_exhaustion_raises_timeout_after_tear
     proxy.mpi_session = remote_session
     proxy._owns_mpi_session = True
     proxy.request_queue = _FlakyRemoteQueue()
-    proxy._request_sender = None
+    proxy._request_sender = _StuckSender() if sender_stuck else None  # type: ignore[assignment]
     proxy.result_queue = None
     proxy.worker_init_status_queue = SimpleNamespace(close=lambda: events.append("aux_closed"))
     proxy.worker_stats_queue = None
@@ -3257,49 +3278,58 @@ def test_proxy_shutdown_remote_mpi_sentinel_exhaustion_raises_timeout_after_tear
     proxy._REQUEST_SHUTDOWN_TIMEOUT_S = 0.05
     proxy._REMOTE_SENTINEL_RETRY_TIMEOUT_S = 0.12
     monkeypatch.setattr(proxy_module, "_UNWIND_SLACK_S", 0.01)
+    monkeypatch.setattr(
+        proxy_module.logger,
+        "error",
+        lambda msg, *a, **kw: logged_errors.append(str(msg)),
+    )
 
-    with pytest.raises(TimeoutError, match="Remote MPI shutdown sentinel"):
+    if not sender_stuck:
         proxy.shutdown()
-    assert attempts >= 2
-    first_attempts = attempts
-    # Independent cleanup ran, but request_queue stays open (and abandoned for GC safety)
-    # while the remote worker may still be alive and transiently backpressured.
-    assert "aux_closed" in events
-    assert "request_queue_abandoned" in events
-    assert "request_queue_closed" not in events
-    assert proxy._shutdown_sentinel_pending is True
-    assert proxy._request_queue_closed is False
-    assert proxy.workers_started is False
-    assert proxy._shutdown_complete is False
-
-    # Retry shutdown() while workers_started=False:
-    # - if peer drains, sentinel is delivered and request_queue closes cleanly;
-    # - if worker dies, death is detected, request_queue closes cleanly, and worker error surfaces.
-    if retry_outcome == "drains":
-        peer_writable = True
-        proxy.shutdown()
-        assert attempts == first_attempts + 1
-        assert events.count("sentinel_delivered") == 1
+        assert attempts >= 2
+        assert any(
+            "Remote MPI shutdown sentinel could not be delivered" in m for m in logged_errors
+        )
+        assert "aux_closed" in events
         assert events.count("request_queue_closed") == 1
         assert proxy._shutdown_sentinel_pending is False
         assert proxy._request_queue_closed is True
+        assert proxy.workers_started is False
         assert proxy._shutdown_complete is True
+
+        # Second shutdown() returns at once without spending another retry budget.
+        attempts_after_first = attempts
+        t0 = time.monotonic()
+        proxy.shutdown()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.05
+        assert attempts == attempts_after_first
+        assert events.count("request_queue_closed") == 1
     else:
-        worker_error = RuntimeError("remote worker died before retry")
-        with pytest.raises(RuntimeError, match="remote worker died before retry"):
+        with pytest.raises(TimeoutError, match="Remote MPI shutdown sentinel"):
             proxy.shutdown()
-        assert events.count("sentinel_delivered") == 0
-        assert events.count("request_queue_closed") == 1
-        assert proxy._engine_dead is True
+        assert any(
+            "Remote MPI shutdown sentinel could not be delivered" in m for m in logged_errors
+        )
+        assert "aux_closed" in events
+        assert "request_queue_abandoned" in events
+        assert "request_queue_closed" not in events
         assert proxy._shutdown_sentinel_pending is False
+        assert proxy._request_queue_closed is False
+        assert proxy.workers_started is False
+        assert proxy._shutdown_complete is False
+
+        # Once the stuck sender exits, retry closes the lane immediately without retrying sentinel.
+        attempts_after_first = attempts
+        sender_alive = False
+        t0 = time.monotonic()
+        proxy.shutdown()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.05
+        assert attempts == attempts_after_first
+        assert events.count("request_queue_closed") == 1
         assert proxy._request_queue_closed is True
         assert proxy._shutdown_complete is True
-
-    # Subsequent shutdown() is a no-op once _shutdown_complete is True.
-    attempts_after_complete = attempts
-    proxy.shutdown()
-    assert attempts == attempts_after_complete
-    assert events.count("request_queue_closed") == 1
 
 
 @pytest.mark.cpu_only
@@ -4055,25 +4085,18 @@ def test_proxy_shutdown_remote_mpi_late_sender_exit_preserves_retry(monkeypatch)
     proxy._retry_remote_shutdown_sentinel = retry_then_sender_exits  # type: ignore[method-assign]
     proxy._reset_proxy_wire_state = spy_reset_wire_state  # type: ignore[method-assign]
 
-    with pytest.raises(TimeoutError, match="Remote MPI shutdown sentinel"):
-        proxy.shutdown()
-    assert proxy._shutdown_sentinel_pending is True
-    assert proxy._request_queue_closed is False
-    assert proxy._shutdown_complete is False
-    assert "request_queue_closed" not in events
-    # Wire sequence state must NOT be reset while retry remains pending.
-    assert reset_calls == 0
-
-    # Once peer drains, retry shutdown() delivers the sentinel, closes the lane, and resets wire state.
-    proxy._retry_remote_shutdown_sentinel = orig_retry  # type: ignore[method-assign]
-    peer_writable = True
     proxy.shutdown()
-    assert events.count("sentinel_delivered") == 1
-    assert events.count("request_queue_closed") == 1
-    assert reset_calls == 1
     assert proxy._shutdown_sentinel_pending is False
     assert proxy._request_queue_closed is True
     assert proxy._shutdown_complete is True
+    assert events.count("request_queue_closed") == 1
+    assert reset_calls == 1
+
+    # Subsequent shutdown() is a no-op.
+    proxy._retry_remote_shutdown_sentinel = orig_retry  # type: ignore[method-assign]
+    proxy.shutdown()
+    assert events.count("request_queue_closed") == 1
+    assert reset_calls == 1
 
 
 @pytest.mark.cpu_only
@@ -4305,14 +4328,11 @@ def test_proxy_shutdown_remote_mpi_unlinks_request_shm_and_defers_response_shm(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("workers_started", [True, False])
 @pytest.mark.parametrize(
     "case",
     ["before_lane", "during_aux", "during_session", "late_delivery", "aux_failure_with_exit"],
 )
-def test_proxy_shutdown_late_local_rank0_exit_clears_stale_sentinel_timeout(
-    monkeypatch, workers_started, case
-):
+def test_proxy_shutdown_late_local_rank0_exit_clears_stale_sentinel_timeout(monkeypatch, case):
     """Late rank-0 exit or sentinel delivery after timeout finishes cleanup without losing real errors."""
     import subprocess
     import sys
@@ -4377,9 +4397,9 @@ def test_proxy_shutdown_late_local_rank0_exit_clears_stale_sentinel_timeout(
         remote_session.check_worker_error = lambda: None  # type: ignore[method-assign]
 
         proxy = _bare_proxy()
-        proxy.workers_started = workers_started
-        proxy.doing_shutdown = not workers_started
-        proxy._shutdown_sentinel_pending = not workers_started
+        proxy.workers_started = True
+        proxy.doing_shutdown = False
+        proxy._shutdown_sentinel_pending = False
         proxy._serve_engine_wire_mode = "strict"
         proxy._frontend_id = 0
         proxy._num_frontends = 1
@@ -5239,13 +5259,16 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
             assert (time.monotonic() - t0) < 0.25
             assert p3r.workers_started is False
             t1 = time.monotonic()
-            with pytest.raises(TimeoutError):
-                p3r.shutdown()
+            p3r.shutdown()
             assert (time.monotonic() - t1) < 0.25
+            assert p3r._shutdown_complete is False
+            assert p3r._request_queue_closed is False
         finally:
             release_lock_r.set()
             holder_r.join(timeout=2.0)
-            p3r._shutdown_complete = True
+        p3r.shutdown()
+        assert p3r._shutdown_complete is True
+        assert p3r._request_queue_closed is True
 
         # (4) Last-session shutdown (including multi-frontend _num_frontends > 1) keeps
         # _shutdown_complete=False when reaper start fails, and a subsequent shutdown()
@@ -5638,11 +5661,10 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
 
             with pytest.raises(RuntimeError, match="rank 1 died during retry"):
                 p8.shutdown()
-            # Subsequent retry does not re-raise the already-reported rank 1 death error;
-            # persistent sentinel failure now surfaces TimeoutError.
-            with pytest.raises(TimeoutError):
-                p8.shutdown()
-            p8._shutdown_complete = True
+            assert p8._shutdown_complete is True
+            assert p8._request_queue_closed is True
+            # Subsequent shutdown does not re-raise the already-reported rank 1 death error.
+            p8.shutdown()
         finally:
             if child2.poll() is None:
                 child2.kill()
@@ -6251,6 +6273,9 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
                 if u_remote_dead["dead"]
                 else None
             )
+            u_remote_session.has_worker_death = (  # type: ignore[method-assign]
+                lambda: u_remote_dead["dead"]
+            )
 
             class _BusyRemoteQ11:
                 def __init__(self):
@@ -6294,19 +6319,17 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
             p11._REQUEST_SHUTDOWN_TIMEOUT_S = 0.04
             p11._REMOTE_SENTINEL_RETRY_TIMEOUT_S = 0.04
 
-            with pytest.raises(TimeoutError, match="Remote MPI shutdown sentinel"):
-                p11.shutdown()
-            assert p11._shutdown_complete is False
+            p11.shutdown()
+            assert p11._shutdown_complete is True
+            assert p11.request_queue.closed is True
             assert not u_req_path.exists()
             assert u_resp_path.exists()
             with proxy_wire._PROXY_SEQ_LOCK:
                 assert u_e2e_key not in proxy_wire._PROXY_PENDING_SHM
 
             u_remote_dead["dead"] = True
-            with pytest.raises(RuntimeError, match="remote worker exited before reading"):
-                p11.shutdown()
+            p11.shutdown()
             assert p11._shutdown_complete is True
-            assert p11.request_queue.closed is True
             assert not u_resp_path.exists()
         finally:
             proxy_wire.reset_proxy_wire_state(0, session_key=u_e2e_session, unlink_pending_shm=True)
@@ -6545,8 +6568,7 @@ def test_worker_process_monitor_rejects_unreadable_pid_namespace(monkeypatch):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("workers_started", [True, False])
-def test_proxy_shutdown_late_remote_death_supersedes_sentinel_timeout(monkeypatch, workers_started):
+def test_proxy_shutdown_late_remote_death_supersedes_sentinel_timeout(monkeypatch):
     """Confirmed remote worker death discovered after sentinel timeout supersedes TimeoutError."""
     import zmq
 
@@ -6592,9 +6614,9 @@ def test_proxy_shutdown_late_remote_death_supersedes_sentinel_timeout(monkeypatc
     remote_session.check_worker_error = fake_check_worker_error  # type: ignore[method-assign]
 
     proxy = _bare_proxy()
-    proxy.workers_started = workers_started
-    proxy.doing_shutdown = not workers_started
-    proxy._shutdown_sentinel_pending = not workers_started
+    proxy.workers_started = True
+    proxy.doing_shutdown = False
+    proxy._shutdown_sentinel_pending = False
     proxy._engine_dead = False
     proxy._remote_worker_dead = False
     proxy._fatal_error = None
@@ -6631,9 +6653,9 @@ def test_proxy_shutdown_late_remote_death_supersedes_sentinel_timeout(monkeypatc
 
     def _trigger_death_during_aux_close():
         nonlocal death_ready
-        # Verify sentinel retry genuinely timed out and left sentinel pending.
+        # Verify sentinel retry genuinely timed out and gave up the quit sentinel.
         assert retry_results and isinstance(retry_results[-1], TimeoutError)
-        assert proxy._shutdown_sentinel_pending is True
+        assert proxy._shutdown_sentinel_pending is False
         assert sentinel_attempts >= 1
         death_ready = True
         return orig_close_aux()

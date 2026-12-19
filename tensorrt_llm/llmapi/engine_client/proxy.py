@@ -2998,8 +2998,6 @@ class GenerationExecutorProxy(GenerationExecutor):
         if (not self._shutdown_sentinel_pending
                 or self._sentinel_peer_unreachable()):
             return False
-        if self._remote_sentinel_retry_required():
-            return True
         mpi_futures = getattr(self, "mpi_futures", None)
         return bool(mpi_futures and any(not f.done() for f in mpi_futures))
 
@@ -3034,6 +3032,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                    f"within {self._REMOTE_SENTINEL_RETRY_TIMEOUT_S}s; "
                    "remote worker may still be running")
             logger.error(msg)
+            self._mark_shutdown_sentinel_dispatched()
             return TimeoutError(msg)
         return None
 
@@ -3507,8 +3506,8 @@ class GenerationExecutorProxy(GenerationExecutor):
             cleanup_err = deferred_sentinel_err
         if cleanup_err is None and late_remote_death_err is not None:
             cleanup_err = late_remote_death_err
-        if (cleanup_err is None and remote_sentinel_timeout_err is not None and
-            (self._remote_sentinel_retry_required() or not request_closed)):
+        if (cleanup_err is None and remote_sentinel_timeout_err is not None
+                and not request_closed):
             cleanup_err = remote_sentinel_timeout_err
         return (request_closed, response_shm_swept, cleanup_err,
                 late_remote_death_err, deferred_sentinel_err)
@@ -3623,15 +3622,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 self._consume_shutdown_sentinel_error())
             cleanup_err: Optional[BaseException] = initial_sentinel_err
             remote_sentinel_timeout_err: Optional[BaseException] = None
-            if self._remote_sentinel_retry_required():
-                remote_sentinel_err = self._retry_remote_shutdown_sentinel()
-                if remote_sentinel_err is not None:
-                    if isinstance(remote_sentinel_err, TimeoutError):
-                        remote_sentinel_timeout_err = remote_sentinel_err
-                    elif cleanup_err is None:
-                        cleanup_err = remote_sentinel_err
-            elif (self._shutdown_sentinel_pending
-                  and not self._sentinel_peer_unreachable()):
+            if (self._shutdown_sentinel_pending
+                    and not self._sentinel_peer_unreachable()):
                 pending_err = self._try_deliver_pending_shutdown_sentinel(
                     deadline=request_lane_deadline)
                 if pending_err is not None and cleanup_err is None:
