@@ -35,6 +35,7 @@ from ..modules.mxfp8_swapab import _DENSE_CONFIGS as _CUTEDSL_DENSE_CONFIGS
 from ..modules.mxfp8_swapab import _SPLITK_CONFIGS as _CUTEDSL_SPLITK_CONFIGS
 from ..modules.mxfp8_swapab import _TILE_CONFIGS as _SWAPAB_TILES
 from ..modules.mxfp8_swapab import (
+    MXFP8Csa2OutputGemmRunner,
     MXFP8DenseCuTeDSLRunner,
     MXFP8SplitKCuTeDSLRunner,
     MXFP8SwapABGemmRunner,
@@ -48,7 +49,13 @@ MXFP8_DEFAULT_BACKENDS = (
     "cutedsl_dense",
     "trtllm_cutlass",
 )
-_MXFP8_SUPPORTED_BACKENDS = (*MXFP8_DEFAULT_BACKENDS, "cutedsl_splitk", "cutedsl_sm107", "cublaslt")
+_MXFP8_SUPPORTED_BACKENDS = (
+    *MXFP8_DEFAULT_BACKENDS,
+    "cutedsl_splitk",
+    "cutedsl_sm107",
+    "cutedsl_sm103_ob",
+    "cublaslt",
+)
 # Decode-graph GEMMs read their weights from HBM on every use: profile with a cold L2.
 _COLD_L2_FLUSH_BYTES = 256 << 20  # 256 MiB
 CSA2_QB_MXFP8_AUTOTUNED_OP = "trtllm::csa2_qb_mxfp8_gemm"
@@ -342,6 +349,8 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
                 if backend == "cutedsl_splitk"
                 else TrtllmMXFP8GemmRunner(output_dtype)
                 if backend == "trtllm_cutlass"
+                else MXFP8Csa2OutputGemmRunner(output_dtype)
+                if backend == "cutedsl_sm103_ob"
                 else Sm107MXFP8GemmRunner(output_dtype)
                 if backend == "cutedsl_sm107"
                 else CuBLASLtMXFP8GemmRunner(output_dtype)
@@ -356,7 +365,10 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
 
     def tactic_space_key(self) -> tuple[str, ...] | None:
         keys = []
-        if "cutedsl_splitk" in self.runners and is_force_deterministic():
+        if (
+            self.runners.keys() & {"cutedsl_splitk", "cutedsl_sm103_ob"}
+            and is_force_deterministic()
+        ):
             keys.append("force_deterministic")
         if "cublaslt" in self.runners:
             keys.extend((str(torch.__version__), str(torch.version.cuda)))
@@ -421,6 +433,10 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
             return self.forward(inputs, tactic=-1)
         if backend == "cublaslt" and not self.runners[backend].get_valid_tactics(inputs, None):
             return self.forward(inputs, tactic=-1)
+        if backend == "cutedsl_sm103_ob":
+            valid = self.runners[backend].get_valid_tactics(inputs, None)
+            if sub_tactic not in valid:
+                return self.forward(inputs, tactic=-1)
         return self.runners[backend](inputs, tactic=sub_tactic)
 
 

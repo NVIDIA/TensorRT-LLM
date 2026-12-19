@@ -43,7 +43,10 @@ from torch.cuda import device_count
 
 from tensorrt_llm import LLM as PyTorchLLM
 from tensorrt_llm import MultimodalEncoder
+from tensorrt_llm import _visual_gen_work_log as work_log
 from tensorrt_llm._errors import ConfigInputError
+from tensorrt_llm._torch.mmap_utils import \
+    RELEASE_CHECKPOINT_PAGE_CACHE_ENV as _RELEASE_CHECKPOINT_PAGE_CACHE_ENV
 from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm._utils import normalize_disagg_role as _serving_role
 from tensorrt_llm._utils import set_prometheus_multiproc_dir
@@ -83,6 +86,7 @@ from tensorrt_llm.llmapi.reasoning_parser import (
     ReasoningParserFactory, detect_auto_reasoning_parser)
 from tensorrt_llm.logger import logger, severity_map
 from tensorrt_llm.mapping import CpType
+from tensorrt_llm.media.encoding import _x264_preset
 from tensorrt_llm.serve import OpenAIDisaggServer, OpenAIServer, envs
 from tensorrt_llm.serve._frontend_processes import (
     _frontend_affinity_sockets, _init_multi_frontend_mode,
@@ -106,6 +110,8 @@ from tensorrt_llm.usage import (get_observed_signal,
 from tensorrt_llm.usage.usage_lib import _mark_visual_gen
 
 if TYPE_CHECKING:
+    from mpi4py import MPI
+
     # Type-only: the visual_gen tree is imported lazily inside the VisualGen
     # code paths so plain LLM serving never pays its import cost.
     from tensorrt_llm.visual_gen.args import VisualGenArgs
@@ -674,6 +680,45 @@ def _set_rank_info_auth_key(llm_args: dict, key: bytes) -> None:
     llm_args["cache_transceiver_config"] = config
 
 
+def _apply_default_checkpoint_page_cache_release(llm_args: dict,
+                                                 default_value: str = "auto"
+                                                 ) -> None:
+    """Propagate effective TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE via env_overrides.
+
+    Precedence is explicit ``llm_args["env_overrides"]`` (server YAML), then
+    the current process ``os.environ``, then ``default_value``. Forwarding the
+    effective value through ``env_overrides`` ensures existing MPI workers
+    observe the same setting as rank 0.
+    """
+    overrides = llm_args.get("env_overrides")
+    if overrides and _RELEASE_CHECKPOINT_PAGE_CACHE_ENV in overrides:
+        return
+    env_value = envs.TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE
+    effective_value = default_value if env_value is None else env_value
+    llm_args["env_overrides"] = {
+        **(overrides or {}),
+        _RELEASE_CHECKPOINT_PAGE_CACHE_ENV: effective_value,
+    }
+
+
+def _has_colocated_disagg_instances(world_comm: "MPI.Intracomm",
+                                    sub_comm: "MPI.Intracomm",
+                                    instance_idx: int) -> bool:
+    """Return whether any host running ``sub_comm`` also hosts another instance.
+
+    Collective over ``world_comm`` and ``sub_comm``: every rank must call this
+    before branching on leader vs. worker roles.
+    """
+    from mpi4py import MPI
+
+    host_comm = world_comm.Split_type(MPI.COMM_TYPE_SHARED)
+    try:
+        local_colocated = len(set(host_comm.allgather(instance_idx))) > 1
+    finally:
+        host_comm.Free()
+    return any(sub_comm.allgather(local_colocated))
+
+
 def launch_server(
         host: str,
         port: int,
@@ -805,7 +850,14 @@ def launch_server(
                   owns_engine=not multi_frontend.is_attached_frontend
                   and envs.TLLM_ENGINE_ENDPOINT is None) as llm_args):
             if backend == 'pytorch':
+                llm_args = dict(llm_args)
                 llm_args.pop("build_config", None)
+                default_page_cache = ("0" if (
+                    envs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT == "1"
+                    and envs.TLLM_DISAGG_COLOCATED_INSTANCES == "1") else
+                                      "auto")
+                _apply_default_checkpoint_page_cache_release(
+                    llm_args, default_value=default_page_cache)
                 llm = PyTorchLLM(**llm_args)
             else:
                 raise click.BadParameter(
@@ -1230,14 +1282,16 @@ def launch_visual_gen_server(
         media_load_workers: Size of the pool that reads uploads and
             ``format='path'`` references.
     """
-    # Refuse a misconfigured path-response switch before the model loads.
+    # Refuse a misconfigured path-response switch or MP4 preset before the model loads.
     check_path_response_policy()
+    _x264_preset()
 
     # Only global rank 0 serves HTTP; in external multi-rank launch ranks > 0
     # must become workers before binding, else every rank on a multi-GPU node
     # races the same port and all but one die EADDRINUSE. VisualGen() on a
     # worker rank never returns (sys.exit in __init__).
-    from tensorrt_llm._torch.visual_gen.executor import _detect_external_launch
+    from tensorrt_llm._torch.visual_gen.executor import (
+        _detect_external_launch, visual_gen_args_log_record)
     from tensorrt_llm.visual_gen import VisualGen
     ext = _detect_external_launch()
     if ext is not None and ext[0] != 0:
@@ -1261,6 +1315,10 @@ def launch_visual_gen_server(
             visual_gen_model = VisualGen(model=model, args=visual_gen_args)
 
             n_workers = visual_gen_model.args.parallel_config.n_workers
+            logger.info(
+                work_log.format_work_record(
+                    work_log.ARGS_TAG,
+                    visual_gen_args_log_record(visual_gen_model.args)))
             logger.info(f"World size: {n_workers}")
             logger.info(
                 f"CFG size: {visual_gen_model.args.parallel_config.cfg_size}")
@@ -2212,6 +2270,8 @@ def serve(
             except KeyError:
                 raise ValueError(f"Invalid server role: {server_role}. " \
                                 f"Must be one of: {', '.join([role.name for role in ServerRole])}")
+        _apply_default_checkpoint_page_cache_release(llm_args,
+                                                     default_value="auto")
         if grpc:
             effective_num_serve_frontends = llm_args.get(
                 "num_serve_frontends", num_serve_frontends)
@@ -3605,8 +3665,12 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
         _launch_disaggregated_server(config_file, llm_args)
         return
 
+    from mpi4py import MPI
+
     is_leader, instance_idx, sub_comm = split_world_comm(
         disagg_cfg.server_configs)
+    colocated_instances = _has_colocated_disagg_instances(
+        MPI.COMM_WORLD, sub_comm, instance_idx)
 
     logger.set_level(log_level)
     set_mpi_comm(sub_comm)
@@ -3619,6 +3683,8 @@ def disaggregated_mpi_worker(config_file: Optional[str], log_level: str,
     if is_leader:
         os.environ[DisaggLauncherEnvs.TLLM_DISAGG_INSTANCE_IDX] = str(
             instance_idx)
+        os.environ[DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES] = (
+            "1" if colocated_instances else "0")
         server_cfg = disagg_cfg.server_configs[instance_idx]
 
         # NOTE: the resulting llm_args is currently unused; _launch_disaggregated_leader
@@ -3642,6 +3708,7 @@ class DisaggLauncherEnvs(StrEnum):
     TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT = "TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT"
     TLLM_DISAGG_DEPLOYMENT_ID = "TRTLLM_DISAGG_DEPLOYMENT_ID"
     TLLM_DISAGG_ROLE = "TRTLLM_DISAGG_ROLE"
+    TLLM_DISAGG_COLOCATED_INSTANCES = "TLLM_DISAGG_COLOCATED_INSTANCES"
 
 
 class DisaggWorkerEnvs(StrEnum):

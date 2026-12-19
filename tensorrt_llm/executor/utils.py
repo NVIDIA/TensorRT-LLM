@@ -144,6 +144,21 @@ class RequestError(RuntimeError):
     ''' The error raised when the request is failed. '''
 
 
+class RequestRejectedError(RequestError):
+    """The error raised when a request is invalid for this engine; a client error."""
+
+
+def is_request_rejection(error: BaseException) -> bool:
+    """Whether a request failed as a client error, here or on a remote engine.
+
+    A remote (gRPC) engine refuses it with a non-fatal INVALID_ARGUMENT error.
+    """
+    return isinstance(error, RequestRejectedError) or (
+        isinstance(error, RequestError)
+        and not getattr(error, "engine_fatal", False)
+        and getattr(error, "code_name", None) == "ERROR_CODE_INVALID_ARGUMENT")
+
+
 # Machine-readable error code the OpenAI-compatible server attaches to
 # over-length-prompt rejections (mirrors OpenAI's "context_length_exceeded").
 CONTEXT_LENGTH_EXCEEDED_CODE = "context_length_exceeded"
@@ -192,9 +207,9 @@ def context_length_exceeded_counts(message: str) -> tuple[int, int] | None:
 def is_context_length_exceeded_message(message: str) -> bool:
     """True if ``message`` contains a ``context_length_exceeded_message``.
 
-    Substring search rather than equality: the message crosses the executor
-    IPC boundary as a plain string (``RequestError``) and may arrive wrapped
-    in extra context.
+    Substring search rather than equality: the message may arrive wrapped in
+    extra context, and some transports carry only the message, not the
+    exception.
     """
     return bool(_CONTEXT_LENGTH_EXCEEDED_RE.search(message))
 
