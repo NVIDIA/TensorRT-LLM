@@ -153,6 +153,9 @@ def CONFIG_LINUX_X86_64_WHEEL_PY314 = "linux_x86_64_WheelPy314"
 @Field
 def CONFIG_LINUX_AARCH64_WHEEL_PY312 = "linux_aarch64_WheelPy312"
 
+@Field
+def CONFIG_LINUX_AARCH64_WHEEL_PY314 = "linux_aarch64_WheelPy314"
+
 
 @Field
 def BUILD_CONFIGS = [
@@ -213,6 +216,13 @@ def BUILD_CONFIGS = [
     imageKey: "LLM_SBSA_WHEEL_DOCKER_IMAGE",
     imageParameter: "wheelDockerImage",
   ],
+  (CONFIG_LINUX_AARCH64_WHEEL_PY314): [
+    (WHEEL_EXTRA_ARGS): "--nixl_root /opt/nvidia/nvda_nixl",
+    pythonTag: "cp314",
+    platformTag: "manylinux_2_43_aarch64",
+    wheelDirectory: "",
+    imageKey: "LLM_SBSA_WHEEL_PY314_DOCKER_IMAGE",
+  ],
 ]
 
 @Field
@@ -257,6 +267,7 @@ def globalVars = [
     LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE: null,
     LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE: null,
     LLM_SBSA_WHEEL_DOCKER_IMAGE: null,
+    LLM_SBSA_WHEEL_PY314_DOCKER_IMAGE: null,
 ]
 
 // TODO: Move common variables to an unified location
@@ -1118,7 +1129,7 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
 
     def wheelConfigs = cpu_arch == X86_64_TRIPLE ?
         [CONFIG_LINUX_X86_64_WHEEL_PY312, CONFIG_LINUX_X86_64_WHEEL_PY314] :
-        [CONFIG_LINUX_AARCH64_WHEEL_PY312]
+        [CONFIG_LINUX_AARCH64_WHEEL_PY312, CONFIG_LINUX_AARCH64_WHEEL_PY314]
     def imageDefaults = [:]
     for (config in wheelConfigs) {
         def buildFlags = BUILD_CONFIGS[config]

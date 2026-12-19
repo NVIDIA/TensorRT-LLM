@@ -820,7 +820,9 @@ def _extract_logit_bias(sp: object) -> list[pb.request_pb2.LogitBias]:
             raise ValueError("embedding_bias must be 1D, got nested sequence")
     for tid, bias in enumerate(vals):
         fval = float(bias)
-        if not math.isfinite(fval) or abs(fval) > float.fromhex("0x1.fffffep+127"):
+        # Rejected as PyExecutor admission rejects it: a value that float32 rounds to inf. A
+        # slightly larger value than float32 max rounds to it, as the sparse form does on the wire.
+        if not math.isfinite(fval) or abs(fval) >= 2.0**128 - 2.0**103:
             raise ValueError("embedding_bias values must be finite float32 numbers")
         if fval != 0.0:
             entries.append(pb.request_pb2.LogitBias(token_id=tid, bias=fval))
@@ -4104,7 +4106,7 @@ def _build_frame_rows(
     effective_max_tokens_by_client: Optional[Mapping[int, int | tuple[int, bool]]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
 ) -> list[wc.FrameRow]:
-    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.executor.utils import ErrorResponse, RequestRejectedError
 
     from . import disagg_codec
 
@@ -4152,9 +4154,15 @@ def _build_frame_rows(
             else:
                 err_msg = str(raw_err)
             err_meta = getattr(rsp, "error_info", None) or {}
+            # A client error keeps its kind, so the proxy can answer it as one.
+            default_code = (
+                pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+                if isinstance(raw_err, RequestRejectedError)
+                else pb.common_pb2.ERROR_CODE_INTERNAL
+            )
             extra = pb.output_pb2.RowExtra(
                 error=pb.common_pb2.ErrorInfo(
-                    code=int(err_meta.get("code", pb.common_pb2.ERROR_CODE_INTERNAL)),
+                    code=int(err_meta.get("code", default_code)),
                     retry_scope=int(err_meta.get("retry_scope", pb.common_pb2.RETRY_SCOPE_NONE)),
                     message=err_msg,
                     engine_fatal=bool(err_meta.get("engine_fatal", False)),

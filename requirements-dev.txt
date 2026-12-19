@@ -15,8 +15,8 @@
 -r requirements.txt
 # Pin the exact diffusers version VisualGen LPIPS tests run against; install it
 # before pytest collection so already-imported Diffusers modules match the
-# package files. 0.40.0 provides the MiniMax-H3 reference implementation.
-diffusers==0.40.0
+# package files.
+diffusers==0.41.0
 # get_sysinfo.py's Linux-distribution probe. Must be explicit: it used to arrive
 # transitively via openai, and openai 3.3.1 dropped it, which silently emptied
 # every sysinfo-rendered CI test list (linux_distribution_name became 'na').
@@ -39,6 +39,9 @@ requests>=2.32.4,<3
 # Standalone Decisions is available in the OpenAI Python SDK from 3.26.0.
 openai>=3.26.0
 typesafe-sdk>=0.5.7
+# Optional lib to stream LLM weights efficiently.
+# setup.py will read this line for the extra dependency: `pip install "tensorrt-llm[model-streamer]"`
+runai-model-streamer>=0.18.0,<0.19
 boto3
 einops
 lpips

@@ -37,6 +37,9 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
     is_qwen3_hybrid,
 )
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
+    resolve_mamba_metadata_cls,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import CppMambaHybridCacheManager
 from tensorrt_llm._utils import str_dtype_to_torch
@@ -801,6 +804,9 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
             max_num_tokens=max_num_tokens,
             kv_cache_manager=self.kv_cache_manager,
             runtime_features=self.runtime_features,
+        )
+        self.attn_metadata.mamba_metadata_cls = resolve_mamba_metadata_cls(
+            self.trtllm_model, self.kv_cache_manager
         )
 
     def run_scenario_test(self, scenario: MultimodalScenario) -> bool:

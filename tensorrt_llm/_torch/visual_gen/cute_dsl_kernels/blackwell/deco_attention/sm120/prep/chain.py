@@ -46,10 +46,11 @@ from ...constants import (
     QK_ROW_BYTES,
     QK_SCALE_ATOMS,
     TRANSFORM_BYTES,
+    Lens,
     key_tiles,
 )
 from ...inputs import Compensation, hadamard, sample_rows
-from ...runtime import Basis, Layout, compiled, current_stream, num_sms, token_pitches
+from ...runtime import Basis, Layout, compiled, current_stream, gmem_ptr, num_sms, token_pitches
 from .basis import EIG_THREADS, basis_plan
 from .encode import ENCODE_THREADS, encode_kernel
 from .qk_pass import QK_THREADS, SCORE_GROUPS, TILE_SCALES, qk_kernel
@@ -81,7 +82,7 @@ def _compile(
     cache: dict,
     device: torch.device,
     fused: bool,
-    with_lens: bool,
+    lens: Lens | None,
     rank: tuple[int, int],
     separate: bool,
     with_grams: bool,
@@ -91,12 +92,13 @@ def _compile(
 ) -> Callable:
     """Return the host function of a chain compiled for one key, kept in the cache of its kernel package.
 
-    head_groups: the Q heads per K/V head. hot: whether the call has a hot tile.
+    head_groups: the Q heads per K/V head. lens: None, or the pointers to the valid lengths (constants.Lens).
+    hot: whether the call has a hot tile.
     """
     key = (
         device.index,
         fused,
-        with_lens,
+        lens and lens.map(lambda p: True),
         rank,
         separate,
         with_grams,
@@ -111,8 +113,8 @@ def _compile(
             for p in inspect.signature(host).parameters.values()
             if p.annotation in (Int64, Int32, Float32)
         ]
-        switches = (fused, with_lens, rank, separate, with_grams, qk_smoothing, head_groups, hot)
-        return host, *args, cute.runtime.make_fake_stream(), *switches
+        switches = (fused, rank, separate, with_grams, qk_smoothing, head_groups, hot)
+        return host, *args, lens, cute.runtime.make_fake_stream(), *switches
 
     return compiled(cache, key, make)
 
@@ -160,7 +162,6 @@ def make_host(
         done_p: Int64,
         tr_p: Int64,
         k_mean_p: Int64,
-        lens_p: Int64,
         hot_p: Int64,
         score_rows_p: Int64,
         B: Int32,
@@ -189,9 +190,9 @@ def make_host(
         score_chunks: Int32,
         spans: Int32,
         span: Int32,
+        lens,
         stream: cuda.CUstream,
         FUSED: cutlass.Constexpr,
-        LENS: cutlass.Constexpr,
         RANK: cutlass.Constexpr,
         SEPARATE: cutlass.Constexpr,
         WITH_GRAMS: cutlass.Constexpr,
@@ -199,9 +200,9 @@ def make_host(
         HEAD_GROUPS: cutlass.Constexpr,
         HOT: cutlass.Constexpr,
     ):
-        # LENS: the kernels read the lengths at lens_p in place and take the rows mode; otherwise both are None
-        lens_p = lens_p if cutlass.const_expr(LENS) else None
-        rows_mode = rows_mode if cutlass.const_expr(LENS) else None
+        # lens: the kernels read the lengths in place and take the rows mode; otherwise both are None
+        rows_mode = rows_mode if cutlass.const_expr(lens is not None) else None
+        lens = lens.map(lambda p: p.toint()) if cutlass.const_expr(lens is not None) else None
         BH = B * H
         grams = None
         if cutlass.const_expr(WITH_GRAMS):
@@ -251,7 +252,7 @@ def make_host(
             weight_q,
             weight_k,
             FUSED,
-            lens_p,
+            lens,
             rows_mode,
             grams,
             rank=RANK,
@@ -282,7 +283,7 @@ def make_host(
             TK,
             nqk_items,
             nqk_cta,
-            lens_p,
+            lens,
             tile_pitch=k_pitch,
             rank=RANK,
             separate=SEPARATE,
@@ -308,7 +309,7 @@ def make_host(
                 nspare,
                 nv_items,
                 nv_cta,
-                lens_p,
+                lens.keys if cutlass.const_expr(lens is not None) else None,
                 head_groups=HEAD_GROUPS,
                 **v_hot,
             ).launch(grid=(nv_cta, 1, 1), block=(v_threads, 1, 1), stream=stream)
@@ -411,7 +412,7 @@ def run(
     k: torch.Tensor,
     v: torch.Tensor,
     buffers: dict[str, torch.Tensor],
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     comp: Compensation,
 ) -> None:
     """Run the launches of a chain on the current stream: raw BF16 q [B, SQ, H, 128] and k, v [B, SK, Hkv, 128] into
@@ -431,12 +432,13 @@ def run(
         score_rows = sample_rows(SQ, dev, comp.rank)
         nscore, score_rows_addr = score_rows.shape[0], score_rows.data_ptr()
         score_chunks, spans, span = hot_sizes(B, k.shape[2], SK, nsm)
+    lens_ptr = None if lens is None else lens.map(lambda t: gmem_ptr(Int32, t, 4))
     fn = _compile(
         host,
         cache,
         dev,
         grids.fused,
-        lens is not None,
+        lens_ptr,
         comp.rank,
         separate,
         with_grams,
@@ -462,7 +464,6 @@ def run(
         *(buffers[n].data_ptr() if n else 0 for n in host_buffers),
         tr_addr,
         km_addr,
-        lens.data_ptr() if lens is not None else 0,
         buffers["hot"].data_ptr() if hot else 0,
         score_rows_addr,
         B,
@@ -492,5 +493,6 @@ def run(
         score_chunks,
         spans,
         span,
+        lens_ptr,
         current_stream(dev),
     )

@@ -102,9 +102,11 @@ GRAM_PART_ROWS = 1536
 
 
 @cute.jit
-def _sampled_token(rowsb, n_rows, sample, batch, S, lens):
+def _sampled_token(rowsb, n_rows, sample, batch, S, lens, valid):
     """Return the token that sample `sample` of a row argument (n_rows rows at the global address rowsb) stands for
-    in batch element `batch`; lens: as in _gram."""
+    in batch element `batch` of a tensor of S tokens; lens: as in _gram. valid: the valid tokens of the tensor: None
+    (all), the address of their lengths, or (n, floor(n 2^32 / S)) of the batch element, which maps a row with a
+    multiply."""
     sample = cutlass.min(sample, n_rows - 1)
     if cutlass.const_expr(lens is None):
         r = Int32(load_invariant(Uint32, rowsb + Int64(sample) * Int64(4)))
@@ -114,11 +116,22 @@ def _sampled_token(rowsb, n_rows, sample, batch, S, lens):
         if cutlass.const_expr(lens[1]):
             sample = batch * n_rows + sample
         r = Int32(load_invariant(Uint32, rowsb + Int64(sample) * Int64(4)))
-        n = valid_len(lens[0], batch, S)
-        if cutlass.const_expr(lens[2]):
-            tok = Int32((Int64(r) * Int64(n)) // Int64(S))
+        if cutlass.const_expr(isinstance(valid, tuple)):
+            n, ratio = valid
+            if cutlass.const_expr(lens[2]):
+                # floor(r n / S): the fixed-point quotient is at most one below it
+                tok = Int32((Int64(r) * ratio) >> 32)
+                tok = tok + Int32(Int64(tok + 1) * Int64(S) <= Int64(r) * Int64(n))
+            else:
+                tok = cutlass.max(cutlass.min(r, n - 1), Int32(0))
+        elif cutlass.const_expr(valid is not None):
+            n = valid_len(valid, batch, S)
+            if cutlass.const_expr(lens[2]):
+                tok = Int32((Int64(r) * Int64(n)) // Int64(S))
+            else:
+                tok = cutlass.max(cutlass.min(r, n - 1), Int32(0))
         else:
-            tok = cutlass.max(cutlass.min(r, n - 1), Int32(0))
+            tok = cutlass.max(cutlass.min(r, S - 1), Int32(0))
     return Uint32(tok)
 
 
@@ -152,14 +165,22 @@ def _gram_scales(sRed, gram_weight):
 
 
 @cute.jit
+def _chunk_slot(tidx):
+    """Return the byte offset of the 16 bytes of thread tidx < 256 in row group 0 of a 256-row chunk image (dm, zb).
+    Row group j (rows 16 j .. 16 j + 15) is at this offset plus 4096 j."""
+    tt = tidx >> 4
+    cc = tidx & 15
+    return (tt >> 3) * 2048 + (cc >> 3) * 1024 + (tt & 7) * 128 + (((cc & 7) ^ (tt & 7)) << 4)
+
+
+@cute.jit
 def _chunk_k_sum(st, row_sum, ch, nk, alive):
     """Threads 0 .. 255: fold the 256-row chunk ch of sampled k rows (zb) into the thread's 8-channel FP32 sum."""
-    cc = st.tidx & 15
+    src = st.zbb + _chunk_slot(st.tidx)
     zero = Float32(0.0)
     for j in cutlass.range_constexpr(16):
         tt = (st.tidx >> 4) + 16 * j
-        src = (tt >> 3) * 2048 + (cc >> 3) * 1024 + (tt & 7) * 128 + (((cc & 7) ^ (tt & 7)) << 4)
-        kw = load_vector(sptr(Uint32, st.zbb + src, 16), 4)
+        kw = load_vector(sptr(Uint32, src + 4096 * j, 16), 4)
         counted = ((ch * 256 + tt) < nk) & (alive != 0)
         for e in cutlass.range_constexpr(4):
             lo = Float32(cutlass.select_(counted, u2f(kw[e] << Uint32(16)), zero))
@@ -328,10 +349,10 @@ def _gram(
     * rows_q (NQ rows) gives the tokens of Gq among the SQ of q; rows_k (the global address of NK rows) those of Gk
       among the SK of k, or None: the tokens of rows_q.
     * All 288 threads participate (eight warps stage, four read TMEM rows); the step's last barrier publishes VH.
-    * lens: None, or (the global address of the valid prefix lengths, rows per sample, mapped rows). With rows per
-      sample a row argument is [B, rows] and the batch element uses its own row; a row r of a batch element of n valid
-      tokens stands for token floor(r n / SQ) with mapped rows and for token min(r, n - 1) otherwise (token 0 when n
-      is 0).
+    * lens: None, or (the addresses of the lengths (constants.Lens), rows per sample, mapped rows). With rows per
+      sample a row argument is [B, rows] and the batch element uses its own row. In a tensor of S tokens with lengths,
+      a row r of a batch element of n valid tokens stands for token floor(r n / S) with mapped rows and for token
+      min(r, n - 1) otherwise (token 0 when n is 0). Lengths of the keys alone need rows of k of their own (rows_k).
     * smoothing: None, or (records, hadamard, write_record, skip_vh) for fused Q/K smoothing.
     """
     sRed = st.sRed
@@ -360,7 +381,10 @@ def _gram(
         nk = NK if cutlass.const_expr(rows_k is not None) else NQ
         live = Int32(1)
         if cutlass.const_expr(lens is not None):
-            live = Int32(valid_len(lens[0], batch, SQ) > 0)
+            if cutlass.const_expr(lens[0].queries is not None):
+                live = Int32(valid_len(lens[0].queries, batch, SQ) > 0)
+            if cutlass.const_expr(lens[0].kv is not None):
+                live = live * Int32(valid_len(lens[0].kv, batch, SK) > 0)
         row_sum = cute.make_rmem_tensor((8,), Float32)
         for e in cutlass.range_constexpr(8):
             row_sum[e] = Float32(0.0)
@@ -378,37 +402,47 @@ def _gram(
                 sample = ch * 256 + st.tidx
                 cute.arch.store(
                     sptr(Uint32, st.rbb + st.tidx * 4),
-                    _sampled_token(Int64(rows_q.iterator.toint()), NQ, sample, batch, SQ, lens),
+                    _sampled_token(
+                        Int64(rows_q.iterator.toint()),
+                        NQ,
+                        sample,
+                        batch,
+                        SQ,
+                        lens,
+                        None if lens is None else lens[0].queries,
+                    ),
                 )
                 if cutlass.const_expr(rows_k is not None):
+                    k_valid = None if lens is None else lens[0].seq
+                    if cutlass.const_expr(lens is not None and lens[0].kv is not None):
+                        n_keys = valid_len(lens[0].kv, batch, SK)
+                        k_valid = (n_keys, (Int64(n_keys) << 32) // Int64(SK))
                     cute.arch.store(
                         sptr(Uint32, tok_k + st.tidx * 4),
-                        _sampled_token(rows_k, NK, sample, batch, SK, lens),
+                        _sampled_token(rows_k, NK, sample, batch, SK, lens, k_valid),
                     )
             cute.arch.sync_threads()
             if st.tidx < 256:
-                # a batch element without valid tokens copies zeros: its rows stand for no token
+                # a tensor without valid tokens in the batch element copies zeros: its rows stand for no token
                 alive = Int32(1)
-                if cutlass.const_expr(lens is not None):
-                    alive = Int32(valid_len(lens[0], batch, SQ) > 0)
+                if cutlass.const_expr(lens is not None and lens[0].queries is not None):
+                    alive = Int32(valid_len(lens[0].queries, batch, SQ) > 0)
+                alive_k = alive
+                if cutlass.const_expr(lens is not None and lens[0].kv is not None):
+                    alive_k = Int32(valid_len(lens[0].kv, batch, SK) > 0)
+                slot = _chunk_slot(st.tidx)
+                cc = st.tidx & 15
                 for j in cutlass.range_constexpr(16):
-                    it = st.tidx + 256 * j
-                    tt = it >> 4
-                    cc = it & 15
+                    tt = (st.tidx >> 4) + 16 * j
+                    dst = slot + 4096 * j
                     tok = Int32(cute.arch.load(sptr(Uint32, st.rbb + tt * 4), Uint32))
                     nb = Int32(16) * Int32((ch * 256 + tt) < NQ) * alive
                     row = Int64(batch) * Int64(SQ) + Int64(tok)
                     off = Int64(head * 256 + cc * 16)
-                    dst = (
-                        (tt >> 3) * 2048
-                        + (cc >> 3) * 1024
-                        + (tt & 7) * 128
-                        + (((cc & 7) ^ (tt & 7)) << 4)
-                    )
                     cp_async16(st.dmb + dst, qb + row * Int64(QP) + off, nb)
                     if cutlass.const_expr(rows_k is not None):
                         tok = Int32(cute.arch.load(sptr(Uint32, tok_k + tt * 4), Uint32))
-                        nb = Int32(16) * Int32((ch * 256 + tt) < NK) * alive
+                        nb = Int32(16) * Int32((ch * 256 + tt) < NK) * alive_k
                         row = Int64(batch) * Int64(SK) + Int64(tok)
                     off = Int64((head // HEAD_GROUPS) * 256 + cc * 16)
                     cp_async16(st.zbb + dst, kb + row * Int64(KP) + off, nb)
@@ -1852,7 +1886,7 @@ def eig_kernel(
     NQ: Int32,
     NK: Int32,
     gram_weight: Float32,
-    lens: Int64,
+    lens,
     DIRECTIONS: cutlass.Constexpr,
     ROWS_MODE: cutlass.Constexpr,
     TWO_ROW_SETS: cutlass.Constexpr,
@@ -1863,8 +1897,8 @@ def eig_kernel(
     """Run the eigensolver CTA (_eig_body) of DIRECTIONS directions.
 
     * ROWS_MODE: None for a call whose batch elements are all full (lens is not read); else (rows per sample, mapped
-      rows) for valid prefix lengths, int32 [B] at the address lens: a row argument is [B, rows] or [rows], and
-      with mapped rows _gram maps them from the padded sequence into each valid prefix.
+      rows) for valid prefix lengths at the addresses lens (constants.Lens): a row argument is [B, rows] or [rows],
+      and with mapped rows _gram maps them from the padded sequence into each valid prefix.
     * TWO_ROW_SETS: Gk takes the NK rows at the address rows_k; without it the rows of rows_q (rows_k and NK are
       not read).
     * SEPARATE: the grid holds two CTAs per (batch, head) and gram_weight is not read.
@@ -1911,7 +1945,7 @@ def eig_smooth_kernel(
     NQ: Int32,
     NK: Int32,
     gram_weight: Float32,
-    lens: Int64,
+    lens,
     records: Int64,
     k_mean: Int64,
     DIRECTIONS: cutlass.Constexpr,

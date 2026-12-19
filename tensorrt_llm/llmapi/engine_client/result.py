@@ -36,6 +36,7 @@ from ...metrics.perf import (FINISH_REASON_LABEL, PerfMetricsCollector,
 from ...metrics.perf_utils import \
     process_req_perf_metrics as _process_req_perf_metrics
 from ...sampling_params import LogprobParams, SamplingParams
+from ...tokenizer import TransformersTokenizer
 from ..tracer import global_tracer
 from ..utils import AsyncQueue, print_traceback_on_error
 from .postprocessor_hook import (PostProcessorHook, apply_post_processor_hook,
@@ -99,6 +100,7 @@ class CompletionOutput:
         logprobs_diff (TokenLogprobs | SimpleTokenLogprobs): Logprobs of newly generated tokens.
         text_diff (str): Newly generated tokens.
         routed_experts (Optional[torch.Tensor]): Per-token pre-EPLB logical top-k MoE expert ids (Router Replay / R3), or None when not requested.
+        postprocess_result (Any): What the post-processor returned for this output when post-processing ran in a postproc worker; None otherwise.
     """
     index: int
     text: str = ""
@@ -198,6 +200,14 @@ class CompletionOutput:
     @property
     def logprobs_diff(self) -> TokenLogprobs | SimpleTokenLogprobs:
         return self.logprobs[self._last_logprobs_len:]
+
+    @property
+    def postprocess_result(self) -> Any:
+        """The post-processor's return value stored by a postproc worker.
+
+        None when post-processing did not run in a postproc worker.
+        """
+        return self._postprocess_result
 
 
 def _apply_completion_delta(
@@ -359,6 +369,11 @@ class GenerationResultBase:
     def error(self) -> Optional[str]:
         """Return the error message if this result completed with an error."""
         return self._error_msg
+
+    @property
+    def finished(self) -> bool:
+        """Whether the whole request has finished. A read-only view of ``_done``."""
+        return self._done
 
     def _maybe_fill_spec_dec_perf_metrics(
             self, perf_metrics: "tllm.RequestPerfMetrics") -> None:
@@ -1295,6 +1310,28 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                 hasattr(self.tokenizer, 'decode_incrementally')
                 and self._streaming and not self.sampling_params.use_beam_search
                 and not self._logprobs_reported_cumulatively)
+            hold_trailing_ws = self.__dict__.get('_hold_trailing_whitespace')
+            if hold_trailing_ws is None:
+                # Hold whitespace-only tokens when an excluded stop string starts
+                # with whitespace, so streaming deltas do not leak its prefix.
+                stop_opt = self.sampling_params.stop
+                stops = ([stop_opt] if isinstance(stop_opt, str) else
+                         (stop_opt or ()))
+                tok_cls = type(self.tokenizer)
+                hold_trailing_ws = (
+                    can_decode_incrementally
+                    and not self.sampling_params.include_stop_str_in_output
+                    and any(
+                        isinstance(s, str) and bool(s) and s[0].isspace()
+                        for s in stops)
+                    and getattr(tok_cls, 'decode_incrementally', None)
+                    is TransformersTokenizer.decode_incrementally
+                    and getattr(tok_cls, 'trtllm_decode_incrementally', None)
+                    is TransformersTokenizer.trtllm_decode_incrementally)
+                self.__dict__['_hold_trailing_whitespace'] = hold_trailing_ws
+            incremental_kwargs = ({
+                **kwargs, 'hold_trailing_whitespace': True
+            } if hold_trailing_ws else kwargs)
             for seq_idx, beam_output in enumerate(self._outputs):
                 output_key = id(beam_output)
                 if (not self.sampling_params.use_beam_search
@@ -1316,7 +1353,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                                 flush=True,
                                 stream_interval=self.sampling_params.
                                 _stream_interval,
-                                **kwargs))
+                                **incremental_kwargs))
                     continue
                 # A stop word matched by token id is trimmed from token_ids in
                 # _handle_sequence. If some of its ids came in earlier streamed
@@ -1346,7 +1383,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                         flush=(self._done
                                or beam_output.finish_reason is not None),
                         stream_interval=self.sampling_params._stream_interval,
-                        **kwargs)
+                        **incremental_kwargs)
                     beam_output._text_append_only = True
                 else:
                     beam_output.text = self.tokenizer.decode(
@@ -1502,10 +1539,6 @@ class GenerationResult(GenerationResultBase):
         assert self._executor is not None, "The executor is not set for this result."
         self._executor().abort_request(self.request_id)
         super().abort()
-
-    @property
-    def finished(self) -> bool:
-        return self._done
 
     def clear_logprob_params(self) -> None:
         # Remove temporary attribute used in executor

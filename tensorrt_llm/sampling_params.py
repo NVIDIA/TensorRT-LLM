@@ -247,7 +247,7 @@ class SamplingParams:
         embedding_bias (EmbeddingBias, torch.Tensor, List[float], optional): The embedding bias tensor in dense or sparse representation.
             Dense representations can be torch.Tensor (float32 dtype, shape (vocab_size,)) or list of length vocab_size.
             Sparse representation is a tuple of (vocabulary index, bias value) pairs. The behavior for repeated indices is undefined.
-            Defaults to None.
+            The PyTorch backend rejects a request whose bias values are not finite in float32 (beyond about 3.4e38 in magnitude). Defaults to None.
         logits_processor (tensorrt_llm.sampling_params.LogitsProcessor, List[tensorrt_llm.sampling_params.LogitsProcessor], optional): The logits postprocessor callback(s). Defaults to None.
             If a list, each processor is applied in order during generation (supported in PyTorch backend only).
         apply_batched_logits_processor (bool): Whether to apply batched logits postprocessor callback. Defaults to False.

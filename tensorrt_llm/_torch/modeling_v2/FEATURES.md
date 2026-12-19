@@ -108,12 +108,22 @@ proposed and not implemented yet.
 
 ### Advanced features
 
+`ReturnRoutedExperts` and `Sleep` are checked only on deployments that list them
+in `opt_in_feature_checks`: GLM-5.2 sm107 `high_throughput`, Kimi K3 sm107
+`dep16` and MiniMax-M3.1 sm107 `dep`. This selects which checks apply, not
+which features are supported. Each step target still needs `@Feature.supported`
+to pass an enabled check. Other deployments keep their existing behavior.
+`MoeLoadBalancer` and `PrefillCudaGraph` are checked on all deployments.
+MiniMax-M3.1 `dep` also rejects a requested placement when the engine cannot
+create a balancer for its architecture.
+
 | Feature | Turned on by | Status | Today |
 |---|---|---|---|
 | `SpeculativeDecoding` | `speculative_config` | planned | Every target serves one mode, checked in `route`: one-model MTP-Eagle (DeepSeek R1, Qwen3.8-Flash-Next NVFP4 and FP8, the four GLM-5.2 targets, GLM-5.3-Flash mtp_fused), one-model Eagle3 (MiniMax-M3), one-model DSpark (DeepSeek-V4.1 `dep` and `tep8`; standalone DSpark on MiniMax-M3.1 `tp2`/`tp4`/`tp8`/`tp2ctx`/`dep2ctx`/`dep`), SA/DFlash/DSpark (Kimi K3 moetp4ep4), MTP or SA (GLM-5.3-Flash default), none (GPT-OSS, Kimi K3 moetp16ep1, DeepSeek-V4.1 `dep2`). Dynamic trees, `draft_len_schedule` and two-model drafting are refused on Eagle3/MTP targets; DeepSeek-V4.1 refuses `enable_confidence_scheduling` and caps draft tokens at the Engram look-back ring; MiniMax-M3.1 refuses Eagle3, embedded DSpark, and windowed DSpark drafters without a host KV cache (with chunked prefill) or on disaggregated generation workers (`tp2`/`tp4`/`tp8`/`dep`); GLM-5.2 sm103 tp8 requires MTP. The feature would carry the `SpeculativeDecodingMode` (`speculative_config.spec_dec_mode`), linearity and draft length so targets state these limits with `when`, including the `cuda_graph_config.sampling_variants` a target's own draft loop samples with. |
 | `LoRA` | `enable_lora` / `lora_config` | planned | No target serves it. DeepSeek-V4.1 (`dep2`, `dep`, `tep8`) refuses `lora_config` in `route` (and raises `NotImplementedError` at runtime); Qwen3.8-Flash-Next (NVFP4 and FP8) asserts and MiniMax-M3 / MiniMax-M3.1 `tp2`/`tp4`/`tp8` raise `ValueError` at runtime; DeepSeek R1, GPT-OSS, GLM-5.2 sm103 tep4, and MiniMax-M3.1 `tp2ctx`/`dep2ctx`/`dep` (in attention) ignore `lora_params` without a check. |
 | `BeamSearch` | `max_beam_width > 1` | planned | No target serves it. Qwen3.8-Flash-Next (NVFP4 and FP8) asserts width 1; MiniMax-M3 and MiniMax-M3.1 fail at runtime in MSA metadata (`NotImplementedError`), and DeepSeek-V4.1 (`dep2`, `dep`, `tep8`) fails at runtime in CSA2 (`ValueError`); DeepSeek R1 and GLM-5.2 sm103 tep4 assume width 1 without a check. |
-| `ReturnRoutedExperts` | `enable_return_routed_experts` | planned | |
+| `ReturnRoutedExperts` | `enable_return_routed_experts` | in code | The three deployments do not capture logical expert IDs for Router Replay. The per-request `return_routed_experts` flag only selects which outputs include them. |
+| `Sleep` | `sleep_config` | in code | The MegaMoE symmetric workspace cannot checkpoint its synchronization state. GLM prefill and decode serve sleep when the truncated decoder has no routed layers and the draft is absent or BF16. |
 | `GuidedDecoding` | `guided_decoding_backend` | planned | GLM-5.3-Flash mtp_fused refuses it in `route`. |
 | `ReturnGenerationLogits` | `gather_generation_logits` | planned | |
 | `MoeLoadBalancer` | `moe_config.load_balancer` (the EPLB mode the engine runs) | in code | DeepSeek R1 and Nemotron Shortcut declare static and online EPLB on their `PrefillTarget` and `DecodeTarget` (Shortcut online is limited in `route` to MXFP8/NVFP4 at MoE TP 1; BF16 and MXFP8 attention DP are static-only), and DeepSeek-V4.1 `dep` (MegaMoE; TRTLLM-runner MoE refuses it in `route`) declares static EPLB. DeepSeek-V4.1 `dep2` and `tep8`, and Qwen3.8-Flash-Next (NVFP4 and FP8, at EP > 1), refuse `load_balancer` in `route`; any undecorated target is declined with `NoTarget`. |
@@ -128,6 +138,10 @@ numerics a checkpoint is served with. `route` keeps checking them.
   attention DP, `enable_lm_head_tp_in_adp`, MoE TP×EP.
 - Numerics: KV cache dtype, `mamba_ssm_cache_dtype`, model dtype, quantization
   format, `sparse_attention_config`, `kv_cache_compression_config`.
+- Router overrides: GLM-5.2 sm107 `high_throughput`, Kimi K3 sm107 `dep16` and
+  MiniMax-M3.1 sm107 `dep` require the checkpoint router. They decline
+  `ENABLE_PERFECT_ROUTER=1` and `expert_ids`, taking worker `env_overrides`
+  before the process environment.
 
 The engine settings the model never sees (scheduler policy, `batch_wait_*`,
 `stream_interval`, `attention_dp_config`, statistics, tokenizer, the sampler's
