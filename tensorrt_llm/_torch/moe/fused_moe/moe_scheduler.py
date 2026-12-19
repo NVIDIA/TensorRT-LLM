@@ -394,7 +394,8 @@ class ExternalCommMoEScheduler(MoEScheduler):
 
     Steps:
 
-    1. Fill ``all_rank_num_tokens`` with local token count when missing.
+    1. Require complete DP token counts for cross-rank communication; otherwise
+       fill missing counts with the local token count.
     2. Apply DP padding metadata when requested.
     3. Compute ``num_chunks`` via ``moe.calculate_num_chunks``.
     4. Validate / fallback comm strategy via
@@ -451,6 +452,13 @@ class ExternalCommMoEScheduler(MoEScheduler):
         moe = self.moe
 
         # ========== Step 1: Handle padding ==========
+        if moe.use_dp and moe.comm is not None and moe.mapping.dp_size > 1:
+            count = 0 if all_rank_num_tokens is None else len(all_rank_num_tokens)
+            if count != moe.mapping.dp_size:
+                raise ValueError(
+                    "all_rank_num_tokens must contain one count per DP rank for MoE communication; "
+                    f"expected {moe.mapping.dp_size}, got {count}"
+                )
         if all_rank_num_tokens is None:
             all_rank_num_tokens = [x.shape[0]]
 

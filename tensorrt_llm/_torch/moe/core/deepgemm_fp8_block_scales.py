@@ -572,7 +572,11 @@ def run_deepgemm_fp8_block_scales_moe(
     expected_m = fp8_utils.ceil_div(topk_slot_ids.numel(), local_num_experts)
 
     # Padding and quantization
-    m_max = fp8_utils.align(x.shape[0], 128)
+    # The dispatch tensor can include unused rows beyond the live-row workspace.
+    workspace_rows = workspace["workspace_0"].numel() // (
+        local_num_experts * max(hidden_size, intermediate_size)
+    )
+    m_max = min(fp8_utils.align(x.shape[0], 128), workspace_rows)
     act_input_fp8 = set_strides(workspace["workspace_0"], local_num_experts, m_max, hidden_size)
 
     m_padded = fp8_utils.align(m_max, 4)
