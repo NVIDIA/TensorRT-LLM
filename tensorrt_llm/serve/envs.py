@@ -73,6 +73,8 @@ if TYPE_CHECKING:
     TRTLLM_ANTHROPIC_BATCH_MAX_RETAINED: Optional[str]
     TRTLLM_KVCACHE_AWARE_ROUTER_HASH_TOKENS_PER_BLOCK: Optional[int]
     TRTLLM_RESPONSES_DEBUG: bool
+    TRTLLM_RESPONSES_DEFAULT_MAX_OUTPUT_TOKENS: Optional[str]
+    TRTLLM_RESPONSES_STREAM_KEEPALIVE_S: Optional[str]
     TRTLLM_ENABLE_RENDER_ENDPOINTS: bool
     TRTLLM_RENDER_IGNORED_FIELDS: tuple[str, ...]
     TRTLLM_DISALLOW_LOCAL_MEDIA_PATH: Optional[str]
@@ -368,6 +370,27 @@ _DEPLOY: tuple[EnvVar, ...] = (
         _flag("TRTLLM_RESPONSES_DEBUG", None),
         default="unset",
         description="Set to 1 to log Responses API debugging messages.",
+    ),
+    EnvVar(
+        "TRTLLM_RESPONSES_DEFAULT_MAX_OUTPUT_TOKENS",
+        "deploy",
+        _raw("TRTLLM_RESPONSES_DEFAULT_MAX_OUTPUT_TOKENS"),
+        default="unset: uncapped",
+        description=(
+            "Default max_output_tokens applied to Responses requests that omit it; "
+            "responses_utils parses positive integers and warns once on invalid values."
+        ),
+    ),
+    EnvVar(
+        "TRTLLM_RESPONSES_STREAM_KEEPALIVE_S",
+        "deploy",
+        _raw("TRTLLM_RESPONSES_STREAM_KEEPALIVE_S"),
+        default="unset: 15 s",
+        description=(
+            "Seconds a Responses SSE stream may stay silent before sending a keepalive "
+            "(0 disables it); responses_utils parses non-negative finite floats and warns once "
+            "on invalid values."
+        ),
     ),
     EnvVar(
         "TRTLLM_ENABLE_RENDER_ENDPOINTS",

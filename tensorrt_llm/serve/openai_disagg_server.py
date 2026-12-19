@@ -40,6 +40,7 @@ from tensorrt_llm.llmapi.disagg_utils import (DisaggServerConfig,
                                               MetadataServerConfig, ServerRole)
 from tensorrt_llm.llmapi.engine_client.executor import CppExecutorError
 from tensorrt_llm.logger import logger
+from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve import envs
 from tensorrt_llm.serve._telemetry import create_uvicorn_server, serve_uvicorn
 from tensorrt_llm.serve.anthropic_adapter import (AnthropicRequestError,
@@ -79,10 +80,11 @@ from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
                                              combine_disagg_metrics)
 from tensorrt_llm.serve.prompt_embeds import (has_prompt_embeds_parts,
                                               raw_body_has_prompt_embeds)
-from tensorrt_llm.serve.responses_utils import (UCompletionResponseOrGenerator,
-                                                get_steady_clock_now_in_seconds,
-                                                guard_responses_stream,
-                                                stream_error_event)
+from tensorrt_llm.serve.responses_utils import (
+    STREAM_TERMINATION_CONTEXT_LENGTH_EXCEEDED, ClosingStreamingResponse,
+    ResponsesStreamingProcessor, UCompletionResponseOrGenerator,
+    get_steady_clock_now_in_seconds, guard_responses_stream,
+    rejected_responses_stream, stream_error_event)
 from tensorrt_llm.serve.router import Router
 from tensorrt_llm.serve.seat_pool import NoGenerationSeatError
 from tensorrt_llm.usage import TerminalOutcome, record_termination_observation
@@ -241,6 +243,61 @@ def _upstream_error_message(error: aiohttp.ClientResponseError) -> str:
     # Not a body this server recognises. Report the status only: anything else
     # in `raw` may still carry the upstream URL.
     return f"context worker rejected the request with status {error.status}"
+
+
+def _context_length_exceeded_message(
+        response: Optional[Response]) -> Optional[str]:
+    """The message of a worker's ``context_length_exceeded`` envelope, else None.
+
+    ``_handle_exception`` answers that rejection, and only that one, with the
+    worker's 4xx error envelope as a JSONResponse; every other failure raises,
+    or returns None for a ``CppExecutorError``.
+    """
+    if not isinstance(response, JSONResponse):
+        return None
+    if not 400 <= response.status_code < 500:
+        return None
+    try:
+        body = json.loads(response.body)
+    except (ValueError, TypeError):
+        return None
+    if isinstance(body, dict) and body.get(
+            "code") == CONTEXT_LENGTH_EXCEEDED_CODE:
+        return str(body.get("message", ""))
+    return None
+
+
+def _context_length_exceeded_stream(request: ResponsesRequest,
+                                    message: str) -> ClosingStreamingResponse:
+    """Fail a streamed Responses request in-stream, as an aggregated server does.
+
+    The context phase never streams, so its worker rejects an over-length
+    prompt with a 400. The snapshot names the model the client asked for; the
+    frontend does not know the served name.
+    """
+    temperature = (request.temperature if request.temperature is not None else
+                   request._DEFAULT_SAMPLING_PARAMS["temperature"])
+    top_p = (request.top_p if request.top_p is not None else
+             request._DEFAULT_SAMPLING_PARAMS["top_p"])
+    logprobs = (request.top_logprobs
+                if "top_logprobs" in request.model_fields_set
+                and request.top_logprobs else None)
+    # Build minimal sampling params directly so invalid guided_decoding in
+    # request.text.format cannot turn this error handler into an unhandled 500.
+    sampling_params = SamplingParams(
+        temperature=temperature,
+        top_p=top_p,
+        max_tokens=request.max_output_tokens,
+        logprobs=logprobs,
+    )
+    processor = ResponsesStreamingProcessor(
+        request=request,
+        sampling_params=sampling_params,
+        model_name=request.model,
+        use_harmony=False)
+    return ClosingStreamingResponse(content=rejected_responses_stream(
+        processor, STREAM_TERMINATION_CONTEXT_LENGTH_EXCEEDED, message),
+                                    media_type="text/event-stream")
 
 
 class OpenAIDisaggServer:
@@ -517,7 +574,16 @@ class OpenAIDisaggServer:
             except Exception as e:
                 # Usually raises; returns a Response for worker errors that
                 # carry a machine-readable code (context_length_exceeded).
-                return self._finish_failed_request(e, req, hooks)
+                error_response = self._finish_failed_request(e, req, hooks)
+                if isinstance(req, ResponsesRequest) and req.stream:
+                    # The handler, which a subclass may override, has ruled
+                    # on the failure. Only its context-length envelope is
+                    # re-shaped: a streamed Responses request is answered
+                    # in-stream, as on an aggregated server.
+                    message = _context_length_exceeded_message(error_response)
+                    if message is not None:
+                        return _context_length_exceeded_stream(req, message)
+                return error_response
         return wrapper
 
     def _prepare_request(self, req: UCompletionRequest,

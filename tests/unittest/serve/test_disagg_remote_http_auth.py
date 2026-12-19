@@ -391,7 +391,7 @@ def test_postprocess_handlers_redact_non_context_opaque_state() -> None:
             length=1,
             disaggregated_params=out_dp,
         )
-        rsp = SimpleNamespace(outputs=[out_obj], context_logits=None, cached_tokens=0)
+        rsp = SimpleNamespace(id=1, outputs=[out_obj], context_logits=None, cached_tokens=0)
         with patch.object(
             pph, "handle_non_streaming_response", return_value=_chat_rsp(request_type)
         ):
