@@ -2296,8 +2296,10 @@ class IdleNotificationRuntime:
             # Remote followers' transports (:meth:`_connect_followers`): RDMA on
             # each follower's fabric card, else TCP, unless the measure finds
             # TCP faster. A follower left with neither puts the whole group on
-            # ZeroMqQueue, which needs every remote follower's socket address;
-            # without one for each, the group keeps the existing wait across
+            # ZeroMqQueue, which needs every remote follower's socket address
+            # and a leader's path to it that setup does not refuse (a refused
+            # path is no failed transport: ZeroMqQueue would take it too);
+            # without both for each, the group keeps the existing wait across
             # nodes.
             transport = "zmq"
             inactive = None

@@ -70,11 +70,13 @@ participating MPI rank through the launcher's normal environment mechanism:
     leader can set up: RDMA is tried first, then TCP, and where both are safe
     the measure below keeps the faster. RDMA and TCP followers can mix in one
     group; a follower that can set up neither puts the whole group on
-    ``ZeroMqQueue``,
-    the last resort, which needs every remote follower's socket address, bound
-    outside a VRF (``ZeroMqQueue`` binds and connects by the main routing
-    table). Without one for each, the group keeps the original wait across
-    nodes, and every rank logs why. MPI rank zero logs how many followers use each transport
+    ``ZeroMqQueue``, the last resort, which needs every remote follower's
+    socket address, bound outside a VRF (``ZeroMqQueue`` binds and connects
+    by the main routing table), and a leader's path to it that setup does not
+    refuse (see ``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP``): a refused path
+    is not a failed transport, and ``ZeroMqQueue`` does not take it either.
+    Without both for each, the group keeps the original wait across nodes,
+    and every rank logs why. MPI rank zero logs how many followers use each transport
     and the cards the leader sends from, then every follower's transport and
     why: an RDMA follower's card and tier, and for another transport why each
     earlier one failed for it. These group lines are at INFO, and so is any
