@@ -42,17 +42,28 @@ The BF16 register roles are:
   PaddingTask     (warps 10-11,          96 regs; non-CLC alignment)
   SchedulerTask   (warp 11,              96 regs; CLC only)
 
-It also holds the compatibility helper for the CuTe DSL 4.7/4.8 task execution APIs.
+The task API helpers for the CuTe DSL 4.7/4.8 and tree-walking (4.9) ``Task`` come from the vendored PrimTS
+``device.task`` module.
 """
 
-import inspect
 from collections.abc import Callable
+from contextlib import contextmanager
 
 import cutlass
 from cutlass import cute
 from cutlass.experimental.task_scheduling.memory import ResourceContext
-from cutlass.experimental.task_scheduling.schedule_builder import domain_loop, schedule
+from cutlass.experimental.task_scheduling.schedule_builder import (
+    domain_loop,
+    schedule,
+    work_tile_loop,
+)
 from cutlass.experimental.task_scheduling.task import Task
+
+from tensorrt_llm._torch.attention.backends.prims_ts.device.task import (
+    TS_TREE_WALKING_TASK,
+    TaskCacheStageInfoMixin,
+    task_context_kwargs,
+)
 
 from .mla_decode_2cta_resources import (
     GmemOResource,
@@ -71,21 +82,6 @@ from .mla_decode_helpers_schedule import (
     staged_qk_mma_k_tile,
     work_queue_tail,
 )
-
-_TASK_ACCEPTS_CONTEXT = "context" in inspect.signature(Task._run_task_body_impl).parameters
-
-
-def task_context_kwargs(
-    context: ResourceContext | None,
-) -> dict[str, ResourceContext | None]:
-    """Supply the explicit execution context only on the 4.7 task API.
-
-    DSL 4.8 removed this argument from task execution and stage-info methods:
-    ``init_variables`` now stores it on the task. Keep the 4.7 propagation,
-    including ``None``, while allowing both APIs to call PrimTS overrides.
-    Signature detection happens once at import; this helper runs at trace time.
-    """
-    return {"context": context} if _TASK_ACCEPTS_CONTEXT else {}
 
 
 def _capture_clc_work_tile_body(
@@ -110,12 +106,59 @@ def _capture_clc_work_tile_body(
         else:
             body(prelude_state)
 
+    # Tree-walking tasks run every launch through the queue-driven work-tile
+    # loop; older tasks loop over the work tiles themselves.
+    if work_queue is not None and TS_TREE_WALKING_TASK:
+        with work_tile_loop(work_queue, skip_if=MlaWorkQueue.skip_work_tile_if) as work_tiles:
+            prelude_state = non_skippable_prelude() if non_skippable_prelude is not None else None
+            with work_tiles.skippable():
+                if non_skippable_prelude is None:
+                    body()
+                else:
+                    body(prelude_state)
+            work_queue_tail(work_queue, advance_label="advance_tile")
+        return
+
     run_body()
     work_queue_tail(work_queue, advance_label="advance_tile")
 
 
-class MlaTask(Task):
+@contextmanager
+def _work_tile_region(work_queue):
+    """Run one task body per work tile, then the work queue's per-tile tail.
+
+    Tree-walking tasks drive every launch through the queue-driven work-tile
+    loop, with zero-K tiles skippable. Older tasks loop over the work tiles
+    themselves, so the body runs bare and only the tail follows.
+    """
+    if work_queue is not None and TS_TREE_WALKING_TASK:
+        with work_tile_loop(work_queue, skip_if=MlaWorkQueue.skip_work_tile_if) as work_tiles:
+            with work_tiles.skippable():
+                yield
+            work_queue_tail(work_queue, advance_label="advance_tile")
+    else:
+        yield
+        work_queue_tail(work_queue, advance_label="advance_tile")
+
+
+class MlaClcTask(TaskCacheStageInfoMixin, Task):
+    """Tree-walking ``Task`` with the MLA K domain of each work tile."""
+
+    # HEAD/TAIL work reads ``loop_offset`` / ``loop_end`` for the tile's K range.
+    restore_loop_state_outside_loop = True
+
+    @cute.jit
+    def get_domain(self, tile_coord):
+        """Return the work tile's K-tile count, the loop bound of the tree walker."""
+        work_queue = self._find_work_tile_loop().work_queue
+        assert isinstance(work_queue, MlaWorkQueue)
+        return work_queue.k_tile_count_for_tile(tile_coord)
+
+
+class MlaTask(TaskCacheStageInfoMixin, Task):
     """Task subclass that recomputes MLA k-domain per persistent work tile."""
+
+    restore_loop_state_outside_loop = True
 
     @cute.jit
     def _run_one_mla_work_tile(
@@ -211,13 +254,13 @@ def create_sparse_offsets_task(page_offsets, work_queue=None, task_class=MlaTask
 
     @schedule
     def offsets_schedule(page_offsets, work_queue=None):
-        page_offsets.init_sparse_state()
-        page_offsets.bind_sparse_request()
-        with domain_loop(loop_start, loop_end, loop_step):
-            page_offsets.acquire()
-            page_offsets.load_sparse_offsets()
-            page_offsets.commit()
-        work_queue_tail(work_queue, advance_label="advance_tile")
+        with _work_tile_region(work_queue):
+            page_offsets.init_sparse_state()
+            page_offsets.bind_sparse_request()
+            with domain_loop(loop_start, loop_end, loop_step):
+                page_offsets.acquire()
+                page_offsets.load_sparse_offsets()
+                page_offsets.commit()
 
     result = (
         offsets_schedule(page_offsets)
@@ -253,23 +296,23 @@ def create_load_k_task(
 
     def load_k_body(smem_q, smem_k, page_offsets=None, work_queue=None):
         """Load Q once and then publish one K stage per loop tile."""
-        smem_q.init_load_state()
-        smem_k.init_load_state()
-        smem_q.acquire()
-        smem_q.tma_load()
-        smem_q.commit()
+        with _work_tile_region(work_queue):
+            smem_q.init_load_state()
+            smem_k.init_load_state()
+            smem_q.acquire()
+            smem_q.tma_load()
+            smem_q.commit()
 
-        with domain_loop(loop_start, loop_end, loop_step):
-            if page_offsets is not None:
-                page_offsets.wait()
-                page_stage = page_offsets.sparse_stage()
-                smem_k.acquire()
-                smem_k.tma_load_shared(page_offset_stage=page_stage)
-                smem_k.commit()
-                # The last quad has been copied into TMA operands. Only now
-                # may the metadata producer overwrite this shared ring slot.
-                page_offsets.release()
-        work_queue_tail(work_queue, advance_label="advance_tile")
+            with domain_loop(loop_start, loop_end, loop_step):
+                if page_offsets is not None:
+                    page_offsets.wait()
+                    page_stage = page_offsets.sparse_stage()
+                    smem_k.acquire()
+                    smem_k.tma_load_shared(page_offset_stage=page_stage)
+                    smem_k.commit()
+                    # The last quad has been copied into TMA operands. Only now
+                    # may the metadata producer overwrite this shared ring slot.
+                    page_offsets.release()
 
     @schedule
     def load_k_schedule(smem_q, smem_k, page_offsets, work_queue=None):
@@ -308,17 +351,17 @@ def create_load_v_task(
 
     def load_v_body(smem_v, page_offsets=None, work_queue=None):
         """Publish one V stage per logical K tile."""
-        smem_v.init_load_state()
-        with domain_loop(loop_start, loop_end, loop_step):
-            if page_offsets is not None:
-                page_offsets.wait()
-                page_stage = page_offsets.sparse_stage()
-                smem_v.acquire()
-                smem_v.tma_load_shared(page_offset_stage=page_stage)
-                smem_v.commit()
-                # Keep the ring slot protected through every shared read.
-                page_offsets.release()
-        work_queue_tail(work_queue, advance_label="advance_tile")
+        with _work_tile_region(work_queue):
+            smem_v.init_load_state()
+            with domain_loop(loop_start, loop_end, loop_step):
+                if page_offsets is not None:
+                    page_offsets.wait()
+                    page_stage = page_offsets.sparse_stage()
+                    smem_v.acquire()
+                    smem_v.tma_load_shared(page_offset_stage=page_stage)
+                    smem_v.commit()
+                    # Keep the ring slot protected through every shared read.
+                    page_offsets.release()
 
     @schedule
     def load_v_schedule(smem_v, page_offsets, work_queue=None):
@@ -357,12 +400,12 @@ def create_mma_qk_direct_task(
     @schedule
     def mma_qk_direct_schedule(smem_q, smem_k, tmem_s, work_queue=None):
         """Consume Q once and publish one S stage per K tile."""
-        smem_q.wait()
-        smem_q.q_desc()
-        with domain_loop(loop_start, loop_end, loop_step):
-            staged_qk_mma_k_tile(smem_k, tmem_s, iterations_qk)
-        smem_q.release()
-        work_queue_tail(work_queue, advance_label="advance_tile")
+        with _work_tile_region(work_queue):
+            smem_q.wait()
+            smem_q.q_desc()
+            with domain_loop(loop_start, loop_end, loop_step):
+                staged_qk_mma_k_tile(smem_k, tmem_s, iterations_qk)
+            smem_q.release()
 
     schedule_result = (
         mma_qk_direct_schedule(smem_q, smem_k, tmem_s)
@@ -403,16 +446,16 @@ def create_mma_pv_direct_task(
     @schedule
     def mma_pv_direct_schedule(smem_v, smem_p, tmem_o, work_queue=None):
         """Consume one P/V pair and publish one O stage per K tile."""
-        with domain_loop(loop_start, loop_end, loop_step):
-            if per_n_o_pipeline:
-                staged_pv_mma_v_tile_per_n(
-                    smem_v,
-                    smem_p,
-                    tmem_o,
-                    iterations_pv_k=iterations_pv_k,
-                    iterations_pv_n=iterations_pv_n,
-                )
-        work_queue_tail(work_queue, advance_label="advance_tile")
+        with _work_tile_region(work_queue):
+            with domain_loop(loop_start, loop_end, loop_step):
+                if per_n_o_pipeline:
+                    staged_pv_mma_v_tile_per_n(
+                        smem_v,
+                        smem_p,
+                        tmem_o,
+                        iterations_pv_k=iterations_pv_k,
+                        iterations_pv_n=iterations_pv_n,
+                    )
 
     schedule_result = (
         mma_pv_direct_schedule(smem_v, smem_p, tmem_o)

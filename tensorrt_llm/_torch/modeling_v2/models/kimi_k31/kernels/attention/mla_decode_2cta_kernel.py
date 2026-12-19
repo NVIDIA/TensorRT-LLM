@@ -37,6 +37,8 @@ from cutlass.experimental import primitives as prims
 from cutlass.experimental.task_scheduling.enums import SignalingThreads
 from cutlass.experimental.task_scheduling.resources import MemoryResource, PipelineConfig
 
+from tensorrt_llm._torch.attention.backends.prims_ts.device.task import TS_TREE_WALKING_TASK
+
 from .mla_decode_2cta_config import V_TMA_LATENT_ELEMENTS, MlaDecodeConfig, make_mla_decode_config
 from .mla_decode_2cta_resources import (
     GmemOResource,
@@ -57,6 +59,7 @@ from .mla_decode_2cta_scheduler import (
     divmod_constexpr_power_of_two_or_fdd,
 )
 from .mla_decode_2cta_tasks import (
+    MlaClcTask,
     MlaTask,
     create_correction_task,
     create_load_k_task,
@@ -413,6 +416,13 @@ def build_mla_decode_task_manager(
     # register-budget check accounts for the real MLA warpgroup layout.
     wg2_reg_count = cfg.other_reg_num
 
+    # Tree-walking tasks loop over the work tiles through the work queue and ask
+    # the task for each tile's K domain; older tasks recompute it themselves.
+    use_queue_loop = TS_TREE_WALKING_TASK and work_queue is not None
+    task_class = MlaClcTask if use_queue_loop else MlaTask
+    if use_queue_loop and not isinstance(domain, int):
+        domain = MlaClcTask.get_domain
+
     if cfg.use_fp8_split_mma_schedule:
         load_k_task = create_load_k_task(
             smem_q,
@@ -421,6 +431,7 @@ def build_mla_decode_task_manager(
             work_queue=work_queue,
             domain=domain,
             num_registers=wg2_reg_count,
+            task_class=task_class,
         )
         load_v_task = create_load_v_task(
             smem_v,
@@ -428,6 +439,7 @@ def build_mla_decode_task_manager(
             work_queue=work_queue,
             domain=domain,
             num_registers=wg2_reg_count,
+            task_class=task_class,
         )
         mma_qk_task = create_mma_qk_direct_task(
             smem_q,
@@ -437,6 +449,7 @@ def build_mla_decode_task_manager(
             work_queue=work_queue,
             domain=domain,
             num_registers=wg2_reg_count,
+            task_class=task_class,
         )
         mma_pv_task = create_mma_pv_direct_task(
             smem_v,
@@ -449,6 +462,7 @@ def build_mla_decode_task_manager(
             work_queue=work_queue,
             domain=domain,
             num_registers=wg2_reg_count,
+            task_class=task_class,
         )
 
     # Warpgroup 0 (warps 0-3): all 4 warps are in SoftmaxTask,
@@ -459,7 +473,7 @@ def build_mla_decode_task_manager(
         smem_p,
         page_offsets=page_offset_window if shared_mask_enabled else None,
         work_queue=work_queue,
-        task_class=MlaTask,
+        task_class=task_class,
         domain=domain,
         domain_start=0,
         step=2 if cfg.use_fp8_dual_softmax_schedule else 1,
@@ -476,7 +490,7 @@ def build_mla_decode_task_manager(
         iterations_pv_n=cfg.iterations_pv_n,
         per_n_o_pipeline=cfg.use_fp8_split_mma_schedule,
         work_queue=work_queue,
-        task_class=MlaTask,
+        task_class=task_class,
         domain=domain,
         num_registers=cfg.correction_reg_num,
     )
@@ -495,6 +509,7 @@ def build_mla_decode_task_manager(
                 work_queue=work_queue,
                 domain=domain,
                 num_registers=wg2_reg_count,
+                task_class=task_class,
             )
         )
     if cfg.use_fp8_split_mma_schedule and cfg.load_num_warps > 1:
@@ -505,6 +520,7 @@ def build_mla_decode_task_manager(
                 num_registers=wg2_reg_count,
                 warp_idx=10 if sparse_offsets_enabled else 9,
                 num_warps=1 if sparse_offsets_enabled else 2,
+                task_class=task_class,
             )
         )
 
