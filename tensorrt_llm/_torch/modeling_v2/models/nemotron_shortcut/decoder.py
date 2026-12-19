@@ -29,8 +29,13 @@ from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModel
 from tensorrt_llm._torch.modules.logits_cast import widen_logits_to_fp32
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer, LoraModuleType
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
+from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 
 from .attention_metadata import attention_step_args
@@ -40,6 +45,32 @@ from .lora import ShortcutLoraOwner
 from .moe import clamped_relu2, grouped_experts, routing_weights
 
 _FIXED_LAUNCH_ROWS = 128
+
+
+def _use_breakable_prefill() -> bool:
+    """Return whether breakable prefill CUDA graph support is enabled on the model.
+
+    The engine enables prefill graph capture when ``prefill_cuda_graph_backend='breakable'``.
+    Model-side support defaults to on (``TLLM_SHORTCUT_BREAKABLE_PREFILL=1``) so the configured
+    backend runs without extra env vars; set ``TLLM_SHORTCUT_BREAKABLE_PREFILL=0`` to force eager
+    prefill for debugging or baseline comparisons, or ``FORCE_DETERMINISTIC=1`` for batch
+    invariance.
+    """
+    return (
+        os.environ.get("TLLM_SHORTCUT_BREAKABLE_PREFILL", "1") == "1"
+        and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
+    )
+
+
+def _breakable_prefill_cuda_graph(feature: PrefillCudaGraph) -> bool:
+    """Breakable mixed/prefill CUDA graphs are supported when configured and not disabled."""
+    return feature.backend == PrefillCudaGraphBackend.BREAKABLE and _use_breakable_prefill()
+
+
+def _decode_left_uncompiled(feature: PrefillCudaGraph) -> bool:
+    """Breakable prefill graphs leave generation steps outside torch.compile."""
+    return not feature.compiles_decode
+
 
 _CALL_CONSTANTS = dict(
     output_sf=None,
@@ -204,8 +235,9 @@ class _TokenEmbeddings(nn.Module):
 
 
 class ShortcutDecoder(DecoderModel):
-    # Sparse prefill constructs per-request plans from host context lengths.
-    supports_prefill_cuda_graph = False
+    # Breakable mixed/prefill CUDA graph support (active when the engine configures
+    # prefill_cuda_graph_backend='breakable'; set TLLM_SHORTCUT_BREAKABLE_PREFILL=0 to opt out).
+    supports_prefill_cuda_graph = True
     nvfp4_kv = False
 
     def __init__(self, model_config: Any) -> None:
@@ -220,6 +252,7 @@ class ShortcutDecoder(DecoderModel):
         self.dp_size = mapping.tp_size if self.attn_dp else 1
         self.tp_group = list(mapping.tp_group)
         self.deterministic_allreduce = force_all_reduce_deterministic()
+        self._init_bcg_state()
         # A request's output is independent of the requests batched with it only under
         # FORCE_DETERMINISTIC=1. The fixed launch shapes this takes cost throughput, and
         # FixedRowsLogitsProcessor disables the engine's bounded context-logits workspace so
@@ -358,6 +391,12 @@ class ShortcutDecoder(DecoderModel):
                 self.num_experts,
                 self.topk,
             )
+        self.supports_prefill_cuda_graph = (
+            _use_breakable_prefill()
+            and not self.batch_invariant
+            and not self.eplb._online
+            and model_config.lora_config is None
+        )
 
         attention_layers = [i for i, kind in enumerate(self.kinds) if kind == _ATTN_MOE]
         if self.mtp_enabled:
@@ -444,6 +483,54 @@ class ShortcutDecoder(DecoderModel):
         self._kv_layer = {}
         self.prefill_target = PrefillTarget(self)
         self.decode_target = DecodeTarget(self)
+
+    def _init_bcg_state(self) -> None:
+        """Initialize mutable replay state and graph-break closures for BreakableCUDAGraph."""
+        self._bcg_md: Any = None
+        self._bcg_live: int = 0
+        self._bcg_step: dict[str, Any] | None = None
+        self._bcg_plan: IndexPlan | None = None
+        self._bcg_gdp_step: GdpStep | None = None
+        self._bcg_prepped: bool = False
+
+        @eager_on_graph
+        def _bcg_gdp_break(layer_idx: int, x: torch.Tensor, out_buf: torch.Tensor) -> None:
+            live = self._bcg_live
+            if live == 0:
+                out_buf.zero_()
+                return
+            p = self._layers[layer_idx]
+            out_live = gdp_mixer(
+                self, p, x[:live], self._bcg_md, layer_idx, step=self._bcg_gdp_step
+            )
+            out_buf[:live].copy_(out_live)
+            if live < out_buf.shape[0]:
+                out_buf[live:].zero_()
+
+        @eager_on_graph
+        def _bcg_attn_break(layer_idx: int, x: torch.Tensor, out_buf: torch.Tensor) -> None:
+            live = self._bcg_live
+            if live == 0:
+                out_buf.zero_()
+                return
+            p = self._layers[layer_idx]
+            u_live = self.attention(
+                self._kv_layer[layer_idx],
+                p,
+                x[:live],
+                self._bcg_step,
+                self._bcg_md,
+                self.tp_reduce,
+                self._bcg_plan,
+                layer_idx,
+                None,
+            )
+            out_buf[:live].copy_(u_live)
+            if live < out_buf.shape[0]:
+                out_buf[live:].zero_()
+
+        self._bcg_gdp_break = _bcg_gdp_break
+        self._bcg_attn_break = _bcg_attn_break
 
     def _declare_matrix(
         self,
@@ -863,7 +950,11 @@ class ShortcutDecoder(DecoderModel):
                 # MV2-EXCEPTION(modelcore): the runtime creates cache managers after loading;
                 # their fixed layer offsets become available only at the first nonempty step.
                 self._bind_cache_layout(attn_metadata)
-            target = self.prefill_target if attn_metadata.num_contexts else self.decode_target
+            target = (
+                self.prefill_target
+                if attn_metadata.num_contexts or is_in_breakable_cuda_graph()
+                else self.decode_target
+            )
             prepared = target.prepare(attn_metadata, rows)
             return target.forward(input_ids, inputs_embeds, prepared, lora_params)
 
@@ -893,6 +984,19 @@ class _DecoderTarget:
     def prepare(self, metadata: Any, rows: int) -> _PreparedStep:
         """Read host step geometry and prepare sparse state before the forward."""
         core = self.core
+        in_bcg = not self.decode and is_in_breakable_cuda_graph()
+        if in_bcg:
+            core._bcg_prepped = False
+            return _PreparedStep(
+                metadata,
+                core._bcg_step,
+                core._bcg_plan,
+                core._bcg_gdp_step,
+                core._read_streams,
+                core.tp_reduce,
+                core.attn_dp and any(metadata.all_rank_num_tokens),
+                core._dp_sizes(metadata.all_rank_num_tokens, rows) if core.attn_dp else None,
+            )
         step = attention_step_args(metadata, n_rows=rows, decode=self.decode) if rows else None
         plan = core.index.plan(metadata, rows) if rows and core.index is not None else None
         read_streams, tp_reduce = core._read_streams, core.tp_reduce
@@ -936,6 +1040,10 @@ class _DecoderTarget:
                     if p["kind"] in (_ATTN_MOE, _GDP_MOE):
                         core.moe(p, embedding, embedding, prepared.dp_sizes, core.tp_reduce)
             return embedding
+        in_bcg = not self.decode and is_in_breakable_cuda_graph()
+        if in_bcg:
+            assert not lora_params, "BreakableCUDAGraph does not support LoRA adapters."
+        n_rows = embedding.shape[0]
         step, plan = prepared.step, prepared.plan
         read_streams, tp_reduce = prepared.read_streams, prepared.tp_reduce
         streams = embedding.float()[:, None, :].expand(-1, core.streams, -1)
@@ -948,9 +1056,16 @@ class _DecoderTarget:
                     streams, pending, ((p["res_read"], p["norm_in"]),), read_streams
                 )
                 if kind == _GDP:
-                    u = tp_reduce(
-                        core.mm(gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"])
-                    )
+                    if in_bcg:
+                        g_buf = x.new_empty((n_rows, core.gdp_v))
+                        core._bcg_gdp_break(i, x, g_buf)
+                        u = tp_reduce(core.mm(g_buf, p["gdp_out"]))
+                    else:
+                        u = tp_reduce(
+                            core.mm(
+                                gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"]
+                            )
+                        )
                 else:
                     u = core._mlp(x, p["up"], p["down"], tp_reduce, i, lora_params)
                 pending = (u, p["res_write"], p["res_retain"])
@@ -963,13 +1078,24 @@ class _DecoderTarget:
                     read_streams,
                 )
                 if kind == _ATTN_MOE:
-                    u = core.attention(
-                        core._kv_layer[i], p, x, step, md, tp_reduce, plan, i, lora_params
-                    )
+                    if in_bcg:
+                        u = x.new_empty((n_rows, core.hidden))
+                        core._bcg_attn_break(i, x, u)
+                    else:
+                        u = core.attention(
+                            core._kv_layer[i], p, x, step, md, tp_reduce, plan, i, lora_params
+                        )
                 else:
-                    u = tp_reduce(
-                        core.mm(gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"])
-                    )
+                    if in_bcg:
+                        g_buf = x.new_empty((n_rows, core.gdp_v))
+                        core._bcg_gdp_break(i, x, g_buf)
+                        u = tp_reduce(core.mm(g_buf, p["gdp_out"]))
+                    else:
+                        u = tp_reduce(
+                            core.mm(
+                                gdp_mixer(core, p, x, md, i, step=prepared.gdp_step), p["gdp_out"]
+                            )
+                        )
                 streams, (shared_in,) = core._norm_reads(
                     streams,
                     (u, p["mix_write"], p["mix_retain"]),
@@ -986,7 +1112,7 @@ class _DecoderTarget:
 
 
 @MoeLoadBalancer.supported(when=lambda feature: feature.mode in ("static", "online"))
-@PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
+@PrefillCudaGraph.supported(when=_breakable_prefill_cuda_graph, warning_if_not_support=True)
 class PrefillTarget(_DecoderTarget):
     """Context or mixed context/generation step on the core's loaded weights."""
 
@@ -994,7 +1120,7 @@ class PrefillTarget(_DecoderTarget):
 
 
 @MoeLoadBalancer.supported(when=lambda feature: feature.mode in ("static", "online"))
-@PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
+@PrefillCudaGraph.supported(when=_decode_left_uncompiled, warning_if_not_support=True)
 class DecodeTarget(_DecoderTarget):
     """Generation or MTP verification step on the same loaded weights."""
 
@@ -1146,6 +1272,32 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
     def set_guided_decoder(self, guided_decoder: Any) -> bool:
         return self.spec_worker is not None and self.spec_worker.set_guided_decoder(guided_decoder)
 
+    def _prepare_bcg_step(self, md: Any) -> None:
+        core = self.model
+        live = int(md.num_tokens)
+        if live and not core._kv_layer:
+            core._bind_cache_layout(md)
+        core._bcg_md = md
+        core._bcg_live = live
+        if live == 0:
+            core._bcg_step = None
+            core._bcg_plan = None
+            core._bcg_gdp_step = None
+        else:
+            is_dec = md.num_contexts == 0
+            core._bcg_step = attention_step_args(md, n_rows=live, decode=is_dec)
+            core._bcg_plan = core.index.plan(md, live) if core.index is not None else None
+            core._bcg_gdp_step = prepare_gdp_step(md, live) if core.has_gdp else None
+        core._bcg_prepped = True
+
+    def prepare_breakable_cuda_graph_replay(self, kwargs: Mapping[str, Any]) -> None:
+        core = self.model
+        if getattr(core, "_bcg_prepped", False):
+            core._bcg_prepped = False
+            return
+        self._prepare_bcg_step(kwargs["attn_metadata"])
+        core._bcg_prepped = False
+
     def forward(
         self,
         attn_metadata: Any,
@@ -1158,40 +1310,60 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
         raw_input_ids: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> Any:
-        with self.model.eplb.forward_scope():
-            if self.spec_worker is None:
-                return super().forward(
-                    attn_metadata,
-                    input_ids,
-                    position_ids,
-                    inputs_embeds,
-                    return_context_logits,
-                    spec_metadata,
-                    lora_params,
-                    **kwargs,
+        in_bcg = is_in_breakable_cuda_graph()
+        if in_bcg:
+            self._prepare_bcg_step(attn_metadata)
+        try:
+            with self.model.eplb.forward_scope():
+                if self.spec_worker is None:
+                    return super().forward(
+                        attn_metadata,
+                        input_ids,
+                        position_ids,
+                        inputs_embeds,
+                        return_context_logits,
+                        spec_metadata,
+                        lora_params,
+                        **kwargs,
+                    )
+                if spec_metadata is None:
+                    raise ValueError("MTP requires speculative decoding metadata.")
+                hidden = self.model(
+                    attn_metadata=attn_metadata,
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    inputs_embeds=inputs_embeds,
+                    lora_params=lora_params,
                 )
-            if spec_metadata is None:
-                raise ValueError("MTP requires speculative decoding metadata.")
-            hidden = self.model(
-                attn_metadata=attn_metadata,
-                input_ids=input_ids,
-                position_ids=position_ids,
-                inputs_embeds=inputs_embeds,
-                lora_params=lora_params,
-            )
-            logits = self.logits_processor(
-                hidden[spec_metadata.gather_ids], self.lm_head, attn_metadata, True
-            )
-            return self.spec_worker(
-                input_ids=input_ids if input_ids is not None else raw_input_ids,
-                position_ids=position_ids,
-                hidden_states=hidden,
-                logits=logits,
-                attn_metadata=attn_metadata,
-                spec_metadata=spec_metadata,
-                draft_model=self.draft_model,
-                resource_manager=kwargs.get("resource_manager"),
-            )
+                if attn_metadata.padded_num_tokens is not None:
+                    live = int(attn_metadata.num_tokens)
+                    hidden = hidden[:live]
+                    if input_ids is not None:
+                        input_ids = input_ids[:live]
+                    if raw_input_ids is not None:
+                        raw_input_ids = raw_input_ids[:live]
+                    if position_ids is not None:
+                        position_ids = position_ids[..., :live]
+                logits = self.logits_processor(
+                    hidden[spec_metadata.gather_ids], self.lm_head, attn_metadata, True
+                )
+                return self.spec_worker(
+                    input_ids=input_ids if input_ids is not None else raw_input_ids,
+                    position_ids=position_ids,
+                    hidden_states=hidden,
+                    logits=logits,
+                    attn_metadata=attn_metadata,
+                    spec_metadata=spec_metadata,
+                    draft_model=self.draft_model,
+                    resource_manager=kwargs.get("resource_manager"),
+                )
+        finally:
+            if in_bcg:
+                self.model._bcg_prepped = False
+                self.model._bcg_md = None
+                self.model._bcg_step = None
+                self.model._bcg_plan = None
+                self.model._bcg_gdp_step = None
 
     def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
         self.weight_loader(self, weights)

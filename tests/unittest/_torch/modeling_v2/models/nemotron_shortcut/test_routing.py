@@ -44,7 +44,12 @@ def _full_hbm(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for var in ("TLLM_DISABLE_MPI", "RAY_LOCAL_WORLD_SIZE", "FORCE_DETERMINISTIC"):
+    for var in (
+        "TLLM_DISABLE_MPI",
+        "RAY_LOCAL_WORLD_SIZE",
+        "FORCE_DETERMINISTIC",
+        "TLLM_SHORTCUT_BREAKABLE_PREFILL",
+    ):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -343,20 +348,101 @@ def test_rejects_torch_compile_and_piecewise_prefill(
         )
 
 
-def test_accepts_breakable_prefill() -> None:
+def test_accepts_breakable_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
     cls = _route(None, 4, 2, prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE)
     assert cls.__module__.split(".")[-2] == "bf16__sm_10x__default"
+    nvfp4_mtp = _route(
+        QuantAlgo.MIXED_PRECISION,
+        4,
+        2,
+        state="float32",
+        kv_cache_quant_algo=QuantAlgo.NVFP4,
+        spec=_mtp(1),
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+    )
+    assert nvfp4_mtp.__module__.split(".")[-2] == "nvfp4__sm_10x__default"
     config = ModelConfig(pretrained_config=NemotronShortcutTextConfig())
     args = TorchLlmArgs(
         model="/tmp/dummy_model",
         prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
     )
-    # The shared resolver warns about eager prefill instead of declining the target.
+    refusals, warnings = AdvancedFeature.partition_gaps(cls, config, args)
+    assert refusals == []
+    assert warnings == []
+    # Opting out via env warns on PrefillTarget while DecodeTarget stays silent.
+    monkeypatch.setenv("TLLM_SHORTCUT_BREAKABLE_PREFILL", "0")
     refusals, warnings = AdvancedFeature.partition_gaps(cls, config, args)
     assert refusals == []
     assert warnings == [
         f"{cls.__name__}'s PrefillTarget does not support prefill_cuda_graph_backend='breakable'"
     ]
+
+
+@pytest.mark.parametrize(
+    "overrides,match,expected_target",
+    [
+        (
+            {
+                "quant": QuantAlgo.MIXED_PRECISION,
+                "moe_tp": 1,
+                "moe_load_balancer": MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1),
+            },
+            "online expert placement",
+            "nvfp4__sm_10x__default",
+        ),
+        (
+            {"quant": None, "moe_tp": 2, "lora_config": LoraConfig(lora_target_modules=["attn_q"])},
+            "LoRA adapters",
+            "bf16__sm_10x__default",
+        ),
+    ],
+)
+def test_rejects_incompatible_breakable_prefill_combinations(
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, object],
+    match: str,
+    expected_target: str,
+) -> None:
+    opts = dict(overrides)
+    quant = opts.pop("quant")
+    moe_tp = opts.pop("moe_tp")
+    with pytest.raises(NoTarget, match=match):
+        _route(
+            quant,
+            4,
+            moe_tp,
+            prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+            **opts,
+        )
+    # Explicit env opt-out falls back to eager prefill instead of rejecting routing.
+    monkeypatch.setenv("TLLM_SHORTCUT_BREAKABLE_PREFILL", "0")
+    cls = _route(
+        quant,
+        4,
+        moe_tp,
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+        **opts,
+    )
+    assert cls.__module__.split(".")[-2] == expected_target
+
+
+def test_force_deterministic_rejects_breakable_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    with pytest.raises(NoTarget, match="breakable prefill CUDA graphs"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+        )
+    monkeypatch.setenv("TLLM_SHORTCUT_BREAKABLE_PREFILL", "0")
+    cls = _route(
+        QuantAlgo.MIXED_PRECISION,
+        4,
+        2,
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+    )
+    assert cls.__module__.split(".")[-2] == "nvfp4__sm_10x__default"
 
 
 @pytest.mark.parametrize(

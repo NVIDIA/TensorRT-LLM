@@ -11,7 +11,7 @@ import torch
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm.functional import AllReduceStrategy
-from tensorrt_llm.llmapi.llm_args import LoadFormat
+from tensorrt_llm.llmapi.llm_args import LoadFormat, PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import (
@@ -267,6 +267,22 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             raise NoTarget(
                 "FORCE_DETERMINISTIC=1 does not support replicated expert placement slots."
             )
+    if (
+        llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE
+        and os.getenv("TLLM_SHORTCUT_BREAKABLE_PREFILL", "1") == "1"
+    ):
+        if online_eplb:
+            raise NoTarget(
+                "Breakable prefill CUDA graphs do not support online expert placement; "
+                "graph replay runs captured EPLB waits outside Python forward_scope tracking."
+            )
+        if model_config.lora_config is not None:
+            raise NoTarget(
+                "Breakable prefill CUDA graphs do not support LoRA adapters; captured graph "
+                "buckets omit per-request LoRA projections."
+            )
+        if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
+            raise NoTarget("FORCE_DETERMINISTIC=1 does not support breakable prefill CUDA graphs.")
     if online_eplb:
         if mapping.moe_tp_size > 1:
             raise NoTarget(
