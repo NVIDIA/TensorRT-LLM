@@ -1002,12 +1002,13 @@ class DSv4RouteNvfp4QuantKernel:
                 experts[tidx] = first
                 for c in cutlass.range(owned[t]):
                     cta = first + c
-                    limit = (cta + 1) * tile
+                    cta_end = (cta + 1) * tile
                     end = first * tile + count
-                    if end < limit:
-                        limit = end
+                    limit = end if end < cta_end else cta_end
                     tables[t, 2, cta] = tidx
                     tables[t, 3, cta] = limit
+                    for p in cutlass.range(limit, cta_end):
+                        tables[t, 1, p] = Int32(-1)
             if tidx == 0:
                 tables[t, 4, 0] = total
                 tables[t, 4, 1] = total * tile
@@ -1096,9 +1097,7 @@ class DSv4RouteNvfp4QuantKernel:
 
 
 DSv4RouteNvfp4QuantKernel.kernel.set_name_prefix(
-    DSv4RouteNvfp4QuantKernel.__name__,
-    remove_cutlass_symbol=True,
-    keep_mangled_name=False,
+    DSv4RouteNvfp4QuantKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
 )
 
 
