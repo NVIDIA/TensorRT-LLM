@@ -1457,6 +1457,8 @@ class KvCacheCreator:
             kv_cache_config.remote_cache_config is not None,
             "defer_generation_only_release":
             kv_cache_config.defer_generation_only_release,
+            "disagg_gen_prealloc_tokens":
+            kv_cache_config.disagg_gen_prealloc_tokens > 0,
         }
         for field, is_set in used_fields.items():
             if is_set and not self._is_kv_cache_manager_v2:
@@ -1478,6 +1480,12 @@ class KvCacheCreator:
                 "without a cache transceiver: only the generation-only "
                 "requests of a disaggregated generation server are released "
                 "late.")
+        if (kv_cache_config.disagg_gen_prealloc_tokens > 0
+                and not self._is_disagg):
+            logger.warning(
+                "kv_cache_config.disagg_gen_prealloc_tokens has no effect "
+                "without a cache transceiver: only disaggregated generation "
+                "servers preallocate tokens on admission.")
 
     @property
     def _is_agg_helix(self) -> bool:
@@ -5068,6 +5076,13 @@ class KvCacheCreator:
         remote_config = self._kv_cache_config.remote_cache_config
         if (remote_config is None or remote_config.donor is None
                 or self._remote_donor is not None):
+            return
+        from .kv_cache.kv_cache_manager_v2 import (_donor_ranks,
+                                                   _donor_skipped_for_rank)
+        if _donor_skipped_for_rank(self._mapping, remote_config):
+            logger.info(f"KVCM2 remote donor: skipping early donation on rank "
+                        f"{self._mapping.rank} (not in donor.ranks="
+                        f"{sorted(_donor_ranks(remote_config) or ())})")
             return
         from .kv_cache.remote_donor import start_donation
         kv_config = self._kv_cache_config
