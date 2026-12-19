@@ -12,6 +12,9 @@ import torch
 
 from tensorrt_llm._torch.distributed import ops as distributed_ops
 from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
+    check_adp_group_sampling_agreement,
+)
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kvcm2
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.py_executor import (
@@ -466,6 +469,32 @@ def test_the_gpu_piece_cap_follows_the_native_rule(monkeypatch):
     assert kvcm2._gpu_alloc_granularity(quota) == 32 << 20
     with pytest.raises(ValueError):
         kvcm2.set_gpu_phys_piece_max_mib(48)
+
+
+# ---- adp_group_sampling_agreement ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "hook, attention_dp, max_concurrency, refused",
+    [
+        (False, True, 4, False),
+        (True, False, 4, False),
+        (True, True, None, False),
+        (True, True, 4, True),
+    ],
+)
+def test_group_sampling_agreement_is_refused_with_a_per_rank_speculation_switch(
+    hook, attention_dp, max_concurrency, refused
+):
+    mapping = SimpleNamespace(enable_attention_dp=attention_dp)
+    spec_config = SimpleNamespace(max_concurrency=max_concurrency)
+
+    if refused:
+        with pytest.raises(ValueError, match="max_concurrency"):
+            check_adp_group_sampling_agreement(hook, mapping, spec_config)
+    else:
+        check_adp_group_sampling_agreement(hook, mapping, spec_config)
+    check_adp_group_sampling_agreement(hook, mapping, None)
 
 
 # ---- adp_fetch_after_launch ----------------------------------------------------------------------

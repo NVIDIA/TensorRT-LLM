@@ -532,6 +532,27 @@ def samples_from_adp_head_shards(spec_metadata: SpecMetadata | None, mapping: Ma
     )
 
 
+def check_adp_group_sampling_agreement(
+    model_requires_agreement: bool, mapping: Mapping, spec_config
+) -> None:
+    """Refuse RuntimeHooks.adp_group_sampling_agreement under attention DP with a speculative
+    ``max_concurrency``.
+
+    The agreement is an all-gather that only ranks with speculative metadata enter. With
+    ``max_concurrency`` set, each attention-DP rank turns speculation on or off from its own
+    request count, so one rank could wait in the gather for a peer that skipped it.
+    """
+    if not (model_requires_agreement and mapping.enable_attention_dp):
+        return
+    if getattr(spec_config, "max_concurrency", None) is not None:
+        raise ValueError(
+            "RuntimeHooks.adp_group_sampling_agreement is not supported with attention DP and "
+            "speculative_config.max_concurrency: the attention-DP ranks decide speculation from "
+            "their own request counts, so they could disagree on the sampling-mode all-gather. "
+            "Unset max_concurrency."
+        )
+
+
 def sync_group_all_greedy_sample(
     spec_metadata: SpecMetadata,
     mapping: Mapping,
