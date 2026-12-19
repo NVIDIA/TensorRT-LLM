@@ -48,7 +48,9 @@ struct GpuCacheTierConfig
     // Place KV pages in per-locality-domain physical memory when the device exposes locality domains.
     bool enableLocalityDomains = false;
     //! Exponent of the largest physical piece the GPU tier maps (2 MiB << exponent); the piece grows with the
-    //! quota up to it (tierAllocationGranularity).
+    //! quota up to it (tierAllocationGranularity). Read from the first (hot) GPU tier only: every GPU tier of a
+    //! StorageManager shares one allocator, whose unit comes from the hot tier's quota and this exponent, so the
+    //! value on any other GPU tier is ignored.
     int maxPhysPieceExponent = kDefaultGpuPhysPieceMaxExponent;
 
     [[nodiscard]] CacheTier tier() const noexcept

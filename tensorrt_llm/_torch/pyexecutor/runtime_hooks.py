@@ -644,7 +644,8 @@ class RuntimeHooks:
     # Largest GPU physical piece, in MiB (a power of two from 2 to 512), the KV cache manager V2 maps its GPU tier in;
     # the piece grows with the quota up to it. Fewer, larger mappings for a large pool. None keeps the native default
     # (32 MiB). Set process-wide by the executor creator, for every model, before any sizing
-    # (set_gpu_phys_piece_max_mib).
+    # (set_gpu_phys_piece_max_mib). Every GPU tier of one KV cache manager shares the unit derived from its first
+    # (hot) GPU tier's quota and this cap.
     # MV2-EXCEPTION(modelcore): engine KV cache manager - kv_gpu_phys_piece_max_mib: the GPU tier's mapping unit; set
     # before any pool is sized.
     kv_gpu_phys_piece_max_mib: Optional[int] = None
