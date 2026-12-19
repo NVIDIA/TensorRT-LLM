@@ -7072,6 +7072,34 @@ def test_a_cards_socket_address_comes_with_the_vrf_that_holds_it(monkeypatch) ->
     assert remote_wake.card_holding(found, "10.40.1.2") == (roce, "vrf_r1")
 
 
+def test_a_card_whose_vrf_niql_could_not_read_has_no_socket_address(monkeypatch) -> None:
+    """NIQL keeps an address whose VRF it could not read, with no VRF, and skips its bind probe
+    (bind_ok -1). That VRF is unknown, not none, so the card gives and holds no socket address;
+    a reread gives the address in its VRF. A VRF read as none keeps the address, also where the
+    kernel refused the bind probe. Fail-before: the unread VRF read as none."""
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    unread = set()
+
+    def describe(gpu_pci, device, *, port=None, local_ip=None, **kwargs):
+        if device == "mlx5_1":  # no VRF, its bind probe refused (as without privilege)
+            return _endpoint("host", device, "ib1", "172.16.2.5", port=port, bind_ok=0)
+        if device in unread:  # this read keeps the address, but not its VRF
+            unread.discard(device)
+            return _endpoint("host", device, "ib0", "172.16.1.5", port=port, bind_ok=-1)
+        return _endpoint("host", device, "ib0", "172.16.1.5", port=port, vrf="vrf_ib_r1")
+
+    monkeypatch.setattr(remote_wake, "describe", describe)
+    ib0, ib1 = _card("mlx5_0", netdevs=("ib0",)), _card("mlx5_1", netdevs=("ib1",))
+    unread.add("mlx5_0")
+    assert remote_wake.card_socket(ib0) == (None, "")
+    assert remote_wake.card_socket(ib0) == ("172.16.1.5", "vrf_ib_r1")
+    unread.add("mlx5_0")
+    assert remote_wake.card_holding(_topology(ib1, ib0), "172.16.1.5") is None
+    assert remote_wake.card_holding(_topology(ib1, ib0), "172.16.1.5") == (ib0, "vrf_ib_r1")
+    assert remote_wake.card_socket(ib1) == ("172.16.2.5", "")
+
+
 def test_each_port_of_a_two_port_function_has_its_own_socket_address(monkeypatch) -> None:
     """One InfiniBand function with two ports lists both ports' IPoIB interfaces for each: ib1 is
     port 1's and ib0 port 2's. The rank's card is port 1, so its socket address is ib1's, as NIQL
@@ -10348,6 +10376,44 @@ def test_a_leader_whose_ipoib_address_only_a_vrf_holds_screens_that_vrfs_route(
         "MPI idle notification inactive (auto): remote follower 1 has neither RDMA nor a socket "
         "(tcp: the leader's path to it is a never path by the port it listens on "
         "(default-route on front0)); keeping existing wait"
+    )
+    assert run.inactive == [("info", line)] * 2
+
+
+def test_a_leader_whose_card_vrf_niql_could_not_read_dials_no_unscreened_route(monkeypatch) -> None:
+    """The leader's IPoIB interface sits in vrf_r1. NIQL's first read of its card cannot read
+    that VRF; a later one reads it, and the verdict pins the pair by it. vrf_r1's route and the
+    main table's are never paths. The leader declines the card's address and dials nothing, and
+    the group keeps the existing wait. Fail-before: the leader screened the main table's routes,
+    then dialed inside vrf_r1 by a route it never screened."""
+
+    def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+        # A lookup from the card's address with no device judges only that address's device.
+        return "default-route on front0" if oif == "vrf_r1" or local is None else None
+
+    reads = []
+
+    def leader(local_ip):
+        reads.append(local_ip)
+        if len(reads) == 1:  # the address kept, its VRF unread: no bind probe
+            return _endpoint("host0", "mlx5_0", "ib_p1r1", "127.0.0.1", bind_ok=-1)
+        return _endpoint("host0", "mlx5_0", "ib_p1r1", "127.0.0.1", vrf="vrf_r1")
+
+    egress = Mock(side_effect=screen)
+    describe = {0: leader, 1: _endpoint("host1", "mlx5_0", "ib_p1r1", "127.0.0.1")}
+    choice = _pin_choice(**_LEADER_VRF_PINNED)
+    run = _run_pin_pair(monkeypatch, choice, describe=describe, egress=egress, ipoib=True)
+    assert reads == [None]
+    assert run.binds == []
+    # Only ZeroMqQueue's screen of the main table's route.
+    assert [(call.args, call.kwargs) for call in egress.call_args_list] == [
+        (("127.0.0.1", None, False), {})
+    ]
+    assert run.results == [(None, None), (None, None)]
+    line = (
+        "MPI idle notification inactive (auto): remote follower 1 has no socket path for "
+        "ZeroMqQueue (the leader's path to it is a never path: default-route on front0); "
+        "keeping existing wait"
     )
     assert run.inactive == [("info", line)] * 2
 

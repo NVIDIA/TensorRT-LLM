@@ -949,14 +949,16 @@ def card_socket(card: Card) -> tuple[str | None, str]:
     reads: that port's own network device's, never another port's of the same
     function or an IPoIB child's, or its bond's, in that network device's VRF,
     which such a GID does not name. NIQL takes none where two of them hold
-    one, and a description that cannot be read gives none either.
+    one, and a description that cannot be read gives none either. So does one
+    whose address's VRF NIQL could not read. That VRF is unknown, not none: a
+    later read could find a VRF whose route the caller never screened.
 
     Args:
         card: A card from :func:`topology`.
 
     Returns:
         ``(address, vrf)``, ``vrf`` being ``""`` outside a VRF; ``(None, "")``
-        without an address.
+        without an address, or with one whose VRF is unknown.
     """
     if card.address is not None:
         try:
@@ -969,7 +971,14 @@ def card_socket(card: Card) -> tuple[str | None, str]:
         # A helper without the pair verdict, or a read that failed (EMFILE, ENFILE): no address,
         # as for a card without one, and the caller's setup reaches the group's vote.
         return None, ""
-    return (endpoint.address, endpoint.vrf) if endpoint.address else (None, "")
+    if not endpoint.address:
+        return None, ""
+    # NIQL keeps an address whose VRF or bond it could not read, with no VRF. It then skips the
+    # pin's bind probe (bind_ok -1, describe_pin in niql_pair.c). A probe without a socket
+    # (EMFILE) reads -1 too, as for a read that failed above.
+    if _desc_from(endpoint.data).pin.bind_ok < 0:
+        return None, ""
+    return endpoint.address, endpoint.vrf
 
 
 def card_address(card: Card) -> str | None:

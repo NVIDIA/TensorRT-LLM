@@ -345,7 +345,9 @@ entry is needed for either. Each end names that card to NIQL (its device and
 port), so NIQL binds in the VRF where that card holds the address, also where
 another VRF holds the same address; an address in two VRFs that no card names
 is not bound. Where NIQL cannot read that VRF, it binds plainly
-only if ``ip_nonlocal_bind`` reads 0, and otherwise fails closed. An address
+only if ``ip_nonlocal_bind`` reads 0, and otherwise fails closed. A card
+whose address's VRF NIQL could not read gives no socket address. A later
+read could find a VRF whose route setup did not screen. An address
 that a port outside every VRF holds binds plainly, as before, and the leader
 then connects from the source address the main routing table picks, which the
 rules above judge.
