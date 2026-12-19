@@ -67,21 +67,33 @@ def merge_report(base_file, extra_file, output_file, is_retry=False):
             completion.set('value', str(session_complete).lower())
 
     if is_retry:
-        base_suite.attrib['failures'] = extra_suite.attrib['failures']
         # pytest may generate testcase node without classname or name attribute when worker crashed catastrophically.
         # Simply ignore these nodes since they are not meaningful.
         extra_suite_nodes = [
             element for element in extra_suite if 'name' in element.attrib
         ]
-        case_names = {(element.attrib['classname'], element.attrib['name'])
+        case_names = {(element.attrib.get('classname',
+                                          ''), element.attrib['name'])
                       for element in extra_suite_nodes}
-        base_suite[:] = [
+        merged_cases = [
             element for element in base_suite if 'name' in element.attrib
-            if (element.attrib['classname'],
+            if (element.attrib.get('classname', ''),
                 element.attrib['name']) not in case_names
         ] + extra_suite_nodes
+        base_suite[:] = merged_cases
         if properties is not None:
             base_suite.insert(0, properties)
+        counts = {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}
+        for case in merged_cases:
+            counts['tests'] += 1
+            if case.find('failure') is not None:
+                counts['failures'] += 1
+            elif case.find('error') is not None:
+                counts['errors'] += 1
+            elif case.find('skipped') is not None:
+                counts['skipped'] += 1
+        for attr, value in counts.items():
+            base_suite.attrib[attr] = str(value)
     else:
         merge_attr("errors")
         merge_attr("failures")
@@ -583,8 +595,8 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
         else:
             # Run failed case sequentially.
             retry_command = command + [
-                "-p", "no:xdist", "--xdist-phase=parallel", '--lf',
-                f"--periodic-junit-xmlpath={retry_output_xml}"
+                "-p", "no:xdist", "--xdist-phase=parallel", "--lf",
+                "--lfnf=none", f"--periodic-junit-xmlpath={retry_output_xml}"
             ]
             exit_code = run_command(retry_command)
             passed = exit_code == 0
@@ -625,6 +637,10 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 _fail_unittests(
                     "no report generated, fatal failure in unittests (no_xdist phase)",
                     output_xml, output_dir, case, unfinished_test_path)
+
+    if passed and _junit_culprits(output_xml):
+        passed = False
+        exit_code = 1
 
     request.node.user_properties.append(("unittest_exit_code", str(exit_code)))
     if not passed:
