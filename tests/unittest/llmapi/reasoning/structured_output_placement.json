@@ -1,0 +1,204 @@
+{
+  "cases": {
+    "minimax_m2_append_think": ["think", "think", "think", "think", "think"],
+    "minimax_m2": ["prefilled", "prefilled", "prefilled", "prefilled", "prefilled"],
+    "qwen3": ["think", "raw", "raw", "think", "think"],
+    "deepseek-r1": ["think", "think", "think", "think", "think"],
+    "glm_moe_dsa": ["think", "think", "raw", "think", "think"],
+    "glm47": ["think", "think", "raw", "think", "think"],
+    "glm45": ["think", "raw", "raw", "think", "think"],
+    "glm": ["think", "think", "raw", "think", "think"],
+    "qwen4": ["prefilled", "raw", "raw", "prefilled", "raw"],
+    "qwen3_5": ["prefilled", "prefilled", "raw", "prefilled", "raw"],
+    "deepseek_v4": ["think", "raw", "raw", "think", "think"],
+    "deepseek_v41": ["think", "raw", "raw", "think", "think"],
+    "poolside_v1": ["think", "raw", "raw", "think", "think"],
+    "laguna": ["think", "raw", "raw", "think", "think"],
+    "minimax_m3": ["minimax", "raw", "raw", "minimax", "minimax"],
+    "k-exaone": ["think", "think", "raw", "think", "think"],
+    "nano-v3": ["think", "think", "raw", "prefilled", "raw"],
+    "nemotron-v3": ["think", "think", "raw", "prefilled", "raw"],
+    "gemma4": ["raw", "raw", "raw", "gemma4", "raw"],
+    "kimi_k25": ["think", "raw", "think", "think", "think"],
+    "kimi_k2": ["think", "raw", "raw", "think", "think"],
+    "kimi_k3": ["kimi", "raw", "kimi", "kimi", "kimi"],
+    "beam_harmony_text": ["beam_harmony_text", "beam_harmony_text", "beam_harmony_text", "beam_harmony_text", "beam_harmony_text"],
+    "kimi_k31": ["kimi", "raw", "kimi", "kimi", "kimi"],
+    "mistral_large_4": ["raw", "raw", "raw", "raw", "raw"],
+    "musespark": ["musespark", "musespark", "musespark", "musespark", "musespark"],
+    "inkling": ["inkling", "inkling", "inkling", "inkling", "inkling"],
+    "gpt_oss": ["gpt_oss", "gpt_oss", "gpt_oss", "gpt_oss", "gpt_oss"],
+    "null": ["raw", "raw", "raw", "raw", "raw"]
+  },
+  "placements": {
+    "think": {
+      "type": "structural_tag",
+      "format": {
+        "type": "sequence",
+        "elements": [
+          {
+            "type": "tag",
+            "begin": "<think>",
+            "content": {
+              "type": "any_text",
+              "excludes": []
+            },
+            "end": "</think>"
+          },
+          "$content"
+        ]
+      }
+    },
+    "raw": "raw",
+    "prefilled": {
+      "type": "structural_tag",
+      "format": {
+        "type": "sequence",
+        "elements": [
+          {
+            "type": "tag",
+            "begin": "",
+            "content": {
+              "type": "any_text",
+              "excludes": []
+            },
+            "end": "</think>"
+          },
+          "$content"
+        ]
+      }
+    },
+    "minimax": {
+      "type": "structural_tag",
+      "format": {
+        "type": "sequence",
+        "elements": [
+          {
+            "type": "tag",
+            "begin": "<mm:think>",
+            "content": {
+              "type": "any_text",
+              "excludes": []
+            },
+            "end": "</mm:think>"
+          },
+          "$content"
+        ]
+      }
+    },
+    "gemma4": {
+      "type": "structural_tag",
+      "format": {
+        "type": "sequence",
+        "elements": [
+          {
+            "type": "tag",
+            "begin": "<|channel>",
+            "content": {
+              "type": "any_text",
+              "excludes": []
+            },
+            "end": "<channel|>"
+          },
+          "$content"
+        ]
+      }
+    },
+    "kimi": {
+      "type": "structural_tag",
+      "format": {
+        "type": "triggered_tags",
+        "triggers": [
+          "<|open|>response<|sep|>"
+        ],
+        "tags": [
+          {
+            "type": "tag",
+            "begin": "<|open|>response<|sep|>",
+            "content": "$content",
+            "end": "<|close|>response<|sep|>"
+          }
+        ],
+        "at_least_one": false,
+        "stop_after_first": true,
+        "excludes": []
+      }
+    },
+    "beam_harmony_text": {
+      "type": "structural_tag",
+      "format": {
+        "type": "triggered_tags",
+        "triggers": [
+          "<|channel|>final<|message|>"
+        ],
+        "tags": [
+          {
+            "type": "tag",
+            "begin": "<|channel|>final<|message|>",
+            "content": "$content",
+            "end": ""
+          }
+        ],
+        "at_least_one": false,
+        "stop_after_first": true,
+        "excludes": []
+      }
+    },
+    "musespark": {
+      "type": "structural_tag",
+      "format": {
+        "type": "sequence",
+        "elements": [
+          {
+            "type": "tag",
+            "begin": " to=self<|message|>",
+            "content": {
+              "type": "any_text",
+              "excludes": []
+            },
+            "end": "<|eom|><|start|>assistant to=user<|message|>"
+          },
+          "$content"
+        ]
+      }
+    },
+    "inkling": {
+      "type": "structural_tag",
+      "format": {
+        "type": "sequence",
+        "elements": [
+          {
+            "type": "tag",
+            "begin": "<|message_model|><|content_thinking|>",
+            "content": {
+              "type": "any_text",
+              "excludes": []
+            },
+            "end": "<|end_message|><|message_model|><|content_text|>"
+          },
+          "$content"
+        ]
+      }
+    },
+    "gpt_oss": {
+      "type": "structural_tag",
+      "format": {
+        "type": "triggered_tags",
+        "triggers": [
+          "<|start|>assistant<|channel|>final<|message|>"
+        ],
+        "tags": [
+          {
+            "type": "tag",
+            "begin": "<|start|>assistant<|channel|>final<|message|>",
+            "content": "$content",
+            "end": ""
+          }
+        ],
+        "at_least_one": false,
+        "stop_after_first": true,
+        "excludes": []
+      }
+    }
+  }
+}

@@ -384,6 +384,23 @@ common-files: &common_files |
         tensorrt_llm/llmapi/mgmn_leader_node.py |
         tensorrt_llm/llmapi/mgmn_worker_node.py |
         tensorrt_llm/llmapi/mm_encoder.py |
+        tensorrt_llm/llmapi/reasoning/base.py |
+        tensorrt_llm/llmapi/reasoning/beam_harmony_text.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_r1.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_v4.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_v41.py |
+        tensorrt_llm/llmapi/reasoning/gemma4.py |
+        tensorrt_llm/llmapi/reasoning/glm.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k2.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k3.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k31.py |
+        tensorrt_llm/llmapi/reasoning/minimax_m3.py |
+        tensorrt_llm/llmapi/reasoning/nemotron_v3.py |
+        tensorrt_llm/llmapi/reasoning/poolside_v1.py |
+        tensorrt_llm/llmapi/reasoning/qwen3_5.py |
+        tensorrt_llm/llmapi/reasoning/qwen4.py |
+        tensorrt_llm/llmapi/reasoning/registry.py |
+        tensorrt_llm/llmapi/reasoning/resolvers.py |
         tensorrt_llm/llmapi/reasoning_parser.py |
         tensorrt_llm/llmapi/serialization.py |
         tensorrt_llm/llmapi/tokenizer.py |
@@ -459,6 +476,9 @@ common-files: &common_files |
         tensorrt_llm/serve/openai_protocol/tools.py |
         tensorrt_llm/serve/openai_protocol/visual_gen.py |
         tensorrt_llm/serve/openai_server.py |
+        tensorrt_llm/serve/parsers/tool/base_tool_parser.py |
+        tensorrt_llm/serve/parsers/tool/qwen3_tool_parser.py |
+        tensorrt_llm/serve/parsers/tool/utils.py |
         tensorrt_llm/serve/postprocess_handlers.py |
         tensorrt_llm/serve/responses_utils.py |
         tensorrt_llm/serve/router.py |
@@ -1117,6 +1137,23 @@ legacy-files: &legacy_files |
         tensorrt_llm/llmapi/mgmn_leader_node.py |
         tensorrt_llm/llmapi/mgmn_worker_node.py |
         tensorrt_llm/llmapi/mm_encoder.py |
+        tensorrt_llm/llmapi/reasoning/base.py |
+        tensorrt_llm/llmapi/reasoning/beam_harmony_text.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_r1.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_v4.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_v41.py |
+        tensorrt_llm/llmapi/reasoning/gemma4.py |
+        tensorrt_llm/llmapi/reasoning/glm.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k2.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k3.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k31.py |
+        tensorrt_llm/llmapi/reasoning/minimax_m3.py |
+        tensorrt_llm/llmapi/reasoning/nemotron_v3.py |
+        tensorrt_llm/llmapi/reasoning/poolside_v1.py |
+        tensorrt_llm/llmapi/reasoning/qwen3_5.py |
+        tensorrt_llm/llmapi/reasoning/qwen4.py |
+        tensorrt_llm/llmapi/reasoning/registry.py |
+        tensorrt_llm/llmapi/reasoning/resolvers.py |
         tensorrt_llm/llmapi/reasoning_parser.py |
         tensorrt_llm/llmapi/serialization.py |
         tensorrt_llm/llmapi/tokenizer.py |
@@ -1192,6 +1229,9 @@ legacy-files: &legacy_files |
         tensorrt_llm/serve/openai_protocol/tools.py |
         tensorrt_llm/serve/openai_protocol/visual_gen.py |
         tensorrt_llm/serve/openai_server.py |
+        tensorrt_llm/serve/parsers/tool/base_tool_parser.py |
+        tensorrt_llm/serve/parsers/tool/qwen3_tool_parser.py |
+        tensorrt_llm/serve/parsers/tool/utils.py |
         tensorrt_llm/serve/postprocess_handlers.py |
         tensorrt_llm/serve/responses_utils.py |
         tensorrt_llm/serve/router.py |

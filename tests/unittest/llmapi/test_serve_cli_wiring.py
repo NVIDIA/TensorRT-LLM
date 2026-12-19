@@ -45,7 +45,7 @@ from tensorrt_llm.commands.serve import (
 from tensorrt_llm.commands.serve_cli import _disagg_fleet as fleet_module
 from tensorrt_llm.llmapi import SleepConfig
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
-from tensorrt_llm.serve.tool_parser import ToolParserFactory
+from tensorrt_llm.serve.parsers.tool import ToolParserFactory
 
 pytestmark = pytest.mark.cpu_only
 

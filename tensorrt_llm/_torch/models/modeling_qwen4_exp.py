@@ -1166,6 +1166,14 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
     # The GDN layers' Mamba metadata, whichever cache manager serves the model.
     mamba_metadata_cls = GDNMambaMetadata
 
+    supports_prompt_embeds = True
+
+    def prompt_embeds_model_inputs(
+        self, input_ids: torch.Tensor, embed_rows: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """Per-layer n-gram embeddings read ids; embedding rows use their placeholder id."""
+        return {"orig_input_ids": input_ids}
+
     def __init__(self, model_config: ModelConfig[PretrainedConfig]):
         _normalize_qwen35_exclude_modules(model_config)
         _normalize_qwen35_quant_config_dict(model_config)
@@ -1463,9 +1471,6 @@ class Qwen4ExpInputProcessor(Qwen3VLInputProcessorBase):
 )
 class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
     """Composite model using the production Qwen3-VL vision stack."""
-
-    # Its text model's per-layer embeddings read token ids that embedding rows lack.
-    supports_prompt_embeds = False
 
     supported_encoder_attention_backends = Qwen3VLModelBase.supported_encoder_attention_backends
 
