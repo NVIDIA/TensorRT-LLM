@@ -1009,6 +1009,7 @@ search-path = [
     "examples/llm-api",
     "examples/llm-api/out_of_tree_example",
     "examples/disaggregated/slurm/cache_transceiver_test",
+    "examples/serve/large_scale_serving",
     "scripts",
     "jenkins/scripts/cbts",
     "tests/unittest/llmapi/apps",
