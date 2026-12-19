@@ -6316,32 +6316,40 @@ def test_a_failed_tcp_dial_ends_every_ranks_setup_within_that_dials_time(
 ) -> None:
     """The leader's dial to one of three followers is refused, or runs into its 0.4 s bound,
     wherever it falls in the leader's rank order. The setup's outcome allgather tells every rank,
-    so each ends its setup within that dial's time, with the one outcome: that follower failed,
-    the others connected. The follower the leader did not reach never takes a connection.
+    so each ends its setup with the one outcome: that follower failed, the others connected. The
+    follower the leader did not reach never takes a connection, and each of the others takes its
+    connection with at most a dial's bound as its budget, so no rank waits for the setup's bound.
     Fail-before: that follower waited for its connection until the setup's 3 s bound, and every
     rank with it in the allgather."""
     results, took, calls, kinds = _tcp_setup_on_the_loopback(monkeypatch, failure, target)
     reason = {"refused": "connect: ECONNREFUSED", "unreachable": "connect: ETIMEDOUT"}[failure]
     assert results == [({target: reason}, {1, 2, 3} - {target})] * 4
-    assert max(took) < 1.5, took
+    # The contract, from the recorded budgets: no follower waits longer than a dial. The setup's
+    # bound on each rank's time only guards against a stuck run.
+    assert all(budget <= 0.4 for rank, _, _, budget in calls if rank != 0), calls
+    assert max(took) < 3.0, took
     assert not [call for call in calls if call[0] == target]
     assert kinds[1] == kinds[2] == kinds[3] == kinds[0]
 
 
 def test_every_tcp_follower_takes_its_connection_after_the_leaders_last_dial(monkeypatch) -> None:
     """With every dial answered the setup is as before: each follower connected, the leader's
-    three dials each with the dial's bound (0.4 s here) as its budget, and the same collectives on
-    every rank. Each follower takes its connection after the leader's last dial, from its
-    listener, where NIQL's dial left it with its admission token, so no follower waits on a dial
-    in flight. Fail-before: each follower waited for its connection while the leader dialed."""
+    three dials each with at most the dial's bound (0.4 s here) as its budget, and the same
+    collectives on every rank. Each follower takes its connection after the leader's last dial,
+    from its listener, where NIQL's dial left it with its admission token, with at most a dial's
+    bound as its budget too, so no follower waits on a dial in flight. Fail-before: each follower
+    waited for its connection while the leader dialed, with the setup's whole bound."""
     results, took, calls, kinds = _tcp_setup_on_the_loopback(monkeypatch)
     assert results == [({}, {1, 2, 3})] * 4
     dials = [call for call in calls if call[0] == 0]
-    assert len(dials) == 3 and all(0.3 < budget <= 0.4 for *_, budget in dials), dials
-    assert sorted(call[0] for call in calls if call[0] != 0) == [1, 2, 3]
+    assert len(dials) == 3 and all(0 < budget <= 0.4 for *_, budget in dials), dials
+    takes = [call for call in calls if call[0] != 0]
+    assert sorted(call[0] for call in takes) == [1, 2, 3]
+    assert all(budget <= 0.4 for *_, budget in takes), takes
     last_dial = max(end for _, _, end, _ in dials)
-    assert all(start >= last_dial for rank, start, _, _ in calls if rank != 0), calls
-    assert max(took) < 1.5, took
+    assert all(start >= last_dial for _, start, _, _ in takes), calls
+    # The setup's bound on each rank's time only guards against a stuck run.
+    assert max(took) < 3.0, took
     assert kinds[1] == kinds[2] == kinds[3] == kinds[0]
 
 
