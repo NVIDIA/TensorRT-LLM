@@ -85,7 +85,7 @@ def test_fc_shard_columns_equal_the_full_fc(mods, fc_weight, rows):
             assert _same(shard.partial(x), want), f"rank {rank}, {rows} rows"
 
 
-@pytest.mark.parametrize("rows", [7, 16])
+@pytest.mark.parametrize("rows", [7, 8, 14, 16])
 def test_head_pin_equals_the_stock_head(mods, rows):
     hp = mods.head_pin
     assert rows in hp.CFGS
