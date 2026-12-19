@@ -868,32 +868,6 @@ def test_manager_keeps_the_native_path_on_gpu_addressable_hosts(monkeypatch):
         manager.copy_batch_block_offsets(output, request_ids, 1, 1, 1)
         torch.cuda.synchronize()
         assert (output != _UNTOUCHED).any()
-
-        host, snapshot = manager.allocate_block_offsets_snapshot(_MANAGER_BATCH)
-        assert (
-            host.shape
-            == snapshot.shape
-            == (manager.num_pools, _MANAGER_BATCH, 2, manager.max_blocks_per_seq)
-        )
-        assert host.is_pinned()
-        stream = torch.cuda.Stream()
-        snapshot.fill_(_UNTOUCHED)
-        stream.wait_stream(torch.cuda.current_stream())
-        manager.materialize_block_offsets_snapshot(
-            snapshot, request_ids, host_staging=host, stream=stream
-        )
-        manager.host_kv_cache_block_offsets.zero_()
-        stream.synchronize()
-        # The first consumer must still see the original rows when the staging pair is reused.
-        with torch.cuda.stream(stream):
-            first = snapshot[:, :1].clone()
-        manager.materialize_block_offsets_snapshot(
-            snapshot, request_ids, host_staging=host, stream=stream
-        )
-        stream.synchronize()
-        assert torch.equal(first, output)
-        assert not snapshot[:, :1, 0].any()
-        assert (snapshot[:, 1:] == _UNTOUCHED).all()
     finally:
         manager.shutdown()
 
@@ -958,8 +932,18 @@ def test_forced_device_page_table_matches_the_native_kernel(monkeypatch):
 
         assert torch.equal(uploaded, native)
 
-        snapshot_host, snapshot = manager.allocate_block_offsets_snapshot(_MANAGER_BATCH)
-        assert snapshot_host.shape == snapshot.shape == native.shape
+        snapshot = empty_offsets()
+        snapshot_host = torch.empty(
+            (
+                manager.num_pools,
+                _MANAGER_BATCH,
+                2,
+                manager.max_blocks_per_seq,
+            ),
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=True,
+        )
         manager.materialize_block_offsets_snapshot(
             snapshot,
             request_ids,
@@ -969,15 +953,6 @@ def test_forced_device_page_table_matches_the_native_kernel(monkeypatch):
         torch.cuda.synchronize()
 
         assert torch.equal(snapshot, native)
-        # A shorter batch uses the same storage and leaves the unused rows alone.
-        ptr = snapshot_host.data_ptr()
-        manager.materialize_block_offsets_snapshot(
-            snapshot, request_ids[-1:], host_staging=snapshot_host, stream=manager._stream
-        )
-        manager._stream.synchronize()
-        assert snapshot_host.data_ptr() == ptr
-        assert torch.equal(snapshot[:, :1], native[:, -1:])
-        assert torch.equal(snapshot[:, 1:], native[:, 1:])
         # Guard the setup itself: an all-sentinel or all-zero table would make
         # the comparison above vacuous.
         assert (uploaded != _UNTOUCHED).any() and (uploaded != 0).any()

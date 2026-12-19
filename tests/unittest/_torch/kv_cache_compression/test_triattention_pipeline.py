@@ -45,7 +45,7 @@ from .conftest import make_request as _make_request
 from .conftest import make_test_pretrained_config as _make_test_pretrained_config
 from .conftest import make_tri_config as _make_tri_config
 from .conftest import make_triattention as _make_triattention
-from .conftest import mocked_eviction_internals as _mocked_eviction_internals
+from .conftest import mocked_eviction_gpu as _mocked_eviction_gpu
 
 
 @pytest.fixture
@@ -283,10 +283,10 @@ class TestCompressedTokenPublication:
         )
         manager.kv_cache_manager.kv_cache_map = {7: cache}
 
-        with _mocked_eviction_internals(manager) as internals:
+        with _mocked_eviction_gpu(manager) as stage:
             manager.on_generation_step_end(SimpleNamespace(generation_requests=[request]))
 
-        internals.execute.assert_not_called()
+        stage.assert_not_called()
         assert request.py_num_compressed_tokens == 0
         cache.resize.assert_not_called()
 
@@ -309,8 +309,6 @@ class TestEvictionLifecycle:
 
     @staticmethod
     def _make_due_decode_request(seq_len, *, num_extra_kv_tokens=0, kv_reserve_draft_tokens=0):
-        # The growth and protected-tail capacity constants snapshot the
-        # manager at binding, so the reserve widths are set up front.
         request = _make_request(
             7,
             py_prompt_len=1024,
@@ -354,10 +352,10 @@ class TestEvictionLifecycle:
         manager.kv_cache_manager.kv_cache_map[8] = second_cache
         batch = SimpleNamespace(generation_requests=[first_request, second_request])
 
-        with _mocked_eviction_internals(manager) as internals:
+        with _mocked_eviction_gpu(manager) as stage:
             manager.on_generation_step_end(batch)
             # Only the active request launched in the first round.
-            eviction_requests = internals.execute.call_args.args[0]
+            eviction_requests = stage.call_args.args[0]
             assert [item.request.py_request_id for item in eviction_requests] == [7]
             assert second_request.py_num_compressed_tokens == 0
 
@@ -366,7 +364,7 @@ class TestEvictionLifecycle:
             second_cache.capacity += 1
             manager.on_generation_step_end(SimpleNamespace(generation_requests=[second_request]))
 
-        resumed = internals.execute.call_args.args[0]
+        resumed = stage.call_args.args[0]
         assert [item.request.py_request_id for item in resumed] == [8]
         assert second_request.py_num_compressed_tokens == 129
         second_cache.resize.assert_called_once_with(1024 + 4096, None)
@@ -374,11 +372,11 @@ class TestEvictionLifecycle:
     def test_deferred_eviction_checks_the_compiled_selection_width(self):
         manager, request, batch = self._make_due_decode_request(seq_len=1024 + 4096 + 128 + 2)
 
-        with _mocked_eviction_internals(manager) as internals:
+        with _mocked_eviction_gpu(manager) as stage:
             with pytest.raises(RuntimeError, match="selection width"):
                 manager.on_generation_step_end(batch)
 
-        internals.execute.assert_not_called()
+        stage.assert_not_called()
 
     # Accepted draft tokens may cross the same cadence boundary; they do not
     # change the fixed overlap reservation.
@@ -404,15 +402,13 @@ class TestEvictionLifecycle:
         draft_manager.kv_cache_map = {7: draft_cache}
         draft_manager._stream = mock.Mock()
         mgr.draft_kv_cache_manager = draft_manager
-        # Injected post-construction: mirror the ctor-cached manager-lifetime tail.
-        mgr._draft_protected_tail_capacity = 1
 
-        with _mocked_eviction_internals(mgr) as internals:
+        with _mocked_eviction_gpu(mgr) as stage:
             mgr.on_generation_step_end(batch)
 
         # Tail excluded from the source length; keep target = prompt + budget.
-        internals.execute.assert_called_once()
-        (launched,) = internals.execute.call_args.args[0]
+        stage.assert_called_once()
+        (launched,) = stage.call_args.args[0]
         assert launched.request is request
         assert launched.target_cache is cache
         assert launched.draft_cache is draft_cache
@@ -445,10 +441,10 @@ class TestEvictionLifecycle:
             py_draft_tokens=[1, 2, 3, 4],
         )
 
-        with _mocked_eviction_internals(manager) as internals:
+        with _mocked_eviction_gpu(manager) as stage:
             manager.on_generation_step_end(SimpleNamespace(generation_requests=[request]))
 
-        eviction_requests = internals.execute.call_args.args[0]
+        eviction_requests = stage.call_args.args[0]
         assert eviction_requests[0].source_length == physical_confirmed
         assert request.py_num_compressed_tokens == (
             compressed_tokens + physical_confirmed - 1024 - manager.budget

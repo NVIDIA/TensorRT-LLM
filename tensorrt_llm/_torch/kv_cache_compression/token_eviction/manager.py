@@ -24,10 +24,14 @@ import numpy as np
 import torch
 
 from tensorrt_llm._utils import CUASSERT, cudart, prefer_pinned
+from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils import (
+    copy_batch_block_offsets_to_device,
+)
 from tensorrt_llm.logger import logger
 
 from ...distributed.communicator import Distributed
 from ...memory_buffer_utils import get_memory_buffers
+from ...pyexecutor.kv_cache.kv_cache_manager_v2 import _check_page_table_is_gpu_addressable
 from ...pyexecutor.resource_manager import KVCacheCompressionManager
 from .compaction import build_compaction_params, build_kv_layout, compact
 
@@ -35,7 +39,6 @@ if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
     from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
 
-    from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from ...pyexecutor.llm_request import LlmRequest
 
 
@@ -57,40 +60,54 @@ class TokenEvictionManager(KVCacheCompressionManager):
     _compaction_done_event: torch.cuda.Event | None = None
     _shared_score_mapping: Mapping | None = None
 
-    def bind_kv_cache_managers(
-        self,
-        kv_cache_manager: KVCacheManagerV2,
-        draft_kv_cache_manager: KVCacheManagerV2 | None = None,
-    ) -> None:
-        super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
-        self._request_capacity = int(kv_cache_manager.max_batch_size)
-        self._protected_tail_capacity = kv_cache_manager.generation_capacity_headroom
-        self._draft_protected_tail_capacity = (
-            draft_kv_cache_manager.generation_capacity_headroom
-            if draft_kv_cache_manager is not None
-            else 0
-        )
-        tail = max(self._protected_tail_capacity, self._draft_protected_tail_capacity)
-        if self._request_capacity * (self.budget + tail) >= 2**31:
-            raise ValueError("KV compaction offsets exceed the int32 range")
-
-    def _allocate_round_metadata(self, device: torch.device, swa_window: int | None = None) -> None:
-        """Stage three lengths and three cumulative move offsets in one upload."""
-        self._swa_window = swa_window
-        n = self._request_capacity
-        shape = (6, n + 1)
-        self._request_metadata_host = torch.empty(
-            shape, dtype=torch.int32, device="cpu", pin_memory=prefer_pinned()
-        )
+    def _allocate_compaction(self, layout, kept_ordinals: torch.Tensor) -> None:
+        """Allocate lengths, move offsets and a stable page table for each cache once."""
+        self._device = device = kept_ordinals.device
+        n = self.kv_cache_manager.max_batch_size
+        self._swa_window = window = layout["swa_window"]
+        pinned = dict(dtype=torch.int32, device="cpu", pin_memory=prefer_pinned())
+        self._request_metadata_host = torch.empty((6, n + 1), **pinned)
         self._request_metadata_host_np = self._request_metadata_host.numpy()
-        self._request_metadata_device = rows = torch.zeros(shape, dtype=torch.int32, device=device)
+        self._request_metadata_device = rows = torch.zeros_like(
+            self._request_metadata_host, device=device
+        )
         self._logical_source_lengths_device = rows[0, :n]
         self._source_lengths_device = rows[1, :n]
         self._prompt_lengths_device = rows[2, :n]
-        self._swa_destination_bases = rows.new_empty((n,)) if swa_window is not None else None
-        self._swa_rebase_delta = 0 if swa_window is None else self.budget - swa_window
+        self._swa_destination_bases = rows.new_empty(n) if window is not None else None
+        self._swa_rebase_delta = 0 if window is None else self.budget - window
         self._staging_reuse_event = torch.cuda.current_stream(device).record_event()
         self._compaction_done_event = torch.cuda.Event()
+
+        self._snapshots = []
+        self._compaction_params = []
+        self._copy_indices = torch.arange(n, **pinned)
+        for manager in (self.kv_cache_manager, self.draft_kv_cache_manager):
+            if manager is None:
+                continue
+            target = manager is self.kv_cache_manager
+            tail = manager._generation_kv_capacity_headroom
+            if n * (self.budget + tail) >= 2**31:
+                raise ValueError("KV compaction offsets exceed the int32 range")
+            host = torch.empty((manager.num_pools, n, 2, manager.max_blocks_per_seq), **pinned)
+            if not manager.uses_device_page_table:
+                _check_page_table_is_gpu_addressable(host_rows=host, copy_idx=self._copy_indices)
+            offsets = torch.empty_like(host, device=device)
+            self._snapshots.append((manager, host, offsets))
+            self._compaction_params.append(
+                build_compaction_params(
+                    layout if target else build_kv_layout(manager),
+                    block_offsets=offsets,
+                    kept_ordinals=kept_ordinals,
+                    source_lengths=self._source_lengths_device,
+                    dense_destination_bases=self._prompt_lengths_device,
+                    dense_move_offsets=rows[3] if target else rows[5],
+                    protected_tail_capacity=tail,
+                    swa_move_offsets=rows[4] if target else None,
+                    swa_destination_bases=self._swa_destination_bases if target else None,
+                )
+            )
+        self._block_offsets_device = self._snapshots[0][2]
 
     def shutdown(self) -> None:
         # The allocator cannot see CUDA copies that use raw host addresses.
@@ -98,88 +115,77 @@ class TokenEvictionManager(KVCacheCompressionManager):
             self._compaction_done_event.synchronize()
         super().shutdown()
 
-    def _bind_compaction(self, target_layout, kept_ordinals: torch.Tensor) -> None:
-        """Bind both caches to the policy's decision rows. Only the target has sliding layers."""
-        self._allocate_round_metadata(kept_ordinals.device, target_layout["swa_window"])
-        params = []
-        moves = self._request_metadata_device
+    def evict(self, requests: Iterable[LlmRequest], *, reserved_ids: Collection[int] = ()) -> None:
+        """Evict confirmed tokens after KV writes. Pass any next-step reservations in reserved_ids."""
+        due = self._collect_eviction_requests(requests, reserved_ids)
+        if not due:
+            return
 
-        def bind(manager, layout, *, draft=False):
-            host, device = manager.allocate_block_offsets_snapshot(self._request_capacity)
-            params.append(
-                build_compaction_params(
-                    layout,
-                    block_offsets=device,
-                    kept_ordinals=kept_ordinals,
-                    source_lengths=self._source_lengths_device,
-                    dense_destination_bases=self._prompt_lengths_device,
-                    dense_move_offsets=moves[5 if draft else 3],
-                    protected_tail_capacity=manager.generation_capacity_headroom,
-                    swa_move_offsets=None if draft else moves[4],
-                    swa_destination_bases=None if draft else self._swa_destination_bases,
-                )
-            )
-            return host, device
-
-        self._block_offsets_host, self._block_offsets_device = bind(
-            self.kv_cache_manager, target_layout
-        )
-        self._draft_offsets = None
-        draft = self.draft_kv_cache_manager
-        if draft is not None:
-            self._draft_offsets = bind(draft, build_kv_layout(draft), draft=True)
-        self._compaction_params = tuple(params)
+        workspace = self._batch_workspace(len(due))
+        batches = (due,) if len(due) == 1 or workspace is not None else ([item] for item in due)
+        stream = torch.cuda.current_stream(self._device)
+        for batch in batches:
+            count = len(batch)
+            try:
+                self._stage_metadata(batch, stream)
+                self._score_requests(count, workspace)
+                self._select_tokens(count)
+                compact(self._compaction_params, count)
+            finally:
+                self._compaction_done_event.record(stream)
+                if self.kv_cache_manager._stream != stream:
+                    self.kv_cache_manager._stream.wait_event(self._compaction_done_event)
+            self._publish_eviction(batch)
 
     def _eviction_due(self, request: LlmRequest, decode_width: int) -> bool:
         return decode_width > self.budget
 
-    def evict(self, requests: Iterable[LlmRequest], *, reserved_ids: Collection[int] = ()) -> None:
-        """Call after writers have finished. Include next-step reservations in reserved_ids.
+    def _score_requests(self, request_count: int, score_workspace: torch.Tensor | None) -> None:
+        """Score candidates if the policy selects by score."""
 
-        Ranks sharing scores must call together, including ranks with no candidates.
-        """
+    def _select_tokens(self, request_count: int) -> None:
+        """Write increasing absolute token positions into the rows used by compaction."""
+        raise NotImplementedError
+
+    def _collect_eviction_requests(
+        self, requests: Iterable[LlmRequest], reserved_ids: Collection[int]
+    ) -> list[_EvictionRequest]:
+        # Shared-score ranks must agree even when a rank has no work or an invalid cache.
         mapping = self._shared_score_mapping
         group = Distributed.get(mapping) if mapping is not None else None
         try:
-            due = self._collect_eviction_requests(requests, reserved_ids)
+            due = []
+            manager = self.kv_cache_manager
+            draft = self.draft_kv_cache_manager
+            for req in requests:
+                if req.is_dummy:
+                    continue
+                rid = req.py_request_id
+                target = manager.kv_cache_map.get(rid)
+                if target is None or not target.is_active:
+                    continue
+                # Suspended caches can resume. A missing paired draft cache is a wiring error.
+                paired = draft.kv_cache_map[rid] if draft is not None else None
+                if paired is not None and not paired.is_active:
+                    continue
+                tail = (
+                    manager._generation_kv_capacity_headroom
+                    if rid in reserved_ids
+                    else manager.num_extra_kv_tokens
+                )
+                length = int(target.capacity) - tail
+                if length < target.history_length:
+                    raise RuntimeError(
+                        f"Request {rid} KV length {length} is below finalized history {target.history_length}"
+                    )
+                if self._eviction_due(req, length - int(req.py_prompt_len)):
+                    due.append(_EvictionRequest(req, target, paired, length, tail))
         except (KeyError, RuntimeError, ValueError):
             if group is not None:
                 group.tp_allgather_int64([-1], prefer_cpu=True)
             raise
         if group is not None:
             self._check_shared_requests(group, due)
-        if due:
-            self._run_eviction(due)
-
-    def _collect_eviction_requests(
-        self, requests: Iterable[LlmRequest], reserved_ids: Collection[int]
-    ) -> list[_EvictionRequest]:
-        due = []
-        caches = self.kv_cache_manager.kv_cache_map
-        draft = self.draft_kv_cache_manager
-        for req in requests:
-            if req.is_dummy:
-                continue
-            rid = req.py_request_id
-            target = caches.get(rid)
-            if target is None or not target.is_active:
-                continue
-            # Suspended caches can resume. A missing paired draft cache is a wiring error.
-            paired = draft.kv_cache_map[rid] if draft is not None else None
-            if paired is not None and not paired.is_active:
-                continue
-            tail = (
-                self._protected_tail_capacity
-                if rid in reserved_ids
-                else self.kv_cache_manager.num_extra_kv_tokens
-            )
-            length = int(target.capacity) - tail
-            if length < target.history_length:
-                raise RuntimeError(
-                    f"Request {rid} KV length {length} is below finalized history {target.history_length}"
-                )
-            if self._eviction_due(req, length - int(req.py_prompt_len)):
-                due.append(_EvictionRequest(req, target, paired, length, tail))
         return due
 
     def _check_shared_requests(self, group: Distributed, due: list[_EvictionRequest]) -> None:
@@ -198,7 +204,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
         if (group.tp_allgather_int64(plan, prefer_cpu=True) != plan).any():
             raise RuntimeError("TP ranks disagree on eviction requests or lengths")
 
-    def _try_score_workspace(self, request_count: int) -> torch.Tensor | None:
+    def _batch_workspace(self, request_count: int) -> torch.Tensor | None:
         # All TP peers must run the same number of score collectives.
         if (
             request_count <= 1
@@ -227,64 +233,12 @@ class TokenEvictionManager(KVCacheCompressionManager):
             )
             return None
 
-    def _run_eviction(self, requests: list[_EvictionRequest]) -> None:
-        if len(requests) == 1:
-            self._execute_eviction_round(requests)
-        elif (workspace := self._try_score_workspace(len(requests))) is not None:
-            self._execute_eviction_round(requests, score_workspace=workspace)
-        else:
-            # Publish each successful move before starting the next request.
-            for item in requests:
-                single = [item]
-                self._execute_eviction_round(single)
-                self._publish_eviction(single)
-            return
-        self._publish_eviction(requests)
-
-    def _execute_eviction_round(
-        self, requests: Sequence[_EvictionRequest], *, score_workspace: torch.Tensor | None = None
+    def _stage_metadata(
+        self, requests: Sequence[_EvictionRequest], stream: torch.cuda.Stream
     ) -> None:
-        """Stage, select and compact on the caller stream. Hand off before resize."""
-        target, draft = self.kv_cache_manager, self.draft_kv_cache_manager
-        stream = torch.cuda.current_stream(self._block_offsets_device.device)
-        try:
-            self._staging_reuse_event.synchronize()
-            ids = self._stage_request_metadata(requests)
-            try:
-                target.materialize_block_offsets_snapshot(
-                    self._block_offsets_device,
-                    ids,
-                    host_staging=self._block_offsets_host,
-                    stream=stream,
-                )
-                if draft is not None:
-                    draft_host, draft_device = self._draft_offsets
-                    draft.materialize_block_offsets_snapshot(
-                        draft_device, ids, host_staging=draft_host, stream=stream
-                    )
-                host = self._request_metadata_host
-                CUASSERT(
-                    cudart.cudaMemcpyAsync(
-                        self._request_metadata_device.data_ptr(),
-                        host.data_ptr(),
-                        host.nbytes,
-                        cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
-                        stream.cuda_stream,
-                    )
-                )
-            finally:
-                self._staging_reuse_event.record(stream)
-
-            count = len(requests)
-            self._select_tokens(count, score_workspace)
-            compact(self._compaction_params, count)
-        finally:
-            self._compaction_done_event.record(stream)
-            if target._stream != stream:
-                target._stream.wait_event(self._compaction_done_event)
-
-    def _stage_request_metadata(self, requests: Sequence[_EvictionRequest]) -> list[int]:
-        """Write lengths and cumulative move offsets into the reusable pinned rows."""
+        """Snapshot page tables and upload all lengths and move offsets together."""
+        self._staging_reuse_event.synchronize()
+        draft_manager = self.draft_kv_cache_manager
         host = self._request_metadata_host_np
         logical, sources, prompts, dense, swa, draft = host
         ids = []
@@ -300,12 +254,42 @@ class TokenEvictionManager(KVCacheCompressionManager):
             dense[end] = end * self.budget + tails
             if self._swa_window is not None:
                 swa[end] = end * self._swa_window + tails
-            if self.has_independent_draft_kv_cache:
-                draft[end] = end * (self.budget + self._draft_protected_tail_capacity)
+            if draft_manager is not None:
+                draft[end] = end * (self.budget + draft_manager._generation_kv_capacity_headroom)
         n = len(ids)
         host[:3, n:] = 0
         host[3:, n + 1 :] = host[3:, n : n + 1]  # Repeated offsets give padded requests no moves.
-        return ids
+
+        try:
+            for manager, staging, offsets in self._snapshots:
+                if manager.uses_device_page_table:
+                    manager.materialize_block_offsets_snapshot(
+                        offsets, ids, host_staging=staging, stream=stream
+                    )
+                else:
+                    # The overlap scheduler can mutate the live table before the GPU reads it.
+                    manager.index_mapper.gather_k_block_offsets(
+                        manager.host_kv_cache_block_offsets, staging, ids, offsets.shape[-1]
+                    )
+                    copy_batch_block_offsets_to_device(
+                        staging,
+                        offsets,
+                        self._copy_indices[:n],
+                        manager.index_scales,
+                        manager.kv_offset,
+                        stream.cuda_stream,
+                    )
+            CUASSERT(
+                cudart.cudaMemcpyAsync(
+                    self._request_metadata_device.data_ptr(),
+                    self._request_metadata_host.data_ptr(),
+                    self._request_metadata_host.nbytes,
+                    cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
+                    stream.cuda_stream,
+                )
+            )
+        finally:
+            self._staging_reuse_event.record(stream)
 
     def _publish_eviction(self, requests: Sequence[_EvictionRequest]) -> None:
         """Publish all moves before a resize or the next round can fail."""
@@ -318,15 +302,16 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 raise RuntimeError(
                     f"Failed to resize compacted target KV cache for request {req.py_request_id} to {size} tokens"
                 )
-        if self.draft_kv_cache_manager is None:
+        draft_manager = self.draft_kv_cache_manager
+        if draft_manager is None:
             return
         for req, _, draft, _, _ in requests:
-            size = int(req.py_prompt_len) + self.budget + self._draft_protected_tail_capacity
+            size = (
+                int(req.py_prompt_len)
+                + self.budget
+                + draft_manager._generation_kv_capacity_headroom
+            )
             if not draft.resize(size, None):
                 raise RuntimeError(
                     f"Failed to resize compacted draft KV cache for request {req.py_request_id} to {size} tokens"
                 )
-
-    def _select_tokens(self, request_count: int, score_workspace: torch.Tensor | None) -> None:
-        """Write increasing absolute positions to the device rows bound to compaction."""
-        raise NotImplementedError

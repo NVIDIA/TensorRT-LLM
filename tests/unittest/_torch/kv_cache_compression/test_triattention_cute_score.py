@@ -343,28 +343,28 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
     assert scratch_sizes[1] * 20 < scratch_sizes[0]
     # Driver headroom must not reject an allocation the caching allocator can serve.
     with mock.patch.object(torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")):
-        optional = tri._try_score_workspace(2)
+        optional = tri._batch_workspace(2)
         assert optional is not None and optional.data_ptr() != tri._score_scratch.data_ptr()
-        reused = tri._try_score_workspace(2)
+        reused = tri._batch_workspace(2)
         assert reused is not None and reused.data_ptr() == optional.data_ptr()
         with torch.cuda.stream(torch.cuda.Stream()):
-            other = tri._try_score_workspace(2)
+            other = tri._batch_workspace(2)
             assert other is not None and other.data_ptr() != optional.data_ptr()
         del optional
 
     with mock.patch.object(torch.cuda, "mem_get_info") as query:
-        assert tri._try_score_workspace(1) is None
+        assert tri._batch_workspace(1) is None
         with mock.patch.object(tri, "_shared_score_mapping", object()):
-            assert tri._try_score_workspace(2) is None
+            assert tri._batch_workspace(2) is None
         with pytest.raises(ValueError, match="batch capacity"):
-            tri._try_score_workspace(tri._request_capacity + 1)
+            tri._batch_workspace(tri._request_capacity + 1)
         query.assert_not_called()
 
     # Exercise allocation failure through the scheduling entry point, including
     # publication and resize, on the first eviction after initialization.
     from types import SimpleNamespace
 
-    from .conftest import make_eviction_request, make_request
+    from .conftest import make_request
 
     layout = build_kv_layout(tri.kv_cache_manager)
     original_pools = [pool.clone() for pool in layout["layer_pools"]]
@@ -378,6 +378,8 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
     tri._calibration_q_imag = tri._score_q_imag
     tri._calibration_mlr_coef = tri._score_mlr_coef
     tri._omega = tri._phase_omega
+
+    tri.kv_cache_manager._page_table_materializer.uses_device_staging = True
 
     def stage(device, request_ids, *, host_staging, stream):
         for row, request_id in enumerate(request_ids):
@@ -424,9 +426,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
                     "get_memory_buffers",
                     return_value=SimpleNamespace(get_buffer=allocate),
                 ),
-                mock.patch.object(
-                    tri, "_execute_eviction_round", wraps=tri._execute_eviction_round
-                ) as execute,
+                mock.patch.object(tri, "_stage_metadata", wraps=tri._stage_metadata) as execute,
             ):
                 tri.on_generation_step_end(batch)
             torch.cuda.synchronize()
@@ -449,16 +449,14 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
                 request.py_num_compressed_tokens = 0
             for pool, original in zip(layout["layer_pools"], original_pools):
                 pool.copy_(original)
-            optional = tri._try_score_workspace(2)
-            assert optional is not None
-            eviction_requests = [
-                make_eviction_request(request=request, source_length=int(lengths[i]))
-                for i, request in enumerate(requests)
-            ]
-            tri._execute_eviction_round(eviction_requests, score_workspace=optional)
+            with mock.patch.object(
+                tri, "_stage_metadata", wraps=tri._stage_metadata
+            ) as stage_batch:
+                tri.on_generation_step_end(batch)
+            stage_batch.assert_called_once()
+            assert len(stage_batch.call_args.args[0]) == 2
             for pool, expected in zip(layout["layer_pools"], fallback_pools):
                 torch.testing.assert_close(pool, expected, rtol=0, atol=0)
-            del optional
 
     assert tri._score_scratch.numel() == 8 * 2 * (tri._selection_width_capacity + 128)
     assert tri._score_token_capacity < int(prompts.min())

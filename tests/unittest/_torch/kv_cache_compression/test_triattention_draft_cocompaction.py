@@ -9,47 +9,35 @@ from unittest import mock
 import pytest
 import torch
 
-from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
-    TriAttentionCompressionManager,
-)
-
-from .conftest import make_eviction_request as _make_eviction_request
 from .conftest import make_fake_v2 as _make_fake_v2
 from .conftest import make_request as _make_request
 from .conftest import make_tri_config as _make_tri_config
 from .conftest import make_triattention as _make_triattention
-from .conftest import mocked_eviction_internals as _mocked_eviction_internals
+from .conftest import mocked_eviction_gpu as _mocked_eviction_gpu
 
 
 @pytest.mark.cpu_only
-def test_execute_eviction_round_uses_current_stream_and_hands_back_to_target():
+def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     """Keep target and draft work on the caller stream before manager handoff."""
     event = mock.Mock()
     host = torch.zeros(6, 9, dtype=torch.int32)
-    tri = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
-    tri.budget = 4
+    tri = _make_triattention(budget=4, beta=4)
     tri._swa_window = None
-    tri._draft_protected_tail_capacity = 1
+    tri._device = torch.device("cpu")
     tri._staging_reuse_event = mock.Mock()
     tri._compaction_done_event = event
     tri._request_metadata_host = host
     tri._request_metadata_host_np = host.numpy()
-    metadata_device = mock.Mock()
-    tri._request_metadata_device = metadata_device
-    tri._block_offsets_host = None
-    tri._block_offsets_device = torch.zeros(1, dtype=torch.int32)
-    tri._draft_offsets = (None, None)
-    execution_stream = mock.Mock()
-    manager = SimpleNamespace(
-        _stream=execution_stream, materialize_block_offsets_snapshot=mock.Mock()
-    )
-    draft_manager = SimpleNamespace(
-        _stream=execution_stream, materialize_block_offsets_snapshot=mock.Mock()
-    )
-    tri.kv_cache_manager = manager
-    tri.draft_kv_cache_manager = draft_manager
+    tri._request_metadata_device = metadata_device = mock.Mock()
+    manager = tri.kv_cache_manager
+    tri.draft_kv_cache_manager = draft_manager = _make_fake_v2(is_draft=True)
+    tri._snapshots = []
+    for cache in (manager, draft_manager):
+        cache.kv_cache_map = {7: SimpleNamespace(is_active=True, capacity=8, history_length=0)}
+        cache._page_table_materializer.uses_device_staging = True
+        cache.materialize_block_offsets_snapshot = mock.Mock()
+        tri._snapshots.append((cache, None, None))
     compute_stream = mock.Mock()
-    eviction_requests = [_make_eviction_request(request_id=7, source_length=8)]
 
     class Boom(RuntimeError):
         pass
@@ -64,22 +52,20 @@ def test_execute_eviction_round_uses_current_stream_and_hands_back_to_target():
         ) as current_stream,
     ):
         with pytest.raises(Boom):
-            tri._execute_eviction_round(eviction_requests)
+            tri.evict([_make_request(7)])
 
-    # Both page-table planes were snapshotted before the round body fired.
-    manager.materialize_block_offsets_snapshot.assert_called_once_with(
-        tri._block_offsets_device, [7], host_staging=None, stream=compute_stream
-    )
-    draft_manager.materialize_block_offsets_snapshot.assert_called_once_with(
-        None, [7], host_staging=None, stream=compute_stream
-    )
+    for cache in (manager, draft_manager):
+        cache.materialize_block_offsets_snapshot.assert_called_once_with(
+            None, [7], host_staging=None, stream=compute_stream
+        )
+    tri._staging_reuse_event.record.assert_called_once_with(compute_stream)
     assert upload.call_args.args[:3] == (metadata_device.data_ptr(), host.data_ptr(), host.nbytes)
     assert upload.call_args.args[-1] == compute_stream.cuda_stream
     # One event records the current execution stream. Only the target manager
     # owns the post-round resize/release handoff.
-    current_stream.assert_called_once_with(tri._block_offsets_device.device)
+    current_stream.assert_called_once_with(tri._device)
     event.record.assert_called_once_with(compute_stream)
-    execution_stream.wait_event.assert_called_once_with(event)
+    manager._stream.wait_event.assert_called_once_with(event)
 
 
 @pytest.mark.cpu_only
@@ -135,8 +121,6 @@ def test_compressed_count_is_monotone_and_tracks_confirmed_length():
     draft_manager.kv_cache_map = {7: draft_cache}
     draft_manager._stream = mock.Mock()
     manager.draft_kv_cache_manager = draft_manager
-    # Injected post-construction: mirror the ctor-cached manager-lifetime tail.
-    manager._draft_protected_tail_capacity = 1
 
     request = _make_request(7, py_prompt_len=2, py_num_accepted_draft_tokens=1)
     batch = SimpleNamespace(generation_requests=[request])
@@ -147,7 +131,7 @@ def test_compressed_count_is_monotone_and_tracks_confirmed_length():
     cache.capacity = confirmed
     previous_published = 0
     eviction_rounds = 0
-    with _mocked_eviction_internals(manager) as internals:
+    with _mocked_eviction_gpu(manager) as stage:
         for _ in range(6):
             uncompressed += 2
             confirmed += 2
@@ -174,12 +158,9 @@ def test_compressed_count_is_monotone_and_tracks_confirmed_length():
     # executor call runs on the compression manager, which carries both cache
     # managers while handing completion back through the target manager.
     assert draft_cache.resize.call_args_list == [mock.call(7, None)] * eviction_rounds
-    assert len(internals.execute.call_args_list) == eviction_rounds
+    assert len(stage.call_args_list) == eviction_rounds
     assert manager.kv_cache_manager is target
     assert manager.draft_kv_cache_manager is draft_manager
-    for call in internals.execute.call_args_list:
-        assert len(call.args) == 1
-        assert call.kwargs == {}
 
 
 @pytest.mark.cpu_only
@@ -265,10 +246,9 @@ def test_serial_eviction_publishes_each_completed_request(fail_second):
     manager.kv_cache_manager.kv_cache_map = dict(enumerate(target_caches))
     manager.draft_kv_cache_manager = _make_fake_v2(is_draft=True)
     manager.draft_kv_cache_manager.kv_cache_map = dict(enumerate(draft_caches))
-    manager._draft_protected_tail_capacity = 1
     completed = []
 
-    def execute(items):
+    def execute(items, stream):
         request = items[0].request
         assert len(items) == 1
         if request.py_request_id == 1:
@@ -279,10 +259,8 @@ def test_serial_eviction_publishes_each_completed_request(fail_second):
                 raise RuntimeError("second request failed")
         completed.append(request.py_request_id)
 
-    with (
-        mock.patch.object(manager, "_try_score_workspace", return_value=None),
-        mock.patch.object(manager, "_execute_eviction_round", side_effect=execute),
-    ):
+    with _mocked_eviction_gpu(manager) as stage:
+        stage.side_effect = execute
         batch = SimpleNamespace(generation_requests=requests)
         if fail_second:
             with pytest.raises(RuntimeError, match="second request failed"):
@@ -325,9 +303,9 @@ def test_batch_workspace_reuses_allocator_and_reports_oom():
         ) as allocate,
         mock.patch.object(logger, "warning_once") as warning,
     ):
-        assert manager._try_score_workspace(2) is workspace
-        assert manager._try_score_workspace(2) is workspace
-        assert manager._try_score_workspace(2) is None
+        assert manager._batch_workspace(2) is workspace
+        assert manager._batch_workspace(2) is workspace
+        assert manager._batch_workspace(2) is None
         assert allocate.call_count == 3
         allocate.assert_called_with(
             [32], torch.float32, buffer_name="kvcc_batch_scores_42", reserve_buffer=False
@@ -336,6 +314,6 @@ def test_batch_workspace_reuses_allocator_and_reports_oom():
         assert "2 requests" in warning.call_args.args[0]
         assert "required bytes: 128" in warning.call_args.args[0]
         with pytest.raises(RuntimeError, match="unexpected allocation error"):
-            manager._try_score_workspace(2)
+            manager._batch_workspace(2)
     assert allocate.call_count == 4
     warning.assert_called_once()

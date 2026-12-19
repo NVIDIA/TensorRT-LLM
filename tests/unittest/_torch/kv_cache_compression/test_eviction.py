@@ -21,6 +21,7 @@ from .conftest import (
     make_ramp_pools,
     make_request,
     make_triattention,
+    mocked_eviction_gpu,
 )
 
 
@@ -29,7 +30,7 @@ class _FixedPositions(TokenEvictionManager):
     positions: torch.Tensor
     selected: torch.Tensor
 
-    def _select_tokens(self, request_count, score_workspace):
+    def _select_tokens(self, request_count):
         self.selected.copy_(self.positions)
 
     def on_request_init(self, request, **kwargs):
@@ -54,6 +55,7 @@ def test_direct_positions_compact_two_rounds() -> None:
     target.max_blocks_per_seq = 4
     target.num_extra_kv_tokens = 1
     target._generation_kv_capacity_headroom = 2
+    target._page_table_materializer.uses_device_staging = True
     target.get_buffers = mock.Mock(return_value=pool)
     target._stream = torch.cuda.current_stream()
     target.kv_cache_map = {7: cache}
@@ -62,7 +64,7 @@ def test_direct_positions_compact_two_rounds() -> None:
     method = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
     method.bind_kv_cache_managers(target)
     method.selected = torch.empty((1, 3), dtype=torch.int32, device=pool.device)
-    method._bind_compaction(build_kv_layout(target), method.selected)
+    method._allocate_compaction(build_kv_layout(target), method.selected)
     table = encode_block_offsets(torch.tensor([[0, 1, 0, 0]], device="cuda", dtype=torch.int32))
     method._block_offsets_device.copy_(table)
     address = method.selected.data_ptr()
@@ -99,7 +101,7 @@ def test_explicit_eviction_skips_missing_or_short_caches() -> None:
             2: SimpleNamespace(is_active=True, capacity=8, history_length=4),
         },
     )
-    with mock.patch.object(method, "_run_eviction") as execute:
+    with mock.patch.object(method, "_stage_metadata") as execute:
         method.evict([make_request(i, py_prompt_len=4) for i in range(3)])
         execute.assert_not_called()
 
@@ -120,7 +122,9 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
     method = make_triattention(budget=4, beta=4, eviction_mode="union")
     requests = [make_request(index, py_prompt_len=2) for index in (7, 8)]
     caches = {
-        request.py_request_id: SimpleNamespace(is_active=True, capacity=10, history_length=2)
+        request.py_request_id: SimpleNamespace(
+            is_active=True, capacity=10, history_length=2, resize=mock.Mock(return_value=True)
+        )
         for request in requests
     }
     method.kv_cache_manager.kv_cache_map = caches
@@ -133,24 +137,26 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
 
     with (
         mock.patch.object(manager.Distributed, "get") as group,
-        mock.patch.object(method, "_run_eviction") as run,
+        mocked_eviction_gpu(method) as stage,
     ):
         group.return_value.tp_allgather_int64.side_effect = gather
         for batch, active in (([], True), (requests[::-1], True), (requests, False)):
             caches[8].is_active = active
             with pytest.raises(RuntimeError, match="TP ranks disagree"):
                 method.on_generation_step_end(SimpleNamespace(generation_requests=batch))
-        run.assert_not_called()
+        stage.assert_not_called()
         caches[8].is_active = True
         method.on_generation_step_end(SimpleNamespace(generation_requests=requests))
-        run.assert_called_once()
+        assert stage.call_count == 2
         caches[8].history_length = 11
         with pytest.raises(RuntimeError, match="finalized history"):
             method.on_generation_step_end(SimpleNamespace(generation_requests=requests))
         group.return_value.tp_allgather_int64.assert_called_with([-1], prefer_cpu=True)
-        run.assert_called_once()
+        assert stage.call_count == 2
+        for request in requests:
+            request.py_num_compressed_tokens = 0
         group.reset_mock()
         method._shared_score_mapping = None
         method.on_generation_step_end(SimpleNamespace(generation_requests=requests[:1]))
         group.assert_not_called()
-        assert run.call_count == 2
+        assert stage.call_count == 3

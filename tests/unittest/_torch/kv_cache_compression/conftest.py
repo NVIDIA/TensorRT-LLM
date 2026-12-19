@@ -246,6 +246,7 @@ def make_fake_v2(enable_block_reuse=False, *, is_draft=False):
     fake_v2.kv_cache_manager_py_config = SimpleNamespace(layers=[])
     fake_v2.impl = object()
     fake_v2.kv_cache_map = {}
+    fake_v2._stream = mock.Mock()
     fake_v2.host_kv_cache_block_offsets = torch.zeros(1, 8, 2, 8, dtype=torch.int32)
     fake_v2._page_table_materializer = SimpleNamespace(
         uses_device_expansion=False,
@@ -328,33 +329,6 @@ def make_triattention(**overrides):
         return manager
 
 
-def make_eviction_request(
-    request=None,
-    *,
-    request_id=0,
-    source_length,
-    target_tail_length=0,
-    target_cache=None,
-    draft_cache=None,
-):
-    """One due request shaped exactly like ``on_generation_step_end`` builds."""
-    from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import _EvictionRequest
-
-    if request is None:
-        request = SimpleNamespace(
-            py_request_id=request_id,
-            py_prompt_len=0,
-            py_num_compressed_tokens=0,
-        )
-    return _EvictionRequest(
-        request=request,
-        target_cache=target_cache,
-        draft_cache=draft_cache,
-        source_length=int(source_length),
-        target_tail_length=int(target_tail_length),
-    )
-
-
 def make_request(request_id, **overrides):
     """Build the explicit request fields consumed by TriAttention."""
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
@@ -374,10 +348,22 @@ def make_request(request_id, **overrides):
 
 
 @contextmanager
-def mocked_eviction_internals(manager):
-    """Run the real ``on_generation_step_end`` transaction around a mocked round executor."""
-    with mock.patch.object(manager, "_execute_eviction_round") as execute:
-        yield SimpleNamespace(execute=execute)
+def mocked_eviction_gpu(manager):
+    """Exercise scheduling, publication and resize without running CUDA."""
+    with (
+        mock.patch.object(torch.cuda, "current_stream"),
+        mock.patch.multiple(
+            manager,
+            _device=None,
+            _compaction_done_event=mock.Mock(),
+            _compaction_params=(),
+            _score_requests=mock.Mock(),
+            _select_tokens=mock.Mock(),
+            create=True,
+        ),
+        mock.patch.object(manager, "_stage_metadata") as stage,
+    ):
+        yield stage
 
 
 def torch_tri_score_oracle(
@@ -452,6 +438,7 @@ def make_cute_buffers(
     protected_tail_capacity=0,
     layer_pool_ids=None,
     normalize_scores=True,
+    target=None,
 ):
     """Build a bare manager with a real score pipeline over test pools."""
     from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import build_kv_layout
@@ -465,30 +452,30 @@ def make_cute_buffers(
         decode_width = seq_len
     if layer_pool_ids is None:
         layer_pool_ids = [0] * num_layers
-    target = make_fake_v2()
-    target.max_batch_size = max_requests
-    target.max_seq_len = seq_len
-    target.num_pools = max(layer_pool_ids) + 1
-    target._generation_kv_capacity_headroom = protected_tail_capacity
-    target.tokens_per_block = target._ledger_tokens_per_block = int(layer_pools[0].shape[3])
-    target.max_blocks_per_seq = target._get_max_blocks_per_seq(seq_len)
-    target.mapping = SimpleNamespace(tp_size=1, tp_rank=0, tp_group_shares_requests=True)
-    target._stream = torch.cuda.current_stream(layer_pools[0].device)
-    target.pp_layers = list(range(num_layers))
-    target.layer_offsets = list(range(num_layers))
-    target.layer_to_pool_mapping_dict = dict(enumerate(layer_pool_ids))
-    target.get_buffers = lambda layer, kv_layout: layer_pools[layer]
+    if target is None:
+        target = make_fake_v2()
+        target.max_batch_size = max_requests
+        target.max_seq_len = seq_len
+        target.num_pools = max(layer_pool_ids) + 1
+        target._generation_kv_capacity_headroom = protected_tail_capacity
+        target.tokens_per_block = target._ledger_tokens_per_block = int(layer_pools[0].shape[3])
+        target.max_blocks_per_seq = target._get_max_blocks_per_seq(seq_len)
+        target.mapping = SimpleNamespace(tp_size=1, tp_rank=0, tp_group_shares_requests=True)
+        target._stream = torch.cuda.current_stream(layer_pools[0].device)
+        target.pp_layers = list(range(num_layers))
+        target.layer_offsets = list(range(num_layers))
+        target.layer_to_pool_mapping_dict = dict(enumerate(layer_pool_ids))
+        target.get_buffers = lambda layer, kv_layout: layer_pools[layer]
     manager = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
     manager.kv_cache_manager = target
     manager.draft_kv_cache_manager = None
-    manager._draft_protected_tail_capacity = 0
     manager.eviction_mode = eviction_mode
     manager.normalize_scores = normalize_scores
     manager._request_capacity = max_requests
     manager._selection_width_capacity = decode_width
     manager._phase_omega = omega
+    manager.beta = 1
     manager.budget = keep_count
-    manager._protected_tail_capacity = protected_tail_capacity
     manager._freq_scale_sq = freq_scale_sq
     manager._score_q_real = q_real
     manager._score_q_imag = q_imag
@@ -497,11 +484,10 @@ def make_cute_buffers(
     manager._num_layers = num_layers
     manager._num_q_heads = num_q_heads
     manager._num_kv_heads = int(layer_pools[0].shape[2])
-    manager._shared_score_mapping = None
     manager._device = layer_pools[0].device
     manager._allocate_phase_buffers(int(q_real.shape[2]))
     manager._allocate_selection_buffers(tp_size=1)
-    manager._bind_compaction(layout, manager._kept_ordinal_rows)
+    manager._allocate_compaction(layout, manager._kept_ordinal_rows)
     manager._build_score_runtime(
         layout, score_token_capacity=seq_len, resident_requests=max_requests
     )

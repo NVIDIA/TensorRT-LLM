@@ -6286,11 +6286,6 @@ class KVCacheManagerV2(BaseResourceManager):
         """
         return 0
 
-    @property
-    def generation_capacity_headroom(self) -> int:
-        """Maximum slots reserved beyond history, including an in-flight generation step."""
-        return self._generation_kv_capacity_headroom
-
     def _get_max_blocks_per_seq(self, max_seq_len: int) -> int:
         """Return the page-table width for requests of up to ``max_seq_len`` tokens.
 
@@ -13319,23 +13314,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 self._stream.cuda_stream,
             )
 
-    @cached_property
-    def _snapshot_copy_indices(self) -> torch.Tensor:
-        """The native copy reads this immutable index vector asynchronously."""
-        return torch.arange(
-            self.max_batch_size, dtype=torch.int32, device="cpu", pin_memory=prefer_pinned()
-        )
-
-    def allocate_block_offsets_snapshot(self, capacity: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Allocate caller-owned staging and output for a stable snapshot of the full page table."""
-        shape = (self.num_pools, capacity, 2, self.max_blocks_per_seq)
-        host = torch.empty(shape, dtype=torch.int32, device="cpu", pin_memory=prefer_pinned())
-        if not self.uses_device_page_table:
-            _check_page_table_is_gpu_addressable(
-                host_rows=host, copy_idx=self._snapshot_copy_indices
-            )
-        return host, torch.empty_like(host, device=self._stream.device)
-
     def materialize_block_offsets_snapshot(
         self,
         dst_tensor: torch.Tensor,
@@ -13346,37 +13324,30 @@ class KVCacheManagerV2(BaseResourceManager):
     ) -> None:
         """Materialize a stable snapshot for an asynchronous consumer.
 
-        Use the pair from ``allocate_block_offsets_snapshot`` for native copies.
-        Reuse staging only after the preceding asynchronous read has finished.
+        A caller that reuses ``host_staging`` must order that reuse after the
+        prior asynchronous consumer has finished reading it.
         """
-        materializer = self._page_table_materializer
-        if materializer.uses_device_staging and not materializer.uses_device_expansion:
+        if not self._page_table_materializer.uses_device_expansion:
             raise RuntimeError(
                 "Block-offset snapshot materialization requires device expansion metadata"
             )
         num_blocks = dst_tensor.shape[-1]
-        if materializer.uses_device_expansion:
-            host_staging = materializer._prepare_host_rows(
-                len(request_ids), num_blocks=num_blocks, out=host_staging
-            )
-        elif host_staging is None or len(request_ids) > self.max_batch_size:
-            raise ValueError(
-                "Native snapshots require pinned staging and at most max_batch_size rows"
-            )
-        self.index_mapper.gather_k_block_offsets(
-            self.host_kv_cache_block_offsets, host_staging, request_ids, num_blocks
+        host_rows = self._page_table_materializer._prepare_host_rows(
+            len(request_ids),
+            num_blocks=num_blocks,
+            out=host_staging,
         )
-        if materializer.uses_device_expansion:
-            materializer.copy_gathered_rows_to(dst_tensor, host_staging, stream=stream)
-        else:
-            copy_batch_block_offsets_to_device(
-                host_staging,
-                dst_tensor,
-                self._snapshot_copy_indices[: len(request_ids)],
-                self.index_scales,
-                self.kv_offset,
-                (self._stream if stream is None else stream).cuda_stream,
-            )
+        self.index_mapper.gather_k_block_offsets(
+            self.host_kv_cache_block_offsets,
+            host_rows,
+            request_ids,
+            num_blocks,
+        )
+        self._page_table_materializer.copy_gathered_rows_to(
+            dst_tensor,
+            host_rows,
+            stream=stream,
+        )
 
     def _block_offsets_unchanged(
         self, dst_tensor: torch.Tensor, copy_idx: torch.Tensor, num_contexts: int

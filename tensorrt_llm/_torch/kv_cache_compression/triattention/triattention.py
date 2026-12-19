@@ -106,6 +106,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             * _SELECTION_WIDTH_ALIGNMENT
         )
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
+        self._request_capacity = kv_cache_manager.max_batch_size
         self._initialize_eviction_state()
 
     def _resolve_attention_layers(self) -> Tuple[List[int], List[int], Optional[int]]:
@@ -293,8 +294,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             )
         return decode_width > self.budget
 
-    def _select_tokens(self, request_count: int, score_workspace: torch.Tensor | None) -> None:
-        self._score_requests(request_count, score_workspace)
+    def _select_tokens(self, request_count: int) -> None:
         if self._shared_score_mapping is not None:
             scores = self._selection_scores_rows
             gathered = allgather(scores[:request_count], self._shared_score_mapping, dim=0)
@@ -409,7 +409,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._num_kv_heads = int(num_kv_heads)
         self._allocate_phase_buffers(num_freqs)
         self._allocate_selection_buffers(tp_size=tp_size)
-        self._bind_compaction(layout, self._kept_ordinal_rows)
+        self._allocate_compaction(layout, self._kept_ordinal_rows)
         self._build_score_runtime(layout, score_token_capacity=self._selection_width_capacity + 128)
         self._warmup_eviction()
 
