@@ -71,7 +71,7 @@ from tensorrt_llm.llmapi.async_llm import AsyncLLM
 from tensorrt_llm.llmapi.disagg_utils import (DisaggClusterConfig,
                                               MetadataServerConfig, ServerRole)
 from tensorrt_llm.llmapi.llm import LLM, PreprocessedInputs, RequestOutput
-from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 from tensorrt_llm.llmapi.thinking_budget import \
     add_thinking_budget_logits_processor
 from tensorrt_llm.logger import logger
@@ -149,6 +149,8 @@ from tensorrt_llm.serve.openai_protocol import (
     ensure_request_chat_template_allowed, to_llm_conversation_params,
     to_llm_disaggregated_params)
 from tensorrt_llm.serve.openai_video_routes import _VideoRoutesMixin
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import \
+    ToolParserFactory
 from tensorrt_llm.serve.perf_metrics import (PerfMetricsJsonlWriter,
                                              _input_processing_context,
                                              build_request_metrics_record)
@@ -192,11 +194,11 @@ from tensorrt_llm.serve.responses_web_search import web_search_rejection_reason
 from tensorrt_llm.serve.rl_control_auth import validate_rl_control_request
 from tensorrt_llm.serve.runtime_control_auth import (
     RuntimeControlReplayCache, validate_runtime_control_request)
-from tensorrt_llm.serve.serving_extensions import (get_serving_extension,
-                                                   load_builtin_extensions)
+from tensorrt_llm.serve.serving_extensions import (
+    get_serving_extension, load_builtin_extensions,
+    resolve_structured_output_format, validate_tools_for)
 from tensorrt_llm.serve.tokenization_owners import (TokenizationOwners,
                                                     start_tokenization_owners)
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 from tensorrt_llm.serve.visual_gen_metrics import (
     build_visual_gen_server_timings, build_visual_gen_timing_headers)
 from tensorrt_llm.serve.visual_gen_utils import (check_path_response_policy,
@@ -344,6 +346,8 @@ def _configure_parser_special_token_decoding(
         sampling_params.skip_special_tokens = False
         needs_compact_special_tokens = ReasoningParserFactory.compacts_special_tokens(
             reasoning_parser_name)
+        if ReasoningParserFactory.omits_chat_eos(reasoning_parser_name):
+            sampling_params._omit_chat_eos = True
 
     if tool_parser_name and has_tools:
         tool_parser_cls = ToolParserFactory.parsers.get(
@@ -351,8 +355,8 @@ def _configure_parser_special_token_decoding(
         if tool_parser_cls and getattr(tool_parser_cls,
                                        'needs_raw_special_tokens', False):
             sampling_params.skip_special_tokens = False
-            needs_compact_special_tokens |= tool_parser_name.lower(
-            ) == "kimi_k3"
+            needs_compact_special_tokens |= bool(
+                getattr(tool_parser_cls, "needs_compact_special_tokens", False))
 
     if needs_compact_special_tokens:
         # K3 XTML places ordinary-text tag names directly between special
@@ -2951,11 +2955,17 @@ class OpenAIServer(_VideoRoutesMixin):
             vocab_size = getattr(self.tokenizer.tokenizer,
                                  "vocab_size", None) or getattr(
                                      self.tokenizer, "vocab_size", None)
+            reasoning_parser = render_resources.reasoning_parser
+            validate_tools_for(reasoning_parser, request.tools)
+            structured_output_format = resolve_structured_output_format(
+                use_harmony=render_resources.use_harmony,
+                extension=extension,
+                reasoning_parser=reasoning_parser)
             sampling_params = request.to_sampling_params(
                 vocab_size=self._logit_bias_vocab_size(),
                 gather_generation_logits=self.generator.args.
                 gather_generation_logits,
-                reasoning_parser=self.generator.args.reasoning_parser,
+                structured_output_format=structured_output_format,
                 backend=self.generator.args.backend,
                 sampled_token_logprobs_only=self._one_model_spec_dec_enabled())
             if required_tool_grammar:
@@ -3422,7 +3432,8 @@ class OpenAIServer(_VideoRoutesMixin):
                         resolved_guided = (
                             _response_format_to_guided_decoding_params(
                                 request.response_format,
-                                reasoning_parser=postproc_args.reasoning_parser,
+                                structured_output_format=
+                                structured_output_format,
                                 chat_template_kwargs=postproc_args.
                                 chat_template_kwargs,
                             ))
@@ -4366,7 +4377,10 @@ class OpenAIServer(_VideoRoutesMixin):
 
             sampling_params = request.to_sampling_params(
                 vocab_size=self._logit_bias_vocab_size(),
-                reasoning_parser="gpt_oss")
+                structured_output_format=resolve_structured_output_format(
+                    use_harmony=True,
+                    extension=get_serving_extension("gpt_oss"),
+                    reasoning_parser=None))
             if sampling_params.thinking_token_budget is not None:
                 raise ValueError(
                     "thinking_token_budget is not supported by the Harmony "

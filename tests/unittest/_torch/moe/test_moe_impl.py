@@ -3078,13 +3078,10 @@ def _class_named(legacy_backend: str) -> type:
 # =====================================================================
 # TRTLLM-Gen SiTu backend contract
 # =====================================================================
-# SiTu rides the generic SwiGLU geometry, so the host-side wiring is easy to
-# get wrong in ways no shape check catches: it reaches the cubin through the
-# same ``gemm1_alpha`` / ``gemm1_beta`` slots SwiGLU's constants use, and only
-# the activation kind separates them. Kernel-level coverage -- tactic
-# availability, launch evidence and SiTu-vs-SwiGLU numerics -- lives in
-# test_kimi_k3_situ_moe.py (and moe/kernels/serial/test_moe.py for the runner). These
-# are the contracts that hold without running a cubin.
+# SiTU and SwiGLU share the gemm1_alpha and gemm1_beta slots.
+# These host tests check the activation type that distinguishes them.
+# kernels/serial/test_moe.py checks tactic availability.
+# models/kimi_k3/test_kimi_k3_situ_moe.py checks kernel launches and numerical results.
 
 _situ_supported = pytest.mark.skipif(
     not is_sm_100f(),
