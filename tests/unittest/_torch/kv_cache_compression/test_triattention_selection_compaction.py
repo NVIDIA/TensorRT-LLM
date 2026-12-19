@@ -506,9 +506,8 @@ def test_union_two_rounds_preserve_bytes_tail_and_v2_page_reuse():
         mlr_coef[..., 0] = 1
         freq_scale_sq = torch.zeros(num_freqs, dtype=torch.float32, device=device)
         freq_scale_sq[0] = 1
-        # Model two in-flight positions beyond the confirmed history.
-        manager.num_extra_kv_tokens = protected_tail
-        manager._generation_kv_capacity_headroom = protected_tail + 1
+        # Only the evicted request has a pending generation reservation.
+        manager._generation_kv_capacity_headroom = protected_tail
         tri = _make_cute_buffers(
             eviction_mode="union",
             layer_pools=[pool],
@@ -528,7 +527,9 @@ def test_union_two_rounds_preserve_bytes_tail_and_v2_page_reuse():
 
         def evict_once() -> tuple[torch.Tensor, torch.Tensor]:
             before = snapshot(seq_len + protected_tail)
-            tri.evict([_make_request(request_id, py_prompt_len=prompt_len)])
+            tri.evict(
+                [_make_request(request_id, py_prompt_len=prompt_len)], reserved_ids={request_id}
+            )
             selected = tri._kept_ordinal_rows[0].clone().to(torch.long)
             torch.cuda.synchronize(device)
             after = snapshot(compacted_capacity)
