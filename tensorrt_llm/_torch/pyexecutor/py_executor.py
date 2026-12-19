@@ -1106,6 +1106,8 @@ class PyExecutor:
     _benchmark_gate_rearm_pending = False
     # Whether the KV cache manager is a KVCacheManagerV2; set at construction.
     _is_kv_manager_v2 = False
+    # The draft pool the V2 scheduler grows with the target; set at construction.
+    _v2_draft_kv_cache_manager = None
     # Device memory in use as read for the last measured record, or at startup
     # before the first one. Zero-duration records (idle heartbeats, queue
     # snapshots) report it instead of querying CUDA, which can be unavailable
@@ -1642,6 +1644,10 @@ class PyExecutor:
         self.enable_joint_kv_cache_reuse = (
             self._is_kv_manager_v2
             and self.kv_cache_manager.enable_joint_kv_cache_reuse)
+        # The V2 scheduler grows the draft pool together with the target when it
+        # admits a request, paired or not, so undoing that growth covers both.
+        self._v2_draft_kv_cache_manager = (self.draft_kv_cache_manager
+                                           if self._is_kv_manager_v2 else None)
         # V2 owns KV allocation, suspend, resume, and context finalization.
         # The executor skips the V1 terminate/pause paths and finalizes V2
         # context resources before transfer or response handling can terminate
@@ -7433,8 +7439,8 @@ class PyExecutor:
         if not self._is_kv_manager_v2:
             return
         managers = [self.kv_cache_manager]
-        if self.enable_joint_kv_cache_reuse:
-            managers.append(self.draft_kv_cache_manager)
+        if self._v2_draft_kv_cache_manager is not None:
+            managers.append(self._v2_draft_kv_cache_manager)
         for req in scheduled_batch.generation_requests:
             # The empty-batch padding dummy joins after scheduling, so its
             # capacity was never grown; reverting would shrink it.
@@ -7470,8 +7476,8 @@ class PyExecutor:
         if not self._is_kv_manager_v2:
             return
         managers = [self.kv_cache_manager]
-        if self.enable_joint_kv_cache_reuse:
-            managers.append(self.draft_kv_cache_manager)
+        if self._v2_draft_kv_cache_manager is not None:
+            managers.append(self._v2_draft_kv_cache_manager)
         for req in context_requests:
             for manager in managers:
                 manager.revert_unexecuted_context_chunk(req)
@@ -7555,10 +7561,10 @@ class PyExecutor:
         """Revert V2 context KV growth for requests deferred after scheduling."""
         for req in dropped_context_requests:
             if not self.kv_cache_manager.revert_allocate_context(req):
-                # The cache was dropped and the shared cursor rewound, so drop
-                # the paired draft pool too or it describes abandoned progress.
-                if self.enable_joint_kv_cache_reuse:
-                    self.draft_kv_cache_manager.free_resources(req)
+                # The cache was dropped and the cursor rewound, so drop the
+                # draft pool too or it describes abandoned progress.
+                if self._v2_draft_kv_cache_manager is not None:
+                    self._v2_draft_kv_cache_manager.free_resources(req)
 
     @nvtx_range("_prefetch_for_context_requests")
     def _prefetch_for_context_requests(self) -> None:
@@ -8240,9 +8246,11 @@ class PyExecutor:
                     charge_budget=False)
                 continue
             self.kv_cache_manager.drop_context_allocation(req)
-            if getattr(self, "enable_joint_kv_cache_reuse", False):
-                # The paired draft pool holds this request's allocation too.
-                self.draft_kv_cache_manager.free_resources(req)
+            draft_kv_cache_manager = getattr(self, "_v2_draft_kv_cache_manager",
+                                             None)
+            if draft_kv_cache_manager is not None:
+                # The draft pool holds this request's allocation too.
+                draft_kv_cache_manager.free_resources(req)
             spec_manager = self.resource_manager.get_resource_manager(
                 ResourceManagerType.SPEC_RESOURCE_MANAGER)
             if spec_manager is not None:

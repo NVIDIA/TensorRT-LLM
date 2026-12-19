@@ -8731,8 +8731,9 @@ class KVCacheManagerV2(BaseResourceManager):
         return True
 
     def try_allocate_draft_context(self, req: LlmRequest, num_tokens: int) -> bool:
-        """Resize a draft context cache during admission. Joint reuse shares one
-        cursor; the draft manager owns only its radix tree and capacity.
+        """Resize a draft context cache during admission, joint or unpaired.
+        Joint reuse shares one cursor; the draft manager owns only its radix tree
+        and capacity. An unpaired mirror must already exist (``admit_mirror``).
         """
         assert self.is_draft
         kv_cache = self.kv_cache_map.get(req.py_request_id)
@@ -10448,10 +10449,10 @@ class KVCacheManagerV2(BaseResourceManager):
         """Draft-pool occupancy, for the resize-failure messages below.
 
         The draft manager mirrors the target's tokens but is sized from its own
-        byte budget, and the capacity scheduler admits on the TARGET pool alone
-        (`scheduler_v2` touches `draft_kv_cache_manager` only to suspend/free). A
-        draft pool smaller in tokens than the target cannot backpressure -- it can
-        only raise (see _mirror_resize_error), and the raise kills every rank.
+        byte budget. The V2 scheduler grows both pools when it admits a request,
+        so a shortage there defers the request; a resize that still fails here,
+        for a request whose growth the scheduler did not make, can only raise
+        (see _mirror_resize_error), and the raise kills every rank.
 
         The first question is always how big the draft pool was and how full, so the
         message answers it rather than leaving post-hoc arithmetic over the split log.
@@ -10476,10 +10477,13 @@ class KVCacheManagerV2(BaseResourceManager):
     def _prepare_draft_resources(self, scheduled_batch: ScheduledRequests):
         """Create/resize KV caches in the draft V2 manager for scheduled requests.
 
-        The main V2 scheduler manages capacity in the primary KV cache
-        manager. The draft manager mirrors scheduled requests so that its
-        IndexMapper contains the correct request IDs. With block reuse, the
-        scheduler pre-creates context caches to coordinate the reusable prefix.
+        The V2 scheduler already grew the draft caches of the requests it
+        admitted (``try_allocate_draft_context`` / ``try_allocate_generation``),
+        so for those the context resize below asks for the capacity they already
+        have and the generation step is skipped. The draft manager mirrors scheduled
+        requests so that its IndexMapper contains the correct request IDs. With
+        block reuse, the scheduler pre-creates context caches to coordinate the
+        reusable prefix.
         """
         # Draft mirrors follow target progress when sizing the cache.
         use_draft_view = False

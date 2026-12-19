@@ -3125,14 +3125,22 @@ class KVCacheV2Scheduler(RequestScheduler):
         return True
 
     def _try_allocate_context(self, req: LlmRequest, num_tokens: int) -> bool:
-        """Admit one context chunk in both target and draft KV pools."""
+        """Admit one context chunk in both target and draft KV pools.
+
+        An unpaired draft mirror (admitted by ``_prepare_context_pair``) grows
+        here as well. It holds its request's whole context even where the
+        target shares a cached prefix, so it can run out of pages while the
+        target still has room; growing it during admission makes that an
+        allocation failure the caller rolls back and retries, which the draft
+        manager's ``prepare_resources`` could only raise.
+        """
         if not self.kv_cache_manager.resize_context(req, num_tokens):
             self._short_manager = self.kv_cache_manager
             if self.enable_joint_kv_cache_reuse:
                 self._suspend_request(req)
             return False
 
-        draft_manager = self._joint_draft_manager
+        draft_manager = self.draft_kv_cache_manager
         if draft_manager is None or draft_manager.try_allocate_draft_context(req, num_tokens):
             return True
         self._short_manager = draft_manager
@@ -3554,9 +3562,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         a plain allocation failure, letting the caller run the same evict /
         recompute-pause / self-suspend ladder it uses for target-pool pressure.
 
-        An unpaired draft pool sizes itself in ``prepare_resources`` rather than
-        here, but its mirror still has to be admitted under this rollback: see
-        ``_admit_unpaired_draft``.
+        An unpaired draft mirror is admitted first (``_admit_unpaired_draft``)
+        and then grows here like a joint pool; the draft manager's
+        ``prepare_resources`` skips a step the scheduler already grew.
         """
         try:
             if not self.kv_cache_manager.try_allocate_generation(req):
@@ -3567,14 +3575,13 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._lost_kv_error = error
             return False
 
-        draft_manager = self._joint_draft_manager
+        draft_manager = self.draft_kv_cache_manager
         if draft_manager is None:
-            if self._admit_unpaired_draft(req):
-                return True
-        elif draft_manager.try_allocate_generation(req):
+            return True
+        if self._admit_unpaired_draft(req) and draft_manager.try_allocate_generation(req):
             return True
 
-        self._short_manager = self.draft_kv_cache_manager
+        self._short_manager = draft_manager
         self.kv_cache_manager.revert_allocate_generation(req)
         return False
 

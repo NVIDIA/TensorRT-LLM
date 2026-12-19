@@ -2312,8 +2312,8 @@ class TestUnpairedDraftAdmission:
 
         assert ids(out.generation_requests) == [0]
         draft_mgr.admit_mirror.assert_called_once_with(req)
-        # An unpaired pool still sizes itself in prepare_resources, not here.
-        draft_mgr.try_allocate_generation.assert_not_called()
+        # The admitted mirror grows here, where a shortage can still roll back.
+        draft_mgr.try_allocate_generation.assert_called_once_with(req)
 
     def test_a_refused_unpaired_admission_rolls_the_target_back(self):
         """The refusal has to look like any other KV shortage, not like a crash."""
@@ -2402,6 +2402,48 @@ class TestUnpairedDraftAdmission:
         assert ids(out.context_requests) == []
         mgr.suspend_request.assert_not_called()
         mgr.free_resources.assert_called_once_with(req)
+
+    def test_an_unpaired_draft_shortage_on_a_generation_step_rolls_the_target_back(self):
+        """An unpaired mirror holds its request's whole context even where the
+        target shares the prefix, so it can run out first. The shortage has to
+        reach the scheduler's rollback, not the draft manager's
+        prepare_resources, which could only raise."""
+        mgr = make_kv_cache_manager()
+        draft_mgr = make_kv_cache_manager(try_allocate_generation_fn=lambda req: False)
+        sched = make_scheduler(mgr, max_num_tokens=100, draft_kv_cache_manager=draft_mgr)
+        req = make_gen_request(0)
+
+        out = sched.schedule_request([req], set())
+
+        assert ids(out.generation_requests) == []
+        draft_mgr.admit_mirror.assert_called_once_with(req)
+        mgr.revert_allocate_generation.assert_called_once_with(req)
+
+    def test_context_admission_grows_an_unpaired_draft_mirror(self):
+        mgr = make_kv_cache_manager()
+        draft_mgr = make_kv_cache_manager()
+        sched = make_scheduler(mgr, max_num_tokens=1000, draft_kv_cache_manager=draft_mgr)
+        req = make_ctx_request(0, context_remaining_length=100)
+
+        out = sched.schedule_request([req], set())
+
+        assert ids(out.context_requests) == [0]
+        draft_mgr.try_allocate_draft_context.assert_called_once_with(req, 100)
+
+    def test_an_unpaired_draft_shortage_on_a_context_chunk_defers_it(self):
+        mgr = make_kv_cache_manager()
+        draft_mgr = make_kv_cache_manager()
+        draft_mgr.try_allocate_draft_context.side_effect = lambda req, n: False
+        sched = make_scheduler(mgr, max_num_tokens=1000, draft_kv_cache_manager=draft_mgr)
+        req = make_ctx_request(0, context_remaining_length=100)
+
+        out = sched.schedule_request([req], set())
+
+        assert ids(out.context_requests) == []
+        mgr.revert_allocate_context.assert_called_once_with(req)
+        mgr.suspend_request.assert_called_once_with(req)
+        draft_mgr.suspend_request.assert_called_once_with(req)
+        assert sched._short_manager is draft_mgr
 
     def test_a_joint_draft_pool_is_left_to_its_own_admission(self):
         """Pairing already resumes the draft cache inside its own calls; going

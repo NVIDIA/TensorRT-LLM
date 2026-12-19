@@ -6299,16 +6299,19 @@ def test_pad_empty_batch_dummy_is_excluded_from_gen_alloc_revert():
     assert reverted == [real_gen_request]
 
 
-def test_revert_gen_alloc_gives_back_both_pools_under_joint_reuse() -> None:
-    # The V2 scheduler grows both pools together, so a skipped batch hands both
-    # back. Attention DP keeps one unified pool and never reaches this pairing.
+@pytest.mark.parametrize("joint_reuse", [True, False])
+def test_revert_gen_alloc_gives_back_both_pools(joint_reuse: bool) -> None:
+    # The V2 scheduler grows both pools together, paired or not, so a skipped
+    # batch hands both back. Attention DP keeps one unified pool and never
+    # reaches this pairing.
     stub = object.__new__(PyExecutor)
     stub.kv_connector_manager = None
     stub.dense_dwdp_manager = None
     stub._is_kv_manager_v2 = True
     stub.kv_cache_manager = Mock()
     stub.draft_kv_cache_manager = Mock()
-    stub.enable_joint_kv_cache_reuse = True
+    stub._v2_draft_kv_cache_manager = stub.draft_kv_cache_manager
+    stub.enable_joint_kv_cache_reuse = joint_reuse
     gen_request = _make_adp_request(_STATE_GENERATION_IN_PROGRESS, request_id=9)
     scheduled_batch = ScheduledRequests()
     scheduled_batch.generation_requests.append(gen_request)
@@ -6320,6 +6323,28 @@ def test_revert_gen_alloc_gives_back_both_pools_under_joint_reuse() -> None:
 
     stub.kv_cache_manager.revert_allocate_generation.assert_called_once_with(gen_request)
     stub.draft_kv_cache_manager.revert_allocate_generation.assert_called_once_with(gen_request)
+
+
+@pytest.mark.parametrize("target_kept_cache", [True, False])
+def test_revert_ctx_alloc_drops_an_unpaired_draft_mirror_with_the_target(
+    target_kept_cache: bool,
+) -> None:
+    # A target that dropped its cache rewound the request's progress; the draft
+    # mirror the scheduler grew for that progress goes with it, paired or not.
+    stub = object.__new__(PyExecutor)
+    stub.kv_cache_manager = Mock()
+    stub.kv_cache_manager.revert_allocate_context.return_value = target_kept_cache
+    stub._v2_draft_kv_cache_manager = Mock()
+    stub.enable_joint_kv_cache_reuse = False
+    request = _make_adp_request(LlmRequestState.CONTEXT_INIT, request_id=5)
+
+    PyExecutor._revert_ctx_alloc(stub, [request])
+
+    stub.kv_cache_manager.revert_allocate_context.assert_called_once_with(request)
+    if target_kept_cache:
+        stub._v2_draft_kv_cache_manager.free_resources.assert_not_called()
+    else:
+        stub._v2_draft_kv_cache_manager.free_resources.assert_called_once_with(request)
 
 
 @pytest.mark.parametrize("capacity_only", [False, True])

@@ -3667,9 +3667,8 @@ class KvCacheCreator:
 
         Every consumer of draft KV bytes must go through here. If the budget split
         and the allocation read different dtypes, the split charges fp8 bytes for a
-        bf16 pool and the draft manager gets HALF the target's tokens. The capacity
-        scheduler admits on the target pool alone, so past ~50% target utilization it
-        raises "Draft KV cache context resize failed", fatal to every rank.
+        bf16 pool and the draft manager gets HALF the target's tokens, and the draft
+        pool, not the target, then caps how many requests the scheduler admits.
         """
         effective_draft_config = self._get_effective_draft_config()
         # Narrower than is_external_drafter(), matching
