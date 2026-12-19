@@ -61,6 +61,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     SsmLayerConfig,
 )
 
+from ._kda_kernels import KDA_MTP_REPLAY_HISTORY_SIZE
 from .kimi_k3_mamba_metadata import KDAVerifyMode
 from .replay_region import REPLAY_STATE_REGION, KDAReplayRegion, ReplayLayout
 
@@ -1069,7 +1070,6 @@ class KDAReplayState:
 # window followed by the step's candidates: normalized K and the delta-rule
 # update U in BF16, the cumulative per-channel decay G in FP32.
 _KDA_MTP_HISTORY_ROLES = ("kda_mtp_k", "kda_mtp_u", "kda_mtp_g")
-KDA_MTP_REPLAY_HISTORY_SIZE = 16
 
 
 def _kda_mtp_replay_layout(

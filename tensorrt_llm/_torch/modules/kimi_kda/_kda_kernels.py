@@ -5,14 +5,20 @@
 from __future__ import annotations
 
 import importlib
+import math
+import os
 from types import ModuleType
-from typing import Optional, Tuple
+from typing import Any, Callable, Optional, Tuple, cast
 
 import torch
 import triton
 import triton.language as tl
 
+from ..mamba.causal_conv1d import causal_conv1d_fn
+from ..mamba.causal_conv1d_triton import causal_conv1d_update as causal_conv1d_update_triton
 from . import _kda_decode
+
+KDA_MTP_REPLAY_HISTORY_SIZE = 16
 
 try:
     from tensorrt_llm._utils import get_sm_version as _tllm_get_sm_version
@@ -581,12 +587,66 @@ def kda_mtp_replay_num_spec(
 
 
 # ---------------------------------------------------------------------------
+# Lazy-cached FLA and CuTe DSL MTP replay module loaders (zero per-forward imports).
+# ---------------------------------------------------------------------------
+
+
+_FLA_KDA_MOD: Optional[ModuleType] = None
+_FLA_KDA_RECURRENT_MOD: Optional[ModuleType] = None
+_MTP_REPLAY_MOD: Optional[ModuleType] = None
+
+
+def _get_fla_kda_mod() -> ModuleType:
+    """Import and cache the ``fla.ops.kda`` module on first use."""
+    global _FLA_KDA_MOD
+    if _FLA_KDA_MOD is None:
+        _FLA_KDA_MOD = importlib.import_module("fla.ops.kda")
+    return _FLA_KDA_MOD
+
+
+def _get_fla_chunk_kda() -> Callable[..., tuple[torch.Tensor, Optional[torch.Tensor]]]:
+    """Return ``fla.ops.kda.chunk_kda`` from the cached module."""
+    return _get_fla_kda_mod().chunk_kda
+
+
+def _get_fla_recurrent_kda() -> Callable[..., tuple[torch.Tensor, torch.Tensor]]:
+    """Return ``fla.ops.kda.fused_recurrent_kda`` from the cached module."""
+    # FLA's input_guard annotation also includes its one-argument decorator factory.
+    return cast(
+        Callable[..., tuple[torch.Tensor, torch.Tensor]],
+        _get_fla_kda_mod().fused_recurrent_kda,
+    )
+
+
+def _get_fla_recurrent_kda_fwd() -> Callable[..., tuple[torch.Tensor, Optional[torch.Tensor]]]:
+    """Return ``fla.ops.kda.fused_recurrent.fused_recurrent_kda_fwd`` from the cached module."""
+    global _FLA_KDA_RECURRENT_MOD
+    if _FLA_KDA_RECURRENT_MOD is None:
+        _FLA_KDA_RECURRENT_MOD = importlib.import_module("fla.ops.kda.fused_recurrent")
+    return _FLA_KDA_RECURRENT_MOD.fused_recurrent_kda_fwd
+
+
+def _load_mtp_replay_fn() -> Callable[..., None]:
+    """Return the CuTe DSL ``kda_mtp_replay`` entry point from the cached module."""
+    global _MTP_REPLAY_MOD
+    if _MTP_REPLAY_MOD is None:
+        _MTP_REPLAY_MOD = importlib.import_module(
+            "tensorrt_llm._torch.custom_ops.cute_dsl_kimi_k3_kda_mtp_replay"
+        )
+    return _MTP_REPLAY_MOD.kda_mtp_replay
+
+
+# ---------------------------------------------------------------------------
 # Dispatch API used by the KimiKDALinearAttention module.
 # ---------------------------------------------------------------------------
 
 
 class KDAKernelDispatch:
     """Kernel dispatch state for one ``KimiKDALinearAttention`` instance.
+
+    Owns optimized-to-FLA kernel routing for prefill, single-token decode,
+    multi-token verification, and MTP replay so ``KimiKDALinearAttention`` does
+    not import ``fla.ops.kda`` or ``custom_ops.cute_dsl_*`` directly.
 
     Attributes
     ----------
@@ -595,15 +655,9 @@ class KDAKernelDispatch:
     decode_kernel_path : str
         Selected decode path: ``"optimized"`` or ``"fla"``.
     verify_kernel_path : str
-        Selected multi-token verify path: ``"optimized"`` (fused
-        ``trtllm::kda_mtp_decode`` replay kernel) or ``"fla"`` (sequential
-        per-step ``fused_recurrent_kda`` with intermediate-buffer state
-        promotion).
-    Notes
-    -----
-    Prefill, decode, and verify dispatch are decided independently. All
-    require a supported GPU; the in-tree CuTe DSL ops additionally require
-    their modules to be importable.
+        Selected multi-token verify path: ``"optimized"`` or ``"fla"``.
+    use_indexed_ssm_pool : bool
+        Resolved from ``TLLM_KDA_ENABLE_INDEXED_STATE_POOL`` (default ``"1"``).
     """
 
     _selection_logged = False
@@ -624,6 +678,8 @@ class KDAKernelDispatch:
         self.verify_kernel_path = "fla"
         if use_optimized_verify and optimized_supported and is_intree_mtp_available():
             self.verify_kernel_path = "optimized"
+        self.prefill_mode: str = "auto"
+        self.use_indexed_ssm_pool = os.environ.get("TLLM_KDA_ENABLE_INDEXED_STATE_POOL", "1") == "1"
         # One line per process so runs record which paths actually executed
         # (the fallback is otherwise silent).
         if not KDAKernelDispatch._selection_logged:
@@ -639,24 +695,95 @@ class KDAKernelDispatch:
                     f"verify={self.verify_kernel_path}"
                 )
 
+    @classmethod
+    def for_layer(
+        cls,
+        *,
+        head_k_dim: int,
+        head_dim: int,
+        conv_kernel: int,
+        gate_lower_bound: Optional[float],
+    ) -> KDAKernelDispatch:
+        """Build a dispatch instance from one KDA layer's geometry and env switches."""
+        kernel_shape_ok = is_kda_verify_shape_supported(
+            head_k_dim, head_dim, conv_kernel=conv_kernel
+        )
+        opt_prefill_enabled = os.getenv("TLLM_KDA_ENABLE_OPT_PREFILL", "1") == "1"
+        valid_bound = (
+            gate_lower_bound is not None
+            and math.isfinite(gate_lower_bound)
+            and gate_lower_bound < 0
+        )
+        return cls(
+            use_optimized_prefill=opt_prefill_enabled and kernel_shape_ok and valid_bound,
+            use_optimized_decode=kernel_shape_ok,
+            use_optimized_verify=kernel_shape_ok,
+        )
+
+    @property
+    def uses_optimized_prefill(self) -> bool:
+        """Whether prefill uses the in-tree optimized CuTe DSL kernel."""
+        return self.prefill_kernel_path == "optimized"
+
+    @property
+    def uses_optimized_decode(self) -> bool:
+        """Whether single-token decode uses the fused CUDA kernel."""
+        return self.decode_kernel_path == "optimized"
+
+    @property
+    def uses_optimized_verify(self) -> bool:
+        """Whether multi-token verify uses the fused CuTe DSL kernel."""
+        return self.verify_kernel_path == "optimized"
+
+    def conv_prefill(
+        self,
+        *,
+        packed_conv: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_pool: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        state_indices: torch.Tensor,
+        has_initial_states: torch.Tensor,
+        max_seqlen: int,
+        fuse_prefill_conv: bool = True,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run prefill short convolution and update ``conv_pool`` in place."""
+        if self.uses_optimized_prefill and fuse_prefill_conv:
+            _load_prefill_module()
+            return torch.ops.trtllm.kda_prefill_conv(
+                packed_conv,
+                conv_weight,
+                conv_pool,
+                query_start_loc,
+                state_indices,
+                has_initial_states,
+                max_seqlen,
+            )
+        return causal_conv1d_fn(
+            packed_conv,
+            conv_weight,
+            query_start_loc=query_start_loc,
+            cache_indices=state_indices,
+            has_initial_state=has_initial_states,
+            conv_states=conv_pool,
+            activation="silu",
+        )
+
     def mtp_verify(
-        self, *, mxfp8_output: bool = False, **kwargs
+        self, *, mxfp8_output: bool = False, **kwargs: Any
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run the fused KDA multi-token verify kernel.
 
         Thin passthrough to ``trtllm::kda_mtp_decode``, or with
         ``mxfp8_output`` to ``trtllm::kda_mtp_decode_fp8``, which always
         fuses the output norm and returns the E4M3 core and its R128c4
-        scales (see
-        ``custom_ops/cute_dsl_kimi_k3_kda_mtp_ops.py`` for the full
-        argument and state-management contract). Only defined on the
-        optimized path; the FLA fallback is the module's sequential
-        per-step loop with intermediate-buffer promotion.
+        scales. Only defined on the optimized path; the FLA fallback uses
+        ``decode_recurrent`` or ``verify_batched``.
         """
-        if self.verify_kernel_path != "optimized":
+        if not self.uses_optimized_verify:
             raise RuntimeError(
                 "mtp_verify called on non-optimized path; use the module's "
-                "sequential FLA verify fallback instead."
+                "FLA verify fallback instead."
             )
         _load_mtp_module()  # registers both the BF16 and the MXFP8-output ops
         if mxfp8_output:
@@ -664,6 +791,15 @@ class KDAKernelDispatch:
                 raise ValueError("the MXFP8-output KDA MTP op always fuses the output norm")
             return torch.ops.trtllm.kda_mtp_decode_fp8(**kwargs)
         return torch.ops.trtllm.kda_mtp_decode(**kwargs)
+
+    def verify_replay(
+        self,
+        *,
+        history_window: int = KDA_MTP_REPLAY_HISTORY_SIZE,
+        **kwargs: Any,
+    ) -> None:
+        """Run the one-launch Conv4 + KDA MTP replay verify kernel."""
+        _load_mtp_replay_fn()(history_window=history_window, **kwargs)
 
     def can_use_indexed_prefill(
         self,
@@ -676,7 +812,7 @@ class KDAKernelDispatch:
         num_tokens: int,
     ) -> bool:
         """Return whether prefill can update this V-first pool directly."""
-        if self.prefill_kernel_path != "optimized" or num_tokens == 0:
+        if not self.uses_optimized_prefill or num_tokens == 0:
             return False
         if (
             cu_seqlens is None
@@ -757,7 +893,7 @@ class KDAKernelDispatch:
         grids for a kernel that runs concurrently with prefill.
         """
         if state_pool is not None:
-            if self.prefill_kernel_path != "optimized" or initial_state is not None:
+            if not self.uses_optimized_prefill or initial_state is not None:
                 raise ValueError("Indexed prefill requires FlashInfer and no dense initial state")
             if not safe_gate or lower_bound is None:
                 raise ValueError("FlashInfer requires a finite negative gate bound")
@@ -775,7 +911,7 @@ class KDAKernelDispatch:
                 dt_bias.float().contiguous(),
                 scale,
                 lower_bound,
-                getattr(self, "prefill_mode", "auto"),
+                self.prefill_mode,
                 max_seqlen,
                 seq_order,
                 cu_chunks,
@@ -783,9 +919,7 @@ class KDAKernelDispatch:
             )
             return out, None
 
-        from fla.ops.kda import chunk_kda
-
-        return chunk_kda(
+        return _get_fla_chunk_kda()(
             q=q,
             k=k,
             v=v,
@@ -806,16 +940,104 @@ class KDAKernelDispatch:
             cu_seqlens_cpu=cu_seqlens_cpu,
         )
 
-    def decode_kda(self, **kwargs) -> torch.Tensor:
+    def decode_kda(self, **kwargs: Any) -> torch.Tensor:
         """Run the fused KDA single-token decode kernel.
 
-        This is only defined on the optimized path; the FLA fallback runs
-        ``fla.ops.kda.fused_recurrent_kda`` directly and does not use this
-        wrapper (see ``_decode_via_fla`` on the module).
+        Only defined on the optimized path; the FLA fallback uses
+        ``decode_recurrent``.
         """
-        if self.decode_kernel_path != "optimized":
+        if not self.uses_optimized_decode:
             raise RuntimeError(
                 "decode_kda called on non-optimized path; use FLA path via "
                 "the module's fallback handling instead."
             )
         return _kda_decode.run_kda_decode_fusion_cuda(**kwargs)
+
+    def decode_recurrent(
+        self,
+        *,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        initial_state: torch.Tensor,
+        lower_bound: Optional[float],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one FLA recurrent step on post-convolution Q/K/V."""
+        return _get_fla_recurrent_kda()(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            initial_state=initial_state,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            lower_bound=lower_bound,
+            state_v_first=True,
+        )
+
+    def verify_batched(
+        self,
+        *,
+        qkv: torch.Tensor,
+        conv_rows: torch.Tensor,
+        conv_weight: torch.Tensor,
+        intermediate_conv: torch.Tensor,
+        intermediate_ssm: torch.Tensor,
+        batch_rows: torch.Tensor,
+        state_rows: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        num_heads: int,
+        head_dim: int,
+        scale: float,
+        lower_bound: Optional[float],
+    ) -> torch.Tensor:
+        """Run all FLA verify steps in one conv1d and one recurrent launch."""
+        num_tokens = qkv.shape[0] * qkv.shape[1]
+        proj_size = num_heads * head_dim
+        conv_out = causal_conv1d_update_triton(
+            qkv.transpose(1, 2),
+            conv_rows,
+            conv_weight,
+            None,
+            "silu",
+            conv_state_indices=batch_rows,
+            intermediate_conv_window=intermediate_conv,
+            intermediate_state_indices=batch_rows,
+        )
+        q, k, v = fused_kda_post_conv(
+            conv_out.transpose(1, 2).reshape(num_tokens, 3 * proj_size).t(),
+            num_heads=num_heads,
+            head_dim=head_dim,
+        )
+        o, _ = _get_fla_recurrent_kda_fwd()(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            initial_state=intermediate_ssm.view(-1, *intermediate_ssm.shape[2:]),
+            scale=scale,
+            inplace_final_state=True,
+            state_v_first=True,
+            cu_seqlens=cu_seqlens,
+            ssm_state_indices=state_rows,
+            use_gate_in_kernel=True,
+            use_beta_sigmoid_in_kernel=True,
+            lower_bound=lower_bound,
+        )
+        return o

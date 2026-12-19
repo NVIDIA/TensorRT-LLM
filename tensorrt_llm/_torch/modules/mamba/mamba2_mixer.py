@@ -16,16 +16,16 @@
 import functools
 import os
 import weakref
-from typing import Any, Optional
+from typing import Any
 
 import torch
 from einops import rearrange, repeat
-from flashinfer.mamba import selective_state_update as selective_state_update_fi
 from torch import nn
 
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.modules.multi_stream_utils import \
     maybe_execute_in_parallel
+from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -45,11 +45,12 @@ from .fuse_elementwise_ops import (extract_transpose_xbc_prefill,
                                    fused_split_rearrange_after_conv1d)
 from .layernorm_gated import RMSNorm as RMSNormGated
 from .layernorm_gated import fused_gated_rmsnorm_quant_shape_ok
-from .replay_selective_state_update import replay_selective_state_update
+from .selective_state_update import decode_selective_state_update
 from .selective_state_update import \
     selective_state_update as selective_state_update_native
-from .selective_state_update import selective_state_update_mtp_ssm_cache_trtllm
-from .ssd_combined import mamba_chunk_scan_combined
+from .selective_state_update import (selective_state_update_fi,
+                                     verify_selective_state_update)
+from .ssd_combined import mamba_chunk_scan_combined, resolve_flashinfer_ssd_env
 
 
 def _extract_mamba2_extra_attrs(layer_idx: str):
@@ -90,70 +91,6 @@ def mamba2_custom_op_inplace(zxbcdt: torch.Tensor, layer_idx: str,
 
 
 maybe_bcg_mamba2_custom_op_inplace = eager_on_graph(mamba2_custom_op_inplace)
-
-
-@torch.library.custom_op("trtllm::flashinfer_selective_state_update",
-                         mutates_args=("state", "out"),
-                         device_types="cuda")
-def _flashinfer_selective_state_update_op(
-        state: torch.Tensor,
-        x: torch.Tensor,
-        dt: torch.Tensor,
-        A: torch.Tensor,
-        B: torch.Tensor,
-        C: torch.Tensor,
-        D: torch.Tensor,
-        out: torch.Tensor,
-        dt_bias: Optional[torch.Tensor] = None,
-        dt_softplus: bool = False,
-        state_batch_indices: Optional[torch.Tensor] = None,
-        rand_seed: Optional[torch.Tensor] = None,
-        philox_rounds: int = 10) -> None:
-    # Opaque wrapper for the torch.compile path: flashinfer resolves its JIT
-    # module inside the Python call (torch.cuda.device_count() and friends),
-    # which dynamo cannot trace; the resulting graph break sits inside the
-    # decoder-layer loop, so dynamo skips the whole forward frame and the
-    # piecewise backend then fails on child frames that carry no
-    # input_ids/inputs_embeds placeholder.
-    # Contract notes: the op is void (remove_copy_for_mutates_args indexes
-    # every getitem user into the inplace_info map, so a real return value
-    # would KeyError at index 0), and `out` must be a plain intermediate,
-    # not a view of the caller's preallocated buffer (mutable view args are
-    # not handled by the rewrite).
-    kwargs = {}
-    if rand_seed is not None:
-        kwargs["rand_seed"] = rand_seed
-        kwargs["philox_rounds"] = philox_rounds
-    selective_state_update_fi(state,
-                              x,
-                              dt,
-                              A,
-                              B,
-                              C,
-                              D,
-                              z=None,
-                              dt_bias=dt_bias,
-                              dt_softplus=dt_softplus,
-                              state_batch_indices=state_batch_indices,
-                              out=out,
-                              **kwargs)
-
-
-@_flashinfer_selective_state_update_op.register_fake
-def _(state,
-      x,
-      dt,
-      A,
-      B,
-      C,
-      D,
-      out,
-      dt_bias=None,
-      dt_softplus=False,
-      state_batch_indices=None,
-      rand_seed=None,
-      philox_rounds=10) -> None:
-    return None
 
 
 class Mamba2Mixer(nn.Module):
@@ -318,6 +255,7 @@ class Mamba2Mixer(nn.Module):
         # fall back to the channel-major kernel plus transposes.
         self._token_major_conv = os.environ.get("TRTLLM_MAMBA_TOKEN_MAJOR_CONV",
                                                 "1") == "1"
+        self._use_flashinfer_ssd = is_sm_100f() and resolve_flashinfer_ssd_env()
 
         if self._use_flashinfer:
             logger.info_once("Using flashinfer for selective state update",
@@ -634,6 +572,7 @@ class Mamba2Mixer(nn.Module):
                 out=preallocated_ssm_out_p.view(1, num_prefill_tokens, -1,
                                                 self.head_dim),
                 state_dtype=self._mamba_ssm_cache_dtype,
+                use_flashinfer_ssd=self._use_flashinfer_ssd,
             )
 
             # copy new ssm state
@@ -642,6 +581,7 @@ class Mamba2Mixer(nn.Module):
         if num_decodes > 0:
             is_target_verify = attn_metadata.kv_cache_manager.is_speculative(
             ) and spec_metadata is not None
+            verify_mode = Mamba2VerifyMode.INTERMEDIATE
             use_replay = is_dyn_tree = False
             retrieve_parent_token = intermediate_state_indices = None
             draft_token_num = 1
@@ -651,8 +591,8 @@ class Mamba2Mixer(nn.Module):
                 assert layer_cache is not None, \
                     "Speculative decoding requires Python MambaCacheManager"
                 intermediate_conv_states = layer_cache.intermediate_conv_window
-                use_replay = (layer_cache.mamba2_verify_mode
-                              is Mamba2VerifyMode.REPLAY)
+                verify_mode = layer_cache.mamba2_verify_mode
+                use_replay = verify_mode is Mamba2VerifyMode.REPLAY
                 draft_token_num = spec_metadata.runtime_draft_len + 1
                 if use_replay:
                     replay_metadata = (
@@ -785,194 +725,83 @@ class Mamba2Mixer(nn.Module):
                                                      self.tp_nheads,
                                                      self.head_dim)
                 state_batch_indices = state_indices_d[:num_decodes]
-
                 use_stochastic_rounding = (
                     self._stochastic_rounding_for_replay
                     if use_replay else self._stochastic_rounding_for_flashinfer)
-
-                philox_kwargs = {}
-                if use_stochastic_rounding:
-                    # Both replay and flashinfer use a single Philox seed. The
-                    # cache manager owns the persistent buffer; passing a (1,)
-                    # view avoids allocating CUDA tensors per forward.
-                    rand_seed = layer_cache.mamba_ssm_rand_seed
-                    if rand_seed is None:
-                        raise RuntimeError(
-                            "Mamba SSM stochastic rounding is enabled but the "
-                            "rand_seed buffer was not allocated; check that the "
-                            "cache manager receives "
-                            "mamba_ssm_stochastic_rounding=True.")
-                    rand_seed.add_(1)
-                    philox_kwargs['rand_seed'] = rand_seed[:1]
-                    philox_kwargs['philox_rounds'] = self._philox_rounds
-
-                if use_replay:
-                    # replay_work_items is write-first for persistent_main and
-                    # carries decode-batch position, state slot, PNAT, active
-                    # cache buffer index and replay slot for replay kernels.
-                    replay_batch_indices = mamba_metadata.replay_state_indices[
-                        num_prefills:num_prefills + num_decodes]
-                    replay_selective_state_update(
-                        ssm_states,
-                        layer_cache.old_x,
-                        layer_cache.old_B,
-                        layer_cache.old_dt,
-                        layer_cache.old_dA_cumsum,
-                        layer_cache.cache_buf_idx,
-                        layer_cache.prev_num_accepted_tokens,
-                        x_d_4d,
-                        dt_d_4d,
-                        A,
-                        B_d_4d,
-                        C_d_4d,
-                        D=D,
-                        dt_bias=dt_bias,
-                        dt_softplus=self.delta_softplus,
-                        state_batch_indices=state_batch_indices,
-                        replay_batch_indices=replay_batch_indices,
-                        out=out_4d,
-                        n_writes=mamba_metadata.replay_n_writes,
-                        replay_work_items=(
-                            mamba_metadata.replay_work_items[:num_decodes]),
-                        launch_with_pdl=True,
-                        **philox_kwargs,
-                    )
-                elif self._use_mtp_custom_op and not use_stochastic_rounding:
-                    # Upstream TRT-LLM CUDA custom op for MTP SSM cache update.
-                    # Does not support stochastic rounding.
-                    # CUDA kernel requires contiguous dense inputs.
-                    x_d_4d = x_d_4d.contiguous()
-                    B_d_4d = B_d_4d.contiguous()
-                    C_d_4d = C_d_4d.contiguous()
-                    selective_state_update_mtp_ssm_cache_trtllm(
-                        ssm_states,
-                        x_d_4d,
-                        dt_d_4d,
-                        A,
-                        B_d_4d,
-                        C_d_4d,
-                        out_4d,
-                        intermediate_ssm_states,
-                        draft_token_num,
-                        D=D,
-                        z=None,
-                        dt_bias=dt_bias,
-                        dt_softplus=True,
-                        state_batch_indices=state_batch_indices,
-                        disable_state_update=True,
-                        intermediate_state_indices=intermediate_state_indices,
-                        # None for linear MTP; tree parent map for dynamic tree.
-                        retrieve_parent_token=retrieve_parent_token,
-                    )
-                else:
-                    # Triton kernel + flashinfer need contiguous for alignment.
-                    x_d_4d = x_d_4d.contiguous()
-                    B_d_4d = B_d_4d.contiguous()
-                    C_d_4d = C_d_4d.contiguous()
-                    if is_dyn_tree:
-                        # flashinfer SSU cannot restore tree-parent states.
-                        ssu_func = selective_state_update_native
-                        ssu_extra = dict(
-                            retrieve_parent_token=retrieve_parent_token)
-                    else:
-                        ssu_func = self.selective_state_update_func
-                        ssu_extra = {}
-                    ssu_func(
-                        ssm_states,
-                        x_d_4d,
-                        dt_d_4d,
-                        A,
-                        B_d_4d,
-                        C_d_4d,
-                        D,
-                        z=None,
-                        dt_bias=dt_bias,
-                        dt_softplus=True,
-                        state_batch_indices=state_batch_indices,
-                        out=out_4d,
-                        disable_state_update=True,
-                        intermediate_states_buffer=intermediate_ssm_states,
-                        cache_steps=draft_token_num,
-                        intermediate_state_indices=intermediate_state_indices,
-                        **ssu_extra,
-                        **philox_kwargs,
-                    )
+                replay_meta: Any = mamba_metadata
+                verify_selective_state_update(
+                    verify_mode,
+                    ssm_states,
+                    x_d_4d,
+                    dt_d_4d,
+                    A,
+                    B_d_4d,
+                    C_d_4d,
+                    D,
+                    dt_bias=dt_bias,
+                    dt_softplus=self.delta_softplus,
+                    state_batch_indices=state_batch_indices,
+                    out=out_4d,
+                    selective_state_update_func=self.
+                    selective_state_update_func,
+                    use_mtp_custom_op=self._use_mtp_custom_op,
+                    use_stochastic_rounding=use_stochastic_rounding,
+                    rand_seed=(layer_cache.mamba_ssm_rand_seed
+                               if use_stochastic_rounding else None),
+                    philox_rounds=self._philox_rounds,
+                    intermediate_states_buffer=intermediate_ssm_states,
+                    cache_steps=draft_token_num,
+                    intermediate_state_indices=intermediate_state_indices,
+                    is_dyn_tree=is_dyn_tree,
+                    retrieve_parent_token=retrieve_parent_token,
+                    layer_cache=layer_cache if use_replay else None,
+                    replay_batch_indices=(
+                        replay_meta.
+                        replay_state_indices[num_prefills:num_prefills +
+                                             num_decodes]
+                        if use_replay else None),
+                    replay_n_writes=(replay_meta.replay_n_writes
+                                     if use_replay else None),
+                    replay_work_items=(
+                        replay_meta.replay_work_items[:num_decodes]
+                        if use_replay else None),
+                )
             else:
                 # Non-MTP single-token decode
                 # flashinfer reads x/B/C through their batch stride, so the
                 # column views of zxbcdt can be passed as they are when they
                 # meet its pointer and stride alignment; copy them otherwise.
-                if not (self._use_flashinfer
-                        and not torch.compiler.is_compiling()
+                is_compiling = torch.compiler.is_compiling()
+                if not (self._use_flashinfer and not is_compiling
                         and _flashinfer_row_views_ok(x_d, B_d, C_d)):
                     x_d = x_d.contiguous()
                     B_d = B_d.contiguous()
                     C_d = C_d.contiguous()
-                ssu_kwargs = dict(
-                    z=None,
+                use_stochastic_rounding = self._stochastic_rounding_for_flashinfer
+                kv_cache_manager: Any = attn_metadata.kv_cache_manager
+                rand_seed = (kv_cache_manager.get_mamba_ssm_rand_seed()
+                             if use_stochastic_rounding else None)
+                decode_selective_state_update(
+                    ssm_states,
+                    x_d,
+                    dt_d,
+                    A,
+                    B_d,
+                    C_d,
+                    D,
                     dt_bias=dt_bias,
                     dt_softplus=self.delta_softplus,
                     state_batch_indices=state_indices_d,
                     out=preallocated_ssm_out_d.view(num_decodes, -1,
                                                     self.head_dim),
+                    use_flashinfer=self._use_flashinfer,
+                    selective_state_update_func=self.
+                    selective_state_update_func,
+                    use_stochastic_rounding=use_stochastic_rounding,
+                    rand_seed=rand_seed,
+                    philox_rounds=self._philox_rounds,
+                    is_compiling=is_compiling,
                 )
-
-                # Non-MTP decode only runs through flashinfer, no replay path.
-                use_stochastic_rounding = self._stochastic_rounding_for_flashinfer
-                if use_stochastic_rounding:
-                    # Fetch the persistent (cache_size,) Philox seed buffer
-                    # from the cache manager and pass slot 0 as a (1,) view to
-                    # flashinfer.  No per-call CUDA tensor allocation; the
-                    # in-place add_(1) is CUDA-graph-friendly.
-                    rand_seed = (attn_metadata.kv_cache_manager.
-                                 get_mamba_ssm_rand_seed())
-                    if rand_seed is None:
-                        raise RuntimeError(
-                            "Mamba SSM stochastic rounding is enabled but the "
-                            "rand_seed buffer was not allocated; check that the "
-                            "cache manager receives "
-                            "mamba_ssm_stochastic_rounding=True.")
-                    rand_seed.add_(1)
-                    ssu_kwargs['rand_seed'] = rand_seed[:1]
-                    ssu_kwargs['philox_rounds'] = self._philox_rounds
-
-                # Only while dynamo itself traces forward_core, i.e. a mixer
-                # built without a model config. Registered layers run this
-                # body eagerly inside the boundary op, where the plain call is
-                # the right one; the engine-level is_torch_compiling() flag
-                # stays set for the whole run and is not the test here.
-                if self._use_flashinfer and torch.compiler.is_compiling():
-                    # Route through the opaque custom op (see its comment);
-                    # `out` is a fresh intermediate copied into the
-                    # preallocated view afterwards so the op itself has no
-                    # mutable view args.
-                    ssu_out = torch.empty_like(x_d)
-                    torch.ops.trtllm.flashinfer_selective_state_update(
-                        ssm_states,
-                        x_d,
-                        dt_d,
-                        A,
-                        B_d,
-                        C_d,
-                        D,
-                        ssu_out,
-                        dt_bias=dt_bias,
-                        dt_softplus=self.delta_softplus,
-                        state_batch_indices=state_indices_d,
-                        rand_seed=ssu_kwargs.get('rand_seed'),
-                        philox_rounds=self._philox_rounds)
-                    ssu_kwargs['out'].copy_(ssu_out)
-                else:
-                    self.selective_state_update_func(
-                        ssm_states,
-                        x_d,
-                        dt_d,
-                        A,
-                        B_d,
-                        C_d,
-                        D,
-                        **ssu_kwargs,
-                    )
 
 
 def _flashinfer_row_views_ok(*tensors: torch.Tensor) -> bool:
