@@ -551,9 +551,7 @@ def test_fc1_48_layer_bitwise_parity_and_cuda_graph_replay(monkeypatch, local_ex
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "cell", T7.tiny_m_nvfp4_moe_fc1_op.CELLS, ids=lambda c: c.why
-)
+@pytest.mark.parametrize("cell", T7.tiny_m_nvfp4_moe_fc1_op.CELLS, ids=lambda c: c.why)
 def test_tiny_m_nvfp4_moe_fc1_cells_spec(cell):
     spec = cell.spec
     assert spec["local_experts"] in (64, 128)

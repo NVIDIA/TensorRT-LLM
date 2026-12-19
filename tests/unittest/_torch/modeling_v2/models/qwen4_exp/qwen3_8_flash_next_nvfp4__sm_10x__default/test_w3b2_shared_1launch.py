@@ -15,9 +15,6 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm import (
-    bf16_sharded_shared_fused_pdl as fused_mod,
-)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl import (
     bf16_sharded_down_fp32_pdl,
     bf16_sharded_gate_up_silu_pdl,

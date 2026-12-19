@@ -66,7 +66,6 @@ from cutlass.pipeline import (
 
 from tensorrt_llm._torch.cute_dsl_utils import gmem_ptr, sm_reserve
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.kernels.blackwell.ptx_helpers import (
     _add_rn,
     _atom_add_acq_rel,
@@ -86,6 +85,7 @@ from tensorrt_llm._torch.kernels.blackwell.ptx_helpers import (
     _st_relaxed_u32,
     s2t_copy,
 )
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 #: Default-off switch for SM103 tcgen05 tiny-M MoE FC2 (0/1 or integer max-M in 1..32).
 TINY_M_MOE_FC12_ENV = "TRTLLM_QWEN4_EXP_TINY_M_MOE_FC12"

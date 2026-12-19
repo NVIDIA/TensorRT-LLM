@@ -20,12 +20,6 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm import (
-    bf16_inproj_v8_pdl as inproj_mod,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm import (
-    bf16_lm_head_argmax_pdl as lha_mod,
-)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_inproj_v8_pdl import (
     CERTIFIED_SHAPES,
     INPROJ_V8_GEMV_ENV,

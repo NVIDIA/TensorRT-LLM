@@ -27,7 +27,6 @@ from __future__ import annotations
 import contextlib
 import os
 import statistics
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest

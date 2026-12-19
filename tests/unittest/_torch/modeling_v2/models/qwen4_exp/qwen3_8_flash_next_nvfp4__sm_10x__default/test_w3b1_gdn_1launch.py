@@ -749,9 +749,7 @@ def test_t2_mtp1_and_alternate_configs_bitwise(t_len, cfg):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "cell", fused.gdn_conv_replay_norm_fused_op.CELLS, ids=lambda c: c.why
-)
+@pytest.mark.parametrize("cell", fused.gdn_conv_replay_norm_fused_op.CELLS, ids=lambda c: c.why)
 def test_gdn_conv_replay_norm_fused_cells_spec(cell):
     spec = cell.spec
     assert fused.gdn_1launch_supported(spec["n"], spec["t"], spec["h"], spec["hv"])

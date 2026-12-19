@@ -19,7 +19,6 @@ with fp32 accumulation (1-2 bf16 ulp of the float64 composition).
 from __future__ import annotations
 
 import functools
-import os
 
 import cuda.bindings.driver as cuda_drv
 import cutlass
@@ -36,6 +35,14 @@ from cutlass.experimental import primitives as prims
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_rows_tc import (  # noqa: E501
+    _HC_FIRST2_FAST_ON,
+    _HC_MIX2_1WAVE_ON,
+    HC_FIRST2_FAST_ENV,  # noqa: F401
+    HC_MIX2_1WAVE_ENV,  # noqa: F401
+    _hc_first2_fast_enabled,  # noqa: F401
+    _hc_mix2_1wave_enabled,  # noqa: F401
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject_norm import (
     _asm,
     _mapa,
@@ -67,14 +74,6 @@ GROUP_IT = 10
 #: Rows of First2's A stage allocated at least; the footprint leaves an SM room for the mix CTAs.
 A_MIN_ROWS = 8
 BLOCK_H = 16
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_rows_tc import (  # noqa: E501
-    _HC_FIRST2_FAST_ON,
-    _HC_MIX2_1WAVE_ON,
-    HC_FIRST2_FAST_ENV,
-    HC_MIX2_1WAVE_ENV,
-    _hc_first2_fast_enabled,
-    _hc_mix2_1wave_enabled,
-)
 
 _FIRST2_SMEM_FLOOR = 115 * 1024
 

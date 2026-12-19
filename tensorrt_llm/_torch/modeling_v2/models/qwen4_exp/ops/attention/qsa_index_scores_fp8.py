@@ -40,6 +40,13 @@ import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_fp8_cute_flat import (  # noqa: E501
+    _QSA_INDEX_RPR56_ENV,  # noqa: F401
+    _QSA_INDEX_RPR56_ON,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_fp8_cute_flat import (
+    qsa_index_rpr56_enabled as _qsa_index_rpr56_enabled,  # noqa: F401
+)
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
 #: At or below this many rows a call is decode-sized; past it a context call takes the ctx-tile
@@ -542,12 +549,6 @@ _FLAT_HEADS = 4
 _FLAT_MAX_GROUP_ROWS = 4
 #: Opt-in max rows/request when `TRTLLM_QWEN4_EXP_QSA_INDEX_RPR56=1` (default OFF = 0).
 _FLAT_MAX_GROUP_ROWS_RPR56 = 6
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_fp8_cute_flat import (  # noqa: E501
-    _QSA_INDEX_RPR56_ENV,
-    _QSA_INDEX_RPR56_ON,
-    qsa_index_rpr56_enabled as _qsa_index_rpr56_enabled,
-)
-
 
 #: Opt-in fast SM103 flat-grid FP8 index scorer for low-batch decode (b=1..16, rpr in {1, 4};
 #: default OFF = 0): 128B-aligned anchor loads, page-coalesced block-table lookup, balanced

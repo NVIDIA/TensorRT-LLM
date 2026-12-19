@@ -544,7 +544,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                                        and draft_model.takes_kept_rows)
         if (self.is_mtp_eagle
                 and getattr(draft_model, "promotes_target_state_beside", False)
-                and not self._uses_external_shared_target_kv):
+                and not self._uses_external_shared_target_kv
+                and torch.cuda.is_available()):
             self._promotion_stream = torch.cuda.Stream()
             self._promotion_done = torch.cuda.Event()
 

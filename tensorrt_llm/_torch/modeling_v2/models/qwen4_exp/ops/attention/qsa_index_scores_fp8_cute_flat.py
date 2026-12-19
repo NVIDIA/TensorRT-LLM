@@ -731,9 +731,7 @@ def qsa_index_scores_fp8_cute_flat(
     rows, num_heads, head_dim = q.shape
     rpr = int(rows_per_request)
     if rpr in (5, 6):
-        assert _QSA_INDEX_RPR56_ON, (
-            f"rows_per_request={rpr} requires {_QSA_INDEX_RPR56_ENV}=1"
-        )
+        assert _QSA_INDEX_RPR56_ON, f"rows_per_request={rpr} requires {_QSA_INDEX_RPR56_ENV}=1"
     else:
         assert rpr == 4
     assert num_heads == 4 and head_dim == HEAD_DIM and compress_ratio == 4

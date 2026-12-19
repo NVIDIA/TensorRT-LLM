@@ -410,6 +410,8 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl imp
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_inproj_v8_pdl import (
     bf16_inproj_v8_pdl_op as bf16_inproj_v8_pdl,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_inproj_v8_pdl import (
     inproj_v8_gemv_enabled,
     precompile_inproj_v8,
     supports_inproj_v8,
@@ -516,11 +518,13 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
     hc_lowm_v8_enabled as _hc_lowm_v8_enabled,
-    qwen4_exp_hc_lowm_v8_first,
-    qwen4_exp_hc_lowm_v8_mix,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
     precompile_lowm_v8 as _hc_lowm_v8_precompile,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
+    qwen4_exp_hc_lowm_v8_first,
+    qwen4_exp_hc_lowm_v8_mix,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowrank_act import (
     qwen4_exp_hc_lowrank_act,
@@ -684,14 +688,18 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tiny_m_nvfp4_moe_f
     tiny_m_moe_fc1_max_m,
     tiny_m_moe_fc12_enabled,
     tiny_m_moe_fc12_max_m,
-    tiny_m_nvfp4_moe_fc1_op as tiny_m_nvfp4_moe_fc1,
-    tiny_m_nvfp4_moe_fc2_op as tiny_m_nvfp4_moe_fc2,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tiny_m_nvfp4_moe_fc12 import (
     make_workspace as make_tiny_m_workspace,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tiny_m_nvfp4_moe_fc12 import (
     supports_fc1 as tiny_m_supports_fc1,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tiny_m_nvfp4_moe_fc12 import (
+    tiny_m_nvfp4_moe_fc1_op as tiny_m_nvfp4_moe_fc1,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tiny_m_nvfp4_moe_fc12 import (
+    tiny_m_nvfp4_moe_fc2_op as tiny_m_nvfp4_moe_fc2,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.norm.flashinfer_gemma_rmsnorm import (
     flashinfer_gemma_rmsnorm,
@@ -704,10 +712,14 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_gate_conv_inje
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_lowlat_fused import (
     ple_kv_proj_v8_pdl_op as ple_kv_proj_v8_pdl,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_lowlat_fused import (
     ple_lowlat_fused_enabled,
-    ple_tail_fused_pdl_op as ple_tail_fused_pdl,
     precompile_ple_lowlat_fused,
     supports_ple_kv_proj,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_lowlat_fused import (
+    ple_tail_fused_pdl_op as ple_tail_fused_pdl,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_ngram_embed import ple_ngram_embed
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.quantization.bf16_to_fp32 import (
@@ -747,6 +759,8 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_lean impo
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_replay_norm_fused import (
     gdn_1launch_enabled,
     gdn_1launch_supported,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_replay_norm_fused import (
     gdn_conv_replay_norm_fused_op as gdn_conv_replay_norm_fused,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_replay_norm_fused import (
@@ -769,7 +783,6 @@ from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalEncoderSpec
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.modules.embedding import LMHead
 from tensorrt_llm._torch.modules.fla.cache_manager import GDNVerifyMode
-from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
 from tensorrt_llm._torch.modules.fla.flashinfer_cached_replay import (
     FLASHINFER_REPLAY_RING_SIZE,
@@ -779,6 +792,7 @@ from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.pyexecutor.model_loader import effective_mamba_ssm_cache_dtype
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import QsaRuntimePolicy, RuntimeHooks
+from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from tensorrt_llm._torch.speculative import get_spec_worker, should_use_separate_draft_kv_cache
 from tensorrt_llm._torch.speculative.vocab_parallel import (
     VocabShardedLogits,
@@ -1024,9 +1038,12 @@ _LOWLAT_TEP_SWITCHES: dict[str, tuple[str, str, str]] = {
     ),
 }
 INPLACE_ANCHOR_FP8_FUSED_ENV = "TRTLLM_QWEN4_EXP_INPLACE_ANCHOR_FP8_FUSED"
-_INPLACE_ANCHOR_FP8_FUSED = os.environ.get(
-    INPLACE_ANCHOR_FP8_FUSED_ENV, "0"
-).strip().lower() in ("1", "true", "yes", "on")
+_INPLACE_ANCHOR_FP8_FUSED = os.environ.get(INPLACE_ANCHOR_FP8_FUSED_ENV, "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 VERIFY_BF16_GUMBEL_ENV = "TRTLLM_QWEN4_EXP_VERIFY_BF16_GUMBEL_HEAD"
 TEP_STEPEDGE_FULL_ENV = "TRTLLM_QWEN4_EXP_TEP_STEPEDGE_FULL"
 #: On by default (opt-out with =0): CuTe v4 gated RMSNorm for 256..max_v4_rows.
@@ -18989,10 +19006,7 @@ class DecodeTarget:
                     a, b, 1 if getattr(core, "tep_proj", False) else 0, tep8_k768=True
                 )
             )
-            if (
-                md.is_cuda_graph
-                and getattr(core, "_fast_mtp_fch_on", False)
-            )
+            if (md.is_cuda_graph and getattr(core, "_fast_mtp_fch_on", False))
             else gemm
         )
         x_h = torch.reshape(
