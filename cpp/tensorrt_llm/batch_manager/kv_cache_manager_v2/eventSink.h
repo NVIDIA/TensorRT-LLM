@@ -24,6 +24,7 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
 struct Block;
+class LifeCycleRegistry;
 
 // Boundary between the cache implementation and the native event manager.
 class EventSink
@@ -37,7 +38,25 @@ public:
         return false;
     }
 
+    //! Called once by the owning KvCacheManager with its life cycle registry, before any block is
+    //! announced. Sinks derive what each life cycle caches from it (attention, sliding-window
+    //! attention, recurrent state) instead of being told by the caller.
+    virtual void declareLifeCycles(LifeCycleRegistry const&) {}
+
+    //! Whether recurrent-state (SSM) snapshots are announced as checkpoints through
+    //! addStoredLifeCycle. Off by default: the default event stream never mentions them.
+    virtual bool publishesRecurrentCheckpoints() const
+    {
+        return false;
+    }
+
     virtual void addStoredBlock(Block const& block) = 0;
+    //! A page of `lifeCycle` became part of an already announced block: the cache installed it, or a
+    //! withdrawn page of the target life cycle came back. For recurrent-state life cycles this is
+    //! called once per installed snapshot page, so a sink may count per-snapshot statistics here.
+    //! addStoredBlock() is not an install: a block announced with pages already attached (adopted
+    //! from a partial block, re-attached after being orphaned, restored after a target-page
+    //! withdrawal) carries pages that were counted when they were installed.
     virtual void addStoredLifeCycle(Block const& block, LifeCycleId lifeCycle) = 0;
     virtual void addRemovedBlock(Digest const& blockKey) = 0;
     virtual void addRemovedLifeCycle(Digest const& blockKey, LifeCycleId lifeCycle) = 0;
