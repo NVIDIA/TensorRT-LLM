@@ -1398,8 +1398,10 @@ FOLD_VOCAB = 100
 FOLD_ROWS = 32
 
 
-def _fold_shell(monkeypatch, target_hidden=TARGET_HIDDEN, device="cpu"):
-    """A drafter without its backbone, on one GPU, that shares a BF16 LM head from the target."""
+def _fold_shell(
+    monkeypatch: pytest.MonkeyPatch, target_hidden: int = TARGET_HIDDEN, device: str = "cpu"
+) -> DFlashForCausalLM:
+    """A drafter without its backbone, with a one-rank mapping and a BF16 LM head of the target."""
     from tensorrt_llm._torch.modules.embedding import LMHead
     from tensorrt_llm.mapping import Mapping
 
@@ -1413,6 +1415,7 @@ def _fold_shell(monkeypatch, target_hidden=TARGET_HIDDEN, device="cpu"):
     shell.model_config = SimpleNamespace(mapping=Mapping())
     shell.target_hidden_size = target_hidden
     shell._folded_lm_head = None
+    shell.draft_model_full = SimpleNamespace(model=SimpleNamespace(embed_tokens=None), lm_head=None)
     shell.output_adapter = torch.nn.Linear(hidden, target_hidden, bias=False, dtype=torch.bfloat16)
     shell.lm_head = LMHead(FOLD_VOCAB, target_hidden, dtype=torch.bfloat16)
     with torch.no_grad():
@@ -1421,18 +1424,19 @@ def _fold_shell(monkeypatch, target_hidden=TARGET_HIDDEN, device="cpu"):
     return shell.to(device)
 
 
-def _fold(shell):
-    """What loading does: share the LM head, then run the post-load hook."""
-    shell._build_folded_lm_head()
+def _fold(shell: DFlashForCausalLM) -> None:
+    """What loading does: connect the drafter to the target, then run the post-load hook."""
+    target = SimpleNamespace(model=SimpleNamespace(embed_tokens=None), lm_head=shell.lm_head)
+    shell.load_weights_from_target_model(target)
     shell.post_load_weights()
 
 
-def _folded_reference(shell):
+def _folded_reference(shell: DFlashForCausalLM) -> torch.Tensor:
     return shell.lm_head.weight.float() @ shell.output_adapter.weight.float()
 
 
 @pytest.mark.cpu_only
-def test_output_adapter_folds_into_the_lm_head(monkeypatch):
+def test_output_adapter_folds_into_the_lm_head(monkeypatch: pytest.MonkeyPatch) -> None:
     """The folded head gives lm_head(output_adapter(h)) in one GEMM that reads hidden_size."""
     shell = _fold_shell(monkeypatch)
     _fold(shell)
@@ -1446,7 +1450,7 @@ def test_output_adapter_folds_into_the_lm_head(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_folded_lm_head_follows_a_refit_in_place(monkeypatch):
+def test_folded_lm_head_follows_a_refit_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
     """Captured CUDA graphs read the folded weight, so a refit refills the same tensor."""
     shell = _fold_shell(monkeypatch)
     _fold(shell)
@@ -1462,7 +1466,7 @@ def test_folded_lm_head_follows_a_refit_in_place(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_folded_lm_head_survives_a_second_target_hookup(monkeypatch):
+def test_folded_lm_head_survives_a_second_target_hookup(monkeypatch: pytest.MonkeyPatch) -> None:
     """A second hookup to the target keeps the folded head that captured CUDA graphs read."""
     shell = _fold_shell(monkeypatch)
     _fold(shell)
@@ -1470,13 +1474,32 @@ def test_folded_lm_head_survives_a_second_target_hookup(monkeypatch):
     address = folded.weight.data_ptr()
     with torch.no_grad():
         shell.lm_head.weight.mul_(-2.0)
-    target = SimpleNamespace(model=SimpleNamespace(embed_tokens=None), lm_head=shell.lm_head)
-    shell.draft_model_full = SimpleNamespace(model=SimpleNamespace(embed_tokens=None), lm_head=None)
-    shell.load_weights_from_target_model(target)
-    shell.post_load_weights()
+    _fold(shell)
     assert shell.draft_lm_head is folded
     assert folded.weight.data_ptr() == address
     torch.testing.assert_close(folded.weight, _folded_reference(shell).to(torch.bfloat16))
+
+
+@pytest.mark.cpu_only
+def test_folded_lm_head_is_rebuilt_for_a_head_that_does_not_fit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hookup to a head with another output dtype makes a new folded head."""
+    from tensorrt_llm._torch.modules.embedding import LMHead
+
+    shell = _fold_shell(monkeypatch)
+    _fold(shell)
+    folded = shell.draft_lm_head
+    head = LMHead(FOLD_VOCAB, TARGET_HIDDEN, dtype=torch.bfloat16, output_dtype=torch.float32)
+    with torch.no_grad():
+        head.weight.copy_(shell.lm_head.weight)
+    shell.lm_head = head
+    _fold(shell)
+    assert shell.draft_lm_head is not folded
+    assert shell.draft_lm_head.output_dtype is torch.float32
+    torch.testing.assert_close(
+        shell.draft_lm_head.weight, _folded_reference(shell).to(torch.bfloat16)
+    )
 
 
 @pytest.mark.cpu_only
@@ -1497,7 +1520,7 @@ def test_folded_lm_head_survives_a_second_target_hookup(monkeypatch):
         "no_output_adapter",
     ],
 )
-def test_output_adapter_stays_unfolded(monkeypatch, case):
+def test_output_adapter_stays_unfolded(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     """Unless a narrower draft runs on one GPU with a dense BF16 LMHead, it keeps output_adapter."""
     from tensorrt_llm._torch.modules.embedding import LMHead
     from tensorrt_llm.mapping import Mapping
@@ -1534,7 +1557,9 @@ def test_output_adapter_stays_unfolded(monkeypatch, case):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph capture needs a GPU")
-def test_folded_lm_head_refit_reaches_a_captured_cuda_graph(monkeypatch):
+def test_folded_lm_head_refit_reaches_a_captured_cuda_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A CUDA graph captured before a refit gives the logits of the new weights."""
     shell = _fold_shell(monkeypatch, device="cuda")
     _fold(shell)
@@ -1560,7 +1585,7 @@ def test_folded_lm_head_refit_reaches_a_captured_cuda_graph(monkeypatch):
 
 
 @needs_gpu
-def test_block_decode_with_the_folded_lm_head(monkeypatch):
+def test_block_decode_with_the_folded_lm_head(monkeypatch: pytest.MonkeyPatch) -> None:
     """The draft output skips output_adapter, and the folded head gives the unfolded logits."""
     from tensorrt_llm._torch.modules.embedding import LMHead
 
@@ -1572,7 +1597,7 @@ def test_block_decode_with_the_folded_lm_head(monkeypatch):
     lm_head = LMHead(FOLD_VOCAB, TARGET_HIDDEN, dtype=torch.bfloat16).to("cuda")
     with torch.no_grad():
         lm_head.weight.copy_(torch.randn(FOLD_VOCAB, TARGET_HIDDEN, generator=generator) * 0.05)
-    embed_tokens = torch.nn.Embedding(FOLD_VOCAB, TINY["hidden_size"], dtype=torch.bfloat16)
+    embed_tokens = torch.nn.Embedding(FOLD_VOCAB, TARGET_HIDDEN, dtype=torch.bfloat16)
     target = SimpleNamespace(model=SimpleNamespace(embed_tokens=embed_tokens), lm_head=lm_head)
     drafter.load_weights_from_target_model(target)
     drafter.post_load_weights()
