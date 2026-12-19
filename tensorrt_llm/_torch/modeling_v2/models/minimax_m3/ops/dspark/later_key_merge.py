@@ -13,8 +13,9 @@ for each block query `j`, the block keys `j < k <= j + window_right`. This merge
 `reference` below is that expression in PyTorch; inductor compiles it (deterministic mode) to three Triton kernels
 whose q . key reduction is one chunk of the 128 columns at eight heads per program and four warps. `_merge_kernel`
 evaluates the same fp32 expression graph in the same order with the same reduction layout and the same libdevice
-`exp` / `log`, so its output is bit for bit the compiled reference on sm_103 (the unit test checks it). It differs
-from `modeling_dflash.dflash_merge_future_block_attention` (logaddexp form) in the last bits.
+`exp` / `log`, so its output is bit for bit the compiled reference on sm_103. It differs from
+`modeling_dflash.dflash_merge_future_block_attention` (logaddexp form) in the last bits; the unit test holds it within
+a bound of that stock merge.
 
 Taken for bf16 [B, blk, Hq, 128] queries whose query group per KV head is the eight heads a program covers (the
 compiled reference's layout is matched at that group only), with bf16 or FP8 (E4M3) block keys / values. FP8 keys /
