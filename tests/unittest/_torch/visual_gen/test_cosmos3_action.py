@@ -20,9 +20,12 @@ from cosmos3_fixtures import bare_resolver
 from tensorrt_llm._torch.visual_gen.models.cosmos3.action import (
     ACTION_MODE_FORWARD_DYNAMICS,
     ACTION_MODE_POLICY,
+    action_generated_frames,
     action_reference_frame_step,
     action_reference_size,
+    action_row_count,
     crop_action_latent,
+    load_action_tensor,
     prepare_action_latents,
     resize_and_pad_action_image,
     resolve_action_content_size,
@@ -48,6 +51,7 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     compute_mrope_position_ids_action,
     compute_mrope_position_ids_vision,
 )
+from tensorrt_llm.visual_gen.params import _MAX_NUM_FRAMES
 
 pytestmark = pytest.mark.cosmos3
 
@@ -635,6 +639,31 @@ class TestPrepareActionLatents:
         )
         torch.testing.assert_close(clean[0, -1, :2], torch.tensor([3.0, 3.0]))
 
+    def test_extra_rows_repeat_the_last_returned_row(self):
+        """Rows generated past the ones the request returns never read the trajectory
+        beyond ``action_chunk_size``, so the same request gives the same output
+        whatever follows in the trajectory it was cut from."""
+        trajectory = [[float(i), float(i)] for i in range(self.CHUNK + 3)]
+        _, mask, clean, _ = self._prepare(
+            "forward_dynamics", raw_action_dim=None, action_input=trajectory, extra_rows=2
+        )
+        assert clean.shape == mask.shape[:2] + (self.ACTION_DIM,) == (1, self.CHUNK + 2, 8)
+        expected = [0.0, 1.0, 2.0, 3.0, 3.0, 3.0]
+        torch.testing.assert_close(clean[0, :, 0], torch.tensor(expected))
+
+    @pytest.mark.parametrize("mode", ["policy", "inverse_dynamics"])
+    def test_extra_rows_are_generated_in_predicted_modes(self, mode):
+        latents, mask, _, _ = self._prepare(mode, raw_action_dim=2, extra_rows=3)
+        assert latents.shape == (1, self.CHUNK + 3, self.ACTION_DIM)
+        assert torch.all(mask == 1.0)
+
+    def test_extra_rows_follow_the_state_row(self):
+        latents, mask, _, _ = self._prepare(
+            "policy", raw_action_dim=2, action_input=[0.1, 0.2], use_state=True, extra_rows=3
+        )
+        assert latents.shape == (1, 1 + self.CHUNK + 3, self.ACTION_DIM)
+        assert torch.all(mask[:, 0] == 0.0) and torch.all(mask[:, 1:] == 1.0)
+
     def test_forward_dynamics_conditions_every_step(self):
         """All action tokens are given, so none carries velocity."""
         latents, mask, clean, _ = self._prepare(
@@ -722,6 +751,61 @@ class TestPrepareActionLatents:
                 action_input=[0.1, 0.2],
                 use_state=True,
             )
+
+
+class TestActionRowCount:
+    @pytest.mark.parametrize(
+        "action",
+        [
+            [[0.0] * 9 for _ in range(5)],
+            torch.zeros(5, 9),
+            torch.zeros(1, 5, 9),
+            np.zeros((5, 9), dtype=np.float32),
+        ],
+    )
+    def test_counts_the_trajectory_rows(self, action):
+        assert action_row_count(action) == 5
+
+    @pytest.mark.parametrize(
+        "action, message",
+        [
+            ([0.0] * 9, r"must have shape \[T, D\]"),
+            (torch.zeros(2, 5, 9), r"must have shape \[T, D\]"),
+            (torch.zeros(0, 9), "at least one timestep"),
+        ],
+    )
+    def test_rejects_what_the_loader_rejects(self, action, message):
+        with pytest.raises(ValueError, match=message):
+            action_row_count(action)
+        with pytest.raises(ValueError, match=message):
+            load_action_tensor(action)
+
+
+class TestActionGeneratedFrames:
+    """An action request is generated at a length the video VAE produces."""
+
+    @pytest.mark.parametrize(
+        "num_frames, generated",
+        [(2, 5), (4, 5), (5, 5), (6, 9), (11, 13), (17, 17), (61, 61), (7200, 7201)],
+    )
+    def test_rounds_up_to_one_frame_plus_a_multiple_of_the_factor(self, num_frames, generated):
+        assert action_generated_frames(num_frames, 4) == generated
+
+    def test_factor_one_keeps_every_length(self):
+        assert action_generated_frames(11, 1) == 11
+
+
+class TestActionChunkSizeSpec:
+    """The row count is bounded where a request is validated, before it is dispatched."""
+
+    @pytest.mark.parametrize("rows", [1, 60, _MAX_NUM_FRAMES])
+    def test_accepts_the_rows_a_request_may_have(self, rows):
+        COSMOS3_EXTRA_SPECS["action_chunk_size"].validator(rows)
+
+    @pytest.mark.parametrize("rows", [0, -5, _MAX_NUM_FRAMES + 1])
+    def test_rejects_the_rest(self, rows):
+        with pytest.raises(ValueError, match=f"between 1 and {_MAX_NUM_FRAMES} action rows"):
+            COSMOS3_EXTRA_SPECS["action_chunk_size"].validator(rows)
 
 
 class TestResizeAndPadActionImage:

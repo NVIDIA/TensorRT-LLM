@@ -698,6 +698,7 @@ def request_case(pipe, num_latent_frames, seed, conditioned_first_frame=False, a
         schedule=schedule,
         action_mode="forward_dynamics" if conditioned_first_frame else None,
         num_frames=(num_latent_frames - 1) * VAE_TEMPORAL + 1,
+        action_extra_frames=0,
         height=H * VAE_SPATIAL,
         width=W * VAE_SPATIAL,
         do_action=conditioned_first_frame,
