@@ -10,11 +10,15 @@ programmatic graph edge.
   MLP's and the shared expert's shapes, eager and in a captured graph;
 * the vocab-dim `allgather_cast` / `allgather_f32` (the family kernel's `peer_ilp` form, PDL launches), the
   family's tagged-word `allgather_ll` and its `push` / `collect` split (PDL launches) against
-  `torch.cat(shards, -1)`. The TP group is simulated on the one GPU: one workspace stands for every rank's (the
-  ranks' slots and flags are disjoint), each rank has its own rank-local flags and launches on its own stream, all
-  ranks together, so every rank's CTAs poll the others' writes as over NVLink.
+  `torch.cat(shards, -1)`. The TP group is simulated on GPU 0: one workspace stands for every rank's (the ranks'
+  slots and flags are disjoint), each rank has its own rank-local flags and launches on its own stream, all ranks
+  together, so every rank's CTAs poll the others' writes as over NVLink. The kernels' multimem stores and
+  reductions are defined only on a multicast address, so the workspace is a real multicast object: GPU 0's and GPU
+  1's memory bound to it, the kernels reading GPU 0's copy through its unicast mapping. These checks need two
+  multicast-capable GPUs; the launches' dependency type is checked on any one sm_103 GPU (captured only).
 """
 
+import contextlib
 import importlib
 
 import cuda.bindings.driver as cuda_driver
@@ -118,6 +122,111 @@ def test_target_silu_and_mul(rows, inter, params):
 # ---------------------------------------------------------------------------------------------------------------------
 
 
+def _check(result, what):
+    err, *rest = result
+    assert err == cuda_driver.CUresult.CUDA_SUCCESS, (what, err)
+    return rest[0] if rest else None
+
+
+class _DeviceArray:
+    """A raw int32 device allocation as `torch.as_tensor` takes it."""
+
+    def __init__(self, ptr, words):
+        self.__cuda_array_interface__ = {
+            "shape": (words,), "typestr": "<i4", "data": (ptr, False), "version": 3,
+        }  # fmt: skip
+
+
+def _multicast_skip_reason():
+    if torch.cuda.device_count() < 2:
+        return "the multicast workspace binds the memory of two GPUs"
+    for ordinal in (0, 1):
+        dev = _check(cuda_driver.cuDeviceGet(ordinal), "cuDeviceGet")
+        attr = cuda_driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED
+        if not _check(cuda_driver.cuDeviceGetAttribute(attr, dev), "cuDeviceGetAttribute"):
+            return f"GPU {ordinal} does not support multicast objects"
+    return None
+
+
+@contextlib.contextmanager
+def _multicast_workspace(words):
+    """`words` int32 words of a multicast object over GPUs 0 and 1, zeroed: (its unicast mapping of GPU 0's memory,
+    its multicast mapping), both int32 tensors on GPU 0."""
+    reason = _multicast_skip_reason()
+    if reason is not None:
+        pytest.skip(reason)
+    for ordinal in (0, 1):  # the primary contexts the driver calls below run against
+        torch.zeros(1, device=f"cuda:{ordinal}")
+    drv = cuda_driver
+    fd = drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+    devs = [_check(drv.cuDeviceGet(ordinal), "cuDeviceGet") for ordinal in (0, 1)]
+    props = []
+    for ordinal in (0, 1):
+        prop = drv.CUmemAllocationProp()
+        prop.type = drv.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+        prop.location.type = drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+        prop.location.id = ordinal
+        prop.requestedHandleTypes = fd
+        props.append(prop)
+    mc_prop = drv.CUmulticastObjectProp()
+    mc_prop.numDevices = 2
+    mc_prop.size = words * 4
+    mc_prop.handleTypes = int(fd)
+    mc_prop.flags = 0
+    gran = _check(
+        drv.cuMulticastGetGranularity(
+            mc_prop, drv.CUmulticastGranularity_flags.CU_MULTICAST_GRANULARITY_RECOMMENDED
+        ),
+        "cuMulticastGetGranularity",
+    )
+    for prop in props:
+        gran = max(
+            gran,
+            _check(
+                drv.cuMemGetAllocationGranularity(
+                    prop, drv.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED
+                ),
+                "cuMemGetAllocationGranularity",
+            ),
+        )
+    size = -(-words * 4 // gran) * gran
+    mc_prop.size = size
+    access = drv.CUmemAccessDesc()
+    access.location.type = drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    access.location.id = 0
+    access.flags = drv.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    undo = []
+    try:
+        mc = _check(drv.cuMulticastCreate(mc_prop), "cuMulticastCreate")
+        undo.append(lambda: drv.cuMemRelease(mc))
+        for dev in devs:  # every device joins before any memory is bound
+            _check(drv.cuMulticastAddDevice(mc, dev), "cuMulticastAddDevice")
+        mems = []
+        for prop in props:
+            mem = _check(drv.cuMemCreate(size, prop, 0), "cuMemCreate")
+            undo.append(lambda mem=mem: drv.cuMemRelease(mem))
+            mems.append(mem)
+        for dev, mem in zip(devs, mems):
+            _check(drv.cuMulticastBindMem(mc, 0, mem, 0, size, 0), "cuMulticastBindMem")
+            undo.append(lambda dev=dev: drv.cuMulticastUnbind(mc, dev, 0, size))
+        ptrs = []
+        for handle in (mems[0], mc):
+            ptr = _check(drv.cuMemAddressReserve(size, gran, 0, 0), "cuMemAddressReserve")
+            undo.append(lambda ptr=ptr: drv.cuMemAddressFree(ptr, size))
+            _check(drv.cuMemMap(ptr, size, 0, handle, 0), "cuMemMap")
+            undo.append(lambda ptr=ptr: drv.cuMemUnmap(ptr, size))
+            _check(drv.cuMemSetAccess(ptr, size, [access], 1), "cuMemSetAccess")
+            ptrs.append(int(ptr))
+        uc, mc_view = (torch.as_tensor(_DeviceArray(p, words), device="cuda:0") for p in ptrs)
+        uc.zero_()  # the copy the kernels read; GPU 1's copy is only written
+        torch.cuda.synchronize(0)
+        yield uc, mc_view
+    finally:
+        torch.cuda.synchronize(0)
+        for step in reversed(undo):
+            step()
+
+
 def _ranks(launch):
     """`launch(rank, stream)` for every rank, each on its own stream, issued together; then wait for all."""
     streams = [torch.cuda.Stream() for _ in range(WORLD)]
@@ -139,37 +248,35 @@ def _shards(rows, cols, dtype, seed):
     return shards
 
 
+_CAST_COLS = 25008  # the vocabulary shard
+_LL_COLS, _LL_CAP_ROWS = 768, 8  # the drafter fc's column shard, its rows capacity
+
+
 @pytest.mark.parametrize("fp32,rows", [(False, 64), (True, 32)])
 def test_allgather_cast(fp32, rows):
     agc = importlib.import_module(f"{_TP8}.ops.comm.allgather_cast")
     kern = agc._kernel_module()
-    cols, grid = (
-        25008,
-        16,
-    )  # the vocabulary shard; a grid at which all ranks' CTAs are co-resident on one GPU
-    ws = torch.zeros(
-        kern.workspace_words(agc.MAX_ROWS, cols, WORLD, agc.MAX_GRID),
-        dtype=torch.int32,
-        device="cuda",
-    )
+    cols, grid = _CAST_COLS, 16  # a grid at which all ranks' CTAs are co-resident on one GPU
     flags = [torch.zeros(kern.FLAG_WORDS, dtype=torch.int32, device="cuda") for _ in range(WORLD)]
     dtype = torch.float32 if fp32 else torch.bfloat16
-    for it in range(4):  # every rotating buffer, and one reused
-        shards = _shards(rows, cols, dtype, 100 * rows + it)
-        outs = [
-            torch.empty(rows, WORLD * cols, dtype=torch.float32, device="cuda")
-            for _ in range(WORLD)
-        ]
-        fns = [
-            agc._kernel_for(shards[r], outs[r], ws, ws, flags[r], r, WORLD, grid, fp32=fp32)
-            for r in range(WORLD)
-        ]
-
-        _ranks(lambda r: fns[r][0](*fns[r][1], r, _stream()))
-        want = torch.cat(shards, -1).float()
-        for r in range(WORLD):
-            assert _equal(outs[r], want), (it, r)
-    assert _edge_after_kernel(lambda: fns[0][0](*fns[0][1], 0, _stream())) == _PROGRAMMATIC
+    words = kern.workspace_words(agc.MAX_ROWS, cols, WORLD, agc.MAX_GRID)
+    with _multicast_workspace(words) as (ws_uc, ws_mc):
+        for it in range(4):  # every rotating buffer, and one reused
+            shards = _shards(rows, cols, dtype, 100 * rows + it)
+            outs = [
+                torch.empty(rows, WORLD * cols, dtype=torch.float32, device="cuda")
+                for _ in range(WORLD)
+            ]
+            fns = [
+                agc._kernel_for(
+                    shards[r], outs[r], ws_uc, ws_mc, flags[r], r, WORLD, grid, fp32=fp32
+                )
+                for r in range(WORLD)
+            ]
+            _ranks(lambda r: fns[r][0](*fns[r][1], r, _stream()))
+            want = torch.cat(shards, -1).float()
+            for r in range(WORLD):
+                assert _equal(outs[r], want), (it, r)
 
 
 @pytest.mark.parametrize("rows", [1, 7, 8])
@@ -177,37 +284,68 @@ def test_allgather_ll_and_split(rows):
     agl = importlib.import_module(f"{_FAM}.ops.comm.allgather_ll")
     split = importlib.import_module(f"{_FAM}.ops.comm.allgather_ll_split")
     kern = importlib.import_module(f"{_FAM}.ops.comm.allgather_ll_kernel")
-    cols, cap_rows = 768, 8  # the drafter fc's column shard, its rows capacity
-    ws = torch.zeros(kern.workspace_words(cap_rows, cols, WORLD), dtype=torch.int32, device="cuda")
+    cols, cap_rows = _LL_COLS, _LL_CAP_ROWS
     flags = [torch.zeros(kern.FLAG_WORDS, dtype=torch.int32, device="cuda") for _ in range(WORLD)]
+    with _multicast_workspace(kern.workspace_words(cap_rows, cols, WORLD)) as (ws_uc, ws_mc):
+        for it in range(4):
+            shards = _shards(rows, cols, torch.bfloat16, 7 * rows + it)
+            want = torch.cat(shards, -1)
+            outs = [
+                torch.empty(rows, WORLD * cols, dtype=torch.bfloat16, device="cuda")
+                for _ in range(WORLD)
+            ]
+            if it % 2 == 0:
+                fns = [
+                    agl._kernel_for(shards[r], outs[r], ws_uc, ws_mc, flags[r], r, WORLD, cap_rows)
+                    for r in range(WORLD)
+                ]
+                _ranks(lambda r: fns[r][0](*fns[r][1], r, _stream()))
+            else:
+                pushes = [
+                    split._push_call(shards[r], ws_uc, ws_mc, flags[r], r, WORLD, cap_rows)
+                    for r in range(WORLD)
+                ]
+                collects = [
+                    split._collect_call(
+                        shards[r], outs[r], ws_uc, ws_mc, flags[r], r, WORLD, cap_rows
+                    )
+                    for r in range(WORLD)
+                ]
+                _ranks(lambda r: pushes[r][0](*pushes[r][1], r, _stream()))
+                _ranks(lambda r: collects[r][0](*collects[r][1], r, _stream()))
+            for r in range(WORLD):
+                assert _equal(outs[r], want), (it, r)
 
-    for it in range(4):
-        shards = _shards(rows, cols, torch.bfloat16, 7 * rows + it)
-        want = torch.cat(shards, -1)
-        outs = [
-            torch.empty(rows, WORLD * cols, dtype=torch.bfloat16, device="cuda")
-            for _ in range(WORLD)
-        ]
-        if it % 2 == 0:
-            fns = [
-                agl._kernel_for(shards[r], outs[r], ws, ws, flags[r], r, WORLD, cap_rows)
-                for r in range(WORLD)
-            ]
-            _ranks(lambda r: fns[r][0](*fns[r][1], r, _stream()))
-        else:
-            pushes = [
-                split._push_call(shards[r], ws, ws, flags[r], r, WORLD, cap_rows)
-                for r in range(WORLD)
-            ]
-            collects = [
-                split._collect_call(shards[r], outs[r], ws, ws, flags[r], r, WORLD, cap_rows)
-                for r in range(WORLD)
-            ]
-            _ranks(lambda r: pushes[r][0](*pushes[r][1], r, _stream()))
-            _ranks(lambda r: collects[r][0](*collects[r][1], r, _stream()))
-        for r in range(WORLD):
-            assert _equal(outs[r], want), (it, r)
-    for fn, args, _ in (fns[0], pushes[0], collects[0]):
+
+# The gathers' launches are only captured here, never run, so any int32 tensor of the workspace's size stands for it.
+@pytest.mark.parametrize("fp32,rows", [(False, 64), (True, 32)])
+def test_allgather_cast_launch(fp32, rows):
+    agc = importlib.import_module(f"{_TP8}.ops.comm.allgather_cast")
+    kern = agc._kernel_module()
+    cols = _CAST_COLS
+    words = kern.workspace_words(agc.MAX_ROWS, cols, WORLD, agc.MAX_GRID)
+    ws = torch.empty(words, dtype=torch.int32, device="cuda")
+    flags = torch.zeros(kern.FLAG_WORDS, dtype=torch.int32, device="cuda")
+    shard = torch.zeros(rows, cols, dtype=torch.float32 if fp32 else torch.bfloat16, device="cuda")
+    out = torch.empty(rows, WORLD * cols, dtype=torch.float32, device="cuda")
+    fn, args, _ = agc._kernel_for(shard, out, ws, ws, flags, 0, WORLD, 16, fp32=fp32)
+    assert _edge_after_kernel(lambda: fn(*args, 0, _stream())) == _PROGRAMMATIC
+
+
+def test_allgather_ll_launches():
+    agl = importlib.import_module(f"{_FAM}.ops.comm.allgather_ll")
+    split = importlib.import_module(f"{_FAM}.ops.comm.allgather_ll_split")
+    kern = importlib.import_module(f"{_FAM}.ops.comm.allgather_ll_kernel")
+    cols, cap_rows = _LL_COLS, _LL_CAP_ROWS
+    ws = torch.empty(kern.workspace_words(cap_rows, cols, WORLD), dtype=torch.int32, device="cuda")
+    flags = torch.zeros(kern.FLAG_WORDS, dtype=torch.int32, device="cuda")
+    shard = torch.zeros(1, cols, dtype=torch.bfloat16, device="cuda")
+    out = torch.empty(1, WORLD * cols, dtype=torch.bfloat16, device="cuda")
+    for fn, args, _ in (
+        agl._kernel_for(shard, out, ws, ws, flags, 0, WORLD, cap_rows),
+        split._push_call(shard, ws, ws, flags, 0, WORLD, cap_rows),
+        split._collect_call(shard, out, ws, ws, flags, 0, WORLD, cap_rows),
+    ):
         assert _edge_after_kernel(lambda: fn(*args, 0, _stream())) == _PROGRAMMATIC
 
 
