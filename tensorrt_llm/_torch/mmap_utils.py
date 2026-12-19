@@ -26,6 +26,7 @@ that a tensor is file-backed before using `advise_tensor_pageout`.
 
 import ctypes
 import errno as errno_codes
+import glob
 import mmap
 import os
 import time
@@ -39,6 +40,10 @@ __all__ = [
     "release_file_page_cache",
     "page_cache_bytes",
     "wait_for_page_migration_to_settle",
+    "RELEASE_CHECKPOINT_PAGE_CACHE_ENV",
+    "AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS",
+    "has_lustre_client",
+    "lustre_lock_max_age_ms",
 ]
 
 _MADV_DONTNEED = 4
@@ -279,24 +284,76 @@ def advise_tensor_pageout(tensor, mode: str = "dontneed"):
 
 _MEMINFO_PATH = "/proc/meminfo"
 _VMSTAT_PATH = "/proc/vmstat"
+RELEASE_CHECKPOINT_PAGE_CACHE_ENV = "TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE"
+# Lustre 2.16+ defaults LDLM lru_max_age to 600 s (600000 ms).
+AUTO_RELEASE_MAX_LUSTRE_LOCK_AGE_MS = 10 * 60 * 1000
+_LUSTRE_LDLM_NAMESPACES_DIR = "/sys/fs/lustre/ldlm/namespaces"
+# Linux kernel Lustre superblock magic (LL_SUPER_MAGIC).
+_LUSTRE_SUPER_MAGIC = 0x0BD00BD0
 
 
-def release_file_page_cache(paths: Iterable[str]) -> int:
+class _Statfs(ctypes.Structure):
+    """Linux 64-bit ``struct statfs`` layout (``<bits/statfs.h>``)."""
+
+    _fields_ = [
+        ("f_type", ctypes.c_long),
+        ("f_bsize", ctypes.c_long),
+        ("f_blocks", ctypes.c_ulong),
+        ("f_bfree", ctypes.c_ulong),
+        ("f_bavail", ctypes.c_ulong),
+        ("f_files", ctypes.c_ulong),
+        ("f_ffree", ctypes.c_ulong),
+        ("f_fsid", ctypes.c_int * 2),
+        ("f_namelen", ctypes.c_long),
+        ("f_frsize", ctypes.c_long),
+        ("f_flags", ctypes.c_long),
+        ("f_spare", ctypes.c_long * 4),
+    ]
+
+
+def _fd_fs_type(fd: int) -> int | None:
+    """Return the Linux ``statfs.f_type`` filesystem magic of an open fd, or None."""
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        fstatfs = libc.fstatfs
+        fstatfs.argtypes = [ctypes.c_int, ctypes.POINTER(_Statfs)]
+        fstatfs.restype = ctypes.c_int
+    except (OSError, AttributeError):
+        return None
+    buf = _Statfs()
+    if fstatfs(fd, ctypes.byref(buf)) != 0:
+        return None
+    return int(buf.f_type)
+
+
+def release_file_page_cache(paths: Iterable[str], *, lustre_only: bool = False) -> int:
     """Advise the kernel to drop the page cache of ``paths`` (``POSIX_FADV_DONTNEED``).
+
+    When ``lustre_only`` is True, checks each opened file descriptor's actual
+    filesystem via ``fstatfs`` before advising eviction and skips files not
+    backed by Lustre. Duplicate references to the same inode are advised once.
 
     Returns the total size in bytes of the files advised, not the bytes
     dropped: the kernel keeps pages that are dirty or mapped by a process.
     Files that cannot be opened or advised are skipped.
     """
     advised_bytes = 0
+    seen_inodes: set[tuple[int, int]] = set()
     for path in paths:
         try:
             fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
         except OSError:
             continue
         try:
+            file_stat = os.fstat(fd)
+            inode_key = (file_stat.st_dev, file_stat.st_ino)
+            if inode_key in seen_inodes:
+                continue
+            seen_inodes.add(inode_key)
+            if lustre_only and _fd_fs_type(fd) != _LUSTRE_SUPER_MAGIC:
+                continue
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-            advised_bytes += os.fstat(fd).st_size
+            advised_bytes += file_stat.st_size
         except OSError:
             pass
         finally:
@@ -365,3 +422,24 @@ def wait_for_page_migration_to_settle(
         previous, previous_time = current, now
         if now - quiet_since >= quiet_s or now - start >= max_wait_s:
             return now - start
+
+
+def has_lustre_client() -> bool:
+    """Return whether the host exposes Lustre LDLM namespaces in sysfs."""
+    return os.path.isdir(_LUSTRE_LDLM_NAMESPACES_DIR)
+
+
+def lustre_lock_max_age_ms() -> int | None:
+    """Shortest idle-lock lifetime (``lru_max_age``, ms) of this node's Lustre client.
+
+    Returns None when no Lustre LDLM namespace exposes a readable integer age.
+    """
+    ages: list[int] = []
+    pattern = os.path.join(_LUSTRE_LDLM_NAMESPACES_DIR, "*", "lru_max_age")
+    for path in glob.glob(pattern):
+        try:
+            with open(path) as age_file:
+                ages.append(int(age_file.read().strip()))
+        except (OSError, ValueError):
+            continue
+    return min(ages) if ages else None
