@@ -91,7 +91,9 @@ def test_indexer_static_cache_cost(
     from tensorrt_llm.models.modeling_utils import QuantConfig
 
     monkeypatch.setattr(
-        _kda_kernels, "kda_mtp_replay_num_spec", lambda num_spec: num_spec if replay else None
+        _kda_kernels,
+        "kda_mtp_replay_num_spec",
+        lambda num_spec, **_kw: num_spec if replay else None,
     )
     config = Glm5NextTextConfig(
         architectures=["Glm5NextForCausalLM"],
@@ -172,6 +174,7 @@ def test_indexer_runtime_cache_cost_matches_registered_buffers(fp8, snapshot_int
     manager.kv_factor = 1
     manager.dtype = DataType.FP8 if fp8 else DataType.BF16
     manager.tokens_per_block = 32
+    manager._ledger_tokens_per_block = 32
     manager.max_batch_size = 4
     manager.max_num_tokens = 16
     manager.max_seq_len = 512
@@ -180,7 +183,6 @@ def test_indexer_runtime_cache_cost_matches_registered_buffers(fp8, snapshot_int
     manager._generation_kv_capacity_headroom = 0
     manager._has_cp_helix = False
     manager._num_reserved_dummy_slots = 1
-    manager._ple_layer_ids = []
     manager.ssm_bytes, manager.conv_bytes = 256, 144
     manager.kv_cache_config = KvCacheConfig(
         enable_block_reuse=bool(snapshot_interval),

@@ -268,7 +268,8 @@ def test_llm_request():
     assert llm_request.draft_tokens == [1, 2, 3]
 
     logits = torch.tensor([-5, -6 - 7], dtype=torch.float)
-    llm_request.draft_logits = logits
+    llm_request.draft_logits = logits  # pyrefly: ignore [missing-attribute]
+    # pyrefly: ignore [missing-attribute]
     assert torch.equal(llm_request.draft_logits, logits)
 
 

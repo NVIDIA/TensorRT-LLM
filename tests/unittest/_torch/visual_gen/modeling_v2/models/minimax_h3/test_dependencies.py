@@ -17,6 +17,7 @@ _V2 = f"{_VG}.modeling_v2"
 _H3 = f"{_V2}.models.minimax_h3"
 _CATALOGS = (f"{_TORCH}.modeling_v2.catalog", f"{_V2}.catalog")
 _VISUAL_GEN_SERVICES = {
+    "cache.seacache.SeaCacheController",
     "checkpoints.WeightLoader",
     "config.DiffusionModelConfig",
     "config.DiffusionPipelineConfig",
@@ -25,6 +26,7 @@ _VISUAL_GEN_SERVICES = {
     "models.modeling.BaseDiffusionModel",
     "output.CudaPhaseTimer",
     "output.PipelineOutput",
+    "parallel.ulysses_peer_write.UlyssesPeerWrite",
     "pipeline.BasePipeline",
     "pipeline.ExtraParamSchema",
     "pipeline.RefSlotSpec",
@@ -40,6 +42,7 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     f"{_TORCH}.autotuner.TunableRunner",
     f"{_TORCH}.autotuner.TuningConfig",
     f"{_TORCH}.cute_dsl_utils.IS_CUTLASS_DSL_AVAILABLE",
+    f"{_TORCH}.cute_dsl_utils.IS_CUTLASS_DSL_RUBIN_AVAILABLE",
     f"{_TORCH}.distributed.AllReduce",
     f"{_TORCH}.flashinfer_utils.IS_FLASHINFER_AVAILABLE",
     f"{_TORCH}.utils.get_last_power_of_2_num_tokens_buckets",
@@ -61,6 +64,7 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     "tensorrt_llm.visual_gen.args.DeCoQuantAttentionConfig",
     "tensorrt_llm.visual_gen.args.QuantAttentionConfig",
     "tensorrt_llm.visual_gen.args.SageQuantAttentionConfig",
+    "tensorrt_llm.visual_gen.args.SeaCacheConfig",
     "tensorrt_llm.visual_gen.args.VCQuantAttentionConfig",
     "tensorrt_llm.visual_gen.params.VisualGenParams",
     "tensorrt_llm.visual_gen.sparse_attention.SkipSoftmaxAttentionConfig",
@@ -80,6 +84,12 @@ _H3_PROVIDERS = {
         f"{_TORCH}.modules.low_m_gemm.low_m_gemm_dispatcher",
         f"{_TORCH}.modules.low_m_gemm.low_m_gemm_takes_rows",
     },
+    "kernels/qkv_qk_rope_cute.py": {
+        f"{_TORCH}.cute_dsl_utils.cute_dsl_target_matches",
+    },
+    "ops/ffn_swiglu.py": {
+        f"{_TORCH}.cute_dsl_utils.cute_dsl_target_matches",
+    },
     "ops/quantized_gemm.py": {
         f"{_TORCH}.kernels.blackwell.fp8_block_scale_low_m_gemm.max_m_for",
         "tensorrt_llm.quantization.utils.fp8_utils.per_token_quant_and_transform",
@@ -88,6 +98,8 @@ _H3_PROVIDERS = {
 }
 _CATALOG_PROVIDERS = {
     "attention/flash_attention_4.py": {
+        f"{_TORCH}.cute_dsl_utils.FA_DISABLE_2CTA_ENV",
+        f"{_TORCH}.cute_dsl_utils.fa4_import_with_2cta_off",
         f"{_TORCH}.cute_dsl_utils.load_flash_attn_cute_forward",
     },
     "attention/trtllm_context_attention.py": {"tensorrt_llm.bindings.internal.thop.run_context"},
@@ -118,8 +130,8 @@ _CATALOG_PROVIDERS = {
         f"{_PRIMTS}.BlockSparseTSWrapper",
         f"{_PRIMTS}.SageAttentionConfig",
         f"{_PRIMTS}.SageAttentionParams",
-        f"{_PRIMTS}._block_sparse.config._validate_block_sparse_static_profile",
-        f"{_PRIMTS}.sage.config._validate_int8_qk_device",
+        f"{_PRIMTS}.variants.block_sparse.config.validate_block_sparse_static_profile",
+        f"{_PRIMTS}.variants.sage.config.validate_int8_qk_device",
         f"{_TORCH}.attention.kernels.sage_quant.sage_quantize",
     },
 }

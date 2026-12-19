@@ -17,6 +17,8 @@ from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
 
 DUMMY_ROW = 9
 
+pytestmark = pytest.mark.cpu_only
+
 
 @pytest.fixture(autouse=True)
 def cheap_rows(monkeypatch):

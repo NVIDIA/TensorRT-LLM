@@ -31,16 +31,26 @@
   with them; the helpers both V passes share are here (bf16_f32, group16, stage_rows).
 """
 
+from typing import NamedTuple
+
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int16, Int32, Int64, Uint16, Uint32
 from cutlass.utils import SmemAllocator
 
 from ...common.dsl import MMALayout, ldmatrix, nanosleep
-from ...common.expmath import f2u, hash01, u2f, warp_max, warp_sum
+from ...common.expmath import f2u, hash01, smoothing_factors, u2f, warp_max, warp_sum
+from ...common.hot_tile import perm_pitch
 from ...common.mem import cp_async16, gptr, load_invariant, load_vector, sptr, store_vector
 from ...common.state import State
-from ...constants import INV_SQRT_HEAD_DIM, MIN_GRAM_TRACE
+from ...constants import (
+    INV_SQRT_HEAD_DIM,
+    MIN_GRAM_TRACE,
+    TRANSFORM_BYTES,
+    TRANSFORM_CENTER,
+    TRANSFORM_D,
+    TRANSFORM_INV_D,
+)
 from ..ptx.shared import ld_global_nc_b32_hint_pred, ld_shared_f32_v4_pred, mma_bf16
 from ..valid_len import valid_len
 
@@ -68,16 +78,26 @@ SM_E2 = 68608  # the squares of the off-diagonal, floored (128 floats)
 SM_ZC = 69248  # the MGS column in flight: two buffers of 128 floats, used in turn
 SM_RED = 70272  # per-warp parts of the sums and bounds taken over the CTA; the words of the MGS sweeps at RED_SWEEP
 RED_SWEEP = 160  # one word per MGS sweep but the last: not zero when a column lost half of its squared norm in it
-SM_IDX2 = 71168  # up to 512 sampled token indices of q (Gram); then the eigenvalues and the scales
-SM_LAM = SM_IDX2  # up to 64 eigenvalues
-SM_SCL = SM_IDX2 + 256  # up to 64 inverse-iteration scales
+SM_EIG = 71168  # the eigenvalues and the scales
+SM_LAM = SM_EIG  # up to 64 eigenvalues
+SM_SCL = SM_EIG + 256  # up to 64 inverse-iteration scales
 # V pass (after the eigensolver / scan): input tiles at 0 (2 x 32 KB), output stages here. The eigensolver keeps
-# there up to 512 sampled token indices of k (Gram) and, with 64 directions, PIV [128][32]
+# there PIV [128][32] with 64 directions
 SM_VSTG = 73728
-SM_TOTAL = 92160
-IDX = (SM_IDX2, SM_VSTG)  # the sampled token indices of q and of k
-# The eigensolver also uses the start of the buffer twice: for the two cp.async buffers of the Gram rounds, 26112 B
-# each (2 x 48 rows at a 272-byte stride) at 0 and 26112, and at the end for the Hadamard matrix (32 KB at SM_UHH).
+# Gram passes: the two cp.async round buffers at 0 and SM_GBUF, the sums of Xq^T Xq while the pass of k runs (thread
+# tid holds entry e at SM_GSUM + 4 (512 e + tid)), and up to 512 sampled token indices of the operand of the pass
+SM_GBUF = 13056
+SM_GSUM = 26112
+SM_GIDX = 91648
+SM_TOTAL = 93696
+# Fused Q/K smoothing scratch overlaid on the freed Gram round buffers after the last round: 512 partial K sums
+# (2 KB at SM_STAT), followed by seven FP32 [128] per-channel arrays (Gq diag, Gk diag, d, 1/d, m, K sum, m/d).
+SM_STAT = 0
+FACT_QDIAG, FACT_KDIAG, FACT_D, FACT_INV_D, FACT_MEAN, FACT_SUM, FACT_CENTER = (
+    2048 + 512 * i for i in range(7)
+)
+# The eigensolver also uses the start of the buffer twice: for the two cp.async buffers of the Gram rounds, 13056 B
+# each (48 rows at a 272-byte stride) at 0 and SM_GBUF, and at the end for the Hadamard matrix (32 KB at SM_UHH).
 
 
 def ldsm_x4_t(addr):
@@ -92,15 +112,18 @@ def pow2_inv_of_max(a, b):
     return (Int32(0x7F000000) - (m.bitcast(Int32) & 0x7F800000)).bitcast(Float32)
 
 
-def basis_plan(rank: tuple[int, int], separate: bool) -> tuple[int, int]:
+def basis_plan(
+    rank: tuple[int, int], separate: bool, qk_smoothing: bool = False
+) -> tuple[int, int]:
     """Return (problems per (batch, head), directions a problem solves for) of the terms rank = (r_q, r_k).
 
-    * Problems: none without a term; one with bases "shared"; two with "separate".
-    * Directions: 32 up to max(r_q, r_k) = 32, else 64.
+    * Problems: none without a term unless qk_smoothing is enabled (one per (batch, head), 0 directions); one with
+      bases "shared"; two with "separate".
+    * Directions: 0 when rank == (0, 0), 32 up to max(r_q, r_k) = 32, else 64.
     """
     top = max(rank)
     if top == 0:
-        return 0, 0
+        return (1, 0) if qk_smoothing else (0, 0)
     return 2 if separate else 1, 32 if top <= 32 else 64
 
 
@@ -126,48 +149,57 @@ def _uhh_off(k: Int32) -> Int32:
 def sampled_token(st, mat, sidx):
     """Return the token of sample sidx of q (mat 0) or k (mat 1) of this batch element.
 
-    * From the rows of that operand (st.rows_p, st.N of them); without lengths a row is clamped to the sequence.
-    * With lengths (st.lens_p is their address) the batch element has st.nv valid tokens, and the rows mode of
-      the operand decides (st.rows_mode holds it once per operand: that of q in bits 0..1, that of k in bits
-      2..3):
-        - 0, the default draw over the padded sequence: row r stands for token floor(r nv / S).
+    * From the rows of that operand (st.rows_p, st.N of them); without lengths a row is clamped to the sequence of
+      the operand (st.S: that of q, that of k).
+    * With lengths (st.lens) the batch element has st.nv valid tokens, and the rows mode of the operand decides
+      (st.rows_mode holds it once per operand: that of q in bits 0..1, that of k in bits 2..3). Without seq
+      lengths st.nv holds (the valid queries, the valid keys), and each operand maps its rows with its own:
+        - 0, the default draw over the padded sequence: row r stands for token floor(r nv / SQ).
         - 1 and 2, the caller's rows, shared by the batch [N] or per batch element [B, N]: taken as given
           below nv, and as the last valid token from nv on.
     """
     rows_p = of_side(Int64, st.rows_p, mat)
-    if cutlass.const_expr(st.lens_p is None):
+    if cutlass.const_expr(st.lens is None):
         r = Int32(load_invariant(Uint32, rows_p + Int64(sidx) * 4))
-        return Uint32(cutlass.max(cutlass.min(r, st.S - 1), Int32(0)))
+        return Uint32(cutlass.max(cutlass.min(r, of_side(Int32, st.S, mat) - 1), Int32(0)))
     mode = of_side(Int32, (st.rows_mode & 3, st.rows_mode >> 2), mat)
     own = Int64(cutlass.select_(mode == 2, st.b * of_side(Int32, st.N, mat), Int32(0)))
     r = Int32(load_invariant(Uint32, rows_p + (own + Int64(sidx)) * 4))
-    mapped = Int32((Int64(r) * Int64(st.nv)) // Int64(st.S))
-    tok = Int32(cutlass.select_(mode == 0, mapped, cutlass.min(r, st.nv - 1)))
+    if cutlass.const_expr(st.lens.seq is None):
+        nv = of_side(Int32, st.nv, mat)
+        mapped = Int32((Int64(r) * Int64(nv)) // Int64(of_side(Int32, st.S, mat)))
+        tok = Int32(cutlass.select_(mode == 0, mapped, cutlass.min(r, nv - 1)))
+    else:
+        mapped = Int32((Int64(r) * Int64(st.nv)) // Int64(st.S[0]))
+        tok = Int32(cutlass.select_(mode == 0, mapped, cutlass.min(r, st.nv - 1)))
     return Uint32(cutlass.max(tok, Int32(0)))
 
 
 @cute.jit
-def preload_tokens(st):
-    """Thread tid < N copies sampled token index tid of q to SM_IDX2 and of k to SM_VSTG: the first 512 indices of each
-    operand, which the Gram copies read from there (those beyond are read from the rows per copy)."""
-    for mat in cutlass.range_constexpr(2):
-        sIdx = cute.make_tensor(sptr(Uint32, st.sb + IDX[mat]), cute.make_layout(512))
-        if st.tid < st.N[mat]:
-            sIdx[st.tid] = sampled_token(st, mat, st.tid)
+def preload_tokens(st, mat: cutlass.Constexpr):
+    """Thread tid < N copies sampled token index tid of q (mat 0) or k (mat 1) to SM_GIDX: the first 512 indices of
+    the operand, which the Gram copies read from there (those beyond are read from the rows per copy)."""
+    sIdx = cute.make_tensor(sptr(Uint32, st.sb + SM_GIDX), cute.make_layout(512))
+    if st.tid < st.N[mat]:
+        sIdx[st.tid] = sampled_token(st, mat, st.tid)
 
 
 @cute.jit
-def round_chunk(st, it: cutlass.Constexpr):
-    """A Gram round is 48 sampled rows of q, then 48 of k, as 1536 16-byte chunks of which the thread copies three:
-    (mat, row, chk) of its copy `it`, chunk chk of row `row` (0..47) of q (mat 0) or k (mat 1)."""
-    cidx = it * EIG_THREADS + st.tid
-    mat = cidx // 768
-    rem = cidx - mat * 768
-    return mat, rem >> 4, rem & 15
+def stage_round(st, dst, rd, mat: cutlass.Constexpr, late: cutlass.Constexpr):
+    """cp.async of the thread's chunks of round rd into the buffer at dst (row r at r * 272) (staged_chunk). A Gram
+    round is 48 sampled rows of q (mat 0) or k (mat 1), 768 16-byte chunks: chunk it * EIG_THREADS + tid is chunk
+    chk of row `row` (0..47)."""
+    for it in cutlass.range_constexpr(2):
+        cidx = it * EIG_THREADS + st.tid
+        if cidx < 768:
+            row = cidx >> 4
+            chk = cidx & 15
+            src, nbytes = staged_chunk(st, mat, rd * 48 + row, chk, late)
+            cp_async16(dst + row * 272 + chk * 16, src, nbytes)
 
 
 @cute.jit
-def staged_chunk(st, mat, sidx, chk, late: cutlass.Constexpr):
+def staged_chunk(st, mat: cutlass.Constexpr, sidx, chk, late: cutlass.Constexpr):
     """Return (source address, bytes) of the copy of 16-byte chunk chk of sample sidx of q (mat 0) or k (mat 1).
 
     * Source: the row of the sample's preloaded token, the index clamped to the last sample and to the 512
@@ -177,10 +209,12 @@ def staged_chunk(st, mat, sidx, chk, late: cutlass.Constexpr):
     """
     n = of_side(Int32, st.N, mat)
     ok = Int32(sidx < n) & of_side(Int32, st.used, mat)
-    if cutlass.const_expr(st.lens_p is not None):
+    if cutlass.const_expr(st.lens is not None and st.lens.seq is None):
+        ok = ok & Int32(of_side(Int32, st.nv, mat) > 0)
+    elif cutlass.const_expr(st.lens is not None):
         ok = ok & Int32(st.nv > 0)
     slot = cutlass.max(cutlass.min(cutlass.min(sidx, n - 1), 511), 0)
-    idx = st.sb + of_side(Int32, IDX, mat) + slot * 4
+    idx = st.sb + SM_GIDX + slot * 4
     tok = Int32(cute.arch.load(sptr(Uint32, idx), Uint32))
     if cutlass.const_expr(late):
         if sidx >= 512:
@@ -193,60 +227,57 @@ def staged_chunk(st, mat, sidx, chk, late: cutlass.Constexpr):
 
 @cute.jit
 def chunk_src(st, mat, tok, chk):
-    """Global address of 16-byte chunk chk of the row of token tok of q (mat 0) or k (mat 1) of this (batch, head)."""
+    """Global address of 16-byte chunk chk of the row of token tok of q (mat 0) or k (mat 1) of this (batch, head):
+    of head st.h of q, of head st.hk of k."""
     return (
-        Int64(cutlass.select_(mat != 0, st.k_p, st.q_p))
-        + (st.rowoff + Int64(tok)) * Int64(cutlass.select_(mat != 0, st.KP, st.QP))
-        + Int64(st.h * 256 + chk * 16)
+        of_side(Int64, (st.q_p, st.k_p), mat)
+        + (of_side(Int64, st.rowoff, mat) + Int64(tok)) * of_side(Int64, (st.QP, st.KP), mat)
+        + Int64(of_side(Int32, (st.h, st.hk), mat) * 256 + chk * 16)
     )
 
 
 @cute.jit
-def stage_first_rounds(st):
-    """cp.async of the thread's chunks of rounds 0 and 1 into the buffers at 0 and 26112 (row r of a round at
-    r * 272), one group per round (staged_chunk). Token indices: preload_tokens, barrier."""
+def stage_first_rounds(st, mat: cutlass.Constexpr):
+    """cp.async of the thread's chunks of rounds 0 and 1 of q (mat 0) or k (mat 1) into the buffers at 0 and
+    SM_GBUF, one group per round (stage_round). Token indices: preload_tokens, barrier."""
     for pre in cutlass.range_constexpr(2):
-        for it in cutlass.range_constexpr(3):
-            mat, sm, chk = round_chunk(st, it)
-            src, nbytes = staged_chunk(st, mat, pre * 48 + sm, chk, False)
-            cp_async16(st.sb + pre * 26112 + (mat * 48 + sm) * 272 + chk * 16, src, nbytes)
+        stage_round(st, st.sb + pre * SM_GBUF, Int32(pre), mat, False)
         cute.arch.cp_async_commit_group()
 
 
 @cute.jit
 def gram_round(st, part, buf):
-    """Adds the 48 rows of q and of k staged at buf (their cp.async group waited for, barrier) to the warp's blocks
-    of Xq^T Xq and Xk^T Xk, rows 16 mi .. 16 mi + 15, columns 8 nb .. 8 nb + 63: per 16 staged rows a 16 x 16 A
-    fragment and eight 16 x 8 B fragments by transposed ldmatrix, BF16 mma.sync into f32. The thread's entries:
-    part[32 side + 4 n + 2 hh + e] = row 16 mi + g + 8 hh, column 8 (nb + n) + 2 t + e (side 0: q, 1: k)."""
+    """Adds the 48 rows of q or of k staged at buf (their cp.async group waited for, barrier) to the warp's block of
+    Xq^T Xq or Xk^T Xk, rows 16 mi .. 16 mi + 15, columns 8 nb .. 8 nb + 63: per 16 staged rows a 16 x 16 A fragment
+    and eight 16 x 8 B fragments by transposed ldmatrix, BF16 mma.sync into f32. The thread's entries:
+    part[4 n + 2 hh + e] = row 16 mi + g + 8 hh, column 8 (nb + n) + 2 t + e."""
     for ks in cutlass.range_constexpr(3):
-        for side in cutlass.range_constexpr(2):
-            xb = buf + side * 48 * 272
-            a = ldsm_x4_t(
-                xb + (16 * ks + (st.jm >> 1) * 8 + st.r8) * 272 + (16 * st.mi + (st.jm & 1) * 8) * 2
+        a = ldsm_x4_t(
+            buf + (16 * ks + (st.jm >> 1) * 8 + st.r8) * 272 + (16 * st.mi + (st.jm & 1) * 8) * 2
+        )
+        for np2 in cutlass.range_constexpr(4):
+            bq = ldsm_x4_t(
+                buf
+                + (16 * ks + (st.jm & 1) * 8 + st.r8) * 272
+                + (8 * (st.nb + 2 * np2 + (st.jm >> 1))) * 2
             )
-            for np2 in cutlass.range_constexpr(4):
-                bq = ldsm_x4_t(
-                    xb
-                    + (16 * ks + (st.jm & 1) * 8 + st.r8) * 272
-                    + (8 * (st.nb + 2 * np2 + (st.jm >> 1))) * 2
+            for hn in cutlass.range_constexpr(2):
+                base = (2 * np2 + hn) * 4
+                r = mma_bf16(
+                    [part[base], part[base + 1], part[base + 2], part[base + 3]],
+                    a,
+                    [bq[2 * hn], bq[2 * hn + 1]],
                 )
-                for hn in cutlass.range_constexpr(2):
-                    base = side * 32 + (2 * np2 + hn) * 4
-                    r = mma_bf16(
-                        [part[base], part[base + 1], part[base + 2], part[base + 3]],
-                        a,
-                        [bq[2 * hn], bq[2 * hn + 1]],
-                    )
-                    for e in cutlass.range_constexpr(4):
-                        part[base + e] = r[e]
+                for e in cutlass.range_constexpr(4):
+                    part[base + e] = r[e]
 
 
 @cute.jit
-def close_part(part, acc):
-    """acc += part, part = 0: the sums of a part of the Gram rounds join the accumulators of Xq^T Xq and Xk^T Xk."""
-    for e in cutlass.range_constexpr(64):
-        acc[e] = acc[e] + part[e]
+def close_part(part, acc, side: cutlass.Constexpr):
+    """acc += part, part = 0: the sums of a part of the Gram rounds join the accumulators of Xq^T Xq (side 0) or
+    Xk^T Xk (side 1)."""
+    for e in cutlass.range_constexpr(32):
+        acc[side * 32 + e] = acc[side * 32 + e] + part[e]
         part[e] = Float32(0.0)
 
 
@@ -267,15 +298,130 @@ def load_grams(st, acc, grams, bh):
 
 
 @cute.jit
-def refill(st, buf, rd):
-    """cp.async of the thread's chunks of round rd + 2 into the buffer at buf, which round rd has left (every warp
-    is done with it: barrier), as one group (staged_chunk); past the last round the group is empty, which keeps the
-    group accounting of the round loop uniform."""
-    for it in cutlass.range_constexpr(3):
-        mat, sm, chk = round_chunk(st, it)
-        src, nbytes = staged_chunk(st, mat, (rd + 2) * 48 + sm, chk, True)
-        cp_async16(buf + (mat * 48 + sm) * 272 + chk * 16, src, nbytes)
+def refill(st, buf, rd, mat: cutlass.Constexpr):
+    """cp.async of the thread's chunks of round rd + 2 of q (mat 0) or k (mat 1) into the buffer at buf, which round
+    rd has left (every warp is done with it: barrier), as one group (stage_round); past the last round the group is
+    empty, which keeps the group accounting of the round loop uniform."""
+    stage_round(st, buf, rd + 2, mat, True)
     cute.arch.cp_async_commit_group()
+
+
+@cute.jit
+def round_k_sum(st, buf, rd):
+    """Return this thread's 12-row K sum contribution for round `rd` staged at `buf` (channel tid & 127)."""
+    row0 = (st.tid >> 7) * 12
+    first = rd * 48 + row0
+    src = buf + row0 * 272 + (st.tid & 127) * 2
+    acc = Float32(0.0)
+    for r in cutlass.range_constexpr(12):
+        xk = u2f(Uint32(cute.arch.load(sptr(Uint16, src + r * 272), Uint16)) << Uint32(16))
+        acc = acc + Float32(cutlass.select_(first + r < st.count[1], xk, Float32(0.0)))
+    return acc
+
+
+@cute.jit
+def publish_diag_and_sum(st, acc, gq, k_sum, has_rows: cutlass.Constexpr):
+    """Publish the 128 diagonal entries of Gq (the thread's entries gq[0:32]) and Gk (acc[32:64]) into
+    FACT_QDIAG/FACT_KDIAG, and (for sampled rows) each thread's partial K sum into SM_STAT."""
+    for n in cutlass.range_constexpr(8):
+        for hh2 in cutlass.range_constexpr(2):
+            for e in cutlass.range_constexpr(2):
+                row = 16 * st.mi + st.g + 8 * hh2
+                col = 8 * (st.nb + n) + 2 * st.t + e
+                if row == col:
+                    cute.arch.store(
+                        sptr(Float32, st.sb + FACT_QDIAG + row * 4), gq[n * 4 + 2 * hh2 + e]
+                    )
+                    cute.arch.store(
+                        sptr(Float32, st.sb + FACT_KDIAG + row * 4), acc[32 + n * 4 + 2 * hh2 + e]
+                    )
+    if cutlass.const_expr(has_rows):
+        cute.arch.store(sptr(Float32, st.sb + SM_STAT + st.tid * 4), k_sum)
+
+
+@cute.jit
+def channel_factors(st, has_rows: cutlass.Constexpr, k_mean_p, bh, record, write):
+    """Thread c < 128: compute the K mean m and the factors of fused Q/K smoothing (common.expmath.smoothing_factors),
+    publish them into FACT_* arrays, and write (d, 1/d) BF16 bits to `record` when write != 0."""
+    if st.tid < 128:
+        fact = st.sb + st.tid * 4
+        ga_diag = cute.arch.load(sptr(Float32, fact + FACT_QDIAG), Float32)
+        gk_diag = cute.arch.load(sptr(Float32, fact + FACT_KDIAG), Float32)
+        zero = Float32(0.0)
+        if cutlass.const_expr(has_rows):
+            sa = Float32(0.0)
+            for j in cutlass.range_constexpr(4):
+                sa = sa + cute.arch.load(
+                    sptr(Float32, st.sb + SM_STAT + (st.tid + 128 * j) * 4), Float32
+                )
+            nq_f = Float32(cutlass.max(st.count[0], Int32(1)))
+            nk_f = Float32(cutlass.max(st.count[1], Int32(1)))
+            m = sa / nk_f
+            m = Float32(cutlass.select_((st.count[1] > 0) & (m - m == zero), m, zero))
+            live = st.alive
+        else:
+            m = load_invariant(Float32, k_mean_p + Int64(bh * 128 + st.tid) * Int64(4))
+            m = Float32(cutlass.select_(m - m == zero, m, zero))
+            sa = m
+            nq_f = Float32(1.0)
+            nk_f = Float32(1.0)
+            live = Int32(1)
+        d_bits, d_q, inv_bits, d_k = smoothing_factors(ga_diag, gk_diag, m, sa, nq_f, nk_f, live)
+        k_var = gk_diag - (sa + sa) * m + nk_f * m * m
+        k_gram = Float32(cutlass.select_(k_var > gk_diag * Float32(1.0e-6), d_k, zero))
+        cute.arch.store(sptr(Float32, fact + FACT_D), d_q)
+        cute.arch.store(sptr(Float32, fact + FACT_INV_D), k_gram)
+        cute.arch.store(sptr(Float32, fact + FACT_MEAN), m)
+        cute.arch.store(sptr(Float32, fact + FACT_SUM), sa)
+        cute.arch.store(sptr(Float32, fact + FACT_CENTER), m * d_k)
+        if write != 0:
+            cute.arch.store(gptr(Uint16, record + Int64(TRANSFORM_D + 2 * st.tid)), d_bits)
+            cute.arch.store(gptr(Uint16, record + Int64(TRANSFORM_INV_D + 2 * st.tid)), inv_bits)
+
+
+@cute.jit
+def transform_gram(st, acc, gq, has_rows: cutlass.Constexpr):
+    """Transform gq[0:32] (Gq) into acc[0:32] and acc[32:64] (Gk) in place into the smoothed/equalized frame:
+    D Gq D and D^-1 (Gk - s m^T - m s^T + nk m m^T) D^-1 (for mean-outer-product grams: s = m, nk = 1)."""
+    rows = [st.sb + (16 * st.mi + st.g + 8 * hh) * 4 for hh in range(2)]
+    row_d = [cute.arch.load(sptr(Float32, r + FACT_D), Float32) for r in rows]
+    row_i = [cute.arch.load(sptr(Float32, r + FACT_INV_D), Float32) for r in rows]
+    row_m = [cute.arch.load(sptr(Float32, r + FACT_MEAN), Float32) for r in rows]
+    row_s = [cute.arch.load(sptr(Float32, r + FACT_SUM), Float32) for r in rows]
+    nk = Float32(st.count[1]) if cutlass.const_expr(has_rows) else Float32(1.0)
+    zero = Float32(0.0)
+    for n in cutlass.range_constexpr(8):
+        col = st.sb + (8 * (st.nb + n) + 2 * st.t) * 4
+        col_d = load_vector(sptr(Float32, col + FACT_D, 8), 2)
+        col_i = load_vector(sptr(Float32, col + FACT_INV_D, 8), 2)
+        col_m = load_vector(sptr(Float32, col + FACT_MEAN, 8), 2)
+        col_s = load_vector(sptr(Float32, col + FACT_SUM, 8), 2)
+        for hh in cutlass.range_constexpr(2):
+            row_idx = 16 * st.mi + st.g + 8 * hh
+            for e in cutlass.range_constexpr(2):
+                col_idx = 8 * (st.nb + n) + 2 * st.t + e
+                i = n * 4 + 2 * hh + e
+                gq_t = gq[i] * (row_d[hh] * col_d[e])
+                gk_c = acc[32 + i] - (row_s[hh] * col_m[e] + row_m[hh] * col_s[e])
+                gk_c = gk_c + nk * (row_m[hh] * col_m[e])
+                gk_c = Float32(
+                    cutlass.select_(row_idx == col_idx, cute.arch.fmax(gk_c, zero), gk_c)
+                )
+                gk = gk_c * (row_i[hh] * col_i[e])
+                acc[i] = Float32(cutlass.select_(st.weighted[0] != 0, gq_t, zero))
+                acc[32 + i] = Float32(cutlass.select_(st.weighted[1] != 0, gk, zero))
+
+
+@cute.jit
+def rotated_center(st, had_p, record):
+    """Thread j < 128 stores element j of (m / d) Hd in FP32 at record + TRANSFORM_CENTER."""
+    if st.tid < 128:
+        sCenter = cute.make_tensor(sptr(Float32, st.sb + FACT_CENTER), cute.make_layout(128))
+        center = Float32(0.0)
+        for c in cutlass.range(128, unroll=8):
+            hd = Uint32(load_invariant(Uint16, had_p + Int64((c * 128 + st.tid) * 2)))
+            center = center + sCenter[c] * u2f(hd << Uint32(16))
+        cute.arch.store(gptr(Float32, record + Int64(TRANSFORM_CENTER + 4 * st.tid)), center)
 
 
 @cute.jit
@@ -801,7 +947,8 @@ def _eig(
     had_p: Int64,
     ut_addrs,
     problem: Int32,
-    S: Int32,
+    SQ: Int32,
+    SK: Int32,
     H: Int32,
     QP: Int32,
     KP: Int32,
@@ -809,39 +956,24 @@ def _eig(
     weights,
     tid: Int32,
     sb: Int32,
-    lens_p,
+    lens,
     rows_mode,
     rank: cutlass.Constexpr,
     separate: cutlass.Constexpr,
+    head_groups: cutlass.Constexpr,
+    smoothing=None,
 ):
     """Run the eigensolver CTA of a problem (thread tid of EIG_THREADS, shared memory at sb with the map SM_*).
 
-    * rank, separate: the channels (r_q, r_k) of the two compensation terms and whether each has its own basis;
-      basis_plan gives the problems per (batch, head) and the directions a problem solves for. Problem `problem` is
-      that of (batch, head) problem // problems.
-    * One problem per (batch, head): the Gram matrices of q and k weighed with `weights`; its max(r_q, r_k) leading
-      directions are the shared basis, at the first address of ut_addrs. Two: the even one takes the Gram of k
-      alone, r_q directions to the basis of the Q-residual term, the odd one that of q alone, r_k to the basis
-      of the K-residual term.
-    * Result: U^T in FP32, [B H][kept directions][128], at ut_addrs = (basis of the Q-residual term, basis of the
-      K-residual term; the shared basis at the first), from the tokens of q and k that rows_p samples (the
-      pairs rows_p, N: the rows of q and of k and their counts) or the caller's raw Q/K matrices at grams,
-      and the Hadamard matrix at had_p.
-    * The body is the sequence of the steps above, by phase. Every CTA barrier of the eigensolver is in this body,
-      with what it publishes, and every thread reaches it: the loops around the barriers have the same trip count
-      in all threads, and the one condition around barriers, that of a further MGS sweep, is a shared-memory word
-      that every thread reads behind a barrier.
-    * st gets the coordinates, the region addresses and the typed views of a phase where the phase begins. A view
-      (s...) covers a regular array of one scalar type, for the scalar loads and stores that index it; the 16-byte
-      vector loads and stores, the asynchronous copies, ldmatrix and the predicated loads take the region addresses.
-    * QP, KP: the bytes between consecutive tokens of q and of k.
-    * lens_p, rows_mode: None, or the global address of the valid prefix lengths and the rows mode of
-      sampled_token: the sampled tokens then lie in the valid prefix of the batch element.
+    * SQ, SK: the tokens of q and of k.
+    * head_groups: the Q heads per head of k (chain.make_host): head h samples head h // head_groups of k.
+    * smoothing: None, or (tr_p, k_mean_p) for fused Q/K smoothing. When rank == (0, 0) with
+      smoothing, writes the per-head transform record and skips the eigensolve.
+    * lens: None, or the valid lengths (constants.Lens).
     """
-    problems, directions = basis_plan(rank, separate)
-    st = State(
-        tid=tid, sb=sb, N=N, H=H, QP=QP, KP=KP, q_p=q_p, k_p=k_p, rows_p=rows_p, lens_p=lens_p
-    )
+    qk_smoothing = smoothing is not None
+    problems, directions = basis_plan(rank, separate, qk_smoothing)
+    st = State(tid=tid, sb=sb, N=N, H=H, QP=QP, KP=KP, q_p=q_p, k_p=k_p, rows_p=rows_p, lens=lens)
     st.rows_mode = rows_mode
     st.directions = directions
     st.cols = directions // 16  # MGS columns of a warp
@@ -853,8 +985,10 @@ def _eig(
     bh = problem // problems
     basis_p = ut_addrs[0]
     keep = max(rank)
+    first_problem = Int32(1)
     if cutlass.const_expr(problems == 2):
         second = problem - bh * 2
+        first_problem = Int32(second == 0)
         weight_q = Float32(2 * second)
         weights = (weight_q, Float32(2.0) - weight_q)
         basis_p = of_side(Int64, ut_addrs, second)
@@ -862,12 +996,31 @@ def _eig(
     st.weights = weights
     # the tokens of an operand without weight are not copied (staged_chunk); its rows are still preloaded
     st.used = (Int32(weights[0] != Float32(0.0)), Int32(weights[1] != Float32(0.0)))
+    if cutlass.const_expr(qk_smoothing):
+        # smoothing needs both Gq and Gk diagonals in every problem
+        st.weighted = st.used
+        st.used = (Int32(1), Int32(1))
     b = bh // H
     st.h = bh - b * H  # head, of batch b
-    st.S = S
-    if cutlass.const_expr(lens_p is not None):
+    st.hk = st.h // head_groups  # its head of k
+    st.S = (SQ, SK)
+    if cutlass.const_expr(lens is not None):
         st.b = b
-        st.nv = valid_len(lens_p, b, S)  # the valid tokens of the batch element
+        if cutlass.const_expr(lens.seq is None):
+            # the valid queries, the valid keys
+            st.nv = (valid_len(lens.queries, b, SQ), valid_len(lens.keys, b, SK))
+        else:
+            st.nv = valid_len(lens.seq, b, SQ)  # the valid tokens of the batch element
+    if cutlass.const_expr(qk_smoothing):
+        tr_p, k_mean_p = smoothing
+        alive = Int32(1)
+        if cutlass.const_expr(lens is not None and lens.seq is None):
+            alive = Int32(st.nv[0] > 0) & Int32(st.nv[1] > 0)
+        elif cutlass.const_expr(lens is not None):
+            alive = Int32(st.nv > 0)
+        st.alive = alive
+        st.count = (N[0] * alive, N[1] * alive)
+        k_sum = Float32(0.0)
     st.work = sb + SM_WORK  # also Z [128][directions], once G has left it
     # the 16 warp parts of two sums or bounds (the second set at 16; at 4 for the bounds of four warps)
     st.sRed = cute.make_tensor(sptr(Float32, sb + SM_RED), cute.make_layout(32))
@@ -879,137 +1032,171 @@ def _eig(
     st.nb = (st.warp >> 3) * 8
     acc = cute.make_rmem_tensor((64,), Float32)
     acc.fill(0.0)
-    if cutlass.const_expr(grams is None):
-        nrounds = (cutlass.max(N[0] * st.used[0], N[1] * st.used[1]) + 47) // 48
-        st.rowoff = Int64(b) * Int64(S)  # the first token row of the batch
-        part = cute.make_rmem_tensor((64,), Float32)
+    has_rows = grams is None
+    if cutlass.const_expr(has_rows):
+        # the first token row of the batch: that of q, that of k
+        st.rowoff = (Int64(b) * Int64(SQ), Int64(b) * Int64(SK))
+        part = cute.make_rmem_tensor((32,), Float32)
         part.fill(0.0)
-        preload_tokens(st)
-        cute.arch.sync_threads()  # publishes the token indices
-        stage_first_rounds(st)
+        sSum = cute.make_tensor(sptr(Float32, sb + SM_GSUM), cute.make_layout((EIG_THREADS, 32)))
         # the row address a lane gives a transposed ldmatrix: row r8 of matrix jm
         st.jm = st.lane >> 3
         st.r8 = st.lane & 7
-        # Each part holds GRAM_PART_ROWS rows. A call without rounds closes one empty part.
+        # Each part holds GRAM_PART_ROWS rows. A pass without rounds closes one empty part.
         part_rounds = GRAM_PART_ROWS // 48
-        for first in cutlass.range(0, cutlass.max(nrounds, 1), part_rounds, unroll=1):
-            for rd in cutlass.range(first, cutlass.min(first + part_rounds, nrounds), unroll=1):
-                cute.arch.cp_async_wait_group(1)
-                cute.arch.sync_threads()  # publishes round rd: every thread has waited for its copies
-                buf = sb + (rd & 1) * 26112
-                gram_round(st, part, buf)
-                cute.arch.sync_threads()  # every warp is done with the buffer
-                refill(st, buf, rd)
-            close_part(part, acc)
-        cute.arch.cp_async_commit_group()
-        cute.arch.cp_async_wait_group(0)
+        # one pass per matrix: the rounds of a pass copy the rows of its operand alone
+        for side in cutlass.range_constexpr(2):
+            nrounds = (N[side] * st.used[side] + 47) // 48
+            cute.arch.sync_threads()  # every warp is done with the round buffers and the token indices
+            preload_tokens(st, side)
+            cute.arch.sync_threads()  # publishes the token indices
+            stage_first_rounds(st, side)
+            for first in cutlass.range(0, cutlass.max(nrounds, 1), part_rounds, unroll=1):
+                for rd in cutlass.range(first, cutlass.min(first + part_rounds, nrounds), unroll=1):
+                    cute.arch.cp_async_wait_group(1)
+                    cute.arch.sync_threads()  # publishes round rd: every thread has waited for its copies
+                    buf = sb + (rd & 1) * SM_GBUF
+                    gram_round(st, part, buf)
+                    if cutlass.const_expr(qk_smoothing and side == 1):
+                        k_sum = k_sum + round_k_sum(st, buf, rd)
+                    cute.arch.sync_threads()  # every warp is done with the buffer
+                    refill(st, buf, rd, side)
+                close_part(part, acc, side)
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
+            # the sums of Xq^T Xq wait in shared memory while the pass of k runs; smoothing reads them from there
+            for e in cutlass.range_constexpr(32):
+                if cutlass.const_expr(side == 0):
+                    sSum[tid, e] = acc[e]
+                elif cutlass.const_expr(not qk_smoothing):
+                    acc[e] = sSum[tid, e]
+        gq = cute.make_tensor(
+            sptr(Float32, sb + SM_GSUM + tid * 4), cute.make_layout(32, stride=EIG_THREADS)
+        )
     else:
         load_grams(st, acc, grams, bh)
-    publish_traces(st, acc)
-    cute.arch.sync_threads()  # publishes the warp parts of the two traces
-    normalize_gram(st, acc)
-
-    # ------------------------------------------------ redistribute G (thread: row rr, columns 16m + 4qq + e)
-    st.rr = tid >> 2
-    st.qq = tid & 3
-    # the staged half of G, f32 [64][128] in SM_WORK
-    st.sG = cute.make_tensor(sptr(Float32, st.work), cute.make_layout((64, 128), stride=(128, 1)))
-    A = cute.make_rmem_tensor((32,), Float32)
-    A.fill(0.0)
-    for half in cutlass.range_constexpr(2):
-        # every thread is done with what SM_WORK held (for half 1: half 0)
+        gq = acc
+    if cutlass.const_expr(qk_smoothing):
+        cute.arch.sync_threads()  # round buffers are free
+        record = tr_p + Int64(bh) * TRANSFORM_BYTES
+        publish_diag_and_sum(st, acc, gq, k_sum, has_rows)
         cute.arch.sync_threads()
-        stage_gram_half(st, acc, half)
-        cute.arch.sync_threads()  # publishes rows 64 half .. 64 half + 63 of G
-        load_rows(st, A, half)
+        channel_factors(st, has_rows, k_mean_p, bh, record, first_problem)
+        cute.arch.sync_threads()
+        if first_problem != 0:
+            rotated_center(st, had_p, record)
+        if cutlass.const_expr(directions > 0):
+            transform_gram(st, acc, gq, has_rows)
+    if cutlass.const_expr(directions > 0):
+        if cutlass.const_expr(has_rows):
+            cute.arch.sync_threads()  # every thread has read its sums of Xq^T Xq from SM_GSUM, which SM_RED overlaps
+        publish_traces(st, acc)
+        cute.arch.sync_threads()  # publishes the warp parts of the two traces
+        normalize_gram(st, acc)
 
-    # ------------------------------------------------ Householder tridiagonalization, 8 segments of 16 steps:
-    # in segment ko the column chunks m < ko and the warps < 2 ko are idle
-    st.ubuf = sb + SM_UBUF
-    st.pbuf = sb + SM_PBUF
-    st.dd = sb + SM_DD
-    st.uhh = sb + SM_UHH  # also Hd, once the Householder vectors have been applied
-    st.sU = cute.make_tensor(sptr(Float32, st.ubuf), cute.make_layout(128))
-    st.sP = cute.make_tensor(sptr(Float32, st.pbuf), cute.make_layout(128))
-    st.sD = cute.make_tensor(sptr(Float32, st.dd), cute.make_layout(128))
-    st.sE = cute.make_tensor(sptr(Float32, sb + SM_EE), cute.make_layout(128))
-    uu = cute.make_rmem_tensor((32,), Float32)
-    uu.fill(0.0)
-    for ko in cutlass.range_constexpr(8):
-        for k in cutlass.range(16 * ko, min(16 * ko + 16, 126), unroll=1):
-            publish_reflector(st, A, k, ko)
-            cute.arch.sync_threads()  # publishes u, d_k, e_k
-            p, ur = reflector_products(st, A, uu, k, ko)
-            cute.arch.sync_threads()  # publishes p and the warp parts of u . p
-            rank2_update(st, A, uu, p, ur, ko)
-    store_last_block(st, A)
-    cute.arch.sync_threads()  # publishes the tridiagonal matrix d, e
+        # ------------------------------------------------ redistribute G (thread: row rr, columns 16m + 4qq + e)
+        st.rr = tid >> 2
+        st.qq = tid & 3
+        # the staged half of G, f32 [64][128] in SM_WORK
+        st.sG = cute.make_tensor(
+            sptr(Float32, st.work), cute.make_layout((64, 128), stride=(128, 1))
+        )
+        A = cute.make_rmem_tensor((32,), Float32)
+        A.fill(0.0)
+        for half in cutlass.range_constexpr(2):
+            # every thread is done with what SM_WORK held (for half 1: half 0)
+            cute.arch.sync_threads()
+            stage_gram_half(st, acc, half)
+            cute.arch.sync_threads()  # publishes rows 64 half .. 64 half + 63 of G
+            load_rows(st, A, half)
 
-    # ------------------------------------------------ e^2 (floored), Gershgorin bounds
-    st.e2b = sb + SM_E2
-    st.sE2 = cute.make_tensor(sptr(Float32, st.e2b), cute.make_layout(128))
-    publish_bounds(st)
-    cute.arch.sync_threads()  # publishes e^2 and the warp bounds
-    lo0, hi0 = spectrum_bounds(st)
-    span = hi0 - lo0
+        # ------------------------------------------------ Householder tridiagonalization, 8 segments of 16 steps:
+        # in segment ko the column chunks m < ko and the warps < 2 ko are idle
+        st.ubuf = sb + SM_UBUF
+        st.pbuf = sb + SM_PBUF
+        st.dd = sb + SM_DD
+        st.uhh = sb + SM_UHH  # also Hd, once the Householder vectors have been applied
+        st.sU = cute.make_tensor(sptr(Float32, st.ubuf), cute.make_layout(128))
+        st.sP = cute.make_tensor(sptr(Float32, st.pbuf), cute.make_layout(128))
+        st.sD = cute.make_tensor(sptr(Float32, st.dd), cute.make_layout(128))
+        st.sE = cute.make_tensor(sptr(Float32, sb + SM_EE), cute.make_layout(128))
+        uu = cute.make_rmem_tensor((32,), Float32)
+        uu.fill(0.0)
+        for ko in cutlass.range_constexpr(8):
+            for k in cutlass.range(16 * ko, min(16 * ko + 16, 126), unroll=1):
+                publish_reflector(st, A, k, ko)
+                cute.arch.sync_threads()  # publishes u, d_k, e_k
+                p, ur = reflector_products(st, A, uu, k, ko)
+                cute.arch.sync_threads()  # publishes p and the warp parts of u . p
+                rank2_update(st, A, uu, p, ur, ko)
+        store_last_block(st, A)
+        cute.arch.sync_threads()  # publishes the tridiagonal matrix d, e
 
-    # ------------------------------------------------ multisection bisection (division-free Sturm counts):
-    # thread = section point sv of eigenvalue jv
-    st.jv = tid // BISECTION[directions][0]
-    st.sv = tid % BISECTION[directions][0]
-    lo, hi = multisect(st, lo0, hi0, span)
-    st.sLam = cute.make_tensor(sptr(Float32, sb + SM_LAM), cute.make_layout(directions))
-    publish_eigenvalue(st, lo, hi)
-    cute.arch.sync_threads()  # publishes the eigenvalues
+        # ------------------------------------------------ e^2 (floored), Gershgorin bounds
+        st.e2b = sb + SM_E2
+        st.sE2 = cute.make_tensor(sptr(Float32, st.e2b), cute.make_layout(128))
+        publish_bounds(st)
+        cute.arch.sync_threads()  # publishes e^2 and the warp bounds
+        lo0, hi0 = spectrum_bounds(st)
+        span = hi0 - lo0
 
-    # ------------------------------------------------ inverse iteration (warp 0, one eigenvector per lane, 32 at a
-    # time)
-    st.sZ = cute.make_tensor(
-        sptr(Float32, st.work), cute.make_layout((128, directions), stride=(directions, 1))
-    )
-    # the pivots [128][32] of the 32 eigenvectors in flight: behind Z, or in the V stage area when Z fills SM_WORK
-    piv = st.work + 16384 if directions == 32 else sb + SM_VSTG
-    st.sPiv = cute.make_tensor(sptr(Float32, piv), cute.make_layout((128, 32), stride=(32, 1)))
-    st.sScl = cute.make_tensor(sptr(Float32, sb + SM_SCL), cute.make_layout(directions))
-    for first in cutlass.range_constexpr(0, directions, 32):
-        inverse_iteration(st, span, first)
-    lost = sb + SM_RED + RED_SWEEP
-    if tid == 0:
-        for sweep in cutlass.range_constexpr(MGS_SWEEPS - 1):
-            cute.arch.store(sptr(Uint32, lost + 4 * sweep), Uint32(0))
-    cute.arch.sync_threads()  # publishes Z, the scales and the cleared words of the MGS sweeps
+        # ------------------------------------------------ multisection bisection (division-free Sturm counts):
+        # thread = section point sv of eigenvalue jv
+        st.jv = tid // BISECTION[directions][0]
+        st.sv = tid % BISECTION[directions][0]
+        lo, hi = multisect(st, lo0, hi0, span)
+        st.sLam = cute.make_tensor(sptr(Float32, sb + SM_LAM), cute.make_layout(directions))
+        publish_eigenvalue(st, lo, hi)
+        cute.arch.sync_threads()  # publishes the eigenvalues
 
-    # ------------------------------------------------ MGS, normalizing; warp w holds st.cols columns from column
-    # st.cols w
-    # * a further sweep runs while a column kept less than half of its squared norm, MGS_SWEEPS at most
-    # * the word of a sweep is shared, so every thread takes the same branch around the barriers
-    z = cute.make_rmem_tensor((4 * st.cols,), Float32)
-    zn = cute.make_rmem_tensor((st.cols,), Float32)
-    load_columns(st, z, zn)
-    zc = sb + SM_ZC
-    for sweep in cutlass.range_constexpr(MGS_SWEEPS):
-        run = Uint32(1)
-        if cutlass.const_expr(sweep > 0):
-            run = cute.arch.load(sptr(Uint32, lost + 4 * (sweep - 1)), Uint32)
-        if run != Uint32(0):
-            for c in cutlass.range(directions, unroll=1):
-                # two buffers in turn: column c + 1 is written while a warp may still read column c
-                buf = zc + (c & 1) * 512
-                lost_p = lost + 4 * sweep if sweep < MGS_SWEEPS - 1 else None
-                publish_column(st, z, zn, c, buf, lost_p)
-                cute.arch.sync_threads()  # publishes the normalized column c and whether it lost half
-                project_out(st, z, c, buf)
+        # ------------------------------------------------ inverse iteration (warp 0, one eigenvector per lane, 32 at a
+        # time)
+        st.sZ = cute.make_tensor(
+            sptr(Float32, st.work), cute.make_layout((128, directions), stride=(directions, 1))
+        )
+        # the pivots [128][32] of the 32 eigenvectors in flight: behind Z, or in the V stage area when Z fills SM_WORK
+        piv = st.work + 16384 if directions == 32 else sb + SM_VSTG
+        st.sPiv = cute.make_tensor(sptr(Float32, piv), cute.make_layout((128, 32), stride=(32, 1)))
+        st.sScl = cute.make_tensor(sptr(Float32, sb + SM_SCL), cute.make_layout(directions))
+        for first in cutlass.range_constexpr(0, directions, 32):
+            inverse_iteration(st, span, first)
+        lost = sb + SM_RED + RED_SWEEP
+        if tid == 0:
+            for sweep in cutlass.range_constexpr(MGS_SWEEPS - 1):
+                cute.arch.store(sptr(Uint32, lost + 4 * sweep), Uint32(0))
+        cute.arch.sync_threads()  # publishes Z, the scales and the cleared words of the MGS sweeps
 
-    # ------------------------------------------------ back transform: v = H_0 ... H_125 z
-    back_transform(st, z)
-    cute.arch.sync_threads()  # every warp has applied the Householder vectors: their area is free
-    store_columns(st, z)
-    stage_hadamard(st, had_p)
-    cute.arch.sync_threads()  # publishes the eigenvectors and Hd
+        # ------------------------------------------------ MGS, normalizing; warp w holds st.cols columns from column
+        # st.cols w
+        z = cute.make_rmem_tensor((4 * st.cols,), Float32)
+        zn = cute.make_rmem_tensor((st.cols,), Float32)
+        load_columns(st, z, zn)
+        zc = sb + SM_ZC
+        for sweep in cutlass.range_constexpr(MGS_SWEEPS):
+            run = Uint32(1)
+            if cutlass.const_expr(sweep > 0):
+                run = cute.arch.load(sptr(Uint32, lost + 4 * (sweep - 1)), Uint32)
+            if run != Uint32(0):
+                for c in cutlass.range(directions, unroll=1):
+                    # two buffers in turn: column c + 1 is written while a warp may still read column c
+                    buf = zc + (c & 1) * 512
+                    lost_p = lost + 4 * sweep if sweep < MGS_SWEEPS - 1 else None
+                    publish_column(st, z, zn, c, buf, lost_p)
+                    cute.arch.sync_threads()  # publishes the normalized column c and whether it lost half
+                    project_out(st, z, c, buf)
 
-    # ------------------------------------------------ U = Hd^T V / sqrt(128), stored as U^T f32 [keep][128]
-    st.sHd = cute.make_tensor(sptr(Uint16, st.uhh), cute.make_layout((128, 128), stride=(128, 1)))
-    project_basis(st, basis_p, bh, keep)
+        # ------------------------------------------------ back transform: v = H_0 ... H_125 z
+        back_transform(st, z)
+        cute.arch.sync_threads()  # every warp has applied the Householder vectors: their area is free
+        store_columns(st, z)
+        stage_hadamard(st, had_p)
+        cute.arch.sync_threads()  # publishes the eigenvectors and Hd
+
+        # ------------------------------------------------ U = Hd^T V / sqrt(128), stored as U^T f32 [keep][128]
+        st.sHd = cute.make_tensor(
+            sptr(Uint16, st.uhh), cute.make_layout((128, 128), stride=(128, 1))
+        )
+        project_basis(st, basis_p, bh, keep)
 
 
 # ------------------------------------------------------------------------------------------------ V helpers
@@ -1138,17 +1325,18 @@ def key_count(k0, n):
     return cutlass.max(cutlass.min(n - k0, 16), 0)
 
 
-def tile_live(tl, S, H, T, lens_p):
+def tile_live(tl, SK, H, T, lens_p):
     """Whether V tile tl (flat over (batch, head, tile)) holds a valid key: every tile without lens_p."""
     if lens_p is None:
         return True
     bh = tl // T
-    return (tl - bh * T) * 128 < valid_len(lens_p, bh // H, S)
+    return (tl - bh * T) * 128 < valid_len(lens_p, bh // H, SK)
 
 
 def tok_addr(p, bb, row, hh, S, pitch):
-    """Global address of the row of token `row` of (batch bb, head hh) of a raw [B, S, H, 128] BF16 tensor at p whose
-    tokens are `pitch` bytes apart (256 H for a contiguous tensor, the row of the fused projection for a view)."""
+    """Global address of the row of token `row` of (batch bb, head hh) of a raw [B, S, heads, 128] BF16 tensor at p
+    whose tokens are `pitch` bytes apart (256 heads for a contiguous tensor, the row of the fused projection for a
+    view)."""
     return p + (Int64(bb) * Int64(S) + Int64(row)) * Int64(pitch) + Int64(hh) * 256
 
 
@@ -1157,20 +1345,86 @@ def row_addr(p, bb, row, hh, S, H, pitch):
     return p + ((Int64(bb) * Int64(S) + Int64(row)) * Int64(H) + Int64(hh)) * pitch
 
 
+class VTile(NamedTuple):
+    """A key tile of V: batch element bb, K/V head hv, the address of its first perm entry, whether it has moved
+    keys (nonzero) and its last key below SK."""
+
+    bb: object
+    hv: object
+    perm: object
+    moved: object
+    last: object
+
+
+class VRows(NamedTuple):
+    """V as the V readers read it. With a hot tile, a key tile with moved keys reads its rows through perm."""
+
+    v_p: object
+    SK: object
+    VP: object
+    H: object
+    head_groups: object
+    TK: object
+    perm: object = None
+    moved: object = None
+
+    def tile(self, bb, hv, tt):
+        """Return the VTile of key tile tt of batch element bb and K/V head hv."""
+        if self.perm is None:
+            return VTile(bb, hv, None, None, None)
+        bg = Int64(bb) * Int64(self.H // self.head_groups) + Int64(hv)
+        w = ld_global_nc_b32_hint_pred(
+            self.moved + (bg * Int64(self.TK) + Int64(tt)) * 16, Int32(1), "evict_last", 4
+        )
+        moved = Int32((w[0] | w[1] | w[2] | w[3]) != Uint32(0))
+        perm = self.perm + (bg * Int64(perm_pitch(self.SK)) + Int64(tt) * 128) * 4
+        return VTile(bb, hv, perm, moved, cutlass.min(self.SK - tt * 128, 128) - 1)
+
+    def row(self, t, key, row):
+        """Return the row of V that position key of tile t reads. row is the row in key order."""
+        return _perm_row(t, key, row)
+
+    def addr(self, t, row, cc):
+        """Return the address of 8-channel chunk cc of row `row` of tile t."""
+        return tok_addr(self.v_p, t.bb, row, t.hv, self.SK, self.VP) + Int64(cc * 16)
+
+    def group(self, t, cc, grp, k0):
+        """Return the row addresses of group16 for chunk cc of 16-key group grp of tile t, or None without a hot
+        tile."""
+        if self.perm is None:
+            return None
+        return lambda kk: self.addr(t, self.row(t, 16 * grp + kk, k0 + kk), cc)
+
+
+def v_rows(v_p, SK, VP, H, head_groups, TK, hot=None):
+    """Return the VRows of a V reader. hot is None or the addresses (perm, moved) of the hot tile."""
+    return VRows(v_p, SK, VP, H, head_groups, TK, *(hot or (None, None)))
+
+
+@cute.jit
+def _perm_row(t, key, row):
+    """Return the row that position key of tile t reads: its perm entry if the tile has moved keys, else row."""
+    if cutlass.const_expr(t.perm is not None):
+        if t.moved != 0:
+            row = load_invariant(Int32, t.perm + Int64(cutlass.min(key, t.last)) * 4)
+    return row
+
+
 def bf16_f32(w, j):
     """BF16 half j (0: low, 1: high) of the word w as f32."""
     return u2f(w << Uint32(16)) if j == 0 else u2f(w & Uint32(0xFFFF0000))
 
 
-def group16(base, rstride, cnt):
+def group16(base, rstride, cnt, addr=None):
     """A lane's 8-channel sums, maxima and minima of V over the cnt valid keys of its 16-key group (rows rstride bytes
-    apart from base)."""
+    apart from base, or at addr(kk))."""
     sums = [Float32(0.0)] * 8
     vmx = [Float32(-3.0e38)] * 8
     vmn = [Float32(3.0e38)] * 8
     for kk in range(16):
         ok = Int32(kk < cnt)
-        w = ld_global_nc_b32_hint_pred(base + rstride * kk, ok, "evict_last", 4)
+        a = base + rstride * kk if addr is None else addr(kk)
+        w = ld_global_nc_b32_hint_pred(a, ok, "evict_last", 4)
         for e in range(4):
             lo_ = bf16_f32(w[e], 0)
             hi_ = bf16_f32(w[e], 1)
@@ -1191,22 +1445,26 @@ def group16(base, rstride, cnt):
     return sums, vmx, vmn
 
 
-def stage_rows(v_p, vin, tid_h, tl, S, H, VP, T, lens_p=None):
+def stage_rows(vr, vin, tid_h, tl, lens_p=None):
     """cp.async of the 128 x 256 B rows of V tile tl (flat over (batch, head, tile)) into the shared-memory buffer
     vin by the 256 threads of a V-pass half, thread tid_h eight of the 16-byte parts: row `key` at key * 256, its part p
-    at (p ^ (key >> 4)) % 16. The keys past S are zeros, and with lens_p (the global address of the valid prefix
-    lengths) those from the length of the batch element on. VP: the bytes between consecutive tokens of V."""
+    at (p ^ (key >> 4)) % 16. The keys past SK are zeros, and with lens_p (the global address of the valid prefix
+    lengths) those from the length of the batch element on. vr: the VRows of V; the tile of head h reads head
+    h // vr.head_groups of V."""
+    SK, H, T = vr.SK, vr.H, vr.TK
     bh = tl // T
     tt = tl - bh * T
     bb = bh // H
     hh = bh - bb * H
-    nk = valid_len(lens_p, bb, S)
+    hv = hh // vr.head_groups
+    nk = valid_len(lens_p, bb, SK)
+    t = vr.tile(bb, hv, tt)
     for it in range(8):
         c = it * 256 + tid_h
         key = c >> 4
         part = c & 15
         kg = tt * 128 + key
-        src = tok_addr(v_p, bb, cutlass.min(kg, S - 1), hh, S, VP) + Int64(part * 16)
+        src = vr.addr(t, vr.row(t, key, cutlass.min(kg, SK - 1)), part)
         cp_async16(
             vin + key * 256 + ((part ^ (key >> 4)) & 15) * 16,
             src,
@@ -1215,14 +1473,15 @@ def stage_rows(v_p, vin, tid_h, tl, S, H, VP, T, lens_p=None):
 
 
 @cute.jit
-def vscan_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, lane_map, fold):
+def vscan_tiles(vr, done_p, ntiles, tid, sb, lens_p, lane_map, fold):
     """Scan the 128-key tiles that the claim counter of the done buffer hands out (flat over (batch, head, tile)) for
     max|v - vbar|, four tiles at a time. lane_map(u): the (16-key group, 8-channel chunk) of thread u of a tile;
     fold(sums, vmx, vmn, cnt, mx): mx raised by the group of the lane (group16), by the mean of the PV format. The
-    CTA's maximum and its tile count go to the done buffer (publish_scan)."""
+    CTA's maximum and its tile count go to the done buffer (publish_scan). vr: as in stage_rows."""
+    SK, H, T = vr.SK, vr.H, vr.TK
     grp, cc = lane_map(tid & 127)
     sub4 = tid >> 7
-    rstride = Int64(VP)
+    rstride = Int64(vr.VP)
     mx = Float32(0.0)
     scanned = Int32(0)
     t4 = next_scan_tiles(sb, done_p, tid)
@@ -1235,13 +1494,15 @@ def vscan_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, lane_map, fol
         bb = bh // H
         hh = bh - bb * H
         k0 = tt * 128 + 16 * grp
-        nk = valid_len(lens_p, bb, S)
+        nk = valid_len(lens_p, bb, SK)
         cnt = key_count(k0, nk) * tv
-        base = tok_addr(v_p, bb, cutlass.min(k0, S - 1), hh, S, VP) + Int64(cc * 16)
+        hv = hh // vr.head_groups
+        base = tok_addr(vr.v_p, bb, cutlass.min(k0, SK - 1), hv, SK, vr.VP) + Int64(cc * 16)
         # with lengths: a tile without a valid key is skipped
         live = cutlass.const_expr(lens_p is None) or tt * 128 < nk
         if live:
-            sums, vmx, vmn = group16(base, rstride, cnt)
+            t = vr.tile(bb, hv, tt)
+            sums, vmx, vmn = group16(base, rstride, cnt, vr.group(t, cc, grp, k0))
             mx = fold(sums, vmx, vmn, cnt, mx)
         scanned = scanned + cutlass.min(Int32(4), ntiles - t4)
         t4 = next_scan_tiles(sb, done_p, tid)
@@ -1249,13 +1510,14 @@ def vscan_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, lane_map, fol
 
 
 @cute.jit
-def vpass_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, encode):
+def vpass_tiles(vr, done_p, ntiles, tid, sb, lens_p, encode):
     """Run the tile loop of a V pass in the basis launch: a counter hands out the tiles in descending order to two
     256-thread halves per CTA; thread = (16-key group, 4-channel quad), the 8 groups of a quad in lanes 8 j .. 8 j + 7.
     A tile with a valid key goes through the buffer of its half (stage_rows; the next tile is staged while this one
     is encoded), then encode(wv, sv, tile, bh, tt, k0, cnt, nk, tid_h) of the PV format works on the thread's 16 x 2
     words wv and their four sums sv; k0, cnt: the first key of its group and its keys below nk, the valid keys of the
-    batch element."""
+    batch element. vr: as in stage_rows."""
+    SK, H, T = vr.SK, vr.H, vr.TK
     half = tid >> 8
     tid_h = tid & 255
     grp = tid_h & 7
@@ -1266,8 +1528,8 @@ def vpass_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, encode):
     tix = next_tile(word, ctr, tid_h, half)
     if tix < ntiles:
         tl = ntiles - 1 - tix
-        if tile_live(tl, S, H, T, lens_p):
-            stage_rows(v_p, vin, tid_h, tl, S, H, VP, T, lens_p)
+        if tile_live(tl, SK, H, T, lens_p):
+            stage_rows(vr, vin, tid_h, tl, lens_p)
     cute.arch.cp_async_commit_group()
     cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
     nix = next_tile(word, ctr, tid_h, half)
@@ -1276,7 +1538,7 @@ def vpass_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, encode):
         bh = tile // T
         tt = tile - bh * T
         k0 = tt * 128 + 16 * grp
-        nk = valid_len(lens_p, bh // H, S)
+        nk = valid_len(lens_p, bh // H, SK)
         cnt = key_count(k0, nk)
         cute.arch.cp_async_wait_group(0)
         cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
@@ -1303,8 +1565,8 @@ def vpass_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, encode):
         cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
         if nix < ntiles:
             tl = ntiles - 1 - nix
-            if tile_live(tl, S, H, T, lens_p):
-                stage_rows(v_p, vin, tid_h, tl, S, H, VP, T, lens_p)
+            if tile_live(tl, SK, H, T, lens_p):
+                stage_rows(vr, vin, tid_h, tl, lens_p)
         cute.arch.cp_async_commit_group()
         if live:
             encode(wv, sv, tile, bh, tt, k0, cnt, nk, tid_h)
@@ -1319,7 +1581,8 @@ def basis_cta(
     k_p: Int64,
     had_p: Int64,
     done_p: Int64,
-    S: Int32,
+    SQ: Int32,
+    SK: Int32,
     H: Int32,
     QP: Int32,
     KP: Int32,
@@ -1332,9 +1595,11 @@ def basis_cta(
     vscan_gs,
     vscan,
     vpass,
-    lens_p,
+    lens,
     rank: cutlass.Constexpr,
     separate: cutlass.Constexpr,
+    head_groups: cutlass.Constexpr,
+    smoothing=None,
 ):
     """Run the CTA of a basis launch (grid neig + nspare, EIG_THREADS threads).
 
@@ -1346,7 +1611,8 @@ def basis_cta(
     * eig, the run-time arguments of the eigenproblems: (the addresses of the basis of the Q-residual term and
       of that of the K-residual term, the rows of q and of k, their counts NQ and NK, neig, the weights weight_q and
       weight_k, the rows mode). neig is 0 when the caller gave the basis.
-    * QP, KP: the token pitches of q and k; lens_p, rank, separate: as in _eig.
+    * SQ, SK, QP, KP: the tokens and the token pitches of q and k; T: the key tiles of v. lens: as in _eig.
+    * rank, separate, head_groups, smoothing: as in _eig.
     """
     ut_q_p, ut_k_p, rows_q_p, rows_k_p, NQ, NK, neig, weight_q, weight_k, rows_mode = eig
     tid, _, _ = cute.arch.thread_idx()
@@ -1357,7 +1623,7 @@ def basis_cta(
     ntiles = BH * T
     # eigenproblems, and the V maxima in the other CTAs
     if pid < neig:
-        if cutlass.const_expr(max(rank) > 0):
+        if cutlass.const_expr(max(rank) > 0 or smoothing is not None):
             _eig(
                 q_p,
                 k_p,
@@ -1366,7 +1632,8 @@ def basis_cta(
                 had_p,
                 (ut_q_p, ut_k_p),
                 pid,
-                S,
+                SQ,
+                SK,
                 H,
                 QP,
                 KP,
@@ -1374,10 +1641,12 @@ def basis_cta(
                 (weight_q, weight_k),
                 tid,
                 sb,
-                lens_p,
+                lens,
                 rows_mode,
                 rank,
                 separate,
+                head_groups,
+                smoothing,
             )
     elif cutlass.const_expr(not FUSED):
         vscan_gs(pid - neig, tid, sb)

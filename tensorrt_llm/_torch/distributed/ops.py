@@ -542,6 +542,7 @@ def _allgather(
                 if val is not None
             ])
     # Inputs are reshaped in this way to pass necessary shape information to the allgather op
+    valid = None
     if isinstance(input, torch.Tensor):
         if mpi_disabled():
             torch_op = torch.ops.trtllm.allgather_pg_by_name
@@ -811,6 +812,7 @@ def reducescatter(
             x = torch.cat([x.reshape(-1, x_info['numel_base']) for x in x_list])
         return x
 
+    valid = None
     if isinstance(input, torch.Tensor):
         if mpi_disabled():
             torch_op = torch.ops.trtllm.reducescatter_pg_by_name

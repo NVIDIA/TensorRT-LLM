@@ -30,6 +30,7 @@ def _assert_projection_shards(
     rank: int,
 ) -> None:
     mapping = candidate.reduce.mapping
+    assert isinstance(mapping, TensorParallelSubgroup)
     assert mapping.tp_size == 2
     assert mapping.tp_rank == rank
     assert mapping.tp_group == [0, 1]

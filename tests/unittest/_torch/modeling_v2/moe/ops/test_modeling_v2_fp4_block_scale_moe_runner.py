@@ -10,9 +10,6 @@ import torch
 
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
-from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
-    Fp4BlockScaleMoeRunner,
-)
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (  # noqa: E501
     fp4_block_scale_moe_runner as moe,
 )
@@ -77,28 +74,8 @@ def _dsr1():
     return _DSR1
 
 
-# The last R1 layer built at a moe_tp slice of the expert intermediate. One
-# slot rather than one per width: a 256-expert layer is several GB of codes.
-_DSR1_SLICE: dict = {}
-
-
-def _dsr1_at(inter: int):
-    """The R1 layer at an expert intermediate of `inter`.
-
-    A moe_tp rank's slice is a layer of its own: the target cuts the up/gate
-    rows and down columns before the kernel layout, so the kernel sees an
-    ordinary layer of that width (the deepseek default shard test pins the
-    cut-then-layout order)."""
-    if inter == 2048:
-        return _dsr1()
-    if inter not in _DSR1_SLICE:
-        _DSR1_SLICE.clear()
-        _DSR1_SLICE[inter] = _build(256, 7168, inter, seed=256 + inter)
-    return _DSR1_SLICE[inter]
-
-
 # DeepSeek-V4.1-Flash's routed geometry: 384 experts, H = 5120, top-6, expert intermediate 2304.
-# One slot, like `_DSR1_SLICE`: a 384-expert layer is several GB of codes.
+# One slot rather than one per width: a 384-expert layer is several GB of codes.
 _DSV41_SLICE: dict = {}
 
 
@@ -111,36 +88,13 @@ def _dsv41_at(inter: int):
     return _DSV41_SLICE[inter]
 
 
-# DeepSeek-R1's routed experts in 288 slots, as static EPLB places them: every expert
-# once and 32 of them again. The kernel sees a slot as an expert, so the slot stack is
-# the 256-expert stack's own rows gathered by the placement.
-_DSR1_SLOTS = None
-
-
-def _dsr1_slots():
-    global _DSR1_SLOTS
-    if _DSR1_SLOTS is None:
-        args, ref = _dsr1()
-        g = torch.Generator().manual_seed(288)
-        held = torch.cat([torch.arange(256), torch.randperm(256, generator=g)[:32]]).to(DEV)
-        slot_args = {
-            k: (v[held].contiguous() if torch.is_tensor(v) else v) for k, v in args.items()
-        }
-        slot_ref = dict(ref, num_experts=288)
-        for k in ("up", "gate", "down"):
-            slot_ref[k] = (ref[k][0][held].contiguous(), ref[k][1][held].contiguous())
-        _DSR1_SLOTS = (slot_args, slot_ref)
-    return _DSR1_SLOTS
-
-
 @pytest.fixture(scope="module", autouse=True)
 def _release_reference_layers() -> Iterator[None]:
-    global _DSV3, _DSR1, _DSR1_SLOTS
+    global _DSV3, _DSR1
     try:
         yield
     finally:
-        _DSV3 = _DSR1 = _DSR1_SLOTS = None
-        _DSR1_SLICE.clear()
+        _DSV3 = _DSR1 = None
         _DSV41_SLICE.clear()
 
 
@@ -1966,8 +1920,7 @@ def test_strided_inputs_are_silently_wrong():
     print("  test_strided_inputs_are_silently_wrong OK")
 
 
-# The shared layer each cell's (num_experts, hidden, intermediate) names. An
-# R1 cell at a moe_tp slice of the intermediate takes `_dsr1_at` instead.
+# The shared layer each cell's (num_experts, hidden, intermediate) names.
 def _cell_layer(spec: dict, layer_factory: Callable[[], tuple[dict, dict]]) -> tuple[dict, dict]:
     """The shared layer and reference a cell's geometry names."""
     key = (spec["num_experts"], spec["hidden"], spec["intermediate"])
@@ -1975,12 +1928,8 @@ def _cell_layer(spec: dict, layer_factory: Callable[[], tuple[dict, dict]]) -> t
         return layer_factory()
     if key[:2] == (384, 5120):
         return _dsv41_at(key[2])
-    if key == (256, 7168, 2048):
-        return _dsr1()
-    if key == (288, 7168, 2048):
-        return _dsr1_slots()
-    assert key[:2] == (256, 7168), f"no shared layer for cell geometry {key}"
-    return _dsr1_at(key[2])
+    assert key == (256, 7168, 2048), f"no shared layer for cell geometry {key}"
+    return _dsr1()
 
 
 # qwen4_exp's (Qwen3.8-Flash-Next) routed geometry: many small experts, a
@@ -2004,71 +1953,6 @@ _DSV41 = dict(hidden=5120, intermediate=2304, num_experts=384, top_k=6)
 # The shapes each shipped target calls this entry with, by target directory
 # under `models/`. The entry's own `CELLS` are the op's whoever calls it.
 TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
-    "deepseek_v3/r1_0528_nvfp4__sm_10x__default": (
-        Cell(
-            why="deepseek default at tp2: all 256 experts, intermediate split 2 ways (1024)",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=0,
-                local_num_experts=256,
-                **dict(Fp4BlockScaleMoeRunner.R1, intermediate=1024),
-            ),
-        ),
-        Cell(
-            why="deepseek default at tp4: all 256 experts, intermediate split 4 ways (512)",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=0,
-                local_num_experts=256,
-                **dict(Fp4BlockScaleMoeRunner.R1, intermediate=512),
-            ),
-        ),
-        Cell(
-            why="deepseek default at tp8: all 256 experts, intermediate split 8 ways (256)",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=0,
-                local_num_experts=256,
-                **dict(Fp4BlockScaleMoeRunner.R1, intermediate=256),
-            ),
-        ),
-        Cell(
-            why="deepseek default at ep8 (tp8 + ep8 and dep8): the last 32-wide window",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=224,
-                local_num_experts=32,
-                **Fp4BlockScaleMoeRunner.R1,
-            ),
-        ),
-        Cell(
-            why="deepseek default at dep16: a 16-wide window",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=112,
-                local_num_experts=16,
-                **Fp4BlockScaleMoeRunner.R1,
-            ),
-        ),
-        Cell(
-            why="deepseek default under static EPLB at dep4: the last 72 of 288 slots",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=216,
-                local_num_experts=72,
-                **dict(Fp4BlockScaleMoeRunner.R1, num_experts=288),
-            ),
-        ),
-        Cell(
-            why="deepseek default under static EPLB at dep8: a 36-slot window of 288",
-            spec=dict(
-                tokens=64,
-                local_expert_offset=108,
-                local_num_experts=36,
-                **dict(Fp4BlockScaleMoeRunner.R1, num_experts=288),
-            ),
-        ),
-    ),
     "deepseek_v41/flash_nvfp4__sm_103__dep": (
         Cell(
             why="deepseek_v41 dep at 8 ranks: the last 48-wide window of 384 experts, intermediate 2304, top-6",

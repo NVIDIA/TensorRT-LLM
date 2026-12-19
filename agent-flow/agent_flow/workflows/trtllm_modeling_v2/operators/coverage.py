@@ -82,11 +82,11 @@ KERNEL_LIBRARIES: tuple[str, ...] = ("flashinfer",)
 TIER_DESCRIPTION: dict[int, str] = {
     TIER_TRTLLM_OP: "an op the engine already exports as torch.ops.trtllm.*",
     TIER_INTREE_CALLABLE: (
-        "a callable already in this repository: the engine's modules, its attention "
-        "backends (sparse ones included), custom ops and kernels (`tree_map.md` in the "
-        "workspace says where each is in this checkout), or another modeling_v2 "
-        "target's `ops/` (reused by copying it into this target's own `ops/`); the kernel plane is "
-        "reused, not rewritten"
+        "an existing custom op or kernel in this repository, or logic from Modeling V1 "
+        "modules/attention backends (sparse ones included) or another modeling_v2 target's "
+        "`ops/` copied into this target's or family's own `ops/` (never import Modeling V1 "
+        "model/module/attention/MoE classes or sibling targets); the kernel plane is reused, "
+        "not rewritten"
     ),
     TIER_KERNEL_LIBRARY: (
         "a kernel from a library the engine already pins (FlashInfer), called through "
@@ -210,6 +210,12 @@ def shared_entry_paths(target: str, repo_root: Path | str | None = None) -> tupl
     )
 
 
+def _entry_name(target: str) -> bool:
+    parts = target.split("/")
+    local = len(parts) == 3 and parts[0] == MODEL_OPS_DIRNAME
+    return (_is_shared(target) or local) and all(re.fullmatch(r"[A-Za-z0-9_]+", p) for p in parts)
+
+
 def _is_shared(target: str) -> bool:
     parts = target.strip().strip("/").split("/")
     return len(parts) == 2 and all(parts) and parts[0] != MODEL_OPS_DIRNAME
@@ -234,9 +240,7 @@ class QueueItem:
     note: str = ""
     #: Which rung of the sourcing ladder supplies this entry.
     tier: int = TIER_TRTLLM_OP
-    #: The first assembly unit that needs this entry. It decides what a
-    #: failed dispatch blocks, not when the dispatch runs
-    #: (`run/orchestrator._add_kernel_tasks`).
+    #: The first assembly unit that needs this entry.
     unit: str = UNIT_CORE
     #: The call site a shared entry's local variant is named for; ``r<n>``
     #: when the row names none (:attr:`variant`).
@@ -252,14 +256,6 @@ class QueueItem:
         if not _is_shared(self.target):
             return None
         return variant_target(self.target, self.site or f"r{self.n}")
-
-    @property
-    def writes_implementation(self) -> bool:
-        """True when this dispatch must *write* the kernel, not wrap one.
-
-        Tiers 1-3 wrap something that exists; 4-5 do not.
-        """
-        return self.tier > HIGHEST_REUSING_TIER
 
 
 def _require_mapping(value: Any, what: str) -> dict[str, Any]:
@@ -375,6 +371,36 @@ def _parse_site(row: Mapping[str, Any], index: int, target: str, errors: list[st
     return site
 
 
+def _check_queue_target(
+    target: str, mode: str, index: int, seen_targets: dict[str, str], errors: list[str]
+) -> None:
+    if VARIANT_SEPARATOR in target.rsplit("/", 1)[-1]:
+        errors.append(
+            f"queue[{index}].target {target!r} has `{VARIANT_SEPARATOR}` in its name, which "
+            f"marks a local variant. Name the entry itself; its row's dispatch lands the "
+            f"variant"
+        )
+    if not _entry_name(target):
+        errors.append(
+            f"queue[{index}].target {target!r} must be category/name or ops/category/name"
+        )
+    elif target in seen_targets and seen_targets[target] != mode:
+        errors.append(
+            f"queue[{index}] has {target!r} in both chapters "
+            f"({seen_targets[target]} and {mode}). An entry onboarded here is "
+            f"tested at this checkpoint's values by construction, so it never "
+            f"also needs verifying"
+        )
+    elif target in seen_targets and not target.startswith("ops/"):
+        errors.append(
+            f"queue[{index}] is a second {mode} row on {target!r}. Write one row per "
+            f"shared entry: every call site's shapes as its `cells` (and the sites in "
+            f"its `note`), so one kernel writer certifies them all and nothing is merged later"
+        )
+    elif target:
+        seen_targets[target] = str(mode)
+
+
 def _parse_queue(
     raw: Any, errors: list[str], units: Sequence[str] | None = None
 ) -> tuple[QueueItem, ...]:
@@ -393,6 +419,8 @@ def _parse_queue(
             errors.append(f"queue[{index}] must be a mapping, got {type(row).__name__}")
             continue
         try:
+            if not str(row["n"]).isdecimal():
+                raise ValueError
             n = int(row["n"])
         except (KeyError, TypeError, ValueError):
             errors.append(f"queue[{index}].n must be an integer dispatch number")
@@ -406,29 +434,7 @@ def _parse_queue(
             errors.append(f"queue[{index}].mode is {mode!r}; expected one of {_VALID_MODES}")
 
         target = str(row.get("target", "")).strip()
-        if VARIANT_SEPARATOR in target.rsplit("/", 1)[-1]:
-            errors.append(
-                f"queue[{index}].target {target!r} has `{VARIANT_SEPARATOR}` in its name, which "
-                f"marks a local variant. Name the entry itself; its row's dispatch lands the "
-                f"variant"
-            )
-        if not target:
-            errors.append(f"queue[{index}].target must name exactly one catalog entry")
-        elif target in seen_targets and seen_targets[target] != mode:
-            errors.append(
-                f"queue[{index}] has {target!r} in both chapters "
-                f"({seen_targets[target]} and {mode}). An entry onboarded here is "
-                f"tested at this checkpoint's values by construction, so it never "
-                f"also needs verifying"
-            )
-        elif target in seen_targets and not target.startswith("ops/"):
-            errors.append(
-                f"queue[{index}] is a second {mode} row on {target!r}. Write one row per "
-                f"shared entry: every call site's shapes as its `cells` (and the sites in "
-                f"its `note`), so one kernel writer certifies them all and nothing is merged later"
-            )
-        elif target:
-            seen_targets[target] = str(mode)
+        _check_queue_target(target, mode, index, seen_targets, errors)
 
         depends_raw = row.get("depends_on") or []
         if not isinstance(depends_raw, list):
@@ -533,8 +539,8 @@ def parse_vocabulary(
             if missing:
                 errors.append(
                     f"`ceiling.exhausted` says nothing about tier(s) {missing}. "
-                    f"Tier {TIER_KERNEL_LIBRARY} is FlashInfer's public API, which the "
-                    f"op inventory cannot see; tiers {TIER_NATIVE_TORCH}-{TIER_TRITON} are "
+                    f"Tier {TIER_KERNEL_LIBRARY} is FlashInfer's public API outside "
+                    f"`torch.ops.trtllm`; tiers {TIER_NATIVE_TORCH}-{TIER_TRITON} are "
                     f"this run writing the implementation itself. Declaring a ceiling "
                     f"without ruling them out claims more than was established."
                 )
@@ -574,10 +580,14 @@ def load_vocabulary(
     """Read and validate ``vocabulary.yaml`` from disk. See :func:`parse_vocabulary`."""
     source = Path(path)
     if not source.is_file():
-        raise VocabularyError(f"{source} does not exist; the plan phase must produce it.")
+        raise VocabularyError(
+            f"{source} does not exist; supply a direct `<mode>:<entry>` ref or run a survey task first."
+        )
     text = source.read_text(encoding="utf-8")
     if not text.strip():
-        raise VocabularyError(f"{source} is empty; the plan phase must produce it.")
+        raise VocabularyError(
+            f"{source} is empty; supply a direct `<mode>:<entry>` ref or run a survey task first."
+        )
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
@@ -641,7 +651,11 @@ def queue_item_from_ref(ref: str, task_id: str, goal: str = "") -> QueueItem | N
     target, _, site = rest.strip().partition("@")
     target, site = target.strip(), site.strip()
     n = REF_DISPATCH_BASE + zlib.crc32(task_id.encode("utf-8")) % REF_DISPATCH_SPAN
-    if mode not in _VALID_MODES or not target:
+    if mode not in _VALID_MODES:
+        return None
+    if "@" in rest and not site:
+        return None
+    if not _entry_name(target):
         return None
     if site and not (_SITE.match(site) and _is_shared(target)):
         return None

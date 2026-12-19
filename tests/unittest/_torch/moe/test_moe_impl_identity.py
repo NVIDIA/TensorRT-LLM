@@ -19,10 +19,12 @@ the registry as the only map from an id to its class, resolution by a pinned id
 -- which fails rather than degrading to another implementation -- and the
 parsing rules for partial id queries.
 
-Tests that merely *use* an implementation, such as weight loading, staged hooks,
-or numerical parity across backends, belong in ``test_moe_impl.py``.
+Add shared weight loading, refit and quantization format tests to
+``test_moe_weight_loading.py``.
+Use ``test_moe_impl.py`` for shared execution contracts.
 """
 
+import contextlib
 import dataclasses
 import importlib
 from types import SimpleNamespace
@@ -91,6 +93,8 @@ from tensorrt_llm._torch.moe.fused_moe.fused_moe_deepgemm import (
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_densegemm import DenseGEMMFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_marlin import MarlinFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_trtllm_gen import TRTLLMGenFusedMoE
+from tensorrt_llm._torch.moe.fused_moe.fused_moe_vanilla import VanillaMoE
+from tensorrt_llm._torch.moe.fused_moe.impl_base import MoEImplBase
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
     MoEDeployment,
     MoEEnvironment,
@@ -134,15 +138,21 @@ from tensorrt_llm._torch.moe.fused_moe.moe_resolution import (
     mxfp4_quant_algo,
     resolve_moe_impl,
 )
-from tensorrt_llm._torch.moe.fused_moe.routing import DeepSeekV4MoeRoutingMethod, RoutingMethodType
+from tensorrt_llm._torch.moe.fused_moe.routing import (
+    DeepSeekV4MoeRoutingMethod,
+    DefaultMoeRoutingMethod,
+    RoutingMethodType,
+)
 from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import (
     TrtllmTrtllmGenBf16Impl,
     TrtllmTrtllmGenNvfp4Impl,
+    TrtllmTrtllmGenW4a8Mxfp4Mxfp8Impl,
     TrtllmTrtllmGenW4a8Nvfp4Fp8Impl,
     find_trtllm_gen_leaf,
 )
 from tensorrt_llm._torch.utils import ActivationType
 from tensorrt_llm.llmapi.llm_args import MoeConfig, auto_moe_backend_for_load_balancer
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 # Everything here is a declaration; the one test that reaches a constructor
@@ -164,6 +174,12 @@ _ABSTRACT_METHODS = ("can_implement", "_get_quant_method", "quantize_input", "ru
 # publishes.
 
 _DEEPGEMM_IMPL_ID = "deepgemm.cuda.grouped_gemm.fp8_block_scales"
+
+
+def _resolved_leaf_id(report: MoEResolutionReport) -> str:
+    impl = impl_class_for(report)
+    assert issubclass(impl, MoEImplBase)
+    return impl.descriptor.identity.canonical()
 
 
 def _deepgemm_model_config(quant_algo=QuantAlgo.FP8_BLOCK_SCALES):
@@ -465,6 +481,36 @@ def test_per_layer_dynamic_eplb_filters_backends_by_declared_capability():
     assert [item.reason for item in rejected.rejected] == [MoERejectReason.EPLB_UNSUPPORTED]
 
 
+def test_adaptive_eplb_filters_backends_by_declared_capability(monkeypatch):
+    """Only backends that declare adaptive EPLB resolve under it, on any GPU: one without a
+    calibrated decode time model keeps the backend, and adaptive EPLB stays off at start-up."""
+    assert TrtllmCutedslMegaMoeNvfp4Impl.capabilities.supports_adaptive_eplb
+    assert not DeepgemmCudaW4a8Mxfp4Mxfp8Impl.capabilities.supports_adaptive_eplb
+    deployment = dataclasses.replace(
+        _megamoe_cutedsl_deployment(),
+        eplb_enabled=True,
+        eplb_mode="adaptive",
+    )
+    rejected = resolve_moe_impl(
+        _deepgemm_model_config(QuantAlgo.W4A8_MXFP4_MXFP8),
+        problem=_megamoe_cutedsl_problem(QuantAlgo.W4A8_MXFP4_MXFP8),
+        deployment=deployment,
+        impl_id="deepgemm.cuda.mega_moe.w4a8_mxfp4_mxfp8",
+    )
+    assert rejected.winner is None
+    assert [item.reason for item in rejected.rejected] == [MoERejectReason.EPLB_UNSUPPORTED]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for device in ("NVIDIA GB300", "NVIDIA A100-SXM4-80GB"):
+        monkeypatch.setattr(torch.cuda, "get_device_name", lambda *args, name=device: name)
+        accepted = resolve_moe_impl(
+            _megamoe_cutedsl_model_config(),
+            problem=_megamoe_cutedsl_problem(),
+            deployment=deployment,
+            impl_id=_MEGAMOE_CUTEDSL_IMPL_ID,
+        )
+        assert impl_class_for(accepted) is TrtllmCutedslMegaMoeNvfp4Impl
+
+
 def test_pinned_megamoe_cutedsl_identity_fails_hard_on_another_format():
     """A pin that cannot run must fail, not widen to the sibling that can.
 
@@ -547,6 +593,95 @@ def test_registering_megamoe_cutedsl_leaves_the_backend_literal_path_unchanged()
     assert impl_class_for(report) is TrtllmCutedslMegaMoeNvfp4Impl
     assert report.selected_by == "pinned"
     assert report.requested == MoeTestFamily.MEGAMOE_CUTEDSL.value
+
+
+def _mxfp4_mtp_layer_report(backend: str, eplb_mode: str = "disabled") -> MoEResolutionReport:
+    """Resolve the MTP layer of an NVFP4 DeepSeek-V4 checkpoint, whose experts are MXFP4."""
+    model_config = _megamoe_cutedsl_model_config()
+    model_config.moe_backend = backend
+    deployment = _megamoe_cutedsl_deployment()
+    if eplb_mode != "disabled":
+        deployment = dataclasses.replace(
+            deployment, eplb_enabled=True, eplb_mode=eplb_mode, num_slots=12
+        )
+    return resolve_moe_impl(
+        model_config,
+        problem=_megamoe_cutedsl_problem(QuantAlgo.W4A8_MXFP4_MXFP8),
+        deployment=deployment,
+        layer_idx=61,
+    )
+
+
+@pytest.mark.parametrize(
+    "backend,leaf",
+    [
+        ("TRTLLM", TrtllmTrtllmGenW4a8Mxfp4Mxfp8Impl),
+        (MoeTestFamily.MEGAMOE_CUTEDSL.value, TrtllmCutlassW4a8Mxfp4Mxfp8Impl),
+    ],
+)
+def test_adaptive_eplb_runs_the_mxfp4_mtp_layer_as_plain_ep(backend, leaf) -> None:
+    """No implementation that supports adaptive EPLB serves the MXFP4 MTP layer, so it runs as plain
+    EP outside the balancer on the leaf its backend resolves to without one: TRTLLM-Gen from
+    ``moe_backend: AUTO``, the Cutlass fallback when unset. The report says why. An NVFP4 layer of
+    the same model stays on MegaMoE under the balancer."""
+    report = _mxfp4_mtp_layer_report(backend, eplb_mode="adaptive")
+    assert impl_class_for(report) is leaf
+    assert "supports adaptive EPLB" in report.load_balancer_off
+    assert (report.deployment.eplb_enabled, report.deployment.eplb_mode) == (False, "disabled")
+    assert report.deployment.num_slots == _megamoe_cutedsl_problem().num_experts
+    assert "plain EP outside the load balancer" in report.describe()
+    assert report.to_dict()["load_balancer_off"] == report.load_balancer_off
+
+    deployment = dataclasses.replace(
+        _megamoe_cutedsl_deployment(), eplb_enabled=True, eplb_mode="adaptive", num_slots=12
+    )
+    balanced = resolve_moe_impl(
+        _megamoe_cutedsl_model_config(), problem=_megamoe_cutedsl_problem(), deployment=deployment
+    )
+    assert impl_class_for(balanced) is TrtllmCutedslMegaMoeNvfp4Impl
+    assert balanced.load_balancer_off is None and balanced.deployment is deployment
+
+
+def test_create_moe_builds_the_mxfp4_mtp_layer_outside_the_adaptive_balancer(monkeypatch) -> None:
+    """``create_moe`` builds a layer whose report runs it outside the adaptive EPLB balancer inside
+    the balancer's ``unbalanced_layer()`` and on a model config without the balancer, so the layer
+    registers no slots or statistics; the caller's config keeps the balancer."""
+    create = importlib.import_module("tensorrt_llm._torch.moe.fused_moe.create_moe")
+    from tensorrt_llm.llmapi.llm_args import MoeAdaptiveLoadBalancerConfig
+
+    scopes, built = [], []
+
+    @contextlib.contextmanager
+    def unbalanced_layer():
+        scopes.append("open")
+        yield
+        scopes.append("closed")
+
+    report = _mxfp4_mtp_layer_report("TRTLLM", eplb_mode="adaptive")
+    monkeypatch.setattr(create, "resolve_moe_impl", lambda *args, **kwargs: report)
+    balancer = SimpleNamespace(unbalanced_layer=unbalanced_layer)
+    monkeypatch.setattr(create, "get_moe_load_balancer", lambda: balancer)
+
+    def configurable_moe(**kwargs):
+        built.append((kwargs["moe_cls"], list(scopes), kwargs["model_config"].moe_load_balancer))
+        return "layer"
+
+    monkeypatch.setattr(create, "ConfigurableMoE", configurable_moe)
+    model_config = ModelConfig()
+    model_config.moe_backend = "TRTLLM"
+    model_config.moe_load_balancer = MoeAdaptiveLoadBalancerConfig(num_slots=12)
+    layer = create.create_moe(
+        routing_method=None,
+        num_experts=8,
+        hidden_size=1024,
+        intermediate_size=1024,
+        dtype=torch.bfloat16,
+        model_config=model_config,
+        layer_idx=61,
+    )
+    assert layer == "layer" and scopes == ["open", "closed"]
+    assert built == [(TrtllmTrtllmGenW4a8Mxfp4Mxfp8Impl, ["open"], None)]
+    assert model_config.moe_load_balancer.mode == "adaptive"
 
 
 # =====================================================================
@@ -1286,7 +1421,7 @@ def test_marlin_literal_picks_the_leaf_that_publishes_the_format(quant_algo, exp
 def test_pinned_marlin_identity_resolves_to_its_leaf(quant_algo, impl_id):
     with override_moe_environment(_marlin_environment()):
         report = resolve_moe_impl(_marlin_model_config(quant_algo), impl_id=impl_id)
-    assert impl_class_for(report).descriptor.identity.canonical() == impl_id
+    assert _resolved_leaf_id(report) == impl_id
     assert report.selected_by == "pinned"
 
 
@@ -1552,7 +1687,7 @@ def test_cutlass_literal_picks_the_fp8_block_scales_leaf_by_sm(sm, impl_id):
         report = resolve_moe_impl(
             _cutlass_model_config(QuantAlgo.FP8_BLOCK_SCALES), dtype=torch.bfloat16
         )
-    assert impl_class_for(report).descriptor.identity.canonical() == impl_id
+    assert _resolved_leaf_id(report) == impl_id
     assert not report.degraded
 
 
@@ -1997,11 +2132,13 @@ def test_llama4_min_latency_experts_keep_the_layer_quant_config(monkeypatch):
     import tensorrt_llm._torch.distributed as distributed
     from tensorrt_llm._torch.models import modeling_llama, modeling_llama_min_latency
 
+    fused_moe = MagicMock()
+    monkeypatch.setattr(modeling_llama_min_latency, "Llama4MinLatencyFusedMoE", fused_moe)
     for module, names in (
         (modeling_llama, ("create_moe", "Linear", "GatedMLP")),
         (
             modeling_llama_min_latency,
-            ("Llama4MinLatencyGatedMLP", "Llama4MinLatencyFusedMoE", "Llama4MinLatencyLinear"),
+            ("Llama4MinLatencyGatedMLP", "Llama4MinLatencyLinear"),
         ),
     ):
         for name in names:
@@ -2030,7 +2167,6 @@ def test_llama4_min_latency_experts_keep_the_layer_quant_config(monkeypatch):
     base_experts = modeling_llama.create_moe.call_args.kwargs
     assert base_experts["layer_idx"] is None
     assert base_experts["override_quant_config"] is None
-    fused_moe = modeling_llama_min_latency.Llama4MinLatencyFusedMoE
     assert fused_moe.call_args.kwargs["override_quant_config"] is nvfp4
 
 
@@ -2245,7 +2381,7 @@ def test_fp8_block_scales_leaves_admit_only_what_their_kernel_runs(
         )
 
     if rejection is None:
-        assert impl_class_for(report).descriptor.identity.canonical() == impl_id
+        assert _resolved_leaf_id(report) == impl_id
     else:
         assert report.winner is None
         assert report.rejected[-1].reason is MoERejectReason.ACTIVATION_UNSUPPORTED
@@ -2491,7 +2627,7 @@ def test_cutedsl_literal_picks_the_leaf_that_publishes_the_format(quant_algo, sm
     """``moe_backend: CUTEDSL`` names the family; the quant picks which leaf."""
     with override_moe_environment(_cutedsl_environment(sm)):
         report = resolve_moe_impl(_cutedsl_model_config(quant_algo))
-    assert impl_class_for(report).descriptor.identity.canonical() == impl_id
+    assert _resolved_leaf_id(report) == impl_id
     assert not report.degraded
 
 
@@ -2506,7 +2642,7 @@ def test_cutedsl_literal_picks_the_leaf_that_publishes_the_format(quant_algo, sm
 def test_pinned_cutedsl_grouped_gemm_identity_resolves_to_its_leaf(quant_algo, impl_id):
     with override_moe_environment(_cutedsl_environment()):
         report = resolve_moe_impl(_cutedsl_model_config(quant_algo), impl_id=impl_id)
-    assert impl_class_for(report).descriptor.identity.canonical() == impl_id
+    assert _resolved_leaf_id(report) == impl_id
     assert report.selected_by == "pinned"
 
 
@@ -3004,6 +3140,45 @@ def test_cutlass_and_vanilla_requests_carry_no_fallback(backend):
     assert set(request.candidates) == BACKEND_FAMILY[backend]
 
 
+@pytest.mark.parametrize(
+    ("backend", "ep_size"), [("VANILLA", 1), ("VANILLA", 2), ("CUTLASS", 1), ("AUTO", 1)]
+)
+def test_moe_requires_all_expert_shards_in_the_tp_group(backend: str, ep_size: int) -> None:
+    """Neither a requested backend nor a fallback may leave expert outputs unreduced."""
+    ulysses = Mapping(world_size=2, tp_size=1, cp_size=2, moe_ep_size=ep_size)
+    tp = Mapping(world_size=2, tp_size=2, moe_ep_size=ep_size)
+    # AUTO prefers TRTLLM for Kimi Linear, which falls back to CUTLASS on SM90.
+    preferred = ModelConfig.resolve_moe_backend(backend, "KimiLinearForCausalLM")
+    with override_moe_environment(MoEEnvironment(sm=90)):
+        ulysses_report = resolve_moe_impl(
+            ModelConfig(mapping=ulysses, moe_backend=preferred), num_experts=2
+        )
+        tp_report = resolve_moe_impl(ModelConfig(mapping=tp, moe_backend=preferred), num_experts=2)
+
+    assert ulysses_report.winner is None
+    assert {r.reason for r in ulysses_report.rejected} == {MoERejectReason.TOPOLOGY_UNSUPPORTED}
+    assert tp_report.degraded is (backend == "AUTO")
+    if backend == "VANILLA":
+        assert tp_report.winner == "VanillaMoE"
+    else:
+        assert impl_class_for(tp_report) is TrtllmCutlassUnquantizedImpl
+
+
+def test_direct_moe_factory_rejects_experts_outside_the_tp_group() -> None:
+    mapping = Mapping(world_size=2, tp_size=1, cp_size=2, moe_tp_size=2, moe_ep_size=1)
+    config = ModelConfig(mapping=mapping, moe_backend="VANILLA", skip_create_weights_in_init=True)
+    with pytest.raises(ValueError, match="MoE spans 2 ranks but the TP group covers only 1"):
+        create_moe_backend(
+            moe_cls=VanillaMoE,
+            routing_method=DefaultMoeRoutingMethod(top_k=1),
+            num_experts=2,
+            hidden_size=2,
+            intermediate_size=4,
+            model_config=config,
+            reduce_results=True,
+        )
+
+
 def test_a_class_without_an_identity_publishes_no_format():
     """Triton and Vanilla are reached by their literal alone, so no format names them."""
     assert moe_impl_request("TRITON").narrowed_to({"w4a16_mxfp4"}).impls == ()
@@ -3239,6 +3414,88 @@ def test_a_clamped_bf16_swiglu_leaves_the_cutedsl_literal_for_cutlass_and_fails_
 # and have their own sections above.
 
 _DENSEGEMM_IMPL_ID = "trtllm.cutedsl.dense_gemm.nvfp4"
+
+
+def test_densegemm_literal_selects_the_nvfp4_leaf_on_blackwell() -> None:
+    config = _cutedsl_model_config(QuantAlgo.NVFP4)
+    config.moe_backend = "DENSEGEMM"
+    with override_moe_environment(_cutedsl_environment(103)):
+        report = resolve_moe_impl(config)
+    assert impl_class_for(report) is TrtllmCutedslDenseGemmNvfp4Impl
+    assert not report.degraded
+
+
+@pytest.mark.parametrize(
+    "backend,sm,leaf,tp_size",
+    [
+        ("DENSEGEMM", 103, TrtllmCutedslDenseGemmNvfp4Impl, 2),
+        ("CUTEDSL_FC12", 107, TrtllmCutedslFusedFc12Nvfp4Impl, 4),
+    ],
+)
+def test_nvfp4_fc2_requires_whole_k_tiles_per_rank(
+    backend: str, sm: int, leaf: type[MoEImplBase], tp_size: int
+) -> None:
+    # 768 fits the kernel on one rank. The 384- and 192-wide shards fit
+    # CUTLASS's gated FC1 layout but not the requested kernel's FC2 K tile.
+    config = ModelConfig(moe_backend=backend)
+    problem = dataclasses.replace(_fc12_problem(), hidden_size=2048, intermediate_size=768)
+    single = _single_rank_deployment(_cutedsl_environment(sm))
+    sharded = dataclasses.replace(single, tp_size=tp_size, parallel_size=tp_size)
+    report = resolve_moe_impl(config, problem=problem, deployment=sharded)
+    assert report.degraded
+    assert impl_class_for(report) is TrtllmCutlassNvfp4Impl
+
+    config.moe_tactic = leaf.descriptor.impl_id
+    pinned = resolve_moe_impl(config, problem=problem, deployment=sharded)
+    assert pinned.winner is None
+    assert [r.reason for r in pinned.rejected] == [MoERejectReason.SHAPE_UNALIGNED]
+    with pytest.raises(ValueError, match="intermediate_size_per_partition"):
+        impl_class_for(pinned)
+    assert impl_class_for(resolve_moe_impl(config, problem=problem, deployment=single)) is leaf
+    aligned = dataclasses.replace(problem, intermediate_size=1024)
+    assert impl_class_for(resolve_moe_impl(config, problem=aligned, deployment=sharded)) is leaf
+
+
+@pytest.mark.parametrize("width,tp_size", [(768, 8), (513, 2)])
+def test_fc12_does_not_fall_back_to_an_invalid_nvfp4_shard(width: int, tp_size: int) -> None:
+    # TP8 gives only 192 gated FC1 rows. For 513/TP2, rounding down would
+    # appear to give a valid 256-wide shard, but the loader slices 257 rows.
+    report = resolve_moe_impl(
+        ModelConfig(moe_backend="CUTEDSL_FC12"),
+        problem=dataclasses.replace(_fc12_problem(), hidden_size=2048, intermediate_size=width),
+        deployment=dataclasses.replace(_fc12_deployment(), tp_size=tp_size, parallel_size=tp_size),
+    )
+    assert report.winner is None
+    for leaf in (TrtllmCutedslFusedFc12Nvfp4Impl, TrtllmCutlassNvfp4Impl):
+        assert _rejection_of(report, leaf).reason is MoERejectReason.SHAPE_UNALIGNED
+
+
+@pytest.mark.parametrize(
+    "hidden,intermediate,accepted",
+    [(None, None, True), (2176, None, False), (0, None, False), (None, 0, False)],
+)
+def test_fc12_checks_each_known_k_dimension(
+    hidden: int | None, intermediate: int | None, accepted: bool
+) -> None:
+    problem = dataclasses.replace(
+        _fc12_problem(), hidden_size=hidden, intermediate_size=intermediate
+    )
+    verdict = TrtllmCutedslFusedFc12Nvfp4Impl.can_implement(problem, _fc12_deployment())
+    assert verdict.eligible is accepted
+    if not accepted:
+        assert verdict.reject_reason is MoERejectReason.SHAPE_UNALIGNED
+
+
+def test_densegemm_scalar_alpha_does_not_split_fc2_at_expert_boundaries() -> None:
+    problem = dataclasses.replace(_fc12_problem(), hidden_size=2048, intermediate_size=768)
+    env = MoEEnvironment(sm=103, env_flags=((MoEEnvFlag.FUSED_FC2_ALPHA.value, "1"),))
+    deployment = dataclasses.replace(_single_rank_deployment(env), tp_size=2, parallel_size=2)
+    leaf = TrtllmCutedslDenseGemmNvfp4Impl
+    assert leaf.can_implement(problem, deployment).eligible
+    # The scalar-alpha path still uses the same gated FC1 loader.
+    tp8 = dataclasses.replace(deployment, tp_size=8, parallel_size=8)
+    assert leaf.can_implement(problem, tp8).reject_reason is MoERejectReason.SHAPE_UNALIGNED
+
 
 # The legacy alias, the class that carries the identity, the id it publishes,
 # and the scheduler kind that class declares.
@@ -3703,13 +3960,7 @@ def test_cutlass_communication_selection(monkeypatch, is_oss, method, force_sour
     monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
     if force_source == "env" and method is not None:
         monkeypatch.setenv("TRTLLM_FORCE_COMM_METHOD", method)
-    mapping = SimpleNamespace(
-        enable_attention_dp=True,
-        dp_size=2,
-        moe_tp_size=1,
-        moe_ep_size=2,
-        has_cp_helix=lambda: False,
-    )
+    mapping = Mapping(world_size=2, tp_size=2, moe_ep_size=2, enable_attention_dp=True)
     config = SimpleNamespace(
         mapping=mapping,
         pretrained_config=SimpleNamespace(hidden_size=128),
