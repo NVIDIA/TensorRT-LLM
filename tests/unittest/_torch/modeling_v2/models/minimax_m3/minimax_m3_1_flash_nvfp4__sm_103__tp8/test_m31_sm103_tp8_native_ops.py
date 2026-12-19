@@ -15,7 +15,8 @@ sm_103 GPU. The ModelCore takes each of these paths unconditionally, on the stre
   contiguous K rows, at every row count the store serves;
 * `minimax_m31_tp8_router_tc_rows` against the shared `trtllm::minimax_m3_router_tc`;
 * `minimax_m31_tp8_sparse_decode_lc8` against the shared `trtllm::minimax_m3_tp8_sparse_decode_lc8`;
-* `minimax_m31_tp8_select_token_major` against the sm_103 tp4 ModelCore's select;
+* `minimax_m31_tp8_select_token_major` against the CPU reference of MSA's forced-tail selection in
+  `_m3_test_inputs`;
 * the MXFP8 copy of `minimax_m31_tp8_mc_allreduce_norm_ordered` and the MoE kernel's MXFP8 block quantization on
   adjacent blocks whose scale codes are 0 and 1: the code-0 block quantizes to zeros, never NaN.
 """
@@ -26,6 +27,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+
+__extra_import_path__ = [".."]
+from _m3_test_inputs import select_token_major_case, select_token_major_ref  # noqa: E402
 
 _PKG = "tensorrt_llm._torch.modeling_v2.models.minimax_m3"
 _TP8 = f"{_PKG}.minimax_m3_1_flash_nvfp4__sm_103__tp8"
@@ -43,7 +47,6 @@ def ops():
 
     try:
         tp8 = load_target_ops(_TP8)
-        tp4 = load_target_ops(f"{_PKG}.minimax_m3_1_flash_nvfp4__sm_103__tp4")
     except NoTarget as exc:
         pytest.skip(str(exc))
     import tensorrt_llm._torch.custom_ops  # noqa: F401  (registers the shared trtllm ops)
@@ -52,7 +55,6 @@ def ops():
     fc_shard = importlib.import_module(f"{_TP8}.ops.gemm.m31_fc_shard")
     return SimpleNamespace(
         tp8=tp8,
-        select_ref=tp4.minimax_m31_tp4_select_token_major,
         fc_shard_gemm=family_ops().minimax_m31_fc_shard_gemm,
         fc_shard=fc_shard,
         block_verify=importlib.import_module(f"{_TP8}.ops.sampling.m31_block_verify_fast"),
@@ -262,19 +264,15 @@ def test_sparse_decode_lc8_matches_the_shared_kernel(
         assert _same(a, b)
 
 
+@pytest.mark.parametrize("cols", [257, 2000])
+@pytest.mark.parametrize("outlier", ["none", "ranked", "last"])
 @pytest.mark.parametrize("release", [False, True])
-def test_select_token_major_matches_the_tp4_select(ops, release):
-    rows, cols = 16, 2000
-    g = torch.Generator(device="cuda").manual_seed(cols)
-    scores = torch.randn(rows, cols, generator=g, device="cuda")
-    scores[:, ::7] = scores[:, :1]
-    row_n = torch.randint(1, cols + 1, (rows,), generator=g, device="cuda", dtype=torch.int32)
-    row_n[0] = 5
-    want = torch.full((rows, 1, 16), -1, dtype=torch.int32, device="cuda")
-    ops.select_ref(scores, row_n, want, rows, 1, False)
-    got = torch.full((rows, 1, 16), -1, dtype=torch.int32, device="cuda")
-    ops.tp8.minimax_m31_tp8_select_token_major(scores, row_n, got, rows, 1, release)
-    assert torch.equal(got, want)
+def test_select_token_major_matches_the_reference(ops, cols, outlier, release):
+    scores, row_n, rows_per_head, heads = select_token_major_case(cols, outlier)
+    got = torch.full((rows_per_head * heads, 1, 16), -1, dtype=torch.int32, device="cuda")
+    ops.tp8.minimax_m31_tp8_select_token_major(scores, row_n, got, rows_per_head, heads, release)
+    want = select_token_major_ref(scores, row_n, rows_per_head, heads)
+    assert torch.equal(got.view(rows_per_head, heads, 16).cpu(), want)
 
 
 def _mx_scale_probe(kernel_module: str, amax: torch.Tensor) -> torch.Tensor:
