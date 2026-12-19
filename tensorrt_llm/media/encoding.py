@@ -8,7 +8,6 @@ import math
 import os
 import queue
 import shutil
-import stat
 import struct
 import subprocess  # nosec B404
 import tempfile
@@ -130,10 +129,10 @@ def _pipe_mode() -> str:
     status raises the error with what ffmpeg wrote to stderr.
 
     The modes differ when copying the frames fails. The serial path fails before it starts
-    ffmpeg, so a file that is already at the output path stays. Chunked mode has started
-    ffmpeg by then: it kills ffmpeg and removes what ffmpeg wrote, so the earlier file is gone
-    unless ffmpeg had not opened the path yet. It does the same when a write to ffmpeg fails
-    for a reason other than ffmpeg having stopped reading.
+    ffmpeg. Chunked mode has started ffmpeg by then and kills it, as it does when a write to
+    ffmpeg fails for a reason other than ffmpeg having stopped reading. In both modes a save
+    that fails leaves a file that is already at the output path as it was, unless ffmpeg had
+    to write the output itself; see ``_FfmpegCliEncoder.encode_video``.
     """
     mode = os.environ.get(_PIPE_MODE_ENV, "chunked").strip().lower()
     if mode not in _PIPE_MODES:
@@ -141,17 +140,6 @@ def _pipe_mode() -> str:
             f"{_PIPE_MODE_ENV}={mode!r} is not a pipe mode; expected one of {_PIPE_MODES}"
         )
     return mode
-
-
-def _file_stamp(path: str) -> Optional[Tuple[int, int, int]]:
-    """Identify the regular file at ``path`` as it is now; ``None`` if there is none."""
-    try:
-        status = os.stat(path)
-    except OSError:
-        return None
-    if not stat.S_ISREG(status.st_mode):
-        return None
-    return status.st_ino, status.st_size, status.st_mtime_ns
 
 
 def _drain_pipe(pipe: IO[bytes], data: List[bytes]) -> None:
@@ -426,6 +414,32 @@ class _FfmpegCliEncoder(_VideoEncoder):
                 audio_input_args = ["-i", tmp_audio_path]
                 audio_output_args = ["-c:a", "aac"]
 
+            # ffmpeg writes a hidden file next to the output, and that file takes the output's
+            # place only once ffmpeg has succeeded: a save that fails leaves an earlier video as
+            # it was. A link is followed first, so it stays a link. The hidden name keeps the
+            # suffix, which tells ffmpeg the container, and only the start of a long name, so
+            # that it is not too long itself. ffmpeg creates the file, so that a new output has
+            # the permissions ffmpeg gives a file.
+            target = os.path.realpath(output_path)
+            directory = os.path.dirname(target)
+            stem, suffix = os.path.splitext(os.path.basename(output_path))
+            written = os.path.join(directory, f".{stem[:32]}.{os.urandom(8).hex()}.partial{suffix}")
+            # Where the hidden file cannot or must not take the output's place, ffmpeg writes the
+            # output itself and a failed save can leave an unfinished file: the directory is
+            # missing (ffmpeg's error then names the path the caller gave) or not writable, or the
+            # output is a FIFO or a device, which is written to and not replaced, or a read-only
+            # file, which ffmpeg refuses to overwrite.
+            in_place = not os.access(directory, os.W_OK | os.X_OK) or (
+                os.path.lexists(target)
+                and not (os.path.isfile(target) and os.access(target, os.W_OK))
+            )
+            earlier = None
+            if in_place:
+                written = output_path
+            else:
+                with contextlib.suppress(OSError):
+                    earlier = os.stat(target)
+
             ffmpeg_path = _get_ffmpeg_path()
             # A save's own x264 settings apply to MP4 output; other containers use the
             # server's preset and CRF 23.
@@ -456,37 +470,49 @@ class _FfmpegCliEncoder(_VideoEncoder):
                 "-crf",
                 str(x264.crf),
                 *audio_output_args,
-                output_path,
+                written,
             ]
 
-            # Chunked mode can fail after ffmpeg has started; it then needs to tell what ffmpeg
-            # wrote from a file that was at the output path before.
-            earlier_output = _file_stamp(output_path) if feed_in_groups else None
             try:
                 process = subprocess.Popen(
                     cmd,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
+                    # Until it is given the permissions of the video it replaces, the new file is
+                    # its owner's alone.
+                    umask=-1 if earlier is None else 0o077,
                 )
                 if feed_in_groups:
-                    pipe_returned = False
-                    try:
-                        stderr = _pipe_frames_chunked(process, video)
-                        pipe_returned = True
-                    finally:
-                        if not pipe_returned:
-                            # ffmpeg was killed part-way: what it wrote is not a video.
-                            unfinished = _file_stamp(output_path)
-                            if unfinished is not None and unfinished != earlier_output:
-                                with contextlib.suppress(OSError):
-                                    os.unlink(os.path.realpath(output_path))
+                    stderr = _pipe_frames_chunked(process, video)
                 else:
                     _, stderr = process.communicate(input=raw_frames)
                 if process.returncode != 0:
                     raise RuntimeError(f"ffmpeg encoding failed: {stderr.decode()}")
             except FileNotFoundError:
                 raise RuntimeError("ffmpeg not found. Install ffmpeg for video encoding.")
+            else:
+                if not in_place:
+                    try:
+                        if earlier is not None:
+                            # The new file is given the owner, the group, the permission bits and
+                            # the extended attributes of the video it replaces, so that it is open
+                            # to the same users, but not its times.
+                            os.chown(written, earlier.st_uid, earlier.st_gid)
+                            shutil.copystat(target, written)
+                            os.utime(written)
+                        os.replace(written, target)
+                    except OSError:
+                        # The new file cannot be given those, or cannot take the output's place
+                        # (the output is a mount point): it is copied over the output, which
+                        # ffmpeg would have overwritten. ffmpeg's exit status is the only check:
+                        # if it left no file, none is moved.
+                        if os.path.exists(written):
+                            shutil.copyfile(written, target)
+            finally:
+                if not in_place:
+                    with contextlib.suppress(OSError):
+                        os.unlink(written)
 
         logger.info(f"Saved video{' with audio' if audio is not None else ''} to {output_path}")
         return output_path
