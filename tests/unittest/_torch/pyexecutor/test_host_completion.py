@@ -54,7 +54,7 @@ def event_calls(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
 
 def test_policy_defaults_to_auto_and_is_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
     assert dict(host_completion_policy()) == {"result": True, "background": True, "fence": False}
-    monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", "default")
+    monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", "0")
     assert host_completion_policy()["result"]
 
 
@@ -66,6 +66,7 @@ def test_policy_defaults_to_auto_and_is_read_once(monkeypatch: pytest.MonkeyPatc
         "1",
         "Blocking",
         "spin",
+        "default",
         "result+",
         "+result",
         "result+result",
@@ -102,7 +103,7 @@ def test_communicator_setup_rejects_an_invalid_value(
     ("mode", "blocking_kinds"),
     [
         ("auto", {"result", "background"}),
-        ("default", set()),
+        ("0", set()),
     ],
 )
 def test_mode_selects_blocking_kinds(
@@ -119,7 +120,7 @@ def test_mode_selects_blocking_kinds(
     [
         ("auto", False, {"result", "background"}),
         ("auto", True, {"background"}),
-        ("default", True, set()),
+        ("0", True, set()),
     ],
     ids=["auto", "auto_pinned", "default_pinned"],
 )
@@ -132,8 +133,8 @@ def test_a_pinned_executor_thread_keeps_its_result_waits_spinning(
 ) -> None:
     """Where the executor thread runs on cores of its own, no other thread may use them, so a
     sleeping result wait frees no CPU time there: under auto, its result events and stream waits
-    spin, as under default. Helper threads are kept off those cores, so background waits still
-    sleep. Fail-before: every result wait slept under auto, pinned or not."""
+    spin, as with the opt-out 0. Helper threads are kept off those cores, so background waits
+    still sleep. Fail-before: every result wait slept under auto, pinned or not."""
     monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", mode)
     host_completion.set_executor_thread_pinned(pinned)
     assert {kind for kind in HOST_COMPLETION_KINDS if host_completion_blocking(kind)} == (
@@ -167,8 +168,8 @@ def test_unknown_kind_is_rejected() -> None:
         ("auto", "fence", False, {}),
         ("auto", "fence", True, {"enable_timing": True}),
         ("auto", "result", True, {"enable_timing": True, "blocking": True}),
-        ("default", "result", False, {}),
-        ("default", "background", True, {"enable_timing": True}),
+        ("0", "result", False, {}),
+        ("0", "background", True, {"enable_timing": True}),
     ],
 )
 def test_event_constructor_arguments(
@@ -190,7 +191,7 @@ def _stream(handle: int) -> SimpleNamespace:
 
 @pytest.mark.parametrize(
     ("mode", "expected"),
-    [("auto", {"external": True}), ("default", {"external": True})],
+    [("auto", {"external": True}), ("0", {"external": True})],
 )
 def test_external_fence_event_constructor_arguments(
     monkeypatch: pytest.MonkeyPatch, event_calls: list[dict], mode: str, expected: dict
@@ -200,7 +201,7 @@ def test_external_fence_event_constructor_arguments(
     assert event_calls == [expected]
 
 
-@pytest.mark.parametrize("mode", ["auto", "default"])
+@pytest.mark.parametrize("mode", ["auto", "0"])
 def test_spinning_stream_wait_is_stream_synchronize(
     monkeypatch: pytest.MonkeyPatch, event_calls: list[dict], mode: str
 ) -> None:
@@ -303,7 +304,7 @@ def test_fallback_stream_wait_raises_the_stream_error(monkeypatch: pytest.Monkey
     assert raised.value is stream_error
 
 
-@pytest.mark.parametrize("mode", ["auto", "default"])
+@pytest.mark.parametrize("mode", ["auto", "0"])
 def test_raw_stream_handle_waits_through_an_external_stream(
     monkeypatch: pytest.MonkeyPatch, event_calls: list[dict], mode: str
 ) -> None:
@@ -318,7 +319,7 @@ def test_raw_stream_handle_waits_through_an_external_stream(
     synchronize_stream(1234, "background", device=3)
 
     assert [(stream.cuda_stream, stream.device_index) for stream in streams] == [(1234, 3)]
-    if mode == "default":
+    if mode == "0":
         streams[0].synchronize.assert_called_once_with()
         assert event_calls == []
     else:
@@ -326,7 +327,7 @@ def test_raw_stream_handle_waits_through_an_external_stream(
         assert event_calls == [{"blocking": True}]
 
 
-@pytest.mark.parametrize(("mode", "expected"), [("auto", {"blocking": True}), ("default", {})])
+@pytest.mark.parametrize(("mode", "expected"), [("auto", {"blocking": True}), ("0", {})])
 def test_sampler_event_follows_the_selected_mode(
     monkeypatch: pytest.MonkeyPatch, event_calls: list[dict], mode: str, expected: dict
 ) -> None:

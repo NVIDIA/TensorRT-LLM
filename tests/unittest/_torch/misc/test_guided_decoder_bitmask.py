@@ -181,15 +181,13 @@ def _make_decoder(backend, num_sequences, num_draft, missing="", native_threads=
 
 
 @needs_gpu
-@pytest.mark.parametrize(
-    ("mode", "bitmask_kwargs"), [("auto", {"blocking": True}), ("default", {})]
-)
+@pytest.mark.parametrize(("mode", "bitmask_kwargs"), [("auto", {"blocking": True}), ("0", {})])
 def test_the_bitmask_event_follows_the_host_completion_mode(
     host_completion_mode, monkeypatch, mode, bitmask_kwargs
 ):
     """The host waits on ``bitmask_event`` until the host functions the callers enqueued have run,
     so the decoder creates it through the host-completion factory: blocking under ``auto``, a
-    default event under ``default``. ``token_event`` only orders streams on the device and stays a
+    default event under ``0``. ``token_event`` only orders streams on the device and stays a
     default event."""
     host_completion_mode(mode)
     real_event = torch.cuda.Event

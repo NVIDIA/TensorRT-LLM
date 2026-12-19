@@ -35,10 +35,10 @@ it in every rank's environment through the launcher.
 | Value | Which waits sleep |
 |---|---|
 | `auto` (default) | `result` and `background` waits. `fence` waits spin, because a driver wake can take longer than a short spin. The executor's `result` waits also spin where its thread runs on cores of its own (`TRTLLM_EXECUTOR_THREAD_PIN_CORES`, or a model's pin). No other thread may use those cores, so a sleeping wait there frees no CPU time. |
-| `default` | None. Every event is CUDA's default event, and stream waits call `Stream.synchronize()`, as without this feature. |
+| `0` | None. Every event is CUDA's default event, and stream waits call `Stream.synchronize()`, as without this feature. |
 
-`default` turns the feature off. It is named after CUDA's default event; the
-default setting is `auto`. Any other value raises a `ValueError` that names the
+`0` turns the feature off, and the default is `auto`. Any other value raises a
+`ValueError` that names the
 accepted values. Each rank checks the value when it sets up its communicator,
 before that communicator's first collective, so a bad value set on every rank
 stops them all at the same point. A rank that alone has a bad value stops there
@@ -51,5 +51,5 @@ A sleeping thread wakes a little later than a spinning one when the GPU work
 completes, so a wait that sleeps can add a little latency to each step in
 exchange for the CPU time it saves. `auto` keeps the shortest waits (`fence`)
 spinning for this reason. To compare the two on a deployment, run once with
-`default` and once with `auto`, and compare the CPU time with the time per
+`0` and once with `auto`, and compare the CPU time with the time per
 output token.

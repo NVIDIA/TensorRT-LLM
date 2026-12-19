@@ -648,7 +648,7 @@ def test_captured_feature_metadata_avoids_eager_metadata_build() -> None:
     runner.retire_staging.assert_not_called()
 
 
-@pytest.mark.parametrize(("mode", "expected"), [("auto", {"blocking": True}), ("default", {})])
+@pytest.mark.parametrize(("mode", "expected"), [("auto", {"blocking": True}), ("0", {})])
 def test_token_encoder_replay_records_staging_retirement_in_the_selected_mode(
     monkeypatch: pytest.MonkeyPatch,
     host_completion_mode: Callable[[str], None],

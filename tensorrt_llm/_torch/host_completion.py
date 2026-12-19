@@ -30,7 +30,7 @@ Each host-waited event is created here with the kind of wait it serves:
     where the executor thread runs on cores of its own
     (:func:`set_executor_thread_pinned`): no other thread may use those cores,
     so a sleeping wait there frees no CPU time.
-``default``
+``0``
     No kind blocks: every event is a default ``torch.cuda.Event``, and
     :func:`synchronize_stream` calls ``Stream.synchronize()``.
 """
@@ -48,7 +48,7 @@ from tensorrt_llm.logger import logger
 HOST_COMPLETION_KINDS = ("result", "background", "fence")
 _MODES = {
     "auto": frozenset({"result", "background"}),
-    "default": frozenset(),
+    "0": frozenset(),
 }
 
 _tail_events = threading.local()
@@ -71,7 +71,7 @@ def host_completion_policy() -> Mapping[str, bool]:
 def set_executor_thread_pinned(pinned: bool) -> None:
     """Record whether the executor thread runs on cores of its own (``host_stall``'s pin).
 
-    In ``auto``, the executor's ``result`` waits then spin, as in ``default``:
+    In ``auto``, the executor's ``result`` waits then spin, as with ``0``:
     no other thread may use its cores, so a sleeping wait frees no CPU time
     there. ``background`` waits run on helper threads, which the pin keeps off
     those cores, so they still sleep. The model engine sets it once the model

@@ -117,7 +117,7 @@ def _request(manager: Mock, request_id: int = 1) -> SimpleNamespace:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(("mode", "flags"), [("auto", {"blocking": True}), ("default", {})])
+@pytest.mark.parametrize(("mode", "flags"), [("auto", {"blocking": True}), ("0", {})])
 def test_disagg_receive_waits_for_admission_event(
     transfer_mode: str,
     monkeypatch: pytest.MonkeyPatch,

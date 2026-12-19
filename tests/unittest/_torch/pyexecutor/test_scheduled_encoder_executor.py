@@ -481,12 +481,12 @@ def test_multimodal_encoder_rejects_model_invalid_payloads_before_batching(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(("mode", "done_flags"), [("auto", {"blocking": True}), ("default", {})])
+@pytest.mark.parametrize(("mode", "done_flags"), [("auto", {"blocking": True}), ("0", {})])
 def test_a_launch_waits_on_events_of_the_selected_host_completion_mode(
     monkeypatch, host_completion_mode, mode, done_flags
 ):
     """The completion thread synchronizes each launched batch's done event, a background wait:
-    blocking under ``auto``, CUDA's default event under ``default``. The next launch synchronizes
+    blocking under ``auto``, CUDA's default event under ``0``. The next launch synchronizes
     the staged-inputs event, a fence: the default event under both. ``_run`` launches one batch on
     a stand-in runner, and the test reads the events it created."""
     host_completion_mode(mode)

@@ -2971,7 +2971,7 @@ def test_async_encoder_step_lifecycle():
     assert active_request.py_encoder_output_ready_event is None
 
 
-@pytest.mark.parametrize(("mode", "event_kwargs"), [("auto", {"blocking": True}), ("default", {})])
+@pytest.mark.parametrize(("mode", "event_kwargs"), [("auto", {"blocking": True}), ("0", {})])
 def test_an_encoder_step_returns_a_ready_event_of_the_selected_host_completion_mode(
     host_completion_mode, monkeypatch: pytest.MonkeyPatch, mode: str, event_kwargs: dict
 ) -> None:
@@ -2979,7 +2979,7 @@ def test_an_encoder_step_returns_a_ready_event_of_the_selected_host_completion_m
 
     The TP encoder paths wait on the step's ready event from the host, so the producer creates
     it through the host-completion factory: blocking under ``auto``, a default event under
-    ``default``. It records the event on the encoder stream after the encoder's forward and
+    ``0``. It records the event on the encoder stream after the encoder's forward and
     returns that same event.
     """
     host_completion_mode(mode)
