@@ -32,9 +32,8 @@ import tensorrt_llm
 import tensorrt_llm.bindings.executor as trtllm
 from tensorrt_llm._errors import ResourceError, UnsupportedError
 from tensorrt_llm._utils import (confidential_compute_enabled, get_sm_version,
-                                 is_sm_100f, normalize_disagg_role,
-                                 prefer_pinned, str_dtype_to_binding,
-                                 torch_dtype_to_str)
+                                 is_sm_100f, prefer_pinned,
+                                 str_dtype_to_binding, torch_dtype_to_str)
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 
 # isort: off
@@ -89,8 +88,9 @@ from ..speculative.spec_sampler_base import (
     SpecSampler, model_target_logprobs_unsupported_reason)
 from ..virtual_memory import preserve_contents
 from . import config_utils
-from .config_utils import (MambaKVCacheParams, _is_sliding_attention_layer,
-                           extract_mamba_kv_cache_params,
+from .config_utils import MambaKVCacheParams, _is_sliding_attention_layer
+from .config_utils import disagg_role as _disagg_role
+from .config_utils import (extract_mamba_kv_cache_params,
                            get_layer_attention_window, is_decode_only,
                            is_hybrid_linear, is_kimi_linear, is_mla,
                            resolve_vocab_size, uses_vswa_kv_cache_layout)
@@ -6068,15 +6068,6 @@ def validate_seq_slot_pool_covers_admission(max_num_sequences: int,
         "time (nvbug 6627795). The seat pool must come from "
         "_util.compute_max_num_sequences and the index pool must cover it; a "
         "shortfall means one of them was re-derived from max_batch_size.")
-
-
-def _disagg_role(llm_args: Optional[TorchLlmArgs]) -> str:
-    overrides = llm_args.env_overrides if llm_args is not None else None
-    role = (overrides or {}).get("TRTLLM_DISAGG_ROLE")
-    if role is None:
-        role = os.environ.get("TRTLLM_DISAGG_ROLE")
-    return "context" if normalize_disagg_role(
-        role) == "context" else "generation"
 
 
 def create_py_executor_resources(
