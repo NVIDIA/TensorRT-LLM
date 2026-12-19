@@ -87,7 +87,8 @@ from tensorrt_llm.runtime.kv_cache_hash import \
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 from tensorrt_llm.serve import envs
 from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
-from tensorrt_llm.serve._base.routing import ServerCapabilities, attach_routers
+from tensorrt_llm.serve._base.routing import (RoleGroup, ServerCapabilities,
+                                              attach_routers)
 from tensorrt_llm.serve._frontend_processes import (_frontend_affinity_ports,
                                                     _frontend_ready_timeout_s)
 from tensorrt_llm.serve._perf_metrics_config import resolve_perf_metrics_config
@@ -107,6 +108,8 @@ from tensorrt_llm.serve.anthropic_protocol import (AnthropicBatchDeleteResponse,
                                                    AnthropicCountTokensResponse,
                                                    AnthropicCreateBatchRequest,
                                                    AnthropicMessagesRequest)
+from tensorrt_llm.serve.api.ops.context_cancellation.serving import \
+    ContextCancellationServing
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
 from tensorrt_llm.serve.chat_utils import (load_chat_template,
@@ -117,10 +120,12 @@ from tensorrt_llm.serve.conversation_id import (get_request_conversation_id,
                                                 resolve_request_conversation_id)
 from tensorrt_llm.serve.decision.routes import mount_decision_endpoints
 from tensorrt_llm.serve.disagg_auth import (
-    is_context_only_disagg_params, redact_response_opaque_state,
-    redact_validation_error, request_requires_internal_disagg_auth,
-    sanitize_opaque_state_text, validate_internal_disagg_request,
-    validate_subagent_affinity)
+    CONTEXT_PROBE_HEADER, build_context_cancellation_headers,
+    context_cancellation_submission_payload, is_context_only_disagg_params,
+    redact_response_opaque_state, redact_validation_error,
+    request_requires_internal_disagg_auth, sanitize_opaque_state_text,
+    validate_context_cancellation_auth, validate_context_probe,
+    validate_internal_disagg_request, validate_subagent_affinity)
 from tensorrt_llm.serve.disagg_auto_scaling import DisaggClusterWorker
 from tensorrt_llm.serve.encode_batcher import (EncodeBatcher, InputTooLongError,
                                                QueueFullError)
@@ -1300,7 +1305,14 @@ class OpenAIServer(_VideoRoutesMixin):
             model=self.model,
             health_probe=self._health_probe,
             readiness_probe=self._frontend_is_ready)
-        attach_routers(self.app, ServerCapabilities.for_role(self.server_role))
+        capabilities = ServerCapabilities.for_role(self.server_role)
+        if capabilities.role_group is RoleGroup.LLM:
+            self.app.state.ops_serving_context_cancellation = ContextCancellationServing(
+                get_auth_key=lambda: self._internal_disagg_auth_key,
+                get_executor=lambda: getattr(self.generator, "_executor", None),
+                accepts_context_controls=self._accepts_context_controls,
+            )
+        attach_routers(self.app, capabilities)
 
         if self.server_role is ServerRole.VISUAL_GEN:
             assert self._is_visual_gen, \
@@ -1587,6 +1599,22 @@ class OpenAIServer(_VideoRoutesMixin):
             headers,
             require_key=require_key,
         )
+        cancellation_payload = context_cancellation_submission_payload(request)
+        if cancellation_payload is not None:
+            if (self._is_external_grpc_engine()
+                    or not self._has_local_cache_transceiver_config()):
+                raise ValueError(
+                    "Context cancellation requires a local cache transceiver")
+            validate_context_cancellation_auth(self._internal_disagg_auth_key,
+                                               "submit", cancellation_payload,
+                                               headers)
+            if isinstance(request, CompletionRequest) and isinstance(
+                    request.prompt, list):
+                if not request.prompt or isinstance(request.prompt[0],
+                                                    (str, list)):
+                    raise ValueError(
+                        "A context cancellation reservation requires one prompt"
+                    )
 
     def _get_scheduling_params(
             self, request: Union[ChatCompletionRequest, CompletionRequest],
@@ -1613,6 +1641,13 @@ class OpenAIServer(_VideoRoutesMixin):
             remote_backend = getattr(getattr(generator, "_executor", None),
                                      "disagg_transfer_backend", None)
         return isinstance(remote_backend, str) and bool(remote_backend.strip())
+
+    def _accepts_context_controls(self) -> bool:
+        """Whether this HTTP worker can accept authenticated CTX inputs."""
+        return (getattr(self, "server_role", None) in (None, ServerRole.CONTEXT)
+                and bool(getattr(self, "_internal_disagg_auth_key", None))
+                and not self._is_external_grpc_engine()
+                and self._has_local_cache_transceiver_config())
 
     def _has_cache_transceiver_config(self) -> bool:
         return (self._has_local_cache_transceiver_config()
@@ -1895,7 +1930,8 @@ class OpenAIServer(_VideoRoutesMixin):
         self._register_memory_report_route()
         self._register_rl_control_routes()
         self.app.add_api_route("/server_info",
-                               self.get_server_info,
+                               self._get_server_info_http,
+                               name="get_server_info",
                                methods=["GET"])
         # The render and generate routes are a separate exposed surface: off
         # unless TRTLLM_ENABLE_RENDER_ENDPOINTS=1.
@@ -5104,11 +5140,41 @@ class OpenAIServer(_VideoRoutesMixin):
             return None
         return capacity.get("tokensPerBlock") or None
 
-    async def get_server_info(self) -> JSONResponse:
+    async def _get_server_info_http(self, raw_request: Request) -> JSONResponse:
+        """Serve ordinary metadata or answer the caller's authenticated challenge."""
+        return await self.get_server_info(raw_request)
+
+    async def get_server_info(self,
+                              raw_request: Optional[Request] = None
+                              ) -> JSONResponse:
+        challenge = None
+        if raw_request is not None and CONTEXT_PROBE_HEADER in raw_request.headers:
+            try:
+                challenge = validate_context_probe(
+                    self._internal_disagg_auth_key, raw_request.headers)
+            except ValueError as error:
+                raise HTTPException(status_code=403,
+                                    detail=str(error)) from error
         # Note: calling self.generator.disaggregated_params and startup_metrics below
         # may trigger an RPC sync call, blocking the server event loop. Since this server_info
         # is usually called only once before accepting requests, it's not a big concern.
         content = {"disaggregated_params": self.generator.disaggregated_params}
+        executor = getattr(self.generator, "_executor", None)
+        capability = getattr(executor, "supports_logical_context_cancellation",
+                             None)
+        content["supports_logical_context_cancellation"] = False
+        if (self._accepts_context_controls() and callable(capability)
+                and callable(
+                    getattr(executor, "reserve_context_cancellation", None))
+                and callable(
+                    getattr(executor, "cancel_context_cancellation", None))):
+            try:
+                content["supports_logical_context_cancellation"] = (
+                    await asyncio.to_thread(capability) is True)
+            except RPCError:
+                # Unavailable is retryable; only a completed probe can reject support.
+                content["supports_logical_context_cancellation"] = None
+                logger.warning("Context cancellation capability is unavailable")
         # A router or caller checks this before trusting prompt token ids that
         # another process rendered; it is computed once, then reused.
         render_fingerprint = getattr(self, "_render_fingerprint", None)
@@ -5160,7 +5226,16 @@ class OpenAIServer(_VideoRoutesMixin):
             if callable(engine_server_info) and callable(engine_block):
                 content.update(engine_server_info())
                 content["engine"] = engine_block()
-        return JSONResponse(content=content)
+        reply_headers = None
+        if challenge is not None:
+            reply_headers = build_context_cancellation_headers(
+                self._internal_disagg_auth_key, "probe-result", {
+                    "challenge": challenge,
+                    "supported":
+                    content["supports_logical_context_cancellation"]
+                })
+            reply_headers["Cache-Control"] = "no-store"
+        return JSONResponse(content=content, headers=reply_headers)
 
     async def openai_image_generation(self, request: ImageGenerationRequest,
                                       raw_request: Request) -> Response:
