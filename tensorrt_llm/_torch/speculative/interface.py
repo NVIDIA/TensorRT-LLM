@@ -2695,7 +2695,10 @@ class SpecWorkerBase(nn.Module, ABC):
                 acceptance, SpeculativeAcceptancePhase.BASE_STATE)
 
     def _commit_accepted_auxiliary_state(
-            self, acceptance: SpeculativeAcceptance) -> Optional[list[object]]:
+        self,
+        acceptance: SpeculativeAcceptance,
+        retained: Optional[list[object]] = None,
+    ) -> Optional[list[object]]:
         """Commit the state that registered handlers and the cache keep beside it."""
         keepalive = None
         if self._auxiliary_state_handlers:
@@ -2705,6 +2708,8 @@ class SpecWorkerBase(nn.Module, ABC):
                 acceptance.num_accepted_tokens,
                 mamba_metadata.state_indices[:batch_size],
                 acceptance.num_contexts)
+            if retained is not None and keepalive is not None:
+                retained.extend(keepalive)
         manager = acceptance.attn_metadata.kv_cache_manager
         if manager is not None:
             manager.on_speculative_acceptance(

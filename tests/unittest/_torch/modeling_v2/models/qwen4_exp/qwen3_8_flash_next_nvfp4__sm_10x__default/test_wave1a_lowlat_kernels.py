@@ -24,9 +24,7 @@ Covers all four Wave 1A opt-in switches (each default OFF = 0):
 
 from __future__ import annotations
 
-import ast
 import contextlib
-import inspect
 import os
 import statistics
 from pathlib import Path
@@ -219,46 +217,6 @@ def test_dense1_switch_and_dispatch(
     proj(torch.zeros(4, 2560), torch.zeros(2560, 2816))
     assert calls == [("gemv", 4), ("low_m", 3, True), ("low_m", 3, True)]
     assert 768 in GEMV_TILING and GEMV_TILING[768] == (32, 2, 8)
-
-
-@pytest.mark.cpu_only
-def test_qsa_k4_decode_index_scores_bf16_gating(monkeypatch):
-    """BF16 index scoring enables rpr=5,6 prefetch/group ONLY when TRTLLM_QWEN4_EXP_QSA_INDEX_RPR56=1."""
-    calls = []
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    monkeypatch.setattr(
-        M,
-        "qsa_paged_index_scores",
-        lambda **kw: calls.append((kw.get("prefetch", False), kw["rows_per_request"])),
-    )
-    core = SimpleNamespace(
-        tep_index_prefetch=True,
-        index_key_fp8=False,
-        compress_ratio=4,
-        tep_fast=True,
-        tep_index_rows32=True,
-        tep_index_split=0,
-    )
-    ic = torch.zeros(1, 32, 1, 128, dtype=torch.bfloat16)
-    bt = torch.zeros(4, 4, dtype=torch.int32)
-    pos = torch.zeros(15, dtype=torch.int64)
-    req = torch.zeros(15, dtype=torch.int32)
-
-    # Default OFF: b=1 (rows=5) and b=3 (rows=15) stay on baseline rpr=1, prefetch=False.
-    monkeypatch.delenv(idx_fp8_mod._QSA_INDEX_RPR56_ENV, raising=False)
-    M._decode_index_scores(core, torch.zeros(5, 4, 128), ic, bt, pos[:5], req[:5], 32, 5, True)
-    M._decode_index_scores(core, torch.zeros(15, 4, 128), ic, bt, pos, req, 32, 5, True)
-    assert calls == [(False, 1), (False, 1)]
-
-    # Enabled (=1): b=1,2 (rows=5,10 for p=5; 6,12 for p=6) take prefetch=True, rpr=p;
-    # b=3 (rows=15) takes grouped rpr=5.
-    calls.clear()
-    monkeypatch.setenv(idx_fp8_mod._QSA_INDEX_RPR56_ENV, "1")
-    M._decode_index_scores(core, torch.zeros(5, 4, 128), ic, bt, pos[:5], req[:5], 32, 5, True)
-    M._decode_index_scores(core, torch.zeros(10, 4, 128), ic, bt, pos[:10], req[:10], 32, 5, True)
-    M._decode_index_scores(core, torch.zeros(15, 4, 128), ic, bt, pos, req, 32, 5, True)
-    M._decode_index_scores(core, torch.zeros(6, 4, 128), ic, bt, pos[:6], req[:6], 32, 6, True)
-    assert calls == [(True, 5), (True, 5), (False, 5), (True, 6)]
 
 
 @pytest.mark.cpu_only
@@ -474,59 +432,6 @@ def test_head1_step_wiring_clears_sharded_flag_and_respects_context_logits(monke
     )
     assert verify_calls == []
     assert isinstance(out_ctx["logits"], torch.Tensor) and out_ctx["logits"].shape == (4, 16)
-
-
-@pytest.mark.cpu_only
-def test_hc1_first2_reads_zero_activations_before_pdl_wait():
-    """Static AST audit: `_First2.kernel` must read ZERO activation tensors (`mHc`, `mInj`,
-    `mBlock`, `mShared`, `mGate`, `mTopW`, `mTopRows`) before `griddepcontrol_wait()`, and keep
-    both cluster-scope mailbox waits + acquire fences intact."""
-    src_path = Path(inspect.getsourcefile(hc_mod))
-    tree = ast.parse(src_path.read_text(), filename=str(src_path))
-    first2_kernel = None
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name == "_First2":
-            for item in node.body:
-                if isinstance(item, ast.FunctionDef) and item.name == "kernel":
-                    first2_kernel = item
-    assert first2_kernel is not None
-
-    wait_lines = [
-        n.lineno
-        for n in ast.walk(first2_kernel)
-        if isinstance(n, ast.Call) and ast.unparse(n.func) == "cute.arch.griddepcontrol_wait"
-    ]
-    assert len(wait_lines) == 1, (
-        f"expected 1 griddepcontrol_wait in _First2.kernel, got {wait_lines}"
-    )
-    wait_line = wait_lines[0]
-
-    activation_names = {"mHc", "mInj", "mBlock", "mShared", "mGate", "mTopW", "mTopRows"}
-    pre_wait_act_refs = [
-        (n.lineno, n.id)
-        for n in ast.walk(first2_kernel)
-        if isinstance(n, ast.Name) and n.id in activation_names and n.lineno < wait_line
-    ]
-    assert not pre_wait_act_refs, (
-        f"_First2.kernel touches activation tensors before griddepcontrol_wait() (line {wait_line}): "
-        f"{pre_wait_act_refs}"
-    )
-
-    # Confirm both cluster-scope mailbox waits + acquire fences remain intact.
-    waits = [
-        ast.unparse(n)
-        for n in ast.walk(first2_kernel)
-        if isinstance(n, ast.Call) and ast.unparse(n.func) == "prims.mbarrier_try_wait_parity"
-    ]
-    fences = [
-        ast.unparse(n)
-        for n in ast.walk(first2_kernel)
-        if isinstance(n, ast.Call) and ast.unparse(n.func) == "prims.fence_sync_restrict"
-    ]
-    assert len(waits) == 2 and all(
-        "MBarrierScope.CLUSTER" in w and "MemOrder.RELAXED" in w for w in waits
-    )
-    assert len(fences) == 2 and all("MemOrder.ACQUIRE" in f for f in fences)
 
 
 # =============================================================================

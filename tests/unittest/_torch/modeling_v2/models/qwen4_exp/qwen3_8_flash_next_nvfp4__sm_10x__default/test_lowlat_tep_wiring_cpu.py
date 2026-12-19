@@ -216,3 +216,14 @@ def test_tep_finar_shared_modes_and_served_collective_free(monkeypatch):
     assert M._tep_finar_shared_modes(core) == (False, True)
     served_1l = M._tep_finar_shared_served(core, (1, 4, 8, 12, 16, 32))
     assert served_1l == M._TEP_FINAR_SHARED_PDL_ROWS
+
+
+@pytest.mark.cpu_only
+def test_lowlat_tep_switch_registry_has_three_fields():
+    """CODE_RULES.md ModelCore rule: every registered switch documents why, default, and when."""
+    assert len(M._LOWLAT_TEP_SWITCHES) >= 35
+    for name, entry in M._LOWLAT_TEP_SWITCHES.items():
+        assert name.startswith("TRTLLM_QWEN4_EXP_")
+        assert isinstance(entry, tuple) and len(entry) == 3
+        why, default, when = entry
+        assert why.strip() and default.strip() and when.strip(), f"incomplete entry for {name}"

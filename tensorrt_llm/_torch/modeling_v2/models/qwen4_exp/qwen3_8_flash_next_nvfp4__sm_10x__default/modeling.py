@@ -409,7 +409,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl imp
     TILING as _GEMV_TILING,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_inproj_v8_pdl import (
-    bf16_inproj_v8_pdl,
+    bf16_inproj_v8_pdl_op as bf16_inproj_v8_pdl,
     inproj_v8_gemv_enabled,
     precompile_inproj_v8,
     supports_inproj_v8,
@@ -515,13 +515,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v
     can_use_first_v8 as _can_use_hc_first_v8,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
-    first_rows_v8 as qwen4_exp_hc_lowm_v8_first,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
     hc_lowm_v8_enabled as _hc_lowm_v8_enabled,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
-    mix_rows_v8 as qwen4_exp_hc_lowm_v8_mix,
+    qwen4_exp_hc_lowm_v8_first,
+    qwen4_exp_hc_lowm_v8_mix,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
     precompile_lowm_v8 as _hc_lowm_v8_precompile,
@@ -688,8 +684,8 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tiny_m_nvfp4_moe_f
     tiny_m_moe_fc1_max_m,
     tiny_m_moe_fc12_enabled,
     tiny_m_moe_fc12_max_m,
-    tiny_m_nvfp4_moe_fc1,
-    tiny_m_nvfp4_moe_fc2,
+    tiny_m_nvfp4_moe_fc1_op as tiny_m_nvfp4_moe_fc1,
+    tiny_m_nvfp4_moe_fc2_op as tiny_m_nvfp4_moe_fc2,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tiny_m_nvfp4_moe_fc12 import (
     make_workspace as make_tiny_m_workspace,
@@ -707,9 +703,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_gate_conv_inje
     ple_gate_conv_inject_norm,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_lowlat_fused import (
-    ple_kv_proj_v8_pdl,
+    ple_kv_proj_v8_pdl_op as ple_kv_proj_v8_pdl,
     ple_lowlat_fused_enabled,
-    ple_tail_fused_pdl,
+    ple_tail_fused_pdl_op as ple_tail_fused_pdl,
     precompile_ple_lowlat_fused,
     supports_ple_kv_proj,
 )
@@ -751,7 +747,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_lean impo
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_replay_norm_fused import (
     gdn_1launch_enabled,
     gdn_1launch_supported,
-    gdn_conv_replay_norm_fused,
+    gdn_conv_replay_norm_fused_op as gdn_conv_replay_norm_fused,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_replay_norm_fused import (
     precompile as gdn_1launch_precompile,
@@ -773,6 +769,7 @@ from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalEncoderSpec
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.modules.embedding import LMHead
 from tensorrt_llm._torch.modules.fla.cache_manager import GDNVerifyMode
+from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
 from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
 from tensorrt_llm._torch.modules.fla.flashinfer_cached_replay import (
     FLASHINFER_REPLAY_RING_SIZE,
@@ -847,13 +844,190 @@ _ANCHOR_FP8_FUSED = os.environ.get(
     "no",
     "off",
 )
-#: Opt-in (`=1`, default off, W2-C): fuse e4m3 anchor quantization into `one_rank_attn_decode_prologue`.
+#: Central registry of SM103 low-latency & TEP environment switches (CODE_RULES.md: ModelCore).
+#: Maps env var -> (why it exists, default, when to change from default).
+_LOWLAT_TEP_SWITCHES: dict[str, tuple[str, str, str]] = {
+    "TRTLLM_QWEN4_EXP_VERIFY_BF16_HEAD": (
+        "Fuses greedy BF16 target verify LM head + TPKeyExchange argmax (ch 1).",
+        "0 (off)",
+        "Enable (=1) on low-batch SM90+/SM103 greedy MTP decode deployments.",
+    ),
+    "TRTLLM_QWEN4_EXP_VERIFY_BF16_GUMBEL_HEAD": (
+        "Fuses temperature-only Philox Gumbel-Max verify LM head on SM103 (M<=4).",
+        "0 (off)",
+        "Enable (=1) on SM103 TEP4/TEP8 temperature-only sampling (M<=4).",
+    ),
+    "TRTLLM_QWEN4_EXP_FAST_BF16_HEAD": (
+        "Uses SM103 256b-v8 CuTeDSL BF16 LM-head argmax + exchange PDL kernel.",
+        "0 (off)",
+        "Enable (=1) on SM103 TEP4/TEP8 low-latency decode (M<=4).",
+    ),
+    "TRTLLM_QWEN4_EXP_FAST_MTP_FCH": (
+        "Routes MTP fc_h projection to split-K low_m_bf16_mm during CUDA graph decode.",
+        "0 (off)",
+        "Enable (=1) on SM103 TEP4/TEP8 low-batch MTP decode.",
+    ),
+    "TRTLLM_QWEN4_EXP_MTP_HEAD_HC_PAIR": (
+        "Reuses the two-launch HC decode pair for MTP head final mixer.",
+        "0 (off)",
+        "Enable (=1) on SM103 low-batch MTP decode when hc_decode_pairs is active.",
+    ),
+    "TRTLLM_QWEN4_EXP_ONE_TIMING_EVENT": (
+        "Collapses per-step timing probes to one CUDA event on TEP decode.",
+        "0 (off)",
+        "Enable (=1) on SM103 low-latency serving when step-edge overhead matters.",
+    ),
+    "TRTLLM_QWEN4_EXP_SPEC_FUSED_ACCEPT": (
+        "Uses fused speculative acceptance kernel on SM103 TEP decode.",
+        "0 (off)",
+        "Enable (=1) on SM103 low-latency MTP decode.",
+    ),
+    "TRTLLM_QWEN4_EXP_TEP_STEPEDGE_FULL": (
+        "Enables zero-kernel TEP4/TEP8 RuntimeHooks replay-gap closure.",
+        "0 (off)",
+        "Enable (=1) on SM103 TEP4/TEP8 low-latency CUDA-graph serving.",
+    ),
+    "TRTLLM_QWEN4_EXP_TEP8_GEMV_K768": (
+        "Enables GB300-tuned low_m_bf16_mm tactics for TEP8 (K=768) and MTP fc_h.",
+        "0 (off)",
+        "Enable (=1) on SM103 TEP8 low-batch decode.",
+    ),
+    "TRTLLM_QWEN4_EXP_INPROJ_V8_GEMV": (
+        "Routes 48-layer trunk in_proj (M<=8) to SM103 256b-v8 PDL GEMV.",
+        "0 (off)",
+        "Enable (=1) on SM103 TEP4/TEP8 decode at M<=8.",
+    ),
+    "TRTLLM_QWEN4_EXP_HC_MIX2_128CTA": (
+        "Spreads HC Mix2 over 128 CTAs on SM103 for higher low-M occupancy.",
+        "0 (off)",
+        "Enable (=1) on SM103 low-batch decode when HC_LOWM_V8 is off.",
+    ),
+    "TRTLLM_QWEN4_EXP_HC_MIX2_1WAVE": (
+        "Runs 4-warp single-wave transposed HC Mix2 for (2560, 320) at M<=16.",
+        "0 (off)",
+        "Enable (=1) on SM103 Qwen3.8 decode when HC_LOWM_V8 is off.",
+    ),
+    "TRTLLM_QWEN4_EXP_HC_FIRST2_FAST": (
+        "Raises HC First2 SMEM floor to 115 KiB so clusters spread across 112 SMs.",
+        "0 (off)",
+        "Enable (=1) on SM103 Qwen3.8 decode paired with HC_MIX2_1WAVE.",
+    ),
+    "TRTLLM_QWEN4_EXP_HC_LOWM_V8": (
+        "Uses SM103 256b-v8 register-preloaded HC First2+Mix2 for M=1..8.",
+        "0 (off)",
+        "Enable (=1) on SM103 TEP4/TEP8 ultra-low-latency decode (M<=8).",
+    ),
+    "TRTLLM_QWEN4_EXP_TEP_FINAR_SHARED_PDL": (
+        "Uses SM103 PDL cluster-MMA sharded shared-expert kernels (inter_q 80/160).",
+        "0 (off)",
+        "Enable (=1) on SM103 TEP4/TEP8 decode at M<=16 when SHARED_1LAUNCH is off.",
+    ),
+    "TRTLLM_QWEN4_EXP_SHARED_1LAUNCH": (
+        "Uses zero-cluster v8.b32 transposed-MMA sharded shared-expert PDL kernels (M<=8).",
+        "0 (off)",
+        "Enable (=1) on SM103 TEP4/TEP8 ultra-low-latency decode (M<=8).",
+    ),
+    "TRTLLM_QWEN4_EXP_TEP_GDN_LOWBATCH_LEAN": (
+        "Lowers lean GDN conv+replay+norm floor to 4 rows on TEP4/TEP8.",
+        "0 (off)",
+        "Enable (=1) on SM103 TEP4/TEP8 low-batch MTP decode (b=1..4).",
+    ),
+    "TRTLLM_QWEN4_EXP_CONV_V4_CFG": (
+        "Optional `cpth,warps[,maxreg]` override for gdn_conv_lean_v4 tiling.",
+        "empty (auto)",
+        "Set only when tuning gdn_conv_lean_v4 on a new SM10x geometry.",
+    ),
+    "TRTLLM_QWEN4_EXP_GDN_1LAUNCH": (
+        "Fuses GDN conv1d+SiLU+xsave+replay+gated_rmsnorm into one SM103 launch.",
+        "0 (off)",
+        "Enable (=1) on SM103 TEP4/TEP8 low-batch decode (b=1..4) with lean GDN.",
+    ),
+    "TRTLLM_QWEN4_EXP_TEP_GEMV_AR": (
+        "Fuses decode BF16 out_proj GEMV + 1-shot symmetric-memory Lamport AR.",
+        "0 (off)",
+        "Enable (=1) on SM103 TEP4/TEP8 low-batch decode (M=1..max_rows).",
+    ),
+    "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_FAST": (
+        "Uses zero-SMEM low-SM-footprint PDL overlap geometry for GemvLamportAR/NVLS.",
+        "0 (off)",
+        "Enable (=1) on SM103 TEP4/TEP8 paired with TEP_GEMV_AR or NVLS_MULTIMEM.",
+    ),
+    "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_MAX_ROWS": (
+        "Extends fused GemvLamportAR row ceiling from 4 up to 8 (for b=2 MTP-3).",
+        "4",
+        "Set =8 on SM103 TEP4/TEP8 b=2 low-latency decode.",
+    ),
+    "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_TC": (
+        "Selects SM103 Tensor Core ld.v8 m16n8k16 fused Lamport AR (off/m8/all).",
+        "off",
+        "Set =m8 (M>=5) or =all on SM103 TEP4/TEP8 when GEMV_AR_MAX_ROWS=8.",
+    ),
+    "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_TC_SK": (
+        "Split-K factor override (1 or 2) for SM103 TC fused GemvLamportAR.",
+        "auto",
+        "Set =1 or =2 only when A/B-tuning TC split-K on a new K/world shape.",
+    ),
+    "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_COLS": (
+        "CTA column-tile override (cols_per_cta) for GemvLamportAR / NVLS GemvAR.",
+        "empty (auto)",
+        "Set only when A/B-tuning CTA count on a non-152-SM GPU.",
+    ),
+    "TRTLLM_QWEN4_EXP_TEP_NVLS_MULTIMEM": (
+        "Replaces P2P Lamport stores with shared-arena NVLS multimem.st ops.",
+        "0 (off)",
+        "Enable (=1) on SM103 NVLink-Switch TEP4/TEP8 low-latency decode.",
+    ),
+    "TRTLLM_QWEN4_EXP_DRAFT_FP8_MOE_FRONT": (
+        "Fuses MTP draft MoE router GEMM + 1x128 FP8 quant into one Triton launch.",
+        "0 (off)",
+        "Enable (=1) on SM103 TEP4/TEP8 low-batch MTP decode (M<=16).",
+    ),
+    "TRTLLM_QWEN4_EXP_TINY_M_MOE_FC12": (
+        "Routes tiny-M trunk NVFP4 MoE FC2 to 3-CTA/SM tcgen05 kernel (0/1 or 1..32).",
+        "0 (off)",
+        "Enable (=1 or max M) on SM103 TEP4/TEP8 low-batch decode (M<=16).",
+    ),
+    "TRTLLM_QWEN4_EXP_TINY_M_MOE_FC1": (
+        "Routes tiny-M trunk NVFP4 MoE FC1 to 7-warp 10-stage tcgen05 kernel (0/1 or 1..32).",
+        "0 (off)",
+        "Enable (=1 or max M) on SM103 TEP4/TEP8 low-batch decode paired with FC2.",
+    ),
+    "TRTLLM_QWEN4_EXP_QSA_INDEX_RPR56": (
+        "Enables rpr=5/6 flat CuTe FP8 index scorer for 4- and 5-draft MTP verify.",
+        "0 (off)",
+        "Enable (=1) on SM103 deployments running MTP draft length 4 or 5.",
+    ),
+    "TRTLLM_QWEN4_EXP_QSA_INDEX_FAST": (
+        "Uses fast SM103 flat-grid FP8 index scorer for low-batch decode (b<=16).",
+        "0 (off)",
+        "Enable (=1) on SM103 low-batch QSA decode with FP8 index cache.",
+    ),
+    "TRTLLM_QWEN4_EXP_QSA_GQA_FAST": (
+        "Uses fast SM103 E4M3 sparse GQA split-K and merge path for decode.",
+        "0 (off)",
+        "Enable (=1) on SM103 low-batch QSA decode with FP8 KV cache.",
+    ),
+    "TRTLLM_QWEN4_EXP_INPLACE_ANCHOR_FP8_FUSED": (
+        "Fuses e4m3 anchor quantization into one_rank_attn_decode_prologue.",
+        "0 (off)",
+        "Enable (=1) on SM103 low-batch QSA decode with FP8 index cache.",
+    ),
+    "TRTLLM_QWEN4_EXP_PLE_LOWLAT_FUSED": (
+        "Fuses Layer-1 PLE KV projection (low-CTA) and 4-kernel PLE tail into 1 launch.",
+        "0 (off)",
+        "Enable (=1) on SM103 TEP4/TEP8 low-batch decode (M<=16).",
+    ),
+    "TRTLLM_QWEN4_EXP_TEP_ROUTE_FIRST": (
+        "Defers TEP shared-expert launch after route_front on ABBA-proven shapes (0/1/all).",
+        "0 (off)",
+        "Set =1 on SM103 TEP4 (M<=4) / TEP8 (M<=4 or M>=12); =all for sweeps.",
+    ),
+}
+INPLACE_ANCHOR_FP8_FUSED_ENV = "TRTLLM_QWEN4_EXP_INPLACE_ANCHOR_FP8_FUSED"
 _INPLACE_ANCHOR_FP8_FUSED = os.environ.get(
-    "TRTLLM_QWEN4_EXP_INPLACE_ANCHOR_FP8_FUSED", "0"
+    INPLACE_ANCHOR_FP8_FUSED_ENV, "0"
 ).strip().lower() in ("1", "true", "yes", "on")
-#: Opt-in (`=1`, default off, W2-D): SM103 CuTeDSL Philox Gumbel-Max target verify head (`T>0`, M<=4).
 VERIFY_BF16_GUMBEL_ENV = "TRTLLM_QWEN4_EXP_VERIFY_BF16_GUMBEL_HEAD"
-#: Opt-in (`=1`, default off, Tier-1A): full zero-kernel TEP4/TEP8 RuntimeHooks replay-gap closure.
 TEP_STEPEDGE_FULL_ENV = "TRTLLM_QWEN4_EXP_TEP_STEPEDGE_FULL"
 #: On by default (opt-out with =0): CuTe v4 gated RMSNorm for 256..max_v4_rows.
 _RNG_V4 = os.environ.get("TRTLLM_QWEN4_EXP_RNG_V4", "1") != "0"
@@ -3528,11 +3702,12 @@ _GDN_LEAN_ROWS = (17, 384 if _DP_WIDE384_ON else 256)  # capacity: fixed: dispat
 
 
 def _tep_gdn_lowbatch_lean(core) -> bool:
-    """Whether opt-in `TEP_GDN_LOWBATCH_LEAN_ENV=1` activates low-batch GDN lean+norm on TEP4/8."""
-    flag = getattr(core, "_tep_gdn_lowbatch_lean_on", None)
-    if flag is None:
-        flag = _switch(TEP_GDN_LOWBATCH_LEAN_ENV, default=False)
-    return bool(flag and getattr(core, "tep_fast", False) and core.num_k_heads in (2, 4))
+    """Whether load-fixed `TEP_GDN_LOWBATCH_LEAN_ENV=1` activates low-batch GDN lean on TEP4/8."""
+    return bool(
+        getattr(core, "_tep_gdn_lowbatch_lean_on", False)
+        and getattr(core, "tep_fast", False)
+        and core.num_k_heads in (2, 4)
+    )
 
 
 #: The attribute marking a `GDNReplayState` whose promotion a core wrapped (binds repeat; a
@@ -8658,9 +8833,7 @@ def _gdn_verify(
             and _gdn_rnorm_now(core)
             and work_items is None
             and replay.ring is None
-            and (
-                core._gdn_1launch_on if hasattr(core, "_gdn_1launch_on") else gdn_1launch_enabled()
-            )
+            and getattr(core, "_gdn_1launch_on", False)
             and gdn_1launch_supported(
                 n,
                 p,
@@ -9114,11 +9287,7 @@ def _mtp_moe_block(
                 and core.moe_inter == 640
             )
             if (
-                (
-                    core._draft_fp8_moe_front_on
-                    if hasattr(core, "_draft_fp8_moe_front_on")
-                    else draft_fp8_moe_front_enabled()
-                )
+                getattr(core, "_draft_fp8_moe_front_on", False)
                 and not _MTP_MOE_USE_UE8M0
                 and core.num_experts == 512
                 and core.topk == 10
@@ -15766,11 +15935,7 @@ def _decode_index_scores(
     (`TEP_INDEX_PREFETCH_ENV`; not under `INDEX_KEY_FP8_ENV`, whose e4m3 anchors only the fp8
     kernel reads)."""
     rows = q.shape[0]
-    rpr56 = p in (5, 6) and (
-        core._qsa_index_rpr56_on
-        if hasattr(core, "_qsa_index_rpr56_on")
-        else _qsa_index_rpr56_enabled()
-    )
+    rpr56 = p in (5, 6) and getattr(core, "_qsa_index_rpr56_on", False)
     if (
         behind_prologue
         and getattr(core, "tep_index_prefetch", False)
@@ -18683,7 +18848,7 @@ class DecodeTarget:
         )
         if (
             fast
-            and (core._hc_lowm_v8_on if hasattr(core, "_hc_lowm_v8_on") else _hc_lowm_v8_enabled())
+            and getattr(core, "_hc_lowm_v8_on", False)
             and 1 <= hc.shape[0] <= _HC_LOWM_V8_MAX_ROWS
             and _can_use_hc_first_v8(
                 hc,
@@ -18826,11 +18991,7 @@ class DecodeTarget:
             )
             if (
                 md.is_cuda_graph
-                and (
-                    core._fast_mtp_fch_on
-                    if hasattr(core, "_fast_mtp_fch_on")
-                    else _switch(FAST_MTP_FCH_ENV, default=False)
-                )
+                and getattr(core, "_fast_mtp_fch_on", False)
             )
             else gemm
         )
@@ -19428,7 +19589,7 @@ class DecodeTarget:
         fast = core.hc_decode_pairs
         if (
             fast
-            and (core._hc_lowm_v8_on if hasattr(core, "_hc_lowm_v8_on") else _hc_lowm_v8_enabled())
+            and getattr(core, "_hc_lowm_v8_on", False)
             and 1 <= hc.shape[0] <= _HC_LOWM_V8_MAX_ROWS
             and _can_use_hc_first_v8(
                 hc,
@@ -20599,11 +20760,7 @@ def _mtp_head_final(core, hidden_states: torch.Tensor) -> torch.Tensor:
         normed = stash.normed
     else:
         if (
-            (
-                core._mtp_head_hc_pair_on
-                if hasattr(core, "_mtp_head_hc_pair_on")
-                else _switch(MTP_HEAD_HC_PAIR_ENV, default=False)
-            )
+            getattr(core, "_mtp_head_hc_pair_on", False)
             and getattr(core, "hc_decode_pairs", False)
             and getattr(core, "_decode", None) is not None
             and hidden_states.shape[0] <= _HC_DECODE_ROWS_MAX
@@ -21054,8 +21211,6 @@ class _VerifyBf16Head:
             or getattr(spec_metadata, "temperatures", None) is None
         ):
             return None
-        from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
-
         x = head_rows if head_rows.is_contiguous() else head_rows.contiguous()
         return bf16_lm_head_gumbel_exchange_pdl(
             x,
@@ -21468,8 +21623,10 @@ class SpeculativeRollback:
 
     The targets stage during the forward (`begin`, then `stage_ple_verify` before the fused PLE
     launches and `stage_ple_conv_input` after them, and `stage_index` before each attention
-    layer's store) and the spec worker calls `commit_speculative_states` after its draft loop,
-    inside the same model forward. Everything staged is allocated by the forward and consumed
+    layer's store) and the spec worker calls `commit_speculative_states` after its draft loop
+    (or concurrently on `_promotion_stream` during CUDA graph capture when
+    `commits_auxiliary_state_beside` is enabled), inside the same model forward. Everything
+    staged is allocated by the forward and consumed
     by that forward's commit, so a captured graph holds both ends. A step opened with `fused`
     (the decode target's captured steps) stages the PLE pools with one `spec_rollback_stage`
     launch and commits with one `spec_rollback_commit` launch."""

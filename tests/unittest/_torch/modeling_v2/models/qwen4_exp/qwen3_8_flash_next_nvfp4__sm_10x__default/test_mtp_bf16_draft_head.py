@@ -250,3 +250,33 @@ def test_speculative_rollback_commit_returns_keepalive(monkeypatch):
     assert rb._pending is None
     assert retained is pending
     assert len(called) == 1
+
+
+def test_auxiliary_commit_retains_keepalive_when_manager_raises():
+    """If kv_cache_manager.on_speculative_acceptance raises after handler commit,
+    the caller-owned retained list still holds the staged dict until stream join."""
+    from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
+    from tensorrt_llm._torch.speculative.interface import SpeculativeAcceptance
+
+    worker = object.__new__(Eagle3OneModelWorker)
+    staged = {"pages": torch.zeros(2, dtype=torch.int64)}
+    handler = SimpleNamespace(commit_speculative_states=lambda *a: staged)
+    worker._auxiliary_state_handlers = [handler]
+
+    def fail_manager(*a):
+        raise RuntimeError("aux manager failed")
+
+    attn_md = SimpleNamespace(
+        mamba_metadata=SimpleNamespace(state_indices=torch.zeros(2, dtype=torch.int32)),
+        kv_cache_manager=SimpleNamespace(on_speculative_acceptance=fail_manager),
+    )
+    acc = SpeculativeAcceptance(
+        attn_metadata=attn_md,
+        num_accepted_tokens=torch.ones(1, dtype=torch.int32),
+        num_contexts=0,
+        num_gens=1,
+    )
+    retained: list[object] = []
+    with pytest.raises(RuntimeError, match="aux manager failed"):
+        worker._commit_accepted_auxiliary_state(acc, retained=retained)
+    assert retained == [staged]

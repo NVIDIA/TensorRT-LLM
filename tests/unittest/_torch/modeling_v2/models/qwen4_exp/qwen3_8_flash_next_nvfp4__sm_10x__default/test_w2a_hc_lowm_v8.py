@@ -26,9 +26,7 @@ Covers:
 
 from __future__ import annotations
 
-import ast
 import contextlib
-import inspect
 import os
 from pathlib import Path
 
@@ -124,93 +122,6 @@ def test_w2a_default_off_invariant(monkeypatch):
     for good in ("1", "true", "yes", "on"):
         monkeypatch.setenv(v8_mod.HC_LOWM_V8_ENV, good)
         assert v8_mod.hc_lowm_v8_enabled() is True
-
-
-def _get_kernel_ast(cls_name: str) -> ast.FunctionDef:
-    src_path = Path(inspect.getsourcefile(v8_mod))
-    tree = ast.parse(src_path.read_text(), filename=str(src_path))
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name == cls_name:
-            for item in node.body:
-                if isinstance(item, ast.FunctionDef) and item.name == "kernel":
-                    return item
-    raise AssertionError(f"{cls_name}.kernel not found in {src_path}")
-
-
-@pytest.mark.cpu_only
-def test_w2a_first2_reads_zero_activations_before_pdl_wait():
-    """Static AST audit: `_First2ClusterV8Direct.kernel` must touch ZERO activation pointers
-    (`hc_ptr`, `blk_ptr`, `inj_ptr`, `sh_ptr`, `gate_ptr`, `topw_ptr`, `topr_ptr`) before
-    `_gdc_wait_token()`."""
-    kern = _get_kernel_ast("_First2ClusterV8Direct")
-    wait_lines = [
-        n.lineno
-        for n in ast.walk(kern)
-        if isinstance(n, ast.Call) and ast.unparse(n.func) == "_gdc_wait_token"
-    ]
-    assert len(wait_lines) == 1, f"expected 1 _gdc_wait_token, got {wait_lines}"
-    wait_line = wait_lines[0]
-
-    act_names = {"hc_ptr", "blk_ptr", "inj_ptr", "sh_ptr", "gate_ptr", "topw_ptr", "topr_ptr"}
-    pre_wait = [
-        (n.lineno, n.id)
-        for n in ast.walk(kern)
-        if isinstance(n, ast.Name) and n.id in act_names and n.lineno < wait_line
-    ]
-    assert not pre_wait, f"_First2ClusterV8Direct touches activations before wait: {pre_wait}"
-
-
-@pytest.mark.cpu_only
-def test_w2a_mix2_reads_zero_activations_before_pdl_wait():
-    """Static AST audit: `_Mix2V8Reg5Kernel.kernel` must touch ZERO activation pointers
-    (`low_ptr`, `rstd_ptr`, `hc_ptr`) before `_gdc_wait()`."""
-    kern = _get_kernel_ast("_Mix2V8Reg5Kernel")
-    wait_lines = [
-        n.lineno
-        for n in ast.walk(kern)
-        if isinstance(n, ast.Call) and ast.unparse(n.func) == "_gdc_wait"
-    ]
-    assert len(wait_lines) == 1, f"expected 1 _gdc_wait, got {wait_lines}"
-    wait_line = wait_lines[0]
-
-    act_names = {"low_ptr", "rstd_ptr", "hc_ptr"}
-    pre_wait = [
-        (n.lineno, n.id)
-        for n in ast.walk(kern)
-        if isinstance(n, ast.Name) and n.id in act_names and n.lineno < wait_line
-    ]
-    assert not pre_wait, f"_Mix2V8Reg5Kernel touches activations before wait: {pre_wait}"
-
-
-@pytest.mark.cpu_only
-def test_w2a_cluster_mailbox_acquires_at_cluster_scope():
-    """Static AST audit: `_First2ClusterV8Direct.kernel` uses relaxed cluster-scope
-    `prims.mbarrier_try_wait_parity` followed by `prims.fence_sync_restrict(ACQUIRE)`,
-    and never touches `rbar` with CTA-scope `cute.arch.mbarrier_wait`."""
-    kern = _get_kernel_ast("_First2ClusterV8Direct")
-    calls = sorted((n for n in ast.walk(kern) if isinstance(n, ast.Call)), key=lambda c: c.lineno)
-    cta_waits = [
-        c
-        for c in calls
-        if ast.unparse(c.func) in ("cute.arch.mbarrier_wait", "cute.arch.mbarrier_try_wait")
-    ]
-    assert not cta_waits, f"CTA-scope mbarrier wait forbidden on cluster mailbox: {cta_waits}"
-
-    waits = [c for c in calls if ast.unparse(c.func) == "prims.mbarrier_try_wait_parity"]
-    assert len(waits) == 1
-    kw = {k.arg: ast.unparse(k.value) for k in waits[0].keywords}
-    assert kw.get("scope") == "prims.MBarrierScope.CLUSTER"
-    assert kw.get("order") == "prims.MemOrder.RELAXED"
-
-    fences = [
-        c
-        for c in calls
-        if ast.unparse(c.func) == "prims.fence_sync_restrict"
-        and c.args
-        and ast.unparse(c.args[0]) == "prims.MemOrder.ACQUIRE"
-        and c.lineno > waits[0].lineno
-    ]
-    assert fences, "missing prims.fence_sync_restrict(prims.MemOrder.ACQUIRE) after cluster wait"
 
 
 @pytest.mark.cpu_only

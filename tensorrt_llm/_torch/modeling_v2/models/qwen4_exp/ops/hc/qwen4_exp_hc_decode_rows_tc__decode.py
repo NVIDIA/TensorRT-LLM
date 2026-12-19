@@ -67,30 +67,16 @@ GROUP_IT = 10
 #: Rows of First2's A stage allocated at least; the footprint leaves an SM room for the mix CTAs.
 A_MIN_ROWS = 8
 BLOCK_H = 16
-#: Opt-in Track T2 switches (default OFF = 0), matching `qwen4_exp_hc_decode_rows_tc.py`.
-HC_MIX2_1WAVE_ENV = "TRTLLM_QWEN4_EXP_HC_MIX2_1WAVE"
-HC_FIRST2_FAST_ENV = "TRTLLM_QWEN4_EXP_HC_FIRST2_FAST"
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_rows_tc import (  # noqa: E501
+    _HC_FIRST2_FAST_ON,
+    _HC_MIX2_1WAVE_ON,
+    HC_FIRST2_FAST_ENV,
+    HC_MIX2_1WAVE_ENV,
+    _hc_first2_fast_enabled,
+    _hc_mix2_1wave_enabled,
+)
+
 _FIRST2_SMEM_FLOOR = 115 * 1024
-
-
-def _hc_mix2_1wave_enabled() -> bool:
-    return os.environ.get(HC_MIX2_1WAVE_ENV, "0").strip().lower() not in (
-        "",
-        "0",
-        "false",
-        "no",
-        "off",
-    )
-
-
-def _hc_first2_fast_enabled() -> bool:
-    return os.environ.get(HC_FIRST2_FAST_ENV, "0").strip().lower() not in (
-        "",
-        "0",
-        "false",
-        "no",
-        "off",
-    )
 
 
 @dsl_user_op
@@ -717,12 +703,12 @@ def first_rows(
     sh = shared if has_shared else hyper_input.new_empty(rows, hidden)
     # The gate logit is a [R, 1] column (the shared expert's gate|up output carries it).
     gate = gate_logits.reshape(rows, 1) if has_shared else hyper_input.new_empty(rows, 1)
-    first2_min_rows = 8 if _hc_mix2_1wave_enabled() else 1
+    first2_min_rows = 8 if _HC_MIX2_1WAVE_ON else 1
     smem_floor = (
         _FIRST2_SMEM_FLOOR
         if (
             (hidden, rank) == (2560, 320)
-            and _hc_first2_fast_enabled()
+            and _HC_FIRST2_FAST_ON
             and first2_min_rows <= rows <= MAX_ROWS
         )
         else 0
@@ -1268,7 +1254,7 @@ def mix_rows(low, rstd, up, hc_out, norm_weight, hc_count):
     nrow = hc_count * BLOCK_H
     use_1wave = (
         (hidden, rank) == (2560, 320)
-        and _hc_mix2_1wave_enabled()
+        and _HC_MIX2_1WAVE_ON
         and 1 <= rows <= MAX_ROWS
         and hc_count == 4
         and (hidden % BLOCK_H == 0)

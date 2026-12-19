@@ -52,6 +52,7 @@ except ImportError:  # older CuTe DSL
 
 #: Default-off opt-in switch for routing trunk ``in_proj`` (M <= 8) to this kernel.
 INPROJ_V8_GEMV_ENV = "TRTLLM_QWEN4_EXP_INPROJ_V8_GEMV"
+_PDL = bool(get_env_enable_pdl())
 
 #: Largest row count served by one launch (single m16n8k16 n=8 tile).
 MAX_ROWS = 8
@@ -792,7 +793,7 @@ def bf16_inproj_v8_pdl(
         assert out.shape == (m, n) and out.dtype == torch.bfloat16 and out.is_contiguous()
         assert out.data_ptr() % 16 == 0, "out must be 16-byte aligned"
 
-    use_pdl = bool(pdl and get_env_enable_pdl())
+    use_pdl = bool(pdl and _PDL)
     n_tile, split_k, preload_chunks, maxr, early_pdl, tree_red = plan_inproj_v8(m, n, k)
     fn = _compiled_inproj_v8(
         m, k, n_tile, split_k, preload_chunks, use_pdl, early_pdl, tree_red, maxr
@@ -819,7 +820,7 @@ def precompile_inproj_v8(
     pdl: bool = True,
 ) -> None:
     """Warm the CuTe DSL compilation cache before CUDA-graph capture."""
-    use_pdl = bool(pdl and get_env_enable_pdl())
+    use_pdl = bool(pdl and _PDL)
     for n, k in shapes:
         for m in rows:
             n_tile, split_k, preload_chunks, maxr, early_pdl, tree_red = plan_inproj_v8(m, n, k)

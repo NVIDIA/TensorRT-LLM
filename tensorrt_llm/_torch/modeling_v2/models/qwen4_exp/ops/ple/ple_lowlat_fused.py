@@ -74,6 +74,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_gate_conv_inje
 
 #: Default-OFF opt-in environment switch for W4-C3 fused low-latency PLE ops.
 PLE_LOWLAT_FUSED_ENV = "TRTLLM_QWEN4_EXP_PLE_LOWLAT_FUSED"
+_PDL = bool(get_env_enable_pdl())
 
 #: Maximum token rows M served by ``ple_kv_proj_v8_pdl`` and ``ple_tail_fused_pdl``.
 MAX_ROWS = 16
@@ -2053,7 +2054,7 @@ def ple_kv_proj_v8_pdl(
             and out_val.is_contiguous()
         )
 
-    use_pdl = bool(pdl and get_env_enable_pdl())
+    use_pdl = bool(pdl and _PDL)
     warps, grid_ctas, maxr = (
         plan_override if plan_override is not None else plan_ple_kv_proj(m, k, n_key, n_val)
     )
@@ -2214,7 +2215,7 @@ def ple_tail_fused_pdl(
     slots_is_i64 = state_indices.dtype == torch.int64
     assert slots_is_i64 or state_indices.dtype == torch.int32
 
-    use_pdl = bool(pdl and get_env_enable_pdl())
+    use_pdl = bool(pdl and _PDL)
     max_p, cluster_size, vec, maxr = (
         plan_override if plan_override is not None else plan_ple_tail(num_seqs, max_rows)
     )
@@ -2288,7 +2289,7 @@ def precompile_ple_lowlat_fused(
     pdl: bool = True,
 ) -> None:
     """Warm CuTe-DSL compilation caches before CUDA-graph capture."""
-    use_pdl = bool(pdl and get_env_enable_pdl())
+    use_pdl = bool(pdl and _PDL)
     for m in rows:
         if supports_ple_kv_proj(m, PLE_K, PLE_N_KEY, PLE_N_VAL):
             warps, gc, maxr = plan_ple_kv_proj(m, PLE_K, PLE_N_KEY, PLE_N_VAL)
@@ -2430,14 +2431,189 @@ class PleTailFusedPdl(OpWrapper):
     staging, ``pad_slot_id``, ``has_initial_states``, and ``publish_end`` semantics.
     """
 
-    def __call__(self, *args, **kwargs) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        return ple_tail_fused_pdl(*args, **kwargs)
+    def __call__(
+        self,
+        hc: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_norm: torch.Tensor,
+        query_norm: torch.Tensor,
+        conv_norm: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_states: torch.Tensor,
+        state_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        next_norm: Optional[torch.Tensor],
+        eps: float,
+        hc_count: int,
+        clamp_min: float,
+        dilation: int,
+        pad_slot_id: int,
+        max_rows: int,
+        has_initial_states: Optional[torch.Tensor] = None,
+        conv_input: Optional[torch.Tensor] = None,
+        out: Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]] = None,
+        inject_block: Optional[tuple] = None,
+        pdl: bool = True,
+        publish_end: Optional[int] = None,
+        *,
+        skip_next_norm: bool = False,
+        plan_override: Optional[Tuple[int, int, int, int]] = None,
+        early_launch: bool = True,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        return ple_tail_fused_pdl(
+            hc,
+            key,
+            value,
+            key_norm,
+            query_norm,
+            conv_norm,
+            conv_weight,
+            conv_states,
+            state_indices,
+            query_start_loc,
+            next_norm,
+            eps,
+            hc_count,
+            clamp_min,
+            dilation,
+            pad_slot_id,
+            max_rows,
+            has_initial_states=has_initial_states,
+            conv_input=conv_input,
+            out=out,
+            inject_block=inject_block,
+            pdl=pdl,
+            publish_end=publish_end,
+            skip_next_norm=skip_next_norm,
+            plan_override=plan_override,
+            early_launch=early_launch,
+        )
 
-    def reference(self, *args, **kwargs) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return ple_gate_conv_inject_norm.reference(*args, **kwargs)
+    def reference(
+        self,
+        hc: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_norm: torch.Tensor,
+        query_norm: torch.Tensor,
+        conv_norm: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_states: torch.Tensor,
+        state_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        next_norm: Optional[torch.Tensor],
+        eps: float,
+        hc_count: int,
+        clamp_min: float,
+        dilation: int,
+        pad_slot_id: int,
+        max_rows: int,
+        has_initial_states: Optional[torch.Tensor] = None,
+        conv_input: Optional[torch.Tensor] = None,
+        out: Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]] = None,
+        inject_block: Optional[tuple] = None,
+        pdl: bool = True,
+        publish_end: Optional[int] = None,
+        *,
+        skip_next_norm: bool = False,
+        plan_override: Optional[Tuple[int, int, int, int]] = None,
+        early_launch: bool = True,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+        _ = (plan_override, early_launch)
+        eff_next = (
+            torch.zeros(hc.shape[1], dtype=hc.dtype, device=hc.device)
+            if (skip_next_norm and next_norm is None)
+            else next_norm
+        )
+        hc_out, normed, states = ple_gate_conv_inject_norm.reference(
+            hc,
+            key,
+            value,
+            key_norm,
+            query_norm,
+            conv_norm,
+            conv_weight,
+            conv_states,
+            state_indices,
+            query_start_loc,
+            eff_next,
+            eps,
+            hc_count,
+            clamp_min,
+            dilation,
+            pad_slot_id,
+            max_rows,
+            has_initial_states=has_initial_states,
+            conv_input=conv_input,
+            out=out,
+            inject_block=inject_block,
+            pdl=pdl,
+            publish_end=publish_end,
+        )
+        return (hc_out, None, states) if skip_next_norm else (hc_out, normed, states)
 
-    def is_valid(self, *args, **kwargs) -> None:
-        ple_gate_conv_inject_norm.is_valid(*args, **kwargs)
+    def is_valid(
+        self,
+        hc: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_norm: torch.Tensor,
+        query_norm: torch.Tensor,
+        conv_norm: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_states: torch.Tensor,
+        state_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        next_norm: Optional[torch.Tensor],
+        eps: float,
+        hc_count: int,
+        clamp_min: float,
+        dilation: int,
+        pad_slot_id: int,
+        max_rows: int,
+        has_initial_states: Optional[torch.Tensor] = None,
+        conv_input: Optional[torch.Tensor] = None,
+        out: Optional[Tuple[torch.Tensor, Optional[torch.Tensor]]] = None,
+        inject_block: Optional[tuple] = None,
+        pdl: bool = True,
+        publish_end: Optional[int] = None,
+        *,
+        skip_next_norm: bool = False,
+        plan_override: Optional[Tuple[int, int, int, int]] = None,
+        early_launch: bool = True,
+    ) -> None:
+        _ = (plan_override, early_launch)
+        eff_next = (
+            torch.empty(hc.shape[1], dtype=hc.dtype, device=hc.device)
+            if (skip_next_norm and next_norm is None)
+            else next_norm
+        )
+        ple_gate_conv_inject_norm.is_valid(
+            hc,
+            key,
+            value,
+            key_norm,
+            query_norm,
+            conv_norm,
+            conv_weight,
+            conv_states,
+            state_indices,
+            query_start_loc,
+            eff_next,
+            eps,
+            hc_count,
+            clamp_min,
+            dilation,
+            pad_slot_id,
+            max_rows,
+            has_initial_states=has_initial_states,
+            conv_input=conv_input,
+            out=out,
+            inject_block=inject_block,
+            pdl=pdl,
+            publish_end=publish_end,
+        )
 
 
 ple_kv_proj_v8_pdl_op = PleKvProjV8Pdl()

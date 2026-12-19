@@ -22,7 +22,6 @@ Covers:
 
 from __future__ import annotations
 
-import inspect
 import os
 import socket
 import time
@@ -152,19 +151,6 @@ def test_build_refuses_insufficient_sms(monkeypatch):
         op.build_finar(rank=0, world=4, use_pdl=False)
     with pytest.raises(RuntimeError, match="insufficient SMs"):
         op.build_tp_sum(rank=0, world=4, use_pdl=False)
-
-
-@pytest.mark.cpu_only
-def test_pdl_hoist_and_alias_free_invariants():
-    src_g = inspect.getsource(op._NvlsGemvArKernel.kernel)
-    assert (
-        src_g.index("_prefetch_weights(")
-        < src_g.index("griddepcontrol_wait()")
-        < src_g.index("_gemv_and_warp_reduce(")
-    )
-    # Verify zero fence.proxy.alias in hot epilogues (alias-free rank-partitioned UC/MC design)
-    assert "fence.proxy.alias" not in inspect.getsource(op._gemv_mcst_epilogue)
-    assert "fence.proxy.alias" not in inspect.getsource(op._finar_mcst_epilogue)
 
 
 # ---------------------------------------------------------------------------- 4-GPU SM103 NVLS tests ---

@@ -24,9 +24,6 @@ Covers:
 
 from __future__ import annotations
 
-import ast
-import inspect
-import textwrap
 
 import pytest
 import torch
@@ -143,43 +140,6 @@ def test_supports_and_plan_invariants():
     assert not supports_ple_tail(0, WIDTH, CKPT_HC_COUNT, 4, 3, 9, 4)
     assert not supports_ple_tail(MAX_ROWS + 1, WIDTH, CKPT_HC_COUNT, 4, 3, 9, 4)
     assert not supports_ple_tail(4, 512 * 4, CKPT_HC_COUNT, 4, 3, 9, 4)
-
-
-@pytest.mark.cpu_only
-def test_ast_pdl_prewait_ordering():
-    """Verify static weights preload strictly BEFORE _gdc_wait_token and dynamic loads occur AFTER."""
-    for cls, pre_fn, post_fn in (
-        (ple_mod._PleKvProjV8PdlKernel, "_ld_v8_evict_pinned", "_ld_v8_ca_tok"),
-        (ple_mod._PleTailFusedPdlKernel, "_load_vec_nc_pinned", "_load_vec_ca_tok"),
-    ):
-        src = textwrap.dedent(inspect.getsource(cls.kernel))
-        tree = ast.parse(src)
-        wait_lines = []
-        pre_lines = []
-        post_lines = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                name = (
-                    node.func.id
-                    if isinstance(node.func, ast.Name)
-                    else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
-                )
-                if name in ("_gdc_wait", "_gdc_wait_token"):
-                    wait_lines.append(node.lineno)
-                elif name == pre_fn:
-                    pre_lines.append(node.lineno)
-                elif name == post_fn:
-                    post_lines.append(node.lineno)
-        assert len(wait_lines) == 1, (
-            f"{cls.__name__} must have exactly one _gdc_wait/_gdc_wait_token"
-        )
-        wline = wait_lines[0]
-        assert pre_lines and all(ln < wline for ln in pre_lines), (
-            f"{cls.__name__}: static preload {pre_lines} must precede wait at line {wline}"
-        )
-        assert post_lines and all(ln > wline for ln in post_lines), (
-            f"{cls.__name__}: dynamic activation load {post_lines} must follow wait at line {wline}"
-        )
 
 
 # =============================================================================

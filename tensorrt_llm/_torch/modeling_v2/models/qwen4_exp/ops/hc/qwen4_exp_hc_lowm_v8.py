@@ -70,8 +70,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject_norm import _mapa
 
-#: Default-OFF opt-in environment switch for Wave-2 Track W2-A ultra-low-M HC kernels.
+#: Default-OFF opt-in environment switch for SM103 ultra-low-M (M <= 8) 256b-v8 HC kernels.
 HC_LOWM_V8_ENV = "TRTLLM_QWEN4_EXP_HC_LOWM_V8"
+_PDL = bool(get_env_enable_pdl())
 
 HIDDEN = 2560
 HC_COUNT = 4
@@ -90,6 +91,9 @@ def hc_lowm_v8_enabled() -> bool:
         "no",
         "off",
     )
+
+
+_HC_LOWM_V8_ON = hc_lowm_v8_enabled()
 
 
 @functools.lru_cache(maxsize=None)
@@ -1685,6 +1689,9 @@ def can_use_first_v8(
     if block_out is not None:
         if (
             inject is None
+            or block_out.dim() != 2
+            or block_out.shape[1] != HIDDEN
+            or (topk_rows is None and block_out.shape[0] != rows)
             or block_out.dtype != torch.bfloat16
             or block_out.stride(1) != 1
             or (block_out.data_ptr() % 8 != 0)
@@ -1830,7 +1837,7 @@ def first_rows_v8(
     low = torch.empty((rows, RANK), dtype=dt, device=dev)
     inj_out = torch.empty((rows, hc_count), dtype=dt, device=dev) if n_cols > RANK else None
     rstd = torch.empty((rows, hc_count), dtype=torch.float32, device=dev)
-    pdl = bool(get_env_enable_pdl())
+    pdl = _PDL
     w_t = first.t()
     gate = (
         (gate_logits.squeeze(-1) if gate_logits.dim() == 2 else gate_logits) if has_shared else None
@@ -1891,7 +1898,7 @@ def mix_rows_v8(
     mixed = torch.empty((rows, hidden), dtype=dt, device=dev)
     xq = torch.empty((rows, hidden // 2), dtype=torch.uint8, device=dev) if fp4 else None
     xsf = torch.empty((rows * (hidden // 16),), dtype=torch.uint8, device=dev) if fp4 else None
-    pdl = bool(get_env_enable_pdl())
+    pdl = _PDL
     warps, min_bpmp, maxr = mix2_plan(rows, fp4)
     fn = _compiled_mix_v8(rows, fp4, pdl, warps, True, min_bpmp, maxr)
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
@@ -1935,7 +1942,7 @@ def hc_site_lowm_v8(
     transparently delegates to `qwen4_exp_hc_decode_rows_tc.{first_rows, mix_rows}`.
     """
     n_cols = RANK + (hc_count if with_inject else 0)
-    if hc_lowm_v8_enabled():
+    if _HC_LOWM_V8_ON:
         hc_out, low, inject_out, rstd = first_rows_v8(
             hc,
             block_out,
@@ -1980,7 +1987,7 @@ def precompile_lowm_v8(
     topk: int = 10,
 ) -> None:
     """Eagerly compile SM103 CuTe-DSL variants before CUDA-graph capture."""
-    pdl = bool(get_env_enable_pdl())
+    pdl = _PDL
     for rows in rows_list:
         if not (1 <= rows <= MAX_ROWS):
             continue
@@ -2086,6 +2093,38 @@ class Qwen4ExpHcLowMV8First(OpWrapper):
             topk_rows,
         )
 
+    def is_valid(
+        self,
+        hyper_input,
+        block_out,
+        inject,
+        norm_weight,
+        first,
+        hc_count,
+        n_cols,
+        eps,
+        shared=None,
+        gate_logits=None,
+        topk_weights=None,
+        topk_rows=None,
+        groups=1,
+    ) -> None:
+        _fallback_tc.qwen4_exp_hc_decode_rows_first.is_valid(
+            hyper_input,
+            block_out,
+            inject,
+            norm_weight,
+            first,
+            hc_count,
+            n_cols,
+            eps,
+            shared,
+            gate_logits,
+            topk_weights,
+            topk_rows,
+            groups=groups,
+        )
+
 
 class Qwen4ExpHcLowMV8Mix(OpWrapper):
     """SM103 256b-v8 all-5-chunk register-preloaded Mix2 HC kernel for 1..8 decode rows."""
@@ -2111,6 +2150,11 @@ class Qwen4ExpHcLowMV8Mix(OpWrapper):
             return mixed, None, None
         xq, xsf = fp4_quantize.reference(mixed, global_scale, 16, False, False)
         return mixed, xq, xsf
+
+    def is_valid(self, low, rstd, up, hc_out, norm_weight, hc_count, global_scale=None) -> None:
+        _fallback_tc.qwen4_exp_hc_decode_rows_mix.is_valid(
+            low, rstd, up, hc_out, norm_weight, hc_count, global_scale
+        )
 
 
 qwen4_exp_hc_lowm_v8_first = Qwen4ExpHcLowMV8First()

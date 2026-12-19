@@ -1438,7 +1438,7 @@ def build_gemv_ar(
     use_fast = (
         _t5.tep_gemv_ar_fast_enabled()
         and cols_per_cta is None
-        and not os.environ.get("TRTLLM_QWEN4_EXP_TEP_GEMV_AR_COLS", "").strip()
+        and not os.environ.get(_t5.TEP_GEMV_AR_COLS_ENV, "").strip()
     )
     cols_per_cta, cpg, sc, early, mb, m1_early = _t5.resolve_gemv_ar_config(
         k,
@@ -1846,7 +1846,7 @@ class NvlsGemvAr(OpWrapper):
         return op(mat_a, mat_b)
 
     def reference(self, mat_a_in_rank_order, mat_b_in_rank_order) -> torch.Tensor:
-        return _t5.gemv_lamport_ar_reference(mat_a_in_rank_order, mat_b_in_rank_order)
+        return _t5.true_fp32_gemv_ar_reference(mat_a_in_rank_order, mat_b_in_rank_order)
 
     def is_valid(self, mat_a: torch.Tensor, mat_b: torch.Tensor, op: TepNvlsGemvAr) -> None:
         assert op.takes(mat_a, mat_b)

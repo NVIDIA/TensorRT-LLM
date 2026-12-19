@@ -66,6 +66,7 @@ from cutlass.pipeline import (
 
 from tensorrt_llm._torch.cute_dsl_utils import gmem_ptr, sm_reserve
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.kernels.blackwell.ptx_helpers import (
     _add_rn,
     _atom_add_acq_rel,
@@ -86,11 +87,13 @@ from tensorrt_llm._torch.kernels.blackwell.ptx_helpers import (
     s2t_copy,
 )
 
-#: Default-off opt-in switch for wiring into modeling.py (Track T7 FC2).
+#: Default-off switch for SM103 tcgen05 tiny-M MoE FC2 (0/1 or integer max-M in 1..32).
 TINY_M_MOE_FC12_ENV = "TRTLLM_QWEN4_EXP_TINY_M_MOE_FC12"
 
-#: Default-off opt-in switch for wiring SM103 tcgen05 tiny-M MoE FC1 into modeling.py (Track W2-B).
+#: Default-off switch for SM103 tcgen05 tiny-M MoE FC1 (0/1 or integer max-M in 1..32).
 TINY_M_MOE_FC1_ENV = "TRTLLM_QWEN4_EXP_TINY_M_MOE_FC1"
+
+_PDL = bool(get_env_enable_pdl())
 
 #: Default maximum token rows handled by the tiny-M MoE path when enabled.
 DEFAULT_MAX_M = 16
@@ -2729,7 +2732,7 @@ def compile_tiny_m_fc12(
 ):
     if device is None:
         device = torch.device("cuda")
-    pdl = bool(get_env_enable_pdl()) if use_pdl is None else bool(use_pdl)
+    pdl = _PDL if use_pdl is None else bool(use_pdl)
     key = (
         int(hidden),
         int(inter),
@@ -2807,7 +2810,7 @@ def compile_tiny_m_fc2(
 ):
     if device is None:
         device = torch.device("cuda")
-    pdl = bool(get_env_enable_pdl()) if use_pdl is None else bool(use_pdl)
+    pdl = _PDL if use_pdl is None else bool(use_pdl)
     key = (int(hidden), int(inter), int(ctas_per_sm), int(num_stages), pdl, bool(zero_tail))
     fn = _COMPILED_FC2.get(key)
     if fn is not None:
@@ -3094,7 +3097,7 @@ def compile_tiny_m_fc1(
 ):
     if device is None:
         device = torch.device("cuda")
-    pdl = bool(get_env_enable_pdl()) if use_pdl is None else bool(use_pdl)
+    pdl = _PDL if use_pdl is None else bool(use_pdl)
     eff_stages = min(int(num_stages), int(hidden) // TILE_K, _FC1_MAX_STAGES)
     key = (int(hidden), int(inter), int(ctas_per_sm), eff_stages, pdl)
     fn = _COMPILED_FC1.get(key)
@@ -3260,6 +3263,213 @@ def tiny_m_nvfp4_moe_fc1(
     return h_out, hsf_out
 
 
+class TinyMNvfp4MoeFc1(OpWrapper):
+    """SM103 tcgen05 7-warp 10-stage tiny-M NVFP4 MoE FC1 + SwiGLU + NVFP4 activation quant."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS: tuple[Cell, ...] = (
+        Cell(why="TEP8 E=64 M=4 (b=1 MTP-3 verify)", spec=dict(local_experts=64, rows=4)),
+        Cell(why="TEP8 E=64 M=8 (b=2 MTP-3 verify)", spec=dict(local_experts=64, rows=8)),
+        Cell(why="TEP8 E=64 M=16 (b=4 MTP-3 verify)", spec=dict(local_experts=64, rows=16)),
+        Cell(why="TEP4 E=128 M=4 (b=1 MTP-3 verify)", spec=dict(local_experts=128, rows=4)),
+        Cell(why="TEP4 E=128 M=8 (b=2 MTP-3 verify)", spec=dict(local_experts=128, rows=8)),
+        Cell(why="TEP4 E=128 M=16 (b=4 MTP-3 verify)", spec=dict(local_experts=128, rows=16)),
+    )
+
+    note = """
+    Persistent 7-warp 10-stage K256 SM103 tcgen05 NVFP4 MoE FC1+SwiGLU+Quant kernel for tiny-M
+    decode (M <= 32, E in {64, 128}, H=2560, I=640). Stateless; workspace is caller-owned.
+    """
+
+    def __call__(
+        self,
+        xq: torch.Tensor,
+        xsf: torch.Tensor,
+        p2t: torch.Tensor,
+        cta_batch: torch.Tensor,
+        cta_limit: torch.Tensor,
+        num_ctas: torch.Tensor,
+        w31: torch.Tensor,
+        w31_sf: torch.Tensor,
+        scale_c: torch.Tensor,
+        alpha1: torch.Tensor,
+        h: Optional[torch.Tensor] = None,
+        hsf: Optional[torch.Tensor] = None,
+        *,
+        workspace: Optional[TinyMMoeWorkspace] = None,
+        ctas_per_sm: Optional[int] = None,
+        num_stages: Optional[int] = None,
+        pdl_kt: Optional[int] = None,
+        rows_hint: Optional[int] = None,
+        use_pdl: Optional[bool] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return tiny_m_nvfp4_moe_fc1(
+            xq,
+            xsf,
+            p2t,
+            cta_batch,
+            cta_limit,
+            num_ctas,
+            w31,
+            w31_sf,
+            scale_c,
+            alpha1,
+            h,
+            hsf,
+            workspace=workspace,
+            ctas_per_sm=ctas_per_sm,
+            num_stages=num_stages,
+            pdl_kt=pdl_kt,
+            rows_hint=rows_hint,
+            use_pdl=use_pdl,
+        )
+
+    def reference(self, *args, **kwargs):
+        raise NotImplementedError(
+            "test_w2b_tiny_m_moe_fc1.py builds the fp32 reference from dequantized NVFP4 weights"
+        )
+
+    def is_valid(
+        self,
+        xq: torch.Tensor,
+        xsf: torch.Tensor,
+        p2t: torch.Tensor,
+        cta_batch: torch.Tensor,
+        cta_limit: torch.Tensor,
+        num_ctas: torch.Tensor,
+        w31: torch.Tensor,
+        w31_sf: torch.Tensor,
+        scale_c: torch.Tensor,
+        alpha1: torch.Tensor,
+        h: Optional[torch.Tensor] = None,
+        hsf: Optional[torch.Tensor] = None,
+        *,
+        workspace: Optional[TinyMMoeWorkspace] = None,
+        ctas_per_sm: Optional[int] = None,
+        num_stages: Optional[int] = None,
+        pdl_kt: Optional[int] = None,
+        rows_hint: Optional[int] = None,
+        use_pdl: Optional[bool] = None,
+    ) -> None:
+        _ = (
+            xsf,
+            p2t,
+            cta_limit,
+            num_ctas,
+            w31_sf,
+            scale_c,
+            alpha1,
+            h,
+            hsf,
+            workspace,
+            ctas_per_sm,
+            num_stages,
+            pdl_kt,
+            rows_hint,
+            use_pdl,
+        )
+        assert xq.dim() == 2 and xq.is_contiguous()
+        assert supports_fc1(tuple(w31.view(torch.uint8).shape), int(cta_batch.numel()))
+
+
+class TinyMNvfp4MoeFc2(OpWrapper):
+    """SM103 tcgen05 3-CTA/SM tiny-M NVFP4 MoE FC2 (`[tiles*8, I/2] -> [tiles*8, H] bf16`)."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS: tuple[Cell, ...] = (
+        Cell(why="TEP8 E=64 M=4 (b=1 MTP-3 verify)", spec=dict(local_experts=64, rows=4)),
+        Cell(why="TEP8 E=64 M=8 (b=2 MTP-3 verify)", spec=dict(local_experts=64, rows=8)),
+        Cell(why="TEP8 E=64 M=16 (b=4 MTP-3 verify)", spec=dict(local_experts=64, rows=16)),
+        Cell(why="TEP4 E=128 M=4 (b=1 MTP-3 verify)", spec=dict(local_experts=128, rows=4)),
+        Cell(why="TEP4 E=128 M=8 (b=2 MTP-3 verify)", spec=dict(local_experts=128, rows=8)),
+        Cell(why="TEP4 E=128 M=16 (b=4 MTP-3 verify)", spec=dict(local_experts=128, rows=16)),
+    )
+
+    note = """
+    Ultra-lean 3-CTA/SM SM103 tcgen05 NVFP4 MoE FC2 kernel for tiny-M decode (M <= 32, E in
+    {64, 128}, I=640, H=2560) with pre-PDL weight TMA/SFA->TMEM prefetch.
+    """
+
+    def __call__(
+        self,
+        act: torch.Tensor,
+        act_sf: torch.Tensor,
+        w2: torch.Tensor,
+        w2_sf: torch.Tensor,
+        scale: torch.Tensor,
+        cta_batch: torch.Tensor,
+        cta_limit: torch.Tensor,
+        num_ctas: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        ctas_per_sm: Optional[int] = None,
+        num_stages: Optional[int] = None,
+        rows_hint: Optional[int] = None,
+        use_pdl: Optional[bool] = None,
+        cubin_k_tile: int = 256,
+    ) -> torch.Tensor:
+        return tiny_m_nvfp4_moe_fc2(
+            act,
+            act_sf,
+            w2,
+            w2_sf,
+            scale,
+            cta_batch,
+            cta_limit,
+            num_ctas,
+            out,
+            ctas_per_sm=ctas_per_sm,
+            num_stages=num_stages,
+            rows_hint=rows_hint,
+            use_pdl=use_pdl,
+            cubin_k_tile=cubin_k_tile,
+        )
+
+    def reference(self, *args, **kwargs):
+        raise NotImplementedError(
+            "test_t7_tiny_m_trunk_moe_fc12.py builds the fp32 reference from dequantized NVFP4 weights"
+        )
+
+    def is_valid(
+        self,
+        act: torch.Tensor,
+        act_sf: torch.Tensor,
+        w2: torch.Tensor,
+        w2_sf: torch.Tensor,
+        scale: torch.Tensor,
+        cta_batch: torch.Tensor,
+        cta_limit: torch.Tensor,
+        num_ctas: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        ctas_per_sm: Optional[int] = None,
+        num_stages: Optional[int] = None,
+        rows_hint: Optional[int] = None,
+        use_pdl: Optional[bool] = None,
+        cubin_k_tile: int = 256,
+    ) -> None:
+        _ = (
+            act_sf,
+            w2_sf,
+            scale,
+            cta_limit,
+            num_ctas,
+            ctas_per_sm,
+            num_stages,
+            rows_hint,
+            use_pdl,
+            cubin_k_tile,
+        )
+        w2_u8 = w2.view(torch.uint8)
+        assert act.dim() == 2 and act.is_contiguous()
+        assert w2_u8.dim() == 3 and out.dim() == 2 and out.dtype == torch.bfloat16
+        assert int(cta_batch.numel()) >= 1 and out.shape[1] == w2_u8.shape[1]
+
+
+tiny_m_nvfp4_moe_fc1_op = TinyMNvfp4MoeFc1()
+tiny_m_nvfp4_moe_fc2_op = TinyMNvfp4MoeFc2()
+
+
 __all__ = [
     "DEFAULT_MAX_M",
     "MAX_TILES",
@@ -3267,6 +3477,8 @@ __all__ = [
     "TINY_M_MOE_FC12_ENV",
     "TINY_M_MOE_FC1_ENV",
     "TinyMMoeWorkspace",
+    "TinyMNvfp4MoeFc1",
+    "TinyMNvfp4MoeFc2",
     "TinyMNvfp4Tcgen05Fc12Kernel",
     "TinyMTcgen05Fc1Kernel",
     "TinyMTcgen05Fc2Kernel",
@@ -3283,6 +3495,8 @@ __all__ = [
     "tiny_m_moe_fc1_enabled",
     "tiny_m_moe_fc1_max_m",
     "tiny_m_nvfp4_moe_fc1",
+    "tiny_m_nvfp4_moe_fc1_op",
     "tiny_m_nvfp4_moe_fc12",
     "tiny_m_nvfp4_moe_fc2",
+    "tiny_m_nvfp4_moe_fc2_op",
 ]

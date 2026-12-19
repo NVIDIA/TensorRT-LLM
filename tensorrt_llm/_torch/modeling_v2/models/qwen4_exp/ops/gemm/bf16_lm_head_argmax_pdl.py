@@ -64,6 +64,7 @@ except ImportError:  # older CuTe DSL
 
 #: Largest row count one launch serves (m16n8k16 n=8 tile; tuned for M in 1..4).
 MAX_ROWS = 4
+_PDL = bool(get_env_enable_pdl())
 #: Preserved scratch capacity constant for backward compatibility with ``make_scratch`` callers.
 MAX_SCRATCH_CTAS = 4096
 #: Warps per CTA for the zero-sync independent-warp SMEM-X MMA kernel.
@@ -1475,7 +1476,7 @@ def bf16_lm_head_argmax_pdl(
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     sms = _device_sm_count(dev_idx)
     warps, grid_ctas, pf_cap, maxr = _launch_config(m, n, k, sms)
-    use_pdl = bool(pdl and get_env_enable_pdl())
+    use_pdl = bool(pdl and _PDL)
 
     parts, ctrl = _default_scratch(dev_idx) if scratch is None else scratch
     if out_vals is None:
@@ -1533,7 +1534,7 @@ def bf16_lm_head_argmax_exchange_pdl(
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     sms = _device_sm_count(dev_idx)
     warps, grid_ctas, pf_cap, maxr = _launch_config(m, n, k, sms)
-    use_pdl = bool(pdl and get_env_enable_pdl())
+    use_pdl = bool(pdl and _PDL)
 
     parts, ctrl = _default_scratch(dev_idx) if scratch is None else scratch
     if out is None:
@@ -1612,7 +1613,7 @@ def bf16_lm_head_gumbel_exchange_pdl(
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     sms = _device_sm_count(dev_idx)
     warps, grid_ctas, pf_cap, maxr = _launch_config(m, n, k, sms)
-    use_pdl = bool(pdl and get_env_enable_pdl())
+    use_pdl = bool(pdl and _PDL)
 
     parts, ctrl = _default_scratch(dev_idx) if scratch is None else scratch
     if out is None:

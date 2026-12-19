@@ -613,3 +613,13 @@ def test_fc2_standalone_bitwise_parity_and_empty_window(monkeypatch, local_exper
                 f"tiny_m_nvfp4_moe_fc2 differed from trtllm-gen FC2 cubin at layer={i}, "
                 f"E={local_experts}, M={rows}"
             )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "cell", T7.tiny_m_nvfp4_moe_fc2_op.CELLS, ids=lambda c: c.why
+)
+def test_tiny_m_nvfp4_moe_fc2_cells_spec(cell):
+    spec = cell.spec
+    assert spec["local_experts"] in (64, 128)
+    assert 1 <= spec["rows"] <= 32

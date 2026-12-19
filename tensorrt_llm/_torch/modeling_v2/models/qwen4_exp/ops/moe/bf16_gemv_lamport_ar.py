@@ -109,7 +109,10 @@ TEP_GEMV_AR_MAX_ROWS_ENV = "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_MAX_ROWS"
 #:   "1" / "m8"    = keep scalar W4-C2 for M=1..4, use Tensor Core kernel for M=5..8 (auto max_rows=8)
 #:   "all"         = use Tensor Core kernel for M=1..8 (auto max_rows=8)
 TEP_GEMV_AR_TC_ENV = "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_TC"
+#: Default-off split-K override (`1` or `2`) for SM103 TC fused GEMV+Lamport AR.
 TEP_GEMV_AR_TC_SK_ENV = "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_TC_SK"
+#: Default-off CTA column-tile override for fused GEMV+Lamport AR (`cols_per_cta`).
+TEP_GEMV_AR_COLS_ENV = "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_COLS"
 TC_COLS_PER_CTA = 32
 TC_GRID_CTAS = HIDDEN // TC_COLS_PER_CTA  # 80 CTAs (uniform, zero tail, <= 148)
 DEFAULT_TC_SPLIT_K = {768: 4, 1536: 8}
@@ -158,7 +161,7 @@ DEFAULT_SMEM_COLS = {
 }
 DEFAULT_EARLY = {768: False, 1536: True}
 DEFAULT_MIN_BLOCKS = {768: 2, 1536: 2}
-#: Default-off modeling.py integration switch name (documented for Main Session wiring).
+#: Default-off opt-in switch for fused BF16 GEMV + 1-shot Lamport AllReduce (`modeling.py`).
 TEP_GEMV_AR_ENV = "TRTLLM_QWEN4_EXP_TEP_GEMV_AR"
 #: Default-off Wave-4 Track W4-C2 fast geometry switch (`=1` opts into low-SM-footprint zero-SMEM
 #: 4-warp/8-warp geometry so W2-A First2ClusterV8 co-schedules directly alongside polling CTAs).
@@ -244,7 +247,7 @@ def resolve_gemv_ar_config(
     `FAST_PROFILES[k]` while still honoring any explicit kwarg overrides.
     """
     use_fast = tep_gemv_ar_fast_enabled() if fast is None else bool(fast)
-    env_c = os.environ.get("TRTLLM_QWEN4_EXP_TEP_GEMV_AR_COLS", "").strip()
+    env_c = os.environ.get(TEP_GEMV_AR_COLS_ENV, "").strip()
     if use_fast and cols_per_cta is None and not env_c:
         f_cols, f_cpg, f_sm, f_early, f_mb, f_m1_early = FAST_PROFILES[k]
         res_cols = f_cols
@@ -1883,7 +1886,7 @@ def true_fp32_gemv_ar_reference(mat_a_in_rank_order, mat_b_in_rank_order) -> tor
 
 class Bf16GemvLamportAr(OpWrapper):
     """`bf16_gemv_lamport_ar(mat_a, mat_b, op)`: fused `bf16_gemv_pdl` + 1-shot Lamport AllReduce
-    over `op` (`build`) for TEP4 (`K=1536`) and TEP8 (`K=768`), `M in 1..4`, `N = 2560`."""
+    over `op` (`build`) for TEP4 (`K=1536`) and TEP8 (`K=768`), `M in 1..8`, `N = 2560`."""
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
@@ -1893,29 +1896,55 @@ class Bf16GemvLamportAr(OpWrapper):
         Cell(why="TEP4 K=1536 M=2", spec=dict(world=4, k=1536, n=HIDDEN, m=2)),
         Cell(why="TEP4 K=1536 M=4 (MTP-3 verify b=1)", spec=dict(world=4, k=1536, n=HIDDEN, m=4)),
         Cell(
+            why="TEP4 K=1536 M=8 (MTP-3 verify b=2, TC path)",
+            spec=dict(world=4, k=1536, n=HIDDEN, m=8),
+        ),
+        Cell(
             why="TEP8 K=768 M=1 (decode / draft o_proj)", spec=dict(world=8, k=768, n=HIDDEN, m=1)
         ),
         Cell(why="TEP8 K=768 M=2", spec=dict(world=8, k=768, n=HIDDEN, m=2)),
         Cell(why="TEP8 K=768 M=4 (MTP-3 verify b=1)", spec=dict(world=8, k=768, n=HIDDEN, m=4)),
+        Cell(
+            why="TEP8 K=768 M=8 (MTP-3 verify b=2, TC path)",
+            spec=dict(world=8, k=768, n=HIDDEN, m=8),
+        ),
     )
 
     note = """
     Single-launch CuTeDSL kernel fusing decode BF16 GEMV (`[M, K] x [K, 2560]`, K in {768, 1536},
-    M in 1..4) with 1-shot symmetric-memory Lamport AllReduce (IPC for 1-node world=4,
-    TpMnnvlMemory for 2-node world=8). Strictly <= sms - 4 CTAs (<= 148 on 152-SM GB300).
-    Bitwise identical to `TepTpSum(bf16_gemv_pdl(mat_a, mat_b))`.
+    M in 1..8, scalar or SM103 Tensor Core m16n8k16) with 1-shot symmetric-memory Lamport
+    AllReduce (IPC for 1-node world=4, TpMnnvlMemory for 2-node world=8). Strictly <= sms - 4
+    CTAs (<= 148 on 152-SM GB300).
     """
 
     def __call__(
-        self, mat_a: torch.Tensor, mat_b: torch.Tensor, op: TepGemvLamportAr
+        self,
+        mat_a: torch.Tensor,
+        mat_b: torch.Tensor,
+        op: TepGemvLamportAr,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return op(mat_a, mat_b)
+        return op(mat_a, mat_b, out=out)
 
     def reference(self, mat_a_in_rank_order, mat_b_in_rank_order) -> torch.Tensor:
-        return gemv_lamport_ar_reference(mat_a_in_rank_order, mat_b_in_rank_order)
+        return true_fp32_gemv_ar_reference(mat_a_in_rank_order, mat_b_in_rank_order)
 
-    def is_valid(self, mat_a: torch.Tensor, mat_b: torch.Tensor, op: TepGemvLamportAr) -> None:
+    def is_valid(
+        self,
+        mat_a: torch.Tensor,
+        mat_b: torch.Tensor,
+        op: TepGemvLamportAr,
+        out: torch.Tensor | None = None,
+    ) -> None:
         assert op.takes(mat_a, mat_b)
+        if out is not None:
+            assert (
+                out.dtype == torch.bfloat16
+                and tuple(out.shape) == (int(mat_a.shape[0]), HIDDEN)
+                and out.is_contiguous()
+                and out.device == mat_a.device
+                and out.data_ptr() % 16 == 0
+            )
 
 
 bf16_gemv_lamport_ar = Bf16GemvLamportAr()

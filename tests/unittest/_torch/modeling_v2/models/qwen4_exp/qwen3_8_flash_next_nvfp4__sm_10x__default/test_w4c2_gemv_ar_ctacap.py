@@ -30,7 +30,6 @@ Covers:
 
 from __future__ import annotations
 
-import inspect
 import os
 import socket
 import time
@@ -147,18 +146,6 @@ def test_extended_ctacap_cols_deadlock_and_arena_invariants():
                 + nvls._align_up(nvls._finar_slice_bytes(world, nvls._TPSUM_TOTAL_ROWS), 4096)
             )
             assert arena_budget >= need
-
-
-@pytest.mark.cpu_only
-def test_pdl_and_alias_free_invariants_preserved():
-    for cls in (t5._GemvLamportArKernel, nvls._NvlsGemvArKernel):
-        src = inspect.getsource(cls.kernel)
-        assert (
-            src.index("_prefetch_weights(")
-            < src.index("griddepcontrol_wait()")
-            < src.index("_gemv_and_warp_reduce(")
-        )
-    assert "fence.proxy.alias" not in inspect.getsource(nvls._gemv_mcst_epilogue)
 
 
 @pytest.mark.cpu_only

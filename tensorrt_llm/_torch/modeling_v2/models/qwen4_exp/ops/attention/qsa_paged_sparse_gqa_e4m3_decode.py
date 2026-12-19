@@ -129,6 +129,9 @@ def qsa_gqa_fast_enabled() -> bool:
     )
 
 
+_QSA_GQA_FAST_ON = qsa_gqa_fast_enabled()
+
+
 # ---------------------------------------------------------------------------------------
 # inline PTX helpers
 # ---------------------------------------------------------------------------------------
@@ -1575,7 +1578,7 @@ def launch(
     partial_lse = torch.empty((n_splits, rows, num_q_heads), dtype=torch.float32, device=dev)
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     gate2d = None if output_gate is None else output_gate.reshape(rows, num_q_heads * head_dim)
-    if qsa_gqa_fast_enabled():
+    if _QSA_GQA_FAST_ON:
         fn = _compiled_fast_splitk(
             rows,
             tuple(q.shape),

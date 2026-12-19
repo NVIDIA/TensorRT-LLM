@@ -49,6 +49,9 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T as _ty
 from cutlass.cutlass_dsl import dsl_user_op
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+#: Default-off opt-in switch for single-launch fused GDN conv1d+SiLU+replay+norm on TEP4/8 (M<=4).
 GDN_1LAUNCH_ENV = "TRTLLM_QWEN4_EXP_GDN_1LAUNCH"
 
 K, V, HIST = 128, 128, 16
@@ -2907,3 +2910,159 @@ def gdn_conv_replay_norm_fused(
         float(eps),
     )
     return output
+
+
+class GdnConvReplayNormFused(OpWrapper):
+    """Single-launch SM103 PDL kernel fusing GDN conv1d + SiLU + xsave + cached replay + norm."""
+
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS: tuple[Cell, ...] = (
+        Cell(why="TEP8 (2k/6v) b=1 T=4 MTP-3 verify", spec=dict(n=1, t=4, h=2, hv=6)),
+        Cell(why="TEP8 (2k/6v) b=2 T=4 MTP-3 verify", spec=dict(n=2, t=4, h=2, hv=6)),
+        Cell(why="TEP4 (4k/12v) b=1 T=4 MTP-3 verify", spec=dict(n=1, t=4, h=4, hv=12)),
+        Cell(why="TEP4 (4k/12v) b=2 T=4 MTP-3 verify", spec=dict(n=2, t=4, h=4, hv=12)),
+        Cell(why="TEP4 (4k/12v) b=4 T=4 MTP-3 verify", spec=dict(n=4, t=4, h=4, hv=12)),
+    )
+
+    note = """
+    Single-launch CuTeDSL GDN verify kernel replacing `gdn_conv_lean_v4` +
+    `cached_replay_norm_update` for low-batch TEP4/TEP8 decode (`n <= 4`, `T = 4`), eliminating
+    36 kernel launches and 36 `[n*T, C]` global round-trips per step.
+    """
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_state: torch.Tensor,
+        xrows: torch.Tensor,
+        xsave: torch.Tensor,
+        z: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        ssm_states: torch.Tensor,
+        state_indices: torch.Tensor,
+        old_u: torch.Tensor,
+        old_k: torch.Tensor,
+        old_G: torch.Tensor,
+        cache_buf_idx: torch.Tensor,
+        prev_num_accepted_tokens: torch.Tensor,
+        history_size: int = HIST,
+        *,
+        num_k_heads: Optional[int] = None,
+        scale: Optional[float] = None,
+        use_qk_l2norm_in_kernel: bool = True,
+        A_log: Optional[torch.Tensor] = None,
+        dt_bias: Optional[torch.Tensor] = None,
+        launch_with_pdl: bool = True,
+        replay_indices: Optional[torch.Tensor] = None,
+        pad_slot_id: int = -1,
+        in_kernel_commit: bool = True,
+        output: Optional[torch.Tensor] = None,
+        config: Optional[dict] = None,
+    ) -> torch.Tensor:
+        return gdn_conv_replay_norm_fused(
+            x,
+            conv_weight,
+            conv_state,
+            xrows,
+            xsave,
+            z,
+            norm_weight,
+            eps,
+            g,
+            beta,
+            ssm_states,
+            state_indices,
+            old_u,
+            old_k,
+            old_G,
+            cache_buf_idx,
+            prev_num_accepted_tokens,
+            history_size=history_size,
+            num_k_heads=num_k_heads,
+            scale=scale,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            launch_with_pdl=launch_with_pdl,
+            replay_indices=replay_indices,
+            pad_slot_id=pad_slot_id,
+            in_kernel_commit=in_kernel_commit,
+            output=output,
+            config=config,
+        )
+
+    def reference(self, *args, **kwargs):
+        raise NotImplementedError(
+            "test_w3b1_gdn_1launch.py builds the sequential fp32 PyTorch conv+replay+norm reference"
+        )
+
+    def is_valid(
+        self,
+        x: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_state: torch.Tensor,
+        xrows: torch.Tensor,
+        xsave: torch.Tensor,
+        z: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        ssm_states: torch.Tensor,
+        state_indices: torch.Tensor,
+        old_u: torch.Tensor,
+        old_k: torch.Tensor,
+        old_G: torch.Tensor,
+        cache_buf_idx: torch.Tensor,
+        prev_num_accepted_tokens: torch.Tensor,
+        history_size: int = HIST,
+        *,
+        num_k_heads: Optional[int] = None,
+        scale: Optional[float] = None,
+        use_qk_l2norm_in_kernel: bool = True,
+        A_log: Optional[torch.Tensor] = None,
+        dt_bias: Optional[torch.Tensor] = None,
+        launch_with_pdl: bool = True,
+        replay_indices: Optional[torch.Tensor] = None,
+        pad_slot_id: int = -1,
+        in_kernel_commit: bool = True,
+        output: Optional[torch.Tensor] = None,
+        config: Optional[dict] = None,
+    ) -> None:
+        _ = (
+            conv_weight,
+            conv_state,
+            xrows,
+            xsave,
+            norm_weight,
+            eps,
+            beta,
+            ssm_states,
+            state_indices,
+            old_u,
+            old_k,
+            old_G,
+            cache_buf_idx,
+            prev_num_accepted_tokens,
+            scale,
+            use_qk_l2norm_in_kernel,
+            A_log,
+            dt_bias,
+            launch_with_pdl,
+            replay_indices,
+            pad_slot_id,
+            in_kernel_commit,
+            output,
+            config,
+        )
+        n, t, hv = g.shape
+        h = (hv // GRP) if num_k_heads is None else int(num_k_heads)
+        assert x.dtype == torch.bfloat16 and z.dtype == torch.bfloat16
+        assert gdn_1launch_supported(n, t, h, hv, K, V, history_size)
+
+
+gdn_conv_replay_norm_fused_op = GdnConvReplayNormFused()

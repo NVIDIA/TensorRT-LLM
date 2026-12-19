@@ -123,11 +123,16 @@ _GDN_VEC = os.environ.get("TRTLLM_QWEN4_EXP_GDN_VEC", "0") == "1"
 _PROMOTE_VEC = os.environ.get("TRTLLM_QWEN4_EXP_PROMOTE_VEC", "1") != "0"
 
 
+#: Default-off tuning override (`cpth,warps` or `cpth,warps,maxreg`) for `conv_lean_v4`.
+CONV_V4_CFG_ENV = "TRTLLM_QWEN4_EXP_CONV_V4_CFG"
+_CONV_V4_CFG = os.environ.get(CONV_V4_CFG_ENV, "").strip()
+
+
 def _conv_v4_plan(
     c: int, n: int, x_stride: int, cs_stride: int, x_ptr: int, cs_ptr: int, w_ptr: int, xs_ptr: int
 ) -> tuple[int, int] | None:
     """Choose `(TH, CPTH)` for `_conv_lean_v4_kernel`, or None if alignment/divisibility forbids it."""
-    override = os.environ.get("TRTLLM_QWEN4_EXP_CONV_V4_CFG", "").strip()
+    override = _CONV_V4_CFG
     if override and "x" in override:
         a, _, b = override.partition("x")
         cands = [(int(a), int(b))]

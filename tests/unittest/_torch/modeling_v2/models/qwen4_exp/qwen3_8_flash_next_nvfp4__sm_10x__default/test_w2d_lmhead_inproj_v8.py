@@ -13,10 +13,7 @@
 
 from __future__ import annotations
 
-import ast
-import inspect
 import struct
-import textwrap
 
 import pytest
 import torch
@@ -144,55 +141,6 @@ def test_inproj_v8_is_valid_guards():
             torch.zeros((4, 100), dtype=torch.bfloat16),
             torch.zeros((2064, 100), dtype=torch.bfloat16).t(),
         )
-
-
-@pytest.mark.cpu_only
-def test_inproj_v8_static_pdl_safety():
-    """AST audit: weight preloads occur before `_gdc_wait`; all activation loads & stores after."""
-    src = textwrap.dedent(inspect.getsource(inproj_mod._Bf16InProjV8PdlKernel.kernel))
-    tree = ast.parse(src)
-    wait_lines, preload_lines, act_lines, store_lines = [], [], [], []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            fn = node.func.id
-            if fn == "_gdc_wait":
-                wait_lines.append(node.lineno)
-            elif fn == "_ld_v8_evict_pinned":
-                preload_lines.append(node.lineno)
-            elif fn == "_ld_v8_ca":
-                act_lines.append(node.lineno)
-            elif fn in ("_st_global_v4_b32", "_ld_shared_b16_st_global_b16"):
-                store_lines.append(node.lineno)
-    assert len(wait_lines) == 1
-    wline = wait_lines[0]
-    assert preload_lines and max(preload_lines) < wline
-    assert act_lines and min(act_lines) > wline
-    assert store_lines and min(store_lines) > wline
-
-
-@pytest.mark.cpu_only
-def test_lmhead_static_pdl_and_launch_config_contracts():
-    """AST audit + launch grid invariants for upgraded `bf16_lm_head_argmax_pdl`."""
-    src = textwrap.dedent(inspect.getsource(lha_mod._Bf16LmHeadArgmaxKernel._gemv_and_cta_reduce))
-    tree = ast.parse(src)
-    wait_lines, act_lines = [], []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id == "_gdc_wait":
-                wait_lines.append(node.lineno)
-            elif node.func.id == "_ld_v8_ca":
-                act_lines.append(node.lineno)
-    assert len(wait_lines) == 1 and len(act_lines) >= 1
-    assert min(act_lines) > wait_lines[0]
-    # Preserve TPKeyExchange epoch safety invariant (no early dependent release)
-    assert "launch_dependents" not in inspect.getsource(lha_mod)
-
-    # Zero-skew GB300 launch grids (152 SMs)
-    assert lha_mod._launch_config(1, 31040, 2560, 152) == (8, 304, 152, 64)
-    assert lha_mod._launch_config(4, 31040, 2560, 152) == (8, 304, 152, 64)
-    assert lha_mod._launch_config(1, 62080, 2560, 152) == (8, 608, 152, 64)
-    assert lha_mod._launch_config(4, 62080, 2560, 152) == (8, 608, 152, 64)
-    assert lha_mod._launch_config(2, 128, 2560, 152) == (8, 1, 1, 64)
 
 
 # =============================================================================

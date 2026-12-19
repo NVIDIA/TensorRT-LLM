@@ -692,24 +692,32 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             num_gens > 0 and self._promotion_stream is not None
             and (do_multi_stream() or getattr(
                 draft_model, "promotes_beside_without_multi_stream", False)))
+        capturing = torch.cuda.is_current_stream_capturing()
+        # Overlap auxiliary-state promotion only during CUDA graph capture so
+        # eager steps keep the post-draft-prep staging guarantee on failure.
         aux_beside = bool(
-            beside and num_contexts == 0 and self.use_separate_draft_kv_cache
+            beside and capturing and num_contexts == 0
+            and self.use_separate_draft_kv_cache
             and getattr(draft_model, "commits_auxiliary_state_beside", False))
-        aux_keepalive: Optional[list[object]] = None
-        if beside:
-            self._promotion_stream.wait_stream(torch.cuda.current_stream())
-            if not torch.cuda.is_current_stream_capturing():
-                num_accepted_tokens.record_stream(self._promotion_stream)
-            with torch.cuda.stream(self._promotion_stream):
-                self._commit_accepted_base_state(acceptance)
-                if aux_beside:
-                    aux_keepalive = self._commit_accepted_auxiliary_state(
-                        acceptance)
-                self._promotion_done.record()
-        else:
-            self._commit_accepted_base_state(acceptance)
-
+        aux_keepalive: list[object] = []
+        promotion_started = False
         try:
+            if beside:
+                self._promotion_stream.wait_stream(torch.cuda.current_stream())
+                promotion_started = True
+                if not capturing:
+                    num_accepted_tokens.record_stream(self._promotion_stream)
+                with torch.cuda.stream(self._promotion_stream):
+                    try:
+                        self._commit_accepted_base_state(acceptance)
+                        if aux_beside:
+                            self._commit_accepted_auxiliary_state(
+                                acceptance, retained=aux_keepalive)
+                    finally:
+                        self._promotion_done.record()
+            else:
+                self._commit_accepted_base_state(acceptance)
+
             sa_manager = getattr(spec_metadata.spec_resource_manager,
                                  'sa_manager', None)
             if self.sa_enhancer is not None and sa_manager is not None:
@@ -774,13 +782,13 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 if original_all_rank_num_tokens is not None:
                     attn_metadata.all_rank_num_tokens = original_all_rank_num_tokens
         finally:
-            if beside:
+            if promotion_started:
                 torch.cuda.current_stream().wait_event(self._promotion_done)
-            # Release main-stream staged auxiliary tensors only after `_promotion_stream`
-            # has joined back into the main stream (critical under CUDA graph capture,
-            # where `record_stream` is skipped and an early drop returns `pages`/`index_all`
-            # to the graph memory pool while `spec_rollback_commit` is still in flight).
-            if aux_keepalive is not None:
+            # Release main-stream staged auxiliary tensors only after
+            # `_promotion_stream` joins back into the main stream (under CUDA
+            # graph capture, an early drop returns staged tensors to the graph
+            # memory pool while `spec_rollback_commit` is still in flight).
+            if aux_keepalive:
                 aux_keepalive.clear()
 
         # prepare next new tokens to support overlap scheduler; the draft loop
@@ -793,8 +801,8 @@ class Eagle3OneModelWorker(SpecWorkerBase):
 
         attn_metadata.use_spec_decoding = True
 
-        # The state kept beside the declared one is committed only once draft
-        # preparation has succeeded; a step that fails above leaves it staged.
+        # In eager steps (and when `commits_auxiliary_state_beside` is off),
+        # auxiliary state commits only once draft preparation has succeeded.
         if not aux_beside:
             self._commit_accepted_auxiliary_state(acceptance)
 

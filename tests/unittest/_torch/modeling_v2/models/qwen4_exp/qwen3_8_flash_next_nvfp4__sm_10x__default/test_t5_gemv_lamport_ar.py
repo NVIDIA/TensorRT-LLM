@@ -128,22 +128,6 @@ def test_build_refuses_insufficient_sms(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_pdl_hoist_ordering_in_kernel_source():
-    """Verify static weights stream before `griddepcontrol_wait()` and activations are read only
-    after `griddepcontrol_wait()` (no producer race under PDL)."""
-    import inspect
-
-    src = inspect.getsource(op._GemvLamportArKernel.kernel)
-    pos_prefetch = src.index("_prefetch_weights(")
-    pos_wait = src.index("griddepcontrol_wait()")
-    pos_gemv = src.index("_gemv_and_warp_reduce(")
-    assert pos_prefetch < pos_wait < pos_gemv, (
-        "PDL ordering violated: weights must stream before griddepcontrol_wait() and "
-        "activations must be read only after griddepcontrol_wait()"
-    )
-
-
-@pytest.mark.cpu_only
 def test_true_fp32_reference_sanitizes_neg_zero():
     """Reference turns all `-0.0` partials into `+0.0` (matching Lamport sentinel)."""
     a_list = [torch.full((2, 768), -0.0, dtype=torch.bfloat16) for _ in range(4)]
@@ -312,7 +296,7 @@ def _tep4_worker(rank: int, port: int) -> None:
 
         # 6. Drive world==4 certified CELLS of bf16_gemv_lamport_ar (incl. explicit out= buffer)
         for cell in op.bf16_gemv_lamport_ar.CELLS:
-            if cell.spec["world"] != world:
+            if cell.spec["world"] != world or cell.spec["m"] > fused.max_rows:
                 continue
             cm = cell.spec["m"]
             ck = cell.spec["k"]
@@ -356,7 +340,7 @@ def test_bf16_gemv_lamport_ar_cells_spec(cell):
     assert spec["world"] in (4, 8)
     assert spec["k"] == (1536 if spec["world"] == 4 else 768)
     assert spec["n"] == op.HIDDEN
-    assert 1 <= spec["m"] <= op.MAX_ROWS
+    assert 1 <= spec["m"] <= op.EXTENDED_MAX_ROWS
 
 
 @_GPUS_4

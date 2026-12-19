@@ -707,6 +707,9 @@ def qsa_index_rpr56_enabled() -> bool:
     )
 
 
+_QSA_INDEX_RPR56_ON = qsa_index_rpr56_enabled()
+
+
 def qsa_index_scores_fp8_cute_flat(
     q: torch.Tensor,
     index_cache: torch.Tensor,
@@ -728,7 +731,7 @@ def qsa_index_scores_fp8_cute_flat(
     rows, num_heads, head_dim = q.shape
     rpr = int(rows_per_request)
     if rpr in (5, 6):
-        assert qsa_index_rpr56_enabled(), (
+        assert _QSA_INDEX_RPR56_ON, (
             f"rows_per_request={rpr} requires {_QSA_INDEX_RPR56_ENV}=1"
         )
     else:

@@ -413,6 +413,7 @@ SHARDED_SHARED_K = 2560
 SHARDED_SHARED_INTER_QS = (80, 160)
 #: Opt-in default-off switch for routing `modeling.py:_tep_finar_quarter` (M <= 16) to these kernels.
 TEP_FINAR_SHARED_PDL_ENV = "TRTLLM_QWEN4_EXP_TEP_FINAR_SHARED_PDL"
+_PDL = bool(get_env_enable_pdl())
 
 _SmemAllocator = getattr(
     getattr(cutlass, "memory", None), "SmemAllocator", cutlass.utils.SmemAllocator
@@ -1267,7 +1268,7 @@ def launch_sharded_gate_up_silu(
     """Launch the SM103 PDL fused sharded gate_up + SiLU-and-mul (+ optional gate_logit) kernel."""
     m, k = mat_a.shape
     dev = mat_a.device
-    pdl = bool(pdl and get_env_enable_pdl())
+    pdl = bool(pdl and _PDL)
     act = torch.empty((m, inter_q), dtype=mat_a.dtype, device=dev)
     gate = torch.empty((m, 1), dtype=mat_a.dtype, device=dev) if return_gate_logit else None
     if m > 0:
@@ -1293,7 +1294,7 @@ def launch_sharded_down_fp32(
     m, k = mat_a.shape
     n = mat_b.shape[1]
     dev = mat_a.device
-    pdl = bool(pdl and get_env_enable_pdl())
+    pdl = bool(pdl and _PDL)
     out = torch.empty((m, n), dtype=torch.float32, device=dev)
     if m > 0:
         has_gate = gate_logit is not None

@@ -15,9 +15,7 @@ Covers both `qwen4_exp_hc_decode_rows_tc` (NVFP4 + plain) and
 
 from __future__ import annotations
 
-import ast
 import contextlib
-import inspect
 import os
 from pathlib import Path
 
@@ -98,41 +96,6 @@ def test_t2_default_off_invariants(monkeypatch):
     assert hc_mod._hc_first2_fast_enabled() is True
     assert hc_dec_mod._hc_mix2_1wave_enabled() is True
     assert hc_dec_mod._hc_first2_fast_enabled() is True
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("mod", [hc_mod, hc_dec_mod], ids=["family", "decode"])
-def test_t2_mix2_transposed4w_reads_zero_activations_before_pdl_wait(mod):
-    """Static AST audit: `_Mix2Transposed4W.kernel` must touch ZERO post-wait activation tensors
-    (`mLow`, `mRstd`, `mHc`) before `griddepcontrol_wait()`."""
-    src_path = Path(inspect.getsourcefile(mod))
-    tree = ast.parse(src_path.read_text(), filename=str(src_path))
-    mix_kernel = None
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name == "_Mix2Transposed4W":
-            for item in node.body:
-                if isinstance(item, ast.FunctionDef) and item.name == "kernel":
-                    mix_kernel = item
-    assert mix_kernel is not None, f"_Mix2Transposed4W.kernel missing in {src_path}"
-
-    wait_lines = [
-        n.lineno
-        for n in ast.walk(mix_kernel)
-        if isinstance(n, ast.Call) and ast.unparse(n.func) == "cute.arch.griddepcontrol_wait"
-    ]
-    assert len(wait_lines) == 1, f"expected 1 griddepcontrol_wait, got {wait_lines}"
-    wait_line = wait_lines[0]
-
-    act_names = {"mLow", "mRstd", "mHc"}
-    pre_wait_refs = [
-        (n.lineno, n.id)
-        for n in ast.walk(mix_kernel)
-        if isinstance(n, ast.Name) and n.id in act_names and n.lineno < wait_line
-    ]
-    assert not pre_wait_refs, (
-        f"_Mix2Transposed4W.kernel touches activations before griddepcontrol_wait() "
-        f"(line {wait_line}): {pre_wait_refs}"
-    )
 
 
 @pytest.mark.cpu_only

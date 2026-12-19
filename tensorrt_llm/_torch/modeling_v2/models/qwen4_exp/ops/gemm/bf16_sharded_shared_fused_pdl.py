@@ -68,8 +68,9 @@ SHARDED_SHARED_MAX_ROWS = 16
 SHARDED_SHARED_K = 2560
 #: Certified per-rank intermediate widths: 80 (TEP8, 640 / 8) and 160 (TEP4, 640 / 4).
 SHARDED_SHARED_INTER_QS = (80, 160)
-#: Default-off opt-in switch for routing `modeling.py:_tep_finar_quarter` (M <= 16) to this op.
+#: Default-off opt-in switch for routing `modeling.py:_tep_finar_quarter` (M <= 8) to this op.
 SHARED_1LAUNCH_ENV = "TRTLLM_QWEN4_EXP_SHARED_1LAUNCH"
+_PDL = bool(get_env_enable_pdl())
 
 _SmemAllocator = getattr(
     getattr(cutlass, "memory", None), "SmemAllocator", cutlass.utils.SmemAllocator
@@ -1047,7 +1048,7 @@ def launch_sharded_shared_fused(
     dev = mat_a.device
     if mat_a.data_ptr() % 32 or gu_t.t().data_ptr() % 32 or dn_t.t().data_ptr() % 32:
         raise ValueError("bf16_sharded_shared_fused_pdl requires 32-byte aligned operands")
-    pdl_eff = bool(pdl and get_env_enable_pdl())
+    pdl_eff = bool(pdl and _PDL)
     out = torch.empty((m, n), dtype=torch.float32, device=dev)
     need_gate = bool(return_gate_logit or apply_gate_sigmoid)
     gate = torch.empty((m, 1), dtype=mat_a.dtype, device=dev) if return_gate_logit else None
@@ -1082,7 +1083,7 @@ def precompile_sharded_shared_fused(
         if device is None
         else torch.device(device)
     )
-    pdl_eff = bool(pdl and get_env_enable_pdl())
+    pdl_eff = bool(pdl and _PDL)
     need_gate = bool(return_gate_logit or apply_gate_sigmoid)
     for r in rows_list:
         r_int = int(r)

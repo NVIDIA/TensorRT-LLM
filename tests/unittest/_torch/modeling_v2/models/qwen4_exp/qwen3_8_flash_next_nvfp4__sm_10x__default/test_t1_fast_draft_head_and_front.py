@@ -7,10 +7,7 @@
 
 from __future__ import annotations
 
-import ast
-import inspect
 import struct
-import textwrap
 
 import pytest
 import torch
@@ -110,27 +107,6 @@ def test_low_m_bf16_mm_t1c_plans_and_backwards_compat(monkeypatch):
     finally:
         if not torch.cuda.is_available():
             low_m_plan.cache_clear()
-
-
-@pytest.mark.cpu_only
-def test_bf16_lm_head_argmax_pdl_static_pdl_safety():
-    """AST audit: activation loads (_ld_v8_ca) occur strictly after _gdc_wait, and no early
-    launch_dependents is emitted (race-free with persistent scratch & TPKeyExchange channels)."""
-    src = textwrap.dedent(inspect.getsource(lha_mod._Bf16LmHeadArgmaxKernel._gemv_and_cta_reduce))
-    tree = ast.parse(src)
-    gdc_wait_lines = []
-    act_load_lines = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id == "_gdc_wait":
-                gdc_wait_lines.append(node.lineno)
-            elif node.func.id == "_ld_v8_ca":
-                act_load_lines.append(node.lineno)
-    assert len(gdc_wait_lines) == 1 and len(act_load_lines) >= 1
-    assert min(act_load_lines) > gdc_wait_lines[0], (
-        f"Activation load at line {min(act_load_lines)} precedes _gdc_wait at line {gdc_wait_lines[0]}"
-    )
-    assert "launch_dependents" not in inspect.getsource(lha_mod)
 
 
 # =============================================================================

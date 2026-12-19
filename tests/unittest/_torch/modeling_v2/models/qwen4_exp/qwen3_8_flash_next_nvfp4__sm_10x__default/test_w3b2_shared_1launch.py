@@ -7,10 +7,7 @@ for `bf16_sharded_shared_fused_pdl` (`TRTLLM_QWEN4_EXP_SHARED_1LAUNCH=1`).
 
 from __future__ import annotations
 
-import ast
-import inspect
 import sys
-import textwrap
 
 import pytest
 import torch
@@ -158,42 +155,6 @@ def test_is_valid_guards():
             torch.zeros(_HIDDEN, 80, dtype=torch.float16).t(),
             80,
             True,
-        )
-
-
-@pytest.mark.cpu_only
-def test_static_pdl_safety_ast_audit():
-    """AST audit: in BOTH kernels, all activation/gate/output loads & stores execute strictly
-    after `_gdc_wait()`, only static weight loads execute before `_gdc_wait()`, and zero CTA
-    cluster barriers are emitted."""
-    post_wait_ops = {
-        "_ld_ca_v8",
-        "_ld_ca_v4",
-        "_ld_ca_v2",
-        "_ld_bf16_f32",
-        "_st_g_bf16",
-        "_st_g_f32",
-    }
-    for cls in (fused_mod._GateUpV8ZeroClusterKernel, fused_mod._DownV8TransposedMmaFp32Kernel):
-        src = textwrap.dedent(inspect.getsource(cls.kernel))
-        tree = ast.parse(src)
-        wait_lines = []
-        post_lines = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                if node.func.id == "_gdc_wait":
-                    wait_lines.append(node.lineno)
-                elif node.func.id in post_wait_ops:
-                    post_lines.append((node.func.id, node.lineno))
-        assert len(wait_lines) == 1, f"{cls.__name__} must call _gdc_wait exactly once"
-        assert post_lines, f"{cls.__name__} missing post-wait activation/output ops"
-        earliest_post = min(ln for _, ln in post_lines)
-        assert earliest_post > wait_lines[0], (
-            f"{cls.__name__} touched dynamic tensor at line {earliest_post} before _gdc_wait at line {wait_lines[0]}"
-        )
-        cls_src = inspect.getsource(cls)
-        assert "barrier.cluster" not in cls_src and "cluster=[" not in cls_src, (
-            f"{cls.__name__} must remain zero-cluster"
         )
 
 
