@@ -93,6 +93,23 @@ def bf16x2(lo, hi):
     return convert(pair, BFloat16, rnd=FPRoundingMode.RN).bitcast(Uint32)[0]
 
 
+def bf16_f32(w, j):
+    """Return BF16 half j (0: low, 1: high) of the word w as f32."""
+    return u2f(w << Uint32(16)) if j == 0 else u2f(w & Uint32(0xFFFF0000))
+
+
+def bf16_means(sums, fc):
+    """Return the f32 sums divided by fc (RNE), rounded to BF16 and given as f32."""
+    words = [
+        bf16x2(
+            cute.math.div(sums[2 * e], fc, rounding=RN),
+            cute.math.div(sums[2 * e + 1], fc, rounding=RN),
+        )
+        for e in range(len(sums) // 2)
+    ]
+    return [bf16_f32(w, j) for w in words for j in range(2)]
+
+
 def e4m3x4(a, b, c, d):
     """Return one word of four E4M3 bytes (RNE, satfinite) from four FP32; a in the low byte."""
     lo, hi = (
@@ -185,6 +202,26 @@ def smoothing_factors(ga_diag, gk_diag, m, sa, nq_f, nk_f, live):
     inv_bits = (one / d_q).to(BFloat16).bitcast(Uint16)
     d_k = u2f(inv_bits.to(Uint32) << Uint32(16))
     return d_bits, d_q, inv_bits, d_k
+
+
+def quad_sum(*xs):
+    """Return the sums of the f32 values xs over the four lanes of the quad, by two butterfly shuffles each.
+
+    Return one value for one input, else a tuple.
+    """
+    for o in (1, 2):
+        xs = tuple(x + cute.arch.shuffle_sync_bfly(x, offset=o) for x in xs)
+    return xs[0] if len(xs) == 1 else xs
+
+
+def quad_max(*xs):
+    """Return the maxima of the f32 values xs over the four lanes of the quad, by two butterfly shuffles each.
+
+    Return one value for one input, else a tuple.
+    """
+    for o in (1, 2):
+        xs = tuple(cute.arch.fmax(x, cute.arch.shuffle_sync_bfly(x, offset=o)) for x in xs)
+    return xs[0] if len(xs) == 1 else xs
 
 
 def warp_sum(x):
