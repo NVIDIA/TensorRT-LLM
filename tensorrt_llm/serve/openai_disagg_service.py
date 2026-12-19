@@ -247,11 +247,14 @@ class OpenAIDisaggregatedService(OpenAIService):
             # index prompt[0] on an empty list.
             if isinstance(request.prompt, list) and len(request.prompt) == 0:
                 raise ValueError("Disaggregated server does not support empty prompt list")
-            # Check if it's a list and contains integers
-            if type(request.prompt) is list and len(request.prompt) == 1:
+            # Unwrap single-element string prompt list (e.g. ["hello"] -> "hello"),
+            # while keeping single-token integer prompt lists (e.g. [42]) as list[int].
+            if type(request.prompt) is list and len(request.prompt) == 1 and isinstance(
+                request.prompt[0], str
+            ):
                 request.prompt = request.prompt[0]
             elif not isinstance(request.prompt, list) or not all(
-                isinstance(x, int) for x in request.prompt
+                isinstance(x, int) and not isinstance(x, bool) for x in request.prompt
             ):
                 raise ValueError(
                     "Disaggregated server currently only supports single string prompt or list of integers in request"
