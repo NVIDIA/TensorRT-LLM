@@ -895,19 +895,58 @@ def _ctx_batch_wait_skip_enabled(hooks: RuntimeHooks) -> bool:
     return bool(hooks.ctx_batch_wait_skip) and not _CTX_BATCH_WAIT_SKIP_KILLED
 
 
+def _num_inflight_kv_sends(executor: "PyExecutor") -> int:
+    """KV-transfer work `executor`'s rank must not idle-block on (RuntimeHooks.kv_send_reap), else 0.
+
+    Context requests whose KV send is in flight, plus responses buffered for
+    the next synced flush: under attention DP a failed request (a KV
+    transfer error or timeout) leaves `active_requests` at once while its
+    error response waits in `_pending_transfer_responses` (or, for a
+    timeout, in the coordinator's `_pending_timed_out_requests`) for the
+    flush later in the iteration. Counting them keeps the fetch from
+    blocking on the request queue before that flush runs, and keeps a
+    worker with sends outstanding polling them.
+    """
+    if (not getattr(executor, "_kv_send_reap", False)
+            or executor.kv_cache_transceiver is None):
+        return 0
+    pending = (len(executor._pending_transfer_responses) +
+               len(executor._pending_response_terminations) +
+               len(getattr(executor.disagg, "_pending_timed_out_requests", ())))
+    transfers = getattr(executor, "async_transfer_manager", None)
+    if transfers is None:
+        return pending
+    return pending + len(transfers.requests_in_transfer())
+
+
 def _arm_runtime_opt_ins(hooks: RuntimeHooks) -> bool:
     """Arm the process-wide features ``hooks`` opt into; return whether to arm
     the late-compile detector after warmup.
 
-    Both are off for a model that declares neither: the SM107 MXFP8 GEMM
+    All are off for a model that declares none: the SM107 MXFP8 GEMM
     tactic table (the GEMM runner does not know the model, so it is armed
-    here) and the late-compile detector.
+    here), the AllReduce size heuristic (the AllReduce modules of shared
+    layers do not know the model either) and the late-compile detector.
     """
     if hooks.mxfp8_pinned_tactics:
         # Imported on use: only an opted-in model needs the table.
         from tensorrt_llm._torch.custom_ops import mxfp8_cute_pinned_tactics
         mxfp8_cute_pinned_tactics.arm()
+    # Process-wide, so set from every executor's hooks: a later executor whose
+    # model does not opt in turns it back off (_disarm_allreduce_size_heuristic).
+    from tensorrt_llm._torch.distributed import ops as distributed_ops
+    distributed_ops.set_allreduce_size_heuristic(hooks.allreduce_size_heuristic)
     return hooks.late_compile_detect
+
+
+def _disarm_allreduce_size_heuristic() -> None:
+    """Turn the process-wide AllReduce size heuristic off, for an executor whose
+    model opts into none of `_arm_runtime_opt_ins`'s features.
+
+    CUDA graphs already captured keep the strategy they captured.
+    """
+    from tensorrt_llm._torch.distributed import ops as distributed_ops
+    distributed_ops.set_allreduce_size_heuristic(False)
 
 
 def _request_flag(request, name: str) -> bool:
@@ -1061,6 +1100,20 @@ class PyExecutor:
     # Skip the batch wait on busy fetches while context work is held
     # (RuntimeHooks.ctx_batch_wait_skip); read once at construction.
     _ctx_batch_wait_skip = False
+    # RuntimeHooks.kv_send_reap; read once at construction.
+    _kv_send_reap = False
+    # RuntimeHooks.adp_fetch_after_launch (see _adp_fetch_after_launch).
+    # Opted in at construction; armed (None until the overlap loop first asks)
+    # when the configuration allows it. The requests an early fetch activated
+    # and its fetch counters wait for the next _prepare_and_schedule_batch.
+    _adp_fetch_after_launch_opted_in = False
+    _adp_early_fetch: Optional[bool] = None
+    _adp_fetched_early = False
+    _adp_early_requests: List[LlmRequest] = []
+    _adp_early_fetch_counts = (0, 0)
+    # RuntimeHooks.lean_request_admission; read once at construction.
+
+    _lean_request_admission = False
     # Post-launch admission on an attention-DP disaggregated generation
     # server; see _init_postlaunch_admit. ``_postlaunch_build`` stages the
     # LlmRequest build of fetched generation-only requests,
@@ -1503,13 +1556,22 @@ class PyExecutor:
                 f"<= {self.first_content_emit_iters} (stream_interval "
                 f"{self.stream_interval}), rank {self.dist.rank}")
         self._late_compile_detect = False
-        if model_hooks.mxfp8_pinned_tactics or model_hooks.late_compile_detect:
+        if (model_hooks.mxfp8_pinned_tactics or model_hooks.late_compile_detect
+                or model_hooks.allreduce_size_heuristic):
             self._late_compile_detect = _arm_runtime_opt_ins(model_hooks)
+        else:
+            _disarm_allreduce_size_heuristic()
         if model_hooks.ctx_batch_wait_skip:
             self._ctx_batch_wait_skip = _ctx_batch_wait_skip_enabled(
                 model_hooks)
         if model_hooks.postlaunch_admission:
             self._postlaunch_admission_opted_in = True
+        if model_hooks.kv_send_reap:
+            self._kv_send_reap = True
+        if model_hooks.adp_fetch_after_launch:
+            self._adp_fetch_after_launch_opted_in = True
+        if model_hooks.lean_request_admission:
+            self._lean_request_admission = True
         if model_hooks.gpu_timestamps:
             arm_gpu_timestamps()
         timing_side_stream = False
@@ -2314,6 +2376,9 @@ class PyExecutor:
                 "Cannot rebind an executor after an execution failure")
         self._resources_released = False
         self._perf_metrics.reset()
+        # The early-fetch decision reads the bound resources (a KV cache
+        # connector refuses it), so the new ones decide it again.
+        self._adp_early_fetch = None
         try:
             # The step counter restarts at 0, and so does the placement schedule.
             moe_warmup_placement_restart()
@@ -4713,6 +4778,107 @@ class PyExecutor:
                 and transfers is not None and any(
                     self.disagg.supports_logical_context_cancellation(req)
                     for req in transfers.requests_in_transfer().values()))
+
+    def _adp_early_fetch_armed(self) -> bool:
+        """Whether the overlap loop fetches new requests right after each launch.
+
+        The model opts in (RuntimeHooks.adp_fetch_after_launch) under attention
+        DP. Decided once, from configuration only, so every rank decides the
+        same: the fetch holds collectives (the rank-state gather and the
+        request broadcast). Refused with context parallelism, a KV cache
+        connector, conditional attention DP (remote tails), the packed
+        loop-head exchange (it gathers the rank states the fetch reads at the
+        loop head) and post-launch admission builds (they stage the fetch's
+        items for after the launch), whose fetch-side work is tied to the
+        schedule that follows it.
+        """
+        armed = self._adp_early_fetch
+        if armed is not None:
+            return armed
+        armed = False
+        if self._adp_fetch_after_launch_opted_in:
+            reason = None
+            if not self.enable_attention_dp:
+                reason = "attention DP is off"
+            elif self.dist.cp_size > 1:
+                reason = "context parallelism is on"
+            elif getattr(self, "kv_connector_manager", None) is not None:
+                reason = "a KV cache connector is attached"
+            elif getattr(self, "_enable_remote_tail_adp", False):
+                reason = "conditional attention DP is on"
+            elif getattr(self, "_packed_sync_enabled", False):
+                reason = "the packed loop-head exchange is on"
+            elif self._postlaunch_build:
+                reason = "post-launch admission builds are on"
+            if reason is None:
+                armed = True
+                logger.info(
+                    "Attention-DP early fetch: new requests are fetched right "
+                    f"after each forward launch (rank {self.dist.rank})")
+            else:
+                logger.warning(f"Attention-DP early fetch not armed: {reason} "
+                               f"(rank {self.dist.rank})")
+        self._adp_early_fetch = armed
+        return armed
+
+    def _adp_fetch_after_launch(self) -> None:
+        """Run the next iteration's request fetch while the launched forward runs.
+
+        Under attention DP the fetch (rank-state gather, request broadcast,
+        routing, LlmRequest construction) sits between the previous step's
+        sampler wait and the next launch, so a fetch that admits requests
+        delays every rank's launch. Right after a launch it overlaps the GPU
+        step instead. The next _prepare_and_schedule_batch takes these
+        requests instead of fetching, so each iteration still holds one fetch
+        and the waiting queue is popped in the same order.
+
+        The rank state is gathered before the previous step's finished
+        requests are retired, so it can count them for one more fetch. The
+        launched batch's pad dummy (the last active request until it is
+        retired) is set aside during the fetch, as the stock fetch, which runs
+        after it is retired, never counts it. The fetch counters advance when
+        the requests are scheduled.
+        """
+        if not self._adp_early_fetch_armed():
+            return
+        counts = (self.num_fetch_requests, self.num_fetch_requests_cur_rank)
+        pad_dummy = None
+        if (self.active_requests
+                and self.active_requests[-1].is_attention_dp_dummy):
+            pad_dummy = self.active_requests.pop()
+        try:
+            new_requests = self._fetch_and_activate_new_requests()
+        finally:
+            if pad_dummy is not None:
+                self.active_requests.append(pad_dummy)
+        fetched_all, fetched_cur_rank = self._adp_early_fetch_counts
+        self._adp_early_fetch_counts = (fetched_all + self.num_fetch_requests -
+                                        counts[0], fetched_cur_rank +
+                                        self.num_fetch_requests_cur_rank -
+                                        counts[1])
+        self.num_fetch_requests, self.num_fetch_requests_cur_rank = counts
+        self._adp_early_requests = [*self._adp_early_requests, *new_requests]
+        self._adp_fetched_early = True
+
+    def _take_adp_early_fetch(self) -> List[LlmRequest]:
+        """The requests the early fetch activated that are still active, with its fetch counters applied."""
+        self._adp_fetched_early = False
+        fetched_all, fetched_cur_rank = self._adp_early_fetch_counts
+        self._adp_early_fetch_counts = (0, 0)
+        self.num_fetch_requests += fetched_all
+        self.num_fetch_requests_cur_rank += fetched_cur_rank
+        new_requests, self._adp_early_requests = self._adp_early_requests, []
+        if not new_requests:
+            return new_requests
+        # Error handling between the fetch and this schedule (a failed step)
+        # takes the requests it fails out of active_requests; only the ones
+        # still active go on.
+        active = {id(req) for req in self.active_requests}
+        return [req for req in new_requests if id(req) in active]
+
+    def _early_fetched_ids(self) -> Set[int]:
+        """Object ids of the requests the early fetch activated that wait for the next schedule."""
+        return {id(req) for req in self._adp_early_requests}
 
     def _has_pending_connector_transfers(self) -> bool:
         connector = getattr(self, "kv_connector_manager", None)
@@ -7742,7 +7908,12 @@ class PyExecutor:
         """
         self._release_unused_connector_reservations()
         self._poll_encoder_steps()
-        new_requests = self._fetch_and_activate_new_requests()
+        if self._adp_fetched_early:
+            # This iteration's fetch ran right after the previous launch
+            # (_adp_fetch_after_launch).
+            new_requests = self._take_adp_early_fetch()
+        else:
+            new_requests = self._fetch_and_activate_new_requests()
         if self.should_stop_processing:
             self._kv_connector_drain_shutdown()
             return None, None
@@ -7760,6 +7931,11 @@ class PyExecutor:
             # Apply same-iteration decisions without a second empty TP vote.
             new_requests = self._cancel_waiting_disagg_requests(new_requests)
         self._activate_completed_remote_tails()
+        if self._kv_send_reap and self.kv_cache_transceiver is not None:
+            # Release sends that finished while the loop sat idle before the
+            # timeout check measures them. Every rank runs this, so any
+            # collective inside stays symmetric.
+            self.disagg.poll_progress_when_idle()
         self.disagg.check_transfer_timeouts()
         # After the polls so a transfer that completed this iteration releases
         # its parked failure before scheduling can admit the request.
@@ -8759,7 +8935,8 @@ class PyExecutor:
             self.active_requests,
             extra_ints,
             iter_stats_payload=iter_stats_payload,
-            num_pending_new_requests=num_pending_new_requests)
+            num_pending_new_requests=num_pending_new_requests,
+            num_inflight_kv_sends=_num_inflight_kv_sends(self))
         any_error = any(vector[0] > 0 for vector in vectors)
         any_timeout = any(vector[2] > 0 for vector in vectors)
 
@@ -10391,6 +10568,9 @@ class PyExecutor:
                     else:
                         self._maybe_prefetch_next_iter_mm_encoders(
                             scheduled_batch)
+                    # Every rank launched (can_queue is the fleet's vote), so
+                    # every rank runs the next fetch's collectives here.
+                    self._adp_fetch_after_launch()
 
                 if defer_kv_close:
                     # Closes left by the previous iteration's terminations.
@@ -10734,7 +10914,10 @@ class PyExecutor:
             if token_bound is not None:
                 if token_bound >= self._num_embeddings:
                     raise ValueError("Token ID out of range")
-            elif not request.check_token_id_range(self._num_embeddings):
+            elif not (request.check_token_id_range(self._num_embeddings,
+                                                   single_pass=True)
+                      if self._lean_request_admission else
+                      request.check_token_id_range(self._num_embeddings)):
                 raise ValueError("Token ID out of range")
 
     def _warn_if_kv_block_budget_unchecked(self) -> None:
@@ -12215,7 +12398,10 @@ class PyExecutor:
                     if remote_tail_adp else None,
                     num_pending_new_requests=num_pending_new_requests,
                     include_kv_cache_load=self._kv_load_tracker.enabled,
-                    iter_stats_enabled=self.enable_iter_perf_stats)
+                    iter_stats_enabled=self.enable_iter_perf_stats,
+                    **({
+                        "num_inflight_kv_sends": _num_inflight_kv_sends(self)
+                    } if self._kv_send_reap else {}))
                 if remote_tail_adp:
                     self._select_remote_tail_phase(all_rank_states, context_ids,
                                                    generation_ids)
@@ -12256,8 +12442,9 @@ class PyExecutor:
                     (s.num_pending_new_requests
                      for s in all_rank_states if s.rank == 0), None)
         else:
-            total_num_live_requests = len(active_requests)
-            total_num_active_requests = total_num_live_requests
+            total_num_active_requests = len(active_requests)
+            total_num_live_requests = (total_num_active_requests +
+                                       _num_inflight_kv_sends(self))
             if self.adp_router.exclude_retiring_requests:
                 # Retiring requests hold a seat from the overlap headroom, not
                 # one that admission hands out (see
@@ -15307,8 +15494,19 @@ class PyExecutor:
                 # responses, to stay peer-aligned.
                 self._enqueue_responses(waiting_responses)
 
-        failed_requests = (list(self.active_requests)
-                           if requests is None else requests)
+        # Requests an early fetch activated after the failed step's launch
+        # (_adp_fetch_after_launch) took no part in it: a recoverable error
+        # without a request subset leaves them active for the next schedule.
+        early_ids = (self._early_fetched_ids() if requests is None
+                     and not is_fatal and self._adp_early_requests else None)
+        if requests is None:
+            failed_requests = (list(self.active_requests)
+                               if early_ids is None else [
+                                   request for request in self.active_requests
+                                   if id(request) not in early_ids
+                               ])
+        else:
+            failed_requests = requests
         if not is_fatal:
             # Async work enqueued before the failure -- the model engine's
             # input H2D copy in particular -- can still be reading the failed
@@ -15396,11 +15594,13 @@ class PyExecutor:
                 ends_sequence_group=group is not None and group.size > 1)
         if requests is None:
             parked = self._held_transfer_failures()
-            if parked:
-                held_ids = {id(request) for request, _ in parked.values()}
+            if parked or early_ids:
+                kept_ids = {id(request) for request, _ in parked.values()}
+                if early_ids:
+                    kept_ids |= early_ids
                 self.active_requests = [
                     request for request in self.active_requests
-                    if id(request) in held_ids
+                    if id(request) in kept_ids
                 ]
             else:
                 self.active_requests.clear()

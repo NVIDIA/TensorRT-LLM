@@ -87,6 +87,24 @@ def set_allreduce_autotuner_tuning_mode(is_tuning_mode: bool) -> None:
     _ALLREDUCE_AUTOTUNER_TUNING_MODE = is_tuning_mode
 
 
+# Set by set_allreduce_size_heuristic.
+
+_ALLREDUCE_SIZE_HEURISTIC = False
+
+
+def set_allreduce_size_heuristic(enabled: bool) -> None:
+    """Whether every AUTO-strategy AllReduce in this process takes the native size
+    and world-size heuristic, as `TLLM_DISABLE_ALLREDUCE_AUTOTUNE=1` does, so
+    every rank and every start picks the same strategy for a shape. An AllReduce
+    that excludes NCCL_SYMMETRIC keeps the tactic selection either way.
+
+    Every executor sets it from its model's hooks, so with models co-resident in
+    one process the last executor constructed decides the eager AUTO dispatch of
+    all of them."""
+    global _ALLREDUCE_SIZE_HEURISTIC
+    _ALLREDUCE_SIZE_HEURISTIC = bool(enabled)
+
+
 class _MpiCommProtocol(Protocol):
 
     def py2f(self) -> int:
@@ -1701,8 +1719,12 @@ class AllReduce(nn.Module):
 
         # In case that AutoTuner brings potential perf regression
         # TODO: Remove this if no perf regression is observed.
-        disable_allreduce_autotune = os.environ.get(
-            "TLLM_DISABLE_ALLREDUCE_AUTOTUNE", "0") == "1"
+        # The size heuristic leaves an excluded NCCL_SYMMETRIC to the Python
+        # selection, as the native AUTO lookup does not know the exclusion.
+        disable_allreduce_autotune = (
+            _ALLREDUCE_SIZE_HEURISTIC
+            and not exclude_nccl_symmetric) or os.environ.get(
+                "TLLM_DISABLE_ALLREDUCE_AUTOTUNE", "0") == "1"
 
         if allreduce_strategy == AllReduceStrategy.AUTO and not disable_allreduce_autotune and not self._disable_mpi:
             # Profile in Python during warmup. The exclusion policy also needs

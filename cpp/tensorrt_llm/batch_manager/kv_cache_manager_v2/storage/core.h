@@ -301,14 +301,16 @@ inline size_t hotPoolSizeGranularity(CacheTier medium, size_t deviceGranularity)
 //! Unit a tier of the given size allocates and releases physical memory in,
 //! and therefore the quantum its pool sizes are rounded to.
 //!
-//! For GPU it scales with the tier: 2 MiB for small tiers, rising to 32 MiB, beyond
-//! which larger units measure no faster. A resize can give memory back only in whole
-//! units, so this trades that precision against the per-allocation cost.
+//! For GPU it scales with the tier: 2 MiB for small tiers, rising to
+//! 2 MiB << gpuMaxPieceExponent (32 MiB by default, GpuCacheTierConfig::maxPhysPieceExponent).
+//! A resize can give memory back only in whole units, so this trades that precision against
+//! the per-allocation cost and the number of mappings.
 //!
 //! This is the policy. What a given StorageManager actually uses for a tier can
 //! differ -- see StorageManager::tierCommitUnit -- because every GPU level
 //! shares one allocator.
-[[nodiscard]] size_t tierAllocationGranularity(CacheTier tier, size_t quota);
+[[nodiscard]] size_t tierAllocationGranularity(
+    CacheTier tier, size_t quota, int gpuMaxPieceExponent = kDefaultGpuPhysPieceMaxExponent);
 
 // ---------------------------------------------------------------------------
 // SlotPoolBase — abstract base for a single memory pool.

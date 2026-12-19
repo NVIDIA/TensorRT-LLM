@@ -26,7 +26,7 @@ treat this as internal API rather than test-only scaffolding.
 from __future__ import annotations
 
 import sys
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Optional
 
 
 def _cpp_introspection_module() -> Any | None:
@@ -832,6 +832,14 @@ def compute_slots_for_batch(
     return list(_cpp().compute_slots_for_batch(manager, batch, tokens_per_block, swa_scratch_reuse))
 
 
-def tier_allocation_granularity(tier: Any, quota: int) -> int:
-    """Return the unit a ``tier`` of ``quota`` bytes allocates its pools in."""
-    return _cpp().tier_allocation_granularity(tier, quota)
+def tier_allocation_granularity(
+    tier: Any, quota: int, gpu_max_piece_exponent: Optional[int] = None
+) -> int:
+    """Return the unit a `tier` of `quota` bytes allocates its pools in.
+
+    `gpu_max_piece_exponent` is the GPU tier's piece cap
+    (`GpuCacheTierConfig.max_phys_piece_exponent`); None keeps the native default.
+    """
+    if gpu_max_piece_exponent is None:
+        return _cpp().tier_allocation_granularity(tier, quota)
+    return _cpp().tier_allocation_granularity(tier, quota, gpu_max_piece_exponent)

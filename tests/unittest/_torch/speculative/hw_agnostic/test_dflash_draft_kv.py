@@ -574,3 +574,112 @@ def test_dflash_unreachable_reused_prefix_raises_under_helix(
     else:
         worker._check_ctx_reuse_addressable(joins_reuse)
     assert bool(warnings) == warns
+
+
+def test_dflash_batched_slot_writes_match_the_default_writes(monkeypatch) -> None:
+    """With enable_batch_slot_writes, one upload per call leaves the device buffers and the host mirrors exactly as
+    the default per-buffer uploads do after every call: two different length and base maps, a base-only update, and
+    a zero-length reset that wins over a conflicting base for the same slot."""
+    import torch
+
+    from tensorrt_llm._torch.speculative import dflash as dflash_module
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    monkeypatch.setattr(dflash_module, "prefer_pinned", lambda: False)
+    calls = [
+        ({1: 64, 3: 512}, {1: 2, 2: 7}),
+        ({}, {3: 4}),
+        ({2: 0, 4: 96}, {2: 128, 4: 3}),
+    ]
+    # (lengths, bases) after each call.
+    expected = [
+        ([0, 64, 64, 512, 0], [0, 2, 7, 0, 5]),
+        ([0, 64, 64, 512, 0], [0, 2, 7, 4, 5]),
+        ([0, 64, 0, 512, 96], [0, 2, 0, 4, 3]),
+    ]
+    workers = []
+    for batched in (False, True):
+        worker = object.__new__(DFlashWorker)
+        worker._ctx_len_host = [0, 512, 64, 8, 0]
+        worker._ctx_base_host = [0, 8, 1, 0, 5]
+        worker._ctx_len = torch.tensor(worker._ctx_len_host)
+        worker._ctx_base_pages = torch.tensor(worker._ctx_base_host)
+        if batched:
+            assert worker.enable_batch_slot_writes() is True
+        workers.append(worker)
+
+    default, batched = workers
+    for (updates, bases), (lengths, base_pages) in zip(calls, expected):
+        for worker in workers:
+            worker._write_ctx_len(updates, bases)
+        assert batched._ctx_len_host == default._ctx_len_host == lengths
+        assert batched._ctx_base_host == default._ctx_base_host == base_pages
+        assert batched._ctx_len.tolist() == default._ctx_len.tolist() == lengths
+        assert batched._ctx_base_pages.tolist() == default._ctx_base_pages.tolist() == base_pages
+
+
+def test_dflash_failed_forward_rolls_the_context_back_when_the_model_rewind_raises() -> None:
+    """A model's kv_lens rewind (SpecTail) that raises during a failed forward's cleanup still lets the worker roll
+    its context lengths back to the pre-forward snapshot."""
+    import torch
+
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    def rewind(worker, attn_metadata, spec_metadata):
+        raise RuntimeError("rewind failed")
+
+    worker = object.__new__(DFlashWorker)
+    worker._spec_tail = SimpleNamespace(apply_kv_rewind_after_draft=rewind)
+    worker._kv_rewind_pending = True
+    worker._ctx_len_restore_pending = True
+    worker._ctx_len = torch.tensor([5, 6])
+    worker._saved_ctx_len = torch.tensor([1, 2])
+    worker._saved_ctx_base = None
+    worker._ctx_len_host = [5, 6]
+    worker._saved_ctx_len_host = [1, 2]
+    worker._saved_ctx_base_host = None
+    worker._saved_req_ctx_pos = None
+    attn_metadata = SimpleNamespace(has_spec_dec_saved_state=False)
+
+    with pytest.raises(RuntimeError, match="rewind failed"):
+        worker._ensure_spec_dec_state_restored(attn_metadata, SimpleNamespace())
+
+    assert worker._ctx_len.tolist() == [1, 2] and worker._ctx_len_host == [1, 2]
+    assert worker._ctx_len_restore_pending is False
+
+
+def test_dflash_stock_context_store_appends_saturated_fp8_k_and_v() -> None:
+    """On an FP8 E4M3 draft pool the worker's stock context store hands each layer's K and V to that layer's paged
+    append converted to the pool dtype, saturated at its finite range."""
+    import torch
+
+    from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+
+    appended = []
+    num_layers = 2
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    worker = object.__new__(DFlashWorker)
+    worker._ctx_kv_converts = True
+    worker._ctx_kv_buf = [
+        torch.zeros(2, 2, 1, 4, 2, dtype=torch.float8_e4m3fn) for _ in range(num_layers)
+    ]
+    worker._ctx_paged_append = lambda **kwargs: appended.append(kwargs)
+    worker._ctx_block_tables = torch.zeros(1, 2, dtype=torch.int32)
+    worker._ctx_block_indptr = torch.tensor([0, 2], dtype=torch.int32)
+    worker._ctx_kv_last_page_len = torch.ones(1, dtype=torch.int32)
+    # [tokens, layers, kv heads, head dim]: different values per layer, one past the E4M3 range in each of K and V.
+    k = torch.tensor([[[[1.0, 1000.0]], [[3.0, -2000.0]]]], dtype=torch.bfloat16)
+    v = torch.tensor([[[[-1000.0, 2.0]], [[4.0, 500.0]]]], dtype=torch.bfloat16)
+    expected = [
+        ([[[1.0, fp8_max]]], [[[-fp8_max, 2.0]]]),
+        ([[[3.0, -fp8_max]]], [[[4.0, fp8_max]]]),
+    ]
+
+    worker._store_context_kv_paged(k, v, torch.zeros(1), torch.zeros(1))
+
+    assert len(appended) == num_layers
+    for layer_idx, (call, (key, value)) in enumerate(zip(appended, expected)):
+        assert call["paged_kv_cache"] is worker._ctx_kv_buf[layer_idx]
+        assert call["append_key"].dtype == call["append_value"].dtype == torch.float8_e4m3fn
+        assert call["append_key"].float().tolist() == key
+        assert call["append_value"].float().tolist() == value

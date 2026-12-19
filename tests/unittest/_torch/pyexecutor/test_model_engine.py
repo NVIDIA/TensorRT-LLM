@@ -1442,6 +1442,48 @@ class TestWarmupCleanup(unittest.TestCase):
                         unused.assert_not_called()
 
     @pytest.mark.cpu_only
+    def test_allreduce_size_heuristic_routes_auto_to_the_native_selector(self) -> None:
+        """With the size heuristic (RuntimeHooks.allreduce_size_heuristic) AUTO takes the regular op, except where
+        NCCL_SYMMETRIC is excluded: the Python selection that honours the exclusion keeps it."""
+        layer = object.__new__(distributed_ops.AllReduce)
+        torch.nn.Module.__init__(layer)
+        layer.mapping = SimpleNamespace(tp_size=2, tp_group=[0, 1])
+        layer.strategy = distributed_ops.AllReduceStrategy.AUTO
+        layer.symm_mem_allreduce = None
+        layer.mnnvl_allreduce = None
+        layer._disable_mpi = False
+        layer.workspace = None
+        inputs = torch.ones(2, 4)
+        output = torch.zeros_like(inputs)
+        regular = Mock(return_value=[output])
+        layer.all_reduce_op = regular
+        with (
+            patch.dict(os.environ, {"TLLM_DISABLE_ALLREDUCE_AUTOTUNE": "0"}),
+            patch.object(distributed_ops, "_ALLREDUCE_AUTOTUNER_TUNING_MODE", False),
+            patch.object(distributed_ops, "_ALLREDUCE_SIZE_HEURISTIC", True),
+            patch.object(torch.ops.trtllm, "tunable_allreduce", return_value=[output]) as tunable,
+            patch.object(torch.ops.trtllm, "autotuned_allreduce", return_value=[output]) as native,
+        ):
+            for exclude_nccl_symmetric in (False, True):
+                with self.subTest(exclude_nccl_symmetric=exclude_nccl_symmetric):
+                    layer._exclude_nccl_symmetric = exclude_nccl_symmetric
+                    for op in (regular, tunable, native):
+                        op.reset_mock()
+                    self.assertIs(layer.forward(inputs), output)
+                    native.assert_not_called()
+                    if exclude_nccl_symmetric:
+                        tunable.assert_called_once()
+                        self.assertTrue(tunable.call_args.kwargs["exclude_nccl_symmetric"])
+                        regular.assert_not_called()
+                    else:
+                        regular.assert_called_once()
+                        self.assertEqual(
+                            regular.call_args.kwargs["strategy"],
+                            distributed_ops.AllReduceStrategy.AUTO,
+                        )
+                        tunable.assert_not_called()
+
+    @pytest.mark.cpu_only
     def test_warmup_total_timing_and_kv_cache_cleanup(self) -> None:
         model_engine = object.__new__(ModelEngine)
         model_engine._metrics = {}

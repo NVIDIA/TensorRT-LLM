@@ -18,6 +18,7 @@ import dataclasses
 import functools
 import math
 import os
+import sys
 import types
 from contextlib import (AbstractContextManager, ExitStack, contextmanager,
                         nullcontext)
@@ -1342,6 +1343,9 @@ class KvCacheCreator:
     # The model's standalone-drafter KV-cache opt-ins (``_draft_kv_opt_ins``);
     # none without a drafter.
     _draft_kv_opt_ins: types.MappingProxyType = types.MappingProxyType({})
+    # RuntimeHooks.kv_estimation_without_host_tier, passed by the executor
+    # creator.
+    _kv_estimation_without_host_tier: bool = False
 
     # This rank's donation (remote_cache_config.donor), started before the
     # estimation so that clients do not wait out the warmup; the final target
@@ -1372,8 +1376,10 @@ class KvCacheCreator:
         draft_config: Optional[ModelConfig] = None,
         skip_est: bool = False,
         gen_preemption_headroom: int = 0,
+        kv_estimation_without_host_tier: bool = False,
     ):
         self._model_engine = model_engine
+        self._kv_estimation_without_host_tier = kv_estimation_without_host_tier
         # Per-creator, applied to the draft manager it builds only; only a
         # speculative engine builds one.
         if speculative_config is not None:
@@ -2933,6 +2939,7 @@ class KvCacheCreator:
             **managed_kwargs,
         )
         _arm_kv_cache_gil_fast_path(kv_cache_manager, self._model_engine.model)
+        _arm_generation_resize_guard(kv_cache_manager, self._model_engine.model)
 
         if not self._skip_est:
             # When SWA is enabled, max_seq_len is updated inside kv_cache_manager.
@@ -4163,6 +4170,8 @@ class KvCacheCreator:
         )
         _arm_kv_cache_gil_fast_path(draft_kv_cache_manager,
                                     self._model_engine.model)
+        _arm_generation_resize_guard(draft_kv_cache_manager,
+                                     self._model_engine.model)
         return draft_kv_cache_manager
 
     def _get_target_and_draft_cache_costs(
@@ -4957,6 +4966,18 @@ class KvCacheCreator:
                         budget_attr, self_kv_cache_config,
                         draft_kv_cache_config))
 
+        # The estimation probes hold only dummy requests; with no explicit
+        # budget they auto-size a host tier whose host memory stays resident
+        # after the probe. A model with kv_estimation_without_host_tier gives
+        # them none.
+
+        if estimating_kv_cache and self._kv_estimation_without_host_tier:
+            self_kv_cache_config = self_kv_cache_config.model_copy(
+                update={"host_cache_size": 0})
+            if draft_kv_cache_config is not None:
+                draft_kv_cache_config = draft_kv_cache_config.model_copy(
+                    update={"host_cache_size": 0})
+
         # Estimation managers are throwaway probes; the real build or in-place
         # expansion that follows runs the check against the same engine and
         # scheduler settings.
@@ -5158,6 +5179,13 @@ class KvCacheCreator:
                 "avg_seq_len": self._avg_seq_len_in,
                 "max_tokens": self._max_kv_tokens_in,
             })
+        if self._kv_estimation_without_host_tier and (
+                final_cfg.host_cache_size is None
+                or final_cfg.host_cache_size < 0):
+            # The probe was built without the automatic host tier the final
+            # manager gets (None or a negative size), and an in-place resize
+            # cannot add a tier.
+            return False
         model_config = self._model_engine.model.model_config
         if _derive_v2_layer_type_attention_windows(
                 final_cfg, type(kv_cache_manager), model_config,
@@ -5322,6 +5350,15 @@ def _honours_guaranteed_no_evict(
             and "capacity_scheduler_policy" in scheduler_config.model_fields_set
             and scheduler_config.capacity_scheduler_policy
             == CapacitySchedulerPolicy.GUARANTEED_NO_EVICT)
+
+
+def _arm_generation_resize_guard(manager, model) -> None:
+    """Turn on a KV cache manager V2's generation resize guard when `model`'s hooks ask for it
+    (RuntimeHooks.adp_resize_guard); every other manager keeps raising on an update that does not fit."""
+    if not isinstance(manager, KVCacheManagerV2):
+        return
+    if runtime_hooks_of(model).adp_resize_guard:
+        manager.enable_generation_resize_guard()
 
 
 def _create_kv_cache_manager(
@@ -6412,8 +6449,11 @@ def create_py_executor_resources(
             preempt_least_prefill_progress=model_hooks.ctx_only_preemption
             and is_disagg,
             srpt_aging=model_hooks.ctx_srpt_aging,
+            srpt_max_wait_passes=model_hooks.ctx_srpt_max_wait_passes,
             ctx_oop_retry_gate=model_hooks.ctx_oop_retry_gate,
             native_generation_admission=model_hooks.native_generation_admission,
+            no_mix=model_hooks.no_mix_steps,
+            no_mix_decode_interval=model_hooks.no_mix_decode_interval,
             context_chunk_cap=(scheduler_config.context_chunk_cap
                                if scheduler_config is not None else None),
             # Non-ADP disaggregated context servers probe prefix reuse directly.
@@ -6524,6 +6564,18 @@ def create_py_executor_resources(
         from ..disaggregation.nixl import bounce_knobs
         transfer_hooks = runtime_hooks_of(model_engine.model)
         fabric_writer.set_model_default(transfer_hooks.kv_fabric_write)
+        # The native transfer module needs the NIXL bindings, so it is imported
+        # only for a model that sets the deadline. Without one, a module an
+        # earlier executor in this process loaded is reset.
+        if transfer_hooks.kv_send_slice_deadline_s is not None:
+            from ..disaggregation.native import transfer as native_transfer
+            native_transfer.set_model_send_slice_deadline(
+                transfer_hooks.kv_send_slice_deadline_s)
+        else:
+            native_transfer = sys.modules.get(
+                "tensorrt_llm._torch.disaggregation.native.transfer")
+            if native_transfer is not None:
+                native_transfer.set_model_send_slice_deadline(None)
         bounce_knobs.set_model_scatter_on_order_stream(
             transfer_hooks.bounce_scatter_on_order_stream)
     # Disaggregated serving's KV transfer buffers are allocated in C++ with
