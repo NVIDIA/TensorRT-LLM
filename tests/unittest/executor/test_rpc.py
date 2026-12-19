@@ -70,11 +70,18 @@ class _LoggedRpcError(RPCError):
 
 
 class _ErrorRpcPeer(RpcServerWrapper):
+    error_type: type[RPCError] = _LoggedRpcError
 
     async def _process_request(self, req: RPCRequest) -> RPCResponse:
         return RPCResponse(req.request_id,
                            result=None,
-                           error=_LoggedRpcError("request rejected"))
+                           error=self.error_type("request rejected"))
+
+
+class _UnformattableRpcError(RPCError):
+
+    def __str__(self) -> str:
+        raise ValueError("error text is unavailable")
 
 
 class _BatchRpcWorker(RpcWorkerMixin):
@@ -231,6 +238,25 @@ def test_disabled_debug_does_not_format_worker_response_batch(
             results = asyncio.run(asyncio.wait_for(collect(), timeout=5))
             assert [item.value for item in results] == [7]
     assert not _LoggedPayload.repr_called
+
+
+def test_enabled_debug_delivers_unformattable_rpc_error(
+        payload_debug_logging: None, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture) -> None:
+    logger.set_level("verbose")
+    monkeypatch.setattr(_ErrorRpcPeer, "error_type", _UnformattableRpcError)
+    logger.python_logger.addHandler(caplog.handler)
+    try:
+        with _ErrorRpcPeer(_PayloadRpcApp()) as server:
+            with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
+                with pytest.raises(_UnformattableRpcError) as error:
+                    client.return_payload().remote(timeout=2)
+                assert error.value.args == ("request rejected", )
+    finally:
+        logger.python_logger.removeHandler(caplog.handler)
+    assert any(record.levelno == logging.DEBUG
+               and "Setting exception for request_id:" in record.getMessage()
+               for record in caplog.records)
 
 
 def test_disabled_debug_does_not_format_queued_rpc_request_on_shutdown(

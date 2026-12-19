@@ -296,7 +296,7 @@ class RPCClient:
                         )
                     else:
                         logger_debug(
-                            f"[client] Setting exception for request_id: {response.request_id}, error: {response.error}"
+                            f"[client] Setting exception for request_id: {response.request_id}"
                         )
 
                 target_loop.call_soon_threadsafe(safe_set_result)
