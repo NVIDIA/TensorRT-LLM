@@ -1699,18 +1699,6 @@ def test_minimax2_engine_serves_by_shape_only(monkeypatch):
     assert not dm._engine_fits(args, ActType_TrtllmGen.SwiGlu, MM2_TOPK)
 
 
-def test_minimax2_routing_weights_read_as_bf16():
-    """`moe_topk_sort` sizes its weights by the bias dtype while the routing kernel writes bf16 words: an fp32
-    buffer's first M x top_k bf16 elements are the weights; a bf16 buffer is returned as is."""
-    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import _routing_weights_bf16
-
-    wts = torch.rand(5, MM2_TOPK).to(torch.bfloat16)
-    fp32 = torch.zeros(5, MM2_TOPK, dtype=torch.float32)
-    fp32.view(-1).view(torch.bfloat16)[: wts.numel()] = wts.flatten()
-    assert torch.equal(_routing_weights_bf16(fp32), wts)
-    assert _routing_weights_bf16(wts) is wts
-
-
 def _mm2_experts(inter, seed=20261215):
     from tensorrt_llm._torch.moe.fused_moe.quantization import NVFP4TRTLLMGenFusedMoEMethod
 

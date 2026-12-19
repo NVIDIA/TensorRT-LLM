@@ -679,16 +679,7 @@ def minimax2_route(
         int(RoutingMethodType.MiniMax2),
     )
     cta_batch, cta_limit, e2p, p2e, _, nct, weights = outs
-    return e2p, p2e, cta_batch, cta_limit, nct, _routing_weights_bf16(weights)
-
-
-def _routing_weights_bf16(weights: torch.Tensor) -> torch.Tensor:
-    """The routing kernel's top-k weights [M, top_k] as bf16. The kernel writes bf16 words; `moe_topk_sort` sizes
-    the buffer by the routing bias dtype, so an fp32 buffer holds them in its first M x top_k bf16 elements."""
-    if weights.dtype == torch.bfloat16:
-        return weights
-    m, top_k = weights.shape
-    return weights.view(-1).view(torch.bfloat16)[: m * top_k].view(m, top_k)
+    return e2p, p2e, cta_batch, cta_limit, nct, weights
 
 
 #: Positions of ``gemm2_bias``, ``do_finalize`` and ``output`` in the runner's ``run_moe`` / ``run_moe_prerouted``
