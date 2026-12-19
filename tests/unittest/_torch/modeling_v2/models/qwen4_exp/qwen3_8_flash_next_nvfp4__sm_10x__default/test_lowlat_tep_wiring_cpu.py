@@ -12,15 +12,11 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm import (
     bf16_sharded_shared_fused_pdl as sh_fused,
 )
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
-    bf16_gemv_lamport_ar as gemv_ar,
-)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import bf16_gemv_lamport_ar as gemv_ar
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
     nvls_multimem_gemv_finar as nvls_mm,
 )
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
-    tiny_m_nvfp4_moe_fc12 as tiny_m,
-)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import tiny_m_nvfp4_moe_fc12 as tiny_m
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (
     modeling as M,
 )
@@ -106,7 +102,9 @@ def test_nvls_wrappers_pf_cfg_and_out_validation():
         finar_stub(None, None, None, 4, 0, pf_cfg=object())
     # pf_cfg=None reaches operand validation (RuntimeError), not TypeError/NotImplementedError.
     with pytest.raises((RuntimeError, AttributeError)):
-        finar_stub(torch.zeros(1), torch.zeros(1), torch.zeros(1, dtype=torch.int32), 4, 0, pf_cfg=None)
+        finar_stub(
+            torch.zeros(1), torch.zeros(1), torch.zeros(1, dtype=torch.int32), 4, 0, pf_cfg=None
+        )
 
     tpsum_stub = object.__new__(nvls_mm.TepNvlsTpSum)
     tpsum_stub.max_rows = 64
@@ -129,7 +127,10 @@ def test_nvls_wrappers_pf_cfg_and_out_validation():
     gemv_stub.max_rows = 8
     gemv_stub.tc_fns = {}
     with pytest.raises(RuntimeError, match="invalid operands"):
-        gemv_stub(torch.zeros(4, 1536, dtype=torch.bfloat16), torch.zeros(1536, gemv_ar.HIDDEN, dtype=torch.bfloat16))
+        gemv_stub(
+            torch.zeros(4, 1536, dtype=torch.bfloat16),
+            torch.zeros(1536, gemv_ar.HIDDEN, dtype=torch.bfloat16),
+        )
 
 
 @pytest.mark.cpu_only
@@ -174,7 +175,12 @@ def test_verify_bf16_head_p0_guards():
         return SimpleNamespace(**base)
 
     # Greedy must not fire when _greedy_on=False (even if is_all_greedy_sample=True)
-    assert head.verify_tokens(worker, lm_head, lp, _md(is_all_greedy_sample=True, temperature_only=False), rows) is None
+    assert (
+        head.verify_tokens(
+            worker, lm_head, lp, _md(is_all_greedy_sample=True, temperature_only=False), rows
+        )
+        is None
+    )
     # Non-temperature-only must not fire Gumbel
     assert head.verify_tokens(worker, lm_head, lp, _md(temperature_only=False), rows) is None
     # Watermark ready must bail out
@@ -188,7 +194,9 @@ def test_verify_bf16_head_p0_guards():
     assert head.verify_tokens(worker_no_temp, lm_head, lp, _md(), rows) is None
     # Greedy fires when _greedy_on=True and is_all_greedy_sample=True
     head._greedy_on = True
-    got = head.verify_tokens(worker, lm_head, lp, _md(is_all_greedy_sample=True, temperature_only=False), rows)
+    got = head.verify_tokens(
+        worker, lm_head, lp, _md(is_all_greedy_sample=True, temperature_only=False), rows
+    )
     assert got is not None and tuple(got.shape) == (2,)
 
 

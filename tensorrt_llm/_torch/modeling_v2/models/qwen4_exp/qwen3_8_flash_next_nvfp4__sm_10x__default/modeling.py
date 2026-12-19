@@ -405,33 +405,14 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl imp
     precompile_sharded_shared_pdl,
     tep_finar_shared_pdl_enabled,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl import (
+    TILING as _GEMV_TILING,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_inproj_v8_pdl import (
     bf16_inproj_v8_pdl,
     inproj_v8_gemv_enabled,
     precompile_inproj_v8,
     supports_inproj_v8,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_sharded_shared_fused_pdl import (
-    SHARED_1LAUNCH_ENV,
-    bf16_sharded_shared_fused_pdl,
-    precompile_sharded_shared_fused,
-    shared_1launch_enabled,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_replay_norm_fused import (
-    gdn_1launch_enabled,
-    gdn_1launch_supported,
-    gdn_conv_replay_norm_fused,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_replay_norm_fused import (
-    precompile as gdn_1launch_precompile,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_lowlat_fused import (
-    PLE_LOWLAT_FUSED_ENV,
-    ple_kv_proj_v8_pdl,
-    ple_lowlat_fused_enabled,
-    ple_tail_fused_pdl,
-    precompile_ple_lowlat_fused,
-    supports_ple_kv_proj,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_lm_head_argmax_pdl import (
     MAX_ROWS as _FAST_BF16_HEAD_MAX_ROWS,
@@ -443,65 +424,11 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_lm_head_argm
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_lm_head_argmax_pdl import (
     make_scratch as _make_fast_bf16_head_scratch,
 )
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl import (
-    TILING as _GEMV_TILING,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
-    HC_LOWM_V8_ENV,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
-    MAX_ROWS as _HC_LOWM_V8_MAX_ROWS,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
-    can_use_first_v8 as _can_use_hc_first_v8,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
-    first_rows_v8 as qwen4_exp_hc_lowm_v8_first,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
-    hc_lowm_v8_enabled as _hc_lowm_v8_enabled,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
-    mix_rows_v8 as qwen4_exp_hc_lowm_v8_mix,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
-    precompile_lowm_v8 as _hc_lowm_v8_precompile,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
-    bf16_gemv_lamport_ar as _TEP_GEMV_AR,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
-    nvls_multimem_gemv_finar as _TEP_NVLS_MM,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.draft_fp8_moe_front import (
-    MAX_ROWS as _DRAFT_FP8_FRONT_MAX_ROWS,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.draft_fp8_moe_front import (
-    draft_fp8_moe_front,
-    draft_fp8_moe_front_enabled,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tiny_m_nvfp4_moe_fc12 import (
-    TINY_M_FC1_TACTIC as _TINY_M_FC1_TACTIC,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tiny_m_nvfp4_moe_fc12 import (
-    TINY_M_MOE_FC1_ENV,
-    TINY_M_MOE_FC12_ENV,
-    compile_tiny_m_fc1,
-    compile_tiny_m_fc2,
-    select_tiny_m_fc1_plan,
-    select_tiny_m_fc2_plan,
-    tiny_m_moe_fc1_enabled,
-    tiny_m_moe_fc1_max_m,
-    tiny_m_moe_fc12_enabled,
-    tiny_m_moe_fc12_max_m,
-    tiny_m_nvfp4_moe_fc1,
-    tiny_m_nvfp4_moe_fc2,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tiny_m_nvfp4_moe_fc12 import (
-    make_workspace as make_tiny_m_workspace,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tiny_m_nvfp4_moe_fc12 import (
-    supports_fc1 as tiny_m_supports_fc1,
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_sharded_shared_fused_pdl import (
+    SHARED_1LAUNCH_ENV,
+    bf16_sharded_shared_fused_pdl,
+    precompile_sharded_shared_fused,
+    shared_1launch_enabled,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.fp8_gemv import (
     fp8_gemv_conv1d_op,
@@ -581,6 +508,24 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject
     hc_fused_unperm_inject_rstd_inplace,
     qwen4_exp_hc_inject_rstd,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
+    MAX_ROWS as _HC_LOWM_V8_MAX_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
+    can_use_first_v8 as _can_use_hc_first_v8,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
+    first_rows_v8 as qwen4_exp_hc_lowm_v8_first,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
+    hc_lowm_v8_enabled as _hc_lowm_v8_enabled,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
+    mix_rows_v8 as qwen4_exp_hc_lowm_v8_mix,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowm_v8 import (
+    precompile_lowm_v8 as _hc_lowm_v8_precompile,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_lowrank_act import (
     qwen4_exp_hc_lowrank_act,
 )
@@ -601,10 +546,16 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_post_inje
     qwen4_exp_post_inject,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
+    bf16_gemv_lamport_ar as _TEP_GEMV_AR,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
     dep_lamport_rs_inject as _rs_inject_op,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
     moe_decode_front__decode as _decode_front,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
+    nvls_multimem_gemv_finar as _TEP_NVLS_MM,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
     tep_finalize_allreduce as _TEP_FINAR,
@@ -639,6 +590,13 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.dep_lamport_round_
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.dep_lamport_round_trip import (
     workspace_bytes as dep_lamport_workspace_bytes,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.draft_fp8_moe_front import (
+    MAX_ROWS as _DRAFT_FP8_FRONT_MAX_ROWS,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.draft_fp8_moe_front import (
+    draft_fp8_moe_front,
+    draft_fp8_moe_front_enabled,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp4_block_scale_moe_renorm_permuted import (
     fp4_block_scale_moe_renorm_permuted,
@@ -716,6 +674,29 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tep_finalize_allre
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tep_finalize_allreduce import (
     tep_finalize_allreduce,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tiny_m_nvfp4_moe_fc12 import (
+    TINY_M_FC1_TACTIC as _TINY_M_FC1_TACTIC,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tiny_m_nvfp4_moe_fc12 import (
+    TINY_M_MOE_FC1_ENV,
+    TINY_M_MOE_FC12_ENV,
+    compile_tiny_m_fc1,
+    compile_tiny_m_fc2,
+    select_tiny_m_fc1_plan,
+    select_tiny_m_fc2_plan,
+    tiny_m_moe_fc1_enabled,
+    tiny_m_moe_fc1_max_m,
+    tiny_m_moe_fc12_enabled,
+    tiny_m_moe_fc12_max_m,
+    tiny_m_nvfp4_moe_fc1,
+    tiny_m_nvfp4_moe_fc2,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tiny_m_nvfp4_moe_fc12 import (
+    make_workspace as make_tiny_m_workspace,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tiny_m_nvfp4_moe_fc12 import (
+    supports_fc1 as tiny_m_supports_fc1,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.norm.flashinfer_gemma_rmsnorm import (
     flashinfer_gemma_rmsnorm,
 )
@@ -724,6 +705,13 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.norm.rms_norm_gated_to
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_gate_conv_inject_norm import (
     ple_gate_conv_inject_norm,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_lowlat_fused import (
+    ple_kv_proj_v8_pdl,
+    ple_lowlat_fused_enabled,
+    ple_tail_fused_pdl,
+    precompile_ple_lowlat_fused,
+    supports_ple_kv_proj,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_ngram_embed import ple_ngram_embed
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.quantization.bf16_to_fp32 import (
@@ -759,6 +747,14 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_lean impo
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_lean import (
     promote_x as gdn_promote_x,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_replay_norm_fused import (
+    gdn_1launch_enabled,
+    gdn_1launch_supported,
+    gdn_conv_replay_norm_fused,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_replay_norm_fused import (
+    precompile as gdn_1launch_precompile,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_decode_gated_norm_pdl import (
     MAX_ROWS as _GDN_DECODE_FUSED_MAX_ROWS,
@@ -912,6 +908,8 @@ def _tep_route_first_active(core, rows: int) -> bool:
     if tp == 8:
         return rows <= 4 or rows >= 12
     return rows <= 4
+
+
 #: Context-side CuTe RoPE, FP8 metadata cache, fused unpermute+HC inject, and MTP pruning (default on).
 _CTX_CUTE_ROPE = os.environ.get("TRTLLM_QWEN4_EXP_CTX_CUTE_ROPE", "1") != "0"
 _CTX_FP8_META_CACHE = os.environ.get("TRTLLM_QWEN4_EXP_CTX_FP8_META_CACHE", "1") != "0"
@@ -3535,6 +3533,8 @@ def _tep_gdn_lowbatch_lean(core) -> bool:
     if flag is None:
         flag = _switch(TEP_GDN_LOWBATCH_LEAN_ENV, default=False)
     return bool(flag and getattr(core, "tep_fast", False) and core.num_k_heads in (2, 4))
+
+
 #: The attribute marking a `GDNReplayState` whose promotion a core wrapped (binds repeat; a
 #: state is wrapped once).
 _GDN_LEAN_WRAPPED = "_qwen4_exp_gdn_lean_core"
@@ -8659,12 +8659,16 @@ def _gdn_verify(
             and work_items is None
             and replay.ring is None
             and (
-                core._gdn_1launch_on
-                if hasattr(core, "_gdn_1launch_on")
-                else gdn_1launch_enabled()
+                core._gdn_1launch_on if hasattr(core, "_gdn_1launch_on") else gdn_1launch_enabled()
             )
             and gdn_1launch_supported(
-                n, p, core.num_k_heads, core.num_v_heads, core.head_k_dim, core.head_v_dim, replay.history
+                n,
+                p,
+                core.num_k_heads,
+                core.num_v_heads,
+                core.head_k_dim,
+                core.head_v_dim,
+                replay.history,
             )
         ):
             old_x, old_B, old_dt, _ = replay.old[i]
@@ -9455,9 +9459,7 @@ def _decode_projection(
     Both launch with PDL per `_DECODE_PROJ_PDL` and read the activation only after
     `griddepcontrol.wait`."""
     k = mat_b.shape[0]
-    if mat_a.shape[0] <= _GEMV_MAX_ROWS and (
-        k == _GEMV_TP4_K or (tep8_k768 and k == _GEMV_TP8_K)
-    ):
+    if mat_a.shape[0] <= _GEMV_MAX_ROWS and (k == _GEMV_TP4_K or (tep8_k768 and k == _GEMV_TP8_K)):
         return bf16_gemv_pdl(mat_a, mat_b, _DECODE_PROJ_PDL)
     if tep8_k768:
         return low_m_bf16_mm(mat_a, mat_b, _DECODE_PROJ_PDL, wide, tep8_low_m=True)
@@ -10436,7 +10438,9 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
                     )
                     st.tiny_m_fc2[rows] = (int(opts["tileK"]), csm, stages)
                 except Exception as e:  # noqa: BLE001 -- opt-in declines cleanly
-                    logger.warning(f"{TINY_M_MOE_FC12_ENV}: skipped rows={rows} ({type(e).__name__}: {e})")
+                    logger.warning(
+                        f"{TINY_M_MOE_FC12_ENV}: skipped rows={rows} ({type(e).__name__}: {e})"
+                    )
                     continue
                 for i, L in enumerate(layers):
                     if rows not in st.tiny_m_fc2:
@@ -10497,7 +10501,9 @@ def _route_front_build(core, layers, device) -> _RouteFront | None:
                         ws,
                     )
                 except Exception as e:  # noqa: BLE001 -- opt-in declines cleanly
-                    logger.warning(f"{TINY_M_MOE_FC1_ENV}: skipped rows={rows} ({type(e).__name__}: {e})")
+                    logger.warning(
+                        f"{TINY_M_MOE_FC1_ENV}: skipped rows={rows} ({type(e).__name__}: {e})"
+                    )
                     continue
                 for i, L in enumerate(layers):
                     if rows not in st.tiny_m_fc1:
@@ -11703,7 +11709,9 @@ def _tep_nvls_bundle_build(core, device) -> None:
     rank = core.mapping.tp_rank
     dist_comm = Distributed.get(core.mapping)
     if not all(dist_comm.tp_allgather(bool(_TEP_NVLS_MM.is_nvls_multicast_supported()))):
-        logger.warning(f"{_TEP_NVLS_MM.TEP_NVLS_MULTIMEM_ENV}: NVLS multicast unsupported; keeping P2P Lamport")
+        logger.warning(
+            f"{_TEP_NVLS_MM.TEP_NVLS_MULTIMEM_ENV}: NVLS multicast unsupported; keeping P2P Lamport"
+        )
         return
     arena = None
     try:
@@ -11711,7 +11719,11 @@ def _tep_nvls_bundle_build(core, device) -> None:
         nvls_gemv = nvls_finar = nvls_tpsum = None
         try:
             ensure_cutedsl_torch_distributed(world)
-            if not dist.is_initialized() or dist.get_world_size() != world or dist.get_rank() != rank:
+            if (
+                not dist.is_initialized()
+                or dist.get_world_size() != world
+                or dist.get_rank() != rank
+            ):
                 raise RuntimeError("torch WORLD group mismatch")
             with torch.cuda.device(device):
                 arena, nvls_gemv, nvls_finar, nvls_tpsum = _TEP_NVLS_MM.build_bundle(
@@ -14242,11 +14254,7 @@ def _moe_block(
             else:
                 forked.append(_shared_expert(core, x, L, decode_gemm))
 
-    tep_hc_next = (
-        rs_next
-        if (rs_next is not None and core.dp_size == 1 and serves_finar)
-        else None
-    )
+    tep_hc_next = rs_next if (rs_next is not None and core.dp_size == 1 and serves_finar) else None
     tep_late = False
     rf_after_route = None
     rf_quarter_box = None
@@ -14272,12 +14280,7 @@ def _moe_block(
         # round trip, right after its gather (the round trip calls its window once).
         # `TEP_LATE_SHARED`: on unsharded TEP (b>=16) without Site-A HC fusion, defer shared_expert
         # until fc2 completes so fc1/fc2 run uncontended and shared_expert overlaps TepFinar.
-        tep_late = (
-            tep_hc_next is None
-            and x.shape[0] >= 32
-            and _TEP_LATE_SHARED
-            and serves_finar
-        )
+        tep_late = tep_hc_next is None and x.shape[0] >= 32 and _TEP_LATE_SHARED and serves_finar
         if tep_rf and not tep_late:
             rf_after_route = shared_expert
             late = True
@@ -18680,11 +18683,7 @@ class DecodeTarget:
         )
         if (
             fast
-            and (
-                core._hc_lowm_v8_on
-                if hasattr(core, "_hc_lowm_v8_on")
-                else _hc_lowm_v8_enabled()
-            )
+            and (core._hc_lowm_v8_on if hasattr(core, "_hc_lowm_v8_on") else _hc_lowm_v8_enabled())
             and 1 <= hc.shape[0] <= _HC_LOWM_V8_MAX_ROWS
             and _can_use_hc_first_v8(
                 hc,
@@ -18820,7 +18819,11 @@ class DecodeTarget:
             hidden_states, None, None, M.pre_h_norm, core.eps, core.hc_count
         )
         _fch_mm = (
-            (lambda a, b: _decode_projection(a, b, 1 if getattr(core, "tep_proj", False) else 0, tep8_k768=True))
+            (
+                lambda a, b: _decode_projection(
+                    a, b, 1 if getattr(core, "tep_proj", False) else 0, tep8_k768=True
+                )
+            )
             if (
                 md.is_cuda_graph
                 and (
@@ -18833,7 +18836,10 @@ class DecodeTarget:
         )
         x_h = torch.reshape(
             _draft_mm(
-                torch.reshape(h_n, [rows * core.hc_count, core.hidden]), M.fc_h, G.get("fc_h"), _fch_mm
+                torch.reshape(h_n, [rows * core.hc_count, core.hidden]),
+                M.fc_h,
+                G.get("fc_h"),
+                _fch_mm,
             ),
             [rows, core.stream],
         )
@@ -19422,11 +19428,7 @@ class DecodeTarget:
         fast = core.hc_decode_pairs
         if (
             fast
-            and (
-                core._hc_lowm_v8_on
-                if hasattr(core, "_hc_lowm_v8_on")
-                else _hc_lowm_v8_enabled()
-            )
+            and (core._hc_lowm_v8_on if hasattr(core, "_hc_lowm_v8_on") else _hc_lowm_v8_enabled())
             and 1 <= hc.shape[0] <= _HC_LOWM_V8_MAX_ROWS
             and _can_use_hc_first_v8(
                 hc,
@@ -19764,9 +19766,7 @@ class DecodeTarget:
                 or getattr(L, "out_g", None) is not None
                 or getattr(L, "out_m", None) is not None,
                 "gdn_out",
-                lambda: _dense_mm(
-                    o, L.out, L.out8, core.decode_mm, "out", L.out_g, mid=L.out_m
-                ),
+                lambda: _dense_mm(o, L.out, L.out8, core.decode_mm, "out", L.out_g, mid=L.out_m),
             )
         o = rms_norm_gated_token_major(
             torch.reshape(out, [-1, core.head_v_dim]),
@@ -20686,9 +20686,7 @@ class _ShardVerifyLogits(VocabShardedLogits):
     them through `select_tokens`. It holds no logits; the worker reads `dim()` and `device` besides,
     and the shell swaps the object for a placeholder in the outputs it returns."""
 
-    def __init__(
-        self, tokens: torch.Tensor, vocab: int, source: str = DP_HEAD_SHARD_ENV
-    ) -> None:
+    def __init__(self, tokens: torch.Tensor, vocab: int, source: str = DP_HEAD_SHARD_ENV) -> None:
         self.tokens, self.vocab, self.source = tokens, vocab, source
 
     @property
@@ -21044,9 +21042,8 @@ class _VerifyBf16Head:
         if not (self._gumbel_on and is_temp_only):
             return None
         # Temperature-only Philox Gumbel-Max verify (W2-D Part 1B, SM103 CuTeDSL, M <= 4)
-        if (
-            getattr(spec_metadata, "use_rejection_sampling", False)
-            or not getattr(worker, "samples_sharded_temperature", False)
+        if getattr(spec_metadata, "use_rejection_sampling", False) or not getattr(
+            worker, "samples_sharded_temperature", False
         ):
             return None
         rows = head_rows.shape[0]
@@ -21103,9 +21100,7 @@ def _build_verify_bf16_head(lm_head, worker, logits_processor) -> _VerifyBf16Hea
         or type(lm_head) is not LMHead
     ):
         return None
-    greedy_ok = greedy_req and bool(
-        getattr(worker, "_verifies_target_by_argmax", lambda: False)()
-    )
+    greedy_ok = greedy_req and bool(getattr(worker, "_verifies_target_by_argmax", lambda: False)())
     gumbel_ok = (
         gumbel_req
         and bool(getattr(worker, "samples_sharded_temperature", False))
@@ -21153,9 +21148,7 @@ def _build_verify_bf16_head(lm_head, worker, logits_processor) -> _VerifyBf16Hea
             return None
     elif getattr(lm_head, "padding_size", 0) != 0:
         return None
-    return _VerifyBf16Head(
-        lm_head, key_exchange, rows, greedy_on=greedy_ok, gumbel_on=gumbel_ok
-    )
+    return _VerifyBf16Head(lm_head, key_exchange, rows, greedy_on=greedy_ok, gumbel_on=gumbel_ok)
 
 
 @torch.no_grad()

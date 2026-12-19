@@ -21,19 +21,19 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_lean impo
     _conv_v4_plan,
     conv_lean,
     gdn_promote_x,
-    precompile as precompile_conv_lean,
     promote_x,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_conv_lean import (
+    precompile as precompile_conv_lean,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default.ops.ssm import (  # noqa: E501
     gdn_cached_replay_cute__verify as cr,
 )
-from tensorrt_llm._torch.modules.fla.replay_promotion import (
-    promote_conv_and_advance_replay_triton,
-)
+from tensorrt_llm._torch.modules.fla.replay_promotion import promote_conv_and_advance_replay_triton
 
 _GPU = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != archs.SM_103,
-    reason=f"Track T4 GPU tests require SM103 (GB300)",
+    reason="Track T4 GPU tests require SM103 (GB300)",
 )
 
 K = 128
@@ -49,7 +49,9 @@ _GEOMS = (
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("tpc,expected", [(1, True), (2, True), (4, True), (8, True), (12, False), (24, True)])
+@pytest.mark.parametrize(
+    "tpc,expected", [(1, True), (2, True), (4, True), (8, True), (12, False), (24, True)]
+)
 def test_norm_tpc_ok_cluster_and_whole_head(tpc, expected):
     assert cr.norm_tpc_ok(1, 4, True, {"tpc": tpc, "warps": min(tpc, 4)}) is expected
     assert cr.norm_tpc_ok(1, 3, True, {"tpc": tpc, "warps": min(tpc, 4)}) is False
@@ -104,7 +106,10 @@ def test_conv_lean_v4_and_promote_x_bitwise_vs_stock(geom, n, graph):
     gen = torch.Generator(device="cuda").manual_seed(4000 + c + n * 13 + int(graph))
 
     page0 = torch.randn(slots_n, layers, c, 3, generator=gen, device="cuda").to(torch.bfloat16)
-    ws = [torch.randn(c, 4, generator=gen, device="cuda").to(torch.bfloat16) * 0.25 for _ in range(layers)]
+    ws = [
+        torch.randn(c, 4, generator=gen, device="cuda").to(torch.bfloat16) * 0.25
+        for _ in range(layers)
+    ]
     slots = _make_slots(n, slots_n, pad_last=False)
     rows = torch.arange(n, dtype=torch.int32, device="cuda").flip(0)
     replay = torch.tensor([5, 19, 2, 41][:n], dtype=torch.int32, device="cuda")
@@ -126,9 +131,7 @@ def test_conv_lean_v4_and_promote_x_bitwise_vs_stock(geom, n, graph):
         outs = []
         for i in range(layers):
             outs.append(
-                conv_lean(
-                    proj[:, :c], ws[i], lp[:, i], slots, rows, xsave[i], T, pad_slot_id=PAD
-                )
+                conv_lean(proj[:, :c], ws[i], lp[:, i], slots, rows, xsave[i], T, pad_slot_id=PAD)
             )
         promote_x(
             lp.permute(1, 0, 2, 3),
@@ -202,7 +205,9 @@ def test_conv_lean_v4_and_promote_x_bitwise_vs_stock(geom, n, graph):
     for step in range(8):
         proj.copy_(torch.randn(n * T, stride, generator=gen, device="cuda").to(torch.bfloat16))
         acc.copy_(
-            torch.tensor([((g_i + step) % T) + 1 for g_i in range(n)], dtype=torch.int32, device="cuda")
+            torch.tensor(
+                [((g_i + step) % T) + 1 for g_i in range(n)], dtype=torch.int32, device="cuda"
+            )
         )
         if graph:
             lg.replay()
@@ -263,13 +268,37 @@ def test_conv_lean_v4_and_promote_x_pad_slot(geom, n):
         torch.cuda.synchronize()
         for b in range(n - 1):
             assert torch.equal(out[b * T : (b + 1) * T], stock2[b * T : (b + 1) * T])
-        assert torch.equal(xsave[i, n - 1], torch.full((T, c), 3.0, dtype=torch.bfloat16, device="cuda"))
+        assert torch.equal(
+            xsave[i, n - 1], torch.full((T, c), 3.0, dtype=torch.bfloat16, device="cuda")
+        )
 
     ref_pool, ref_pnat, ref_cbi = gdn_promote_x.reference(
-        page.permute(1, 0, 2, 3), xsave, rows, slots, acc, dummy, meta[:, 0], meta[:, 1], replay, T, HIST, PAD
+        page.permute(1, 0, 2, 3),
+        xsave,
+        rows,
+        slots,
+        acc,
+        dummy,
+        meta[:, 0],
+        meta[:, 1],
+        replay,
+        T,
+        HIST,
+        PAD,
     )
     promote_x(
-        page.permute(1, 0, 2, 3), xsave, rows, slots, acc, dummy, meta[:, 0], meta[:, 1], T, HIST, replay_slots=replay, pad_slot_id=PAD
+        page.permute(1, 0, 2, 3),
+        xsave,
+        rows,
+        slots,
+        acc,
+        dummy,
+        meta[:, 0],
+        meta[:, 1],
+        T,
+        HIST,
+        replay_slots=replay,
+        pad_slot_id=PAD,
     )
     torch.cuda.synchronize()
     assert torch.equal(page.permute(1, 0, 2, 3), ref_pool)
@@ -308,9 +337,13 @@ def test_cached_replay_norm_update_lowbatch_bitwise(geom, n, cfg, wrap_p):
     gnorm = (torch.rand(V, generator=gen, device="cuda") + 0.5).to(torch.bfloat16)
 
     ssm0 = torch.randn(slots_n, HV, V, K, generator=gen, device="cuda").to(torch.bfloat16) * 0.2
-    ou0 = torch.randn(slots_n, 2, HIST, HV, V, generator=gen, device="cuda").to(torch.bfloat16) * 0.2
+    ou0 = (
+        torch.randn(slots_n, 2, HIST, HV, V, generator=gen, device="cuda").to(torch.bfloat16) * 0.2
+    )
     ok0 = torch.randn(slots_n, 2, HIST, H, K, generator=gen, device="cuda").to(torch.bfloat16) * 0.2
-    og0 = torch.cumsum((-torch.rand(slots_n, 2, HV, HIST, generator=gen, device="cuda") * 0.3).float(), dim=-1)
+    og0 = torch.cumsum(
+        (-torch.rand(slots_n, 2, HV, HIST, generator=gen, device="cuda") * 0.3).float(), dim=-1
+    )
     pnat = torch.full((slots_n,), wrap_p, dtype=torch.int32, device="cuda")
     cbi = torch.randint(0, 2, (slots_n,), generator=gen, device="cuda", dtype=torch.int32)
     sidx = _make_slots(n, slots_n, pad_last=(n >= 3))
@@ -377,16 +410,42 @@ def test_chained_multistep_graph_parity_all_accept_lengths(geom, n):
     precompile_conv_lean(c, T, HIST, stride, torch.device("cuda"))
     gen = torch.Generator(device="cuda").manual_seed(7000 + c + n)
 
-    conv_p0 = torch.randn(slots_n, layers, c, 3, generator=gen, device="cuda").to(torch.bfloat16) * 0.3
-    ssm_p0 = torch.randn(slots_n, layers, HV, V, K, generator=gen, device="cuda").to(torch.bfloat16) * 0.1
-    ou0 = [torch.randn(slots_n, 2, HIST, HV, V, generator=gen, device="cuda").to(torch.bfloat16) * 0.1 for _ in range(layers)]
-    ok0 = [torch.randn(slots_n, 2, HIST, H, K, generator=gen, device="cuda").to(torch.bfloat16) * 0.1 for _ in range(layers)]
-    og0 = [torch.cumsum((-torch.rand(slots_n, 2, HV, HIST, generator=gen, device="cuda") * 0.2).float(), dim=-1) for _ in range(layers)]
+    conv_p0 = (
+        torch.randn(slots_n, layers, c, 3, generator=gen, device="cuda").to(torch.bfloat16) * 0.3
+    )
+    ssm_p0 = (
+        torch.randn(slots_n, layers, HV, V, K, generator=gen, device="cuda").to(torch.bfloat16)
+        * 0.1
+    )
+    ou0 = [
+        torch.randn(slots_n, 2, HIST, HV, V, generator=gen, device="cuda").to(torch.bfloat16) * 0.1
+        for _ in range(layers)
+    ]
+    ok0 = [
+        torch.randn(slots_n, 2, HIST, H, K, generator=gen, device="cuda").to(torch.bfloat16) * 0.1
+        for _ in range(layers)
+    ]
+    og0 = [
+        torch.cumsum(
+            (-torch.rand(slots_n, 2, HV, HIST, generator=gen, device="cuda") * 0.2).float(), dim=-1
+        )
+        for _ in range(layers)
+    ]
 
-    conv_ws = [torch.randn(c, 4, generator=gen, device="cuda").to(torch.bfloat16) * 0.2 for _ in range(layers)]
-    a_logs = [(torch.randn(HV, generator=gen, device="cuda") * 0.3 - 1.0).float() for _ in range(layers)]
-    dt_biases = [(torch.randn(HV, generator=gen, device="cuda") * 0.3).float() for _ in range(layers)]
-    gnorms = [(torch.rand(V, generator=gen, device="cuda") + 0.5).to(torch.bfloat16) for _ in range(layers)]
+    conv_ws = [
+        torch.randn(c, 4, generator=gen, device="cuda").to(torch.bfloat16) * 0.2
+        for _ in range(layers)
+    ]
+    a_logs = [
+        (torch.randn(HV, generator=gen, device="cuda") * 0.3 - 1.0).float() for _ in range(layers)
+    ]
+    dt_biases = [
+        (torch.randn(HV, generator=gen, device="cuda") * 0.3).float() for _ in range(layers)
+    ]
+    gnorms = [
+        (torch.rand(V, generator=gen, device="cuda") + 0.5).to(torch.bfloat16)
+        for _ in range(layers)
+    ]
 
     slots = _make_slots(n, slots_n, pad_last=False)
     rows = torch.arange(n, dtype=torch.int32, device="cuda")
@@ -497,7 +556,14 @@ def test_chained_multistep_graph_parity_all_accept_lengths(geom, n):
             a = projs[i][:, c + HV * V : c + HV * V + HV]
             b = projs[i][:, c + HV * V + HV : c + HV * V + 2 * HV]
             mq_o = conv_lean(
-                mq, conv_ws[i], st_b["conv"][:, i], slots, rows, st_b["xsave"][i], T, pad_slot_id=PAD
+                mq,
+                conv_ws[i],
+                st_b["conv"][:, i],
+                slots,
+                rows,
+                st_b["xsave"][i],
+                T,
+                pad_slot_id=PAD,
             )
             qv, kv, vv = torch.split(mq_o, [H * K, H * K, HV * V], 1)
             yo = cr.cached_replay_norm_update(
@@ -565,18 +631,28 @@ def test_chained_multistep_graph_parity_all_accept_lengths(geom, n):
 
     for step in range(8):
         for p_t in projs:
-            p_t.copy_(torch.randn(n * T, stride, generator=gen, device="cuda").to(torch.bfloat16) * 0.4)
+            p_t.copy_(
+                torch.randn(n * T, stride, generator=gen, device="cuda").to(torch.bfloat16) * 0.4
+            )
         acc.copy_(
-            torch.tensor([((g_i + step) % T) + 1 for g_i in range(n)], dtype=torch.int32, device="cuda")
+            torch.tensor(
+                [((g_i + step) % T) + 1 for g_i in range(n)], dtype=torch.int32, device="cuda"
+            )
         )
         ga.replay()
         gb.replay()
         torch.cuda.synchronize()
         for i in range(layers):
             assert torch.equal(ob[i], oa[i]), f"step {step} layer {i} output mismatch"
-            assert torch.equal(st_b["ou"][i], st_a["ou"][i]), f"step {step} layer {i} old_u mismatch"
-            assert torch.equal(st_b["ok"][i], st_a["ok"][i]), f"step {step} layer {i} old_k mismatch"
-            assert torch.equal(st_b["og"][i], st_a["og"][i]), f"step {step} layer {i} old_G mismatch"
+            assert torch.equal(st_b["ou"][i], st_a["ou"][i]), (
+                f"step {step} layer {i} old_u mismatch"
+            )
+            assert torch.equal(st_b["ok"][i], st_a["ok"][i]), (
+                f"step {step} layer {i} old_k mismatch"
+            )
+            assert torch.equal(st_b["og"][i], st_a["og"][i]), (
+                f"step {step} layer {i} old_G mismatch"
+            )
         assert torch.equal(st_b["conv"], st_a["conv"]), f"step {step} conv_state mismatch"
         assert torch.equal(st_b["ssm"], st_a["ssm"]), f"step {step} ssm_state mismatch"
         assert torch.equal(st_b["meta"], st_a["meta"]), f"step {step} meta mismatch"

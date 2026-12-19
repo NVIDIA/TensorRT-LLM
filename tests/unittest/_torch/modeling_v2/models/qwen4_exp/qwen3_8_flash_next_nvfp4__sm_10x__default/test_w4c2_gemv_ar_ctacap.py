@@ -39,21 +39,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl import (
-    bf16_gemv_pdl,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc import (
-    qwen4_exp_hc_lowm_v8 as hc_v8,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
-    bf16_gemv_lamport_ar as t5,
-)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl import bf16_gemv_pdl
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc import qwen4_exp_hc_lowm_v8 as hc_v8
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import bf16_gemv_lamport_ar as t5
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
     nvls_multimem_gemv_finar as nvls,
 )
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
-    tep_finalize_allreduce as finar,
-)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import tep_finalize_allreduce as finar
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_decode_rows_gated_norm import (
     gdn_decode_rows_gated_norm,
 )
@@ -161,8 +153,10 @@ def test_extended_ctacap_cols_deadlock_and_arena_invariants():
 def test_pdl_and_alias_free_invariants_preserved():
     for cls in (t5._GemvLamportArKernel, nvls._NvlsGemvArKernel):
         src = inspect.getsource(cls.kernel)
-        assert src.index("_prefetch_weights(") < src.index("griddepcontrol_wait()") < src.index(
-            "_gemv_and_warp_reduce("
+        assert (
+            src.index("_prefetch_weights(")
+            < src.index("griddepcontrol_wait()")
+            < src.index("_gemv_and_warp_reduce(")
         )
     assert "fence.proxy.alias" not in inspect.getsource(nvls._gemv_mcst_epilogue)
 
@@ -241,9 +235,12 @@ def _tep4_w4c2_worker(rank: int, port: int) -> None:
         arena_base, nvls_base, _, _ = nvls.build_bundle(
             rank=rank, k=k, world=world, use_pdl=True, with_shared=True
         )
-        assert (p2p_base.cols_per_cta, p2p_base.cols_per_group, p2p_base.smem_cols, p2p_base.min_blocks) == (
-            20, 4, 2, 2
-        )
+        assert (
+            p2p_base.cols_per_cta,
+            p2p_base.cols_per_group,
+            p2p_base.smem_cols,
+            p2p_base.min_blocks,
+        ) == (20, 4, 2, 2)
         assert nvls_base.cols_per_cta == 20 and nvls_base.m1_cols_per_cta == 24
 
         # 2. Verify FAST=1 builds W4-C2 fast geometry on both P2P & NVLS
@@ -252,18 +249,31 @@ def _tep4_w4c2_worker(rank: int, port: int) -> None:
         arena_fast, nvls_fast, _, _ = nvls.build_bundle(
             rank=rank, k=k, world=world, use_pdl=True, with_shared=True
         )
-        assert (p2p_fast.cols_per_cta, p2p_fast.cols_per_group, p2p_fast.smem_cols, p2p_fast.early, p2p_fast.m1_early, p2p_fast.min_blocks) == (
-            20, 5, 0, False, True, 1
-        )
-        assert (nvls_fast.cols_per_cta, nvls_fast.cols_per_group, nvls_fast.smem_cols, nvls_fast.early, nvls_fast.m1_early, nvls_fast.min_blocks, nvls_fast.m1_cols_per_cta) == (
-            20, 5, 0, False, True, 1, 0
-        )
+        assert (
+            p2p_fast.cols_per_cta,
+            p2p_fast.cols_per_group,
+            p2p_fast.smem_cols,
+            p2p_fast.early,
+            p2p_fast.m1_early,
+            p2p_fast.min_blocks,
+        ) == (20, 5, 0, False, True, 1)
+        assert (
+            nvls_fast.cols_per_cta,
+            nvls_fast.cols_per_group,
+            nvls_fast.smem_cols,
+            nvls_fast.early,
+            nvls_fast.m1_early,
+            nvls_fast.min_blocks,
+            nvls_fast.m1_cols_per_cta,
+        ) == (20, 5, 0, False, True, 1, 0)
 
         # 3. Eager bitwise parity across M=1..4, -0.0 lanes, exact cancel, mixed-M
         for label, op_cand in (("P2P_FAST", p2p_fast), ("NVLS_FAST", nvls_fast)):
             for m in range(1, t5.MAX_ROWS + 1):
                 x = (torch.randn((m, k), generator=gen, device=dev) * 0.25).to(torch.bfloat16)
-                w = (torch.randn((t5.HIDDEN, k), generator=gen, device=dev) * 0.25).to(torch.bfloat16)
+                w = (torch.randn((t5.HIDDEN, k), generator=gen, device=dev) * 0.25).to(
+                    torch.bfloat16
+                )
                 x[:, ::29] = -0.0
                 w[::31, ::37] = -0.0
                 w_t = w.t()
@@ -279,7 +289,9 @@ def _tep4_w4c2_worker(rank: int, port: int) -> None:
             for m in (1, 4):
                 w_ones = torch.ones((t5.HIDDEN, k), dtype=torch.bfloat16, device=dev).t()
                 x_nz = torch.full((m, k), -0.0, dtype=torch.bfloat16, device=dev)
-                _assert_bitwise(f"{label} negz M={m}", op_cand(x_nz, w_ones), p2p_base(x_nz, w_ones))
+                _assert_bitwise(
+                    f"{label} negz M={m}", op_cand(x_nz, w_ones), p2p_base(x_nz, w_ones)
+                )
                 g_sh = torch.Generator(device=dev).manual_seed(777 + m)
                 xb = torch.randn((m, k), generator=g_sh, device=dev).to(torch.bfloat16)
                 wb = torch.randn((t5.HIDDEN, k), generator=g_sh, device=dev).to(torch.bfloat16).t()
@@ -289,15 +301,27 @@ def _tep4_w4c2_worker(rank: int, port: int) -> None:
             # Mixed-M sequence hitting both M=1 (early=True) and M=2..4 (early=False) on same counters
             for m in (4, 1, 1, 1, 4, 2, 3, 1, 4, 1, 4):
                 x = (torch.randn((m, k), generator=gen, device=dev) * 0.25).to(torch.bfloat16)
-                w_t = (torch.randn((t5.HIDDEN, k), generator=gen, device=dev) * 0.25).to(torch.bfloat16).t()
+                w_t = (
+                    (torch.randn((t5.HIDDEN, k), generator=gen, device=dev) * 0.25)
+                    .to(torch.bfloat16)
+                    .t()
+                )
                 _assert_bitwise(f"{label} mixed M={m}", op_cand(x, w_t), p2p_base(x, w_t))
 
         # 4. 1,000x CUDA-graph ABA stress across non-mod-3 seams (1, 2, 4, 5) with rotating skew
         stream = torch.cuda.Stream(device=dev)
         for n_seam in (1, 2, 4, 5):
             m = 4 if n_seam % 2 == 0 else 1
-            xs = [(torch.randn((m, k), generator=gen, device=dev) * 0.1).to(torch.bfloat16) for _ in range(n_seam)]
-            ws = [(torch.randn((t5.HIDDEN, k), generator=gen, device=dev) * 0.1).to(torch.bfloat16).t() for _ in range(n_seam)]
+            xs = [
+                (torch.randn((m, k), generator=gen, device=dev) * 0.1).to(torch.bfloat16)
+                for _ in range(n_seam)
+            ]
+            ws = [
+                (torch.randn((t5.HIDDEN, k), generator=gen, device=dev) * 0.1)
+                .to(torch.bfloat16)
+                .t()
+                for _ in range(n_seam)
+            ]
             refs = [p2p_base(xs[i], ws[i]) for i in range(n_seam)]
             torch.cuda.synchronize(dev)
             dist.barrier()
@@ -326,20 +350,32 @@ def _tep4_w4c2_worker(rank: int, port: int) -> None:
         for rows in (4, 1):
             slots = torch.arange(rows, dtype=torch.int32, device=dev)
             proj = (torch.randn((rows, 4120), generator=gen, device=dev) * 0.1).to(torch.bfloat16)
-            pool = (torch.randn((rows + 1, 12, 128, 128), generator=gen, device=dev) * 0.05).to(torch.bfloat16)
+            pool = (torch.randn((rows + 1, 12, 128, 128), generator=gen, device=dev) * 0.05).to(
+                torch.bfloat16
+            )
             a_log = torch.full((12,), -3.0, dtype=torch.float32, device=dev)
             dt_bias = torch.full((12,), -1.0, dtype=torch.float32, device=dev)
             gnorm = torch.ones((128,), dtype=torch.bfloat16, device=dev)
             hc_norm = torch.ones((10240,), dtype=torch.bfloat16, device=dev)
             gscale = torch.tensor([1.0], dtype=torch.float32, device=dev)
-            w_out = (torch.randn((t5.HIDDEN, k), generator=gen, device=dev) * 0.01).to(torch.bfloat16).t()
-            w_first = (torch.randn((324, 10240), generator=gen, device=dev) * 0.01).to(torch.bfloat16).t()
-            w_up = (torch.randn((10240, 320), generator=gen, device=dev) * 0.05).to(torch.bfloat16).t()
+            w_out = (
+                (torch.randn((t5.HIDDEN, k), generator=gen, device=dev) * 0.01)
+                .to(torch.bfloat16)
+                .t()
+            )
+            w_first = (
+                (torch.randn((324, 10240), generator=gen, device=dev) * 0.01).to(torch.bfloat16).t()
+            )
+            w_up = (
+                (torch.randn((10240, 320), generator=gen, device=dev) * 0.05).to(torch.bfloat16).t()
+            )
             hc0 = (torch.randn((rows, 10240), generator=gen, device=dev) * 0.1).to(torch.bfloat16)
             inj0 = (torch.randn((rows, 4), generator=gen, device=dev) * 0.1).to(torch.bfloat16)
 
             # Warm eager compilation outside capture
-            o0 = gdn_decode_rows_gated_norm(proj, pool.clone(), slots, a_log, dt_bias, gnorm, 1e-6, 4, 128)
+            o0 = gdn_decode_rows_gated_norm(
+                proj, pool.clone(), slots, a_log, dt_bias, gnorm, 1e-6, 4, 128
+            )
             bo0 = p2p_base(o0, w_out)
             h1, l1, i1, r1 = hc_v8.first_rows_v8(hc0, bo0, inj0, hc_norm, w_first, 4, 324, 1e-6)
             hc_v8.mix_rows_v8(l1, r1, w_up, h1, hc_norm, 4, gscale)
@@ -354,9 +390,13 @@ def _tep4_w4c2_worker(rank: int, port: int) -> None:
                     hc_c, inj_c = hc0, inj0
                     last_bo = None
                     for _ in range(n_layers):
-                        o = gdn_decode_rows_gated_norm(proj, pool_c, slots, a_log, dt_bias, gnorm, 1e-6, 4, 128)
+                        o = gdn_decode_rows_gated_norm(
+                            proj, pool_c, slots, a_log, dt_bias, gnorm, 1e-6, 4, 128
+                        )
                         last_bo = op_cand(o, w_out)
-                        hc_c, lw, inj_c, rs = hc_v8.first_rows_v8(hc_c, last_bo, inj_c, hc_norm, w_first, 4, 324, 1e-6)
+                        hc_c, lw, inj_c, rs = hc_v8.first_rows_v8(
+                            hc_c, last_bo, inj_c, hc_norm, w_first, 4, 324, 1e-6
+                        )
                         last_mx, _, _ = hc_v8.mix_rows_v8(lw, rs, w_up, hc_c, hc_norm, 4, gscale)
                 torch.cuda.current_stream(dev).wait_stream(stream)
                 for _ in range(200):
@@ -393,16 +433,34 @@ def test_m8_max_rows_env_and_epilogue_geometry(monkeypatch):
 
     for k, world in ((768, 8), (1536, 4)):
         k_c20_m8 = t5._GemvLamportArKernel(
-            rank=0, world=world, rows=8, k=k, cols_per_cta=20, cols_per_group=5,
-            smem_cols=0, use_pdl=True, early=False, min_blocks=1, max_rows=8,
+            rank=0,
+            world=world,
+            rows=8,
+            k=k,
+            cols_per_cta=20,
+            cols_per_group=5,
+            smem_cols=0,
+            use_pdl=True,
+            early=False,
+            min_blocks=1,
+            max_rows=8,
         )
         assert k_c20_m8.n_scatter == 40
         assert k_c20_m8.epilogue_threads == 64
         assert k_c20_m8.peer_stride_bytes == 384
 
         k_c32_m8 = t5._GemvLamportArKernel(
-            rank=0, world=world, rows=8, k=k, cols_per_cta=32, cols_per_group=2,
-            smem_cols=0, use_pdl=True, early=False, min_blocks=1, max_rows=8,
+            rank=0,
+            world=world,
+            rows=8,
+            k=k,
+            cols_per_cta=32,
+            cols_per_group=2,
+            smem_cols=0,
+            use_pdl=True,
+            early=False,
+            min_blocks=1,
+            max_rows=8,
         )
         assert k_c32_m8.n_scatter == 32
         assert k_c32_m8.epilogue_threads == 32
@@ -488,7 +546,14 @@ def test_tc_mode_resolution_and_geometry(monkeypatch):
     assert t5.resolve_gemv_ar_tc_mode() == "all"
     for k, world, sk in ((768, 8, 4), (1536, 4, 8)):
         kn = t5._GemvTcLamportArKernel(
-            rank=0, world=world, rows=8, k=k, split_k=sk, preload_chunks=2, use_pdl=True, early=False
+            rank=0,
+            world=world,
+            rows=8,
+            k=k,
+            split_k=sk,
+            preload_chunks=2,
+            use_pdl=True,
+            early=False,
         )
         assert kn.grid_ctas == 80
         assert kn.peer_stride_bytes == 512
@@ -519,7 +584,10 @@ def _tep4_tc_m8_worker(rank: int, port: int):
                 got_all = [torch.empty_like(got) for _ in range(4)]
                 dist.all_gather(got_all, got)
                 for p_rk in range(1, 4):
-                    assert int((got_all[p_rk].view(torch.int16) != got_all[0].view(torch.int16)).sum()) == 0
+                    assert (
+                        int((got_all[p_rk].view(torch.int16) != got_all[0].view(torch.int16)).sum())
+                        == 0
+                    )
                 part = t5._bf16_gemv_pdl_chunked(x, w_t)
                 g_p = [torch.empty_like(part) for _ in range(4)]
                 dist.all_gather(g_p, part)
@@ -527,7 +595,9 @@ def _tep4_tc_m8_worker(rank: int, port: int):
                 if op.uses_tc(m):
                     max_abs = float((got.float() - want.float()).abs().max().item())
                     scale = float(want.float().abs().max().item()) + 1e-6
-                    assert max_abs <= max(0.5, 0.02 * scale), f"mode={mode} M={m} max_abs={max_abs} scale={scale}"
+                    assert max_abs <= max(0.5, 0.02 * scale), (
+                        f"mode={mode} M={m} max_abs={max_abs} scale={scale}"
+                    )
                 else:
                     assert int((got.view(torch.int16) != want.view(torch.int16)).sum()) == 0
 
@@ -548,12 +618,15 @@ def _tep4_tc_m8_worker(rank: int, port: int):
             for _ in range(125):
                 with torch.cuda.stream(stream):
                     g.replay()
-            _wait_stream(f"w5 tc m8 ABA tc={tc_mode} x1000", stream=stream)
+            _wait_stream(f"w5 tc m8 ABA tc={mode} x1000", stream=stream)
             for idx, got in enumerate(outs):
                 got_all = [torch.empty_like(got) for _ in range(4)]
                 dist.all_gather(got_all, got)
                 for p_rk in range(1, 4):
-                    assert int((got_all[p_rk].view(torch.int16) != got_all[0].view(torch.int16)).sum()) == 0
+                    assert (
+                        int((got_all[p_rk].view(torch.int16) != got_all[0].view(torch.int16)).sum())
+                        == 0
+                    )
                 assert bool(torch.isfinite(got).all())
         dist.barrier()
     finally:
@@ -563,5 +636,3 @@ def _tep4_tc_m8_worker(rank: int, port: int):
 @_GPUS_4_P2P
 def test_tep4_tc_m8_parity_and_1000x_mixed_aba():
     _spawn_with_timeout(_tep4_tc_m8_worker, args=(_free_port(),))
-
-

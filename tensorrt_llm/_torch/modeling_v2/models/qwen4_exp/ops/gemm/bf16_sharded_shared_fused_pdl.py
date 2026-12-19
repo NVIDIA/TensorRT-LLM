@@ -75,6 +75,7 @@ _SmemAllocator = getattr(
     getattr(cutlass, "memory", None), "SmemAllocator", cutlass.utils.SmemAllocator
 )
 
+
 def make_shared_scratch(device: torch.device | int) -> tuple[torch.Tensor, torch.Tensor]:
     """Allocate a dedicated tiny scratch pair `(act_buf [16, 160] bf16, gate_buf [16, 1] bf16)`
     owned by the caller (zero module-level GPU tensor caches)."""
@@ -102,7 +103,9 @@ def sharded_shared_gu_tiling(m: int, inter_q: int) -> tuple[int, int]:
     - `maxreg = 64` for `M <= 8` (1 B-pass); `80` for `M = 9..16` (2 B-passes reusing W regs).
     """
     if inter_q not in SHARDED_SHARED_INTER_QS:
-        raise ValueError(f"Unsupported inter_q={inter_q}; expected one of {SHARDED_SHARED_INTER_QS}")
+        raise ValueError(
+            f"Unsupported inter_q={inter_q}; expected one of {SHARDED_SHARED_INTER_QS}"
+        )
     if not 1 <= m <= SHARDED_SHARED_MAX_ROWS:
         raise ValueError(f"Unsupported M={m}; expected 1..{SHARDED_SHARED_MAX_ROWS}")
     return (20, 64) if m <= 8 else (20, 80)
@@ -164,8 +167,7 @@ def _ld_w_v8(addr: Int64, *, loc=None, ip=None):
     st = _ptx_asm(
         _ptx_struct(8, T.i32()),
         [_ptx_v(addr, loc, ip)],
-        "ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32 "
-        "{$0,$1,$2,$3,$4,$5,$6,$7}, [$8];",
+        "ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32 {$0,$1,$2,$3,$4,$5,$6,$7}, [$8];",
         "=r,=r,=r,=r,=r,=r,=r,=r,l",
         loc,
         ip,
@@ -535,16 +537,32 @@ class _GateUpV8ZeroClusterKernel:
             gl = wg_reg[ci]
             ul = wu_reg[ci]
             x0, x1, x2, x3, x4, x5, x6, x7 = _ld_ca_v8(px0 + Int64(ci * 128))
-            c0, c1, c2, c3 = _mma_m16n8k16_bf16_f32(gl[0], ul[0], gl[1], ul[1], x0, x1, c0, c1, c2, c3)
-            c0, c1, c2, c3 = _mma_m16n8k16_bf16_f32(gl[2], ul[2], gl[3], ul[3], x2, x3, c0, c1, c2, c3)
-            c0, c1, c2, c3 = _mma_m16n8k16_bf16_f32(gl[4], ul[4], gl[5], ul[5], x4, x5, c0, c1, c2, c3)
-            c0, c1, c2, c3 = _mma_m16n8k16_bf16_f32(gl[6], ul[6], gl[7], ul[7], x6, x7, c0, c1, c2, c3)
+            c0, c1, c2, c3 = _mma_m16n8k16_bf16_f32(
+                gl[0], ul[0], gl[1], ul[1], x0, x1, c0, c1, c2, c3
+            )
+            c0, c1, c2, c3 = _mma_m16n8k16_bf16_f32(
+                gl[2], ul[2], gl[3], ul[3], x2, x3, c0, c1, c2, c3
+            )
+            c0, c1, c2, c3 = _mma_m16n8k16_bf16_f32(
+                gl[4], ul[4], gl[5], ul[5], x4, x5, c0, c1, c2, c3
+            )
+            c0, c1, c2, c3 = _mma_m16n8k16_bf16_f32(
+                gl[6], ul[6], gl[7], ul[7], x6, x7, c0, c1, c2, c3
+            )
             if const_expr(has_hi):
                 y0, y1, y2, y3, y4, y5, y6, y7 = _ld_ca_v8(px1 + Int64(ci * 128))
-                e0, e1, e2, e3 = _mma_m16n8k16_bf16_f32(gl[0], ul[0], gl[1], ul[1], y0, y1, e0, e1, e2, e3)
-                e0, e1, e2, e3 = _mma_m16n8k16_bf16_f32(gl[2], ul[2], gl[3], ul[3], y2, y3, e0, e1, e2, e3)
-                e0, e1, e2, e3 = _mma_m16n8k16_bf16_f32(gl[4], ul[4], gl[5], ul[5], y4, y5, e0, e1, e2, e3)
-                e0, e1, e2, e3 = _mma_m16n8k16_bf16_f32(gl[6], ul[6], gl[7], ul[7], y6, y7, e0, e1, e2, e3)
+                e0, e1, e2, e3 = _mma_m16n8k16_bf16_f32(
+                    gl[0], ul[0], gl[1], ul[1], y0, y1, e0, e1, e2, e3
+                )
+                e0, e1, e2, e3 = _mma_m16n8k16_bf16_f32(
+                    gl[2], ul[2], gl[3], ul[3], y2, y3, e0, e1, e2, e3
+                )
+                e0, e1, e2, e3 = _mma_m16n8k16_bf16_f32(
+                    gl[4], ul[4], gl[5], ul[5], y4, y5, e0, e1, e2, e3
+                )
+                e0, e1, e2, e3 = _mma_m16n8k16_bf16_f32(
+                    gl[6], ul[6], gl[7], ul[7], y6, y7, e0, e1, e2, e3
+                )
 
         w_slot = (warp * Int32(32) + lane) * Int32(16)
         _sts_v4_f32(sbase + w_slot, c0, c1, c2, c3)
@@ -603,7 +621,9 @@ class _GateUpV8ZeroClusterKernel:
             if warp == Int32(0):
                 s0, s1, s2, s3 = _lds_v4_f32(sbase + lane * Int32(16))
                 for w in cutlass.range_constexpr(nw - 1):
-                    u0, u1, u2, u3 = _lds_v4_f32(sbase + Int32((w + 1) * 32 * 16) + lane * Int32(16))
+                    u0, u1, u2, u3 = _lds_v4_f32(
+                        sbase + Int32((w + 1) * 32 * 16) + lane * Int32(16)
+                    )
                     s0 = s0 + u0
                     s1 = s1 + u1
                     s2 = s2 + u2
@@ -807,26 +827,56 @@ class _DownV8TransposedMmaFp32Kernel:
                 wh = wh_list[t]
                 tl = tl_list[t]
                 th = th_list[t]
-                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl[0], wh[0], wl[1], wh[1], a0, a1, d0, d1, d2, d3)
-                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl[2], wh[2], wl[3], wh[3], a2, a3, d0, d1, d2, d3)
-                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl[4], wh[4], wl[5], wh[5], a4, a5, d0, d1, d2, d3)
-                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl[6], wh[6], wl[7], wh[7], a6, a7, d0, d1, d2, d3)
-                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(tl[0], th[0], tl[1], th[1], at0, at1, d0, d1, d2, d3)
+                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                    wl[0], wh[0], wl[1], wh[1], a0, a1, d0, d1, d2, d3
+                )
+                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                    wl[2], wh[2], wl[3], wh[3], a2, a3, d0, d1, d2, d3
+                )
+                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                    wl[4], wh[4], wl[5], wh[5], a4, a5, d0, d1, d2, d3
+                )
+                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                    wl[6], wh[6], wl[7], wh[7], a6, a7, d0, d1, d2, d3
+                )
+                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                    tl[0], th[0], tl[1], th[1], at0, at1, d0, d1, d2, d3
+                )
             else:
                 wl0, wl1 = wl_list[t]
                 wh0, wh1 = wh_list[t]
                 tl = tl_list[t]
                 th = th_list[t]
-                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl0[0], wh0[0], wl0[1], wh0[1], a0, a1, d0, d1, d2, d3)
-                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl0[2], wh0[2], wl0[3], wh0[3], a2, a3, d0, d1, d2, d3)
-                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl0[4], wh0[4], wl0[5], wh0[5], a4, a5, d0, d1, d2, d3)
-                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl0[6], wh0[6], wl0[7], wh0[7], a6, a7, d0, d1, d2, d3)
-                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl1[0], wh1[0], wl1[1], wh1[1], b0_, b1_, d0, d1, d2, d3)
-                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl1[2], wh1[2], wl1[3], wh1[3], b2_, b3_, d0, d1, d2, d3)
-                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl1[4], wh1[4], wl1[5], wh1[5], b4_, b5_, d0, d1, d2, d3)
-                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl1[6], wh1[6], wl1[7], wh1[7], b6_, b7_, d0, d1, d2, d3)
-                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(tl[0], th[0], tl[1], th[1], at0, at1, d0, d1, d2, d3)
-                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(tl[2], th[2], tl[3], th[3], at2, at3, d0, d1, d2, d3)
+                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                    wl0[0], wh0[0], wl0[1], wh0[1], a0, a1, d0, d1, d2, d3
+                )
+                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                    wl0[2], wh0[2], wl0[3], wh0[3], a2, a3, d0, d1, d2, d3
+                )
+                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                    wl0[4], wh0[4], wl0[5], wh0[5], a4, a5, d0, d1, d2, d3
+                )
+                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                    wl0[6], wh0[6], wl0[7], wh0[7], a6, a7, d0, d1, d2, d3
+                )
+                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                    wl1[0], wh1[0], wl1[1], wh1[1], b0_, b1_, d0, d1, d2, d3
+                )
+                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                    wl1[2], wh1[2], wl1[3], wh1[3], b2_, b3_, d0, d1, d2, d3
+                )
+                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                    wl1[4], wh1[4], wl1[5], wh1[5], b4_, b5_, d0, d1, d2, d3
+                )
+                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                    wl1[6], wh1[6], wl1[7], wh1[7], b6_, b7_, d0, d1, d2, d3
+                )
+                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                    tl[0], th[0], tl[1], th[1], at0, at1, d0, d1, d2, d3
+                )
+                d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                    tl[2], th[2], tl[3], th[3], at2, at3, d0, d1, d2, d3
+                )
             if const_expr(apply_gate):
                 d0 = d0 * sig0
                 d2 = d2 * sig0
@@ -873,26 +923,56 @@ class _DownV8TransposedMmaFp32Kernel:
                     wh = wh_list[t]
                     tl = tl_list[t]
                     th = th_list[t]
-                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl[0], wh[0], wl[1], wh[1], a0, a1, d0, d1, d2, d3)
-                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl[2], wh[2], wl[3], wh[3], a2, a3, d0, d1, d2, d3)
-                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl[4], wh[4], wl[5], wh[5], a4, a5, d0, d1, d2, d3)
-                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl[6], wh[6], wl[7], wh[7], a6, a7, d0, d1, d2, d3)
-                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(tl[0], th[0], tl[1], th[1], at0, at1, d0, d1, d2, d3)
+                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                        wl[0], wh[0], wl[1], wh[1], a0, a1, d0, d1, d2, d3
+                    )
+                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                        wl[2], wh[2], wl[3], wh[3], a2, a3, d0, d1, d2, d3
+                    )
+                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                        wl[4], wh[4], wl[5], wh[5], a4, a5, d0, d1, d2, d3
+                    )
+                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                        wl[6], wh[6], wl[7], wh[7], a6, a7, d0, d1, d2, d3
+                    )
+                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                        tl[0], th[0], tl[1], th[1], at0, at1, d0, d1, d2, d3
+                    )
                 else:
                     wl0, wl1 = wl_list[t]
                     wh0, wh1 = wh_list[t]
                     tl = tl_list[t]
                     th = th_list[t]
-                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl0[0], wh0[0], wl0[1], wh0[1], a0, a1, d0, d1, d2, d3)
-                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl0[2], wh0[2], wl0[3], wh0[3], a2, a3, d0, d1, d2, d3)
-                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl0[4], wh0[4], wl0[5], wh0[5], a4, a5, d0, d1, d2, d3)
-                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl0[6], wh0[6], wl0[7], wh0[7], a6, a7, d0, d1, d2, d3)
-                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl1[0], wh1[0], wl1[1], wh1[1], b0_, b1_, d0, d1, d2, d3)
-                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl1[2], wh1[2], wl1[3], wh1[3], b2_, b3_, d0, d1, d2, d3)
-                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl1[4], wh1[4], wl1[5], wh1[5], b4_, b5_, d0, d1, d2, d3)
-                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(wl1[6], wh1[6], wl1[7], wh1[7], b6_, b7_, d0, d1, d2, d3)
-                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(tl[0], th[0], tl[1], th[1], at0, at1, d0, d1, d2, d3)
-                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(tl[2], th[2], tl[3], th[3], at2, at3, d0, d1, d2, d3)
+                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                        wl0[0], wh0[0], wl0[1], wh0[1], a0, a1, d0, d1, d2, d3
+                    )
+                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                        wl0[2], wh0[2], wl0[3], wh0[3], a2, a3, d0, d1, d2, d3
+                    )
+                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                        wl0[4], wh0[4], wl0[5], wh0[5], a4, a5, d0, d1, d2, d3
+                    )
+                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                        wl0[6], wh0[6], wl0[7], wh0[7], a6, a7, d0, d1, d2, d3
+                    )
+                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                        wl1[0], wh1[0], wl1[1], wh1[1], b0_, b1_, d0, d1, d2, d3
+                    )
+                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                        wl1[2], wh1[2], wl1[3], wh1[3], b2_, b3_, d0, d1, d2, d3
+                    )
+                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                        wl1[4], wh1[4], wl1[5], wh1[5], b4_, b5_, d0, d1, d2, d3
+                    )
+                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                        wl1[6], wh1[6], wl1[7], wh1[7], b6_, b7_, d0, d1, d2, d3
+                    )
+                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                        tl[0], th[0], tl[1], th[1], at0, at1, d0, d1, d2, d3
+                    )
+                    d0, d1, d2, d3 = _mma_m16n8k16_bf16_f32(
+                        tl[2], th[2], tl[3], th[3], at2, at3, d0, d1, d2, d3
+                    )
                 if const_expr(apply_gate):
                     d0 = d0 * sig2
                     d2 = d2 * sig2
@@ -972,9 +1052,7 @@ def launch_sharded_shared_fused(
     need_gate = bool(return_gate_logit or apply_gate_sigmoid)
     gate = torch.empty((m, 1), dtype=mat_a.dtype, device=dev) if return_gate_logit else None
     if m > 0:
-        act_scratch, gate_scratch = (
-            make_shared_scratch(dev) if scratch is None else scratch
-        )
+        act_scratch, gate_scratch = make_shared_scratch(dev) if scratch is None else scratch
         gate_ptr = (
             gate.data_ptr()
             if gate is not None
@@ -999,7 +1077,11 @@ def precompile_sharded_shared_fused(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Eagerly compile the W3-B2 sharded shared-expert kernels and return a dedicated caller-owned
     5 KiB scratch buffer pair so CUDA-graph capture never misses the CuTe-DSL JIT cache."""
-    dev = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
+    dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device is None
+        else torch.device(device)
+    )
     pdl_eff = bool(pdl and get_env_enable_pdl())
     need_gate = bool(return_gate_logit or apply_gate_sigmoid)
     for r in rows_list:
@@ -1023,18 +1105,54 @@ class Bf16ShardedSharedFusedPdl(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
 
     CELLS: tuple[Cell, ...] = (
-        Cell("tep8 sharded shared M=4 (b=1), gate_logit, PDL on", dict(m=4, inter_q=80, ret_gate=True, apply_sig=False, pdl=True)),
-        Cell("tep8 sharded shared M=8 (b=2), gate_logit, PDL on", dict(m=8, inter_q=80, ret_gate=True, apply_sig=False, pdl=True)),
-        Cell("tep8 sharded shared M=12 (b=3), gate_logit, PDL on", dict(m=12, inter_q=80, ret_gate=True, apply_sig=False, pdl=True)),
-        Cell("tep8 sharded shared M=16 (b=4), gate_logit, PDL on", dict(m=16, inter_q=80, ret_gate=True, apply_sig=False, pdl=True)),
-        Cell("tep8 sharded shared M=4, apply_sigmoid, PDL on", dict(m=4, inter_q=80, ret_gate=True, apply_sig=True, pdl=True)),
-        Cell("tep8 sharded shared M=4, no-gate, PDL off", dict(m=4, inter_q=80, ret_gate=False, apply_sig=False, pdl=False)),
-        Cell("tep4 sharded shared M=4 (b=1), gate_logit, PDL on", dict(m=4, inter_q=160, ret_gate=True, apply_sig=False, pdl=True)),
-        Cell("tep4 sharded shared M=8 (b=2), gate_logit, PDL on", dict(m=8, inter_q=160, ret_gate=True, apply_sig=False, pdl=True)),
-        Cell("tep4 sharded shared M=12 (b=3), gate_logit, PDL on", dict(m=12, inter_q=160, ret_gate=True, apply_sig=False, pdl=True)),
-        Cell("tep4 sharded shared M=16 (b=4), gate_logit, PDL on", dict(m=16, inter_q=160, ret_gate=True, apply_sig=False, pdl=True)),
-        Cell("tep4 sharded shared M=8, apply_sigmoid, no-ret, PDL on", dict(m=8, inter_q=160, ret_gate=False, apply_sig=True, pdl=True)),
-        Cell("tep4 sharded shared M=1, gate_logit, PDL on", dict(m=1, inter_q=160, ret_gate=True, apply_sig=False, pdl=True)),
+        Cell(
+            "tep8 sharded shared M=4 (b=1), gate_logit, PDL on",
+            dict(m=4, inter_q=80, ret_gate=True, apply_sig=False, pdl=True),
+        ),
+        Cell(
+            "tep8 sharded shared M=8 (b=2), gate_logit, PDL on",
+            dict(m=8, inter_q=80, ret_gate=True, apply_sig=False, pdl=True),
+        ),
+        Cell(
+            "tep8 sharded shared M=12 (b=3), gate_logit, PDL on",
+            dict(m=12, inter_q=80, ret_gate=True, apply_sig=False, pdl=True),
+        ),
+        Cell(
+            "tep8 sharded shared M=16 (b=4), gate_logit, PDL on",
+            dict(m=16, inter_q=80, ret_gate=True, apply_sig=False, pdl=True),
+        ),
+        Cell(
+            "tep8 sharded shared M=4, apply_sigmoid, PDL on",
+            dict(m=4, inter_q=80, ret_gate=True, apply_sig=True, pdl=True),
+        ),
+        Cell(
+            "tep8 sharded shared M=4, no-gate, PDL off",
+            dict(m=4, inter_q=80, ret_gate=False, apply_sig=False, pdl=False),
+        ),
+        Cell(
+            "tep4 sharded shared M=4 (b=1), gate_logit, PDL on",
+            dict(m=4, inter_q=160, ret_gate=True, apply_sig=False, pdl=True),
+        ),
+        Cell(
+            "tep4 sharded shared M=8 (b=2), gate_logit, PDL on",
+            dict(m=8, inter_q=160, ret_gate=True, apply_sig=False, pdl=True),
+        ),
+        Cell(
+            "tep4 sharded shared M=12 (b=3), gate_logit, PDL on",
+            dict(m=12, inter_q=160, ret_gate=True, apply_sig=False, pdl=True),
+        ),
+        Cell(
+            "tep4 sharded shared M=16 (b=4), gate_logit, PDL on",
+            dict(m=16, inter_q=160, ret_gate=True, apply_sig=False, pdl=True),
+        ),
+        Cell(
+            "tep4 sharded shared M=8, apply_sigmoid, no-ret, PDL on",
+            dict(m=8, inter_q=160, ret_gate=False, apply_sig=True, pdl=True),
+        ),
+        Cell(
+            "tep4 sharded shared M=1, gate_logit, PDL on",
+            dict(m=1, inter_q=160, ret_gate=True, apply_sig=False, pdl=True),
+        ),
     )
 
     note = """

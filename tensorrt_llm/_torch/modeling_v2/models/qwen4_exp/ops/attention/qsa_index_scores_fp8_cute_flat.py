@@ -476,9 +476,7 @@ class IdxFp8CuteFlatV2:
                         p32 = _ldg1(
                             pos_base + Int64(cutlass.min(r, rows - 1)) * Int64(pos_elem_bytes)
                         )
-                        v_raw = cutlass.min(
-                            cutlass.max((p32 + 1) // self.cr, Int32(0)), max_blocks
-                        )
+                        v_raw = cutlass.min(cutlass.max((p32 + 1) // self.cr, Int32(0)), max_blocks)
                         v = Int32(cutlass.select_(r < rows, v_raw, Int32(0)))
                         vis.append(v)
                         max_vis = cutlass.max(max_vis, v)
@@ -501,12 +499,8 @@ class IdxFp8CuteFlatV2:
                         okc = oka
                         qc0 = qa0
                         qc2 = qa2
-                    qa_row = (
-                        q_base + (Int64(ra) * Int64(q_stride_row) + Int64(ha * HEAD_DIM)) * 2
-                    )
-                    qb_row = (
-                        q_base + (Int64(rb) * Int64(q_stride_row) + Int64(ha * HEAD_DIM)) * 2
-                    )
+                    qa_row = q_base + (Int64(ra) * Int64(q_stride_row) + Int64(ha * HEAD_DIM)) * 2
+                    qb_row = q_base + (Int64(rb) * Int64(q_stride_row) + Int64(ha * HEAD_DIM)) * 2
                     if const_expr(rpr > 4):
                         qc_row = (
                             q_base + (Int64(rc) * Int64(q_stride_row) + Int64(ha * HEAD_DIM)) * 2
@@ -885,13 +879,15 @@ if __name__ == "__main__":
             req_lens = torch.tensor(lens_list, device=DEV, dtype=torch.int32)
             pos = torch.cat(
                 [
-                    torch.arange(int(l) - rpr_v, int(l), device=DEV, dtype=torch.int64)  # noqa: E741
-                    for l in req_lens
+                    torch.arange(int(seq_len) - rpr_v, int(seq_len), device=DEV, dtype=torch.int64)
+                    for seq_len in req_lens
                 ]
             )
             req_idx = torch.arange(N_REQ, device=DEV, dtype=torch.int32).repeat_interleave(rpr_v)
             iq = torch.randn((ROWS, 4, 128), generator=g, device=DEV, dtype=torch.bfloat16)
-            bt = torch.randint(0, NUM_PAGES, (N_REQ, BT_W), generator=g, device=DEV, dtype=torch.int32)
+            bt = torch.randint(
+                0, NUM_PAGES, (N_REQ, BT_W), generator=g, device=DEV, dtype=torch.int32
+            )
 
             def time_12(fn):
                 fn(0)

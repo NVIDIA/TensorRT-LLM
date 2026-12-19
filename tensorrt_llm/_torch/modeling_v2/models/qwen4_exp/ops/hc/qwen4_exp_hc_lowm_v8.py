@@ -68,9 +68,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode
     _mbar_init_tx,
     _st_async_f32,
 )
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject_norm import (
-    _mapa,
-)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject_norm import _mapa
 
 #: Default-OFF opt-in environment switch for Wave-2 Track W2-A ultra-low-M HC kernels.
 HC_LOWM_V8_ENV = "TRTLLM_QWEN4_EXP_HC_LOWM_V8"
@@ -180,7 +178,11 @@ def _gdc_wait(*, loc=None, ip=None) -> None:
 @dsl_user_op
 def _gdc_wait_token(*, loc=None, ip=None) -> Int32:
     """`griddepcontrol.wait` returning a compiler-opaque 0 token to anchor pure post-wait loads."""
-    return Int32(_asm(T.i32(), [], "griddepcontrol.wait; mov.u32 $0, 0;", "=r,~{memory}", True, loc=loc, ip=ip))
+    return Int32(
+        _asm(
+            T.i32(), [], "griddepcontrol.wait; mov.u32 $0, 0;", "=r,~{memory}", True, loc=loc, ip=ip
+        )
+    )
 
 
 @dsl_user_op
@@ -296,17 +298,47 @@ def _ld_bf16_ca_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
 
 @dsl_user_op
 def _ld_f32_ca(addr: Int64, *, loc=None, ip=None) -> Float32:
-    return Float32(_asm(T.f32(), [_i64(addr, loc, ip)], "ld.global.ca.f32 $0, [$1];", "=f,l", True, loc=loc, ip=ip))
+    return Float32(
+        _asm(
+            T.f32(),
+            [_i64(addr, loc, ip)],
+            "ld.global.ca.f32 $0, [$1];",
+            "=f,l",
+            True,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
 def _ld_f32_nc(addr: Int64, *, loc=None, ip=None) -> Float32:
-    return Float32(_asm(T.f32(), [_i64(addr, loc, ip)], "ld.global.nc.f32 $0, [$1];", "=f,l", False, loc=loc, ip=ip))
+    return Float32(
+        _asm(
+            T.f32(),
+            [_i64(addr, loc, ip)],
+            "ld.global.nc.f32 $0, [$1];",
+            "=f,l",
+            False,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
 def _ld_i32_ca(addr: Int64, *, loc=None, ip=None) -> Int32:
-    return Int32(_asm(T.i32(), [_i64(addr, loc, ip)], "ld.global.ca.s32 $0, [$1];", "=r,l", True, loc=loc, ip=ip))
+    return Int32(
+        _asm(
+            T.i32(),
+            [_i64(addr, loc, ip)],
+            "ld.global.ca.s32 $0, [$1];",
+            "=r,l",
+            True,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
@@ -354,7 +386,15 @@ def _st_global_bf16_f32(addr: Int64, val: Float32, *, loc=None, ip=None) -> None
 
 @dsl_user_op
 def _st_global_f32(addr: Int64, val: Float32, *, loc=None, ip=None) -> None:
-    _asm(None, [_i64(addr, loc, ip), _f32(val, loc, ip)], "st.global.f32 [$0], $1;", "l,f,~{memory}", True, loc=loc, ip=ip)
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _f32(val, loc, ip)],
+        "st.global.f32 [$0], $1;",
+        "l,f,~{memory}",
+        True,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -429,7 +469,13 @@ def _st_shared_v4_f32(
 ) -> None:
     _asm(
         None,
-        [_i32(addr, loc, ip), _f32(a, loc, ip), _f32(b, loc, ip), _f32(c, loc, ip), _f32(d, loc, ip)],
+        [
+            _i32(addr, loc, ip),
+            _f32(a, loc, ip),
+            _f32(b, loc, ip),
+            _f32(c, loc, ip),
+            _f32(d, loc, ip),
+        ],
         "st.shared.v4.f32 [$0], {$1, $2, $3, $4};",
         "r,f,f,f,f,~{memory}",
         True,
@@ -454,22 +500,46 @@ def _ld_shared_v4_f32(addr: Int32, *, loc=None, ip=None):
 
 @dsl_user_op
 def _st_shared_f32(addr: Int32, val: Float32, *, loc=None, ip=None) -> None:
-    _asm(None, [_i32(addr, loc, ip), _f32(val, loc, ip)], "st.shared.f32 [$0], $1;", "r,f,~{memory}", True, loc=loc, ip=ip)
+    _asm(
+        None,
+        [_i32(addr, loc, ip), _f32(val, loc, ip)],
+        "st.shared.f32 [$0], $1;",
+        "r,f,~{memory}",
+        True,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
 def _ld_shared_f32(addr: Int32, *, loc=None, ip=None) -> Float32:
-    return Float32(_asm(T.f32(), [_i32(addr, loc, ip)], "ld.shared.f32 $0, [$1];", "=f,r", True, loc=loc, ip=ip))
+    return Float32(
+        _asm(
+            T.f32(), [_i32(addr, loc, ip)], "ld.shared.f32 $0, [$1];", "=f,r", True, loc=loc, ip=ip
+        )
+    )
 
 
 @dsl_user_op
 def _st_shared_i32(addr: Int32, val: Int32, *, loc=None, ip=None) -> None:
-    _asm(None, [_i32(addr, loc, ip), _i32(val, loc, ip)], "st.shared.u32 [$0], $1;", "r,r,~{memory}", True, loc=loc, ip=ip)
+    _asm(
+        None,
+        [_i32(addr, loc, ip), _i32(val, loc, ip)],
+        "st.shared.u32 [$0], $1;",
+        "r,r,~{memory}",
+        True,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
 def _ld_shared_i32(addr: Int32, *, loc=None, ip=None) -> Int32:
-    return Int32(_asm(T.i32(), [_i32(addr, loc, ip)], "ld.shared.u32 $0, [$1];", "=r,r", True, loc=loc, ip=ip))
+    return Int32(
+        _asm(
+            T.i32(), [_i32(addr, loc, ip)], "ld.shared.u32 $0, [$1];", "=r,r", True, loc=loc, ip=ip
+        )
+    )
 
 
 @dsl_user_op
@@ -503,8 +573,19 @@ def _ld_shared_bf16_f32(addr: Int32, *, loc=None, ip=None) -> Float32:
 
 @dsl_user_op
 def _mma_bf16_m16n8k16(
-    a0: Int32, a1: Int32, a2: Int32, a3: Int32, b0: Int32, b1: Int32,
-    c0: Float32, c1: Float32, c2: Float32, c3: Float32, *, loc=None, ip=None,
+    a0: Int32,
+    a1: Int32,
+    a2: Int32,
+    a3: Int32,
+    b0: Int32,
+    b1: Int32,
+    c0: Float32,
+    c1: Float32,
+    c2: Float32,
+    c3: Float32,
+    *,
+    loc=None,
+    ip=None,
 ):
     out = _asm(
         _struct_f32(4),
@@ -765,9 +846,23 @@ class _First2ClusterV8Direct:
         stream: cuda_drv.CUstream,
     ):
         self.kernel(
-            hc_ptr, hc_stride, blk_ptr, blk_stride, inj_ptr, sh_ptr,
-            gate_ptr, gate_stride, topw_ptr, topr_ptr, norm_ptr, w_ptr,
-            hc_out_ptr, low_ptr, inj_out_ptr, rstd_ptr, eps,
+            hc_ptr,
+            hc_stride,
+            blk_ptr,
+            blk_stride,
+            inj_ptr,
+            sh_ptr,
+            gate_ptr,
+            gate_stride,
+            topw_ptr,
+            topr_ptr,
+            norm_ptr,
+            w_ptr,
+            hc_out_ptr,
+            low_ptr,
+            inj_out_ptr,
+            rstd_ptr,
+            eps,
         ).launch(
             grid=[self.kh, HC_COUNT, self.n_tiles],
             block=[self.threads, 1, 1],
@@ -1173,9 +1268,9 @@ class _First2ClusterV8Direct:
         RLD: cutlass.Constexpr = self.rld
         z = Float32(0.0)
         for st in cutlass.range_constexpr(4):
-            ss_s = _ld_shared_f32(
-                sdsmem_base + Int32((2 * st * RLD + NPER) * 4)
-            ) + _ld_shared_f32(sdsmem_base + Int32(((2 * st + 1) * RLD + NPER) * 4))
+            ss_s = _ld_shared_f32(sdsmem_base + Int32((2 * st * RLD + NPER) * 4)) + _ld_shared_f32(
+                sdsmem_base + Int32(((2 * st + 1) * RLD + NPER) * 4)
+            )
             ps = _ld_shared_f32(
                 sdsmem_base + (Int32(2 * st * RLD) + nn) * Int32(4)
             ) + _ld_shared_f32(sdsmem_base + (Int32((2 * st + 1) * RLD) + nn) * Int32(4))
@@ -1256,7 +1351,16 @@ class _Mix2V8Reg5Kernel:
         stream: cuda_drv.CUstream,
     ):
         self.kernel(
-            low_ptr, rstd_ptr, up_ptr, hc_ptr, hc_stride, norm_ptr, gs_ptr, mixed_ptr, xq_ptr, xsf_ptr
+            low_ptr,
+            rstd_ptr,
+            up_ptr,
+            hc_ptr,
+            hc_stride,
+            norm_ptr,
+            gs_ptr,
+            mixed_ptr,
+            xq_ptr,
+            xsf_ptr,
         ).launch(
             grid=[self.grid, 1, 1],
             block=[self.threads, 1, 1],
@@ -1386,7 +1490,9 @@ class _Mix2V8Reg5Kernel:
         if const_expr(not self.fp4):
             if r < Int32(4):
                 if m0 < Int32(M):
-                    _st_global_bf16_f32(mixed_ptr + Int64(m0 * Int32(HIDDEN) + col) * Int64(2), mean0)
+                    _st_global_bf16_f32(
+                        mixed_ptr + Int64(m0 * Int32(HIDDEN) + col) * Int64(2), mean0
+                    )
                 if const_expr(M > 1):
                     if m1 < Int32(M):
                         _st_global_bf16_f32(
@@ -1468,8 +1574,24 @@ def _compiled_first_v8(
     z32 = Int32(0)
     return cute_ext.compile(
         kern,
-        z64, z32, z64, z32, z64, z64, z64, z32, z64, z64, z64, z64,
-        z64, z64, z64, z64, Float32(1e-6), stream,
+        z64,
+        z32,
+        z64,
+        z32,
+        z64,
+        z64,
+        z64,
+        z32,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        Float32(1e-6),
+        stream,
         options=f"--ptxas-options -maxrregcount={maxr}",
     )
 
@@ -1497,7 +1619,17 @@ def _compiled_mix_v8(
     z32 = Int32(0)
     return cute_ext.compile(
         kern,
-        z64, z64, z64, z64, z32, z64, z64, z64, z64, z64, stream,
+        z64,
+        z64,
+        z64,
+        z64,
+        z32,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        stream,
         options=f"--ptxas-options -maxrregcount={maxr}",
     )
 
@@ -1651,19 +1783,44 @@ def first_rows_v8(
     rows, width = hyper_input.shape
     dev, dt = hyper_input.device, hyper_input.dtype
     if rows == 0:
-        hc_out = torch.empty((0, width), dtype=dt, device=dev) if block_out is not None else hyper_input
+        hc_out = (
+            torch.empty((0, width), dtype=dt, device=dev) if block_out is not None else hyper_input
+        )
         low = torch.empty((0, rank), dtype=dt, device=dev)
         inj_out = torch.empty((0, hc_count), dtype=dt, device=dev) if n_cols > rank else None
         rstd = torch.empty((0, hc_count), dtype=torch.float32, device=dev)
         return hc_out, low, inj_out, rstd
 
     if not can_use_first_v8(
-        hyper_input, block_out, inject, norm_weight, first, hc_count, n_cols,
-        shared, gate_logits, topk_weights, topk_rows, rank, groups,
+        hyper_input,
+        block_out,
+        inject,
+        norm_weight,
+        first,
+        hc_count,
+        n_cols,
+        shared,
+        gate_logits,
+        topk_weights,
+        topk_rows,
+        rank,
+        groups,
     ):
         return _fallback_tc.first_rows(
-            hyper_input, block_out, inject, norm_weight, first, hc_count, n_cols, eps,
-            shared, gate_logits, topk_weights, topk_rows, rank=rank, groups=groups,
+            hyper_input,
+            block_out,
+            inject,
+            norm_weight,
+            first,
+            hc_count,
+            n_cols,
+            eps,
+            shared,
+            gate_logits,
+            topk_weights,
+            topk_rows,
+            rank=rank,
+            groups=groups,
         )
 
     has_inject = block_out is not None
@@ -1675,7 +1832,9 @@ def first_rows_v8(
     rstd = torch.empty((rows, hc_count), dtype=torch.float32, device=dev)
     pdl = bool(get_env_enable_pdl())
     w_t = first.t()
-    gate = (gate_logits.squeeze(-1) if gate_logits.dim() == 2 else gate_logits) if has_shared else None
+    gate = (
+        (gate_logits.squeeze(-1) if gate_logits.dim() == 2 else gate_logits) if has_shared else None
+    )
     gate_stride = (gate.stride(0) if rows > 1 else 1) if has_shared else 1
     n_per, smem_floor, maxr = first2_plan(rows)
     fn = _compiled_first_v8(
@@ -1778,14 +1937,36 @@ def hc_site_lowm_v8(
     n_cols = RANK + (hc_count if with_inject else 0)
     if hc_lowm_v8_enabled():
         hc_out, low, inject_out, rstd = first_rows_v8(
-            hc, block_out, inject, norm, first, hc_count, n_cols, eps,
-            shared, gate_logits, topk_weights, topk_rows, groups=groups,
+            hc,
+            block_out,
+            inject,
+            norm,
+            first,
+            hc_count,
+            n_cols,
+            eps,
+            shared,
+            gate_logits,
+            topk_weights,
+            topk_rows,
+            groups=groups,
         )
         mixed, xq, xsf = mix_rows_v8(low, rstd, up, hc_out, norm, hc_count, global_scale)
     else:
         hc_out, low, inject_out, rstd = _fallback_tc.first_rows(
-            hc, block_out, inject, norm, first, hc_count, n_cols, eps,
-            shared, gate_logits, topk_weights, topk_rows, groups=groups,
+            hc,
+            block_out,
+            inject,
+            norm,
+            first,
+            hc_count,
+            n_cols,
+            eps,
+            shared,
+            gate_logits,
+            topk_weights,
+            topk_rows,
+            groups=groups,
         )
         mixed, xq, xsf = _fallback_tc.mix_rows(low, rstd, up, hc_out, norm, hc_count, global_scale)
     fp4_out = (xq, xsf) if global_scale is not None else None
@@ -1812,10 +1993,14 @@ def precompile_lowm_v8(
             (RANK + HC_COUNT, True, True, 0),
             (RANK, True, True, 0),
         ):
-            _compiled_first_v8(rows, n_cols, n_per, inject, combine, tk, pdl, True, smem_floor, f_maxr)
+            _compiled_first_v8(
+                rows, n_cols, n_per, inject, combine, tk, pdl, True, smem_floor, f_maxr
+            )
         if include_fold:
             for n_cols in (RANK, RANK + HC_COUNT):
-                _compiled_first_v8(rows, n_cols, n_per, True, True, topk, pdl, True, smem_floor, f_maxr)
+                _compiled_first_v8(
+                    rows, n_cols, n_per, True, True, topk, pdl, True, smem_floor, f_maxr
+                )
         for fp4 in (False, True):
             warps, min_bpmp, m_maxr = mix2_plan(rows, fp4)
             _compiled_mix_v8(rows, fp4, pdl, warps, True, min_bpmp, m_maxr)
@@ -1855,8 +2040,19 @@ class Qwen4ExpHcLowMV8First(OpWrapper):
         groups=1,
     ):
         return first_rows_v8(
-            hyper_input, block_out, inject, norm_weight, first, hc_count, n_cols, eps,
-            shared, gate_logits, topk_weights, topk_rows, groups=groups,
+            hyper_input,
+            block_out,
+            inject,
+            norm_weight,
+            first,
+            hc_count,
+            n_cols,
+            eps,
+            shared,
+            gate_logits,
+            topk_weights,
+            topk_rows,
+            groups=groups,
         )
 
     def reference(
@@ -1876,8 +2072,18 @@ class Qwen4ExpHcLowMV8First(OpWrapper):
         groups=1,
     ):
         return _fallback_tc._reference_first(
-            hyper_input, block_out, inject, norm_weight, first, hc_count, n_cols, eps,
-            shared, gate_logits, topk_weights, topk_rows,
+            hyper_input,
+            block_out,
+            inject,
+            norm_weight,
+            first,
+            hc_count,
+            n_cols,
+            eps,
+            shared,
+            gate_logits,
+            topk_weights,
+            topk_rows,
         )
 
 

@@ -25,15 +25,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl import (
-    bf16_gemv_pdl,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
-    bf16_gemv_lamport_ar as op,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
-    tep_finalize_allreduce as finar,
-)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl import bf16_gemv_pdl
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import bf16_gemv_lamport_ar as op
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import tep_finalize_allreduce as finar
 
 pytestmark = pytest.mark.no_xdist
 
@@ -240,7 +234,11 @@ def _tep4_worker(rank: int, port: int) -> None:
         # 3. Mixed-M eager sequence (verify M=4 + 3 draft M=1 + M=2, 3)
         for m in (4, 1, 1, 1, 4, 2, 3, 1, 4):
             x = (torch.randn((m, k), generator=gen, device=dev) * 0.25).to(torch.bfloat16)
-            w_t = (torch.randn((op.HIDDEN, k), generator=gen, device=dev) * 0.25).to(torch.bfloat16).t()
+            w_t = (
+                (torch.randn((op.HIDDEN, k), generator=gen, device=dev) * 0.25)
+                .to(torch.bfloat16)
+                .t()
+            )
             _assert_bitwise(f"mixed M={m}", fused(x, w_t), tpsum(bf16_gemv_pdl(x, w_t, pdl=True)))
 
         # 4. Non-multiple-of-3 CUDA graph seams (1, 2, 4, 5 launches) replayed 200x with skew
@@ -250,7 +248,11 @@ def _tep4_worker(rank: int, port: int) -> None:
             xs, ws, refs = [], [], []
             for _ in range(n):
                 x = (torch.randn((m, k), generator=gen, device=dev) * 0.1).to(torch.bfloat16)
-                w_t = (torch.randn((op.HIDDEN, k), generator=gen, device=dev) * 0.1).to(torch.bfloat16).t()
+                w_t = (
+                    (torch.randn((op.HIDDEN, k), generator=gen, device=dev) * 0.1)
+                    .to(torch.bfloat16)
+                    .t()
+                )
                 xs.append(x)
                 ws.append(w_t)
                 refs.append(tpsum(bf16_gemv_pdl(x, w_t, pdl=True)))
@@ -279,7 +281,9 @@ def _tep4_worker(rank: int, port: int) -> None:
         for m in (1, 4):
             x0 = (torch.randn((m, k), generator=gen, device=dev) * 0.5).to(torch.bfloat16)
             ws = [
-                (torch.randn((op.HIDDEN, k), generator=gen, device=dev) * scale).to(torch.bfloat16).t()
+                (torch.randn((op.HIDDEN, k), generator=gen, device=dev) * scale)
+                .to(torch.bfloat16)
+                .t()
                 for _ in range(n_layers)
             ]
             cur = x0
@@ -314,7 +318,11 @@ def _tep4_worker(rank: int, port: int) -> None:
             ck = cell.spec["k"]
             assert ck == k
             x = (torch.randn((cm, ck), generator=gen, device=dev) * 0.25).to(torch.bfloat16)
-            w_t = (torch.randn((op.HIDDEN, ck), generator=gen, device=dev) * 0.25).to(torch.bfloat16).t()
+            w_t = (
+                (torch.randn((op.HIDDEN, ck), generator=gen, device=dev) * 0.25)
+                .to(torch.bfloat16)
+                .t()
+            )
             op.bf16_gemv_lamport_ar.is_valid(x, w_t, fused)
             out_buf = torch.empty((cm, op.HIDDEN), dtype=torch.bfloat16, device=dev)
             got = fused(x, w_t, out=out_buf)
@@ -325,7 +333,11 @@ def _tep4_worker(rank: int, port: int) -> None:
         for use_pdl, early in ((True, False), (False, False)):
             alt = op.build(rank=rank, k=k, use_pdl=use_pdl, early=early, world=world)
             x = (torch.randn((4, k), generator=gen, device=dev) * 0.25).to(torch.bfloat16)
-            w_t = (torch.randn((op.HIDDEN, k), generator=gen, device=dev) * 0.25).to(torch.bfloat16).t()
+            w_t = (
+                (torch.randn((op.HIDDEN, k), generator=gen, device=dev) * 0.25)
+                .to(torch.bfloat16)
+                .t()
+            )
             _assert_bitwise(
                 f"pdl={use_pdl} early={early}",
                 alt(x, w_t),

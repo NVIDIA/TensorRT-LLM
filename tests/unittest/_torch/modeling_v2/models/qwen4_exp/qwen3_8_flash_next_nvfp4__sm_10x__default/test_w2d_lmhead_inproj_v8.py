@@ -1,14 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Wave-2 Track W2-D unit, parity, protocol, statistical, and CUDA-graph tests:
-  - Part 1A: Multi-GPU-fixed SM103 CuTeDSL BF16 LM-head argmax (`bf16_lm_head_argmax_pdl`,
-             `bf16_lm_head_argmax_exchange_pdl`, zero-sync independent-warp SMEM-X MMA +
-             wave-0 L2 prefetch + O(M) red.max.u64 + parallel multi-rank TPKeyExchange)
-  - Part 1B: Pure-CuTeDSL T=1.0 Philox4x32-10 Gumbel-Max verify (`bf16_lm_head_gumbel_exchange_pdl`)
-             with T=0 greedy fallback, TP=1/4/8 shard invariance, chi-squared p > 0.05, and
-             CUDA-graph-safe device `advance_seed=True`
-  - Part 2 : 48-layer trunk `in_proj` 256b-v8 register-direct SM103 PDL GEMV (`bf16_inproj_v8_pdl`)
-             gated behind default-off `TRTLLM_QWEN4_EXP_INPROJ_V8_GEMV=1`.
+- Part 1A: Multi-GPU-fixed SM103 CuTeDSL BF16 LM-head argmax (`bf16_lm_head_argmax_pdl`,
+           `bf16_lm_head_argmax_exchange_pdl`, zero-sync independent-warp SMEM-X MMA +
+           wave-0 L2 prefetch + O(M) red.max.u64 + parallel multi-rank TPKeyExchange)
+- Part 1B: Pure-CuTeDSL T=1.0 Philox4x32-10 Gumbel-Max verify (`bf16_lm_head_gumbel_exchange_pdl`)
+           with T=0 greedy fallback, TP=1/4/8 shard invariance, chi-squared p > 0.05, and
+           CUDA-graph-safe device `advance_seed=True`
+- Part 2 : 48-layer trunk `in_proj` 256b-v8 register-direct SM103 PDL GEMV (`bf16_inproj_v8_pdl`)
+           gated behind default-off `TRTLLM_QWEN4_EXP_INPROJ_V8_GEMV=1`.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ import inspect
 import struct
 import textwrap
 
-import numpy as np
 import pytest
 import torch
 
@@ -64,7 +63,9 @@ def _assert_bf16_ulp(
     diff = (out.float() - ref.float()).abs()
     row_scale = ref.float().abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
     max_ulp = float((diff / (row_scale * _BF16_ULP)).max().item())
-    rms = float((diff.pow(2).mean(dim=-1).sqrt() / (row_scale.squeeze(-1) * _BF16_ULP)).max().item())
+    rms = float(
+        (diff.pow(2).mean(dim=-1).sqrt() / (row_scale.squeeze(-1) * _BF16_ULP)).max().item()
+    )
     assert max_ulp <= element_ulp and rms <= rms_ulp, (
         f"BF16 parity exceeded band: max_ulp={max_ulp:.2f} (<= {element_ulp}), "
         f"rms_ulp={rms:.2f} (<= {rms_ulp})"
@@ -328,8 +329,16 @@ def test_w2d_gumbel_t0_greedy_fallback_and_mixed_temp(n: int):
     t_zero = torch.zeros(m, dtype=torch.float32, device=dev)
     seed = torch.tensor([123456789], dtype=torch.int64, device=dev)
     gum_zero = bf16_lm_head_gumbel_exchange_pdl(
-        x, w, vocab_offset=n, temperature=t_zero, seed=seed, greedy_threshold=1e-4,
-        round_logits=True, pdl=True, nranks=1, scratch=scratch,
+        x,
+        w,
+        vocab_offset=n,
+        temperature=t_zero,
+        seed=seed,
+        greedy_threshold=1e-4,
+        round_logits=True,
+        pdl=True,
+        nranks=1,
+        scratch=scratch,
     )
     torch.cuda.synchronize()
     assert torch.equal(gum_zero, greedy_ref)
@@ -337,8 +346,16 @@ def test_w2d_gumbel_t0_greedy_fallback_and_mixed_temp(n: int):
     # Mixed temperatures: rows 0 & 2 greedy, rows 1 & 3 sampled at T=1.0
     t_mix = torch.tensor([0.0, 1.0, 5e-5, 0.8], dtype=torch.float32, device=dev)
     gum_mix = bf16_lm_head_gumbel_exchange_pdl(
-        x, w, vocab_offset=n, temperature=t_mix, seed=seed, greedy_threshold=1e-4,
-        round_logits=True, pdl=True, nranks=1, scratch=scratch,
+        x,
+        w,
+        vocab_offset=n,
+        temperature=t_mix,
+        seed=seed,
+        greedy_threshold=1e-4,
+        round_logits=True,
+        pdl=True,
+        nranks=1,
+        scratch=scratch,
     )
     torch.cuda.synchronize()
     assert int(gum_mix[0].item()) == int(greedy_ref[0].item())
@@ -361,14 +378,20 @@ def test_w2d_gumbel_shard_invariance_tp1_vs_tp4_vs_tp8():
     for s_val in (77, 8888, 999999):
         seed = torch.tensor([s_val], dtype=torch.int64, device=dev)
         ref_tp1 = bf16_lm_head_gumbel_exchange_pdl(
-            x, w_full, vocab_offset=0, temperature=temp, seed=seed,
-            round_logits=True, pdl=True, nranks=1, scratch=scratch,
+            x,
+            w_full,
+            vocab_offset=0,
+            temperature=temp,
+            seed=seed,
+            round_logits=True,
+            pdl=True,
+            nranks=1,
+            scratch=scratch,
         )
         torch.cuda.synchronize()
 
         for tp in (4, 8):
             shard_n = v_full // tp
-            exch_words = 16
             # Simulate full multi-rank exchange over shared device peer buffers:
             # run each rank's shard through a local key extraction via 2-pass simulated peer exchange
             # (pre-populate remote ranks into rank 0's receive slot using the exact Philox Gumbel).
@@ -377,8 +400,15 @@ def test_w2d_gumbel_shard_invariance_tp1_vs_tp4_vs_tp8():
             for r in range(tp):
                 w_sh = w_full[r * shard_n : (r + 1) * shard_n].contiguous()
                 tok_r = bf16_lm_head_gumbel_exchange_pdl(
-                    x, w_sh, vocab_offset=r * shard_n, temperature=temp, seed=seed,
-                    round_logits=True, pdl=True, nranks=1, scratch=scratch,
+                    x,
+                    w_sh,
+                    vocab_offset=r * shard_n,
+                    temperature=temp,
+                    seed=seed,
+                    round_logits=True,
+                    pdl=True,
+                    nranks=1,
+                    scratch=scratch,
                 )
                 torch.cuda.synchronize()
                 shard_winners.append(tok_r.tolist())
@@ -415,8 +445,17 @@ def test_w2d_gumbel_chisquare_t1_and_cuda_graph_advance_seed():
 
     # Warmup outside capture
     bf16_lm_head_gumbel_exchange_pdl(
-        x_rep, w_s, vocab_offset=0, temperature=temp, seed=seed, advance_seed=True,
-        round_logits=True, pdl=True, nranks=1, out=out, scratch=scratch,
+        x_rep,
+        w_s,
+        vocab_offset=0,
+        temperature=temp,
+        seed=seed,
+        advance_seed=True,
+        round_logits=True,
+        pdl=True,
+        nranks=1,
+        out=out,
+        scratch=scratch,
     )
     torch.cuda.synchronize()
     assert int(seed.item()) == 100001
@@ -427,8 +466,17 @@ def test_w2d_gumbel_chisquare_t1_and_cuda_graph_advance_seed():
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
         bf16_lm_head_gumbel_exchange_pdl(
-            x_rep, w_s, vocab_offset=0, temperature=temp, seed=seed, advance_seed=True,
-            round_logits=True, pdl=True, nranks=1, out=out, scratch=scratch,
+            x_rep,
+            w_s,
+            vocab_offset=0,
+            temperature=temp,
+            seed=seed,
+            advance_seed=True,
+            round_logits=True,
+            pdl=True,
+            nranks=1,
+            out=out,
+            scratch=scratch,
         )
     torch.cuda.current_stream().wait_stream(stream)
 
@@ -506,7 +554,10 @@ def test_w2d_inproj_v8_cuda_graph_pdl_chain(m: int):
 
     g = torch.Generator(device=dev).manual_seed(9000 + m)
     shapes = (2064, 2816, 4120, 4352)
-    ws = [(torch.randn(n, k, generator=g, device=dev) * (k**-0.5)).to(torch.bfloat16).contiguous() for n in shapes]
+    ws = [
+        (torch.randn(n, k, generator=g, device=dev) * (k**-0.5)).to(torch.bfloat16).contiguous()
+        for n in shapes
+    ]
     wts = [w.t() for w in ws]
     outs = [torch.empty((m, n), dtype=torch.bfloat16, device=dev) for n in shapes]
     s_in = torch.randn(m, k, generator=g, device=dev).to(torch.bfloat16)

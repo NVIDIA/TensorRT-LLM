@@ -112,7 +112,11 @@ def test_build_mtp_bf16_draft_head_guards(
     monkeypatch.setattr(bdh, "build_bf16_draft_head", fake_build)
 
     core = SimpleNamespace()
-    lm_head = object() if case == "not-lm-head" else _FakeLMHead(tp_size=tp_size, padding_size=padding_size)
+    lm_head = (
+        object()
+        if case == "not-lm-head"
+        else _FakeLMHead(tp_size=tp_size, padding_size=padding_size)
+    )
     exchange = object() if tp_size > 1 else None
     worker = SimpleNamespace(key_exchange=exchange)
 

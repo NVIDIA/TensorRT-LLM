@@ -19,9 +19,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
-    tiny_m_nvfp4_moe_fc12 as T7,
-)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import tiny_m_nvfp4_moe_fc12 as T7
 
 _SM103 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3)
 _H, _INTER, _E_TOT, _TOPK, _TILE = 2560, 640, 512, 10, 8
@@ -169,11 +167,15 @@ def test_zero_active_expert_empty_window(monkeypatch):
     rows = 4
     assert compile_front(rows, _H, _H, local_experts, _TILE, 0)
     L = _make_layers(local_experts, 1, dev, seed=42)[0]
-    flat = torch.zeros(sum(table_sizes(rows, _TOPK, local_experts, _TILE)), dtype=torch.int32, device=dev)
+    flat = torch.zeros(
+        sum(table_sizes(rows, _TOPK, local_experts, _TILE)), dtype=torch.int32, device=dev
+    )
     x = torch.randn((rows, _H), dtype=torch.bfloat16, device=dev)
     logits = torch.full((rows, _E_TOT), -100.0, dtype=torch.bfloat16, device=dev)
     logits[:, 400:420] = 10.0  # all remote -> 0 local experts active
-    xq, xsf, _, _ = moe_route_front(logits, x, L.moe_gscale, flat, _TILE, 0, local_experts, 0, False)
+    xq, xsf, _, _ = moe_route_front(
+        logits, x, L.moe_gscale, flat, _TILE, 0, local_experts, 0, False
+    )
     views = table_views(flat, rows, _TOPK, local_experts, _TILE)
     assert int(views[4].item()) == 0
 
@@ -243,20 +245,28 @@ def test_heavy_routing_skew_parity(monkeypatch, rows):
     dev = torch.device("cuda")
     local_experts = 64
     runner = M_MOD._moe_runner()
-    core_ns = SimpleNamespace(topk=_TOPK, hidden=_H, expert_inter=_INTER, local_experts=local_experts)
+    core_ns = SimpleNamespace(
+        topk=_TOPK, hidden=_H, expert_inter=_INTER, local_experts=local_experts
+    )
     tactic = M_MOD._tep_route_front_tactic(runner, core_ns, rows)
     if tactic is None:
-        tactic = tuple(int(v) for v in runner.get_valid_configs(_TOPK, _H, _INTER, local_experts, rows)[0])
+        tactic = tuple(
+            int(v) for v in runner.get_valid_configs(_TOPK, _H, _INTER, local_experts, rows)[0]
+        )
     assert compile_front(rows, _H, _H, local_experts, _TILE, 0)
 
     L = _make_layers(local_experts, 1, dev, seed=700 + rows)[0]
     gen = torch.Generator(device=dev).manual_seed(900 + rows)
-    flat = torch.zeros(sum(table_sizes(rows, _TOPK, local_experts, _TILE)), dtype=torch.int32, device=dev)
+    flat = torch.zeros(
+        sum(table_sizes(rows, _TOPK, local_experts, _TILE)), dtype=torch.int32, device=dev
+    )
     x = torch.randn((rows, _H), dtype=torch.bfloat16, device=dev, generator=gen)
     logits = torch.full((rows, _E_TOT), -50.0, dtype=torch.bfloat16, device=dev)
     logits[:, 0] = 20.0
     logits[:, 200:209] = 10.0
-    xq, xsf, ids, wts = moe_route_front(logits, x, L.moe_gscale, flat, _TILE, 0, local_experts, 0, False)
+    xq, xsf, ids, wts = moe_route_front(
+        logits, x, L.moe_gscale, flat, _TILE, 0, local_experts, 0, False
+    )
     views = table_views(flat, rows, _TOPK, local_experts, _TILE)
 
     ref = runner.run_moe_prerouted(
@@ -338,10 +348,14 @@ def test_48_layer_parity_and_cuda_graph_replay(monkeypatch, local_experts, rows)
     dev = torch.device("cuda")
     nl = 48 if (local_experts == 64 and rows == 4) else 4
     runner = M_MOD._moe_runner()
-    core_ns = SimpleNamespace(topk=_TOPK, hidden=_H, expert_inter=_INTER, local_experts=local_experts)
+    core_ns = SimpleNamespace(
+        topk=_TOPK, hidden=_H, expert_inter=_INTER, local_experts=local_experts
+    )
     tactic = M_MOD._tep_route_front_tactic(runner, core_ns, rows)
     if tactic is None:
-        tactic = tuple(int(v) for v in runner.get_valid_configs(_TOPK, _H, _INTER, local_experts, rows)[0])
+        tactic = tuple(
+            int(v) for v in runner.get_valid_configs(_TOPK, _H, _INTER, local_experts, rows)[0]
+        )
     assert compile_front(rows, _H, _H, local_experts, _TILE, 0)
 
     layers = _make_layers(local_experts, nl, dev, seed=2026 + local_experts + rows)
@@ -436,7 +450,9 @@ def test_48_layer_parity_and_cuda_graph_replay(monkeypatch, local_experts, rows)
     # Eager parity
     _run_all()
     torch.cuda.synchronize()
-    assert int(ws.state.abs().sum().item()) == 0, "Self-resetting state counters did not return to 0"
+    assert int(ws.state.abs().sum().item()) == 0, (
+        "Self-resetting state counters did not return to 0"
+    )
     for (_, _, _, _, _, views), ref, got in zip(per_layer, ref_outs, outs):
         vr = views[0][views[0] >= 0].long()
         if vr.numel() > 0:
@@ -477,10 +493,14 @@ def test_fc2_standalone_bitwise_parity_and_empty_window(monkeypatch, local_exper
 
     dev = torch.device("cuda")
     runner = M_MOD._moe_runner()
-    core_ns = SimpleNamespace(topk=_TOPK, hidden=_H, expert_inter=_INTER, local_experts=local_experts)
+    core_ns = SimpleNamespace(
+        topk=_TOPK, hidden=_H, expert_inter=_INTER, local_experts=local_experts
+    )
     tactic = M_MOD._tep_route_front_tactic(runner, core_ns, rows)
     if tactic is None:
-        tactic = tuple(int(v) for v in runner.get_valid_configs(_TOPK, _H, _INTER, local_experts, rows)[0])
+        tactic = tuple(
+            int(v) for v in runner.get_valid_configs(_TOPK, _H, _INTER, local_experts, rows)[0]
+        )
     fc2_tile_k = int(runner.get_gemm2_kernel_options(*tactic).get("tileK", 256))
     assert compile_front(rows, _H, _H, local_experts, _TILE, 0)
 
@@ -508,29 +528,83 @@ def test_fc2_standalone_bitwise_parity_and_empty_window(monkeypatch, local_exper
         views = table_views(flat, rows, _TOPK, local_experts, _TILE)
 
         ref = runner.run_moe_prerouted(
-            None, None, xq, xsf.reshape(-1).view(torch.float8_e4m3fn),
-            L.fc1_w, L.fc1_s, None, None, None, None,
-            L.fc2_w, L.fc2_s, None,
-            L.out1_scale, L.out1_gate_scale, L.out2_scale,
-            local_experts, _TOPK, None, None, _INTER,
-            0, local_experts, None, _ROUTING_RENORMALIZE,
-            False, list(tactic), wts, ids, None, *views, _TILE,
+            None,
+            None,
+            xq,
+            xsf.reshape(-1).view(torch.float8_e4m3fn),
+            L.fc1_w,
+            L.fc1_s,
+            None,
+            None,
+            None,
+            None,
+            L.fc2_w,
+            L.fc2_s,
+            None,
+            L.out1_scale,
+            L.out1_gate_scale,
+            L.out2_scale,
+            local_experts,
+            _TOPK,
+            None,
+            None,
+            _INTER,
+            0,
+            local_experts,
+            None,
+            _ROUTING_RENORMALIZE,
+            False,
+            list(tactic),
+            wts,
+            ids,
+            None,
+            *views,
+            _TILE,
         )[0].clone()
 
         g1, g1s, g2, _, _, cta_batch, cta_limit, num_ctas = runner.run_moe_prerouted_fc1(
-            None, None, xq, xsf.reshape(-1).view(torch.float8_e4m3fn),
-            L.fc1_w, L.fc1_s, None, None, None, None,
-            L.fc2_w, L.fc2_s,
-            L.out1_scale, L.out1_gate_scale, L.out2_scale,
-            local_experts, _TOPK, None, None, _INTER,
-            0, local_experts, None, _ROUTING_RENORMALIZE,
-            list(tactic), wts, ids, *views, _TILE,
+            None,
+            None,
+            xq,
+            xsf.reshape(-1).view(torch.float8_e4m3fn),
+            L.fc1_w,
+            L.fc1_s,
+            None,
+            None,
+            None,
+            None,
+            L.fc2_w,
+            L.fc2_s,
+            L.out1_scale,
+            L.out1_gate_scale,
+            L.out2_scale,
+            local_experts,
+            _TOPK,
+            None,
+            None,
+            _INTER,
+            0,
+            local_experts,
+            None,
+            _ROUTING_RENORMALIZE,
+            list(tactic),
+            wts,
+            ids,
+            *views,
+            _TILE,
         )
         T7.tiny_m_nvfp4_moe_fc2(
-            g1.view(torch.uint8), g1s.view(torch.uint8),
-            L.fc2_w.view(torch.uint8), L.fc2_s.view(torch.uint8),
-            L.out2_scale, cta_batch, cta_limit, num_ctas.view(-1), g2,
-            rows_hint=rows, cubin_k_tile=fc2_tile_k,
+            g1.view(torch.uint8),
+            g1s.view(torch.uint8),
+            L.fc2_w.view(torch.uint8),
+            L.fc2_s.view(torch.uint8),
+            L.out2_scale,
+            cta_batch,
+            cta_limit,
+            num_ctas.view(-1),
+            g2,
+            rows_hint=rows,
+            cubin_k_tile=fc2_tile_k,
         )
         torch.cuda.synchronize()
         vr = views[0][views[0] >= 0].long()
@@ -539,4 +613,3 @@ def test_fc2_standalone_bitwise_parity_and_empty_window(monkeypatch, local_exper
                 f"tiny_m_nvfp4_moe_fc2 differed from trtllm-gen FC2 cubin at layer={i}, "
                 f"E={local_experts}, M={rows}"
             )
-

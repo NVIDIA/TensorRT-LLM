@@ -2695,8 +2695,7 @@ class SpecWorkerBase(nn.Module, ABC):
                 acceptance, SpeculativeAcceptancePhase.BASE_STATE)
 
     def _commit_accepted_auxiliary_state(
-            self,
-            acceptance: SpeculativeAcceptance) -> Optional[list[object]]:
+            self, acceptance: SpeculativeAcceptance) -> Optional[list[object]]:
         """Commit the state that registered handlers and the cache keep beside it."""
         keepalive = None
         if self._auxiliary_state_handlers:

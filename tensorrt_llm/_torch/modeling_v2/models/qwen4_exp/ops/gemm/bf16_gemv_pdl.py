@@ -933,8 +933,7 @@ class _ShardedGateUpSiluMmaKernel:
                     tot_u = Float32(0.0)
                     for q in cutlass.range_constexpr(kw):
                         tot_g = tot_g + _lds_f32(
-                            sbase
-                            + ((Int32(q) * Int32(rows) + r_o) * Int32(cols) + c_o) * Int32(4)
+                            sbase + ((Int32(q) * Int32(rows) + r_o) * Int32(cols) + c_o) * Int32(4)
                         )
                         tot_u = tot_u + _lds_f32(
                             sbase
@@ -1190,9 +1189,9 @@ class _ShardedDownMmaFp32Kernel:
                     c3[nt] = c3[nt] * sig1
 
         if r0_valid:
-            ob0 = (
-                out_ptr + (Int64(grp) * Int64(n) + Int64(n_warp0) + Int64(tid * Int32(2))) * Int64(4)
-            )
+            ob0 = out_ptr + (
+                Int64(grp) * Int64(n) + Int64(n_warp0) + Int64(tid * Int32(2))
+            ) * Int64(4)
             for nt in cutlass.range_constexpr(n8_per_warp):
                 if const_expr(exact_div):
                     _st_v2_f32(ob0 + Int64(nt * 8 * 4), c0[nt], c1[nt])
@@ -1201,11 +1200,9 @@ class _ShardedDownMmaFp32Kernel:
                         _st_v2_f32(ob0 + Int64(nt * 8 * 4), c0[nt], c1[nt])
         if const_expr(rows > 8):
             if r1_valid:
-                ob1 = (
-                    out_ptr
-                    + (Int64(grp + Int32(8)) * Int64(n) + Int64(n_warp0) + Int64(tid * Int32(2)))
-                    * Int64(4)
-                )
+                ob1 = out_ptr + (
+                    Int64(grp + Int32(8)) * Int64(n) + Int64(n_warp0) + Int64(tid * Int32(2))
+                ) * Int64(4)
                 for nt in cutlass.range_constexpr(n8_per_warp):
                     if const_expr(exact_div):
                         _st_v2_f32(ob1 + Int64(nt * 8 * 4), c2[nt], c3[nt])
@@ -1327,7 +1324,9 @@ def precompile_sharded_shared_pdl(
     for r in rows_list:
         r_int = int(r)
         if 1 <= r_int <= SHARDED_SHARED_MAX_ROWS:
-            _compiled_sharded_gate_up_silu(r_int, hidden, int(inter_q), bool(return_gate_logit), pdl_eff)
+            _compiled_sharded_gate_up_silu(
+                r_int, hidden, int(inter_q), bool(return_gate_logit), pdl_eff
+            )
             _compiled_sharded_down_fp32(
                 r_int, hidden, int(inter_q), bool(down_with_gate), bool(gate_is_fp32), pdl_eff
             )
@@ -1346,16 +1345,46 @@ class Bf16ShardedGateUpSiluPdl(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
 
     CELLS: tuple[Cell, ...] = (
-        Cell("tep8 sharded gate_up+silu+logit M=4 (b=1), PDL on", dict(m=4, inter_q=80, gate=True, pdl=True)),
-        Cell("tep8 sharded gate_up+silu+logit M=8 (b=2), PDL on", dict(m=8, inter_q=80, gate=True, pdl=True)),
-        Cell("tep8 sharded gate_up+silu+logit M=12 (b=3), PDL on", dict(m=12, inter_q=80, gate=True, pdl=True)),
-        Cell("tep8 sharded gate_up+silu+logit M=16 (b=4), PDL on", dict(m=16, inter_q=80, gate=True, pdl=True)),
-        Cell("tep8 sharded gate_up+silu no-logit M=4, PDL off", dict(m=4, inter_q=80, gate=False, pdl=False)),
-        Cell("tep4 sharded gate_up+silu+logit M=4 (b=1), PDL on", dict(m=4, inter_q=160, gate=True, pdl=True)),
-        Cell("tep4 sharded gate_up+silu+logit M=8 (b=2), PDL on", dict(m=8, inter_q=160, gate=True, pdl=True)),
-        Cell("tep4 sharded gate_up+silu+logit M=12 (b=3), PDL on", dict(m=12, inter_q=160, gate=True, pdl=True)),
-        Cell("tep4 sharded gate_up+silu+logit M=16 (b=4), PDL on", dict(m=16, inter_q=160, gate=True, pdl=True)),
-        Cell("tep4 sharded gate_up+silu no-logit M=1, PDL on", dict(m=1, inter_q=160, gate=False, pdl=True)),
+        Cell(
+            "tep8 sharded gate_up+silu+logit M=4 (b=1), PDL on",
+            dict(m=4, inter_q=80, gate=True, pdl=True),
+        ),
+        Cell(
+            "tep8 sharded gate_up+silu+logit M=8 (b=2), PDL on",
+            dict(m=8, inter_q=80, gate=True, pdl=True),
+        ),
+        Cell(
+            "tep8 sharded gate_up+silu+logit M=12 (b=3), PDL on",
+            dict(m=12, inter_q=80, gate=True, pdl=True),
+        ),
+        Cell(
+            "tep8 sharded gate_up+silu+logit M=16 (b=4), PDL on",
+            dict(m=16, inter_q=80, gate=True, pdl=True),
+        ),
+        Cell(
+            "tep8 sharded gate_up+silu no-logit M=4, PDL off",
+            dict(m=4, inter_q=80, gate=False, pdl=False),
+        ),
+        Cell(
+            "tep4 sharded gate_up+silu+logit M=4 (b=1), PDL on",
+            dict(m=4, inter_q=160, gate=True, pdl=True),
+        ),
+        Cell(
+            "tep4 sharded gate_up+silu+logit M=8 (b=2), PDL on",
+            dict(m=8, inter_q=160, gate=True, pdl=True),
+        ),
+        Cell(
+            "tep4 sharded gate_up+silu+logit M=12 (b=3), PDL on",
+            dict(m=12, inter_q=160, gate=True, pdl=True),
+        ),
+        Cell(
+            "tep4 sharded gate_up+silu+logit M=16 (b=4), PDL on",
+            dict(m=16, inter_q=160, gate=True, pdl=True),
+        ),
+        Cell(
+            "tep4 sharded gate_up+silu no-logit M=1, PDL on",
+            dict(m=1, inter_q=160, gate=False, pdl=True),
+        ),
     )
 
     note = """
@@ -1431,16 +1460,46 @@ class Bf16ShardedDownFp32Pdl(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
 
     CELLS: tuple[Cell, ...] = (
-        Cell("tep8 sharded down K=80 -> fp32 M=4 (b=1), PDL on", dict(m=4, n=2560, k=80, gate=False, pdl=True)),
-        Cell("tep8 sharded down K=80 -> fp32 M=8 (b=2), PDL on", dict(m=8, n=2560, k=80, gate=False, pdl=True)),
-        Cell("tep8 sharded down K=80 -> fp32 M=12 (b=3), PDL on", dict(m=12, n=2560, k=80, gate=False, pdl=True)),
-        Cell("tep8 sharded down K=80 -> fp32 M=16 (b=4), PDL on", dict(m=16, n=2560, k=80, gate=False, pdl=True)),
-        Cell("tep8 sharded down K=80 + sigmoid(gate_logit) M=4", dict(m=4, n=2560, k=80, gate=True, pdl=True)),
-        Cell("tep4 sharded down K=160 -> fp32 M=4 (b=1), PDL on", dict(m=4, n=2560, k=160, gate=False, pdl=True)),
-        Cell("tep4 sharded down K=160 -> fp32 M=8 (b=2), PDL on", dict(m=8, n=2560, k=160, gate=False, pdl=True)),
-        Cell("tep4 sharded down K=160 -> fp32 M=12 (b=3), PDL on", dict(m=12, n=2560, k=160, gate=False, pdl=True)),
-        Cell("tep4 sharded down K=160 -> fp32 M=16 (b=4), PDL on", dict(m=16, n=2560, k=160, gate=False, pdl=True)),
-        Cell("tep4 sharded down K=160 + sigmoid(gate_logit) M=16", dict(m=16, n=2560, k=160, gate=True, pdl=True)),
+        Cell(
+            "tep8 sharded down K=80 -> fp32 M=4 (b=1), PDL on",
+            dict(m=4, n=2560, k=80, gate=False, pdl=True),
+        ),
+        Cell(
+            "tep8 sharded down K=80 -> fp32 M=8 (b=2), PDL on",
+            dict(m=8, n=2560, k=80, gate=False, pdl=True),
+        ),
+        Cell(
+            "tep8 sharded down K=80 -> fp32 M=12 (b=3), PDL on",
+            dict(m=12, n=2560, k=80, gate=False, pdl=True),
+        ),
+        Cell(
+            "tep8 sharded down K=80 -> fp32 M=16 (b=4), PDL on",
+            dict(m=16, n=2560, k=80, gate=False, pdl=True),
+        ),
+        Cell(
+            "tep8 sharded down K=80 + sigmoid(gate_logit) M=4",
+            dict(m=4, n=2560, k=80, gate=True, pdl=True),
+        ),
+        Cell(
+            "tep4 sharded down K=160 -> fp32 M=4 (b=1), PDL on",
+            dict(m=4, n=2560, k=160, gate=False, pdl=True),
+        ),
+        Cell(
+            "tep4 sharded down K=160 -> fp32 M=8 (b=2), PDL on",
+            dict(m=8, n=2560, k=160, gate=False, pdl=True),
+        ),
+        Cell(
+            "tep4 sharded down K=160 -> fp32 M=12 (b=3), PDL on",
+            dict(m=12, n=2560, k=160, gate=False, pdl=True),
+        ),
+        Cell(
+            "tep4 sharded down K=160 -> fp32 M=16 (b=4), PDL on",
+            dict(m=16, n=2560, k=160, gate=False, pdl=True),
+        ),
+        Cell(
+            "tep4 sharded down K=160 + sigmoid(gate_logit) M=16",
+            dict(m=16, n=2560, k=160, gate=True, pdl=True),
+        ),
     )
 
     note = """

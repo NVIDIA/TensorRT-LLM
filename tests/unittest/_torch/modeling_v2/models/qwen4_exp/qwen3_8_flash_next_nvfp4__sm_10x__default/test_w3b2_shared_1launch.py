@@ -40,7 +40,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_sharded_shar
 
 _GPU = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != archs.SM_103,
-    reason=f"Track W3-B2 GPU tests require SM103 (GB300)",
+    reason="Track W3-B2 GPU tests require SM103 (GB300)",
 )
 
 _BF16_ULP = 2.0**-7
@@ -55,7 +55,9 @@ def _assert_bf16_ulp(
     diff = (out.float() - ref.float()).abs()
     row_scale = ref.float().abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
     max_ulp = float((diff / (row_scale * _BF16_ULP)).max().item())
-    rms = float((diff.pow(2).mean(dim=-1).sqrt() / (row_scale.squeeze(-1) * _BF16_ULP)).max().item())
+    rms = float(
+        (diff.pow(2).mean(dim=-1).sqrt() / (row_scale.squeeze(-1) * _BF16_ULP)).max().item()
+    )
     assert max_ulp <= element_ulp and rms <= rms_ulp, (
         f"BF16 parity exceeded band: max_ulp={max_ulp:.2f} (<= {element_ulp}), "
         f"rms_ulp={rms:.2f} (<= {rms_ulp})"
@@ -215,14 +217,20 @@ def test_certified_cells(cell):
 
     g = torch.Generator(device="cuda").manual_seed(cell.seed_base() % 2**31)
     x = torch.randn(m, _HIDDEN, generator=g, device="cuda").to(torch.bfloat16)
-    gu = (torch.randn(width, _HIDDEN, generator=g, device="cuda") * (_HIDDEN**-0.5)).to(torch.bfloat16)
+    gu = (torch.randn(width, _HIDDEN, generator=g, device="cuda") * (_HIDDEN**-0.5)).to(
+        torch.bfloat16
+    )
     if need_gate:
         gu[2 * inter_q + 1 :] = 0
-    dn = (torch.randn(_HIDDEN, inter_q, generator=g, device="cuda") * (inter_q**-0.5)).to(torch.bfloat16)
+    dn = (torch.randn(_HIDDEN, inter_q, generator=g, device="cuda") * (inter_q**-0.5)).to(
+        torch.bfloat16
+    )
 
     bf16_sharded_shared_fused_pdl.is_valid(x, gu.t(), dn.t(), inter_q, ret_gate, apply_sig, pdl)
     got = bf16_sharded_shared_fused_pdl(x, gu.t(), dn.t(), inter_q, ret_gate, apply_sig, pdl)
-    ref = bf16_sharded_shared_fused_pdl.reference(x, gu.t(), dn.t(), inter_q, ret_gate, apply_sig, pdl)
+    ref = bf16_sharded_shared_fused_pdl.reference(
+        x, gu.t(), dn.t(), inter_q, ret_gate, apply_sig, pdl
+    )
     if ret_gate:
         _assert_fp32_parity(got[0], ref[0])
         _assert_bf16_ulp(got[1], ref[1])
@@ -239,9 +247,13 @@ def test_parity_matrix(inter_q: int, m: int, apply_sig: bool, pdl: bool):
     width = -(-(2 * inter_q + 1) // 8) * 8
     g = torch.Generator(device="cuda").manual_seed(11000 + inter_q * 37 + m * 11 + int(apply_sig))
     x = torch.randn(m, _HIDDEN, generator=g, device="cuda").to(torch.bfloat16)
-    gu = (torch.randn(width, _HIDDEN, generator=g, device="cuda") * (_HIDDEN**-0.5)).to(torch.bfloat16)
+    gu = (torch.randn(width, _HIDDEN, generator=g, device="cuda") * (_HIDDEN**-0.5)).to(
+        torch.bfloat16
+    )
     gu[2 * inter_q + 1 :] = 0
-    dn = (torch.randn(_HIDDEN, inter_q, generator=g, device="cuda") * (inter_q**-0.5)).to(torch.bfloat16)
+    dn = (torch.randn(_HIDDEN, inter_q, generator=g, device="cuda") * (inter_q**-0.5)).to(
+        torch.bfloat16
+    )
 
     part, gl = bf16_sharded_shared_fused_pdl(x, gu.t(), dn.t(), inter_q, True, apply_sig, pdl)
     part_ref, gl_ref = bf16_sharded_shared_fused_pdl.reference(
@@ -267,8 +279,12 @@ def test_zero_rows_and_extremes(inter_q: int):
     # Extreme SiLU & sigmoid values: gate in {0, -0, +60, +88, -100, -200}, logit in {0, 60, -200, 1.25}
     x = torch.zeros(6, _HIDDEN, dtype=torch.bfloat16, device="cuda")
     x[:, 0] = 1.0
-    x[:, 1] = torch.tensor([0.0, 60.0, -200.0, 1.25, -5.0, 88.0], dtype=torch.bfloat16, device="cuda")
-    vals = torch.tensor([0.0, -0.0, 60.0, 88.0, -100.0, -200.0], dtype=torch.bfloat16, device="cuda")
+    x[:, 1] = torch.tensor(
+        [0.0, 60.0, -200.0, 1.25, -5.0, 88.0], dtype=torch.bfloat16, device="cuda"
+    )
+    vals = torch.tensor(
+        [0.0, -0.0, 60.0, 88.0, -100.0, -200.0], dtype=torch.bfloat16, device="cuda"
+    )
     for j in range(6):
         gu[j, 0] = vals[j]
         gu[inter_q + j, 0] = torch.tensor(1.5, dtype=torch.bfloat16, device="cuda")
@@ -276,7 +292,9 @@ def test_zero_rows_and_extremes(inter_q: int):
     gu[2 * inter_q, 1] = torch.tensor(1.0, dtype=torch.bfloat16, device="cuda")
 
     part, gl = bf16_sharded_shared_fused_pdl(x, gu.t(), dn.t(), inter_q, True, True, True)
-    part_ref, gl_ref = bf16_sharded_shared_fused_pdl.reference(x, gu.t(), dn.t(), inter_q, True, True, True)
+    part_ref, gl_ref = bf16_sharded_shared_fused_pdl.reference(
+        x, gu.t(), dn.t(), inter_q, True, True, True
+    )
     assert torch.isfinite(part).all() and torch.isfinite(gl).all()
     assert torch.all(part[2] == 0.0)  # sigmoid(-200) == 0.0
     _assert_fp32_parity(part, part_ref)
@@ -295,13 +313,13 @@ def test_sharded_reconstructs_full_shared_expert(world: int, m: int):
 
     g = torch.Generator(device="cuda").manual_seed(18000 + world * 100 + m)
     x = torch.randn(m, _HIDDEN, generator=g, device="cuda").to(torch.bfloat16)
-    sh_gu = (torch.randn(2 * _FULL_INTER + 8, _HIDDEN, generator=g, device="cuda") * (_HIDDEN**-0.5)).to(
-        torch.bfloat16
-    )
+    sh_gu = (
+        torch.randn(2 * _FULL_INTER + 8, _HIDDEN, generator=g, device="cuda") * (_HIDDEN**-0.5)
+    ).to(torch.bfloat16)
     sh_gu[2 * _FULL_INTER + 1 :] = 0
-    sh_dn = (torch.randn(_HIDDEN, _FULL_INTER, generator=g, device="cuda") * (_FULL_INTER**-0.5)).to(
-        torch.bfloat16
-    )
+    sh_dn = (
+        torch.randn(_HIDDEN, _FULL_INTER, generator=g, device="cuda") * (_FULL_INTER**-0.5)
+    ).to(torch.bfloat16)
 
     with true_fp32_matmul():
         g_full = x.float() @ sh_gu[:_FULL_INTER].float().t()
@@ -310,9 +328,9 @@ def test_sharded_reconstructs_full_shared_expert(world: int, m: int):
         logit_full = (x.float() @ sh_gu[2 * _FULL_INTER : 2 * _FULL_INTER + 1].float().t()).to(
             torch.bfloat16
         )
-        full_gated_ref = (torch.sigmoid(logit_full.float()) * (act_full.float() @ sh_dn.float().t())).to(
-            torch.bfloat16
-        )
+        full_gated_ref = (
+            torch.sigmoid(logit_full.float()) * (act_full.float() @ sh_dn.float().t())
+        ).to(torch.bfloat16)
 
     sum_ext_sig = torch.zeros(m, _HIDDEN, dtype=torch.float32, device="cuda")
     sum_fused_sig = torch.zeros(m, _HIDDEN, dtype=torch.float32, device="cuda")
@@ -328,7 +346,9 @@ def test_sharded_reconstructs_full_shared_expert(world: int, m: int):
         gu_q[: 2 * inter_q + 1] = rows
         dn_q = sh_dn[:, rank * inter_q : (rank + 1) * inter_q].contiguous()
 
-        part_u, logit_q = bf16_sharded_shared_fused_pdl(x, gu_q.t(), dn_q.t(), inter_q, True, False, True)
+        part_u, logit_q = bf16_sharded_shared_fused_pdl(
+            x, gu_q.t(), dn_q.t(), inter_q, True, False, True
+        )
         part_g, _ = bf16_sharded_shared_fused_pdl(x, gu_q.t(), dn_q.t(), inter_q, True, True, True)
         sum_ext_sig += torch.sigmoid(logit_q.float()) * part_u
         sum_fused_sig += part_g
@@ -350,11 +370,15 @@ def test_pdl_chain_under_cuda_graph_replay(inter_q: int, m: int):
 
     g = torch.Generator(device="cuda").manual_seed(19100 + inter_q + m)
     gu_ws = [
-        (torch.randn(width, _HIDDEN, generator=g, device="cuda") * (_HIDDEN**-0.5)).to(torch.bfloat16).t()
+        (torch.randn(width, _HIDDEN, generator=g, device="cuda") * (_HIDDEN**-0.5))
+        .to(torch.bfloat16)
+        .t()
         for _ in range(n_chain)
     ]
     dn_ws = [
-        (torch.randn(_HIDDEN, inter_q, generator=g, device="cuda") * (inter_q**-0.5)).to(torch.bfloat16).t()
+        (torch.randn(_HIDDEN, inter_q, generator=g, device="cuda") * (inter_q**-0.5))
+        .to(torch.bfloat16)
+        .t()
         for _ in range(n_chain)
     ]
     x = torch.randn(m, _HIDDEN, generator=g, device="cuda").to(torch.bfloat16)
@@ -427,7 +451,9 @@ def _time_graph(g: torch.cuda.CUDAGraph, *, warmup: int = 200, iters: int = 500)
     return e0.elapsed_time(e1) * 1e3 / iters
 
 
-def _abba(ga: torch.cuda.CUDAGraph, gb: torch.cuda.CUDAGraph, *, warmup: int = 200, iters: int = 500):
+def _abba(
+    ga: torch.cuda.CUDAGraph, gb: torch.cuda.CUDAGraph, *, warmup: int = 200, iters: int = 500
+):
     for _ in range(warmup):
         ga.replay()
         gb.replay()
@@ -448,7 +474,9 @@ def run_microbench() -> None:
     )
 
     n_layers = 48
-    print("\n=== 48-LAYER COLD-L2 CHAINED PDL=1 CUDA-GRAPH ABBA: W3-B2 vs T3 (warmup=200, timed=500) ===")
+    print(
+        "\n=== 48-LAYER COLD-L2 CHAINED PDL=1 CUDA-GRAPH ABBA: W3-B2 vs T3 (warmup=200, timed=500) ==="
+    )
     for inter_q in (80, 160):
         label = "TEP8" if inter_q == 80 else "TEP4"
         width = -(-(2 * inter_q + 1) // 8) * 8
@@ -472,7 +500,9 @@ def run_microbench() -> None:
             probe_w3 = torch.empty(m, _HIDDEN, device="cuda", dtype=torch.float32)
 
             # Verify strict parity against exact FP32 reference before timing
-            p_w3, g_w3 = bf16_sharded_shared_fused_pdl(x, gu_ws[0], dn_ws[0], inter_q, True, False, True)
+            p_w3, g_w3 = bf16_sharded_shared_fused_pdl(
+                x, gu_ws[0], dn_ws[0], inter_q, True, False, True
+            )
             p_ref, g_ref = bf16_sharded_shared_fused_pdl.reference(
                 x, gu_ws[0], dn_ws[0], inter_q, True, False, True
             )
@@ -488,7 +518,9 @@ def run_microbench() -> None:
 
             def run_w3():
                 for i in range(tot_layers):
-                    res, _ = bf16_sharded_shared_fused_pdl(x, gu_ws[i], dn_ws[i], inter_q, True, False, True)
+                    res, _ = bf16_sharded_shared_fused_pdl(
+                        x, gu_ws[i], dn_ws[i], inter_q, True, False, True
+                    )
                     if i == tot_layers - 1:
                         probe_w3.copy_(res)
 
@@ -499,8 +531,8 @@ def run_microbench() -> None:
             t3 = t3_raw / n_banks
             w3 = w3_raw / n_banks
             print(
-                f"  M={m:2d}: T3={t3:6.1f}us (A1={a_ab[0]/n_banks:.1f}, A2={a_ab[1]/n_banks:.1f}) | "
-                f"W3-B2={w3:6.1f}us (B1={b_ab[0]/n_banks:.1f}, B2={b_ab[1]/n_banks:.1f}) | "
+                f"  M={m:2d}: T3={t3:6.1f}us (A1={a_ab[0] / n_banks:.1f}, A2={a_ab[1] / n_banks:.1f}) | "
+                f"W3-B2={w3:6.1f}us (B1={b_ab[0] / n_banks:.1f}, B2={b_ab[1] / n_banks:.1f}) | "
                 f"save={t3 - w3:+6.1f}us ({t3 / w3:.2f}x)"
             )
             sys.stdout.flush()

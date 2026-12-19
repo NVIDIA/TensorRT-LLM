@@ -178,7 +178,13 @@ def _st_shared_v4_b32(
 ) -> None:
     _asm(
         None,
-        [_i32(addr, loc, ip), _i32(a, loc, ip), _i32(b, loc, ip), _i32(c, loc, ip), _i32(d, loc, ip)],
+        [
+            _i32(addr, loc, ip),
+            _i32(a, loc, ip),
+            _i32(b, loc, ip),
+            _i32(c, loc, ip),
+            _i32(d, loc, ip),
+        ],
         "st.shared.v4.b32 [$0], {$1, $2, $3, $4};",
         "r,r,r,r,r,~{memory}",
         loc=loc,
@@ -237,20 +243,20 @@ def _warp_max_u64_stride4(val: Int64, *, loc=None, ip=None) -> Int64:
         _asm(
             T.i64(),
             [_i64(val, loc, ip)],
-            "{\n\t.reg .b32 lo, hi, tlo, thi;\n\t.reg .u64 v, y;\n\t"
+            "{\n\t.reg .b32 lo, hi, tmp_lo, tmp_hi;\n\t.reg .u64 v, y;\n\t"
             "mov.b64 v, $1;\n\t"
             "mov.b64 {lo, hi}, v;\n\t"
-            "shfl.sync.bfly.b32 tlo, lo, 16, 0x1f, 0xffffffff;\n\t"
-            "shfl.sync.bfly.b32 thi, hi, 16, 0x1f, 0xffffffff;\n\t"
-            "mov.b64 y, {tlo, thi}; max.u64 v, v, y;\n\t"
+            "shfl.sync.bfly.b32 tmp_lo, lo, 16, 0x1f, 0xffffffff;\n\t"
+            "shfl.sync.bfly.b32 tmp_hi, hi, 16, 0x1f, 0xffffffff;\n\t"
+            "mov.b64 y, {tmp_lo, tmp_hi}; max.u64 v, v, y;\n\t"
             "mov.b64 {lo, hi}, v;\n\t"
-            "shfl.sync.bfly.b32 tlo, lo, 8, 0x1f, 0xffffffff;\n\t"
-            "shfl.sync.bfly.b32 thi, hi, 8, 0x1f, 0xffffffff;\n\t"
-            "mov.b64 y, {tlo, thi}; max.u64 v, v, y;\n\t"
+            "shfl.sync.bfly.b32 tmp_lo, lo, 8, 0x1f, 0xffffffff;\n\t"
+            "shfl.sync.bfly.b32 tmp_hi, hi, 8, 0x1f, 0xffffffff;\n\t"
+            "mov.b64 y, {tmp_lo, tmp_hi}; max.u64 v, v, y;\n\t"
             "mov.b64 {lo, hi}, v;\n\t"
-            "shfl.sync.bfly.b32 tlo, lo, 4, 0x1f, 0xffffffff;\n\t"
-            "shfl.sync.bfly.b32 thi, hi, 4, 0x1f, 0xffffffff;\n\t"
-            "mov.b64 y, {tlo, thi}; max.u64 v, v, y;\n\t"
+            "shfl.sync.bfly.b32 tmp_lo, lo, 4, 0x1f, 0xffffffff;\n\t"
+            "shfl.sync.bfly.b32 tmp_hi, hi, 4, 0x1f, 0xffffffff;\n\t"
+            "mov.b64 y, {tmp_lo, tmp_hi}; max.u64 v, v, y;\n\t"
             "mov.b64 $0, v;\n\t}",
             "=l,l",
             False,
@@ -270,9 +276,7 @@ def _argmax_key_u64(val: Float32, idx: Int32, round_bf16: int, *, loc=None, ip=N
             T.i64(),
             [_f32(val, loc, ip), _i32(idx, loc, ip)],
             "{\n\t.reg .b16 h;\n\t.reg .f32 vf;\n\t.reg .b32 u, sgn, inv, hi, lo;\n\t"
-            ".reg .pred pneg, pnz;\n\t"
-            + rnd
-            + "mov.b32 u, vf;\n\t"
+            ".reg .pred pneg, pnz;\n\t" + rnd + "mov.b32 u, vf;\n\t"
             "setp.eq.b32 pnz, u, 0x80000000;\n\t"
             "selp.b32 u, 0, u, pnz;\n\t"
             "and.b32 sgn, u, 0x80000000;\n\t"
@@ -796,7 +800,9 @@ class _Bf16LmHeadArgmaxKernel:
         self.grid = grid
         self.pf_cap = min(grid, max(0, pf_cap))
         self.chunks = k // 64
-        self.smem_row_bytes = k * 2 + 16  # +16 B stride eliminates M=2 and halves M=4 bank conflicts
+        self.smem_row_bytes = (
+            k * 2 + 16
+        )  # +16 B stride eliminates M=2 and halves M=4 bank conflicts
         self.round_bf16 = 1 if round_bf16 else 0
         self.pdl = pdl
         self.gumbel = gumbel
@@ -960,19 +966,19 @@ class _Bf16LmHeadArgmaxKernel:
                         p0, p1, p2, p3 = _philox4x32_10(
                             g_lo, Int32(0), Int32(0), Int32(0), seed_lo, seed_hi
                         )
-                        ue = p0
-                        uo = p1
+                        u_even = p0
+                        u_odd = p1
                         if q != Int32(0):
-                            ue = p2
-                            uo = p3
+                            u_even = p2
+                            u_odd = p3
                         sc0 = c0
                         if invt_e > Float32(0.0):
-                            sc0 = c0 * invt_e + _gumbel_from_u32(ue)
+                            sc0 = c0 * invt_e + _gumbel_from_u32(u_even)
                         best_e = _max_u64(best_e, _argmax_key_u64(sc0, g_lo, 0))
                         if (2 * q + 1) < M:
                             sc1 = c1
                             if invt_o > Float32(0.0):
-                                sc1 = c1 * invt_o + _gumbel_from_u32(uo)
+                                sc1 = c1 * invt_o + _gumbel_from_u32(u_odd)
                             best_o = _max_u64(best_o, _argmax_key_u64(sc1, g_lo, 0))
                     if (row0 + r + Int32(8)) < n_rows:
                         g_hi = vocab_offset + row0 + r + Int32(8)
@@ -982,19 +988,19 @@ class _Bf16LmHeadArgmaxKernel:
                         p0, p1, p2, p3 = _philox4x32_10(
                             g_hi, Int32(0), Int32(0), Int32(0), seed_lo, seed_hi
                         )
-                        ue = p0
-                        uo = p1
+                        u_even = p0
+                        u_odd = p1
                         if q != Int32(0):
-                            ue = p2
-                            uo = p3
+                            u_even = p2
+                            u_odd = p3
                         sc2 = c2
                         if invt_e > Float32(0.0):
-                            sc2 = c2 * invt_e + _gumbel_from_u32(ue)
+                            sc2 = c2 * invt_e + _gumbel_from_u32(u_even)
                         best_e = _max_u64(best_e, _argmax_key_u64(sc2, g_hi, 0))
                         if (2 * q + 1) < M:
                             sc3 = c3
                             if invt_o > Float32(0.0):
-                                sc3 = c3 * invt_o + _gumbel_from_u32(uo)
+                                sc3 = c3 * invt_o + _gumbel_from_u32(u_odd)
                             best_o = _max_u64(best_o, _argmax_key_u64(sc3, g_hi, 0))
             else:
                 if (2 * q) < M:
@@ -1058,9 +1064,7 @@ class _Bf16LmHeadArgmaxKernel:
         out_id_ptr: Int64,
         stream: cuda_drv.CUstream,
     ) -> None:
-        self.kernel(
-            x_ptr, w_ptr, n_rows, parts_ptr, ctrl_ptr, out_val_ptr, out_id_ptr
-        ).launch(
+        self.kernel(x_ptr, w_ptr, n_rows, parts_ptr, ctrl_ptr, out_val_ptr, out_id_ptr).launch(
             grid=[self.grid, 1, 1],
             block=[self.threads, 1, 1],
             smem=self.smem_bytes(),
@@ -1267,9 +1271,7 @@ class _Bf16LmHeadArgmaxExchangeKernel(_Bf16LmHeadArgmaxKernel):
                     peer_r = tidx % nranks
                     local_k = _ld_shared_u64(sred_base + Int32(row_i * 8))
                     pkt_lo, pkt_hi = _pack_exchange_packets(local_k, epoch)
-                    sent_bytes = (
-                        Int64(slot_words + rank * exch_words + Int32(2) * row_i) * Int64(8)
-                    )
+                    sent_bytes = Int64(slot_words + rank * exch_words + Int32(2) * row_i) * Int64(8)
                     p_base = _ld_global_u64(peers_ptr + Int64(peer_r) * Int64(8))
                     _st_volatile_u64(p_base + sent_bytes, pkt_lo)
                     _st_volatile_u64(p_base + sent_bytes + Int64(8), pkt_hi)
@@ -1278,10 +1280,9 @@ class _Bf16LmHeadArgmaxExchangeKernel(_Bf16LmHeadArgmaxKernel):
                     row_i = tidx // nranks
                     peer_r = tidx % nranks
                     my_base = _ld_global_u64(peers_ptr + Int64(rank) * Int64(8))
-                    recv_addr = (
-                        my_base
-                        + Int64(slot_words + peer_r * exch_words + Int32(2) * row_i) * Int64(8)
-                    )
+                    recv_addr = my_base + Int64(
+                        slot_words + peer_r * exch_words + Int32(2) * row_i
+                    ) * Int64(8)
                     ready = Int32(0)
                     rkey = Int64(0)
                     while ready == Int32(0):

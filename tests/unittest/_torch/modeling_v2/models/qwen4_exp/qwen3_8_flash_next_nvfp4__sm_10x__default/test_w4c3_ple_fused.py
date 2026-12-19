@@ -34,7 +34,6 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.spec_rollback_commit import (
-    spec_rollback_commit,
     spec_rollback_stage,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple import ple_lowlat_fused as ple_mod
@@ -47,7 +46,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_gate_conv_inje
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_lowlat_fused import (
     MAX_ROWS,
-    MAX_SEQ_ROWS,
     PLE_CONV_KSIZE,
     PLE_CONV_STATE,
     PLE_K,
@@ -75,13 +73,20 @@ EPS = 1e-6
 
 
 def _assert_bf16_ulp(
-    out: torch.Tensor, ref: torch.Tensor, *, element_ulp: float = 4.0, rms_ulp: float = 2.0, label: str = ""
+    out: torch.Tensor,
+    ref: torch.Tensor,
+    *,
+    element_ulp: float = 4.0,
+    rms_ulp: float = 2.0,
+    label: str = "",
 ) -> None:
     assert out.shape == ref.shape and out.dtype == torch.bfloat16
     diff = (out.float() - ref.float()).abs()
     row_scale = ref.float().abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
     max_ulp = float((diff / (row_scale * _BF16_ULP)).max().item())
-    rms = float((diff.pow(2).mean(dim=-1).sqrt() / (row_scale.squeeze(-1) * _BF16_ULP)).max().item())
+    rms = float(
+        (diff.pow(2).mean(dim=-1).sqrt() / (row_scale.squeeze(-1) * _BF16_ULP)).max().item()
+    )
     assert max_ulp <= element_ulp and rms <= rms_ulp, (
         f"{label} BF16 parity exceeded: max_ulp={max_ulp:.2f} (<= {element_ulp}), "
         f"rms_ulp={rms:.2f} (<= {rms_ulp})"
@@ -121,7 +126,13 @@ def test_supports_and_plan_invariants():
         for mr in (1, 2, 3, 4, 8):
             if num_seqs * mr <= MAX_ROWS:
                 assert supports_ple_tail(
-                    num_seqs * mr, WIDTH, CKPT_HC_COUNT, PLE_CONV_KSIZE, CKPT_DILATION, PLE_CONV_STATE, mr
+                    num_seqs * mr,
+                    WIDTH,
+                    CKPT_HC_COUNT,
+                    PLE_CONV_KSIZE,
+                    CKPT_DILATION,
+                    PLE_CONV_STATE,
+                    mr,
                 )
             max_p, cs, vec, maxr = plan_ple_tail(num_seqs, mr)
             assert max_p >= mr and max_p in (1, 2, 4, 8)
@@ -159,12 +170,14 @@ def test_ast_pdl_prewait_ordering():
                     pre_lines.append(node.lineno)
                 elif name == post_fn:
                     post_lines.append(node.lineno)
-        assert len(wait_lines) == 1, f"{cls.__name__} must have exactly one _gdc_wait/_gdc_wait_token"
+        assert len(wait_lines) == 1, (
+            f"{cls.__name__} must have exactly one _gdc_wait/_gdc_wait_token"
+        )
         wline = wait_lines[0]
-        assert pre_lines and all(l < wline for l in pre_lines), (
+        assert pre_lines and all(ln < wline for ln in pre_lines), (
             f"{cls.__name__}: static preload {pre_lines} must precede wait at line {wline}"
         )
-        assert post_lines and all(l > wline for l in post_lines), (
+        assert post_lines and all(ln > wline for ln in post_lines), (
             f"{cls.__name__}: dynamic activation load {post_lines} must follow wait at line {wline}"
         )
 
@@ -250,7 +263,9 @@ def test_tail_parity_all_shapes_and_modes(lengths, inject_mode, stage_ci, plan):
     nk, nq, nc, nx, cw = _make_tail_weights(dev, seed=200 + len(lengths))
     num_seqs = len(lengths)
     T = sum(lengths)
-    qsl = torch.tensor([0] + [sum(lengths[: i + 1]) for i in range(num_seqs)], dtype=torch.int64, device=dev)
+    qsl = torch.tensor(
+        [0] + [sum(lengths[: i + 1]) for i in range(num_seqs)], dtype=torch.int64, device=dev
+    )
     si = torch.tensor([(i * 7 + 3) % 64 for i in range(num_seqs)], dtype=torch.int32, device=dev)
     # Test col-slice non-contiguous strides on hc & out buffers
     hc_big = torch.randn(T, WIDTH * 2, dtype=torch.bfloat16, device=dev)
@@ -271,31 +286,83 @@ def test_tail_parity_all_shapes_and_modes(lengths, inject_mode, stage_ci, plan):
             inj_blk = (blk, inj, None, None)
 
     ref_hc, ref_nm, ref_st = ple_gate_conv_inject_norm.reference(
-        hc, key, val, nk, nq, nc, cw, st0.clone(), si, qsl, nx,
-        EPS, CKPT_HC_COUNT, CKPT_CLAMP_MIN, CKPT_DILATION, -1, max(lengths),
+        hc,
+        key,
+        val,
+        nk,
+        nq,
+        nc,
+        cw,
+        st0.clone(),
+        si,
+        qsl,
+        nx,
+        EPS,
+        CKPT_HC_COUNT,
+        CKPT_CLAMP_MIN,
+        CKPT_DILATION,
+        -1,
+        max(lengths),
         inject_block=inj_blk,
     )
     st_tr = st0.clone()
     ci_tr = torch.empty((T, WIDTH), dtype=torch.bfloat16, device=dev) if stage_ci else None
     ple_gate_conv_inject_norm(
-        hc, key, val, nk, nq, nc, cw, st_tr, si, qsl, nx,
-        EPS, CKPT_HC_COUNT, CKPT_CLAMP_MIN, CKPT_DILATION, -1, max(lengths),
-        conv_input=ci_tr, inject_block=inj_blk, pdl=True,
+        hc,
+        key,
+        val,
+        nk,
+        nq,
+        nc,
+        cw,
+        st_tr,
+        si,
+        qsl,
+        nx,
+        EPS,
+        CKPT_HC_COUNT,
+        CKPT_CLAMP_MIN,
+        CKPT_DILATION,
+        -1,
+        max(lengths),
+        conv_input=ci_tr,
+        inject_block=inj_blk,
+        pdl=True,
     )
     st_fu = st0.clone()
     ci_fu = torch.empty((T, WIDTH), dtype=torch.bfloat16, device=dev) if stage_ci else None
     ho_big = torch.empty(T, WIDTH * 2, dtype=torch.bfloat16, device=dev)
     nm_big = torch.empty(T, WIDTH * 2, dtype=torch.bfloat16, device=dev)
     fu_hc, fu_nm = ple_tail_fused_pdl(
-        hc, key, val, nk, nq, nc, cw, st_fu, si, qsl, nx,
-        EPS, CKPT_HC_COUNT, CKPT_CLAMP_MIN, CKPT_DILATION, -1, max(lengths),
-        conv_input=ci_fu, out=(ho_big[:, :WIDTH], nm_big[:, :WIDTH]),
-        inject_block=inj_blk, pdl=True, plan_override=plan,
+        hc,
+        key,
+        val,
+        nk,
+        nq,
+        nc,
+        cw,
+        st_fu,
+        si,
+        qsl,
+        nx,
+        EPS,
+        CKPT_HC_COUNT,
+        CKPT_CLAMP_MIN,
+        CKPT_DILATION,
+        -1,
+        max(lengths),
+        conv_input=ci_fu,
+        out=(ho_big[:, :WIDTH], nm_big[:, :WIDTH]),
+        inject_block=inj_blk,
+        pdl=True,
+        plan_override=plan,
     )
     torch.cuda.synchronize()
     _assert_bf16_ulp(fu_hc, ref_hc, element_ulp=4.0, rms_ulp=1.0, label="hc_out")
     _assert_bf16_ulp(fu_nm, ref_nm, element_ulp=4.0, rms_ulp=1.0, label="normed")
-    _assert_bf16_ulp(st_fu[si.long()], ref_st[si.long()], element_ulp=3.0, rms_ulp=1.0, label="state")
+    _assert_bf16_ulp(
+        st_fu[si.long()], ref_st[si.long()], element_ulp=3.0, rms_ulp=1.0, label="state"
+    )
     if stage_ci:
         _assert_bf16_ulp(ci_fu, ci_tr, element_ulp=2.5, rms_ulp=1.0, label="conv_input")
 
@@ -303,10 +370,28 @@ def test_tail_parity_all_shapes_and_modes(lengths, inject_mode, stage_ci, plan):
     st_sn = st0.clone()
     ci_sn = torch.empty((T, WIDTH), dtype=torch.bfloat16, device=dev) if stage_ci else None
     sn_hc, sn_nm = ple_tail_fused_pdl(
-        hc, key, val, nk, nq, nc, cw, st_sn, si, qsl, None,
-        EPS, CKPT_HC_COUNT, CKPT_CLAMP_MIN, CKPT_DILATION, -1, max(lengths),
-        conv_input=ci_sn, inject_block=inj_blk, pdl=True,
-        skip_next_norm=True, plan_override=plan,
+        hc,
+        key,
+        val,
+        nk,
+        nq,
+        nc,
+        cw,
+        st_sn,
+        si,
+        qsl,
+        None,
+        EPS,
+        CKPT_HC_COUNT,
+        CKPT_CLAMP_MIN,
+        CKPT_DILATION,
+        -1,
+        max(lengths),
+        conv_input=ci_sn,
+        inject_block=inj_blk,
+        pdl=True,
+        skip_next_norm=True,
+        plan_override=plan,
     )
     torch.cuda.synchronize()
     assert sn_nm is None
@@ -338,16 +423,50 @@ def test_tail_rollback_promotion_pad_carry_ragged_and_zero_gate():
     pub_end = 2
 
     ref_hc, ref_nm, ref_st = ple_gate_conv_inject_norm.reference(
-        hc, key, val, nk, nq, nc, cw, st0.clone(), si64, qsl32, nx,
-        EPS, CKPT_HC_COUNT, CKPT_CLAMP_MIN, CKPT_DILATION, -1, 4,
-        has_initial_states=carries, publish_end=pub_end,
+        hc,
+        key,
+        val,
+        nk,
+        nq,
+        nc,
+        cw,
+        st0.clone(),
+        si64,
+        qsl32,
+        nx,
+        EPS,
+        CKPT_HC_COUNT,
+        CKPT_CLAMP_MIN,
+        CKPT_DILATION,
+        -1,
+        4,
+        has_initial_states=carries,
+        publish_end=pub_end,
     )
     st_fu = st0.clone()
     ci_fu = torch.empty_like(hc)
     fu_hc, fu_nm = ple_tail_fused_pdl(
-        hc, key, val, nk, nq, nc, cw, st_fu, si64, qsl32, nx,
-        EPS, CKPT_HC_COUNT, CKPT_CLAMP_MIN, CKPT_DILATION, -1, 4,
-        has_initial_states=carries, conv_input=ci_fu, pdl=True, publish_end=pub_end,
+        hc,
+        key,
+        val,
+        nk,
+        nq,
+        nc,
+        cw,
+        st_fu,
+        si64,
+        qsl32,
+        nx,
+        EPS,
+        CKPT_HC_COUNT,
+        CKPT_CLAMP_MIN,
+        CKPT_DILATION,
+        -1,
+        4,
+        has_initial_states=carries,
+        conv_input=ci_fu,
+        pdl=True,
+        publish_end=pub_end,
     )
     torch.cuda.synchronize()
     _assert_bf16_ulp(fu_hc, ref_hc, element_ulp=4.0, rms_ulp=1.0, label="edge_hc")
@@ -376,9 +495,26 @@ def test_tail_rollback_promotion_pad_carry_ragged_and_zero_gate():
     ng_stream, conv_prev = spec_rollback_stage(ng_pool, conv_pool, slots, ids, p)
     ci_staged = torch.empty_like(hc_v)
     ple_tail_fused_pdl(
-        hc_v, key_v, val_v, nk, nq, nc, cw, conv_pool, slots, qsl, nx,
-        EPS, CKPT_HC_COUNT, CKPT_CLAMP_MIN, CKPT_DILATION, -1, p,
-        conv_input=ci_staged, inject_block=(blk_v, inj_v, None, None), pdl=True,
+        hc_v,
+        key_v,
+        val_v,
+        nk,
+        nq,
+        nc,
+        cw,
+        conv_pool,
+        slots,
+        qsl,
+        nx,
+        EPS,
+        CKPT_HC_COUNT,
+        CKPT_CLAMP_MIN,
+        CKPT_DILATION,
+        -1,
+        p,
+        conv_input=ci_staged,
+        inject_block=(blk_v, inj_v, None, None),
+        pdl=True,
     )
     accepted = torch.tensor([1, 2, 3, 4], dtype=torch.int32, device=dev)
     # Reconstruct ground truth for each sequence s with only its first `accepted[s]` rows!
@@ -389,10 +525,25 @@ def test_tail_rollback_promotion_pad_carry_ragged_and_zero_gate():
         s_si = slots[s_idx : s_idx + 1]
         b0 = s_idx * p
         ple_tail_fused_pdl(
-            hc_v[b0 : b0 + a], key_v[b0 : b0 + a], val_v[b0 : b0 + a],
-            nk, nq, nc, cw, conv_truth, s_si, s_qsl, nx,
-            EPS, CKPT_HC_COUNT, CKPT_CLAMP_MIN, CKPT_DILATION, -1, a,
-            inject_block=(blk_v[b0 : b0 + a], inj_v[b0 : b0 + a], None, None), pdl=True,
+            hc_v[b0 : b0 + a],
+            key_v[b0 : b0 + a],
+            val_v[b0 : b0 + a],
+            nk,
+            nq,
+            nc,
+            cw,
+            conv_truth,
+            s_si,
+            s_qsl,
+            nx,
+            EPS,
+            CKPT_HC_COUNT,
+            CKPT_CLAMP_MIN,
+            CKPT_DILATION,
+            -1,
+            a,
+            inject_block=(blk_v[b0 : b0 + a], inj_v[b0 : b0 + a], None, None),
+            pdl=True,
         )
     # Apply rollback commit formula (exact match to SpeculativeRollback.commit_speculative_states)
     conv_x = ci_staged.reshape(n, p, WIDTH)
@@ -400,7 +551,9 @@ def test_tail_rollback_promotion_pad_carry_ragged_and_zero_gate():
     rows_idx = torch.arange(n, device=dev)
     conv_pool[slots.long()] = history.unfold(2, PLE_CONV_STATE, 1)[rows_idx, :, accepted.long()]
     torch.cuda.synchronize()
-    assert torch.equal(conv_pool, conv_truth), "Speculative rollback conv_pool != ground-truth accepted prefix!"
+    assert torch.equal(conv_pool, conv_truth), (
+        "Speculative rollback conv_pool != ground-truth accepted prefix!"
+    )
 
 
 @_GPU
@@ -419,8 +572,23 @@ def test_fallback_and_cuda_graph_concurrent_fork_join():
     si8 = torch.arange(8, dtype=torch.int32, device=dev)
     qsl8 = torch.arange(0, 33, 4, dtype=torch.int64, device=dev)
     ho32, nm32 = ple_tail_fused_pdl(
-        hc32, k32, v32, nk, nq, nc, cw, st32.clone(), si8, qsl8, nx,
-        EPS, CKPT_HC_COUNT, CKPT_CLAMP_MIN, CKPT_DILATION, -1, 4,
+        hc32,
+        k32,
+        v32,
+        nk,
+        nq,
+        nc,
+        cw,
+        st32.clone(),
+        si8,
+        qsl8,
+        nx,
+        EPS,
+        CKPT_HC_COUNT,
+        CKPT_CLAMP_MIN,
+        CKPT_DILATION,
+        -1,
+        4,
     )
     assert ho32.shape == (32, WIDTH) and nm32.shape == (32, WIDTH)
 
@@ -447,9 +615,26 @@ def test_fallback_and_cuda_graph_concurrent_fork_join():
     for _ in range(2):
         ke, ve = ple_kv_proj_v8_pdl(ng, wk, wv, pdl=True)
         ho_e, nm_e = ple_tail_fused_pdl(
-            hc, ke, ve, nk, nq, nc, cw, st_eager, si, qsl, nx,
-            EPS, CKPT_HC_COUNT, CKPT_CLAMP_MIN, CKPT_DILATION, -1, 4,
-            conv_input=ci_eager, inject_block=(blk, inj, None, None), pdl=True,
+            hc,
+            ke,
+            ve,
+            nk,
+            nq,
+            nc,
+            cw,
+            st_eager,
+            si,
+            qsl,
+            nx,
+            EPS,
+            CKPT_HC_COUNT,
+            CKPT_CLAMP_MIN,
+            CKPT_DILATION,
+            -1,
+            4,
+            conv_input=ci_eager,
+            inject_block=(blk, inj, None, None),
+            pdl=True,
         )
 
     ple_stream = torch.cuda.Stream(device=dev)
@@ -461,10 +646,27 @@ def test_fallback_and_cuda_graph_concurrent_fork_join():
             ple_kv_proj_v8_pdl(ng, wk, wv, out_key=k_graph, out_val=v_graph, pdl=True)
         main.wait_stream(ple_stream)
         ple_tail_fused_pdl(
-            hc, k_graph, v_graph, nk, nq, nc, cw, st_warm, si, qsl, nx,
-            EPS, CKPT_HC_COUNT, CKPT_CLAMP_MIN, CKPT_DILATION, -1, 4,
-            conv_input=ci_graph, out=(ho_graph, nm_graph),
-            inject_block=(blk, inj, None, None), pdl=True,
+            hc,
+            k_graph,
+            v_graph,
+            nk,
+            nq,
+            nc,
+            cw,
+            st_warm,
+            si,
+            qsl,
+            nx,
+            EPS,
+            CKPT_HC_COUNT,
+            CKPT_CLAMP_MIN,
+            CKPT_DILATION,
+            -1,
+            4,
+            conv_input=ci_graph,
+            out=(ho_graph, nm_graph),
+            inject_block=(blk, inj, None, None),
+            pdl=True,
         )
     torch.cuda.synchronize()
 
@@ -476,10 +678,27 @@ def test_fallback_and_cuda_graph_concurrent_fork_join():
             ple_kv_proj_v8_pdl(ng, wk, wv, out_key=k_graph, out_val=v_graph, pdl=True)
         main.wait_stream(ple_stream)
         ple_tail_fused_pdl(
-            hc, k_graph, v_graph, nk, nq, nc, cw, st_graph, si, qsl, nx,
-            EPS, CKPT_HC_COUNT, CKPT_CLAMP_MIN, CKPT_DILATION, -1, 4,
-            conv_input=ci_graph, out=(ho_graph, nm_graph),
-            inject_block=(blk, inj, None, None), pdl=True,
+            hc,
+            k_graph,
+            v_graph,
+            nk,
+            nq,
+            nc,
+            cw,
+            st_graph,
+            si,
+            qsl,
+            nx,
+            EPS,
+            CKPT_HC_COUNT,
+            CKPT_CLAMP_MIN,
+            CKPT_DILATION,
+            -1,
+            4,
+            conv_input=ci_graph,
+            out=(ho_graph, nm_graph),
+            inject_block=(blk, inj, None, None),
+            pdl=True,
         )
     # Restore initial state before 2 graph replays
     st_graph.copy_(st_init)

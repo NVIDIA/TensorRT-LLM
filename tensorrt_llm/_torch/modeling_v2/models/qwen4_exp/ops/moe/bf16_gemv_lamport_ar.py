@@ -59,14 +59,32 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl imp
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_inproj_v8_pdl import (
     _ld_shared_v4_b32 as _tc_ld_shared_v4_b32,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_inproj_v8_pdl import (
     _ld_shared_v4_f32 as _tc_ld_shared_v4_f32,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_inproj_v8_pdl import (
     _ld_v8_ca as _tc_ld_v8_ca,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_inproj_v8_pdl import (
     _ld_v8_evict as _tc_ld_v8_evict,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_inproj_v8_pdl import (
     _ld_v8_evict_pinned as _tc_ld_v8_evict_pinned,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_inproj_v8_pdl import (
     _mma_bf16_m16n8k16 as _tc_mma_m16n8k16,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_inproj_v8_pdl import (
     _smem_addr as _tc_smem_addr,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_inproj_v8_pdl import (
     _st_shared_bf16_from_f32 as _tc_st_shared_bf16_from_f32,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_inproj_v8_pdl import (
     _st_shared_v4_f32 as _tc_st_shared_v4_f32,
+)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_inproj_v8_pdl import (
     _warp_sync as _tc_warp_sync,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.tep_finalize_allreduce import (
@@ -107,13 +125,13 @@ DEFAULT_TC_PRELOAD = {768: 2, 1536: 2}
 SUPPORTED_COLS_PER_CTA = (20, 24, 32, 40, 48, 56, 64)
 DEFAULT_COLS_PER_CTA = {768: 20, 1536: 20}
 DEFAULT_COLS_PER_GROUP = {
-    (768, 20): 2,   # 128 CTAs x 320 threads (10 warps), 1 reg + 1 smem col
+    (768, 20): 2,  # 128 CTAs x 320 threads (10 warps), 1 reg + 1 smem col
     (768, 24): 2,
     (768, 32): 2,
     (768, 40): 2,
-    (768, 48): 6,   # 54 CTAs x 256 threads (8 warps)
-    (768, 56): 7,   # 46 CTAs x 256 threads (8 warps)
-    (768, 64): 8,   # 40 CTAs x 256 threads (8 warps)
+    (768, 48): 6,  # 54 CTAs x 256 threads (8 warps)
+    (768, 56): 7,  # 46 CTAs x 256 threads (8 warps)
+    (768, 64): 8,  # 40 CTAs x 256 threads (8 warps)
     (1536, 20): 4,  # 128 CTAs x 320 threads (10 warps), 2 reg + 2 smem cols
     (1536, 24): 3,
     (1536, 32): 4,
@@ -123,7 +141,7 @@ DEFAULT_COLS_PER_GROUP = {
     (1536, 64): 8,  # 40 CTAs x 512 threads (16 warps)
 }
 DEFAULT_SMEM_COLS = {
-    (768, 20): 1,   # 15 KB SMEM/CTA -> 30 KB at 2 CTAs/SM
+    (768, 20): 1,  # 15 KB SMEM/CTA -> 30 KB at 2 CTAs/SM
     (768, 24): 0,
     (768, 32): 0,
     (768, 40): 0,
@@ -245,7 +263,9 @@ def resolve_gemv_ar_config(
     assert res_cols in SUPPORTED_COLS_PER_CTA, (
         f"unsupported cols_per_cta={res_cols}, expected {SUPPORTED_COLS_PER_CTA}"
     )
-    res_cpg = DEFAULT_COLS_PER_GROUP[(k, res_cols)] if cols_per_group is None else int(cols_per_group)
+    res_cpg = (
+        DEFAULT_COLS_PER_GROUP[(k, res_cols)] if cols_per_group is None else int(cols_per_group)
+    )
     res_sm = DEFAULT_SMEM_COLS[(k, res_cols)] if smem_cols is None else int(smem_cols)
     if min_blocks is None:
         res_mb = DEFAULT_MIN_BLOCKS[k] if res_cols == DEFAULT_COLS_PER_CTA[k] else 1
@@ -1061,9 +1081,7 @@ class _GemvLamportArKernel:
 
         sm_part = smem.allocate_tensor(
             Float32,
-            cute.make_layout(
-                (self.rows * self.cols_per_cta * self.warps_per_group,), stride=(1,)
-            ),
+            cute.make_layout((self.rows * self.cols_per_cta * self.warps_per_group,), stride=(1,)),
             byte_alignment=128,
         )
         if (tidx & Int32(31)) == Int32(0):
@@ -1223,7 +1241,9 @@ class _GemvTcLamportArKernel:
         sout_base = _tc_smem_addr(s_out.iterator)
 
         m_clamp = _min_i32(r, Int32(M - 1))
-        x_lane_base = a_ptr + Int64(m_clamp) * a_row_bytes + Int64(c_start * Int32(128) + q * Int32(32))
+        x_lane_base = (
+            a_ptr + Int64(m_clamp) * a_row_bytes + Int64(c_start * Int32(128) + q * Int32(32))
+        )
 
         row0 = bidx * Int32(TC_COLS_PER_CTA)
         w_off = Int64(c_start * Int32(128) + q * Int32(32))
@@ -1293,10 +1313,18 @@ class _GemvTcLamportArKernel:
                         nqh0, nqh1, nqh2, nqh3, nqh4, nqh5, nqh6, nqh7 = pre_hi1[ci + 1]
                     else:
                         off_n: cutlass.Constexpr = (ci + 1) * 128
-                        nl0, nl1, nl2, nl3, nl4, nl5, nl6, nl7 = _tc_ld_v8_evict(p_lo0 + Int64(off_n))
-                        nh0, nh1, nh2, nh3, nh4, nh5, nh6, nh7 = _tc_ld_v8_evict(p_hi0 + Int64(off_n))
-                        nql0, nql1, nql2, nql3, nql4, nql5, nql6, nql7 = _tc_ld_v8_evict(p_lo1 + Int64(off_n))
-                        nqh0, nqh1, nqh2, nqh3, nqh4, nqh5, nqh6, nqh7 = _tc_ld_v8_evict(p_hi1 + Int64(off_n))
+                        nl0, nl1, nl2, nl3, nl4, nl5, nl6, nl7 = _tc_ld_v8_evict(
+                            p_lo0 + Int64(off_n)
+                        )
+                        nh0, nh1, nh2, nh3, nh4, nh5, nh6, nh7 = _tc_ld_v8_evict(
+                            p_hi0 + Int64(off_n)
+                        )
+                        nql0, nql1, nql2, nql3, nql4, nql5, nql6, nql7 = _tc_ld_v8_evict(
+                            p_lo1 + Int64(off_n)
+                        )
+                        nqh0, nqh1, nqh2, nqh3, nqh4, nqh5, nqh6, nqh7 = _tc_ld_v8_evict(
+                            p_hi1 + Int64(off_n)
+                        )
                 x0, x1, x2, x3, x4, x5, x6, x7 = _tc_ld_v8_ca(x_lane_base + Int64(ci * 128))
                 c0, c1, c2, c3 = _tc_mma_m16n8k16(wl0, wh0, wl1, wh1, x0, x1, c0, c1, c2, c3)
                 c0, c1, c2, c3 = _tc_mma_m16n8k16(wl2, wh2, wl3, wh3, x2, x3, c0, c1, c2, c3)
@@ -1309,10 +1337,30 @@ class _GemvTcLamportArKernel:
                 if cutlass.const_expr(ci + 1 < CH_W):
                     wl0, wl1, wl2, wl3, wl4, wl5, wl6, wl7 = nl0, nl1, nl2, nl3, nl4, nl5, nl6, nl7
                     wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7 = nh0, nh1, nh2, nh3, nh4, nh5, nh6, nh7
-                    ql0, ql1, ql2, ql3, ql4, ql5, ql6, ql7 = nql0, nql1, nql2, nql3, nql4, nql5, nql6, nql7
-                    qh0, qh1, qh2, qh3, qh4, qh5, qh6, qh7 = nqh0, nqh1, nqh2, nqh3, nqh4, nqh5, nqh6, nqh7
+                    ql0, ql1, ql2, ql3, ql4, ql5, ql6, ql7 = (
+                        nql0,
+                        nql1,
+                        nql2,
+                        nql3,
+                        nql4,
+                        nql5,
+                        nql6,
+                        nql7,
+                    )
+                    qh0, qh1, qh2, qh3, qh4, qh5, qh6, qh7 = (
+                        nqh0,
+                        nqh1,
+                        nqh2,
+                        nqh3,
+                        nqh4,
+                        nqh5,
+                        nqh6,
+                        nqh7,
+                    )
 
-        _tc_st_shared_v4_f32(ssk_base + Int32((warp * Int32(32) + lane) * Int32(16)), c0, c1, c2, c3)
+        _tc_st_shared_v4_f32(
+            ssk_base + Int32((warp * Int32(32) + lane) * Int32(16)), c0, c1, c2, c3
+        )
         _tc_st_shared_v4_f32(
             ssk_base + Int32(((Int32(SK) + warp) * Int32(32) + lane) * Int32(16)), d0, d1, d2, d3
         )
@@ -1335,11 +1383,21 @@ class _GemvTcLamportArKernel:
                 s3 = _add(s3, u3)
 
             if (Int32(2) * q) < Int32(M):
-                _tc_st_shared_bf16_from_f32(out_smem + Int32(((Int32(2) * q) * Int32(16) + r) * Int32(2)), s0)
-                _tc_st_shared_bf16_from_f32(out_smem + Int32(((Int32(2) * q) * Int32(16) + r + Int32(8)) * Int32(2)), s2)
+                _tc_st_shared_bf16_from_f32(
+                    out_smem + Int32(((Int32(2) * q) * Int32(16) + r) * Int32(2)), s0
+                )
+                _tc_st_shared_bf16_from_f32(
+                    out_smem + Int32(((Int32(2) * q) * Int32(16) + r + Int32(8)) * Int32(2)), s2
+                )
             if (Int32(2) * q + Int32(1)) < Int32(M):
-                _tc_st_shared_bf16_from_f32(out_smem + Int32(((Int32(2) * q + Int32(1)) * Int32(16) + r) * Int32(2)), s1)
-                _tc_st_shared_bf16_from_f32(out_smem + Int32(((Int32(2) * q + Int32(1)) * Int32(16) + r + Int32(8)) * Int32(2)), s3)
+                _tc_st_shared_bf16_from_f32(
+                    out_smem + Int32(((Int32(2) * q + Int32(1)) * Int32(16) + r) * Int32(2)), s1
+                )
+                _tc_st_shared_bf16_from_f32(
+                    out_smem
+                    + Int32(((Int32(2) * q + Int32(1)) * Int32(16) + r + Int32(8)) * Int32(2)),
+                    s3,
+                )
             _tc_warp_sync()
 
             counter = counters + Int64(bidx) * Int64(4)
@@ -1348,7 +1406,16 @@ class _GemvTcLamportArKernel:
                 m_row = lane // Int32(2)
                 col_off = (lane % Int32(2)) * Int32(8)
                 _tc_scatter_poll_reduce_clean(
-                    self, out_smem, out_ptr, peers_ptr, cur_slot, bidx, row0, sub_idx, m_row, col_off
+                    self,
+                    out_smem,
+                    out_ptr,
+                    peers_ptr,
+                    cur_slot,
+                    bidx,
+                    row0,
+                    sub_idx,
+                    m_row,
+                    col_off,
                 )
             _bar_sync_64()
             _st_next_slot(counter, cur_slot, tidx)
@@ -1519,7 +1586,11 @@ class TepGemvLamportAr:
     @property
     def workspace_bytes(self) -> int:
         base = self.buffer.numel() * self.buffer.element_size() if self.buffer is not None else 0
-        tc = self.tc_buffer.numel() * self.tc_buffer.element_size() if self.tc_buffer is not None else 0
+        tc = (
+            self.tc_buffer.numel() * self.tc_buffer.element_size()
+            if self.tc_buffer is not None
+            else 0
+        )
         return base + tc
 
     def takes(self, mat_a: torch.Tensor, mat_b: torch.Tensor) -> bool:
@@ -1816,10 +1887,14 @@ class Bf16GemvLamportAr(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
-        Cell(why="TEP4 K=1536 M=1 (decode / draft o_proj)", spec=dict(world=4, k=1536, n=HIDDEN, m=1)),
+        Cell(
+            why="TEP4 K=1536 M=1 (decode / draft o_proj)", spec=dict(world=4, k=1536, n=HIDDEN, m=1)
+        ),
         Cell(why="TEP4 K=1536 M=2", spec=dict(world=4, k=1536, n=HIDDEN, m=2)),
         Cell(why="TEP4 K=1536 M=4 (MTP-3 verify b=1)", spec=dict(world=4, k=1536, n=HIDDEN, m=4)),
-        Cell(why="TEP8 K=768 M=1 (decode / draft o_proj)", spec=dict(world=8, k=768, n=HIDDEN, m=1)),
+        Cell(
+            why="TEP8 K=768 M=1 (decode / draft o_proj)", spec=dict(world=8, k=768, n=HIDDEN, m=1)
+        ),
         Cell(why="TEP8 K=768 M=2", spec=dict(world=8, k=768, n=HIDDEN, m=2)),
         Cell(why="TEP8 K=768 M=4 (MTP-3 verify b=1)", spec=dict(world=8, k=768, n=HIDDEN, m=4)),
     )
@@ -1839,9 +1914,7 @@ class Bf16GemvLamportAr(OpWrapper):
     def reference(self, mat_a_in_rank_order, mat_b_in_rank_order) -> torch.Tensor:
         return gemv_lamport_ar_reference(mat_a_in_rank_order, mat_b_in_rank_order)
 
-    def is_valid(
-        self, mat_a: torch.Tensor, mat_b: torch.Tensor, op: TepGemvLamportAr
-    ) -> None:
+    def is_valid(self, mat_a: torch.Tensor, mat_b: torch.Tensor, op: TepGemvLamportAr) -> None:
         assert op.takes(mat_a, mat_b)
 
 

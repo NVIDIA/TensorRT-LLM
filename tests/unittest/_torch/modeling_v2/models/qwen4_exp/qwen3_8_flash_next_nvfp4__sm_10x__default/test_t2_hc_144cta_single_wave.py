@@ -34,7 +34,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc import (
 
 _GPU = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != archs.SM_103,
-    reason=f"Track T2 GPU tests require SM103 (GB300)",
+    reason="Track T2 GPU tests require SM103 (GB300)",
 )
 
 HIDDEN = 2560
@@ -215,7 +215,13 @@ def test_t2_bitwise_parity_family_all_modes(rows: int, site: str, fp4: bool):
         mixed, xq, xsf = hc_mod.mix_rows(low, rstd, o["up"], hc_out, o["norm"], HC_COUNT, gs)
         return hc_out, low, inj_out, rstd, mixed, xq, xsf
 
-    with _temp_env(**{hc_mod.HC_MIX2_1WAVE_ENV: "0", hc_mod.HC_FIRST2_FAST_ENV: "0", hc_mod.HC_MIX2_128CTA_ENV: "0"}):
+    with _temp_env(
+        **{
+            hc_mod.HC_MIX2_1WAVE_ENV: "0",
+            hc_mod.HC_FIRST2_FAST_ENV: "0",
+            hc_mod.HC_MIX2_128CTA_ENV: "0",
+        }
+    ):
         ref = _run()
 
     names = ("hc_out", "low", "inj_out", "rstd", "mixed", "xq", "xsf")
@@ -274,33 +280,68 @@ def test_t2_fallback_shapes_and_cuda_graph_replay():
         if rank == RANK:
             with _temp_env(**{hc_mod.HC_MIX2_1WAVE_ENV: "0", hc_mod.HC_FIRST2_FAST_ENV: "0"}):
                 hc0, low0, inj0, rs0 = hc_mod.first_rows(
-                    o["hc"], o["block"], o["inject"], o["norm"], o["first"], HC_COUNT, RANK + 4, EPS, groups=groups
+                    o["hc"],
+                    o["block"],
+                    o["inject"],
+                    o["norm"],
+                    o["first"],
+                    HC_COUNT,
+                    RANK + 4,
+                    EPS,
+                    groups=groups,
                 )
-                m0, q0, s0 = hc_mod.mix_rows(low0, rs0, o["up"], hc0, o["norm"], HC_COUNT, o["gscale"])
+                m0, q0, s0 = hc_mod.mix_rows(
+                    low0, rs0, o["up"], hc0, o["norm"], HC_COUNT, o["gscale"]
+                )
             with _temp_env(**{hc_mod.HC_MIX2_1WAVE_ENV: "1", hc_mod.HC_FIRST2_FAST_ENV: "1"}):
                 hc1, low1, inj1, rs1 = hc_mod.first_rows(
-                    o["hc"], o["block"], o["inject"], o["norm"], o["first"], HC_COUNT, RANK + 4, EPS, groups=groups
+                    o["hc"],
+                    o["block"],
+                    o["inject"],
+                    o["norm"],
+                    o["first"],
+                    HC_COUNT,
+                    RANK + 4,
+                    EPS,
+                    groups=groups,
                 )
-                m1, q1, s1 = hc_mod.mix_rows(low1, rs1, o["up"], hc1, o["norm"], HC_COUNT, o["gscale"])
-            pairs = [(hc1, hc0), (low1, low0), (inj1, inj0), (rs1, rs0), (m1, m0), (q1, q0), (s1, s0)]
+                m1, q1, s1 = hc_mod.mix_rows(
+                    low1, rs1, o["up"], hc1, o["norm"], HC_COUNT, o["gscale"]
+                )
+            pairs = [
+                (hc1, hc0),
+                (low1, low0),
+                (inj1, inj0),
+                (rs1, rs0),
+                (m1, m0),
+                (q1, q0),
+                (s1, s0),
+            ]
             assert all(torch.equal(a, b) for a, b in pairs)
         else:
             low = torch.randn(rows, rank, device="cuda", dtype=torch.bfloat16)
             rs = torch.ones(rows, HC_COUNT, device="cuda", dtype=torch.float32)
             with _temp_env(**{hc_mod.HC_MIX2_1WAVE_ENV: "0"}):
-                m0, q0, s0 = hc_mod.mix_rows(low, rs, o["up"], o["hc"], o["norm"], HC_COUNT, o["gscale"])
+                m0, q0, s0 = hc_mod.mix_rows(
+                    low, rs, o["up"], o["hc"], o["norm"], HC_COUNT, o["gscale"]
+                )
             with _temp_env(**{hc_mod.HC_MIX2_1WAVE_ENV: "1"}):
-                m1, q1, s1 = hc_mod.mix_rows(low, rs, o["up"], o["hc"], o["norm"], HC_COUNT, o["gscale"])
+                m1, q1, s1 = hc_mod.mix_rows(
+                    low, rs, o["up"], o["hc"], o["norm"], HC_COUNT, o["gscale"]
+                )
             assert torch.equal(m1, m0) and torch.equal(q1, q0) and torch.equal(s1, s0)
 
     # CUDA-graph replay over refilled operands matches eager bitwise
     o = _build_operands(4, seed=9500)
     with _temp_env(**{hc_mod.HC_MIX2_1WAVE_ENV: "1", hc_mod.HC_FIRST2_FAST_ENV: "1"}):
+
         def _site():
             hc_out, low, inj_out, rstd = hc_mod.first_rows(
                 o["hc"], o["block"], o["inject"], o["norm"], o["first"], HC_COUNT, RANK + 4, EPS
             )
-            mixed, xq, xsf = hc_mod.mix_rows(low, rstd, o["up"], hc_out, o["norm"], HC_COUNT, o["gscale"])
+            mixed, xq, xsf = hc_mod.mix_rows(
+                low, rstd, o["up"], hc_out, o["norm"], HC_COUNT, o["gscale"]
+            )
             return hc_out, inj_out, mixed, xq, xsf
 
         _site()
@@ -377,7 +418,9 @@ def _run_98site_abba_microbench() -> None:
     sites = [(first_slab[i].t(), up_slab[i].t(), norm_slab[i]) for i in range(n_sites)]
 
     for mode_name in ("plain", "fp4", "qwen38_mixed98"):
-        print(f"\n=== 98-Site Cold-Weight Chained ABBA ({mode_name}, warmup=200, timed=500, PDL=1) ===")
+        print(
+            f"\n=== 98-Site Cold-Weight Chained ABBA ({mode_name}, warmup=200, timed=500, PDL=1) ==="
+        )
         for rows in (4, 8, 12, 16):
             g = torch.Generator(device=dev).manual_seed(42 + rows)
             hc0 = (torch.randn(rows, WIDTH, generator=g, device=dev) * 0.5).to(bf)
@@ -387,11 +430,14 @@ def _run_98site_abba_microbench() -> None:
             inj0 = (torch.rand(rows, HC_COUNT, generator=g, device=dev) * 2).to(bf)
 
             def _make_graph(mix_env: str, first_env: str):
-                with _temp_env(**{
-                    hc_mod.HC_MIX2_1WAVE_ENV: mix_env,
-                    hc_mod.HC_FIRST2_FAST_ENV: first_env,
-                    hc_mod.HC_MIX2_128CTA_ENV: "0",
-                }):
+                with _temp_env(
+                    **{
+                        hc_mod.HC_MIX2_1WAVE_ENV: mix_env,
+                        hc_mod.HC_FIRST2_FAST_ENV: first_env,
+                        hc_mod.HC_MIX2_128CTA_ENV: "0",
+                    }
+                ):
+
                     def _chain():
                         hc, inj = hc0, inj0
                         for i in range(n_sites):
@@ -402,13 +448,17 @@ def _run_98site_abba_microbench() -> None:
                                     hc, low, inj, rstd = hc_mod.first_rows(
                                         hc, blk, inj, wn, wf, HC_COUNT, RANK + 4, EPS, sh, gt
                                     )
-                                    mixed, _, _ = hc_mod.mix_rows(low, rstd, wu, hc, wn, HC_COUNT, None)
+                                    mixed, _, _ = hc_mod.mix_rows(
+                                        low, rstd, wu, hc, wn, HC_COUNT, None
+                                    )
                                 else:
                                     # MoE-input site: inject + NVFP4 mix
                                     hc, low, inj, rstd = hc_mod.first_rows(
                                         hc, blk, inj, wn, wf, HC_COUNT, RANK + 4, EPS
                                     )
-                                    mixed, _, _ = hc_mod.mix_rows(low, rstd, wu, hc, wn, HC_COUNT, gscale)
+                                    mixed, _, _ = hc_mod.mix_rows(
+                                        low, rstd, wu, hc, wn, HC_COUNT, gscale
+                                    )
                             else:
                                 gs = gscale if mode_name == "fp4" else None
                                 hc, low, inj, rstd = hc_mod.first_rows(
@@ -416,6 +466,7 @@ def _run_98site_abba_microbench() -> None:
                                 )
                                 mixed, _, _ = hc_mod.mix_rows(low, rstd, wu, hc, wn, HC_COUNT, gs)
                         return mixed
+
                     return _capture_graph(_chain)
 
             g_base = _make_graph("0", "0")
@@ -428,9 +479,9 @@ def _run_98site_abba_microbench() -> None:
             tb_b, tb2, (a1, a2), (b1, b2) = _bench_abba(g_base, g_both)
             print(
                 f"  M={rows:2d} | Base: {tb_b:5.1f} us [{a1:.1f},{a2:.1f}] "
-                f"| MIX2_1WAVE: {tm:5.1f} ({tb_m-tm:+6.1f} us, {tb_m/tm:.3f}x) "
-                f"| FIRST2_FAST: {tf:5.1f} ({tb_f-tf:+6.1f} us, {tb_f/tf:.3f}x) "
-                f"| BOTH: {tb2:5.1f} [{b1:.1f},{b2:.1f}] ({tb_b-tb2:+6.1f} us, {tb_b/tb2:.3f}x)",
+                f"| MIX2_1WAVE: {tm:5.1f} ({tb_m - tm:+6.1f} us, {tb_m / tm:.3f}x) "
+                f"| FIRST2_FAST: {tf:5.1f} ({tb_f - tf:+6.1f} us, {tb_f / tf:.3f}x) "
+                f"| BOTH: {tb2:5.1f} [{b1:.1f},{b2:.1f}] ({tb_b - tb2:+6.1f} us, {tb_b / tb2:.3f}x)",
                 flush=True,
             )
 

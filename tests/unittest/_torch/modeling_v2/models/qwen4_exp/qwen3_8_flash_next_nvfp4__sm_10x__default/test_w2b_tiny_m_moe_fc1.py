@@ -21,9 +21,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
-    tiny_m_nvfp4_moe_fc12 as T7,
-)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import tiny_m_nvfp4_moe_fc12 as T7
 
 _SM103 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3)
 _H, _INTER, _E_TOT, _TOPK, _TILE = 2560, 640, 512, 10, 8
@@ -176,11 +174,15 @@ def test_fc1_zero_active_expert_empty_window(monkeypatch):
     rows = 4
     assert compile_front(rows, _H, _H, local_experts, _TILE, 0)
     L = _make_layers(local_experts, 1, dev, seed=42)[0]
-    flat = torch.zeros(sum(table_sizes(rows, _TOPK, local_experts, _TILE)), dtype=torch.int32, device=dev)
+    flat = torch.zeros(
+        sum(table_sizes(rows, _TOPK, local_experts, _TILE)), dtype=torch.int32, device=dev
+    )
     x = torch.randn((rows, _H), dtype=torch.bfloat16, device=dev)
     logits = torch.full((rows, _E_TOT), -100.0, dtype=torch.bfloat16, device=dev)
     logits[:, 400:420] = 10.0  # all remote -> 0 local experts active
-    xq, xsf, _, _ = moe_route_front(logits, x, L.moe_gscale, flat, _TILE, 0, local_experts, 0, False)
+    xq, xsf, _, _ = moe_route_front(
+        logits, x, L.moe_gscale, flat, _TILE, 0, local_experts, 0, False
+    )
     views = table_views(flat, rows, _TOPK, local_experts, _TILE)
     assert int(views[4].item()) == 0
 
@@ -261,12 +263,16 @@ def test_fc1_heavy_routing_skew_bitwise_parity(monkeypatch, rows):
 
     L = _make_layers(local_experts, 1, dev, seed=700 + rows)[0]
     gen = torch.Generator(device=dev).manual_seed(900 + rows)
-    flat = torch.zeros(sum(table_sizes(rows, _TOPK, local_experts, _TILE)), dtype=torch.int32, device=dev)
+    flat = torch.zeros(
+        sum(table_sizes(rows, _TOPK, local_experts, _TILE)), dtype=torch.int32, device=dev
+    )
     x = torch.randn((rows, _H), dtype=torch.bfloat16, device=dev, generator=gen)
     logits = torch.full((rows, _E_TOT), -50.0, dtype=torch.bfloat16, device=dev)
     logits[:, 0] = 20.0
     logits[:, 200:209] = 10.0
-    xq, xsf, ids, wts = moe_route_front(logits, x, L.moe_gscale, flat, _TILE, 0, local_experts, 0, False)
+    xq, xsf, ids, wts = moe_route_front(
+        logits, x, L.moe_gscale, flat, _TILE, 0, local_experts, 0, False
+    )
     views = table_views(flat, rows, _TOPK, local_experts, _TILE)
 
     ref_g1, ref_g1s, ref_g2, _, _, cta_batch, cta_limit, num_ctas = runner.run_moe_prerouted_fc1(
@@ -511,9 +517,9 @@ def test_fc1_48_layer_bitwise_parity_and_cuda_graph_replay(monkeypatch, local_ex
             continue
         assert torch.equal(h_bufs[idx][vr], ref_g1s[idx][vr]), f"h mismatch at layer {idx}"
         _assert_fc1_scales_bitwise(hsf_bufs[idx], ref_g1ss[idx], views)
-        assert torch.equal(out_bufs[idx][vr].view(torch.int16), ref_outs[idx][vr].view(torch.int16)), (
-            f"FC2 BF16 mismatch at layer {idx}"
-        )
+        assert torch.equal(
+            out_bufs[idx][vr].view(torch.int16), ref_outs[idx][vr].view(torch.int16)
+        ), f"FC2 BF16 mismatch at layer {idx}"
 
     # CUDA graph capture + 5 consecutive replays (including input mutation on replay 3)
     g = torch.cuda.CUDAGraph()

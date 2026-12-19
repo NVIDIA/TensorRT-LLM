@@ -47,9 +47,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc import (
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc import (
     qwen4_exp_hc_decode_rows_tc as hc_mod,
 )
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc import (
-    qwen4_exp_hc_lowm_v8 as v8_mod,
-)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc import qwen4_exp_hc_lowm_v8 as v8_mod
 
 _GPU = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != archs.SM_103,
@@ -304,9 +302,7 @@ def test_w2a_parity_all_modes(rows: int, site: str, with_inject: bool, fp4: bool
     hc_v8, low_v8, inj_v8, rs_v8 = v8_mod.first_rows_v8(
         o["hc"], blk, inj, o["norm"], o["first"], HC_COUNT, n_cols, EPS, **kw
     )
-    m_v8, xq_v8, xsf_v8 = v8_mod.mix_rows_v8(
-        low_v8, rs_v8, o["up"], hc_v8, o["norm"], HC_COUNT, gs
-    )
+    m_v8, xq_v8, xsf_v8 = v8_mod.mix_rows_v8(low_v8, rs_v8, o["up"], hc_v8, o["norm"], HC_COUNT, gs)
 
     hc_v8_2, low_v8_2, inj_v8_2, rs_v8_2 = v8_mod.first_rows_v8(
         o["hc"], blk, inj, o["norm"], o["first"], HC_COUNT, n_cols, EPS, **kw
@@ -379,10 +375,21 @@ def test_w2a_fallback_switch_and_edge_cases():
     # rows == 0
     o0 = _build_operands(1, seed=12000)
     hc0, low0, inj0, rs0 = v8_mod.first_rows_v8(
-        o0["hc"][:0], o0["block"][:0], o0["inject"][:0], o0["norm"], o0["first"],
-        HC_COUNT, RANK + 4, EPS,
+        o0["hc"][:0],
+        o0["block"][:0],
+        o0["inject"][:0],
+        o0["norm"],
+        o0["first"],
+        HC_COUNT,
+        RANK + 4,
+        EPS,
     )
-    assert hc0.shape == (0, WIDTH) and low0.shape == (0, RANK) and inj0.shape == (0, HC_COUNT) and rs0.shape == (0, HC_COUNT)
+    assert (
+        hc0.shape == (0, WIDTH)
+        and low0.shape == (0, RANK)
+        and inj0.shape == (0, HC_COUNT)
+        and rs0.shape == (0, HC_COUNT)
+    )
     m0, q0, s0 = v8_mod.mix_rows_v8(low0, rs0, o0["up"], hc0, o0["norm"], HC_COUNT, o0["gscale"])
     assert m0.shape == (0, HIDDEN) and q0.shape == (0, HIDDEN // 2) and s0.shape == (0,)
 
@@ -394,13 +401,33 @@ def test_w2a_fallback_switch_and_edge_cases():
         TRTLLM_QWEN4_EXP_HC_FIRST2_FAST="0",
     ):
         hc_off, m_off, inj_off, fp4_off = v8_mod.hc_site_lowm_v8(
-            o4["hc"], o4["block"], o4["inject"], o4["norm"], o4["first"], o4["up"],
-            HC_COUNT, True, EPS, shared=o4["shared"], gate_logits=o4["gate"], global_scale=o4["gscale"],
+            o4["hc"],
+            o4["block"],
+            o4["inject"],
+            o4["norm"],
+            o4["first"],
+            o4["up"],
+            HC_COUNT,
+            True,
+            EPS,
+            shared=o4["shared"],
+            gate_logits=o4["gate"],
+            global_scale=o4["gscale"],
         )
     with _temp_env(TRTLLM_QWEN4_EXP_HC_LOWM_V8="1"):
         hc_on, m_on, inj_on, fp4_on = v8_mod.hc_site_lowm_v8(
-            o4["hc"], o4["block"], o4["inject"], o4["norm"], o4["first"], o4["up"],
-            HC_COUNT, True, EPS, shared=o4["shared"], gate_logits=o4["gate"], global_scale=o4["gscale"],
+            o4["hc"],
+            o4["block"],
+            o4["inject"],
+            o4["norm"],
+            o4["first"],
+            o4["up"],
+            HC_COUNT,
+            True,
+            EPS,
+            shared=o4["shared"],
+            gate_logits=o4["gate"],
+            global_scale=o4["gscale"],
         )
     assert torch.equal(hc_on, hc_off)
     _assert_bf16_elem_parity(m_on, m_off, max_ulp=2, near_zero_abs=1e-3, label="hc_site_mixed")
@@ -413,20 +440,57 @@ def test_w2a_fallback_switch_and_edge_cases():
         o = _build_operands(rows, seed=12100 + rows + rank, rank=rank, extra_hc_stride=32)
         if rank == RANK:
             hc_f, low_f, inj_f, rs_f = v8_mod.first_rows_v8(
-                o["hc"], o["block"], o["inject"], o["norm"], o["first"], HC_COUNT, RANK + 4, EPS, groups=groups
+                o["hc"],
+                o["block"],
+                o["inject"],
+                o["norm"],
+                o["first"],
+                HC_COUNT,
+                RANK + 4,
+                EPS,
+                groups=groups,
             )
-            m_f, q_f, s_f = v8_mod.mix_rows_v8(low_f, rs_f, o["up"], hc_f, o["norm"], HC_COUNT, o["gscale"])
+            m_f, q_f, s_f = v8_mod.mix_rows_v8(
+                low_f, rs_f, o["up"], hc_f, o["norm"], HC_COUNT, o["gscale"]
+            )
             hc_r, low_r, inj_r, rs_r = hc_mod.first_rows(
-                o["hc"], o["block"], o["inject"], o["norm"], o["first"], HC_COUNT, RANK + 4, EPS, groups=groups
+                o["hc"],
+                o["block"],
+                o["inject"],
+                o["norm"],
+                o["first"],
+                HC_COUNT,
+                RANK + 4,
+                EPS,
+                groups=groups,
             )
-            m_r, q_r, s_r = hc_mod.mix_rows(low_r, rs_r, o["up"], hc_r, o["norm"], HC_COUNT, o["gscale"])
-            assert all(torch.equal(a, b) for a, b in ((hc_f, hc_r), (low_f, low_r), (inj_f, inj_r), (rs_f, rs_r), (m_f, m_r), (q_f, q_r), (s_f, s_r)))
+            m_r, q_r, s_r = hc_mod.mix_rows(
+                low_r, rs_r, o["up"], hc_r, o["norm"], HC_COUNT, o["gscale"]
+            )
+            assert all(
+                torch.equal(a, b)
+                for a, b in (
+                    (hc_f, hc_r),
+                    (low_f, low_r),
+                    (inj_f, inj_r),
+                    (rs_f, rs_r),
+                    (m_f, m_r),
+                    (q_f, q_r),
+                    (s_f, s_r),
+                )
+            )
         else:
             low = torch.randn(rows, rank, device="cuda", dtype=torch.bfloat16)
             rs = torch.ones(rows, HC_COUNT, device="cuda", dtype=torch.float32)
-            assert not v8_mod.can_use_mix_v8(low, rs, o["up"], o["hc"], o["norm"], HC_COUNT, o["gscale"])
-            m_f, q_f, s_f = v8_mod.mix_rows_v8(low, rs, o["up"], o["hc"], o["norm"], HC_COUNT, o["gscale"])
-            m_r, q_r, s_r = hc_mod.mix_rows(low, rs, o["up"], o["hc"], o["norm"], HC_COUNT, o["gscale"])
+            assert not v8_mod.can_use_mix_v8(
+                low, rs, o["up"], o["hc"], o["norm"], HC_COUNT, o["gscale"]
+            )
+            m_f, q_f, s_f = v8_mod.mix_rows_v8(
+                low, rs, o["up"], o["hc"], o["norm"], HC_COUNT, o["gscale"]
+            )
+            m_r, q_r, s_r = hc_mod.mix_rows(
+                low, rs, o["up"], o["hc"], o["norm"], HC_COUNT, o["gscale"]
+            )
             assert torch.equal(m_f, m_r) and torch.equal(q_f, q_r) and torch.equal(s_f, s_r)
 
 
@@ -441,8 +505,18 @@ def test_w2a_cuda_graph_replay(pdl_env: str):
 
         def _site():
             hc_out, mixed, inj_out, fp4_out = v8_mod.hc_site_lowm_v8(
-                o["hc"], o["block"], o["inject"], o["norm"], o["first"], o["up"],
-                HC_COUNT, True, EPS, shared=o["shared"], gate_logits=o["gate"], global_scale=o["gscale"],
+                o["hc"],
+                o["block"],
+                o["inject"],
+                o["norm"],
+                o["first"],
+                o["up"],
+                HC_COUNT,
+                True,
+                EPS,
+                shared=o["shared"],
+                gate_logits=o["gate"],
+                global_scale=o["gscale"],
             )
             return hc_out, mixed, inj_out, fp4_out[0], fp4_out[1]
 
@@ -510,7 +584,9 @@ def _run_98site_abba_microbench() -> None:
     n_sites = 98
     dev, bf = "cuda", torch.bfloat16
     print(f"Device: {torch.cuda.get_device_name(0)} (PDL={get_env_enable_pdl()})", flush=True)
-    print(f"Allocating {n_sites} distinct cold-weight sites (~1.41 GiB > 129 MiB L2)...", flush=True)
+    print(
+        f"Allocating {n_sites} distinct cold-weight sites (~1.41 GiB > 129 MiB L2)...", flush=True
+    )
     g_rng = torch.Generator(device=dev).manual_seed(1234)
     first_slab = (torch.randn(n_sites, N_WROWS, WIDTH, generator=g_rng, device=dev) * 0.01).to(bf)
     up_slab = (torch.randn(n_sites, WIDTH, RANK, generator=g_rng, device=dev) * 0.05).to(bf)
@@ -519,7 +595,10 @@ def _run_98site_abba_microbench() -> None:
     sites = [(first_slab[i].t(), up_slab[i].t(), norm_slab[i]) for i in range(n_sites)]
 
     for mode_name in ("qwen38_mixed98", "plain", "fp4"):
-        print(f"\n=== 98-Site Cold-L2 Chained ABBA ({mode_name}, warmup=200, timed=500, PDL=1) ===", flush=True)
+        print(
+            f"\n=== 98-Site Cold-L2 Chained ABBA ({mode_name}, warmup=200, timed=500, PDL=1) ===",
+            flush=True,
+        )
         for rows in (1, 2, 4, 8):
             g = torch.Generator(device=dev).manual_seed(42 + rows)
             hc0 = (torch.randn(rows, WIDTH, generator=g, device=dev) * 0.5).to(bf)
@@ -534,6 +613,7 @@ def _run_98site_abba_microbench() -> None:
                     TRTLLM_QWEN4_EXP_HC_FIRST2_FAST=f_env,
                     TRTLLM_QWEN4_EXP_HC_MIX2_128CTA="0",
                 ):
+
                     def _chain():
                         hc, inj = hc0, inj0
                         for i in range(n_sites):
@@ -543,12 +623,16 @@ def _run_98site_abba_microbench() -> None:
                                     hc, low, inj, rstd = hc_mod.first_rows(
                                         hc, blk, inj, wn, wf, HC_COUNT, RANK + 4, EPS, sh, gt
                                     )
-                                    mixed, _, _ = hc_mod.mix_rows(low, rstd, wu, hc, wn, HC_COUNT, None)
+                                    mixed, _, _ = hc_mod.mix_rows(
+                                        low, rstd, wu, hc, wn, HC_COUNT, None
+                                    )
                                 else:
                                     hc, low, inj, rstd = hc_mod.first_rows(
                                         hc, blk, inj, wn, wf, HC_COUNT, RANK + 4, EPS
                                     )
-                                    mixed, _, _ = hc_mod.mix_rows(low, rstd, wu, hc, wn, HC_COUNT, gscale)
+                                    mixed, _, _ = hc_mod.mix_rows(
+                                        low, rstd, wu, hc, wn, HC_COUNT, gscale
+                                    )
                             else:
                                 gs = gscale if mode_name == "fp4" else None
                                 hc, low, inj, rstd = hc_mod.first_rows(
@@ -556,10 +640,12 @@ def _run_98site_abba_microbench() -> None:
                                 )
                                 mixed, _, _ = hc_mod.mix_rows(low, rstd, wu, hc, wn, HC_COUNT, gs)
                         return mixed
+
                     return _capture_graph(_chain)
 
             def _make_v8():
                 with _temp_env(TRTLLM_QWEN4_EXP_HC_LOWM_V8="1"):
+
                     def _chain():
                         hc, inj = hc0, inj0
                         for i in range(n_sites):
@@ -567,12 +653,30 @@ def _run_98site_abba_microbench() -> None:
                             if mode_name == "qwen38_mixed98":
                                 if i % 2 == 0:
                                     hc, mixed, inj, _ = v8_mod.hc_site_lowm_v8(
-                                        hc, blk, inj, wn, wf, wu, HC_COUNT, True, EPS,
-                                        shared=sh, gate_logits=gt, global_scale=None,
+                                        hc,
+                                        blk,
+                                        inj,
+                                        wn,
+                                        wf,
+                                        wu,
+                                        HC_COUNT,
+                                        True,
+                                        EPS,
+                                        shared=sh,
+                                        gate_logits=gt,
+                                        global_scale=None,
                                     )
                                 else:
                                     hc, mixed, inj, _ = v8_mod.hc_site_lowm_v8(
-                                        hc, blk, inj, wn, wf, wu, HC_COUNT, True, EPS,
+                                        hc,
+                                        blk,
+                                        inj,
+                                        wn,
+                                        wf,
+                                        wu,
+                                        HC_COUNT,
+                                        True,
+                                        EPS,
                                         global_scale=gscale,
                                     )
                             else:
@@ -581,6 +685,7 @@ def _run_98site_abba_microbench() -> None:
                                     hc, blk, inj, wn, wf, wu, HC_COUNT, True, EPS, global_scale=gs
                                 )
                         return mixed
+
                     return _capture_graph(_chain)
 
             g_stock = _make_tc("0", "0")
@@ -593,36 +698,53 @@ def _run_98site_abba_microbench() -> None:
             tt2, tv_t2, (ta1, ta2), (vb3, vb4) = _bench_abba(g_t2, g_v8)
             extra = ""
             if rows == 1:
+
                 def _chain_cute1():
                     hc, inj = hc0, inj0
                     for i in range(n_sites):
                         wf, wu, wn = sites[i]
                         if mode_name == "qwen38_mixed98":
                             if i % 2 == 0:
-                                hc, part, ss = first1_mod.launch(hc, blk, inj, wn, wf, HC_COUNT, RANK + 4, sh, gt)
-                                mixed, inj, _, _ = mix1_mod.launch(part, ss, wu, hc, wn, EPS, HC_COUNT, True, None)
+                                hc, part, ss = first1_mod.launch(
+                                    hc, blk, inj, wn, wf, HC_COUNT, RANK + 4, sh, gt
+                                )
+                                mixed, inj, _, _ = mix1_mod.launch(
+                                    part, ss, wu, hc, wn, EPS, HC_COUNT, True, None
+                                )
                             else:
-                                hc, part, ss = first1_mod.launch(hc, blk, inj, wn, wf, HC_COUNT, RANK + 4)
-                                mixed, inj, _, _ = mix1_mod.launch(part, ss, wu, hc, wn, EPS, HC_COUNT, True, gscale)
+                                hc, part, ss = first1_mod.launch(
+                                    hc, blk, inj, wn, wf, HC_COUNT, RANK + 4
+                                )
+                                mixed, inj, _, _ = mix1_mod.launch(
+                                    part, ss, wu, hc, wn, EPS, HC_COUNT, True, gscale
+                                )
                         else:
                             gs = gscale if mode_name == "fp4" else None
-                            hc, part, ss = first1_mod.launch(hc, blk, inj, wn, wf, HC_COUNT, RANK + 4)
-                            mixed, inj, _, _ = mix1_mod.launch(part, ss, wu, hc, wn, EPS, HC_COUNT, True, gs)
+                            hc, part, ss = first1_mod.launch(
+                                hc, blk, inj, wn, wf, HC_COUNT, RANK + 4
+                            )
+                            mixed, inj, _, _ = mix1_mod.launch(
+                                part, ss, wu, hc, wn, EPS, HC_COUNT, True, gs
+                            )
                     return mixed
+
                 g_c1 = _capture_graph(_chain_cute1)
                 tc1, tv_c1, _, _ = _bench_abba(g_c1, g_v8)
-                extra = f" | 1row-CuTe: {tc1:5.1f} ({tc1-tv_c1:+6.1f}, {tc1/tv_c1:.3f}x)"
+                extra = f" | 1row-CuTe: {tc1:5.1f} ({tc1 - tv_c1:+6.1f}, {tc1 / tv_c1:.3f}x)"
             print(
                 f"  M={rows} | Stock(0/0): {ts:5.1f} [{sa1:.1f},{sa2:.1f}] "
                 f"| T2(1/0): {tf10:5.1f} | T2(1/1): {tt2:5.1f} [{ta1:.1f},{ta2:.1f}] "
-                f"| W2A_V8: {tv_t2:5.1f} [{vb3:.1f},{vb4:.1f}] ({tv_t2/98:.2f}/s) "
-                f"| vs Stock: {ts-tv_s:+6.1f} ({ts/tv_s:.3f}x) "
-                f"| vs T2(1/1): {tt2-tv_t2:+6.1f} ({tt2/tv_t2:.3f}x){extra}",
+                f"| W2A_V8: {tv_t2:5.1f} [{vb3:.1f},{vb4:.1f}] ({tv_t2 / 98:.2f}/s) "
+                f"| vs Stock: {ts - tv_s:+6.1f} ({ts / tv_s:.3f}x) "
+                f"| vs T2(1/1): {tt2 - tv_t2:+6.1f} ({tt2 / tv_t2:.3f}x){extra}",
                 flush=True,
             )
 
     # Also measure raw non-overlapping PDL=0 at M=4 qwen38_mixed98
-    print("\n=== 98-Site Cold-L2 Raw Non-Overlapping ABBA (qwen38_mixed98, M=4, PDL=0) ===", flush=True)
+    print(
+        "\n=== 98-Site Cold-L2 Raw Non-Overlapping ABBA (qwen38_mixed98, M=4, PDL=0) ===",
+        flush=True,
+    )
     os.environ["TRTLLM_ENABLE_PDL"] = "0"
     if hasattr(get_env_enable_pdl, "cache_clear"):
         get_env_enable_pdl.cache_clear()
@@ -639,33 +761,52 @@ def _run_98site_abba_microbench() -> None:
             TRTLLM_QWEN4_EXP_HC_FIRST2_FAST=f_env,
             TRTLLM_QWEN4_EXP_HC_MIX2_128CTA="0",
         ):
+
             def _ch():
                 hc, inj = hc0, inj0
                 for i in range(n_sites):
                     wf, wu, wn = sites[i]
                     if i % 2 == 0:
-                        hc, low, inj, rstd = hc_mod.first_rows(hc, blk, inj, wn, wf, HC_COUNT, RANK + 4, EPS, sh, gt)
+                        hc, low, inj, rstd = hc_mod.first_rows(
+                            hc, blk, inj, wn, wf, HC_COUNT, RANK + 4, EPS, sh, gt
+                        )
                         mixed, _, _ = hc_mod.mix_rows(low, rstd, wu, hc, wn, HC_COUNT, None)
                     else:
-                        hc, low, inj, rstd = hc_mod.first_rows(hc, blk, inj, wn, wf, HC_COUNT, RANK + 4, EPS)
+                        hc, low, inj, rstd = hc_mod.first_rows(
+                            hc, blk, inj, wn, wf, HC_COUNT, RANK + 4, EPS
+                        )
                         mixed, _, _ = hc_mod.mix_rows(low, rstd, wu, hc, wn, HC_COUNT, gscale)
                 return mixed
+
             return _capture_graph(_ch)
 
     with _temp_env(TRTLLM_QWEN4_EXP_HC_LOWM_V8="1"):
+
         def _ch_v8_0():
             hc, inj = hc0, inj0
             for i in range(n_sites):
                 wf, wu, wn = sites[i]
                 if i % 2 == 0:
                     hc, mixed, inj, _ = v8_mod.hc_site_lowm_v8(
-                        hc, blk, inj, wn, wf, wu, HC_COUNT, True, EPS, shared=sh, gate_logits=gt, global_scale=None
+                        hc,
+                        blk,
+                        inj,
+                        wn,
+                        wf,
+                        wu,
+                        HC_COUNT,
+                        True,
+                        EPS,
+                        shared=sh,
+                        gate_logits=gt,
+                        global_scale=None,
                     )
                 else:
                     hc, mixed, inj, _ = v8_mod.hc_site_lowm_v8(
                         hc, blk, inj, wn, wf, wu, HC_COUNT, True, EPS, global_scale=gscale
                     )
             return mixed
+
         g_v8_0 = _capture_graph(_ch_v8_0)
 
     g_s0 = _mk0("0", "0")
@@ -673,8 +814,8 @@ def _run_98site_abba_microbench() -> None:
     ts0, tv0_s, _, _ = _bench_abba(g_s0, g_v8_0)
     tt0, tv0_t, _, _ = _bench_abba(g_t0, g_v8_0)
     print(
-        f"  M=4 PDL=0 | Stock: {ts0:5.1f} | T2(1/1): {tt0:5.1f} | W2A_V8: {tv0_t:5.1f} ({tv0_t/98:.2f}/s) "
-        f"| vs Stock: {ts0-tv0_s:+6.1f} ({ts0/tv0_s:.3f}x) | vs T2(1/1): {tt0-tv0_t:+6.1f} ({tt0/tv0_t:.3f}x)",
+        f"  M=4 PDL=0 | Stock: {ts0:5.1f} | T2(1/1): {tt0:5.1f} | W2A_V8: {tv0_t:5.1f} ({tv0_t / 98:.2f}/s) "
+        f"| vs Stock: {ts0 - tv0_s:+6.1f} ({ts0 / tv0_s:.3f}x) | vs T2(1/1): {tt0 - tv0_t:+6.1f} ({tt0 / tv0_t:.3f}x)",
         flush=True,
     )
 

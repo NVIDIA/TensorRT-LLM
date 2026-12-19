@@ -31,15 +31,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl import (
-    bf16_gemv_pdl,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
-    bf16_gemv_lamport_ar as t5_mod,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
-    nvls_multimem_gemv_finar as op,
-)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl import bf16_gemv_pdl
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import bf16_gemv_lamport_ar as t5_mod
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import nvls_multimem_gemv_finar as op
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
     tep_finalize_allreduce as finar_mod,
 )
@@ -163,8 +157,10 @@ def test_build_refuses_insufficient_sms(monkeypatch):
 @pytest.mark.cpu_only
 def test_pdl_hoist_and_alias_free_invariants():
     src_g = inspect.getsource(op._NvlsGemvArKernel.kernel)
-    assert src_g.index("_prefetch_weights(") < src_g.index("griddepcontrol_wait()") < src_g.index(
-        "_gemv_and_warp_reduce("
+    assert (
+        src_g.index("_prefetch_weights(")
+        < src_g.index("griddepcontrol_wait()")
+        < src_g.index("_gemv_and_warp_reduce(")
     )
     # Verify zero fence.proxy.alias in hot epilogues (alias-free rank-partitioned UC/MC design)
     assert "fence.proxy.alias" not in inspect.getsource(op._gemv_mcst_epilogue)
@@ -263,7 +259,11 @@ def _tep4_nvls_worker(rank: int, port: int) -> None:
         # Mixed-M sequence hitting both C=24 (M=1) and C=20 (M=2..4) disjoint slices
         for m in (4, 1, 1, 1, 4, 2, 3, 1, 4, 1, 4):
             x = (torch.randn((m, k), generator=gen, device=dev) * 0.25).to(torch.bfloat16)
-            w_t = (torch.randn((op.HIDDEN, k), generator=gen, device=dev) * 0.25).to(torch.bfloat16).t()
+            w_t = (
+                (torch.randn((op.HIDDEN, k), generator=gen, device=dev) * 0.25)
+                .to(torch.bfloat16)
+                .t()
+            )
             _assert_bitwise(f"gemv mixed M={m}", gemv_nvls(x, w_t), base_gemv(x, w_t))
 
         # 2. Finar eager parity across small (M=1,4) & mid (M=16,32) regimes, sh=0/1, empty FC2, shifted wts
@@ -306,13 +306,21 @@ def _tep4_nvls_worker(rank: int, port: int) -> None:
         stream = torch.cuda.Stream(device=dev)
         for n_seam in (1, 2, 4, 5):
             m = 4 if n_seam % 2 == 0 else 1
-            xs = [(torch.randn((m, k), generator=gen, device=dev) * 0.1).to(torch.bfloat16) for _ in range(n_seam)]
+            xs = [
+                (torch.randn((m, k), generator=gen, device=dev) * 0.1).to(torch.bfloat16)
+                for _ in range(n_seam)
+            ]
             ws = [
-                (torch.randn((op.HIDDEN, k), generator=gen, device=dev) * 0.1).to(torch.bfloat16).t()
+                (torch.randn((op.HIDDEN, k), generator=gen, device=dev) * 0.1)
+                .to(torch.bfloat16)
+                .t()
                 for _ in range(n_seam)
             ]
             refs = [base_gemv(xs[i], ws[i]) for i in range(n_seam)]
-            ts_xs = [(torch.randn((m, op.HIDDEN), generator=gen, device=dev) * 0.1).to(torch.bfloat16) for _ in range(n_seam)]
+            ts_xs = [
+                (torch.randn((m, op.HIDDEN), generator=gen, device=dev) * 0.1).to(torch.bfloat16)
+                for _ in range(n_seam)
+            ]
             ts_refs = [base_tpsum(ts_xs[i]) for i in range(n_seam)]
             torch.cuda.synchronize(dev)
             dist.barrier()
@@ -403,12 +411,18 @@ def _tep4_nvls_worker(rank: int, port: int) -> None:
                 continue
             cm = cell.spec["m"]
             x = (torch.randn((cm, k), generator=gen, device=dev) * 0.25).to(torch.bfloat16)
-            w_t = (torch.randn((op.HIDDEN, k), generator=gen, device=dev) * 0.25).to(torch.bfloat16).t()
+            w_t = (
+                (torch.randn((op.HIDDEN, k), generator=gen, device=dev) * 0.25)
+                .to(torch.bfloat16)
+                .t()
+            )
             op.nvls_gemv_ar.is_valid(x, w_t, gemv_nvls)
             out_buf = torch.empty((cm, op.HIDDEN), dtype=torch.bfloat16, device=dev)
             got = gemv_nvls(x, w_t, out=out_buf)
             assert got.data_ptr() == out_buf.data_ptr()
-            _assert_bitwise(f"nvls_gemv_ar.CELLS({cell.why})", got, tpsum_ref(bf16_gemv_pdl(x, w_t, pdl=True)))
+            _assert_bitwise(
+                f"nvls_gemv_ar.CELLS({cell.why})", got, base_tpsum(bf16_gemv_pdl(x, w_t, pdl=True))
+            )
         for cell in op.nvls_tp_sum.CELLS:
             if cell.spec["world"] != world:
                 continue
@@ -418,15 +432,21 @@ def _tep4_nvls_worker(rank: int, port: int) -> None:
             out_buf = torch.empty((cr, op.HIDDEN), dtype=torch.bfloat16, device=dev)
             got = tpsum_nvls(x, out=out_buf)
             assert got.data_ptr() == out_buf.data_ptr()
-            _assert_bitwise(f"nvls_tp_sum.CELLS({cell.why})", got, tpsum_ref(x))
+            _assert_bitwise(f"nvls_tp_sum.CELLS({cell.why})", got, base_tpsum(x))
         for cell in op.nvls_finar.CELLS:
             if cell.spec["world"] != world:
                 continue
             fc, wt, pm, sh, gt = fin_layers[0]
             use_sh = cell.spec["shared"]
             op.nvls_finar.is_valid(
-                fc, wt, pm, cell.spec["rows"], 0, finar_nvls,
-                shared=sh if use_sh else None, gate=gt if use_sh else None,
+                fc,
+                wt,
+                pm,
+                cell.spec["rows"],
+                0,
+                finar_nvls,
+                shared=sh if use_sh else None,
+                gate=gt if use_sh else None,
             )
 
         torch.cuda.synchronize(dev)

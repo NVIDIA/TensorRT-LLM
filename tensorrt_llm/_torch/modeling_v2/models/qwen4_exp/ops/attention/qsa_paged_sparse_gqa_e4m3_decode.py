@@ -1123,9 +1123,7 @@ class _FastSplitKKernel:
                 sb = sS[wh, lane + 32]
                 tmx = cute.arch.warp_reduction_max(cute.arch.fmax(sa, sb))
                 nm = cute.arch.fmax(run[0], tmx)
-                safe_mx = cutlass.Float32(
-                    cutlass.select_(nm == neg_inf, cutlass.Float32(0.0), nm)
-                )
+                safe_mx = cutlass.Float32(cutlass.select_(nm == neg_inf, cutlass.Float32(0.0), nm))
                 keep = wh < group
                 pa = cutlass.Float32(
                     cutlass.select_(keep, cute.math.exp2(sa - safe_mx), cutlass.Float32(0.0))
@@ -1157,8 +1155,12 @@ class _FastSplitKKernel:
                     accd[4 * c4 + 1] = accd[4 * c4 + 1] * cr0
                 pbase = sp_addr + (h0 * (CAP + PAD) + 2 * tq) * 2
                 vb = (
-                    raw + slot_id * SLOT + CAP * RAW_PITCH + (2 * tq) * RAW_PITCH
-                    + 32 * warp_i + 4 * h0
+                    raw
+                    + slot_id * SLOT
+                    + CAP * RAW_PITCH
+                    + (2 * tq) * RAW_PITCH
+                    + 32 * warp_i
+                    + 4 * h0
                 )
                 for kb in cutlass.range_constexpr(CAP // 16):
                     p_lo = _lds1(pbase + 32 * kb)
@@ -1203,7 +1205,10 @@ class _FastSplitKKernel:
                 d_o = (oc * 4) % dim
                 _st_v4_f32(
                     out_ptr + cutlass.Int64(oc * 16),
-                    sOut[h_o, d_o], sOut[h_o, d_o + 1], sOut[h_o, d_o + 2], sOut[h_o, d_o + 3],
+                    sOut[h_o, d_o],
+                    sOut[h_o, d_o + 1],
+                    sOut[h_o, d_o + 2],
+                    sOut[h_o, d_o + 3],
                 )
         if tidx < group:
             fmx = sStat[tidx, 0]
@@ -1601,10 +1606,11 @@ def launch(
         # - rows >= 16: zero-SMEM 1-warp CHUNK=64 merge (-17.5 us TEP4 M=16, -10.2 us TEP8 M=16)
         # - rows >= 12 or (rows >= 8 and group >= 6): 4-warp CHUNK=64 merge (-6.2..-10.2 us)
         # - rows <= 8 (TEP8) / <= 4 (TEP4): stock 8-warp merge (-3.7..-6.2 us with fast split-K)
-        fast_mg_warps = 1 if rows >= 16 else (4 if (rows >= 12 or (rows >= 8 and group_size >= 6)) else 0)
-        gate_aligned = (
-            gate2d is None
-            or (gate2d.data_ptr() % 4 == 0 and (gate2d.stride(0) * 2) % 4 == 0)
+        fast_mg_warps = (
+            1 if rows >= 16 else (4 if (rows >= 12 or (rows >= 8 and group_size >= 6)) else 0)
+        )
+        gate_aligned = gate2d is None or (
+            gate2d.data_ptr() % 4 == 0 and (gate2d.stride(0) * 2) % 4 == 0
         )
         if fast_mg_warps and gate_aligned and output.data_ptr() % 4 == 0:
             mfn = _compiled_fast_merge(

@@ -169,7 +169,9 @@ def tiny_m_moe_fc1_max_m() -> int:
 # ---------------------------------------------------------------------------
 # SM103 Inline PTX helpers
 # ---------------------------------------------------------------------------
-def _asm(res, operands, text: str, constraints: str, *, side_effects: bool = True, loc=None, ip=None):
+def _asm(
+    res, operands, text: str, constraints: str, *, side_effects: bool = True, loc=None, ip=None
+):
     return llvm.inline_asm(
         res,
         operands,
@@ -306,7 +308,9 @@ def _st_global_u8_hint(addr: Int64, v: Int32, pol: Int64, *, loc=None, ip=None) 
 
 
 @dsl_user_op
-def _st_global_v2_b32_hint(addr: Int64, v0: Int32, v1: Int32, pol: Int64, *, loc=None, ip=None) -> None:
+def _st_global_v2_b32_hint(
+    addr: Int64, v0: Int32, v1: Int32, pol: Int64, *, loc=None, ip=None
+) -> None:
     _asm(
         None,
         [_i64(addr, loc, ip), _i32(v0, loc, ip), _i32(v1, loc, ip), _i64(pol, loc, ip)],
@@ -594,7 +598,8 @@ class TinyMNvfp4Tcgen05Fc12Kernel:
         self.b_dtype = b_dummy_ptr.value_type
         self.sf_dtype = w1sf_ptr.value_type
         w_probe = cute.make_tensor(
-            w1_ptr, cute.make_ordered_layout((2 * self.inter, self.hidden, num_experts), order=(1, 0, 2))
+            w1_ptr,
+            cute.make_ordered_layout((2 * self.inter, self.hidden, num_experts), order=(1, 0, 2)),
         )
         b_probe = cute.make_tensor(
             b_dummy_ptr, cute.make_ordered_layout((TILE_N, TILE_K, 1), order=(1, 0, 2))
@@ -980,22 +985,38 @@ class TinyMNvfp4Tcgen05Fc12Kernel:
         a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
         g1 = cute.local_tile(mA1, (TILE_M, TILE_K), (None, None, None))
         t1s, t1g = cpasync.tma_partition(
-            tma_a1, 0, a_cta_layout, cute.group_modes(sA, 0, 3), cute.group_modes(thr_mma.partition_A(g1), 0, 3)
+            tma_a1,
+            0,
+            a_cta_layout,
+            cute.group_modes(sA, 0, 3),
+            cute.group_modes(thr_mma.partition_A(g1), 0, 3),
         )
         g1s = cute.local_tile(mA1s, (TILE_M, TILE_K), (None, None, None))
         t1ss, t1sg = cpasync.tma_partition(
-            tma_a1s, 0, a_cta_layout, cute.group_modes(sSFA, 0, 3), cute.group_modes(thr_mma.partition_A(g1s), 0, 3)
+            tma_a1s,
+            0,
+            a_cta_layout,
+            cute.group_modes(sSFA, 0, 3),
+            cute.group_modes(thr_mma.partition_A(g1s), 0, 3),
         )
         t1ss = cute.filter_zeros(t1ss)
         t1sg = cute.filter_zeros(t1sg)
 
         g2 = cute.local_tile(mA2, (TILE_M, TILE_K), (None, None, None))
         t2s, t2g = cpasync.tma_partition(
-            tma_a2, 0, a_cta_layout, cute.group_modes(sA, 0, 3), cute.group_modes(thr_mma.partition_A(g2), 0, 3)
+            tma_a2,
+            0,
+            a_cta_layout,
+            cute.group_modes(sA, 0, 3),
+            cute.group_modes(thr_mma.partition_A(g2), 0, 3),
         )
         g2s = cute.local_tile(mA2s, (TILE_M, TILE_K), (None, None, None))
         t2ss, t2sg = cpasync.tma_partition(
-            tma_a2s, 0, a_cta_layout, cute.group_modes(sSFA, 0, 3), cute.group_modes(thr_mma.partition_A(g2s), 0, 3)
+            tma_a2s,
+            0,
+            a_cta_layout,
+            cute.group_modes(sSFA, 0, 3),
+            cute.group_modes(thr_mma.partition_A(g2s), 0, 3),
         )
         t2ss = cute.filter_zeros(t2ss)
         t2sg = cute.filter_zeros(t2sg)
@@ -1013,12 +1034,18 @@ class TinyMNvfp4Tcgen05Fc12Kernel:
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive_and_expect_tx(a_full + st.index, self.tma_bytes_a)
                     cute.copy(
-                        tma_a1, t1g[(None, mt, kt, ex)], t1s[(None, st.index)],
-                        tma_bar_ptr=a_full + st.index, cache_policy=wp,
+                        tma_a1,
+                        t1g[(None, mt, kt, ex)],
+                        t1s[(None, st.index)],
+                        tma_bar_ptr=a_full + st.index,
+                        cache_policy=wp,
                     )
                     cute.copy(
-                        tma_a1s, t1sg[(None, mt, kt, ex)], t1ss[(None, st.index)],
-                        tma_bar_ptr=a_full + st.index, cache_policy=wp,
+                        tma_a1s,
+                        t1sg[(None, mt, kt, ex)],
+                        t1ss[(None, st.index)],
+                        tma_bar_ptr=a_full + st.index,
+                        cache_policy=wp,
                     )
                     st.advance()
             else:
@@ -1027,12 +1054,18 @@ class TinyMNvfp4Tcgen05Fc12Kernel:
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive_and_expect_tx(a_full + st.index, self.tma_bytes_a)
                     cute.copy(
-                        tma_a2, t2g[(None, mt, Int32(kt), ex)], t2s[(None, st.index)],
-                        tma_bar_ptr=a_full + st.index, cache_policy=wp,
+                        tma_a2,
+                        t2g[(None, mt, Int32(kt), ex)],
+                        t2s[(None, st.index)],
+                        tma_bar_ptr=a_full + st.index,
+                        cache_policy=wp,
                     )
                     cute.copy(
-                        tma_a2s, t2sg[(None, mt, Int32(kt), ex)], t2ss[(None, st.index)],
-                        tma_bar_ptr=a_full + st.index, cache_policy=wp,
+                        tma_a2s,
+                        t2sg[(None, mt, Int32(kt), ex)],
+                        t2ss[(None, st.index)],
+                        tma_bar_ptr=a_full + st.index,
+                        cache_policy=wp,
                     )
                     st.advance()
 
@@ -1104,7 +1137,9 @@ class TinyMNvfp4Tcgen05Fc12Kernel:
                 cute.arch.sync_warp()
 
                 h_row = h_addr + Int64(r0 + row) * Int64(self.i_bytes)
-                hsf_y = hsf_addr + Int64(y * Int32(self.k_groups)) * Int64(32) + Int64(row * Int32(4))
+                hsf_y = (
+                    hsf_addr + Int64(y * Int32(self.k_groups)) * Int64(32) + Int64(row * Int32(4))
+                )
                 for kt in cutlass.range_constexpr(self.k2_tiles):
                     cute.arch.mbarrier_wait(ab_empty + st.index, st.phase)
                     if valid:
@@ -1157,13 +1192,23 @@ class TinyMNvfp4Tcgen05Fc12Kernel:
         sfa_col = NUM_ACC * TILE_N
         sfb_col = sfa_col + self.num_sfa_tmem_cols
         tCtSFA_layout = blockscaled_utils.make_tmem_layout_sfa(
-            tiled_mma, tiled_mma.shape_mnk, SF_VEC, cute.slice_(sfa_smem_layout_staged, (None, None, None, 0))
+            tiled_mma,
+            tiled_mma.shape_mnk,
+            SF_VEC,
+            cute.slice_(sfa_smem_layout_staged, (None, None, None, 0)),
         )
         tCtSFB_layout = blockscaled_utils.make_tmem_layout_sfb(
-            tiled_mma, tiled_mma.shape_mnk, SF_VEC, cute.slice_(sfb_smem_layout_staged, (None, None, None, 0))
+            tiled_mma,
+            tiled_mma.shape_mnk,
+            SF_VEC,
+            cute.slice_(sfb_smem_layout_staged, (None, None, None, 0)),
         )
-        tCtSFA = cute.make_tensor(cute.recast_ptr(tmem_ptr + sfa_col, dtype=self.sf_dtype), tCtSFA_layout)
-        tCtSFB = cute.make_tensor(cute.recast_ptr(tmem_ptr + sfb_col, dtype=self.sf_dtype), tCtSFB_layout)
+        tCtSFA = cute.make_tensor(
+            cute.recast_ptr(tmem_ptr + sfa_col, dtype=self.sf_dtype), tCtSFA_layout
+        )
+        tCtSFB = cute.make_tensor(
+            cute.recast_ptr(tmem_ptr + sfb_col, dtype=self.sf_dtype), tCtSFB_layout
+        )
         copy_sfa, tCsSFA_s2t, tCtSFA_s2t = s2t_copy(sSFA, tCtSFA, self.cta_group, self.sf_dtype)
         copy_sfb, tCsSFB_s2t, tCtSFB_s2t = s2t_copy(sSFB, tCtSFB, self.cta_group, self.sf_dtype)
         num_kphases = cute.size(tCrA, mode=[2])
@@ -1187,7 +1232,8 @@ class TinyMNvfp4Tcgen05Fc12Kernel:
                     tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
                     tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
                     cute.gemm(
-                        tiled_mma, tCtAcc,
+                        tiled_mma,
+                        tCtAcc,
                         tCrA[(None, None, kp, ab_st.index)],
                         tCrB[(None, None, kp, ab_st.index)],
                         tCtAcc,
@@ -1224,13 +1270,16 @@ class TinyMNvfp4Tcgen05Fc12Kernel:
             r = y * Int32(TILE_N) + j
             _st_global_v2_b32_hint(
                 h_addr + Int64(r) * Int64(self.i_bytes) + Int64(mt * Int32(32) + wq * Int32(8)),
-                u32, u32_hi, evict_last,
+                u32,
+                u32_hi,
+                evict_last,
             )
             _st_global_u8_hint(
                 hsf_addr
                 + (Int64(y * Int32(self.k_groups)) + Int64(mt)) * Int64(32)
                 + Int64(j * Int32(4) + wq),
-                sfb, evict_last,
+                sfb,
+                evict_last,
             )
 
     @cute.jit
@@ -1315,24 +1364,35 @@ class TinyMNvfp4Tcgen05Fc12Kernel:
                     for j in cutlass.range_constexpr(TILE_N):
                         if Int32(j) < n_rows:
                             self._fc1_swiglu_quant_store(
-                                rAcc[j], a1, sc, c1, is_up, y, Int32(j), mt, wq, lane,
-                                h_addr, hsf_addr, evict_last,
+                                rAcc[j],
+                                a1,
+                                sc,
+                                c1,
+                                is_up,
+                                y,
+                                Int32(j),
+                                mt,
+                                wq,
+                                lane,
+                                h_addr,
+                                hsf_addr,
+                                evict_last,
                             )
                     _bar_sync(Int32(EPI_BAR), 128)
                     if epi_tid == Int32(0):
                         _red_release_add(fc1_cnt_base + Int64(y) * Int64(4), Int32(1))
                 else:
                     ym = y * Int32(self.m1_tiles) + mt
-                    p_base = (
-                        partials_addr
-                        + Int64(ym * Int32(self.split_k * TILE_N * TILE_M)) * Int64(4)
-                    )
+                    p_base = partials_addr + Int64(
+                        ym * Int32(self.split_k * TILE_N * TILE_M)
+                    ) * Int64(4)
                     sp_off = Int64(sp * Int32(TILE_N * TILE_M)) * Int64(4)
                     for j in cutlass.range_constexpr(TILE_N):
                         if Int32(j) < n_rows:
                             _st_global_f32_hint(
                                 p_base + sp_off + Int64(j * TILE_M + row0) * Int64(4),
-                                rAcc[j], evict_last,
+                                rAcc[j],
+                                evict_last,
                             )
                     _bar_sync(Int32(EPI_BAR), 128)
                     if epi_tid == Int32(0):
@@ -1356,8 +1416,19 @@ class TinyMNvfp4Tcgen05Fc12Kernel:
                                     )
                                     s_acc = _add_rn(s_acc, v_s)
                                 self._fc1_swiglu_quant_store(
-                                    s_acc, a1, sc, c1, is_up, y, Int32(j), mt, wq, lane,
-                                    h_addr, hsf_addr, evict_last,
+                                    s_acc,
+                                    a1,
+                                    sc,
+                                    c1,
+                                    is_up,
+                                    y,
+                                    Int32(j),
+                                    mt,
+                                    wq,
+                                    lane,
+                                    h_addr,
+                                    hsf_addr,
+                                    evict_last,
                                 )
                         _bar_sync(Int32(EPI_BAR), 128)
                         if epi_tid == Int32(0):
@@ -1377,7 +1448,9 @@ class TinyMNvfp4Tcgen05Fc12Kernel:
                             r = r0 + Int32(j)
                             _st_global_v2_b32_hint(
                                 out_addr + (Int64(r) * Int64(self.hidden) + col) * Int64(2),
-                                p01, p23, evict_last,
+                                p01,
+                                p23,
+                                evict_last,
                             )
                 _bar_sync(Int32(EPI_BAR), 128)
                 if epi_tid == Int32(0):
@@ -1435,8 +1508,14 @@ class TinyMTcgen05Fc2Kernel:
 
     def _setup(self):
         self.tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            self.a_dtype, self.b_dtype, self.a_major_mode, self.b_major_mode,
-            self.sf_dtype, SF_VEC, self.cta_group, (TILE_M, TILE_N),
+            self.a_dtype,
+            self.b_dtype,
+            self.a_major_mode,
+            self.b_major_mode,
+            self.sf_dtype,
+            SF_VEC,
+            self.cta_group,
+            (TILE_M, TILE_N),
         )
         mma_inst_k = cute.size(self.tiled_mma.shape_mnk, mode=[2])
         self.mma_inst_tile_k = TILE_K // mma_inst_k
@@ -1461,8 +1540,14 @@ class TinyMTcgen05Fc2Kernel:
             self.tiled_mma, tiler, SF_VEC, self.num_stages
         )
         self.tiled_mma_sfb = sm100_utils.make_blockscaled_trivial_tiled_mma(
-            self.a_dtype, self.b_dtype, self.a_major_mode, self.b_major_mode,
-            self.sf_dtype, SF_VEC, tcgen05.CtaGroup.ONE, (TILE_M, self.sfb_n),
+            self.a_dtype,
+            self.b_dtype,
+            self.a_major_mode,
+            self.b_major_mode,
+            self.sf_dtype,
+            SF_VEC,
+            tcgen05.CtaGroup.ONE,
+            (TILE_M, self.sfb_n),
         )
         self.sfb_smem_layout_staged = blockscaled_utils.make_smem_layout_sfb(
             self.tiled_mma_sfb, (TILE_M, self.sfb_n, TILE_K), SF_VEC, self.num_stages
@@ -1486,8 +1571,12 @@ class TinyMTcgen05Fc2Kernel:
         grid_ctas: Int32,
         stream: cuda.CUstream,
     ):
-        a = cute.make_tensor(a_ptr, cute.make_ordered_layout((self.hidden, self.inter, num_experts), order=(1, 0, 2)))
-        b = cute.make_tensor(b_dummy_ptr, cute.make_ordered_layout((TILE_N, TILE_K, 1), order=(1, 0, 2)))
+        a = cute.make_tensor(
+            a_ptr, cute.make_ordered_layout((self.hidden, self.inter, num_experts), order=(1, 0, 2))
+        )
+        b = cute.make_tensor(
+            b_dummy_ptr, cute.make_ordered_layout((TILE_N, TILE_K, 1), order=(1, 0, 2))
+        )
         self.a_dtype = a_ptr.value_type
         self.b_dtype = b_dummy_ptr.value_type
         self.sf_dtype = sfa_ptr.value_type
@@ -1498,23 +1587,47 @@ class TinyMTcgen05Fc2Kernel:
         a_op = sm100_utils.cluster_shape_to_tma_atom_A((1, 1), self.tiled_mma.thr_id)
         a_smem = cute.slice_(self.a_smem_layout_staged, (None, None, None, 0))
         tma_a, mA = cute.nvgpu.make_tiled_tma_atom_A(
-            a_op, a, a_smem, (TILE_M, TILE_N, TILE_K), self.tiled_mma, self.cluster_layout_vmnk.shape
+            a_op,
+            a,
+            a_smem,
+            (TILE_M, TILE_N, TILE_K),
+            self.tiled_mma,
+            self.cluster_layout_vmnk.shape,
         )
         sfa_smem = cute.slice_(self.sfa_smem_layout_staged, (None, None, None, 0))
         tma_sfa, mSFA = cute.nvgpu.make_tiled_tma_atom_A(
-            a_op, sfa, sfa_smem, (TILE_M, TILE_N, TILE_K), self.tiled_mma,
-            self.cluster_layout_vmnk.shape, internal_type=cutlass.Int16,
+            a_op,
+            sfa,
+            sfa_smem,
+            (TILE_M, TILE_N, TILE_K),
+            self.tiled_mma,
+            self.cluster_layout_vmnk.shape,
+            internal_type=cutlass.Int16,
         )
-        self.tma_bytes_a = cute.size_in_bytes(self.a_dtype, a_smem) + cute.size_in_bytes(self.sf_dtype, sfa_smem)
+        self.tma_bytes_a = cute.size_in_bytes(self.a_dtype, a_smem) + cute.size_in_bytes(
+            self.sf_dtype, sfa_smem
+        )
         self.kernel(
             self.tiled_mma,
-            tma_a, mA, tma_sfa, mSFA,
+            tma_a,
+            mA,
+            tma_sfa,
+            mSFA,
             self.cluster_layout_vmnk,
-            self.a_smem_layout_staged, self.b_smem_layout_staged,
-            self.sfa_smem_layout_staged, self.sfb_smem_layout_staged,
-            act_addr, sfb_addr, c_addr, scale_addr,
-            cta_batch_addr, cta_limit_addr, num_ctas_addr,
-            max_ctas, a_ptr.toint(), sfa_ptr.toint(),
+            self.a_smem_layout_staged,
+            self.b_smem_layout_staged,
+            self.sfa_smem_layout_staged,
+            self.sfb_smem_layout_staged,
+            act_addr,
+            sfb_addr,
+            c_addr,
+            scale_addr,
+            cta_batch_addr,
+            cta_limit_addr,
+            num_ctas_addr,
+            max_ctas,
+            a_ptr.toint(),
+            sfa_ptr.toint(),
         ).launch(
             grid=[grid_ctas, 1, 1],
             block=[THREADS, 1, 1],
@@ -1528,13 +1641,25 @@ class TinyMTcgen05Fc2Kernel:
     def kernel(
         self,
         tiled_mma,
-        tma_a, mA, tma_sfa, mSFA,
+        tma_a,
+        mA,
+        tma_sfa,
+        mSFA,
         cluster_layout_vmnk,
-        a_smem_layout_staged, b_smem_layout_staged,
-        sfa_smem_layout_staged, sfb_smem_layout_staged,
-        act_addr: Int64, sfb_addr: Int64, c_addr: Int64, scale_addr: Int64,
-        cta_batch_addr: Int64, cta_limit_addr: Int64, num_ctas_addr: Int64,
-        max_ctas: Int32, a_base: Int64, sfa_base: Int64,
+        a_smem_layout_staged,
+        b_smem_layout_staged,
+        sfa_smem_layout_staged,
+        sfb_smem_layout_staged,
+        act_addr: Int64,
+        sfb_addr: Int64,
+        c_addr: Int64,
+        scale_addr: Int64,
+        cta_batch_addr: Int64,
+        cta_limit_addr: Int64,
+        num_ctas_addr: Int64,
+        max_ctas: Int32,
+        a_base: Int64,
+        sfa_base: Int64,
     ):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
@@ -1556,12 +1681,16 @@ class TinyMTcgen05Fc2Kernel:
         smem = cutlass.utils.SmemAllocator()
         storage = smem.allocate(SharedStorage)
         sA = smem.allocate_tensor(
-            element_type=self.a_dtype, layout=a_smem_layout_staged.outer,
-            byte_alignment=1024, swizzle=a_smem_layout_staged.inner,
+            element_type=self.a_dtype,
+            layout=a_smem_layout_staged.outer,
+            byte_alignment=1024,
+            swizzle=a_smem_layout_staged.inner,
         )
         sB = smem.allocate_tensor(
-            element_type=self.b_dtype, layout=b_smem_layout_staged.outer,
-            byte_alignment=1024, swizzle=b_smem_layout_staged.inner,
+            element_type=self.b_dtype,
+            layout=b_smem_layout_staged.outer,
+            byte_alignment=1024,
+            swizzle=b_smem_layout_staged.inner,
         )
         sSFA = smem.allocate_tensor(
             element_type=self.sf_dtype, layout=sfa_smem_layout_staged, byte_alignment=128
@@ -1580,12 +1709,35 @@ class TinyMTcgen05Fc2Kernel:
 
         if bidx < num_tiles:
             self._run_fc2_cta(
-                storage, sA, sB, sSFA, sSFB, sb_base, sfb_base,
-                tiled_mma, tma_a, mA, tma_sfa, mSFA,
-                cluster_layout_vmnk, sfa_smem_layout_staged, sfb_smem_layout_staged,
-                act_addr, sfb_addr, c_addr, scale_addr,
-                cta_batch_addr, cta_limit_addr, a_base, sfa_base,
-                warp_idx, tidx, bidx, gdx, lane, num_tiles,
+                storage,
+                sA,
+                sB,
+                sSFA,
+                sSFB,
+                sb_base,
+                sfb_base,
+                tiled_mma,
+                tma_a,
+                mA,
+                tma_sfa,
+                mSFA,
+                cluster_layout_vmnk,
+                sfa_smem_layout_staged,
+                sfb_smem_layout_staged,
+                act_addr,
+                sfb_addr,
+                c_addr,
+                scale_addr,
+                cta_batch_addr,
+                cta_limit_addr,
+                a_base,
+                sfa_base,
+                warp_idx,
+                tidx,
+                bidx,
+                gdx,
+                lane,
+                num_tiles,
             )
         else:
             if cutlass.const_expr(self.use_pdl):
@@ -1598,12 +1750,35 @@ class TinyMTcgen05Fc2Kernel:
     @cute.jit
     def _run_fc2_cta(
         self,
-        storage, sA, sB, sSFA, sSFB, sb_base: Int32, sfb_base: Int32,
-        tiled_mma, tma_a, mA, tma_sfa, mSFA,
-        cluster_layout_vmnk, sfa_smem_layout_staged, sfb_smem_layout_staged,
-        act_addr: Int64, sfb_addr: Int64, c_addr: Int64, scale_addr: Int64,
-        cta_batch_addr: Int64, cta_limit_addr: Int64, a_base: Int64, sfa_base: Int64,
-        warp_idx: Int32, tidx: Int32, bidx: Int32, gdx: Int32, lane: Int32, num_tiles: Int32,
+        storage,
+        sA,
+        sB,
+        sSFA,
+        sSFB,
+        sb_base: Int32,
+        sfb_base: Int32,
+        tiled_mma,
+        tma_a,
+        mA,
+        tma_sfa,
+        mSFA,
+        cluster_layout_vmnk,
+        sfa_smem_layout_staged,
+        sfb_smem_layout_staged,
+        act_addr: Int64,
+        sfb_addr: Int64,
+        c_addr: Int64,
+        scale_addr: Int64,
+        cta_batch_addr: Int64,
+        cta_limit_addr: Int64,
+        a_base: Int64,
+        sfa_base: Int64,
+        warp_idx: Int32,
+        tidx: Int32,
+        bidx: Int32,
+        gdx: Int32,
+        lane: Int32,
+        num_tiles: Int32,
     ):
         Stages = self.num_stages
         a_full = storage.a_full.data_ptr()
@@ -1640,11 +1815,19 @@ class TinyMTcgen05Fc2Kernel:
             a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
             gA = cute.local_tile(mA, (TILE_M, TILE_K), (None, None, None))
             tAsA, tAgA = cpasync.tma_partition(
-                tma_a, 0, a_cta_layout, cute.group_modes(sA, 0, 3), cute.group_modes(thr_mma.partition_A(gA), 0, 3)
+                tma_a,
+                0,
+                a_cta_layout,
+                cute.group_modes(sA, 0, 3),
+                cute.group_modes(thr_mma.partition_A(gA), 0, 3),
             )
             gSFA = cute.local_tile(mSFA, (TILE_M, TILE_K), (None, None, None))
             tAsSFA, tAgSFA = cpasync.tma_partition(
-                tma_sfa, 0, a_cta_layout, cute.group_modes(sSFA, 0, 3), cute.group_modes(thr_mma.partition_A(gSFA), 0, 3)
+                tma_sfa,
+                0,
+                a_cta_layout,
+                cute.group_modes(sSFA, 0, 3),
+                cute.group_modes(thr_mma.partition_A(gSFA), 0, 3),
             )
             tAsSFA = cute.filter_zeros(tAsSFA)
             tAgSFA = cute.filter_zeros(tAgSFA)
@@ -1659,12 +1842,18 @@ class TinyMTcgen05Fc2Kernel:
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive_and_expect_tx(a_full + st.index, self.tma_bytes_a)
                     cute.copy(
-                        tma_a, tAgA[(None, mt, Int32(kt), ey)], tAsA[(None, st.index)],
-                        tma_bar_ptr=a_full + st.index, cache_policy=wp,
+                        tma_a,
+                        tAgA[(None, mt, Int32(kt), ey)],
+                        tAsA[(None, st.index)],
+                        tma_bar_ptr=a_full + st.index,
+                        cache_policy=wp,
                     )
                     cute.copy(
-                        tma_sfa, tAgSFA[(None, mt, Int32(kt), ey)], tAsSFA[(None, st.index)],
-                        tma_bar_ptr=a_full + st.index, cache_policy=wp,
+                        tma_sfa,
+                        tAgSFA[(None, mt, Int32(kt), ey)],
+                        tAsSFA[(None, st.index)],
+                        tma_bar_ptr=a_full + st.index,
+                        cache_policy=wp,
                     )
                     st.advance()
         elif warp_idx == Int32(1):
@@ -1688,7 +1877,9 @@ class TinyMTcgen05Fc2Kernel:
                 n_rows = _ld_s32(cta_limit_addr + Int64(y) * Int64(4)) - r0
                 valid = row < n_rows
                 h_row = act_addr + Int64(r0 + row) * Int64(self.i_bytes)
-                hsf_y = sfb_addr + Int64(y * Int32(self.k_groups)) * Int64(32) + Int64(row * Int32(4))
+                hsf_y = (
+                    sfb_addr + Int64(y * Int32(self.k_groups)) * Int64(32) + Int64(row * Int32(4))
+                )
                 for kt in cutlass.range_constexpr(self.k_tiles):
                     cute.arch.mbarrier_wait(ab_empty + st.index, st.phase)
                     if valid:
@@ -1723,13 +1914,23 @@ class TinyMTcgen05Fc2Kernel:
             sfa_col = NUM_ACC * TILE_N
             sfb_col = sfa_col + self.num_sfa_tmem_cols
             tCtSFA_layout = blockscaled_utils.make_tmem_layout_sfa(
-                tiled_mma, tiled_mma.shape_mnk, SF_VEC, cute.slice_(sfa_smem_layout_staged, (None, None, None, 0))
+                tiled_mma,
+                tiled_mma.shape_mnk,
+                SF_VEC,
+                cute.slice_(sfa_smem_layout_staged, (None, None, None, 0)),
             )
             tCtSFB_layout = blockscaled_utils.make_tmem_layout_sfb(
-                tiled_mma, tiled_mma.shape_mnk, SF_VEC, cute.slice_(sfb_smem_layout_staged, (None, None, None, 0))
+                tiled_mma,
+                tiled_mma.shape_mnk,
+                SF_VEC,
+                cute.slice_(sfb_smem_layout_staged, (None, None, None, 0)),
             )
-            tCtSFA = cute.make_tensor(cute.recast_ptr(tmem_ptr + sfa_col, dtype=self.sf_dtype), tCtSFA_layout)
-            tCtSFB = cute.make_tensor(cute.recast_ptr(tmem_ptr + sfb_col, dtype=self.sf_dtype), tCtSFB_layout)
+            tCtSFA = cute.make_tensor(
+                cute.recast_ptr(tmem_ptr + sfa_col, dtype=self.sf_dtype), tCtSFA_layout
+            )
+            tCtSFB = cute.make_tensor(
+                cute.recast_ptr(tmem_ptr + sfb_col, dtype=self.sf_dtype), tCtSFB_layout
+            )
             copy_sfa, tCsSFA_s2t, tCtSFA_s2t = s2t_copy(sSFA, tCtSFA, self.cta_group, self.sf_dtype)
             copy_sfb, tCsSFB_s2t, tCtSFB_s2t = s2t_copy(sSFB, tCtSFB, self.cta_group, self.sf_dtype)
             num_kphases = cute.size(tCrA, mode=[2])
@@ -1740,16 +1941,21 @@ class TinyMTcgen05Fc2Kernel:
                 tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
                 for kt in cutlass.range_constexpr(self.k_tiles):
                     cute.arch.mbarrier_wait(a_full + ab_st.index, ab_st.phase)
-                    cute.copy(copy_sfa, tCsSFA_s2t[(None, None, None, None, ab_st.index)], tCtSFA_s2t)
+                    cute.copy(
+                        copy_sfa, tCsSFA_s2t[(None, None, None, None, ab_st.index)], tCtSFA_s2t
+                    )
                     if cutlass.const_expr(kt == 0):
                         cute.arch.mbarrier_wait(acc_empty + acc_st.index, acc_st.phase)
                     cute.arch.mbarrier_wait(b_full + ab_st.index, ab_st.phase)
-                    cute.copy(copy_sfb, tCsSFB_s2t[(None, None, None, None, ab_st.index)], tCtSFB_s2t)
+                    cute.copy(
+                        copy_sfb, tCsSFB_s2t[(None, None, None, None, ab_st.index)], tCtSFB_s2t
+                    )
                     for kp in cutlass.range(num_kphases, unroll_full=True):
                         tiled_mma.set(tcgen05.Field.SFA, tCtSFA[(None, None, kp)].iterator)
                         tiled_mma.set(tcgen05.Field.SFB, tCtSFB[(None, None, kp)].iterator)
                         cute.gemm(
-                            tiled_mma, tCtAcc,
+                            tiled_mma,
+                            tCtAcc,
                             tCrA[(None, None, kp, ab_st.index)],
                             tCrB[(None, None, kp, ab_st.index)],
                             tCtAcc,
@@ -1774,9 +1980,15 @@ class TinyMTcgen05Fc2Kernel:
                         a_tile: cutlass.Constexpr = TILE_M * self.i_bytes
                         s_tile: cutlass.Constexpr = TILE_M * (self.inter // SF_VEC)
                         if lane % Int32(2) == Int32(0):
-                            _prefetch_bulk_l2(a_base + (eyp * Int64(self.m_tiles) + mtp) * Int64(a_tile), Int32(a_tile))
+                            _prefetch_bulk_l2(
+                                a_base + (eyp * Int64(self.m_tiles) + mtp) * Int64(a_tile),
+                                Int32(a_tile),
+                            )
                         else:
-                            _prefetch_bulk_l2(sfa_base + (eyp * Int64(self.m_tiles) + mtp) * Int64(s_tile), Int32(s_tile))
+                            _prefetch_bulk_l2(
+                                sfa_base + (eyp * Int64(self.m_tiles) + mtp) * Int64(s_tile),
+                                Int32(s_tile),
+                            )
         elif warp_idx >= Int32(EPI_WARP0):
             epi_tid = tidx - Int32(EPI_WARP0 * 32)
             thr_mma = tiled_mma.get_slice(0)
@@ -1795,7 +2007,9 @@ class TinyMTcgen05Fc2Kernel:
             )
             tiled_copy_t2r = tcgen05.make_tmem_copy(copy_atom_t2r, tAcc0[(None, None, 0, 0)])
             thr_copy_t2r = tiled_copy_t2r.get_slice(epi_tid)
-            tTR_cL = thr_copy_t2r.partition_D(cute.flat_divide(tCcL[((None, None), 0, 0)], epi_tile))
+            tTR_cL = thr_copy_t2r.partition_D(
+                cute.flat_divide(tCcL[((None, None), 0, 0)], epi_tile)
+            )
             rAcc = cute.make_rmem_tensor(tTR_cL[(None, None, None, 0, 0)].shape, self.acc_dtype)
             row0, _c0 = tTR_cL[(None, None, None, 0, 0)][0]
             q = row0 % Int32(32)
@@ -1835,7 +2049,9 @@ class TinyMTcgen05Fc2Kernel:
                             r = r0 + Int32(j)
                             _st_global_v2_b32_hint(
                                 c_addr + (Int64(r) * Int64(self.hidden) + col) * Int64(2),
-                                p01, p23, evict_last,
+                                p01,
+                                p23,
+                                evict_last,
                             )
 
         cute.arch.barrier()
@@ -1878,13 +2094,16 @@ def _fc1_swiglu_quant_store_8x4(
         r = y * Int32(TILE_N) + j
         _st_global_v2_b32_hint(
             h_addr + Int64(r) * Int64(i_bytes) + Int64(mt * Int32(32) + wq * Int32(8)),
-            u32, u32_hi, evict_last,
+            u32,
+            u32_hi,
+            evict_last,
         )
         _st_global_u8_hint(
             hsf_addr
             + (Int64(y * Int32(k_groups)) + Int64(mt)) * Int64(32)
             + Int64(j * Int32(4) + wq),
-            sfb, evict_last,
+            sfb,
+            evict_last,
         )
 
 
@@ -1930,9 +2149,7 @@ class TinyMTcgen05Fc1Kernel:
         self.a_stage_bytes = TILE_M * (TILE_K // 2)
         self.sfa_stage_bytes = TILE_M * (TILE_K // SF_VEC)
         self.b_stage_bytes = TILE_N * (TILE_K // 2)
-        self.sfb_total_bytes = (
-            (num_stages - 1) * _SFB_STAGE_STRIDE + 3 * _SFB_CHUNK_STRIDE + 512
-        )
+        self.sfb_total_bytes = (num_stages - 1) * _SFB_STAGE_STRIDE + 3 * _SFB_CHUNK_STRIDE + 512
 
     def _setup(self):
         self.tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
@@ -2014,7 +2231,12 @@ class TinyMTcgen05Fc1Kernel:
         a_op = sm100_utils.cluster_shape_to_tma_atom_A((1, 1), self.tiled_mma.thr_id)
         a_smem = cute.slice_(self.a_smem_layout_staged, (None, None, None, 0))
         tma_a, mA = cute.nvgpu.make_tiled_tma_atom_A(
-            a_op, a, a_smem, (TILE_M, TILE_N, TILE_K), self.tiled_mma, self.cluster_layout_vmnk.shape
+            a_op,
+            a,
+            a_smem,
+            (TILE_M, TILE_N, TILE_K),
+            self.tiled_mma,
+            self.cluster_layout_vmnk.shape,
         )
         self.tma_bytes_a = self.a_stage_bytes + self.sfa_stage_bytes
         self.kernel(
@@ -2176,11 +2398,9 @@ class TinyMTcgen05Fc1Kernel:
                     y = u // Int32(self.m1_tiles)
                     mt = u - y * Int32(self.m1_tiles)
                     ex = _ld_s32(batch_addr + Int64(y) * Int64(4))
-                    sf_tile_base = (
-                        w1sf_addr
-                        + (Int64(ex) * Int64(self.m1_tiles) + Int64(mt))
-                        * Int64(self.k1_tiles * self.sfa_stage_bytes)
-                    )
+                    sf_tile_base = w1sf_addr + (
+                        Int64(ex) * Int64(self.m1_tiles) + Int64(mt)
+                    ) * Int64(self.k1_tiles * self.sfa_stage_bytes)
                     is_last_u = Int32(1) if (u + gdx >= n_work) else Int32(0)
                     for kt in cutlass.range(self.k1_tiles, unroll=1):
                         cute.arch.mbarrier_wait(ab_empty + st.index, st.phase)
@@ -2326,9 +2546,7 @@ class TinyMTcgen05Fc1Kernel:
                 tTR_cL = thr_copy_t2r.partition_D(
                     cute.flat_divide(tCcL[((None, None), 0, 0)], epi_tile)
                 )
-                rAcc = cute.make_rmem_tensor(
-                    tTR_cL[(None, None, None, 0, 0)].shape, self.acc_dtype
-                )
+                rAcc = cute.make_rmem_tensor(tTR_cL[(None, None, None, 0, 0)].shape, self.acc_dtype)
                 row0, _c0 = tTR_cL[(None, None, None, 0, 0)][0]
                 wq = row0 // Int32(32)
                 q = row0 % Int32(32)
@@ -2350,7 +2568,9 @@ class TinyMTcgen05Fc1Kernel:
                         epi_tile,
                     )
                     cute.copy(
-                        tiled_copy_t2r, thr_copy_t2r.partition_S(tAcc)[(None, None, None, 0, 0)], rAcc
+                        tiled_copy_t2r,
+                        thr_copy_t2r.partition_S(tAcc)[(None, None, None, 0, 0)],
+                        rAcc,
                     )
                     cute.arch.fence_view_async_tmem_load()
                     cute.arch.mbarrier_arrive(acc_empty + acc_st.index)
@@ -2511,8 +2731,14 @@ def compile_tiny_m_fc12(
         device = torch.device("cuda")
     pdl = bool(get_env_enable_pdl()) if use_pdl is None else bool(use_pdl)
     key = (
-        int(hidden), int(inter), int(split_k), int(ctas_per_sm),
-        int(num_stages), pdl, bool(zero_tail), bool(pre_pdl_tables),
+        int(hidden),
+        int(inter),
+        int(split_k),
+        int(ctas_per_sm),
+        int(num_stages),
+        pdl,
+        bool(zero_tail),
+        bool(pre_pdl_tables),
     )
     fn = _COMPILED_FC12.get(key)
     if fn is not None:
@@ -2520,7 +2746,8 @@ def compile_tiny_m_fc12(
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("compile_tiny_m_fc12 must run before CUDA graph capture")
     kern = TinyMNvfp4Tcgen05Fc12Kernel(
-        int(hidden), int(inter),
+        int(hidden),
+        int(inter),
         split_k=int(split_k),
         ctas_per_sm=int(ctas_per_sm),
         num_stages=int(num_stages),
@@ -2543,10 +2770,26 @@ def compile_tiny_m_fc12(
     z32 = Int32(0)
     stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
     fn = cute.compile(
-        kern, *ptrs,
-        z64, z64, z64, z64, z64, z64, z32,
-        z64, z64, z64, z64, z64, z64, z64, z64,
-        Int32(64), Int32(152), stream,
+        kern,
+        *ptrs,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z32,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        Int32(64),
+        Int32(152),
+        stream,
     )
     _COMPILED_FC12[key] = fn
     return fn
@@ -2572,7 +2815,8 @@ def compile_tiny_m_fc2(
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("compile_tiny_m_fc2 must run before CUDA graph capture")
     kern = TinyMTcgen05Fc2Kernel(
-        int(hidden), int(inter),
+        int(hidden),
+        int(inter),
         ctas_per_sm=int(ctas_per_sm),
         num_stages=int(num_stages),
         use_pdl=pdl,
@@ -2588,9 +2832,19 @@ def compile_tiny_m_fc2(
     z64 = Int64(0)
     stream = cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
     fn = cute.compile(
-        kern, *ptrs,
-        z64, z64, z64, z64, z64, z64, z64,
-        Int32(64), Int32(64), Int32(152), stream,
+        kern,
+        *ptrs,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        Int32(64),
+        Int32(64),
+        Int32(152),
+        stream,
     )
     _COMPILED_FC2[key] = fn
     return fn
@@ -2648,7 +2902,9 @@ def tiny_m_nvfp4_moe_fc2(
         num_stages = auto_st if num_stages is None else num_stages
     zero_tail = inter % int(cubin_k_tile) != 0 and inter % TILE_K == 0
     fn = compile_tiny_m_fc2(
-        hidden, inter, dev,
+        hidden,
+        inter,
+        dev,
         ctas_per_sm=ctas_per_sm,
         num_stages=num_stages,
         use_pdl=use_pdl,
@@ -2742,7 +2998,9 @@ def tiny_m_nvfp4_moe_fc12(
         )
 
     fn = compile_tiny_m_fc12(
-        hidden, inter, dev,
+        hidden,
+        inter,
+        dev,
         split_k=split_k,
         ctas_per_sm=ctas_per_sm,
         num_stages=num_stages,

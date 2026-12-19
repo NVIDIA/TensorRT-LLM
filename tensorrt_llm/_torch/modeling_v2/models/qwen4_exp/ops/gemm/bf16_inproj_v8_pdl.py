@@ -199,7 +199,13 @@ def _st_shared_v4_f32(
 ) -> None:
     _asm(
         None,
-        [_i32(addr, loc, ip), _f32(a, loc, ip), _f32(b, loc, ip), _f32(c, loc, ip), _f32(d, loc, ip)],
+        [
+            _i32(addr, loc, ip),
+            _f32(a, loc, ip),
+            _f32(b, loc, ip),
+            _f32(c, loc, ip),
+            _f32(d, loc, ip),
+        ],
         "st.shared.v4.f32 [$0], {$1, $2, $3, $4};",
         "r,f,f,f,f,~{memory}",
         loc=loc,
@@ -253,7 +259,13 @@ def _st_global_v4_b32(
 ) -> None:
     _asm(
         None,
-        [_i64(addr, loc, ip), _i32(a, loc, ip), _i32(b, loc, ip), _i32(c, loc, ip), _i32(d, loc, ip)],
+        [
+            _i64(addr, loc, ip),
+            _i32(a, loc, ip),
+            _i32(b, loc, ip),
+            _i32(c, loc, ip),
+            _i32(d, loc, ip),
+        ],
         "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
         "l,r,r,r,r,~{memory}",
         loc=loc,
@@ -661,7 +673,9 @@ class _Bf16InProjV8PdlKernel:
                 if lane < Int32(M):
                     m_row = lane
                     if (n_rows & Int32(7)) == Int32(0) and (tile_col0 + Int32(8)) <= n_rows:
-                        v0, v1, v2, v3 = _ld_shared_v4_b32(out_smem + Int32((m_row * Int32(16)) * 2))
+                        v0, v1, v2, v3 = _ld_shared_v4_b32(
+                            out_smem + Int32((m_row * Int32(16)) * 2)
+                        )
                         _st_global_v4_b32(
                             out_ptr + Int64((m_row * n_rows + tile_col0) * Int32(2)), v0, v1, v2, v3
                         )
@@ -844,20 +858,14 @@ class Bf16InProjV8Pdl(OpWrapper):
     reads ``mat_a`` and writes ``out`` strictly after ``griddepcontrol.wait``.
     """
 
-    def __call__(
-        self, mat_a: torch.Tensor, mat_b: torch.Tensor, pdl: bool = True
-    ) -> torch.Tensor:
+    def __call__(self, mat_a: torch.Tensor, mat_b: torch.Tensor, pdl: bool = True) -> torch.Tensor:
         return bf16_inproj_v8_pdl(mat_a, mat_b, pdl=pdl)
 
-    def reference(
-        self, mat_a: torch.Tensor, mat_b: torch.Tensor, pdl: bool = True
-    ) -> torch.Tensor:
+    def reference(self, mat_a: torch.Tensor, mat_b: torch.Tensor, pdl: bool = True) -> torch.Tensor:
         with true_fp32_matmul():
             return (mat_a.float() @ mat_b.float()).to(mat_a.dtype)
 
-    def is_valid(
-        self, mat_a: torch.Tensor, mat_b: torch.Tensor, pdl: bool = True
-    ) -> None:
+    def is_valid(self, mat_a: torch.Tensor, mat_b: torch.Tensor, pdl: bool = True) -> None:
         assert mat_a.dtype == torch.bfloat16 and mat_b.dtype == torch.bfloat16, "bf16 operands only"
         assert mat_a.dim() == 2 and mat_b.dim() == 2
         assert mat_a.is_contiguous(), "mat_a must be dense row-major [M, K]"

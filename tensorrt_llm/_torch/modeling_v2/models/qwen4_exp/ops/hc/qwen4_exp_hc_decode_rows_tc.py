@@ -587,9 +587,7 @@ class _First2:
                 cutlass.Float32, cute.make_layout((rows * topk,), stride=(1,)), byte_alignment=128
             )
         n_bars: cutlass.Constexpr = (2 if split else 1) + (1 if self.bulk_w else 0)
-        sBar = smem.allocate_tensor(
-            cutlass.Int64, cute.make_layout((n_bars,)), byte_alignment=8
-        )
+        sBar = smem.allocate_tensor(cutlass.Int64, cute.make_layout((n_bars,)), byte_alignment=8)
         rbar = cutlass.Int32(sBar.iterator.toint())
         bbar = rbar + 8
         # Pointer forms of the two mailbox barriers for the cluster-scope waits below.
@@ -706,7 +704,9 @@ class _First2:
                 if cs < rows * topk:
                     sTopR[cs] = mTopRows[cs // topk, cs % topk]
                     sTopW[cs] = mTopW[cs // topk, cs % topk].to(cutlass.Float32)
-        cute.arch.cp_async_wait_group(nw_wait_pending)  # the norm slice (the weights may still be landing)
+        cute.arch.cp_async_wait_group(
+            nw_wait_pending
+        )  # the norm slice (the weights may still be landing)
         cute.arch.sync_threads()
         if const_expr(split):
             # The finalize and the combine of this CTA's quarter of its K half (40 vectors a
@@ -1466,9 +1466,7 @@ class _Mix2:
                     mMixed[r, i0 + lane] = mb
                     m = mb.to(cutlass.Float32)
                 if const_expr(self.fp4):
-                    amax = cute.arch.warp_reduction_max(
-                        cute.math.abs(m), threads_in_group=fp4_blk
-                    )
+                    amax = cute.arch.warp_reduction_max(cute.math.abs(m), threads_in_group=fp4_blk)
                     sf8 = (gs * (amax * cute.arch.rcp_approx(6.0))).to(cutlass.Float8E4M3FN)
                     osc = cute.arch.rcp_approx(sf8.to(cutlass.Float32) * cute.arch.rcp_approx(gs))
                     if amax == 0.0:
@@ -1497,9 +1495,9 @@ class _Mix2:
                         if lane % 2 == 0:
                             mXq[r, (i0 + lane) // 2] = (code + hi * 16).to(cutlass.Uint8)
                         if lane % fp4_blk == 0:
-                            mXsf[
-                                r * (hidden // fp4_blk) + bidx * fp4_per_cta + lane // fp4_blk
-                            ] = sf8
+                            mXsf[r * (hidden // fp4_blk) + bidx * fp4_per_cta + lane // fp4_blk] = (
+                                sf8
+                            )
 
 
 class _Mix2Transposed4W:
@@ -1552,9 +1550,7 @@ class _Mix2Transposed4W:
         )
 
     @cute.kernel
-    def kernel(
-        self, mLow, mRstd, mUp, mHc, mNorm, mGs, mMixed, mXq, mXsf, g2s: cute.CopyAtom
-    ):
+    def kernel(self, mLow, mRstd, mUp, mHc, mNorm, mGs, mMixed, mXq, mXsf, g2s: cute.CopyAtom):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         warp_i = cute.arch.warp_idx()
@@ -1862,9 +1858,7 @@ def _compiled_mix_1wave(hidden, streams, rank, rows, hc_stride, fp4, pdl, use_cg
 
 
 @functools.lru_cache(maxsize=None)
-def _compiled_mix(
-    hidden, streams, rank, rows, hc_stride, fp4, pdl, block_h=BLOCK_H, opt=False
-):
+def _compiled_mix(hidden, streams, rank, rows, hc_stride, fp4, pdl, block_h=BLOCK_H, opt=False):
     kern = _Mix2(
         hidden=hidden,
         streams=streams,

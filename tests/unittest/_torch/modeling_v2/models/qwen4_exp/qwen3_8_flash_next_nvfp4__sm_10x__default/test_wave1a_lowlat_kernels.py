@@ -51,12 +51,8 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_sc
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl import (
     TILING as GEMV_TILING,
 )
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl import (
-    bf16_gemv_pdl,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.low_m_bf16_mm import (
-    low_m_bf16_mm,
-)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl import bf16_gemv_pdl
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.low_m_bf16_mm import low_m_bf16_mm
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.low_m_bf16_mm import (
     plan as low_m_plan,
 )
@@ -69,7 +65,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__
 
 _GPU = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != archs.SM_103,
-    reason=f"Wave 1A GPU tests require SM103 (GB300)",
+    reason="Wave 1A GPU tests require SM103 (GB300)",
 )
 
 _BF16_ULP = 2**-7
@@ -345,14 +341,14 @@ def test_head1_greedy_only_guard_and_channel_isolation(monkeypatch):
     )
     # Non-greedy general sampling (top_p / top_k) -> MUST NOT fire!
     assert (
-        head.verify_tokens(
-            worker_ok, lm_head, plain_lp, _meta(is_all_greedy_sample=False), rows4
-        )
+        head.verify_tokens(worker_ok, lm_head, plain_lp, _meta(is_all_greedy_sample=False), rows4)
         is None
     )
     # Penalties, logprobs, guided decoding, relaxed acceptance, non-plain logits_processor,
     # rows > max_rows, wrong head -> MUST NOT fire!
-    assert head.verify_tokens(worker_ok, lm_head, plain_lp, _meta(enable_penalty=True), rows4) is None
+    assert (
+        head.verify_tokens(worker_ok, lm_head, plain_lp, _meta(enable_penalty=True), rows4) is None
+    )
     assert (
         head.verify_tokens(
             worker_ok, lm_head, plain_lp, _meta(can_hold_logprob_request=True), rows4
@@ -461,7 +457,9 @@ def test_head1_step_wiring_clears_sharded_flag_and_respects_context_logits(monke
     assert seen_sharded_flag == [False]
     assert isinstance(seen_logits[0], M._ShardVerifyLogits)
     assert seen_logits[0].source == M.VERIFY_BF16_HEAD_ENV
-    assert torch.equal(seen_logits[0].select_tokens(spec_md), torch.tensor([11, 22, 33, 44], dtype=torch.int32))
+    assert torch.equal(
+        seen_logits[0].select_tokens(spec_md), torch.tensor([11, 22, 33, 44], dtype=torch.int32)
+    )
     assert isinstance(out["logits"], torch.Tensor) and out["logits"].shape == (4, 1)
 
     # With return_context_logits=True, _VerifyBf16Head MUST NOT engage.
@@ -498,7 +496,9 @@ def test_hc1_first2_reads_zero_activations_before_pdl_wait():
         for n in ast.walk(first2_kernel)
         if isinstance(n, ast.Call) and ast.unparse(n.func) == "cute.arch.griddepcontrol_wait"
     ]
-    assert len(wait_lines) == 1, f"expected 1 griddepcontrol_wait in _First2.kernel, got {wait_lines}"
+    assert len(wait_lines) == 1, (
+        f"expected 1 griddepcontrol_wait in _First2.kernel, got {wait_lines}"
+    )
     wait_line = wait_lines[0]
 
     activation_names = {"mHc", "mInj", "mBlock", "mShared", "mGate", "mTopW", "mTopRows"}
@@ -523,7 +523,9 @@ def test_hc1_first2_reads_zero_activations_before_pdl_wait():
         for n in ast.walk(first2_kernel)
         if isinstance(n, ast.Call) and ast.unparse(n.func) == "prims.fence_sync_restrict"
     ]
-    assert len(waits) == 2 and all("MBarrierScope.CLUSTER" in w and "MemOrder.RELAXED" in w for w in waits)
+    assert len(waits) == 2 and all(
+        "MBarrierScope.CLUSTER" in w and "MemOrder.RELAXED" in w for w in waits
+    )
     assert len(fences) == 2 and all("MemOrder.ACQUIRE" in f for f in fences)
 
 
@@ -596,7 +598,7 @@ def _build_qsa_case(
     dev = "cuda"
     g = torch.Generator(device=dev).manual_seed(seed)
     n_req = len(req_lens)
-    pages_each = [(l // tpb) + 1 for l in req_lens]
+    pages_each = [(seq_len // tpb) + 1 for seq_len in req_lens]
     pool_pages = sum(pages_each) + 4
     bt = torch.full((n_req, table), -1, dtype=torch.int32, device=dev)
     ids = torch.randperm(pool_pages, generator=g, device=dev).to(torch.int32)
@@ -608,7 +610,9 @@ def _build_qsa_case(
     pos_parts, req_parts = [], []
     for r, seq_len in enumerate(req_lens):
         pos_parts.append(
-            torch.arange(max(seq_len - rpr, 0), max(seq_len - rpr, 0) + rpr, device=dev, dtype=torch.int64)
+            torch.arange(
+                max(seq_len - rpr, 0), max(seq_len - rpr, 0) + rpr, device=dev, dtype=torch.int64
+            )
         )
         req_parts.append(torch.full((rpr,), r, device=dev, dtype=torch.int32))
     pos = torch.cat(pos_parts)
@@ -620,17 +624,29 @@ def _build_qsa_case(
 
     if compact:
         icache = (
-            torch.randn((pool_pages, tpb // cr, 1, 128), generator=g, device=dev, dtype=torch.float16)
+            torch.randn(
+                (pool_pages, tpb // cr, 1, 128), generator=g, device=dev, dtype=torch.float16
+            )
             .to(torch.float8_e4m3fn)
             .contiguous()
         )
     else:
         raw = torch.randn((pool_pages, tpb, 2, 128), generator=g, device=dev, dtype=torch.bfloat16)
         icache = raw[:, :, :1]
-        eff_lens = [max(l, max(l - rpr, 0) + rpr) for l in req_lens]
-        every = torch.cat([torch.arange(cr - 1, el, cr, device=dev, dtype=torch.int64) for el in eff_lens if el >= cr])
+        eff_lens = [max(seq_len, max(seq_len - rpr, 0) + rpr) for seq_len in req_lens]
+        every = torch.cat(
+            [
+                torch.arange(cr - 1, el, cr, device=dev, dtype=torch.int64)
+                for el in eff_lens
+                if el >= cr
+            ]
+        )
         owners = torch.cat(
-            [torch.full((el // cr,), r, device=dev, dtype=torch.int32) for r, el in enumerate(eff_lens) if el >= cr]
+            [
+                torch.full((el // cr,), r, device=dev, dtype=torch.int32)
+                for r, el in enumerate(eff_lens)
+                if el >= cr
+            ]
         )
         if every.numel() > 0:
             index_anchors_to_fp8(icache, bt, owners, every, tpb, cr)

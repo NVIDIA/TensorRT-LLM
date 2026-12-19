@@ -27,12 +27,6 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (
-    qsa_index_scores_fp8 as idx_mod,
-)
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (
-    qsa_paged_sparse_gqa_e4m3_decode as gqa_mod,
-)
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_fp8 import (
     QSA_INDEX_FAST_ENV,
     index_anchors_to_fp8,
@@ -56,7 +50,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__
 
 _GPU = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != archs.SM_103,
-    reason=f"W2-C GPU tests require SM103 (GB300)",
+    reason="W2-C GPU tests require SM103 (GB300)",
 )
 _SM103 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
@@ -180,11 +174,31 @@ def _make_c1_inputs(rows, rpr, hq, hk, pos_list, *, seed=2311, unmapped_idx=None
         0, max(pos_list) + 1, (pages, tpb, 3), generator=g, device=DEV, dtype=torch.int32
     )
     return dict(
-        proj=proj, ids=ids, coords=coords, cos_sin=cos_sin, weights=weights,
-        pool=pool, index_cache=index_cache, position_cache=position_cache,
-        request=request, logical=logical, bt=bt, tpb=tpb, cr=cr,
-        hq=hq, hk=hk, dim=dim, ih=ih, idim=idim, index_col=index_col,
-        rot=rot, eps=1e-6, mrope_s1=11, mrope_s2=11, qkv_w=qkv_w, rpr=rpr,
+        proj=proj,
+        ids=ids,
+        coords=coords,
+        cos_sin=cos_sin,
+        weights=weights,
+        pool=pool,
+        index_cache=index_cache,
+        position_cache=position_cache,
+        request=request,
+        logical=logical,
+        bt=bt,
+        tpb=tpb,
+        cr=cr,
+        hq=hq,
+        hk=hk,
+        dim=dim,
+        ih=ih,
+        idim=idim,
+        index_col=index_col,
+        rot=rot,
+        eps=1e-6,
+        mrope_s1=11,
+        mrope_s2=11,
+        qkv_w=qkv_w,
+        rpr=rpr,
     )
 
 
@@ -209,7 +223,9 @@ def _make_c1_inputs(rows, rpr, hq, hk, pos_list, *, seed=2311, unmapped_idx=None
 def test_c1_anchor_fp8_bitwise_parity(hq: int, rpr: int, pos_list: list[int], unmapped):
     rows = len(pos_list)
     unmapped_anchor = unmapped is not None and (pos_list[unmapped] + 1) % 4 == 0
-    d = _make_c1_inputs(rows, rpr, hq, 1, pos_list, seed=1100 + hq * 10 + rows, unmapped_idx=unmapped)
+    d = _make_c1_inputs(
+        rows, rpr, hq, 1, pos_list, seed=1100 + hq * 10 + rows, unmapped_idx=unmapped
+    )
 
     with _temp_env("TRTLLM_ENABLE_PDL", "1"):
         # 1. one_rank_prologue(anchor_fp8=True)
@@ -217,15 +233,36 @@ def test_c1_anchor_fp8_bitwise_parity(hq: int, rpr: int, pos_list: list[int], un
         ic_1, pc_1 = d["index_cache"].clone(), d["position_cache"].clone()
         iq_1 = torch.empty(rows, d["ih"], d["idim"], dtype=torch.bfloat16, device=DEV)
         one_rank_prologue(
-            proj_1, iq_1, d["ids"], d["coords"], d["cos_sin"], *d["weights"],
-            pool_1[:, 0], pool_1[:, 1], ic_1, pc_1, d["request"], d["logical"],
-            d["bt"], d["tpb"], d["cr"],
-            num_heads_q=hq, num_heads_k=1, head_dim=d["dim"],
-            index_heads=d["ih"], index_head_dim=d["idim"], index_q_col=d["index_col"],
-            rotary_dim=d["rot"], eps=d["eps"],
-            mrope_section1=d["mrope_s1"], mrope_section2=d["mrope_s2"],
-            index_mrope_section1=0, index_mrope_section2=0,
-            compress_mrope_section=None, rows_per_request=rpr, anchor_fp8=True,
+            proj_1,
+            iq_1,
+            d["ids"],
+            d["coords"],
+            d["cos_sin"],
+            *d["weights"],
+            pool_1[:, 0],
+            pool_1[:, 1],
+            ic_1,
+            pc_1,
+            d["request"],
+            d["logical"],
+            d["bt"],
+            d["tpb"],
+            d["cr"],
+            num_heads_q=hq,
+            num_heads_k=1,
+            head_dim=d["dim"],
+            index_heads=d["ih"],
+            index_head_dim=d["idim"],
+            index_q_col=d["index_col"],
+            rotary_dim=d["rot"],
+            eps=d["eps"],
+            mrope_section1=d["mrope_s1"],
+            mrope_section2=d["mrope_s2"],
+            index_mrope_section1=0,
+            index_mrope_section2=0,
+            compress_mrope_section=None,
+            rows_per_request=rpr,
+            anchor_fp8=True,
         )
 
         # 2. packed_prologue(anchor_fp8=True): must match EVERY byte
@@ -234,12 +271,34 @@ def test_c1_anchor_fp8_bitwise_parity(hq: int, rpr: int, pos_list: list[int], un
         ic_2, pc_2 = d["index_cache"].clone(), d["position_cache"].clone()
         iq_2 = torch.empty(rows, d["ih"], d["idim"], dtype=torch.bfloat16, device=DEV)
         packed_prologue(
-            proj_2, qkv_2, iq_2, d["ids"], d["coords"], d["cos_sin"], *d["weights"],
-            pool_2[:, 0], pool_2[:, 1], ic_2, pc_2, d["request"], d["logical"],
-            d["bt"], d["tpb"], d["cr"],
-            hq, 1, d["dim"], d["ih"], d["idim"], d["index_col"],
-            d["rot"], d["eps"], d["mrope_s1"], d["mrope_s2"],
-            rows_per_request=rpr, anchor_fp8=True,
+            proj_2,
+            qkv_2,
+            iq_2,
+            d["ids"],
+            d["coords"],
+            d["cos_sin"],
+            *d["weights"],
+            pool_2[:, 0],
+            pool_2[:, 1],
+            ic_2,
+            pc_2,
+            d["request"],
+            d["logical"],
+            d["bt"],
+            d["tpb"],
+            d["cr"],
+            hq,
+            1,
+            d["dim"],
+            d["ih"],
+            d["idim"],
+            d["index_col"],
+            d["rot"],
+            d["eps"],
+            d["mrope_s1"],
+            d["mrope_s2"],
+            rows_per_request=rpr,
+            anchor_fp8=True,
         )
 
         # 3. Unfused baseline (anchor_fp8=False + index_anchors_to_fp8) on mapped rows
@@ -248,15 +307,36 @@ def test_c1_anchor_fp8_bitwise_parity(hq: int, rpr: int, pos_list: list[int], un
             ic_3, pc_3 = d["index_cache"].clone(), d["position_cache"].clone()
             iq_3 = torch.empty(rows, d["ih"], d["idim"], dtype=torch.bfloat16, device=DEV)
             one_rank_prologue(
-                proj_3, iq_3, d["ids"], d["coords"], d["cos_sin"], *d["weights"],
-                pool_3[:, 0], pool_3[:, 1], ic_3, pc_3, d["request"], d["logical"],
-                d["bt"], d["tpb"], d["cr"],
-                num_heads_q=hq, num_heads_k=1, head_dim=d["dim"],
-                index_heads=d["ih"], index_head_dim=d["idim"], index_q_col=d["index_col"],
-                rotary_dim=d["rot"], eps=d["eps"],
-                mrope_section1=d["mrope_s1"], mrope_section2=d["mrope_s2"],
-                index_mrope_section1=0, index_mrope_section2=0,
-                compress_mrope_section=None, rows_per_request=rpr, anchor_fp8=False,
+                proj_3,
+                iq_3,
+                d["ids"],
+                d["coords"],
+                d["cos_sin"],
+                *d["weights"],
+                pool_3[:, 0],
+                pool_3[:, 1],
+                ic_3,
+                pc_3,
+                d["request"],
+                d["logical"],
+                d["bt"],
+                d["tpb"],
+                d["cr"],
+                num_heads_q=hq,
+                num_heads_k=1,
+                head_dim=d["dim"],
+                index_heads=d["ih"],
+                index_head_dim=d["idim"],
+                index_q_col=d["index_col"],
+                rotary_dim=d["rot"],
+                eps=d["eps"],
+                mrope_section1=d["mrope_s1"],
+                mrope_section2=d["mrope_s2"],
+                index_mrope_section1=0,
+                index_mrope_section2=0,
+                compress_mrope_section=None,
+                rows_per_request=rpr,
+                anchor_fp8=False,
             )
             index_anchors_to_fp8(ic_3, d["bt"], d["request"], d["logical"], d["tpb"], d["cr"])
 
@@ -266,15 +346,36 @@ def test_c1_anchor_fp8_bitwise_parity(hq: int, rpr: int, pos_list: list[int], un
             ic_4, pc_4 = d["index_cache"].clone(), d["position_cache"].clone()
             iq_4 = torch.empty(rows, d["ih"], d["idim"], dtype=torch.bfloat16, device=DEV)
             one_rank_prologue.reference(
-                proj_4, iq_4, d["ids"], d["coords"], d["cos_sin"], *d["weights"],
-                pool_4[:, 0], pool_4[:, 1], ic_4, pc_4, d["request"], d["logical"],
-                d["bt"], d["tpb"], d["cr"],
-                num_heads_q=hq, num_heads_k=1, head_dim=d["dim"],
-                index_heads=d["ih"], index_head_dim=d["idim"], index_q_col=d["index_col"],
-                rotary_dim=d["rot"], eps=d["eps"],
-                mrope_section1=d["mrope_s1"], mrope_section2=d["mrope_s2"],
-                index_mrope_section1=0, index_mrope_section2=0,
-                compress_mrope_section=None, rows_per_request=rpr, anchor_fp8=True,
+                proj_4,
+                iq_4,
+                d["ids"],
+                d["coords"],
+                d["cos_sin"],
+                *d["weights"],
+                pool_4[:, 0],
+                pool_4[:, 1],
+                ic_4,
+                pc_4,
+                d["request"],
+                d["logical"],
+                d["bt"],
+                d["tpb"],
+                d["cr"],
+                num_heads_q=hq,
+                num_heads_k=1,
+                head_dim=d["dim"],
+                index_heads=d["ih"],
+                index_head_dim=d["idim"],
+                index_q_col=d["index_col"],
+                rotary_dim=d["rot"],
+                eps=d["eps"],
+                mrope_section1=d["mrope_s1"],
+                mrope_section2=d["mrope_s2"],
+                index_mrope_section1=0,
+                index_mrope_section2=0,
+                compress_mrope_section=None,
+                rows_per_request=rpr,
+                anchor_fp8=True,
             )
     torch.cuda.synchronize()
 
@@ -318,11 +419,13 @@ def test_c1_anchor_fp8_bitwise_parity(hq: int, rpr: int, pos_list: list[int], un
 # =============================================================================
 
 
-def _make_c2_case(req_lens: list[int], rpr: int, *, compact: bool, table: int = 4096, seed: int = 42):
+def _make_c2_case(
+    req_lens: list[int], rpr: int, *, compact: bool, table: int = 4096, seed: int = 42
+):
     tpb, cr, dim = 32, 4, 128
     g = torch.Generator(device=DEV).manual_seed(seed)
     n_req = len(req_lens)
-    pages_each = [max(l, 0) // tpb + 1 for l in req_lens]
+    pages_each = [max(seq_len, 0) // tpb + 1 for seq_len in req_lens]
     pool_pages = sum(pages_each) + 4
     bt = torch.full((n_req, table), -1, dtype=torch.int32, device=DEV)
     ids = torch.randperm(pool_pages, generator=g, device=DEV).to(torch.int32)
@@ -340,7 +443,9 @@ def _make_c2_case(req_lens: list[int], rpr: int, *, compact: bool, table: int = 
     rows = pos.numel()
     if compact:
         ic = (
-            torch.randn((pool_pages, tpb // cr, 1, dim), generator=g, device=DEV, dtype=torch.float16)
+            torch.randn(
+                (pool_pages, tpb // cr, 1, dim), generator=g, device=DEV, dtype=torch.float16
+            )
             .to(torch.float8_e4m3fn)
             .contiguous()
         )
@@ -348,10 +453,18 @@ def _make_c2_case(req_lens: list[int], rpr: int, *, compact: bool, table: int = 
         raw = torch.randn((pool_pages, tpb, 2, dim), generator=g, device=DEV, dtype=torch.bfloat16)
         ic = raw[:, :, :1]
         every = torch.cat(
-            [torch.arange(cr - 1, max(l, rpr), cr, device=DEV, dtype=torch.int64) for l in req_lens if max(l, rpr) >= cr]
+            [
+                torch.arange(cr - 1, max(seq_len, rpr), cr, device=DEV, dtype=torch.int64)
+                for seq_len in req_lens
+                if max(seq_len, rpr) >= cr
+            ]
         )
         owners = torch.cat(
-            [torch.full((max(l, rpr) // cr,), r, device=DEV, dtype=torch.int32) for r, l in enumerate(req_lens) if max(l, rpr) >= cr]
+            [
+                torch.full((max(seq_len, rpr) // cr,), r, device=DEV, dtype=torch.int32)
+                for r, seq_len in enumerate(req_lens)
+                if max(seq_len, rpr) >= cr
+            ]
         )
         if every.numel() > 0:
             index_anchors_to_fp8(ic, bt, owners, every, tpb, cr)
@@ -367,7 +480,11 @@ def _make_c2_case(req_lens: list[int], rpr: int, *, compact: bool, table: int = 
 @pytest.mark.parametrize("early", [True, False])
 def test_c2_index_fast_bitwise_parity(compact: bool, rpr: int, req_lens: list[int], early: bool):
     q, ic, bt, pos, req, tpb, cr = _make_c2_case(
-        req_lens, rpr, compact=compact, table=4096, seed=500 + len(req_lens) * 17 + rpr + int(compact)
+        req_lens,
+        rpr,
+        compact=compact,
+        table=4096,
+        seed=500 + len(req_lens) * 17 + rpr + int(compact),
     )
     max_blocks = bt.shape[1] * tpb // cr
     with _temp_env("TRTLLM_ENABLE_PDL", "1"):
@@ -393,8 +510,12 @@ def test_c2_index_fast_mixed_request_group_and_fp64_reference():
     req4 = torch.tensor([0, 1, 0, 1], dtype=torch.int32, device=DEV)
     with _temp_env("TRTLLM_ENABLE_PDL", "1"):
         with _temp_env(QSA_INDEX_FAST_ENV, "0"):
-            ref_triton = qsa_index_scores_fp8(q4, ic, bt, pos4, req4, tpb, cr, True, False, 4, early=True)
-        ref_fp64 = qsa_index_scores_fp8.reference(q4, ic, bt, pos4, req4, tpb, cr, True, False, 4, early=True)
+            ref_triton = qsa_index_scores_fp8(
+                q4, ic, bt, pos4, req4, tpb, cr, True, False, 4, early=True
+            )
+        ref_fp64 = qsa_index_scores_fp8.reference(
+            q4, ic, bt, pos4, req4, tpb, cr, True, False, 4, early=True
+        )
         with _temp_env(QSA_INDEX_FAST_ENV, "1"):
             got = qsa_index_scores_fp8(q4, ic, bt, pos4, req4, tpb, cr, True, False, 4, early=True)
     torch.cuda.synchronize()
@@ -420,18 +541,49 @@ def test_c1_c2_chained_pdl_graph_replay_freshness():
     def chain(p_in, p_work, pl, idx_c, pos_c, idx_q):
         p_work.copy_(p_in * 1.0)
         one_rank_prologue(
-            p_work, idx_q, d["ids"], d["coords"], d["cos_sin"], *d["weights"],
-            pl[:, 0], pl[:, 1], idx_c, pos_c, d["request"], d["logical"],
-            d["bt"], d["tpb"], d["cr"],
-            num_heads_q=3, num_heads_k=1, head_dim=d["dim"],
-            index_heads=d["ih"], index_head_dim=d["idim"], index_q_col=d["index_col"],
-            rotary_dim=d["rot"], eps=d["eps"],
-            mrope_section1=d["mrope_s1"], mrope_section2=d["mrope_s2"],
-            index_mrope_section1=0, index_mrope_section2=0,
-            compress_mrope_section=None, rows_per_request=4, anchor_fp8=True,
+            p_work,
+            idx_q,
+            d["ids"],
+            d["coords"],
+            d["cos_sin"],
+            *d["weights"],
+            pl[:, 0],
+            pl[:, 1],
+            idx_c,
+            pos_c,
+            d["request"],
+            d["logical"],
+            d["bt"],
+            d["tpb"],
+            d["cr"],
+            num_heads_q=3,
+            num_heads_k=1,
+            head_dim=d["dim"],
+            index_heads=d["ih"],
+            index_head_dim=d["idim"],
+            index_q_col=d["index_col"],
+            rotary_dim=d["rot"],
+            eps=d["eps"],
+            mrope_section1=d["mrope_s1"],
+            mrope_section2=d["mrope_s2"],
+            index_mrope_section1=0,
+            index_mrope_section2=0,
+            compress_mrope_section=None,
+            rows_per_request=4,
+            anchor_fp8=True,
         )
         return qsa_index_scores_fp8(
-            idx_q, idx_c, d["bt"], d["logical"], d["request"], d["tpb"], d["cr"], True, False, 4, early=True
+            idx_q,
+            idx_c,
+            d["bt"],
+            d["logical"],
+            d["request"],
+            d["tpb"],
+            d["cr"],
+            True,
+            False,
+            4,
+            early=True,
         )
 
     with _temp_env("TRTLLM_ENABLE_PDL", "1"), _temp_env(QSA_INDEX_FAST_ENV, "1"):
@@ -454,9 +606,9 @@ def test_c1_c2_chained_pdl_graph_replay_freshness():
             torch.cuda.synchronize()
             for r in range(4):
                 vis = (int(d["logical"][r]) + 1) // d["cr"]
-                assert torch.equal(captured[r, :vis].view(torch.int32), eager[r, :vis].view(torch.int32)), (
-                    f"C1->C2 replay {trial} row {r} mismatch"
-                )
+                assert torch.equal(
+                    captured[r, :vis].view(torch.int32), eager[r, :vis].view(torch.int32)
+                ), f"C1->C2 replay {trial} row {r} mismatch"
 
 
 # =============================================================================
@@ -465,8 +617,14 @@ def test_c1_c2_chained_pdl_graph_replay_freshness():
 
 
 def _make_c3_case(
-    rows: int, heads_q: int, *, width: int = 2051, gated: bool = True, holes: bool = False,
-    bt_width: int = 4096, seed: int = 42,
+    rows: int,
+    heads_q: int,
+    *,
+    width: int = 2051,
+    gated: bool = True,
+    holes: bool = False,
+    bt_width: int = 4096,
+    seed: int = 42,
 ):
     tpb, kv_heads, dim = 32, 1, 256
     rpr = 4 if rows >= 4 else 1
@@ -481,7 +639,9 @@ def _make_c3_case(
         bt[r, :pages_per_req] = perm[r * pages_per_req : (r + 1) * pages_per_req]
     sel = torch.empty((rows, width), dtype=torch.int32, device=DEV)
     for r in range(num_req):
-        base_sel = torch.randperm(pages_per_req * tpb, generator=g, device=DEV, dtype=torch.int32)[:width]
+        base_sel = torch.randperm(pages_per_req * tpb, generator=g, device=DEV, dtype=torch.int32)[
+            :width
+        ]
         for t in range(rpr):
             row = r * rpr + t
             if row < rows:
@@ -493,7 +653,9 @@ def _make_c3_case(
     fused = torch.randn((rows, fused_heads * dim), generator=g, device=DEV).to(torch.bfloat16)
     q = fused.view(rows, fused_heads, dim)[:, :heads_q]
     gate = fused[:, heads_q * dim : 2 * heads_q * dim] if gated else None
-    pool = torch.randn((num_pages, 2, kv_heads, tpb, dim), generator=g, device=DEV).to(torch.float8_e4m3fn)
+    pool = torch.randn((num_pages, 2, kv_heads, tpb, dim), generator=g, device=DEV).to(
+        torch.float8_e4m3fn
+    )
     return q, pool[:, 0], pool[:, 1], bt, sel, req, tpb, dim**-0.5, gate
 
 
@@ -502,7 +664,9 @@ def _make_c3_case(
 @pytest.mark.parametrize("rows", [1, 4, 8, 12, 16])
 @pytest.mark.parametrize("width", [2048, 2051])
 def test_c3_gqa_fast_ulp_parity(heads_q: int, rows: int, width: int):
-    args = _make_c3_case(rows, heads_q, width=width, gated=True, holes=False, seed=800 + rows * 13 + heads_q)
+    args = _make_c3_case(
+        rows, heads_q, width=width, gated=True, holes=False, seed=800 + rows * 13 + heads_q
+    )
     ref = qsa_paged_sparse_gqa_e4m3_decode.reference(*args)
     with _temp_env("TRTLLM_ENABLE_PDL", "1"):
         with _temp_env(QSA_GQA_FAST_ENV, "0"):
@@ -526,7 +690,12 @@ def test_c3_gqa_fast_ulp_parity(heads_q: int, rows: int, width: int):
 def test_c3_gqa_fast_edge_cases(gated: bool, holes: bool, bt_width: int):
     for heads_q, rows in ((3, 4), (6, 16)):
         args = _make_c3_case(
-            rows, heads_q, width=2051, gated=gated, holes=holes, bt_width=bt_width,
+            rows,
+            heads_q,
+            width=2051,
+            gated=gated,
+            holes=holes,
+            bt_width=bt_width,
             seed=950 + rows + heads_q + int(gated) + int(holes),
         )
         ref = qsa_paged_sparse_gqa_e4m3_decode.reference(*args)

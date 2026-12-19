@@ -22,10 +22,9 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
     draft_fp8_moe_front as dfront_mod,
 )
 
-
 _GPU = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != archs.SM_103,
-    reason=f"Track T6 GPU tests require SM103 (GB300)",
+    reason="Track T6 GPU tests require SM103 (GB300)",
 )
 _BF16_ULP = 2.0**-7
 
@@ -87,13 +86,12 @@ def test_draft_fp8_moe_front_is_valid_guards():
         )
     # Wrong hidden / expert count.
     with pytest.raises(AssertionError):
-        dfront_mod.draft_fp8_moe_front.is_valid(
-            torch.zeros((1, 2048), dtype=torch.bfloat16), w
-        )
+        dfront_mod.draft_fp8_moe_front.is_valid(torch.zeros((1, 2048), dtype=torch.bfloat16), w)
     with pytest.raises(AssertionError):
         dfront_mod.draft_fp8_moe_front.is_valid(
             x, torch.zeros((256, dfront_mod.HIDDEN), dtype=torch.bfloat16)
         )
+
 
 # =============================================================================
 # 2. Part A GPU Tests: Draft FP8 MoE Front Parity & Runner Bitwise Match
@@ -167,7 +165,11 @@ def test_draft_fp8_moe_front_runner_end_to_end_bitwise(local_experts: int, rows:
     )
 
     gen = torch.Generator(device="cuda").manual_seed(77 + local_experts + rows)
-    x = (torch.randn(rows, 2560, device="cuda", generator=gen) * 0.5).to(torch.bfloat16).contiguous()
+    x = (
+        (torch.randn(rows, 2560, device="cuda", generator=gen) * 0.5)
+        .to(torch.bfloat16)
+        .contiguous()
+    )
     router_rows = (
         (torch.randn(512, 2560, device="cuda", generator=gen) * 0.02)
         .to(torch.bfloat16)

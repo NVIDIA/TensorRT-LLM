@@ -38,7 +38,6 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
@@ -918,9 +917,9 @@ def _qsa_index_scores_flat_fast_kernel(
     column_slot = columns // NUM_INDEX_HEADS
     pg_offs = tl.arange(0, PAGES_PER_TILE)
     in_pg = tl.arange(0, GROUPS_PER_PAGE)
-    tok_in_pg = (
-        in_pg if COMPACT_CACHE else (in_pg * COMPRESS_RATIO + COMPRESS_RATIO - 1)
-    ).to(tl.int64)
+    tok_in_pg = (in_pg if COMPACT_CACHE else (in_pg * COMPRESS_RATIO + COMPRESS_RATIO - 1)).to(
+        tl.int64
+    )
     block_offsets = tl.arange(0, BLOCK_N)
     slots = tl.arange(0, BLOCK_G)
     tk_vec = tl.reshape(
@@ -1038,10 +1037,7 @@ def _qsa_index_scores_flat_fast_kernel(
                     )
                 keys = tl.load(
                     cache8
-                    + (
-                        pp[:, None] * cache_stride_page128
-                        + tk_vec[:, None] * cache_stride_token128
-                    )
+                    + (pp[:, None] * cache_stride_page128 + tk_vec[:, None] * cache_stride_token128)
                     * 128
                     + dim_offsets[None, :],
                     mask=valid_blocks[:, None],
@@ -1058,9 +1054,7 @@ def _qsa_index_scores_flat_fast_kernel(
                 )
                 scores = tl.sum(pairs, axis=2)
                 tl.store(
-                    output
-                    + slots[None, :] * (output_stride_row4 * 4)
-                    + block_columns[:, None],
+                    output + slots[None, :] * (output_stride_row4 * 4) + block_columns[:, None],
                     scores * score_scale,
                     mask=(block_columns[:, None] < visible[None, :]) & store_ok[None, :],
                 )
@@ -1181,10 +1175,7 @@ def _qsa_index_scores_flat_fast_kernel(
                 )
                 keys = tl.load(
                     cache8
-                    + (
-                        pp[:, None] * cache_stride_page128
-                        + tk_vec[:, None] * cache_stride_token128
-                    )
+                    + (pp[:, None] * cache_stride_page128 + tk_vec[:, None] * cache_stride_token128)
                     * 128
                     + dim_offsets[None, :],
                     mask=valid_blocks[:, None],

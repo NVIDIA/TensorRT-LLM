@@ -40,8 +40,8 @@ Alias-free UC/MC memory-model invariant (zero `fence.proxy.alias` overhead):
       this GPU's L2, and polled + self-cleaned to `-0.0` (`0x80008000`) ONLY via this GPU's local
       unicast VA (`uc_ptr`) using L1-bypass `.sys`-coherent `ld.volatile.global` /
       `st.volatile.global`.
-  Because no GPU ever accesses any physical byte through both UC and MC VAs, no `fence.proxy.alias`
-  (which costs ~1.35 us/call on SM103) is required. Verified across 1,000x CUDA-graph replays with
+  Because no GPU ever accesses a physical byte via both UC and MC virtual addresses, no
+  `fence.proxy.alias` (which costs ~1.35 us/call on SM103) is required. Verified across 1,000x CUDA-graph replays with
   rotating per-rank GPU skew and non-multiple-of-3 seams (1, 2, 4, 5 launches) on both 2-node
   8-GPU MNNVL and 1-node 4-GPU NVLink (0 bit diffs).
 
@@ -74,9 +74,7 @@ from cutlass.cutlass_dsl import dsl_user_op
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
-    bf16_gemv_lamport_ar as _t5,
-)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import bf16_gemv_lamport_ar as _t5
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
     tep_finalize_allreduce as _finar,
 )
@@ -697,9 +695,7 @@ class _NvlsGemvArKernel:
         state: cute.Tensor,
         stream: CUstream,
     ):
-        self.kernel(
-            a_ptr, a_row_bytes, w_ptr, out_ptr, uc_buf, mc_buf, counters, state
-        ).launch(
+        self.kernel(a_ptr, a_row_bytes, w_ptr, out_ptr, uc_buf, mc_buf, counters, state).launch(
             grid=[self.grid_ctas, 1, 1],
             block=[self.threads, 1, 1],
             smem=self.smem_bytes(),
@@ -1398,7 +1394,9 @@ class TepNvlsTpSum:
 
 # ---------------------------------------------------------------------------- Builders ---
 def _gemv_slice_bytes(cols_per_cta: int, world: int) -> int:
-    return SLOTS * _t5._grid_ctas_for_cols(cols_per_cta) * world * _t5._peer_stride_bytes(cols_per_cta)
+    return (
+        SLOTS * _t5._grid_ctas_for_cols(cols_per_cta) * world * _t5._peer_stride_bytes(cols_per_cta)
+    )
 
 
 def _finar_slice_bytes(world: int, total_rows: int) -> int:
@@ -1437,9 +1435,11 @@ def build_gemv_ar(
     assert dist.is_initialized() and dist.get_world_size() == world and dist.get_rank() == rank
 
     use_pdl = bool(use_pdl) and get_env_enable_pdl()
-    use_fast = _t5.tep_gemv_ar_fast_enabled() and cols_per_cta is None and not os.environ.get(
-        "TRTLLM_QWEN4_EXP_TEP_GEMV_AR_COLS", ""
-    ).strip()
+    use_fast = (
+        _t5.tep_gemv_ar_fast_enabled()
+        and cols_per_cta is None
+        and not os.environ.get("TRTLLM_QWEN4_EXP_TEP_GEMV_AR_COLS", "").strip()
+    )
     cols_per_cta, cpg, sc, early, mb, m1_early = _t5.resolve_gemv_ar_config(
         k,
         use_pdl=use_pdl,
@@ -1827,7 +1827,9 @@ class NvlsGemvAr(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
-        Cell(why="TEP4 K=1536 M=1 (draft o_proj, C=24 v4)", spec=dict(world=4, k=1536, n=HIDDEN, m=1)),
+        Cell(
+            why="TEP4 K=1536 M=1 (draft o_proj, C=24 v4)", spec=dict(world=4, k=1536, n=HIDDEN, m=1)
+        ),
         Cell(why="TEP4 K=1536 M=4 (MTP-3 verify b=1)", spec=dict(world=4, k=1536, n=HIDDEN, m=4)),
         Cell(why="TEP8 K=768 M=1 (draft o_proj)", spec=dict(world=8, k=768, n=HIDDEN, m=1)),
         Cell(why="TEP8 K=768 M=4 (MTP-3 verify b=1)", spec=dict(world=8, k=768, n=HIDDEN, m=4)),
@@ -1856,10 +1858,22 @@ class NvlsFinar(OpWrapper):
 
     ARCHS = frozenset({Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
-        Cell(why="TEP4 M=4 trunk MoE without shared", spec=dict(world=4, hidden=HIDDEN, rows=4, shared=False)),
-        Cell(why="TEP4 M=4 trunk MoE with shared quarter", spec=dict(world=4, hidden=HIDDEN, rows=4, shared=True)),
-        Cell(why="TEP8 M=4 trunk MoE without shared", spec=dict(world=8, hidden=HIDDEN, rows=4, shared=False)),
-        Cell(why="TEP8 M=4 trunk MoE with shared quarter", spec=dict(world=8, hidden=HIDDEN, rows=4, shared=True)),
+        Cell(
+            why="TEP4 M=4 trunk MoE without shared",
+            spec=dict(world=4, hidden=HIDDEN, rows=4, shared=False),
+        ),
+        Cell(
+            why="TEP4 M=4 trunk MoE with shared quarter",
+            spec=dict(world=4, hidden=HIDDEN, rows=4, shared=True),
+        ),
+        Cell(
+            why="TEP8 M=4 trunk MoE without shared",
+            spec=dict(world=8, hidden=HIDDEN, rows=4, shared=False),
+        ),
+        Cell(
+            why="TEP8 M=4 trunk MoE with shared quarter",
+            spec=dict(world=8, hidden=HIDDEN, rows=4, shared=True),
+        ),
     )
 
     note = """

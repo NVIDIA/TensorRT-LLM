@@ -218,7 +218,15 @@ def _ldg2_nc(gaddr, *, loc=None, ip=None):
 @dsl_user_op
 def _ldg_u32(gaddr, *, loc=None, ip=None):
     return cutlass.Int32(
-        _asm(_ty.i32(), [_ir(gaddr, cutlass.Int64, loc, ip)], "ld.global.b32 $0, [$1];", "=r,l", loc, ip, side=True)
+        _asm(
+            _ty.i32(),
+            [_ir(gaddr, cutlass.Int64, loc, ip)],
+            "ld.global.b32 $0, [$1];",
+            "=r,l",
+            loc,
+            ip,
+            side=True,
+        )
     )
 
 
@@ -241,7 +249,8 @@ def _ldg_u16(gaddr, *, loc=None, ip=None):
 def _stg4(gaddr, a, b, c, d, *, loc=None, ip=None):
     _asm(
         _ty.i32(),
-        [_ir(gaddr, cutlass.Int64, loc, ip)] + [_ir(x, cutlass.Int32, loc, ip) for x in (a, b, c, d)],
+        [_ir(gaddr, cutlass.Int64, loc, ip)]
+        + [_ir(x, cutlass.Int32, loc, ip) for x in (a, b, c, d)],
         "{ st.global.v4.b32 [$1], {$2, $3, $4, $5}; mov.u32 $0, 0; }",
         "=r,l,r,r,r,r",
         loc,
@@ -254,7 +263,8 @@ def _stg4(gaddr, a, b, c, d, *, loc=None, ip=None):
 def _stg4_cs(gaddr, a, b, c, d, *, loc=None, ip=None):
     _asm(
         _ty.i32(),
-        [_ir(gaddr, cutlass.Int64, loc, ip)] + [_ir(x, cutlass.Int32, loc, ip) for x in (a, b, c, d)],
+        [_ir(gaddr, cutlass.Int64, loc, ip)]
+        + [_ir(x, cutlass.Int32, loc, ip) for x in (a, b, c, d)],
         "{ st.global.cs.v4.b32 [$1], {$2, $3, $4, $5}; mov.u32 $0, 0; }",
         "=r,l,r,r,r,r",
         loc,
@@ -267,7 +277,11 @@ def _stg4_cs(gaddr, a, b, c, d, *, loc=None, ip=None):
 def _stg2(gaddr, a, b, *, loc=None, ip=None):
     _asm(
         _ty.i32(),
-        [_ir(gaddr, cutlass.Int64, loc, ip), _ir(a, cutlass.Int32, loc, ip), _ir(b, cutlass.Int32, loc, ip)],
+        [
+            _ir(gaddr, cutlass.Int64, loc, ip),
+            _ir(a, cutlass.Int32, loc, ip),
+            _ir(b, cutlass.Int32, loc, ip),
+        ],
         "{ st.global.v2.b32 [$1], {$2, $3}; mov.u32 $0, 0; }",
         "=r,l,r,r",
         loc,
@@ -331,7 +345,15 @@ def _stg_f32(gaddr, x, *, loc=None, ip=None):
 @dsl_user_op
 def _ldg_i32(gaddr, *, loc=None, ip=None):
     return cutlass.Int32(
-        _asm(_ty.i32(), [_ir(gaddr, cutlass.Int64, loc, ip)], "ld.global.b32 $0, [$1];", "=r,l", loc, ip, side=True)
+        _asm(
+            _ty.i32(),
+            [_ir(gaddr, cutlass.Int64, loc, ip)],
+            "ld.global.b32 $0, [$1];",
+            "=r,l",
+            loc,
+            ip,
+            side=True,
+        )
     )
 
 
@@ -501,7 +523,11 @@ def _sts_i32(saddr, a, *, loc=None, ip=None):
 def _sts_v2(saddr, a, b, *, loc=None, ip=None):
     _asm(
         _ty.i32(),
-        [_ir(saddr, cutlass.Int32, loc, ip), _ir(a, cutlass.Int32, loc, ip), _ir(b, cutlass.Int32, loc, ip)],
+        [
+            _ir(saddr, cutlass.Int32, loc, ip),
+            _ir(a, cutlass.Int32, loc, ip),
+            _ir(b, cutlass.Int32, loc, ip),
+        ],
         "{ st.shared.v2.b32 [$1], {$2, $3}; mov.u32 $0, 0; }",
         "=r,r,r,r",
         loc,
@@ -514,7 +540,8 @@ def _sts_v2(saddr, a, b, *, loc=None, ip=None):
 def _sts_v4(saddr, a, b, c, d, *, loc=None, ip=None):
     _asm(
         _ty.i32(),
-        [_ir(saddr, cutlass.Int32, loc, ip)] + [_ir(x, cutlass.Int32, loc, ip) for x in (a, b, c, d)],
+        [_ir(saddr, cutlass.Int32, loc, ip)]
+        + [_ir(x, cutlass.Int32, loc, ip) for x in (a, b, c, d)],
         "{ st.shared.v4.b32 [$1], {$2, $3, $4, $5}; mov.u32 $0, 0; }",
         "=r,r,r,r,r,r",
         loc,
@@ -569,14 +596,30 @@ def _sts_bf16(saddr, a, *, loc=None, ip=None):
 @dsl_user_op
 def _lds_i32(saddr, *, loc=None, ip=None):
     return cutlass.Int32(
-        _asm(_ty.i32(), [_ir(saddr, cutlass.Int32, loc, ip)], "ld.shared.b32 $0, [$1];", "=r,r", loc, ip, side=True)
+        _asm(
+            _ty.i32(),
+            [_ir(saddr, cutlass.Int32, loc, ip)],
+            "ld.shared.b32 $0, [$1];",
+            "=r,r",
+            loc,
+            ip,
+            side=True,
+        )
     )
 
 
 @dsl_user_op
 def _lds_f32(saddr, *, loc=None, ip=None):
     return cutlass.Float32(
-        _asm(_ty.f32(), [_ir(saddr, cutlass.Int32, loc, ip)], "ld.shared.f32 $0, [$1];", "=f,r", loc, ip, side=True)
+        _asm(
+            _ty.f32(),
+            [_ir(saddr, cutlass.Int32, loc, ip)],
+            "ld.shared.f32 $0, [$1];",
+            "=f,r",
+            loc,
+            ip,
+            side=True,
+        )
     )
 
 
@@ -728,14 +771,28 @@ def _bf2_hi(w, *, loc=None, ip=None):
 @dsl_user_op
 def _ex2(x, *, loc=None, ip=None):
     return cutlass.Float32(
-        _asm(_ty.f32(), [_ir(x, cutlass.Float32, loc, ip)], "ex2.approx.ftz.f32 $0, $1;", "=f,f", loc, ip)
+        _asm(
+            _ty.f32(),
+            [_ir(x, cutlass.Float32, loc, ip)],
+            "ex2.approx.ftz.f32 $0, $1;",
+            "=f,f",
+            loc,
+            ip,
+        )
     )
 
 
 @dsl_user_op
 def _lg2(x, *, loc=None, ip=None):
     return cutlass.Float32(
-        _asm(_ty.f32(), [_ir(x, cutlass.Float32, loc, ip)], "lg2.approx.ftz.f32 $0, $1;", "=f,f", loc, ip)
+        _asm(
+            _ty.f32(),
+            [_ir(x, cutlass.Float32, loc, ip)],
+            "lg2.approx.ftz.f32 $0, $1;",
+            "=f,f",
+            loc,
+            ip,
+        )
     )
 
 
@@ -789,7 +846,15 @@ def _mbar_init(saddr, count, *, loc=None, ip=None):
 
 @dsl_user_op
 def _fence_mbar_init(*, loc=None, ip=None):
-    _asm(_ty.i32(), [], "{ fence.mbarrier_init.release.cluster; mov.u32 $0, 0; }", "=r", loc, ip, side=True)
+    _asm(
+        _ty.i32(),
+        [],
+        "{ fence.mbarrier_init.release.cluster; mov.u32 $0, 0; }",
+        "=r",
+        loc,
+        ip,
+        side=True,
+    )
 
 
 @dsl_user_op
@@ -850,7 +915,9 @@ def _mbar_wait(mbar, phase, *, loc=None, ip=None):
 def _n_unary(text, side=False):
     @dsl_user_op
     def op(x, *, loc=None, ip=None):
-        return cutlass.Float32(_asm(_ty.f32(), [_ir(x, cutlass.Float32, loc, ip)], text, "=f,f", loc, ip, side=side))
+        return cutlass.Float32(
+            _asm(_ty.f32(), [_ir(x, cutlass.Float32, loc, ip)], text, "=f,f", loc, ip, side=side)
+        )
 
     return op
 
@@ -914,22 +981,48 @@ def _st_dsmem_f32(saddr, val, *, loc=None, ip=None):
 
 @dsl_user_op
 def _cluster_arrive_relaxed(*, loc=None, ip=None):
-    _asm(_ty.i32(), [], "{ barrier.cluster.arrive.relaxed.aligned; mov.u32 $0, 0; }", "=r", loc, ip, side=True)
+    _asm(
+        _ty.i32(),
+        [],
+        "{ barrier.cluster.arrive.relaxed.aligned; mov.u32 $0, 0; }",
+        "=r",
+        loc,
+        ip,
+        side=True,
+    )
 
 
 @dsl_user_op
 def _cluster_arrive_release(*, loc=None, ip=None):
-    _asm(_ty.i32(), [], "{ barrier.cluster.arrive.release.aligned; mov.u32 $0, 0; }", "=r", loc, ip, side=True)
+    _asm(
+        _ty.i32(),
+        [],
+        "{ barrier.cluster.arrive.release.aligned; mov.u32 $0, 0; }",
+        "=r",
+        loc,
+        ip,
+        side=True,
+    )
 
 
 @dsl_user_op
 def _cluster_wait(*, loc=None, ip=None):
-    _asm(_ty.i32(), [], "{ barrier.cluster.wait.aligned; mov.u32 $0, 0; }", "=r", loc, ip, side=True)
+    _asm(
+        _ty.i32(), [], "{ barrier.cluster.wait.aligned; mov.u32 $0, 0; }", "=r", loc, ip, side=True
+    )
 
 
 @dsl_user_op
 def _cluster_wait_acquire(*, loc=None, ip=None):
-    _asm(_ty.i32(), [], "{ barrier.cluster.wait.acquire.aligned; mov.u32 $0, 0; }", "=r", loc, ip, side=True)
+    _asm(
+        _ty.i32(),
+        [],
+        "{ barrier.cluster.wait.acquire.aligned; mov.u32 $0, 0; }",
+        "=r",
+        loc,
+        ip,
+        side=True,
+    )
 
 
 def _exp(x):
@@ -1029,7 +1122,12 @@ class _FusedConvReplayNorm:
         self.commit_cs = bool(commit_cs)
         self.prefetch_skh = bool(prefetch_skh)
         self.balance_warps = bool(
-            balance_warps and warps >= 4 and self.tpw == 1 and self.NT == 1 and self.pf == 1 and self.use_early
+            balance_warps
+            and warps >= 4
+            and self.tpw == 1
+            and self.NT == 1
+            and self.pf == 1
+            and self.use_early
         )
 
         # Q+K conv channel assignment: all NTHR threads cover 256 channels (128 Q + 128 K).
@@ -1378,7 +1476,9 @@ class _FusedConvReplayNorm:
             else:
                 _stg_u16(xsa, v[0])
 
-    def _conv_silu_to_smem(self, pw, tw, xs, s_base_row0, row_pitch_bytes: int, col_byte_off, cpth: int):
+    def _conv_silu_to_smem(
+        self, pw, tw, xs, s_base_row0, row_pitch_bytes: int, col_byte_off, cpth: int
+    ):
         T = self.T
         mask16 = cutlass.Int32(0xFFFF)
         out_r = [[] for _ in range(T)]
@@ -1408,7 +1508,9 @@ class _FusedConvReplayNorm:
         for t in range(T):
             dst = s_base_row0 + t * row_pitch_bytes + col_byte_off
             if cpth == 8:
-                ow = [out_r[t][2 * i] | (out_r[t][2 * i + 1] << cutlass.Int32(16)) for i in range(4)]
+                ow = [
+                    out_r[t][2 * i] | (out_r[t][2 * i + 1] << cutlass.Int32(16)) for i in range(4)
+                ]
                 _sts_v4(dst, ow[0], ow[1], ow[2], ow[3])
             elif cpth == 4:
                 ow0 = out_r[t][0] | (out_r[t][1] << cutlass.Int32(16))
@@ -1475,7 +1577,6 @@ class _FusedConvReplayNorm:
         RP: cutlass.Constexpr = self.RP
         H: cutlass.Constexpr = self.H
         HV: cutlass.Constexpr = self.HV
-        C: cutlass.Constexpr = self.C
         V_CTA: cutlass.Constexpr = self.v_cta
         V_CHUNKS: cutlass.Constexpr = self.v_chunks
         PU_ACT: cutlass.Constexpr = self.pu_act
@@ -1627,7 +1728,11 @@ class _FusedConvReplayNorm:
                             j = e // V_CHUNKS
                             qq = e % V_CHUNKS
                             src = u_h + cutlass.Int64(((j * HV + hv0) * V + v_start + qq * 8) * 2)
-                            _cp16z(s_u + hb * (16 * PU_ACT) + j * PU_ACT + qq * 16, src, cutlass.Int32(16))
+                            _cp16z(
+                                s_u + hb * (16 * PU_ACT) + j * PU_ACT + qq * 16,
+                                src,
+                                cutlass.Int32(16),
+                            )
                     for it in cutlass.range_constexpr(-(-256 // NTHR)):
                         e = tidx + it * NTHR
                         if e < 256:
@@ -1647,7 +1752,9 @@ class _FusedConvReplayNorm:
                         if const_expr(self.evict_first):
                             _bulk_g2s_hint(
                                 s_st + k_ * 4096,
-                                self._tile_addr(h_ptr, slot64, h_ss, h, sp, warp, self.pf + k_, 0, 0),
+                                self._tile_addr(
+                                    h_ptr, slot64, h_ss, h, sp, warp, self.pf + k_, 0, 0
+                                ),
                                 cutlass.Int32(4096),
                                 s_mb + k_ * 8,
                                 pol,
@@ -1655,7 +1762,9 @@ class _FusedConvReplayNorm:
                         else:
                             _bulk_g2s(
                                 s_st + k_ * 4096,
-                                self._tile_addr(h_ptr, slot64, h_ss, h, sp, warp, self.pf + k_, 0, 0),
+                                self._tile_addr(
+                                    h_ptr, slot64, h_ss, h, sp, warp, self.pf + k_, 0, 0
+                                ),
                                 cutlass.Int32(4096),
                                 s_mb + k_ * 8,
                             )
@@ -1689,15 +1798,23 @@ class _FusedConvReplayNorm:
                             if e < n_u:
                                 j = e // V_CHUNKS
                                 qq = e % V_CHUNKS
-                                src = u_h + cutlass.Int64(((j * HV + hv0) * V + v_start + qq * 8) * 2)
-                                _cp16z(s_u + hb * (16 * PU_ACT) + j * PU_ACT + qq * 16, src, cutlass.Int32(16))
+                                src = u_h + cutlass.Int64(
+                                    ((j * HV + hv0) * V + v_start + qq * 8) * 2
+                                )
+                                _cp16z(
+                                    s_u + hb * (16 * PU_ACT) + j * PU_ACT + qq * 16,
+                                    src,
+                                    cutlass.Int32(16),
+                                )
                         for it in cutlass.range_constexpr(-(-256 // NTHR)):
                             e = tidx + it * NTHR
                             if e < 256:
                                 j = e // 16
                                 qq = e % 16
                                 src = k_h + cutlass.Int64(((j * H + h) * K + qq * 8) * 2)
-                                _cp16z(s_kh + hb * (16 * PK) + j * PK + qq * 16, src, cutlass.Int32(16))
+                                _cp16z(
+                                    s_kh + hb * (16 * PK) + j * PK + qq * 16, src, cutlass.Int32(16)
+                                )
                         if tidx < 4:
                             src = g_h + cutlass.Int64((hv0 * HIST + tidx * 4) * 4)
                             _cp16z(s_gh + hb * 64 + tidx * 16, src, cutlass.Int32(16))
@@ -1783,7 +1900,9 @@ class _FusedConvReplayNorm:
             if const_expr(self.defer_non_qk):
                 # Ultra-lean Barrier A critical path: ONLY raw Q/K load -> 4 SiLUs -> s_qk -> sync!
                 qk_xs = self._load_x_toks(x_ptr, n64, x_stride, qk_ch0, CPTH_QK)
-                self._conv_silu_to_smem(qk_pw, qk_tw, qk_xs, qk_s_base, PK_QK, qk_local_c * 2, CPTH_QK)
+                self._conv_silu_to_smem(
+                    qk_pw, qk_tw, qk_xs, qk_s_base, PK_QK, qk_local_c * 2, CPTH_QK
+                )
                 if const_expr(W > 1):
                     cute.arch.sync_threads()
                 else:
@@ -1816,13 +1935,29 @@ class _FusedConvReplayNorm:
                 graws, braws = [], []
                 for t in cutlass.range_constexpr(T):
                     if const_expr(self.g_f32):
-                        graws.append(_ldg_f32p(g_ptr + (n64 * T + t) * g_st * 4 + cutlass.Int64(hv0) * 4, gpred_i))
+                        graws.append(
+                            _ldg_f32p(
+                                g_ptr + (n64 * T + t) * g_st * 4 + cutlass.Int64(hv0) * 4, gpred_i
+                            )
+                        )
                     else:
-                        graws.append(_ldg_b16p(g_ptr + (n64 * T + t) * g_st * 2 + cutlass.Int64(hv0) * 2, gpred_i))
+                        graws.append(
+                            _ldg_b16p(
+                                g_ptr + (n64 * T + t) * g_st * 2 + cutlass.Int64(hv0) * 2, gpred_i
+                            )
+                        )
                     if const_expr(self.b_f32):
-                        braws.append(_ldg_f32p(b_ptr + (n64 * T + t) * b_st * 4 + cutlass.Int64(hv0) * 4, gpred_i))
+                        braws.append(
+                            _ldg_f32p(
+                                b_ptr + (n64 * T + t) * b_st * 4 + cutlass.Int64(hv0) * 4, gpred_i
+                            )
+                        )
                     else:
-                        braws.append(_ldg_b16p(b_ptr + (n64 * T + t) * b_st * 2 + cutlass.Int64(hv0) * 2, gpred_i))
+                        braws.append(
+                            _ldg_b16p(
+                                b_ptr + (n64 * T + t) * b_st * 2 + cutlass.Int64(hv0) * 2, gpred_i
+                            )
+                        )
 
                 if sp == 0:
                     self._store_xsave_toks(xs_ptr, xrow64, qk_ch0, qk_xs, CPTH_QK)
@@ -1831,7 +1966,11 @@ class _FusedConvReplayNorm:
                     _vxs = self._load_x_toks(x_ptr, n64, x_stride, v_ch_safe, CPTH_V)
                     self._store_xsave_toks(xs_ptr, xrow64, v_ch_safe, _vxs, CPTH_V)
                     if const_expr(not self.v_in_step4):
-                        _vtw_l = [v_tw0, v_tw1] if const_expr(CPTH_V == 1) else [v_tw0, v_tw1, v_tw2, v_tw3]
+                        _vtw_l = (
+                            [v_tw0, v_tw1]
+                            if const_expr(CPTH_V == 1)
+                            else [v_tw0, v_tw1, v_tw2, v_tw3]
+                        )
                         self._conv_silu_to_smem(
                             [v_pw0, v_pw1, v_pw2],
                             _vtw_l,
@@ -1891,13 +2030,29 @@ class _FusedConvReplayNorm:
                 graws, braws = [], []
                 for t in cutlass.range_constexpr(T):
                     if const_expr(self.g_f32):
-                        graws.append(_ldg_f32p(g_ptr + (n64 * T + t) * g_st * 4 + cutlass.Int64(hv0) * 4, gpred_i))
+                        graws.append(
+                            _ldg_f32p(
+                                g_ptr + (n64 * T + t) * g_st * 4 + cutlass.Int64(hv0) * 4, gpred_i
+                            )
+                        )
                     else:
-                        graws.append(_ldg_b16p(g_ptr + (n64 * T + t) * g_st * 2 + cutlass.Int64(hv0) * 2, gpred_i))
+                        graws.append(
+                            _ldg_b16p(
+                                g_ptr + (n64 * T + t) * g_st * 2 + cutlass.Int64(hv0) * 2, gpred_i
+                            )
+                        )
                     if const_expr(self.b_f32):
-                        braws.append(_ldg_f32p(b_ptr + (n64 * T + t) * b_st * 4 + cutlass.Int64(hv0) * 4, gpred_i))
+                        braws.append(
+                            _ldg_f32p(
+                                b_ptr + (n64 * T + t) * b_st * 4 + cutlass.Int64(hv0) * 4, gpred_i
+                            )
+                        )
                     else:
-                        braws.append(_ldg_b16p(b_ptr + (n64 * T + t) * b_st * 2 + cutlass.Int64(hv0) * 2, gpred_i))
+                        braws.append(
+                            _ldg_b16p(
+                                b_ptr + (n64 * T + t) * b_st * 2 + cutlass.Int64(hv0) * 2, gpred_i
+                            )
+                        )
 
                 qk_xs = self._load_x_toks(x_ptr, n64, x_stride, qk_ch0, CPTH_QK)
 
@@ -1905,7 +2060,11 @@ class _FusedConvReplayNorm:
                     _vxs = self._load_x_toks(x_ptr, n64, x_stride, v_ch_safe, CPTH_V)
                     self._store_xsave_toks(xs_ptr, xrow64, v_ch_safe, _vxs, CPTH_V)
                     if const_expr(not self.v_in_step4):
-                        _vtw_l = [v_tw0, v_tw1] if const_expr(CPTH_V == 1) else [v_tw0, v_tw1, v_tw2, v_tw3]
+                        _vtw_l = (
+                            [v_tw0, v_tw1]
+                            if const_expr(CPTH_V == 1)
+                            else [v_tw0, v_tw1, v_tw2, v_tw3]
+                        )
                         self._conv_silu_to_smem(
                             [v_pw0, v_pw1, v_pw2],
                             _vtw_l,
@@ -1931,7 +2090,9 @@ class _FusedConvReplayNorm:
                 if sp == 0:
                     self._store_xsave_toks(xs_ptr, xrow64, qk_ch0, qk_xs, CPTH_QK)
 
-                self._conv_silu_to_smem(qk_pw, qk_tw, qk_xs, qk_s_base, PK_QK, qk_local_c * 2, CPTH_QK)
+                self._conv_silu_to_smem(
+                    qk_pw, qk_tw, qk_xs, qk_s_base, PK_QK, qk_local_c * 2, CPTH_QK
+                )
 
                 if const_expr(W > 1):
                     cute.arch.sync_threads()
@@ -2015,7 +2176,9 @@ class _FusedConvReplayNorm:
                     if const_expr(i < self.pf or NSM == 0):
                         early.append(self._tile_dots(tiles[i], bq, zf))
                     else:
-                        early.append(self._tile_dots(self._smem_tile(s_st, s_mb, i, g, c, zi), bq, zf))
+                        early.append(
+                            self._tile_dots(self._smem_tile(s_st, s_mb, i, g, c, zi), bq, zf)
+                        )
 
             # Barrier B: wait for history (Groups 1 & 2) while letting z (Group 3) keep streaming!
             if const_expr(self.split_cp_wait):
@@ -2053,15 +2216,21 @@ class _FusedConvReplayNorm:
                         for s in cutlass.range_constexpr(2):
                             a = (rg[2 * s], rh[2 * s], rg[2 * s + 1], rh[2 * s + 1])
                             for nt in cutlass.range_constexpr(NT):
-                                dh[nt] = _mma(a, (bq[nt][4 * jj + 2 * s], bq[nt][4 * jj + 2 * s + 1]), dh[nt])
+                                dh[nt] = _mma(
+                                    a, (bq[nt][4 * jj + 2 * s], bq[nt][4 * jj + 2 * s + 1]), dh[nt]
+                                )
                     for nt in cutlass.range_constexpr(NT):
                         for e in cutlass.range_constexpr(2):
                             col = nt * 8 + 2 * c + e
                             tt = (2 * c + e) % 4 if const_expr(TP == 4) else (2 * c + e)
                             tv = tt < T
-                            vg = cutlass.Float32(cutlass.select_((g < p) & tv, dh[nt][e] * eg_cf[nt][e], zf))
+                            vg = cutlass.Float32(
+                                cutlass.select_((g < p) & tv, dh[nt][e] * eg_cf[nt][e], zf)
+                            )
                             vh = cutlass.Float32(
-                                cutlass.select_(((g + 8) < p) & tv, dh[nt][2 + e] * eh_cf[nt][e], zf)
+                                cutlass.select_(
+                                    ((g + 8) < p) & tv, dh[nt][2 + e] * eh_cf[nt][e], zf
+                                )
                             )
                             _sts_bf16(s_cf + (col * 16 + g) * 2, vg)
                             _sts_bf16(s_cf + (col * 16 + g + 8) * 2, vh)
@@ -2072,7 +2241,9 @@ class _FusedConvReplayNorm:
                         for s in cutlass.range_constexpr(2):
                             a = (rg[2 * s], rh[2 * s], rg[2 * s + 1], rh[2 * s + 1])
                             for nt in cutlass.range_constexpr(NT):
-                                dh[nt] = _mma(a, (bq[nt][4 * jj + 2 * s], bq[nt][4 * jj + 2 * s + 1]), dh[nt])
+                                dh[nt] = _mma(
+                                    a, (bq[nt][4 * jj + 2 * s], bq[nt][4 * jj + 2 * s + 1]), dh[nt]
+                                )
                     gh_g = _lds_f32(s_gh + g * 4)
                     gh_h = _lds_f32(s_gh + (g + 8) * 4)
                     for nt in cutlass.range_constexpr(NT):
@@ -2081,9 +2252,13 @@ class _FusedConvReplayNorm:
                             tt = (2 * c + e) % 4 if const_expr(TP == 4) else (2 * c + e)
                             tv = tt < T
                             gtt = _lds_f32(s_g + tt * 4)
-                            vg = cutlass.Float32(cutlass.select_((g < p) & tv, dh[nt][e] * _exp(gtt - gh_g), zf))
+                            vg = cutlass.Float32(
+                                cutlass.select_((g < p) & tv, dh[nt][e] * _exp(gtt - gh_g), zf)
+                            )
                             vh = cutlass.Float32(
-                                cutlass.select_(((g + 8) < p) & tv, dh[nt][2 + e] * _exp(gtt - gh_h), zf)
+                                cutlass.select_(
+                                    ((g + 8) < p) & tv, dh[nt][2 + e] * _exp(gtt - gh_h), zf
+                                )
                             )
                             _sts_bf16(s_cf + (col * 16 + g) * 2, vg)
                             _sts_bf16(s_cf + (col * 16 + g + 8) * 2, vh)
@@ -2104,7 +2279,9 @@ class _FusedConvReplayNorm:
                         _vxs_l.extend([(v_x4,), (v_x5,)])
                     if const_expr(T >= 8):
                         _vxs_l.extend([(v_x6,), (v_x7,)])
-                    _vtw_l = [v_tw0, v_tw1] if const_expr(CPTH_V == 1) else [v_tw0, v_tw1, v_tw2, v_tw3]
+                    _vtw_l = (
+                        [v_tw0, v_tw1] if const_expr(CPTH_V == 1) else [v_tw0, v_tw1, v_tw2, v_tw3]
+                    )
                     self._conv_silu_to_smem(
                         [v_pw0, v_pw1, v_pw2],
                         _vtw_l,
@@ -2154,7 +2331,10 @@ class _FusedConvReplayNorm:
                             if p > 0:
                                 gsv = _lds_f32(s_gh + (p - 1) * 4)
                             ghj = _lds_f32(s_gh + j * 4)
-                            _sts_f32(s_dec + j * 4, cutlass.Float32(cutlass.select_(j < p, _exp(gsv - ghj), zf)))
+                            _sts_f32(
+                                s_dec + j * 4,
+                                cutlass.Float32(cutlass.select_(j < p, _exp(gsv - ghj), zf)),
+                            )
             else:
                 for it in cutlass.range_constexpr(-(-n_ts // NTHR)):
                     e = tidx + it * NTHR
@@ -2179,7 +2359,10 @@ class _FusedConvReplayNorm:
                         if p > 0:
                             gsv = _lds_f32(s_gh + (p - 1) * 4)
                         ghj = _lds_f32(s_gh + j * 4)
-                        _sts_f32(s_dec + j * 4, cutlass.Float32(cutlass.select_(j < p, _exp(gsv - ghj), zf)))
+                        _sts_f32(
+                            s_dec + j * 4,
+                            cutlass.Float32(cutlass.select_(j < p, _exp(gsv - ghj), zf)),
+                        )
 
             # Barrier C: s_cf, s_v, s_a, s_cq, s_dec, s_kp all visible
             if const_expr(W > 1):
@@ -2230,9 +2413,15 @@ class _FusedConvReplayNorm:
                     t0 = (2 * c) % 4 if const_expr(TP == 4) else (2 * c)
                     eg0 = _lds_f32(s_eg + t0 * 4)
                     eg1 = _lds_f32(s_eg + (t0 + 1) * 4)
-                    _sts2_f32(s_x + g * RP + col0 * 4, eg0 * acc[nt][0] + hacc[nt][0], eg1 * acc[nt][1] + hacc[nt][1])
                     _sts2_f32(
-                        s_x + (g + 8) * RP + col0 * 4, eg0 * acc[nt][2] + hacc[nt][2], eg1 * acc[nt][3] + hacc[nt][3]
+                        s_x + g * RP + col0 * 4,
+                        eg0 * acc[nt][0] + hacc[nt][0],
+                        eg1 * acc[nt][1] + hacc[nt][1],
+                    )
+                    _sts2_f32(
+                        s_x + (g + 8) * RP + col0 * 4,
+                        eg0 * acc[nt][2] + hacc[nt][2],
+                        eg1 * acc[nt][3] + hacc[nt][3],
                     )
                 cute.arch.sync_warp()
 
@@ -2260,7 +2449,9 @@ class _FusedConvReplayNorm:
 
                 if hf != 0:
                     for t in cutlass.range_constexpr(T):
-                        _stg_bf16(u_wr + cutlass.Int64((((woff + t) * HV + hv0) * V + v0 + r) * 2), us[t])
+                        _stg_bf16(
+                            u_wr + cutlass.Int64((((woff + t) * HV + hv0) * V + v0 + r) * 2), us[t]
+                        )
 
                 if const_expr(CLUSTER == 1):
                     gidx = (mt % 8) * 4 + (r // 4)
@@ -2306,7 +2497,9 @@ class _FusedConvReplayNorm:
                         else:
                             curc = cur
                         taddr = self._tile_addr(h_ptr, slot64, h_ss, h, sp, warp, i, g, c)
-                        kp_row = s_kp + ((lane % 8) + 8 * ((lane // 8) % 2)) * PU + 16 * (lane // 16)
+                        kp_row = (
+                            s_kp + ((lane % 8) + 8 * ((lane // 8) % 2)) * PU + 16 * (lane // 16)
+                        )
                         for jj in cutlass.range_constexpr(4):
                             bb0 = _ldsm4t(kp_row + (4 * jj) * 16)
                             bb1 = _ldsm4t(kp_row + (4 * jj + 2) * 16)
@@ -2320,8 +2513,16 @@ class _FusedConvReplayNorm:
                                     dcm = _mma(a_lo, bf, dcm)
                                 wg = curc[8 * jj + s4]
                                 wh = curc[8 * jj + 4 + s4]
-                                ng.append(_bf2_pack(egs * _bf2_lo(wg) + dcm[0], egs * _bf2_hi(wg) + dcm[1]))
-                                nh8.append(_bf2_pack(egs * _bf2_lo(wh) + dcm[2], egs * _bf2_hi(wh) + dcm[3]))
+                                ng.append(
+                                    _bf2_pack(
+                                        egs * _bf2_lo(wg) + dcm[0], egs * _bf2_hi(wg) + dcm[1]
+                                    )
+                                )
+                                nh8.append(
+                                    _bf2_pack(
+                                        egs * _bf2_lo(wh) + dcm[2], egs * _bf2_hi(wh) + dcm[3]
+                                    )
+                                )
                             if const_expr(self.commit_cs):
                                 _stg4_cs(taddr + jj * 64, ng[0], ng[1], ng[2], ng[3])
                                 _stg4_cs(taddr + (2048 + jj * 64), nh8[0], nh8[1], nh8[2], nh8[3])
@@ -2369,7 +2570,9 @@ class _FusedConvReplayNorm:
                         cutlass.Float32(cutlass.select_(hf == 0, nxb[i2][tt], nxb[i2][tt + T // 2]))
                     )
                     krs.append(rstd_half[tt])
-                    kad.append(y_ptr + (((n64 * T + cutlass.Int64(td)) * HV + hv0) * V + v02 + r) * 2)
+                    kad.append(
+                        y_ptr + (((n64 * T + cutlass.Int64(td)) * HV + hv0) * V + v02 + r) * 2
+                    )
                     kz.append(_lds_bf16(s_nz + (td * V_CTA + (v02 - v_start) + r) * 2))
                     kw.append(gw2)
             ky = [_np_mul(x_, r_) for x_, r_ in zip(kx, krs)]
@@ -2563,25 +2766,48 @@ def gdn_conv_replay_norm_fused(
     assert (H, HV) in GEOMETRIES and history_size == HIST
     assert 2 <= T <= 8 and T % 2 == 0
     assert x.dtype == torch.bfloat16 and x.shape == (N * T, C) and x.stride(1) == 1
-    assert conv_weight.dtype == torch.bfloat16 and tuple(conv_weight.shape) == (C, 4) and conv_weight.is_contiguous()
+    assert (
+        conv_weight.dtype == torch.bfloat16
+        and tuple(conv_weight.shape) == (C, 4)
+        and conv_weight.is_contiguous()
+    )
     assert conv_state.dtype == torch.bfloat16 and tuple(conv_state.shape[1:]) == (C, 3)
     assert conv_state.stride()[1:] == (3, 1)
-    assert xsave.dtype == torch.bfloat16 and xsave.is_contiguous() and tuple(xsave.shape[1:]) == (T, C)
+    assert (
+        xsave.dtype == torch.bfloat16 and xsave.is_contiguous() and tuple(xsave.shape[1:]) == (T, C)
+    )
     assert z.dtype == torch.bfloat16 and tuple(z.shape) == (N * T, HV, V)
     assert z.stride(2) == 1 and z.stride(1) == V
-    assert z.data_ptr() % 16 == 0 and (z.stride(0) * 2) % 16 == 0 and norm_weight.data_ptr() % 16 == 0
-    assert norm_weight.dtype == torch.bfloat16 and norm_weight.numel() == V and norm_weight.is_contiguous()
+    assert (
+        z.data_ptr() % 16 == 0 and (z.stride(0) * 2) % 16 == 0 and norm_weight.data_ptr() % 16 == 0
+    )
+    assert (
+        norm_weight.dtype == torch.bfloat16
+        and norm_weight.numel() == V
+        and norm_weight.is_contiguous()
+    )
     assert ssm_states.dtype == torch.bfloat16 and ssm_states.stride()[1:] == (V * K, K, 1)
-    assert old_u.dtype == torch.bfloat16 and old_k.dtype == torch.bfloat16 and old_G.dtype == torch.float32
+    assert (
+        old_u.dtype == torch.bfloat16
+        and old_k.dtype == torch.bfloat16
+        and old_G.dtype == torch.float32
+    )
     assert g.stride(2) == 1 and beta.stride(2) == 1
     assert g.stride(0) == T * g.stride(1) and beta.stride(0) == T * beta.stride(1)
-    assert g.dtype in (torch.bfloat16, torch.float32) and beta.dtype in (torch.bfloat16, torch.float32)
+    assert g.dtype in (torch.bfloat16, torch.float32) and beta.dtype in (
+        torch.bfloat16,
+        torch.float32,
+    )
     assert prev_num_accepted_tokens.dim() == 1 and prev_num_accepted_tokens.dtype == torch.int32
     assert cache_buf_idx.dim() == 1 and cache_buf_idx.dtype == torch.int32
 
     if output is None:
         output = torch.empty((N, T, HV, V), dtype=torch.bfloat16, device=x.device)
-    assert output.is_contiguous() and output.dtype == torch.bfloat16 and tuple(output.shape) == (N, T, HV, V)
+    assert (
+        output.is_contiguous()
+        and output.dtype == torch.bfloat16
+        and tuple(output.shape) == (N, T, HV, V)
+    )
     if N == 0:
         return output
 
@@ -2601,7 +2827,11 @@ def gdn_conv_replay_norm_fused(
     assert sidx.is_contiguous() and xr.is_contiguous()
     rsep = replay_indices is not None and replay_indices.data_ptr() != sidx.data_ptr()
     if rsep:
-        ridx = replay_indices if replay_indices.dtype == torch.int32 else replay_indices.to(torch.int32)
+        ridx = (
+            replay_indices
+            if replay_indices.dtype == torch.int32
+            else replay_indices.to(torch.int32)
+        )
         assert ridx.is_contiguous()
         ridx_ptr = ridx.data_ptr()
     else:

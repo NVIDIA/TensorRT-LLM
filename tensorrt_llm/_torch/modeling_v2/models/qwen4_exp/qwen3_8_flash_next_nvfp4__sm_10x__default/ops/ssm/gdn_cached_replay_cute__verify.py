@@ -832,7 +832,9 @@ def _cluster_arrive_release(*, loc=None, ip=None):
 
 @dsl_user_op
 def _cluster_wait(*, loc=None, ip=None):
-    _asm(_ty.i32(), [], "{ barrier.cluster.wait.aligned; mov.u32 $0, 0; }", "=r", loc, ip, side=True)
+    _asm(
+        _ty.i32(), [], "{ barrier.cluster.wait.aligned; mov.u32 $0, 0; }", "=r", loc, ip, side=True
+    )
 
 
 @dsl_user_op
@@ -911,9 +913,7 @@ class _Replay:
         # whole v heads in one CTA; tpc 1/2/4 split a v head across a cluster of 8/4/2 CTAs and
         # exchange 4-element sum-of-squares partials over DSMEM in the Triton norm's exact order.
         self.norm = bool(norm)
-        assert not norm or (tpc in (1, 2, 4, 8, 24) and T % 2 == 0), (
-            f"norm mode: tpc {tpc}, T {T}"
-        )
+        assert not norm or (tpc in (1, 2, 4, 8, 24) and T % 2 == 0), f"norm mode: tpc {tpc}, T {T}"
         assert (h, hv) in GEOMETRIES, (h, hv)
         self.H, self.HV = h, hv
         assert tpc in (24, 12, 8, 4, 2, 1) and tpc % warps == 0
@@ -1425,9 +1425,7 @@ class _Replay:
                         )
                         * 2
                     )
-                    _cp16z(
-                        s_v + (hl0 * T + tv0) * (V_CTA * 2) + qv0 * 16, sv0, cutlass.Int32(16)
-                    )
+                    _cp16z(s_v + (hl0 * T + tv0) * (V_CTA * 2) + qv0 * 16, sv0, cutlass.Int32(16))
             if const_expr(self.norm):
                 # the gate input z of the CTA's rows and the norm weight, by
                 # cp.async with the v rows (after the grid-dependency wait: z is the input

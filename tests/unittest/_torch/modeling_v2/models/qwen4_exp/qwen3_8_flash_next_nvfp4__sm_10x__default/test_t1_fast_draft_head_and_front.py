@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Track T1 unit, parity, edge-case, and CUDA-graph tests:
-  1A. `bf16_lm_head_argmax_pdl` (local shard argmax & single-launch TPKeyExchange protocol)
-  1C. `low_m_bf16_mm` GB300-tuned TEP8 / MTP fc_h table updates (preserving stock pins)
+1A. `bf16_lm_head_argmax_pdl` (local shard argmax & single-launch TPKeyExchange protocol)
+1C. `low_m_bf16_mm` GB300-tuned TEP8 / MTP fc_h table updates (preserving stock pins)
 """
 
 from __future__ import annotations
@@ -26,9 +26,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_lm_head_argm
     bf16_lm_head_argmax_pdl_op,
     make_scratch,
 )
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.low_m_bf16_mm import (
-    low_m_bf16_mm,
-)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.low_m_bf16_mm import low_m_bf16_mm
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.low_m_bf16_mm import (
     plan as low_m_plan,
 )
@@ -228,9 +226,7 @@ def test_t1a_exchange_protocol_single_and_simulated_multirank():
     vocab_offset = 62080
     lha_scratch = torch.zeros(SCRATCH_WORDS, dtype=torch.int64, device=dev)
     lha_out = torch.empty(m, dtype=torch.int32, device=dev)
-    torch.ops.trtllm.lm_head_argmax(
-        x, w, vocab_offset, True, lha_scratch, None, [], 0, 0, lha_out
-    )
+    torch.ops.trtllm.lm_head_argmax(x, w, vocab_offset, True, lha_scratch, None, [], 0, 0, lha_out)
     got_single = bf16_lm_head_argmax_exchange_pdl(
         x, w, vocab_offset=vocab_offset, round_logits=True, pdl=True, nranks=1
     )
@@ -262,14 +258,24 @@ def test_t1a_exchange_protocol_single_and_simulated_multirank():
         #   row 3: rank 3 has exact tie with my_rank's local max at higher global id -> my_rank wins
         remote_cases = {
             0: [(100.0, 42), (-100.0, 1), (-100.0, 2), (-100.0, 3)],
-            1: [(-100.0, n + 0), (float(local_vals[1].item()), n + 7), (-100.0, n + 2), (-100.0, n + 3)],
-            3: [(-100.0, 3 * n + 0), (-100.0, 3 * n + 1), (-100.0, 3 * n + 2), (float(local_vals[3].item()), 3 * n + 9)],
+            1: [
+                (-100.0, n + 0),
+                (float(local_vals[1].item()), n + 7),
+                (-100.0, n + 2),
+                (-100.0, n + 3),
+            ],
+            3: [
+                (-100.0, 3 * n + 0),
+                (-100.0, 3 * n + 1),
+                (-100.0, 3 * n + 2),
+                (float(local_vals[3].item()), 3 * n + 9),
+            ],
         }
         for rr, entries in remote_cases.items():
             for row_i, (val, gid) in enumerate(entries):
                 lo_u32, hi_u32 = _encode_signed_tp_key(val, gid)
-                pkt_lo = (tag | lo_u32)
-                pkt_hi = (tag | hi_u32)
+                pkt_lo = tag | lo_u32
+                pkt_hi = tag | hi_u32
                 # Store as signed int64 bit pattern
                 pkt_lo_i64 = pkt_lo - (1 << 64) if pkt_lo >= (1 << 63) else pkt_lo
                 pkt_hi_i64 = pkt_hi - (1 << 64) if pkt_hi >= (1 << 63) else pkt_hi
@@ -305,7 +311,9 @@ def test_t1a_exchange_protocol_single_and_simulated_multirank():
 @_GPU
 def test_t1a_cuda_graph_pdl_chain():
     """Capture and replay bf16_gemv_pdl -> bf16_lm_head_argmax_pdl in a CUDA graph over fresh inputs."""
-    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl import bf16_gemv_pdl
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.bf16_gemv_pdl import (
+        bf16_gemv_pdl,
+    )
 
     dev = torch.device("cuda")
     m, k, n = 2, 2560, 31040
@@ -337,7 +345,9 @@ def test_t1a_cuda_graph_pdl_chain():
         torch.cuda.synchronize()
         ref_h = bf16_gemv_pdl(s_in, w_prev.t(), pdl=False)
         ref_v, ref_i = bf16_lm_head_argmax_pdl_op.reference(ref_h, w_head, True, False)
-        assert torch.equal(out_i, ref_i), f"trial {trial}: got={out_i.tolist()} ref={ref_i.tolist()}"
+        assert torch.equal(out_i, ref_i), (
+            f"trial {trial}: got={out_i.tolist()} ref={ref_i.tolist()}"
+        )
         assert not bool(scratch[1].any())
 
 
@@ -347,9 +357,7 @@ def test_t1a_cuda_graph_pdl_chain():
 
 
 @_GPU
-@pytest.mark.parametrize(
-    "n, k", [(2064, 2560), (2816, 2560), (2560, 768), (2560, 2560)]
-)
+@pytest.mark.parametrize("n, k", [(2064, 2560), (2816, 2560), (2560, 768), (2560, 2560)])
 @pytest.mark.parametrize("m", [4, 8, 12, 16, 32])
 def test_t1c_low_m_bf16_mm_updated_table_parity(n: int, k: int, m: int):
     """Every updated TEP8 and MTP fc_h entry in low_m_bf16_mm matches FP32 ref."""

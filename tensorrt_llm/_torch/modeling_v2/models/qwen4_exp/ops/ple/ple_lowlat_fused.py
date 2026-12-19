@@ -66,7 +66,6 @@ except ImportError:
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_gate_conv_inject_norm import (
-    CKPT_CLAMP_MIN,
     CKPT_DILATION,
     CKPT_HC_COUNT,
     CKPT_HIDDEN,
@@ -189,7 +188,9 @@ def _gdc_wait(*, loc=None, ip=None) -> None:
 def _gdc_wait_token(*, loc=None, ip=None) -> Int32:
     """``griddepcontrol.wait`` returning an opaque zero token to anchor batchable post-wait loads."""
     return Int32(
-        _asm(T.i32(), [], "griddepcontrol.wait; mov.u32 $0, 0;", "=r,~{memory}", True, loc=loc, ip=ip)
+        _asm(
+            T.i32(), [], "griddepcontrol.wait; mov.u32 $0, 0;", "=r,~{memory}", True, loc=loc, ip=ip
+        )
     )
 
 
@@ -352,7 +353,15 @@ def _ld_v2_nc_pinned(addr: Int64, *, loc=None, ip=None):
 @dsl_user_op
 def _ld_b32_nc_pinned(addr: Int64, *, loc=None, ip=None) -> Int32:
     return Int32(
-        _asm(T.i32(), [_i64(addr, loc, ip)], "ld.global.nc.b32 $0, [$1];", "=r,l", True, loc=loc, ip=ip)
+        _asm(
+            T.i32(),
+            [_i64(addr, loc, ip)],
+            "ld.global.nc.b32 $0, [$1];",
+            "=r,l",
+            True,
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
@@ -378,8 +387,7 @@ def _ld_v2_ca_tok(addr: Int64, tok: Int32, *, loc=None, ip=None):
     out = _asm(
         _struct_i32(2),
         [_i64(addr, loc, ip), _i32(tok, loc, ip)],
-        "{ .reg .u64 p; cvt.u64.u32 p, $3; add.u64 p, $2, p; "
-        "ld.global.ca.v2.b32 {$0, $1}, [p]; }",
+        "{ .reg .u64 p; cvt.u64.u32 p, $3; add.u64 p, $2, p; ld.global.ca.v2.b32 {$0, $1}, [p]; }",
         "=r,=r,l,r",
         False,
         loc=loc,
@@ -614,7 +622,13 @@ def _st_global_v4_b32(
 ) -> None:
     _asm(
         None,
-        [_i64(addr, loc, ip), _i32(a, loc, ip), _i32(b, loc, ip), _i32(c, loc, ip), _i32(d, loc, ip)],
+        [
+            _i64(addr, loc, ip),
+            _i32(a, loc, ip),
+            _i32(b, loc, ip),
+            _i32(c, loc, ip),
+            _i32(d, loc, ip),
+        ],
         "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
         "l,r,r,r,r,~{memory}",
         True,
@@ -746,7 +760,15 @@ def _bf16_u16_to_f32(u: Int32, *, loc=None, ip=None) -> Float32:
 def _rsqrt_fast_f32(x: Float32, *, loc=None, ip=None) -> Float32:
     """SM103 SFU ``rsqrt.approx.ftz.f32`` (~23-bit mantissa accuracy, 100,000x finer than BF16)."""
     return Float32(
-        _asm(T.f32(), [_f32(x, loc, ip)], "rsqrt.approx.ftz.f32 $0, $1;", "=f,f", False, loc=loc, ip=ip)
+        _asm(
+            T.f32(),
+            [_f32(x, loc, ip)],
+            "rsqrt.approx.ftz.f32 $0, $1;",
+            "=f,f",
+            False,
+            loc=loc,
+            ip=ip,
+        )
     )
 
 
@@ -917,8 +939,15 @@ class _PleKvProjV8PdlKernel:
         max_ctas = (tot_wtiles + Int32(self.warps - 1)) // Int32(self.warps)
         gx = cutlass.min(Int32(self.grid_ctas), max_ctas)
         self.kernel(
-            x_ptr, w_key_ptr, w_val_ptr, out_key_ptr, out_val_ptr,
-            n_key, n_val, key_wtiles, tot_wtiles,
+            x_ptr,
+            w_key_ptr,
+            w_val_ptr,
+            out_key_ptr,
+            out_val_ptr,
+            n_key,
+            n_val,
+            key_wtiles,
+            tot_wtiles,
         ).launch(
             grid=[gx, 1, 1],
             block=[self.threads, 1, 1],
@@ -1012,9 +1041,7 @@ class _PleKvProjV8PdlKernel:
         q_bytes = Int64(q * Int32(32))
 
         smem = _SmemAllocator()
-        s_out = smem.allocate_tensor(
-            Int32, cute.make_layout((W * MT * 64,)), byte_alignment=128
-        )
+        s_out = smem.allocate_tensor(Int32, cute.make_layout((W * MT * 64,)), byte_alignment=128)
         out_smem_lo = _smem_addr(s_out.iterator) + warp * Int32(MT * 256)
         out_smem_hi = out_smem_lo + Int32(256)
 
@@ -1034,9 +1061,7 @@ class _PleKvProjV8PdlKernel:
         n_lim0 = cutlass.select_(is_key0, n_key, n_val)
         row0_0 = cutlass.select_(is_key0, wt_safe0, wt_safe0 - key_wtiles) * Int32(16)
         wl0, wl1, wl2, wl3, wl4, wl5, wl6, wl7 = _ld_v8_evict_pinned(
-            w_base0
-            + Int64(cutlass.min(row0_0 + r, n_lim0 - Int32(1))) * Int64(ROW_BYTES)
-            + q_bytes
+            w_base0 + Int64(cutlass.min(row0_0 + r, n_lim0 - Int32(1))) * Int64(ROW_BYTES) + q_bytes
         )
         wh0, wh1, wh2, wh3, wh4, wh5, wh6, wh7 = _ld_v8_evict_pinned(
             w_base0
@@ -1060,9 +1085,7 @@ class _PleKvProjV8PdlKernel:
             n_lim = cutlass.select_(is_key, n_key, n_val)
             row0 = cutlass.select_(is_key, wt, wt - key_wtiles) * Int32(16)
             p_lo = (
-                w_base
-                + Int64(cutlass.min(row0 + r, n_lim - Int32(1))) * Int64(ROW_BYTES)
-                + q_bytes
+                w_base + Int64(cutlass.min(row0 + r, n_lim - Int32(1))) * Int64(ROW_BYTES) + q_bytes
             )
             p_hi = (
                 w_base
@@ -1137,13 +1160,35 @@ class _PleKvProjV8PdlKernel:
                 )
 
             self._store_warp_tile(
-                lane, r, q, out_smem_lo, out_base, n_lim, row0, Int32(0), Int32(m_lo_cnt),
-                c0, c1, c2, c3,
+                lane,
+                r,
+                q,
+                out_smem_lo,
+                out_base,
+                n_lim,
+                row0,
+                Int32(0),
+                Int32(m_lo_cnt),
+                c0,
+                c1,
+                c2,
+                c3,
             )
             if const_expr(MT == 2):
                 self._store_warp_tile(
-                    lane, r, q, out_smem_hi, out_base, n_lim, row0, Int32(8), Int32(m_hi_cnt),
-                    e0, e1, e2, e3,
+                    lane,
+                    r,
+                    q,
+                    out_smem_hi,
+                    out_base,
+                    n_lim,
+                    row0,
+                    Int32(8),
+                    Int32(m_hi_cnt),
+                    e0,
+                    e1,
+                    e2,
+                    e3,
                 )
             wt = next_wt
 
@@ -1274,13 +1319,41 @@ class _PleTailFusedPdlKernel:
         stream: cuda_drv.CUstream,
     ) -> None:
         self.kernel(
-            hc_ptr, key_ptr, val_ptr, nk_ptr, nq_ptr, nc_ptr, cw_ptr, state_ptr,
-            slots_ptr, carry_ptr, qsl_ptr, nx_ptr, hc_out_ptr, normed_ptr, conv_in_ptr,
-            blk_ptr, inj_ptr, sh_ptr, gate_ptr,
-            stride_hc, stride_key, stride_val, stride_state,
-            stride_hc_out, stride_normed, stride_conv_in,
-            stride_blk, stride_inj, stride_sh, stride_gate,
-            eps, clamp_min, inv_sqrt_d, pad_slot, publish_end,
+            hc_ptr,
+            key_ptr,
+            val_ptr,
+            nk_ptr,
+            nq_ptr,
+            nc_ptr,
+            cw_ptr,
+            state_ptr,
+            slots_ptr,
+            carry_ptr,
+            qsl_ptr,
+            nx_ptr,
+            hc_out_ptr,
+            normed_ptr,
+            conv_in_ptr,
+            blk_ptr,
+            inj_ptr,
+            sh_ptr,
+            gate_ptr,
+            stride_hc,
+            stride_key,
+            stride_val,
+            stride_state,
+            stride_hc_out,
+            stride_normed,
+            stride_conv_in,
+            stride_blk,
+            stride_inj,
+            stride_sh,
+            stride_gate,
+            eps,
+            clamp_min,
+            inv_sqrt_d,
+            pad_slot,
+            publish_end,
         ).launch(
             grid=[self.cluster_size, self.hc_count, num_seqs],
             block=[self.threads, 1, 1],
@@ -1351,8 +1424,7 @@ class _PleTailFusedPdlKernel:
             if lane < Int32(n_vals):
                 my_slot = spart_base + part_off + lane * Int32(4)
                 peers = [
-                    _ld_cluster_f32_tok(_mapa(my_slot, Int32(peer)), cw_tok)
-                    for peer in range(C)
+                    _ld_cluster_f32_tok(_mapa(my_slot, Int32(peer)), cw_tok) for peer in range(C)
                 ]
                 tot = peers[0]
                 for peer in cutlass.range_constexpr(1, C):
@@ -1549,9 +1621,7 @@ class _PleTailFusedPdlKernel:
             seeded = live
 
         g_state_base = (
-            state_ptr
-            + slot * stride_state * Int64(2)
-            + Int64(ch_cta_base) * Int64(STATE * 2)
+            state_ptr + slot * stride_state * Int64(2) + Int64(ch_cta_base) * Int64(STATE * 2)
         )
         if seeded:
             for p in cutlass.range_constexpr(STATE_PASSES):
@@ -1828,8 +1898,13 @@ def _compiled_ple_kv_proj(
     z32 = Int32(0)
     return cute_ext.compile(
         kern,
-        z64, z64, z64, z64, z64,
-        z32, z32,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z32,
+        z32,
         stream,
         options=f"--ptxas-options -maxrregcount={maxr}",
     )
@@ -1881,14 +1956,42 @@ def _compiled_ple_tail(
     zf = Float32(0.0)
     return cute_ext.compile(
         kern,
-        z64, z64, z64, z64, z64, z64, z64, z64,
-        z64, z64, z64, z64, z64, z64, z64,
-        z64, z64, z64, z64,
-        z64, z64, z64, z64,
-        z64, z64, z64,
-        z64, z64, z64, z64,
-        zf, zf, zf,
-        z64, z32, z32,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        z64,
+        zf,
+        zf,
+        zf,
+        z64,
+        z32,
+        z32,
         stream,
         options=f"--ptxas-options -maxrregcount={maxr}",
     )
@@ -1936,11 +2039,19 @@ def ple_kv_proj_v8_pdl(
     if out_key is None:
         out_key = torch.empty((m, n_key), dtype=torch.bfloat16, device=dev)
     else:
-        assert out_key.shape == (m, n_key) and out_key.dtype == torch.bfloat16 and out_key.is_contiguous()
+        assert (
+            out_key.shape == (m, n_key)
+            and out_key.dtype == torch.bfloat16
+            and out_key.is_contiguous()
+        )
     if out_val is None:
         out_val = torch.empty((m, n_val), dtype=torch.bfloat16, device=dev)
     else:
-        assert out_val.shape == (m, n_val) and out_val.dtype == torch.bfloat16 and out_val.is_contiguous()
+        assert (
+            out_val.shape == (m, n_val)
+            and out_val.dtype == torch.bfloat16
+            and out_val.is_contiguous()
+        )
 
     use_pdl = bool(pdl and get_env_enable_pdl())
     warps, grid_ctas, maxr = (
@@ -2002,7 +2113,9 @@ def ple_tail_fused_pdl(
     state_len = conv_states.shape[-1]
     if out is None:
         hc_out = torch.empty((rows, width), dtype=hc.dtype, device=hc.device)
-        normed = None if skip_next_norm else torch.empty((rows, width), dtype=hc.dtype, device=hc.device)
+        normed = (
+            None if skip_next_norm else torch.empty((rows, width), dtype=hc.dtype, device=hc.device)
+        )
     else:
         hc_out, normed = out
     num_seqs = state_indices.shape[0]
@@ -2018,7 +2131,10 @@ def ple_tail_fused_pdl(
         or key.data_ptr() % 8 != 0
         or value.data_ptr() % 8 != 0
         or hc_out.data_ptr() % 8 != 0
-        or (not skip_next_norm and (normed is None or normed.data_ptr() % 8 != 0 or next_norm is None))
+        or (
+            not skip_next_norm
+            and (normed is None or normed.data_ptr() % 8 != 0 or next_norm is None)
+        )
         or (
             has_initial_states is not None
             and has_initial_states.dtype not in (torch.bool, torch.uint8, torch.int8)
@@ -2036,10 +2152,29 @@ def ple_tail_fused_pdl(
         )
         nx_fb = next_norm if next_norm is not None else conv_norm
         res_hc, res_nm = ple_gate_conv_inject_norm(
-            hc, key, value, key_norm, query_norm, conv_norm, conv_weight, conv_states,
-            state_indices, query_start_loc, nx_fb, eps, hc_count, clamp_min, dilation,
-            pad_slot_id, max_rows, has_initial_states=has_initial_states, conv_input=conv_input,
-            out=(hc_out, nm_fb), inject_block=inject_block, pdl=pdl, publish_end=publish_end,
+            hc,
+            key,
+            value,
+            key_norm,
+            query_norm,
+            conv_norm,
+            conv_weight,
+            conv_states,
+            state_indices,
+            query_start_loc,
+            nx_fb,
+            eps,
+            hc_count,
+            clamp_min,
+            dilation,
+            pad_slot_id,
+            max_rows,
+            has_initial_states=has_initial_states,
+            conv_input=conv_input,
+            out=(hc_out, nm_fb),
+            inject_block=inject_block,
+            pdl=pdl,
+            publish_end=publish_end,
         )
         return (res_hc, None) if skip_next_norm else (res_hc, res_nm)
 
@@ -2066,7 +2201,11 @@ def ple_tail_fused_pdl(
     has_conv_in = conv_input is not None
     conv_in_ptr = conv_input.data_ptr() if has_conv_in else hc.data_ptr()
     s_conv_in = conv_input.stride(0) if has_conv_in else 0
-    nx_ptr = next_norm.data_ptr() if (not skip_next_norm and next_norm is not None) else key_norm.data_ptr()
+    nx_ptr = (
+        next_norm.data_ptr()
+        if (not skip_next_norm and next_norm is not None)
+        else key_norm.data_ptr()
+    )
     nm_ptr = normed.data_ptr() if (not skip_next_norm and normed is not None) else hc_out.data_ptr()
     s_nm = normed.stride(0) if (not skip_next_norm and normed is not None) else hc_out.stride(0)
 
@@ -2193,11 +2332,26 @@ class PleKvProjV8Pdl(OpWrapper):
     ARCHS = frozenset({Arch.SM_103})
 
     CELLS: tuple[Cell, ...] = (
-        Cell(why="b=1 plain decode M=1, PDL on", spec=dict(m=1, k=PLE_K, n_key=PLE_N_KEY, n_val=PLE_N_VAL)),
-        Cell(why="b=1 MTP-3 verify M=4, PDL on", spec=dict(m=4, k=PLE_K, n_key=PLE_N_KEY, n_val=PLE_N_VAL)),
-        Cell(why="b=2 MTP-3 verify M=8, PDL on", spec=dict(m=8, k=PLE_K, n_key=PLE_N_KEY, n_val=PLE_N_VAL)),
-        Cell(why="b=3 MTP-3 verify M=12, PDL on", spec=dict(m=12, k=PLE_K, n_key=PLE_N_KEY, n_val=PLE_N_VAL)),
-        Cell(why="b=4 MTP-3 verify M=16, PDL on", spec=dict(m=16, k=PLE_K, n_key=PLE_N_KEY, n_val=PLE_N_VAL)),
+        Cell(
+            why="b=1 plain decode M=1, PDL on",
+            spec=dict(m=1, k=PLE_K, n_key=PLE_N_KEY, n_val=PLE_N_VAL),
+        ),
+        Cell(
+            why="b=1 MTP-3 verify M=4, PDL on",
+            spec=dict(m=4, k=PLE_K, n_key=PLE_N_KEY, n_val=PLE_N_VAL),
+        ),
+        Cell(
+            why="b=2 MTP-3 verify M=8, PDL on",
+            spec=dict(m=8, k=PLE_K, n_key=PLE_N_KEY, n_val=PLE_N_VAL),
+        ),
+        Cell(
+            why="b=3 MTP-3 verify M=12, PDL on",
+            spec=dict(m=12, k=PLE_K, n_key=PLE_N_KEY, n_val=PLE_N_VAL),
+        ),
+        Cell(
+            why="b=4 MTP-3 verify M=16, PDL on",
+            spec=dict(m=16, k=PLE_K, n_key=PLE_N_KEY, n_val=PLE_N_VAL),
+        ),
     )
 
     note = """
@@ -2252,10 +2406,21 @@ class PleTailFusedPdl(OpWrapper):
 
     CELLS: tuple[Cell, ...] = (
         Cell(why="b=1 plain decode 1x1", spec=dict(lengths=(1,), inject=True, conv_input=False)),
-        Cell(why="b=1 MTP-3 verify 1x4 staged", spec=dict(lengths=(4,), inject=True, conv_input=True)),
-        Cell(why="b=2 MTP-3 verify 2x4 staged", spec=dict(lengths=(4, 4), inject=True, conv_input=True)),
-        Cell(why="b=3 MTP-3 verify 3x4 staged", spec=dict(lengths=(4, 4, 4), inject=True, conv_input=True)),
-        Cell(why="b=4 MTP-3 verify 4x4 staged", spec=dict(lengths=(4, 4, 4, 4), inject=True, conv_input=True)),
+        Cell(
+            why="b=1 MTP-3 verify 1x4 staged", spec=dict(lengths=(4,), inject=True, conv_input=True)
+        ),
+        Cell(
+            why="b=2 MTP-3 verify 2x4 staged",
+            spec=dict(lengths=(4, 4), inject=True, conv_input=True),
+        ),
+        Cell(
+            why="b=3 MTP-3 verify 3x4 staged",
+            spec=dict(lengths=(4, 4, 4), inject=True, conv_input=True),
+        ),
+        Cell(
+            why="b=4 MTP-3 verify 4x4 staged",
+            spec=dict(lengths=(4, 4, 4, 4), inject=True, conv_input=True),
+        ),
     )
 
     note = """
