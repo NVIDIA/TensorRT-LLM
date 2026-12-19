@@ -110,14 +110,14 @@ def _fused_expand_group_quant_fp8(
     # process tokens
     for token_index in tl.range(token_block, num_tokens, token_block_num, num_stages=NUM_STAGE):
         # load indices for output placement
-        row_idx = tl.load(row_indices_ptr + token_index)
-        start_offset = tl.load(start_offsets_ptr + row_idx)
+        row_idx = tl.load(row_indices_ptr + token_index).to(tl.int64)
+        start_offset = tl.load(start_offsets_ptr + row_idx).to(tl.int64)
         idx = row_idx * col_size + token_index - start_offset
         idx_s = row_idx * aligned_dim * aligned_col + token_index - start_offset
 
         # Compute source row: unpermuted_idx = k_rank * num_source_tokens + token_id
         unpermuted_idx = tl.load(perm_to_unperm_ptr + token_index)
-        source_row = unpermuted_idx % num_source_tokens
+        source_row = (unpermuted_idx % num_source_tokens).to(tl.int64)
 
         output_s_int32 = 0
         for group_index in tl.range(4):
@@ -272,7 +272,7 @@ def fused_gather_finalize_kernel(
 
     Grid: (num_rows, cdiv(unpadded_dim_size, BLOCK_SIZE))
     """
-    pid_row = tl.program_id(0)
+    pid_row = tl.program_id(0).to(tl.int64)
     pid_col = tl.program_id(1)
 
     # Hidden dimension offsets for this program
@@ -299,12 +299,12 @@ def fused_gather_finalize_kernel(
 
             # Reverse the gather mapping: find h3 coordinates
             # token_to_expert_map gives local expert index for this permuted row
-            local_expert_idx = tl.load(token_to_expert_map_ptr + expanded_permuted_row)
-            expert_start = tl.load(expert_first_token_offset_ptr + local_expert_idx)
-            col_idx = expanded_permuted_row - expert_start
+            local_expert_idx = tl.load(token_to_expert_map_ptr + expanded_permuted_row).to(tl.int64)
+            expert_start = tl.load(expert_first_token_offset_ptr + local_expert_idx).to(tl.int64)
+            col_idx = expanded_permuted_row.to(tl.int64) - expert_start
 
             # Read from h3[local_expert_idx, col_idx, hidden_offsets]
-            h3_offset = local_expert_idx * col_size * dim_size + col_idx * dim_size + hidden_offsets
+            h3_offset = (local_expert_idx * col_size + col_idx) * dim_size + hidden_offsets
             h3_val = tl.load(h3_ptr + h3_offset, mask=valid_hidden, other=0.0)
 
             # Load routing weight and apply

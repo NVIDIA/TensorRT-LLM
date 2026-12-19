@@ -392,3 +392,75 @@ def test_fused_gather_finalize_matches_unfused(shape: DeepGemmShape) -> None:
     # Committed gate: tight tolerance (robust across FMA-contraction differences
     # between the Triton and nvcc backends).
     torch.testing.assert_close(out_fused, out_unfused, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.no_xdist
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_deepgemm_moe_triton_kernels_int64_offsets() -> None:
+    """Guard against int32 offset overflow when E * col_size * dim_size > 2^31-1."""
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 8 * (1024**3):
+        pytest.skip("Requires at least 8 GiB free GPU memory")
+
+    device = "cuda"
+    num_experts, col_size, dim_size = 32, 10240, 7168  # 2,348,810,240 > INT32_MAX
+    expert_id = 30  # idx = 307200 -> idx * dim_size = 2,202,009,600 > INT32_MAX
+
+    src = torch.full((1, dim_size), 2.0, dtype=torch.bfloat16, device=device)
+    perm_to_unperm = torch.tensor([0], dtype=torch.int32, device=device)
+    start_offsets = torch.zeros(num_experts + 1, dtype=torch.int32, device=device)
+    start_offsets[expert_id + 1 :] = 1
+    row_indices = torch.tensor([expert_id], dtype=torch.int32, device=device)
+
+    out_q_fused, out_s_fused = _alloc_outputs(num_experts, col_size, dim_size, device=device)
+    fused_expand_group_quant_fp8(
+        out_q_fused,
+        out_s_fused,
+        src,
+        perm_to_unperm,
+        start_offsets,
+        row_indices,
+        experts_per_token=1,
+        group_size=GROUP_SIZE,
+    )
+
+    out_q_unfused, out_s_unfused = _alloc_outputs(num_experts, col_size, dim_size, device=device)
+    masked_index_copy_group_quant_fp8(
+        out_q_unfused,
+        out_s_unfused,
+        src,
+        start_offsets,
+        row_indices,
+        group_size=GROUP_SIZE,
+    )
+
+    assert torch.equal(
+        out_q_fused[expert_id, 0].view(torch.int8),
+        out_q_unfused[expert_id, 0].view(torch.int8),
+    )
+    assert out_q_fused[expert_id, 0].float().min().item() > 0.0
+    del out_q_fused, out_q_unfused, out_s_fused, out_s_unfused
+    torch.cuda.empty_cache()
+
+    h3 = torch.zeros((num_experts, col_size, dim_size), dtype=torch.bfloat16, device=device)
+    h3[expert_id, 0, :] = 3.5
+
+    gather_out = torch.empty((1, dim_size), dtype=torch.bfloat16, device=device)
+    triton_masked_index_gather(gather_out, h3, start_offsets, row_indices)
+    torch.testing.assert_close(gather_out, torch.full_like(gather_out, 3.5))
+
+    out_fin = triton_fused_gather_finalize(
+        h3=h3,
+        token_final_scales=torch.tensor([[0.5]], dtype=torch.float32, device=device),
+        unpermuted_row_to_permuted_row=torch.tensor([0], dtype=torch.int32, device=device),
+        token_to_expert_map=row_indices,
+        expert_first_token_offset=start_offsets,
+        token_selected_experts=torch.tensor([[expert_id]], dtype=torch.int32, device=device),
+        num_rows=1,
+        hidden_size=dim_size,
+        unpadded_hidden_size=dim_size,
+        experts_per_token=1,
+        num_experts_per_node=num_experts,
+        ep_rank=0,
+    )
+    torch.testing.assert_close(out_fin, torch.full_like(out_fin, 1.75))
