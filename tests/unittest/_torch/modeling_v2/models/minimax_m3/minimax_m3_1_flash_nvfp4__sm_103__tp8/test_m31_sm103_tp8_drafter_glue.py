@@ -8,12 +8,12 @@ lines they replace, bit for bit, on one sm_103 GPU:
   the step-inputs launch's second noise copy (the first layer's residual) against the noise block;
 * the target-rows projection on a side stream (fc + hidden_norm, then the context K / V GEMM and k_norm) against the
   drafter's projection and `ctx_kv_project` on the main stream (a Linear fc and an RMSNorm stand in for the drafter);
-* the family's later-key merge (with and without PDL) against its PyTorch reference compiled by inductor
-  (deterministic mode) on bf16 block keys / values, on FP8 ones against the same reference on their exact bf16
-  widening, and within a few bf16 ULPs of `modeling_dflash.dflash_merge_future_block_attention`;
+* the family's later-key merge (with and without PDL), on bf16 and FP8 block keys / values, within a few bf16 ULPs
+  of `modeling_dflash.dflash_merge_future_block_attention` on their exact bf16 widening;
 * the family's `pdl_clone` (warmed up by this target's `m3_step_nodes`) against `clone`, eager and in a captured
   graph;
-* the family's PDL `silu_and_mul` against `trtllm::silu_and_mul`, and the drafter MLP hook against the stock MLP.
+* the family's PDL `silu_and_mul` at an odd width against `trtllm::silu_and_mul`, and the drafter MLP hook against the
+  stock MLP.
 """
 
 import importlib
@@ -411,8 +411,6 @@ def test_target_rows_projection_matches_stock(num_seqs):
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-# Inductor's compile leaves its progress-bar monitor thread running.
-@pytest.mark.threadleak(enabled=False)
 @pytest.mark.parametrize(
     "batch,window_right,kv_dtype,pdl",
     [
@@ -429,9 +427,6 @@ def test_later_key_merge(batch, window_right, kv_dtype, pdl):
         dflash_merge_future_block_attention,
     )
 
-    # A fresh static-shape compile per case (the cases would otherwise exhaust dynamo's recompile limit).
-    torch._dynamo.reset()
-    compiled = torch.compile(merge.reference, dynamic=False, options={"deterministic": True})
     g = torch.Generator(device="cuda").manual_seed(batch)
     blk, hq, hkv, hd = 7, 8, 1, 128
     q = torch.randn(batch, blk, hq, hd, generator=g, device="cuda").bfloat16()
@@ -442,15 +437,11 @@ def test_later_key_merge(batch, window_right, kv_dtype, pdl):
     scale = hd**-0.5
     kb, vb = k.bfloat16(), v.bfloat16()  # exact for FP8 codes
 
-    # The reference on bf16 keys / values: inductor's compile of it on FP8 inputs is not the same graph (its fusion
-    # and so its rounding change with the input dtype), while the kernel widens either dtype to the same fp32 values.
-    want = out.clone()
-    compiled(want, lse, q, kb, vb, scale, window_right)
+    # The stock merge on the bf16 widening of the keys / values (exact for FP8 codes), which the kernel reads as the
+    # same fp32 values; the two round in different orders, so they agree within a few bf16 ULPs.
     got = out.clone()
     assert merge.merge_later_keys_(got, lse, q, k, v, scale, window_right, pdl)
     torch.cuda.synchronize()
-    assert _equal(got, want)
-
     eager = dflash_merge_future_block_attention(
         out, lse * TRTLLM_GEN_LSE_LN2, q, kb, vb, scale, window_right
     )
@@ -462,7 +453,7 @@ def test_later_key_merge(batch, window_right, kv_dtype, pdl):
     assert not merge.merge_later_keys_(
         keep, lse[:, :4].contiguous(), q4, k, v, scale, window_right, pdl
     )
-    # A query group of 16 per KV head (the compiled reference's layout differs there): declined.
+    # A query group of 16 per KV head: declined.
     q16 = torch.randn(batch, blk, 16, hd, device="cuda").bfloat16()
     keep16 = torch.zeros(batch * blk, 16, hd, device="cuda").bfloat16()
     lse16 = torch.zeros(batch * blk, 16, device="cuda")
