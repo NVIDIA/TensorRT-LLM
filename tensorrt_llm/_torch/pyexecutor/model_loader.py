@@ -67,6 +67,7 @@ from ..models.checkpoints.weight_load_plan import WeightLoadPlan
 from ..models.modeling_utils import (DecoderModelForCausalLM,
                                      ModelLoaderMetricNames,
                                      get_registered_model_class, timing_metric)
+from ..modules.dwdp.dense.manager import get_global_dense_dwdp_manager
 from ..modules.embedding import Embedding, LMHead
 from ..modules.linear import Linear
 from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
@@ -2259,6 +2260,8 @@ class ModelLoader:
                                bool(self.llm_args.trust_remote_code))
         config.extra_attrs["bounded_replay_on_generation"] = (
             self.llm_args.bounded_replay_on_generation)
+        config.extra_attrs[
+            "dense_dwdp_manager"] = get_global_dense_dwdp_manager()
         config.extra_attrs["breakable_prefill_cuda_graph"] = (
             self.llm_args.prefill_cuda_graph_backend ==
             PrefillCudaGraphBackend.BREAKABLE)
@@ -2350,3 +2353,8 @@ class ModelLoader:
                     f"max_draft_len. Extra MTP layer instances will share "
                     f"checkpoint weights via mod-indexing.")
         return config
+
+
+DEFER_MATERIALIZATION_ATTR = memory_init.DEFER_MATERIALIZATION_ATTR
+is_deferred_tensor = memory_init.is_deferred_tensor
+has_deferred_tensors = memory_init.has_deferred_tensors

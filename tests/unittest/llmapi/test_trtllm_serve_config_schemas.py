@@ -3478,6 +3478,14 @@ _STANDALONE_LAUNCH = {
     "tensor_parallel_size": 4,
     "enable_attention_dp": True,
 }
+_ULYSSES_STANDALONE_LAUNCH = {
+    "dwdp_config": _DENSE_ONLY,
+    "cuda_graph_config": None,
+    "tensor_parallel_size": 1,
+    "context_parallel_size": 8,
+    "cp_config": {"cp_type": "ULYSSES"},
+    "enable_attention_dp": False,
+}
 
 
 @pytest.mark.parametrize(
@@ -3502,6 +3510,24 @@ _STANDALONE_LAUNCH = {
         ({**_STANDALONE_LAUNCH, "cuda_graph_config": {}}, "cuda_graph_config=None"),
         ({**_STANDALONE_LAUNCH, "lora_config": {}}, "lora_config=None"),
         ({**_STANDALONE_LAUNCH, "pipeline_parallel_size": 2}, "pipeline_parallel_size=1"),
+        (_ULYSSES_STANDALONE_LAUNCH, None),
+        ({**_ULYSSES_STANDALONE_LAUNCH, "cp_config": {}}, None),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "enable_attention_dp": True},
+            "enable_attention_dp=False with Ulysses",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "tensor_parallel_size": 2},
+            "tensor_parallel_size=1 with Ulysses",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "cp_config": {"cp_type": "HELIX"}},
+            "cp_config.cp_type=ULYSSES",
+        ),
+        (
+            {**_ULYSSES_STANDALONE_LAUNCH, "cp_config": None},
+            "cp_config.cp_type",
+        ),
     ],
 )
 def test_dwdp_launch_rules_match_runtime(

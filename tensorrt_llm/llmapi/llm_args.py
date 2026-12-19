@@ -8403,7 +8403,7 @@ class DwdpConfig(StrictBaseModel):
 
     Dense DWDP (enable_dense) also shards the replicated dense weights of the
     MoE decoder layers, over the DWDP group or, without expert DWDP
-    (enable_experts=False), over the attention-DP ranks of one instance.
+    (enable_experts=False), over the attention-DP or Ulysses context-parallel ranks of one instance.
     """
     enable_experts: bool = Field(
         default=True,
@@ -8411,9 +8411,10 @@ class DwdpConfig(StrictBaseModel):
         "Expert DWDP: each worker of the DWDP group stores a range of the "
         "routed experts and prefetches the others from its peers. Set it to "
         "False, with enable_dense, for dense DWDP alone on one attention-DP "
-        "instance (enable_attention_dp with tensor_parallel_size > 1), whose "
-        "dense weights are then sharded over the instance's attention-DP "
-        "ranks; the expert DWDP fields (dwdp_size, num_groups, "
+        "instance (enable_attention_dp with tensor_parallel_size > 1) or one "
+        "Ulysses context-parallel instance (context_parallel_size > 1 at "
+        "tensor_parallel_size 1), whose dense weights are then sharded over "
+        "those ranks; the expert DWDP fields (dwdp_size, num_groups, "
         "num_experts_per_worker, num_prefetch_experts, contention_opt, "
         "num_prefetch_slots) must then keep their defaults.",
         status="prototype")
@@ -8423,21 +8424,16 @@ class DwdpConfig(StrictBaseModel):
         "Dense DWDP: row-shard the replicated dense weights of the MoE decoder "
         "layers (attention, shared expert, router and the other dense weights "
         "of the MoE block) over the DWDP group, or without expert DWDP over the "
-        "attention-DP ranks of the instance, and gather each layer into small "
-        "staging slots two layers ahead of its use, which frees most of them "
-        "for the KV cache. Only for models whose decoder layers provide dense "
-        "DWDP roots (Kimi-K3), on context servers: trtllm-serve refuses it on a "
-        "generation server (--server_role GENERATION, TRTLLM_DISAGG_ROLE="
-        "generation, or a generation server of a disaggregated MPI launch) and "
-        "warns on any other server without the context role, so launch "
-        "context servers with --server_role CONTEXT (gRPC servers: "
-        "TRTLLM_DISAGG_ROLE=context). Every server of the DWDP group must set "
-        "the same value. It needs eager execution "
-        "(no CUDA graphs, torch.compile or prefill CUDA graphs), no sleep, LoRA "
-        "or speculative config, locality domains off, pipeline and context "
-        "parallel size 1 and FABRIC peer handles; with expert DWDP also tensor "
-        "parallel size 1 and disable_overlap_scheduler=True, without it "
-        "enable_attention_dp with tensor_parallel_size > 1.",
+        "attention-DP or Ulysses context-parallel ranks of the instance, and "
+        "gather each layer into small staging slots two layers ahead of its "
+        "use, which frees most of them for the KV cache. Only for models whose "
+        "decoder provides dense DWDP roots (Kimi-K3), on context servers "
+        "(trtllm-serve refuses it on generation servers and warns without "
+        "--server_role CONTEXT / TRTLLM_DISAGG_ROLE=context). Every server of "
+        "the group must set the same value. Requires eager execution (no CUDA "
+        "graphs, torch.compile or prefill CUDA graphs), no sleep, LoRA or "
+        "speculative config, locality domains off, pipeline_parallel_size=1 "
+        "and FABRIC peer handles.",
         status="prototype")
     copy_mode: Optional[Literal["per_slice", "batched", "gather"]] = Field(
         default=None,
@@ -8598,7 +8594,9 @@ _DENSE_DWDP_MODES = (
     "runs either with expert DWDP (dwdp_config.enable_experts=True, "
     "dwdp_size > 1, tensor_parallel_size=1, disable_overlap_scheduler=True) or "
     "without it on an attention-DP instance (dwdp_config.enable_experts=False, "
-    "enable_attention_dp=True, tensor_parallel_size > 1)")
+    "enable_attention_dp=True, tensor_parallel_size > 1) or a Ulysses CP "
+    "instance (dwdp_config.enable_experts=False, context_parallel_size > 1, "
+    "tensor_parallel_size=1)")
 
 
 def _validate_dense_dwdp_launch(args: 'TorchLlmArgs') -> None:
@@ -8607,10 +8605,9 @@ def _validate_dense_dwdp_launch(args: 'TorchLlmArgs') -> None:
     With expert DWDP the dense rows are sharded over the DWDP group, with
     tensor parallel size 1 and the overlap scheduler off, as expert DWDP runs.
     Without it every rank of an attention-DP instance (tensor parallel size
-    > 1) holds the same dense weights, so the rows are sharded over the
-    attention-DP group, and the overlap scheduler may stay on. Any other
-    launch is rejected with a message that names both modes, including expert
-    DWDP over an attention-DP instance. In both modes:
+    > 1) or Ulysses CP instance (cp_config.cp_type=ULYSSES, tensor parallel
+    size 1) holds the same dense weights, so the rows are sharded over that
+    group and the overlap scheduler may stay on. In both modes:
 
     * no ``cuda_graph_config`` or ``torch_compile_config``, and prefill CUDA
       graphs disabled: the per-layer hooks need eager single-stream execution,
@@ -8623,8 +8620,7 @@ def _validate_dense_dwdp_launch(args: 'TorchLlmArgs') -> None:
     * ``enable_locality_domains`` off: locality domains make ``Linear`` and
       ``MLA`` keep ``_locality_domain_*`` shard copies of their weights, which
       dense DWDP does not move, so they would stay replicated;
-    * pipeline and context parallel size 1: every rank of the group holds
-      every layer.
+    * pipeline parallel size 1: every rank of the group holds every layer.
     """
 
     def reject_mode(actual: str) -> NoReturn:
@@ -8640,11 +8636,26 @@ def _validate_dense_dwdp_launch(args: 'TorchLlmArgs') -> None:
             "dwdp_config.enable_dense=False.")
 
     tp_size = args.tensor_parallel_size
+    cp_size = args.context_parallel_size
     if args.dwdp_config.enable_experts:
         if tp_size != 1:
             reject_mode(f"expert DWDP with tensor_parallel_size={tp_size}")
         if not args.disable_overlap_scheduler:
             reject_mode("expert DWDP with disable_overlap_scheduler=False")
+    elif cp_size > 1:
+        cp_type = (args.cp_config.cp_type
+                   if args.cp_config is not None else None)
+        if cp_type != CpType.ULYSSES:
+            reject("cp_config.cp_type=ULYSSES with context_parallel_size > 1",
+                   f"cp_config.cp_type={cp_type}")
+        if args.enable_attention_dp:
+            reject(
+                "enable_attention_dp=False with Ulysses context parallelism "
+                "(the dense group is the context-parallel group)",
+                "enable_attention_dp=True")
+        if tp_size != 1:
+            reject("tensor_parallel_size=1 with Ulysses context parallelism",
+                   f"tensor_parallel_size={tp_size}")
     else:
         if not args.enable_attention_dp:
             reject_mode("no expert DWDP and enable_attention_dp=False")
@@ -8663,10 +8674,9 @@ def _validate_dense_dwdp_launch(args: 'TorchLlmArgs') -> None:
             reject(f"{name}=None", f"{name} is set")
     if args.enable_locality_domains:
         reject("enable_locality_domains=False", "enable_locality_domains=True")
-    for name in ("pipeline_parallel_size", "context_parallel_size"):
-        size = getattr(args, name)
-        if size != 1:
-            reject(f"{name}=1", f"{name}={size}")
+    if args.pipeline_parallel_size != 1:
+        reject("pipeline_parallel_size=1",
+               f"pipeline_parallel_size={args.pipeline_parallel_size}")
 
 
 class BaseLlmArgs(StrictBaseModel):
