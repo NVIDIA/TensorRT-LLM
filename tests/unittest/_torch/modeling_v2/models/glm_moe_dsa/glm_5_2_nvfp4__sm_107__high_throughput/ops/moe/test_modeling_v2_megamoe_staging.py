@@ -8,8 +8,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 from _torch.moe.megamoe_staging_test_utils import preparation_backend
+from _torch.moe.megamoe_ugpu_test_utils import _backend, env
 
-__all__ = ["preparation_backend"]
+__all__ = ["env", "preparation_backend"]
 
 pytestmark = pytest.mark.cpu_only
 
@@ -29,6 +30,21 @@ def _glm_sm107_moe(*names):
         return [importlib.import_module(f"{_GLM_SM107}.ops.moe.{name}") for name in names]
     except NoTarget as error:
         pytest.skip(f"this installation does not carry the GLM-5.2 SM107 target: {error}")
+
+
+@pytest.fixture(autouse=True)
+def disable_rubin_priming(monkeypatch):
+    (moe,) = _glm_sm107_moe("megamoe")
+    monkeypatch.setattr(moe, "_MEGAMOE_PRIME_LADDER", False)
+
+
+def test_rubin_keeps_bf16_combine(env, monkeypatch):
+    (moe,) = _glm_sm107_moe("megamoe")
+    for fmt in (None, "16e2m1xbf16", "32e4m3xe8m0"):
+        if fmt:
+            monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", fmt)
+        target = _backend(moe.RubinMegaMoE, use_low_precision_moe_combine=True)
+        assert target.combine_format == "bf16"
 
 
 def test_rubin_direct_launch_spends_the_quantize_input_preparation(preparation_backend):

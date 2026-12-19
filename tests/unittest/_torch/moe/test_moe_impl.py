@@ -6488,11 +6488,10 @@ def test_megamoe_runner_refuses_a_shared_workspace_smaller_than_its_kernel_needs
 
 
 @pytest.mark.cpu_only
-def test_megamoe_symm_provider_is_never_shared_across_adaptive_route(
+def test_megamoe_workspaces_isolate_adaptive_routes_and_combine_formats(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Layers whose dispatch router applies an adaptive route get their own symmetric buffer: a
-    shared workspace pairs with one local workspace layout, and the two kinds of layers differ."""
+    """Different layouts or wire formats need distinct buffers even at equal byte counts."""
     from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe_op
 
     if not megamoe_op.IS_MEGAMOE_OP_AVAILABLE:
@@ -6519,6 +6518,12 @@ def test_megamoe_symm_provider_is_never_shared_across_adaptive_route(
     adaptive = megamoe_op.get_megamoe_symm_provider(**layout, adaptive_route=True)
     assert adaptive is not plain
     assert megamoe_op.get_megamoe_symm_provider(**layout, adaptive_route=True) is adaptive
+
+    target = dict(layout, combine_format="16e2m1xbf16")
+    monkeypatch.setattr(megamoe_op, "_MEGAMOE_PROFILING_SCRATCH_CACHE", {})
+    for get in (megamoe_op.get_megamoe_symm_provider, megamoe_op.get_megamoe_profiling_scratch):
+        assert get(**layout) is not get(**target)
+        assert get(**layout) is get(**layout)
 
 
 @pytest.mark.cpu_only

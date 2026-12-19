@@ -40,8 +40,9 @@ WS = SLOTS = MNT = LADDER = None
 
 
 @pytest.fixture(autouse=True, params=sorted(_DEPLOYMENTS))
-def deployment(request):
+def deployment(request, monkeypatch):
     """Run every test at each world the target serves (the module constants are the deployment's)."""
+    monkeypatch.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
     global WS, SLOTS, MNT, LADDER
     WS, SLOTS, MNT, LADDER = _DEPLOYMENTS[request.param]
     yield request.param
@@ -224,10 +225,28 @@ def test_the_fused_shared_expert_follows_the_engine_switch_and_its_conditions(mo
     with pytest.raises(NoTarget, match="multiples of 512"):
         mega.resolve_megamoe_config(_model_config(), narrow)
     assert mega.resolve_megamoe_config(_model_config(fuse=False), narrow).fused_shared is False
-    # the combine wire format is the production one (bf16, which the fused shared expert needs); no environment switch
+
+
+@pytest.mark.parametrize("path", ["dep", "default.attention_dp"])
+def test_target_combine_controls_shared_expert_fusion(path, monkeypatch):
+    target = importlib.import_module(f"{_FAMILY}.flash_nvfp4__sm_103__{path}.megamoe")
+    cfg = _model_config()
+    cfg.use_low_precision_moe_combine = True
+    mc = target.resolve_megamoe_config(cfg, CFG)
+    assert mc.combine_format == "16e2m1xbf16" and not mc.fused_shared
+    invalid = dict(n_shared_experts=2, moe_intermediate_size=2240, hidden_size=5056)
+    for name, value in invalid.items():
+        with pytest.raises(NoTarget, match=f"{name} {value}"):
+            target.resolve_megamoe_config(cfg, NS(**{**vars(CFG), name: value}))
+    monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", "bf16")
+    mc = target.resolve_megamoe_config(cfg, CFG)
+    assert mc.combine_format == "bf16" and mc.fused_shared
     monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", "32e4m3xe8m0")
-    mc = mega.resolve_megamoe_config(_model_config(), CFG)
-    assert mc.combine_format == "bf16" and mc.fused_shared is True
+    mc = target.resolve_megamoe_config(cfg, CFG)
+    assert mc.combine_format == "32e4m3xe8m0" and not mc.fused_shared
+    monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", "invalid")
+    with pytest.raises(NoTarget, match="MEGAMOE_COMBINE_FORMAT"):
+        target.resolve_megamoe_config(cfg, CFG)
 
 
 @pytest.mark.parametrize("offset", [0, 5])

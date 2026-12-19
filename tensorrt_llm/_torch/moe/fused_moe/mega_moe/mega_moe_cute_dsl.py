@@ -114,7 +114,7 @@ from ....autotuner import AutoTuner
 from ....cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from ....model_config import _DEEPSEEK_V4_ARCHITECTURES as _V4_ARCHITECTURES
 from ....model_config import _DEEPSEEK_V41_ARCHITECTURES as _V41_ARCHITECTURES
-from ....model_config import ModelConfig
+from ....model_config import MEGAMOE_COMBINE_FORMATS, ModelConfig, resolve_megamoe_combine_format
 from ....utils import ActivationType, AuxStreamType, Fp4QuantizedTensor, get_device_uuid
 from ..activation import (
     DEFAULT_MOE_ACTIVATION,
@@ -613,7 +613,8 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
 
     # Legal combine wire formats; must stay in sync with
     # ``CombineFormat.parse`` in the kernel package's token_comm.py.
-    _SUPPORTED_COMBINE_FORMATS = frozenset({"bf16", "32e4m3xe8m0", "16e2m1xbf16"})
+    _SUPPORTED_COMBINE_FORMATS = MEGAMOE_COMBINE_FORMATS
+    _supports_quantized_combine = True
     # Opt-in uGPU localization (MEGAMOE_UGPU_LAYOUT): the packed bank that
     # moves into die-local VMM memory. The VMM owner lives until
     # release_ugpu_localized_weights(), which the engine calls once its CUDA graphs
@@ -809,7 +810,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         )
 
         # The wire format must match on all EP ranks: it sizes the symmetric workspace.
-        combine_format = os.environ.get("MEGAMOE_COMBINE_FORMAT", "bf16")
+        combine_format = "bf16"
+        if self._supports_quantized_combine:
+            combine_format = resolve_megamoe_combine_format(model_config)
         if combine_format not in self._SUPPORTED_COMBINE_FORMATS:
             raise ValueError(
                 f"MEGAMOE_COMBINE_FORMAT must be one of "
