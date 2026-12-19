@@ -42,6 +42,7 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.triton_spa
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.msa_backend import (
     MiniMaxM3MsaSparseAttentionMetadata,
 )
+from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._utils import get_sm_version
 
 PAGE_SIZE = SPARSE_BLOCK_SIZE
@@ -548,6 +549,19 @@ def test_sparse_decode_zero_length_rows_are_zero_not_nan():
     assert torch.equal(out[1], torch.zeros_like(out[1]))
     assert torch.equal(out[3], torch.zeros_like(out[3]))
     assert out[0].abs().sum() > 0
+
+
+def test_sparse_decode_in_a_rehearsal_launches_nothing_and_writes_zeros(monkeypatch):
+    builder = KernelBuilder(enabled=True, rehearse=True)
+    monkeypatch.setattr(KernelBuilder, "_instance", builder)
+    q, *inputs = _make_inputs([300], kv_dtype=torch.bfloat16, seed=5)
+    out = torch.full_like(q, float("nan"))
+    with builder.rehearsal():
+        minimax_m3_sparse_attn_decode(
+            q, *inputs, sm_scale=HEAD_DIM**-0.5, output=out, decode_query_len=1
+        )
+    # A launch would write the attention output over the NaNs.
+    assert torch.equal(out, torch.zeros_like(out))
 
 
 def test_sparse_decode_accepts_token_major_topk_table():

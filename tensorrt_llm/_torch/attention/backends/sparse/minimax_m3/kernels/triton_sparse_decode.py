@@ -43,6 +43,7 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
 
 from .msa_utils import check_decode_span_shape
@@ -1095,6 +1096,10 @@ def minimax_m3_sparse_attn_decode(
         compute_dtype = tl.float16 if kv_nvfp4 else _TL_DTYPES[output.dtype]
     else:
         compute_dtype = tl.float32
+    if KernelBuilder.get().rehearsing():
+        # In a KernelBuilder rehearsal, the decode launches no kernel and writes zeros.
+        output.zero_()
+        return
 
     query_group_size = (
         _sm100f_nvfp4_query_group_size(

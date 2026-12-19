@@ -39,6 +39,7 @@ import torch
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
+from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._torch.pyexecutor import h2d_cache, step_inputs
 from tensorrt_llm._torch.pyexecutor.h2d_cache import copy_h2d_if_changed, copy_h2d_pool_shared
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import MsaRuntimePolicy
@@ -73,7 +74,12 @@ from .kernels.trtllm_gen_dense_decode import (
     uniform_subpages_per_slot,
     write_subpage_block_table,
 )
-from .msa_indexer import MsaIndexer, cutedsl_score_runner, segmented_proxy_plan
+from .msa_indexer import (
+    MsaIndexer,
+    cutedsl_score_runner,
+    queue_split_proxy_variant_builds,
+    segmented_proxy_plan,
+)
 
 
 def _cache_device(meta) -> torch.device:
@@ -1186,6 +1192,9 @@ class MiniMaxM3MsaSparseAttentionMetadata(TrtllmAttentionMetadata):
             return
         batch = int(qo_lens_cpu.shape[0])
         page_size = int(self.kv_cache_manager.tokens_per_block)
+        if KernelBuilder.get().rehearsing():
+            # The warmup prewarms the KV-split proxy variants, which no warmup forward plans.
+            queue_split_proxy_variant_builds(self._msa_index_kv_dtype(), num_index_heads, page_size)
         if self._msa_runs_no_fmha():
             # Pure decode: no plan to build, but the scorer still writes its
             # scores into the proxy scratch and reads the valid-block count.

@@ -211,7 +211,7 @@ from .ops.m3_router_gemv import m3_router_gemv as _router_gemv
 from .ops.m3_router_gemv import m3_router_gemv_fp4 as _router_gemv_fp4
 from .ops.m3_router_gemv import m3_router_tc as _router_tc
 from .ops.moe.m3_moe16_engine import M3Moe16State, m3_moe16_engine
-from .ops.moe.m3_moe_engine import M3MoeState, ar_push_desc, m3_moe_engine
+from .ops.moe.m3_moe_engine import M3MoeState, ar_push_desc, forget_pretiled, m3_moe_engine
 from .ops.moe.m3_router_gemv import m3_router_gemv
 from .ops.moe.m3_router_gemv_fp4 import m3_router_gemv_fp4
 from .ops.moe.m3_router_tc import m3_router_tc
@@ -1814,6 +1814,15 @@ class MiniMaxM3Tp4ModelingV2(DecoderModel):
     def cache_derived_state(self) -> None:
         """The staged loaders' entry to the same build (``post_load_weights``)."""
         self.post_load_weights()
+
+    def discard_dummy_state(self) -> None:
+        """Drop the state of the build on dummy weights that ``post_load_weights`` does not build again. The MoE
+        engines bind the MoE scalars of that build. The shared expert's tiled copies are keyed by the weights'
+        addresses, which the checkpoint load keeps."""
+        self.moe_engines = {}
+        self.moe16_engines = {}
+        forget_pretiled()
+        self._built_for = None
 
     def _derive_moe(self, i: int) -> _MoeScalars:
         """The routed experts' kernel scalars from the checkpoint's per-tensor scales (trtllm-gen NVFP4 layout).
@@ -4609,6 +4618,18 @@ class ModelingV2MiniMaxM3Nvfp4Sm103Tp4(
     # selects the drafter as it does built-in. The trunk runs its own expert kernels, which no
     # moe_config.tactic names, so it declares no moe_impls_honored.
     draft_moe_impls_honored = frozenset({ANY_MOE_IMPL})
+
+    # The warmup rehearses on dummy weights before the checkpoint loads. The dummy weights build
+    # what the checkpoint builds, and post_load_weights builds the derived state again.
+    rehearses_on_dummy_weights = True
+
+    # The FlashInfer JIT modules that the warmup builds. The rehearsal queues them before its
+    # forwards (Rehearsal.rehearse).
+    flashinfer_modules_to_prebuild = (
+        "trtllm_gen_fmha",
+        "trtllm_utils",
+        "mxfp8_gemm_cutlass",
+    )
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]) -> None:
         assert torch.cuda.get_device_capability() == _SM, (

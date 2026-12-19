@@ -45,7 +45,11 @@ from typing import TYPE_CHECKING, List, Optional, Tuple, Union
 
 import torch
 
-from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
+from tensorrt_llm._torch.flashinfer_utils import (
+    IS_FLASHINFER_AVAILABLE,
+    get_env_enable_pdl,
+    queue_flashinfer_module_builds,
+)
 
 if IS_FLASHINFER_AVAILABLE:
     import flashinfer
@@ -55,6 +59,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
 )
 from tensorrt_llm._torch.attention.backends.sparse.skip_softmax import SkipSoftmaxParams
+from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._utils import get_sm_version, torch_dtype_to_binding
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal import thop
@@ -1025,6 +1030,8 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         self,
         params: FmhaParams,
     ) -> None:
+        if rehearse_trtllm_gen_fmha(params.output):
+            return
         attention_input = params.qkv_input if params.qkv_input is not None else params.query_input
         if attention_input is None:
             raise RuntimeError("trtllm-gen context requires QKV or query input.")
@@ -1236,6 +1243,8 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         self,
         params: FmhaParams,
     ) -> None:
+        if rehearse_trtllm_gen_fmha(params.output):
+            return
         attention_input = params.qkv_input if params.qkv_input is not None else params.query_input
         if attention_input is None:
             raise RuntimeError("trtllm-gen generation requires QKV or query input.")
@@ -1408,6 +1417,8 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
         params: FmhaParams,
     ) -> None:
         """MLA generation decode using flashinfer MLA kernel."""
+        if rehearse_trtllm_gen_fmha(params.output):
+            return
         attn = params.attn
         meta = params.meta
         fwd = params.fwd
@@ -1504,3 +1515,19 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
             uses_shared_paged_kv_idx=self.USE_SHARED_PAGED_KV_IDX,
             multi_ctas_kv_counter_buffer=self._get_multi_ctas_kv_counter_buffer(),
         )
+
+
+def queue_trtllm_gen_fmha_module_build() -> None:
+    """In a KernelBuilder rehearsal, queue the build of FlashInfer's trtllm-gen FMHA module."""
+    queue_flashinfer_module_builds(("trtllm_gen_fmha",))
+
+
+def rehearse_trtllm_gen_fmha(output: torch.Tensor) -> bool:
+    """Return True in a KernelBuilder rehearsal, where no trtllm-gen kernel runs. Then queue the
+    build of the trtllm-gen FMHA module on the rank's worker processes, and fill ``output`` with
+    zeros."""
+    if not KernelBuilder.get().rehearsing():
+        return False
+    queue_trtllm_gen_fmha_module_build()
+    output.zero_()
+    return True

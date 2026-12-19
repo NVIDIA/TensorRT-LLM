@@ -25,6 +25,7 @@ from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._torch.memory_buffer_utils import clear_memory_buffers
 from tensorrt_llm._torch.models.modeling_utils import timing_metric
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
+from tensorrt_llm._torch.nccl_window_graph import nccl_window_allocation_suppressed
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.context import enable_parent_moe_graph
 from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
@@ -35,6 +36,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import (
 )
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import runtime_hooks_of
 from tensorrt_llm._torch.pyexecutor.sampler.ops.flashinfer import (
+    queue_sampling_module_build,
     warmup_sampling_module,
     warmup_topk_module,
 )
@@ -434,6 +436,79 @@ class DecoderWarmup:
             # their rows in buffers of its own: free the ones the warmup forwards left on this thread.
             release_mma_staging_buffers()
 
+    def rehearse(self, resource_manager: ResourceManager) -> None:
+        """Queue the sampling module build. Then run the rehearsal batches eagerly in the caller's
+        KernelBuilder rehearsal, so that the ops queue their kernel builds."""
+        self._graphs.rehearsed = True
+        queue_sampling_module_build()
+        kv_cache_manager = resource_manager.get_resource_manager(
+            ResourceManagerType.KV_CACHE_MANAGER
+        )
+        if kv_cache_manager is None:
+            return
+        if not self._context_warmups_supported or self.mapping.cp_size > 1:
+            return
+        if self._config.enable_autotuner:
+            # The MXFP8 methods dispatch as the autotuner warmup will tune them.
+            _select_mxfp8_methods(self)
+        warmup_configs, _ = _autotuner_warmup_configs(
+            self, resource_manager, _autotuner_warmup_mode(self)
+        )
+        warmup_configs = _rehearsal_configs(self, warmup_configs)
+        from tensorrt_llm._torch.custom_ops.torch_custom_ops import MoERunner
+
+        try:
+            # force_eager: no torch.compile traces. Window requests use plain memory, so that
+            # only the warmup that sizes the NCCL window pool makes it grow.
+            with (
+                torch.inference_mode(),
+                torch.compiler.set_stance("force_eager"),
+                self._torch_compile_bypass(),
+                nccl_window_allocation_suppressed(),
+                self._graphs.no_cuda_graph(),
+            ):
+                for num_tokens, num_gen_requests in warmup_configs:
+                    self._rehearse_batch(resource_manager, num_tokens, num_gen_requests)
+        except BaseException:
+            self._reset_moe_alltoall_state()
+            raise
+        finally:
+            torch.cuda.synchronize()
+            MoERunner.clear_all_workspaces()
+            clear_memory_buffers()
+            gc.collect()
+            torch.cuda.empty_cache()
+
+    def _rehearse_batch(
+        self, resource_manager: ResourceManager, num_tokens: int, num_gen_requests: int
+    ) -> None:
+        """One forward of the rehearsal, on a batch as the autotuner warmup builds it."""
+        warmup_request = self._dummy_requests.create_warmup_request(
+            resource_manager, num_tokens, num_gen_requests
+        )
+        with self._dummy_requests.release_batch_context(warmup_request, resource_manager) as batch:
+            if not self._agreement.should_run_warmup_batch(
+                batch,
+                num_tokens,
+                f"rehearsal, num_tokens={num_tokens}, num_gen_requests={num_gen_requests}",
+            ):
+                return
+            with self._warmup_timer.phase(
+                f"rehearsal shape num_tokens={num_tokens}, num_gen_requests={num_gen_requests}",
+                record=False,
+                log_start=True,
+            ):
+                with discard_nccl_window_tensor_outputs(
+                    (getattr(self, "_warmup_inputs", None), batch)
+                ):
+                    self._forward_warmup(
+                        batch,
+                        resource_manager,
+                        enable_spec_decode=self._config.is_spec_decode,
+                        runtime_draft_len=get_static_draft_len(self._config.spec_config),
+                    )
+                torch.cuda.synchronize()
+
     def _get_max_shape_warmup_requests(
         self, resource_manager: ResourceManager
     ) -> list[tuple[int, int]]:
@@ -567,8 +642,7 @@ class DecoderWarmup:
         # workers never run a context batch, so every phase below warms up
         # pure-generation shapes only. Aggregated Helix ranks prefill too. All
         # follow from the configuration, so every rank takes the same branch.
-        disagg_helix = self.mapping.has_cp_helix() and self._config.is_disagg
-        generation_only = disagg_helix or is_decode_only(self.sparse_attention_config)
+        generation_only = _generation_only(self)
         # A capturable guided decoder rules out the general warmup's generation
         # requests only: the autotuner below runs its context step with the
         # decoder installed. Run the context requests anyway, so that the
@@ -650,13 +724,7 @@ class DecoderWarmup:
                 ),
                 self._torch_compile_bypass(),
             ):
-                if generation_only:
-                    mode = AutotunerWarmupMode.GENERATION_ONLY
-                elif self.mapping.has_cp_helix():
-                    mode = AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION
-                else:
-                    mode = AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION
-                self._run_autotuner_warmup(resource_manager, mode=mode)
+                self._run_autotuner_warmup(resource_manager, mode=_autotuner_warmup_mode(self))
             log_mem_snapshot("warmup/after_autotuner")
             # Pre-JIT Mamba SSD multi-seq + HAS_INITSTATES=True Triton kernels
             # for Mamba hybrid models. Runs regardless of enable_autotuner,
@@ -1479,15 +1547,8 @@ class DecoderWarmup:
 
         ``mode`` selects the batches to tune on; see ``AutotunerWarmupMode``.
         """
-        from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
-            IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE,
-            MXFP8GemmRunner,
-        )
-        from tensorrt_llm._torch.modules.linear import (
-            MXFP8LinearMethod,
-            flashinfer_mxfp8_autotune,
-            mxfp8_gemm_backend_override,
-        )
+        from tensorrt_llm._torch.custom_ops.torch_custom_ops import MXFP8GemmRunner
+        from tensorrt_llm._torch.modules.linear import flashinfer_mxfp8_autotune
 
         enable_megamoe_autotune = os.environ.get("MEGAMOE_TACTIC_AUTOTUNE", "0") == "1"
         enable_trtllm_autotuner = self._config.enable_autotuner
@@ -1508,59 +1569,7 @@ class DecoderWarmup:
 
         graph_runner = None if mode is AutotunerWarmupMode.GENERATION_ONLY else parent_runner
 
-        mxfp8_methods = []
-        for module in self.model.modules():
-            quant_method = getattr(module, "quant_method", None)
-            if isinstance(quant_method, MXFP8LinearMethod):
-                mxfp8_methods.append(quant_method)
-
-        # This engine owns startup warmup, so it explicitly opts its MXFP8
-        # methods into native tuning. Standalone modules and engine paths that
-        # skip this warmup remain on the direct native op.
-        for method in mxfp8_methods:
-            method.enable_native_autotune()
-
-        # Native and FlashInfer tuning are independent. Capture native
-        # eligibility before enabling graph-only FlashInfer dispatch.
-        native_mxfp8_methods = [method for method in mxfp8_methods if method.needs_native_autotune]
-        compile_all_batches = (
-            self._config.torch_compile_enabled and not self._config.torch_compile_prefill_only
-        )
-        if compile_all_batches and mxfp8_gemm_backend_override() is None:
-            # Compiled auto dispatch uses native; do not tune unused backends.
-            # Prefill-only compile retains the eager generation-graph policy.
-            for method in mxfp8_methods:
-                method.disable_flashinfer_auto()
-        use_mxfp8_flashinfer_graph_default = (
-            self._graphs.enabled
-            and not compile_all_batches
-            and mxfp8_gemm_backend_override() is None
-            and any(
-                getattr(module, "_use_flashinfer_mxfp8_decode_graph_default", False)
-                for module in self.model.modules()
-            )
-        )
-        if use_mxfp8_flashinfer_graph_default:
-            for quant_method in mxfp8_methods:
-                quant_method.enable_flashinfer_auto()
-        # PP has no handoff for the per-operator cache in the FlashInfer pass.
-        tune_mxfp8_backends = (
-            not compile_all_batches
-            and not self.mapping.has_pp()
-            and IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE
-        )
-        for quant_method in mxfp8_methods:
-            quant_method.tune_mxfp8_backends = (
-                tune_mxfp8_backends and quant_method.backend == "auto"
-            )
-        # An explicit auto setting stays intact, but compiled auto dispatch
-        # uses native GEMM. Do not run or mark an unused FlashInfer tuning pass.
-        flashinfer_mxfp8_methods = [
-            method
-            for method in mxfp8_methods
-            if method.needs_flashinfer_autotune
-            and (not compile_all_batches or method.backend == "flashinfer")
-        ]
+        mxfp8_methods, native_mxfp8_methods, flashinfer_mxfp8_methods = _select_mxfp8_methods(self)
 
         # Every TP and PP rank must make the same backend decision before any
         # rank returns or enters a tuning forward with model collectives.
@@ -1593,26 +1602,9 @@ class DecoderWarmup:
         enable_flashinfer_mxfp8_autotuner = bool(flashinfer_mxfp8_methods)
         enable_native_mxfp8_autotuner = bool(native_mxfp8_methods)
 
-        kv_cache_manager = resource_manager.get_resource_manager(
-            ResourceManagerType.KV_CACHE_MANAGER
+        warmup_configs, curr_max_num_tokens = _autotuner_warmup_configs(
+            self, resource_manager, mode
         )
-        tokens_per_gen_request = 1 + self._config.max_total_draft_tokens
-        num_gen_requests = min(
-            self._config.max_batch_size,
-            self._config.max_num_tokens // tokens_per_gen_request,
-        )
-        max_gen_batch_tokens = num_gen_requests * tokens_per_gen_request
-        if mode is AutotunerWarmupMode.GENERATION_ONLY:
-            curr_max_num_tokens = max_gen_batch_tokens
-        else:
-            token_num_upper_bound = min(
-                self._config.max_num_tokens,
-                self._config.max_batch_size * (self._config.max_seq_len - 1),
-            )
-            curr_max_num_tokens = kv_cache_manager.get_num_available_tokens(
-                token_num_upper_bound=token_num_upper_bound,
-                max_num_draft_tokens=self._config.original_max_draft_len,
-            )
 
         # The warmup runs again after the KV cache is rebuilt; when the token
         # shape is unchanged and no MXFP8 tuning is pending, the profiling
@@ -1641,21 +1633,6 @@ class DecoderWarmup:
             f"native MXFP8={enable_native_mxfp8_autotuner}, "
             f"FlashInfer MXFP8={enable_flashinfer_mxfp8_autotuner})..."
         )
-
-        if mode is AutotunerWarmupMode.GENERATION_ONLY:
-            warmup_configs = [(curr_max_num_tokens, num_gen_requests)]
-        else:
-            warmup_configs = [(curr_max_num_tokens, 0)]
-            if (
-                self.guided_decoder is None
-                and not self.mapping.has_pp()
-                and not is_context_only_kv_cache(kv_cache_manager)
-            ):
-                # Add generation requests to warmup the autotuner cache.
-                if mode is AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION:
-                    warmup_configs.append((max_gen_batch_tokens, num_gen_requests))
-                else:
-                    warmup_configs.append((tokens_per_gen_request, 1))
 
         parent_moe_warmup_complete = graph_runner is None
 
@@ -2160,3 +2137,137 @@ class DecoderWarmup:
         if self.mapping.tp_size > 1 and self.dist is not None:
             self.dist.tp_allgather(1)
         logger.info("MiniMax-M3 MSA indexer prewarm complete")
+
+
+def _rehearsal_configs(
+    warmup: DecoderWarmup, warmup_configs: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """Return ``warmup_configs`` plus a mixed batch of one generation request and up to the context
+    batch's tokens, if both kinds are present. A mixed step can take paths of its own."""
+    context_tokens = [num_tokens for num_tokens, num_gen in warmup_configs if num_gen == 0]
+    if not context_tokens or not any(num_gen for _, num_gen in warmup_configs):
+        return warmup_configs
+    config = warmup._config
+    tokens_per_gen_request = 1 + config.max_total_draft_tokens
+    num_ctx_tokens = min(
+        max(context_tokens) - tokens_per_gen_request,
+        (config.max_batch_size - 1) * (config.max_seq_len - 1),
+    )
+    if num_ctx_tokens < 1:
+        return warmup_configs
+    return [*warmup_configs, (num_ctx_tokens + tokens_per_gen_request, 1)]
+
+
+def _autotuner_warmup_configs(
+    warmup: DecoderWarmup, resource_manager: ResourceManager, mode: AutotunerWarmupMode
+) -> tuple[list[tuple[int, int]], int]:
+    """Return the autotuner warmup batches for ``mode`` as ``(num_tokens, num_gen_requests)``, and
+    their largest token count. See ``AutotunerWarmupMode`` for the batches of each mode."""
+    kv_cache_manager = resource_manager.get_resource_manager(ResourceManagerType.KV_CACHE_MANAGER)
+    tokens_per_gen_request = 1 + warmup._config.max_total_draft_tokens
+    num_gen_requests = min(
+        warmup._config.max_batch_size,
+        warmup._config.max_num_tokens // tokens_per_gen_request,
+    )
+    max_gen_batch_tokens = num_gen_requests * tokens_per_gen_request
+    if mode is AutotunerWarmupMode.GENERATION_ONLY:
+        return [(max_gen_batch_tokens, num_gen_requests)], max_gen_batch_tokens
+    token_num_upper_bound = min(
+        warmup._config.max_num_tokens,
+        warmup._config.max_batch_size * (warmup._config.max_seq_len - 1),
+    )
+    curr_max_num_tokens = kv_cache_manager.get_num_available_tokens(
+        token_num_upper_bound=token_num_upper_bound,
+        max_num_draft_tokens=warmup._config.original_max_draft_len,
+    )
+    warmup_configs = [(curr_max_num_tokens, 0)]
+    if (
+        warmup.guided_decoder is None
+        and not warmup.mapping.has_pp()
+        and not is_context_only_kv_cache(kv_cache_manager)
+    ):
+        # Add generation requests to warmup the autotuner cache.
+        if mode is AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION:
+            warmup_configs.append((max_gen_batch_tokens, num_gen_requests))
+        else:
+            warmup_configs.append((tokens_per_gen_request, 1))
+    return warmup_configs, curr_max_num_tokens
+
+
+def _select_mxfp8_methods(warmup: DecoderWarmup) -> tuple[list, list, list]:
+    """Return ``(all, native, flashinfer)``: the MXFP8 linear methods of the rank, and those that
+    the autotuner warmup tunes. Also set the dispatch of each method, the same on every call."""
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
+        IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE,
+    )
+    from tensorrt_llm._torch.modules.linear import MXFP8LinearMethod, mxfp8_gemm_backend_override
+
+    mxfp8_methods = []
+    for module in warmup.model.modules():
+        quant_method = getattr(module, "quant_method", None)
+        if isinstance(quant_method, MXFP8LinearMethod):
+            mxfp8_methods.append(quant_method)
+
+    # This engine owns startup warmup, so it explicitly opts its MXFP8
+    # methods into native tuning. Standalone modules and engine paths that
+    # skip this warmup remain on the direct native op.
+    for method in mxfp8_methods:
+        method.enable_native_autotune()
+
+    # Native and FlashInfer tuning are independent. Capture native
+    # eligibility before enabling graph-only FlashInfer dispatch.
+    native_mxfp8_methods = [method for method in mxfp8_methods if method.needs_native_autotune]
+    compile_all_batches = (
+        warmup._config.torch_compile_enabled and not warmup._config.torch_compile_prefill_only
+    )
+    if compile_all_batches and mxfp8_gemm_backend_override() is None:
+        # Compiled auto dispatch uses native; do not tune unused backends.
+        # Prefill-only compile retains the eager generation-graph policy.
+        for method in mxfp8_methods:
+            method.disable_flashinfer_auto()
+    use_mxfp8_flashinfer_graph_default = (
+        warmup._graphs.enabled
+        and not compile_all_batches
+        and mxfp8_gemm_backend_override() is None
+        and any(
+            getattr(module, "_use_flashinfer_mxfp8_decode_graph_default", False)
+            for module in warmup.model.modules()
+        )
+    )
+    if use_mxfp8_flashinfer_graph_default:
+        for quant_method in mxfp8_methods:
+            quant_method.enable_flashinfer_auto()
+    # PP has no handoff for the per-operator cache in the FlashInfer pass.
+    tune_mxfp8_backends = (
+        not compile_all_batches
+        and not warmup.mapping.has_pp()
+        and IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE
+    )
+    for quant_method in mxfp8_methods:
+        quant_method.tune_mxfp8_backends = tune_mxfp8_backends and quant_method.backend == "auto"
+    # An explicit auto setting stays intact, but compiled auto dispatch
+    # uses native GEMM. Do not run or mark an unused FlashInfer tuning pass.
+    flashinfer_mxfp8_methods = [
+        method
+        for method in mxfp8_methods
+        if method.needs_flashinfer_autotune
+        and (not compile_all_batches or method.backend == "flashinfer")
+    ]
+    return mxfp8_methods, native_mxfp8_methods, flashinfer_mxfp8_methods
+
+
+def _generation_only(warmup: DecoderWarmup) -> bool:
+    """Return True if the warmup runs pure-generation shapes only (Helix ranks of a disaggregated
+    generation server, and decode-only workers)."""
+    disagg_helix = warmup.mapping.has_cp_helix() and warmup._config.is_disagg
+    return disagg_helix or is_decode_only(warmup.sparse_attention_config)
+
+
+def _autotuner_warmup_mode(warmup: DecoderWarmup) -> AutotunerWarmupMode:
+    """Return the batches that the autotuner warmup tunes on (``AutotunerWarmupMode``). The
+    rehearsal runs the same batches."""
+    if _generation_only(warmup):
+        return AutotunerWarmupMode.GENERATION_ONLY
+    if warmup.mapping.has_cp_helix():
+        return AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION
+    return AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION

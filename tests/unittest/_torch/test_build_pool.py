@@ -293,6 +293,33 @@ def test_a_kind_of_build_not_measured_yet_builds_one_at_a_time(pool, gpu, tmp_pa
     assert pool.peak_bytes("new") == 0
 
 
+def test_in_an_overlap_a_build_waits_for_memory_until_the_overlap_ends(
+    pool, gpu, monkeypatch, tmp_path
+):
+    checks, ended = threading.Semaphore(0), threading.Event()
+    # Each check of the free GPU memory releases the semaphore.
+    monkeypatch.setattr(build_pool, "_free_gpu_bytes", lambda _: checks.release() or gpu["free"])
+    gpu["free"] = 10 << 30
+    pool.record_peak("large", 4 << 30)
+    pool.record_peak("huge", 64 << 30)
+    with pool.pass_scope():
+        with pool.overlap_scope():
+            large = pool.submit([Build(_SPAN, (str(tmp_path / "large"), 0.0), "large")])
+            huge = pool.submit(
+                [Build(_SPAN, (str(tmp_path / "huge"), 0.0), "huge")], lambda *_: ended.set()
+            )
+            # Neither build fits, and no build runs: both wait and check the free memory again.
+            for _ in range(4):
+                assert checks.acquire(timeout=30)
+            assert pool.progress().endswith(": 0 builds ended, 2 pending (large 1, huge 1)")
+            gpu["free"] = 20 << 30
+            assert [result.status for result in large.wait()] == ["built"]
+        # After the overlap, the pool refuses the build that still does not fit.
+        assert ended.wait(timeout=30)
+        assert [result.status for result in huge.wait()] == ["refused"]
+    assert not (tmp_path / "huge").exists()
+
+
 def test_a_workers_first_build_also_needs_room_for_its_cuda_context(
     pool: BuildPool, gpu: dict, tmp_path: Path
 ) -> None:

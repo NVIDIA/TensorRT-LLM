@@ -260,6 +260,24 @@ Targets are fine when they make the code clearer or faster. The
 its [weight loader](models/gpt_oss/gpt_oss_120b__sm_10x__default/weights.py)
 are a small example.
 
+A ModelCore can rehearse its warmup's forwards on dummy weights, so that their
+kernel builds run while the checkpoint loads. It declares
+`rehearses_on_dummy_weights = True` in the class that `route` returns. The
+rehearsal fills the weights as `initialize_dummy_weights` does, with two
+exceptions. Each float32 tensor of zero or one dimensions gets 1.0. Each integer
+tensor other than int8 gets zeros. Then the `initialize_dummy_state` hook of
+each module runs, as after `initialize_dummy_weights`. Before the checkpoint
+loads into the same parameters, the `discard_dummy_state` hook of each module
+runs. There, a module drops the state of the dummy weights that
+`post_load_weights` does not build again. After the load, `post_load_weights`
+builds all derived state again.
+
+A rehearsing ModelCore can also list the FlashInfer JIT modules of its warmup in
+`flashinfer_modules_to_prebuild`, by their names in
+`flashinfer_utils.PREBUILDABLE_FLASHINFER_MODULES`. The rehearsal queues these
+builds first. Set `TLLM_KERNEL_BUILDER_REHEARSAL=0` to leave the builds to the
+warmup.
+
 ## Multimodal targets
 
 A vision-language target declares its decoder and its towers on

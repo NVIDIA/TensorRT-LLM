@@ -50,6 +50,8 @@ from ...models.modeling_utils import QuantConfig
 from ..autotuner import AutoTuner
 from ..cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
                               IS_CUTLASS_DSL_RUBIN_AVAILABLE)
+from ..flashinfer_utils import queue_flashinfer_module_builds
+from ..kernel_builder import KernelBuilder
 from ..kernels.fused_ops.fp8_static_quant import fp8_static_quant
 from ..locality_domain.layout import (make_bf16_linear_output_layout,
                                       make_nvfp4_linear_output_layout)
@@ -4327,6 +4329,18 @@ class MXFP8LinearMethod(LinearMethodBase):
                 # Dynamic MXFP8 activation quantization (swizzled SF layout),
                 # then the CUTLASS block-scaled e4m3xe4m3 GEMM.
                 act_e4m3, act_sf = mxfp8_quantize_activation(input)
+                if (not is_torch_compiling()
+                        and KernelBuilder.get().rehearsing()
+                        and get_sm_version() // 10 in (10, 11)):
+                    # Queue the builds of the modules that the FlashInfer MXFP8 tuning loads, if
+                    # it tunes this call. "mxfp8_gemm_cutlass" is FlashInfer's module for SM10x
+                    # and SM11x. A dispatch scope removes FlashInfer from "auto".
+                    if self.needs_flashinfer_autotune and (
+                            self.backend == "flashinfer"
+                            or not (_MXFP8_NATIVE_DISPATCH_ACTIVE.get()
+                                    or _MXFP8_CUTE_DSL_DISPATCH_ACTIVE.get())):
+                        queue_flashinfer_module_builds(
+                            ("trtllm_utils", "mxfp8_gemm_cutlass"))
                 output = self._gemm_quantized(module, act_e4m3, act_sf)
             if bias is not None:
                 output = output + bias

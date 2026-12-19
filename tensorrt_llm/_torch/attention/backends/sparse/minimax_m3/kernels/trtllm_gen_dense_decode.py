@@ -280,6 +280,12 @@ def minimax_m3_trtllm_gen_dense_decode(
         int(seq_lens.shape[0]),
         decode_query_len,
     )
+    from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
+        rehearse_trtllm_gen_fmha,
+    )
+
+    if rehearse_trtllm_gen_fmha(output):
+        return
 
     kv_pool, subpages_per_slot = kv_cache_manager.get_kv_subpage_pool(layer_idx, "HND")
     num_heads = int(q.shape[1])

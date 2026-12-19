@@ -19,9 +19,11 @@ import copy
 import enum
 import errno
 import fcntl
+import heapq
 import inspect
 import itertools
 import json
+import math
 import os
 import threading
 import time
@@ -57,6 +59,73 @@ from tensorrt_llm.mapping import Mapping
 
 # Unique tag to avoid collisions with other comms
 PP_COMM_TAG_AUTOTUNING = 30000
+
+# The cost of one kernel build in a PARALLEL plan, in units of one timed item.
+_PLAN_BUILD_COST = 50.0
+
+
+def plan_parallel_items(
+    seed: str,
+    items: List[Tuple[Hashable, float, Optional[str]]],
+    group_size: int,
+) -> Tuple[Dict[Hashable, int], List[float]]:
+    """Return the rank of each ``(item id, cost, kernel)`` and the cost of each rank. A kernel's
+    items go to one rank, or in parts to more ranks if they cost more than an even share."""
+
+    # The order of ties: the same on every rank and for any order of ``items``.
+    def tie(item_id: Hashable) -> Tuple[int, str]:
+        return zlib.crc32(repr((seed, item_id)).encode()), repr(item_id)
+
+    groups: Dict[str, List[Tuple[Hashable, float]]] = {}
+    units: List[Tuple[float, List[Hashable]]] = []
+    for item_id, cost, kernel in sorted(items, key=lambda item: tie(item[0])):
+        if kernel is None:
+            units.append((cost, [item_id]))
+        else:
+            groups.setdefault(kernel, []).append((item_id, cost))
+    builds = sum(1 for members in groups.values() if len(members) > 1)
+    total = sum(cost for _, cost, _ in items) + builds * _PLAN_BUILD_COST
+    for members in groups.values():
+        if len(members) == 1:
+            units.append((members[0][1], [members[0][0]]))
+            continue
+        items_cost = sum(cost for _, cost in members)
+        # Split a kernel that costs more than an even share into the part count that gives the
+        # busiest rank the lowest cost. Each part builds the kernel.
+        parts = min(range(1,
+                          min(len(members), group_size) + 1),
+                    key=lambda parts:
+                    (max((total + (parts - 1) * _PLAN_BUILD_COST) / group_size,
+                         items_cost / parts + _PLAN_BUILD_COST), parts))
+        # Runs of the kernel's items (in the tie order) of about equal cost.
+        part, part_cost, cumulative, cuts = [], 0.0, 0.0, 0
+        for item_id, cost in members:
+            part.append(item_id)
+            part_cost += cost
+            cumulative += cost
+            if cuts < parts - 1 and cumulative >= items_cost * (
+                    cuts + 1) / parts - 1e-9:
+                units.append((part_cost + _PLAN_BUILD_COST, part))
+                part, part_cost, cuts = [], 0.0, cuts + 1
+        if part:
+            units.append((part_cost + _PLAN_BUILD_COST, part))
+    # The largest units go first, each to the rank with the lowest cost.
+    units.sort(key=lambda unit: (-unit[0], tie(unit[1][0])))
+    start = zlib.crc32(seed.encode()) % group_size
+    # (load, place in the tie order, rank)
+    ranks = [(0.0, (rank - start) % group_size, rank)
+             for rank in range(group_size)]
+    heapq.heapify(ranks)
+    owners = {}
+    for cost, item_ids in units:
+        load, order, rank = heapq.heappop(ranks)
+        for item_id in item_ids:
+            owners[item_id] = rank
+        heapq.heappush(ranks, (load + cost, order, rank))
+    loads = [0.0] * group_size
+    for load, _, rank in ranks:
+        loads[rank] = load
+    return owners, loads
 
 
 class _CollectiveReplayError(RuntimeError):
@@ -496,6 +565,49 @@ class _TensorSpec:
                               device="meta").view(value.dtype)
         return storage.as_strided(value.shape, value.stride,
                                   value.storage_offset)
+
+
+def _deferred_value(value: Any) -> Any:
+    """Return what a deferred call keeps of an argument: the spec of a tensor. A parameter, a
+    large tensor that is not floating point (indices) and a value that is not a tensor stay."""
+    if not isinstance(value, torch.Tensor) or isinstance(
+            value, torch.nn.Parameter):
+        return value
+    spec = _TensorSpec.of(value)
+    if spec.values is None and not value.dtype.is_floating_point:
+        return value
+    return spec
+
+
+@dataclass(eq=False)
+class _DeferredCall:
+    """A PARALLEL ``choose_one`` call that a tuning pass times at its end: its arguments as
+    ``_deferred_value`` keeps them, and the profiles that it is the first call to need."""
+    custom_op: str
+    runners: List["TunableRunner"]
+    tuning_config: TuningConfig
+    inputs: List[Any]
+    kwargs: Dict[str, Any]
+    profiles: List["OptimizationProfile"] = field(default_factory=list)
+
+    def make_inputs(self) -> Tuple[List[Any], Dict[str, Any]]:
+        """Make the inputs and the keyword arguments of the call again from their specs."""
+        return ([_TensorSpec.make(value) for value in self.inputs], {
+            key: _TensorSpec.make(value)
+            for key, value in self.kwargs.items()
+        })
+
+
+@dataclass(eq=False)
+class _TuningPass:
+    """The calls that a tuning pass defers. For each profile (by op, runners and shapes), the first
+    call that needs it, the profile, and whether this rank has the profile in its cache."""
+    calls: List[_DeferredCall] = field(default_factory=list)
+    profiles: Dict[Tuple, Tuple[_DeferredCall, "OptimizationProfile",
+                                bool]] = field(default_factory=dict)
+    # (op, runners, input shapes, bucket mode) of the deferred calls: a call that repeats one adds
+    # nothing.
+    seen: Set[Tuple] = field(default_factory=set)
 
 
 def _build_in_worker(runner: "TunableRunner", tactic: Any, specs: List[Any],
@@ -1413,6 +1525,8 @@ class AutoTuner:
         self.mapping: Mapping = Mapping()
         # Depth of this rank's _profile_runners_impl calls, which may run on this rank alone.
         self._profiling_depth = 0
+        # The calls that the current tuning pass defers (tuning_pass), or None outside a pass.
+        self._tuning_pass: Optional[_TuningPass] = None
 
     @classmethod
     def get(cls):
@@ -1640,6 +1754,18 @@ class AutoTuner:
                     key=(custom_op, "inference_dispatch_fine_grained"))
             return (best_runner, best_tactic)
 
+        # In a tuning pass, the end of the pass times a PARALLEL call of a group. A call inside
+        # profiling, under pipeline parallelism or of an op excluded from the cache tunes now.
+        if (self._tuning_pass is not None
+                and tuning_config.distributed_tuning_strategy
+                == DistributedTuningStrategy.PARALLEL
+                and not tuning_config.exclude_from_cache
+                and not self._profiling_depth and self._is_distributed()
+                and not self.mapping.has_pp()):
+            self._defer(custom_op, runners, tuning_config, inputs, input_shapes,
+                        **kwargs)
+            return (runners[best_runner_id], best_tactic)
+
         # Collective strategies tune in lockstep, but ranks can load different
         # caches from a shared file: tune unless every rank has the entry.
         if self._needs_rank_agreement(
@@ -1795,6 +1921,200 @@ class AutoTuner:
             custom_op] = self.stats.tuned_op_time_cost.get(
                 custom_op, 0) + tuning_end_time - tuning_start_time
         return (runners[runner_id], tactic)
+
+    @contextlib.contextmanager
+    def tuning_pass(self, name: str = "tuning pass"):
+        """Defer the PARALLEL tuning of the calls inside, whose outputs are discarded, to the end
+        of the pass (``_time_deferred``). A pass inside another pass joins it."""
+        if self._tuning_pass is not None:
+            yield
+            return
+        deferred = _TuningPass()
+        self._tuning_pass = deferred
+        try:
+            yield
+        finally:
+            self._tuning_pass = None
+        self._time_deferred(name, deferred)
+
+    def _defer(self, custom_op: str, runners: List[TunableRunner],
+               tuning_config: TuningConfig, inputs: List[torch.Tensor],
+               input_shapes: Tuple, **kwargs) -> None:
+        """Keep for the end of the tuning pass the profiles of this call that no earlier call of
+        the pass needs, and whether this rank has them in its cache."""
+        deferred = self._tuning_pass
+        runner_ids = tuple((type(runner).__name__, str(runner.unique_id()))
+                           for runner in runners)
+        seen = (custom_op, runner_ids, input_shapes,
+                self.skip_dynamic_tuning_buckets)
+        if seen in deferred.seen:
+            return
+        deferred.seen.add(seen)
+        call = None
+        for profile in self._optimization_profiles(tuning_config, inputs):
+            key = (custom_op, runner_ids, profile.get_opt_shapes())
+            if key in deferred.profiles:
+                continue
+            if call is None:
+                call = _DeferredCall(
+                    custom_op, list(runners), tuning_config,
+                    [_deferred_value(value) for value in inputs], {
+                        name: _deferred_value(value)
+                        for name, value in kwargs.items()
+                    })
+                deferred.calls.append(call)
+            call.profiles.append(profile)
+            hit = self._search_cache_resolving_bundles(
+                custom_op,
+                runners,
+                profile.get_opt_shapes(),
+                tuning_config,
+                apply_map_to_tuning_buckets=False,
+                inputs=inputs,
+                profile=profile,
+                **kwargs)[0]
+            deferred.profiles[key] = (call, profile, hit)
+
+    def _time_deferred(self, name: str, deferred: _TuningPass) -> None:
+        """Tune the deferred profiles that a rank of the group misses: one all-gather of the misses,
+        one plan of the timing (``plan_parallel_items``), one merge. Then prime the winners."""
+        if not self._is_distributed() or self.mapping.has_pp():
+            return
+        begin = time.perf_counter()
+        mine = [(key, hit) for key, (_, _, hit) in deferred.profiles.items()]
+        everywhere = {key for key, _ in mine}
+        missed = set()
+        for rank_profiles in self._dist.tp_cp_allgather(obj=mine):
+            missed.update(key for key, hit in rank_profiles if not hit)
+            everywhere.intersection_update(key for key, _ in rank_profiles)
+        pending = sorted((key for key in deferred.profiles if key in missed),
+                         key=repr)
+        with autotune(
+                tune_mode=True,
+                skip_dynamic_tuning_buckets=self.skip_dynamic_tuning_buckets,
+                quiet=True):
+            if missed:
+                size, index = self._tuning_group()
+                # Per runner, the tactics of each profile that every rank has. A rank times all
+                # pairs of the other profiles.
+                listed = {}
+                with nccl_window_allocation_suppressed():
+                    for key in pending:
+                        if key not in everywhere:
+                            continue
+                        call, profile, _ = deferred.profiles[key]
+                        inputs, kwargs = call.make_inputs()
+                        tensors = self._tuning_tensors(profile, inputs,
+                                                       call.tuning_config)
+                        listed[key] = [
+                            list(
+                                runner.get_valid_tactics(
+                                    tensors, profile, **kwargs))
+                            for runner in call.runners
+                        ]
+                        del tensors, inputs, kwargs
+                # A timed item costs 1 plus its profile's element count over the largest one.
+                sizes = {
+                    key: sum(math.prod(shape) for shape in key[2])
+                    for key in listed
+                }
+                largest = max(sizes.values(), default=0) or 1
+                items = []
+                for key, per_runner in listed.items():
+                    call, profile, _ = deferred.profiles[key]
+                    for r, (runner,
+                            tactics) in enumerate(zip(call.runners,
+                                                      per_runner)):
+                        for t, tactic in enumerate(tactics):
+                            # The kernel that the item builds. A repr with an address differs
+                            # across ranks, so it names no kernel.
+                            kernel = repr(
+                                (type(runner).__name__, str(runner.unique_id()),
+                                 runner.build_key(profile, tactic)))
+                            items.append(
+                                ((key, r, t), 1.0 + sizes[key] / largest,
+                                 None if " at 0x" in kernel else kernel))
+                seed = repr(sorted(repr(key) for key in listed))
+                owners, _ = plan_parallel_items(
+                    f"{name}:{zlib.crc32(seed.encode()):08x}", items, size)
+                timed, failed = 0, set()
+                shares_builds = jit_share.enabled() and any(
+                    call.tuning_config.build_strategy is BuildStrategy.SHARED
+                    for call in deferred.calls)
+                with self._shared_profile_graph_pool(), (
+                        jit_share.wait_until(time.time() +
+                                             jit_share.wait_seconds())
+                        if shares_builds else contextlib.nullcontext()):
+                    for key in pending:
+                        call, profile, _ = deferred.profiles[key]
+                        op, config = call.custom_op, call.tuning_config
+                        # As choose_one does before it profiles, also on a rank that times
+                        # nothing: priming then loads the kernels that the ranks share.
+                        self.profiling_cache.add_independent_op(
+                            op, strategy=config.distributed_tuning_strategy)
+                        self.stats.tuned_op_profiled_configs.setdefault(op, 0)
+                        self.stats.failed_profiling_count.setdefault(op, set())
+                        if (config.build_strategy is BuildStrategy.SHARED
+                                and jit_share.enabled()):
+                            jit_share.share_kernel_caches(call.runners)
+                        share = None
+                        if key in listed:
+                            share = [[
+                                tactic for t, tactic in enumerate(tactics)
+                                if owners[(key, r, t)] == index
+                            ] for r, tactics in enumerate(listed[key])]
+                            if any(listed[key]) and not any(share):
+                                # The merge brings the winner that the other ranks find.
+                                continue
+                        inputs, kwargs = call.make_inputs()
+                        tensors = self._prepare_input_tensors(profile, inputs)
+                        start = time.perf_counter()
+                        with nvtx_range(
+                                f"{op}, shape {profile.get_opt_shapes()}"):
+                            *_, failure = self._profile_runners(op,
+                                                                call.runners,
+                                                                tensors,
+                                                                profile,
+                                                                config,
+                                                                deal=False,
+                                                                planned=share,
+                                                                **kwargs)
+                        self.stats.tuned_op_time_cost[op] = (
+                            self.stats.tuned_op_time_cost.get(op, 0) +
+                            time.perf_counter() - start)
+                        if failure:
+                            failed.add(op)
+                        timed += 1
+                        del tensors, inputs, kwargs
+                # One merge of the ops that a rank tunes: the fastest entry of the group for
+                # each profile.
+                ops = sorted({key[0] for key in missed})
+                entries = {}
+                for op in ops:
+                    entries.update(
+                        self.profiling_cache.get_specific_custom_op(op))
+                self.profiling_cache.merge_cache_data(
+                    _fastest_entries(self._dist.tp_cp_allgather(obj=entries)))
+                for op in sorted(failed):
+                    logger.warning_once(
+                        f"[Autotuner] New tuning error occurs: Total failed profiling tactics "
+                        f"occurs: {len(self.stats.failed_profiling_count[op])} for "
+                        f"custom_op={op}. This will not block the tuning process.",
+                        key=(op, "warning_autotuning_tuning_error_summary"))
+                logger.info(
+                    f"[Autotuner] {name}: {len(missed)} profiles of {len(ops)} ops tuned in "
+                    f"one plan over {size} ranks; rank {index} timed {timed} profiles, "
+                    f"{time.perf_counter() - begin:.1f}s in all")
+            # The capture that follows looks up the winners: compile them here first.
+            for call in deferred.calls:
+                inputs, kwargs = call.make_inputs()
+                self._prime_cached_tactics(call.custom_op,
+                                           call.runners,
+                                           call.tuning_config,
+                                           inputs,
+                                           profiles=call.profiles,
+                                           **kwargs)
+                del inputs, kwargs
 
     def _tuning_tensors(self, profile: OptimizationProfile,
                         inputs: List[torch.Tensor],
@@ -2058,9 +2378,12 @@ class AutoTuner:
         runners: List[TunableRunner],
         tuning_config: TuningConfig,
         inputs: List[torch.Tensor],
+        *,
+        profiles: Optional[List[OptimizationProfile]] = None,
         **kwargs,
     ) -> None:
-        """Compile cached winners in this process during tuning, not inference."""
+        """Compile cached winners in this process during tuning, not inference: those of
+        ``profiles``, by default of all profiles of the call."""
         if os.environ.get("TLLM_AUTOTUNER_PRIME_CACHED_TACTICS", "1") != "1":
             return
         # Cache hits may differ across ranks; collective runners must stay
@@ -2075,7 +2398,9 @@ class AutoTuner:
         }
         if not jit_classes:
             return
-        for profile in self._optimization_profiles(tuning_config, inputs):
+        if profiles is None:
+            profiles = self._optimization_profiles(tuning_config, inputs)
+        for profile in profiles:
             hit, runner_id, tactic, _ = self._search_cache_resolving_bundles(
                 custom_op,
                 runners,
@@ -2207,6 +2532,7 @@ class AutoTuner:
         tuning_config: TuningConfig,
         *,
         deal: bool = True,
+        planned: Optional[List[List[Any]]] = None,
         **kwargs,
     ) -> float:
         """``deal``: under PARALLEL, time this rank's share of the (runner, tactic) pairs; False
@@ -2230,6 +2556,7 @@ class AutoTuner:
                                                   profile,
                                                   tuning_config,
                                                   deal=deal,
+                                                  planned=planned,
                                                   **kwargs)
             finally:
                 self._profiling_depth -= 1
@@ -2243,6 +2570,8 @@ class AutoTuner:
         tuning_config: TuningConfig,
         *,
         deal: bool = True,
+        # Per runner, the tactics that this rank times (a tuning pass's plan). It replaces the deal.
+        planned: Optional[List[List[Any]]] = None,
         **kwargs,
     ) -> float:
         """Profile runners and select the best tactic.
@@ -2349,6 +2678,8 @@ class AutoTuner:
                     all_valid_tactics,
                     tuning_config.distributed_tuning_strategy,
                     offset=pair_offset) if deal else all_valid_tactics)
+                if planned is not None:
+                    valid_tactics = planned[runner_id]
                 pair_offset += len(all_valid_tactics)
                 local_pairs += len(valid_tactics)
                 if "do_preparation" in runner_arg_names and len(

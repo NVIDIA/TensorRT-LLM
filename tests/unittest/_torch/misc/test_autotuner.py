@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import weakref
+from collections import Counter
 from types import SimpleNamespace
 from typing import Any, List, Optional
 
@@ -3336,6 +3337,238 @@ def test_parallel_rank_dealt_no_pair_runs_the_merged_winner(
     assert profiled == [(profiling_rank, 7)], profiled
     assert all(result == (runner, 7) for result in results.values()), results
     assert warnings == [], warnings
+
+
+class _SequentialDist:
+    """``tp_cp_allgather`` of fake ranks that run in turn: the n-th call of a rank returns the n-th
+    objects of the ranks run so far, in rank order."""
+
+    def __init__(self, gathered: dict, rank: int):
+        self.gathered, self.rank = gathered, rank
+
+    def tp_cp_allgather(self, obj):
+        calls = self.gathered.setdefault(self.rank, [])
+        calls.append(obj)
+        n = len(calls) - 1
+        return [
+            self.gathered[r][n] for r in sorted(self.gathered)
+            if len(self.gathered[r]) > n
+        ]
+
+
+def _parallel_rank(gathered: dict, rank: int, group_size: int) -> AutoTuner:
+    """Return a tune-mode AutoTuner for ``rank`` of a tensor-parallel group of fake ranks."""
+    tuner = autotuner.AutoTuner()
+    tuner.setup_distributed_state(Mapping(world_size=group_size,
+                                          rank=rank,
+                                          tp_size=group_size),
+                                  dist=_SequentialDist(gathered, rank))
+    tuner.is_tuning_mode = True
+    return tuner
+
+
+@pytest.mark.parametrize("num_items, group_size", [(0, 16), (1, 16), (3, 8),
+                                                   (13, 4), (17, 16)])
+def test_parallel_plan_times_each_item_once_and_evenly(num_items: int,
+                                                       group_size: int) -> None:
+    """A PARALLEL plan gives each item one rank, the same for any order of the items. Counts differ
+    by one at most, and plans of other seeds start on other ranks."""
+    items = [(t, 1.0, None) for t in range(num_items)]
+    owners, loads = autotuner.plan_parallel_items("op", items, group_size)
+    assert sorted(owners) == list(range(num_items))
+    assert autotuner.plan_parallel_items("op", items[::-1],
+                                         group_size) == (owners, loads)
+    counts = Counter(owners.values())
+    per_rank = [counts[rank] for rank in range(group_size)]
+    assert max(per_rank) - min(per_rank) <= 1, per_rank
+    starts = {
+        autotuner.plan_parallel_items(f"op:{m}", [("item", 1.0, None)],
+                                      group_size)[0]["item"]
+        for m in range(64)
+    }
+    assert len(starts) > 1, starts
+
+
+def test_parallel_plan_keeps_the_items_of_a_kernel_on_one_rank() -> None:
+    """The items of a kernel go to one rank, and items without a kernel fill in around them. A
+    kernel whose items cost more than an even share goes in parts to more ranks."""
+    build = autotuner._PLAN_BUILD_COST
+    items = ([((k, m), 1.0, f"tile{k}") for k in range(6)
+              for m in range(16)] + [(("cutlass", m), 1.0, None)
+                                     for m in range(64)])
+    owners, loads = autotuner.plan_parallel_items("pass", items, 4)
+    for k in range(6):
+        assert len({owners[(k, m)] for m in range(16)}) == 1, k
+    assert sum(loads) == pytest.approx(len(items) + 6 * build)
+    assert max(loads) <= sum(loads) / 4 + 16 + build, loads
+    owners, loads = autotuner.plan_parallel_items("pass", [(m, 1.0, "tile")
+                                                           for m in range(400)],
+                                                  4)
+    assert sorted(Counter(owners.values()).values()) == [100] * 4
+    assert loads == [100 + build] * 4
+
+
+class _PassRunner(TunableRunner):
+    """Five tactics whose times (``_pass_seconds``) depend on the row count. Its forward runs only
+    to prime a cached winner (the tests replace the timing), and records it."""
+
+    primes_cached_tactics = True
+
+    def __init__(self):
+        self.primed = []
+
+    def unique_id(self):
+        # The same on every rank, whatever it primed.
+        return ()
+
+    def get_valid_tactics(self, inputs, profile, **kwargs) -> List[int]:
+        return list(range(5))
+
+    def forward(self, /, inputs, *, tactic: int = -1, **kwargs):
+        self.primed.append((inputs[0].shape[0], tactic))
+        return inputs[0]
+
+
+def _pass_seconds(rows: int, tactic: int) -> float:
+    return 1.0 + (3 * tactic + rows) % 5
+
+
+def _pass_fastest(rows: int) -> int:
+    return min(range(5), key=lambda tactic: _pass_seconds(rows, tactic))
+
+
+def _record_pass_timings(monkeypatch: pytest.MonkeyPatch) -> list:
+    """Record the (rank, rows, tactic) items that the AutoTuners time, and time each as
+    ``_pass_seconds`` says."""
+    timed = []
+
+    def record_pair(self, runner, inputs, tactic, **kwargs):
+        timed.append((self._tuning_group()[1], inputs[0].shape[0], tactic))
+        return _pass_seconds(inputs[0].shape[0], tactic)
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", record_pair)
+    return timed
+
+
+_PASS_CONFIG = TuningConfig(
+    distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL)
+
+
+def _pass_inputs(rows: int, weight: torch.Tensor) -> List[torch.Tensor]:
+    return [torch.zeros(rows, 64), weight]
+
+
+def _pass_entry(tuner: AutoTuner, op: str, runner: TunableRunner, rows: int,
+                weight: torch.Tensor) -> tuple:
+    """Return the (hit, tactic) of the cache of ``tuner`` for a call of ``rows`` rows."""
+    shapes = tuner._optimization_profiles(
+        _PASS_CONFIG, _pass_inputs(rows, weight))[0].get_opt_shapes()
+    hit, _, tactic, _ = tuner.profiling_cache.search_cache(
+        op, [runner], shapes, _PASS_CONFIG, apply_map_to_tuning_buckets=False)
+    return hit, tactic
+
+
+@pytest.mark.parametrize("group_size", [2, 4])
+def test_a_tuning_pass_plans_the_parallel_calls_of_every_shape_at_its_end(
+        monkeypatch: pytest.MonkeyPatch, group_size: int) -> None:
+    """A PARALLEL call in a tuning pass returns the fallback and makes no collective call. The end
+    of the pass times each (shape, tactic) once in the group, merges and primes the winners."""
+    timed = _record_pass_timings(monkeypatch)
+    op = "autotuner_test::tuning_pass"
+    weight = torch.nn.Parameter(torch.zeros(64, 32), requires_grad=False)
+    rows = (1, 2, 3, 5, 8)
+    gathered, tuners, runners = {}, [], []
+    for rank in range(group_size):
+        tuner, runner = _parallel_rank(gathered, rank,
+                                       group_size), _PassRunner()
+        timed_before = len(timed)
+        with tuner.tuning_pass("test"):
+            # A later call of a shape (another layer's) adds nothing.
+            for m in rows * 2:
+                assert tuner.choose_one(op, [runner], _PASS_CONFIG,
+                                        _pass_inputs(m, weight)) == (runner, -1)
+            assert rank not in gathered and len(timed) == timed_before
+            assert not runner.primed
+        # The agreement and the merge.
+        assert len(gathered[rank]) == 2, gathered[rank]
+        tuners.append(tuner)
+        runners.append(runner)
+    assert Counter((m, t) for _, m, t in timed) == Counter(
+        (m, t) for m in rows for t in range(5))
+    for m in rows:
+        assert _pass_entry(tuners[-1], op, runners[-1], m,
+                           weight) == (True, _pass_fastest(m)), m
+    assert {t
+            for _, t in runners[-1].primed} == {_pass_fastest(m)
+                                                for m in rows}
+    # The calls that follow the pass find their tactics.
+    tuners[-1].is_tuning_mode = False
+    assert tuners[-1].choose_one(op, [runners[-1]], _PASS_CONFIG,
+                                 _pass_inputs(3, weight))[1] == _pass_fastest(3)
+
+
+def test_a_tuning_pass_tunes_what_any_rank_missed(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The end of a pass tunes every shape that a rank of the group missed, also on a rank that has
+    the shape in its cache."""
+    timed = _record_pass_timings(monkeypatch)
+    op = "autotuner_test::tuning_pass_agreement"
+    weight = torch.nn.Parameter(torch.zeros(64, 32), requires_grad=False)
+    gathered = {}
+    # Rank 1 misses 4 rows, which rank 0 has in its cache. The rank that misses runs first.
+    rank1 = _parallel_rank(gathered, 1, 2)
+    with rank1.tuning_pass("test"):
+        rank1.choose_one(op, [_PassRunner()], _PASS_CONFIG,
+                         _pass_inputs(4, weight))
+    rank0, runner = _parallel_rank(gathered, 0, 2), _PassRunner()
+    shapes = rank0._optimization_profiles(_PASS_CONFIG, _pass_inputs(
+        4, weight))[0].get_opt_shapes()
+    rank0.profiling_cache[rank0.profiling_cache.get_cache_key(
+        op, runner, shapes, _PASS_CONFIG,
+        apply_map_to_tuning_buckets=False)] = (0, 2, 9.0)
+    with rank0.tuning_pass("test"):
+        assert rank0.choose_one(op, [runner], _PASS_CONFIG,
+                                _pass_inputs(4, weight)) == (runner, 2)
+    assert Counter((m, t) for _, m, t in timed) == Counter(
+        (4, t) for t in range(5))
+    assert _pass_entry(rank0, op, runner, 4, weight) == (True, _pass_fastest(4))
+
+
+def test_a_tuning_pass_leaves_other_calls_as_they_are(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pass defers only the PARALLEL calls of a group: other calls tune at once. A pass inside a
+    pass joins it, and a pass that raises tunes nothing at its end."""
+    timed = _record_pass_timings(monkeypatch)
+    weight = torch.nn.Parameter(torch.zeros(64, 32), requires_grad=False)
+    gathered = {}
+    tuner = _parallel_rank(gathered, 0, 2)
+    with tuner.tuning_pass("outer"), tuner.tuning_pass("inner"):
+        tuner.choose_one("autotuner_test::pass_independent", [_PassRunner()],
+                         TuningConfig(), _pass_inputs(4, weight))
+        assert len(timed) == 5 and 0 not in gathered
+        tuner._profiling_depth = 1
+        tuner.choose_one("autotuner_test::pass_nested", [_PassRunner()],
+                         _PASS_CONFIG, _pass_inputs(4, weight))
+        tuner._profiling_depth = 0
+        # Its dealt share, then the merge.
+        assert len(timed) > 5 and len(gathered[0]) == 1
+    # The end of the outer pass alone: an agreement that finds nothing to tune.
+    assert len(gathered[0]) == 2
+    alone = autotuner.AutoTuner()
+    alone.is_tuning_mode = True
+    timed_before = len(timed)
+    with alone.tuning_pass("alone"):
+        alone.choose_one("autotuner_test::pass_alone", [_PassRunner()],
+                         _PASS_CONFIG, _pass_inputs(4, weight))
+        assert len(timed) == timed_before + 5
+    gathered.clear()
+    failing = _parallel_rank(gathered, 0, 2)
+    with pytest.raises(RuntimeError, match="pass failed"):
+        with failing.tuning_pass("failing"):
+            failing.choose_one("autotuner_test::pass_failing", [_PassRunner()],
+                               _PASS_CONFIG, _pass_inputs(4, weight))
+            raise RuntimeError("pass failed")
+    assert gathered == {} and failing._tuning_pass is None
 
 
 def _parallel_rank1_timings(

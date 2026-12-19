@@ -230,6 +230,12 @@ def _pretiled(gu8, gusf8, dn8, dnsf8) -> torch.Tensor:
     return hit[1]
 
 
+def forget_pretiled() -> None:
+    """Drop every pre-tiled copy, so that the next ``M3MoeState.layer`` tiles its shared weights again from the values
+    they hold then: weights loaded into the same buffers keep the addresses the copies are keyed by."""
+    _PRETILED.clear()
+
+
 def make_phase_plan(
     num_ctas: int, m_max: int, lag: int = 2, tail_w: float = 1.0, early0: bool = False
 ):

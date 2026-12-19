@@ -279,6 +279,9 @@ class DecoderCudaGraphs:
     # The MoE load balancer whose before_capture hook runs between the warmup's two passes
     # (warmup_and_capture); None without one.
     _moe_load_balancer: BaseMoeLoadBalancer | None = None
+    # Whether the warmup rehearsed the model on dummy weights before the checkpoint loaded
+    # (DecoderWarmup.rehearse sets it).
+    rehearsed: bool = False
 
     def __init__(
         self,
@@ -1152,6 +1155,11 @@ class DecoderCudaGraphs:
                         cuda_graph_gemm_tuning(
                             tune=is_warmup_only, world_size=self.mapping.world_size
                         ),
+                        # After a rehearsal, the autotuner times the PARALLEL ops' profiles of
+                        # all shapes together at the end of the pass.
+                        AutoTuner.get().tuning_pass("decode-graph warmup")
+                        if is_warmup_only and self.rehearsed
+                        else contextlib.nullcontext(),
                     ):
                         self._capture_generation_cuda_graphs(
                             resource_manager,

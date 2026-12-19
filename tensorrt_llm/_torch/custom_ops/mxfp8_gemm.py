@@ -31,6 +31,9 @@ from ..autotuner import (
     TuningConfig,
 )
 from ..modules.mxfp8_cublaslt import CuBLASLtMXFP8GemmRunner
+from ..modules.mxfp8_swapab import _DENSE_CONFIGS as _CUTEDSL_DENSE_CONFIGS
+from ..modules.mxfp8_swapab import _SPLITK_CONFIGS as _CUTEDSL_SPLITK_CONFIGS
+from ..modules.mxfp8_swapab import _TILE_CONFIGS as _SWAPAB_TILES
 from ..modules.mxfp8_swapab import (
     MXFP8Csa2OutputGemmRunner,
     MXFP8DenseCuTeDSLRunner,
@@ -394,6 +397,21 @@ class MXFP8GemmUnifiedRunner(TunableRunner):
             for backend, runner in self.runners.items()
             for tactic in runner.get_valid_tactics(inputs, profile)
         ]
+
+    def build_key(self, profile: OptimizationProfile, tactic):
+        """Return the kernel that a CuTe DSL tactic compiles, which is the same for all shapes: its
+        tile or its config. Other tactics use the default key."""
+        if isinstance(tactic, tuple):
+            backend, sub_tactic = tactic
+            if backend == "cutedsl_swap_ab":
+                return ("mxfp8_swapab", _SWAPAB_TILES[sub_tactic], self.output_dtype)
+            if backend == "cutedsl_dense":
+                return ("mxfp8_cutedsl", _CUTEDSL_DENSE_CONFIGS[sub_tactic], self.output_dtype)
+            if backend == "cutedsl_splitk":
+                return ("mxfp8_cutedsl", _CUTEDSL_SPLITK_CONFIGS[sub_tactic], self.output_dtype)
+            if backend == "flashinfer_cute_dsl":
+                return ("flashinfer.mm_mxfp8.cute_dsl", repr(sub_tactic), self.output_dtype)
+        return super().build_key(profile, tactic)
 
     def forward(self, inputs: list[torch.Tensor], tactic=-1) -> torch.Tensor:
         if tactic == -1:

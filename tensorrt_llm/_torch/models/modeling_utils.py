@@ -687,6 +687,13 @@ class DecoderModelForCausalLM(nn.Module,
     # Verify that KV estimation, allocation, and attention writes use the
     # same layout on each rank.
     supports_cp_ulysses: ClassVar[bool] = False
+    # Set to True if the model builds on dummy weights what it builds on the
+    # checkpoint. Only such a model rehearses on dummy weights. A module can
+    # discard what it built from them (discard_dummy_state).
+    rehearses_on_dummy_weights: ClassVar[bool] = False
+    # The FlashInfer JIT modules that the warmup builds, by their names in
+    # PREBUILDABLE_FLASHINFER_MODULES. The rehearsal queues them (Rehearsal.rehearse).
+    flashinfer_modules_to_prebuild: ClassVar[tuple[str, ...]] = ()
     # Opt in once ``forward`` computes the same output from ``inputs_embeds`` as
     # from ids and every layer that reads ids after the input embedding treats an
     # embedding row like an image row (``prompt_embeds_model_inputs``).

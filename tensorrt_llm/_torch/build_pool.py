@@ -11,6 +11,8 @@ separate processes, so every op's builds run there.
   (:func:`process_built` functions and the runners' shared ``kernel_cache`` dicts load it).
 * The workers live only inside a pass (:meth:`BuildPool.pass_scope`: the memory-profiling warmup)
   and exit when it ends, before the KV cache is sized.
+* :meth:`BuildPool.submit` queues builds and returns at once. In :meth:`BuildPool.overlap_scope`
+  (a rehearsal beside the checkpoint load), a build that does not fit waits for GPU memory.
 * KernelBuilder sends an op's builds to the workers when the op sets
   ``BuildConfig.use_build_pool_in_warmup``, or its compile function
   ``process_built(use_build_pool_in_warmup=True)``; the autotuner, when the op sets
@@ -93,6 +95,8 @@ _MIN_FREE_GPU_BYTES = 8 << 30
 # What a worker's CUDA context takes: a worker's first build makes it, and reserves this much
 # beside its own need, so that workers starting together do not overcommit the GPU.
 _WORKER_CONTEXT_BYTES = 1 << 30
+# Seconds between the free-memory checks of a build that waits in an overlap (overlap_scope).
+_PATIENT_POLL_S = 1.0
 
 # How a build ended (BuildResult.status): a worker built it; it was built before; another rank's
 # worker claimed it, and makes it; it failed; no worker took it.
@@ -271,7 +275,7 @@ class _Paths(NamedTuple):
 
 
 class _Batch:
-    """The builds of one :meth:`BuildPool.build` call, which waits for all of them to end."""
+    """The builds of one :meth:`BuildPool.submit` call; ``wait`` waits for all of them to end."""
 
     def __init__(self, size: int, on_done: Optional[Callable[[int, BuildResult], None]]):
         self.results: List[Optional[BuildResult]] = [None] * size
@@ -380,8 +384,11 @@ class BuildPool:
         self._store_lock = threading.Lock()
         self._lock = threading.Lock()
         self._depth = 0
+        self._overlapped = 0
         self._pool: Optional[_Pool] = None
         self._counts: collections.Counter = collections.Counter()
+        # family -> how many of its builds have not ended (see pending)
+        self._unsettled: collections.Counter = collections.Counter()
         self._build_s = 0.0
         self._workers_started = 0
         # family -> the most GPU memory a build of it allocated at once in a worker
@@ -417,6 +424,22 @@ class BuildPool:
                 self.stop()
                 if not self.in_worker:
                     _jit_share.set_pool_store(None)
+
+    @contextlib.contextmanager
+    def overlap_scope(self) -> Iterator[None]:
+        """While it is open, a build that does not fit waits for GPU memory, even when no other
+        build runs. A rehearsal opens it inside its pass while the checkpoint loads."""
+        with self._lock:
+            self._overlapped += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._overlapped -= 1
+
+    def overlapping(self) -> bool:
+        """Whether an :meth:`overlap_scope` is open."""
+        return self._overlapped > 0
 
     def accepting(self) -> bool:
         """Whether a worker takes a build asked for now."""
@@ -460,7 +483,18 @@ class BuildPool:
         the pool. A build no worker takes is ``"refused"``, and its caller builds it: outside a
         pass, with workers off, with arguments that do not pickle or are too large to send, when
         the store cannot be made, and when no worker can start."""
+        return self.submit(builds, on_done).wait()
+
+    def submit(
+        self,
+        builds: Sequence[Build],
+        on_done: Optional[Callable[[int, BuildResult], None]] = None,
+    ) -> _Batch:
+        """Queue ``builds`` as :meth:`build` does, and return at once. The batch's ``wait``
+        returns their results when every one has ended."""
         batch = _Batch(len(builds), on_done)
+        with self._lock:
+            self._unsettled.update(build.family for build in builds)
         pool = None
         if self.accepting() and builds:
             with self._lock:
@@ -472,7 +506,7 @@ class BuildPool:
                 self._settle(task, BuildResult(REFUSED))
             else:
                 pool.put(task)
-        return batch.wait()
+        return batch
 
     def _message(self, build: Build) -> Optional[bytes]:
         try:
@@ -595,11 +629,31 @@ class BuildPool:
             f"ranks, {counts.get(FAILED, 0)} failed, {counts.get(REFUSED, 0)} left to the caller"
         )
 
+    def pending(self) -> Dict[Optional[str], int]:
+        """How many builds of each family have not ended: they wait for a worker or for GPU
+        memory, or they run."""
+        with self._lock:
+            return {family: n for family, n in self._unsettled.items() if n > 0}
+
+    def progress(self) -> str:
+        """A log line for a caller that waits for the builds of the pass: how many ended, and how
+        many have not, by family."""
+        pending = self.pending()
+        with self._lock:
+            ended = sum(self._counts.values())
+        text = f"worker processes: {ended} builds ended, {sum(pending.values())} pending"
+        ordered = sorted(pending.items(), key=lambda item: -item[1])
+        families = ", ".join(f"{family or 'unnamed'} {n}" for family, n in ordered)
+        if pending:
+            return f"{text} ({families})"
+        return f"{text}; no build of this rank is pending: it waits for those other ranks claimed"
+
     def _settle(self, task: _Task, result: BuildResult) -> None:
         with self._lock:
             if task.settled:
                 return
             task.settled = True
+            self._unsettled[task.family] -= 1
             self._counts[result.status] += 1
             if result.status == BUILT:
                 self._build_s += result.seconds
@@ -938,9 +992,11 @@ class _Pool:
                 if fits:
                     self._running[id(task)] = (task.family, need)
                     return True
-                if not self._running:
+                # In an overlap, a build waits even if no build runs; it polls the free memory.
+                patient = self._owner.overlapping()
+                if not self._running and not patient:
                     return False
-                self._memory.wait()
+                self._memory.wait(_PATIENT_POLL_S if patient else None)
             return False
 
     def _release(self, task: _Task) -> None:

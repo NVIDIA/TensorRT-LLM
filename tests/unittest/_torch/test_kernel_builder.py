@@ -67,7 +67,11 @@ def _lister(tmp_path, calls):
     return list_builds
 
 
-_CONFIG = BuildConfig((DynamicSpec("m", lambda m: range(1, m + 1)),), use_build_pool_in_warmup=True)
+_CONFIG = BuildConfig(
+    (DynamicSpec("m", lambda m: range(1, m + 1)),),
+    use_build_pool_in_warmup=True,
+    use_build_pool_in_rehearsal=True,
+)
 
 
 def _record(path, value, config=_CONFIG):
@@ -221,6 +225,85 @@ def test_a_listed_function_that_is_not_process_built_is_called(builder, cute):
         assert builder.build_kernels([(compile_here, (2,)), (cute, (4,))]) == 2
     assert calls == [1, 2]
     assert cute(4).pid != os.getpid()
+
+
+_HOLD = f"{targets.__name__}:hold"
+
+
+def test_a_rehearsal_queues_its_builds_and_join_waits_for_them(builder, tmp_path):
+    started, release = tmp_path / "started", tmp_path / "release"
+    hold = BuildTask(_HOLD, (str(started), str(release), 60.0))
+    with BuildPool.get().pass_scope():
+        with builder.rehearsal():
+            assert builder.rehearsing() and builder.active()
+            # The call goes on while its build runs: it waits for the file created below.
+            builder.build("op", [("k", hold, _CONFIG)])
+        assert not builder.rehearsing()
+        release.write_text("")
+        builder.join()
+    assert started.exists()
+    assert builder.stats("op").built == 1
+
+
+def test_each_mode_builds_only_the_ops_that_use_the_build_pool_in_it(builder, tmp_path):
+    warmup = BuildConfig(_CONFIG.dynamic_specs, use_build_pool_in_warmup=True)
+    rehearsal = BuildConfig(_CONFIG.dynamic_specs, use_build_pool_in_rehearsal=True)
+    with builder.build_pass("warmup"):
+        builder.build("op", [("w1", *_record(tmp_path / "w1", 1, warmup))])
+        builder.build("op", [("r1", *_record(tmp_path / "r1", 2, rehearsal))])
+    with BuildPool.get().pass_scope():
+        with builder.rehearsal():
+            builder.build("op", [("w2", *_record(tmp_path / "w2", 3, warmup))])
+            builder.build("op", [("r2", *_record(tmp_path / "r2", 4, rehearsal))])
+        builder.join()
+    built = [(tmp_path / name).exists() for name in ("w1", "r1", "w2", "r2")]
+    assert built == [True, False, False, True]
+    assert builder.stats("op").inline == 2
+
+
+def test_a_rehearsal_that_fails_ends_its_builds_and_forgets_them(builder, tmp_path):
+    from tensorrt_llm._torch.pyexecutor.rehearsal import Rehearsal
+
+    # The build runs until it times out: nothing creates its release file.
+    hold = BuildTask(_HOLD, (str(tmp_path / "started"), str(tmp_path / "release"), 3.0))
+    with pytest.raises(RuntimeError, match="the load failed"):
+        with Rehearsal():
+            with builder.rehearsal():
+                builder.build("op", [("k", hold, _CONFIG)])
+            raise RuntimeError("the load failed")
+    pool = BuildPool.get()
+    assert pool._pool is None and not pool.accepting()
+    assert builder._pending == [] and builder.stats("op").built == 0
+
+
+def test_rehearsal_join_refuses_builds_when_free_memory_stays_below_margin(
+    builder, monkeypatch, tmp_path
+):
+    from tensorrt_llm._torch.pyexecutor.rehearsal import Rehearsal
+
+    # The free GPU memory stays below the 8 GiB margin. Rehearsal.join() closes the overlap before
+    # it waits, so that the pool refuses the build.
+    monkeypatch.setattr(build_pool, "_gpu_has_room", lambda reserved=0: True)
+    monkeypatch.setattr(build_pool, "_free_gpu_bytes", lambda device: 4 << 30)
+    with Rehearsal() as rehearsal:
+        with builder.rehearsal():
+            builder.build("op", [("k", *_record(tmp_path / "worker", 1))])
+        joiner = threading.Thread(target=rehearsal.join, daemon=True)
+        joiner.start()
+        joiner.join(timeout=30.0)
+        assert not joiner.is_alive(), "Rehearsal.join() hung with free GPU memory below margin"
+    assert not BuildPool.get().overlapping() and not BuildPool.get().accepting()
+    assert builder.stats("op").inline == 1 and not (tmp_path / "worker").exists()
+
+
+def test_with_the_rehearsal_off_a_rehearsal_lists_and_builds_nothing(monkeypatch, tmp_path):
+    monkeypatch.setenv(kernel_builder.REHEARSAL_ENV, "0")
+    kb = KernelBuilder(enabled=True)
+    assert not kb.rehearse
+    with kb.rehearsal():
+        assert not kb.rehearsing() and not kb.active()
+        kb.build("op", [("k", *_record(tmp_path / "x", 0))])
+    assert not (tmp_path / "x").exists()
 
 
 @pytest.fixture

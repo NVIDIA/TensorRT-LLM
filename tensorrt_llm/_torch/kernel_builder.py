@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """``KernelBuilder``: kernels built on worker processes before the calls that need them.
 
-For ops whose kernels compile on first use outside the autotuner. Two modes:
+For ops whose kernels compile on first use outside the autotuner. Three modes:
 
 * Inference (outside a build pass): an op compiles a kernel it lacks on first use.
 * Build (inside :meth:`KernelBuilder.build_pass`, which the memory-profiling warmup opens): for
@@ -10,11 +10,14 @@ For ops whose kernels compile on first use outside the autotuner. Two modes:
   lists the kernels of every shape its ``BuildConfig`` sweeps, as tuning buckets do, builds them
   on the rank's workers (``tensorrt_llm._torch.build_pool``), and goes on once they are built.
   The other ops compile their kernels on first use, as in inference mode.
+* Rehearsal (in :meth:`KernelBuilder.rehearsal`): an op that sets ``use_build_pool_in_rehearsal``
+  queues its builds and goes on at once. :meth:`KernelBuilder.join` waits for them.
 
 A build is a :class:`BuildTask`. ``BuildConfig.strategy=SHARED`` splits the builds across the
 ranks that share JIT builds and ``BuildConfig.share_scope``. :meth:`KernelBuilder.build_kernels`
 builds a list of ``process_built`` CuTe DSL compile calls, such as a model's prewarm list.
 ``TLLM_KERNEL_BUILDER=0`` turns KernelBuilder off.
+``TLLM_KERNEL_BUILDER_REHEARSAL=0`` turns the rehearsal off.
 """
 
 from __future__ import annotations
@@ -56,11 +59,14 @@ from .build_pool import (
     REFUSED,
     Build,
     BuildPool,
+    BuildResult,
     BuildStrategy,
     Claim,
 )
 
 __all__ = ["BuildConfig", "BuildStrategy", "BuildTask", "DynamicSpec", "KernelBuilder"]
+
+REHEARSAL_ENV = "TLLM_KERNEL_BUILDER_REHEARSAL"
 
 
 class BuildTask(NamedTuple):
@@ -102,12 +108,15 @@ class BuildConfig:
         use_build_pool_in_warmup: In build mode, the op's calls build the kernels of the shapes
             they sweep on the build pool's workers before they go on. For ops whose builds are
             long enough to repay a worker; without it, the op compiles on first use.
+        use_build_pool_in_rehearsal: In a rehearsal, the op's calls queue the builds of the
+            shapes they sweep on the build pool, and the checkpoint loads while they build.
     """
 
     dynamic_specs: Tuple[DynamicSpec, ...] = ()
     strategy: BuildStrategy = BuildStrategy.PER_RANK
     share_scope: Optional[Callable[[], str]] = None
     use_build_pool_in_warmup: bool = False
+    use_build_pool_in_rehearsal: bool = False
 
     def shapes(self, observed: Mapping[str, int]) -> List[Dict[str, int]]:
         """Every combination of the dimensions' buckets for a call that has ``observed``."""
@@ -159,10 +168,17 @@ class KernelBuilder:
     _instance: Optional["KernelBuilder"] = None
     _instance_lock = threading.Lock()
 
-    def __init__(self, enabled: Optional[bool] = None):
+    def __init__(self, enabled: Optional[bool] = None, rehearse: Optional[bool] = None):
         self.enabled = os.environ.get(ENABLE_ENV, "1") != "0" if enabled is None else enabled
+        # Whether the model loader runs a rehearsal before it loads the checkpoint.
+        self.rehearse = self.enabled and (
+            os.environ.get(REHEARSAL_ENV, "1") != "0" if rehearse is None else rehearse
+        )
         self._lock = threading.Lock()
         self._passes = 0
+        self._rehearsals = 0
+        # The calls that join() makes when the rehearsal's builds end: one for each queued batch.
+        self._pending: List[Callable[[], None]] = []
         # The shapes listed so far for each (op, call signature).
         self._listed: Dict[Tuple[str, Hashable], set] = {}
         # The (op, key) of every build asked for so far.
@@ -208,9 +224,46 @@ class KernelBuilder:
             return self.build_pass("warmup")
         return contextlib.nullcontext()
 
+    @contextlib.contextmanager
+    def rehearsal(self) -> Iterator[None]:
+        """Rehearsal mode (see the module). The caller keeps a ``BuildPool`` pass open until after
+        :meth:`join`, so that the queued builds continue after the forwards."""
+        if not self.rehearse:
+            yield
+            return
+        with self._lock:
+            self._passes += 1
+            self._rehearsals += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._passes -= 1
+                self._rehearsals -= 1
+
     def active(self) -> bool:
-        """Whether an op builds its kernels ahead now (build mode)."""
+        """Whether an op builds its kernels ahead now (build or rehearsal mode)."""
         return self.enabled and self._passes > 0
+
+    def rehearsing(self) -> bool:
+        """Whether a rehearsal runs: an op queues its builds and does not wait for them."""
+        return self.enabled and self._rehearsals > 0
+
+    def _uses_pool(self, config: BuildConfig) -> bool:
+        """Whether the builds of ``config`` go to the build pool now: in a rehearsal, as
+        ``use_build_pool_in_rehearsal`` says, else as ``use_build_pool_in_warmup`` says."""
+        if self.rehearsing():
+            return config.use_build_pool_in_rehearsal
+        return config.use_build_pool_in_warmup
+
+    def join(self, wait: bool = True) -> None:
+        """Wait for the builds that the rehearsal queued, and log how they ended. With ``wait``
+        False, forget them (for a rehearsal that failed)."""
+        with self._lock:
+            pending, self._pending = self._pending, []
+        if wait:
+            for settle in pending:
+                settle()
 
     # Registration.
 
@@ -227,10 +280,12 @@ class KernelBuilder:
         ``shapes`` are those ``config`` sweeps for a call that has ``observed`` and that no earlier
         call of ``(op, signature)`` swept. ``list_builds`` returns ``(key, BuildTask)`` pairs, or
         ``(key, BuildTask, BuildConfig)`` for a build whose configuration is not ``config``.
+        In a rehearsal, for a ``config`` that sets ``use_build_pool_in_rehearsal``, queue the
+        builds and return at once.
 
         A failure to list leaves the kernels to the op.
         """
-        if not (self.active() and config.use_build_pool_in_warmup and BuildPool.get().accepting()):
+        if not (self.active() and self._uses_pool(config) and BuildPool.get().accepting()):
             return
         swept = config.shapes(observed)
         with self._lock:
@@ -266,7 +321,7 @@ class KernelBuilder:
     def build(self, op: str, builds: Sequence[Tuple[Hashable, BuildTask, BuildConfig]]) -> None:
         """In build mode, build the kernels of ``builds`` (``(key, BuildTask, BuildConfig)``)
         not asked for before on the rank's worker processes, in parallel, and return once they
-        are built.
+        are built. In a rehearsal, queue them and return at once (:meth:`join` waits for them).
 
         With the SHARED strategy, a build another rank's worker started first is that rank's:
         this one waits for the builds it left to other ranks, at most ``TLLM_JIT_SHARE_WAIT_S``
@@ -285,7 +340,7 @@ class KernelBuilder:
         if not new:
             return
         pool = BuildPool.get()
-        to_pool = [b for b in new if b[2].use_build_pool_in_warmup] if pool.accepting() else []
+        to_pool = [b for b in new if self._uses_pool(b[2])] if pool.accepting() else []
         if len(to_pool) < len(new):
             with self._lock:
                 self._op_stats(op).inline += len(new) - len(to_pool)
@@ -296,7 +351,15 @@ class KernelBuilder:
             for key, task, config in self._rotated(to_pool)
         ]
         t0 = time.perf_counter()
-        results = pool.build(jobs)
+        if self.rehearsing():
+            batch = pool.submit(jobs)
+            with self._lock:
+                self._pending.append(lambda: self._settle(op, jobs, batch.wait(), t0))
+            return
+        self._settle(op, jobs, pool.build(jobs), t0)
+
+    def _settle(self, op: str, jobs: List[Build], results: List[BuildResult], t0: float) -> None:
+        """Wait for the builds of ``jobs`` that other ranks claimed, then count the results."""
         counts = collections.Counter(result.status for result in results)
         claimed = [job.claim for job, result in zip(jobs, results) if result.status == CLAIMED]
         if claimed:

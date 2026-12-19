@@ -10,6 +10,7 @@ MQA/GQA numerical coverage lives in the parent ``test_sparse_mqa_gqa.py``
 module.
 """
 
+import functools
 import sys
 import weakref
 from types import ModuleType, SimpleNamespace
@@ -156,6 +157,26 @@ def test_msa_metadata_stages_query_rows_for_dynamic_kv_lens(
         assert metadata.msa_q_batch_row[:total].tolist() == expected_rows
         assert metadata.msa_q_intra[:total].tolist() == expected_offsets
         assert metadata.msa_kv_lens_staged[:batch].tolist() == [n + 1 for n in qo_lens]
+
+
+@pytest.mark.cpu_only
+def test_a_rehearsal_leaves_the_split_proxy_prewarm_to_load_its_variants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The rehearsal queues the builds of the KV-split proxy variants. The warmup's first prewarm
+    still runs, to load them."""
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import msa_indexer
+
+    # The rehearsal calls the function under the prewarm's cache.
+    assert callable(msa_indexer.prewarm_split_proxy_variants.__wrapped__)
+    runs = []
+    prewarm = functools.lru_cache(maxsize=None)(lambda *args: runs.append(args))
+    args = (torch.float8_e4m3fn, 8, 64)
+    monkeypatch.setattr(msa_indexer, "prewarm_split_proxy_variants", prewarm)
+    msa_indexer.queue_split_proxy_variant_builds(*args)
+    prewarm(*args)
+    prewarm(*args)
+    assert runs == [args, args]
 
 
 def test_msa_package_availability_installs_cutlass_compatibility_aliases(monkeypatch):

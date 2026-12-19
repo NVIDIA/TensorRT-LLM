@@ -248,6 +248,17 @@ FlashInfer op is missing on the others), or when the ranks cannot agree on skipp
   would capture stale state without that forward, so compare a model's outputs with and without the
   switch before relying on it.
 
+### Kernel Builds Beside the Checkpoint Load
+
+A model can rehearse its warmup on dummy weights (`rehearses_on_dummy_weights`: MiniMax-M3 on
+Modeling V1 and its sm_103 Modeling V2 targets). For such a model, TensorRT-LLM builds the engine
+on dummy weights first, and a rehearsal runs the warmup's forwards on a temporary KV cache. During
+the rehearsal, the ops that opt in queue their kernel builds on the worker processes of each rank.
+The checkpoint loads while the workers build. Before TensorRT-LLM sizes the KV cache, the workers
+stop and free their GPU memory. The warmup then finds the kernels built. The startup log shows
+these steps as the `rehearsal`, `checkpoint` and `gpu_builds` phases. Set
+`TLLM_KERNEL_BUILDER_REHEARSAL=0` to load the checkpoint first, without a rehearsal.
+
 ## Unified Cache for Compiled Artifacts
 
 Set `TRTLLM_CACHE_DIR` before importing TensorRT-LLM to place its compiled

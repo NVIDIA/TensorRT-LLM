@@ -31,7 +31,11 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar, Union, cast
 
 import torch
 
-from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
+from tensorrt_llm._torch.flashinfer_utils import (
+    IS_FLASHINFER_AVAILABLE,
+    get_env_enable_pdl,
+    queue_flashinfer_module_builds,
+)
 from tensorrt_llm.logger import logger
 
 if TYPE_CHECKING:
@@ -472,6 +476,12 @@ def warmup_sampling_module() -> None:
             "flashinfer sampling module prewarm failed; it will be built "
             f"lazily on first use. {type(e).__name__}: {e}"
         )
+
+
+def queue_sampling_module_build() -> None:
+    """In a KernelBuilder rehearsal, queue the build of flashinfer's sampling module. The top-k
+    module builds in ``warmup_topk_module``, because the rehearsal would wait minutes for it."""
+    queue_flashinfer_module_builds(("sampling",))
 
 
 _topk_module_ready: Optional[bool] = None
