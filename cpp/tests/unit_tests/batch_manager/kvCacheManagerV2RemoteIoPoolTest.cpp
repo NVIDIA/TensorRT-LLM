@@ -757,16 +757,16 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, FailurePublishesTicketAndDoesNotDeadlockS
     CudaStreamGuard guard;
     constexpr size_t kPageBytes = 4096;
 
+    auto done = std::make_shared<std::atomic<bool>>(false);
     auto client = makeFakeClient(dir,
-        [&](bool /*write*/, std::vector<RemoteIo> const& /*ios*/, size_t /*bytes*/)
-        { return std::make_unique<ImmediateAttempt>("simulated NIXL transport failure"); });
+        [done](bool, std::vector<RemoteIo> const&, size_t)
+        { return std::make_unique<ControlledAttempt>(done, nullptr, "simulated NIXL transport failure"); });
 
     StagingBufferManager stagingMgr(1U << 20U, StagingBufferMemory::kPinnedHost);
     RemoteIoPool pool(2);
     RemoteIoTicket ticket;
-
+    auto handle = std::make_shared<AsyncRemoteStagingHandle>();
     {
-        auto handle = std::make_shared<AsyncRemoteStagingHandle>();
         handle->staging = stagingMgr.tryAcquire(kPageBytes, kPageBytes, kPageBytes, 16, guard.stream);
         ASSERT_NE(handle->staging, nullptr);
         AsyncStagingSetupGuard setupGuard(handle, guard.stream);
@@ -776,22 +776,27 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, FailurePublishesTicketAndDoesNotDeadlockS
         setupGuard.markNoPostTransferGpuUse();
     }
 
-    // Stream synchronization MUST complete promptly even though the transfer failed.
+    // Let the worker release the last owner after the setup guard exits.
+    done->store(true, std::memory_order_release);
     ASSERT_EQ(cuStreamSynchronize(guard.stream), CUDA_SUCCESS);
     pool.waitIdle();
 
-    EXPECT_FALSE(pool.waitForResult(ticket).succeeded);
+    auto const result = pool.waitForResult(ticket);
+    EXPECT_EQ(result.cudaStatus, CUDA_SUCCESS);
+    EXPECT_FALSE(result.succeeded);
     EXPECT_TRUE(client->failed());
     client->logPendingFailure();
     EXPECT_THROW(client->checkUsable(), RemoteMemError);
     EXPECT_TRUE(pool.takeUnquiescedTransfers().empty());
 
     auto reapable = pool.takeReapableStaging();
-    EXPECT_EQ(reapable.size(), 1U);
-    for (auto& h : reapable)
-    {
-        h->staging.reset();
-    }
+    ASSERT_EQ(reapable.size(), 1U);
+    ASSERT_EQ(reapable.front(), handle);
+    EXPECT_EQ(handle->activeOwners.load(std::memory_order_acquire), 0U);
+    ASSERT_NE(handle->staging, nullptr);
+    handle->staging.reset();
+    auto const bytes = stagingMgr.totalSize();
+    EXPECT_NE(stagingMgr.tryAcquire(bytes, bytes, bytes, 16, std::nullopt), nullptr);
 }
 
 TEST(KvCacheManagerV2RemoteIoPoolTest, BackgroundTicketsPreserveCudaFailureAcrossSuccessfulWrite)
@@ -2666,8 +2671,8 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, PrepareHelperThreadFailureFailsClosedBefo
 
     RemoteIoPool pool(1);
     RemoteIoTicket ticket;
+    auto handle = std::make_shared<AsyncRemoteStagingHandle>();
     {
-        auto handle = std::make_shared<AsyncRemoteStagingHandle>();
         handle->staging = stagingMgr.tryAcquire(1ULL << 20U, 1ULL << 20U, 1ULL << 20U, 16, guard.stream);
         ASSERT_NE(handle->staging, nullptr);
         AsyncStagingSetupGuard setupGuard(handle, guard.stream);
@@ -2675,16 +2680,23 @@ TEST(KvCacheManagerV2RemoteIoPoolTest, PrepareHelperThreadFailureFailsClosedBefo
                       /*timeoutMs=*/5000, guard.stream, handle, &ticket),
             CUDA_SUCCESS);
         setupGuard.markNoPostTransferGpuUse();
-    }
-    ASSERT_EQ(cuStreamSynchronize(guard.stream), CUDA_SUCCESS);
-    EXPECT_FALSE(pool.waitForResult(ticket).succeeded);
-    pool.waitIdle();
 
+        // Keep the setup guard alive until the worker releases its owner.
+        ASSERT_EQ(cuStreamSynchronize(guard.stream), CUDA_SUCCESS);
+        pool.waitIdle();
+        EXPECT_EQ(handle->activeOwners.load(std::memory_order_acquire), 1U);
+        EXPECT_NE(handle->staging, nullptr);
+    }
+
+    EXPECT_FALSE(pool.waitForResult(ticket).succeeded);
     EXPECT_EQ(submitCalls.load(std::memory_order_relaxed), 0);
     EXPECT_TRUE(client->failed());
-    auto reaped = pool.takeReapableStaging();
-    ASSERT_EQ(reaped.size(), 1U);
-    reaped.front()->staging.reset();
+    EXPECT_TRUE(pool.takeUnquiescedTransfers().empty());
+    EXPECT_TRUE(pool.takeReapableStaging().empty());
+    EXPECT_EQ(handle->activeOwners.load(std::memory_order_acquire), 0U);
+    EXPECT_EQ(handle->staging, nullptr);
+    auto const bytes = stagingMgr.totalSize();
+    EXPECT_NE(stagingMgr.tryAcquire(bytes, bytes, bytes, 16, std::nullopt), nullptr);
     pool.drainAndStop();
 }
 
