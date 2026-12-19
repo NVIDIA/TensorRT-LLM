@@ -19,7 +19,13 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import (
 )
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Params
 
-from ._utils import _assert_allocation_free, _assert_fp8_close, _plan_indexer
+from ._utils import (
+    _assert_allocation_free,
+    _assert_fp8_close,
+    _plan_indexer,
+    _precompile_csa2_plans_by_swa_exponent,
+    _prims_ts_precompile_worker_budget,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
@@ -41,6 +47,147 @@ skip_no_fused_context = pytest.mark.skipif(
     not torch.cuda.is_available() or not _fused_context_supported(torch.cuda.current_device()),
     reason="The fused CSA2 context kernel requires an SM100-family GPU",
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _precompile_backend_prims_ts_kernels(request: pytest.FixtureRequest) -> None:
+    if _prims_ts_precompile_worker_budget() < 2:
+        return
+    selected = {
+        getattr(item, "originalname", item.name)
+        for item in request.session.items
+        if item.module is request.module
+    }
+    if not any(name.startswith("test_prims_ts_") for name in selected):
+        return
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import direct_decode, prims_ts
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    above = _prims_ts_query_count("above")
+    inside = _prims_ts_query_count("inside")
+    gen_rows = direct_decode.MAX_ROWS + 1
+    early_rows = max(192, prims_ts._EARLY_SELECTION_BANK_ROWS)
+
+    groups: dict[int | None, list[tuple[int, int, dict[str, object], bool]]] = {
+        None: [],
+        -2: [],
+        2: [],
+        3: [],
+    }
+
+    def add_gen(
+        exponent: int | None,
+        rows: int,
+        heads: int,
+        extra: int,
+        swa_fmt: str,
+        main_fmt: str = "main",
+        *,
+        raw: bool | None = None,
+    ) -> None:
+        use_raw = (
+            prims_ts._reads_raw_selections(device, rows, heads, 128 + extra, swa_fmt, main_fmt)
+            if raw is None
+            else raw
+        )
+        groups[exponent].append(
+            (
+                rows,
+                heads,
+                dict(
+                    max_extra_topk=extra,
+                    swa_cache_format=swa_fmt,
+                    main_cache_format=main_fmt,
+                    valid_prefix=not use_raw,
+                    raw_selections=use_raw,
+                ),
+                False,
+            )
+        )
+
+    if "test_prims_ts_independent_generation_and_output" in selected:
+        for swa_fmt in ("swa_fp8", "swa"):
+            add_gen(None, above, 64, 512, swa_fmt, raw=False)
+    if "test_prims_ts_early_selection_matches_serial" in selected:
+        for swa_fmt in ("swa_fp8", "swa"):
+            for extra in (0, 512):
+                add_gen(None, 3, 16, extra, swa_fmt, raw=False)
+    if selected & {
+        "test_prims_ts_selection_bank_claims_in_compaction",
+        "test_prims_ts_generation_decodes_nvfp4_main_in_kernel",
+        "test_prims_ts_group_layers_share_main_compaction",
+    }:
+        for main_fmt in ("main", "main_fp8"):
+            add_gen(None, early_rows, 64, 512, "swa_fp8", main_fmt, raw=False)
+    if "test_prims_ts_generation_main_values_independent_of_tile_rows" in selected:
+        for exponent in (-2, 2):
+            for main_fmt in ("main", "main_fp8"):
+                add_gen(exponent, early_rows, 64, 512, "swa_fp8", main_fmt, raw=False)
+    if "test_prims_ts_generation_keys_agree_across_direct_decode_rows" in selected:
+        add_gen(-2, gen_rows, 16, 512, "swa_fp8", raw=False)
+        add_gen(2, gen_rows, 16, 512, "swa_fp8", raw=False)
+        add_gen(None, gen_rows, 16, 512, "swa_fp8", raw=False)
+        add_gen(None, gen_rows, 8, 512, "swa_fp8", raw=False)
+        add_gen(None, gen_rows, 16, 512, "swa", raw=False)
+    if selected & {
+        "test_prims_ts_generation_query_range_agrees_across_direct_decode_rows",
+        "test_prims_ts_generation_query_underflow_agrees_across_direct_decode_rows",
+    }:
+        for heads in (16, 8):
+            add_gen(None, gen_rows, heads, 512, "swa_fp8", raw=False)
+    if "test_prims_ts_generation_main_underflow_agrees_across_direct_decode_rows" in selected:
+        for heads in (16, 8):
+            add_gen(2, gen_rows, heads, 512, "swa_fp8", raw=False)
+    if "test_prims_ts_large_plan_query_counts_once_in_workspace" in selected:
+        add_gen(None, 40, 16, 0, "swa_fp8")
+    if "test_prims_ts_raw_selections_match_compacted" in selected:
+        for swa_fmt in ("swa_fp8", "swa"):
+            for extra in (0, 512):
+                for raw in (False, True):
+                    add_gen(None, 6, 8, extra, swa_fmt, raw=raw)
+                add_gen(None, 12, 64, extra, swa_fmt, raw=False)
+    if "test_prims_ts_packed_context_and_output" in selected:
+        for main_fmt in ("main", "main_fp8"):
+            add_gen(None, above, 64, 512, "swa", main_fmt, raw=False)
+    if "test_prims_ts_packed_source_edges" in selected:
+        for heads, extra in ((1, 0), (8, 17), (32, 0), (128, 17)):
+            add_gen(None, 4, heads, extra, "swa", raw=False)
+            if extra:
+                add_gen(None, 4, heads, 0, "swa", raw=False)
+    if "test_prims_ts_precompiles_once_per_arena" in selected:
+        for swa_fmt, main_fmt in (("swa", "main"), ("swa_fp8", "main"), ("swa_fp8", "main_fp8")):
+            groups[None].append(
+                (
+                    2,
+                    3,
+                    dict(swa_cache_format=swa_fmt, main_cache_format=main_fmt, valid_prefix=True),
+                    True,
+                )
+            )
+    if "test_prims_ts_packed_launch_boundaries" in selected:
+        groups[None].append((256, 1, dict(max_extra_topk=17, has_sinks=True), True))
+    if "test_prims_ts_packed_amplified_graph_reference" in selected:
+        for heads, rows, topk, extra_topk, has_sinks in (
+            (16, 5, 137, 19, True),
+            (64, 64, 128, 129, True),
+            (128, 3, 129, 257, True),
+            (32, 2, 11, 0, False),
+            (16, 2, 128, 3, True),
+        ):
+            groups[None].append(
+                (
+                    rows,
+                    heads,
+                    dict(max_topk=topk, max_extra_topk=extra_topk, has_sinks=has_sinks),
+                    True,
+                )
+            )
+    if "test_prims_ts_scales_keep_image_token_magnitudes" in selected:
+        for exponent in (None, 3):
+            for main_fmt in ("main", "main_fp8"):
+                add_gen(exponent, inside, 64, 512, "swa_fp8", main_fmt, raw=False)
+
+    _precompile_csa2_plans_by_swa_exponent(groups, device=device)
 
 
 def _reference(

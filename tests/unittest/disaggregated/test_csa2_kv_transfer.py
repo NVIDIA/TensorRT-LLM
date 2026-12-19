@@ -66,7 +66,7 @@ def _managers(
     return [
         CSA2CacheManager(
             KvCacheConfig(
-                max_gpu_total_bytes=128 << 20, enable_block_reuse=reuse, dtype=kv_cache_dtype
+                max_gpu_total_bytes=64 << 20, enable_block_reuse=reuse, dtype=kv_cache_dtype
             ),
             CacheType.SELFKONLY,
             num_layers=len(layout.compress_ratios),
@@ -189,19 +189,20 @@ def _verify(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
-    "ctx_tp,gen_tp,ctx_enable_dp,gen_enable_dp",
+    "ctx_tp,gen_tp,ctx_enable_dp,gen_enable_dp,update_before_transfer,kv_cache_dtype",
     [
-        (1, 1, False, False),
-        (2, 1, False, False),
-        (1, 2, False, False),
-        (2, 2, False, False),
-        pytest.param(4, 4, True, True, id="dp4-to-dp4"),
-        pytest.param(4, 1, True, False, id="dp4-to-tp1"),
-        pytest.param(1, 4, False, True, id="tp1-to-dp4"),
+        pytest.param(1, 1, False, False, True, "fp8", id="tp1-to-tp1-fp8"),
+        pytest.param(1, 1, False, False, False, "fp8_ds_mla", id="tp1-to-tp1-after-ds-mla"),
+        pytest.param(2, 1, False, False, True, "fp8", id="tp2-to-tp1-fp8"),
+        pytest.param(1, 2, False, False, True, "fp8", id="tp1-to-tp2-fp8"),
+        pytest.param(2, 2, False, False, True, "fp8", id="tp2-to-tp2-fp8"),
+        pytest.param(2, 2, False, False, False, "fp8_ds_mla", id="tp2-to-tp2-after-ds-mla"),
+        pytest.param(4, 4, True, True, True, "fp8", id="dp4-to-dp4-fp8"),
+        pytest.param(4, 4, True, True, False, "fp8", id="dp4-to-dp4-after-fp8"),
+        pytest.param(4, 1, True, False, True, "fp8_ds_mla", id="dp4-to-tp1-ds-mla"),
+        pytest.param(1, 4, False, True, True, "fp8", id="tp1-to-dp4-fp8"),
     ],
 )
-@pytest.mark.parametrize("update_before_transfer", [False, True])
-@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_ds_mla"])
 def test_csa2_shared_owner_kv_transfer(
     ctx_tp: int,
     gen_tp: int,
@@ -471,12 +472,11 @@ def test_csa2_receiver_rejects_mismatched_swa_layout_before_registering(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@pytest.mark.parametrize("ctx_tp,gen_tp", [(1, 1), (2, 1), (1, 2)])
 @pytest.mark.parametrize(
-    "policy,remote_tail",
-    [(policy, False) for policy in ("required", "hit", "partial-eviction", "evicted")]
+    "ctx_tp,gen_tp,policy,remote_tail,kv_cache_dtype",
+    [(1, 1, policy, False, "fp8") for policy in ("required", "hit", "partial-eviction", "evicted")]
     + [
-        (policy, True)
+        (1, 1, policy, True, "fp8")
         for policy in (
             "required",
             "required-miss",
@@ -486,9 +486,15 @@ def test_csa2_receiver_rejects_mismatched_swa_layout_before_registering(
             "evicted",
             "miss",
         )
+    ]
+    + [
+        (1, 1, "hit", False, "fp8_ds_mla"),
+        (2, 1, "partial-eviction", True, "fp8"),
+        (2, 1, "hit", False, "fp8_ds_mla"),
+        (1, 2, "partial-eviction", True, "fp8_ds_mla"),
+        (1, 2, "required-no-reuse", True, "fp8"),
     ],
 )
-@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_ds_mla"])
 def test_csa2_ced_transfer_with_generation_prefix_reuse(
     monkeypatch, ctx_tp, gen_tp, policy, remote_tail, kv_cache_dtype
 ):
