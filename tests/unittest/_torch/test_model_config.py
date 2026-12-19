@@ -25,7 +25,9 @@ from tensorrt_llm.llmapi.llm_args import (
     DeepSeekSparseAttentionConfig,
     DeepSeekV4SparseAttentionConfig,
     MiniMaxM3SparseAttentionConfig,
+    TorchLlmArgs,
 )
+from tensorrt_llm.llmapi.llm_utils import ModelLoader
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
@@ -500,6 +502,58 @@ def test_deepseek_v4_mtp_layers_take_the_routed_moe_layout_of_their_mtp_block(
     for layer_idx, layout in enumerate(expected):
         experts = layer_quant_config[f"model.layers.{layer_idx}.mlp.experts"]
         assert (experts.quant_algo, experts.group_size) == layout, layer_idx
+
+
+def test_modelopt_flat_kv_scheme_with_null_algo():
+    config = {"quant_method": "modelopt", "kv_cache_quant_algo": None, "kv_cache_scheme": "FP8"}
+    assert read_modelopt_quant_config(config)["kv_cache_quant_algo"] == "FP8"
+
+
+@pytest.mark.parametrize("sidecar", [False, True], ids=["inline-kv-only", "sidecar-with-weights"])
+def test_modelopt_layerwise_kv_cache(tmp_path, sidecar):
+    """A recipe selects KV formats independently of the weight quantization."""
+    recipe = {
+        "kv_cache_schema_version": 1,
+        "kv_cache_quantized_layers": {"model.layers.0.self_attn": {"quant_algo": "FP8"}},
+    }
+    if sidecar:
+        recipe["kv_cache_quantized_layers"]["model.layers.1.self_attn"] = {"quant_algo": "NVFP4"}
+        recipe["kv_cache_quant_algo"] = "MIXED_PRECISION"
+        (tmp_path / "hf_quant_config.json").write_text(json.dumps({"quantization": recipe}))
+        inline = {"quant_algo": "FP8", "kv_cache_quant_algo": "NVFP4"}
+    else:
+        inline = {**recipe, "kv_cache_scheme": {"type": "float", "num_bits": 8}}
+    config = {
+        "model_type": "qwen3",
+        "architectures": ["Qwen3ForCausalLM"],
+        "num_hidden_layers": 3,
+        "quantization_config": {"quant_method": "modelopt", **inline},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    args = TorchLlmArgs(model=str(tmp_path))
+    assert ModelLoader(args)._update_from_hf_quant_config()
+    model = ModelConfig.from_pretrained(str(tmp_path), moe_backend="CUTLASS")
+    assert model.layerwise_kv_cache_quant_algos == {
+        name: entry["quant_algo"] for name, entry in recipe["kv_cache_quantized_layers"].items()
+    }
+    for quant in (model.quant_config, args.quant_config):
+        assert quant.quant_algo == (QuantAlgo.FP8 if sidecar else None)
+        assert quant.kv_cache_quant_algo is None
+
+
+@pytest.mark.parametrize(
+    "version, layers, message",
+    [
+        (True, {}, "kv_cache_schema_version"),
+        (1, {}, "kv_cache_quantized_layers"),
+        (1, {"layer": {"quant_algo": "FP8_K_NVFP4_V"}}, "FP8 or NVFP4"),
+    ],
+)
+def test_modelopt_rejects_invalid_kv_recipe(version, layers, message):
+    recipe = {"kv_cache_schema_version": version, "kv_cache_quantized_layers": layers}
+    with pytest.raises(ValueError, match=message):
+        read_modelopt_quant_config({"quantization": recipe})
 
 
 @pytest.mark.parametrize("sidecar", [True, False], ids=["modelopt-file", "modelopt-inline"])

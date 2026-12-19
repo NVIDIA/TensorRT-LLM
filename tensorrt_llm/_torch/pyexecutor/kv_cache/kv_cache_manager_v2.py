@@ -2609,6 +2609,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # after the layers it describes itself (KimiK3HybridCacheManager).
     # Empty when ``layer_specs`` describes every layer.
     _appended_draft_layer_specs: dict[int, KVCacheLayerSpec] = {}
+    # Hybrid managers keep recurrent layers at their original local indices.
+    _target_attention_layer_specs: dict[int, KVCacheLayerSpec] = {}
 
     # Standalone-drafter opt-ins (DRAFT_KV_OPT_IN_KWARGS); off for instances built without __init__.
     _draft_kv_reserve_guard: bool = False
@@ -3262,7 +3264,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 else layer.sliding_window_size
                 for layer in self.layer_specs
             ]
-        for local_layer_id, layer in self._appended_draft_layer_specs.items():
+        for local_layer_id, layer in self._partial_layer_specs.items():
             window = layer.sliding_window_size
             self.max_attention_window_vec[local_layer_id] = (
                 None if window is None or window >= max_seq_len else window
@@ -4500,11 +4502,16 @@ class KVCacheManagerV2(BaseResourceManager):
         role_b = None if self.kv_cache_type == CacheTypeCpp.SELFKONLY else Role.VALUE
         return Role.KEY, role_b
 
+    @cached_property
+    def _partial_layer_specs(self) -> dict[int, KVCacheLayerSpec]:
+        """Storage overrides for managers that define their own layer order."""
+        return self._target_attention_layer_specs | self._appended_draft_layer_specs
+
     def _explicit_layer_spec(self, local_layer_id: int) -> Optional[KVCacheLayerSpec]:
         """Explicitly supplied storage of a local layer, or None."""
         if self.layer_specs is not None:
             return self.layer_specs[local_layer_id]
-        return self._appended_draft_layer_specs.get(local_layer_id)
+        return self._partial_layer_specs.get(local_layer_id)
 
     def _get_layer_kv_factor_by_local_id(self, local_layer_id: int) -> int:
         layer = self._explicit_layer_spec(local_layer_id)
@@ -4836,10 +4843,9 @@ class KVCacheManagerV2(BaseResourceManager):
         if self.layer_specs is not None:
             storage_layouts = {(layer.dtype, layer.kv_factor) for layer in self.layer_specs}
             self._use_per_layer_page_tables |= len(storage_layouts) > 1
-        elif self._appended_draft_layer_specs:
+        elif self._partial_layer_specs:
             storage_layouts = {(self.dtype, self.kv_factor)} | {
-                (layer.dtype, layer.kv_factor)
-                for layer in self._appended_draft_layer_specs.values()
+                (layer.dtype, layer.kv_factor) for layer in self._partial_layer_specs.values()
             }
             self._use_per_layer_page_tables |= len(storage_layouts) > 1
         if self._use_per_layer_page_tables:
@@ -5720,10 +5726,10 @@ class KVCacheManagerV2(BaseResourceManager):
 
             layer_configs: List[AttentionLayerConfig] = []
             for layer_id in typed_range(LayerId(self.num_local_layers)):
-                appended_layer = self._appended_draft_layer_specs.get(int(layer_id))
-                if appended_layer is not None:
+                layer_spec = self._explicit_layer_spec(int(layer_id))
+                if layer_spec is not None:
                     layer_configs.append(
-                        self._explicit_layer_config(int(layer_id), appended_layer, tokens_per_block)
+                        self._explicit_layer_config(int(layer_id), layer_spec, tokens_per_block)
                     )
                     continue
                 buffer_type = self._get_buffer_roles_for_layer(layer_id)
@@ -7251,7 +7257,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def get_layer_cache_spec(self, global_layer_id: int) -> KVCacheLayerSpec:
         """Return an explicitly supplied rank-local layer specification."""
-        if self.layer_specs is None and not self._appended_draft_layer_specs:
+        if not self.has_per_layer_kv_dtype:
             raise RuntimeError("this manager was not constructed with explicit layer specs")
         try:
             local_layer_id = self.layer_offsets[global_layer_id]
@@ -7274,14 +7280,16 @@ class KVCacheManagerV2(BaseResourceManager):
             raise KeyError(f"global layer {global_layer_id} is not local to this rank")
         return KVCacheLayerOwner.TARGET
 
+    @property
+    def has_per_layer_kv_dtype(self) -> bool:
+        """Whether the manager supplies explicit storage formats for any layer."""
+        return bool(self.layer_specs or self._partial_layer_specs)
+
     def get_layer_dtype(self, global_layer_id: int) -> DataType:
-        if self.layer_specs is None:
-            local_layer_id = self.layer_offsets.get(global_layer_id)
-            if local_layer_id is None:
-                raise KeyError(f"global layer {global_layer_id} is not local to this rank")
-            appended = self._appended_draft_layer_specs.get(local_layer_id)
-            return appended.dtype if appended is not None else self.dtype
-        return self.get_layer_cache_spec(global_layer_id).dtype
+        local_layer_id = self.layer_offsets.get(global_layer_id)
+        if local_layer_id is None:
+            raise KeyError(f"global layer {global_layer_id} is not local to this rank")
+        return self._get_layer_dtype_by_local_id(local_layer_id)
 
     def get_layer_buffer_roles(self, global_layer_id: int) -> tuple[DataRole, ...]:
         if global_layer_id not in self.layer_offsets:
@@ -12382,11 +12390,11 @@ class KVCacheManagerV2(BaseResourceManager):
             if self.kv_cache_type != CacheTypeCpp.SELFKONLY:
                 data_roles.append(Role.VALUE_BLOCK_SCALE)
 
-        appended = self._appended_draft_layer_specs
-        return sum(layer.bytes_per_token() for layer in appended.values()) + sum(
+        explicit = self._partial_layer_specs
+        return sum(layer.bytes_per_token() for layer in explicit.values()) + sum(
             self.get_layer_bytes_per_token(local_layer_idx=local_layer_idx, data_role=data_role)
             for local_layer_idx in range(self.num_local_layers)
-            if local_layer_idx not in appended
+            if local_layer_idx not in explicit
             for data_role in data_roles
         )
 

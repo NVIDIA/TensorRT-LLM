@@ -199,6 +199,11 @@ class ModelLoader:
         """
         quant_config = self.llm_args.quant_config
         hf_quant_algo = hf_quant_config.pop("quant_algo", None)
+        if hf_quant_config.pop("kv_cache_quantized_layers", None) is not None:
+            # The worker applies the recipe to the attention layers.
+            hf_quant_config.pop("kv_cache_schema_version")
+            if hf_quant_algo is None:
+                return
         if hf_quant_algo is None:
             raise ModelLoadError(
                 "Pre-quantized checkpoint must have quant_algo.")
@@ -283,6 +288,7 @@ class ModelLoader:
             "mixed_nvfp4_fp8": QuantAlgo.FP8,
         }.get(kv_cache_dtype)
         requires_global_quant_config_fallback = False
+        kv_only_sidecar = False
 
         hf_quant_config_path = f"{self._model_dir}/hf_quant_config.json"
         if os.path.exists(hf_quant_config_path):
@@ -314,7 +320,9 @@ class ModelLoader:
             except FileNotFoundError:
                 pass
             if normalized.get("quant_algo") is None:
-                if normalized.get("quantized_layers") is not None:
+                if "kv_cache_quantized_layers" in normalized:
+                    kv_only_sidecar = True
+                elif normalized.get("quantized_layers") is not None:
                     requires_global_quant_config_fallback = True
                     logger.info(
                         "hf_quant_config.json does not set a global quant_algo; "
@@ -365,9 +373,11 @@ class ModelLoader:
 
         if hf_quant_config is not None:
             if is_modelopt_quant_config(hf_quant_config):
-                self._apply_modelopt_quant_config(
-                    read_modelopt_quant_config(hf_quant_config),
-                    explicit_kv_cache_quant_algo)
+                normalized = read_modelopt_quant_config(hf_quant_config)
+                if kv_only_sidecar:
+                    normalized.pop("kv_cache_quant_algo", None)
+                self._apply_modelopt_quant_config(normalized,
+                                                  explicit_kv_cache_quant_algo)
                 return True
             quant_config = self.llm_args.quant_config
             # DeepSeek V3 FP8 ckpt
@@ -439,7 +449,7 @@ class ModelLoader:
 
             return True
 
-        return False
+        return kv_only_sidecar
 
     @staticmethod
     def load_hf_tokenizer(model_dir,
