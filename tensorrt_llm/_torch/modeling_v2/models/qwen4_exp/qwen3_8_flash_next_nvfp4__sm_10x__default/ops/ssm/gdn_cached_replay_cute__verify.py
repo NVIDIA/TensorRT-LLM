@@ -38,6 +38,25 @@ are issued first. Small batches (the launch is latency-bound there) bring every 
 bulk copy as soon as the slot is known (`pf=0`: no tile held in registers through the prologue) and
 take the tiles' state dots before the first barrier, while the history is still in flight
 (`early_acc`).
+
+Norm mode (`norm=` on `cached_replay_update`, compile-time `norm`; a CTA owns whole v heads, tpc
+8 or 24, and the token count is even): the output stage writes the gated RMS norm of the
+recurrence output (sigmoid gate, plain weight) instead of that output, so the gated norm launch
+leaves the chain. Per (token, v head) row of 128 the kernel repeats the instructions of the
+registered norm's 4-row kernel (`layernorm_gated._rms_norm_gated_fwd_multirow_kernel`, 4 warps)
+on the bf16 value this kernel would have stored:
+    x    = bf16(o)
+    var  = sum(x * x) / 128    summed as the Triton kernel sums (a lane holds 4 consecutive
+                               elements e0..e3 and adds (e0 + e2) + (e1 + e3), then lanes by
+                               xor-shuffles 16, 8, 4, 2, 1; squares of bf16 values are exact in
+                               fp32, so only the order of the adds matters); `div.full.f32`
+    rstd = div.full(1, sqrt.approx.ftz(var + eps))
+    y    = bf16(((x * rstd) * w) * div.full(1, 1 + ex2.approx(z * -log2 e)))
+and stores `y`, so the tensor is the norm launch's bit for bit. The lanes of half 0 store their
+rounded output over the v element they consumed, one warp a row squares and reduces them, and
+both lane halves take half of the tokens each for the gate; z and the norm weight come in by
+cp.async with the step's v rows, after the grid-dependency wait. State, history and commits are
+unchanged. The state tiles of a norm kernel are read with coherent loads.
 """
 
 from __future__ import annotations
@@ -63,7 +82,7 @@ K, V, HIST = 128, 128, 16
 GRP = 3
 #: `(q/k heads, value heads)` the kernel is compiled for: a whole layer (an attention-DP
 #: rank's), a tp2/tep2 rank's half, and a tp4/tep4 rank's quarter.
-GEOMETRIES = ((16, 48), (8, 24), (4, 12))
+GEOMETRIES = ((16, 48), (8, 24), (4, 12), (2, 6))
 TILES = GRP * (V // 16)  # m-tiles of one (request, q/k head)
 PU = 272  # shared row pitch (bytes) of 128-element bf16 rows read by ldmatrix (conflict-free)
 PK = 320  # shared row pitch of the history keys read as permuted 16-byte fragments
@@ -136,6 +155,20 @@ def _ldg4_hint(gaddr, pol, *, loc=None, ip=None):
         llvm.StructType.get_literal([_ty.i32()] * 4),
         [_ir(gaddr, cutlass.Int64, loc, ip), _ir(pol, cutlass.Int64, loc, ip)],
         "ld.global.nc.L1::no_allocate.L2::cache_hint.v4.b32 {$0, $1, $2, $3}, [$4], $5;",
+        "=r,=r,=r,=r,l,l",
+        loc,
+        ip,
+        side=True,
+    )
+    return _unpack(res, 4, cutlass.Int32, loc, ip)
+
+
+@dsl_user_op
+def _ldg4_hint_c(gaddr, pol, *, loc=None, ip=None):
+    res = _asm(
+        llvm.StructType.get_literal([_ty.i32()] * 4),
+        [_ir(gaddr, cutlass.Int64, loc, ip), _ir(pol, cutlass.Int64, loc, ip)],
+        "ld.global.L1::no_allocate.L2::cache_hint.v4.b32 {$0, $1, $2, $3}, [$4], $5;",
         "=r,=r,=r,=r,l,l",
         loc,
         ip,
@@ -685,12 +718,158 @@ def _mbar_wait(mbar, phase, *, loc=None, ip=None):
     )
 
 
+# ---- norm mode: the gated norm's arithmetic, one instruction each (nothing for the compiler
+# to contract or reorder) -------------------------------------------------------------------
+def _n_unary(text, side=False):
+    @dsl_user_op
+    def op(x, *, loc=None, ip=None):
+        return cutlass.Float32(
+            _asm(_ty.f32(), [_ir(x, cutlass.Float32, loc, ip)], text, "=f,f", loc, ip, side=side)
+        )
+
+    return op
+
+
+def _n_binary(text, side=False):
+    @dsl_user_op
+    def op(a, b, *, loc=None, ip=None):
+        return cutlass.Float32(
+            _asm(
+                _ty.f32(),
+                [_ir(a, cutlass.Float32, loc, ip), _ir(b, cutlass.Float32, loc, ip)],
+                text,
+                "=f,f,f",
+                loc,
+                ip,
+                side=side,
+            )
+        )
+
+    return op
+
+
+_n_round_bf16 = _n_unary("{ .reg .b16 h; cvt.rn.bf16.f32 h, $1; cvt.f32.bf16 $0, h; }")
+_n_mul = _n_binary("mul.rn.f32 $0, $1, $2;")
+_n_add = _n_binary("add.rn.f32 $0, $1, $2;")
+_n_div = _n_binary("div.full.f32 $0, $1, $2;")
+_n_sqrt = _n_unary("sqrt.approx.ftz.f32 $0, $1;")
+# the same instructions pinned in program order (the gate is issued stage by stage)
+_np_mul = _n_binary("mul.rn.f32 $0, $1, $2;", True)
+_np_add = _n_binary("add.rn.f32 $0, $1, $2;", True)
+_np_round_bf16 = _n_unary("{ .reg .b16 h; cvt.rn.bf16.f32 h, $1; cvt.f32.bf16 $0, h; }", True)
+_np_div = _n_binary("div.full.f32 $0, $1, $2;", True)
+_np_ex2 = _n_unary("ex2.approx.f32 $0, $1;", True)
+
+
+@dsl_user_op
+def _n_lds2(saddr, *, loc=None, ip=None):
+    """8 bytes from shared memory as two words."""
+    res = _asm(
+        llvm.StructType.get_literal([_ty.i32()] * 2),
+        [_ir(saddr, cutlass.Int32, loc, ip)],
+        "ld.shared.v2.b32 {$0, $1}, [$2];",
+        "=r,=r,r",
+        loc,
+        ip,
+        side=True,
+    )
+    return _unpack(res, 2, cutlass.Int32, loc, ip)
+
+
+@dsl_user_op
+def _mapa(saddr, rank, *, loc=None, ip=None):
+    """Map this CTA's shared-memory address into cluster CTA `rank`'s DSMEM window."""
+    return cutlass.Int32(
+        _asm(
+            _ty.i32(),
+            [_ir(saddr, cutlass.Int32, loc, ip), _ir(rank, cutlass.Int32, loc, ip)],
+            "mapa.shared::cluster.u32 $0, $1, $2;",
+            "=r,r,r",
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def _st_dsmem_f32(saddr, val, *, loc=None, ip=None):
+    _asm(
+        _ty.i32(),
+        [_ir(saddr, cutlass.Int32, loc, ip), _ir(val, cutlass.Float32, loc, ip)],
+        "{ st.shared::cluster.f32 [$1], $2; mov.u32 $0, 0; }",
+        "=r,r,f",
+        loc,
+        ip,
+        side=True,
+    )
+
+
+@dsl_user_op
+def _cluster_arrive_relaxed(*, loc=None, ip=None):
+    _asm(
+        _ty.i32(),
+        [],
+        "{ barrier.cluster.arrive.relaxed.aligned; mov.u32 $0, 0; }",
+        "=r",
+        loc,
+        ip,
+        side=True,
+    )
+
+
+@dsl_user_op
+def _cluster_arrive_release(*, loc=None, ip=None):
+    _asm(
+        _ty.i32(),
+        [],
+        "{ barrier.cluster.arrive.release.aligned; mov.u32 $0, 0; }",
+        "=r",
+        loc,
+        ip,
+        side=True,
+    )
+
+
+@dsl_user_op
+def _cluster_wait(*, loc=None, ip=None):
+    _asm(
+        _ty.i32(), [], "{ barrier.cluster.wait.aligned; mov.u32 $0, 0; }", "=r", loc, ip, side=True
+    )
+
+
+@dsl_user_op
+def _cluster_wait_acquire(*, loc=None, ip=None):
+    _asm(
+        _ty.i32(),
+        [],
+        "{ barrier.cluster.wait.acquire.aligned; mov.u32 $0, 0; }",
+        "=r",
+        loc,
+        ip,
+        side=True,
+    )
+
+
 def _exp(x):
     return _ex2(x * LOG2E)
 
 
 def _shfl_xor(x, m):
     return cute.arch.shuffle_sync_bfly(x, offset=m)
+
+
+@dsl_user_op
+def _shfl_idx_f32(x, src_lane, *, loc=None, ip=None):
+    return cutlass.Float32(
+        _asm(
+            _ty.f32(),
+            [_ir(x, cutlass.Float32, loc, ip), _ir(src_lane, cutlass.Int32, loc, ip)],
+            "shfl.sync.idx.b32 $0, $1, $2, 0x1f, 0xffffffff;",
+            "=f,f,r",
+            loc,
+            ip,
+        )
+    )
 
 
 # ---------------------------------------------------------------------------------------
@@ -727,8 +906,14 @@ class _Replay:
         early_acc=False,
         h=16,
         hv=48,
+        norm=False,
     ):
         assert 1 <= T <= 8
+        # The output stage writes the gated norm's bf16 output (module docstring): tpc 8/24 own
+        # whole v heads in one CTA; tpc 1/2/4 split a v head across a cluster of 8/4/2 CTAs and
+        # exchange 4-element sum-of-squares partials over DSMEM in the Triton norm's exact order.
+        self.norm = bool(norm)
+        assert not norm or (tpc in (1, 2, 4, 8, 24) and T % 2 == 0), f"norm mode: tpc {tpc}, T {T}"
         assert (h, hv) in GEOMETRIES, (h, hv)
         self.H, self.HV = h, hv
         assert tpc in (24, 12, 8, 4, 2, 1) and tpc % warps == 0
@@ -739,6 +924,10 @@ class _Replay:
         self.tpw = tpc // warps
         self.S = TILES // tpc
         self.nhv = 3 if tpc == 24 else (2 if tpc == 12 else 1)
+        self.v_cta = min(V, tpc * 16)
+        self.v_chunks = self.v_cta // 8
+        self.pu_act = self.v_cta * 2 + 16
+        self.cluster = (8 // tpc) if (self.norm and tpc < 8) else 1
         self.commit, self.pdl = commit, pdl
         # pf = 0 (shared-memory tiles only): every state tile goes by bulk copy, issued as soon
         # as the slot is known, and no state tile is held in registers through the prologue
@@ -768,13 +957,13 @@ class _Replay:
         self.o_mb = o
         o += -(-(warps * self.nsm * 8) // 16) * 16
         self.o_u = o
-        o += nset * self.nhv * 16 * PU
+        o += nset * self.nhv * 16 * self.pu_act
         self.o_kh = o
         o += nset * 16 * PK
         self.o_kp = o
         o += 16 * PU if commit else 0
         self.o_v = o
-        o += self.nhv * T * 256
+        o += self.nhv * T * (self.v_cta * 2)
         self.o_x = o
         o += warps * 16 * self.RP
         self.o_kk = o
@@ -797,6 +986,18 @@ class _Replay:
         o += self.nhv * 64 * 4
         self.o_egs = o
         o += 16
+        self.o_ns = o
+        # norm mode: for tpc == 24 (nhv == 3) 1 / std per row in s_ns; for tpc <= 8 (nhv == 1)
+        # 4-element sum-of-squares partials in s_sq (single sync, lane-parallel rstd, no s_ns).
+        # The gate input z ([nhv * T][v_cta] bf16) and norm weight ([v_cta] bf16) come by cp.async.
+        self.fast_norm = bool(norm and tpc <= 8)
+        o += -(-(self.nhv * T * 4) // 16) * 16 if (norm and not self.fast_norm) else 0
+        self.o_nz = o
+        o += self.nhv * T * (self.v_cta * 2) if norm else 0
+        self.o_ngw = o
+        o += self.v_cta * 2 if norm else 0
+        self.o_sq = o
+        o += T * 32 * 4 if self.fast_norm else 0
         self.smem = -(-o // 128) * 128 + 128
 
     @cute.jit
@@ -833,11 +1034,16 @@ class _Replay:
         g_ss: cutlass.Int64,
         pnat_ss: cutlass.Int64,
         buf_ss: cutlass.Int64,
+        z_ptr: cutlass.Int64,
+        z_st: cutlass.Int64,
+        gw_ptr: cutlass.Int64,
+        y_ptr: cutlass.Int64,
         n_rows: cutlass.Int32,
         scale: cutlass.Float32,
+        eps: cutlass.Float32,
         stream,
     ):
-        self.kernel(
+        k_call = self.kernel(
             sidx_t.iterator.toint(),
             q_ptr,
             k_ptr,
@@ -869,15 +1075,32 @@ class _Replay:
             g_ss,
             pnat_ss,
             buf_ss,
+            z_ptr,
+            z_st,
+            gw_ptr,
+            y_ptr,
             scale,
-        ).launch(
-            grid=[n_rows * (self.H * self.S), 1, 1],
-            block=[32 * self.W, 1, 1],
-            smem=self.smem,
-            stream=stream,
-            use_pdl=self.pdl,
-            min_blocks_per_mp=self.minb,
+            eps,
         )
+        if const_expr(self.cluster > 1):
+            k_call.launch(
+                grid=[n_rows * (self.H * self.S), 1, 1],
+                block=[32 * self.W, 1, 1],
+                cluster=[self.cluster, 1, 1],
+                smem=self.smem,
+                stream=stream,
+                use_pdl=self.pdl,
+                min_blocks_per_mp=self.minb,
+            )
+        else:
+            k_call.launch(
+                grid=[n_rows * (self.H * self.S), 1, 1],
+                block=[32 * self.W, 1, 1],
+                smem=self.smem,
+                stream=stream,
+                use_pdl=self.pdl,
+                min_blocks_per_mp=self.minb,
+            )
 
     # -- straight-line helpers (traced inline) ------------------------------------------------
 
@@ -1033,13 +1256,15 @@ class _Replay:
         return [_ldg_i32(base + 4 * f) for f in range(fields)]
 
     def _load_tile(self, addr, pol=None):
+        # Norm mode: coherent loads. Some tiles are read after a `griddepcontrol.wait` that is
+        # not the kernel's first statement, above which ptxas may hoist a non-coherent load.
         regs = []
         for jj in range(4):
             for off in (jj * 64, 2048 + jj * 64):
                 if pol is not None:
-                    regs.extend(_ldg4_hint(addr + off, pol))
+                    regs.extend((_ldg4_hint_c if self.norm else _ldg4_hint)(addr + off, pol))
                 else:
-                    regs.extend(_LDG4[self.ld](addr + off))
+                    regs.extend(_LDG4["plain" if self.norm else self.ld](addr + off))
         return regs
 
     @cute.kernel
@@ -1076,7 +1301,12 @@ class _Replay:
         g_ss: cutlass.Int64,
         pnat_ss: cutlass.Int64,
         buf_ss: cutlass.Int64,
+        z_ptr: cutlass.Int64,
+        z_st: cutlass.Int64,
+        gw_ptr: cutlass.Int64,
+        y_ptr: cutlass.Int64,
         scale: cutlass.Float32,
+        eps: cutlass.Float32,
     ):
         T: cutlass.Constexpr = self.T
         TP: cutlass.Constexpr = self.TP
@@ -1090,6 +1320,10 @@ class _Replay:
         RP: cutlass.Constexpr = self.RP
         H: cutlass.Constexpr = self.H
         HV: cutlass.Constexpr = self.HV
+        V_CTA: cutlass.Constexpr = self.v_cta
+        V_CHUNKS: cutlass.Constexpr = self.v_chunks
+        PU_ACT: cutlass.Constexpr = self.pu_act
+        CLUSTER: cutlass.Constexpr = self.cluster
 
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -1129,6 +1363,10 @@ class _Replay:
         s_a = sbase + self.o_a
         s_cq = sbase + self.o_cq
         s_egs = sbase + self.o_egs
+        s_ns = sbase + self.o_ns
+        s_nz = sbase + self.o_nz
+        s_ngw = sbase + self.o_ngw
+        s_sq = sbase + self.o_sq
 
         if const_expr(self.pdl and not self.state_before_wait and not self.qk_first):
             cute.arch.griddepcontrol_wait()
@@ -1144,6 +1382,7 @@ class _Replay:
 
         hv_first = (sp * TPC) // 8
         hv0 = h * GRP + hv_first
+        v_start = ((sp * TPC) % 8) * 16 if const_expr(TPC < 8) else zi
         gi = tidx - (32 * (W - 1) if W > 1 else 0)
         gpred = (gi >= 0) & (gi < NHV)
         if const_expr(self.qk_first):
@@ -1170,23 +1409,50 @@ class _Replay:
                 alog_ptr,
                 dtb_ptr,
             )
-            n_v0: cutlass.Constexpr = NHV * T * 16
+            n_v0: cutlass.Constexpr = NHV * T * V_CHUNKS
             for it0 in cutlass.range_constexpr(-(-n_v0 // NTHR)):
                 ev0 = tidx + it0 * NTHR
                 if ev0 < n_v0:
-                    hl0 = ev0 // (T * 16)
-                    tv0 = (ev0 // 16) % T
-                    qv0 = ev0 % 16
+                    hl0 = ev0 // (T * V_CHUNKS)
+                    tv0 = (ev0 // V_CHUNKS) % T
+                    qv0 = ev0 % V_CHUNKS
                     sv0 = (
                         v_ptr
                         + (
                             n64 * v_sn
                             + cutlass.Int64(tv0) * v_st
-                            + cutlass.Int64((hv0 + hl0) * V + qv0 * 8)
+                            + cutlass.Int64((hv0 + hl0) * V + v_start + qv0 * 8)
                         )
                         * 2
                     )
-                    _cp16z(s_v + (hl0 * T + tv0) * 256 + qv0 * 16, sv0, cutlass.Int32(16))
+                    _cp16z(s_v + (hl0 * T + tv0) * (V_CTA * 2) + qv0 * 16, sv0, cutlass.Int32(16))
+            if const_expr(self.norm):
+                # the gate input z of the CTA's rows and the norm weight, by
+                # cp.async with the v rows (after the grid-dependency wait: z is the input
+                # projection's output; nothing stalls on them)
+                n_z0: cutlass.Constexpr = NHV * T * V_CHUNKS
+                for itz0 in cutlass.range_constexpr(-(-n_z0 // NTHR)):
+                    ez0 = tidx + itz0 * NTHR
+                    if ez0 < n_z0:
+                        hlz0 = ez0 // (T * V_CHUNKS)
+                        tz0 = (ez0 // V_CHUNKS) % T
+                        qz0 = ez0 % V_CHUNKS
+                        _cp16z(
+                            s_nz + (hlz0 * T + tz0) * (V_CTA * 2) + qz0 * 16,
+                            z_ptr
+                            + (
+                                (n64 * T + cutlass.Int64(tz0)) * z_st
+                                + cutlass.Int64((hv0 + hlz0) * V + v_start + qz0 * 8)
+                            )
+                            * 2,
+                            cutlass.Int32(16),
+                        )
+                if tidx < V_CHUNKS:
+                    _cp16z(
+                        s_ngw + tidx * 16,
+                        gw_ptr + cutlass.Int64((v_start + tidx * 8) * 2),
+                        cutlass.Int32(16),
+                    )
             _cp_commit()
 
         if const_expr(self.use_wi):
@@ -1201,6 +1467,8 @@ class _Replay:
             else:
                 rslot = _ldg_i32(ridx_ptr + n64 * 4)
         if slot >= 0:
+            if const_expr(CLUSTER > 1):
+                _cluster_arrive_relaxed()
             slot64 = cutlass.Int64(slot)
             rs64 = cutlass.Int64(rslot)
             # ---- 1. the state tiles: bulk copies first, then the register tile -----------------
@@ -1254,7 +1522,7 @@ class _Replay:
             k_wr = k_sl + cutlass.Int64(wb) * (HIST * H * K * 2)
             g_wr = g_sl + cutlass.Int64(wb) * (HV * HIST * 4)
 
-            n_u: cutlass.Constexpr = NHV * 256
+            n_u: cutlass.Constexpr = NHV * 16 * V_CHUNKS
             if const_expr(self.spec_hist):
                 # both halves, every row, before the pending count / half are known; rows j >= p
                 # are masked where they are used
@@ -1265,12 +1533,18 @@ class _Replay:
                     for it in cutlass.range_constexpr(-(-n_u // NTHR)):
                         e = tidx + it * NTHR
                         if e < n_u:
-                            hl = e // 256
-                            j = (e // 16) % 16
-                            qq = e % 16
-                            src = u_h + cutlass.Int64(((j * HV + hv0 + hl) * V + qq * 8) * 2)
+                            hl = e // (16 * V_CHUNKS)
+                            j = (e // V_CHUNKS) % 16
+                            qq = e % V_CHUNKS
+                            src = u_h + cutlass.Int64(
+                                ((j * HV + hv0 + hl) * V + v_start + qq * 8) * 2
+                            )
                             _cp16z(
-                                s_u + hb * (NHV * 16 * PU) + hl * (16 * PU) + j * PU + qq * 16,
+                                s_u
+                                + hb * (NHV * 16 * PU_ACT)
+                                + hl * (16 * PU_ACT)
+                                + j * PU_ACT
+                                + qq * 16,
                                 src,
                                 cutlass.Int32(16),
                             )
@@ -1290,15 +1564,17 @@ class _Replay:
                 for it in cutlass.range_constexpr(-(-n_u // NTHR)):
                     e = tidx + it * NTHR
                     if e < n_u:
-                        hl = e // 256
-                        j = (e // 16) % 16
-                        qq = e % 16
+                        hl = e // (16 * V_CHUNKS)
+                        j = (e // V_CHUNKS) % 16
+                        qq = e % V_CHUNKS
                         jc = cutlass.min(
                             j, cutlass.max(p - 1, zi)
                         )  # an in-bounds row for a zero fill
-                        src = u_rd + cutlass.Int64(((jc * HV + hv0 + hl) * V + qq * 8) * 2)
+                        src = u_rd + cutlass.Int64(
+                            ((jc * HV + hv0 + hl) * V + v_start + qq * 8) * 2
+                        )
                         _cp16z(
-                            s_u + hl * (16 * PU) + j * PU + qq * 16,
+                            s_u + hl * (16 * PU_ACT) + j * PU_ACT + qq * 16,
                             src,
                             cutlass.Int32(cutlass.select_(j < p, cutlass.Int32(16), zi)),
                         )
@@ -1322,7 +1598,7 @@ class _Replay:
             _cp_commit()
 
             if const_expr(self.spec_hist):
-                s_u = s_u + rb * (NHV * 16 * PU)
+                s_u = s_u + rb * (NHV * 16 * PU_ACT)
                 s_kh = s_kh + rb * (16 * PK)
                 s_gh = s_gh + rb * (NHV * 64)
 
@@ -1332,23 +1608,50 @@ class _Replay:
                     cute.arch.griddepcontrol_wait()
                 if const_expr(self.pdl and self.early_trigger):
                     cute.arch.griddepcontrol_launch_dependents()
-                n_v: cutlass.Constexpr = NHV * T * 16
+                n_v: cutlass.Constexpr = NHV * T * V_CHUNKS
                 for it in cutlass.range_constexpr(-(-n_v // NTHR)):
                     e = tidx + it * NTHR
                     if e < n_v:
-                        hl = e // (T * 16)
-                        t = (e // 16) % T
-                        qq = e % 16
+                        hl = e // (T * V_CHUNKS)
+                        t = (e // V_CHUNKS) % T
+                        qq = e % V_CHUNKS
                         src = (
                             v_ptr
                             + (
                                 n64 * v_sn
                                 + cutlass.Int64(t) * v_st
-                                + cutlass.Int64((hv0 + hl) * V + qq * 8)
+                                + cutlass.Int64((hv0 + hl) * V + v_start + qq * 8)
                             )
                             * 2
                         )
-                        _cp16z(s_v + (hl * T + t) * 256 + qq * 16, src, cutlass.Int32(16))
+                        _cp16z(s_v + (hl * T + t) * (V_CTA * 2) + qq * 16, src, cutlass.Int32(16))
+                if const_expr(self.norm):
+                    # the gate input z of the CTA's rows and the norm weight, by
+                    # cp.async with the v rows (after the grid-dependency wait: z is the input
+                    # projection's output; nothing stalls on them)
+                    n_z1: cutlass.Constexpr = NHV * T * V_CHUNKS
+                    for itz1 in cutlass.range_constexpr(-(-n_z1 // NTHR)):
+                        ez1 = tidx + itz1 * NTHR
+                        if ez1 < n_z1:
+                            hlz1 = ez1 // (T * V_CHUNKS)
+                            tz1 = (ez1 // V_CHUNKS) % T
+                            qz1 = ez1 % V_CHUNKS
+                            _cp16z(
+                                s_nz + (hlz1 * T + tz1) * (V_CTA * 2) + qz1 * 16,
+                                z_ptr
+                                + (
+                                    (n64 * T + cutlass.Int64(tz1)) * z_st
+                                    + cutlass.Int64((hv0 + hlz1) * V + v_start + qz1 * 8)
+                                )
+                                * 2,
+                                cutlass.Int32(16),
+                            )
+                    if tidx < V_CHUNKS:
+                        _cp16z(
+                            s_ngw + tidx * 16,
+                            gw_ptr + cutlass.Int64((v_start + tidx * 8) * 2),
+                            cutlass.Int32(16),
+                        )
                 _cp_commit()
 
             # key / query B fragments: column nt * 8 + g of the m16n8 tiles; lane quad c holds
@@ -1556,6 +1859,8 @@ class _Replay:
             mask89 = cutlass.Int32(
                 cutlass.select_(2 * c + 8 < p, cutlass.Int32(0xFFFF), zi)
             ) | cutlass.Int32(cutlass.select_(2 * c + 9 < p, cutlass.Int32(-65536), zi))
+            # a lane's bf16-rounded outputs, [tile][token]
+            nxb = []
             for i in cutlass.range_constexpr(TPW):
                 if const_expr(NSM == 0 and not self.use_early):
                     if const_expr(i + self.pf < TPW):
@@ -1602,7 +1907,7 @@ class _Replay:
                 else:
                     acc = self._tile_dots(cur, bq, zf)
 
-                au = _ldsm4t(s_u + hl * (16 * PU) + jrow * PU + (v0 + v8) * 2)
+                au = _ldsm4t(s_u + hl * (16 * PU_ACT) + jrow * PU_ACT + (v0 - v_start + v8) * 2)
                 if const_expr(self.spec_hist):
                     au = [cutlass.Int32(au[q4] & (mask01 if q4 < 2 else mask89)) for q4 in range(4)]
                 hacc = []
@@ -1639,23 +1944,73 @@ class _Replay:
                     ys.extend(_lds4_f32(s_x + r * RP + (TP + 4 * q4) * 4))
                 us = []
                 for t in cutlass.range_constexpr(T):
-                    vt = _lds_bf16(s_v + ((hl * T + t) * 128 + v0 + r) * 2)
+                    vt = _lds_bf16(s_v + ((hl * T + t) * V_CTA + (v0 - v_start) + r) * 2)
                     bt = _lds_f32(s_beta + (hl * 8 + t) * 4)
                     u = bt * (vt - xs[t])
                     for s in cutlass.range_constexpr(t):
                         u = u - _lds_f32(s_a + (hl * 64 + t * 8 + s) * 4) * us[s]
                     us.append(u)
-                if hf == 0:
+                if const_expr(self.norm):
+                    # the output is kept, rounded to bf16 as the store
+                    # rounds it (every lane computes it; the lanes of half 0 own it), and
+                    # its squares are summed over 4 consecutive elements in order -- the
+                    # Triton norm's lane -- by the lane of element 4q.
+                    xb = []
                     for t in cutlass.range_constexpr(T):
                         o = ys[t]
                         for s in cutlass.range_constexpr(t + 1):
                             o = o + _lds_f32(s_cq + (hl * 64 + t * 8 + s) * 4) * us[s]
-                        _stg_bf16(o_ptr + (((n64 * T + t) * HV + hv) * V + v0 + r) * 2, o)
+                        xb.append(_n_round_bf16(o))
+                    nxb.append(xb)
+                    if hf != 0:
+                        for t in cutlass.range_constexpr(T):
+                            _stg_bf16(
+                                u_wr + cutlass.Int64((((woff + t) * HV + hv) * V + v0 + r) * 2),
+                                us[t],
+                            )
+                    if const_expr(not self.fast_norm):
+                        # tpc == 24 (nhv == 3): store rounded output over consumed s_v element
+                        if hf == 0:
+                            for t in cutlass.range_constexpr(T):
+                                _sts_bf16(
+                                    s_v + ((hl * T + t) * V_CTA + (v0 - v_start) + r) * 2, xb[t]
+                                )
+                    elif const_expr(CLUSTER == 1):
+                        # tpc == 8 (nhv == 1): compute 4-element sq4 in registers via 2 shuffles,
+                        # write directly to s_sq (no s_v write/reload, no bf16 unpack).
+                        gidx = (mt % 8) * 4 + (r // 4)
+                        for t in cutlass.range_constexpr(T):
+                            sq0 = _n_mul(xb[t], xb[t])
+                            sq2 = _n_add(sq0, _shfl_xor(sq0, 2))
+                            sq4 = _n_add(sq2, _shfl_xor(sq2, 1))
+                            if (hf == 0) & ((r % 4) == 0):
+                                _sts_f32(s_sq + (t * 32 + gidx) * 4, sq4)
+                    else:
+                        if const_expr(i == 0):
+                            _cluster_wait()
+                        gidx = (mt % 8) * 4 + (r // 4)
+                        dst_rank = hf * 4 + (r % 4)
+                        for t in cutlass.range_constexpr(T):
+                            sq0 = _n_mul(xb[t], xb[t])
+                            sq2 = _n_add(sq0, _shfl_xor(sq0, 2))
+                            sq4 = _n_add(sq2, _shfl_xor(sq2, 1))
+                            if dst_rank < CLUSTER:
+                                _st_dsmem_f32(_mapa(s_sq + (t * 32 + gidx) * 4, dst_rank), sq4)
+                        if const_expr(i == TPW - 1):
+                            _cluster_arrive_release()
                 else:
-                    for t in cutlass.range_constexpr(T):
-                        _stg_bf16(
-                            u_wr + cutlass.Int64((((woff + t) * HV + hv) * V + v0 + r) * 2), us[t]
-                        )
+                    if hf == 0:
+                        for t in cutlass.range_constexpr(T):
+                            o = ys[t]
+                            for s in cutlass.range_constexpr(t + 1):
+                                o = o + _lds_f32(s_cq + (hl * 64 + t * 8 + s) * 4) * us[s]
+                            _stg_bf16(o_ptr + (((n64 * T + t) * HV + hv) * V + v0 + r) * 2, o)
+                    else:
+                        for t in cutlass.range_constexpr(T):
+                            _stg_bf16(
+                                u_wr + cutlass.Int64((((woff + t) * HV + hv) * V + v0 + r) * 2),
+                                us[t],
+                            )
                 cute.arch.sync_warp()
 
                 # the checkpoint commit of a wrapping row, over the tile just used
@@ -1707,6 +2062,105 @@ class _Replay:
                             _stg4(taddr + jj * 64, ng[0], ng[1], ng[2], ng[3])
                             _stg4(taddr + (2048 + jj * 64), nh8[0], nh8[1], nh8[2], nh8[3])
 
+            if const_expr(self.norm):
+                # the gated norm of the CTA's (v head, token) rows.
+                one = cutlass.Float32(1.0)
+                if const_expr(self.fast_norm):
+                    # Single sync (cluster wait for tpc<8, sync_threads for tpc=8), then every warp
+                    # reduces all T rows from s_sq, computes all T rstd values in parallel across
+                    # lanes 0..T-1 (1 div/sqrt/div per warp), and shuffles its T//2 tokens directly
+                    # into registers (zero s_ns, zero second sync_threads!).
+                    if const_expr(CLUSTER > 1):
+                        _cluster_wait_acquire()
+                    else:
+                        cute.arch.sync_threads()
+                    sq_tots = []
+                    for t_n in cutlass.range_constexpr(T):
+                        sq = _lds_f32(s_sq + (t_n * 32 + lane) * 4)
+                        sq = _n_add(sq, _shfl_xor(sq, 16))
+                        sq = _n_add(sq, _shfl_xor(sq, 8))
+                        sq = _n_add(sq, _shfl_xor(sq, 4))
+                        sq = _n_add(sq, _shfl_xor(sq, 2))
+                        sq = _n_add(sq, _shfl_xor(sq, 1))
+                        sq_tots.append(sq)
+                    sq_sel = sq_tots[0]
+                    for t_n in cutlass.range_constexpr(1, T):
+                        sq_sel = cutlass.Float32(
+                            cutlass.select_((lane % T) == t_n, sq_tots[t_n], sq_sel)
+                        )
+                    var_sel = _n_div(sq_sel, cutlass.Float32(V))
+                    rstd_sel = _n_div(one, _n_sqrt(_n_add(var_sel, eps)))
+                    rstd_half = []
+                    for tt in cutlass.range_constexpr(T // 2):
+                        td = tt + (T // 2) * hf
+                        rstd_half.append(_shfl_idx_f32(rstd_sel, td))
+                else:
+                    cute.arch.sync_threads()
+                    n_nr: cutlass.Constexpr = NHV * T
+                    for itn in cutlass.range_constexpr(-(-n_nr // W)):
+                        nrow = warp + itn * W
+                        if nrow < n_nr:
+                            w2 = _n_lds2(s_v + (nrow * 128 + lane * 4) * 2)
+                            e4 = [_bf2_lo(w2[0]), _bf2_hi(w2[0]), _bf2_lo(w2[1]), _bf2_hi(w2[1])]
+                            e4 = [_n_mul(x_, x_) for x_ in e4]
+                            sq = _n_add(_n_add(e4[0], e4[2]), _n_add(e4[1], e4[3]))
+                            sq = _n_add(sq, _shfl_xor(sq, 16))
+                            sq = _n_add(sq, _shfl_xor(sq, 8))
+                            sq = _n_add(sq, _shfl_xor(sq, 4))
+                            sq = _n_add(sq, _shfl_xor(sq, 2))
+                            sq = _n_add(sq, _shfl_xor(sq, 1))
+                            var = _n_div(sq, cutlass.Float32(V))
+                            rstd = _n_div(one, _n_sqrt(_n_add(var, eps)))
+                            if lane == 0:
+                                _sts_f32(s_ns + nrow * 4, rstd)
+                    cute.arch.sync_threads()
+                # every lane: half 0 takes tokens 0 .. T/2 - 1 of its tiles, half 1 the
+                # rest (both halves hold the same outputs); z and the weight from shared
+                # memory; the instructions stage by stage over the lane's outputs.
+                nl2e = cutlass.Float32(-LOG2E)
+                kx = []
+                krs = []
+                kad = []
+                kz = []
+                kw = []
+                for i2 in cutlass.range_constexpr(TPW):
+                    mt2 = sp * TPC + warp + W * i2
+                    hvr2 = mt2 // 8
+                    hv2 = h * GRP + hvr2
+                    hl2 = hvr2 - hv_first
+                    v02 = (mt2 % 8) * 16
+                    gw2 = _lds_bf16(s_ngw + (v02 - v_start + r) * 2)
+                    for tt in cutlass.range_constexpr(T // 2):
+                        td = tt + (T // 2) * hf
+                        kx.append(
+                            cutlass.Float32(
+                                cutlass.select_(hf == 0, nxb[i2][tt], nxb[i2][tt + T // 2])
+                            )
+                        )
+                        if const_expr(self.fast_norm):
+                            krs.append(rstd_half[tt])
+                        else:
+                            krs.append(_lds_f32(s_ns + (hl2 * T + td) * 4))
+                        kad.append(
+                            y_ptr + (((n64 * T + cutlass.Int64(td)) * HV + hv2) * V + v02 + r) * 2
+                        )
+                        kz.append(
+                            _lds_bf16(s_nz + ((hl2 * T + td) * V_CTA + (v02 - v_start) + r) * 2)
+                        )
+                        kw.append(gw2)
+                ky = [_np_mul(x_, r_) for x_, r_ in zip(kx, krs)]
+                ky = [_np_mul(y_, w_) for y_, w_ in zip(ky, kw)]
+                kg = [_np_mul(z_, nl2e) for z_ in kz]
+                kg = [_np_ex2(g_) for g_ in kg]
+                kg = [_np_add(g_, one) for g_ in kg]
+                kg = [_np_div(one, g_) for g_ in kg]
+                ky = [_np_mul(y_, g_) for y_, g_ in zip(ky, kg)]
+                ky = [_np_round_bf16(y_) for y_ in ky]
+                # the gated norm's bf16 value itself (the rounding above is the store's:
+                # `cvt.rn.bf16.f32` of a bf16 value is that value)
+                for k_ in cutlass.range_constexpr(TPW * (T // 2)):
+                    _stg_bf16(kad[k_], ky[k_])
+
             if const_expr(self.pdl and not self.early_trigger):
                 cute.arch.griddepcontrol_launch_dependents()
 
@@ -1718,12 +2172,20 @@ class _Replay:
 _COMPILED: dict = {}
 
 
-def default_config(n: int, t: int, commit: bool = False) -> dict:
+def default_config(
+    n: int, t: int, commit: bool = False, *, h: int = 16, norm: bool = False
+) -> dict:
     """Launch mapping by request count: small batches split a head's 24 m-tiles over more,
     smaller CTAs, every state tile by bulk copy issued as soon as the slot is known and the
     state dots taken before the history lands (a latency-bound launch); from 32 requests (or
     with the in-kernel commit from 16) CTAs of 8 m-tiles x 4 warps, capped at 5 (4 with the
-    commit) resident per SM's register file, keep the most state in flight."""
+    commit) resident per SM's register file, keep the most state in flight.
+
+    In fused norm mode at TEP8/TEP4 low batch (`norm=True, h<=4, n<=4`), a whole v-head per
+    8-warp CTA with register-staged state (`pf=1, early_acc=True, minb=1`) avoids TMA barriers,
+    cluster syncs, and register spills while keeping `conv + replay` inside one SM103 PDL wave."""
+    if norm and n <= 4 and h <= 4:
+        return dict(tpc=8, warps=8, pf=1, minb=1, early_acc=True)
     if n <= 2:
         return dict(tpc=2, warps=2, pf=0, minb=4, early_acc=True)
     if n <= 8:
@@ -1751,12 +2213,14 @@ def _kernel_kw(
     config: Optional[dict] = None,
     work_item_width: int = 4,
     separate_replay_slots: bool = False,
+    norm: bool = False,
 ) -> dict:
     """The kernel's compile-time parameters for a call of `n` requests: its key in `_COMPILED`.
 
     `work_item_width` is the int32 fields per work item; `separate_replay_slots` says the
-    history is addressed by replay slots of its own (`replay_indices`)."""
-    cfg = dict(default_config(n, t, commit))
+    history is addressed by replay slots of its own (`replay_indices`); `norm` selects the norm
+    mode's output stage (the key gains `norm` only then)."""
+    cfg = dict(default_config(n, t, commit, h=h, norm=norm))
     if config:
         cfg.update(config)
     # with PDL, issue the state / history (not written by the previous kernel) before the wait;
@@ -1765,6 +2229,8 @@ def _kernel_kw(
     cfg["use_wi"] = bool(cfg.pop("use_wi", True)) and work_items
     cfg["wi_w"] = work_item_width if cfg["use_wi"] else 4
     cfg["rsep"] = separate_replay_slots
+    if norm:
+        cfg["norm"] = True
     return dict(
         T=t,
         h=h,
@@ -1789,15 +2255,23 @@ def precompile(
     partition_from: int,
     work_item_width: int = 4,
     separate_replay_slots: bool = False,
+    configs: Optional[dict] = None,
+    norm_counts: tuple = (),
 ) -> int:
     """Compile every kernel a verify step of 1..`max_requests` requests launches, the way a
     target calls this entry: work items, and with them no in-kernel commit, from
     `partition_from` requests on; the q/k L2 norm and the gating in-kernel; bf16 `a` / `b`.
     A compile costs 5-10 s, so a target runs this at bind, before any step: the captured
     decode graphs do not reach every mapping (padded graphs skip 9 to 15 requests, which an
-    eager mixed step carries). Returns the number of distinct kernels."""
+    eager mixed step carries). `configs` (`{requests: launch mapping}`): the mapping the
+    target passes as `config` at those request counts. `norm_counts`: the request counts whose
+    norm-mode kernel (`cached_replay_norm_update`) is compiled too. Returns the number of
+    distinct kernels."""
     keys = set()
-    for n in range(1, max_requests + 1):
+    configs = configs or {}
+    for n, norm in [(n, False) for n in range(1, max_requests + 1)] + [
+        (n, True) for n in norm_counts
+    ]:
         partitioned = n >= partition_from
         kw = _kernel_kw(
             n,
@@ -1811,14 +2285,25 @@ def precompile(
             g_f32=False,
             b_f32=False,
             work_items=partitioned,
+            config=configs.get(n),
             work_item_width=work_item_width,
             separate_replay_slots=separate_replay_slots,
+            norm=norm,
         )
         key = tuple(sorted(kw.items()))
         if key not in keys:
             keys.add(key)
             _compile(key, _Replay(**kw))
     return len(keys)
+
+
+def norm_tpc_ok(n: int, t: int, commit: bool, config: Optional[dict] = None) -> bool:
+    """Whether a call of `n` requests x `t` tokens can take the norm mode: whole v heads per CTA
+    (tpc 8 or 24) or cluster-reduced v heads (tpc 1, 2, or 4), and `t` is even."""
+    cfg = dict(default_config(n, t, commit))
+    if config:
+        cfg.update(config)
+    return cfg["tpc"] in (1, 2, 4, 8, 24) and t % 2 == 0
 
 
 def _compile(key, kern):
@@ -1829,8 +2314,9 @@ def _compile(key, kern):
         fn = cute.compile(
             kern,
             from_dlpack(dummy, assumed_align=4).mark_layout_dynamic(leading_dim=0),
-            *([i64] * 30),
+            *([i64] * 34),
             cutlass.Int32(1),
+            cutlass.Float32(1.0),
             cutlass.Float32(1.0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--opt-level 2 --enable-tvm-ffi",
@@ -1867,9 +2353,13 @@ def cached_replay_update(
     in_kernel_commit: Optional[bool] = None,
     config: Optional[dict] = None,
     replay_indices: Optional[torch.Tensor] = None,
+    norm: Optional[tuple] = None,
     **ignored,
 ) -> torch.Tensor:
     """Same contract as `fused_recurrent_gated_delta_rule_cached_replay_update` (bf16 state).
+
+    `norm` (`cached_replay_norm_update`): `(z3, weight, eps)` -- the output is then the gated
+    RMS norm of the recurrence output (module docstring), `[N, T, HV, V]` bf16.
 
     `replay_indices` (`state_indices` when None) address the history (`old_u` / `old_k` /
     `old_G`) and its bookkeeping (`prev_num_accepted_tokens` / `cache_buf_idx`); each
@@ -1942,6 +2432,18 @@ def cached_replay_update(
     commit = replay_work_items is None if in_kernel_commit is None else bool(in_kernel_commit)
     if scale is None:
         scale = K**-0.5
+    if norm is not None:
+        z3, gw, eps = norm
+        assert output is None, "the norm mode allocates its output"
+        assert z3.dtype == torch.bfloat16 and tuple(z3.shape) == (N * T, HV, V)
+        assert z3.stride(2) == 1 and z3.stride(1) == V, f"z strides {tuple(z3.stride())}"
+        assert (
+            z3.data_ptr() % 16 == 0 and (z3.stride(0) * 2) % 16 == 0 and gw.data_ptr() % 16 == 0
+        ), "z rows and the norm weight must be 16-byte aligned (cp.async)"
+        assert gw.dtype == torch.bfloat16 and gw.numel() == V and gw.is_contiguous()
+    else:
+        z3 = gw = None
+        eps = 0.0
     if output is None:
         output = torch.empty((N, T, HV, V), dtype=q.dtype, device=q.device)
     assert output.is_contiguous() and output.dtype == torch.bfloat16
@@ -1988,6 +2490,10 @@ def cached_replay_update(
         config=config,
         work_item_width=replay_work_items.shape[1] if replay_work_items is not None else 4,
         separate_replay_slots=rsep,
+        norm=norm is not None,
+    )
+    assert norm is None or norm_tpc_ok(N, T, commit, config), (
+        f"the norm mode needs whole v heads a CTA and an even token count ({N} x {T})"
     )
     use_wi = kw["use_wi"]
     key = tuple(sorted(kw.items()))
@@ -2027,10 +2533,26 @@ def cached_replay_update(
         old_G.stride(0) * old_G.element_size(),
         prev_num_accepted_tokens.stride(0) * prev_num_accepted_tokens.element_size(),
         cache_buf_idx.stride(0) * cache_buf_idx.element_size(),
+        z3.data_ptr() if z3 is not None else 0,
+        z3.stride(0) if z3 is not None else 0,
+        gw.data_ptr() if gw is not None else 0,
+        output.data_ptr() if norm is not None else 0,
         N,
         float(scale),
+        float(eps),
     )
     return output
+
+
+def cached_replay_norm_update(*, norm: tuple, **kwargs) -> torch.Tensor:
+    """`cached_replay_update` in norm mode: `norm` = `(z3, weight, eps)` with `z3` `[N * T, HV,
+    V]` bf16 (any token stride, the (heads, V) block contiguous: the column view of the input
+    projection the registered norm reads) and `weight` `[V]` bf16 contiguous. Returns `[N, T,
+    HV, V]` bf16: what `rms_norm_gated_token_major(out, z3, weight, eps, gate_activation=
+    "sigmoid")` returns for the output `cached_replay_update` would have returned (which is not
+    stored). State, history and commits are `cached_replay_update`'s. The launch mapping must
+    give a CTA whole v heads and the token count be even (`norm_tpc_ok`)."""
+    return cached_replay_update(norm=norm, **kwargs)
 
 
 #: A tp4/tep4 rank's GDN heads: 16 key / 48 value split four ways.

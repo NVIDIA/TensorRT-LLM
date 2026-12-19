@@ -94,8 +94,8 @@ _TABLE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
     # the attention input projections concatenated: q|gate (12288), k, v (512 each),
     # index (640), zero-padded to 55 heads of 256 (14080)
     (14080, 2560): ((2, _d(64, 2)), (8, _s(128, 8, 1, 6))),
-    # PLE value projection (decoder layer 1 only); the PLE key projection is [10240, 2560]
-    (2560, 2560): ((1, _d(64, 1)), (2, _d(64, 2)), (4, _d(32, 2)), (8, _s(64, 8, 2, 10))),
+    # PLE value projection (decoder layer 1 only) and MTP fc_h [2560 -> 2560]
+    (2560, 2560): ((1, _d(64, 1)), (2, _d(64, 2)), (4, _d(32, 2)), (8, _s(128, 8, 4, 6))),
 }
 # Measured and left on cuBLAS: (2560, 640) shared-expert down (the direct kernel
 # cannot tile K=640; split-K and TGV were within 4% of cuBLAS), the GDN concat
@@ -106,10 +106,118 @@ _TABLE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
 # bf16 only) and its up projection [10240, 320] (K=320 tiles neither kernel).
 
 
+#: Rows a caller may move off cuBLAS on request (`wide`), past `_TABLE`'s bounds: a tep4/tep8 rank's
+#: decode projections at 9-32 rows (3-8 requests of four verify rows), on FlashInfer split-K with
+#: PDL. Same precision as every branch (another summation order).
+WIDE_MAX_ROWS = 32
+_WIDE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
+    (4120, 2560): (
+        (16, _s(64, 16, 2, 9)),
+        (32, _s(64, 32, 2, 8)),
+    ),  # GDN in_proj at a tp4/tep4 rank
+    (4352, 2560): (
+        (16, _s(64, 16, 2, 9)),
+        (32, _s(64, 32, 2, 8)),
+    ),  # attention input at a tp4/tep4 rank
+    (2560, 1536): (
+        (16, _s(64, 16, 2, 8)),
+        (32, _s(64, 32, 2, 8)),
+    ),  # attention o / GDN out at a tp4/tep4 rank
+    (2064, 2560): (
+        (16, _s(64, 16, 4, 9)),
+        (32, _s(64, 32, 2, 8)),
+    ),  # GDN in_proj at a tp8/tep8 rank (padded to 16B)
+    (2816, 2560): (
+        (16, _s(64, 16, 4, 9)),
+        (32, _s(64, 32, 2, 8)),
+    ),  # attention input at a tp8/tep8 rank
+    (2560, 768): (
+        (16, _s(64, 16, 2, 8)),
+        (32, _s(64, 32, 2, 8)),
+    ),  # attention o / GDN out at a tp8/tep8 rank
+}
+
+
+#: Shapes `wide` 2 runs on split-K's own default tactic at every row up to `WIDE_MAX_ROWS`, ahead
+#: of `_TABLE`'s rows: the shared expert's gate|up (with or without its gate row), the shape a
+#: tep4 rank's measured shared expert ran that way at 4..16 rows (GB300 tep4, against cuBLAS:
+#: -0.037 / -0.073 / -0.013 / -0.047 ms a step at 1-4 requests). The table's own rows for it
+#: (direct at <= 4 rows, split-K (64, 8, 4, 10) at <= 8) were not measured in a step.
+_WIDE_DEFAULT_FIRST = frozenset({(1280, 2560), (1296, 2560)})
+_WIDE32_MIN_ROWS = 16
+
+
+#: Rows `wide` 3 / 4 (= 1 / 2 plus this table) override `_WIDE` with past 16 rows: a tep4 rank's
+#: core decode projections at 17..32 rows (five to eight requests of four verify rows), on split-K
+#: at one 32-row token tile, no split, nine stages. Shapes not listed here fall through to `wide`
+#: 1 / 2 (which serve up to `WIDE_MAX_ROWS` = 32 on split-K's default tactic for `wide` 2).
+WIDE32_MAX_ROWS = 32
+_WIDE32: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
+    (4120, 2560): ((32, _s(64, 32, 1, 9)),),  # GDN in_proj at a tp4/tep4 rank
+    (4352, 2560): ((32, _s(64, 32, 1, 9)),),  # attention input at a tp4/tep4 rank
+    (2560, 1536): ((32, _s(64, 32, 1, 9)),),  # attention o / GDN out at a tp4/tep4 rank
+    (2560, 2560): ((32, _s(64, 32, 2, 8)),),  # MTP fc_h / PLE value (4.01 us vs cuBLAS 5.19 us)
+}
+
+
+#: Opt-in (`tep8_low_m=True`, gated in `modeling.py` by `TRTLLM_QWEN4_EXP_TEP8_GEMV_K768`) M <= 8
+#: table entries tuned on GB300 (cold L2 per-layer ring, CUDA-graph ABBA, PDL on):
+#: - (2064, 2560) GDN in_proj (36L): split-K (64, 8, 2, 10) at M<=8 (2.78/2.82 us vs 3.16/3.15 us
+#:   for split_k=4 -> avoids 4-CTA cluster sync overhead, saving -12..-13.5 us/step).
+#: - (2816, 2560) attention in_proj (12+1L): split-K (128, 8, 4, 6) at M<=8 (3.05/3.07 us vs
+#:   3.42/3.45 us for (64, 8, 2, 10) and 5.30 us for stock _WIDE).
+#: - (2560, 768) attention o / GDN out (48L): direct (32, 2) at M<=4 (modeling.py routes M<=4 to
+#:   `bf16_gemv_pdl`), split-K (64, 8, 2, 6) at M<=8 (2.02 us vs 2.18 us for split_k=3).
+#: - (2560, 2560) MTP fc_h (3x draft/step) & PLE value: split-K (128, 8, 4, 6) at M=3..8
+#:   (2.96 us at M=4 vs 4.39 us direct / 6.99 us cuBLAS; 2.98 us at M=8 vs 3.30 us).
+_TEP8_TABLE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
+    (2064, 2560): ((1, _d(64, 1)), (2, _d(64, 2)), (8, _s(64, 8, 2, 10))),
+    (2816, 2560): ((1, _d(64, 1)), (2, _d(64, 2)), (8, _s(128, 8, 4, 6))),
+    (2560, 768): ((4, _d(32, 2)), (8, _s(64, 8, 2, 6))),
+    (2560, 2560): ((1, _d(64, 1)), (2, _d(64, 2)), (8, _s(128, 8, 4, 6))),
+}
+
+#: Opt-in (`tep8_low_m=True` with `wide >= 1`) M = 9..32 overrides ahead of `_WIDE` on GB300:
+#: - (2816, 2560): split-K (64, 16, 2, 10) at M=9..16 (3.63..3.76 us vs 3.92 us for 9 stages and
+#:   5.31..5.40 us in `_WIDE`).
+#: - (2560, 768): split-K (64, 16, 1, 8) (no split-K cluster overhead on short K=768: 2.18/2.21 us
+#:   vs 2.44/2.45 us for split_k=3 which caused +10 us regression at M=12, and 2.26/2.27 us in `_WIDE`).
+#: - (2560, 2560): split-K (64, 16, 2, 10) at M=9..16 (3.46/3.48 us vs cuBLAS 4.91..5.05 us) and
+#:   (64, 32, 2, 8) at M=17..32 (3.98..4.01 us vs cuBLAS 5.19 us).
+#: (2064, 2560) at M=9..16 keeps stock `_WIDE`'s (64, 16, 4, 9) (3.32 us, consistent across nodes).
+_TEP8_WIDE: dict[tuple[int, int], tuple[tuple[int, tuple], ...]] = {
+    (2816, 2560): ((16, _s(64, 16, 2, 10)),),
+    (2560, 768): ((16, _s(64, 16, 1, 8)),),
+    (2560, 2560): ((16, _s(64, 16, 2, 10)), (32, _s(64, 32, 2, 8))),
+}
+
+
 @functools.lru_cache(maxsize=None)
-def plan(m: int, n: int, k: int) -> _Plan:
-    """The kernel and tactic `LowMBf16Mm` launches for an [M, K] x [K, N] product."""
-    for bound, choice in _TABLE.get((n, k), ()):
+def plan(m: int, n: int, k: int, wide: int = 0, tep8_low_m: bool = False) -> _Plan:
+    """The kernel and tactic `LowMBf16Mm` launches for an [M, K] x [K, N] product. `wide` 1 adds
+    `_WIDE`'s rows past the table; 2 also runs any other shape of up to `WIDE_MAX_ROWS` rows on
+    split-K's own default tactic where that tactic takes it (the shared expert, the PLE
+    projections), cuBLAS where it does not, and `_WIDE_DEFAULT_FIRST`'s shapes on that tactic
+    ahead of the table. `wide` 3 / 4 override `_WIDE` at 17..`WIDE32_MAX_ROWS` with `_WIDE32`.
+    `tep8_low_m=True` enables `_TEP8_TABLE` (M <= 8) and `_TEP8_WIDE` (M = 9..16 under `wide`)."""
+    if wide >= 3:
+        if _WIDE32_MIN_ROWS < m <= WIDE32_MAX_ROWS:
+            for bound, choice in _WIDE32.get((n, k), ()):
+                if m <= bound:
+                    _fi_splitk.validate_tactic(_fi_splitk.SplitKTactic(*choice[1:]), m, n, k)
+                    return _Plan("splitk", tuple(choice[1:]))
+        wide -= 2
+    if wide == 2 and (n, k) in _WIDE_DEFAULT_FIRST and m <= WIDE_MAX_ROWS:
+        try:
+            t = _fi_splitk.default_tactic(m, n, k)
+            _fi_splitk.validate_tactic(t, m, n, k)
+            return _Plan("splitk", t)
+        except Exception:  # noqa: BLE001 — a refused shape takes the table's rows below
+            pass
+    table_rows = _TEP8_TABLE.get((n, k), ()) if tep8_low_m else ()
+    if not table_rows:
+        table_rows = _TABLE.get((n, k), ())
+    for bound, choice in table_rows:
         if m <= bound:
             if choice[0] == "direct":
                 t = _fi_direct.DirectTactic(
@@ -119,12 +227,37 @@ def plan(m: int, n: int, k: int) -> _Plan:
                 return _Plan("direct", tuple(choice[1:]) + (t.rows_per_block,))
             _fi_splitk.validate_tactic(_fi_splitk.SplitKTactic(*choice[1:]), m, n, k)
             return _Plan("splitk", tuple(choice[1:]))
+    if wide and m <= WIDE_MAX_ROWS:
+        if tep8_low_m:
+            for bound, choice in _TEP8_WIDE.get((n, k), ()):
+                if m <= bound:
+                    _fi_splitk.validate_tactic(_fi_splitk.SplitKTactic(*choice[1:]), m, n, k)
+                    return _Plan("splitk", tuple(choice[1:]))
+        for bound, choice in _WIDE.get((n, k), ()):
+            if m <= bound:
+                try:
+                    _fi_splitk.validate_tactic(_fi_splitk.SplitKTactic(*choice[1:]), m, n, k)
+                    return _Plan("splitk", tuple(choice[1:]))
+                except Exception:  # noqa: BLE001 — fallback to split-K default or cuBLAS
+                    try:
+                        t = _fi_splitk.default_tactic(m, n, k)
+                        _fi_splitk.validate_tactic(t, m, n, k)
+                        return _Plan("splitk", t)
+                    except Exception:
+                        return _Plan("cublas")
+        if wide == 2 and (n, k) not in _WIDE:
+            try:
+                t = _fi_splitk.default_tactic(m, n, k)
+                _fi_splitk.validate_tactic(t, m, n, k)
+            except Exception:  # noqa: BLE001 — any refusal of the shape keeps it on cuBLAS
+                return _Plan("cublas")
+            return _Plan("splitk", t)
     return _Plan("cublas")
 
 
-def _cell(why: str, m: int, n: int, k: int, kind: str, pdl: bool = False) -> Cell:
+def _cell(why: str, m: int, n: int, k: int, kind: str, pdl: bool = False, wide: int = 0) -> Cell:
     """`kind` is the branch `plan` must pick for this shape; the test holds it to that."""
-    return Cell(why=why, spec=dict(m=m, n=n, k=k, kind=kind, pdl=pdl))
+    return Cell(why=why, spec=dict(m=m, n=n, k=k, kind=kind, pdl=pdl, wide=wide))
 
 
 class LowMBf16Mm(OpWrapper):
@@ -186,6 +319,42 @@ class LowMBf16Mm(OpWrapper):
             "tp4 o / GDN out M=8 (2 requests): split-K 3-way, pdl on", 8, 2560, 1536, "splitk", True
         ),
         _cell("router M=1: one decode token, direct 2-row tile", 1, 512, 2560, "direct", True),
+        _cell(
+            "tep4 attention in M=16 (4 requests), wide 1: split-K, mma_n 16, pdl on",
+            16,
+            4352,
+            2560,
+            "splitk",
+            True,
+            wide=1,
+        ),
+        _cell(
+            "tep4 o / GDN out M=12 (3 requests), wide 1: split-K, mma_n 16, pdl on",
+            12,
+            2560,
+            1536,
+            "splitk",
+            True,
+            wide=1,
+        ),
+        _cell(
+            "tep4 shared expert gate|up M=4, wide 2: split-K default tactic ahead of the table",
+            4,
+            1296,
+            2560,
+            "splitk",
+            True,
+            wide=2,
+        ),
+        _cell(
+            "tep4 shared expert down M=16, wide 2: split-K default tactic, pdl on",
+            16,
+            2560,
+            640,
+            "splitk",
+            True,
+            wide=2,
+        ),
         _cell("router M=64: cuBLAS branch above M=32", 64, 512, 2560, "cublas", True),
     )
 
@@ -214,10 +383,17 @@ class LowMBf16Mm(OpWrapper):
       N*K  largest FlashInfer-branch weight 16480*2560 = 4.2e7 elements  boundary 2^31  not probed (48x below it)
     """
 
-    def __call__(self, mat_a: torch.Tensor, mat_b: torch.Tensor, pdl: bool = False) -> torch.Tensor:
+    def __call__(
+        self,
+        mat_a: torch.Tensor,
+        mat_b: torch.Tensor,
+        pdl: bool = False,
+        wide: int = 0,
+        tep8_low_m: bool = False,
+    ) -> torch.Tensor:
         m, k = mat_a.shape
         n = mat_b.shape[1]
-        p = plan(m, n, k)
+        p = plan(m, n, k, wide, tep8_low_m)
         # `TRTLLM_ENABLE_PDL=0` turns programmatic dependent launch off, as for every PDL op.
         pdl = bool(pdl and get_env_enable_pdl())
         if p.kind == "direct":
@@ -227,19 +403,33 @@ class LowMBf16Mm(OpWrapper):
             )
         if p.kind == "splitk":
             out = torch.empty((m, n), dtype=mat_a.dtype, device=mat_a.device)
-            return _fi_splitk.run_splitk_dense(
-                mat_a, mat_b, None, out, pdl, _fi_splitk.SplitKTactic(*p.tactic)
-            )
+            tactic = p.tactic
+            if not isinstance(tactic, _fi_splitk.SplitKTactic):
+                tactic = _fi_splitk.SplitKTactic(*tactic)
+            return _fi_splitk.run_splitk_dense(mat_a, mat_b, None, out, pdl, tactic)
         return torch.ops.trtllm.cublas_mm(mat_a, mat_b, None, None, 0, None)
 
     def reference(
-        self, mat_a: torch.Tensor, mat_b: torch.Tensor, pdl: bool = False
+        self,
+        mat_a: torch.Tensor,
+        mat_b: torch.Tensor,
+        pdl: bool = False,
+        wide: int = 0,
+        tep8_low_m: bool = False,
     ) -> torch.Tensor:
-        """fp32-accumulated, TF32 off; `pdl` is a launch attribute and is ignored."""
+        """fp32-accumulated, TF32 off; `pdl` is a launch attribute and `wide`/`tep8_low_m` are
+        branch choices, all ignored."""
         with true_fp32_matmul():
             return (mat_a.float() @ mat_b.float()).to(mat_a.dtype)
 
-    def is_valid(self, mat_a: torch.Tensor, mat_b: torch.Tensor, pdl: bool = False) -> None:
+    def is_valid(
+        self,
+        mat_a: torch.Tensor,
+        mat_b: torch.Tensor,
+        pdl: bool = False,
+        wide: int = 0,
+        tep8_low_m: bool = False,
+    ) -> None:
         # The cuBLAS branch ignores both leading dimensions: a row-padded
         # mat_a or a column-padded mat_b (a slice of a wider tensor) is read as
         # if dense -- silently a different product. The FlashInfer branches

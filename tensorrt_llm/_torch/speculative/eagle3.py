@@ -536,14 +536,16 @@ class Eagle3OneModelWorker(SpecWorkerBase):
         super().set_draft_model(draft_model)
         # Import here to avoid a circular import.
         from ..models.modeling_speculative import MTPForCausalLM
-        self._draft_folds_kv_lens_increment = (
-            self.is_mtp_eagle and isinstance(draft_model, MTPForCausalLM)
-            and draft_model.folds_kv_lens_increment)
-        self._draft_takes_kept_rows = (self.is_mtp_eagle and isinstance(
-            draft_model, MTPForCausalLM) and draft_model.takes_kept_rows)
-        if (self.is_mtp_eagle and isinstance(draft_model, MTPForCausalLM)
-                and draft_model.promotes_target_state_beside
-                and not self._uses_external_shared_target_kv):
+        is_mtp_cls = isinstance(draft_model, MTPForCausalLM)
+        self._draft_folds_kv_lens_increment = bool(
+            self.is_mtp_eagle
+            and getattr(draft_model, "folds_kv_lens_increment", False))
+        self._draft_takes_kept_rows = (self.is_mtp_eagle and is_mtp_cls
+                                       and draft_model.takes_kept_rows)
+        if (self.is_mtp_eagle
+                and getattr(draft_model, "promotes_target_state_beside", False)
+                and not self._uses_external_shared_target_kv
+                and torch.cuda.is_available()):
             self._promotion_stream = torch.cuda.Stream()
             self._promotion_done = torch.cuda.Event()
 
@@ -695,17 +697,36 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             num_gens=num_gens)
         # Beside the draft loop (multi-stream steps), which reads no target
         # recurrent state; its inputs are not written before the join.
-        beside = (num_gens > 0 and self._promotion_stream is not None
-                  and do_multi_stream())
-        if beside:
-            self._promotion_stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(self._promotion_stream):
-                self._commit_accepted_base_state(acceptance)
-                self._promotion_done.record()
-        else:
-            self._commit_accepted_base_state(acceptance)
-
+        beside = (
+            num_gens > 0 and self._promotion_stream is not None
+            and (do_multi_stream() or getattr(
+                draft_model, "promotes_beside_without_multi_stream", False)))
+        capturing = torch.cuda.is_current_stream_capturing()
+        # Overlap auxiliary-state promotion only during CUDA graph capture so
+        # eager steps keep the post-draft-prep staging guarantee on failure.
+        aux_beside = bool(
+            beside and capturing and num_contexts == 0
+            and self.use_separate_draft_kv_cache
+            and getattr(draft_model, "commits_auxiliary_state_beside", False))
+        aux_keepalive: list[object] = []
+        promotion_started = False
         try:
+            if beside:
+                self._promotion_stream.wait_stream(torch.cuda.current_stream())
+                promotion_started = True
+                if not capturing:
+                    num_accepted_tokens.record_stream(self._promotion_stream)
+                with torch.cuda.stream(self._promotion_stream):
+                    try:
+                        self._commit_accepted_base_state(acceptance)
+                        if aux_beside:
+                            self._commit_accepted_auxiliary_state(
+                                acceptance, retained=aux_keepalive)
+                    finally:
+                        self._promotion_done.record()
+            else:
+                self._commit_accepted_base_state(acceptance)
+
             sa_manager = getattr(spec_metadata.spec_resource_manager,
                                  'sa_manager', None)
             if self.sa_enhancer is not None and sa_manager is not None:
@@ -774,8 +795,14 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                 if original_all_rank_num_tokens is not None:
                     attn_metadata.all_rank_num_tokens = original_all_rank_num_tokens
         finally:
-            if beside:
+            if promotion_started:
                 torch.cuda.current_stream().wait_event(self._promotion_done)
+            # Release main-stream staged auxiliary tensors only after
+            # `_promotion_stream` joins back into the main stream (under CUDA
+            # graph capture, an early drop returns staged tensors to the graph
+            # memory pool while `spec_rollback_commit` is still in flight).
+            if aux_keepalive:
+                aux_keepalive.clear()
 
         # prepare next new tokens to support overlap scheduler; the draft loop
         # may have built them already as a view of its token buffer.
@@ -787,9 +814,10 @@ class Eagle3OneModelWorker(SpecWorkerBase):
 
         attn_metadata.use_spec_decoding = True
 
-        # The state kept beside the declared one is committed only once draft
-        # preparation has succeeded; a step that fails above leaves it staged.
-        self._commit_accepted_auxiliary_state(acceptance)
+        # In eager steps (and when `commits_auxiliary_state_beside` is off),
+        # auxiliary state commits only once draft preparation has succeeded.
+        if not aux_beside:
+            self._commit_accepted_auxiliary_state(acceptance)
 
         return {
             'logits': raw_logits,

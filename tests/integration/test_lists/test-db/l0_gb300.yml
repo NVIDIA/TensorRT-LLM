@@ -169,6 +169,23 @@ l0_gb300:
   - unittest/_torch/attention/sparse/dsa/test_dsa_indexer.py::test_indexer_projection_is_batch_invariant
   # DeepSeek-V4-Flash LongBench v2 offload parity with block reuse on TP2/EP2 workers.
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV4Flash::test_kv_cache_offload_block_reuse TIMEOUT (30)
+  # qwen4_exp target, pre-merge: tep4 with three drafts and IndexShare, gsm8k and then
+  # 3k-6k-token pass keys with their acceptance-length floor. The other layouts and KV dtypes
+  # run post-merge (l0_gb300_multi_gpus).
+  - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_mtp3_gsm8k_and_long_context TIMEOUT (60)
+  # qwen4_exp family, pre-merge: 4-rank Lamport MoE round-trip, rs-inject, pack-gather, and
+  # tep4 finalize/tp-sum unit checks on a 4-GPU GB300 host. The single-host 8-GPU `w8` cells in
+  # these four files require 8 peer-connected SM103 GPUs on one host and are explicitly
+  # uncovered in CI (CI provisions only 4-GPU GB300/B300 hosts; 2-node DEP8 accuracy jobs cover
+  # multi-node execution instead of single-host 8-GPU IPC).
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_dep_lamport_round_trip.py
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_dep_lamport_rs_inject.py
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_dep_lamport_pack_gather.py
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_tep_finalize_allreduce.py
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_tep_tp_sum_lamport.py
+  - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_t5_gemv_lamport_ar.py
+  - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_w3a_nvls_multimem.py
+  - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_w4c2_gemv_ar_ctacap.py
   # Qwen3.5 TP decode: KV-replica FP8 decode (TP2 / TP4), the MNNVL all-reduce + RMSNorm kernels and the LL TP
   # exchanges (sampling, RoPE gather, group merge) at group sizes 2 and 4.
   - unittest/_torch/attention/multi_gpu/test_gqa_kv_replica.py
