@@ -332,6 +332,9 @@ class HostLists:
     sequence_lengths: list[int] = field(default_factory=list)  # per sequence
     prompt_lengths: list[int] = field(default_factory=list)  # per sequence
     request_ids: list[int] = field(default_factory=list)  # per request
+    # Absolute position of the first packed row of each context request's chunk
+    # (after any encoder-replay rewind), in packed order; KV-cache query capture.
+    context_chunk_begins: list[int] = field(default_factory=list)
     gather_ids: list[int] = field(default_factory=list)
     position_ids: list[int] = field(default_factory=list)  # per sequence
     num_cached_tokens_per_seq: list[int] = field(default_factory=list)  # per sequence
@@ -1440,6 +1443,9 @@ class DecoderInputPreparer:
         """
         self.step_contexts = None
         self.promoted_contexts = len(promoted_context_request_ids)
+        # A capture plan lives for exactly one preparation; paths below that do
+        # not build one leave it None, so a stale plan can never be recorded.
+        attn_metadata.kv_query_capture = None
         set_per_request_prefill_cuda_graph_flag(False)
         self.moe_graph_padding = None
         if spec_metadata is not None:
@@ -1644,6 +1650,8 @@ class DecoderInputPreparer:
             enable_spec_decode=enable_spec_decode,
             is_dummy=is_dummy,
         )
+        if not is_dummy:
+            self._publish_query_capture_plan(host, attn_metadata, resource_manager)
         extra_model_inputs = host.extra_inputs.build(attn_metadata, resource_manager)
 
         peft_cache_manager = resource_manager and resource_manager.get_resource_manager(
@@ -1799,6 +1807,7 @@ class DecoderInputPreparer:
                 from tensorrt_llm._torch.pyexecutor.ced_replay import encoder_replay_tokens
 
                 begin_compute -= encoder_replay_tokens(request)
+            host.lists.context_chunk_begins.append(begin_compute)
             if context_prompt_lookahead is not None:
                 context_prompt_lookahead.append(
                     _get_context_prompt_lookahead_token(request, end_compute)
@@ -3371,6 +3380,36 @@ class DecoderInputPreparer:
         attn_metadata.prepare()
         host.num_cached_tokens_snapshot = num_cached_tokens_snapshot
         host.remote_tail_modes = remote_tail_modes
+
+    @staticmethod
+    def _publish_query_capture_plan(
+        host: HostInputs,
+        attn_metadata: AttentionMetadata,
+        resource_manager: ResourceManager | None,
+    ) -> None:
+        """Hand the attention layers this step's KV-cache query-capture plan.
+
+        Built from the packed layout itself: context rows come first in
+        ``request_ids`` order, ``sequence_lengths`` rows each, starting at
+        absolute position ``context_chunk_begins``.
+        """
+        if resource_manager is None or not host.lists.context_chunk_begins:
+            return
+        manager = resource_manager.get_resource_manager(
+            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+        )
+        if manager is None or manager.query_capture is None:
+            return
+        num_contexts = len(host.lists.context_chunk_begins)
+        attn_metadata.kv_query_capture = manager.build_query_capture_plan(
+            list(
+                zip(
+                    host.lists.request_ids[:num_contexts],
+                    host.lists.context_chunk_begins,
+                    host.lists.sequence_lengths[:num_contexts],
+                )
+            )
+        )
 
     def _set_locality_domain_splits(
         self,
