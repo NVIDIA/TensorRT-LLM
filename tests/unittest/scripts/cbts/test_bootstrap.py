@@ -162,13 +162,26 @@ def test_save_only_if_dirty_skips_unchanged_and_tracks_every_mutation(tmp_path, 
     namespace: dict[str, object] = {}
     exec(compile(source.read_text(), str(source), "exec"), namespace)
 
+    # Capture tmp_path roots before os.path.realpath is patched so an instrumented
+    # pytest worker's own periodic saves do not collide with this test's counters.
+    own_dirs = (str(tmp_path), os.path.realpath(tmp_path))
+    own_prefixes = tuple(root.rstrip(os.sep) + os.sep for root in own_dirs)
+    test_thread = threading.get_ident()
+
+    def _in_own_root(value: object) -> bool:
+        if not isinstance(value, (str, bytes, os.PathLike)):
+            return False
+        path_str = os.fsdecode(os.fspath(value))
+        return path_str in own_dirs or path_str.startswith(own_prefixes)
+
     writes = 0
     real_write = pystart_mod.write_leaf_database
 
-    def counting_write(*args, **kwargs):
+    def counting_write(path, *args, **kwargs):
         nonlocal writes
-        writes += 1
-        return real_write(*args, **kwargs)
+        if _in_own_root(path):
+            writes += 1
+        return real_write(path, *args, **kwargs)
 
     monkeypatch.setattr(pystart_mod, "write_leaf_database", counting_write)
 
@@ -184,21 +197,19 @@ def test_save_only_if_dirty_skips_unchanged_and_tracks_every_mutation(tmp_path, 
     realpath_calls: list[str] = []
     real_realpath = os.path.realpath
 
-    def counting_realpath(value):
-        realpath_calls.append(str(value))
-        return real_realpath(value)
+    def counting_realpath(value, *args, **kwargs):
+        if threading.get_ident() == test_thread and (
+            not os.path.isabs(value) or _in_own_root(value)
+        ):
+            realpath_calls.append(os.fsdecode(os.fspath(value)))
+        return real_realpath(value, *args, **kwargs)
 
-    old_umask = os.umask(0o002)
-    try:
-        with monkeypatch.context() as mp:
-            mp.setattr(os.path, "realpath", counting_realpath)
-            first_path = tracker.save(only_if_dirty=True)
-    finally:
-        os.umask(old_umask)
+    with monkeypatch.context() as mp:
+        mp.setattr(os.path, "realpath", counting_realpath)
+        first_path = tracker.save(only_if_dirty=True)
     assert first_path is not None
     assert tracker._source_files[str(source)] == "tensorrt_llm/sample.py"
     assert realpath_calls == []
-    assert os.stat(first_path).st_mode & 0o777 == 0o644
     assert writes == 1
 
     # Repeat touch of the same function or clean periodic save does not rewrite the file.
@@ -257,9 +268,17 @@ def test_save_only_if_dirty_skips_unchanged_and_tracks_every_mutation(tmp_path, 
     assert parent_diagnostics == [("worker-1", "k", "v2")]
 
     # Forked child (new PID) writes its own leaf file even when revision is unchanged.
+    # Only this thread sees the fake PID so an instrumented worker's save threads keep
+    # their real PID and do not publish a stray leaf file.
     child_pid = os.getpid() + 100_000
-    monkeypatch.setattr(os, "getpid", lambda: child_pid)
-    child_path = tracker.save(only_if_dirty=True)
+    real_getpid = os.getpid
+
+    def child_getpid():
+        return child_pid if threading.get_ident() == test_thread else real_getpid()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "getpid", child_getpid)
+        child_path = tracker.save(only_if_dirty=True)
     assert child_path is not None and child_path != first_path
     assert f".pid{child_pid}.sqlite" in child_path
     assert writes == expected_writes + 1
@@ -281,6 +300,34 @@ def test_save_only_if_dirty_skips_unchanged_and_tracks_every_mutation(tmp_path, 
     ]
     assert outcomes == [("test_a.py::test_one", "failed")]
     assert diagnostics == [("worker-1", "k", "v2")]
+
+    # Check leaf permissions under umask 0002 in an isolated subprocess so this test never
+    # changes the process-wide umask while an instrumented worker's save thread may run.
+    perm_dir = tmp_path / "perm_check"
+    perm_dir.mkdir()
+    perm_env = dict(os.environ)
+    perm_env.pop("CBTS_COVERAGE_CONFIG", None)
+    perm_env["PYTHONPATH"] = str(_CBTS_OUTER)
+    perm_probe = textwrap.dedent(f"""
+        import os
+        from cbts.coverage.collection.pystart import PyStartTracker
+
+        os.umask(0o002)
+        tracker = PyStartTracker([], {str(perm_dir)!r}, stage="unit")
+        tracker.note_process_diagnostic("worker-1", {{"k": "v"}})
+        leaf = tracker.save(only_if_dirty=True)
+        assert leaf is not None
+        mode = os.stat(leaf).st_mode & 0o777
+        assert mode == 0o644, f"expected 0644 under umask 0002, got {{oct(mode)}}"
+    """)
+    perm_result = subprocess.run(
+        [sys.executable, "-c", perm_probe],
+        env=perm_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert perm_result.returncode == 0, perm_result.stdout + perm_result.stderr
 
 
 def test_periodic_save_does_not_rewrite_leaf_once_touches_stabilize(cbts_env):

@@ -76,6 +76,7 @@ class PyStartTracker:
         self._source_files: dict[str, str] = {}
         self._active = False
         self._save_lock = threading.Lock()  # serialize periodic-thread and atexit saves
+        # Bumped after every change to the state save() writes; periodic saves skip while unchanged.
         self._revision = 0
         self._saved_revision = -1
         self._saved_pid: Optional[int] = None
