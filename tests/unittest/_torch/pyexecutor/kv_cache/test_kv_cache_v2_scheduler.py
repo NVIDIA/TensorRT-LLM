@@ -7269,7 +7269,7 @@ class TestLongContextDemotion:
 
 
 def _make_srpt_scheduler(
-    budget=8192, mgr=None, max_batch_size=100, policy=None, starvation_iterations=None
+    budget=8192, mgr=None, max_batch_size=100, policy=None, starvation_iterations=None, **kwargs
 ):
     """Shortest-uncached-first with 64-token chunk units; scheduler iterations count from 101."""
     sched = make_scheduler(
@@ -7279,6 +7279,7 @@ def _make_srpt_scheduler(
         ctx_chunk_config=(policy, 64),
         context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
         context_starvation_iterations=starvation_iterations,
+        **kwargs,
     )
     sched._sched_iter = 100
     return sched
@@ -7408,6 +7409,56 @@ class TestShortestFirstStarvation:
         out = sched.schedule_request([long] + _ctx_batch(1, [500] * 3), set())
         assert sorted(ids(out.context_requests)) == [0, 1]
         assert long.context_chunk_size == 7680  # 8192 - 500, in 64-token units
+
+
+class TestWholePromptContext:
+    """Aggregated Helix DSA (TLLM_HELIX_AGG_ENABLE_DSA=1) runs each prompt in one context chunk."""
+
+    def test_starved_prompts_run_whole(self):
+        """Four aged 7000-token prompts in an 8192-token budget: one runs whole and the others
+        wait, instead of 2048-token starvation shares that split them."""
+        sched = _make_srpt_scheduler(starvation_iterations=1, whole_prompt_context=True)
+        reqs = _ctx_batch(0, [7000] * 4, seen_at=0)
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.context_requests) == [0]
+        assert reqs[0].context_chunk_size == 7000
+
+    def test_starved_share_holds_its_whole_prompt(self):
+        """A starved 6000-token prompt holds all 6000 tokens: a fresh prompt that does not fit the
+        rest waits instead of leaving it a cut share."""
+        sched = _make_srpt_scheduler(starvation_iterations=8, whole_prompt_context=True)
+        (aged,) = _ctx_batch(0, [6000], seen_at=0)
+        fresh = _ctx_batch(1, [3000, 1000])
+        out = sched.schedule_request([aged] + fresh, set())
+        assert sorted(ids(out.context_requests)) == [0, 2]
+        assert aged.context_chunk_size == 6000
+        assert fresh[1].context_chunk_size == 1000
+
+    def test_starved_prompt_holds_the_budget_until_decode_rows_shrink(self):
+        """A starved 8100-token prompt that decode rows leave too little budget for holds the rest:
+        a younger prompt waits too, and the starved one runs whole once fewer decode rows remain."""
+        sched = _make_srpt_scheduler(
+            max_batch_size=200, starvation_iterations=1, whole_prompt_context=True
+        )
+        (aged,) = _ctx_batch(0, [8100], seen_at=0)
+        (fresh,) = _ctx_batch(1, [500])
+
+        def schedule(num_decode_rows):
+            decode = [make_gen_request(100 + i) for i in range(num_decode_rows)]
+            return sched.schedule_request([aged, fresh] + decode, set())
+
+        assert ids(schedule(100).context_requests) == []
+        assert ids(schedule(50).context_requests) == [0]
+        assert aged.context_chunk_size == 8100
+
+    def test_chunk_caps_are_ignored(self, monkeypatch):
+        monkeypatch.setenv("TLLM_CTX_REQUEST_CHUNK_CAP", "1024")
+        cap = ContextChunkCapConfig(max_tokens_per_request=1024, min_waiting_requests=0)
+        sched = _make_srpt_scheduler(whole_prompt_context=True, context_chunk_cap=cap)
+        reqs = _ctx_batch(0, [3000, 4000])
+        out = sched.schedule_request(reqs, set())
+        assert sorted(ids(out.context_requests)) == [0, 1]
+        assert [r.context_chunk_size for r in reqs] == [3000, 4000]
 
 
 class TestFirstChunkBudgetBeforeClaim:

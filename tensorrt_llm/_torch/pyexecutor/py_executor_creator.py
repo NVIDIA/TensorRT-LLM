@@ -333,11 +333,55 @@ def _check_dense_dwdp_launch(llm_args: TorchLlmArgs) -> Optional[DenseMode]:
     return None
 
 
-_AGG_HELIX_SPARSE_ERROR = (
-    "Aggregated Helix context parallelism supports dense MLA only. Every sparse "
-    "attention algorithm is rejected, including skip_softmax: it keeps dense MLA "
-    "but is not yet supported with aggregated Helix. Helix with sparse attention "
-    "requires disaggregated serving.")
+def _check_agg_helix_sparse_attention(sparse_attention_config,
+                                      fp4_kv_cache: bool,
+                                      metadata_cls: Optional[type] = None,
+                                      block_reuse: bool = False,
+                                      kv_cache_dtype: str = "auto") -> None:
+    """Refuse sparse attention that aggregated Helix cannot run: only opted-in
+    DSA without block reuse, on a KV cache that is neither FP4 nor packed FP8
+    and metadata with helix_agg_plan_summary, passes. metadata_cls is known
+    only after the model is built."""
+    algorithm = getattr(sparse_attention_config, "algorithm", None)
+    if algorithm is None:
+        return
+    if algorithm != "dsa":
+        raise NotImplementedError(
+            "Aggregated Helix context parallelism supports dense MLA and DSA "
+            f"only, not sparse attention '{algorithm}'.")
+    if os.environ.get("TLLM_HELIX_AGG_ENABLE_DSA", "0") != "1":
+        raise NotImplementedError(
+            "DSA under aggregated Helix context parallelism is experimental: "
+            "requests with cached tokens are not supported yet. Set "
+            "TLLM_HELIX_AGG_ENABLE_DSA=1 to enable it anyway.")
+    if block_reuse:
+        raise NotImplementedError(
+            "DSA under aggregated Helix context parallelism does not support "
+            "requests with cached tokens yet, so it needs "
+            "kv_cache_config.enable_block_reuse=False. It is for testing "
+            "prompts that fit in one context chunk: a request whose prompt is "
+            "split into chunks fails.")
+    if fp4_kv_cache or getattr(sparse_attention_config, "indexer_k_dtype",
+                               None) == "fp4":
+        raise NotImplementedError(
+            "DSA under aggregated Helix context parallelism needs a BF16 or "
+            "FP8 KV cache and FP8 index keys, not FP4.")
+    if kv_cache_dtype == "fp8_ds_mla":
+        raise NotImplementedError(
+            "DSA under aggregated Helix context parallelism needs a BF16 or "
+            "per-tensor FP8 KV cache, not packed FP8 (fp8_ds_mla).")
+    if metadata_cls is not None and not hasattr(metadata_cls,
+                                                "helix_agg_plan_summary"):
+        raise NotImplementedError(
+            "DSA under aggregated Helix context parallelism needs attention "
+            f"metadata that plans the aggregated Helix step; "
+            f"{metadata_cls.__name__} does not.")
+
+
+def _is_fp4_kv_cache_dtype(dtype: str) -> bool:
+    """Whether a kv_cache_config.dtype stores the KV cache in FP4 (nvfp4, or
+    a mixed-precision mixed_nvfp4_<high> dtype)."""
+    return dtype == "nvfp4" or dtype.startswith("mixed_nvfp4_")
 
 
 def _validate_agg_helix_args(llm_args: TorchLlmArgs) -> None:
@@ -350,8 +394,13 @@ def _validate_agg_helix_args(llm_args: TorchLlmArgs) -> None:
     if get_sm_version() < 100:
         raise NotImplementedError(
             "Aggregated Helix context parallelism requires SM100 or newer.")
-    if getattr(llm_args.sparse_attention_config, "algorithm", None) is not None:
-        raise NotImplementedError(_AGG_HELIX_SPARSE_ERROR)
+    kv_cache_dtype = getattr(llm_args.kv_cache_config, "dtype", "auto")
+    _check_agg_helix_sparse_attention(llm_args.sparse_attention_config,
+                                      _is_fp4_kv_cache_dtype(kv_cache_dtype),
+                                      block_reuse=getattr(
+                                          llm_args.kv_cache_config,
+                                          "enable_block_reuse", False),
+                                      kv_cache_dtype=kv_cache_dtype)
     if not llm_args.enable_chunked_prefill:
         raise ValueError(
             "Aggregated Helix context parallelism requires chunked prefill; "
@@ -1413,8 +1462,15 @@ def _create_py_executor(
             )
         # The checkpoint can supply a sparse attention config that llm_args
         # does not carry.
-        if getattr(sparse_attention_config, "algorithm", None) is not None:
-            raise NotImplementedError(_AGG_HELIX_SPARSE_ERROR)
+        quant_config = model_engine.model.model_config.quant_config
+        _check_agg_helix_sparse_attention(
+            sparse_attention_config,
+            _is_fp4_kv_cache_dtype(kv_cache_config.dtype)
+            or (quant_config is not None
+                and quant_config.layer_quant_mode.has_fp4_kv_cache()),
+            model_engine.attn_backend.Metadata,
+            block_reuse=kv_cache_config.enable_block_reuse,
+            kv_cache_dtype=kv_cache_config.dtype)
 
     config = model_engine.model.model_config.pretrained_config
     max_num_seq_slots = model_engine.max_num_seq_slots
