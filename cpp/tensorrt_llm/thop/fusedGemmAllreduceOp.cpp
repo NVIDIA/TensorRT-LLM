@@ -841,6 +841,8 @@ public:
 
     int64_t prepareGemm(int64_t columns, int64_t deviceIndex, int64_t configIdx) const
     {
+        // Runs reject N % 8 != 0 too; fail here before taking one of the device's binding slots.
+        TORCH_CHECK(columns % 8 == 0, "FP8 rowwise GEMM+allreduce needs N % 8 == 0; got N=", columns);
         return prepareGemmImpl(mRunner.get(), resolveConfig(configIdx), columns, deviceIndex,
             at::ScalarType::Float8_e4m3fn, mOutputDtype, mRendezvous, GemmAllreduceRunnerKind::kFp8Rowwise, mRank,
             mGroup);

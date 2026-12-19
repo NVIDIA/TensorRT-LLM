@@ -23,6 +23,7 @@ import torch.multiprocessing as mp
 
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import Fp8RowwiseGemmAllreduceRunner
 from tensorrt_llm._torch.modules.linear import FP8RowwiseLinearMethod, Linear, TensorParallelMode
+from tensorrt_llm._torch.utils import Fp8PerTokenQuantizedTensor
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 from tensorrt_llm.bindings import ipc_nvls_supported
 from tensorrt_llm.functional import AllReduceStrategy
@@ -269,6 +270,13 @@ def _run_exact(rank: int) -> None:
                     )
                     torch.testing.assert_close(output, expected_with_bias, rtol=0, atol=0)
 
+    # Other ranks pass a different bias: only rank 0's is added.
+    act, weight, act_scale, weight_scale = _exact_operands(17, 192, 144, 29 + rank)
+    bias = _exact_bias(192, torch.bfloat16)
+    expected = _reduced(_partial(act, weight, act_scale, weight_scale), torch.bfloat16, bias)
+    output = _gemm_allreduce(act, weight, act_scale, weight_scale, torch.bfloat16, bias + rank)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
 
 def _run_matches_unfused(rank: int) -> None:
     """The fused op equals fp8_rowwise_gemm followed by an all-reduce of its outputs."""
@@ -425,11 +433,17 @@ def _run_visual_gen_linear(rank: int, world_size: int, cleanup: ExitStack) -> No
     graph_runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
     cleanup.callback(graph_runner.clear)
     key = graph_runner.get_graph_key(input)
-    with patch.object(
-        linear, "apply_linear_allreduce", wraps=linear.apply_linear_allreduce
-    ) as fused_call:
+    fused_forward = linear.apply_linear_allreduce
+    capturing = []
+
+    def record_fused_call(*args, **kwargs):
+        capturing.append(torch.cuda.is_current_stream_capturing())
+        return fused_forward(*args, **kwargs)
+
+    with patch.object(linear, "apply_linear_allreduce", side_effect=record_fused_call):
         graph_runner.capture(key, linear, (input,), {})
-    assert fused_call.called
+    # The runner's own warmup calls are not captured; the graph must record the fused call.
+    assert any(capturing)
     for factor in (1, -1, 2):
         scaled = input * factor
         act, act_scale = linear.quant_method._quantize_input(scaled.reshape(-1, local_in))
@@ -491,6 +505,27 @@ def _run_prepared_linear(rank: int, world_size: int, n: int, k: int) -> None:
     with patch.object(runner, "_prepared_token", token + 1000):
         with pytest.raises(RuntimeError, match="prepared binding does not match"):
             linear(small)
+
+    # Pre-quantized rows reach the fused forward with their own scales: distinct per-token
+    # ones from a producer, or unit ones for bare FP8 rows (never the static input scale).
+    linear.input_scale.data.fill_(2.0)
+    linear.inv_input_scale.data.fill_(0.5)
+    data = torch.ones(3, k, device="cuda").to(torch.float8_e4m3fn)
+    per_token_scale = torch.exp2(-torch.arange(1.0, 4.0, device="cuda") - rank)
+    with patch.object(
+        linear.quant_method, "apply", wraps=linear.quant_method.apply
+    ) as ordinary_call:
+        for value, scale in (
+            (Fp8PerTokenQuantizedTensor(data, per_token_scale.reshape(-1, 1)), per_token_scale),
+            (data, torch.ones_like(per_token_scale)),
+        ):
+            reference = _reduced(
+                _partial(data, linear.weight, scale, linear.weight_scale),
+                torch.bfloat16,
+                linear.bias,
+            )
+            torch.testing.assert_close(linear(value), reference, rtol=0, atol=0)
+    assert not ordinary_call.called
 
     # The rowwise method reads only the token and the group name, so it compiles
     # without a graph break. Linear.forward resolves mapping.tp_group outside it,
@@ -655,6 +690,13 @@ def _workspace_limit_worker(rank: int, port: int) -> None:
     cleanup = ExitStack()
     try:
         _init_dist(rank, 2, port)
+        # Width 60 fails to prepare (every run needs N % 8 == 0) without taking a slot, so
+        # all 16 width-64 bindings below still fit.
+        raw = torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(
+            torch.bfloat16, dist.group.WORLD.boxed()
+        )
+        with pytest.raises(RuntimeError, match="N % 8"):
+            raw.prepare_gemm(60, rank, -1)
         act, weight, act_scale, weight_scale = _exact_operands(1, 64, 128, 3 + rank)
         expected = _reduced(_partial(act, weight, act_scale, weight_scale), torch.bfloat16)
         stream = torch.cuda.Stream()
