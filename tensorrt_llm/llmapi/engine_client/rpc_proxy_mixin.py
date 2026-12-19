@@ -28,7 +28,7 @@ from ...executor.utils import (
     AdmissionResponse,
     EngineDeadError,
     ErrorResponse,
-    RequestError,
+    RequestRejectedError,
     is_llm_response,
 )
 from ...logger import logger
@@ -107,7 +107,7 @@ class RpcExecutorMixin:
 
     def submit(self, request: GenerationRequest) -> GenerationResult:
         if request.prompt_adapter_request is not None:
-            raise RequestError("Prompt adapters are not supported by the PyTorch executor.")
+            raise RequestRejectedError("Prompt adapters are not supported by the PyTorch executor.")
         request.set_id(self._get_next_client_id())
         logprob_params = self._get_logprob_params(request)
 

@@ -74,6 +74,18 @@ def test_build_positions(
         ([1, 2], _rows(2)[None], None, ValueError, "shape"),
         ([1, 2], [[0.0] * HIDDEN] * 2, None, TypeError, "torch.Tensor"),
         ([], torch.empty(0, HIDDEN), None, ValueError, "at least one row"),
+        # Views larger than their storage: rows expanded, the hidden axis
+        # expanded, overlapping rows with no stride 0, and one element over.
+        (None, _rows(1).expand(2, HIDDEN), None, ValueError, r"expand\(\).*\.contiguous\(\)"),
+        (None, _rows(1)[:, :1].clone().expand(1, HIDDEN), None, ValueError, "backing storage"),
+        (None, torch.ones(HIDDEN + 1).unfold(0, HIDDEN, 1), None, ValueError, "backing storage"),
+        (
+            None,
+            torch.ones(2 * HIDDEN - 1).as_strided((2, HIDDEN), (HIDDEN - 1, 1)),
+            None,
+            ValueError,
+            "backing storage",
+        ),
         (
             [1, 2],
             _rows(2).index_fill(1, torch.tensor([3]), float("nan")),
@@ -89,7 +101,11 @@ def test_rejects_malformed(
     mask: object,
     error: type[Exception],
     match: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if "storage" in match or "expand" in match:
+        # The size guard must reject the view before the snapshot copies it.
+        monkeypatch.setattr(torch.Tensor, "to", lambda *a, **k: pytest.fail("snapshot ran"))
     with pytest.raises(error, match=match):
         build_prompt_embeds(ids, embeds, mask)
 
@@ -120,6 +136,13 @@ def test_snapshot_of_strided_rows() -> None:
     rows = torch.ones(2, dtype=torch.float16).reshape(1, 2).t()
     _, pe = build_prompt_embeds(None, rows)
     assert pe.digest == build_prompt_embeds(None, torch.ones(2, 1, dtype=torch.float16))[1].digest
+    # build_prompt_embeds copies a row slice with a storage offset; it does not reject it.
+    _, sliced = build_prompt_embeds(None, _rows(6)[2:5])
+    assert torch.equal(sliced.embeds, _rows(6)[2:5])
+    # build_prompt_embeds copies a non-contiguous transpose and keeps its values.
+    transposed = torch.arange(16, dtype=torch.float16).reshape(8, 2).t()
+    _, pe_t = build_prompt_embeds(None, transposed)
+    assert torch.equal(pe_t.embeds, transposed)
 
 
 def test_digest_covers_values_positions_dtype_and_shape() -> None:

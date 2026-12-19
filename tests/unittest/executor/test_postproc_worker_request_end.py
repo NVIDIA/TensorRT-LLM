@@ -30,7 +30,12 @@ import pytest
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse
 from tensorrt_llm.bindings.executor import FinishReason
-from tensorrt_llm.executor.utils import AdmissionResponse, ErrorResponse
+from tensorrt_llm.executor.utils import (
+    AdmissionResponse,
+    ErrorResponse,
+    RequestError,
+    RequestRejectedError,
+)
 from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocWorker
 from tensorrt_llm.llmapi.engine_client.postprocessor_hook import (
     PostProcessorHookChunk,
@@ -377,16 +382,23 @@ class _InlineErrorHandler:
 
 
 @pytest.mark.parametrize("response_type", [ErrorResponse, LlmResponse])
-@pytest.mark.parametrize("handler_mode", ["absent", "returning", "raising"])
+@pytest.mark.parametrize(
+    "handler_mode", ["absent", "returning", "raising", "request_error", "rejecting"]
+)
 @pytest.mark.parametrize("prior_output", [False, True])
 @pytest.mark.parametrize("message", ["boom", ""])
 def test_an_inline_executor_error_ends_without_a_normal_hook_chunk(
     response_type: type[ErrorResponse] | type[LlmResponse],
-    handler_mode: Literal["absent", "returning", "raising"],
+    handler_mode: Literal["absent", "returning", "raising", "request_error", "rejecting"],
     prior_output: bool,
     message: str,
+    capfd: pytest.CaptureFixture[str],
 ) -> None:
-    error = RuntimeError("handler failure") if handler_mode == "raising" else None
+    error = {
+        "raising": RuntimeError("handler failure"),
+        "request_error": RequestError("handler request error"),
+        "rejecting": RequestRejectedError("handler rejection"),
+    }.get(handler_mode)
     owner = _InlineErrorHandler(error)
     result, hook, tokenizer = _inline_result(
         handler=None if handler_mode == "absent" else owner.handle
@@ -399,11 +411,16 @@ def test_an_inline_executor_error_ends_without_a_normal_hook_chunk(
     response = response_type(client_id=7, error_msg=message, request_id=7)
 
     if error is not None:
-        with pytest.raises(RuntimeError) as raised:
+        with pytest.raises(type(error)) as raised:
             result._handle_response(response)
         assert raised.value is error
     else:
         result._handle_response(response)
+    # Any other error prints its whole traceback; a client rejection none.
+    printed = capfd.readouterr().err
+    assert ("Traceback" in printed) == (error is not None and handler_mode != "rejecting")
+    if "Traceback" in printed:
+        assert 'File "' in printed and f"{type(error).__name__}: {error}" in printed
 
     assert result.error == message
     assert result._done

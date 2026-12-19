@@ -167,6 +167,7 @@ l0_cpu:
   - unittest/_torch/test_tensor_lru_cache.py
   - unittest/_torch/test_utils.py
   - unittest/_torch/kernels/parallel_hw_agnostic
+  - unittest/_torch/kernels/parallel/test_dsv3_router_gemm.py::test_router_gemm_autotuned_fullgraph_compile_skips_autotuner
   # Directory-level VisualGen CPU batches (see tests/unittest/_torch/visual_gen/AGENTS.md):
   # pytest_ignore_collect drops files without pytest.mark.cpu_only under -m cpu_only.
   # CBTS-keyed entries, partial selectors, slow/subprocess files, and files mutating
@@ -218,6 +219,7 @@ l0_cpu:
   - unittest/grpc/openengine/test_openengine.py
   - unittest/grpc/openengine/test_metrics.py
   - unittest/grpc/openengine/test_servicer.py
+  - unittest/grpc/smg/test_smg_health.py
   - unittest/grpc/smg/test_smg.py::test_streaming_deltas_preserve_sequences_logprobs_and_final_tokens
   - unittest/grpc/smg/test_smg.py::test_streaming_empty_token_history
   - unittest/grpc/test_grpc_optional.py::test_protobuf_warning_in_fresh_process
@@ -290,6 +292,8 @@ l0_cpu:
   # the CuTe DSL object cache, the draft prob1 worker and the MSA backend's host logic.
   - unittest/_torch/modeling_v2/models/minimax_m3/ops/moe/megamoe_local/test_megamoe_local_runner.py
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m31_cute_aot.py
+  # MiniMax-M3.1 shared kernels: the fused softmax/top-p op without the family library and the MSA v1 JIT helpers.
+  - unittest/_torch/modeling_v2/models/minimax_m3/ops/test_m31_fused_softmax_topp.py
   - unittest/_torch/modeling_v2/models/minimax_m3/kernels/m3ll/prob1
   - unittest/_torch/modeling_v2/models/minimax_m3/msa
   # MiniMax-M3 Rubin target unit tests.
