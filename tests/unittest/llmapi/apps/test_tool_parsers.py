@@ -6912,6 +6912,42 @@ class TestGemma4ToolParser(BaseToolParserTestClass):
         result2 = parser.parse_streaming_increment(tc, sample_tools)
         assert len(result2.calls) >= 1
 
+    def test_parse_streaming_increment_three_or_more_chunks_valid_json(
+            self, sample_tools, parser):
+        """Regression test for #23863: intermediate chunks must not emit raw native args."""
+        chunks = [
+            f'{BOT_TOKEN}{CALL_PREFIX}get_weather{{',
+            f'location:{_g4_s("NYC")}',
+            f'}}{EOT_TOKEN}',
+        ]
+        streamed = _streamed_calls(parser, chunks, sample_tools)
+        assert streamed == [("get_weather", {"location": "NYC"})]
+        assert parser.streamed_args_for_tool == ['{"location": "NYC"}']
+
+    def test_parse_streaming_increment_char_by_char_and_partitions(
+            self, sample_tools):
+        """Arbitrary 3-chunk splits and char-by-char streaming match detect_and_parse."""
+        text = _g4_tc("get_weather", "x:1")
+        expected = _whole_calls(Gemma4ToolParser(), text, sample_tools)
+        assert expected == [("get_weather", {"x": 1})]
+
+        # Every 3-chunk partition of a native-syntax tool call yields valid JSON.
+        for i in range(1, len(text)):
+            for j in range(i + 1, len(text)):
+                chunks = [text[:i], text[i:j], text[j:]]
+                assert _streamed_calls(Gemma4ToolParser(), chunks,
+                                       sample_tools) == expected
+
+        # Character-by-character streaming over nested args and multiple sequential calls.
+        multi = (
+            _g4_tc(
+                "get_weather",
+                f'location:{_g4_s("San Francisco, CA")},unit:{_g4_s("celsius")}',
+            ) + _g4_tc("search_web", f'query:{_g4_s("AI")},limit:5'))
+        assert _streamed_calls(
+            Gemma4ToolParser(), list(multi), sample_tools) == _whole_calls(
+                Gemma4ToolParser(), multi, sample_tools)
+
     def test_real_world_weather_query(self, sample_tools, parser):
         """Simulate real model output: text + tool call."""
         text = ("I'll check. " +

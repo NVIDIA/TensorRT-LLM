@@ -419,7 +419,8 @@ class Gemma4ToolParser(BaseToolParser):
                             # Initialize tool tracking
                             if self.current_tool_id == -1:
                                 self.current_tool_id = 0
-                            self.streamed_args_for_tool.append("")
+                            while len(self.streamed_args_for_tool) <= self.current_tool_id:
+                                self.streamed_args_for_tool.append("")
                             while len(self.prev_tool_call_arr) <= self.current_tool_id:
                                 self.prev_tool_call_arr.append({})
                             self.prev_tool_call_arr[self.current_tool_id] = {
@@ -438,24 +439,8 @@ class Gemma4ToolParser(BaseToolParser):
                                 ]
                             )
 
-                # Stream raw argument text incrementally
-                if self._current_func_name is not None:
-                    prefix = BOT_TOKEN + CALL_PREFIX + self._current_func_name + "{"
-                    if current_text.startswith(prefix) and len(current_text) > len(prefix):
-                        args_so_far = current_text[len(prefix) :]
-                        already_sent = self.streamed_args_for_tool[self.current_tool_id]
-                        if len(args_so_far) > len(already_sent):
-                            diff = args_so_far[len(already_sent) :]
-                            self.streamed_args_for_tool[self.current_tool_id] += diff
-                            return StreamingParseResult(
-                                calls=[
-                                    ToolCallItem(
-                                        tool_index=self.current_tool_id,
-                                        parameters=diff,
-                                    )
-                                ]
-                            )
-
+                # Buffer native Gemma4 argument text until the closing end token
+                # arrives and converts the full argument block to valid JSON.
                 return StreamingParseResult()
 
             # Found end token - complete the tool call
@@ -505,6 +490,7 @@ class Gemma4ToolParser(BaseToolParser):
                             )
                         )
 
+                    self.streamed_args_for_tool[self.current_tool_id] = args_json
                     # Store for serving layer
                     try:
                         self.prev_tool_call_arr[self.current_tool_id] = {
