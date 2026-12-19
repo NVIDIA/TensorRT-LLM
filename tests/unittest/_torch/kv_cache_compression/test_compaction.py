@@ -4,21 +4,49 @@
 """Physical KV-cache compaction: packed moves, protected tails, SWA windows,
 and draft co-compaction, checked byte-exactly against torch oracles."""
 
+from itertools import accumulate
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from .conftest import build_compaction as _build_compaction
+from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import KVLayout
+from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction.standard_kv import (
+    build_standard_kv_copy,
+)
+
 from .conftest import encode_block_offsets as _encode_block_offsets
 from .conftest import make_ramp_pools as _make_ramp_pools
-from .conftest import run_compaction as _run_compaction
-from .conftest import set_protected_tails as _set_protected_tails
 
 requires_sm100 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0),
     reason="KV-cache compaction kernels require SM100",
 )
+
+
+def _compact(layout, pages, tails, *, kept_positions, source_lengths, prompt_lengths):
+    """Exercise the native copy with fixed positions and per-request tail lengths."""
+    keep_count = kept_positions.shape[-1]
+    window = layout.swa_window
+
+    def offsets(count):
+        ends = list(accumulate((count + tail for tail in tails), initial=0))
+        return torch.tensor(ends, dtype=torch.int32, device=pages.device)
+
+    dense_offsets = offsets(keep_count)
+    copy_tokens = build_standard_kv_copy(
+        layout,
+        block_offsets=_encode_block_offsets(pages),
+        kept_positions=kept_positions.reshape(-1, keep_count),
+        source_lengths=source_lengths,
+        dense_destination_starts=prompt_lengths,
+        dense_move_offsets=dense_offsets,
+        protected_tail_capacity=max(tails),
+        swa_move_offsets=offsets(window) if window else None,
+        swa_destination_starts=prompt_lengths + (keep_count - window) if window else None,
+    )
+    copy_tokens(len(tails))
+    return dense_offsets
 
 
 def _logical_view(pool: torch.Tensor, pages: torch.Tensor) -> torch.Tensor:
@@ -77,20 +105,14 @@ def test_eager_compaction_preserves_exact_selected_bytes_and_tail(eviction_mode)
                     device=device,
                 )
 
-    compaction = _build_compaction(
-        eviction_mode=eviction_mode,
-        layer_pools=pools,
+    _compact(
+        KVLayout(tuple(pools), (0, 0), (0, 1)),
+        page_tables,
+        protected_tails,
         kept_positions=keep.to(torch.int32),
-        valid_sequence_lengths=torch.tensor([seq_len, seq_len], dtype=torch.int32, device=device),
-        kv_block_offsets=_encode_block_offsets(page_tables.unsqueeze(0)),
-        prompt_offsets=torch.tensor(prompt_lens, dtype=torch.int32, device=device),
-        protected_tail_capacity=max(protected_tails),
+        source_lengths=torch.tensor([seq_len, seq_len], dtype=torch.int32, device=device),
+        prompt_lengths=torch.tensor(prompt_lens, dtype=torch.int32, device=device),
     )
-    _set_protected_tails(compaction, protected_tails)
-    # Production settles the kept positions into the contract's decision
-    # rows; with preselected positions the pack launch inside compact() is
-    # its exact analog.
-    _run_compaction(compaction)
     torch.cuda.synchronize(device)
 
     for layer, (before_pool, after_pool) in enumerate(zip(initial_pools, pools)):
@@ -146,22 +168,14 @@ def test_eager_compaction_rebases_masked_swa_window_and_tail():
     )
     valid_seq_lens = torch.tensor([64, 56], dtype=torch.int32, device=device)
     protected_tails = [2, 1]
-    compaction = _build_compaction(
-        layer_pools=pools,
-        dense_layers=[0],
-        swa_layers=[1],
-        layer_group_representative={0: 0},
-        # Dense layer 0 stages in plane 0, the SWA layer in its own plane 1.
-        layer_pool_ids=[0, 1],
+    _compact(
+        KVLayout(tuple(pools), (0, 1), dense_layers=(0,), swa_layers=(1,), swa_window=2),
+        torch.stack((dense_tables, swa_tables)),
+        protected_tails,
         kept_positions=keep.to(torch.int32),
-        valid_sequence_lengths=valid_seq_lens,
-        kv_block_offsets=_encode_block_offsets(torch.stack((dense_tables, swa_tables))),
-        prompt_offsets=torch.tensor([2, 2], dtype=torch.int32, device=device),
-        swa_window=2,
-        protected_tail_capacity=max(protected_tails),
+        source_lengths=valid_seq_lens,
+        prompt_lengths=torch.tensor([2, 2], dtype=torch.int32, device=device),
     )
-    _set_protected_tails(compaction, protected_tails)
-    _run_compaction(compaction)
     torch.cuda.synchronize(device)
 
     for request, (valid_seq_len, tail_length) in enumerate(
@@ -221,23 +235,20 @@ def _launched_draft_compaction(draft_protected_tails):
 
     keep = torch.tensor([[2, 4, 7, 9], [3, 5, 6, 8]], dtype=torch.int64, device=device)
 
-    compaction = _build_compaction(
-        layer_pools=target_pools,
-        layer_pool_ids=[0, 0],
+    inputs = dict(
         kept_positions=keep.to(torch.int32),
-        valid_sequence_lengths=torch.tensor(valid_seq_lens, dtype=torch.int32, device=device),
-        kv_block_offsets=_encode_block_offsets(target_tables),
-        prompt_offsets=torch.full((request_count,), prompt_len, dtype=torch.int32, device=device),
-        protected_tail_capacity=max(target_protected_tails),
-        draft_layer_pools=[draft_pool],
-        draft_layers=[0],
-        draft_layer_group_representative={0: 0},
-        draft_layer_pool_ids=[0],
-        draft_protected_tail_capacity=max(draft_protected_tails),
-        draft_kv_block_offsets=_encode_block_offsets(draft_tables),
+        source_lengths=torch.tensor(valid_seq_lens, dtype=torch.int32, device=device),
+        prompt_lengths=torch.full((request_count,), prompt_len, dtype=torch.int32, device=device),
     )
-    _set_protected_tails(compaction, target_protected_tails, draft_protected_tails)
-    _run_compaction(compaction)
+    _compact(
+        KVLayout(tuple(target_pools), (0, 0), (0, 1)),
+        target_tables,
+        target_protected_tails,
+        **inputs,
+    )
+    draft_offsets = _compact(
+        KVLayout((draft_pool,), (0,), (0,)), draft_tables, draft_protected_tails, **inputs
+    )
     torch.cuda.synchronize(device)
 
     return SimpleNamespace(
@@ -254,7 +265,7 @@ def _launched_draft_compaction(draft_protected_tails):
         draft_pool=draft_pool,
         initial_target=initial_target,
         initial_draft=initial_draft,
-        compaction=compaction,
+        draft_offsets=draft_offsets,
     )
 
 
@@ -322,4 +333,4 @@ def test_draft_moves_and_pack_match_keep_broadcast_and_tail_oracle():
     # oracle; the packed move sources themselves are covered byte-exactly by
     # the pool assertions above (the ramp payload makes every wrong move land
     # on different bytes) and by the pack-kernel oracle suite.
-    assert built.compaction["draft_move_offsets"].cpu().tolist() == expected_offsets
+    assert built.draft_offsets.cpu().tolist() == expected_offsets

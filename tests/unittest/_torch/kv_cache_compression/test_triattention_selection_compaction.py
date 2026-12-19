@@ -600,7 +600,9 @@ def test_union_two_rounds_preserve_bytes_tail_and_v2_page_reuse():
 
 def test_fold_union_ranks_matches_max_oracle():
     """The TP union fold is an exact elementwise max over the gathered rank blocks."""
-    from tensorrt_llm._torch.kv_cache_compression.token_eviction.selection import fold_union_ranks
+    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention_kernels import (
+        fold_union_ranks,
+    )
 
     device = torch.device("cuda", torch.cuda.current_device())
     tp_size, request_count, width = 4, 3, 300

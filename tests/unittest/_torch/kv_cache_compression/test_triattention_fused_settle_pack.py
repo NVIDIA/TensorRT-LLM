@@ -6,7 +6,7 @@
 import pytest
 import torch
 
-from tensorrt_llm._torch.kv_cache_compression.token_eviction.selection import settle_ties
+from tensorrt_llm._torch.kv_cache_compression.triattention.triattention_kernels import settle_ties
 
 # Settle geometry rows: the width/keep axes flip the WIDTH and KEEP_COUNT
 # static_range trip counts across the 256-lane BLOCK.

@@ -83,7 +83,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
         self, requests: Iterable[LlmRequest], reserved_ids: Collection[int]
     ) -> list[EvictionRequest]:
         manager, draft = self.kv_cache_manager, self.draft_kv_cache_manager
-        mapping = self._shared_score_mapping or self.compaction.shared_position_mapping
+        mapping = self._shared_score_mapping
         group = Distributed.get(mapping) if mapping is not None else None
         candidates = []
         try:

@@ -19,23 +19,21 @@ The policy writes sorted cache positions. Compaction preserves the prompt and pr
 orders all copies before resizing, and keeps logical token positions unchanged.
 """
 
-from collections.abc import Callable, Sequence
+from __future__ import annotations
+
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
-import triton
-import triton.language as tl
 
 from tensorrt_llm._utils import CUASSERT, cudart, prefer_pinned
 from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils import (
     copy_batch_block_offsets_to_device,
 )
 
-from ....distributed import allgather
-from ....pyexecutor.kv_cache.kv_cache_manager_v2 import _check_page_table_is_gpu_addressable
+from ....pyexecutor.kv_cache.kv_cache_manager_v2 import Role, _check_page_table_is_gpu_addressable
 from ...buffers import reserve_rows
-from .mla import build_mla_copy
-from .standard_kv import build_standard_kv_copy, resolve_attention_layers
+from .standard_kv import build_standard_kv_copy
 
 if TYPE_CHECKING:
     from ....pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -43,7 +41,7 @@ if TYPE_CHECKING:
 
 
 class KVLayout(NamedTuple):
-    """Rank-local pools and layer indices shared by the scorer and the mover."""
+    """Local cache pools and layer indices shared by scoring and compaction."""
 
     layer_pools: tuple[torch.Tensor, ...]
     layer_pool_ids: tuple[int, ...]
@@ -52,12 +50,8 @@ class KVLayout(NamedTuple):
     swa_window: int | None = None
 
 
-def build_kv_layout(
-    manager: "KVCacheManagerV2",
-    *,
-    model_config: dict | None = None,
-) -> KVLayout:
-    """Bind only rank-local layers. The storage layout determines the physical mover."""
+def build_kv_layout(manager: KVCacheManagerV2, *, model_config: dict | None = None) -> KVLayout:
+    """Map the global model configuration to local cache pools and attention layers."""
     layers = tuple(map(int, manager.pp_layers))
     # TODO: Map global positions to local rows before moving context-sharded caches.
     if manager.mapping.cp_size > 1 or manager.mapping.helix_repurposed_cp_size > 1:
@@ -67,52 +61,67 @@ def build_kv_layout(
         raise ValueError("Token compaction cannot move a host-backed sparse cache")
     if manager.mixed_precision_high_layers:
         raise ValueError("Token compaction requires a single active cache representation")
+    has_index = any(manager.has_buffer(manager.layer_offsets[i], Role.INDEX_KEY) for i in layers)
+    if manager.kv_factor == 1:
+        # TODO: Copy latent rows for MLA and the associated index data for Sparse MLA.
+        kind = "Sparse MLA" if has_index else "MLA"
+        raise NotImplementedError(f"{kind} compaction is not implemented")
+    if has_index:
+        raise ValueError("Standard KV compaction cannot leave a separate index behind")
+
     pools = tuple(manager.get_buffers(i, kv_layout="HND") for i in layers)
-    factor = manager.kv_factor
     if (
-        factor not in (1, 2)
+        manager.kv_factor != 2
         or not pools
-        or any(pool is None or pool.ndim != 5 or pool.shape[1] != factor for pool in pools)
+        or any(pool is None or pool.ndim != 5 or pool.shape[1] != 2 for pool in pools)
     ):
-        raise ValueError(
-            "Expected paired K/V pages or one MLA latent per token on every local layer"
-        )
+        raise ValueError("Standard KV compaction requires paired K/V pages in HND layout")
     pool_ids = tuple(
         int(manager.layer_to_pool_mapping_dict[manager.layer_offsets[i]]) for i in layers
     )
-    dense, sliding, window = resolve_attention_layers(layers, model_config)
-    return KVLayout(pools, pool_ids, dense, sliding, window)
 
+    config = model_config or {}
+    layer_types = config.get("layer_types")
+    if not layer_types:
+        enabled = config.get("use_sliding_window")
+        hints = (
+            "sliding_window",
+            "sliding_window_size",
+            "sliding_window_pattern",
+            "max_window_layers",
+        )
+        if enabled is True or (not isinstance(enabled, bool) and any(config.get(k) for k in hints)):
+            raise ValueError("Cannot identify sliding attention layers without layer_types")
+        return KVLayout(pools, pool_ids, tuple(range(len(layers))))
 
-class TokenMoves(NamedTuple):
-    """Packed source positions, request boundaries and first destination per request."""
-
-    source_positions: torch.Tensor
-    request_offsets: torch.Tensor
-    destination_starts: torch.Tensor
+    if max(layers) >= len(layer_types):
+        raise ValueError(f"Missing layer_types for global layer {max(layers)} on this PP rank")
+    dense, sliding = [], []
+    for local, layer in enumerate(layers):
+        if "sliding" in str(layer_types[layer]).lower():
+            sliding.append(local)
+        else:
+            dense.append(local)
+    if not dense:
+        raise ValueError("Token compaction needs at least one full-attention layer")
+    window = config.get("sliding_window") if sliding else None
+    if sliding and (not isinstance(window, int) or window <= 0):
+        raise ValueError("Sliding attention requires a positive integer sliding_window")
+    return KVLayout(pools, pool_ids, tuple(dense), tuple(sliding), window)
 
 
 class TokenCompaction:
-    """Own stable inputs for scoring and the native fixed-width KV moves."""
-
-    shared_position_mapping = None
+    """Share one set of retained positions between the target and optional draft cache."""
 
     def __init__(
         self,
-        target: "KVCacheManagerV2",
-        draft: "KVCacheManagerV2 | None",
+        target: KVCacheManagerV2,
+        draft: KVCacheManagerV2 | None,
         layout: KVLayout,
         *,
         keep_count: int,
         rows_per_request: int = 1,
     ) -> None:
-        # Replicated latents use one selection across ranks that serve the same requests.
-        if (
-            target.kv_factor == 1
-            and target.mapping.tp_size > 1
-            and target.mapping.tp_group_shares_requests
-        ):
-            self.shared_position_mapping = target.mapping
         self.layout = layout
         self.keep_count = keep_count
         if keep_count <= 0 or rows_per_request <= 0:
@@ -147,13 +156,14 @@ class TokenCompaction:
         self.swa_destination_starts = rows[6, :capacity] if self.swa_window is not None else None
 
         self.page_tables = []
-        self._compactors = []
+        self._copies = []
         self.page_copy_indices = torch.arange(
             capacity, dtype=torch.int32, device="cpu", pin_memory=prefer_pinned()
         )
         for cache in (target, draft):
             if cache is None:
                 continue
+            cache_layout = layout if cache is target else build_kv_layout(cache)
             shape = (cache.num_pools, capacity, 2, cache.max_blocks_per_seq)
             staging = reserve_rows(*shape, dtype=torch.int32, device="cpu")
             if not cache.uses_device_page_table:
@@ -164,10 +174,9 @@ class TokenCompaction:
             self.page_tables.append((cache, staging, offsets))
             if cache is target:
                 self.block_offsets = offsets
-            self._compactors.append(
-                build_compactor(
-                    cache,
-                    layout if cache is target else build_kv_layout(cache),
+            self._copies.append(
+                build_standard_kv_copy(
+                    cache_layout,
                     block_offsets=offsets,
                     kept_positions=self.kept_positions,
                     source_lengths=self.source_lengths,
@@ -181,7 +190,7 @@ class TokenCompaction:
         self.last_use = torch.cuda.current_stream(device).record_event()
         self.host_copy_done = torch.cuda.Event()
 
-    def prepare_inputs(self, batch: Sequence["EvictionRequest"], stream: torch.cuda.Stream) -> None:
+    def prepare_inputs(self, batch: Sequence[EvictionRequest], stream: torch.cuda.Stream) -> None:
         """Upload lengths, move offsets and stable page tables on the caller stream."""
         if len(batch) > len(self.source_lengths):
             raise ValueError("Request count exceeds compaction capacity")
@@ -243,14 +252,10 @@ class TokenCompaction:
 
     def compact(self, request_count: int) -> None:
         """Apply the same retained positions to the target and any independent draft cache."""
-        positions = self.kept_positions
-        if self.shared_position_mapping is not None:
-            # The first rank supplies positions for every local copy of the cache.
-            positions = allgather(positions[:request_count], self.shared_position_mapping, dim=0)
-        for move in self._compactors:
-            move(positions, request_count)
+        for copy_tokens in self._copies:
+            copy_tokens(request_count)
 
-    def update_cache_lengths(self, batch: Sequence["EvictionRequest"]) -> None:
+    def update_cache_lengths(self, batch: Sequence[EvictionRequest]) -> None:
         """Account for every successful move before a resize can fail."""
         keep = self.keep_count
         for item in batch:
@@ -263,8 +268,7 @@ class TokenCompaction:
             size = int(item.request.py_prompt_len) + keep + item.target_tail_length
             if not item.target_cache.resize(size, None):
                 raise RuntimeError(
-                    f"Failed to resize compacted target KV cache for request {item.request.py_request_id} "
-                    f"to {size} tokens"
+                    f"Failed to resize target KV for request {item.request.py_request_id} to {size} tokens"
                 )
         if self.draft_tail_length is not None:
             draft_tail = self.draft_tail_length
@@ -272,163 +276,5 @@ class TokenCompaction:
                 size = int(item.request.py_prompt_len) + keep + draft_tail
                 if not item.draft_cache.resize(size, None):
                     raise RuntimeError(
-                        f"Failed to resize compacted draft KV cache for request {item.request.py_request_id} "
-                        f"to {size} tokens"
+                        f"Failed to resize draft KV for request {item.request.py_request_id} to {size} tokens"
                     )
-
-
-@triton.jit
-def _pack_move_sources_kernel(
-    kept_positions,
-    source_lengths,
-    dense_move_offsets,
-    dense_move_indices,
-    swa_move_offsets,
-    swa_move_indices,
-    KEEP_COUNT: tl.constexpr,
-    DECISION_ROWS: tl.constexpr,
-    MOVE_CAPACITY: tl.constexpr,
-    NUM_KV_HEADS: tl.constexpr,
-    PER_LAYER: tl.constexpr,
-    DENSE_TOTAL: tl.constexpr,
-    SWA_TOTAL: tl.constexpr,
-    SWA_WINDOW: tl.constexpr,
-    BLOCK: tl.constexpr = 256,
-):
-    """Pack retained positions or the latest window, then append the protected tail in order."""
-    BROADCAST: tl.constexpr = DECISION_ROWS == 1
-    HAS_SWA: tl.constexpr = SWA_TOTAL > 0
-    request = tl.program_id(0)
-    decision_row = tl.program_id(1)
-    row = request * DECISION_ROWS + decision_row
-    kept_row = kept_positions + row * KEEP_COUNT
-    dense_begin = tl.load(dense_move_offsets + request)
-    dense_end = tl.load(dense_move_offsets + request + 1)
-    dense_count = dense_end - dense_begin
-    valid_len = tl.load(source_lengths + request)
-    if HAS_SWA:
-        swa_begin = tl.load(swa_move_offsets + request)
-        swa_end = tl.load(swa_move_offsets + request + 1)
-        swa_count = swa_end - swa_begin
-    for move_start in tl.static_range(0, MOVE_CAPACITY, BLOCK):
-        move = move_start + tl.arange(0, BLOCK)
-        kept = tl.load(
-            kept_row + move,
-            mask=move < KEEP_COUNT,
-            other=0,
-        )
-        dense_source = tl.where(move < KEEP_COUNT, kept, valid_len + move - KEEP_COUNT)
-        if BROADCAST:
-            # The one decision row per request feeds every KV head's packed row.
-            for head in tl.static_range(0, NUM_KV_HEADS):
-                tl.store(
-                    dense_move_indices + head * DENSE_TOTAL + dense_begin.to(tl.int64) + move,
-                    dense_source,
-                    mask=move < dense_count,
-                )
-        else:
-            dense_output = decision_row.to(tl.int64) * DENSE_TOTAL + dense_begin.to(tl.int64) + move
-            tl.store(dense_move_indices + dense_output, dense_source, mask=move < dense_count)
-        if HAS_SWA:
-            swa_source = valid_len - SWA_WINDOW + move
-            if BROADCAST:
-                for head in tl.static_range(0, NUM_KV_HEADS):
-                    tl.store(
-                        swa_move_indices + head * SWA_TOTAL + swa_begin.to(tl.int64) + move,
-                        swa_source,
-                        mask=move < swa_count,
-                    )
-            else:
-                swa_mask = move < swa_count
-                if PER_LAYER:
-                    # SWA has one shared row per head; the first layer's decision rows write it.
-                    swa_mask = swa_mask & (decision_row < NUM_KV_HEADS)
-                head = decision_row % NUM_KV_HEADS
-                swa_output = head.to(tl.int64) * SWA_TOTAL + swa_begin.to(tl.int64) + move
-                tl.store(
-                    swa_move_indices + swa_output,
-                    swa_source,
-                    mask=swa_mask,
-                )
-
-
-def build_compactor(
-    cache: "KVCacheManagerV2",
-    layout: KVLayout,
-    *,
-    block_offsets: torch.Tensor,
-    kept_positions: torch.Tensor,
-    source_lengths: torch.Tensor,
-    dense_destination_starts: torch.Tensor,
-    dense_move_offsets: torch.Tensor,
-    protected_tail_capacity: int,
-    swa_move_offsets: torch.Tensor | None = None,
-    swa_destination_starts: torch.Tensor | None = None,
-) -> Callable[[torch.Tensor, int], None]:
-    """Choose the cache copy once. Every round packs its retained positions and protected tail."""
-    dense_layers = layout.dense_layers
-    first_pool = layout.layer_pools[dense_layers[0]]
-    device = first_pool.device
-    max_requests = int(source_lengths.shape[0])
-    keep_count = int(kept_positions.shape[1])
-    decision_rows = int(kept_positions.shape[0]) // max_requests
-    # Pool shape [pages, K/V, heads, tokens, dim].
-    num_kv_heads = int(first_pool.shape[2])
-    if decision_rows * max_requests != int(kept_positions.shape[0]):
-        raise ValueError("kept_positions rows must be a multiple of max_requests")
-    if decision_rows not in (1, num_kv_heads, len(dense_layers) * num_kv_heads):
-        raise ValueError(
-            f"unsupported decision layout: {decision_rows} rows for "
-            f"{num_kv_heads} heads x {len(dense_layers)} dense layers"
-        )
-    per_layer_sources = len(dense_layers) > 1 and decision_rows == len(dense_layers) * num_kv_heads
-    dense_index_prefix = (len(dense_layers), num_kv_heads) if per_layer_sources else (num_kv_heads,)
-    dense_move_indices = torch.empty(
-        (*dense_index_prefix, (keep_count + protected_tail_capacity) * max_requests),
-        dtype=torch.int32,
-        device=device,
-    )
-    dense = TokenMoves(dense_move_indices, dense_move_offsets, dense_destination_starts)
-    sliding = None
-    swa_move_indices = None
-    swa_window = 0
-    if layout.swa_layers:
-        if layout.swa_window is None or swa_destination_starts is None or swa_move_offsets is None:
-            raise ValueError("Sliding layers need a window, destination starts and move offsets")
-        swa_window = layout.swa_window
-        swa_move_indices = torch.empty(
-            (num_kv_heads, (swa_window + protected_tail_capacity) * max_requests),
-            dtype=torch.int32,
-            device=device,
-        )
-        sliding = TokenMoves(swa_move_indices, swa_move_offsets, swa_destination_starts)
-
-    pack_args = (
-        source_lengths,
-        dense_move_offsets,
-        dense_move_indices,
-        swa_move_offsets,
-        swa_move_indices,
-    )
-    pack_constants = dict(
-        KEEP_COUNT=keep_count,
-        DECISION_ROWS=decision_rows,
-        MOVE_CAPACITY=max(keep_count, swa_window) + protected_tail_capacity,
-        NUM_KV_HEADS=num_kv_heads,
-        PER_LAYER=per_layer_sources,
-        DENSE_TOTAL=int(dense_move_indices.shape[-1]),
-        SWA_TOTAL=int(swa_move_indices.shape[-1]) if swa_move_indices is not None else 0,
-        SWA_WINDOW=swa_window,
-    )
-    if cache.kv_factor == 1:
-        copy_tokens = build_mla_copy(cache, layout, block_offsets, dense, decision_rows)
-    else:
-        copy_tokens = build_standard_kv_copy(cache, layout, block_offsets, dense, sliding)
-
-    def compact(positions: torch.Tensor, request_count: int) -> None:
-        _pack_move_sources_kernel[(request_count, decision_rows)](
-            positions, *pack_args, **pack_constants
-        )
-        copy_tokens(request_count)
-
-    return compact

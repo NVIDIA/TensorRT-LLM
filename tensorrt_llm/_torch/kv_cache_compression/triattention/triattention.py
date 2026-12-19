@@ -40,9 +40,13 @@ from ...modules.top_k import TopK, TopKImplementation
 from ..buffers import batch_buffer, reserve_rows
 from ..token_eviction.compaction import TokenCompaction, build_kv_layout
 from ..token_eviction.manager import EvictionRequest, SelectionBatch, TokenEvictionManager
-from ..token_eviction.selection import fold_union_ranks, settle_ties
 from .triattention_cute_score_fused import PADDED_HEAD_COLUMNS, build_score_pipeline
-from .triattention_kernels import compute_mean_phase, reduce_per_head_scores
+from .triattention_kernels import (
+    compute_mean_phase,
+    fold_union_ranks,
+    reduce_per_head_scores,
+    settle_ties,
+)
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
