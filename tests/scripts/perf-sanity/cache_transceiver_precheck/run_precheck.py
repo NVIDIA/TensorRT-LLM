@@ -74,6 +74,16 @@ import tempfile
 import time
 import traceback
 
+try:
+    from test_common.executor_wire import EMPTY_DATA_TRANSCEIVER_STATE
+except ModuleNotFoundError as exc:
+    if exc.name not in {"test_common", "test_common.executor_wire"}:
+        raise
+    # Standalone execution does not inherit pytest's tests-root import path.
+    tests_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    sys.path.insert(0, tests_root)
+    from test_common.executor_wire import EMPTY_DATA_TRANSCEIVER_STATE
+
 __extra_import_path__ = ["."]
 try:
     import precheck_config as pcfg
@@ -179,10 +189,11 @@ def unpack_msg(raw, key):
 
 def params_to_wire(p):
     """ContextPhaseParams -> JSON-safe dict (fields per llmapi/engine_client/result.py)."""
+    opaque_state = p.opaque_state or EMPTY_DATA_TRANSCEIVER_STATE
     return {
         "first_gen_tokens": list(p.first_gen_tokens or []),
         "req_id": p.req_id,
-        "opaque_state": base64.b64encode(p.opaque_state or b"").decode(),
+        "opaque_state": base64.b64encode(opaque_state).decode(),
         "draft_tokens": list(p.draft_tokens) if p.draft_tokens is not None else None,
         "ctx_dp_rank": p.ctx_dp_rank,
         "ctx_info_endpoint": p.disagg_info_endpoint,

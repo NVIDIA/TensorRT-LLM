@@ -147,6 +147,23 @@ if(TARGET tensorrt_llm_ucx_wrapper)
   target_link_libraries(ucxCommTest PRIVATE tensorrt_llm_ucx_wrapper)
 endif()
 
+find_package(PkgConfig)
+if(PKG_CONFIG_FOUND)
+  pkg_check_modules(UCX_TEST_ZMQ libzmq)
+endif()
+if(UCX_TEST_ZMQ_FOUND AND EXISTS ${CMAKE_BINARY_DIR}/_deps/cppzmq-src)
+  target_compile_definitions(ucxCommTest PRIVATE TEST_UCX_ZMQ_AVAILABLE=1)
+  target_include_directories(
+    ucxCommTest PRIVATE ${CMAKE_BINARY_DIR}/_deps/cppzmq-src
+                        ${UCX_TEST_ZMQ_INCLUDE_DIRS})
+  target_link_libraries(ucxCommTest PRIVATE ${UCX_TEST_ZMQ_LIBRARIES})
+else()
+  message(
+    STATUS
+      "UCX malformed-message recovery test disabled: libzmq or cppzmq headers unavailable"
+  )
+endif()
+
 # NIXL bounce-buffer v2 KV-cache transfer tests live in their own subdirectory
 # (mirrors the source layout under nixl_utils/bounce/). It self-gates on zmq and
 # NIXL_ROOT, so it is safe to descend unconditionally.

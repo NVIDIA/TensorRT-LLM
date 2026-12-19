@@ -27,6 +27,7 @@
 #include "tensorrt_llm/executor/dataTransceiverState.h"
 #include "tensorrt_llm/executor/transferAgent.h"
 #include <map>
+#include <sstream>
 
 namespace tensorrt_llm::executor::kv_cache
 {
@@ -54,11 +55,7 @@ struct RequestAndBufferInfo
         }
         su::serialize(requestAndBufferInfo.mMetadata, os);
         su::serialize(requestAndBufferInfo.mValidConnectionIdx, os);
-        su::serialize(requestAndBufferInfo.mBufferKinds.size(), os);
-        for (auto kind : requestAndBufferInfo.mBufferKinds)
-        {
-            su::serialize(kind, os);
-        }
+        su::serialize(requestAndBufferInfo.mBufferKinds, os);
     }
 
     static RequestAndBufferInfo deserialize(std::istream& is)
@@ -69,20 +66,13 @@ struct RequestAndBufferInfo
         auto requestInfo = batch_manager::RequestInfo::deserialize(is);
         auto bufferDescsSize = su::deserialize<decltype(mBufferDescs.size())>(is);
         std::vector<MemoryDesc> bufferDescs;
-        bufferDescs.reserve(bufferDescsSize);
         for (size_t i = 0; i < bufferDescsSize; i++)
         {
             bufferDescs.emplace_back(MemoryDesc::deserialize(is));
         }
         auto metadata = su::deserialize<decltype(mMetadata)>(is);
         auto validConnectionIdx = su::deserialize<decltype(mValidConnectionIdx)>(is);
-        auto bufferKindsSize = su::deserialize<size_t>(is);
-        std::vector<uint8_t> bufferKinds;
-        bufferKinds.reserve(bufferKindsSize);
-        for (size_t i = 0; i < bufferKindsSize; i++)
-        {
-            bufferKinds.push_back(su::deserialize<uint8_t>(is));
-        }
+        auto bufferKinds = su::deserialize<decltype(mBufferKinds)>(is);
         return RequestAndBufferInfo{
             agentName, address, requestInfo, bufferDescs, metadata, validConnectionIdx, bufferKinds};
     }
@@ -101,8 +91,7 @@ struct RequestAndBufferInfo
         }
         totalSize += su::serializedSize(requestAndBufferInfo.mMetadata);
         totalSize += su::serializedSize(requestAndBufferInfo.mValidConnectionIdx);
-        totalSize += su::serializedSize(requestAndBufferInfo.mBufferKinds.size());
-        totalSize += requestAndBufferInfo.mBufferKinds.size() * su::serializedSize(uint8_t{});
+        totalSize += su::serializedSize(requestAndBufferInfo.mBufferKinds);
         return totalSize;
     }
 };
@@ -246,6 +235,18 @@ struct NotificationInfo
         return totalSize;
     }
 };
+
+namespace detail
+{
+inline NotificationInfo deserializeNotification(std::string const& payload)
+{
+    TLLM_CHECK_WITH_INFO(payload.size() <= kMaxSerializedAgentNotificationBytes,
+        "Serialized agent notification exceeds the maximum size");
+    std::istringstream input(payload);
+    return NotificationInfo::deserialize(input);
+}
+} // namespace detail
+
 class AgentConnectionManager;
 
 class AgentConnection : public Connection

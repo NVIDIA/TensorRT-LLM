@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 import torch
 from pydantic import BaseModel
+from test_common.executor_wire import EMPTY_DATA_TRANSCEIVER_STATE
 
 import tensorrt_llm.bindings.executor as trtllm
 import tensorrt_llm.version as trtllm_version
@@ -327,6 +328,18 @@ def test_result():
     assert result.request_perf_metrics.last_iter == 33
 
 
+@pytest.mark.cpu_only
+def test_context_phase_params_empty_state_and_truncation():
+    state = EMPTY_DATA_TRANSCEIVER_STATE
+    params = trtllm.ContextPhaseParams([], 0, state, None, None, None)
+    assert params.opaque_state == state
+    assert trtllm.ContextPhaseParams([], 0, None, None, None,
+                                     None).opaque_state is None
+    for length in range(len(state)):
+        with pytest.raises(RuntimeError, match="Truncated serialized"):
+            trtllm.ContextPhaseParams([], 0, state[:length], None, None, None)
+
+
 def test_result_pickle():
     result = trtllm.Result()
     result.is_final = True
@@ -336,9 +349,10 @@ def test_result_pickle():
     result.is_sequence_final = True
     result.decoding_iter = 1
     result.avg_decoded_tokens_per_iter = 1.5
+    opaque_state = EMPTY_DATA_TRANSCEIVER_STATE
     result.context_phase_params = trtllm.ContextPhaseParams(
-        [1, 2], 123, bytes([0,
-                            1]), [10, 20, 30], 1, "disagg_info_endpoint_24680")
+        [1, 2], 123, opaque_state, [10, 20, 30], 1,
+        "disagg_info_endpoint_24680")
     result.request_perf_metrics = trtllm.RequestPerfMetrics()
     result.request_perf_metrics.last_iter = 33
     assert len(result.__getstate__()) == 9
