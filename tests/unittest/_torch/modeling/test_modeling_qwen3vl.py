@@ -2537,6 +2537,119 @@ def test_qwen2_5_image_and_video_embeddings_match_processor_path(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "uuids, expected",
+    [
+        ({"image": ["photo"]}, [None, "photo"]),
+        (["clip", "photo"], None),
+        ({"video": [7], "image": ["photo"]}, [None, "photo"]),
+    ],
+)
+def test_qwen_vl_prefill_keeps_local_uuids_and_encoder_hashes(
+    uuids: dict | list, expected: list[str | None] | None
+) -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    llm = object.__new__(BaseLLM)
+    llm.input_processor, width = _make_qwen_vl_embedding_processor(
+        "qwen3", [11, 14, 13, 11, 12, 13]
+    )
+    llm._hf_model_config = llm.input_processor.config
+    handoff = DisaggregatedParams(
+        request_type="context_only",
+        multimodal_embedding_handles=[{"tensor_size": [n, width]} for n in (2, 4)],
+        multimodal_hashes=[[1] * 8, [2] * 8],
+    )
+    inputs = {"prompt": "video then image", "multi_modal_uuids": uuids}
+    _, _, params, _ = llm._preprocess(inputs, SamplingParams(), handoff)
+    assert params.multimodal_input.multimodal_hashes == handoff.multimodal_hashes
+    assert params.multimodal_input.multimodal_uuids == expected
+
+
+def _make_prepared_llm() -> BaseLLM:
+    llm = object.__new__(BaseLLM)
+    llm.shutdown = MagicMock()
+    llm._encode_only = False
+    llm._executor = MagicMock()
+    llm._executor.is_shutdown.return_value = False
+    llm._prepare_sampling_params = MagicMock(return_value=SamplingParams(max_tokens=1))
+    llm._check_arguments = MagicMock()
+    llm._tokenizer = llm._post_processor_hook = None
+    llm.args = SimpleNamespace(backend="pytorch", mm_encoder_only=False, return_perf_metrics=False)
+    return llm
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("with_layout, hashed", [(False, True), (True, True), (False, False)])
+def test_qwen_vl_prefill_receives_handles_after_preprocessing(
+    with_layout: bool, hashed: bool
+) -> None:
+    from tensorrt_llm._torch.shared_tensor import (
+        SharedTensorContainer,
+        _SharedTensorRebuildMethodRegistry,
+    )
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    llm = _make_prepared_llm()
+    llm.input_processor, width = _make_qwen_vl_embedding_processor("qwen3", [])
+    llm._hf_model_config = llm.input_processor.config
+    ids = [11, 12, 12, 13]
+    hashes = [[1] * 8]
+    positions = {
+        "method_key": _SharedTensorRebuildMethodRegistry.REBUILD_CPU,
+        "manager_handle": b"manager",
+        "storage_handle": b"ids",
+        "tensor_size": [3, 1, len(ids)],
+    }
+    deltas = dict(positions, storage_handle=b"deltas", tensor_size=[1, 1])
+    params = MultimodalParams(
+        MultimodalInput(hashes, [0], [3], multimodal_uuids=["photo"]) if hashed else None,
+        {
+            "image": {"pixel_values": torch.ones(1, 1)},
+            "special_token_offsets": [0],
+            "mrope_config": {"mrope_position_ids": positions, "mrope_position_deltas": deltas},
+            MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                [("image", 0)], output_embedding_lengths=[2]
+            ),
+        },
+    )
+    layout = llm.input_processor.get_disagg_prefill_inputs(ids, params) if with_layout else None
+    handles = [{"tensor_size": [2, width]}]
+    handoff = DisaggregatedParams(
+        request_type="context_only",
+        multimodal_embedding_handles=handles,
+        multimodal_hashes=hashes if with_layout else None,
+        mrope_position_ids_handle=positions.copy(),
+        mrope_position_deltas_handle=deltas.copy(),
+        multimodal_input_layout=layout,
+    )
+    with patch.object(SharedTensorContainer, "release_dict") as release:
+        llm.generate_async(PreprocessedInputs(ids, params), disaggregated_params=handoff)
+    call = llm._executor.generate_async.call_args
+    submitted = call.kwargs["multimodal_params"]
+    assert call.args[0] == ids
+    forwarded = call.kwargs["disaggregated_params"]
+    if hashed:
+        assert submitted.multimodal_input.multimodal_hashes == hashes
+        assert submitted.multimodal_input.multimodal_uuids == ["photo"]
+        assert forwarded.multimodal_hashes == hashes
+    else:
+        assert submitted.multimodal_input is None
+        assert forwarded.multimodal_hashes is None
+    assert submitted.embeddings is forwarded.multimodal_embedding_handles
+    assert (
+        submitted.multimodal_data["mrope_config"]["mrope_position_ids"]
+        is forwarded.mrope_position_ids_handle
+    )
+    if with_layout:
+        assert submitted.embeddings is handles
+        release.assert_not_called()
+    else:
+        assert submitted is params
+        release.assert_called_once_with(handles[0])
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
 @pytest.mark.parametrize("as_dict", [False, True], ids=["tensor", "dict"])
 def test_qwen_vl_embeddings_without_image_grid_raise(model, as_dict):
@@ -2682,15 +2795,7 @@ def test_prepared_media_requires_processor_item_metadata(fields, hashed, error):
             multimodal_data={"image": {"pixel_values": torch.ones(1, 1)}, **fields},
         )
     prepared = PreprocessedInputs([11], params)
-    llm = object.__new__(BaseLLM)
-    llm.shutdown = MagicMock()
-    llm._encode_only = False
-    llm._executor = MagicMock()
-    llm._executor.is_shutdown.return_value = False
-    llm._prepare_sampling_params = MagicMock(return_value=SamplingParams(max_tokens=1))
-    llm._check_arguments = MagicMock()
-    llm._tokenizer = llm._post_processor_hook = None
-    llm.args = SimpleNamespace(mm_encoder_only=False, return_perf_metrics=False)
+    llm = _make_prepared_llm()
 
     if fields is None:
         llm._hf_model_config = None

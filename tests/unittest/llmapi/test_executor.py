@@ -386,6 +386,28 @@ def test_decode_keeps_prepared_image_identity() -> None:
     assert keys[0] != keys[1]
 
 
+def test_decode_keeps_media_identity_with_empty_embeddings() -> None:
+    import torch
+    from inputs.test_multimodal import _KwargsHashFakeProcessor
+
+    llm = _decode_llm()
+    llm.input_processor = _KwargsHashFakeProcessor()
+    inputs = {
+        "prompt": "Describe the image.",
+        "multi_modal_data": {
+            "image": [torch.ones(1, 1, 3)]
+        },
+    }
+    handoff = DisaggregatedParams(request_type="generation_only")
+    expected = _decode_keys(llm, inputs, handoff)
+    assert llm._executor.generate_async.call_args.kwargs[
+        "multimodal_params"].multimodal_input is not None
+    for empty in ({}, {"image": []}):
+        assert _decode_keys(llm, {
+            **inputs, "multi_modal_embeddings": empty
+        }, handoff) == expected
+
+
 def test_decode_keeps_uuids_in_cache_events() -> None:
     from tensorrt_llm._utils import KVCacheEventSerializer
 
