@@ -384,8 +384,8 @@ the video's grid and timing.
    alike. It counts every embeddings part of the request, resent conversation
    history included. Each part counts as at least 64 KiB, so the default
    limit admits at most 4,096 embeddings parts per request. For scale, take
-   15 seconds of video at 4 fps on a Qwen3.5 model with hidden size 5120,
-   with the ``[4, 34, 60]`` grid of the example above for each 8 frames.
+   15 seconds of video at 4 fps on a Qwen3.5 model with hidden size 5120.
+   Assume the ``[4, 34, 60]`` grid of the example above for each 8 frames.
    That is 510 rows per temporal patch, or 15,300 bfloat16 rows: 149 MiB
    decoded and 199 MiB of base64. The default admits one such clip per
    request.
