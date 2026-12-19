@@ -218,7 +218,9 @@ def _f32(x: float) -> float:
     return torch.tensor(x, dtype=torch.float32).item()
 
 
-def _select_ref(scores: torch.Tensor, row_n: torch.Tensor, rows_per_head: int, heads: int) -> torch.Tensor:
+def _select_ref(
+    scores: torch.Tensor, row_n: torch.Tensor, rows_per_head: int, heads: int
+) -> torch.Tensor:
     """MSA's forced-tail top-16 block select, token-major [rows_per_head, heads, 16]. Row r is (head r // R, row
     r % R). A row of n <= 16 columns selects 0..n-1 and pads with -1. A longer row always selects column n - 1 and
     ranks the other n - 1: each score is quantized to 16 bits over the row's [min, max], and a quantized tie goes to
@@ -295,7 +297,9 @@ def _mx_scale_probe(kernel_module: str, amax: torch.Tensor) -> torch.Tensor:
 
 
 def _e4m3_word(values: torch.Tensor) -> int:
-    return int.from_bytes(bytes(values.to(torch.float8_e4m3fn).view(torch.uint8).tolist()), "little")
+    return int.from_bytes(
+        bytes(values.to(torch.float8_e4m3fn).view(torch.uint8).tolist()), "little"
+    )
 
 
 def _check_mx_scale_codes_0_and_1(kernel_module: str):
@@ -311,4 +315,6 @@ def _check_mx_scale_codes_0_and_1(kernel_module: str):
 
 
 def test_moe_mx_scale_codes_0_and_1():
-    _check_mx_scale_codes_0_and_1(f"{_PKG}.minimax_m3_1_flash_nvfp4__sm_103__tp4.ops.m3_moe.m3_moe_kernel_b2lag")
+    _check_mx_scale_codes_0_and_1(
+        f"{_PKG}.minimax_m3_1_flash_nvfp4__sm_103__tp4.ops.m3_moe.m3_moe_kernel_b2lag"
+    )
