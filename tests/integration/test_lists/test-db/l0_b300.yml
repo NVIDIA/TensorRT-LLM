@@ -391,9 +391,19 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/attention -m post_merge TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/gemm -m post_merge TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops -m post_merge TIMEOUT (30)
-  # qwen4_exp Qwen3.8-Flash-Next NVFP4 at tp1, post-merge: three drafts over CuTeDSL experts,
-  # fp8 KV and a bf16 recurrent state (gsm8k and the pass keys, IndexShare off).
+  # qwen4_exp target at tp1, post-merge: three drafts over CuteDSL experts, fp8 KV and a bf16
+  # recurrent state (gsm8k and the pass keys); seven drafts over 3k-12k-token pass keys on
+  # NVFP4 KV and a bf16 state (the verify step's eight rows per request); and the breakable
+  # prefill CUDA graph replayed against eager greedy continuations at the bucket edges and
+  # with context and generation rows in one batch; and a second turn restored from an
+  # in-forward Mamba snapshot against a cold prefill, and snapshot offsets past the in-forward
+  # split's tail on the two-iteration path. Its disaggregated engines run in
+  # l0_gb300_multi_gpus.
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp3_cutedsl_fp8_kv_bf16_state TIMEOUT (60)
+  - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp7_long_context_passkey
+  - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_breakable_prefill_matches_eager
+  - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_inforward_snapshot_turn2_restore
+  - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_long_snapshot_tail_keeps_two_iterations[end_and_128]
   - accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_nvfp4_dflash
   # qwen4_exp Qwen4-35B-A3B FP8 ModelCore at tp1, post-merge: the curated high-throughput engine
   # (NVFP4 KV, per-conversation reuse, breakable prefill graph, IndexShare, an 8 GiB host KV tier):
