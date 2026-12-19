@@ -60,7 +60,6 @@ from tensorrt_llm.serve.coordinator_server import SHUTDOWN_POLL_S
 from tensorrt_llm.serve.disagg_auth import (redact_opaque_state_detail,
                                             redact_response_opaque_state,
                                             redact_validation_error,
-                                            redact_validation_errors,
                                             sanitize_opaque_state_text)
 from tensorrt_llm.serve.disagg_coordinator import (CoordinatorClient,
                                                    DisaggCoordinatorService)
@@ -74,6 +73,8 @@ from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest, ChatCompletionResponse, CompletionRequest,
     ConversationParams, ErrorResponse, ResponsesRequest, UCompletionRequest,
     UCompletionResponse, ensure_request_chat_template_allowed)
+from tensorrt_llm.serve.openai_protocol.common import (
+    summarize_validation_errors, validation_error_envelope)
 from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
                                              PerfMetricsJsonlWriter,
                                              combine_disagg_metrics)
@@ -354,34 +355,42 @@ class OpenAIDisaggServer:
         else:
             register_middlewares(self.app, collect_perf_metrics=False)
 
-        # Log request-body validation failures so a client/server schema mismatch
-        # shows up server-side. Throttled (first, then every 1000th) to avoid
-        # flooding the event loop when every request fails identically.
         self._val_err_n = 0
-        @self.app.exception_handler(RequestValidationError)
-        async def validation_exception_handler(request: Request, exc):
-            self._perf_metrics_collector.validation_exceptions.inc()
-            sanitized_detail = redact_validation_error(exc)
-            # Anthropic clients parse the error envelope, so every /v1/messages
-            # route must fail in that shape rather than the generic one below.
-            if request.url.path.startswith("/v1/messages"):
-                return anthropic_error_response(sanitized_detail,
-                                                "invalid_request_error", 400)
-            self._val_err_n += 1
-            if self._val_err_n == 1 or self._val_err_n % 1000 == 0:
-                projected = redact_validation_errors(exc, limit=8)
-                brief: list[dict[str, object]] | str = (
-                    projected if projected is not None else
-                    sanitized_detail[:500].translate(_LOG_CONTROL_CHARACTERS))
-                method = request.method.translate(_LOG_CONTROL_CHARACTERS)
-                path = request.url.path.translate(_LOG_CONTROL_CHARACTERS)
-                logger.warning(
-                    f"[validation] {method} {path} 400 "
-                    f"(n={self._val_err_n}): {brief}")
-            return JSONResponse(status_code=400,
-                                content={"error": sanitized_detail})
+        self.app.add_exception_handler(RequestValidationError,
+                                       self._handle_request_validation_error)
 
         self.register_routes()
+
+    async def _handle_request_validation_error(
+            self, request: Request, exc: RequestValidationError) -> Response:
+        """Handle a request that failed FastAPI/Pydantic validation with a 400.
+
+        /v1/messages returns in the Anthropic envelope before the throttled
+        warning log below; every other route answers in OpenAI's
+        ``{"error": {...}}`` and logs a throttled warning (first, then every
+        1000th) to bound log volume when a client repeats an invalid request.
+        The message comes from ``exc.errors()``, never ``str(exc)``, which
+        quotes every rejected value and names the endpoint's source file and
+        line.
+        """
+        self._perf_metrics_collector.validation_exceptions.inc()
+        message, param = summarize_validation_errors(exc.errors())
+        message = sanitize_opaque_state_text(message)
+        if param is not None:
+            param = sanitize_opaque_state_text(param)
+        if request.url.path.startswith("/v1/messages"):
+            return anthropic_error_response(message, "invalid_request_error",
+                                            400)
+        self._val_err_n += 1
+        if self._val_err_n == 1 or self._val_err_n % 1000 == 0:
+            sanitized = message.translate(_LOG_CONTROL_CHARACTERS)
+            method = request.method.translate(_LOG_CONTROL_CHARACTERS)
+            path = request.url.path.translate(_LOG_CONTROL_CHARACTERS)
+            logger.warning(
+                f"[validation] {method} {path} 400 "
+                f"(n={self._val_err_n}): {sanitized}")
+        return JSONResponse(status_code=400,
+                            content=validation_error_envelope(message, param))
 
     def _create_client(self, router: Router, role: ServerRole, max_retries: int = 1) -> OpenAIClient:
         async def disagg_id_generator():

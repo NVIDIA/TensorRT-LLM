@@ -317,7 +317,10 @@ def test_invalid_profile_options_rejected_by_http_schema(
     response = client.post("/start_profile", json=payload)
     assert response.status_code == 400
     if payload == {"output_dir": "a/" * 2049}:
-        assert "string_too_long" in str(response.json())
+        body = response.json()
+        assert body["error"]["type"] == "invalid_request_error"
+        assert body["error"]["param"] == "output_dir"
+        assert "at most 4096 characters" in body["error"]["message"]
     server.generator.start_profile.assert_not_called()
 
 
