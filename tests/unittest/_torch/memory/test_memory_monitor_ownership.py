@@ -618,9 +618,9 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     oa_data_addr = 0x6600_0000
     oa_scale_addr = 0x6800_0000
     fa4_split_addr = 0x6A00_0000
-    qsa_ws_addr = 0x7000_0000
-    qsa_unmanaged_addr = 0x7200_0000
-    qsa_indptr_addr = 0x7400_0000
+    qsa_ws_addr = 0x6700_0000
+    qsa_unmanaged_addr = 0x6900_0000
+    qsa_indptr_addr = 0x6B00_0000
     from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_generation as fa4_gen_mod
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import module as csa2_mod
     from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core as qsa_mod
