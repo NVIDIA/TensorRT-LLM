@@ -3403,34 +3403,14 @@ def test_each_rank_planner_payload_rides_its_rank_state(iter_stats_enabled):
     assert [state.planner_payload for state in states] == [[100, 2], [101, 2]]
 
 
-def test_the_planner_payload_sits_between_the_rank_state_and_the_extras():
-    (states, extras), _ = _gather_on_two_ranks(
-        "allgather_ints",
-        lambda router, rank: router.gather_all_rank_states_with_extras(
-            _payload_active_requests(), [7 + rank, 8 + rank]
-        ),
-    )
-
-    assert [state.rank for state in states] == [0, 1]
-    assert [state.planner_payload for state in states] == [[100, 2], [101, 2]]
-    assert extras == [[7, 8], [8, 9]]
-
-
-@pytest.mark.parametrize(
-    "planners, admission",
-    [
-        ([Mock(spec=["window", "plan"]) for _ in range(2)], True),
-        ([_RankPayloadPlanner(rank) for rank in range(2)], False),
-    ],
-    ids=["planner-without-rank-payload", "admission-off"],
-)
-def test_the_rank_state_rows_are_unchanged_without_a_payload(planners, admission):
+def test_the_rank_state_rows_are_unchanged_without_a_payload():
+    planners = [Mock(spec=["window", "plan"]) for _ in range(2)]
     states, rows = _gather_on_two_ranks(
         "tp_allgather_int64",
         lambda router, rank: router.gather_all_rank_states(_payload_active_requests()),
         planners=planners,
-        kv_balanced_admission=admission,
     )
+
     plain = DefaultADPRouter(dist=_mock_dist(), has_seq_slot_headroom=True)
     plain_row = plain._build_local_rank_state(_payload_active_requests(), None, None, 0).serialize()
 

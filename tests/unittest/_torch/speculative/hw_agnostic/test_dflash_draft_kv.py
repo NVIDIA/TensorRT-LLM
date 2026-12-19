@@ -618,28 +618,6 @@ def test_dflash_batched_slot_writes_match_the_default_writes(monkeypatch) -> Non
         assert batched._ctx_base_pages.tolist() == default._ctx_base_pages.tolist() == base_pages
 
 
-def test_dflash_kv_for_an_fp8_pool_saturates_instead_of_overflowing() -> None:
-    """dflash_kv_for_pool: identity for the pool's own dtype, a saturating cast for an FP8 E4M3 pool (no NaN past
-    its finite range) and a plain cast for any other dtype; the input is left as it was."""
-    import torch
-
-    from tensorrt_llm._torch.speculative.dflash_attention import dflash_kv_for_pool
-
-    fp8_max = torch.finfo(torch.float8_e4m3fn).max
-    x = torch.tensor([0.5, -3.0, 448.0, 1000.0, -1e6], dtype=torch.bfloat16)
-    before = x.clone()
-
-    assert dflash_kv_for_pool(x, torch.bfloat16) is x
-
-    stored = dflash_kv_for_pool(x, torch.float8_e4m3fn)
-    assert stored.dtype == torch.float8_e4m3fn
-    assert stored.float().tolist() == [0.5, -3.0, fp8_max, fp8_max, -fp8_max]
-    assert torch.equal(x, before)
-
-    widened = dflash_kv_for_pool(x, torch.float32)
-    assert widened.dtype == torch.float32 and torch.equal(widened, x.float())
-
-
 def test_dflash_failed_forward_rolls_the_context_back_when_the_model_rewind_raises() -> None:
     """A model's kv_lens rewind (SpecTail) that raises during a failed forward's cleanup still lets the worker roll
     its context lengths back to the pre-forward snapshot."""

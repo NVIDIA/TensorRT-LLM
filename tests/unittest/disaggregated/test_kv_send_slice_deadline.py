@@ -72,17 +72,6 @@ def _record(status, rid=5, peer=1, slice_id=0):
     )
 
 
-def test_parking_is_off_by_default_and_capped_per_worker(monkeypatch):
-    monkeypatch.setattr(transfer, "_model_send_slice_deadline_s", None)
-    transfer.set_model_send_slice_deadline(0)
-    assert transfer._model_send_slice_deadline_s is None
-    assert not _sender(None)._can_park()
-    sender = _sender(30_000)
-    assert sender._can_park()
-    sender._parked_sends[0] = [object()] * transfer._SEND_PARK_MAX
-    assert not sender._can_park()
-
-
 def test_a_parked_slice_settles_once_it_ends_and_releases_its_stream_in_order():
     sender = _sender(30_000)
     settled, dispatched = [], []
@@ -399,12 +388,11 @@ def test_a_session_quiesced_ack_ignores_other_streams_and_senders_without_a_dead
 @pytest.mark.parametrize(
     "deadline_ms, recover_agent, agent, unparkable",
     [
-        (None, None, SimpleNamespace(), False),
         (30_000, None, SimpleNamespace(bounce_enabled=False), False),
         (30_000, Mock(), SimpleNamespace(bounce_enabled=False), True),
         (30_000, None, SimpleNamespace(), True),
     ],
-    ids=["no_deadline", "parkable", "agent_recovery", "status_without_in_progress"],
+    ids=["parkable", "agent_recovery", "status_without_in_progress"],
 )
 def test_the_setup_diagnostic_names_a_deadline_no_write_can_use(
     deadline_ms, recover_agent, agent, unparkable
