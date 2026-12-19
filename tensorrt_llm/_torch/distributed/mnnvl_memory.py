@@ -561,6 +561,7 @@ class MnnvlMemory:
         try:
             local_error = None
             local_handle_data = None
+            allocation_prop = None
             local_pid = None
             try:
                 dev_id = int(_check_cu_result(cuda.cuCtxGetDevice()))
@@ -664,6 +665,7 @@ class MnnvlMemory:
                     )
                 all_handles_data = remote_fds
 
+            assert allocation_prop is not None
             access_desc = cuda.CUmemAccessDesc()
             access_desc.location = allocation_prop.location
             access_desc.flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
@@ -1009,11 +1011,17 @@ class MnnvlMemory:
             record.pending_comm = None
 
     @staticmethod
+    def _nvml_device_handle(dev_id: int):
+        from tensorrt_llm._torch.utils import get_device_uuid
+
+        return pynvml.nvmlDeviceGetHandleByUUID(get_device_uuid(dev_id))
+
+    @staticmethod
     @functools.cache
     def support_nvlink(dev_id: int, need_all_up: bool = True):
         # Do not rely on other modules having initialized NVML as an import side effect.
         MnnvlMemory._ensure_nvml_initialized()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(dev_id)
+        handle = MnnvlMemory._nvml_device_handle(dev_id)
         link_count = pynvml.NVML_NVLINK_MAX_LINKS
         active_links = 0
         available_links = 0
@@ -1066,9 +1074,10 @@ class MnnvlMemory:
 
         try:
             MnnvlMemory._ensure_nvml_initialized()
-            self_handle = pynvml.nvmlDeviceGetHandleByIndex(dev_id)
+            self_handle = MnnvlMemory._nvml_device_handle(dev_id)
+            self_index = pynvml.nvmlDeviceGetIndex(self_handle)
             for peer_id in range(pynvml.nvmlDeviceGetCount()):
-                if peer_id == dev_id:
+                if peer_id == self_index:
                     continue
                 peer_handle = pynvml.nvmlDeviceGetHandleByIndex(peer_id)
                 if (
@@ -1148,6 +1157,25 @@ class TpMnnvlMemory(MnnvlMemory):
             mapping.pp_rank * mapping.cp_size + mapping.cp_rank,
             mapping.tp_rank,
         )
+
+
+class EpMnnvlMemory(MnnvlMemory):
+    """MNNVL memory shared by the ranks of a MoE expert-parallel group, ordered by EP rank.
+
+    Per-class state is separate from MnnvlMemory's, as for HelixCpMnnvlMemory.
+    """
+
+    @classmethod
+    def comm_process_group(cls, mapping: Mapping) -> Optional[Any]:
+        """ProcessGroup equivalent of comm_split_color_key for the non-MPI path."""
+        return mapping.moe_ep_group_pg
+
+    @classmethod
+    def comm_split_color_key(cls, mapping: Mapping) -> tuple[int, int]:
+        """Group ranks by PP, CP, MoE TP and MoE cluster, ordering each group by EP rank."""
+        color = (mapping.pp_rank * mapping.cp_size + mapping.cp_rank) * mapping.moe_tp_size
+        color = (color + mapping.moe_tp_rank) * mapping.moe_cluster_size + mapping.moe_cluster_rank
+        return color, mapping.moe_ep_rank
 
 
 def init_helix_cp_comm(mapping: Mapping) -> None:

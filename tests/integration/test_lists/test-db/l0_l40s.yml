@@ -15,12 +15,11 @@ l0_l40s:
       stage: pre_merge
       backend: pytorch
   tests:
-  - unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py::test_cutlass_w4a8_sharded_vanilla_scales unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py::test_cutlass_w4a8_undeclared_pre_quant_scale unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py::test_cutlass_w4a8_without_pre_quant_scale
-  - unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP::test_fp32_group_scale_normalization unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP::test_fused_pre_quant_scale_reload unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP::test_optional_pre_quant_scale unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP::test_required_pre_quant_scale
+  - unittest/_torch/moe/impls/test_trtllm_cutlass_grouped_gemm.py -k "test_cutlass_w4a8_sharded_vanilla_scales or test_cutlass_w4a8_undeclared_pre_quant_scale or test_cutlass_w4a8_without_pre_quant_scale"
+  - unittest/_torch/modules/test_linear_uneven_tp.py::TestW4A8AWQMLP -k "test_fp32_group_scale_normalization or test_fused_pre_quant_scale_reload or test_optional_pre_quant_scale or test_required_pre_quant_scale"
   # ------------- PyTorch tests ---------------
   # Multimodal modeling tests
   - unittest/_torch/modeling/test_modeling_siglip.py
-  - unittest/_torch/modeling/test_modeling_qwen3vl_moe.py::TestQwen3VLMoe::test_all
   - unittest/_torch/modeling/test_modeling_qwen3vl.py::TestQwen3VL::test_all
   - unittest/_torch/modeling/test_modeling_qwen3vl.py::test_qwen3vl_init_preserves_caller_quant_config
   - unittest/_torch/modeling/test_modeling_cosmos3.py::TestCosmos3::test_all

@@ -8,14 +8,15 @@ from __future__ import annotations
 import copy
 import threading
 from dataclasses import replace
-from typing import Any, Callable
+from functools import partial
+from pathlib import Path
+from typing import Any, Callable, Mapping
 
 from rich.markup import escape as escape_markup
 
 from agent_flow.console import print_message
 
-from ...checks import accuracy as accuracy_checks
-from ...checks import check_config, disagg, e2e
+from ...checks import check_config, disagg, gate_cli
 from ...checks import verdict as check_result
 from ...infra.compute.environment import RunEnvironment
 from ...infra.compute.executor import (
@@ -32,7 +33,7 @@ from ...infra.compute.sessions import session_wait_from_task
 from ...infra.git import resolve_commit
 from ...spec import variants as variants_mod
 from ...spec import verification as verification_mod
-from ...spec.task_schema import assembly_units, features_through, parse_parallel_segment
+from ...spec.task_schema import assembly_units, parse_parallel_segment
 from ..workspace import snapshots as snapshots_mod
 from . import anchors as anchors_mod
 from . import contract as contract_mod
@@ -50,27 +51,41 @@ class _SessionLost(RuntimeError):
 class CheckRunner:
     """Execute framework-owned checks, with isolated snapshot state and shared evidence."""
 
-    def __init__(self, workflow) -> None:
+    def __init__(self, workflow, *, measure_once: bool = False) -> None:
         self.workflow = workflow
         self.task_data = workflow.task_data
         self.workspace = workflow.workspace
         self.journal = workflow.journal
         self.gate_log = workflow.gate_log
+        #: Each check is submitted once: a void result or a lost session is reported as it is,
+        #: not measured again. Acceptance runs so; a graph run measures again within bounds.
+        self.measure_once = measure_once
         self._member_runners = {}
         self._session = threading.local()
         self.pin = None
         self._tests: dict[tuple[str, str], verification_mod.Test] | None = None
 
-    def _features_through(self, unit: str) -> list[str]:
-        """Features implemented once ``unit`` is assembled, in order.
-
-        A feature unit declares the prefix ending at that feature; ``core``
-        implements none. Unknown units retain the full feature list.
-        """
-        units = assembly_units(self.task_data)
-        if unit not in units:
-            return [str(f) for f in self.task_data.get("features", [])]
-        return list(features_through(self.task_data, unit))
+    @classmethod
+    def for_execution(
+        cls, workflow, *, pinned_commit: str | None = None, measure_once: bool = False
+    ) -> CheckRunner:
+        """Prepare sparse commit snapshots shared by contract gates and delivery tests."""
+        repo = Path(workflow.task_data["trtllm_repo_path"])
+        if (repo / ".git").exists():
+            workflow.snapshots = snapshots_mod.Snapshots(
+                repo,
+                workflow.workspace / snapshots_mod.SNAPSHOTS_DIRNAME,
+                cone_paths=workflow.gate_inputs_of(repo),
+                pinned_commit=pinned_commit,
+                log=lambda message: workflow.journal.event("snapshots", message),
+            )
+            workflow.snapshots.prune()
+        else:
+            workflow.snapshots = None
+            workflow.journal.event(
+                "snapshots", f"checks measure {repo} as it is: not a git checkout"
+            )
+        return cls(workflow, measure_once=measure_once)
 
     def _member_env(self, member: str | None) -> RunEnvironment:
         """The run's environment at ``member``'s own world size, on the nodes it spans.
@@ -78,7 +93,7 @@ class CheckRunner:
         Members of one unified target may differ in width (tp1 beside tep4)
         when a scheduler hands each gate job its own devices.
         """
-        env = self.workflow._gate_env()
+        env = self.workflow.gate_env()
         size = parse_parallel_segment(member)[1] if member else None
         return env.at_width(size) if size else env
 
@@ -92,11 +107,11 @@ class CheckRunner:
         the session's lead runs the job.
         """
         env = self._member_env(member)
-        if self.workflow._shell_runner_override is not None:
+        if self.workflow.shell_runner_override is not None:
             return (
-                self.pin.runner(self.workflow._shell_runner)
+                self.pin.runner(self.workflow.shell_runner)
                 if self.pin
-                else self.workflow._shell_runner
+                else self.workflow.shell_runner
             )
         want = gpus or str(env.world_size)
         # A session's spool starts a check of a higher class first (job_priority).
@@ -115,22 +130,6 @@ class CheckRunner:
             )
             cache[key] = self._noting_session_loss(shell_runner_for(executor))
         return cache[key]
-
-    def _spec_for(self, unit: str) -> tuple[dict, list[str]]:
-        """The spec ``unit``'s checks run under, and the features its target implements.
-
-        A configuration variant runs under its unit's spec with its own
-        overlay (``spec/variants.py``), on its unit's target.
-        """
-        if not variants_mod.is_variant(self.task_data, unit):
-            return self.task_data, self._features_through(unit)
-        spec = check_config.variant_spec(
-            self.task_data,
-            unit,
-            world_size=self.workflow._gate_env().world_size,
-            options_dir=self.workspace / variants_mod.OPTIONS_DIRNAME,
-        )
-        return spec, self._features_through(variants_mod.base_unit(self.task_data, unit))
 
     def _gate_until_verdict(self, run, log) -> "check_result.GateResult":
         """Run one gate until it says something about the target, and return that.
@@ -156,7 +155,11 @@ class CheckRunner:
         while True:
             self._session.loss = ""
             result = (
-                self.pin.settle(run, lambda why: self.journal.event("void verdict", why))
+                self.pin.settle(
+                    run,
+                    lambda why: self.journal.event("void verdict", why),
+                    reruns=0 if self.measure_once else snapshots_mod.VOID_RERUNS,
+                )
                 if self.pin
                 else run()
             )
@@ -174,6 +177,8 @@ class CheckRunner:
                 f"{escape_markup(reason)}[/bold yellow]",
                 log,
             )
+            if self.measure_once:
+                raise _SessionLost(f"{label} was lost to its session and is unconfirmed: {reason}")
             if lost_in_a_row > SESSION_LOSS_RERUNS:
                 raise _SessionLost(
                     f"{label} was lost to its session {lost_in_a_row} times in a row, "
@@ -193,7 +198,7 @@ class CheckRunner:
             f"then re-running the gate[/bold cyan]",
             log,
         )
-        back = wait_for_session(self.workflow._command_executor, limit)
+        back = wait_for_session(self.workflow.command_executor, limit)
         self.journal.event(
             "session wait",
             f"{'a session is back' if back else 'no session came back'} "
@@ -239,9 +244,9 @@ class CheckRunner:
         """Run one contract check and return its gate result.
 
         On a git checkout the check measures a snapshot of the commit the
-        checkout is at as it starts (``_snapshots``).
+        checkout is at as it starts (``snapshots``).
         """
-        snapshots = getattr(self.workflow, "_snapshots", None)
+        snapshots = getattr(self.workflow, "snapshots", None)
         if snapshots is None:
             return self._gate(check, log)
         return self._gate_on_snapshot(snapshots, check, log)
@@ -258,8 +263,8 @@ class CheckRunner:
         pin = snapshots_mod.CheckTree(
             commit=head,
             tree=snapshots.tree(head),
-            marker=self.workflow._commit_marker(head),
-            uncommitted=tuple(self.workflow._uncommitted_gate_inputs(repo) or ()),
+            marker=self.workflow.commit_marker(head),
+            uncommitted=tuple(self.workflow.uncommitted_gate_inputs(repo) or ()),
             snapshots=snapshots,
         )
         try:
@@ -301,119 +306,73 @@ class CheckRunner:
     def _run_tests(self) -> dict[tuple[str, str], verification_mod.Test]:
         """The run's tests by ``(feature, name)`` (``contract.run_tests``), read once."""
         if self._tests is None:
-            world = self.workflow._gate_env().world_size
+            world = self.workflow.gate_env().world_size
             self._tests = {
                 (t.feature, t.name): t for t in contract_mod.run_tests(self.task_data, world)
             }
         return self._tests
 
-    def _test_of(self, check: contract_mod.Check) -> verification_mod.Test:
-        test = self._run_tests().get((check.unit, check.gate))
+    def _gate_call(self, check: contract_mod.Check) -> Callable[[Any], Any]:
+        """Prepare this check once; the session supplies the runner for each attempt."""
+        unit, member = check.unit, check.member
+        test = self._run_tests().get((unit, check.gate))
         if test is None:
             raise ValueError(f"contract check {check.key} names no test of this run")
-        return test
-
-    def _gate_call(self, check: contract_mod.Check) -> Callable[[Any], Any]:
-        """``check``'s test, as a function of the runner it launches with.
-
-        Its result is named by the test, whatever the runner calls it.
-        """
-        call = self._test_call(check)
-        return lambda runner: _named(call(runner), check.gate)
-
-    def _test_call(self, check: contract_mod.Check) -> Callable[[Any], Any]:
-        from ...checks import gate_cli
-
-        unit, member = check.unit, check.member
-        test = self._test_of(check)
-        spec, features = self._spec_for(unit)
+        spec = check_config.spec_for(
+            self.task_data,
+            unit,
+            self.workflow.gate_env().world_size,
+            options_dir=self.workspace / variants_mod.OPTIONS_DIRNAME,
+        )
         env = self._member_env(member)
         spec_env = (spec.get("environment") or {}).get("env")
         if isinstance(spec_env, dict) and spec_env != (
             (self.task_data.get("environment") or {}).get("env") or {}
         ):
             env = replace(env, env={**env.env, **{str(k): str(v) for k, v in spec_env.items()}})
-        workdir = self.workspace / "gates" / unit
-        preflight = getattr(self.workflow, "_preflight", None)
-        family = getattr(preflight, "family", "")
-        target_rel = getattr(preflight, "target_rel", "")
-        if test.runner == verification_mod.RUN_DATASETS:
-            return lambda runner: self._datasets(check, test, env, spec, features, workdir, runner)
-        return lambda runner: gate_cli.dispatch_test(
+        preflight = getattr(self.workflow, "preflight", None)
+        dispatch = partial(
+            gate_cli.dispatch_test,
             env,
             test=test,
             spec=spec,
             member=member,
-            features=features,
-            workdir=workdir,
-            runner=runner,
-            family=family,
-            target_rel=target_rel,
+            features=gate_cli.features_for(self.task_data, unit),
+            workdir=self.workspace / "gates" / unit,
+            family=getattr(preflight, "family", ""),
+            target_rel=getattr(preflight, "target_rel", ""),
             workspace=self.workspace,
         )
-
-    def _reference_row(self, unit: str, spec: Any, dataset: str) -> float | None:
-        """The score ``dataset``'s references row gives ``unit``, as the flow reads it; ``None`` if none.
-
-        The row ``accuracy_core`` matches: by the spec's discriminators and the
-        engine's speculative decoding (``checks/accuracy.lookup_reference_row``).
-        """
-        try:
-            return accuracy_checks.lookup_reference_row(spec, unit, dataset).score
-        except (KeyError, OSError, TypeError, ValueError):
-            return None
+        if test.runner == verification_mod.RUN_DATASETS:
+            return partial(self._datasets, check, test, spec, dispatch)
+        return lambda runner: dispatch(runner=runner)
 
     def _datasets(
         self,
         check: contract_mod.Check,
         test: verification_mod.Test,
-        env: RunEnvironment,
-        spec: Any,
-        features: list[str],
-        workdir: Any,
+        spec: Mapping[str, Any],
+        dispatch: Callable[..., check_result.GateResult],
         runner: Any,
-    ) -> "check_result.GateResult":
-        """Run ``check``'s case of the target's generated e2e test, judged against its anchors.
-
-        A benchmark is judged against its references row, by the tree's runner,
-        but for two anchors the flow keeps (``validation/anchors.py``):
-
-        - a row that is a low placeholder (:data:`anchors.PLAUSIBLE_ANCHOR`): the
-          first score the feature measured on it at this member, once it has
-          one; the first pass keeps its score as that anchor;
-        - a configuration variant whose anchor is relative: its unit's score at
-          the same member on this target, for the benchmark its unit's ``e2e``
-          scores first, under the same protocol (``contract.relative_benchmark``).
-          The unit's verdict on this target gives it (the orchestrator runs that
-          check first: :attr:`~..contract.Check.after`); without one the unit's
-          check runs here first, on the same snapshot and devices.
-        """
-        from ...checks import gate_cli
-
+    ) -> check_result.GateResult:
+        """Relative variants use their base score; a placeholder row is replaced by the first score."""
         unit, member = check.unit, check.member
-        protocol = check_config.evaluator_kwargs(spec, test.evaluator_kwargs)
-        references: dict[str, float] = {}
-        said: list[str] = []
-        placeholders: list[str] = []
         relative = contract_mod.relative_benchmark(self.task_data, test, self._run_tests().values())
-        for dataset in test.benchmarks:
-            if relative and dataset == relative:
-                continue
-            row = self._reference_row(unit, spec, dataset)
-            plausible = anchors_mod.PLAUSIBLE_ANCHOR.get(dataset)
-            if row is None or plausible is None or row >= plausible:
-                continue
-            own = anchors_mod.measured(
-                self.workspace, unit, f"{check.gate}[{dataset}]", member, protocol=protocol
-            )
+        references = {}
+        said = []
+        placeholders = []
+        candidates = (d for d in test.benchmarks if d != relative)
+        for dataset, row, own in anchors_mod.placeholders(
+            self.workspace, spec, test, member, candidates
+        ):
             if own is None:
                 placeholders.append(dataset)
-                continue
-            references[dataset] = own.score
-            said.append(
-                f"{dataset} anchored to {unit}'s own first measured score {own.score:.2f} "
-                f"(tree {own.tree}), which replaced the placeholder {row:g}"
-            )
+            else:
+                references[dataset] = own.score
+                said.append(
+                    f"{dataset} anchored to {unit}'s own first measured score {own.score:.2f} "
+                    f"(tree {own.tree}), which replaced the placeholder {row:g}"
+                )
 
         def _resolve_relative(dataset: str) -> tuple[Any, str]:
             score, why = self._unit_score(check, runner)
@@ -422,53 +381,31 @@ class CheckRunner:
             said.append(f"{dataset} judged against {why}")
             return score, why
 
-        def _record_placeholders(
-            result: check_result.GateResult, lines: list[dict[str, Any]]
-        ) -> check_result.GateResult:
-            valid_scores = e2e.scores(line for line in lines if line.get("passed"))
+        result = dispatch(
+            runner=runner,
+            references=references,
+            resolve_relative=_resolve_relative if relative else None,
+        )
+        if result.passed and placeholders and not (self.pin and self.pin.void()):
             for dataset in placeholders:
-                score = valid_scores.get(dataset)
-                if (
-                    score is not None
-                    and result.passed
-                    and not (self.pin and self.pin.void())
-                    and anchors_mod.record(
-                        self.workspace,
-                        unit,
-                        f"{check.gate}[{dataset}]",
-                        member,
-                        float(score),
-                        str(result.tree_state or ""),
-                        protocol=protocol,
-                    )
+                score = result.benchmark_scores.get(dataset)
+                if score is not None and anchors_mod.record(
+                    self.workspace,
+                    unit,
+                    f"{check.gate}[{dataset}]",
+                    member,
+                    score,
+                    str(result.tree_state or ""),
+                    protocol=check_config.evaluator_kwargs(spec, test.evaluator_kwargs),
                 ):
                     self.journal.event(
                         "anchor",
                         f"{check.key}: measured {dataset} {score:.2f} on a placeholder row; that "
                         f"score anchors {unit}'s later {dataset} at {member}",
                     )
-            if said:
-                result = replace(
-                    result, detail=f"{result.detail}; " + "; ".join(said), explained=True
-                )
-            return result
-
-        preflight = self.workflow._preflight
-        return gate_cli.dispatch_test(
-            env,
-            test=test,
-            spec=spec,
-            member=member,
-            features=features,
-            workdir=workdir,
-            runner=runner,
-            family=preflight.family,
-            target_rel=preflight.target_rel,
-            workspace=self.workspace,
-            references=references,
-            resolve_relative=_resolve_relative if relative else None,
-            on_e2e_lines=_record_placeholders,
-        )
+        if said:
+            return replace(result, detail=f"{result.detail}; " + "; ".join(said), explained=True)
+        return result
 
     def _unit_score(self, check: contract_mod.Check, runner: Any) -> tuple[Any, str]:
         """A relative variant's anchor: its unit's benchmark score at the same member, on this target.
@@ -477,11 +414,11 @@ class CheckRunner:
         """
         base = variants_mod.base_unit(self.task_data, check.unit)
         key = check.after or f"{base}:{verification_mod.E2E}@{check.member}"
-        marker = self.pin.marker if self.pin else self.workflow._target_marker()
-        status = getattr(self.workflow, "_contract_status", None)
-        holds = getattr(self.workflow, "_verdict_holds", None)
+        marker = self.pin.marker if self.pin else self.workflow.target_marker()
+        status = getattr(self.workflow, "contract_status", None)
+        holds = getattr(self.workflow, "verdict_holds", None)
         verdict = contract_mod.verdict_on(status(), key, marker, holds) if status else None
-        contract = self.workflow._contract
+        contract = self.workflow.contract
         base_check = next((c for c in contract.checks if c.key == key), None) if contract else None
         if (
             verdict is not None
@@ -507,13 +444,12 @@ class CheckRunner:
             return None, f"{key} measured no score on this target ({why})"
         return score, f"{key}'s score {score:.2f} on this target"
 
-    def _gate_gpus(self, check: contract_mod.Check) -> str | None:
-        """The devices ``check``'s job asks for when it is not one member's worth."""
-        test = self._run_tests().get((check.unit, check.gate))
+    def _gate_gpus(self, test: verification_mod.Test | None) -> str | None:
+        """Device override for a deployment or a module test."""
         if test is None:
             return None
         if test.runner == verification_mod.RUN_DISAGG:
-            spec = disagg.DisaggSpec.from_test(test, self._spec_for(check.unit)[0])
+            spec = disagg.DisaggSpec.from_test(test, self.task_data)
             count = spec.device_count() if spec else None
             return str(count) if count else None
         if test.runner == verification_mod.RUN_PYTEST and not test.whole_model:
@@ -526,10 +462,10 @@ class CheckRunner:
         test = self._run_tests().get((check.unit, check.gate))
         engine_nodes = self._member_env(check.member).nodes
         if test is not None:
-            nodes, lead = disagg.job_span(self._spec_for(check.unit)[0], test, engine_nodes)
+            nodes, lead = disagg.job_span(self.task_data, test, engine_nodes)
         else:
             nodes, lead = engine_nodes, engine_nodes > 1
-        runner = self._member_runner(check.member, self._gate_gpus(check), nodes=nodes, lead=lead)
+        runner = self._member_runner(check.member, self._gate_gpus(test), nodes=nodes, lead=lead)
         result = self._gate_until_verdict(lambda: call(runner), log)
         self.gate_log.record(result)
         self.journal.event("gate", result.summary())
@@ -541,8 +477,3 @@ class CheckRunner:
                     f"```\n{result.stdout_tail.rstrip()}\n```",
                 )
         return result
-
-
-def _named(result: Any, name: str) -> Any:
-    """``result`` named ``name``: a check's verdict carries its test's name."""
-    return result if getattr(result, "name", name) == name else replace(result, name=name)

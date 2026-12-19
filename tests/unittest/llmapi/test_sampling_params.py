@@ -524,6 +524,20 @@ def test_thinking_budget_logits_processor_continues_end_sequence_on_stale_view()
     assert torch.equal(_run(processor, stale), torch.zeros(1, 1, 8))
 
 
+def test_llm_prepare_sampling_params_attaches_thinking_budget() -> None:
+    class Tokenizer:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return {"<think>": [1], "</think>": [2]}[text]
+
+    llm = _TestLLM(reasoning_parser="qwen3")
+    llm._tokenizer = Tokenizer()
+    llm._hf_model_config = None
+    llm._generation_config = None
+    llm._generation_config_explicit_values = {}
+    params = llm._prepare_sampling_params(SamplingParams(thinking_token_budget=4, end_id=2))
+    assert isinstance(params.logits_processor, ThinkingBudgetLogitsProcessor)
+
+
 def test_add_thinking_budget_logits_processor_uses_reasoning_parser_tokens():
     class FakeTokenizer:
         def encode(self, text, add_special_tokens=False):
@@ -693,6 +707,48 @@ def test_prepare_sampling_params_generation_config_eos_only_for_default_end_id(e
     else:
         assert sampling_params.end_id == -1
         assert sampling_params.stop_token_ids is None
+
+
+def test_reused_sampling_params_refresh_model_eos_and_keep_user_stops() -> None:
+    """Reusing a prepared request must neither retain old EOS ids nor hide explicit stops."""
+    params = _prepare_sampling_params(
+        SamplingParams(stop_token_ids=[42]), _WordTokenizer(), SimpleNamespace(eos_token_id=[0, 9])
+    )
+    assert params._model_eos_stop_token_ids == {9}
+    params = _prepare_sampling_params(params, None)
+    assert params.end_id == 0 and params.stop_token_ids == [42, 9]
+    pending = pickle.loads(pickle.dumps(params))
+    params = _prepare_sampling_params(
+        pending, _tokenizer_with_eos(2), SimpleNamespace(eos_token_id=[2, 8])
+    )
+    assert pending.end_id == 0
+    assert pending._get_stop_reasons_and_words() == [(42, [42]), (9, [9])]
+    assert params.end_id == params.pad_id == 2
+    assert params.stop_token_ids == [42, 8]
+    assert params._model_eos_stop_token_ids == {8}
+
+    params.stop_token_ids = [8]
+    params.pad_id = 17
+    assert not params._model_eos_stop_token_ids
+    params._setup(_WordTokenizer(), None, SimpleNamespace(eos_token_id=[0, 8, 9]))
+    assert params.stop_token_ids == [8, 9]
+    assert params._model_eos_stop_token_ids == {9}
+    assert params.pad_id == 17
+
+    params.end_id = -1
+    params = _prepare_sampling_params(
+        params, _WordTokenizer(), SimpleNamespace(eos_token_id=[0, 9])
+    )
+    assert params.end_id == -1
+    assert params.stop_token_ids == [8]
+    assert not params._model_eos_stop_token_ids
+
+
+def test_reused_sampling_params_keep_explicit_pad_equal_to_model_default() -> None:
+    """An explicit pad remains user-owned even when it equals the first tokenizer's EOS."""
+    params = _prepare_sampling_params(SamplingParams(pad_id=0), _WordTokenizer())
+    params = _prepare_sampling_params(params, _tokenizer_with_eos(2))
+    assert params.end_id == 2 and params.pad_id == 0
 
 
 def _tokenizer_with_eos(eos_token_id: Optional[int]) -> _WordTokenizer:

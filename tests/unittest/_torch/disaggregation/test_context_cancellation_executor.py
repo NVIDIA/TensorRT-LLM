@@ -166,27 +166,6 @@ def _prepare_fetch(engine: PyExecutor) -> None:
     engine.request_broadcaster = RequestBroadcaster(engine.dist, engine.hang_detector)
 
 
-def _broadcast_rank(group: FakeDistGroup, rank: int) -> FakeDistRank:
-    """Keep request-envelope broadcasts on the same checked group rendezvous."""
-    dist = group.rank(rank)
-    dist.has_pp = False
-
-    def broadcast(value: object, root: int) -> object:
-        return dist._gather(group.world_rendezvous(), "broadcast", value)[root]
-
-    def broadcast_int64(value: list[int], root: int, *, prefer_cpu: bool = False) -> list[int]:
-        return dist._gather(
-            group.world_rendezvous(),
-            "broadcast_int64",
-            value,
-            label=f"broadcast_int64(prefer_cpu={prefer_cpu})",
-        )[root]
-
-    dist.broadcast = broadcast
-    dist.broadcast_int64 = broadcast_int64
-    return dist
-
-
 def _consume_abort(engine: PyExecutor, client_id: int, request_id: int | None) -> None:
     """Deliver the real worker abort through the executor control queue."""
     mapping = {} if request_id is None else {client_id: request_id}
@@ -232,9 +211,9 @@ def test_context_cancellation_preserves_completed_prefill_counters(executor: PyE
     request.context_chunk_size = 4
     request.move_to_next_context_chunk()
     assert request.context_remaining_length == 4
-    request.py_ctx_computed_tokens = 4
-    request.py_ctx_first_begin = 0
-    request.py_ctx_num_chunks = 1
+    setattr(request, "py_ctx_computed_tokens", 4)
+    setattr(request, "py_ctx_first_begin", 0)
+    setattr(request, "py_ctx_num_chunks", 1)
     executor.active_requests.append(request)
     _consume_abort(executor, request.py_client_id, request.py_request_id)
 
@@ -265,13 +244,15 @@ def test_context_retirement_coexists_with_replicated_gen_vote(
     engines = [_executor(group.rank(rank)) for rank in range(2)]
     requests = [_request() for _ in engines]
     for engine, request in zip(engines, requests):
-        engine.kv_cache_transceiver.consumes_transfer_buffer = False
-        engine.kv_cache_transceiver.supports_idle_request_cancellation.return_value = False
-        engine.kv_cache_transceiver.supports_logical_context_cancellation.return_value = True
-        engine.kv_cache_transceiver.request_logical_context_cancellation.return_value = True
-        engine.kv_cache_transceiver._recv_reqs = {}
+        transceiver = engine.kv_cache_transceiver
+        assert isinstance(transceiver, Mock)
+        transceiver.consumes_transfer_buffer = False
+        transceiver.supports_idle_request_cancellation.return_value = False
+        transceiver.supports_logical_context_cancellation.return_value = True
+        transceiver.request_logical_context_cancellation.return_value = True
+        transceiver._recv_reqs = {}
         engine._disagg_coordinator = DisaggTransferCoordinator(
-            transceiver=engine.kv_cache_transceiver,
+            transceiver=transceiver,
             transfer_manager=engine.async_transfer_manager,
             kv_cache_manager=None,
             dist=engine.dist,
@@ -292,6 +273,7 @@ def test_context_retirement_coexists_with_replicated_gen_vote(
     group.run(cancel)
     group.run(lambda rank: engines[rank]._cancel_waiting_disagg_requests([]))
     for engine, request in zip(engines, requests):
+        assert isinstance(engine.dist, FakeDistRank)
         assert engine.dist.calls == [("tp_allgather", ([], {}, [], [], {}))] * 2
         assert not engine.active_requests and not engine.canceled_req_ids
         assert request.is_finished_due_to_cancellation
@@ -554,6 +536,7 @@ def test_outstanding_encoder_work_defers_model_idle_cancellation(executor: PyExe
     request = _request()
     executor.active_requests.append(request)
     executor.canceled_req_ids = [11]
+    assert isinstance(executor.inflight_req_ids, set)
     executor.inflight_req_ids.add(11)
     assert executor._progress_context_cancellations([request]) == [request]
     assert not executor._try_cancel_request(request)
@@ -698,7 +681,7 @@ def test_control_drain_delivers_accumulated_and_live_aborts_on_every_rank(
     engines = []
     retained = []
     for rank in range(2):
-        engine = _executor(_broadcast_rank(group, rank))
+        engine = _executor(group.rank(rank))
         _prepare_fetch(engine)
         requests = [_request(11), _request(22)]
         requests[1].py_client_id = 202
@@ -816,7 +799,7 @@ def test_adp_drain_delivers_parking_abort_to_the_owning_rank(
 ) -> None:
     """An empty leader must deliver GEN cancellation without admitting future work."""
     group = FakeDistGroup(2, 2)
-    engines = [_executor(_broadcast_rank(group, rank)) for rank in range(2)]
+    engines = [_executor(group.rank(rank)) for rank in range(2)]
     request = _request(context=False)
     engines[owner_rank].active_requests.append(request)
     for engine in engines:

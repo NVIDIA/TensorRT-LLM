@@ -84,9 +84,9 @@ helpers the model calls live in the family's `ops/<category>/`, next to the oper
 
 **What this target asserts rather than adapts** (`routing.py` raises `NoTarget` with the reason): the K3.1 shape with
 a `dsa_config` and the MXFP4 checkpoint; sm_103 or sm_107; DSA with FP8 index keys; an FP8 or BF16 latent KV cache;
-no pipeline parallelism, and context parallelism only as Helix (TP 1, no attention DP, no block reuse); attention TP
-in {1, 2, 4, 8, 16, 32} with any MoE split `moe_tp x moe_ep = tp` that divides 96 and 896 (under Helix `tp x cp`),
-or attention DP over 2, 4, 8, 16 or 32 ranks with EP-only experts; the TRTLLM MoE backend
+no pipeline parallelism, and context parallelism only as Helix (no attention DP, no block reuse; TP 1 with DFlash2);
+attention TP in {1, 2, 4, 8, 16, 32} with any MoE split `moe_tp x moe_ep = tp` that divides 96 and 896 (under Helix
+`tp x cp`), or attention DP over 2, 4, 8, 16 or 32 ranks with EP-only experts; the TRTLLM MoE backend
 without a load balancer; KV cache manager V2, beam width 1, no KV pool rebalance, 32-, 64- or 128-token pages; the
 Python NIXL transceiver for disaggregated serving; speculative decoding only as below (DFlash2 or DSpark).
 Construction checks the MoE backend the engine resolved.
@@ -101,9 +101,11 @@ and the index keys through KV cache manager V2's Python NIXL transceiver.
 **Helix context parallelism** follows the engine's Helix support (mapping + attention backend), functional only
 (`ops/attention/helix`): the causal LM builds every layer but the MLA attention on the repurposed mapping (CP ranks
 become TP ranks); each MLA layer attends through the engine's DSA attention backend over its CP-owned pages, every
-rank projecting every head's query, and combines the CP partials into its 1/cp of the heads before `o_proj`; the
-DFlash2 drafter's context is page-sharded over the CP ranks in the KV cache manager's unified draft cache, which the
-engine worker manages (`K31HelixDFlashWorker`). Without Helix none of this runs.
+rank projecting the queries of its TP rank's heads (every head's at TP 1), and combines its CP group's partials into
+its 1/cp of those heads before `o_proj`; a drafter's context is page-sharded over the ranks of each CP group in the KV
+cache manager's unified draft cache, which the engine worker manages (`K31HelixDFlashWorker`). The layouts are TP x CP
+over 2, 4, 8, 16 or 32 ranks (TP 1 x CP 8, TP 2 x CP 4, TP 4 x CP 2, ...); the DFlash2 drafter, which shards its
+context over every rank of the layout, takes TP 1 only. Without Helix none of this runs.
 
 **KV dtypes.** The MLA latent cache is FP8 (per-tensor E4M3, scale 1; `kv_cache_config.dtype: fp8`) or BF16 (`auto`
 over a checkpoint without a KV-cache scheme); the index keys are FP8 with a per-128 UE8M0 scale in a V2 extra buffer;
@@ -143,7 +145,8 @@ head policies of `ops/spec/dspark_worker`: the block's slot convention and the M
 this rank's vocab shard for greedy drafts and on the full-vocabulary logits before the block sampler. The block decode
 is torch: the Q / K norm and rotation in FP32 (`rms_norm_rope`), one grouped-query attention per request over its
 gathered window rows (`ops/attention/dspark_window`), and under Helix an eager FP32 decode over each rank's pages
-merged over the CP group. A disaggregated context server runs a context-only drafter (the context projection and
+merged over the CP group, on the query heads of the rank's TP rank (TP x CP layouts, the drafter's KV heads split
+over the TP ranks). A disaggregated context server runs a context-only drafter (the context projection and
 each layer's K and V projections and K norm).
 
 **Out of scope:** the `nvfp4_ds_mla` KV cache and FP4 index keys, sm_100, pipeline parallelism and context
@@ -197,8 +200,8 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
     flashinfer_fused_add_rmsnorm,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
-from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import (  # noqa: F401
-    mxfp8_quantize,
+from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import (
+    mxfp8_quantize,  # noqa: F401
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.config import (
     dsa_model_defaults,
@@ -404,6 +407,7 @@ from tensorrt_llm._torch.models.modeling_multimodal_utils import (
     get_multimodal_embeddings,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scoped_module
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
@@ -423,7 +427,7 @@ from tensorrt_llm._torch.speculative.vocab_parallel import VocabShardedLogits
 from tensorrt_llm._torch.utils import AuxStreamType
 from tensorrt_llm._utils import get_sm_version, prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import MultimodalParams, select_multimodal_inputs
 from tensorrt_llm.llmapi.llm_args import is_dflash2_checkpoint
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import CpType, Mapping
@@ -802,7 +806,7 @@ class K31KdaLayer(nn.Module):
 
     def _sync_kda_replay_conv_window(self, layer_cache, slot_indices, conv_pool) -> None:
         """Seed the fused verify's replay convolution windows from the live pool after it advanced."""
-        if getattr(layer_cache, "has_kda_replay_caches", False):
+        if layer_cache is not None and layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
             copy_kda_replay_conv_window(
                 conv_pool,
                 layer_cache.kda_conv_q,
@@ -966,9 +970,9 @@ class K31KdaLayer(nn.Module):
 
     def _verify_rows(self, x2d: torch.Tensor, num_steps: int, layer_cache):
         """``(requests, [requests, steps, hidden] view, total rows)`` of a verify, after checking its preconditions."""
-        assert getattr(layer_cache, "has_kda_replay_caches", False), (
-            "Kimi K3.1 KDA verify needs the cache manager's replay caches"
-        )
+        assert (
+            layer_cache is not None and layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
+        ), "Kimi K3.1 KDA verify needs the cache manager's replay caches"
         assert self._qkvg_proj_weight is not None, "KDA forward before finalize_decode_weights"
         num_generations = x2d.shape[0] // num_steps
         return (
@@ -3440,26 +3444,42 @@ def helix_mapping_for_kv_heads(mapping: Mapping, num_kv_heads: int) -> Mapping:
 def dspark_helix_mapping(draft_config: ModelConfig) -> Optional[Mapping]:
     """The DSpark drafter's Helix mapping, which shards its context rows by page over the CP ranks, or None.
 
-    As the DFlash2 drafter's (``DraftModelBase._shard_context_kv_by_helix``): on a Helix deployment rank ``r`` of
-    the CP group keeps the global pages ``g % cp_size == r`` of the one context row per token, and
-    ``draft_config.mapping`` (shared with the KV cache creator) becomes that mapping.
+    The target's Helix layout, TP x CP: on a Helix deployment the rank with CP rank ``r`` keeps the global pages
+    ``g % cp_size == r`` of the one context row per token, as it keeps the target's pages, so every CP group holds
+    the whole context and its ranks merge their partials among themselves; the query heads split over the TP
+    ranks. ``draft_config.mapping`` (shared with the KV cache creator) becomes that mapping.
     """
     mapping = draft_config.mapping
-    if not (mapping.has_cp_helix() or mapping.helix_repurposed_cp_size > 1):
-        return None
     if mapping.has_cp_helix():
         mapping = mapping.repurpose_helix_cp_to_tp()
-    sharded = helix_mapping_for_kv_heads(mapping, 1)
-    if sharded is mapping:
-        if mapping.helix_repurposed_cp_size > 1:
-            raise ValueError("DSpark Helix requires target TP1 without attention DP.")
+    cp_size = mapping.helix_repurposed_cp_size
+    if cp_size <= 1:
         return None
+    if mapping.enable_attention_dp or mapping.pp_size != 1 or mapping.tp_size % cp_size:
+        raise ValueError(
+            "DSpark Helix requires TP x CP ranks without attention DP or pipeline parallelism, got "
+            f"tp_size {mapping.tp_size} (CP {cp_size} repurposed), pp_size {mapping.pp_size}, "
+            f"attention DP {mapping.enable_attention_dp}."
+        )
+    sharded = Mapping(
+        world_size=mapping.world_size,
+        rank=mapping.rank,
+        gpus_per_node=mapping.gpus_per_node,
+        cp_size=cp_size,
+        cp_config={"cp_type": CpType.HELIX},
+        tp_size=mapping.tp_size // cp_size,
+        pp_size=1,
+        moe_tp_size=mapping.moe_tp_size,
+        moe_ep_size=mapping.moe_ep_size,
+        moe_cluster_size=mapping.moe_cluster_size,
+        enable_lm_head_tp_in_adp=mapping.enable_lm_head_tp_in_adp,
+    )
     frozen, draft_config._frozen = draft_config._frozen, False
     draft_config.mapping = sharded
     draft_config._frozen = frozen
     logger.info(
-        f"DSpark context rows are page-sharded over Helix CP{sharded.cp_size}; "
-        f"rank {sharded.cp_rank} owns global pages g % {sharded.cp_size} == {sharded.cp_rank}"
+        f"DSpark context rows are page-sharded over Helix CP{sharded.cp_size} (TP{sharded.tp_size}); "
+        f"rank {sharded.rank} owns global pages g % {sharded.cp_size} == {sharded.cp_rank}"
     )
     return sharded
 
@@ -5718,12 +5738,6 @@ class K31HelixDSparkWorker(K31DSparkWorkerMixin, K31HelixDFlashWorker):
 # counted. The tower's checkpoint key prefixes are ``weights.py``'s.
 
 
-def multimodal_disaggregated() -> bool:
-    """Whether the deployment sets encoder / prefill disaggregation (``TLLM_MULTIMODAL_DISAGGREGATED``): the
-    prefill server then runs no local vision tower."""
-    return os.getenv("TLLM_MULTIMODAL_DISAGGREGATED", "0") == "1"
-
-
 #: The vision config fields this tower builds, at the only value it builds them with.
 _SUPPORTED_VARIANT = (
     ("norm_type", "rmsnorm"),
@@ -6146,26 +6160,6 @@ _NO_LOCAL_TOWER = (
 )
 
 
-def validate_image_request(tower: Optional[K31VisionTower], request: Any) -> None:
-    """The admission check of one request's processed media (``request.py_multimodal_data``), before it is scheduled.
-
-    A tower refuses grids it cannot encode (``K31VisionTower.validate_multimodal_data``). Without a local tower
-    (``tower`` None) a request with media is refused, unless it is generation-only: the decode side of P/D
-    disaggregation receives the context's KV and never encodes, so it needs no tower. A refusal here fails only this
-    request; the same condition in the forward would fail the whole batch.
-
-    Raises:
-        ValueError: If the request carries media this server would have to encode and cannot.
-    """
-    multimodal_data = getattr(request, "py_multimodal_data", None)
-    if not multimodal_data:
-        return
-    if tower is not None:
-        tower.validate_multimodal_data(multimodal_data)
-    elif not getattr(request, "is_generation_only_request", False):
-        raise ValueError(_NO_LOCAL_TOWER)
-
-
 def image_embeddings(
     tower: Optional[K31VisionTower],
     multimodal_params: Sequence[MultimodalParams],
@@ -6178,11 +6172,13 @@ def image_embeddings(
         NotImplementedError: If a context step needs to encode an image without a local vision tower.
     """
     # Decode-only rows already have the image KV transferred from the context worker.
-    if num_contexts == 0 or not multimodal_params:
+    if not multimodal_params or num_contexts == 0:
+        return []
+    context_params = select_multimodal_inputs(multimodal_params[:num_contexts])
+    if not context_params:
         return []
     if tower is None:
         raise NotImplementedError(_NO_LOCAL_TOWER)
-    context_params = list(multimodal_params[:num_contexts])
     embeds = get_multimodal_embeddings(
         encoder_forward_fn=tower.forward, multimodal_params=context_params
     )
@@ -6278,7 +6274,7 @@ class K31VLWrapper(PreTrainedModel):
         # The weight loader builds MoonViT for local image prefill. A disaggregated
         # generation worker consumes the image KV from its context worker.
         self.mm_encoder: Optional[K31VisionTower] = None
-        self._skip_mm_encoder = multimodal_disaggregated() or model_config.disable_mm_encoder
+        self._skip_mm_encoder = model_config.disable_mm_encoder
 
         text_model_config = copy.copy(model_config)
         assert hasattr(config, "text_config"), "Kimi K3.1 config must have text_config"
@@ -6371,11 +6367,14 @@ class K31VLWrapper(PreTrainedModel):
         """The vision tower this server encodes images with; None where it runs none."""
         return None if self._skip_mm_encoder else self.mm_encoder
 
-    def validate_request(self, request) -> None:
-        """Refuse, before the request is scheduled, media this server would have to encode and cannot
-        (``validate_image_request``): grids MoonViT cannot encode, and media without a local vision tower on a request
-        that runs its context here."""
-        validate_image_request(self._local_tower, request)
+    def validate_multimodal_request_data(self, mm_data: dict) -> None:
+        """Validate the image grids this worker will encode during prefill."""
+        tower = self._local_tower
+        if tower is not None:
+            tower.validate_multimodal_data(mm_data)
+        elif mm_data.get("image") is not None:
+            # The checkpoint had no tower weights (``weights.py``).
+            raise ValueError(_NO_LOCAL_TOWER)
 
     def load_weights(self, weights, weight_mapper=None, **kwargs) -> None:
         """The explicit key split of ``weights.py``: text model, vision tower, unknown keys fail.

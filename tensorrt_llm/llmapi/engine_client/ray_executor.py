@@ -43,7 +43,7 @@ from ...executor._load_balance_env import uses_collective_shutdown
 from ...executor.ray.gpu_worker import RayGPUWorker, RayWorkerWrapper
 from ...executor.request import GenerationRequest
 from ...executor.utils import (EngineDeadError, PostprocWorkerConfig,
-                               RequestError)
+                               RequestRejectedError)
 from ..utils import logger_debug
 from .executor import GenerationExecutor
 from .result import GenerationResult
@@ -656,6 +656,29 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                                              unique_reply_rank, target_ranks)
         return await asyncio.gather(*refs)
 
+    def start_profile(self,
+                      output_dir: Optional[str] = None,
+                      num_steps: Optional[int] = None,
+                      start_step: int = 0,
+                      activities: Optional[List[str]] = None,
+                      *,
+                      with_stack: bool = False,
+                      record_shapes: bool = True,
+                      profile_memory: bool = False,
+                      profile_prefix: Optional[str] = None) -> None:
+        return self.rpc_client.start_engine_profile(
+            output_dir=output_dir,
+            num_steps=num_steps,
+            start_step=start_step,
+            activities=activities,
+            with_stack=with_stack,
+            record_shapes=record_shapes,
+            profile_memory=profile_memory,
+            profile_prefix=profile_prefix).remote(need_response=True)
+
+    def stop_profile(self) -> None:
+        return self.rpc_client.stop_engine_profile().remote(need_response=True)
+
     def get_startup_metrics(self) -> dict:
         """Get startup metrics from rank 0."""
         metrics = self.collective_rpc("get_startup_metrics", target_ranks=0)
@@ -672,7 +695,7 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         which can be waited. Forwards the request to the workers through RPC.
         """
         if request.prompt_adapter_request is not None:
-            raise RequestError(
+            raise RequestRejectedError(
                 "Prompt adapters are not supported by the PyTorch executor.")
         if request.id is None:
             request.set_id(self._get_next_client_id())

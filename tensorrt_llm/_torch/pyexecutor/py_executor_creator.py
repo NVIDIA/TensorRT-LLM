@@ -11,8 +11,6 @@ import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
-from itertools import chain
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 import torch
@@ -61,6 +59,7 @@ from ..distributed import Distributed
 from ..distributed.communicator import ReduceOp
 from ..memory.monitor import pools as monitor_pools
 from ..memory.monitor import providers as monitor_providers
+from ..memory.monitor import schema as monitor_schema
 from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import startup as monitor_startup
 from ..memory.monitor import tagging as monitor_tagging
@@ -80,6 +79,7 @@ from .config_utils import (is_decode_only, is_minimax_m3,
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .connectors.registry import uses_connector
 from .dwdp import DwdpManager, get_global_dwdp_manager
+from .engine.cuda_graph import decode_tokens_per_forward
 from .engine.runners.decoder.inputs import uses_full_generation_page_table
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .hang_diagnostics import monitor_executor_initialization
@@ -125,7 +125,7 @@ def _validate_fp4_mla_chunk_unit(
             f"{chunk_unit_size}.")
 
 
-def _fp4_mla_block_reuse_blocker(pretrained_config, *,
+def _fp4_mla_block_reuse_blocker(model_config, *,
                                  enable_chunked_prefill: bool) -> Optional[str]:
     """Why FP4 MLA cannot reuse KV cache blocks, or ``None`` if it can.
 
@@ -138,8 +138,7 @@ def _fp4_mla_block_reuse_blocker(pretrained_config, *,
     reuse tied to chunked prefill, the only combination validated with
     their recurrent-state snapshots.
     """
-    if declares_recurrent_state(
-            pretrained_config) and not enable_chunked_prefill:
+    if declares_recurrent_state(model_config) and not enable_chunked_prefill:
         return ("hybrid linear-attention models reuse FP4 MLA cache blocks "
                 "only with chunked prefill; set enable_chunked_prefill=True")
     return None
@@ -148,15 +147,9 @@ def _fp4_mla_block_reuse_blocker(pretrained_config, *,
 class _ExecutorMemoryMonitor:
     """Currently this focuses on tracking memory usage and related errors."""
 
-    @dataclass(frozen=True)
-    class _GpuMemoryUsageSample:
-        creation_stage: ExecutorMemoryType
-        free_gpu_memory_bytes_pre: int
-        free_gpu_memory_bytes_post: int
-
     def __init__(self):
         self._total_gpu_memory_bytes = torch.cuda.mem_get_info()[1]
-        self._samples: list["_ExecutorMemoryMonitor._GpuMemoryUsageSample"] = []
+        self._samples: list[monitor_startup.StageSample] = []
         # The memory monitor reuses these names and suggestions in its reports.
         monitor_startup.set_stage_advice(
             {
@@ -228,9 +221,9 @@ class _ExecutorMemoryMonitor:
         "reduce encoder_max_num_tokens (defaults to max_num_tokens) and/or max_num_tokens",
     }
 
-    def _maybe_explain_if_oom(self, e: Exception, *,
-                              current_stage: ExecutorMemoryType,
-                              free_gpu_memory_bytes_pre: int) -> Optional[str]:
+    def _maybe_explain_if_oom(
+            self, e: Exception,
+            failed: monitor_startup.StageSample) -> Optional[str]:
         # The same test startup classification and the memory monitor use;
         # host-memory failures get no GPU memory explanation.
         kind = out_of_memory_kind(e)
@@ -242,25 +235,44 @@ class _ExecutorMemoryMonitor:
             return f"Executor creation failed with NCCL error: {str(e)}"
         msg = "Executor creation failed due to insufficient GPU memory."
 
+        failed_growth = (
+            "Process memory change by exception handling: "
+            f"{monitor_schema.signed_gib(failed.process_taken)} GiB"
+            if failed.process_taken is not None else
+            "Process memory change by exception handling: unavailable")
+        seen_stages: set[str] = set()
+        suggestions: list[str] = []
+        for sample in (*self._samples, failed):
+            if sample.stage in seen_stages:
+                continue
+            seen_stages.add(sample.stage)
+            if sample.stage in self.memory_type_tuning_suggestion:
+                suggestions.append(
+                    f"  {sample.stage}: {self.memory_type_tuning_suggestion[sample.stage]}"
+                )
+        completed_lines = [
+            sample.format_completed() for sample in self._samples
+        ]
+        if any(sample.process_taken is None for sample in self._samples):
+            completed_lines.append(monitor_startup.DEVICE_WIDE_NOTE)
+        failed_name = self.memory_type_friendly_names.get(
+            failed.stage, failed.name)
         msg = "\n".join([
             msg,
             "",
-            f"The following component could not be created: {self.memory_type_friendly_names[current_stage]}",
+            f"The following component could not be created: {failed_name}",
             f"Total GPU memory (GiB): {self._bytes_to_gib(self._total_gpu_memory_bytes):.2f}",
-            f"Free GPU memory before component creation attempt (GiB): {self._bytes_to_gib(free_gpu_memory_bytes_pre):.2f}",
+            f"Free GPU memory before component creation attempt (GiB): {self._bytes_to_gib(failed.free_before):.2f}",
             "",
-            "Previously created components and free GPU memory before/after creation (GiB):",
-            *((f"{sample.creation_stage.value}: "
-               f"{self._bytes_to_gib(sample.free_gpu_memory_bytes_pre):.2f} / {self._bytes_to_gib(sample.free_gpu_memory_bytes_post):.2f}"
-               ) for sample in self._samples),
+            failed_growth,
+            "",
+            "Previously created components and net GPU memory change:",
+            *completed_lines,
             "",
             ("Please refer to the TensorRT LLM documentation for information on how "
              "to control the memory usage through TensorRT LLM configuration options. "
              "Possible options include:"),
-            *(f"  {stage.value}: {self.memory_type_tuning_suggestion[stage]}"
-              for stage in chain((sample.creation_stage
-                                  for sample in self._samples), [current_stage])
-              if stage in self.memory_type_tuning_suggestion),
+            *suggestions,
         ])
         return msg
 
@@ -270,6 +282,8 @@ class _ExecutorMemoryMonitor:
 
         free_gpu_memory_bytes_pre = torch.cuda.mem_get_info()[0]
         monitor_process_pre = monitor_startup.begin_stage(current_stage.value)
+        friendly_name = self.memory_type_friendly_names.get(
+            current_stage, current_stage.value)
 
         try:
             # Tag what the step allocates so the memory monitor can name its
@@ -277,28 +291,23 @@ class _ExecutorMemoryMonitor:
             with monitor_tagging.tag(current_stage.value):
                 yield
         except Exception as e:
-            monitor_startup.record_failed_stage(current_stage.value,
-                                                free_gpu_memory_bytes_pre,
-                                                monitor_process_pre)
-            explanation = self._maybe_explain_if_oom(
-                e,
-                current_stage=current_stage,
-                free_gpu_memory_bytes_pre=free_gpu_memory_bytes_pre)
+            failed = monitor_startup.record_stage(current_stage.value,
+                                                  free_gpu_memory_bytes_pre,
+                                                  None,
+                                                  monitor_process_pre,
+                                                  name=friendly_name)
+            explanation = self._maybe_explain_if_oom(e, failed)
             if explanation is None:
                 raise  # not an OOM
             raise RuntimeError(explanation) from e
         else:
             free_gpu_memory_bytes_post = torch.cuda.mem_get_info()[0]
-            monitor_startup.record_stage(current_stage.value,
-                                         free_gpu_memory_bytes_pre,
-                                         free_gpu_memory_bytes_post,
-                                         monitor_process_pre)
-            self._samples.append(
-                self._GpuMemoryUsageSample(
-                    creation_stage=current_stage,
-                    free_gpu_memory_bytes_pre=free_gpu_memory_bytes_pre,
-                    free_gpu_memory_bytes_post=free_gpu_memory_bytes_post,
-                ))
+            sample = monitor_startup.record_stage(current_stage.value,
+                                                  free_gpu_memory_bytes_pre,
+                                                  free_gpu_memory_bytes_post,
+                                                  monitor_process_pre,
+                                                  name=friendly_name)
+            self._samples.append(sample)
 
 
 def _check_dense_dwdp_launch(llm_args: TorchLlmArgs) -> Optional[DenseMode]:
@@ -1468,7 +1477,8 @@ def _create_py_executor(
             model_engine.attn_runtime_features.chunked_prefill = False
         if fp4_mla and kv_cache_config.enable_block_reuse:
             fp4_mla_reuse_blocker = _fp4_mla_block_reuse_blocker(
-                config, enable_chunked_prefill=enable_chunked_context)
+                model_engine.model.model_config,
+                enable_chunked_prefill=enable_chunked_context)
             if fp4_mla_reuse_blocker is not None:
                 logger.warning("Disabling KV cache block reuse for FP4 MLA: "
                                f"{fp4_mla_reuse_blocker}.")
@@ -1524,7 +1534,8 @@ def _create_py_executor(
     else:
         ctx_chunk_config = None
 
-    if kv_cache_config.enable_block_reuse and declares_recurrent_state(config):
+    if kv_cache_config.enable_block_reuse and declares_recurrent_state(
+            model_engine.model.model_config):
         # Snapshot boundaries come from expect_snapshot_points.  The unit is
         # only used to align chunks shortened by the scheduling budget.
         ctx_chunk_config = (ContextChunkingPolicy.FORCE_CHUNK, tokens_per_block)
@@ -1711,11 +1722,27 @@ def _create_py_executor(
             # ranks alike; this covers a caller that reached an executor
             # without the constructor, and a role it could not resolve. The KV
             # cache manager is built after this and reads the result.
-            if not kv_connector_manager.capacity_only:
-                mooncake_settings.apply_transferring_role_overrides(
-                    kv_cache_config)
+            mooncake_settings.apply_connector_overrides(kv_cache_config,
+                                                        kv_connector_manager)
     else:
         kv_connector_manager = None
+
+    # A load balancer that moves weights (adaptive EPLB moves the MoE slot
+    # planes into peer-mapped memory) does so before the KV cache is sized.
+    # Its decode shapes are the token rows of the decoder's graph keys.
+    if model_engine.moe_load_balancer is not None:
+        spec = model_engine.spec_config
+        schedule = spec.draft_len_schedule if spec is not None and spec.draft_len_schedule and \
+            spec.spec_dec_mode.support_dynamic_draft_len() else None
+        cutoff = spec.max_concurrency if spec is not None and \
+            not spec.spec_dec_mode.use_one_engine() else None
+        model_engine.moe_load_balancer.prepare_runtime(
+            model_engine.model,
+            decode_tokens=decode_tokens_per_forward(
+                model_engine.decode_graph_token_rows, model_engine.batch_size,
+                model_engine.max_num_tokens,
+                1 + model_engine.original_max_total_draft_tokens, schedule,
+                model_engine.max_beam_width, cutoff))
 
     resources = {}
     estimating_kv_cache = False
@@ -1730,8 +1757,7 @@ def _create_py_executor(
         f"[create_py_executor] Created execution_stream: {execution_stream}")
 
     is_disagg = is_disagg_enabled(cache_transceiver_config)
-    is_hybrid = declares_recurrent_state(
-        model_engine.model.model_config.pretrained_config)
+    is_hybrid = declares_recurrent_state(model_engine.model.model_config)
 
     if is_disagg and is_hybrid:
         # NOTE: TRTLLM_USE_PY_MAMBA is an agg-mode-only override and has
@@ -1933,9 +1959,9 @@ def _create_py_executor(
                 if reuse_kv_cache_manager:
                     if not kv_cache_creator.expand_managers(
                             resources, model_engine_max_seq_len):
-                        # In-place resize rejected the final quota (e.g. quota
-                        # below the estimation min_slots floor); fall back to
-                        # tearing down and rebuilding the final managers.
+                        # Expansion declined (for example GPU allocation
+                        # granularity mismatch) or a tier resize was rejected;
+                        # tear down and rebuild the final managers.
                         kv_cache_creator.teardown_managers(resources)
                         gc.collect()
                         torch.cuda.empty_cache()

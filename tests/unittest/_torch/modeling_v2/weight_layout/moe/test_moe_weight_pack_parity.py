@@ -1009,6 +1009,66 @@ def test_deepgemm_ue8m0_pack_matches_aligned_tma_layout(rows: int, blocks: int) 
     assert actual.stride() == expected.stride() == (8 * ((blocks + 3) // 4), 1, 8)
 
 
+def test_megamoe_deepgemm_mxfp4_weight_pack_matches_postload() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+    ):
+        pytest.skip("DeepGEMM MegaMoE weight packing requires SM100, SM103 or SM107")
+
+    hidden, inter, experts = 512, 256, 2
+    method = legacy.W4A8MXFP4MXFP8MegaMoEDeepGemmMethod()
+    module = nn.Module()
+    module.hidden_size, module.intermediate_size = hidden, inter
+    module.expert_size_per_partition = module.num_slots = experts
+    module.ep_size, module.layer_idx = 1, 0
+    module.initial_local_expert_ids = [1, 0]
+    module.weight_loading_mode = legacy.MoEWeightLoadingMode.VANILLA
+    module._dg = legacy._import_deep_gemm()
+    module._t_l1 = None
+    method.create_weights(module)
+    module.cuda()
+
+    checkpoint = {}
+    for expert in range(experts):
+        for idx, (name, rows, cols) in enumerate(
+            (("w1", inter, hidden), ("w2", hidden, inter), ("w3", inter, hidden))
+        ):
+            seed = 8 * expert + 2 * idx
+            checkpoint[f"{expert}.{name}.weight"] = _random_bytes((rows, cols // 2), seed)
+            # Valid, nonuniform UE8M0 exponents distinguish rows and packed K words.
+            scales = _random_bytes((rows, cols // 32), seed + 1).remainder(32).add_(112)
+            checkpoint[f"{expert}.{name}.weight_scale"] = scales
+
+    method.load_weights(module, [checkpoint])
+    method.transform_weights(module)
+
+    layout = build_moe_weight_layout(
+        "megamoe_deepgemm_mxfp4_mxfp8", hidden_size=hidden, inter_part=inter, num_experts=experts
+    )
+    assert layout.fc1_half_order == "gate_up"
+
+    def checkpoint_slots(name, plane):
+        return torch.stack(
+            [checkpoint[f"{i}.{name}.{plane}"] for i in module.initial_local_expert_ids]
+        )
+
+    def logical_fc1(plane):
+        return torch.cat((checkpoint_slots("w1", plane), checkpoint_slots("w3", plane)), dim=1)
+
+    fc1_w, fc1_sf, _ = layout.apply_fc1(logical_fc1("weight"), logical_fc1("weight_scale"))
+    fc2_w, fc2_sf, _ = layout.apply_fc2(
+        checkpoint_slots("w2", "weight"), checkpoint_slots("w2", "weight_scale")
+    )
+    assert fc1_sf is not None and fc2_sf is not None
+    for actual, expected in zip(
+        (*module._t_l1, *module._t_l2), (fc1_w, fc1_sf, fc2_w, fc2_sf), strict=True
+    ):
+        _assert_bit_equal(actual.cpu(), expected)
+        assert actual.stride() == expected.stride()
+
+
 def test_deepgemm_resmooth_and_ue8m0_pack_match_triton() -> None:
     if not torch.cuda.is_available():
         pytest.skip("The resmooth kernel requires CUDA")

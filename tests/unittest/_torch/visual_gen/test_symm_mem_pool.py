@@ -41,6 +41,7 @@ from tensorrt_llm._torch.visual_gen.parallel.symm_mem_pool import (
     DEFAULT_ALIGN,
     DEFAULT_TIMEOUT_MS,
     PoolLayout,
+    SymmMemAllocationError,
     SymmMemPool,
     probe_symmetric_memory,
 )
@@ -489,6 +490,7 @@ def _probe_declines_on_both_ranks(rank: int, group, root: str) -> None:
     # group is collective on the default group; only rank 1 is a member of this one.
     solo = dist.new_group([1])
     if rank == 1:
+        assert isinstance(solo, dist.ProcessGroup)
         pool = SymmMemPool(solo, "cpu")
         assert (pool.rank, pool.world_size, pool.group_name) == (0, 1, solo.group_name)
 
@@ -526,6 +528,9 @@ def _two_ranks_share_a_pool(rank: int, group, root: str) -> None:
     theirs = [10 * (peer + 1) + i for i in range(8)]
     assert pool.region(1, peer, 16, 8).tolist() == theirs
     assert pool.region(2, rank, 0, 4).tolist() == [7 + rank] * 4
+    # The whole slot 1 of the peer's buffer holds this rank's push inside this rank's region.
+    start = rank * pool.region_nbytes + 16
+    assert pool.peer_slot(peer, 1)[start : start + 8].tolist() == mine
     # The same bytes by their position in this rank's block file. The pool tensor starts 512
     # bytes in, slot 1 at 3072, slot 2 at 6144; rank 1's region is 1536 bytes into a slot.
     #   rank 0 holds rank 1's push at 512 + 3072 + 1536 + 16, its own at 512 + 6144
@@ -567,7 +572,7 @@ def _two_ranks_share_a_pool(rank: int, group, root: str) -> None:
     # holds the allocation: both raise, and both keep what they had.
     stray = pool if rank == 0 else SymmMemPool(group, "cpu")
     with pytest.raises(
-        RuntimeError, match=r"ranks disagree on the pool's state .*, 1\), \(None, 0\)"
+        RuntimeError, match=r"ranks disagree on the pool's state .*, 1, False\), \(None, 0, False\)"
     ):
         stray.reserve(16, 1)
     assert pool.reserved and pool.generation == 1 and stray.reserved == (rank == 0)
@@ -594,14 +599,16 @@ def _two_ranks_share_a_pool(rank: int, group, root: str) -> None:
         pool.region(0, 0, 0, 1)
     # Unreserved on both ranks, but not the same pool: rank 1's new object has no history.
     stray = pool if rank == 0 else SymmMemPool(group, "cpu")
-    with pytest.raises(RuntimeError, match=r"the pool's state .*\(None, 2\), \(None, 0\)"):
+    with pytest.raises(
+        RuntimeError, match=r"the pool's state .*\(None, 2, False\), \(None, 0, False\)"
+    ):
         stray.reserve(16, 1)
     # Nor is an allocation that one rank dropped on its own: the same count, one of them gone.
     lone = SymmMemPool(group, "cpu")
     assert lone.reserve(16, 1) is True
     if rank == 1:
         lone._free(fence=False)
-    with pytest.raises(RuntimeError, match=r"the pool's state .*, 1\), \(None, 1\)"):
+    with pytest.raises(RuntimeError, match=r"the pool's state .*, 1, False\), \(None, 1, False\)"):
         lone.reserve(16, 1)
     if rank == 0:
         lone.release()
@@ -694,9 +701,12 @@ def _one_rank_fails_locally(rank: int, group, root: str) -> None:
                 _inject(fake, step)
             pool = SymmMemPool(group, "cpu")
             if via == "reserve":
-                with pytest.raises(RuntimeError) as info:
+                with pytest.raises(SymmMemAllocationError) as info:
                     pool.reserve(4096, slots=2, min_channels=2)
                 reason = str(info.value)
+                # Only a failed ``symm_mem.empty`` may be retried, and the rank that did not
+                # fail knows it as well.
+                assert info.value.retryable is (step == "empty"), where
                 assert not pool.reserved and pool.layout is None and pool.nbytes == 0, where
             else:
                 ok, reason = probe_symmetric_memory(group, "cpu", min_channels=2)
@@ -728,6 +738,8 @@ def _one_rank_fails_locally(rank: int, group, root: str) -> None:
     shortfall = "the signal pad offers 1 channels for 2 ranks; need 2"
     assert f"rank 0: {shortfall}" in str(info.value) and f"rank 1: {shortfall}" in str(info.value)
     assert pool.reserved and pool.generation == 1
+    # No allocation failed and the pool keeps its own: not the error a caller may retry after.
+    assert not isinstance(info.value, SymmMemAllocationError)
     _lift(fake)
 
     # Pad sizes that differ inside one of torch's 128-byte steps (its rendezvous compares the
@@ -749,9 +761,9 @@ def _one_rank_fails_locally(rank: int, group, root: str) -> None:
     # is gone on both ranks, the count of agreed allocations stands, and a retry is a fresh one.
     if rank == 1:
         _inject(fake, "empty")
-    with pytest.raises(RuntimeError, match=re.escape(_LOCAL_FAILURES["empty"])):
+    with pytest.raises(SymmMemAllocationError, match=re.escape(_LOCAL_FAILURES["empty"])) as info:
         pool.reserve(8192, slots=2)
-    assert not pool.reserved and pool.generation == 1
+    assert info.value.retryable and not pool.reserved and pool.generation == 1
     assert len(fake.handles) == 0 and len(fake.buffers) == 0
     _lift(fake)
     assert pool.reserve(8192, slots=2) is True
@@ -980,6 +992,24 @@ def test_reserve_carves_with_the_pools_alignment(gloo_world, fake_symm):
     pool = SymmMemPool(gloo_world, "cpu", align=512)
     assert pool.reserve(700, slots=1) is True
     assert pool.layout == PoolLayout(world_size=1, slots=1, region_nbytes=1024, align=512)
+
+
+def test_peer_slot_is_a_whole_slot_of_a_reserved_pool(gloo_world, fake_symm):
+    pool = SymmMemPool(gloo_world, "cpu")
+    with pytest.raises(RuntimeError, match=r"reserve\(\) first"):
+        pool.peer_slot(0, 0)
+    assert pool.reserve(1000, slots=2) is True
+    # Slot 1 from its first region on, for the regions of every rank.
+    slot = pool.peer_slot(0, 1)
+    assert slot.shape == (pool.slot_nbytes,) and slot.dtype == torch.uint8
+    assert slot.data_ptr() == pool.region(1, 0, 0, 1).data_ptr()
+    with pytest.raises(ValueError, match="out of range for 1"):
+        pool.peer_slot(1, 0)
+    with pytest.raises(ValueError, match="slot 2 out of range"):
+        pool.peer_slot(0, 2)
+    pool.release()
+    with pytest.raises(RuntimeError, match=r"reserve\(\) first"):
+        pool.peer_slot(0, 0)
 
 
 def test_the_stand_in_follows_torchs_symmetric_memory_api():

@@ -59,7 +59,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.serve import openai_disagg_server
 from tensorrt_llm.serve._base.msgspec_route import _MsgspecRequest
 from tensorrt_llm.serve.coordinator_server import CoordinatorServer
-from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService
+from tensorrt_llm.serve.disagg_coordinator import DisaggCoordinatorService, make_coordinator_session
 from tensorrt_llm.serve.openai_client import OpenAIHttpClient
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
 
@@ -244,9 +244,10 @@ class _CoordinatorThread:
         self._impl.__exit__(*a)
 
 
-async def _wait_healthy(url, timeout_s=30.0):
+async def _wait_healthy(url, timeout_s=30.0, request_auth_key=None):
     deadline = time.time() + timeout_s
-    async with aiohttp.ClientSession() as sess:
+    # A coordinator with a key answers only requests signed with it.
+    async with make_coordinator_session(url, request_auth_key) as sess:
         while time.time() < deadline:
             try:
                 async with sess.get(f"{url}/health", timeout=1) as r:
@@ -278,6 +279,21 @@ def test_disagg_completion_e2e_through_coordinator(
             with _UvicornThread(disagg.app, public_port) as server:
                 base = f"http://127.0.0.1:{server.port}"
                 assert asyncio.run(_wait_healthy(base)), "disagg server never became healthy"
+
+                async def public_cluster_info():
+                    async with aiohttp.ClientSession() as sess:
+                        async with sess.get(f"{base}/cluster_info", timeout=10) as r:
+                            assert r.status == 200, await r.text()
+                            return await r.json()
+
+                # Without internal_request_auth_key, the fleet's public /cluster_info
+                # preserves the full response for backwards compatibility.
+                info = asyncio.run(public_cluster_info())
+                assert info["is_ready"] is True
+                assert info["server_lists"] == {
+                    "context": [ctx_url],
+                    "generation": [gen_url],
+                }
 
                 async def drive():
                     async with aiohttp.ClientSession() as sess:
@@ -321,13 +337,16 @@ def test_disagg_server_builds_only_an_http_cluster_storage(
         create_storage.assert_called_once_with("http://127.0.0.1:18000", "c")
 
 
+INTERNAL_REQUEST_AUTH_KEY = "test-internal-disagg-auth-key"
+
+
 def _write_config(path, ctx_url, gen_url, public_port, num_workers=1):
     """A disagg config YAML: round-robin ctx, conversation gen (delegated)."""
     cfg = {
         "hostname": "127.0.0.1",
         "port": public_port,
         "num_workers": num_workers,
-        "internal_request_auth_key": "test-internal-disagg-auth-key",
+        "internal_request_auth_key": INTERNAL_REQUEST_AUTH_KEY,
         "context_servers": {
             "num_instances": 1,
             "urls": [ctx_url],
@@ -438,7 +457,10 @@ def test_disagg_completion_e2e_web_concurrency_4() -> None:
                     # up before the fleet reports ready (fleet is_ready proxies
                     # the coordinator).
                     logger.info("waiting for coordinator health...")
-                    assert await _wait_healthy(coord, 120.0), "coordinator never became healthy"
+                    # The coordinator answers only requests signed with the config's key.
+                    assert await _wait_healthy(coord, 120.0, INTERNAL_REQUEST_AUTH_KEY), (
+                        "coordinator never became healthy"
+                    )
                     logger.info("coordinator healthy; waiting for fleet health...")
                     assert await _wait_healthy(base, 120.0), "disagg fleet never became healthy"
                     logger.info("fleet healthy")

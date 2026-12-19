@@ -90,9 +90,6 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import _aligned_nvfp4_dequant_scales
 from tensorrt_llm._torch.attention.backends.interface import PositionalEmbeddingParams, RopeParams
-from tensorrt_llm._torch.attention.backends.prims_ts import (
-    _worktile_scope as _prims_ts_worktile_scope,
-)
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import MiniMaxM3MsaSparseAttention
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
     MSA_REQUIRED_TOPK,
@@ -160,6 +157,7 @@ from tensorrt_llm._torch.speculative.interface import (
 from tensorrt_llm._torch.utils import ActType_TrtllmGen
 from tensorrt_llm._utils import mpi_rank, prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
+from tensorrt_llm.inputs.multimodal_data import has_multimodal_input
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -5947,6 +5945,17 @@ class M3Eagle3Worker(Eagle3OneModelWorker):
             self._m3_capture_norm = (fc_norm_w[1], draft_model.rms_eps)
             _log_engaged(CAPTURE_NORM.path, self.mapping)
 
+    def target_logprobs_unsupported_reason(self) -> Optional[str]:
+        """Sampled verify rows take the fused op, which passes no target logits, whenever the deploy's
+        advanced_sampling_mode is no_topk (see ``_m3_sampled_verify_ok``), so nothing can score them."""
+        mode = getattr(self.spec_config, "advanced_sampling_mode", None)
+        if mode is not None and mode.skips_top_k and not mode.skips_top_p:
+            return (
+                "Target logprobs are not supported with advanced_sampling_mode=no_topk on this model: its fused "
+                "sampled verify does not materialise the target logits. Use another advanced_sampling_mode."
+            )
+        return None
+
     @staticmethod
     def _m3_sampled_verify_ok(spec_metadata) -> bool:
         """Whether sampled verify rows can use the fused sampled op: only under advanced_sampling_mode=no_topk, the
@@ -6807,13 +6816,6 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(
             f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"
             f"{''.join(map(str, torch.cuda.get_device_capability()))}"
         )
-        # PrimTS (the full-context decode) and FA4 trace in one process: scope task scheduling's WorkTileInfo rebind to
-        # the PrimTS traces (attention/backends/prims_ts/_worktile_scope.py; kill switch
-        # TRTLLM_PRIMS_TS_SCOPED_WORKTILE=0), before any kernel of this model traces.
-        # MV2-EXCEPTION(kernel): arm the PrimTS WorkTileInfo scope at load; a CUTLASS task-scheduling import rebinds
-        # WorkTileInfo process-wide, and only this scope keeps FA4 tracing in the same process (no generated-code
-        # change).
-        _prims_ts_worktile_scope.arm()
         # Under modeling_v2='require' a covered decode shape that cannot take its fast path raises.
         set_require(resolved_mode(type(self)) is ModelingV2Mode.REQUIRE)
         # The CuTe DSL kernels' exported objects (TRTLLM_M31_CUTE_AOT_DIR) serve this process from here on.
@@ -6869,6 +6871,8 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(
             from .local_moe.bootstrap import install_tp8
 
             install_tp8(sys.modules[__name__], model_config.mapping)
+        # Text only, on the config the engine reads. Set last, so a refusal above falls back with the user's setting.
+        self.model_config.disable_mm_encoder = True
 
     def load_weights(self, weights: Dict, *args, **kwargs) -> None:
         _weights.MODEL_WEIGHTS.load(self, weights)
@@ -6947,7 +6951,9 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(
         """One engine step: the target forward, then the logits (or, with speculation, the worker's verify and
         draft, and on a decode step the spec fold's store of its outputs). Text only."""
         multimodal_params = kwargs.pop("multimodal_params", None) or []
-        if any(p is not None and getattr(p, "multimodal_data", None) for p in multimodal_params):
+        if any(
+            p is not None and has_multimodal_input(p.multimodal_data) for p in multimodal_params
+        ):
             raise ValueError(
                 "this MiniMax-M3 target is text only; the request carries multimodal input"
             )

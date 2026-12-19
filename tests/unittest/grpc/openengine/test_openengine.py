@@ -16,11 +16,13 @@
 
 import asyncio
 import gc
+import os
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -28,7 +30,8 @@ grpc = pytest.importorskip(  # noqa: E402
     "grpc", reason='gRPC runtime not installed (pip install "grpcio>=1.73.1,<2")'
 )
 pytest.importorskip("grpc_health", reason="gRPC health runtime not installed")
-from grpc_health.v1 import health_pb2, health_pb2_grpc  # noqa: E402
+from grpc_health.v1 import health_pb2  # noqa: E402
+from health_client import AsyncHealthStub  # noqa: E402
 
 from tensorrt_llm.grpc.openengine.bindings import (  # noqa: E402
     SCHEMA_RELEASE,
@@ -59,7 +62,9 @@ def test_format_bind_address_brackets_ipv6() -> None:
 
 
 @pytest.mark.parametrize("option", ["enable_kv_cache_events", "openengine-enable-load-metrics"])
-def test_remote_openengine_rejects_local_kv_hooks_before_binding(monkeypatch, option):
+def test_remote_openengine_rejects_local_kv_hooks_before_binding(
+    monkeypatch: pytest.MonkeyPatch, option: str
+) -> None:
     from tensorrt_llm.llmapi import KVEventsConfig
     from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
 
@@ -72,7 +77,7 @@ def test_remote_openengine_rejects_local_kv_hooks_before_binding(monkeypatch, op
             ),
             _enable_routing_load=option == "openengine-enable-load-metrics",
         ),
-        _executor=SimpleNamespace(capabilities=CapabilityCache()),
+        _executor=SimpleNamespace(is_external_grpc_engine=True, capabilities=CapabilityCache()),
     )
     monkeypatch.setattr(grpc.aio, "server", lambda *a, **kw: pytest.fail("gRPC server created"))
     with pytest.raises(ValueError, match=option):
@@ -183,6 +188,7 @@ def test_openengine_server_serves_the_control_contract() -> None:
     answering rather than falling through to the generated base.
     """
     llm = SimpleNamespace(
+        engine_dead=False,
         args=SimpleNamespace(
             max_seq_len=2048,
             max_batch_size=8,
@@ -196,7 +202,7 @@ def test_openengine_server_serves_the_control_contract() -> None:
         ),
         llm_id="test-instance",
         tokenizer=object(),
-        _check_health=lambda: True,
+        check_health=lambda: True,
     )
 
     async def exercise_server() -> None:
@@ -262,10 +268,11 @@ def test_health_and_control_are_reachable_on_pod_address() -> None:
         pytest.skip("No non-loopback IPv4 address is available")
 
     llm = SimpleNamespace(
+        engine_dead=False,
         args=SimpleNamespace(guided_decoding_backend=None),
         llm_id="test-instance",
         tokenizer=None,
-        _check_health=lambda: True,
+        check_health=lambda: True,
     )
 
     async def exercise_server() -> None:
@@ -273,7 +280,7 @@ def test_health_and_control_are_reachable_on_pod_address() -> None:
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"{pod_ip}:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 response = await health.Check(
                     health_pb2.HealthCheckRequest(service="inference"), timeout=5
                 )
@@ -296,10 +303,11 @@ def test_standard_grpc_health_check_and_watch(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(oe_server, "_HEALTH_CHECK_INTERVAL_SECONDS", 0.01)
     engine = {"healthy": False}
     llm = SimpleNamespace(
+        engine_dead=False,
         args=SimpleNamespace(guided_decoding_backend=None),
         llm_id="test-instance",
         tokenizer=None,
-        _check_health=lambda: engine["healthy"],
+        check_health=lambda: engine["healthy"],
     )
 
     async def exercise_server() -> None:
@@ -307,7 +315,7 @@ def test_standard_grpc_health_check_and_watch(monkeypatch: pytest.MonkeyPatch) -
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
 
                 async def check(service: str) -> int:
                     response = await health.Check(
@@ -366,10 +374,11 @@ def test_standard_grpc_health_check_and_watch(monkeypatch: pytest.MonkeyPatch) -
 def test_standard_grpc_health_watch_reports_shutdown() -> None:
     """Shutdown withdraws inference and finishes watchers without failing liveness."""
     llm = SimpleNamespace(
+        engine_dead=False,
         args=SimpleNamespace(guided_decoding_backend=None),
         llm_id="test-instance",
         tokenizer=None,
-        _check_health=lambda: True,
+        check_health=lambda: True,
     )
 
     async def exercise_server() -> None:
@@ -378,7 +387,7 @@ def test_standard_grpc_health_watch_reports_shutdown() -> None:
         stop_task = None
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 liveness = health.Watch(health_pb2.HealthCheckRequest(service="liveness"))
                 inference = health.Watch(health_pb2.HealthCheckRequest(service="inference"))
                 for stream in (liveness, inference):
@@ -421,10 +430,11 @@ def test_inference_health_timeout_does_not_start_overlapping_checks(
         return True
 
     llm = SimpleNamespace(
+        engine_dead=False,
         args=SimpleNamespace(guided_decoding_backend=None),
         llm_id="test-instance",
         tokenizer=None,
-        _check_health=check_health,
+        check_health=check_health,
     )
 
     async def exercise_server() -> None:
@@ -432,7 +442,7 @@ def test_inference_health_timeout_does_not_start_overlapping_checks(
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 inference = health_pb2.HealthCheckRequest(service="inference")
                 stream = health.Watch(inference)
                 try:
@@ -475,20 +485,29 @@ def test_fatal_engine_failure_fails_liveness_after_temporary_unavailability(
     monkeypatch.setattr(oe_server, "_HEALTH_CHECK_INTERVAL_SECONDS", 0.01)
     engine = {"healthy": True}
     executor = SimpleNamespace(_fatal_error=None, _engine_dead=False)
-    llm = SimpleNamespace(
-        args=SimpleNamespace(guided_decoding_backend=None),
-        llm_id="test-instance",
-        tokenizer=None,
-        _executor=executor,
-        _check_health=lambda: engine["healthy"] and executor._fatal_error is None,
-    )
+
+    class EngineFailureLLM:
+        """LLM double whose engine_dead derives from the executor's two fatal fields."""
+
+        args = SimpleNamespace(guided_decoding_backend=None)
+        llm_id = "test-instance"
+        tokenizer = None
+
+        def check_health(self) -> bool:
+            return engine["healthy"] and executor._fatal_error is None
+
+        @property
+        def engine_dead(self) -> bool:
+            return executor._fatal_error is not None or bool(executor._engine_dead)
+
+    llm = EngineFailureLLM()
 
     async def exercise_server() -> None:
         server = OpenEngineServer("127.0.0.1", 0, llm, "test-model")
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 inference = health_pb2.HealthCheckRequest(service="inference")
                 liveness = health_pb2.HealthCheckRequest(service="liveness")
                 stream = health.Watch(inference)
@@ -539,6 +558,70 @@ def test_fatal_engine_failure_fails_liveness_after_temporary_unavailability(
     asyncio.run(exercise_server())
 
 
+def test_dead_engine_reported_by_llm_engine_dead_fails_liveness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dead engine reported only through BaseLLM.engine_dead fails inference and liveness.
+
+    The LLM and the executor proxy are the real classes: the server polls the
+    real check_health() chain and reads the proxy's worker-death flag through
+    BaseLLM.engine_dead, with no fatal error recorded.
+    """
+    from queue import Queue
+
+    import tensorrt_llm.grpc.openengine.server as oe_server
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+    from tensorrt_llm.llmapi.llm import LLM
+
+    monkeypatch.setattr(oe_server, "_HEALTH_CHECK_INTERVAL_SECONDS", 0.01)
+    # The proxy fields check_health(), engine_dead and shutdown() read, with no workers.
+    proxy = object.__new__(GenerationExecutorProxy)
+    proxy.workers_started = False
+    proxy._request_sender = None
+    proxy.doing_shutdown = False
+    proxy._error_queue = Queue()
+    proxy._worker_process_monitor = SimpleNamespace(find_dead_worker=lambda: None)
+    proxy._fatal_error = None
+    proxy._engine_dead = False
+    # The LLM fields BaseLLM.__init__ sets that the server reads.
+    llm = object.__new__(LLM)
+    llm.args = SimpleNamespace(guided_decoding_backend=None)
+    llm._llm_id = "test-instance"
+    llm._tokenizer = None
+    llm._encode_only = False
+    llm._executor = proxy
+
+    async def exercise_server() -> None:
+        server = OpenEngineServer("127.0.0.1", 0, llm, "test-model")
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
+                health = AsyncHealthStub(channel)
+                inference = health_pb2.HealthCheckRequest(service="inference")
+                live_stream = health.Watch(health_pb2.HealthCheckRequest(service="liveness"))
+                try:
+                    assert (
+                        await health.Check(inference, timeout=5)
+                    ).status == health_pb2.HealthCheckResponse.SERVING
+                    assert (
+                        await asyncio.wait_for(live_stream.read(), 5)
+                    ).status == health_pb2.HealthCheckResponse.SERVING
+                    # A worker died: the sticky flag is set, no fatal error is recorded.
+                    proxy._engine_dead = True
+                    assert (
+                        await asyncio.wait_for(live_stream.read(), 5)
+                    ).status == health_pb2.HealthCheckResponse.NOT_SERVING
+                    assert (
+                        await health.Check(inference, timeout=5)
+                    ).status == health_pb2.HealthCheckResponse.NOT_SERVING
+                finally:
+                    live_stream.cancel()
+        finally:
+            await server.stop(grace=0)
+
+    asyncio.run(exercise_server())
+
+
 def test_inference_health_recovers_after_monitor_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed poll clears readiness and a later successful poll restores it."""
     import tensorrt_llm.grpc.openengine.server as oe_server
@@ -552,10 +635,11 @@ def test_inference_health_recovers_after_monitor_error(monkeypatch: pytest.Monke
         return True
 
     llm = SimpleNamespace(
+        engine_dead=False,
         args=SimpleNamespace(guided_decoding_backend=None),
         llm_id="test-instance",
         tokenizer=None,
-        _check_health=check_health,
+        check_health=check_health,
     )
 
     async def exercise_server() -> None:
@@ -563,7 +647,7 @@ def test_inference_health_recovers_after_monitor_error(monkeypatch: pytest.Monke
         await server.start()
         try:
             async with grpc.aio.insecure_channel(f"127.0.0.1:{server.port}") as channel:
-                health = health_pb2_grpc.HealthStub(channel)
+                health = AsyncHealthStub(channel)
                 inference = health_pb2.HealthCheckRequest(service="inference")
                 liveness = health_pb2.HealthCheckRequest(service="liveness")
                 assert (
@@ -606,6 +690,7 @@ def test_event_startup_requires_loaded_publisher(publisher_enabled: bool) -> Non
     from tensorrt_llm.grpc.openengine.kv_events import KvEventsUnavailableError
 
     llm = SimpleNamespace(
+        engine_dead=False,
         args=SimpleNamespace(
             guided_decoding_backend=None,
             kv_cache_config=SimpleNamespace(
@@ -775,30 +860,35 @@ def test_metrics_cli_rejects_incompatible_server_options(
     ids=["endpoint-only", "matching-override", "conflicting-override", "override-only"],
 )
 def test_cli_dispatches_remote_engine_to_openengine(
-    monkeypatch, tmp_path, endpoint, override, accepted
-):
-    import os
-
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    endpoint: str | None,
+    override: str | None,
+    accepted: bool,
+) -> None:
     from click.testing import CliRunner
 
     import tensorrt_llm.commands.serve as serve_mod
     import tensorrt_llm.grpc.openengine.server as oe_server
 
-    captured = {}
-
-    def launch_server(**kwargs):
-        captured.update(kwargs)
-        captured["endpoint"] = os.environ["TLLM_ENGINE_ENDPOINT"]
-
+    launch_endpoints: list[str | None] = []
+    launch_server = Mock(
+        side_effect=lambda **_: launch_endpoints.append(os.getenv("TLLM_ENGINE_ENDPOINT"))
+    )
+    provision = Mock(wraps=serve_mod._provision_kv_cache_pool)
+    monkeypatch.delenv("TLLM_EXECUTOR_ATTACH_INFO", raising=False)
     monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
+    monkeypatch.setattr(serve_mod, "_provision_kv_cache_pool", provision)
     monkeypatch.setattr(oe_server, "launch_server", launch_server)
     args = [str(tmp_path), "--grpc", "--grpc-protocol", "openengine"]
     if override is not None:
         config = tmp_path / "openengine.yaml"
         config.write_text(
-            f"env_overrides:\n  TLLM_ENGINE_ENDPOINT: '{override}'\n", encoding="utf-8"
+            f"num_serve_frontends: '1'\nenv_overrides:\n  TLLM_ENGINE_ENDPOINT: '{override}'\n",
+            encoding="utf-8",
         )
         args.extend(["--config", str(config)])
+        args.extend(["--set", "kv_cache_config.kv_events_config.enable_kv_cache_events='false'"])
     result = CliRunner().invoke(
         serve_mod.serve,
         args,
@@ -807,11 +897,15 @@ def test_cli_dispatches_remote_engine_to_openengine(
     if not accepted:
         assert result.exit_code == 2, result.exception or result.output
         assert "does not allow env_overrides to change it" in result.output
-        assert not captured
+        provision.assert_not_called()
+        launch_server.assert_not_called()
         return
     assert result.exit_code == 0, result.exception or result.output
-    assert captured["endpoint"] == endpoint
-    assert captured["llm_args"]["num_serve_frontends"] == 1
+    assert launch_endpoints == [endpoint]
+    llm_args = launch_server.call_args.kwargs["llm_args"]
+    provision.assert_called_once()
+    assert provision.call_args.kwargs["owns_engine"] is False
+    assert llm_args["num_serve_frontends"] == 1
 
 
 @pytest.mark.parametrize(
@@ -926,9 +1020,10 @@ def _launch_encoder_cleanup_case(
     class Model:
         def __init__(self, **kwargs) -> None:
             self.llm_id = "test-instance"
+            self.engine_dead = False
             self._executor = SimpleNamespace(_fatal_error=None, _engine_dead=False)
 
-        def _check_health(self) -> bool:
+        def check_health(self) -> bool:
             return True
 
         def shutdown(self) -> None:
@@ -949,7 +1044,7 @@ def _launch_encoder_cleanup_case(
         async def start(self) -> None:
             events.append("server_start")
             if terminal_failure:
-                self.llm._executor._fatal_error = RuntimeError("engine failed")
+                self.llm.engine_dead = True
                 await asyncio.sleep(0)
             else:
                 handlers[oe_server.signal.SIGTERM](oe_server.signal.SIGTERM, None)

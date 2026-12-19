@@ -381,6 +381,23 @@ common-files: &common_files |
         tensorrt_llm/llmapi/mgmn_leader_node.py |
         tensorrt_llm/llmapi/mgmn_worker_node.py |
         tensorrt_llm/llmapi/mm_encoder.py |
+        tensorrt_llm/llmapi/reasoning/base.py |
+        tensorrt_llm/llmapi/reasoning/beam_harmony_text.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_r1.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_v4.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_v41.py |
+        tensorrt_llm/llmapi/reasoning/gemma4.py |
+        tensorrt_llm/llmapi/reasoning/glm.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k2.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k3.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k31.py |
+        tensorrt_llm/llmapi/reasoning/minimax_m3.py |
+        tensorrt_llm/llmapi/reasoning/nemotron_v3.py |
+        tensorrt_llm/llmapi/reasoning/poolside_v1.py |
+        tensorrt_llm/llmapi/reasoning/qwen3_5.py |
+        tensorrt_llm/llmapi/reasoning/qwen4.py |
+        tensorrt_llm/llmapi/reasoning/registry.py |
+        tensorrt_llm/llmapi/reasoning/resolvers.py |
         tensorrt_llm/llmapi/reasoning_parser.py |
         tensorrt_llm/llmapi/serialization.py |
         tensorrt_llm/llmapi/tokenizer.py |
@@ -441,8 +458,24 @@ common-files: &common_files |
         tensorrt_llm/serve/middleware/arrival_time.py |
         tensorrt_llm/serve/middleware/user_middleware.py |
         tensorrt_llm/serve/openai_disagg_server.py |
-        tensorrt_llm/serve/openai_protocol.py |
+        tensorrt_llm/serve/openai_protocol/chat.py |
+        tensorrt_llm/serve/openai_protocol/common.py |
+        tensorrt_llm/serve/openai_protocol/completions.py |
+        tensorrt_llm/serve/openai_protocol/control.py |
+        tensorrt_llm/serve/openai_protocol/disagg.py |
+        tensorrt_llm/serve/openai_protocol/embeddings.py |
+        tensorrt_llm/serve/openai_protocol/kv_cache.py |
+        tensorrt_llm/serve/openai_protocol/models.py |
+        tensorrt_llm/serve/openai_protocol/rerank.py |
+        tensorrt_llm/serve/openai_protocol/responses.py |
+        tensorrt_llm/serve/openai_protocol/sampling.py |
+        tensorrt_llm/serve/openai_protocol/tokenize.py |
+        tensorrt_llm/serve/openai_protocol/tools.py |
+        tensorrt_llm/serve/openai_protocol/visual_gen.py |
         tensorrt_llm/serve/openai_server.py |
+        tensorrt_llm/serve/parsers/tool/base_tool_parser.py |
+        tensorrt_llm/serve/parsers/tool/qwen3_tool_parser.py |
+        tensorrt_llm/serve/parsers/tool/utils.py |
         tensorrt_llm/serve/postprocess_handlers.py |
         tensorrt_llm/serve/responses_utils.py |
         tensorrt_llm/serve/router.py |
@@ -567,19 +600,11 @@ common-files: &common_files |
         tests/unittest/_torch/misc/test_autotuner.py |
         tests/unittest/_torch/misc/test_share_tensor.py |
         tests/unittest/_torch/misc/test_virtual_memory.py |
-        tests/unittest/_torch/modeling/test_modeling_bert.py |
-        tests/unittest/_torch/modeling/test_modeling_clip.py |
-        tests/unittest/_torch/modeling/test_modeling_gemma3.py |
-        tests/unittest/_torch/modeling/test_modeling_gpt_oss.py |
         tests/unittest/_torch/modeling/test_modeling_llama.py |
-        tests/unittest/_torch/modeling/test_modeling_llama_min_latency.py |
-        tests/unittest/_torch/modeling/test_modeling_mixtral.py |
-        tests/unittest/_torch/modeling/test_modeling_mllama.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron_h.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron_nas.py |
         tests/unittest/_torch/modeling/test_modeling_out_of_tree.py |
-        tests/unittest/_torch/modeling/test_modeling_phi3.py |
         tests/unittest/_torch/modeling/test_modeling_qwen.py |
         tests/unittest/_torch/modeling/test_modeling_qwen2_5vl.py |
         tests/unittest/_torch/modeling/test_modeling_qwen_moe.py |
@@ -587,11 +612,10 @@ common-files: &common_files |
         tests/unittest/_torch/modeling/test_modeling_vila.py |
         tests/unittest/_torch/modules/test_group_rmn_norm.py |
         tests/unittest/_torch/modules/test_triton_linear.py |
+        tests/unittest/_torch/moe/features/test_moe_load_balancer.py |
         tests/unittest/_torch/moe/kernels/serial/test_moe.py |
         tests/unittest/_torch/moe/kernels/serial/test_moe_alltoall.py |
         tests/unittest/_torch/moe/test_fused_moe.py |
-        tests/unittest/_torch/moe/test_moe_host_sharer.py |
-        tests/unittest/_torch/moe/test_moe_load_balancer.py |
         tests/unittest/_torch/moe/test_moe_routing.py |
         tests/unittest/_torch/multi_gpu/test_allreduce.py |
         tests/unittest/_torch/multi_gpu/test_alltoall.py |
@@ -1107,6 +1131,23 @@ legacy-files: &legacy_files |
         tensorrt_llm/llmapi/mgmn_leader_node.py |
         tensorrt_llm/llmapi/mgmn_worker_node.py |
         tensorrt_llm/llmapi/mm_encoder.py |
+        tensorrt_llm/llmapi/reasoning/base.py |
+        tensorrt_llm/llmapi/reasoning/beam_harmony_text.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_r1.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_v4.py |
+        tensorrt_llm/llmapi/reasoning/deepseek_v41.py |
+        tensorrt_llm/llmapi/reasoning/gemma4.py |
+        tensorrt_llm/llmapi/reasoning/glm.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k2.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k3.py |
+        tensorrt_llm/llmapi/reasoning/kimi_k31.py |
+        tensorrt_llm/llmapi/reasoning/minimax_m3.py |
+        tensorrt_llm/llmapi/reasoning/nemotron_v3.py |
+        tensorrt_llm/llmapi/reasoning/poolside_v1.py |
+        tensorrt_llm/llmapi/reasoning/qwen3_5.py |
+        tensorrt_llm/llmapi/reasoning/qwen4.py |
+        tensorrt_llm/llmapi/reasoning/registry.py |
+        tensorrt_llm/llmapi/reasoning/resolvers.py |
         tensorrt_llm/llmapi/reasoning_parser.py |
         tensorrt_llm/llmapi/serialization.py |
         tensorrt_llm/llmapi/tokenizer.py |
@@ -1167,8 +1208,24 @@ legacy-files: &legacy_files |
         tensorrt_llm/serve/middleware/arrival_time.py |
         tensorrt_llm/serve/middleware/user_middleware.py |
         tensorrt_llm/serve/openai_disagg_server.py |
-        tensorrt_llm/serve/openai_protocol.py |
+        tensorrt_llm/serve/openai_protocol/chat.py |
+        tensorrt_llm/serve/openai_protocol/common.py |
+        tensorrt_llm/serve/openai_protocol/completions.py |
+        tensorrt_llm/serve/openai_protocol/control.py |
+        tensorrt_llm/serve/openai_protocol/disagg.py |
+        tensorrt_llm/serve/openai_protocol/embeddings.py |
+        tensorrt_llm/serve/openai_protocol/kv_cache.py |
+        tensorrt_llm/serve/openai_protocol/models.py |
+        tensorrt_llm/serve/openai_protocol/rerank.py |
+        tensorrt_llm/serve/openai_protocol/responses.py |
+        tensorrt_llm/serve/openai_protocol/sampling.py |
+        tensorrt_llm/serve/openai_protocol/tokenize.py |
+        tensorrt_llm/serve/openai_protocol/tools.py |
+        tensorrt_llm/serve/openai_protocol/visual_gen.py |
         tensorrt_llm/serve/openai_server.py |
+        tensorrt_llm/serve/parsers/tool/base_tool_parser.py |
+        tensorrt_llm/serve/parsers/tool/qwen3_tool_parser.py |
+        tensorrt_llm/serve/parsers/tool/utils.py |
         tensorrt_llm/serve/postprocess_handlers.py |
         tensorrt_llm/serve/responses_utils.py |
         tensorrt_llm/serve/router.py |
@@ -1293,19 +1350,11 @@ legacy-files: &legacy_files |
         tests/unittest/_torch/misc/test_autotuner.py |
         tests/unittest/_torch/misc/test_share_tensor.py |
         tests/unittest/_torch/misc/test_virtual_memory.py |
-        tests/unittest/_torch/modeling/test_modeling_bert.py |
-        tests/unittest/_torch/modeling/test_modeling_clip.py |
-        tests/unittest/_torch/modeling/test_modeling_gemma3.py |
-        tests/unittest/_torch/modeling/test_modeling_gpt_oss.py |
         tests/unittest/_torch/modeling/test_modeling_llama.py |
-        tests/unittest/_torch/modeling/test_modeling_llama_min_latency.py |
-        tests/unittest/_torch/modeling/test_modeling_mixtral.py |
-        tests/unittest/_torch/modeling/test_modeling_mllama.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron_h.py |
         tests/unittest/_torch/modeling/test_modeling_nemotron_nas.py |
         tests/unittest/_torch/modeling/test_modeling_out_of_tree.py |
-        tests/unittest/_torch/modeling/test_modeling_phi3.py |
         tests/unittest/_torch/modeling/test_modeling_qwen.py |
         tests/unittest/_torch/modeling/test_modeling_qwen2_5vl.py |
         tests/unittest/_torch/modeling/test_modeling_qwen_moe.py |
@@ -1313,11 +1362,10 @@ legacy-files: &legacy_files |
         tests/unittest/_torch/modeling/test_modeling_vila.py |
         tests/unittest/_torch/modules/test_group_rmn_norm.py |
         tests/unittest/_torch/modules/test_triton_linear.py |
+        tests/unittest/_torch/moe/features/test_moe_load_balancer.py |
         tests/unittest/_torch/moe/kernels/serial/test_moe.py |
         tests/unittest/_torch/moe/kernels/serial/test_moe_alltoall.py |
         tests/unittest/_torch/moe/test_fused_moe.py |
-        tests/unittest/_torch/moe/test_moe_host_sharer.py |
-        tests/unittest/_torch/moe/test_moe_load_balancer.py |
         tests/unittest/_torch/moe/test_moe_routing.py |
         tests/unittest/_torch/multi_gpu/test_allreduce.py |
         tests/unittest/_torch/multi_gpu/test_alltoall.py |
@@ -1646,7 +1694,9 @@ repos:
         - PyYAML
         pass_filenames: false
         files: >-
-          ^(\.claude/skills/[^/]+/SKILL\.md|skills/[^/]+/SKILL\.md|\.claude/agents/.*\.md|scripts/check_skill_naming_convention\.py)$
+          (?x)^(\.agents/skills/trtllm-invalid-case-cleanup/SKILL\.md|
+          \.claude/skills/[^/]+/SKILL\.md|skills/[^/]+/SKILL\.md|
+          \.claude/agents/.*\.md|scripts/check_skill_naming_convention\.py)$
     -   id:  type-check
         name: Record advisory Pyrefly and mock-interface report
         entry: scripts/run_pyrefly.sh
