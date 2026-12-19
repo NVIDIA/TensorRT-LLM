@@ -131,6 +131,10 @@ bool getEnvTryZCopyForKVCacheTransfer();
 // Opt-in for disaggregated KV transfer in-flight cancellation and fail-closed transfer-buffer quarantine.
 bool getEnvDisaggEnableInflightCancel();
 
+// Opt in to binding the NIXL completion notification to its transfer request.
+// This is disabled by default to preserve the existing completion mechanism.
+bool getEnvNixlEnableRequestBoundCompletion();
+
 // Force deterministic behavior for all kernels.
 bool getEnvForceDeterministic();
 

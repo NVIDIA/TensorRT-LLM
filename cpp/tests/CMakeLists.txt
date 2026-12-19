@@ -79,7 +79,7 @@ function(tllm_assert_test_is_component_local target)
 endfunction()
 
 function(add_tllm_gtest test_name)
-  set(options FULL_STACK NO_GTEST_MAIN)
+  set(options FULL_STACK NO_GTEST_MAIN NO_PRETTY_VALUES)
   set(one_value_args TIMEOUT OWNER TEST_PREFIX)
   set(multi_value_args SOURCES LINK_LIBRARIES LABELS)
   cmake_parse_arguments(PARSE_ARGV 1 ARG "${options}" "${one_value_args}"
@@ -133,6 +133,9 @@ function(add_tllm_gtest test_name)
   set(discovery_args)
   if(NOT "${ARG_TEST_PREFIX}" STREQUAL "")
     list(APPEND discovery_args TEST_PREFIX "${ARG_TEST_PREFIX}")
+  endif()
+  if(ARG_NO_PRETTY_VALUES)
+    list(APPEND discovery_args NO_PRETTY_VALUES)
   endif()
   gtest_discover_tests(
     ${test_name}
