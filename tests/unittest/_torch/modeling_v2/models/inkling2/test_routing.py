@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests of the Inkling 2 route: the gated deployment is admitted, and each other one is
-refused with the condition it lacks."""
+"""CPU tests of the Inkling 2 route: the eager baseline and the features the target serves are
+admitted, each other deployment is refused with the condition it lacks, and the target's model
+defaults and feature declarations complete the deployment the route sees."""
 
 import json
 from pathlib import Path
@@ -15,6 +16,8 @@ from tensorrt_llm._torch.model_config import ModelConfig, _mirror_text_subconfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.inkling2 import routing
+from tensorrt_llm._torch.pyexecutor.engine.model_setup import resolve_max_seq_len
+from tensorrt_llm.llmapi import llm_utils
 from tensorrt_llm.llmapi.llm_args import (
     BaseSparseAttentionConfig,
     CacheTransceiverConfig,
@@ -36,8 +39,8 @@ pytestmark = pytest.mark.cpu_only
 _SM103 = (10, 3)
 _TEP4 = dict(world_size=4, tp_size=4, moe_tp_size=1, moe_ep_size=4)
 _TARGET = "ModelingV2Inkling2SmallNvfp4Sm103Tep4"
-#: The settings the target was gated on.
-_GATED = dict(
+#: The eager baseline: no CUDA graphs, no overlap scheduler, no chunked prefill.
+_EAGER = dict(
     max_seq_len=32768,
     cuda_graph_config=None,
     disable_overlap_scheduler=True,
@@ -75,7 +78,7 @@ def _route(
     capability: Tuple[int, int] = _SM103,
     **llm_args: Any,
 ) -> type:
-    args = TorchLlmArgs(model="/tmp/dummy_model", **{**_GATED, **llm_args})
+    args = TorchLlmArgs(model="/tmp/dummy_model", **{**_EAGER, **llm_args})
     return routing.route(model_config or _model_config(), args, capability)
 
 
@@ -107,29 +110,99 @@ def _from_checkpoint(tmp_path: Path, formats: Sequence[str]) -> ModelConfig:
 
 
 @pytest.mark.parametrize("max_seq_len", [1, routing.MAX_SEQ_LEN])
-def test_admits_the_gated_deployment(max_seq_len: int) -> None:
+def test_admits_the_eager_baseline(max_seq_len: int) -> None:
     assert _route(max_seq_len=max_seq_len).__name__ == _TARGET
 
 
 @pytest.mark.parametrize("mode", ["auto", "require"])
-def test_resolves_the_gated_deployment_to_the_target(
+def test_resolves_the_eager_baseline_to_the_target(
     monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     """The registered route and the checks `modeling_v2_resolve` runs on its target admit it."""
     monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: _SM103)
     pretrained = _pretrained()
     pretrained.architectures = ["Inkling2ForConditionalGeneration"]
-    args = TorchLlmArgs(model="/tmp/dummy_model", modeling_v2=mode, **_GATED)
+    args = TorchLlmArgs(model="/tmp/dummy_model", modeling_v2=mode, **_EAGER)
     target = _router_index.modeling_v2_resolve(_model_config(pretrained), args)
     assert target is not None and target.__name__ == _TARGET
+
+
+@pytest.mark.parametrize("kv_cache_manager", [True, "auto"])
+def test_the_model_defaults_complete_a_deployment_that_leaves_them_unset(
+    monkeypatch: pytest.MonkeyPatch, kv_cache_manager: Any
+) -> None:
+    """The loader's sequence for an architecture only modeling_v2 serves: resolve the target
+    without the feature checks, apply its model defaults, resolve `auto`, then resolve again."""
+    monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: _SM103)
+    pretrained = _pretrained()
+    pretrained.architectures = ["Inkling2ForConditionalGeneration"]
+    model_config = _model_config(pretrained)
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2=kv_cache_manager),
+    )
+    with _router_index.without_feature_checks():
+        target = _router_index.modeling_v2_resolve(model_config, args)
+    assert target is not None and target.__name__ == _TARGET
+    applied = llm_utils.apply_model_defaults_to_llm_args(args, target.get_model_defaults(args))
+    assert applied == {
+        "kv_cache_config": {"enable_block_reuse": False},
+        "max_seq_len": routing.MAX_SEQ_LEN,
+    }
+    assert llm_utils._resolve_kv_cache_manager_v2_auto(args, target, pretrained) is True
+    assert args.kv_cache_config.use_kv_cache_manager_v2 is True
+    assert _router_index.modeling_v2_resolve(model_config, args) is target
+
+
+def test_the_model_defaults_keep_what_the_deployment_sets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An explicit `enable_block_reuse: true` stays, and the feature check refuses it: the route
+    admits the deployment, but the target declares block reuse unsupported."""
+    monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: _SM103)
+    pretrained = _pretrained()
+    pretrained.architectures = ["Inkling2ForConditionalGeneration"]
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        max_seq_len=4096,
+        kv_cache_config=KvCacheConfig(enable_block_reuse=True),
+    )
+    target = routing.route(_model_config(), args, _SM103)
+    assert target.__name__ == _TARGET
+    assert llm_utils.apply_model_defaults_to_llm_args(args, target.get_model_defaults(args)) == {}
+    assert args.max_seq_len == 4096 and args.kv_cache_config.enable_block_reuse
+    with pytest.raises(
+        ValueError, match=f"{_TARGET} does not support kv_cache_config.enable_block_reuse"
+    ) as refused:
+        _router_index.modeling_v2_resolve(_model_config(pretrained), args)
+    assert not isinstance(refused.value, NoTarget)
+
+
+def test_an_explicit_none_max_seq_len_resolves_to_the_limit() -> None:
+    """`trtllm-eval` and `LLM(max_seq_len=None)` set None explicitly, so the model default does not
+    apply; the target caps the length the engine infers from the config (1,048,576 tokens)."""
+    shell = object.__new__(_route(max_seq_len=None))
+    shell.model_config = _model_config()
+    assert resolve_max_seq_len(shell, None) == routing.MAX_SEQ_LEN
+
+
+def test_admits_the_attention_backend_name_in_any_case() -> None:
+    # The engine upper-cases it (`get_attention_backend`).
+    assert _route(attn_backend="trtllm").__name__ == _TARGET
+
+
+def test_admits_chunked_prefill() -> None:
+    assert _route(enable_chunked_prefill=True, max_num_tokens=512).__name__ == _TARGET
+
+
+def test_admits_decode_cuda_graphs_and_the_overlap_scheduler() -> None:
+    graphs = CudaGraphConfig(batch_sizes=[1, 2, 4, 8])
+    assert _route(cuda_graph_config=graphs, disable_overlap_scheduler=False).__name__ == _TARGET
 
 
 @pytest.mark.parametrize(
     "kwargs, condition",
     [
-        (dict(max_seq_len=None), "an explicit max_seq_len"),
-        (dict(max_seq_len=0), "an explicit max_seq_len"),
-        (dict(max_seq_len=routing.MAX_SEQ_LEN + 1), "an explicit max_seq_len"),
+        (dict(max_seq_len=0), "a max_seq_len of at most"),
+        (dict(max_seq_len=routing.MAX_SEQ_LEN + 1), "a max_seq_len of at most"),
         (dict(capability=(10, 0)), "an sm_103 GPU"),
         (
             dict(model_config=_model_config(world_size=2, tp_size=2, moe_ep_size=2)),
@@ -143,7 +216,6 @@ def test_resolves_the_gated_deployment_to_the_target(
             dict(model_config=_model_config(spec_config=MTPDecodingConfig(max_draft_len=1))),
             "no speculative decoding",
         ),
-        (dict(kv_cache_config=KvCacheConfig(enable_block_reuse=True)), "no KV cache block reuse"),
         (
             dict(
                 kv_cache_config=KvCacheConfig(
@@ -170,14 +242,6 @@ def test_resolves_the_gated_deployment_to_the_target(
             "KV cache manager V2",
         ),
         (
-            dict(
-                kv_cache_config=KvCacheConfig(
-                    enable_block_reuse=False, use_kv_cache_manager_v2="auto"
-                )
-            ),
-            "KV cache manager V2",
-        ),
-        (
             dict(kv_cache_config=KvCacheConfig(enable_block_reuse=False, pool_ratio=[1.0])),
             "a kv_cache_config.pool_ratio with one entry per attention window (2)",
         ),
@@ -195,12 +259,10 @@ def test_resolves_the_gated_deployment_to_the_target(
             ),
             "no KV cache connector",
         ),
-        (dict(enable_chunked_prefill=True), "no chunked prefill"),
-        (dict(cuda_graph_config=CudaGraphConfig()), "no CUDA graphs"),
+        (dict(attn_backend="FLASHINFER"), "the TRTLLM attention backend"),
         (dict(prefill_cuda_graph_backend="piecewise"), "no prefill CUDA graphs"),
         (dict(prefill_cuda_graph_backend="breakable"), "no prefill CUDA graphs"),
         (dict(torch_compile_config=TorchCompileConfig()), "no torch.compile"),
-        (dict(disable_overlap_scheduler=False), "the overlap scheduler off"),
         (dict(max_beam_width=2), "no beam search"),
         (dict(lora_config=LoraConfig()), "no LoRA"),
         (dict(enable_return_routed_experts=True), "no routed experts in the output"),
@@ -215,28 +277,23 @@ def test_resolves_the_gated_deployment_to_the_target(
         ),
     ],
     ids=[
-        "max_seq_len_unset",
         "max_seq_len_zero",
         "max_seq_len_too_long",
         "sm_100",
         "tp2_ep2",
         "attention_dp",
         "speculative_decoding",
-        "block_reuse",
         "swa_scratch_reuse",
         "fp8_kv_cache",
         "explicit_bfloat16_kv_cache",
         "kv_cache_manager_v1",
-        "kv_cache_manager_auto",
         "pool_ratio_arity",
         "disaggregated_serving",
         "kv_cache_connector",
-        "chunked_prefill",
-        "cuda_graphs",
+        "flashinfer_attention",
         "prefill_cuda_graphs_piecewise",
         "prefill_cuda_graphs_breakable",
         "torch_compile",
-        "overlap_scheduler",
         "beam_search",
         "lora",
         "routed_experts",
@@ -283,7 +340,7 @@ def test_refuses_an_explicit_kv_cache_window_smaller_than_the_models() -> None:
 
 def test_admits_an_explicit_kv_cache_window_equal_to_the_models() -> None:
     # Every sixth layer full context (a window of max_seq_len), the others 1024: the release's.
-    windows = [1024] * 5 + [_GATED["max_seq_len"]]
+    windows = [1024] * 5 + [_EAGER["max_seq_len"]]
     kv_cache_config = KvCacheConfig(enable_block_reuse=False, max_attention_window=windows)
     assert _route(kv_cache_config=kv_cache_config).__name__ == _TARGET
 
@@ -336,11 +393,9 @@ def test_a_declined_deployment_fails_in_auto_and_require(
     pretrained = _pretrained()
     pretrained.architectures = ["Inkling2ForConditionalGeneration"]
     args = TorchLlmArgs(
-        model="/tmp/dummy_model",
-        modeling_v2=mode,
-        **{**_GATED, "cuda_graph_config": CudaGraphConfig()},
+        model="/tmp/dummy_model", modeling_v2=mode, **{**_EAGER, "attn_backend": "FLASHINFER"}
     )
-    with pytest.raises(ValueError, match="no CUDA graphs") as refused:
+    with pytest.raises(ValueError, match="the TRTLLM attention backend") as refused:
         _router_index.modeling_v2_resolve(_model_config(pretrained), args)
     if mode == "auto":
         assert isinstance(refused.value, NoTarget)

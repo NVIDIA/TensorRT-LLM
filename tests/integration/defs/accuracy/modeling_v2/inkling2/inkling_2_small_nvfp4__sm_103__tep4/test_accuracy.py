@@ -19,11 +19,13 @@ architecture, so `auto` would resolve to the same target, but `require` states t
 target under test.
 """
 
+from typing import Any
+
 import pytest
 
 from tensorrt_llm import LLM
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.llmapi import KvCacheConfig
+from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig
 
 from .....conftest import llm_models_root
 from ....accuracy_core import GSM8KInferenceX, LlmapiAccuracyTestHarness
@@ -35,7 +37,7 @@ skip_not_sm103 = pytest.mark.skipif(
 
 
 class TestModelingV2Inkling2SmallNvfp4Sm103Tep4(LlmapiAccuracyTestHarness):
-    """Inkling-2-Small as released, on one GB300 tray with attention TP4 and MoE EP4, eager.
+    """Inkling-2-Small as released, on one GB300 tray with attention TP4 and MoE EP4.
 
     The checkpoint stores NVFP4 experts in layers 0-39 and MXFP8 in 40-47; the KV cache is BF16.
     The protocol is GSM8K under InferenceX (`GSM8KInferenceX`): the chat template with the
@@ -49,6 +51,33 @@ class TestModelingV2Inkling2SmallNvfp4Sm103Tep4(LlmapiAccuracyTestHarness):
     @skip_not_sm103
     @pytest.mark.skip_less_device(4)
     def test_gsm8k(self) -> None:
+        """The eager baseline."""
+        self._gsm8k(
+            max_num_tokens=16384,
+            cuda_graph_config=None,
+            disable_overlap_scheduler=True,
+            enable_chunked_prefill=False,
+        )
+
+    @skip_not_sm103
+    @pytest.mark.skip_less_device(4)
+    def test_gsm8k_cuda_graphs_overlap(self) -> None:
+        """Decode CUDA graphs, the overlap scheduler and chunked prefill, as the guide sets them.
+
+        A decode batch is padded up to the next captured size. The step budget is 512 tokens
+        instead of the guide's 8192, so that chunked prefill splits the 5-shot prompts of about
+        1000 tokens across steps.
+        """
+        self._gsm8k(
+            max_num_tokens=512,
+            cuda_graph_config=CudaGraphConfig(
+                batch_sizes=[1, 2, 4, 8, 16, 32, 64], enable_padding=True
+            ),
+            disable_overlap_scheduler=False,
+            enable_chunked_prefill=True,
+        )
+
+    def _gsm8k(self, **deployment: Any) -> None:
         # Every Modeling V2 accuracy engine is built in an environment scope
         # (test_modeling_v2_env_scope.py); this one overrides nothing.
         with (
@@ -60,14 +89,10 @@ class TestModelingV2Inkling2SmallNvfp4Sm103Tep4(LlmapiAccuracyTestHarness):
                 modeling_v2="require",
                 max_seq_len=32768,
                 max_batch_size=64,
-                max_num_tokens=16384,
-                kv_cache_config=KvCacheConfig(
-                    enable_block_reuse=False, free_gpu_memory_fraction=0.6
-                ),
-                cuda_graph_config=None,
-                disable_overlap_scheduler=True,
-                enable_chunked_prefill=False,
+                # Block reuse stays off: the target's model defaults turn it off.
+                kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.6),
                 env_overrides=rank_env,
+                **deployment,
             ) as llm,
         ):
             task = GSM8KInferenceX(self.MODEL_NAME)

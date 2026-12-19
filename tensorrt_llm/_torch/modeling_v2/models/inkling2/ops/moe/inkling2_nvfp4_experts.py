@@ -89,14 +89,21 @@ def dequantize_nvfp4(values: torch.Tensor, block_scales: torch.Tensor) -> torch.
     return (pairs.unflatten(-1, (-1, 16)) * scales.unsqueeze(-1)).flatten(-2)
 
 
-def quantize_activations(x: torch.Tensor):
+def quantize_activations(
+    x: torch.Tensor, global_scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Per-token 4/6 NVFP4 activations: (packed values, linear E4M3 scales as uint8, per-token
-    decode scales), with `x ~= e2m1 * block_scale * per_token`."""
+    decode scales), with `x ~= e2m1 * block_scale * per_token`.
+
+    `global_scale` is `ACT_GLOBAL_SCALE` as a `[1]` fp32 tensor on `x`'s device, such as
+    `fc2_input_scale`'s. The quantizer reads a device tensor in place. It would copy a host value to
+    the device on every call, which a CUDA graph capture refuses.
+    """
     from flashinfer import SfLayout, nvfp4_quantize
 
     return nvfp4_quantize(
         x,
-        ACT_GLOBAL_SCALE,
+        global_scale,
         sfLayout=SfLayout.layout_linear,
         per_token_activation=True,
         backend="cute-dsl",
@@ -131,7 +138,8 @@ class Inkling2Nvfp4Experts(OpWrapper):
     """This rank's NVFP4 experts: `x` `[T, H]` bf16, `topk_ids` `[T, k]` int32 (global ids),
     `topk_weights` `[T, k]` fp32 -> `[T, H]` bf16, the sum over the chosen experts this rank holds.
     Weight layouts as in the module docstring; `w13_alpha`, `w2_alpha` `[E]` fp32; `fc2_scale` the
-    persistent GEMM2-input scale from `fc2_input_scale`."""
+    persistent GEMM2-input scale from `fc2_input_scale`, which is also the activations' global
+    scale."""
 
     ARCHS = frozenset({Arch.SM_103})
 
@@ -172,7 +180,7 @@ class Inkling2Nvfp4Experts(OpWrapper):
 
         local, rows, packed_k = w13.shape
         hidden, inter = packed_k * 2, rows // 2
-        values, scales, per_token = quantize_activations(x)
+        values, scales, per_token = quantize_activations(x, fc2_scale)
         return cute_dsl_fused_moe(
             values,
             scales,
@@ -214,11 +222,11 @@ class Inkling2Nvfp4Experts(OpWrapper):
         up_softcap: float,
     ) -> torch.Tensor:
         """Dense fp32 per expert from the dequantized weights; the activations and the SiTU output
-        (rounded to bf16) go through the same per-token 4/6 quantizer. `num_experts` and `fc2_scale`
-        (a constant) are unused."""
+        (rounded to bf16) go through the same per-token 4/6 quantizer, with `fc2_scale` as its
+        global scale. `num_experts` is unused."""
         local, rows, _ = w13.shape
         inter = rows // 2
-        values, scales, per_token = quantize_activations(x)
+        values, scales, per_token = quantize_activations(x, fc2_scale)
         x_hat = dequantize_nvfp4(values, scales) * per_token.float().view(-1, 1)
         out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
         for e in range(local):
@@ -238,7 +246,9 @@ class Inkling2Nvfp4Experts(OpWrapper):
                 h = _situ(
                     x_hat[tokens] @ gate.t(), x_hat[tokens] @ up.t(), gate_softcap, up_softcap
                 )
-                h_values, h_scales, h_per_token = quantize_activations(h.to(torch.bfloat16))
+                h_values, h_scales, h_per_token = quantize_activations(
+                    h.to(torch.bfloat16), fc2_scale
+                )
                 h_hat = dequantize_nvfp4(h_values, h_scales) * h_per_token.float().view(-1, 1)
                 out.index_add_(
                     0, tokens, (h_hat @ down.t()) * topk_weights[tokens, slots].float().unsqueeze(1)
