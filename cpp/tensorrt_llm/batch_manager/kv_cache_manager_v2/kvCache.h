@@ -47,7 +47,12 @@ class Batch;
 
 class KvCacheIntrospection;
 class KvCacheManager;
+class PageLeases;
 class StorageManager;
+
+//! Name of one KvCache instance, given by PageLeases::nameOf(). Counted up for the whole process
+//! and never reused, also not by another manager; 0 means unnamed.
+using CacheInstanceId = std::uint64_t;
 
 // ---------------------------------------------------------------------------
 // BlockPage — what a SeqBlock holds per (beamIndex, lifeCycleId):
@@ -478,9 +483,20 @@ public:
         return mPageStorageVersion;
     }
 
+    //! The name PageLeases::nameOf() gave this cache; 0 while nobody asked for one.
+    [[nodiscard]] CacheInstanceId instanceId() const noexcept
+    {
+        return mInstanceId;
+    }
+
     TypedVec<BlockOrdinal, SeqBlock> const& blocks() const noexcept
     {
         return mBlocks;
+    }
+
+    BeamBlockPages const& ssmBlocks() const noexcept
+    {
+        return mSsmBlocks;
     }
 
     int numCommittedBlocks() const noexcept
@@ -725,6 +741,7 @@ private:
     friend class KvCacheManager;
     friend class KvCacheIntrospection;
     friend class Batch;
+    friend class PageLeases;
     friend std::vector<SharedPageLock> batchedLockPages(
         KvCache& kvCache, std::vector<BatchedLockTarget> const& targets);
 
@@ -764,7 +781,7 @@ private:
     // which is moved into the tree; a pending page that the tree block does not take
     // (it already covers `numTokens`) stays pending.
     void _snapshotSsmToTreeBlock(SharedPtr<Block> const& treeBlock, LifeCycleId ssmLcId, int numTokens,
-        bool move = false, bool fromPending = false);
+        bool move = false, bool fromPending = false, bool emitEvent = true);
 
     // Snapshot a partial (non-full) final block at `ordinal` into the radix tree,
     // copying partial attention pages and optionally the SSM snapshot (from the
@@ -840,6 +857,18 @@ private:
     // Body of commit(); `ssmFromPending` is forwarded to the SSM snapshot of this commit.
     // The caller holds the API lock.
     void _commit(TokenSpan tokens, bool isEnd, bool ssmFromPending);
+
+    // ---- For PageLeases: publishing while pages are lent to a writer --------------------
+    // Defined in pageLease.cpp, beside their only caller.
+    void _pausePublishing();
+    void _resumePublishing() noexcept;
+
+    [[nodiscard]] bool _publishesNoMore() const noexcept
+    {
+        return mCommitState == CommitState::USER_STOP || mReuseWithheld;
+    }
+
+    [[nodiscard]] bool _hasUncommittedBlockBehindWindow() const;
 
     // Release the pending SSM snapshot page, if any. Its lock records the cache's finish
     // event: the current one inside a recordEventScope(), else a new one on the cache stream.
@@ -995,6 +1024,8 @@ private:
     TypedVec<LifeCycleId, ScratchSlots> mScratchSlots;
     // Previously active caches resume after sleep without new-request utilization gating.
     bool mResumeAfterSleep = false;
+    CacheInstanceId mInstanceId = 0;
+    bool mReuseWithheld = false;
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

@@ -146,6 +146,26 @@ SlotCount PrioritizedEvictionPolicy::size(std::optional<LocalityDomainId> locali
     return *localityDomainId < mDomainCounts.size() ? mDomainCounts[*localityDomainId] : SlotCount{0};
 }
 
+SlotCount PrioritizedEvictionPolicy::numTransientPages(std::optional<LocalityDomainId> localityDomainId) const noexcept
+{
+    auto const it = mPolicies.find(kPriorityMin);
+    if (it == mPolicies.end())
+    {
+        return SlotCount{0};
+    }
+    SlotCount count = 0;
+    for (auto listIt = it->second.cbegin(); listIt != it->second.cend(); ++listIt)
+    {
+        auto const& page = *listIt;
+        if (page->status() == PageStatus::DROPPABLE
+            && (!localityDomainId.has_value() || page->localityDomainId() == localityDomainId))
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
 // allPages() removed — use begin()/end() iterator instead.
 
 // ---------------------------------------------------------------------------
@@ -286,6 +306,12 @@ SlotCount PerLevelEvictionController::numEvictablePages(
     PoolGroupIndex pgIdx, std::optional<LocalityDomainId> localityDomainId) const
 {
     return mPolicies.at(pgIdx).size(localityDomainId);
+}
+
+SlotCount PerLevelEvictionController::numTransientPages(
+    PoolGroupIndex pgIdx, std::optional<LocalityDomainId> localityDomainId) const
+{
+    return mPolicies.at(pgIdx).numTransientPages(localityDomainId);
 }
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

@@ -266,6 +266,10 @@ SharedPtr<Block> NodeBase::detachNext(BlockKey const& blockKey)
 
     auto block = it->second;
     TLLM_CHECK_DEBUG(block->next.empty()); // Subtrees are detached leaf-first by removeSubtree().
+    if (block->root != nullptr && block->root->tree != nullptr)
+    {
+        block->root->tree->unindexBlock(*block);
+    }
     block->prev = nullptr;
     block->root = nullptr;
     next.erase(it);
@@ -602,9 +606,26 @@ void attachBlock(NodeBase* prev, SharedPtr<Block> const& block)
     block->root
         = prev->type() == NodeBase::Type::kROOT_BLOCK ? static_cast<RootBlock*>(prev) : static_cast<Block*>(prev)->root;
     TLLM_CHECK_DEBUG(block->root != nullptr);
-    // Keep the parent attached while covered children are replaced. Adding the replacement
-    // first prevents detachNext() from pruning an emptied RootBlock out of the tree.
-    prevNext[block->key] = block;
+    // Keep the parent attached while covered children are replaced. Index first so an allocation
+    // failure in mBlockIndex leaves the tree unmodified; inserting the replacement before detaching
+    // prevents detachNext() from pruning an emptied RootBlock out of the tree.
+    bool const indexed = block->root != nullptr && block->root->tree != nullptr;
+    if (indexed)
+    {
+        block->root->tree->indexBlock(*block);
+    }
+    try
+    {
+        prevNext[block->key] = block;
+    }
+    catch (...)
+    {
+        if (indexed)
+        {
+            block->root->tree->unindexBlock(*block);
+        }
+        throw;
+    }
 
     for (auto const& k : toRemove)
     {
@@ -726,6 +747,26 @@ BlockRadixTree::~BlockRadixTree()
 LifeCycleId BlockRadixTree::numLifeCycles() const noexcept
 {
     return mLifeCycles.size();
+}
+
+Block* BlockRadixTree::findBlock(BlockKey const& key) const noexcept
+{
+    auto const it = mBlockIndex.find(key);
+    return it != mBlockIndex.end() ? it->second : nullptr;
+}
+
+void BlockRadixTree::indexBlock(Block& block)
+{
+    mBlockIndex[block.key] = &block;
+}
+
+void BlockRadixTree::unindexBlock(Block const& block) noexcept
+{
+    auto const it = mBlockIndex.find(block.key);
+    if (it != mBlockIndex.end() && it->second == &block)
+    {
+        mBlockIndex.erase(it);
+    }
 }
 
 void BlockRadixTree::drainPendingRootErases() const
@@ -1158,7 +1199,9 @@ void BlockRadixTree::clear()
         }
     }
     TLLM_CHECK_DEBUG(mRoots.size() == mPendingRootErases.size());
+    TLLM_CHECK_DEBUG(mBlockIndex.empty());
     mRoots.clear();
+    mBlockIndex.clear();
     mPendingRootErases.clear();
     if (mEventSink)
     {

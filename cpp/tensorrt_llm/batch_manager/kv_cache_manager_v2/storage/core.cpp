@@ -106,7 +106,6 @@ SlotAllocator::SlotAllocator(
     : mCapacity(capacity)
     , mTargetCapacity(capacity)
     , mNumActiveSlots(0)
-    , mNumReadyRecycledSlots(0)
     , mOccupiedMask(slotCountToSizeT(capacity))
     , mSlotMap(slotMap)
     , mLocalityDomainId(localityDomainId)
@@ -118,20 +117,24 @@ SlotAllocator::~SlotAllocator()
     // Mirrors Python SlotAllocator.__del__ (assert_critical checks).
     if (TLLM_UNLIKELY(gDebug))
     {
-        KVCM2_CHECK_FATAL_WITH_INFO(slotCountToSizeT(mNumReadyRecycledSlots) == mRecycledSlots.size(),
-            "SlotAllocator destroyed with unfinished events — did you call synchronize()?");
+        KVCM2_CHECK_FATAL_WITH_INFO(
+            mPendingSlots.empty(), "SlotAllocator destroyed with unfinished events — did you call synchronize()?");
         KVCM2_CHECK_FATAL_WITH_INFO(mTargetCapacity == mCapacity && mOverflowSlots.empty(),
             "SlotAllocator destroyed while resize is in progress");
         KVCM2_CHECK_FATAL_WITH_INFO(
             mOccupiedMask.numSetBits() == 0, "SlotAllocator destroyed with occupied slots still in use");
-        KVCM2_CHECK_FATAL_WITH_INFO(mRecycledSlots.size() == slotCountToSizeT(mNumActiveSlots),
+        KVCM2_CHECK_FATAL_WITH_INFO(mReadySlots.size() + mPendingSlots.size() == slotCountToSizeT(mNumActiveSlots),
             "SlotAllocator destroyed with some slots not recycled");
     }
 
     // Recycled and overflow slots still carry their ids; the allocator owns them, so clear them
     // here rather than letting ~Slot report each one. A slot that escaped the allocator is not in
     // the recycle lists and is still reported.
-    for (auto& slot : mRecycledSlots)
+    for (auto& slot : mReadySlots)
+    {
+        slot.resetSlot();
+    }
+    for (auto& slot : mPendingSlots)
     {
         slot.resetSlot();
     }
@@ -144,7 +147,7 @@ SlotAllocator::~SlotAllocator()
 SlotCount SlotAllocator::numFreeSlots() const noexcept
 {
     SlotCount const inactiveSlots = mTargetCapacity > mNumActiveSlots ? mTargetCapacity - mNumActiveSlots : 0;
-    return slotCountValueFromSize(mRecycledSlots.size()) + inactiveSlots;
+    return slotCountValueFromSize(mReadySlots.size() + mPendingSlots.size()) + inactiveSlots;
 }
 
 SlotCount SlotAllocator::numOccupiedSlots() const noexcept
@@ -158,12 +161,12 @@ Slot SlotAllocator::allocate()
     {
         throw OutOfPagesError("SlotAllocator: no free slots");
     }
-    // Readiness only decides between a fresh id and the front recycled slot, so scan (one
-    // cuEventQuery per call) only while a fresh id is left and no recycled slot is known ready.
-    bool const freshAvailable = mNumActiveSlots < std::min(mCapacity, mTargetCapacity);
-    if (freshAvailable && mNumReadyRecycledSlots == 0)
+    // Promote up to 1 completed pending slot before deciding between ready, fresh, or pending slots,
+    // so a slow head event never blocks ready slots released behind it (no HoL blocking) without
+    // scanning the entire queue unnecessarily.
+    if (mReadySlots.empty() && !mPendingSlots.empty())
     {
-        scrubEvents();
+        scrubEvents(SlotCount{1});
     }
     return takeFreeSlot();
 }
@@ -171,13 +174,11 @@ Slot SlotAllocator::allocate()
 Slot SlotAllocator::takeFreeSlot()
 {
     Slot slot;
-    if (mNumReadyRecycledSlots > 0)
+    if (!mReadySlots.empty())
     {
-        TLLM_CHECK_DEBUG_WITH_INFO(!mRecycledSlots.empty(), "ready recycled slots > 0 but deque is empty");
-        slot = std::move(mRecycledSlots.front());
-        mRecycledSlots.pop_front();
+        slot = std::move(mReadySlots.front());
+        mReadySlots.pop_front();
         TLLM_CHECK_DEBUG_WITH_INFO(slot.hasValidSlot(), "ready recycled slot has no valid id");
-        --mNumReadyRecycledSlots;
         TLLM_CHECK_DEBUG_WITH_INFO(slot.readyEvent.isClosed(), "ready recycled slot has non-null event");
     }
     else if (mNumActiveSlots < std::min(mCapacity, mTargetCapacity))
@@ -186,8 +187,9 @@ Slot SlotAllocator::takeFreeSlot()
     }
     else
     {
-        slot = std::move(mRecycledSlots.front());
-        mRecycledSlots.pop_front();
+        TLLM_CHECK_DEBUG_WITH_INFO(!mPendingSlots.empty(), "no free slots in mPendingSlots");
+        slot = std::move(mPendingSlots.front());
+        mPendingSlots.pop_front();
         TLLM_CHECK_DEBUG_WITH_INFO(slot.hasValidSlot(), "non-ready recycled slot has no valid id");
     }
     mOccupiedMask.set(toSizeT(*localIndex(slot.slotId())));
@@ -207,7 +209,10 @@ std::vector<Slot> SlotAllocator::allocateMultiple(SlotCount numSlots)
     std::vector<Slot> result;
     result.reserve(slotCountToSizeT(numSlots));
     // Slots released together share one event, so one readiness scan serves the whole batch.
-    scrubEvents();
+    if (slotCountValueFromSize(mReadySlots.size()) < numSlots && !mPendingSlots.empty())
+    {
+        scrubEvents(numSlots);
+    }
     for (SlotCount slotCount{0}; slotCount < numSlots; ++slotCount)
     {
         result.push_back(takeFreeSlot());
@@ -232,7 +237,14 @@ void SlotAllocator::release(Slot slot)
     mOccupiedMask.clear(toSizeT(*local));
     if (*local < mTargetCapacity)
     {
-        mRecycledSlots.push_back(std::move(slot));
+        if (slot.readyEvent.isClosed())
+        {
+            mReadySlots.push_back(std::move(slot));
+        }
+        else
+        {
+            mPendingSlots.push_back(std::move(slot));
+        }
     }
     else
     {
@@ -259,26 +271,34 @@ void SlotAllocator::prepareForShrink(SlotCount newNumSlots)
     TLLM_CHECK_DEBUG(check());
     TLLM_CHECK_DEBUG(mTargetCapacity == mCapacity);
     TLLM_CHECK_DEBUG(newNumSlots < mCapacity);
-    decltype(mRecycledSlots) newRecycled;
-    SlotCount newNumReady = 0;
-    SlotCount const oldNumReady = mNumReadyRecycledSlots;
-    SlotCount idx = 0;
-    for (auto& s : mRecycledSlots)
+    decltype(mReadySlots) newReady;
+    for (auto& s : mReadySlots)
     {
         if (*localIndex(s.slotId()) < newNumSlots)
         {
-            if (idx < oldNumReady)
-                ++newNumReady;
-            newRecycled.push_back(std::move(s));
+            newReady.push_back(std::move(s));
         }
         else
         {
             mOverflowSlots.push_back(std::move(s));
         }
-        ++idx;
     }
-    mRecycledSlots = std::move(newRecycled);
-    mNumReadyRecycledSlots = newNumReady;
+    mReadySlots = std::move(newReady);
+
+    decltype(mPendingSlots) newPending;
+    for (auto& s : mPendingSlots)
+    {
+        if (*localIndex(s.slotId()) < newNumSlots)
+        {
+            newPending.push_back(std::move(s));
+        }
+        else
+        {
+            mOverflowSlots.push_back(std::move(s));
+        }
+    }
+    mPendingSlots = std::move(newPending);
+
     mTargetCapacity = newNumSlots;
     TLLM_CHECK_DEBUG(check());
 }
@@ -332,8 +352,9 @@ std::vector<SlotId> SlotAllocator::getSlotsBlockingShrink() const
 
 void SlotAllocator::synchronize()
 {
-    while (slotCountToSizeT(mNumReadyRecycledSlots) != mRecycledSlots.size())
+    while (!mPendingSlots.empty())
     {
+        mPendingSlots.front().readyEvent.synchronize();
         scrubEvents();
     }
 }
@@ -347,6 +368,11 @@ bool SlotAllocator::check() const noexcept
         return false;
     if (!shrinkInProgress() && !mOverflowSlots.empty())
         return false;
+    for (auto const& slot : mReadySlots)
+    {
+        if (!slot.hasValidSlot() || !slot.readyEvent.isClosed())
+            return false;
+    }
     for (auto const& slot : mOverflowSlots)
     {
         if (!slot.hasValidSlot())
@@ -355,26 +381,68 @@ bool SlotAllocator::check() const noexcept
         if (!local.has_value() || *local < mTargetCapacity || *local >= mCapacity)
             return false;
     }
-    SlotCount const accountedSlots = slotCountValueFromSize(mRecycledSlots.size())
+    SlotCount const accountedSlots = slotCountValueFromSize(mReadySlots.size() + mPendingSlots.size())
         + slotCountValueFromSize(mOverflowSlots.size()) + numOccupiedSlots();
     if (accountedSlots != mNumActiveSlots)
         return false;
     return true;
 }
 
-void SlotAllocator::scrubEvents()
+void SlotAllocator::scrubEvents(SlotCount targetReady)
 {
-    for (size_t i = slotCountToSizeT(mNumReadyRecycledSlots); i < mRecycledSlots.size(); ++i)
+    if (mPendingSlots.empty() || slotCountValueFromSize(mReadySlots.size()) >= targetReady)
     {
-        if (mRecycledSlots[i].queryReady())
+        return;
+    }
+    // Scan pending slots in-place without breaking at the first unfinished event, moving completed
+    // slots into mReadySlots until `targetReady` slots are ready (preserving relative order in both
+    // queues). Remember the last not-ready event handle to skip redundant cuEventQuery calls across
+    // slots sharing one batch event. Compact tail on exit so no slot is lost even if queryReady() throws.
+    CUevent lastNotReadyHandle = nullptr;
+    size_t writeIdx = 0;
+    size_t readIdx = 0;
+    size_t const total = mPendingSlots.size();
+    auto compactTail = FuncGuard(
+        [&]()
         {
-            ++mNumReadyRecycledSlots;
+            while (readIdx < total)
+            {
+                if (writeIdx != readIdx)
+                {
+                    mPendingSlots[writeIdx] = std::move(mPendingSlots[readIdx]);
+                }
+                ++writeIdx;
+                ++readIdx;
+            }
+            mPendingSlots.resize(writeIdx);
+        });
+    for (; readIdx < total && slotCountValueFromSize(mReadySlots.size()) < targetReady; ++readIdx)
+    {
+        Slot& slot = mPendingSlots[readIdx];
+        CUevent const evHandle = slot.readyEvent.handle();
+        bool ready = false;
+        if (evHandle == nullptr || evHandle != lastNotReadyHandle)
+        {
+            ready = slot.queryReady();
+            if (!ready)
+            {
+                lastNotReadyHandle = evHandle;
+            }
+        }
+        if (ready)
+        {
+            mReadySlots.push_back(std::move(slot));
         }
         else
         {
-            break;
+            if (writeIdx != readIdx)
+            {
+                mPendingSlots[writeIdx] = std::move(slot);
+            }
+            ++writeIdx;
         }
     }
+    compactTail.run();
 }
 
 // ---------------------------------------------------------------------------

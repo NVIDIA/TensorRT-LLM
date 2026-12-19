@@ -73,6 +73,13 @@ struct HostCacheTierConfig
     //! host memory's placement strict; the tier itself does not read it.
     bool allowRemoteNumaFallback = true;
 
+    //! Keep a committed page's host copy after a restore, so its next eviction to host writes nothing
+    //! and remote readers may read the immutable host shadow without interfering with GPU compute.
+    bool keepCopyAfterRestore = false;
+
+    //! Share of this tier's slots, 0 to 1, that retained copies may hold ahead of pages whose only copy is in host.
+    float protectedCopyFraction = 1.0F;
+
     [[nodiscard]] CacheTier tier() const noexcept
     {
         return CacheTier::HOST_MEM;
@@ -84,6 +91,8 @@ struct HostCacheTierConfig
             throw std::invalid_argument("HostCacheTierConfig: quota must be > 0");
         if (maxQuota.has_value() && *maxQuota < quota)
             throw std::invalid_argument("HostCacheTierConfig: maxQuota must be >= quota");
+        if (!(protectedCopyFraction >= 0.0F && protectedCopyFraction <= 1.0F))
+            throw std::invalid_argument("HostCacheTierConfig: protectedCopyFraction must be in [0, 1]");
     }
 };
 

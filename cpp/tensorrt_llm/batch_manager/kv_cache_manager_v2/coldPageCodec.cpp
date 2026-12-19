@@ -78,6 +78,24 @@ public:
         return group == nullptr ? 0 : group->coldPageBytes;
     }
 
+    [[nodiscard]] std::optional<ColdPageLayout> queryColdPageLayout(LayerGroupId layerGroupId) const noexcept override
+    {
+        GroupConfig const* const group = findGroup(layerGroupId);
+        if (group == nullptr)
+        {
+            return std::nullopt;
+        }
+        ColdPageLayout layout{};
+        layout.coldPageBytes = group->coldPageBytes;
+        layout.subPoolOffsets.reserve(group->copyPlans.stdSize());
+        for (PoolIndex poolIdx{0}; poolIdx < group->copyPlans.size(); ++poolIdx)
+        {
+            PoolCopyPlan const& plan = group->copyPlans.at(poolIdx);
+            layout.subPoolOffsets.push_back(ColdSubPoolOffset{poolIdx, plan.coldPageOffset, plan.hotPageBytes});
+        }
+        return layout;
+    }
+
     [[nodiscard]] LayerGroupId getBatchingLayerGroupId(LayerGroupId layerGroupId) const noexcept override
     {
         GroupConfig const* const group = findGroup(layerGroupId);
@@ -87,6 +105,18 @@ public:
     [[nodiscard]] PageIndexLocation queryPageIndexLocation(LayerGroupId layerGroupId) const noexcept override
     {
         return findGroup(layerGroupId) == nullptr ? PageIndexLocation::kBadLocation : mCopier.pageIndexLocation();
+    }
+
+    [[nodiscard]] PageIndexLocation queryEncodePageIndexLocation(LayerGroupId layerGroupId) const noexcept override
+    {
+        return findGroup(layerGroupId) == nullptr ? PageIndexLocation::kBadLocation
+                                                  : mCopier.pageIndexLocation(CopyDirection::kD2H);
+    }
+
+    [[nodiscard]] PageIndexLocation queryDecodePageIndexLocation(LayerGroupId layerGroupId) const noexcept override
+    {
+        return findGroup(layerGroupId) == nullptr ? PageIndexLocation::kBadLocation
+                                                  : mCopier.pageIndexLocation(CopyDirection::kH2D);
     }
 
     bool encode(LayerGroupId layerGroupId, void* dstBasePtr, PageIndexPair const* pageIndices, size_t numBasePages,
@@ -219,7 +249,8 @@ private:
         // validates: an O(numBasePages) host scan does not belong on the eviction critical path,
         // and it is impossible anyway once the array lives in device memory. This is a debug-only
         // sanity check on the host-array path, where the scan happens to be cheap and possible.
-        if (mCopier.pageIndexLocation() == PageIndexLocation::kHost)
+        constexpr CopyDirection kDir = isEncode ? CopyDirection::kD2H : CopyDirection::kH2D;
+        if (mCopier.pageIndexLocation(kDir) == PageIndexLocation::kHost)
         {
             TLLM_CHECK_DEBUG(std::all_of(pageIndices, pageIndices + numBasePages,
                 [](PageIndexPair const& pair) { return pair.dst >= 0 && pair.src >= 0; }));

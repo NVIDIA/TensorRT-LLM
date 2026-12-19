@@ -212,7 +212,8 @@ UncommittedPage::~UncommittedPage()
     //  - the slot at this position is null, CommittedPage, or this page itself (self-destruction).
     // The "p == this" condition is C++-specific: std::variant destroys the old value before
     // switching to monostate, so during destruction the slot still references this page.
-    if (TLLM_UNLIKELY(gDebug))
+    // A page that outlived its place in its cache under a page lease has no slot left to check.
+    if (TLLM_UNLIKELY(gDebug) && kvCache != nullptr)
     {
         bool const isSsm = manager->lifeCycles().isSsm(lifeCycle);
         if (!isSsm)
@@ -368,7 +369,8 @@ UniqPageLock::~UniqPageLock()
     KVCM2_POISON_ON_EXCEPT(
         [this]
         {
-            Page& p = *page();
+            SharedPtr<Page> const keepAlive = page();
+            Page& p = *keepAlive;
             TLLM_CHECK_DEBUG(p.cacheLevel == kHotLevel && !p.scheduledForEviction());
             // Set readyEvent to the merged finish events of all readers. For committed (read-only)
             // pages, this means the next reader will wait for prior reads to complete, which is
