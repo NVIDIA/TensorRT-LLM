@@ -1301,16 +1301,18 @@ def merge_attention_forward_args(
         forward_args: Optional[AttentionForwardArgs],
         kwargs: Dict[str, Any]) -> AttentionForwardArgs:
     """Merge legacy attention kwargs into explicit forward arguments."""
+    if not kwargs:
+        if forward_args is not None:
+            return forward_args
+        return AttentionForwardArgs()
     unknown_kwargs = sorted(set(kwargs) - _ATTENTION_FORWARD_ARGS_FIELDS)
     if unknown_kwargs:
         raise ValueError(
             f"Unknown attention forward arguments: {unknown_kwargs}")
     if forward_args is not None:
-        if kwargs:
-            raise ValueError(
-                "Pass attention forward options either through forward_args "
-                f"or as legacy kwargs, not both: {sorted(kwargs)}")
-        return forward_args
+        raise ValueError(
+            "Pass attention forward options either through forward_args "
+            f"or as legacy kwargs, not both: {sorted(kwargs)}")
     return AttentionForwardArgs(**kwargs)
 
 

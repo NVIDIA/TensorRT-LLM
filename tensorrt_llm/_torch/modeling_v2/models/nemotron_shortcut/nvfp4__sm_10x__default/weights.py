@@ -392,6 +392,24 @@ def _read_host_expert_plane(
     )
 
 
+def _all_logical_input_scales_uniform(
+    part: Projection, num_experts: int, weights: Mapping[str, Any]
+) -> bool:
+    """Check whether every logical expert shares one input scale."""
+    if num_experts == 0:
+        return True
+    first = _read_scalar(weights, part.module(0) + ".input_scale", torch.device("cpu")).reciprocal()
+    if not bool((first == first).item()):
+        return False
+    for expert in range(1, num_experts):
+        inv = _read_scalar(
+            weights, part.module(expert) + ".input_scale", torch.device("cpu")
+        ).reciprocal()
+        if not bool((inv == first).item()):
+            return False
+    return True
+
+
 def _share_experts(core: Any, weights: Mapping[str, Any]) -> None:
     """Share this rank's host copies of routed experts in slot layout for online EPLB."""
     for prefix, eplb in core.expert_placements.items():
@@ -409,6 +427,13 @@ def _share_experts(core: Any, weights: Mapping[str, Any]) -> None:
             ),
         )
         core.eplb_host_copies.add(prefix)
+        for plane in ("up", "down"):
+            name = f"{prefix}experts_{plane}"
+            part = core.projections[name][0]
+            if part.algorithm == "NVFP4":
+                core.uniform_expert_scales[name] = _all_logical_input_scales_uniform(
+                    part, core.num_experts, weights
+                )
 
 
 def _kv_scale_keys(

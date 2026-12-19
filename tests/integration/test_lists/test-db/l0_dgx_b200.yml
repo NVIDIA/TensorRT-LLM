@@ -33,8 +33,6 @@ l0_dgx_b200:
   # TP2 DSpark MLA drafter (split context projection, fused all-reduce + norm)
   # vs the single-GPU drafter.
   - unittest/_torch/multi_gpu/test_dspark_drafter_tp_fusion.py
-  - disaggregated/test_disaggregated_beam_search.py::test_disaggregated_beam_search_v2[beam2-reuse]
-  - disaggregated/test_disaggregated_beam_search.py::test_disaggregated_beam_search_v2[beam4-no-reuse]
   # ------------- KV Cache V2 Scheduler IT (multi-GPU) ---------------
   - kv_cache/test_kv_cache_v2_scheduler.py::TestKVCacheV2DSv3Lite::test_mtp_draft_tokens
   - kv_cache/test_kv_cache_v2_scheduler.py::TestKVCacheV2DSv3Lite::test_mtp_chunked_draft_tokens
@@ -151,7 +149,7 @@ l0_dgx_b200:
   # GPT-OSS MXFP4/FP8 reference checks for DEP/DeepEP and TTP (aligned and padded shards).
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "trtllm.trtllm_gen.fused_moe. and W4A8_MXFP4_FP8 and 1.702 and bfloat16 and Renormalize and ((DEP and DEEPEP and not DEEPEPLOWLATENCY and e60_k4_h2048_i1408) or (TTP and NVLINK_ONE_SIDED and (e8_k1_h512_i512 or e60_k4_h2048_i1408)))"
   # MegaMoE CuteDSL on four ranks drops padding rows under every combine format.
-  - unittest/_torch/moe/test_megamoe_live_rows_gpu.py::test_megamoe_cutedsl_drops_padding_rows
+  - unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py::test_megamoe_cutedsl_drops_padding_rows
 - condition:
     ranges:
       system_gpu_count:
@@ -347,3 +345,21 @@ l0_dgx_b200:
   # MiniMax-H3 peer-write Ulysses on eight ranks, where a rank owns 7 heads: the QKV GEMM that
   # stores into the head owners, the store kernels and the copy-engine return.
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_ulysses_peer_write_multi_gpu.py -k "8gpu"
+
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 2
+        lte: 2
+    wildcards:
+      gpu:
+      - '*b200*'
+      linux_distribution_name: ubuntu*
+      cpu: x86_64
+    terms:
+      stage: pre_merge
+      backend: pytorch
+      orchestrator: mpi
+  tests:
+  - unittest/_torch/visual_gen/multi_gpu/test_gemm_allreduce_torchdist.py::test_torchdist_fp4_gemm_allreduce -m "gpu2"
+  - unittest/_torch/multi_gpu/test_linear.py::test_fp4_row_linear_allreduce[tp_size:2-dtype:torch.bfloat16-hidden:256-output:64-seqlen:256]

@@ -9,7 +9,7 @@ import torch
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import AdvancedFeature, MoeLoadBalancer
-from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, _check_encoder_features
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import routing as routing_module
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
@@ -25,6 +25,7 @@ from tensorrt_llm.llmapi.llm_args import (
     LoraConfig,
     MoeLoadBalancerConfig,
     MTPDecodingConfig,
+    MultimodalConfig,
     PrefillCudaGraphBackend,
     TorchCompileConfig,
     TorchLlmArgs,
@@ -97,7 +98,11 @@ def _route(
     text_settings.update(settings or {})
     text = NemotronShortcutTextConfig(**text_settings)
     if spec is not None:
-        update_spec_config_from_model_config(spec, text)
+        from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
+            ShortcutForCausalLM,
+        )
+
+        update_spec_config_from_model_config(spec, text, ShortcutForCausalLM)
     model = ModelConfig(
         pretrained_config=text,
         spec_config=spec,
@@ -720,7 +725,35 @@ def test_allreduce_strategy_and_disabled_mm_encoder() -> None:
         settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
         disable_mm_encoder=True,
     )
-    assert vlm_cls.__name__.endswith("ForConditionalGeneration")
+    assert vlm_cls.__name__.endswith("ForConditionalGenerationV2")
+
+
+def test_routed_v2_target_declares_multimodal_feature_gates() -> None:
+    target = _route(
+        QuantAlgo.MIXED_PRECISION,
+        4,
+        2,
+        settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
+        disable_mm_encoder=True,
+    )
+    cases = [
+        (
+            MultimodalConfig(encoder_data_parallel_size=2),
+            "does not support encoder_data_parallel_size",
+        ),
+        (MultimodalConfig(vision_gpu_normalize=True), "vision_gpu_normalize"),
+        (
+            MultimodalConfig(encoder_attention_backend={"vision": "TRTLLM"}),
+            "attention backend cannot be changed",
+        ),
+    ]
+    for multimodal_config, match in cases:
+        config = ModelConfig(
+            pretrained_config=NemotronShortcutTextConfig(dtype=torch.bfloat16),
+            multimodal_config=multimodal_config,
+        )
+        with pytest.raises(NoTarget, match=match):
+            _check_encoder_features(config, target)
 
 
 @pytest.mark.parametrize(
@@ -845,3 +878,43 @@ def test_served_archs_sets_agree() -> None:
     assert set(archs.BF16_FOUR_RANK_SMS) <= set(archs.SERVED_SMS)
     assert archs.served(archs.SM_107) and not archs.served((9, 0))
     assert archs.served_names() == "SM100, SM103 or SM107"
+
+
+def test_shortcut_text_config_defaults_architectures() -> None:
+    assert NemotronShortcutTextConfig().architectures == [
+        NemotronShortcutTextConfig.causal_lm_architecture
+    ]
+    assert NemotronShortcutTextConfig(architectures=[]).architectures == []
+
+
+@pytest.mark.parametrize(
+    ("num_layers", "repeated", "expected_declared", "expected_spec_layers", "expect_eagle"),
+    [
+        (2, True, 1, 1, True),
+        (2, False, None, 2, False),
+        (0, True, None, None, False),
+    ],
+    ids=["repeated_shared_layer", "unshared_layers", "zero_layers"],
+)
+def test_num_mtp_layers_declaration(
+    num_layers: int,
+    repeated: bool,
+    expected_declared: int | None,
+    expected_spec_layers: int | None,
+    expect_eagle: bool,
+) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutForCausalLM
+    from tensorrt_llm._torch.models.modeling_utils import resolve_num_mtp_layers
+
+    text = NemotronShortcutTextConfig(
+        num_nextn_predict_layers=num_layers,
+        mtp_use_repeated_layer=repeated,
+    )
+    assert resolve_num_mtp_layers(text, model_cls=ShortcutForCausalLM) == expected_declared
+
+    if num_layers > 0:
+        spec = MTPDecodingConfig(max_draft_len=num_layers)
+        update_spec_config_from_model_config(spec, text, target_model_cls=ShortcutForCausalLM)
+        assert spec.num_nextn_predict_layers == expected_spec_layers
+        assert spec.spec_dec_mode.is_mtp_eagle_one_model() is expect_eagle
+        assert spec.max_draft_len == num_layers

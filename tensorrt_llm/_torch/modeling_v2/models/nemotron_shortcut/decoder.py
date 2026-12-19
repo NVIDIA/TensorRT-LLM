@@ -16,6 +16,7 @@ from torch import nn
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends import AttentionMetadata
 
+from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.distributed.allreduce_helper import force_all_reduce_deterministic
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer, PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
@@ -330,6 +331,23 @@ def _verify_single_node_tp8_mpi(world_size: int) -> bool:
     return True
 
 
+class _TokenEmbeddings(nn.Module):
+    """Use the decoder's vocabulary table, including after meta materialization."""
+
+    def __init__(self, weights: nn.ParameterDict) -> None:
+        super().__init__()
+        # Storing the ParameterDict here would register it as a second child module.
+        self._get_weight = partial(weights.__getitem__, "embed")
+        self.num_embeddings, self.embedding_dim = weights["embed"].shape
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self._get_weight()
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return nn.functional.embedding(input_ids.long(), self.weight)
+
+
 class ShortcutDecoder(DecoderModel):
     # Breakable mixed/prefill CUDA graph support (active when the engine configures
     # prefill_cuda_graph_backend='breakable'; set TLLM_SHORTCUT_BREAKABLE_PREFILL=0 to opt out).
@@ -481,6 +499,7 @@ class ShortcutDecoder(DecoderModel):
         self.latent = cfg.moe_latent_size
         self.expert_inter = cfg.moe_intermediate_size // moe_tp
         self.local_experts = self.num_experts // ep
+        self.moe_ep_size = ep
         self.moe_ep_rank = mapping.moe_ep_rank
         self.eplb = EplbLayers()
         self.eplb_host_copies: set[str] = set()
@@ -588,6 +607,7 @@ class ShortcutDecoder(DecoderModel):
                 self.adapters[str(i)] = group
 
         self.w = w
+        self.embed_tokens = _TokenEmbeddings(self.w)
         self._layers = None
         self._kv_layer: dict[int, int] = {}
         self.prefill_target = PrefillTarget(self)
@@ -2235,8 +2255,25 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
     def requires_kv_cache_manager_v2(cls, pretrained_config: Any = None) -> bool:
         return True
 
+    @staticmethod
+    def get_num_mtp_layers(pretrained_config: Any) -> int | None:
+        """Return 1 when prediction depths reuse one physical MTP layer."""
+        num_layers = getattr(pretrained_config, "num_nextn_predict_layers", None)
+        if num_layers is None:
+            num_layers = getattr(pretrained_config, "mtp_num_hidden_layers", None)
+        if (
+            num_layers is not None
+            and num_layers > 0
+            and getattr(pretrained_config, "mtp_use_repeated_layer", False)
+        ):
+            return 1
+        return None
+
     def __init__(self, model_config: Any) -> None:
         cfg = model_config.pretrained_config
+        if not isinstance(cfg, NemotronShortcutTextConfig) and hasattr(cfg, "text_config"):
+            cfg = cfg.text_config
+            model_config.pretrained_config = cfg
         super().__init__(
             self.decoder_cls(model_config),
             config=model_config,
@@ -2406,6 +2443,7 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
         return_context_logits: bool = False,
         spec_metadata: Any = None,
         lora_params: Any = None,
+        raw_input_ids: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> Any:
         in_bcg = is_in_breakable_cuda_graph()
@@ -2438,6 +2476,8 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                     hidden = hidden[:live]
                     if input_ids is not None:
                         input_ids = input_ids[:live]
+                    if raw_input_ids is not None:
+                        raw_input_ids = raw_input_ids[:live]
                     if position_ids is not None:
                         position_ids = position_ids[..., :live]
                 gather_hidden = hidden[spec_metadata.gather_ids]
@@ -2470,7 +2510,7 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                     logits = self.logits_processor(gather_hidden, self.lm_head, attn_metadata, True)
                 try:
                     return self.spec_worker(
-                        input_ids=input_ids,
+                        input_ids=input_ids if input_ids is not None else raw_input_ids,
                         position_ids=position_ids,
                         hidden_states=hidden,
                         logits=logits,

@@ -358,7 +358,7 @@ class Nvfp4Projection:
 
 
 def fused_nvfp4_experts(
-    x: torch.Tensor,
+    x: torch.Tensor | None,
     expert_ids: torch.Tensor,
     scores: torch.Tensor,
     up: Nvfp4Projection,
@@ -420,7 +420,7 @@ def fused_nvfp4_experts(
             clamp,
             batch_invariant,
         )
-    if use_small_m:
+    if use_small_m and x is not None:
         return small_m_nvfp4_moe(
             x,
             expert_ids,
@@ -454,4 +454,5 @@ def fused_nvfp4_experts(
         ep_rank,
         clamp,
         batch_invariant,
+        x_fp4=x_fp4,
     )

@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import threading
+import weakref
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -787,6 +788,23 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
             )
         ),
     )
+    shared_expert_module = "tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert"
+    monkeypatch.setitem(
+        sys.modules,
+        shared_expert_module,
+        SimpleNamespace(release_shared_activation_buffers=lambda: events.append(("shared_act",))),
+    )
+    live_executors = [False]
+    csa2_module_name = "tensorrt_llm._torch.attention.backends.sparse.csa2.module"
+    monkeypatch.setitem(
+        sys.modules,
+        csa2_module_name,
+        SimpleNamespace(
+            release_o_a_input_workspaces=lambda device_index=None,
+            *,
+            stream_handle=None: events.append(("o_a", device_index, stream_handle))
+        ),
+    )
     executor_cls = _extract_class(
         _TORCH_ROOT / "pyexecutor/py_executor.py",
         "PyExecutor",
@@ -795,6 +813,7 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
             "__name__": "tensorrt_llm._torch.pyexecutor.py_executor",
             "__package__": "tensorrt_llm._torch.pyexecutor",
             "sys": sys,
+            "has_live_py_executors": lambda: live_executors[0],
         },
     )
 
@@ -827,8 +846,16 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
         ("finish", "first"),
         ("finish", "second"),
         ("cache", 3, 99),
+        ("o_a", 3, None),
+        ("shared_act",),
     ]
     assert executor._terminal_model_engines == ()
+
+    # When another open executor exists in the process, shared activation buffers stay live.
+    events.clear()
+    live_executors[0] = True
+    executor.release_rank_local_caches()
+    assert events == [("cache", 3, 99), ("o_a", 3, None)]
 
 
 def test_executor_terminal_cleanup_propagates_prepare_failure_to_all_managers(monkeypatch):
@@ -931,6 +958,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
         },
         {
             "AsyncWorkerMixin": AsyncWorkerMixin,
+            "_LIVE_EXECUTORS": weakref.WeakSet(),
             "torch": SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
             "monitor_providers": SimpleNamespace(
                 unregister_providers_of=lambda manager: events.append("monitor_unregister")
@@ -2052,7 +2080,7 @@ def test_megamoe_tuning_config_is_built_once_per_runner():
     runner_cls = _extract_class(
         _TORCH_ROOT / "moe/custom_ops/cute_dsl_megamoe_custom_op.py",
         "Sm100MegaMoENvfp4Runner",
-        {"get_tuning_config", "_autotuner_inputs_pre_hook"},
+        {"get_tuning_config", "_autotuner_inputs_pre_hook", "_prepare_return_profile"},
         {
             "TuningConfig": tuning_config,
             "DynamicTensorSpec": lambda *args: args,
@@ -2066,6 +2094,7 @@ def test_megamoe_tuning_config_is_built_once_per_runner():
     first, scalar, graph = runner_cls(), runner_cls(), runner_cls()
     first.max_tokens_per_rank = 8192
     first.helper_expert_count = 0
+    first.schedule_candidates = scalar.schedule_candidates = graph.schedule_candidates = None
     scalar.max_tokens_per_rank = 1024
     scalar.helper_expert_count = 3
     graph.max_tokens_per_rank = 8192
@@ -2081,7 +2110,14 @@ def test_megamoe_tuning_config_is_built_once_per_runner():
         assert halo_config.inputs_pre_hook.__self__ is runner
         assert halo_config.dynamic_tensor_specs == ((0, 0),)
         assert halo_config.tune_max_num_tokens == runner.max_tokens_per_rank
-    assert len(configs) == 3
+    combine = runner_cls()
+    combine.schedule_candidates = object()
+    bounded = combine.get_tuning_config()
+    assert not getattr(bounded, "dynamic_tensor_specs", ())
+    assert bounded.inputs_pre_hook == combine._prepare_return_profile
+    assert bounded.collective_graph and bounded.use_cuda_graph and not bounded.use_cold_l2_cache
+    assert not config.use_cuda_graph
+    assert len(configs) == 4
 
 
 def test_megamoe_runner_identity_is_built_once():
@@ -2122,6 +2158,8 @@ def _autotune_helpers(torch):
         "_megamoe_weight_evict_first",
         "_sm107_dsv4_pro_problem_key",
         "_sm107_default_combine_dedup",
+        "_sm103_flash",
+        "_sm103_schedules",
         "_with_combine_dedup",
         "_sm107_tactic_bucket",
         "_sm107_glm52_problem_key",
@@ -2953,6 +2991,8 @@ def test_mpi_worker_terminal_cleanup_failure_is_retryable(monkeypatch):
             "mpi_comm": lambda: SimpleNamespace(allgather=lambda value: [value]),
             "sys": sys,
             "_MEGA_MOE_DEEPGEMM_MODULE": "missing_test_megamoe_module",
+            "_MEGA_MOE_CUTEDSL_MODULE": "missing_test_cutedsl_module",
+            "_PY_EXECUTOR_MODULE": "missing_test_py_executor_module",
             "gc": SimpleNamespace(collect=lambda: events.append("gc")),
         },
     )

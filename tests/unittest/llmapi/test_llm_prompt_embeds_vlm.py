@@ -136,7 +136,7 @@ def test_prompt_embeds_with_image_in_one_request(llm: LLM, model_dir: str, chunk
         ) as chunked_llm:
             _check_image_swap(chunked_llm, model_dir, reuse=True)
         return
-    _check_image_swap(llm, model_dir, reuse=False)
+    _check_image_swap(llm, model_dir, reuse=False, preprocess=True)
     table = _text_embedding_table(model_dir)
     image = _image_request(llm, model_dir)
     ids = llm.tokenizer.encode(image["prompt"], add_special_tokens=False)
@@ -155,7 +155,7 @@ def test_qwen2_5_vl_image_swap() -> None:
         _check_image_swap(llm, model_dir, reuse=False)
 
 
-def _check_image_swap(llm: LLM, model_dir: str, reuse: bool) -> None:
+def _check_image_swap(llm: LLM, model_dir: str, reuse: bool, preprocess: bool = False) -> None:
     table = _text_embedding_table(model_dir)
     image = _image_request(llm, model_dir)
     ids = llm.tokenizer.encode(image["prompt"], add_special_tokens=False)
@@ -178,6 +178,11 @@ def _check_image_swap(llm: LLM, model_dir: str, reuse: bool) -> None:
     out = llm.generate([request], _greedy(), cache_salt=salt)[0]
     assert [list(out.outputs[0].token_ids)] == expected
     assert out.cached_tokens == 0
+    if preprocess:
+        # preprocess() places the rows past the expanded image the same way.
+        prepared = llm.preprocess(request)
+        out = llm.generate_async(prepared, _greedy(), cache_salt=uuid.uuid4().hex).result()
+        assert [list(out.outputs[0].token_ids)] == expected
     if reuse:
         # The repeat reuses as far as a plain repeat does, past the image and both rows.
         out = llm.generate([request], _greedy(), cache_salt=salt)[0]

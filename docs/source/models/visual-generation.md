@@ -76,7 +76,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 | **FastWan 2.2** | Yes | Yes | No | No | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No |
 | **LTX-2** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes |
 | **LTX-2.3** | Yes | Yes | No | No | No | No | No | Yes | Yes | Yes | Yes | Yes | No | No | No | No | No |
-| **MiniMax-H3**† | Yes | Yes | No | No | No | Yes | No | Yes | Yes | No | Yes | Yes | No | No | Yes | Yes | No |
+| **MiniMax-H3**† | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | No | Yes | Yes | No | No | Yes | Yes | No |
 | **FastH3**‡ | Yes | Yes | No | No | No | No | No | No | No | No | Yes | Yes | No | No | No | No | No |
 | **Qwen-Image** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | No | No | No |
 | **Qwen-Image-Layered** | Yes | No | No | Yes | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No |
@@ -134,6 +134,36 @@ When served via `trtllm-serve`, the following OpenAI-compatible endpoints are av
 The asynchronous `/v1/videos` job advances through `GET /v1/videos/{id}`: `queued` → `generating` (model inference) → `postprocessing` (encode the media and/or write the output file) → `completed`. The `generating` → `postprocessing` transition marks the end of inference; the video is downloadable via `/content` once `completed`.
 
 `response_format="path"` returns the generated file's server-side path (under `TRTLLM_MEDIA_STORAGE_PATH`) for co-located clients, enabled by default. Set `TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1` to reject such requests with HTTP 400; a VisualGen server refuses to start if the variable holds any value other than `0`, `1` or empty. The former name `TRTLLM_DISALLOW_LOCAL_MEDIA_PATH` is no longer read: a VisualGen server started with it set to a value other than `0` or empty refuses to start and names the new variable. A reference sent with `format="path"` is the other direction, the server reading a file: it is read only when the server is started with `TRTLLM_MEDIA_ALLOWED_INPUT_DIR=<directory>` and the file is a regular file inside that directory, the same policy `/v1/chat/completions` applies to local media URLs. See the [serve examples](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve) for the full `response_format` reference.
+
+MP4 output needs an `ffmpeg` with the libx264 encoder on the server's `PATH`; check that your runtime has one. The server encodes MP4s with the libx264 preset from `TRTLLM_VIDEO_ENCODING_X264_PRESET` (default `medium`) and constant rate factor 23. A video request can set either for its own MP4 with `x264_preset` and `x264_crf` (0 to 51). The server rejects a request that sets them for an output that is not an MP4 with HTTP 400. An AVI that ffmpeg encodes uses the preset from `TRTLLM_VIDEO_ENCODING_X264_PRESET` and CRF 23. Without ffmpeg, the server writes AVI as Motion JPEG. `VisualGenOutput.save` refuses an invalid `x264_preset` or `x264_crf` on a save that encodes a video (MP4 or AVI), and applies valid values only to the MP4 files that it writes. Image and tensor saves ignore them. An invalid `TRTLLM_VIDEO_ENCODING_X264_PRESET` stops `trtllm-serve` before the model loads. Slower presets can increase the encode time. Lower CRF values can increase the file size. On a server that clients can reach directly, limit these fields at your gateway.
+
+### VisualGen work records
+
+The server writes each work record at INFO level as a tag followed by a JSON object on one line.
+Each object includes the integer `schema_version`. Version 1 uses the fields below. Readers should ignore additional fields.
+The records omit prompts and model paths.
+The server writes non-finite numbers as the JSON strings `"Infinity"`, `"-Infinity"` and `"NaN"` to distinguish them from `null`.
+
+| Tag | When the server writes the record | Fields |
+| --- | --- | --- |
+| `visual_gen_args` | Once at startup, after the server resolves its settings and removes free-form text from the record | Every `VisualGenArgs` field except `model`, `revision` and `runtime_lora_config`, plus `runtime_lora_enabled` |
+| `visual_gen_engine` | On rank 0 when the pipeline is ready | `pipeline`, `world_size`, `ulysses_size`, `tp_size`, `cfg_size`, `dit_dtypes`, `attention_backend`, `quant_algo`, `quant_algos`, `quant_attention`, `sparse_attention`, `step_cache`, `lora`, `cpu_offload`, `torch_compile`, `cuda_graphs` |
+| `visual_gen_request` | After the server submits a `/v1/videos` or `/v1/videos/sync` request to the engine | `job_id`, `request_id` |
+| `visual_gen_denoise` | On rank 0 after a pipeline call, including failures, once per request in the batch. `StreamingVisualGen` requests write none | `request_id`, `seed`, `width`, `height`, `num_frames`, `fps`, `from_output`, `num_inference_steps`, `completed`, `total`, `loops` |
+
+Use `request_id` to match a job to its denoise record. A `request_id` is unique only within one VisualGen engine lifetime, so join records within one server's log, between two `visual_gen_args` startup records. This example links job `video_abc` to request 7.
+
+```text
+visual_gen_request: {"job_id": "video_abc", "request_id": 7, "schema_version": 1}
+```
+
+The attention fields of `visual_gen_engine` give the pipeline's attention settings. Some layers, such as cross-attention layers, can run on another backend or without sparse attention.
+When `from_output` is true, the dimensions, frame count and frame rate describe the output.
+If the output carries no frame rate, `fps` is the requested value, which the server also uses to save the video.
+Otherwise, the record uses the request values after the server applies defaults.
+`num_inference_steps` is the requested step count. `completed` and `total` count completed and scheduled steps across all denoise loops.
+`total` is `null` if a loop with an unknown step count stops early.
+If the server cannot write a `visual_gen_engine` or `visual_gen_denoise` record, it logs a warning and continues the load or the request.
 
 ### Reference Inputs
 
@@ -479,7 +509,9 @@ cache_config:
 | `max_warmup_steps` | int | `12` | Leading denoising steps that always run the full stack; the first step always does. Skipping early, high-noise steps can change the scene's composition. |
 | `max_continuous_cached_steps` | int | `2` | Maximum number of consecutive cached steps before a full step is forced; `-1` removes the limit and `0` disables caching. |
 
-SeaCache is currently available for Cosmos3 base checkpoints on a single GPU. Loading fails with an error when it is combined with multi-GPU parallelism, CUDA graphs, CPU offloading, a checkpoint's per-step precision policy, or a distilled few-step checkpoint. Text-to-image (single-frame) requests and requests with audio, action or transfer controls run uncached. The cached steps are logged after each denoising loop.
+For Cosmos3, SeaCache supports base checkpoints on a single GPU. Loading fails with an error when it is combined with multi-GPU parallelism, CUDA graphs, CPU offloading, a checkpoint's per-step precision policy, or a distilled few-step checkpoint. Text-to-image (single-frame) requests and requests with audio, action or transfer controls run uncached.
+
+MiniMax-H3 supports SeaCache for text-to-video with audio on one GPU. It requires resident weights and fixed Linear precision. VC-Attention V grouping (`repair_budget: 0`) is incompatible with caching. Requests with keyframes, references, or sparse attention bypass the cache. The shared defaults can skip too many steps for MiniMax-H3 and affect both video and audio quality. A lower threshold and a limit of one consecutive cached step reduce this risk.
 
 ### Sparse Attention
 
@@ -563,11 +595,10 @@ request queues and must not access model tensors directly during transitions.
 Warmup and inference allocations are outside the captured pool; live outputs and
 the CUDA context remain on the GPU, so sleep does not reduce GPU usage to zero.
 
-Sleep/wake requires `world_size=1`. H3 already rejects CUDA graphs, CPU stage
-offload, and cache acceleration; sleep additionally rejects runtime LoRA because
-that combination has not been validated. Other pipelines retain their ordinary
-loading behavior and reject explicit sleep requests unless they implement the
-internal loading hook and generation coordination.
+Sleep/wake requires `world_size=1`. H3 sleep cannot be combined with CUDA graphs,
+CPU stage offloading, cache acceleration, or runtime LoRA. Other pipelines retain
+their ordinary loading behavior and reject explicit sleep requests unless they
+implement the internal loading hook and generation coordination.
 
 Validation covers lifecycle and allocator regressions, unchanged default loading
 for tiny Wan/FLUX checkpoints, and checkpoint-backed H3 restoration of video,
@@ -595,7 +626,7 @@ Key components:
 | `BasePipeline` | `visual_gen/pipeline.py` | Base class: denoising loop, CFG handling, step caching (TeaCache / Cache-DiT / SeaCache), CUDA graph |
 | `AutoPipeline` | `visual_gen/pipeline_registry.py` | Factory: auto-detects model type, selects pipeline class |
 | `PipelineLoader` | `visual_gen/pipeline_loader.py` | Resolves checkpoint, loads config/weights, creates pipeline |
-| `TeaCacheAccelerator` / `CacheDiTAccelerator` / `SeaCacheAccelerator` | `visual_gen/cache/` | Runtime caching backends (TeaCache, Cache-DiT, SeaCache) wrapping the transformer forward or its block stack |
+| Step cache controllers and accelerators | `visual_gen/cache/` | Runtime caching for TeaCache, Cache-DiT, and SeaCache |
 | `WeightLoader` | `visual_gen/checkpoints/` | Loads transformer weights from safetensors/bin |
 
 VisualGen is a parallel inference subsystem within TensorRT-LLM. It shares low-level primitives (`Mapping`, `QuantConfig`, `Linear`, `RMSNorm`, `ZeroMqQueue`, `TrtllmAttention`) but has its own executor, scheduler (diffusers-based), request types, and pipeline architecture separate from the LLM autoregressive decode path.
