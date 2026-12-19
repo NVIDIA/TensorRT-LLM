@@ -376,17 +376,28 @@ def _history_scatter_kernel(
     tokens = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = tokens < num_tokens
     ids = tl.load(ids_ptr + tokens, live, 0).to(tl.int64)
-    ids = tl.minimum(tl.maximum(ids, 0), lookup_size - 1)
-    compressed = tl.load(lookup_ptr + ids, live, 0)
+    if lookup_ptr is None:
+        compressed = ids
+    else:
+        ids = tl.minimum(tl.maximum(ids, 0), lookup_size - 1)
+        compressed = tl.load(lookup_ptr + ids, live, 0)
     if HAS_MASK:
         keep = tl.load(mask_ptr + tokens, live, 0) != 0
         compressed = tl.where(keep, compressed, DEAD)
     rows = tl.load(rows_ptr + tokens, live, 0).to(tl.int64)
     positions = tl.load(positions_ptr + tokens, live, 0).to(tl.int64)
-    # Negative positions index from the end, as the Torch scatter does.
-    positions = tl.where(positions < 0, positions + history_columns, positions)
-    live = live & (positions >= 0) & (positions < history_columns)
-    tl.store(history_ptr + rows * history_stride + positions, compressed.to(tl.int32), live)
+    if history_ptr.dtype.element_ty == tl.int64:
+        cell = (positions << 32) | (compressed.to(tl.int64) & 0xFFFFFFFF)
+        tl.store(
+            history_ptr + rows * history_stride + (positions & (history_columns - 1)),
+            cell,
+            live & (positions >= 0),
+        )
+    else:
+        # Negative positions index from the end, as the Torch scatter does.
+        positions = tl.where(positions < 0, positions + history_columns, positions)
+        live = live & (positions >= 0) & (positions < history_columns)
+        tl.store(history_ptr + rows * history_stride + positions, compressed.to(tl.int32), live)
 
 
 def engram_history_scatter(
@@ -394,23 +405,25 @@ def engram_history_scatter(
     position_ids: torch.Tensor,
     rows: torch.Tensor,
     token_mask: torch.Tensor | None,
-    lookup_table: torch.Tensor,
+    lookup_table: torch.Tensor | None,
     history: torch.Tensor,
     dead: int,
 ) -> None:
-    """``history[rows, position_ids] = where(token_mask, lookup_table[clamp(input_ids)], dead)``
-    in one launch, as Torch's scatter: int32 truncation, indexing, unspecified collision winner."""
+    """Scatter IDs into history. Omit the lookup table for already compressed IDs."""
     num_tokens = input_ids.numel()
     if num_tokens == 0:
         return
     vectors = [input_ids, position_ids, rows] + ([token_mask] if token_mask is not None else [])
     if (
-        history.dtype != torch.int32
+        history.dtype not in (torch.int32, torch.int64)
+        or (history.dtype == torch.int64 and history.shape[1].bit_count() != 1)
         or history.stride(1) != 1
-        or not lookup_table.is_contiguous()
+        or (lookup_table is not None and not lookup_table.is_contiguous())
         or any(v.numel() != num_tokens or not v.is_contiguous() for v in vectors)
     ):
-        raise ValueError("Engram history scatter takes contiguous token vectors and int32 history")
+        raise ValueError(
+            "Engram history scatter requires contiguous vectors and dense int32 or power-of-two int64 rows"
+        )
     block = 128
     _history_scatter_kernel[(triton.cdiv(num_tokens, block),)](
         input_ids,
@@ -422,7 +435,7 @@ def engram_history_scatter(
         history.stride(0),
         history.shape[1],
         num_tokens,
-        lookup_table.shape[0],
+        lookup_table.shape[0] if lookup_table is not None else 0,
         DEAD=dead,
         HAS_MASK=token_mask is not None,
         BLOCK=block,

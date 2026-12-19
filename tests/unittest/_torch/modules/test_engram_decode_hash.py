@@ -21,7 +21,7 @@ pytestmark = [
 
 @pytest.fixture
 def providers(monkeypatch):
-    def create(ngram=4, heads=3, layers=(1, 15), pad=0):
+    def create(ngram=4, heads=3, layers=(1, 15), pad=0, *, ring=False):
         # Large odd multipliers exercise exact int64 arithmetic rather than
         # float approximations. Negative padding also exercises signed modulo.
         bound = torch.iinfo(torch.int64).max // 256
@@ -46,7 +46,8 @@ def providers(monkeypatch):
             (lambda **kwargs: mapping),
         )
         config = EngramConfig(layer_ids=list(layers), max_ngram_size=ngram, n_head_per_ngram=heads)
-        candidate, reference = EngramHashProvider(config), EngramHashProvider(config)
+        candidate = EngramHashProvider(config, use_ring_history=ring)
+        reference = EngramHashProvider(config)
         monkeypatch.setattr(reference, "_compute_decode_hashes", lambda *args: None)
         return candidate, reference
 
@@ -149,9 +150,9 @@ def test_engram_decode_hash_matches_general_history(
     torch.testing.assert_close(candidate._history, reference._history, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("masked", [False, True])
-def test_engram_decode_hash_refreshes_padded_graph_buffers(providers, masked):
-    candidate, reference = providers()
+@pytest.mark.parametrize("masked,ring", [(False, False), (True, False), (True, True)])
+def test_engram_decode_hash_refreshes_padded_graph_buffers(providers, masked, ring):
+    candidate, reference = providers(ring=ring)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     initial = _arguments([10, 20, 30, 40], [0] * 4, [1, 2, 3, 4], padded=4)
@@ -344,6 +345,21 @@ def test_engram_decode_hash_row_map_hit_still_consumes_seed(providers):
     torch.testing.assert_close(candidate._history, reference._history, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("ring", [False, True])
+def test_engram_partial_seed_preserves_deferred_history(providers, ring: bool) -> None:
+    """Restoring a context on the current GPU keeps other requests on that GPU."""
+    candidate, reference = providers(ring=ring)
+    initial = _arguments([21, 58], [0, 0], [7, 8])
+    _assert_hashes(candidate.compute_hashes(**initial), reference.compute_hashes(**initial))
+    for provider, device in (
+        (candidate, torch.device("cuda")),
+        (reference, initial["input_ids"].device),
+    ):
+        provider.seed_context_history([7], {7: (1, [42])}, max_seq_len=64, device=device)
+    resumed = _arguments([72, 91], [1, 1], [8, 7])
+    _assert_hashes(candidate.compute_hashes(**resumed), reference.compute_hashes(**resumed))
+
+
 def test_engram_decode_hash_declines_history_on_another_device(providers):
     provider, _ = providers()
     provider.seed_context_history(
@@ -522,17 +538,17 @@ def test_engram_decode_aliases_refresh_all_dummy_capture(providers, monkeypatch)
 
 @pytest.mark.skipif(not is_blackwell_datacenter(), reason="Fused refresh on SM100/SM103")
 @pytest.mark.parametrize(
-    "tokens_per_request,real_requests,padding",
-    [(4, 9, 7), (4, 300, 20)],
-    ids=["one_launch", "scatter_then_hash"],
+    "tokens_per_request,real_requests,padding,ring",
+    [(4, 9, 7, False), (4, 300, 20, False), (4, 17, 2, True)],
+    ids=["one_launch", "scatter_then_hash", "mixed_ring"],
 )
 @pytest.mark.parametrize("use_graph", [True], ids=["graph"])
 def test_engram_decode_padded_batches_take_the_fused_path(
-    providers, monkeypatch, tokens_per_request, real_requests, padding, use_graph
+    providers, monkeypatch, tokens_per_request, real_requests, padding, ring, use_graph
 ):
     """A batch padded with a repeated dummy request takes the fused launches; every real request's
     history and hashes match the Torch path bit for bit."""
-    candidate, reference = providers(pad=-7)
+    candidate, reference = providers(pad=-7, ring=ring)
     monkeypatch.setattr(candidate, "_lookback_from_history", Mock(side_effect=AssertionError))
     scatter = Mock(wraps=engram_module.engram_history_scatter)
     refresh = Mock(wraps=engram_module.compile_engram_decode_refresh)
@@ -549,8 +565,11 @@ def test_engram_decode_padded_batches_take_the_fused_path(
     dummy_id = (1 << 64) - 1
     real_ids = list(range(1, real_requests + 1))
     request_ids = real_ids + [dummy_id] * padding
-    num_tokens = len(request_ids) * tokens_per_request
-    real_tokens = real_requests * tokens_per_request
+    lengths = [tokens_per_request] * len(request_ids)
+    if ring:
+        lengths[0] = 1  # A later draft spans the 64-row boundary.
+    num_tokens = sum(lengths)
+    real_tokens = sum(lengths[:real_requests])
     for provider in (candidate, reference):
         for request_id in real_ids:
             provider.queue_history_seed(
@@ -561,18 +580,16 @@ def test_engram_decode_padded_batches_take_the_fused_path(
         ids = [
             (37 * request + 11 * step + j) % 300
             for request in real_ids
-            for j in range(tokens_per_request)
+            for j in range(lengths[request - 1])
         ]
         positions = [
-            3 + step * tokens_per_request + j for _ in real_ids for j in range(tokens_per_request)
+            3 + step * length + j for length in lengths[:real_requests] for j in range(length)
         ]
         # Padding repeats one request at fixed positions with different tokens: colliding writes.
         ids += [11 + 17 * k + j for k in range(padding) for j in range(tokens_per_request)]
         positions += [j for _ in range(padding) for j in range(tokens_per_request)]
         kwargs = _arguments(ids, positions, request_ids, padded=num_tokens)
-        kwargs["seq_lens_host"] = torch.full(
-            (len(request_ids),), tokens_per_request, dtype=torch.int32
-        )
+        kwargs["seq_lens_host"] = torch.tensor(lengths, dtype=torch.int32, device="cpu")
         return kwargs
 
     stream = torch.cuda.Stream()
@@ -611,8 +628,11 @@ def test_engram_decode_padded_batches_take_the_fused_path(
     for actual, expected in observed:
         _assert_hashes(actual, expected)
     for request_id in real_ids:
+        actual_row = candidate._history[candidate._history_row_of[request_id]]
+        if ring:
+            actual_row = actual_row[: reference._history.shape[1]].int()
         torch.testing.assert_close(
-            candidate._history[candidate._history_row_of[request_id]],
+            actual_row,
             reference._history[reference._history_row_of[request_id]],
             atol=0,
             rtol=0,
@@ -620,3 +640,82 @@ def test_engram_decode_padded_batches_take_the_fused_path(
     # The fused refresh runs up to its row limit, the one-launch scatter beyond it.
     fused = refresh if num_tokens <= engram_module.DECODE_REFRESH_MAX_ROWS else scatter
     assert fused.call_count >= 4, (refresh.call_count, scatter.call_count)
+
+
+def test_engram_ring_history(providers) -> None:
+    """Compare wrapped rows with dense Torch history across admission, rollback and growth."""
+    ring, dense = providers(ring=True, pad=-7)
+    limit = 1 << 18
+    width = ring.RING_TOKEN_BUDGET
+
+    def check(requests: list[int], starts: list[int], length: int = 1) -> None:
+        positions = [p + i for p in starts for i in range(length)]
+        args = _arguments(
+            [(p + 17 * i) % 256 for i, p in enumerate(positions)],
+            positions,
+            requests,
+            mask=[p != width - 2 for p in positions],
+            dtype=torch.int32,
+        )
+        args["seq_lens_host"].fill_(length)
+        args["max_seq_len"] = limit
+        _assert_hashes(ring.compute_hashes(**args), dense.compute_hashes(**args))
+
+    for provider in (ring, dense):
+        provider.queue_history_seed(7, width - 4, [21, 24, 27], [True, False, True])
+    check([7], [width - 1], 4)
+    check([7], [width + 1])  # Resume after rejecting the last two draft tokens.
+    check([8, 7], [0, width + 2])
+    check([8], [width + 1])  # A stale tag at slot zero must not enter this hash.
+    assert ring._history.shape == (2, width)
+    for provider in (ring, dense):
+        provider.release_request_state(8)
+        provider.seed_context_history(
+            [7], {7: (2 * width, [41, 42, 43])}, max_seq_len=limit, device=provider._history.device
+        )
+    # The full chunk needs extra space for its prefix. Keep the other row dirty during growth.
+    check([7], [2 * width], width)
+    assert ring._history.shape == (2, 2 * width)
+    check([9, 7], [width + 2, 3 * width])
+    # Strided positions force the general path. Padding must leave the last slot intact.
+    check([9], [2 * width - 1])
+    args = _arguments([31, 37], [-1, 3 * width + 1], [9, 7])
+    args["max_seq_len"] = limit
+    args["position_ids"] = args["position_ids"].repeat_interleave(2)[::2]
+    _assert_hashes(ring.compute_hashes(**args), dense.compute_hashes(**args))
+    check([9, 7], [2 * width, 3 * width + 2])
+    ring.queue_history_seed(10, limit, [11])
+    with pytest.raises(ValueError, match="sequence length"):
+        check([10], [1])
+
+
+@pytest.mark.skipif(not is_blackwell_datacenter(), reason="Fused refresh on SM100/SM103")
+@pytest.mark.parametrize("width", [1, 4, 3, 65])
+def test_engram_ring_refresh_across_tiles(providers, monkeypatch, width: int) -> None:
+    """Check wraparound and masking when a draft can cross the CTA boundary."""
+    ring, dense = providers(ring=True, pad=-7)
+    refresh = Mock(wraps=engram_module.compile_engram_decode_refresh)
+    monkeypatch.setattr(engram_module, "compile_engram_decode_refresh", refresh)
+    batch = engram_module.DECODE_REFRESH_MAX_ROWS // width + 2
+    requests = list(range(batch))
+    for provider in (ring, dense):
+        provider._lookup_table[10] = 2**31 + 3
+        provider._lookup_table[20] = 2**32 - 1
+    for step in range(4):
+        start = ring.RING_TOKEN_BUDGET - 2 + step * width
+        positions = list(range(start, start + width)) * batch
+        args = _arguments(
+            [10 + (i + step) % 13 for i in range(len(positions))],
+            positions,
+            requests,
+            padded=len(positions) + 3,
+            mask=[(i + step) % 7 != 0 for i in range(len(positions))],
+        )
+        args["max_seq_len"] = 2 * ring.RING_TOKEN_BUDGET
+        args["seq_lens_host"].fill_(width)
+        _assert_hashes(ring.compute_hashes(**args), dense.compute_hashes(**args))
+    if width > engram_module.DECODE_REFRESH_MAX_ROWS:
+        refresh.assert_not_called()
+    else:
+        assert refresh.call_count == 4
+        assert refresh.call_args.kwargs["rows_per_cta"] % width == 0

@@ -9,6 +9,7 @@ four-GPU nodes. The external-MPI path uses node-local ranks for CUDA devices.
 import gc
 import pickle
 import sys
+import traceback
 import weakref
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -114,6 +115,7 @@ def _hash_provider(num_heads: int) -> EngramHashProvider:
     provider._cached_hash_stacks = {}
     provider._multiplier_stack = None
     provider._moduli_stack = (provider._moduli_keys[0],)
+    provider._use_ring_history = False
     provider._history = None
     provider._history_row_of = {}
     provider._history_free_rows = []
@@ -1685,3 +1687,136 @@ def test_ep2_engram_p2p_and_adp_v256() -> None:
         skip_reasons = [r for r in executor.map(_run_ep2_p2p_and_adp_v256_rank, range(2)) if r]
         if skip_reasons:
             pytest.skip(skip_reasons[0])
+
+
+@contextmanager
+def _check_engram_ranks() -> Iterator[None]:
+    """Report local failures on both ranks before either rank enters the next collective."""
+    failure = None
+    try:
+        yield
+    except Exception:
+        failure = traceback.format_exc()
+    failures = MPI.COMM_WORLD.allgather(failure)
+    for rank, error in enumerate(failures):
+        if error:
+            pytest.fail(f"Engram exchange failed on rank {rank}\n{error}")
+
+
+def _supports_engram_fabric(device: int) -> bool:
+    from cuda.bindings import driver as cuda
+
+    from tensorrt_llm._ipc_utils import _raise_if_error
+    from tensorrt_llm._torch.distributed.mnnvl_memory import TpMnnvlMemory
+    from tensorrt_llm._torch.distributed.peer_buffers import device_supports_fabric
+
+    prop = TpMnnvlMemory.get_allocation_prop(device)
+    if (
+        torch.cuda.get_device_capability(device) != (10, 3)
+        or prop.requestedHandleTypes != cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+        or not device_supports_fabric(device)
+    ):
+        return False
+
+    # The device attribute alone does not guarantee IMEX permission.
+    size = TpMnnvlMemory.get_allocation_granularity(device)
+    status, handle = cuda.cuMemCreate(size, prop, 0)
+    if status == cuda.CUresult.CUDA_ERROR_NOT_PERMITTED:
+        return False
+    _raise_if_error(status)
+    try:
+        status, _ = cuda.cuMemExportToShareableHandle(handle, prop.requestedHandleTypes, 0)
+        if status == cuda.CUresult.CUDA_ERROR_NOT_PERMITTED:
+            return False
+        _raise_if_error(status)
+    finally:
+        _raise_if_error(cuda.cuMemRelease(handle)[0])
+    return True
+
+
+@torch.inference_mode()
+def _run_engram_posted_flags() -> None:
+    from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, PeerTransport
+    from tensorrt_llm._torch.modules.engram.engram import ShardedFp8MultiHeadEmbedding
+
+    rank = tensorrt_llm.mpi_rank()
+    local_rank, local_size = _local_mpi_topology()
+    torch.cuda.set_device(local_rank)
+    with _check_engram_ranks():
+        supported = _supports_engram_fabric(local_rank)
+    if not all(MPI.COMM_WORLD.allgather(supported)):
+        pytest.skip("Requires SM103 and CUDA fabric handle access on both ranks")
+    main = torch.cuda.current_stream()
+    push_stream = torch.cuda.Stream()
+    mapping = Mapping(
+        world_size=2, rank=rank, tp_size=2, gpus_per_node=local_size, enable_attention_dp=True
+    )
+    heads = 6
+    checkpoint = _exchange_checkpoint(heads, mxfp4=True)
+    with torch.device("cuda"):
+        table = ShardedFp8MultiHeadEmbedding(
+            _buckets(heads), _HEAD_DIM, tp_size=2, tp_rank=rank, mxfp4=True
+        )
+    table.load_weights([checkpoint])
+    for capacity in (256, 257):
+        size = adp_exchange.EngramAdpExchange.buffer_bytes(2, capacity, heads, _HEAD_DIM, 2)
+        buffers = PeerBuffers.create(mapping, size, transport=PeerTransport.MNNVL)
+        assert buffers is not None
+        exchange = adp_exchange.EngramAdpExchange(
+            rank, 2, buffers.peer_ptrs, capacity, heads, _HEAD_DIM, 2, keepalive=buffers
+        )
+        with _check_engram_ranks():
+            assert exchange._use_sm103_cuda and exchange._cuda_rlx == (capacity == 256)
+        exchange._state[0] = -2  # The next epoch wraps from 0xFFFFFFFE to 1.
+        patterns = ([capacity, 3], [capacity, 3], [0, 7], [11, 13], [11, 13], [11, 13])
+        inputs = [
+            [_indices(rank + 7 * step + layer, counts[rank], heads) for layer in range(2)]
+            for step, counts in enumerate(patterns)
+        ]
+        observed = []
+        for step, (counts, indices) in enumerate(zip(patterns, inputs, strict=True)):
+            # Check the snapshot first, then issue consecutive serving rounds with fresh IDs.
+            # Queue rank 0's first post-wrap exchange before rank 1 can publish its new rows.
+            stagger = capacity == 256 and step == 1
+            if stagger and rank == 1:
+                MPI.COMM_WORLD.Barrier()
+            round_ = exchange.exchange_hashes(indices, counts, gather_hashes=step == 0)
+            if stagger and rank == 0:
+                MPI.COMM_WORLD.Barrier()
+            push_stream.wait_stream(main)
+            with torch.cuda.stream(push_stream):
+                for layer in range(2):
+                    exchange.push(round_, layer, table)
+            main.wait_stream(push_stream)
+            # Preserve borrowed rows before the next round overwrites them.
+            received = [
+                exchange.receive(round_, layer, zero_copy=True).clone() for layer in range(2)
+            ]
+            observed.append((round_, received))
+        with _check_engram_ranks():
+            torch.cuda.synchronize()
+            for step, (round_, received) in enumerate(observed):
+                counts = patterns[step]
+                assert round_.counts.tolist() == counts
+                for layer, rows in enumerate(received):
+                    if step == 0:
+                        for peer, count in enumerate(counts):
+                            expected = _indices(peer + layer, count, heads)
+                            assert torch.equal(round_.gathered[peer, layer, :count], expected)
+                    reference = _dense_lookup(inputs[step][layer], heads, checkpoint)
+                    assert torch.equal(rows.view(torch.int16), reference.view(torch.int16))
+            assert exchange._state[0].item() == len(patterns)
+        MPI.COMM_WORLD.Barrier()
+
+
+@pytest.mark.parametrize("parallel_moe_executor", [pytest.param(2, id="world2")], indirect=True)
+@pytest.mark.timeout(360, method="thread")
+def test_engram_posted_flags(parallel_moe_executor: tuple[MPIPoolExecutor, int] | None) -> None:
+    """Check SM103 MNNVL hash and BF16 payloads on both sides of the capacity limit."""
+    if parallel_moe_executor is None:
+        _run_engram_posted_flags()
+        return
+    executor, world_size = parallel_moe_executor
+    results = [executor.submit(_run_engram_posted_flags) for _ in range(world_size)]
+    for result in results:
+        result.result()
