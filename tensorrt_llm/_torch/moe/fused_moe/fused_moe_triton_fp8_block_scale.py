@@ -447,7 +447,9 @@ def _gated_activation_kernel(
     pid_m = tl.program_id(0)
     pid_i = tl.program_id(1)
 
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    # int64 rows, as in the other kernels here: offs_m * 2 * INTER passes
+    # INT32_MAX once M * 2 * INTER does.
+    offs_m = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_i = pid_i * BLOCK_I + tl.arange(0, BLOCK_I)
     mask = (offs_m[:, None] < M) & (offs_i[None, :] < INTER)
 
