@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -57,7 +57,7 @@ private:
     uint64_t mRecvTagPrefix{0};
 
     ConnectionIdType mConnectionId;
-    ConnectionIdType mConnectionIdInPeer;
+    ConnectionIdType mConnectionIdInPeer{0};
     std::shared_ptr<ucxx::Endpoint> mEndpoint;
     UcxConnectionManager* mManager;
     bool mFromRequester;
