@@ -91,7 +91,16 @@ def _fetch(stub, waiting_queue, total_num_active_requests, new_requests_hint):
 def test_idle_ignores_hint_and_keeps_blocking_probe():
     stub = _make_stub_executor(queued_items=[])
     waiting_queue = FCFSWaitingQueue()
+    stub.enable_attention_dp = True
+    stub._defer_generation_only_release = True
+    stub.kv_cache_manager = Mock()
 
+    def blocking_fetch(timeout, **kwargs):
+        # A failed CTX send may have queued a close after the last loop-tail drain.
+        stub.kv_cache_manager.flush_deferred_closes.assert_called_once_with()
+        return []
+
+    stub.executor_request_queue.get_from_request_queue.side_effect = blocking_fetch
     _fetch(stub, waiting_queue, total_num_active_requests=0, new_requests_hint=0)
 
     # Idle path: the hint must not skip the (blocking) fetch/probe wake path.

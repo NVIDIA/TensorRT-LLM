@@ -750,6 +750,10 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             hasDiskWriteThrough = hasDiskWriteThrough || mWriteThroughAt[level];
             mColdWriteThrough = mColdWriteThrough || mWriteThroughAt[level];
             configureAsyncDiskIo(static_cast<size_t>(disk->numIoThreads)); // validate() rejects negative values
+            if (asyncDiskIoEnabled())
+            {
+                configureDiskWriteBehind(disk->writeBehindBytes);
+            }
         }
         else if (auto const* remote = std::get_if<RemoteCacheTierConfig>(&config.cacheTiers[level]))
         {
@@ -1042,12 +1046,18 @@ void StorageManager::destroy()
     mRemoteClients->clear();
     releaseAllRetainedCopies(/*level=*/std::nullopt);
     _releaseHostDropResources();
+    bool closedDisk = false;
     for (auto& lvl : mLevels)
     {
         TLLM_CHECK_DEBUG(lvl.storage);
+        closedDisk = closedDisk || lvl.cacheTier == CacheTier::DISK;
         lvl.storage->destroy();
     }
     mLevels.clear();
+    if (closedDisk)
+    {
+        trimDiskWriteBehindBuffers();
+    }
     mGpuPhysMemAllocator.reset();
 
     mIndexStagingManager.reset();

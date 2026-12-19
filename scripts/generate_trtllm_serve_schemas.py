@@ -199,6 +199,16 @@ def _is_set_to(name: str, schema: dict) -> dict:
     return {"properties": {name: schema}, "required": [name]}
 
 
+# KvCacheConfig fields of the overlap loop's deferred releases and KV cache host helper, with the
+# value that turns each on (llm_args._KV_CACHE_HOST_HELPER_FIELDS).
+_HOST_HELPER_FIELDS_ON = {
+    "defer_generation_only_release": {"const": True},
+    "defer_context_only_release": {"const": True},
+    "deferred_release_thread": {"const": True},
+    "context_prefetch_blocks": {"type": "integer", "minimum": 1},
+}
+
+
 def _encoder_parallel_launch_rules() -> list[dict]:
     """``if``/``then`` rules mirroring ``TorchLlmArgs._validate_encoder_data_parallel()``.
 
@@ -240,25 +250,28 @@ def _encoder_parallel_launch_rules() -> list[dict]:
 
 
 def _launch_rules() -> list[dict]:
-    """Top-level ``if``/``then`` rules: DWDP, encoder parallelism and deferred release.
+    """Top-level ``if``/``then`` rules: DWDP, encoder parallelism and the overlap loop's host helper.
 
     ``_dwdp_launch_rules()``, ``_encoder_parallel_launch_rules()``, plus
     ``TorchLlmArgs.validate_defer_generation_only_release()`` (the overlap loop without pipeline
-    parallelism). As there, values the YAML does not set are left to runtime validation.
+    parallelism, for every host helper field). As there, values the YAML does not set are left to
+    runtime validation.
     """
-    defer = {"type": "object", **_is_set_to("defer_generation_only_release", {"const": True})}
     return [
         *_dwdp_launch_rules(),
         *_encoder_parallel_launch_rules(),
-        {
-            "if": _is_set_to("kv_cache_config", defer),
-            "then": {
-                "properties": {
-                    "disable_overlap_scheduler": {"not": {"const": True}},
-                    "pipeline_parallel_size": {"maximum": 1},
-                }
-            },
-        },
+        *(
+            {
+                "if": _is_set_to("kv_cache_config", {"type": "object", **_is_set_to(name, on)}),
+                "then": {
+                    "properties": {
+                        "disable_overlap_scheduler": {"not": {"const": True}},
+                        "pipeline_parallel_size": {"maximum": 1},
+                    }
+                },
+            }
+            for name, on in _HOST_HELPER_FIELDS_ON.items()
+        ),
     ]
 
 
@@ -280,12 +293,42 @@ def _cross_field_rules(definitions: dict) -> None:
         {"required": ["donor"], "properties": {"donor": {"type": "object"}}},
         {"required": ["level"], "properties": {"level": {"type": "object"}}},
     ]
-    # KvCacheConfig.validate_remote_cache_config() and validate_defer_generation_only_release().
+    # KvCacheConfig.validate_remote_cache_config() and validate_defer_generation_only_release() (the host
+    # helper fields).
     kv_v2 = {"properties": {"use_kv_cache_manager_v2": {"not": {"const": False}}}}
     definitions["KvCacheConfig"].setdefault("allOf", []).extend(
         [
             when(_is_set_to("remote_cache_config", {"type": "object"}), kv_v2),
-            when(_is_set_to("defer_generation_only_release", {"const": True}), kv_v2),
+            *(when(_is_set_to(name, on), kv_v2) for name, on in _HOST_HELPER_FIELDS_ON.items()),
+            when(
+                _is_set_to("deferred_release_thread", {"const": True}),
+                {
+                    "anyOf": [
+                        _is_set_to("defer_generation_only_release", {"const": True}),
+                        _is_set_to("defer_context_only_release", {"const": True}),
+                    ]
+                },
+            ),
+            when(
+                _is_set_to(
+                    "context_prefetch_blocks", _HOST_HELPER_FIELDS_ON["context_prefetch_blocks"]
+                ),
+                {"properties": {"enable_block_reuse": {"not": {"const": False}}}},
+            ),
+            # validate_disk_cache_config(): disk_write_behind_mib > 0 needs positive
+            # disk_io_threads, an explicit nonnegative host_cache_size, and a disk tier on V2.
+            when(
+                _is_set_to("disk_write_behind_mib", {"type": "integer", "minimum": 1}),
+                {
+                    "required": ["disk_cache_size", "disk_io_threads", "host_cache_size"],
+                    "properties": {
+                        "disk_cache_size": {"type": "integer", "exclusiveMinimum": 0},
+                        "disk_io_threads": {"type": "integer", "minimum": 1},
+                        "host_cache_size": {"type": "integer", "minimum": 0},
+                        "use_kv_cache_manager_v2": {"not": {"const": False}},
+                    },
+                },
+            ),
             when(
                 _is_set_to("remote_cache_config", _is_set_to("level", {"type": "object"})),
                 {
@@ -803,6 +846,33 @@ def _router_schema(router_type: dict) -> dict:
     }
 
 
+def _inherited_host_helper_rules(schema: dict) -> None:
+    """Disaggregated workers inherit root settings. Conflicting local overrides are invalid."""
+    schema["$defs"]["HostHelperEnabled"] = _is_set_to(
+        "kv_cache_config",
+        {"type": "object", "anyOf": [_is_set_to(k, v) for k, v in _HOST_HELPER_FIELDS_ON.items()]},
+    )
+    helper = {"$ref": "#/$defs/HostHelperEnabled"}
+    incompatible = {
+        "anyOf": [
+            _is_set_to("pipeline_parallel_size", {"type": "integer", "minimum": 2}),
+            _is_set_to("disable_overlap_scheduler", {"const": True}),
+        ]
+    }
+    for root, worker in ((helper, incompatible), (incompatible, helper)):
+        schema.setdefault("allOf", []).append(
+            {
+                "if": root,
+                "then": {
+                    "properties": {
+                        role: {"not": {"type": "object", **worker}}
+                        for role in ("context_servers", "generation_servers")
+                    }
+                },
+            }
+        )
+
+
 def generate_disagg_schema() -> dict:
     """Describe orchestrator options and the inherited per-role worker options."""
     from tensorrt_llm.disaggregated_params import DISAGG_NODE_ID_BITS
@@ -870,6 +940,7 @@ def generate_disagg_schema() -> dict:
             "then": {"properties": {"schedule_style": {"not": {"const": "generation_first"}}}},
         }
     )
+    _inherited_host_helper_rules(schema)
     _cross_field_rules(schema["$defs"])
     return schema
 

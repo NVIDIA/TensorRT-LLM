@@ -6500,9 +6500,19 @@ class TestNoBatching(_NoBatchingWorkload):
         self.prepare(2 << 20, 2 << 20, 0, 1, None, 0, tokens_per_block=4)
         if release_cache:
             cache = self.manager.create_kv_cache()
+            tokens = list(range(12))
+            if target == GPU_LEVEL:
+                with TemporaryCudaStream([]) as stream:
+                    self.assertTrue(cache.resume(cast(CudaStream, stream.handle)))
+                    self.assertTrue(cache.resize(len(tokens)))
+                    cache.commit(tokens)
+                    cache.stop_committing()
             cache.close()
             del cache
             gc.collect()
+            if target == GPU_LEVEL:
+                self.assertTrue(self.manager.prefetch_reuse(ReuseScope(), tokens, GPU_LEVEL))
+                self.assertEqual(self.manager.probe_reuse(input_tokens=tokens), len(tokens))
 
         # Each call releases its temporary cache, so the next call must also
         # work without a persistent cache keeping the manager's owner alive.
@@ -12303,11 +12313,7 @@ class TestPoison(TestKVCacheManagerV2):
 _ALL_DISK_OPTIONS = {"num_io_threads": 4, "keep_copy_after_restore": True, "write_through": True}
 
 
-class TestNoBatchingDiskOptions(_NoBatchingWorkload):
-    disk_tier_options = _ALL_DISK_OPTIONS
-    test_cache_reuse_0 = getattr(TestNoBatching, "test_cache_reuse_0")
-    test_sol_mem_utilization = TestNoBatching.test_sol_mem_utilization
-
+class _DiskWorkload(_NoBatchingWorkload):
     def _run_and_close(self, req: "TestNoBatching.Request") -> None:
         with TemporaryCudaStream([]) as s:
             assert req.kv_cache.resume(cast(CudaStream, s.handle))
@@ -12342,6 +12348,12 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
             remaining -= count
         kv_cache.commit(history[kv_cache.history_length :])
         self.engine.execute([Step(kv_cache, [], history)], stream)
+
+
+class TestNoBatchingDiskOptions(_DiskWorkload):
+    disk_tier_options = _ALL_DISK_OPTIONS
+    test_cache_reuse_0 = getattr(TestNoBatching, "test_cache_reuse_0")
+    test_sol_mem_utilization = TestNoBatching.test_sol_mem_utilization
 
     def _assert_copies_balance(self, counters: dict) -> None:
         # With one disk tier every retained copy is created once and leaves through exactly one counter.
@@ -12770,8 +12782,157 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
         self.manager.clear_reusable_blocks()
 
 
+_WRITE_BEHIND_BYTES = 256 << 20
+
+
+class _DiskWriteBehindWorkload(_DiskWorkload):
+    """Isolate the process-wide staging budget and exercise required writes without write-through."""
+
+    disk_tier_options = {"num_io_threads": 4, "write_behind_bytes": _WRITE_BEHIND_BYTES}
+
+    def setUp(self) -> None:
+        super().setUp()
+        _introspection.set_disk_write_behind_for_testing(_WRITE_BEHIND_BYTES)
+
+    def tearDown(self) -> None:
+        _introspection.delay_disk_write_behind_flushes_for_testing(0)
+        _introspection.set_disk_write_behind_for_testing(0)
+        super().tearDown()
+
+    def _push_first_request_to_disk(
+        self, *, delay_flushes_s: float = 0.0
+    ) -> tuple["TestNoBatching.Request", itertools.count]:
+        self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
+        self.assertTrue(_introspection.async_disk_io_enabled())
+        if delay_flushes_s > 0.0:
+            # Arm the flush delay after prepare() has started the async disk I/O pool.
+            _introspection.delay_disk_write_behind_flushes_for_testing(delay_flushes_s)
+        req_ids = itertools.count()
+        return self._evict_new_request(req_ids), req_ids
+
+    def _evict_new_request(self, req_ids: itertools.count) -> "TestNoBatching.Request":
+        seq_len = 32 * 22
+        first = self.new_request(next(req_ids), None, 256, seq_len - 256)
+        self._run_and_close(first)
+        # GPU and host each hold about one request, so these push the first one's pages GPU -> host -> disk.
+        for _ in range(7):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+        return first
+
+    def _restore_prefix(self, first: "TestNoBatching.Request", req_ids: itertools.count) -> None:
+        prompt = first.kv_cache.committed_tokens[: 32 * 11]
+        reuse = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
+        self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
+        # refcheck: the restored KV must be exactly what the first request computed.
+        self._run_and_close(reuse)
+
+    def _drain_disk_io(self) -> None:
+        from cuda.bindings import driver as drv
+
+        # A migration stream can still be waiting to submit its disk transfer.
+        self.assertEqual(drv.cuCtxSynchronize()[0], drv.CUresult.CUDA_SUCCESS)
+        _introspection.wait_for_disk_io_for_testing()
+
+    def _wait_for_flushes(self) -> None:
+        self._drain_disk_io()
+        self.assertEqual(_introspection.disk_write_behind_pages_for_testing(), 0)
+
+
+class TestNoBatchingDiskWriteBehind(_DiskWriteBehindWorkload):
+    def test_restores_are_served_from_staging_before_the_flush(self) -> None:
+        # Hold flushes once the pool is up, restore before releasing, then flush and restore again.
+        first, req_ids = self._push_first_request_to_disk(delay_flushes_s=3600.0)
+        self.assertGreater(_introspection.disk_write_behind_pages_for_testing(), 0)
+        self._restore_prefix(first, req_ids)
+        # Flush, then restore the same prefix from the file.
+        _introspection.delay_disk_write_behind_flushes_for_testing(0)
+        self._wait_for_flushes()
+        for _ in range(7):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, 32 * 22 - 256))
+        self._wait_for_flushes()
+        self._restore_prefix(first, req_ids)
+        self.manager.clear_reusable_blocks()
+
+    def test_failed_flush_keeps_staged_pages_readable(self) -> None:
+        # Every flush fails: the pages stay in staging, and restoring them from "disk" still returns their KV.
+        _introspection.inject_disk_write_failures_for_testing(1 << 30)
+        try:
+            first, req_ids = self._push_first_request_to_disk()
+            # Once the pool is idle every queued flush has been attempted, and with every write failing the pages
+            # they would have retired are still staged: the restore below reads pages whose flush failed.
+            self._drain_disk_io()
+            self.assertGreater(_introspection.disk_write_behind_pages_for_testing(), 0)
+            self._restore_prefix(first, req_ids)
+            self.assertGreater(_introspection.disk_write_behind_pages_for_testing(), 0)
+        finally:
+            _introspection.inject_disk_write_failures_for_testing(0)
+        self._drain_disk_io()
+        self.manager.clear_reusable_blocks()
+        self._wait_for_flushes()
+        # Reuse the same pools for different KV. A retired page must never shadow the new file bytes.
+        second = self._evict_new_request(req_ids)
+        self._wait_for_flushes()
+        self._restore_prefix(second, req_ids)
+        self.manager.clear_reusable_blocks()
+
+
+class TestNoBatchingDiskIoWriteCap(_DiskWriteBehindWorkload):
+    def test_reads_run_while_writes_hold_their_workers(self) -> None:
+        """Restore real KV while staged flushes occupy the entire writer share."""
+        first, req_ids = self._push_first_request_to_disk()
+        # The prefix is in the file, so the restore below reads it there rather than from staging.
+        self._wait_for_flushes()
+        threads = _introspection.disk_io_write_cap_stats_for_testing()["threads"]
+        self.assertGreaterEqual(threads, 2)
+        cap = threads // 2
+        previous_cap = _introspection.set_disk_io_max_write_threads_for_testing(cap)
+        try:
+            _introspection.disk_io_write_cap_stats_for_testing(reset=True)
+            # A C++ deadline unblocks a stalled test even when Python is waiting on a stream.
+            _introspection.hold_disk_write_pieces_for_testing(30.0)
+            for _ in range(2):
+                self._run_and_close(self.new_request(next(req_ids), None, 256, 32 * 22 - 256))
+            prompt = first.kv_cache.committed_tokens[: 32 * 11]
+            reuse = self.Request(
+                next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32
+            )
+            self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
+            with TemporaryCudaStream([]) as s:
+                self.assertTrue(reuse.kv_cache.resume(cast(CudaStream, s.handle)))
+                # refcheck: the restored KV must be exactly what the first request computed.
+                self._run_by_block(reuse)
+                reuse.kv_cache.close()
+            s.take_finish_event().synchronize()
+            stats = _introspection.disk_io_write_cap_stats_for_testing()
+        finally:
+            _introspection.hold_disk_write_pieces_for_testing(0)
+            _introspection.set_disk_io_max_write_threads_for_testing(previous_cap)
+        self._wait_for_flushes()
+        self.manager.clear_reusable_blocks()
+        self.assertEqual(
+            stats["expired_write_holds"], 0, "the restore waited for held write pieces"
+        )
+        self.assertEqual(stats["max_writers"], cap, stats)
+        # The backlog filled the writer share and no more: the other workers served the restore's reads.
+        self.assertEqual(stats["peak_writers"], cap, stats)
+        self.assertGreater(stats["reads_past_capped_writes"], 0, stats)
+
+
 class TestResizeQuotaDiskOptions(TestResizeQuota):
     disk_tier_options = _ALL_DISK_OPTIONS
+
+
+class TestResizeQuotaDiskWriteBehind(TestResizeQuota):
+    # Quota changes resize the disk file while pages may still be in write-behind staging.
+    disk_tier_options = dict(_ALL_DISK_OPTIONS, write_behind_bytes=_WRITE_BEHIND_BYTES)
+
+    def setUp(self) -> None:
+        super().setUp()
+        _introspection.set_disk_write_behind_for_testing(_WRITE_BEHIND_BYTES)
+
+    def tearDown(self) -> None:
+        _introspection.set_disk_write_behind_for_testing(0)
+        super().tearDown()
 
 
 @pytest.mark.no_xdist
