@@ -169,13 +169,13 @@ l0_gb300_multi_gpus:
   # copy of hot experts into helper slots, and the MoE output.
   - unittest/_torch/moe/features/test_per_layer_dynamic_eplb_gpu.py
   - unittest/_torch/moe/test_moe_routing.py
-  # MegaMoE on four ranks drops padding rows on the SM103 kernel too (SM100: l0_dgx_b200).
+  # MegaMoE on four ranks drops padding rows on the SM103 kernel too (SM100: l0_gb200_multi_gpus).
   - unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py::test_megamoe_cutedsl_drops_padding_rows
   # Check adaptive routing, graph replay and fused shared expert live rows on four ranks.
   - unittest/_torch/moe/features/adaptive_eplb/test_megamoe_adaptive_route_e2e.py
   # Adaptive EPLB: expert copies between four local ranks over MNNVL memory (torchrun).
   - unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_transport_peer.py
-  # Pre-merge runs it on DGX B200 only.
+  # Pre-merge runs it on GB200 only.
   - unittest/_torch/moe/models/deepseek_v41/test_parallel_moe.py::test_deepseek_v41_shared_moe
   - unittest/_torch/modeling/test_modeling_llama.py
   # Muse Spark Open's fused expert finalize + TP4 all-reduce over CUDA IPC; each
