@@ -1045,11 +1045,14 @@ def test_h3_ulysses_attention_delegates_stream_to_runtime_and_releases_on_cleanu
     boxed = object()
     group = SimpleNamespace(boxed=lambda: boxed)
     vgm = SimpleNamespace(ulysses_size=2, ulysses_group=group)
+    config = DiffusionModelConfig(
+        parallel=vg_args.ParallelConfig(ulysses_size=2, async_ulysses=True)
+    )
     inner = SimpleNamespace(heads_first=False)
     runtime = H3AttentionRuntime()
 
     wrapped = ulysses_attention.wrap_parallel_attention(
-        inner, visual_gen_mapping=vgm, async_ulysses=True, runtime=runtime
+        inner, visual_gen_mapping=vgm, async_ulysses=True, config=config, runtime=runtime
     )
     assert isinstance(wrapped, ulysses_attention.H3UlyssesAttention)
     assert wrapped._boxed_group is boxed
@@ -1078,7 +1081,7 @@ def test_h3_ulysses_attention_delegates_stream_to_runtime_and_releases_on_cleanu
     assert not pool.streams
 
     standalone = ulysses_attention.wrap_parallel_attention(
-        inner, visual_gen_mapping=vgm, async_ulysses=True, runtime=None
+        inner, visual_gen_mapping=vgm, async_ulysses=True, config=config, runtime=None
     )
     assert isinstance(standalone, ulysses_attention.H3UlyssesAttention)
     assert standalone._stream is created[-1]
