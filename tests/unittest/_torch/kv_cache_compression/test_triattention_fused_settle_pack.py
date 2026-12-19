@@ -19,7 +19,7 @@ _WIDTH_KEEP_CASES = [
 
 
 def _settle_oracle(scores, row_lengths, row_prompt_offsets, provisional, output, keep_count):
-    """Settle tied provisional scores deterministically into ascending ordinals."""
+    """Settle tied provisional scores deterministically into ascending positions."""
     rows_total, width = scores.shape
     for row in range(rows_total):
         lanes = [int(i) for i in provisional[row, :keep_count] if int(i) >= 0]
@@ -109,18 +109,14 @@ def test_settle_matches_torch_oracle(eviction_mode, width, keep_count):
         )
         torch.cuda.synchronize(device)
 
-        assert torch.equal(output_actual, output_reference), f"kept ordinals differ (seed {seed})"
+        assert torch.equal(output_actual, output_reference), f"kept positions differ (seed {seed})"
 
 
 def test_settle_handles_topk_sentinel_padding():
-    """Rows shorter than KEEP_COUNT arrive -1-padded and must settle inertly.
+    """Ignore TopK's -1 padding without reading outside the score row.
 
-    The production top-k pads a row shorter than KEEP_COUNT with -1
-    sentinels (a zero-width padded row is all sentinels). The settle's
-    threshold gather must skip those lanes -- never touching the score byte
-    before the row -- while emitting exactly the real ordinals; the output
-    slots past a short row's length stay untouched (rows that short move
-    nothing downstream). Full rows must keep byte-identical behavior.
+    Only valid positions may overwrite the output. Short rows leave the remaining
+    slots untouched, and full rows must still match the reference exactly.
     """
     device = torch.device("cuda", torch.cuda.current_device())
     rows_total, width, keep_count = 4, 33, 7
@@ -160,13 +156,13 @@ def test_settle_handles_topk_sentinel_padding():
         emitted = min(length, keep_count)
         if length > keep_count:
             # Reference keep set: score-descending with lowest-index ties,
-            # emitted as ascending absolute ordinals.
+            # emitted as ascending absolute positions.
             order = sorted(range(length), key=lambda i: (-float(scores[row, i]), i))
             expected = sorted(order[:keep_count])
         else:
             expected = list(range(length))
         expected_row = torch.tensor(
-            [ordinal + prompt for ordinal in expected], dtype=torch.int32, device=device
+            [position + prompt for position in expected], dtype=torch.int32, device=device
         )
         assert torch.equal(output[row, :emitted], expected_row), f"row {row}"
         assert (output[row, emitted:] == stale).all(), f"row {row} tail"

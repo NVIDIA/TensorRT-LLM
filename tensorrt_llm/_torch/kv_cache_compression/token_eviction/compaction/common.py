@@ -171,11 +171,11 @@ class TokenCompaction:
                     block_offsets=offsets,
                     kept_positions=self.kept_positions,
                     source_lengths=self.source_lengths,
-                    dense_destination_bases=self.prompt_lengths,
+                    dense_destination_starts=self.prompt_lengths,
                     dense_move_offsets=rows[3] if cache is target else rows[5],
                     protected_tail_capacity=cache._generation_kv_capacity_headroom,
                     swa_move_offsets=rows[4] if cache is target else None,
-                    swa_destination_bases=self.swa_destination_starts if cache is target else None,
+                    swa_destination_starts=self.swa_destination_starts if cache is target else None,
                 )
             )
         self.last_use = torch.cuda.current_stream(device).record_event()
@@ -359,11 +359,11 @@ def build_compactor(
     block_offsets: torch.Tensor,
     kept_positions: torch.Tensor,
     source_lengths: torch.Tensor,
-    dense_destination_bases: torch.Tensor,
+    dense_destination_starts: torch.Tensor,
     dense_move_offsets: torch.Tensor,
     protected_tail_capacity: int,
     swa_move_offsets: torch.Tensor | None = None,
-    swa_destination_bases: torch.Tensor | None = None,
+    swa_destination_starts: torch.Tensor | None = None,
 ) -> Callable[[torch.Tensor, int], None]:
     """Choose the cache copy once. Every round packs its retained positions and protected tail."""
     dense_layers = layout.dense_layers
@@ -388,20 +388,20 @@ def build_compactor(
         dtype=torch.int32,
         device=device,
     )
-    dense = TokenMoves(dense_move_indices, dense_move_offsets, dense_destination_bases)
+    dense = TokenMoves(dense_move_indices, dense_move_offsets, dense_destination_starts)
     sliding = None
     swa_move_indices = None
     swa_window = 0
     if layout.swa_layers:
-        if layout.swa_window is None or swa_destination_bases is None or swa_move_offsets is None:
-            raise ValueError("Sliding layers need a window, destination bases and move offsets")
+        if layout.swa_window is None or swa_destination_starts is None or swa_move_offsets is None:
+            raise ValueError("Sliding layers need a window, destination starts and move offsets")
         swa_window = layout.swa_window
         swa_move_indices = torch.empty(
             (num_kv_heads, (swa_window + protected_tail_capacity) * max_requests),
             dtype=torch.int32,
             device=device,
         )
-        sliding = TokenMoves(swa_move_indices, swa_move_offsets, swa_destination_bases)
+        sliding = TokenMoves(swa_move_indices, swa_move_offsets, swa_destination_starts)
 
     pack_args = (
         source_lengths,

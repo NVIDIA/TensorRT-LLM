@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Select ascending cache ordinals from local or TP-wide scores."""
+"""Select cache positions in ascending order from local or shared scores."""
 
 from __future__ import annotations
 
@@ -62,7 +62,7 @@ def _settle_ties_kernel(
     selection_row_lengths,
     prompt_lengths,
     provisional_rows,
-    kept_ordinal_rows,
+    kept_positions,
     WIDTH: tl.constexpr,
     KEEP_COUNT: tl.constexpr,
     SELECTION_ROWS: tl.constexpr,
@@ -72,11 +72,10 @@ def _settle_ties_kernel(
     request = tl.program_id(0)
     selection_domain = tl.program_id(1)
     row = request * SELECTION_ROWS + selection_domain
-    row_output = kept_ordinal_rows + row * KEEP_COUNT
+    row_output = kept_positions + row * KEEP_COUNT
     row_scores = selection_scores_rows + row * WIDTH
     row_selected = provisional_rows + row * KEEP_COUNT
-    # Rebases the decode-relative ordinals to absolute positions (per request:
-    # every selection row of a request shares its pinned prompt length).
+    # The score rows start after the prompt. The cache positions include it.
     prompt_length = tl.load(prompt_lengths + request)
 
     threshold = float("inf")
@@ -141,7 +140,7 @@ def settle_ties(
     lengths: torch.Tensor,
     prompts: torch.Tensor,
     provisional: torch.Tensor,
-    kept: torch.Tensor,
+    kept_positions: torch.Tensor,
     *,
     request_count: int,
 ) -> None:
@@ -152,8 +151,8 @@ def settle_ties(
         lengths,
         prompts,
         provisional,
-        kept,
+        kept_positions,
         WIDTH=scores.shape[1],
-        KEEP_COUNT=kept.shape[1],
+        KEEP_COUNT=kept_positions.shape[1],
         SELECTION_ROWS=rows,
     )

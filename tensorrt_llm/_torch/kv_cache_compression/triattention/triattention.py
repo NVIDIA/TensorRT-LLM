@@ -310,9 +310,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             self._mean_cos,
             self._mean_sin,
             self._decode_lengths_device,
-            None,
             request_count=request_count,
-            swa_rebase_delta=0,
         )
         scores = self._single_request_scores if score_buffer is None else score_buffer
         self._launch_score(request_count, score_buffer)

@@ -270,9 +270,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
         tri._mean_cos,
         tri._mean_sin,
         tri._decode_lengths_device,
-        None,
         request_count=2,
-        swa_rebase_delta=0,
     )
     cosine = torch.zeros_like(tri._mean_cos)
     sine = torch.zeros_like(tri._mean_sin)

@@ -137,7 +137,7 @@ def build_compaction(**overrides):
     assert isinstance(pool, torch.Tensor)
     device = pool.device
     swa_window = int(args["swa_window"] or 0) if has_swa else 0
-    swa_destination_bases = torch.empty_like(args["prompt_offsets"]) if has_swa else None
+    swa_destination_starts = torch.empty_like(args["prompt_offsets"]) if has_swa else None
 
     def capacity_offsets(count):
         return torch.arange(0, (request_count + 1) * count, count, dtype=torch.int32, device=device)
@@ -160,11 +160,11 @@ def build_compaction(**overrides):
             block_offsets=args["kv_block_offsets"],
             kept_positions=positions,
             source_lengths=args["valid_sequence_lengths"],
-            dense_destination_bases=args["prompt_offsets"],
+            dense_destination_starts=args["prompt_offsets"],
             dense_move_offsets=args["dense_move_offsets"],
             protected_tail_capacity=tail,
             swa_move_offsets=args["swa_move_offsets"],
-            swa_destination_bases=swa_destination_bases,
+            swa_destination_starts=swa_destination_starts,
         )
     ]
     if has_draft:
@@ -179,7 +179,7 @@ def build_compaction(**overrides):
                 block_offsets=args["draft_kv_block_offsets"],
                 kept_positions=positions,
                 source_lengths=args["valid_sequence_lengths"],
-                dense_destination_bases=args["prompt_offsets"],
+                dense_destination_starts=args["prompt_offsets"],
                 dense_move_offsets=args["draft_move_offsets"],
                 protected_tail_capacity=draft_tail,
             )
@@ -197,18 +197,17 @@ def build_compaction(**overrides):
         draft_move_offsets=args["draft_move_offsets"] if has_draft else None,
         has_swa=has_swa,
         swa_window=swa_window,
-        swa_destination_bases=swa_destination_bases,
-        swa_rebase_delta=keep_count - swa_window,
+        swa_destination_starts=swa_destination_starts,
     )
 
 
 def run_compaction(compaction):
     """Supply sliding-window destinations, then apply each bound mover."""
-    if compaction["swa_destination_bases"] is not None:
+    if compaction["swa_destination_starts"] is not None:
         torch.add(
             compaction["prompt_offsets"],
-            compaction["swa_rebase_delta"],
-            out=compaction["swa_destination_bases"],
+            compaction["decode_keep_count"] - compaction["swa_window"],
+            out=compaction["swa_destination_starts"],
         )
     for move in compaction["movers"]:
         move(compaction["positions"], compaction["request_count"])

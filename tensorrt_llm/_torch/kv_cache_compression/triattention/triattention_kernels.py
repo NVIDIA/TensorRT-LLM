@@ -235,13 +235,10 @@ def _compute_mean_phase_kernel(
     mean_cos,
     mean_sin,
     decode_lengths,
-    swa_bases,
-    swa_delta,
     NUM_FREQS: tl.constexpr,
     F_BLOCK: tl.constexpr,
-    HAS_SWA: tl.constexpr,
 ):
-    """Evaluate fixed-order phase means and derive active decode/SWA metadata."""
+    """Compute the mean phase and the number of generated tokens for each request."""
     request = tl.program_id(0)
     f = tl.arange(0, F_BLOCK)
     position = tl.load(logical_lengths + request).to(tl.float32)
@@ -256,8 +253,6 @@ def _compute_mean_phase_kernel(
     tl.store(mean_sin + request * NUM_FREQS + f, sin_sum * (1.0 / 17), f < NUM_FREQS)
     prompt = tl.load(prompt_lengths + request)
     tl.store(decode_lengths + request, tl.load(source_lengths + request) - prompt)
-    if HAS_SWA:
-        tl.store(swa_bases + request, prompt + swa_delta)
 
 
 def compute_mean_phase(
@@ -268,10 +263,8 @@ def compute_mean_phase(
     mean_cos: torch.Tensor,
     mean_sin: torch.Tensor,
     decode_lengths: torch.Tensor,
-    swa_bases: torch.Tensor | None,
     *,
     request_count: int,
-    swa_rebase_delta: int,
 ) -> None:
     """Evaluate active phase rows without a sequence-length-sized lookup table."""
     _compute_mean_phase_kernel[(request_count,)](
@@ -282,11 +275,8 @@ def compute_mean_phase(
         mean_cos,
         mean_sin,
         decode_lengths,
-        swa_bases,
-        swa_rebase_delta,
         NUM_FREQS=omega.numel(),
         F_BLOCK=triton.next_power_of_2(omega.numel()),
-        HAS_SWA=swa_bases is not None,
         num_warps=1,
         enable_fp_fusion=False,
     )
