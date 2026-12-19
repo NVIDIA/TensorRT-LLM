@@ -6385,8 +6385,10 @@ def _tcp_setup_on_the_loopback(monkeypatch, failure=None, target=None):
     followers, the setup's bound 3 s and each dial's 0.4 s. With ``failure``, the leader's dial to
     follower ``target`` (its ``target``-th, in rank order) never reaches it: ``"refused"`` fails
     at once, ``"unreachable"`` runs into the dial's bound. Returns each rank's ``(failed,
-    connected)``, how long its setup took, every channel connect as ``(rank, start, end,
-    budget)`` (the leader's dials and the followers' takes), and each rank's collectives."""
+    connected)``, every channel connect as ``(rank, start, end, budget)`` (the leader's dials and
+    the followers' takes), and each rank's collectives. The tests check timing by those budgets,
+    not by each rank's wall time, which also counts the hello and the final allgather. A stuck
+    rank fails the others at the world's barrier, which waits at most 30 s."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
@@ -6419,9 +6421,7 @@ def _tcp_setup_on_the_loopback(monkeypatch, failure=None, target=None):
         worker = IdleNotificationRuntime(
             world.comm(rank), "127.0.0.1" if rank else None, tiers, None, remote=("tcp",)
         )
-        start = time.monotonic()
         state, failed, connected, _ = worker._setup_tcp(rank, [1, 2, 3])
-        took = time.monotonic() - start
         # The links this rank kept: the leader's (follower, channel, key) each, a follower's
         # (channel, key).
         if rank == 0:
@@ -6430,10 +6430,9 @@ def _tcp_setup_on_the_loopback(monkeypatch, failure=None, target=None):
             channels = [state[0]] if state else []
         for channel in channels:
             channel.close()
-        return (failed, connected), took
+        return failed, connected
 
-    results = _run_ranks(4, run)
-    return [result for result, _ in results], [took for _, took in results], calls, world.kinds
+    return _run_ranks(4, run), calls, world.kinds
 
 
 @pytest.mark.parametrize("target", [1, 2, 3])
@@ -6448,13 +6447,13 @@ def test_a_failed_tcp_dial_ends_every_ranks_setup_within_that_dials_time(
     connection with at most a dial's bound as its budget, so no rank waits for the setup's bound.
     Fail-before: that follower waited for its connection until the setup's 3 s bound, and every
     rank with it in the allgather."""
-    results, took, calls, kinds = _tcp_setup_on_the_loopback(monkeypatch, failure, target)
+    results, calls, kinds = _tcp_setup_on_the_loopback(monkeypatch, failure, target)
     reason = {"refused": "connect: ECONNREFUSED", "unreachable": "connect: ETIMEDOUT"}[failure]
     assert results == [({target: reason}, {1, 2, 3} - {target})] * 4
-    # The contract, from the recorded budgets: no follower waits longer than a dial. The setup's
-    # bound on each rank's time only guards against a stuck run.
+    # The contract, from the recorded budgets: the leader dials with at most a dial's bound, and
+    # no follower waits longer than a dial.
+    assert all(0 < budget <= 0.4 for rank, _, _, budget in calls if rank == 0), calls
     assert all(budget <= 0.4 for rank, _, _, budget in calls if rank != 0), calls
-    assert max(took) < 3.0, took
     assert not [call for call in calls if call[0] == target]
     assert kinds[1] == kinds[2] == kinds[3] == kinds[0]
 
@@ -6466,7 +6465,7 @@ def test_every_tcp_follower_takes_its_connection_after_the_leaders_last_dial(mon
     from its listener, where NIQL's dial left it with its admission token, with at most a dial's
     bound as its budget too, so no follower waits on a dial in flight. Fail-before: each follower
     waited for its connection while the leader dialed, with the setup's whole bound."""
-    results, took, calls, kinds = _tcp_setup_on_the_loopback(monkeypatch)
+    results, calls, kinds = _tcp_setup_on_the_loopback(monkeypatch)
     assert results == [({}, {1, 2, 3})] * 4
     dials = [call for call in calls if call[0] == 0]
     assert len(dials) == 3 and all(0 < budget <= 0.4 for *_, budget in dials), dials
@@ -6475,8 +6474,6 @@ def test_every_tcp_follower_takes_its_connection_after_the_leaders_last_dial(mon
     assert all(budget <= 0.4 for *_, budget in takes), takes
     last_dial = max(end for _, _, end, _ in dials)
     assert all(start >= last_dial for _, start, _, _ in takes), calls
-    # The setup's bound on each rank's time only guards against a stuck run.
-    assert max(took) < 3.0, took
     assert kinds[1] == kinds[2] == kinds[3] == kinds[0]
 
 
