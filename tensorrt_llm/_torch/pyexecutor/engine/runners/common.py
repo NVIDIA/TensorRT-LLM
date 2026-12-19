@@ -308,16 +308,3 @@ def make_scheduled_inputs(
         enable_spec_decode=enable_spec_decode,
         runtime_draft_len=runtime_draft_len,
     )
-
-
-def resolve_mrope_position_deltas_cache(model: torch.nn.Module | None) -> torch.Tensor | None:
-    """The MRoPE delta cache held by ``model`` or by its draft model.
-
-    ``None`` for every model that does not keep one, which is also how
-    ``should_enable_overlap_headroom`` learns that the seat pool may be widened:
-    the cache is sized from ``max_num_tokens`` rather than from the seat pool.
-    """
-    cache = getattr(model, "mrope_position_deltas_cache", None)
-    if cache is None:
-        cache = getattr(getattr(model, "draft_model", None), "mrope_position_deltas_cache", None)
-    return cache

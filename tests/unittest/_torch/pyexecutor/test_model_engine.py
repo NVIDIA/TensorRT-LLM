@@ -172,6 +172,8 @@ def test_cleanup_releases_runner_model_before_release_gc(
     engine = object.__new__(ModelEngine)
     model = torch.nn.Linear(1, 1)
     model_ref = weakref.ref(model)
+    engine.mrope_deltas = torch.zeros(2, dtype=torch.int32)
+    deltas_ref = weakref.ref(engine.mrope_deltas)
     error = RuntimeError("release failed")
     loader = Mock()
     if failure_stage == "loader":
@@ -191,6 +193,7 @@ def test_cleanup_releases_runner_model_before_release_gc(
 
     def collect() -> None:
         assert model_ref() is None
+        assert deltas_ref() is None
         if failure_stage == "gc" and release_gc.call_count == 1:
             raise error
 
@@ -558,10 +561,10 @@ class DecoderForwardTestCase(unittest.TestCase):
         self.assertNotIn("mrope_delta_write_seq_slots", model_kwargs)
         # Read slots are dense w.r.t. the generation batch: the padded dummy
         # has no MRoPE metadata, so it resolves to the reserved zero slot
-        # (max_num_tokens * pp_size) rather than being dropped, which would
+        # after the real seats rather than being dropped, which would
         # shift every later request onto another request's delta.
         self.assertEqual(
-            model_kwargs["mrope_delta_read_seq_slots"].cpu().tolist(), [0, engine.max_num_tokens]
+            model_kwargs["mrope_delta_read_seq_slots"].cpu().tolist(), [0, engine.max_num_seq_slots]
         )
         self.assertNotIn("multimodal_embedding", multimodal.py_multimodal_data)
 
@@ -587,7 +590,8 @@ class DecoderForwardTestCase(unittest.TestCase):
         # One entry per generation request, in batch order; the reserved zero
         # slot stands in for the text-only request's zero delta.
         self.assertEqual(
-            model_kwargs["mrope_delta_read_seq_slots"].cpu().tolist(), [0, engine.max_num_tokens, 2]
+            model_kwargs["mrope_delta_read_seq_slots"].cpu().tolist(),
+            [0, engine.max_num_seq_slots, 2],
         )
         # Only the two multimodal requests are seeded, which only marks their slots.
         self.assertEqual(
@@ -1242,9 +1246,6 @@ def test_pcg_fx_fallback_policy_is_model_specific(
     ):
         monkeypatch.setattr(model_engine_module, name, Mock())
     monkeypatch.setattr(
-        model_engine_module, "resolve_mrope_position_deltas_cache", lambda model: None
-    )
-    monkeypatch.setattr(
         model_engine_module,
         "declares_recurrent_state",
         lambda config: model_kind in ("gdn", "mamba"),
@@ -1344,9 +1345,6 @@ def test_init_from_model_overlap_headroom_reads_target_recurrent_declaration(
         scheduler_config=SimpleNamespace(gen_preemption=None),
     )
     engine.model = SimpleNamespace(model_config=model_config)
-    monkeypatch.setattr(
-        model_engine_module, "resolve_mrope_position_deltas_cache", lambda model: None
-    )
     monkeypatch.setattr(
         model_engine_module,
         "prepare_loaded_model",

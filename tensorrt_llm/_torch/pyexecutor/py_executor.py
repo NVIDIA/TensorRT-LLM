@@ -198,7 +198,7 @@ from .scheduler.ctx_decoder_batch import (CtxDecoderBatcher,
 from .scheduler.gen_admission_queue import (GenAdmissionConfig,
                                             GenAdmissionWaitingQueue)
 from .scheduler.gen_preemption import create_gen_preemption
-from .scheduler.scheduler import RemoteTailPhase
+from .scheduler.scheduler import RemoteTailPhase, get_llm_scheduler
 from .scheduler.scheduler_v2 import KVCacheV2Scheduler
 from .scheduler.waiting_queue import AgingPriorityWaitingQueue
 
@@ -1390,7 +1390,8 @@ class PyExecutor:
         # the hang-detector status provider are initialized.
         self.kv_cache_transceiver = kv_cache_transceiver
         # Context-only preemption must not free pages a transfer still reads.
-        set_probe = getattr(self.scheduler, "set_transfer_probe", None)
+        set_probe = getattr(get_llm_scheduler(self.scheduler),
+                            "set_transfer_probe", None)
         transfer_probe = getattr(kv_cache_transceiver, "has_inflight_transfer",
                                  None)
         if set_probe is not None and transfer_probe is not None:
@@ -3084,7 +3085,8 @@ class PyExecutor:
         """Tell the scheduler which context requests sit in ``batch``, the
         previous batch kept unprocessed this pass (None: nothing is held back),
         so context-only preemption leaves them alone until it is processed."""
-        report = getattr(self.scheduler, "set_unprocessed_context", None)
+        report = getattr(get_llm_scheduler(self.scheduler),
+                         "set_unprocessed_context", None)
         if report is None:
             return
         report(frozenset() if batch is None else frozenset(
@@ -7238,9 +7240,10 @@ class PyExecutor:
         supports_speculation = spec_config is None or (
             spec_config.spec_dec_mode.is_dspark() and cast(
                 DSparkDecodingConfig, spec_config).draft_is_embedded_in_target)
-        if (not isinstance(self.scheduler, KVCacheV2Scheduler)
-                or self.dist.pp_size != 1 or self.dist.cp_size != 1
-                or not supports_speculation or self.max_beam_width != 1
+        if (not isinstance(get_llm_scheduler(self.scheduler),
+                           KVCacheV2Scheduler) or self.dist.pp_size != 1
+                or self.dist.cp_size != 1 or not supports_speculation
+                or self.max_beam_width != 1 or runner is None
                 or not runner.enabled or not runner.padding_enabled):
             raise ValueError(
                 "Conditional disaggregation with attention DP requires V2 "
@@ -7294,7 +7297,7 @@ class PyExecutor:
         else:
             phase = RemoteTailPhase.NONE
         self._remote_tail_phase = phase
-        scheduler = cast(KVCacheV2Scheduler, self.scheduler)
+        scheduler = cast(KVCacheV2Scheduler, get_llm_scheduler(self.scheduler))
         scheduler.set_remote_tail_phase(phase, context_ids, generation_ids)
 
     @nvtx_range("_can_queue")
@@ -10878,7 +10881,8 @@ class PyExecutor:
                     "CSA2 context model without decoder weights requires a valid "
                     "remote-tail split and replay window")
             return
-        context_limit = getattr(self.scheduler, "max_context_length", None)
+        context_limit = getattr(get_llm_scheduler(self.scheduler),
+                                "max_context_length", None)
         if self.max_num_tokens is not None and window > self.max_num_tokens:
             raise ValueError(
                 "CSA2 disaggregated remote-tail replay window exceeds max_num_tokens"
@@ -12269,7 +12273,8 @@ class PyExecutor:
                 active_requests, self.request_broadcaster.rank0_now,
                 self._get_request_admission_capacity(),
                 total_num_active_requests, waiting_queue)
-            scheduler = cast(KVCacheV2Scheduler, self.scheduler)
+            scheduler = cast(KVCacheV2Scheduler,
+                             get_llm_scheduler(self.scheduler))
             scheduler.set_gen_paused_ids(preemption.paused_ids,
                                          preemption.resumed_ids)
             if self.dist.rank == 0:
@@ -13033,6 +13038,7 @@ class PyExecutor:
         """Schedule context, generation, and encoder requests for execution."""
         self._maybe_record_hang_diagnostic_phase("scheduling",
                                                  forward_completion="clear")
+        assert self.scheduler is not None
         if self.kv_cache_manager is not None:
             self.kv_cache_manager.prepare_expect_snapshot_points(
                 self.active_requests)

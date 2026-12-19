@@ -47,6 +47,7 @@ def cuda_graph_runner_and_kv_cache(
             max_cuda_graph_batch_size=128,
             max_beam_width=1,
             max_num_tokens=258,
+            num_seq_slots=13,
             spec_config=None,
             use_mrope=False,
             original_max_total_draft_tokens=0,
