@@ -52,7 +52,8 @@ from tensorrt_llm.executor.request import (PROFILE_ALREADY_IN_PROGRESS,
                                            PostprocParams)
 from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
-                                         is_context_length_exceeded_message)
+                                         is_context_length_exceeded_message,
+                                         is_request_rejection)
 from tensorrt_llm.inputs import prompt_inputs
 from tensorrt_llm.inputs.chat_template_guard import \
     unreferenced_chat_template_kwargs
@@ -219,6 +220,18 @@ if TYPE_CHECKING:
     from tensorrt_llm.visual_gen import VisualGen, VisualGenParams
     from tensorrt_llm.visual_gen.output import VisualGenOutput
     from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
+
+
+def _log_request_error(e: Exception) -> None:
+    """Log a failed request once, from inside its ``except`` block.
+
+    A rejected request is a client error, so it logs one line without a
+    traceback.
+    """
+    if is_request_rejection(e):
+        logger.warning(f"Request rejected: {sanitize_opaque_state_text(str(e))}")
+    else:
+        logger.error(sanitize_opaque_state_text(traceback.format_exc()))
 
 
 def _preprocess_in_conversation(
@@ -1679,9 +1692,9 @@ class OpenAIServer(_VideoRoutesMixin):
             status_code: HTTPStatus = HTTPStatus.BAD_REQUEST,
             error_code: Optional[Union[int, str]] = None) -> Response:
         message = sanitize_opaque_state_text(message)
-        # Over-length prompts are detected from the message text because they
-        # cross the executor IPC boundary as plain strings (RequestError), so
-        # no exception type survives to here.
+        # Over-length prompts are detected from the message text: this takes
+        # only a message, and no exception type marks that one refusal (a
+        # RequestRejectedError does not say why the request was rejected).
         code: Union[int, str] = (error_code if error_code is not None else
                                  status_code.value)
         if error_code is None and is_context_length_exceeded_message(message):
@@ -3542,9 +3555,11 @@ class OpenAIServer(_VideoRoutesMixin):
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except ValueError as e:
+            if is_request_rejection(e):
+                _log_request_error(e)
             return self._create_error_response_for_exception(e)
         except Exception as e:
-            logger.error(sanitize_opaque_state_text(traceback.format_exc()))
+            _log_request_error(e)
             return self._create_error_response_for_exception(e)
         finally:
             _record_input_processing("total", input_started)
@@ -4005,7 +4020,7 @@ class OpenAIServer(_VideoRoutesMixin):
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
-            logger.error(traceback.format_exc())
+            _log_request_error(e)
             return self._create_error_response_for_exception(e)
         finally:
             _record_input_processing("total", input_started)
@@ -4257,7 +4272,7 @@ class OpenAIServer(_VideoRoutesMixin):
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
-            logger.error(sanitize_opaque_state_text(traceback.format_exc()))
+            _log_request_error(e)
             return self._create_error_response_for_exception(e)
         finally:
             # A later prompt can fail or be cancelled while earlier requests
@@ -4428,8 +4443,13 @@ class OpenAIServer(_VideoRoutesMixin):
                 return JSONResponse(response.model_dump())
 
         except ValueError as e:
+            if is_request_rejection(e):
+                _log_request_error(e)
             return self._create_error_response_for_exception(e)
         except Exception as e:
+            if is_request_rejection(e):
+                _log_request_error(e)
+                return self._create_error_response_for_exception(e)
             logger.error("Error in harmony chat completion: %s",
                          sanitize_opaque_state_text(str(e)))
             logger.debug("Error details: %s",
@@ -4806,7 +4826,7 @@ class OpenAIServer(_VideoRoutesMixin):
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
-            logger.error(sanitize_opaque_state_text(traceback.format_exc()))
+            _log_request_error(e)
             return self._create_error_response_for_exception(e)
 
         finally:
