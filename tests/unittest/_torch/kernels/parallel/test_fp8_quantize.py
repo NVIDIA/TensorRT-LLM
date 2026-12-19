@@ -134,6 +134,19 @@ def test_fp8_quantize_1x128_vectorized_matches_elementwise(use_ue8m0):
     assert torch.equal(written(scale_a), written(scale_b))
 
 
+@pytest.mark.skipif(
+    getSMVersion() < 90,
+    reason="Requires the Hopper or newer block-scale quantizer",
+)
+@pytest.mark.parametrize("m,k", [(4, 128), (37, 576), (256, 1024)])
+def test_fp8_quantize_1x128_fake_matches_real(m, k):
+    # The fake must return the scale layout of the real op on this architecture:
+    # (ceil(k / 128), m) on the SM100 family, a flat buffer outside it.
+    a = torch.randn((m, k), device='cuda', dtype=torch.bfloat16)
+    torch.library.opcheck(torch.ops.trtllm.fp8_quantize_1x128.default, (a, ),
+                          test_utils=("test_faketensor", ))
+
+
 def mxfp8_quantize_check_accuracy(a, b, atol, rtol, percent):
     if torch.any(torch.isnan(a)):
         raise Exception("NaN in a")
