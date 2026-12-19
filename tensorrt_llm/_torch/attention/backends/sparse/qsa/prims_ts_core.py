@@ -49,7 +49,7 @@ _SUPPORTED_KV_DTYPES = (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
 # tree fails the TVM-FFI arity check at the first run instead of launching.
 _METADATA_RUN_FIXED_ARGS = 15
 
-PrimsTSGraphResources = dict[int, tuple[object, torch.Tensor]]
+PrimsTSGraphResources = dict[int, torch.Tensor]
 _graph_resources: ContextVar[PrimsTSGraphResources | None] = ContextVar(
     "qsa_prims_ts_graph_resources", default=None
 )
@@ -70,6 +70,7 @@ def _prims_ts_api():
     try:
         from ...prims_ts import (
             QTokenKvBlockSparsePagedTSWrapper,
+            get_q_token_kv_block_sparse_max_workspace_size,
             get_q_token_kv_block_sparse_workspace_size,
             make_q_token_kv_block_sparse_qo_indptr,
         )
@@ -78,6 +79,7 @@ def _prims_ts_api():
     return (
         QTokenKvBlockSparsePagedTSWrapper,
         get_q_token_kv_block_sparse_workspace_size,
+        get_q_token_kv_block_sparse_max_workspace_size,
         make_q_token_kv_block_sparse_qo_indptr,
     )
 
@@ -260,6 +262,7 @@ class _PrimsTSSparseCore:
     def __init__(self) -> None:
         self._plans: dict[tuple, _Plan] = {}
         self._workspace: torch.Tensor | None = None
+        self._reserved_workspaces: set[tuple] = set()
         # Captures outside the graph runner have no teardown hook for these references.
         self._unmanaged_graph_resources: PrimsTSGraphResources = {}
         self._qo_indptr: dict[tuple, torch.Tensor] = {}
@@ -276,20 +279,104 @@ class _PrimsTSSparseCore:
             if ws is not None:
                 # PrimTS launches use one ordered lane. Protect eager uses still
                 # queued on that lane when tensors were allocated on another stream.
-                stream = torch.cuda.current_stream(ws.device)
-                ws.record_stream(stream)
-                for plan in self._plans.values():
-                    prepared = plan.wrapper.prepared_plan
-                    if prepared is not None:
-                        offsets = prepared.attention_plan.qo_indptr
-                        if offsets is not None:
-                            offsets.record_stream(stream)
+                ws.record_stream(torch.cuda.current_stream(ws.device))
+                if ws.device != device:
+                    self._reserved_workspaces.clear()
             ws = torch.zeros(nbytes, dtype=torch.uint8, device=device)
             if self._plans:
                 self.plan_drops += 1
             self._plans.clear()
             self._workspace = ws
         return ws
+
+    def reserve_workspace(
+        self,
+        *,
+        max_num_tokens: int,
+        max_prefill_tokens: int,
+        max_num_requests: int,
+        num_qo_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        page_size: int,
+        block_topk: int,
+        max_seq_len_kv: int,
+        device: torch.device,
+        q_dtype: torch.dtype,
+        kv_dtype: torch.dtype,
+        out_dtype: torch.dtype,
+    ) -> None:
+        if device.type != "cuda":
+            return
+        max_num_tokens = max(max_num_tokens, 1)
+        max_prefill_tokens = max(max_prefill_tokens, 1)
+        max_num_requests = max(max_num_requests, 1)
+        effective_q_dtype = torch.float8_e4m3fn if kv_dtype == torch.float8_e4m3fn else q_dtype
+        padded_prefill_tokens = -(-max_prefill_tokens // _PREFILL_ROW_BUCKET) * _PREFILL_ROW_BUCKET
+        segments = min(max_num_requests + 1, padded_prefill_tokens)
+        raw_routes = segments + (padded_prefill_tokens - segments) // _PREFILL_GROUP_SIZE
+        max_prefill_routes = min(
+            padded_prefill_tokens,
+            -(-raw_routes // _PREFILL_ROUTE_BUCKET) * _PREFILL_ROUTE_BUCKET,
+        )
+        reserve_key = (
+            device.index,
+            max_num_tokens,
+            padded_prefill_tokens,
+            max_num_requests,
+            max_prefill_routes,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            block_topk,
+            max_seq_len_kv,
+            effective_q_dtype,
+            kv_dtype,
+            out_dtype,
+        )
+        with self._lock:
+            if reserve_key in self._reserved_workspaces:
+                return
+            if torch.cuda.is_current_stream_capturing():
+                return
+            _, _, max_workspace_size, _ = _prims_ts_api()
+            common = dict(
+                block_topk=block_topk,
+                max_seq_len_kv=max_seq_len_kv,
+                device=device,
+                q_dtype=effective_q_dtype,
+                kv_dtype=kv_dtype,
+                out_dtype=out_dtype,
+                kv_block_size=_KV_BLOCK_SIZE,
+            )
+            decode_bytes = max_workspace_size(
+                max_num_tokens,
+                max_num_requests,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim,
+                page_size,
+                group_sizes=(1,),
+                packed_query=False,
+                split_kv=True,
+                **common,
+            )
+            prefill_bytes = max_workspace_size(
+                padded_prefill_tokens,
+                max_num_requests,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim,
+                page_size,
+                group_sizes=(_PREFILL_GROUP_SIZE,),
+                max_num_routes=max_prefill_routes,
+                packed_query=True,
+                split_kv=False,
+                **common,
+            )
+            self._workspace_for(max(decode_bytes, prefill_bytes), device)
+            self._reserved_workspaces.add(reserve_key)
 
     def _route_offsets(
         self,
@@ -351,7 +438,7 @@ class _PrimsTSSparseCore:
         request_boundaries: tuple[int, ...] | None = None,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        wrapper_cls, workspace_size, make_qo_indptr = _prims_ts_api()
+        wrapper_cls, workspace_size, _, make_qo_indptr = _prims_ts_api()
         rows, num_qo_heads, head_dim = q.shape
         num_kv_heads = k_cache.shape[1]
         block_topk = block_ids.shape[-1]
@@ -416,12 +503,10 @@ class _PrimsTSSparseCore:
             num_routes = qo_indptr.numel() - 1
             split_kv = False
 
-        # The wrapper retains K/V storage, and every QSA layer has its own cache
-        # pool view, so plans are per layer buffer.
+        # K/V caches are launch arguments, so one planned wrapper serves every
+        # QSA layer with the same geometry and dtypes.
         key = (
             q.device.index,
-            k_cache.data_ptr(),
-            v_cache.data_ptr(),
             tuple(route_q.shape[:-2]),
             num_routes,
             group_size,
@@ -448,13 +533,18 @@ class _PrimsTSSparseCore:
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeError("QSA PrimTS plan must be prepared before CUDA-graph capture")
                 nbytes = workspace_size(
-                    route_q,
-                    k_cache,
-                    block_table,
+                    num_routes,
+                    num_qo_heads,
+                    num_kv_heads,
+                    head_dim,
+                    page_size,
                     block_topk=block_topk,
                     max_seq_len_kv=max_seq_len_kv,
+                    device=q.device,
+                    q_dtype=q.dtype,
+                    kv_dtype=k_cache.dtype,
                     out_dtype=out_dtype,
-                    qo_indptr=qo_indptr,
+                    packed_query=not is_decode,
                     group_size=group_size,
                     kv_block_size=_KV_BLOCK_SIZE,
                     split_kv=split_kv,
@@ -480,17 +570,16 @@ class _PrimsTSSparseCore:
                     out_dtype=out_dtype,
                 )
                 plan = self._plans[key] = _Plan(wrapper)
-            else:
-                resources = _graph_resources.get()
-                if resources is not None or torch.cuda.is_current_stream_capturing():
-                    # Retain the prepared state itself since the wrapper can replace it.
-                    prepared = plan.wrapper.prepared_plan
-                    workspace = self._workspace
-                    assert workspace is not None
-                    if prepared is not None:
-                        if resources is None:
-                            resources = self._unmanaged_graph_resources
-                        resources[id(prepared)] = (prepared, workspace)
+            resources = _graph_resources.get()
+            if resources is not None or torch.cuda.is_current_stream_capturing():
+                # Captured graphs read only the caller-owned workspace (fixed-Q
+                # offsets and placeholders live in immutable process-lifetime
+                # caches), so only the workspace must outlive the graph.
+                workspace = self._workspace
+                assert workspace is not None
+                if resources is None:
+                    resources = self._unmanaged_graph_resources
+                resources[id(workspace)] = workspace
             wrapper = plan.wrapper
             run_out = out.view_as(route_q) if is_decode else out
             run_args = (
@@ -600,11 +689,46 @@ def prims_ts_sparse_gqa(
     )
 
 
+def reserve_prims_ts_workspace(
+    *,
+    max_num_tokens: int,
+    max_prefill_tokens: int,
+    max_num_requests: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    block_topk: int,
+    max_seq_len_kv: int,
+    device: torch.device,
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    out_dtype: torch.dtype,
+) -> None:
+    """Size the shared QSA PrimTS workspace once to cover decode and prefill capacities."""
+    _CORE.reserve_workspace(
+        max_num_tokens=max_num_tokens,
+        max_prefill_tokens=max_prefill_tokens,
+        max_num_requests=max_num_requests,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        page_size=page_size,
+        block_topk=block_topk,
+        max_seq_len_kv=max_seq_len_kv,
+        device=device,
+        q_dtype=q_dtype,
+        kv_dtype=kv_dtype,
+        out_dtype=out_dtype,
+    )
+
+
 __all__ = [
     "PrimsTSGraphResources",
     "capture_prims_ts_graph_resources",
     "prims_ts_available",
     "prims_ts_sparse_gqa",
+    "reserve_prims_ts_workspace",
     "resolve_sparse_core_backend",
     "slice_request_boundaries",
 ]

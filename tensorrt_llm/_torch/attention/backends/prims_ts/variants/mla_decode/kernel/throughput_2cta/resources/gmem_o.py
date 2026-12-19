@@ -426,6 +426,63 @@ class GmemOResource(HighThroughputMlaResource):
         iter_n: cutlass.Constexpr[int],
     ) -> None:
         """Store one output-N slice after its O pipeline token is ready."""
+        self.epilogue_store_slice_impl(stage_info, row_sum, row_max, iter_n, None)
+
+    @producer_work
+    @cute.jit
+    def epilogue_store_rope_slice(
+        self,
+        stage_info: StageInfo,
+        *,
+        row_sum,
+        row_max,
+        rope_position,
+        iter_n: cutlass.Constexpr[int],
+    ) -> None:
+        """Fused-output slice store with the row's RoPE position already loaded."""
+        self.epilogue_store_slice_impl(
+            stage_info, row_sum, row_max, iter_n, rope_position
+        )
+
+    @cute.jit
+    def output_rope_position(self, stage_info: StageInfo):
+        """RoPE position of this thread's fused-output row (0 if invalid)."""
+        cfg = self.cfg
+        blk_coord = stage_info.work_tile.tile_idx
+        local_tidx = cute.arch.thread_idx()[0] % (
+            cfg.num_compute_warps * cfg.threads_per_warp
+        )
+        tile_h = cfg.mma_pv_tiler[0] // cfg.num_mma_ctas
+        row_in_tile = blk_coord[0] * tile_h + (
+            local_tidx & EPILOGUE_THREAD_TILE_MASK & EPILOGUE_ROW_MASK
+        )
+        flat_row, _, _, _, query_is_valid = self.query_row_state(
+            row_in_tile, blk_coord[1], blk_coord[2]
+        )
+        row = Int64(flat_row)
+        if cutlass.const_expr(self.cu_seqlens_q is None):
+            row += (
+                Int64(blk_coord[2]) * self.logical_num_heads_q * self.logical_seq_len_q
+            )
+        # Invalid rows (padded heads) never rotate. They read row 0, a live
+        # token whenever the kernel runs (a zero-row run dispatches nothing),
+        # and use position 0, so cos/sin is read at row 0 for them.
+        valid = row_in_tile < Int32(cfg.mma_qk_tiler[0]) and query_is_valid
+        position = self.output_quant.rope_position(
+            self.output_quant_args, row if valid else Int64(0)
+        )
+        return position if valid else Int32(0)
+
+    @cute.jit
+    def epilogue_store_slice_impl(
+        self,
+        stage_info: StageInfo,
+        row_sum,
+        row_max,
+        iter_n: cutlass.Constexpr[int],
+        rope_position,
+    ) -> None:
+        """Store one output-N slice; ``rope_position`` is None or preloaded."""
         cfg = self.cfg
         tidx = cute.arch.thread_idx()[0]
         blk_coord = stage_info.work_tile.tile_idx
@@ -475,6 +532,7 @@ class GmemOResource(HighThroughputMlaResource):
             self.output_quant is not None
             and self.partial_output is None
             and iter_n == 0
+            and rope_position is None
         ):
             self.prefetch_output_rope(
                 storage_flat_query_row,
@@ -496,6 +554,7 @@ class GmemOResource(HighThroughputMlaResource):
                 batch_idx,
                 iter_n * tile_d + g_j,
                 row_in_tile < physical_tile_rows and query_is_valid,
+                rope_position,
             )
         else:
             for load_idx in cutlass.range_constexpr(num_tmem_loads):
@@ -505,14 +564,18 @@ class GmemOResource(HighThroughputMlaResource):
                     t2r_shape, tmem_ptr, num=TCGEN05_32B_REGS_PER_LOAD
                 )
                 qk_acc_regs.store(loaded, load_idx * TCGEN05_32B_REGS_PER_LOAD)
-            for i in cutlass.range_constexpr(0, 128, 2):
-                scaled = mul_packed_f32x2(
-                    (qk_acc_regs[i], qk_acc_regs[i + 1]),
-                    (norm_scale, norm_scale),
-                )
-                qk_acc_regs[i] = scaled[0]
-                qk_acc_regs[i + 1] = scaled[1]
+            if cutlass.const_expr(not self.folds_output_norm()):
+                for i in cutlass.range_constexpr(0, 128, 2):
+                    scaled = mul_packed_f32x2(
+                        (qk_acc_regs[i], qk_acc_regs[i + 1]),
+                        (norm_scale, norm_scale),
+                    )
+                    qk_acc_regs[i] = scaled[0]
+                    qk_acc_regs[i + 1] = scaled[1]
 
+        output_column = iter_n * tile_d + g_j
+        if cutlass.const_expr(cfg.split_dv):
+            output_column += cute.arch.block_idx()[2] * tile_d
         if cutlass.const_expr(cfg.stage_bf16_output):
             if cutlass.const_expr(self.cu_seqlens_q is not None):
                 staged_row = storage_flat_query_row
@@ -525,7 +588,7 @@ class GmemOResource(HighThroughputMlaResource):
             self.store_staged_bf16_slice(
                 qk_acc_regs,
                 staged_row,
-                iter_n * tile_d + g_j,
+                output_column,
                 row_in_tile < physical_tile_rows and query_is_valid,
                 local_tidx,
             )
@@ -577,6 +640,9 @@ class GmemOResource(HighThroughputMlaResource):
                     stage_idx=stage_info.stage_idx
                     if cutlass.const_expr(cfg.use_tma_output)
                     else 0,
+                    fold_scales=self.output_fold_scales(
+                        norm_scale, iter_n + 1 == cfg.iterations_pv_n
+                    ),
                 )
             else:
                 if cutlass.const_expr(self.cu_seqlens_q is not None):
@@ -598,7 +664,7 @@ class GmemOResource(HighThroughputMlaResource):
                         * Int64(D)
                         * Int64(S_q)
                     )
-                output_base = o_base_ptr + iter_n * tile_d + g_j
+                output_base = o_base_ptr + output_column
                 for load_idx in cutlass.range_constexpr(num_tmem_loads):
                     for j in cutlass.range_constexpr(2):
                         offset = (
@@ -650,16 +716,28 @@ class GmemOResource(HighThroughputMlaResource):
             lse_row_sum = row_sum
             if cutlass.const_expr(cfg.is_fp8_qkv()):
                 lse_row_sum = lse_row_sum * fp8_p_scale_rcp(cfg)
+            if cutlass.const_expr(cfg.split_dv and self.attention_sinks is not None):
+                # The full-D sink epilogue shares this rounded product between
+                # normalization and LSE. Preserve that rounding for each panel.
+                scaled_max = cute.math.mul(
+                    self.scale_softmax_log2,
+                    row_max,
+                    rounding=cute.math.RoundingMode.NEAREST_EVEN,
+                )
+            else:
+                scaled_max = self.scale_softmax_log2 * row_max
             lse = (
-                cute.math.log2(lse_row_sum, fastmath=True)
-                + self.scale_softmax_log2 * row_max
+                cute.math.log2(lse_row_sum, fastmath=True) + scaled_max
                 if row_has_values
                 else Float32(-Float32.inf)
             )
             if cutlass.const_expr(self.lse_in_natural_log):
                 lse *= Float32(LN_2)
             lse_tidx = local_tidx
-            if lse_tidx < tile_h:
+            owns_lse = (
+                not cutlass.const_expr(cfg.split_dv) or cute.arch.block_idx()[2] == 0
+            )
+            if lse_tidx < tile_h and owns_lse:
                 lse_row_in_tile = head_tile_idx * tile_h + lse_tidx
                 (
                     storage_flat_lse_row,
@@ -709,18 +787,62 @@ class GmemOResource(HighThroughputMlaResource):
                             )
                         lse_base_ptr.store(final_lse(lse, cfg.lse_base_on_e))
 
+        if cutlass.const_expr(
+            rope_position is not None
+            and iter_n + 2 == cfg.iterations_pv_n
+            and cfg.use_tma_output
+        ):
+            # The rotary slice loads its coefficients after its first TMEM
+            # loads; warm L1 with them now that the preloaded position is in.
+            # Staged output only: after register stores the prefetch queues
+            # behind this slice's STGs and delays the O release that follows.
+            rotary_column = (cfg.iterations_pv_n - 1) * tile_d + g_j + 64
+            if rotary_column >= 448:
+                _, _, cos_sin, _ = self.output_quant_args
+                line = (
+                    cos_sin.iterator.raw_ptr()
+                    + Int64(rope_position) * 64
+                    + (rotary_column - 448) // 2
+                )
+                prims.prefetch_l1(line)
+                prims.prefetch_l1(line + 32)
+
         prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
         cute.arch.fence_view_async_tmem_load()
 
     @cute.jit
     def load_rotary_slice(
-        self, tmem_addr, norm_scale, flat_row, batch_idx, column, valid
+        self, tmem_addr, norm_scale, flat_row, batch_idx, column, valid, position=None
     ):
-        """Rotate the upper half before the other 64 accumulators become live."""
+        """Rotate the upper half before the other 64 accumulators become live.
+
+        With a folded quantizer the lower half stays unnormalized (see
+        ``output_fold_scales``); the upper half is normalized before rotation,
+        so rotated values and every block scale match the unfolded epilogue.
+        """
         row = Int64(flat_row)
         if cutlass.const_expr(self.cu_seqlens_q is None):
             row += Int64(batch_idx) * self.logical_num_heads_q * self.logical_seq_len_q
         result = cutlass.Array(Float32, 128, space=cutlass.AddressSpace.rmem)
+        rotary_column = column + 64
+        cos = cutlass.Array(Float32, 32, space=cutlass.AddressSpace.rmem)
+        sin = cutlass.Array(Float32, 32, space=cutlass.AddressSpace.rmem)
+        if cutlass.const_expr(position is not None):
+            # The position was loaded at the start of the epilogue, so these
+            # loads no longer wait for a dependent position load between the
+            # two TMEM loads. Every lane loads (column clamped in bounds) so
+            # the coefficients need no merge across branches; only valid rows
+            # at channels 448..511 apply them. Skipping the loads on the warps
+            # without rotary channels, even behind a warp-uniform branch, was
+            # up to 18% slower (B200 fused FP8 output, capacity 256, 8192
+            # rows: 429 -> 502 us).
+            self.output_quant.load_rotation(
+                self.output_quant_args,
+                position,
+                cute.math.max(rotary_column, Int32(448)),
+                cos,
+                sin,
+            )
         # The correction warp's register budget cannot keep 128 accumulators
         # and a batch of RoPE coefficients live together without serial loads.
         for half in cutlass.range_constexpr(2):
@@ -731,16 +853,20 @@ class GmemOResource(HighThroughputMlaResource):
                 values.store(
                     prims.tcgen05_ld(TCGEN05_32B_SHAPE, ptr, num=32), chunk * 32
                 )
-            for i in cutlass.range_constexpr(0, 64, 2):
-                scaled = mul_packed_f32x2(
-                    (values[i], values[i + 1]), (norm_scale, norm_scale)
-                )
-                values[i], values[i + 1] = scaled[0], scaled[1]
+            if cutlass.const_expr(half == 0 or not self.folds_output_norm()):
+                for i in cutlass.range_constexpr(0, 64, 2):
+                    scaled = mul_packed_f32x2(
+                        (values[i], values[i + 1]), (norm_scale, norm_scale)
+                    )
+                    values[i], values[i + 1] = scaled[0], scaled[1]
             if cutlass.const_expr(half == 0):
                 if valid:
-                    self.output_quant.rotate(
-                        self.output_quant_args, values, row, column + offset
-                    )
+                    if cutlass.const_expr(position is None):
+                        self.output_quant.rotate(
+                            self.output_quant_args, values, row, column + offset
+                        )
+                    elif rotary_column >= 448:
+                        self.output_quant.apply_rotation(values, cos, sin)
             result.store(values.load(0, 64), offset)
         return result
 
@@ -834,6 +960,32 @@ class GmemOResource(HighThroughputMlaResource):
             batch_idx,
         )
 
+    def folds_output_norm(self) -> bool:
+        """Whether the fused-output quantizer applies the row normalization.
+
+        The quantizer is then the only consumer of the slice registers, so it
+        takes raw TMEM values and folds the normalization into its multiplier.
+        The planner enables it (``fold_output_norm``, FP8 split schedule only)
+        where the epilogue is issue bound: register stores on SM107 with
+        128-value quantization blocks. Staged-tile plans keep the separate
+        normalization.
+        """
+        return (
+            self.output_quant is not None
+            and self.partial_output is None
+            and not self.cfg.stage_bf16_output
+            and self.cfg.fold_output_norm
+        )
+
+    def output_fold_scales(self, norm_scale, rotary_slice: bool):
+        """Per-half row scales left to the quantizer (None: already applied).
+
+        ``load_rotary_slice`` normalizes only the upper, rotated half.
+        """
+        if not self.folds_output_norm():
+            return None
+        return (norm_scale, None) if rotary_slice else (norm_scale,)
+
     @cute.jit
     def store_quantized_slice(
         self,
@@ -842,6 +994,7 @@ class GmemOResource(HighThroughputMlaResource):
         batch_idx,
         column,
         stage_idx=0,
+        fold_scales=None,
     ):
         row = Int64(flat_row)
         if cutlass.const_expr(self.cu_seqlens_q is None):
@@ -858,6 +1011,7 @@ class GmemOResource(HighThroughputMlaResource):
             column,
             rotary=False,
             shared_output=shared_output,
+            fold_scales=fold_scales,
         )
         if cutlass.const_expr(self.cfg.use_tma_output):
             cute.arch.fence_view_async_shared()

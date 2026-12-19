@@ -60,6 +60,9 @@ from tensorrt_llm._torch.attention.backends.prims_ts import (
 from tensorrt_llm._torch.attention.backends.prims_ts import (
     BlockSparseTSWrapper as _BlockSparseTSWrapper,
 )
+from tensorrt_llm._torch.attention.backends.prims_ts import (
+    get_prims_ts_block_sparse_workspace_size as _get_prims_ts_block_sparse_workspace_size,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,7 +126,44 @@ class _BlockSparsePlanKey:
             return str(error)
         return None
 
-    def plan(self) -> "BlockSparseTSWrapper | BlockSparsePagedTSWrapper":
+    def workspace_size(self) -> int:
+        paged = self.page_size is not None
+        kwargs: dict[str, object] = {
+            "device": self.device,
+            "max_blocks_per_row": self.max_blocks_per_row,
+            "use_kv_valid_bits": self.use_kv_valid_bits,
+            "mask_type": self.mask_type,
+            "q_data_type": self.qk_dtype,
+            "o_data_type": self.dtype,
+        }
+        if paged:
+            kwargs.update(page_size=self.page_size, kv_data_type=self.qk_dtype)
+        else:
+            kwargs.update(
+                use_block_sparse=self.use_block_sparse,
+                sparse_format=self.sparse_format,
+                use_proxy_routes=self.use_proxy_routes,
+                k_data_type=self.qk_dtype,
+                v_data_type=self.v_dtype,
+                sage_config=self.sage,
+            )
+        return int(
+            _get_prims_ts_block_sparse_workspace_size(
+                self.batch_size,
+                self.seq_len_q,
+                self.kv_capacity,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.q_block_size,
+                self.kv_block_size,
+                **kwargs,
+            )
+        )
+
+    def plan(
+        self, *, workspace_buffer: torch.Tensor | None = None
+    ) -> "BlockSparseTSWrapper | BlockSparsePagedTSWrapper":
         paged = self.page_size is not None
         wrapper_type = _BlockSparsePagedTSWrapper if paged else _BlockSparseTSWrapper
         assert wrapper_type is not None
@@ -138,7 +178,7 @@ class _BlockSparsePlanKey:
             self.q_block_size,
             self.kv_block_size,
         )
-        plan_kwargs = {
+        plan_kwargs: dict[str, object] = {
             "device": self.device,
             "max_blocks_per_row": self.max_blocks_per_row,
             "use_kv_valid_bits": self.use_kv_valid_bits,
@@ -146,6 +186,8 @@ class _BlockSparsePlanKey:
             "q_data_type": self.qk_dtype,
             "o_data_type": self.dtype,
         }
+        if workspace_buffer is not None:
+            plan_kwargs["workspace_buffer"] = workspace_buffer
         if paged:
             plan_args += (self.page_size,)
             plan_kwargs.update(kv_data_type=self.qk_dtype)
@@ -233,6 +275,7 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
     """
 
     PLAN_CACHE_KEY = "prims_ts_block_sparse"
+    WORKSPACE_CACHE_KEY = "prims_ts_block_sparse.workspace"
 
     supports_block_sparse_inputs = True
     supports_sage_smooth_v = True
@@ -378,12 +421,28 @@ class PrimsTSBlockSparseFmha(PrimsTSFmha):
 
         The cache lives on the attention metadata, like the FlashInfer wrappers
         and the MSA plans, so every layer that runs with one metadata object
-        reuses a plan and its graph-stable route workspace.
+        reuses a plan and its caller-owned route/Sage workspace.
         """
         cache = metadata.fmha_plan_caches.setdefault(self.PLAN_CACHE_KEY, {})
         wrapper = cache.get(key)
         if wrapper is None:
-            wrapper = key.plan()
+            workspace = None
+            if key.device.type == "cuda":
+                required_bytes = key.workspace_size()
+                if required_bytes > 0:
+                    shared = metadata.fmha_plan_caches.setdefault(self.WORKSPACE_CACHE_KEY, {})
+                    workspace = shared.get(key.device)
+                    if workspace is None or workspace.numel() < required_bytes:
+                        if torch.cuda.is_current_stream_capturing():
+                            raise RuntimeError(
+                                "PrimTS block-sparse workspace must be allocated before "
+                                "CUDA graph capture."
+                            )
+                        workspace = torch.empty(
+                            required_bytes, dtype=torch.uint8, device=key.device
+                        )
+                        shared[key.device] = workspace
+            wrapper = key.plan(workspace_buffer=workspace)
             cache[key] = wrapper
         return wrapper
 

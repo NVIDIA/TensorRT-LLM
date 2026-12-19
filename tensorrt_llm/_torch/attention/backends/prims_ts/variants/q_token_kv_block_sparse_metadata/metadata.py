@@ -19,11 +19,18 @@
 import functools
 import math
 import torch
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from ..block_sparse.common import num_sparse_pattern_heads
 from ...common.hardware import resolve_enable_pdl
 from ...common.scales import GlobalScale, resolve_scale
-from .selection import membership_planes
+from .selection import (
+    MAX_GROUP_SIZE,
+    MAX_TILE_SIZE_Q,
+    MAX_WIDE_GROUP_BLOCK_SIZE,
+    SUPPORTED_GROUP_SIZES,
+    membership_planes,
+)
 from typing import Any, Optional
 
 
@@ -59,7 +66,7 @@ class MetadataPlan:
     locator_head_multiplier: int = 1
     count_current_block_in_topk: bool = True
     fixed_query_len: int = 0
-    # Longest-first route order for persistent attention, and the plan-owned
+    # Longest-first route order for persistent attention, and the workspace-owned
     # completion counter the metadata grid rearms after each launch.
     route_order: Optional[torch.Tensor] = None
     route_order_counter: Optional[torch.Tensor] = None
@@ -197,6 +204,8 @@ class SparsePlan:
         out: torch.Tensor,
         sm_scale: Optional[GlobalScale] = None,
         v_scale: Optional[GlobalScale] = None,
+        kv_tensors: tuple[torch.Tensor, ...],
+        kv_scale_factors: Optional[Any] = None,
     ) -> torch.Tensor:
         """Launch prepared QToken-KvBlock-Sparse-Attention metadata and attention on the current stream."""
 
@@ -225,6 +234,24 @@ class SparsePlan:
 
         validate_16byte_alignment(query, "query")
         validate_16byte_alignment(out, "out")
+        scale_arg = (
+            kv_scale_factors
+            if kv_scale_factors is not None
+            else (tuple(kv_tensors[2:]) or None)
+        )
+        kv_tensors = self.attention_plan.check_kv(kv_tensors[:2], scale_arg)
+        for tensor in kv_tensors:
+            validate_16byte_alignment(tensor, "paged_kv_cache")
+        # Page count may change per run: keep cache locators and flat scale
+        # fragment rows within Int32.
+        k_cache = kv_tensors[0]
+        sparse_block_size = self.metadata_plan.sparse_block_size
+        validate_locator_capacity(k_cache, sparse_block_size=sparse_block_size)
+        if self.attention_plan.flat_kv_scales:
+            k_sf_cache = kv_tensors[2]
+            fragment_size = math.gcd(sparse_block_size, k_cache.shape[2])
+            if k_sf_cache.numel() // (fragment_size * k_sf_cache.shape[-1]) >= 1 << 31:
+                raise ValueError("flat scale factors exceed Int32 fragment rows")
 
         scale_qk = resolve_scale(sm_scale, self.bmm1_scale, "sm_scale", query.device)
         scale_v = resolve_scale(v_scale, self.bmm2_scale, "v_scale", query.device)
@@ -237,6 +264,7 @@ class SparsePlan:
             out=out,
             sm_scale=scale_qk,
             v_scale=scale_v,
+            kv_tensors=kv_tensors,
         )
 
     def run_unchecked(
@@ -250,6 +278,7 @@ class SparsePlan:
         out: torch.Tensor,
         sm_scale: GlobalScale,
         v_scale: GlobalScale,
+        kv_tensors: tuple[torch.Tensor, ...],
     ) -> torch.Tensor:
         """Launch tensors and scales that satisfy the prepared plan's ABI."""
         direct_q1_inputs = None
@@ -275,6 +304,7 @@ class SparsePlan:
             sm_scale,
             v_scale,
             direct_q1_inputs,
+            kv_tensors=kv_tensors,
         )
         return out
 
@@ -350,9 +380,10 @@ class WorkspaceLayout:
             if self.route_order_bytes
             else None
         )
+        # Attention takes the rest of the buffer, so its zero-at-rest state sits
+        # at the buffer end for every plan sharing this workspace.
         attention_workspace_buffer = workspace_bytes[
-            self.attention_workspace_byte_offset : self.attention_workspace_byte_offset
-            + self.attention_scratch_bytes
+            self.attention_workspace_byte_offset :
         ]
         return WorkspaceViews(
             q_token_kv_block_sparse_page_indices=q_token_kv_block_sparse_page_indices,
@@ -596,7 +627,7 @@ def build_plan_metadata(
     validate_wide_metadata_fits(
         group_size, max_seq_len_kv, sparse_block_size, block_indices.device.index
     )
-    metadata_module = get_metadata_module()
+    metadata_module = resolve_metadata_module_for_device(block_indices.device)
     if packed_query:
         metadata_module.run_packed(
             block_indices,
@@ -667,6 +698,223 @@ def get_metadata_module() -> Any:
     from flashinfer.jit import gen_prims_ts_q_token_kv_block_sparse_metadata_module
 
     return gen_prims_ts_q_token_kv_block_sparse_metadata_module().build_and_load()
+
+
+def resolve_metadata_module_for_device(device: torch.device | int) -> Any:
+    """Return the concrete native metadata module for ``device``.
+
+    On homogeneous hosts ``get_metadata_module()`` already returns the native
+    TVM-FFI module directly. On mixed-GPU hosts where ``_HeterogeneousAOTModule``
+    is returned, resolving once at plan time binds the concrete ``PackedFunc``
+    with no per-launch Python dispatch and triggers any fallback before capture.
+    """
+
+    module = get_metadata_module()
+    resolver = getattr(module, "_resolve_for_current_device", None)
+    if resolver is None:
+        return module
+    with torch.cuda.device(device):
+        return resolver()
+
+
+def get_max_workspace_size(
+    max_num_tokens: int,
+    max_num_requests: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    *,
+    block_topk: int,
+    max_seq_len_kv: int,
+    device: Optional[torch.device | str | int] = None,
+    q_dtype: torch.dtype = torch.float16,
+    kv_dtype: Optional[torch.dtype] = None,
+    out_dtype: Optional[torch.dtype] = None,
+    sparse_block_size: int = 4,
+    group_sizes: Optional[Sequence[int]] = None,
+    max_num_routes: Optional[int] = None,
+    packed_query: bool = True,
+    split_kv: Optional[bool] = None,
+    share_pattern_across_kv_heads: bool = True,
+    count_current_block_in_topk: bool = True,
+) -> int:
+    """Return an upper-bound workspace byte size shared across planned steps.
+
+    Evaluates every candidate group size and split-KV regime that can be
+    planned within ``max_num_tokens`` and ``max_num_requests``, including
+    non-monotonic split-KV route counts up to the device split-fanout ceiling.
+    Because all plans on one device anchor their zero-at-rest control state to
+    the buffer end with a fixed counter reserve, one zeroed buffer of the
+    returned size may be shared across all covered prefill, decode, and CUDA
+    graph plans on one stream.
+    """
+    from ...common.attention_args import validate_positive_int
+    from ...common.tensors import resolve_cuda_device
+    from ..decode.launch import shared_split_kv_counter_reserve
+    from ..decode.validation import validate_head_dim, validate_head_geometry
+    from .grouping import validate_group_capacity
+
+    max_num_tokens = validate_positive_int(max_num_tokens, "max_num_tokens")
+    max_num_requests = validate_positive_int(max_num_requests, "max_num_requests")
+    if max_num_routes is not None:
+        max_num_routes = validate_positive_int(max_num_routes, "max_num_routes")
+    validate_head_geometry(num_qo_heads, num_kv_heads)
+    head_dim = validate_head_dim(head_dim)
+    page_size = validate_positive_int(page_size, "page_size")
+    validate_metadata_storage_page_size(page_size)
+    block_topk = validate_positive_int(block_topk, "block_topk")
+    max_seq_len_kv = validate_positive_int(max_seq_len_kv, "max_seq_len_kv")
+    sparse_block_size = validate_sparse_block_size(sparse_block_size)
+    max_num_storage_pages = (max_seq_len_kv + page_size - 1) // page_size
+    max_seq_len_kv = validate_max_seq_len_kv(
+        max_seq_len_kv,
+        block_table_token_capacity=max_num_storage_pages * page_size,
+    )
+    if not isinstance(packed_query, bool):
+        raise TypeError("packed_query must be a bool")
+    if not isinstance(share_pattern_across_kv_heads, bool):
+        raise TypeError("share_pattern_across_kv_heads must be a bool")
+    if not isinstance(count_current_block_in_topk, bool):
+        raise TypeError("count_current_block_in_topk must be a bool")
+    if split_kv is None:
+        split_modes: tuple[bool, ...] = (False, True)
+    elif isinstance(split_kv, bool):
+        split_modes = (split_kv,)
+    else:
+        raise TypeError("split_kv must be a bool or None")
+    if not isinstance(q_dtype, torch.dtype):
+        raise TypeError("q_dtype must be a torch.dtype")
+    for dtype, name in ((kv_dtype, "kv_dtype"), (out_dtype, "out_dtype")):
+        if dtype is not None and not isinstance(dtype, torch.dtype):
+            raise TypeError(f"{name} must be a torch.dtype")
+    resolved_kv_dtype = q_dtype if kv_dtype is None else kv_dtype
+    resolved_out_dtype = q_dtype if out_dtype is None else out_dtype
+    fragment_size = math.gcd(sparse_block_size, page_size)
+
+    if group_sizes is not None:
+        if not isinstance(group_sizes, Sequence) or isinstance(
+            group_sizes, (str, bytes, bytearray, torch.Tensor)
+        ):
+            raise TypeError("group_sizes must be a sequence of integers or None")
+        if not group_sizes:
+            raise ValueError("group_sizes must be non-empty")
+        seen_groups: set[int] = set()
+        candidate_groups: list[int] = []
+        for raw_group in group_sizes:
+            group = validate_group_capacity(raw_group, num_qo_heads, num_kv_heads)
+            if not packed_query and group > max_num_tokens:
+                raise ValueError(
+                    f"fixed Q group_size={group} exceeds max_num_tokens={max_num_tokens}"
+                )
+            if group not in seen_groups:
+                seen_groups.add(group)
+                candidate_groups.append(group)
+
+    resolved_device, device_index = resolve_cuda_device(device)
+
+    if group_sizes is None:
+        from .selection import MAX_FP8_TRANSFORM_TILE_SIZE_Q
+
+        max_rows_per_kv_head = (
+            MAX_FP8_TRANSFORM_TILE_SIZE_Q
+            if (
+                q_dtype == torch.bfloat16
+                and resolved_kv_dtype == torch.float8_e4m3fn
+                and resolved_out_dtype == torch.bfloat16
+            )
+            else MAX_TILE_SIZE_Q
+        )
+        max_group = min(
+            MAX_GROUP_SIZE,
+            max_rows_per_kv_head // (num_qo_heads // num_kv_heads),
+        )
+        if not packed_query:
+            max_group = min(max_group, max_num_tokens)
+        max_smem: Optional[int] = None
+        candidate_groups = []
+        for group in SUPPORTED_GROUP_SIZES:
+            if group > max_group:
+                continue
+            if group > 8:
+                if not packed_query or fragment_size > MAX_WIDE_GROUP_BLOCK_SIZE:
+                    continue
+                if max_smem is None:
+                    max_smem = torch.cuda.get_device_properties(
+                        device_index
+                    ).shared_memory_per_block_optin
+                with torch.cuda.device(device_index):
+                    needed = wide_metadata_smem_bytes(
+                        group, max_seq_len_kv, sparse_block_size
+                    )
+                if needed < 0 or needed > max_smem:
+                    continue
+            candidate_groups.append(group)
+
+    split_route_limit = 0
+    if True in split_modes:
+        from ..decode.kernel.config import get_max_active_clusters_for_cluster_size
+
+        with torch.cuda.device(device_index):
+            max_active_clusters = get_max_active_clusters_for_cluster_size(1)
+        max_split_logical_routes = max(
+            max_active_clusters // 2,
+            min(128, shared_split_kv_counter_reserve(max_active_clusters)),
+        )
+        split_route_limit = max_split_logical_routes // num_kv_heads
+
+    max_bytes = 0
+    segments = min(max_num_requests + 1, max_num_tokens)
+    for group in candidate_groups:
+        # Standard packed steps (make_q_token_kv_block_sparse_qo_indptr) hold up
+        # to max_num_requests requests plus at most one CUDA-graph padding tail.
+        # Callers constructing arbitrary non-greedy qo_indptr layouts pass an
+        # explicit max_num_routes (up to max_num_tokens).
+        if max_num_routes is not None:
+            max_routes = (
+                min(max_num_tokens, max_num_routes)
+                if packed_query
+                else min(max_num_tokens // group, max_num_routes)
+            )
+        else:
+            max_routes = (
+                segments + (max_num_tokens - segments) // group
+                if packed_query
+                else max_num_tokens // group
+            )
+        for split_mode in split_modes:
+            if split_mode:
+                upper = min(max_routes, split_route_limit)
+                route_counts = list(range(1, upper + 1))
+                if max_routes > upper:
+                    route_counts.append(max_routes)
+            else:
+                route_counts = [max_routes]
+            for routes in route_counts:
+                size = get_workspace_layout(
+                    routes * group,
+                    block_topk,
+                    max_num_storage_pages,
+                    page_size,
+                    group,
+                    max_seq_len_kv=max_seq_len_kv,
+                    num_qo_heads=num_qo_heads,
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                    q_dtype=q_dtype,
+                    kv_dtype=resolved_kv_dtype,
+                    out_dtype=resolved_out_dtype,
+                    device=resolved_device,
+                    num_query_groups=routes,
+                    packed_query=packed_query,
+                    sparse_block_size=sparse_block_size,
+                    split_kv=split_mode,
+                    share_pattern_across_kv_heads=share_pattern_across_kv_heads,
+                    count_current_block_in_topk=count_current_block_in_topk,
+                ).total_bytes
+                if size > max_bytes:
+                    max_bytes = size
+    return max_bytes
 
 
 def get_metadata_output_shapes(
@@ -931,6 +1179,257 @@ def get_workspace_layout(
     )
 
 
+UNSET_ARG = object()
+
+
+def resolve_workspace_size_call(
+    args: tuple[Any, ...],
+    *,
+    block_topk: int,
+    max_seq_len_kv: int,
+    out_dtype: Optional[torch.dtype],
+    qo_indptr: Optional[torch.Tensor],
+    group_size: int,
+    kv_block_size: int,
+    split_kv: bool,
+    share_pattern_across_kv_heads: bool,
+    count_current_block_in_topk: bool,
+    q: Any,
+    k_cache: Any,
+    block_table: Any,
+    batch_size: Any,
+    num_qo_heads: Any,
+    num_kv_heads: Any,
+    head_dim: Any,
+    page_size: Any,
+    device: Any,
+    q_dtype: Any,
+    kv_dtype: Any,
+    packed_query: Any,
+) -> tuple[str, tuple[Any, ...], dict[str, Any]]:
+    """Dispatch tensor vs scalar arguments for ``get_q_token_kv_block_sparse_workspace_size``."""
+    has_tensor_kwargs = qo_indptr is not None or any(
+        value is not UNSET_ARG for value in (q, k_cache, block_table)
+    )
+    has_scalar_kwargs = any(
+        value is not UNSET_ARG
+        for value in (
+            batch_size,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            device,
+            q_dtype,
+            kv_dtype,
+            packed_query,
+        )
+    )
+    if has_tensor_kwargs and has_scalar_kwargs:
+        raise TypeError(
+            "get_q_token_kv_block_sparse_workspace_size cannot mix tensor and "
+            "scalar arguments"
+        )
+
+    use_scalar = has_scalar_kwargs or (
+        not has_tensor_kwargs
+        and (
+            len(args) == 5
+            or (
+                len(args) > 0
+                and not any(isinstance(arg, torch.Tensor) for arg in args)
+                and len(args) != 3
+            )
+        )
+    )
+
+    if use_scalar:
+        if any(isinstance(arg, torch.Tensor) for arg in args):
+            raise TypeError(
+                "get_q_token_kv_block_sparse_workspace_size cannot mix tensor "
+                "and scalar arguments"
+            )
+        if len(args) > 5:
+            raise TypeError(
+                "get_q_token_kv_block_sparse_workspace_size takes at most 5 "
+                f"positional scalar arguments, got {len(args)}"
+            )
+        scalar_names = (
+            "batch_size",
+            "num_qo_heads",
+            "num_kv_heads",
+            "head_dim",
+            "page_size",
+        )
+        bound_scalars: dict[str, Any] = {
+            "batch_size": batch_size,
+            "num_qo_heads": num_qo_heads,
+            "num_kv_heads": num_kv_heads,
+            "head_dim": head_dim,
+            "page_size": page_size,
+        }
+        for name, value in zip(scalar_names, args, strict=False):
+            if bound_scalars[name] is not UNSET_ARG:
+                raise TypeError(
+                    "get_q_token_kv_block_sparse_workspace_size got multiple "
+                    f"values for argument '{name}'"
+                )
+            bound_scalars[name] = value
+        missing = [name for name in scalar_names if bound_scalars[name] is UNSET_ARG]
+        if missing:
+            raise TypeError(
+                "get_q_token_kv_block_sparse_workspace_size missing required "
+                f"scalar argument(s): {', '.join(missing)}"
+            )
+        return (
+            "scalar",
+            (
+                bound_scalars["batch_size"],
+                bound_scalars["num_qo_heads"],
+                bound_scalars["num_kv_heads"],
+                bound_scalars["head_dim"],
+                bound_scalars["page_size"],
+            ),
+            dict(
+                block_topk=block_topk,
+                max_seq_len_kv=max_seq_len_kv,
+                device=None if device is UNSET_ARG else device,
+                q_dtype=torch.float16 if q_dtype is UNSET_ARG else q_dtype,
+                kv_dtype=None if kv_dtype is UNSET_ARG else kv_dtype,
+                out_dtype=out_dtype,
+                packed_query=False if packed_query is UNSET_ARG else packed_query,
+                group_size=group_size,
+                sparse_block_size=kv_block_size,
+                split_kv=split_kv,
+                share_pattern_across_kv_heads=share_pattern_across_kv_heads,
+                count_current_block_in_topk=count_current_block_in_topk,
+            ),
+        )
+
+    if len(args) == 5 and has_tensor_kwargs:
+        raise TypeError(
+            "get_q_token_kv_block_sparse_workspace_size cannot mix tensor and "
+            "scalar arguments"
+        )
+    if len(args) > 3:
+        raise TypeError(
+            "get_q_token_kv_block_sparse_workspace_size takes 3 positional "
+            "tensor arguments (q, k_cache, block_table) or 5 positional scalar "
+            f"arguments (batch_size, num_qo_heads, num_kv_heads, head_dim, page_size), got {len(args)}"
+        )
+    tensor_names = ("q", "k_cache", "block_table")
+    bound_tensors: dict[str, Any] = {
+        "q": q,
+        "k_cache": k_cache,
+        "block_table": block_table,
+    }
+    for name, value in zip(tensor_names, args, strict=False):
+        if bound_tensors[name] is not UNSET_ARG:
+            raise TypeError(
+                "get_q_token_kv_block_sparse_workspace_size got multiple "
+                f"values for argument '{name}'"
+            )
+        bound_tensors[name] = value
+    missing_tensors = [
+        name for name in tensor_names if bound_tensors[name] is UNSET_ARG
+    ]
+    if missing_tensors:
+        raise TypeError(
+            "get_q_token_kv_block_sparse_workspace_size requires either "
+            "(q, k_cache, block_table) tensors or (batch_size, num_qo_heads, "
+            "num_kv_heads, head_dim, page_size) scalars; missing: "
+            f"{', '.join(missing_tensors)}"
+        )
+    return (
+        "tensor",
+        (
+            bound_tensors["q"],
+            bound_tensors["k_cache"],
+            bound_tensors["block_table"],
+            block_topk,
+        ),
+        dict(
+            max_seq_len_kv=max_seq_len_kv,
+            out_dtype=out_dtype,
+            qo_indptr=qo_indptr,
+            group_size=group_size,
+            sparse_block_size=kv_block_size,
+            split_kv=split_kv,
+            share_pattern_across_kv_heads=share_pattern_across_kv_heads,
+            count_current_block_in_topk=count_current_block_in_topk,
+        ),
+    )
+
+
+def get_workspace_layout_from_scalars(
+    batch_size: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    page_size: int,
+    *,
+    block_topk: int,
+    max_seq_len_kv: int,
+    device: Optional[torch.device | str | int] = None,
+    q_dtype: torch.dtype = torch.float16,
+    kv_dtype: Optional[torch.dtype] = None,
+    out_dtype: Optional[torch.dtype] = None,
+    packed_query: bool = False,
+    group_size: int = 1,
+    sparse_block_size: int = 4,
+    split_kv: bool = True,
+    share_pattern_across_kv_heads: bool = True,
+    count_current_block_in_topk: bool = True,
+) -> WorkspaceLayout:
+    """Size QToken-KvBlock-Sparse workspace directly from scalar geometry."""
+    from ...common.attention_args import validate_positive_int
+    from ...common.tensors import resolve_cuda_device
+    from ..decode.validation import validate_head_dim, validate_head_geometry
+    from .grouping import validate_group_value
+
+    batch_size = validate_positive_int(batch_size, "batch_size")
+    group_size = validate_group_value(group_size)
+    block_topk = validate_positive_int(block_topk, "block_topk")
+    max_seq_len_kv = validate_positive_int(max_seq_len_kv, "max_seq_len_kv")
+    page_size = validate_positive_int(page_size, "page_size")
+    head_dim = validate_head_dim(head_dim)
+    validate_head_geometry(num_qo_heads, num_kv_heads)
+    sparse_block_size = validate_sparse_block_size(sparse_block_size)
+    validate_metadata_storage_page_size(page_size)
+    if not isinstance(packed_query, bool):
+        raise TypeError("packed_query must be a bool")
+    if not isinstance(q_dtype, torch.dtype):
+        raise TypeError("q_dtype must be a torch.dtype")
+    for dtype, name in ((kv_dtype, "kv_dtype"), (out_dtype, "out_dtype")):
+        if dtype is not None and not isinstance(dtype, torch.dtype):
+            raise TypeError(f"{name} must be a torch.dtype")
+    resolved_kv_dtype = q_dtype if kv_dtype is None else kv_dtype
+    resolved_out_dtype = q_dtype if out_dtype is None else out_dtype
+    resolved_device, _ = resolve_cuda_device(device)
+    max_num_storage_pages = (max_seq_len_kv + page_size - 1) // page_size
+    return get_workspace_layout(
+        batch_size * group_size,
+        block_topk,
+        max_num_storage_pages,
+        page_size,
+        group_size,
+        max_seq_len_kv=max_seq_len_kv,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        q_dtype=q_dtype,
+        kv_dtype=resolved_kv_dtype,
+        out_dtype=resolved_out_dtype,
+        device=resolved_device,
+        num_query_groups=batch_size,
+        packed_query=packed_query,
+        sparse_block_size=sparse_block_size,
+        split_kv=split_kv,
+        share_pattern_across_kv_heads=share_pattern_across_kv_heads,
+        count_current_block_in_topk=count_current_block_in_topk,
+    )
+
+
 def get_workspace_layout_from_tensors(
     query: torch.Tensor,
     k_cache: torch.Tensor,
@@ -1073,7 +1572,7 @@ def prepare_metadata_plan(
         block_table_token_capacity=block_table.shape[1] * storage_page_size,
     )
     enable_pdl = resolve_enable_pdl(enable_pdl, block_indices.device)
-    metadata_module = get_metadata_module()
+    metadata_module = resolve_metadata_module_for_device(block_indices.device)
     if query_major_memberships:
         metadata_run = (
             metadata_module.run_packed_query_major

@@ -30,6 +30,10 @@ from cutlass.experimental.task_scheduling.resources import (
     producer_work,
 )
 from dataclasses import dataclass, field, replace
+from .....device.packing import (
+    e4m3x2_to_bf16x2,
+    scale_e2m1x8_to_e4m3x8,
+)
 from ..config import FmhaConfig
 from ..device.windows import resolve_kv_tile_idx_context
 from ..device.common import (
@@ -69,6 +73,7 @@ class SmemKVResource(MemoryResource):
     desc_k_base: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
     desc_k_stage_base: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
     desc_v_base: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
+    raw_offset: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
     role: Constexpr[str] = field(init=False, default="kv")
 
     # Linked resources
@@ -82,6 +87,7 @@ class SmemKVResource(MemoryResource):
     # GMEM pointers and tensors
     block_tables: cute.Pointer | None = field(init=False, default=None)
     k_scales: cute.Tensor | None = field(init=False, default=None)
+    v_scales: cute.Tensor | None = field(init=False, default=None)
     tma_k_desc: cutlass.Pointer | None = field(init=False, default=None)
     tma_v_desc: cutlass.Pointer | None = field(init=False, default=None)
 
@@ -98,6 +104,7 @@ class SmemKVResource(MemoryResource):
         pipeline_config: PipelineConfig,
         cfg: FmhaConfig,
         k_scales: cute.Tensor | None = None,
+        v_scales: cute.Tensor | None = None,
         page_offsets_kv: Optional["SmemPageOffsetsKvResource"] = None,
         page_offsets_v: Optional["SmemPageOffsetsKvResource"] = None,
         block_tables: cute.Pointer | None = None,
@@ -105,18 +112,22 @@ class SmemKVResource(MemoryResource):
         **kwargs: Any,
     ) -> None:
         """Bind K/V TMA descriptors and reserve this role's SMEM staging."""
-        if role not in ("kv", "k", "v"):
+        if role not in ("kv", "k", "v", "raw"):
             raise ValueError(f"unsupported SmemKVResource role: {role}")
-        if role == "kv" and cfg.k_dtype.width != cfg.v_dtype.width:
+        if role == "kv" and cfg.q_dtype.width != cfg.v_mma_dtype.width:
             raise ValueError(
                 "a shared K/V buffer requires K and V to have the same element "
-                f"width; got {cfg.k_dtype.width} and {cfg.v_dtype.width}"
+                f"width; got {cfg.q_dtype.width} and {cfg.v_mma_dtype.width}"
             )
         super().__init__(pipeline_config=pipeline_config, **kwargs)
+        self.raw_offset = TaskLocalVariable(
+            dtype=Int32, default=Int32(0), docs="Raw K/V stage byte offset."
+        )
         self.role = role
         self.tma_k_desc = tma_k_desc
         self.tma_v_desc = tma_v_desc
         self.k_scales = k_scales
+        self.v_scales = v_scales
         self.page_offsets_kv = page_offsets_kv
         self.page_offsets_v = (
             page_offsets_v if page_offsets_v is not None else page_offsets_kv
@@ -127,6 +138,8 @@ class SmemKVResource(MemoryResource):
         # cfg.kv_stage, which is cfg.sK_shape[0].
         total_elements = pipeline_config.num_stages * cfg.sK_shape[1]
         size_bytes = total_elements * self.buffer_dtype(cfg, role).width // 8
+        if role == "raw":
+            size_bytes = pipeline_config.num_stages * cfg.raw_kv_stage_bytes
         if cfg.use_mxfp8_qk and role == "k":
             size_bytes += pipeline_config.num_stages * MX_SCALE_TILE_BYTES
         self.alloc = SmemAllocation(
@@ -168,7 +181,9 @@ class SmemKVResource(MemoryResource):
     @staticmethod
     def buffer_dtype(cfg: FmhaConfig, role: str) -> type:
         """Return the element type staged by a buffer with this role."""
-        return cfg.v_dtype if role == "v" else cfg.k_dtype
+        if role == "raw":
+            return cfg.k_dtype
+        return cfg.v_mma_dtype if role == "v" else cfg.q_dtype
 
     def build_v_descriptor(self, stage_info: StageInfo) -> prims.Tcgen05SmemDesc:
         """Build the current stage's V descriptor after any required clear."""
@@ -201,6 +216,10 @@ class SmemKVResource(MemoryResource):
         """Materialize K/V SMEM storage and descriptor dataflow slots."""
         smem_base = stage_info.context.smem_base
         total_elements = self.pipeline_config.num_stages * self.cfg.sK_shape[1]
+        if cutlass.const_expr(self.role == "raw"):
+            total_elements = (
+                self.pipeline_config.num_stages * self.cfg.raw_kv_stage_bytes
+            )
         self.sK_array = cutlass.Array(
             smem_base.data_ptr() + self.alloc.offset,
             dtype=self.buffer_dtype(self.cfg, self.role),
@@ -328,6 +347,8 @@ class SmemKVResource(MemoryResource):
             kv_tile_start + stage_info.loop_offset + tile_offset
         ) * self.cfg.kv_tile_n
         smem_stage_elements = self.cfg.tma_copy_kv_elements
+        if cutlass.const_expr(self.cfg.is_fp8_q_nvfp4_kv):
+            smem_stage_elements = self.cfg.raw_kv_stage_bytes
         sK_curr = self.sK_array.subview(stage_info.stage_idx * smem_stage_elements)
         # V carries its own copy granularity because v_dtype may be narrower.
         # The two sets coincide when the widths match.
@@ -335,6 +356,10 @@ class SmemKVResource(MemoryResource):
             d_granu_inner = self.cfg.tma_copy_v_granu_inner
             d_iter_elems = self.cfg.tma_copy_v_granu_elems
             stage_iters = self.cfg.tma_copy_v_stage_iters
+            if cutlass.const_expr(self.cfg.splits_v_by_tokens):
+                # Fetch both 64-column swizzle bands in one linear TMA per page.
+                d_granu_inner = self.cfg.pv_n_per_cta
+                stage_iters = 1
         else:
             d_granu_inner = self.cfg.tma_copy_kv_granu_inner
             d_iter_elems = self.cfg.tma_copy_kv_granu_elems
@@ -349,6 +374,18 @@ class SmemKVResource(MemoryResource):
             # fragments concatenated along the seq axis inside each d-half.
             tile_idx = kv_tile_start + stage_info.loop_offset + tile_offset
             pages_per_tile = self.cfg.kv_tile_n // self.cfg.num_tokens_per_page
+            first_page = tile_idx * Int32(pages_per_tile)
+            cta_column_offset = Int32(0)
+            if cutlass.const_expr(self.cfg.clusters_query_heads):
+                rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+                if cutlass.const_expr(is_v):
+                    cta_column_offset = rank * self.cfg.pv_n_per_cta
+                    if cutlass.const_expr(self.cfg.splits_v_by_tokens):
+                        pages_per_tile //= 2
+                        first_page += head_dim_stage_idx * pages_per_tile
+                elif cutlass.const_expr(not self.cfg.is_fp8_q_nvfp4_kv):
+                    pages_per_tile //= 2
+                    first_page += rank * pages_per_tile
             page_d_elems = self.cfg.num_tokens_per_page * d_granu_inner
             if prims.elect_sync():
                 # Only the elected TMA-issuing lane consumes page IDs. Loading
@@ -371,7 +408,6 @@ class SmemKVResource(MemoryResource):
                         # K and V share the same fixed logical-to-physical page
                         # row. Clamp both to the pages covered by the request's
                         # runtime sequence length so padding IDs are untouched.
-                        logical_page_idx = tile_idx * Int32(pages_per_tile)
                         page_ids = cutlass.Array(
                             Int32,
                             pages_per_tile,
@@ -379,7 +415,7 @@ class SmemKVResource(MemoryResource):
                         )
                         for frag in cutlass.range_constexpr(pages_per_tile):
                             clamped_page_idx = cute.math.min(
-                                logical_page_idx + Int32(frag), kv_page_idx_ub
+                                first_page + Int32(frag), kv_page_idx_ub
                             )
                             page_ids[frag] = Int32(
                                 self.block_tables[kv_request_begin + clamped_page_idx]
@@ -389,23 +425,76 @@ class SmemKVResource(MemoryResource):
                     if cutlass.const_expr(self.cfg.kv_tile_start_window_size_left > 0):
                         # Old pages may be recycled while their table IDs persist.
                         # Zero-fill their K/V rather than multiplying masked NaNs.
-                        if (
-                            tile_idx * Int32(pages_per_tile) + Int32(frag)
-                            < kv_page_idx_lb
-                        ):
+                        if first_page + Int32(frag) < kv_page_idx_lb:
                             page_id = Int32(-1)
-                    for i in cutlass.range_constexpr(stage_iters):
-                        d_offset = Int32(
-                            head_dim_stage_idx * self.cfg.head_dim_per_stage_kv
-                            + i * d_granu_inner
+                    if cutlass.const_expr(self.cfg.is_fp8_q_nvfp4_kv):
+                        scales = (
+                            self.v_scales if cutlass.const_expr(is_v) else self.k_scales
                         )
-                        smem_offset = Int32(i * d_iter_elems + frag * page_d_elems)
-                        prims.cp_async_bulk_tensor_shared_cta_global(
-                            sK_curr.subview(smem_offset),
-                            tma_desc,
-                            (d_offset, Int32(0), kv_head_coord, page_id),
-                            stage_info.barrier,
+                        page_scale_bytes = (
+                            self.cfg.num_tokens_per_page
+                            * self.cfg.logical_head_dim_qk
+                            // 16
                         )
+                        if (
+                            cutlass.const_expr(self.cfg.window_size_left == 0)
+                            or page_id >= 0
+                        ):
+                            prims.cp_async_bulk_shared_cluster_global(
+                                sK_curr.subview(
+                                    self.cfg.tma_copy_kv_elements // 2
+                                    + frag * page_scale_bytes
+                                ),
+                                scales.iterator
+                                + cute.crd2idx(
+                                    (page_id, kv_head_coord, 0, 0), scales.layout
+                                ),
+                                stage_info.barrier,
+                                page_scale_bytes,
+                            )
+                        else:
+                            # The descriptor zero-fills the payload for an evicted
+                            # page. Its scale copy uses a pointer, so skip that DMA.
+                            prims.mbarrier_complete_tx(
+                                stage_info.barrier, Int32(page_scale_bytes)
+                            )
+                    # K contributes half the rows per CTA, V half the columns.
+                    # NVFP4 loads complete scale pages for both D stages, so
+                    # the raw ring has one transaction count for K and V.
+                    local_page = Int32(frag)
+                    load_payload = cutlass.Boolean(True)
+                    if cutlass.const_expr(
+                        self.cfg.clusters_query_heads
+                        and self.cfg.is_fp8_q_nvfp4_kv
+                        and not is_v
+                    ):
+                        local_page -= rank * (pages_per_tile // 2)
+                        load_payload = (
+                            local_page >= 0 and local_page < pages_per_tile // 2
+                        )
+                    if load_payload:
+                        for i in cutlass.range_constexpr(stage_iters):
+                            d_offset = (
+                                Int32(
+                                    head_dim_stage_idx * self.cfg.head_dim_per_stage_kv
+                                    + i * d_granu_inner
+                                )
+                                + cta_column_offset
+                            )
+                            if cutlass.const_expr(is_v and self.cfg.splits_v_by_tokens):
+                                d_offset = cta_column_offset + i * d_granu_inner
+                            smem_offset = Int32(
+                                i * d_iter_elems + local_page * page_d_elems
+                            )
+                            if cutlass.const_expr(self.cfg.is_fp8_q_nvfp4_kv):
+                                smem_offset = smem_offset // 2
+                                d_offset = d_offset // 2
+                            prims.cp_async_bulk_tensor_shared_cta_global(
+                                sK_curr.subview(smem_offset),
+                                tma_desc,
+                                (d_offset, Int32(0), kv_head_coord, page_id),
+                                stage_info.barrier,
+                            )
             return
 
         if prims.elect_sync():
@@ -433,7 +522,9 @@ class SmemKVResource(MemoryResource):
                 )
                 if cutlass.const_expr(self.cfg.has_varlen):
                     kv_coords = (d_offset + d_base, kv_head_coord, seq_coord_kv)
-                if cutlass.const_expr(self.cfg.two_cta_umma):
+                if cutlass.const_expr(
+                    self.cfg.two_cta_umma and not self.cfg.is_mixed_precision_kv
+                ):
                     prims.cp_async_bulk_tensor_shared_cluster_global(
                         sK_curr.subview(i * d_iter_elems),
                         tma_desc,
@@ -480,6 +571,204 @@ class SmemKVResource(MemoryResource):
                     stage_info.barrier,
                     MX_SCALE_TILE_BYTES,
                 )
+
+    @consumer_work(returns=raw_offset)
+    @cute.jit
+    def raw_stage_offset(self, stage_info: StageInfo) -> Int32:
+        return self.alloc.offset + stage_info.stage_idx * self.cfg.raw_kv_stage_bytes
+
+    @producer_work
+    @cute.jit
+    def convert_fp8(
+        self,
+        stage_info: StageInfo,
+        *,
+        offset_bytes: Int32,
+        seqlen_k: Int32,
+        kv_tile_start: Int32,
+        tile_offset: Constexpr[int],
+        is_v: Constexpr[bool] = False,
+        head_dim_stage_idx: Constexpr[int] = 0,
+    ) -> None:
+        """Convert one linear TMA stage into the swizzled BF16 MMA operand."""
+        src = cutlass.Pointer(
+            stage_info.context.smem_base.data_ptr() + offset_bytes,
+            dtype=Int32,
+        )
+        dst = cutlass.Pointer(
+            self.sK_array.subview(
+                stage_info.stage_idx * self.cfg.tma_copy_kv_elements
+            ).data_ptr(),
+            dtype=Int32,
+        )
+        thread = cute.arch.thread_idx()[0] % 128
+        start = (
+            kv_tile_start + stage_info.loop_offset + tile_offset
+        ) * self.cfg.kv_tile_n
+        packets = self.cfg.tma_copy_kv_elements // (128 * 8)
+        raw = []
+        for packet in cutlass.range_constexpr(packets):
+            offset = (packet * 128 + thread) * 8
+            raw.append((src + offset // 4).load(count=2, alignment=8))
+        for packet in cutlass.range_constexpr(packets):
+            offset = (packet * 128 + thread) * 8
+            words = raw[packet]
+            # Convert eight E4M3 values as four packed pairs for one 128-bit store.
+            packed = []
+            for i in cutlass.range_constexpr(2):
+                word = Int32(words[i])
+                packed.append(e4m3x2_to_bf16x2(word))
+                packed.append(e4m3x2_to_bf16x2(word >> 16))
+            values = cutlass.Vector.from_elements(tuple(packed), Int32)
+            if cutlass.const_expr(is_v and self.cfg.splits_v_by_tokens):
+                offset = self.v_swizzle_band_offset(offset)
+            (dst + offset // 2).store_swizzled(
+                values, alignment=16, swizzle=pv_smem_swizzle(self.cfg)
+            )
+        # Only the final partial tile needs padding cleanup. Each lane clears
+        # the same packets it stored, before publishing the converted stage.
+        if cutlass.const_expr(self.cfg.has_varlen or self.cfg.use_paged_kv):
+            if seqlen_k - start < self.cfg.kv_tile_n:
+                for packet in cutlass.range_constexpr(packets):
+                    offset = (packet * 128 + thread) * 8
+                    row = (
+                        offset
+                        % self.cfg.tma_copy_kv_granu_elems
+                        // self.cfg.tma_copy_kv_granu_inner
+                    )
+                    if cutlass.const_expr(self.cfg.clusters_query_heads):
+                        if cutlass.const_expr(is_v and self.cfg.splits_v_by_tokens):
+                            row = (
+                                offset // self.cfg.pv_n_per_cta
+                                + head_dim_stage_idx * self.cfg.kv_tile_rows_per_cta
+                            )
+                            offset = self.v_swizzle_band_offset(offset)
+                        elif cutlass.const_expr(is_v):
+                            row = offset // self.cfg.pv_n_per_cta
+                        else:
+                            rank = cute.arch.make_warp_uniform(
+                                cute.arch.block_idx_in_cluster()
+                            )
+                            row += rank * self.cfg.kv_tile_rows_per_cta
+                    if start + row >= seqlen_k:
+                        (dst + offset // 2).store_swizzled(
+                            cutlass.vector.full([4], Int32(0), dtype=Int32),
+                            alignment=16,
+                            swizzle=pv_smem_swizzle(self.cfg),
+                        )
+        prims.fence_proxy(
+            kind=prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta
+        )
+
+    @cute.jit
+    def v_swizzle_band_offset(self, offset: Int32) -> Int32:
+        """Map a raw 128-column row into the two BF16 MN-major swizzle bands."""
+        band_width = self.cfg.tma_copy_v_granu_inner
+        row = offset // self.cfg.pv_n_per_cta
+        col = offset % self.cfg.pv_n_per_cta
+        return (
+            col // band_width * self.cfg.tma_copy_v_granu_elems
+            + row * band_width
+            + col % band_width
+        )
+
+    @producer_work
+    @cute.jit
+    def convert_nvfp4(
+        self,
+        stage_info: StageInfo,
+        *,
+        offset_bytes: Int32,
+        seqlen_k: Int32,
+        tile_offset: Constexpr[int],
+        kv_tile_start: Int32,
+        kv_page_idx_lb: Int32,
+        head_dim_stage_idx: Constexpr[int] = 0,
+        first_tile: Constexpr[bool] = False,
+        batch_coord: Int32,
+        kv_head_coord: Int32,
+        is_v: Constexpr[bool],
+    ) -> None:
+        """Convert one 16-value block per lane into the CTA-local K or V fragment."""
+        raw = stage_info.context.smem_base.data_ptr() + offset_bytes
+        packed = cutlass.Pointer(raw, dtype=Int32)
+        scales = cutlass.Pointer(
+            raw + self.cfg.tma_copy_kv_elements // 2, dtype=cutlass.Uint8
+        )
+        dst = cutlass.Pointer(
+            self.sK_array.subview(
+                stage_info.stage_idx * self.cfg.tma_copy_kv_elements
+            ).data_ptr(),
+            dtype=Int32,
+        )
+        thread = cute.arch.thread_idx()[0] % 128
+        blocks_per_row = (
+            self.cfg.tma_copy_v_granu_inner
+            if cutlass.const_expr(is_v)
+            else self.cfg.tma_copy_kv_granu_inner
+        ) // 16
+        block = thread % blocks_per_row
+        rank = Int32(0)
+        if cutlass.const_expr(self.cfg.two_cta_umma):
+            rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+        first_row = kv_tile_start * self.cfg.kv_tile_n
+        if cutlass.const_expr(not first_tile):
+            first_row += (stage_info.loop_offset + tile_offset) * self.cfg.kv_tile_n
+        scale_blocks = self.cfg.logical_head_dim_qk // 16
+        scale_block = (
+            head_dim_stage_idx * (self.cfg.head_dim_per_stage_kv // 16) + block
+        )
+        for i in cutlass.range_constexpr(self.cfg.tma_copy_kv_elements // (128 * 16)):
+            row = i * (128 // blocks_per_row) + thread // blocks_per_row
+            full_row = (
+                row
+                if cutlass.const_expr(is_v)
+                else row + rank * self.cfg.kv_tile_rows_per_cta
+            )
+            scale_idx = full_row * scale_blocks + scale_block
+            if cutlass.const_expr(is_v):
+                scale_idx = (
+                    (row // 4) * (4 * scale_blocks)
+                    + (scale_block + rank * blocks_per_row) * 4
+                    + row % 4
+                )
+            token = first_row + full_row
+            row_valid = token < seqlen_k
+            if cutlass.const_expr(self.cfg.window_size_left > 0):
+                row_valid = row_valid & (
+                    token >= kv_page_idx_lb * self.cfg.num_tokens_per_page
+                )
+            scale_byte = Int32(0)
+            if row_valid:
+                scale_byte = Int32((scales + scale_idx).load())
+            scale = scale_byte * Int32(0x01010101)
+            words = (packed + (row * blocks_per_row + block) * 2).load(
+                count=2, alignment=8
+            )
+            fp8 = []
+            for j in cutlass.range_constexpr(2):
+                fp8.extend(scale_e2m1x8_to_e4m3x8(words[j], scale))
+            values = cutlass.Vector.from_elements(tuple(fp8), Int32)
+            if cutlass.const_expr(self.cfg.clusters_query_heads):
+                (dst + (row * blocks_per_row + block) * 4).store_swizzled(
+                    values,
+                    alignment=16,
+                    swizzle=(
+                        pv_smem_swizzle(self.cfg)
+                        if cutlass.const_expr(is_v)
+                        else cutlass.Swizzle(3, 4, 3)
+                    ),
+                )
+            else:
+                # The D128 operand starts on a 1 KiB swizzle period. Fold the
+                # 128-byte XOR into the block index once for all eight stores.
+                dst_block = block ^ (row % 8)
+                (dst + (row * blocks_per_row + dst_block) * 4).store(
+                    values, alignment=16
+                )
+        prims.fence_proxy(
+            kind=prims.Proxy.ASYNC_SHARED, space=prims.SharedSpace.shared_cta
+        )
 
     @consumer_work(returns=desc_v_base)
     @cute.jit
@@ -654,7 +943,7 @@ class SmemKVResource(MemoryResource):
                 chunks_per_v_row
             )
             zero_vec = cutlass.vector.full(
-                [16], self.cfg.v_dtype(0.0), dtype=self.cfg.v_dtype
+                [16], self.cfg.v_mma_dtype(0.0), dtype=self.cfg.v_mma_dtype
             )
             sV_curr = self.sK_array.subview(
                 stage_info.stage_idx * self.cfg.tma_copy_kv_elements
@@ -962,14 +1251,17 @@ class SmemPageOffsetsKvResource(MemoryResource):
 
 def pv_inner_dim_size_bytes(cfg: FmhaConfig) -> int:
     """Return the byte width of one P/V tile inner dimension."""
-    return cfg.smem_v_head_dim // cfg.cta_group_size * cfg.v_dtype.width // 8
+    if cfg.two_cta_umma:
+        return cfg.pv_n_per_cta * cfg.v_mma_dtype.width // 8
+    return cfg.smem_v_head_dim * cfg.v_mma_dtype.width // 8
 
 
 def pv_smem_desc_offsets(cfg: FmhaConfig) -> SmemDescOffsets:
     """Return V descriptor leading and stride byte offsets for PV MMA."""
     if cfg.two_cta_umma:
         # One fragment of pv_n_per_cta columns per CTA.
-        return 0, cfg.tma_copy_v_granu_inner * cfg.v_dtype.width
+        leading = cfg.tma_copy_v_bytes // 2 if cfg.splits_v_by_tokens else 0
+        return leading, cfg.tma_copy_v_granu_inner * cfg.v_mma_dtype.width
     leading_byte_offset = 0
     if cfg.tma_copy_v_iters != 1:
         tma_copy_v_iters = (
@@ -978,7 +1270,7 @@ def pv_smem_desc_offsets(cfg: FmhaConfig) -> SmemDescOffsets:
             else cfg.tma_copy_v_iters
         )
         leading_byte_offset = cfg.tma_copy_v_bytes // tma_copy_v_iters
-    stride_byte_offset = cfg.tma_copy_v_granu_inner * cfg.v_dtype.width
+    stride_byte_offset = cfg.tma_copy_v_granu_inner * cfg.v_mma_dtype.width
     return leading_byte_offset, stride_byte_offset
 
 

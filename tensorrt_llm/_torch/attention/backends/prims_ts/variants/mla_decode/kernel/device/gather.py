@@ -375,6 +375,48 @@ def gather4_uniform_quad_slices(
 
 
 @cute.jit
+def gather4_tagged_quad_slices(
+    dst,
+    descriptor,
+    column,
+    raw,
+    barrier,
+    *,
+    num_slices: cutlass.Constexpr[int],
+    dst_stride: cutlass.Constexpr[int],
+    col_stride: cutlass.Constexpr[int],
+):
+    """Issue 2CTA feature slices from a ring quad whose rows 1..3 are clean.
+
+    The offset producer clears the source tag of rows 1..3
+    (``mask_ring_quad_rows``); row 0 keeps it for the descriptor choice. The
+    rows reach TMA exactly as ``gather4_uniform_quad_slices`` would pass them.
+    """
+    rows = (raw[0] & Int32(0x7FFFFFFF), raw[1], raw[2], raw[3])
+    gather4_slices(
+        dst,
+        descriptor,
+        column,
+        rows,
+        barrier,
+        num_slices=num_slices,
+        dst_stride=dst_stride,
+        col_stride=col_stride,
+    )
+
+
+@cute.jit
+def mask_ring_quad_rows(quad):
+    """Clear the source tag of rows 1..3 before a quad enters the offset ring.
+
+    Row 0 keeps it: it selects the quad's TMA descriptor. Invalid sentinels
+    stay 0x7FFFFFFF, so every reader's ``& 0x7FFFFFFF`` is unchanged.
+    """
+    for j in cutlass.range_constexpr(1, TMA_GATHER_ROWS):
+        quad[j] = quad[j] & Int32(0x7FFFFFFF)
+
+
+@cute.jit
 def invalid_sparse_token(
     token, length, routes, request, *, sparse: cutlass.Constexpr[bool]
 ):

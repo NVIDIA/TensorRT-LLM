@@ -57,8 +57,9 @@ def build_sage_prepared_scales(
     device: torch.device,
     device_index: int,
     enable_pdl: bool = False,
+    scales_buffer: torch.Tensor | None = None,
 ) -> SagePreparedScales:
-    """Allocate a plan's prepared scale buffer and compile its prepare launch.
+    """Bind or allocate a plan's prepared scale buffer and compile its prepare launch.
 
     ``enable_pdl`` launches the prepare with programmatic dependent launch; a
     plan passes the flag its attention launch uses.
@@ -73,11 +74,24 @@ def build_sage_prepared_scales(
         num_kv_heads=num_kv_heads,
         head_dim=head_dim,
     )
-    scales = torch.empty(
-        layout.total_words(batch_size * num_kv_heads),
-        dtype=torch.float32,
-        device=device,
-    )
+    required_words = layout.total_words(batch_size * num_kv_heads)
+    if scales_buffer is None:
+        scales = torch.empty(
+            required_words,
+            dtype=torch.float32,
+            device=device,
+        )
+    else:
+        if (
+            tuple(scales_buffer.shape) != (required_words,)
+            or scales_buffer.dtype != torch.float32
+            or scales_buffer.device != device
+            or not scales_buffer.is_contiguous()
+        ):
+            raise ValueError(
+                f"scales_buffer must be contiguous FP32 ({required_words},) on {device}"
+            )
+        scales = scales_buffer
     prepare = get_compiled_sage_prepare(
         device_index, layout, num_qo_heads, num_kv_heads, enable_pdl
     )
