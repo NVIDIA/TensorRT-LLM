@@ -28,7 +28,7 @@ from transformers import AutoConfig, NemotronHConfig, PretrainedConfig
 from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import \
     BaseWeightMapper
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
-from tensorrt_llm._torch.utils import ActivationType, relu2
+from tensorrt_llm._torch.utils import relu2
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantAlgo  # noqa: E402
@@ -45,7 +45,7 @@ from ..modules.mamba.replay_metadata import ReplayMamba2Metadata
 from ..modules.mlp import MLP
 from ..modules.multi_stream_utils import maybe_execute_in_parallel
 from ..modules.rms_norm import RMSNorm
-from ..moe.fused_moe import MoEWeightLoadingMode, SimpleActivation, create_moe
+from ..moe.fused_moe import MoEWeightLoadingMode, Relu2Activation, create_moe
 from ..peft.lora.layer import LoraLayer, LoraModuleType
 from ..recurrent_state_spec import (RecurrentStateSpec,
                                     recurrent_state_spec_from_mamba_params)
@@ -190,7 +190,7 @@ class NemotronHMOE(nn.Module):
         if module_prefix is None:
             module_prefix = f"model.layers.{layer_idx}"
 
-        self.moe_activation = SimpleActivation(kind=ActivationType.Relu2)
+        self.moe_activation = Relu2Activation()
         self.reduce_results = False
 
         config = model_config.pretrained_config

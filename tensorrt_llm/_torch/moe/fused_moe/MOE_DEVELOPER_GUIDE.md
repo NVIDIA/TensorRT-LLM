@@ -502,10 +502,13 @@ Activation is **declared, never class-inspected** (`activation.py`):
 
 | Layer | Type | Written by |
 |-------|------|------------|
-| Carrier | `MoEActivation` = `SwigluActivation` \| `SwigluBiasActivation` \| `SiTuActivation` \| `SimpleActivation` | **Model** via `create_moe(activation=...)` (default plain SwiGLU); `constants()` maps semantic fields to functor `(alpha, beta, limit)` registers |
-| Declaration | `MoEActivationSupport` (`kinds`, `alpha_beta`, `limit`, `clamp_after_silu`) | **Backend** class attribute `activation_support` (`kinds` lists only what the kernel actually executes; override `resolve_activation_support` when a subclass narrows register shapes per kind) |
+| Carrier | `MoEActivation` = `SwigluActivation` \| `SwigluBiasActivation` \| `SiTuActivation` \| `Relu2Activation` \| `SimpleActivation` | **Model** via `create_moe(activation=...)` (default plain SwiGLU). `constants()` maps semantic fields to functor `(alpha, beta, limit)` registers. |
+| Declaration | `MoEActivationSupport` (`kinds`, `alpha_beta`, `limit`, `clamp_after_silu`, `relu2_tanh_clamp`) | **Backend** class attribute `activation_support` (`kinds` lists only what the kernel actually executes; override `resolve_activation_support` when a subclass narrows register shapes per kind) |
 | Adapter | `install_activation_params` → `materialize_activation_params` | Installed by `apply_moe_impl_construction_state()` and `ConfigurableMoE.create_weights` into `act_alpha`, `act_beta`, `act_clamp`, `act_clamp_after_silu` (`PER_EXPERT_TENSOR`, `UNIFORM_SCALAR`, or `UNSUPPORTED`) |
 
+- Use `Relu2Activation()` for plain ReLU2. Use `Relu2Activation(tanh_clamp=16.0)` to apply `16 * tanh(x / 16)` before ReLU2.
+  Only `trtllm.cutedsl.grouped_gemm.nvfp4` declares `relu2_tanh_clamp=True`.
+  Other implementations reject tanh-clamped ReLU2 during backend selection.
 - **`SwigluBias` / `supports_gptoss_style`**: admitted per format on `TRTLLM` and `CUTLASS` (`NVFP4` sets `rejects_gptoss_expert_bias` for 1-D bias while admitting bias-free MiniMax-M3).
 - **`USING_OSS_CUTLASS_MOE_GEMM=OFF`**: `MoEEnvironment.oss_cutlass_moe` becomes `False`; `cutlass/eligibility.check_oss_cutlass_build` rejects post-SiLU clamp, SiTu, Relu2, routed-expert LoRA, `MXFP8` / `W4A8_MXFP4_MXFP8` / `W4A16_MXFP4` / `W4A8_AWQ`, dynamic FC2 scaling, and sets `supports_alltoall = False`.
 
