@@ -1045,6 +1045,32 @@ def generate_visual_gen_schema() -> dict:
             },
         }
     )
+    # Mirror ParallelConfig's Ulysses mode validation for YAML editor feedback.
+    schema["$defs"]["ParallelConfig"].setdefault("allOf", []).extend(
+        [
+            {
+                "if": _is_set_to("ulysses_head_plan", {"type": "string"}),
+                "then": {
+                    "required": ["ulysses_size"],
+                    "properties": {
+                        "ulysses_size": {"minimum": 2},
+                        "async_ulysses": {"const": False},
+                    },
+                },
+            },
+            {
+                "if": _is_set_to("async_ulysses", {"const": True}),
+                "then": {
+                    "required": ["ulysses_size"],
+                    "properties": {
+                        "ulysses_size": {"minimum": 2},
+                        "ulysses_head_plan": {"type": "null"},
+                        "ring_size": {"const": 1},
+                    },
+                },
+            },
+        ]
+    )
     return schema
 
 

@@ -191,6 +191,14 @@ void RemoteCacheTierConfig::validate() const
     TLLM_CHECK_WITH_INFO(std::all_of(poolRatio.begin(), poolRatio.end(),
                              [](double weight) { return std::isfinite(weight) && weight > 0.0; }),
         "RemoteCacheTierConfig: pool ratio entries must be positive and finite");
+    TLLM_CHECK_WITH_INFO(0 <= numIoThreads && numIoThreads <= kMaxIoThreads,
+        "RemoteCacheTierConfig: numIoThreads must be between 0 and %d, got %d", kMaxIoThreads, numIoThreads);
+    TLLM_CHECK_WITH_INFO(numIoThreads == 0 || transfer.transport == RemoteTransport::kNixl,
+        "RemoteCacheTierConfig: numIoThreads > 0 is only supported with the NIXL transport");
+    TLLM_CHECK_WITH_INFO(!writeThrough || (transfer.transport == RemoteTransport::kNixl && numIoThreads > 0),
+        "RemoteCacheTierConfig: writeThrough requires the NIXL transport with numIoThreads > 0");
+    TLLM_CHECK_WITH_INFO(protectedCopyFraction >= 0.0F && protectedCopyFraction <= 1.0F,
+        "RemoteCacheTierConfig: protectedCopyFraction must be between 0 and 1");
 }
 
 namespace
@@ -361,6 +369,7 @@ void KVCacheManagerConfig::validate() const
     // Remote levels move pages through the page staging buffer, which cannot reach a file-backed disk level, and share
     // one transport, so that their copies are either all stream-ordered or all host-synchronous.
     std::optional<RemoteTransport> remoteTransport;
+    std::optional<int> remoteIoThreads;
     bool hasFileDisk = false;
     for (auto const& tier : cacheTiers)
     {
@@ -374,7 +383,12 @@ void KVCacheManagerConfig::validate() const
             {
                 throw AssertionError("KVCacheManagerConfig: remote cache levels must share one transport");
             }
+            if (remoteIoThreads.value_or(remote->numIoThreads) != remote->numIoThreads)
+            {
+                throw AssertionError("KVCacheManagerConfig: remote cache levels must use the same num_io_threads");
+            }
             remoteTransport = remote->transfer.transport;
+            remoteIoThreads = remote->numIoThreads;
         }
     }
     if (remoteTransport.has_value() && hasFileDisk)

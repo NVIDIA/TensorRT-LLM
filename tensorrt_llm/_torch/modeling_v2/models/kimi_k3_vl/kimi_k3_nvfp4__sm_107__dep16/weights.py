@@ -28,13 +28,22 @@ import threading
 import weakref
 from contextlib import ExitStack
 from functools import partial
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 import torch
 from safetensors import safe_open
 from torch import nn
 
 from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutedsl import CUTEDSL_GROUPED_GEMM_NVFP4_ID
+from tensorrt_llm._torch.modeling_v2.weight_layout.moe.mega_moe import (
+    assert_megamoe_nvfp4_weights_match_layout,
+    build_megamoe_cutedsl_nvfp4_launch_layout,
+)
+from tensorrt_llm._torch.moe.core.mega_moe.cutedsl import (
+    MegaMoECuteDslWeightView,
+    megamoe_nvfp4_storage_entries,
+    pack_megamoe_nvfp4_weights,
+)
 from tensorrt_llm._utils import is_sm_100f
 from tensorrt_llm.logger import logger
 
@@ -44,6 +53,293 @@ from ..common.weights import K3CuteDslNvfp4WeightsSpec
 from ..ops.gemm.sm107_linear import Bf16Linear, Fp8BlockScaleLinear, shard_range
 
 moe_weights_spec = partial(K3CuteDslNvfp4WeightsSpec, sm=107, impl_id=CUTEDSL_GROUPED_GEMM_NVFP4_ID)
+
+
+class W(NamedTuple):
+    name: str
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+
+
+class _K3MegaMoEWeightsSpec(NamedTuple):
+    """The dep16 layer's registered parameter names, streaming packer, and kernel binding."""
+
+    hidden: int
+    intermediate: int
+    local_experts: int
+
+    def entries(self) -> tuple[W, ...]:
+        storage = megamoe_nvfp4_storage_entries(self.hidden, self.intermediate, self.local_experts)
+        planes = {name: W(name, shape, dtype) for name, shape, dtype in storage}
+        # Kimi registers the two rank-wide input scales before the per-expert scalars.
+        return (
+            planes["mega_fc1_weight"],
+            planes["mega_fc1_weight_sf"],
+            planes["mega_fc2_weight"],
+            planes["mega_fc2_weight_sf"],
+            W("fc31_input_scale", (), torch.float32),
+            W("fc2_input_scale", (), torch.float32),
+            planes["fc31_alpha"],
+            planes["fc2_alpha"],
+            planes["fc1_norm_const"],
+        )
+
+    def declare(self, layer: nn.Module) -> None:
+        for name, shape, dtype in self.entries():
+            tensor = (
+                torch.ones(shape, dtype=dtype)
+                if dtype == torch.float32
+                else torch.empty(shape, dtype=dtype)
+            )
+            layer.register_parameter(name, nn.Parameter(tensor, requires_grad=False))
+
+    def pack_expert(
+        self,
+        layer: K3MegaMoeNvfp4Experts,
+        slot: int,
+        w1: torch.Tensor,
+        w1_sf: torch.Tensor,
+        w2: torch.Tensor,
+        w2_sf: torch.Tensor,
+        w3: torch.Tensor,
+        w3_sf: torch.Tensor,
+    ) -> None:
+        # The shared packer consumes [up | gate] slots. Keep at most one slot of
+        # checkpoint weights per loader thread alive while filling the registered rows.
+        fc1, fc1_sf, fc2, fc2_sf = pack_megamoe_nvfp4_weights(
+            torch.cat((w3, w1)).unsqueeze(0),
+            torch.cat((w3_sf, w1_sf)).unsqueeze(0),
+            w2.unsqueeze(0),
+            w2_sf.unsqueeze(0),
+            num_slots=1,
+            hidden=self.hidden,
+            intermediate=self.intermediate,
+            expand_intermediate=2 * self.intermediate,
+        )
+        layer.mega_fc1_weight[slot].copy_(fc1[0])
+        layer.mega_fc1_weight_sf[slot].copy_(fc1_sf[0])
+        layer.mega_fc2_weight[slot].copy_(fc2[0])
+        layer.mega_fc2_weight_sf[slot].copy_(fc2_sf[0])
+
+    def bind_layer(self, layer: K3MegaMoeNvfp4Experts) -> MegaMoECuteDslWeightView:
+        layout = build_megamoe_cutedsl_nvfp4_launch_layout(
+            self.hidden, self.intermediate, self.local_experts
+        )
+        planes = dict(layer.named_parameters(recurse=False, remove_duplicate=False))
+        view = MegaMoECuteDslWeightView.from_planes(planes, layout=layout)
+        assert_megamoe_nvfp4_weights_match_layout(view, layout)
+        return view
+
+
+class K3MegaMoeNvfp4Experts(nn.Module):
+    """One MoE layer's NVFP4 routed experts on this rank, in the MegaMoE kernel's layout.
+
+    Holds experts ``[slot_start, slot_end)`` (``num_experts / ep_size`` contiguous experts;
+    ``E`` below), ``H`` = hidden size, ``I`` = intermediate size:
+
+    * ``mega_fc1_weight`` ``uint8 [E, 2 I, H / 2]``: packed E2M1 FC1 rows, gate (w1) and up (w3)
+      interleaved in groups of 16; ``mega_fc1_weight_sf``
+      ``uint8 [E, align128(2 I) * align4(H / 16)]``: their E4M3 block scales, same row order,
+      swizzled in 128x4 atoms.
+    * ``mega_fc2_weight`` ``uint8 [E, H, I / 2]`` (the checkpoint bytes) and ``mega_fc2_weight_sf``
+      ``uint8 [E, align128(H) * align4(I / 16)]`` (blocked).
+    * ``fc31_input_scale``: the reciprocal of the largest checkpoint ``w1.input_scale`` of the
+      rank's experts, the global scale ``x`` is quantized with; ``fc2_input_scale`` likewise for
+      ``w2`` (not read by the kernel).
+    * ``fc31_alpha`` ``[E]``: ``w1.weight_scale_2 / fc31_input_scale``; ``fc2_alpha`` ``[E]``:
+      ``w2.weight_scale_2 * w2.input_scale``; ``fc1_norm_const`` ``[E]``: ``1 / w2.input_scale``,
+      the global scale of the kernel's FP4 requantization of each expert's FC1 output.
+
+    The checkpoint streams in expert by expert (:meth:`load_expert`, from any thread once
+    :meth:`prepare_streaming_load` ran); :meth:`finalize` runs once the rank's last expert is in.
+    """
+
+    def __init__(
+        self,
+        *,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size: int,
+        ep_size: int,
+        ep_rank: int,
+    ) -> None:
+        super().__init__()
+        if num_experts % ep_size != 0:
+            raise ValueError(f"{num_experts} experts do not split evenly over {ep_size} EP ranks")
+        if hidden_size <= 0 or hidden_size % 64 != 0:
+            raise ValueError(f"hidden_size {hidden_size} must be a positive multiple of 64")
+        if intermediate_size <= 0 or intermediate_size % 64 != 0:
+            raise ValueError(
+                f"intermediate_size {intermediate_size} must be a positive multiple of 64"
+            )
+        self.num_experts = num_experts
+        self.hidden_size = hidden_size
+        self.intermediate_size_per_partition = intermediate_size
+        self.expand_intermediate_size_per_partition = 2 * intermediate_size
+        self.ep_size, self.ep_rank = ep_size, ep_rank
+        self.scaling_vector_size = 16
+        per_rank = num_experts // ep_size
+        self.num_slots = num_experts
+        self.expert_size_per_partition = per_rank
+        self.slot_start = ep_rank * per_rank
+        self.slot_end = self.slot_start + per_rank
+        self.initial_local_expert_ids = list(range(self.slot_start, self.slot_end))
+        self.initial_global_assignments = list(range(num_experts))
+        self._staged: Optional[Dict] = None
+        self._streamed_expert_slots: set = set()
+        self._weights_created = False
+        self.spec = _K3MegaMoEWeightsSpec(hidden_size, intermediate_size, per_rank)
+
+    def create_weights(self) -> None:
+        """Create the parameters (once; on the current default device)."""
+        if self._weights_created:
+            return
+        self.spec.declare(self)
+        # MetaInitMode declares placeholder planes. The loader binds their
+        # resident replacements in finalize() or the GMS cache_derived_state().
+        if not self.mega_fc1_weight.is_meta:
+            self.cache_derived_state()
+        self._weights_created = True
+
+    def cache_derived_state(self) -> None:
+        """Bind the real parameters after materialization, including read-only mapped weights."""
+        self.weight_view = self.spec.bind_layer(self)
+
+    def post_load_weights(self) -> None:
+        self.cache_derived_state()
+
+    # ------------------------------------------------------------------
+    # Loading: expert by expert, then one finalize per layer.
+    # ------------------------------------------------------------------
+    def prepare_streaming_load(self) -> None:
+        """Create the per-layer staging the loader threads fill (before any of them runs)."""
+        self._staged = {"input_scales": {}, "weight_scale_2": {}}
+        self._streamed_expert_slots = set()
+
+    def load_expert(
+        self,
+        *,
+        global_expert_id: int,
+        local_slot_id: int,
+        w1_weight: torch.Tensor,
+        w1_weight_scale: torch.Tensor,
+        w1_weight_scale_2: torch.Tensor,
+        w1_input_scale: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w2_weight_scale_2: torch.Tensor,
+        w2_input_scale: torch.Tensor,
+        w3_weight: torch.Tensor,
+        w3_weight_scale: torch.Tensor,
+        w3_weight_scale_2: torch.Tensor,
+        w3_input_scale: torch.Tensor,
+    ) -> None:
+        """Load one checkpoint expert (packed E2M1 ``uint8`` weights, E4M3 block scales, FP32
+        global scales) into ``local_slot_id``, directly in the kernel's layout; the global scales
+        are kept for :meth:`finalize`."""
+        if not 0 <= local_slot_id < self.expert_size_per_partition:
+            raise IndexError(
+                f"local_slot_id={local_slot_id} is outside [0, {self.expert_size_per_partition})"
+            )
+        if global_expert_id != self.initial_local_expert_ids[local_slot_id]:
+            raise ValueError(
+                f"local slot {local_slot_id} holds expert "
+                f"{self.initial_local_expert_ids[local_slot_id]}, got {global_expert_id}"
+            )
+        if self._staged is None:
+            raise RuntimeError("prepare_streaming_load() must run before load_expert()")
+        if local_slot_id in self._streamed_expert_slots:
+            raise ValueError(f"NVFP4 local slot {local_slot_id} was loaded twice")
+        h, i = self.hidden_size, self.intermediate_size_per_partition
+        device = self.mega_fc1_weight.device
+
+        def take(t: torch.Tensor, name: str, shape: Tuple[int, int], weight: bool) -> torch.Tensor:
+            if weight and t.dtype != torch.uint8:
+                raise TypeError(f"{name} must hold packed NVFP4 uint8, got {t.dtype}")
+            if not weight and t.element_size() != 1:
+                raise TypeError(f"{name} must hold one-byte E4M3 block scales, got {t.dtype}")
+            if tuple(t.shape) != shape:
+                raise ValueError(f"{name} has shape {tuple(t.shape)}, expected {shape}")
+            return t.to(device).contiguous().view(torch.uint8)
+
+        w1 = take(w1_weight, "w1_weight", (i, h // 2), True)
+        w3 = take(w3_weight, "w3_weight", (i, h // 2), True)
+        w2 = take(w2_weight, "w2_weight", (h, i // 2), True)
+        w1_sf = take(w1_weight_scale, "w1_weight_scale", (i, h // 16), False)
+        w3_sf = take(w3_weight_scale, "w3_weight_scale", (i, h // 16), False)
+        w2_sf = take(w2_weight_scale, "w2_weight_scale", (h, i // 16), False)
+
+        self.spec.pack_expert(self, local_slot_id, w1, w1_sf, w2, w2_sf, w3, w3_sf)
+
+        self._staged["weight_scale_2"][local_slot_id] = {
+            "w1": w1_weight_scale_2,
+            "w3": w3_weight_scale_2,
+            "w2": w2_weight_scale_2,
+        }
+        self._staged["input_scales"][global_expert_id] = {
+            "w1": w1_input_scale[...].reshape([]),
+            "w3": w3_input_scale[...].reshape([]),
+            "w2": w2_input_scale[...].reshape([]),
+        }
+        self._streamed_expert_slots.add(local_slot_id)
+
+    def loaded_slots(self) -> set:
+        return self._streamed_expert_slots
+
+    def finalize(self) -> None:
+        """After the last expert of the layer: the global input scales, the per-expert alphas and
+        ``fc1_norm_const``."""
+        staged, self._staged = self._staged, None
+        if staged is None:
+            return
+        missing = sorted(set(range(self.expert_size_per_partition)) - self._streamed_expert_slots)
+        if missing:
+            raise RuntimeError(
+                f"Kimi K3 MegaMoE finalize with local slots {missing[:10]} never loaded"
+            )
+        input_scales = staged["input_scales"]
+
+        fc31_values, fc2_values = [], []
+        for expert_id, entry in input_scales.items():
+            if not torch.allclose(entry["w1"], entry["w3"]):
+                raise ValueError(f"Expert {expert_id}: w1_input_scale != w3_input_scale")
+            fc31_values.append(entry["w1"])
+            fc2_values.append(entry["w2"])
+
+        norm_const = self.fc1_norm_const.data
+        norm_const.copy_(
+            torch.stack(
+                [
+                    input_scales[e]["w2"]
+                    .to(device=norm_const.device, dtype=torch.float32)
+                    .reciprocal()
+                    for e in self.initial_local_expert_ids
+                ]
+            )
+        )
+
+        self.fc31_input_scale.data.copy_(torch.stack(fc31_values).max().reciprocal())
+        self.fc2_input_scale.data.copy_(torch.stack(fc2_values).max().reciprocal())
+
+        fc31_input_scale = self.fc31_input_scale.data
+        for slot, scales in staged["weight_scale_2"].items():
+            w1_ws2, w3_ws2 = scales["w1"], scales["w3"]
+            if not torch.allclose(w1_ws2, w3_ws2):
+                logger.warning(
+                    f"w1_weight_scale_2 != w3_weight_scale_2 ({w1_ws2} != {w3_ws2}), "
+                    "selecting the larger value. Accuracy may be affected."
+                )
+                w1_ws2 = torch.max(w1_ws2, w3_ws2)
+            gate_ws2 = 1.0 / w1_ws2[...].reshape([])
+            self.fc31_alpha.data[slot].copy_(1.0 / (fc31_input_scale * gate_ws2))
+            expert_id = self.initial_local_expert_ids[slot]
+            fc2_input_scale = (
+                input_scales[expert_id]["w2"][...].reshape([]).to(dtype=torch.float32).reciprocal()
+            )
+            w2_ws2 = 1.0 / scales["w2"][...].reshape([])
+            self.fc2_alpha.data[slot].copy_(1.0 / (fc2_input_scale * w2_ws2))
+        self.cache_derived_state()
+
 
 _KIMI_K3_MLA_DERIVED_PARAM_SUFFIXES = (
     ".self_attn.mixer.k_b_proj_trans",

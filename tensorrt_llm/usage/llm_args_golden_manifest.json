@@ -226,7 +226,8 @@
       "allowed_values": [
         "auto",
         "native",
-        "rank_striped_read_ahead"
+        "rank_striped_read_ahead",
+        "model_streamer"
       ],
       "capture_policy": "enum[CheckpointIOPolicy]",
       "kind": "categorical",
@@ -1062,14 +1063,39 @@
       "path": "kv_cache_config.remote_cache_config.level.expected.num_donors"
     },
     {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "kv_cache_config.remote_cache_config.level.io_threads"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "kv_cache_config.remote_cache_config.level.keep_copy_after_restore"
+    },
+    {
       "capture_policy": "list[float]|none",
       "kind": "value",
       "path": "kv_cache_config.remote_cache_config.level.pool_ratio"
     },
     {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "kv_cache_config.remote_cache_config.level.protected_copy_fraction"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "kv_cache_config.remote_cache_config.level.size"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "kv_cache_config.remote_cache_config.level.staging_buffer_size"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "kv_cache_config.remote_cache_config.level.write_through"
     },
     {
       "capture_policy": "bool",
@@ -1089,6 +1115,11 @@
       "capture_policy": "literal",
       "kind": "categorical",
       "path": "kv_cache_config.remote_cache_config.transport.kind"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "kv_cache_config.remote_cache_config.transport.num_workers"
     },
     {
       "capture_policy": "float",

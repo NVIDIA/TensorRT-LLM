@@ -322,6 +322,31 @@ def remote_unquiesced_transfers(manager: Any) -> int:
     return int(_cpp().remote_unquiesced_transfers(manager))
 
 
+def async_remote_io_enabled(manager: Any) -> bool:
+    """Whether ``manager`` has an asynchronous remote NIXL I/O pool running."""
+    return bool(_cpp().async_remote_io_enabled(manager))
+
+
+def page_staging_bytes(manager: Any) -> int:
+    """Total size in bytes of ``manager``'s pinned page staging buffer (0 if none)."""
+    return int(_cpp().page_staging_bytes(manager))
+
+
+def delay_background_remote_writes_for_testing(manager: Any, seconds: float) -> None:
+    """Delay background remote write-through tasks on ``manager`` by ``seconds``."""
+    _cpp().delay_background_remote_writes_for_testing(manager, float(seconds))
+
+
+def inject_remote_write_failures_for_testing(manager: Any, count: int) -> None:
+    """Make the next ``count`` asynchronous remote write tasks on ``manager`` fail."""
+    _cpp().inject_remote_write_failures_for_testing(manager, int(count))
+
+
+def wait_remote_io_idle(manager: Any) -> None:
+    """Block until all asynchronous remote I/O tasks launched by ``manager`` have completed."""
+    _cpp().wait_remote_io_idle(manager)
+
+
 def level_pool_groups(manager: Any, cache_level: int) -> list[tuple[int, int, list[int]]]:
     """Return (slot count, bytes per slot, layer-group IDs) for each pool group of a cache level."""
     return [

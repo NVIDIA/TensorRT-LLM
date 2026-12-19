@@ -40,7 +40,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.quantization.modelopt_config import canonicalize_quant_algo
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
+from ..._router_index import NoTarget, engine_kv_cache_quant_algo, require_checkpoint_router, routes
 from . import drafter_config as _drafter_config
 from . import engine_settings as _engine_settings
 from . import environment as _environment
@@ -843,6 +843,8 @@ def _check_sm107(model_config: ModelConfig, llm_args: TorchLlmArgs) -> str:
             raise NoTarget(f"{target}: {exc}") from exc
     if target == "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1":
         _check_sm107_ull(model_config, llm_args, mapping)
+    if target == "kimi_k3_nvfp4__sm_107__dep16":
+        require_checkpoint_router(llm_args)
     logger.info(
         f"modeling_v2 kimi_k3_vl: {target} rank={mapping.rank} {seen} kv={kv_algo} "
         f"spec={spec_config.spec_dec_mode.name}"

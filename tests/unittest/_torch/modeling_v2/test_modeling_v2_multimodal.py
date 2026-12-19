@@ -11,11 +11,13 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.model_config import KVCacheLayerSpec, ModelConfig
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, _check_encoder_features
 from tensorrt_llm._torch.modeling_v2.multimodal import (
     MultimodalEncoderSpec,
     MultimodalModelForCausalLM,
 )
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import ConsumableWeightsDict
+from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.pyexecutor.engine.multimodal import (
     _validate_multimodal_input,
     setup_mm_encoder_attn_metadata,
@@ -26,7 +28,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalItemMetadata,
     MultimodalParams,
 )
-from tensorrt_llm.llmapi.llm_args import MultimodalConfig
+from tensorrt_llm.llmapi.llm_args import MultimodalConfig, MultimodalEncoderCudaGraphConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -403,3 +405,82 @@ def test_multimodal_forwards_model_declaration_hooks_to_llm_class() -> None:
     assert resolve_num_mtp_layers(composite, model_cls=_TinyModel) is None
     assert resolve_mtp_hidden_size(composite, model_cls=_TinyModel) is None
     assert resolve_mamba_lora_projection_dims(composite, model_cls=_TinyModel) is None
+
+
+@pytest.mark.parametrize(
+    ("mm_config_kwargs", "match"),
+    [
+        pytest.param({"encoder_data_parallel_size": 2}, "encoder_data_parallel_size", id="dp"),
+        pytest.param(
+            {"encoder_cuda_graph": {"vision": MultimodalEncoderCudaGraphConfig(max_batch_size=1)}},
+            "encoder_cuda_graph",
+            id="cuda-graph",
+        ),
+        pytest.param({"vision_gpu_normalize": True}, "vision_gpu_normalize", id="gpu-normalize"),
+        pytest.param(
+            {"encoder_attention_backend": {"vision": "TRTLLM"}},
+            "attention backend",
+            id="attn-backend",
+        ),
+        pytest.param(
+            {"encoder_side_stream_max_ahead": 1},
+            "multimodal_data_device_paths",
+            id="side-stream",
+        ),
+    ],
+)
+def test_router_checks_encoder_features_on_direct_multimodal_mixin_targets(mm_config_kwargs, match):
+    class DirectMixinTarget(MultimodalModelMixin, nn.Module):
+        supported_encoder_attention_backends = {"vision": frozenset()}
+
+    config = ModelConfig(
+        pretrained_config=PretrainedConfig(),
+        multimodal_config=MultimodalConfig(**mm_config_kwargs),
+    )
+    with pytest.raises(NoTarget, match=match):
+        _check_encoder_features(config, DirectMixinTarget)
+
+
+@pytest.mark.parametrize(
+    "mm_config_kwargs",
+    [
+        pytest.param(
+            {
+                "encoder_data_parallel_size": 2,
+                "encoder_cuda_graph": {
+                    "vision": MultimodalEncoderCudaGraphConfig(max_batch_size=1)
+                },
+                "vision_gpu_normalize": True,
+                "encoder_attention_backend": {"vision": "TRTLLM"},
+            },
+            id="cuda-graph",
+        ),
+        pytest.param(
+            {
+                "encoder_data_parallel_size": 2,
+                "encoder_side_stream_max_ahead": 1,
+                "vision_gpu_normalize": True,
+                "encoder_attention_backend": {"vision": "TRTLLM"},
+            },
+            id="side-stream",
+        ),
+    ],
+)
+def test_router_accepts_supported_encoder_features_on_direct_multimodal_mixin_targets(
+    mm_config_kwargs,
+):
+    class DirectMixinTarget(MultimodalModelMixin, nn.Module):
+        supports_mm_encoder_data_parallel = True
+        encoder_cuda_graph_modality = "vision"
+        supports_vision_gpu_normalize = True
+        supported_encoder_attention_backends = {"vision": frozenset({"TRTLLM"})}
+
+        @property
+        def multimodal_data_device_paths(self):
+            return ("image.pixel_values",)
+
+    config = ModelConfig(
+        pretrained_config=PretrainedConfig(),
+        multimodal_config=MultimodalConfig(**mm_config_kwargs),
+    )
+    _check_encoder_features(config, DirectMixinTarget)

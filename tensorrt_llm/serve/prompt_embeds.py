@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence
 import torch
 
 from tensorrt_llm.inputs.prompt_embeds import PLACEHOLDER_TOKEN_ID  # noqa: F401 (re-exported)
-from tensorrt_llm.inputs.utils import load_base64_tensor_sized
+from tensorrt_llm.inputs.tensor_payload import load_base64_tensor_sized
 from tensorrt_llm.serve import envs
 
 if TYPE_CHECKING:

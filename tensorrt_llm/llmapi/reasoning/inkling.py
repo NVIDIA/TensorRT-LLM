@@ -27,7 +27,7 @@ for a tool call, otherwise empty), then a content marker that gives the block it
 closes at an end token. The checkpoint's `response_template` reads its output with the same
 grammar.
 
-The reasoning parser below and the tool parser (`tensorrt_llm/serve/tool_parser/
+The reasoning parser below and the tool parser (`tensorrt_llm/serve/parsers/tool/
 inkling_tool_parser.py`) both read the token alphabet and the grammar from this module: a token
 one of them did not know would leak framing into the visible answer.
 """
@@ -37,11 +37,9 @@ import re
 from typing import Any, Optional
 
 from tensorrt_llm import logger
-from tensorrt_llm.llmapi.reasoning_parser import (
-    BaseReasoningParser,
-    ReasoningParserResult,
-    register_reasoning_parser,
-)
+
+from .base import BaseReasoningParser, ReasoningParserResult
+from .registry import register_reasoning_parser
 
 INKLING_ENDOFTEXT = "<|endoftext|>"
 INKLING_MESSAGE_USER = "<|message_user|>"
@@ -328,7 +326,7 @@ class InklingInvocation:
         return True
 
 
-@register_reasoning_parser("inkling")
+@register_reasoning_parser("inkling", model_types=("inkling2",))
 class InklingReasoningParser(BaseReasoningParser):
     """Reasoning parser for Inkling 2's typed-content blocks.
 

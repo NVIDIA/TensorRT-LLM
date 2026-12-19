@@ -18,8 +18,8 @@ from unittest.mock import patch
 import cloudpickle
 import pytest
 import torch
-from _torch.moe.test_deepseek_v41_parallel_moe import _local_mpi_topology
-from _torch.moe.test_deepseek_v41_parallel_moe import (
+from _torch.moe.models.deepseek_v41.test_mpi_fixtures import _local_mpi_topology
+from _torch.moe.models.deepseek_v41.test_mpi_fixtures import (
     parallel_moe_executor as _parallel_moe_executor,
 )
 from mpi4py import MPI

@@ -21,8 +21,7 @@ Importing this package is what registers them; the registry in
 ``openai_server.py`` imports it at startup so a broken extension module fails
 the server start rather than the first request.
 
-Submodules may import ``openai_protocol`` (request/response types), which in
-turn imports the registry module. Nothing here may import ``openai_server``.
+Submodules may import ``openai_protocol`` (request/response types). Nothing here may import ``openai_server``.
 """
 
 from . import (
