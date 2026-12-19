@@ -752,8 +752,9 @@ KV-capacity deferral is recorded only on the first failed preparation per local
 request. `kv_deferral_count` counts failed KV preparation attempts, not every
 scheduler pass. Successful KV preparation is tentative: `outcome=admitted` is
 recorded only after transfer-window selection, PP/CP reconciliation, and executor
-resource preparation succeed. This admission boundary precedes receive
-publication, which can still wait for destination readiness.
+resource preparation succeed. `gen_admission_to_receive` measures the interval
+from that final admission to `gen_receive_start`. It can include scheduling,
+destination readiness checks, and peer rank registration.
 Rollback records are emitted once per request and reason. Final admission carries
 the cumulative `transfer_window_rollback_count`, `pp_reconciliation_rollback_count`,
 and `cp_reconciliation_rollback_count`,
