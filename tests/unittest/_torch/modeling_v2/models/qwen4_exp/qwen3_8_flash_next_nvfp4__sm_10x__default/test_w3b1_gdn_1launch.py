@@ -35,8 +35,8 @@ from tensorrt_llm._torch.modules.fla.replay_promotion import (
 )
 
 _GPU = pytest.mark.skipif(
-    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
-    reason=f"Wave-3 W3-B1 GPU tests require {archs.served_names()}",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != archs.SM_103,
+    reason=f"Wave-3 W3-B1 GPU tests require SM103 (GB300)",
 )
 
 K = 128
@@ -684,6 +684,7 @@ def test_t2_mtp1_and_alternate_configs_bitwise(t_len, cfg):
 
 
 @_GPU
+@pytest.mark.no_xdist
 def test_single_launch_kernel_count_eliminates_36_launches():
     """36-layer GDN verify step + promote_x drops from 73 kernels (T4) to 37 kernels (-36 launches)."""
     H, HV, C, stride, NL, n, slots_n = 2, 6, 1280, 2064, 36, 1, 64

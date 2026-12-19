@@ -490,3 +490,20 @@ def test_fallback_and_cuda_graph_concurrent_fork_join():
     assert torch.equal(nm_graph, nm_e), "CUDA-graph replay normed diverged from eager"
     assert torch.equal(ci_graph, ci_eager), "CUDA-graph replay conv_input diverged from eager"
     assert torch.equal(st_graph, st_eager), "CUDA-graph replay conv_states diverged from eager"
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cell", ple_mod.ple_kv_proj_v8_pdl_op.CELLS, ids=lambda c: c.why)
+def test_ple_kv_proj_v8_pdl_cells_spec(cell):
+    """Verify every certified cell of `ple_kv_proj_v8_pdl_op.CELLS`."""
+    spec = cell.spec
+    assert ple_mod.supports_ple_kv_proj(spec["m"], spec["k"], spec["n_key"], spec["n_val"])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cell", ple_mod.ple_tail_fused_pdl_op.CELLS, ids=lambda c: c.why)
+def test_ple_tail_fused_pdl_cells_spec(cell):
+    """Verify every certified cell of `ple_tail_fused_pdl_op.CELLS`."""
+    spec = cell.spec
+    assert 1 <= sum(spec["lengths"]) <= 16
+    assert ple_mod.ple_tail_fused_pdl_op.ARCHS == frozenset({ple_mod.Arch.SM_103})

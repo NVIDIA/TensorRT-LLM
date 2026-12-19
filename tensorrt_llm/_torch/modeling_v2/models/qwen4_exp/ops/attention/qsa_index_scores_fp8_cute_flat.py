@@ -13,6 +13,7 @@ Bitwise-identical (max_diff = 0.0) replacement for the flat Triton index scorer 
 
 from __future__ import annotations
 
+import functools
 import os
 
 import cuda.bindings.driver as cuda
@@ -25,6 +26,11 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 HEAD_DIM = 128
 K_LD = 128
+
+
+@functools.lru_cache(maxsize=None)
+def _sm_count(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
 
 
 @dsl_user_op
@@ -765,7 +771,7 @@ def qsa_index_scores_fp8_cute_flat(
         and index_cache.shape[1] == tokens_per_block // compress_ratio
     )
     cache8 = index_cache if compact else index_cache.view(torch.float8_e4m3fn)
-    sm_cnt = torch.cuda.get_device_properties(q.device).multi_processor_count
+    sm_cnt = _sm_count(q.device.index or 0)
     progs = _CUTE_FLAT_CTAS_PER_SM * sm_cnt
     use_pdl = (
         (_CUTE_FLAT_PDL_ENV not in ("0", "false", "off", "no"))

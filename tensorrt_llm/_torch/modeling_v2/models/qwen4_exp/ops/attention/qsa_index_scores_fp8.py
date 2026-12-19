@@ -1359,7 +1359,7 @@ def _qsa_index_scores_flat(
         and cache8.stride(1) % 128 == 0
     ):
         programs = (2 if runs <= 2 else 4) * _sm_count(q.device.index or 0)
-        early_fast = bool(early or (get_env_enable_pdl() and pdl_safe))
+        early_fast = bool(early and pdl_safe)
         sink = _early_sink(q.device.index or 0, programs) if early_fast else output
         _qsa_index_scores_flat_fast_kernel[(programs,)](
             q,

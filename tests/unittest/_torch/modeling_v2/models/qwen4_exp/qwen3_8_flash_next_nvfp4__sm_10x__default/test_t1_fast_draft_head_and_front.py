@@ -72,36 +72,46 @@ def _encode_signed_tp_key(val_f32: float, global_idx: int) -> tuple[int, int]:
 
 
 @pytest.mark.cpu_only
-def test_low_m_bf16_mm_t1c_plans_and_backwards_compat():
+def test_low_m_bf16_mm_t1c_plans_and_backwards_compat(monkeypatch):
     """Verify T1C GB300-tuned plans under tep8_low_m=True and preserved stock plans."""
-    # Stock pins (tep8_low_m=False) must remain intact.
-    assert low_m_plan(1, 2560, 2560).kind == "direct"
-    assert low_m_plan(4, 2560, 2560).kind == "direct"
-    assert low_m_plan(8, 2560, 2560) == ("splitk", (128, 8, 4, 6))
-    assert low_m_plan(12, 2560, 2560, wide=1).kind == "cublas"
-    assert low_m_plan(32, 2560, 2560, wide=3) == ("splitk", (64, 32, 2, 8))
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm import low_m_bf16_mm as low_m_mod
 
-    # Tuned TEP8 + MTP fc_h tactics under tep8_low_m=True.
-    assert low_m_plan(4, 2064, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 8, 2, 10))
-    assert low_m_plan(8, 2064, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 8, 2, 10))
-    assert low_m_plan(12, 2064, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 16, 4, 9))
-    assert low_m_plan(16, 2064, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 16, 4, 9))
+    if not torch.cuda.is_available():
+        monkeypatch.setattr(low_m_mod._fi_splitk, "validate_tactic", lambda *a, **kw: None)
+        monkeypatch.setattr(low_m_mod._fi_direct, "validate_tactic", lambda *a, **kw: None)
+        low_m_plan.cache_clear()
+    try:
+        # Stock pins (tep8_low_m=False) must remain intact.
+        assert low_m_plan(1, 2560, 2560).kind == "direct"
+        assert low_m_plan(4, 2560, 2560).kind == "direct"
+        assert low_m_plan(8, 2560, 2560) == ("splitk", (128, 8, 4, 6))
+        assert low_m_plan(12, 2560, 2560, wide=1).kind == "cublas"
+        assert low_m_plan(32, 2560, 2560, wide=3) == ("splitk", (64, 32, 2, 8))
 
-    assert low_m_plan(4, 2816, 2560, wide=3, tep8_low_m=True) == ("splitk", (128, 8, 4, 6))
-    assert low_m_plan(8, 2816, 2560, wide=3, tep8_low_m=True) == ("splitk", (128, 8, 4, 6))
-    assert low_m_plan(12, 2816, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 16, 2, 10))
-    assert low_m_plan(16, 2816, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 16, 2, 10))
+        # Tuned TEP8 + MTP fc_h tactics under tep8_low_m=True.
+        assert low_m_plan(4, 2064, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 8, 2, 10))
+        assert low_m_plan(8, 2064, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 8, 2, 10))
+        assert low_m_plan(12, 2064, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 16, 4, 9))
+        assert low_m_plan(16, 2064, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 16, 4, 9))
 
-    assert low_m_plan(4, 2560, 768, wide=3, tep8_low_m=True).kind == "direct"
-    assert low_m_plan(8, 2560, 768, wide=3, tep8_low_m=True) == ("splitk", (64, 8, 2, 6))
-    assert low_m_plan(12, 2560, 768, wide=3, tep8_low_m=True) == ("splitk", (64, 16, 1, 8))
-    assert low_m_plan(16, 2560, 768, wide=3, tep8_low_m=True) == ("splitk", (64, 16, 1, 8))
+        assert low_m_plan(4, 2816, 2560, wide=3, tep8_low_m=True) == ("splitk", (128, 8, 4, 6))
+        assert low_m_plan(8, 2816, 2560, wide=3, tep8_low_m=True) == ("splitk", (128, 8, 4, 6))
+        assert low_m_plan(12, 2816, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 16, 2, 10))
+        assert low_m_plan(16, 2816, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 16, 2, 10))
 
-    assert low_m_plan(4, 2560, 2560, wide=3, tep8_low_m=True) == ("splitk", (128, 8, 4, 6))
-    assert low_m_plan(8, 2560, 2560, wide=3, tep8_low_m=True) == ("splitk", (128, 8, 4, 6))
-    assert low_m_plan(12, 2560, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 16, 2, 10))
-    assert low_m_plan(16, 2560, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 16, 2, 10))
-    assert low_m_plan(32, 2560, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 32, 2, 8))
+        assert low_m_plan(4, 2560, 768, wide=3, tep8_low_m=True).kind == "direct"
+        assert low_m_plan(8, 2560, 768, wide=3, tep8_low_m=True) == ("splitk", (64, 8, 2, 6))
+        assert low_m_plan(12, 2560, 768, wide=3, tep8_low_m=True) == ("splitk", (64, 16, 1, 8))
+        assert low_m_plan(16, 2560, 768, wide=3, tep8_low_m=True) == ("splitk", (64, 16, 1, 8))
+
+        assert low_m_plan(4, 2560, 2560, wide=3, tep8_low_m=True) == ("splitk", (128, 8, 4, 6))
+        assert low_m_plan(8, 2560, 2560, wide=3, tep8_low_m=True) == ("splitk", (128, 8, 4, 6))
+        assert low_m_plan(12, 2560, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 16, 2, 10))
+        assert low_m_plan(16, 2560, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 16, 2, 10))
+        assert low_m_plan(32, 2560, 2560, wide=3, tep8_low_m=True) == ("splitk", (64, 32, 2, 8))
+    finally:
+        if not torch.cuda.is_available():
+            low_m_plan.cache_clear()
 
 
 @pytest.mark.cpu_only
@@ -355,3 +365,21 @@ def test_t1c_low_m_bf16_mm_updated_table_parity(n: int, k: int, m: int):
     for tep8_low_m in (False, True):
         out = low_m_bf16_mm(a, b, pdl=True, wide=3, tep8_low_m=tep8_low_m)
         _assert_bf16_parity(out, ref)
+
+
+@_GPU
+@pytest.mark.parametrize("cell", bf16_lm_head_argmax_pdl_op.CELLS, ids=lambda c: c.why)
+def test_bf16_lm_head_argmax_pdl_certified_cells(cell):
+    """Drive every certified cell of `bf16_lm_head_argmax_pdl_op.CELLS`."""
+    spec = cell.spec
+    m, n, k = spec["m"], spec["n"], spec["k"]
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(5100 + m * 31 + n)
+    x = torch.randn(m, k, generator=g, device=dev).to(torch.bfloat16)
+    w = (torch.randn(n, k, generator=g, device=dev) * (k**-0.5)).to(torch.bfloat16).contiguous()
+    bf16_lm_head_argmax_pdl_op.is_valid(x, w, True, spec.get("pdl", True))
+    got_v, got_i = bf16_lm_head_argmax_pdl_op(x, w, round_logits=True, pdl=spec.get("pdl", True))
+    ref_v, ref_i = bf16_lm_head_argmax_pdl_op.reference(x, w, round_logits=True, pdl=False)
+    torch.cuda.synchronize()
+    assert torch.equal(got_i, ref_i)
+    assert torch.allclose(got_v, ref_v, atol=1e-2, rtol=1e-2)

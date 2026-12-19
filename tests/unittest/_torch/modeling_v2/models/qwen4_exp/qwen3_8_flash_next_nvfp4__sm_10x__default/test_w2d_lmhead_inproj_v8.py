@@ -432,12 +432,13 @@ def test_w2d_gumbel_chisquare_t1_and_cuda_graph_advance_seed():
         )
     torch.cuda.current_stream().wait_stream(stream)
 
-    counts = np.zeros(nv, dtype=np.int64)
+    hist = torch.zeros(nv, dtype=torch.int64, device=dev)
+    ones = torch.ones(out.numel(), dtype=torch.int64, device=dev)
     for _ in range(8000):
         graph.replay()
-        for v in out.cpu().numpy():
-            counts[v] += 1
+        hist.scatter_add_(0, out.to(torch.int64), ones)
     torch.cuda.synchronize()
+    counts = hist.cpu().numpy()
 
     assert int(seed.item()) == 108001, f"seed did not advance in graph: {int(seed.item())}"
     assert not bool(scratch[0].any()) and not bool(scratch[1].any())
@@ -530,3 +531,22 @@ def test_w2d_inproj_v8_cuda_graph_pdl_chain(m: int):
         for wt, ob in zip(wts, outs):
             ref = bf16_inproj_v8_pdl_op.reference(s_in, wt, True)
             _assert_bf16_ulp(ob, ref)
+
+
+@_GPU
+@pytest.mark.parametrize("cell", bf16_inproj_v8_pdl_op.CELLS, ids=lambda c: c.why)
+def test_w2d_inproj_v8_certified_cells(cell):
+    """Drive every certified cell of `bf16_inproj_v8_pdl_op.CELLS`."""
+    spec = cell.spec
+    m, n, k = spec["m"], spec["n"], spec["k"]
+    pdl = spec.get("pdl", True)
+    dev = torch.device("cuda")
+    g = torch.Generator(device=dev).manual_seed(9800 + m * 29 + n)
+    a = torch.randn(m, k, generator=g, device=dev).to(torch.bfloat16)
+    w = (torch.randn(n, k, generator=g, device=dev) * (k**-0.5)).to(torch.bfloat16).contiguous()
+    wt = w.t()
+    bf16_inproj_v8_pdl_op.is_valid(a, wt, pdl)
+    out = bf16_inproj_v8_pdl_op(a, wt, pdl=pdl)
+    ref = bf16_inproj_v8_pdl_op.reference(a, wt, pdl=pdl)
+    torch.cuda.synchronize()
+    _assert_bf16_ulp(out, ref)

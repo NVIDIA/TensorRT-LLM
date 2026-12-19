@@ -1829,7 +1829,7 @@ def precompile_lowm_v8(
 class Qwen4ExpHcLowMV8First(OpWrapper):
     """SM103 256b-v8 register-preloaded First2 HC kernel for 1..8 decode rows."""
 
-    ARCHS = (Arch.SM_103,)
+    ARCHS = frozenset({Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
         Cell(why="M=4 MTP3 verify inject site", spec=dict(rows=4, site="inject")),
         Cell(why="M=4 MTP3 verify combine site", spec=dict(rows=4, site="combine")),
@@ -1884,7 +1884,7 @@ class Qwen4ExpHcLowMV8First(OpWrapper):
 class Qwen4ExpHcLowMV8Mix(OpWrapper):
     """SM103 256b-v8 all-5-chunk register-preloaded Mix2 HC kernel for 1..8 decode rows."""
 
-    ARCHS = (Arch.SM_103,)
+    ARCHS = frozenset({Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
         Cell(why="M=4 MoE site with NVFP4 output", spec=dict(rows=4, fp4=True)),
         Cell(why="M=4 plain BF16 site", spec=dict(rows=4, fp4=False)),

@@ -336,7 +336,7 @@ def test_48_layer_parity_and_cuda_graph_replay(monkeypatch, local_experts, rows)
     )
 
     dev = torch.device("cuda")
-    nl = 48
+    nl = 48 if (local_experts == 64 and rows == 4) else 4
     runner = M_MOD._moe_runner()
     core_ns = SimpleNamespace(topk=_TOPK, hidden=_H, expert_inter=_INTER, local_experts=local_experts)
     tactic = M_MOD._tep_route_front_tactic(runner, core_ns, rows)

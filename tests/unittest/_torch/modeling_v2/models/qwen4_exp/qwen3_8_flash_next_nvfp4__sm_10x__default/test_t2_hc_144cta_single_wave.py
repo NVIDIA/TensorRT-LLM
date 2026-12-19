@@ -33,8 +33,8 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc import (
 )
 
 _GPU = pytest.mark.skipif(
-    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
-    reason=f"Track T2 GPU tests require {archs.served_names()}",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != archs.SM_103,
+    reason=f"Track T2 GPU tests require SM103 (GB300)",
 )
 
 HIDDEN = 2560

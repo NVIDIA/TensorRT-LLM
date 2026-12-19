@@ -1543,7 +1543,12 @@ class TepGemvLamportAr:
             and mat_b.data_ptr() % align == 0
         )
 
-    def __call__(self, mat_a: torch.Tensor, mat_b: torch.Tensor) -> torch.Tensor:
+    def __call__(
+        self,
+        mat_a: torch.Tensor,
+        mat_b: torch.Tensor,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if not self.takes(mat_a, mat_b):
             raise RuntimeError(
                 f"bf16_gemv_lamport_ar: invalid operands: mat_a {mat_a.dtype} "
@@ -1552,7 +1557,19 @@ class TepGemvLamportAr:
                 f"ptr%16={mat_b.data_ptr() % 16} (expected K={self.k}, N={HIDDEN}, M in 1..{self.max_rows})"
             )
         rows = int(mat_a.shape[0])
-        out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=mat_a.device)
+        if out is None:
+            out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=mat_a.device)
+        elif not (
+            out.dtype == torch.bfloat16
+            and tuple(out.shape) == (rows, HIDDEN)
+            and out.is_contiguous()
+            and out.device == mat_a.device
+            and out.data_ptr() % 16 == 0
+        ):
+            raise RuntimeError(
+                f"bf16_gemv_lamport_ar: invalid out {out.dtype} {tuple(out.shape)} "
+                f"contiguous={out.is_contiguous()} device={out.device} ptr%16={out.data_ptr() % 16}"
+            )
         tc_fn = self.tc_fns.get(rows) if self.tc_fns else None
         if tc_fn is not None:
             tc_fn(

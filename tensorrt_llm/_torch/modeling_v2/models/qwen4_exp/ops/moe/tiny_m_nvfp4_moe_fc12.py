@@ -123,7 +123,11 @@ _STATE_WORDS = _STATE_SPLIT_CNT + MAX_TILES * MAX_M1_TILES
 def tiny_m_moe_fc12_enabled() -> bool:
     """Whether `TRTLLM_QWEN4_EXP_TINY_M_MOE_FC12` is explicitly enabled (default OFF)."""
     raw = os.environ.get(TINY_M_MOE_FC12_ENV, "").strip().lower()
-    return raw in ("1", "true", "yes", "on")
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw.isdigit() and 1 <= int(raw) <= 32:
+        return True
+    return False
 
 
 def tiny_m_moe_fc12_max_m() -> int:
@@ -2445,29 +2449,22 @@ def make_workspace(
 _COMPILED_FC12: dict = {}
 _COMPILED_FC2: dict = {}
 _COMPILED_FC1: dict = {}
-_DEFAULT_WORKSPACES: dict = {}
 
 
 def _get_default_workspace(
     cap_rows: int, hidden: int, inter: int, device: torch.device, max_split_k: int = 5
 ) -> TinyMMoeWorkspace:
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    key = (dev_idx, hidden, inter)
-    ws = _DEFAULT_WORKSPACES.get(key)
-    if ws is None or ws.cap_rows < cap_rows or ws.max_split_k < max_split_k:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "tiny_m_nvfp4_moe_fc12: pre-allocate workspace via make_workspace() before CUDA graph capture"
-            )
-        ws = make_workspace(
-            max(cap_rows, MAX_TILES * TILE_N),
-            hidden,
-            inter,
-            device,
-            max_split_k=max(max_split_k, 5),
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "tiny_m_nvfp4_moe_fc12: pre-allocate workspace via make_workspace() before CUDA graph capture"
         )
-        _DEFAULT_WORKSPACES[key] = ws
-    return ws
+    return make_workspace(
+        max(cap_rows, MAX_TILES * TILE_N),
+        hidden,
+        inter,
+        device,
+        max_split_k=max(max_split_k, 5),
+    )
 
 
 def supports(
@@ -2608,7 +2605,7 @@ TINY_M_FC1_TACTIC = (8, 53)
 def select_tiny_m_fc2_plan(rows: int, local_experts: int) -> tuple[int, int]:
     """Select measured-optimal `(ctas_per_sm, num_stages)` on GB300 SM103 for `(rows, local_experts)`.
 
-    Verified via 48-layer HBM-cold ABBA CUDA-graph sweeps on GB300 (job 1214692):
+    Verified via 48-layer HBM-cold ABBA CUDA-graph sweeps on GB300:
       - `rows <= 4` (E=64 or E=128) or `E <= 64 and rows <= 8`: `(2, 4)` (2 CTAs/SM, 4 stages;
         full register budget + overlaps multi-tile experts cleanly; +29.0 / +40.2 / +29.1 us).
       - `E <= 64 and rows > 8` or `E >= 128 and 5 <= rows <= 12`: `(3, 3)` (3 CTAs/SM = 456
@@ -2810,7 +2807,7 @@ def supports_fc1(w31_shape: tuple[int, ...], max_ctas: int) -> bool:
 def select_tiny_m_fc1_plan(rows: int, local_experts: int) -> tuple[int, int, int]:
     """Select measured-optimal `(ctas_per_sm, num_stages, pdl_kt)` on GB300 SM103 for FC1.
 
-    Verified via 48-layer HBM-cold ABBA CUDA-graph sweeps on GB300 (job 1218444) against
+    Verified via 48-layer HBM-cold ABBA CUDA-graph sweeps on GB300 against
     the Wave-1 winner (`run_moe_prerouted_fc1(8,53) + tiny_m_nvfp4_moe_fc2`):
       - Single 7-warp 10-stage K256 kernel (`ctas_per_sm=1, num_stages=10`, 200 KB SMEM,
         entire `H=2560` in flight simultaneously) beats baseline across ALL 8 `(E, M)` configs

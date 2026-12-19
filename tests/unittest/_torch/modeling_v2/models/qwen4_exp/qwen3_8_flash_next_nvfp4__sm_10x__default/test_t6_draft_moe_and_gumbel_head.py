@@ -24,8 +24,8 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
 
 
 _GPU = pytest.mark.skipif(
-    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
-    reason=f"Track T6 GPU tests require {archs.served_names()}",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != archs.SM_103,
+    reason=f"Track T6 GPU tests require SM103 (GB300)",
 )
 _BF16_ULP = 2.0**-7
 
@@ -212,3 +212,18 @@ def test_draft_fp8_moe_front_runner_end_to_end_bitwise(local_experts: int, rows:
     )
     torch.cuda.synchronize()
     assert torch.equal(out_pre, out_log)
+
+
+@_GPU
+@pytest.mark.parametrize("cell", dfront_mod.draft_fp8_moe_front.CELLS, ids=lambda c: c.why)
+def test_draft_fp8_moe_front_certified_cells(cell):
+    """Drive every certified cell of `draft_fp8_moe_front.CELLS`."""
+    rows = cell.spec["rows"]
+    x, router_rows = _make_front_operands(rows, seed=7100 + rows)
+    dfront_mod.draft_fp8_moe_front.is_valid(x, router_rows)
+    logits, xq, xsf = dfront_mod.draft_fp8_moe_front(x, router_rows)
+    ref_logits, ref_xq, ref_xsf = dfront_mod.draft_fp8_moe_front.reference(x, router_rows)
+    torch.cuda.synchronize()
+    assert torch.equal(xq.view(torch.uint8), ref_xq.view(torch.uint8))
+    assert torch.equal(xsf, ref_xsf)
+    assert torch.allclose(logits.float(), ref_logits.float(), atol=2e-2, rtol=2e-2)

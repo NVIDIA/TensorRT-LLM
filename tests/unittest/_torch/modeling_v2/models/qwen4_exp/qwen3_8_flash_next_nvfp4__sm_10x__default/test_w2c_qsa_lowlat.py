@@ -55,8 +55,8 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__
 )
 
 _GPU = pytest.mark.skipif(
-    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
-    reason=f"W2-C GPU tests require {archs.served_names()}",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != archs.SM_103,
+    reason=f"W2-C GPU tests require SM103 (GB300)",
 )
 _SM103 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),

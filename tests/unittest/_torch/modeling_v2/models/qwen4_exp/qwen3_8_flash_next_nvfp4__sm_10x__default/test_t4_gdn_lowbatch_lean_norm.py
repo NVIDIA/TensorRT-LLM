@@ -32,8 +32,8 @@ from tensorrt_llm._torch.modules.fla.replay_promotion import (
 )
 
 _GPU = pytest.mark.skipif(
-    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
-    reason=f"Track T4 GPU tests require {archs.served_names()}",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != archs.SM_103,
+    reason=f"Track T4 GPU tests require SM103 (GB300)",
 )
 
 K = 128

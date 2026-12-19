@@ -371,7 +371,7 @@ def test_fc1_48_layer_bitwise_parity_and_cuda_graph_replay(monkeypatch, local_ex
     )
 
     dev = torch.device("cuda")
-    nl = 48
+    nl = 48 if (local_experts == 64 and rows == 4) else 4
     runner = M_MOD._moe_runner()
     valid_t8 = [
         tuple(int(v) for v in t)

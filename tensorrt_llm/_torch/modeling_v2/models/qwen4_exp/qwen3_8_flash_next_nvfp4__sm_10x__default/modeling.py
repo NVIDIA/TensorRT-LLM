@@ -898,10 +898,14 @@ _TEP_ROUTE_FIRST = os.environ.get(TEP_ROUTE_FIRST_ENV, "0").strip().lower()
 
 
 def _tep_route_first_active(core, rows: int) -> bool:
-    if _TEP_ROUTE_FIRST in ("", "0", "false", "off"):
+    if _TEP_ROUTE_FIRST in ("", "0", "false", "off", "no"):
         return False
     if _TEP_ROUTE_FIRST == "all":
         return True
+    if _TEP_ROUTE_FIRST not in ("1", "true", "on", "yes"):
+        raise ValueError(
+            f"{TEP_ROUTE_FIRST_ENV}={_TEP_ROUTE_FIRST!r}: expected 0/off/false/no, 1/on/true/yes, or all"
+        )
     tp = getattr(core, "attn_tp_size", core.mapping.tp_size)
     if tp == 4:
         return rows <= 4
@@ -3527,11 +3531,10 @@ _GDN_LEAN_ROWS = (17, 384 if _DP_WIDE384_ON else 256)  # capacity: fixed: dispat
 
 def _tep_gdn_lowbatch_lean(core) -> bool:
     """Whether opt-in `TEP_GDN_LOWBATCH_LEAN_ENV=1` activates low-batch GDN lean+norm on TEP4/8."""
-    return (
-        _switch(TEP_GDN_LOWBATCH_LEAN_ENV, default=False)
-        and bool(getattr(core, "tep_fast", False))
-        and core.num_k_heads in (2, 4)
-    )
+    flag = getattr(core, "_tep_gdn_lowbatch_lean_on", None)
+    if flag is None:
+        flag = _switch(TEP_GDN_LOWBATCH_LEAN_ENV, default=False)
+    return bool(flag and getattr(core, "tep_fast", False) and core.num_k_heads in (2, 4))
 #: The attribute marking a `GDNReplayState` whose promotion a core wrapped (binds repeat; a
 #: state is wrapped once).
 _GDN_LEAN_WRAPPED = "_qwen4_exp_gdn_lean_core"
@@ -6693,6 +6696,15 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         # The FP8 draft head at tp1, set by the shell's `post_load_weights` after this core's;
         # the post-load walk calls this core's `post_load_weights` again, which leaves it.
         self.draft_head = None
+        # Freeze opt-in low-latency / TEP switches at core construction so hot decode steps never
+        # touch `os.environ`.
+        self._hc_lowm_v8_on = _hc_lowm_v8_enabled()
+        self._gdn_1launch_on = gdn_1launch_enabled()
+        self._qsa_index_rpr56_on = _qsa_index_rpr56_enabled()
+        self._tep_gdn_lowbatch_lean_on = _switch(TEP_GDN_LOWBATCH_LEAN_ENV, default=False)
+        self._draft_fp8_moe_front_on = draft_fp8_moe_front_enabled()
+        self._fast_mtp_fch_on = _switch(FAST_MTP_FCH_ENV, default=False)
+        self._mtp_head_hc_pair_on = _switch(MTP_HEAD_HC_PAIR_ENV, default=False)
 
         # ---- PLE -----------------------------------------------------------
         # One-based in the config.
@@ -8646,7 +8658,11 @@ def _gdn_verify(
             and _gdn_rnorm_now(core)
             and work_items is None
             and replay.ring is None
-            and gdn_1launch_enabled()
+            and (
+                core._gdn_1launch_on
+                if hasattr(core, "_gdn_1launch_on")
+                else gdn_1launch_enabled()
+            )
             and gdn_1launch_supported(
                 n, p, core.num_k_heads, core.num_v_heads, core.head_k_dim, core.head_v_dim, replay.history
             )
@@ -9094,7 +9110,11 @@ def _mtp_moe_block(
                 and core.moe_inter == 640
             )
             if (
-                draft_fp8_moe_front_enabled()
+                (
+                    core._draft_fp8_moe_front_on
+                    if hasattr(core, "_draft_fp8_moe_front_on")
+                    else draft_fp8_moe_front_enabled()
+                )
                 and not _MTP_MOE_USE_UE8M0
                 and core.num_experts == 512
                 and core.topk == 10
@@ -10810,6 +10830,7 @@ class _TepFinarShared:
         zero_gate,
         use_pdl_sharded: bool = False,
         use_shared_1launch: bool = False,
+        fused_scratch: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         self.rows = rows
         self.quarters = quarters
@@ -10818,6 +10839,7 @@ class _TepFinarShared:
         self.zero_gate = zero_gate
         self.use_pdl_sharded = use_pdl_sharded
         self.use_shared_1launch = use_shared_1launch
+        self.fused_scratch = fused_scratch
 
 
 def _tep_finar_quarter_weights(core, L, rank: int) -> tuple:
@@ -10903,8 +10925,9 @@ def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | Non
             f"TEP finar shared PDL enabled ({TEP_FINAR_SHARED_PDL_ENV}=1): rank {rank} of "
             f"{n_shards}, inter_q={q}, rows={list(served)}"
         )
+    fused_scratch = None
     if use_shared_1launch:
-        precompile_sharded_shared_fused(
+        fused_scratch = precompile_sharded_shared_fused(
             [r for r in served if r <= 8],
             q,
             hidden=core.hidden,
@@ -10946,6 +10969,7 @@ def _tep_finar_shared_build(core, rows: tuple, device) -> "_TepFinarShared | Non
         None,
         use_pdl_sharded=use_pdl_sharded,
         use_shared_1launch=use_shared_1launch,
+        fused_scratch=fused_scratch,
     )
 
 
@@ -10974,6 +10998,7 @@ def _tep_finar_quarter(core, x, L) -> tuple:
             return_gate_logit=True,
             apply_gate_sigmoid=False,
             pdl=_DECODE_PROJ_PDL,
+            scratch=getattr(sh, "fused_scratch", None),
         )
         return part, gate_logit.reshape(x.shape[0], 1)
     if getattr(sh, "use_pdl_sharded", False) and 1 <= x.shape[0] <= _SHARDED_SHARED_MAX_ROWS:
@@ -11702,22 +11727,54 @@ def _tep_nvls_bundle_build(core, device) -> None:
         prep_errs = [e for e in dist_comm.tp_allgather(prep_err) if e]
         if prep_errs:
             raise RuntimeError(f"preparation failed: {prep_errs[0]}")
-        with torch.cuda.device(device):
-            gen = torch.Generator(device=device).manual_seed(9191 + rank)
-            diffs = []
-            for rows in (1, 4):
-                x = torch.randn(rows, k, generator=gen, device=device).to(torch.bfloat16)
-                w_t = torch.randn(core.hidden, k, generator=gen, device=device).to(torch.bfloat16).t()
-                got = nvls_gemv(x, w_t)
-                part = bf16_gemv_pdl(x, w_t, pdl=False)
-                gathered = [torch.empty_like(part) for _ in range(world)]
-                dist.all_gather(gathered, part)
-                want = _TEP_FINAR.tp_sum_reference(gathered)
-                diffs.append(int((got.view(torch.int16) != want.view(torch.int16)).sum()))
-            ok = torch.tensor([int(not any(diffs))], dtype=torch.int32, device=device)
-            dist.all_reduce(ok, op=dist.ReduceOp.MIN)
-        if not int(ok.item()):
-            raise RuntimeError(f"bitwise self-check failed (diffs={diffs})")
+
+        # Phase 1: pre-allocate inputs, outputs and reference sums on every rank, then vote.
+        prepared: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        p1_err = ""
+        try:
+            with torch.cuda.device(device):
+                gen = torch.Generator(device=device).manual_seed(9191 + rank)
+                for rows in (1, 4):
+                    x = torch.randn(rows, k, generator=gen, device=device).to(torch.bfloat16)
+                    w_t = (
+                        torch.randn(core.hidden, k, generator=gen, device=device)
+                        .to(torch.bfloat16)
+                        .t()
+                    )
+                    out_buf = torch.empty((rows, core.hidden), dtype=torch.bfloat16, device=device)
+                    part = bf16_gemv_pdl(x, w_t, pdl=False)
+                    gathered = [torch.empty_like(part) for _ in range(world)]
+                    dist.all_gather(gathered, part)
+                    want = _TEP_FINAR.tp_sum_reference(gathered)
+                    prepared.append((rows, x, w_t, out_buf, want))
+                torch.cuda.synchronize(device)
+        except Exception as exc:  # noqa: BLE001 - collective vote exits every rank together
+            prepared.clear()
+            p1_err = f"{type(exc).__name__}: {exc}"
+        p1_errs = [e for e in dist_comm.tp_allgather(p1_err) if e]
+        if p1_errs:
+            prepared.clear()
+            raise RuntimeError(f"check preparation failed: {p1_errs[0]}")
+
+        # Phase 2: launch all checks into pre-allocated out_bufs, sync once, compare, vote.
+        run_err = ""
+        diffs: list[int] = []
+        try:
+            with torch.cuda.device(device):
+                for _, x, w_t, out_buf, _ in prepared:
+                    nvls_gemv(x, w_t, out=out_buf)
+                torch.cuda.synchronize(device)
+                for _, _, _, out_buf, want in prepared:
+                    diffs.append(int((out_buf.view(torch.int16) != want.view(torch.int16)).sum()))
+        except Exception as exc:  # noqa: BLE001 - every rank must reach the post-launch vote
+            run_err = f"{type(exc).__name__}: {exc}"
+        votes = dist_comm.tp_allgather((run_err, not run_err and not any(diffs)))
+
+        # Phase 3: agreed decision across all ranks before publishing.
+        run_errs = [e for e, _ in votes if e]
+        if run_errs or not all(ok for _, ok in votes):
+            detail = run_errs[0] if run_errs else f"diffs={diffs}"
+            raise RuntimeError(f"bitwise self-check failed ({detail})")
         core._nvls_arena = arena
         core._tep_gemv_ar = nvls_gemv
         max_r = getattr(nvls_finar, "max_rows", 64)
@@ -11743,9 +11800,10 @@ def _tep_nvls_bundle_build(core, device) -> None:
 
 
 def _tep_gemv_ar_build(core, device):
-    """`TEP_GEMV_AR_ENV` (Track T5, default off): build fused `bf16_gemv_pdl` + 1-shot Lamport
-    AllReduce (`bf16_gemv_lamport_ar`) for TEP4 (`K=1536`) / TEP8 (`K=768`), `M in 1..4`, with an
-    eager bitwise self-check against `TepTpSum(bf16_gemv_pdl(...))` on every rank."""
+    """`TEP_GEMV_AR_ENV` (Track T5 / Wave 5, default off): build fused `bf16_gemv_pdl` + 1-shot
+    Lamport AllReduce (`bf16_gemv_lamport_ar`) for TEP4 (`K=1536`) / TEP8 (`K=768`),
+    `M in 1..max_rows` (default 4, up to 8), with a 3-phase collective-safe eager self-check
+    against `TepTpSum(bf16_gemv_pdl(...))` on every rank."""
     if not _switch(TEP_GEMV_AR_ENV, default=False):
         return None
     world = getattr(core, "attn_tp_size", _TEP_FINAR.WORLD)
@@ -11791,37 +11849,69 @@ def _tep_gemv_ar_build(core, device):
         prep_errs = [e for e in dist_comm.tp_allgather(prep_err) if e]
         if prep_errs:
             raise RuntimeError(f"{TEP_GEMV_AR_ENV}: preparation failed: {prep_errs[0]}")
-        with torch.cuda.device(device):
-            gen = torch.Generator(device=device).manual_seed(7777 + rank)
-            diffs = []
-            check_rows = (1, 4, op.max_rows) if op.max_rows > 4 else (1, 4)
-            for rows in check_rows:
-                x = torch.randn(rows, k, generator=gen, device=device).to(torch.bfloat16)
-                w_row = torch.randn(core.hidden, k, generator=gen, device=device).to(torch.bfloat16)
-                w_t = w_row.t()
-                got = op(x, w_t)
-                part = _TEP_GEMV_AR._bf16_gemv_pdl_chunked(x, w_t)
-                gathered = [torch.empty_like(part) for _ in range(world)]
-                dist.all_gather(gathered, part)
-                want = _TEP_FINAR.tp_sum_reference(gathered)
-                if op.uses_tc(rows):
-                    # Tensor Core m16n8k16 uses exact FP32 accumulation in a different K-tree than
-                    # scalar GEMV: verify 0 bit diff across all ranks AND <=1-2 BF16 ULP vs FP32 ref.
-                    got_all = [torch.empty_like(got) for _ in range(world)]
-                    dist.all_gather(got_all, got)
-                    rank_diff = sum(
-                        int((g.view(torch.int16) != got_all[0].view(torch.int16)).sum())
-                        for g in got_all[1:]
+
+        # Phase 1: pre-allocate operands, outputs, and references on every rank, then vote.
+        prepared: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        p1_err = ""
+        try:
+            with torch.cuda.device(device):
+                gen = torch.Generator(device=device).manual_seed(7777 + rank)
+                check_rows = tuple(sorted({1, min(4, op.max_rows), op.max_rows}))
+                for rows in check_rows:
+                    x = torch.randn(rows, k, generator=gen, device=device).to(torch.bfloat16)
+                    w_row = torch.randn(core.hidden, k, generator=gen, device=device).to(
+                        torch.bfloat16
                     )
-                    max_abs = float((got.float() - want.float()).abs().max().item())
-                    scale = float(want.float().abs().max().item()) + 1e-6
-                    diffs.append(rank_diff + (0 if max_abs <= max(0.5, 0.02 * scale) else 1))
-                else:
-                    diffs.append(int((got.view(torch.int16) != want.view(torch.int16)).sum()))
-            ok = torch.tensor([int(not any(diffs))], dtype=torch.int32, device=device)
-            dist.all_reduce(ok, op=dist.ReduceOp.MIN)
-        if not int(ok.item()):
-            raise RuntimeError(f"{TEP_GEMV_AR_ENV}: self-check failed (diffs={diffs})")
+                    w_t = w_row.t()
+                    out_buf = torch.empty((rows, core.hidden), dtype=torch.bfloat16, device=device)
+                    part = _TEP_GEMV_AR._bf16_gemv_pdl_chunked(x, w_t)
+                    gathered = [torch.empty_like(part) for _ in range(world)]
+                    dist.all_gather(gathered, part)
+                    want = _TEP_FINAR.tp_sum_reference(gathered)
+                    prepared.append((rows, x, w_t, out_buf, want))
+                torch.cuda.synchronize(device)
+        except Exception as exc:  # noqa: BLE001 - collective vote exits every rank together
+            prepared.clear()
+            p1_err = f"{type(exc).__name__}: {exc}"
+        p1_errs = [e for e in dist_comm.tp_allgather(p1_err) if e]
+        if p1_errs:
+            prepared.clear()
+            raise RuntimeError(f"{TEP_GEMV_AR_ENV}: check preparation failed: {p1_errs[0]}")
+
+        # Phase 2: launch all checks into pre-allocated out_bufs, sync once, verify, then vote.
+        run_err = ""
+        diffs: list[int] = []
+        try:
+            with torch.cuda.device(device):
+                for _, x, w_t, out_buf, _ in prepared:
+                    op(x, w_t, out=out_buf)
+                torch.cuda.synchronize(device)
+                for rows, _, _, out_buf, want in prepared:
+                    if op.uses_tc(rows):
+                        # Tensor Core m16n8k16 uses exact FP32 accumulation in a different K-tree
+                        # than scalar GEMV: verify 0 bit diff across all ranks AND <=1-2 BF16 ULP.
+                        got_all = [torch.empty_like(out_buf) for _ in range(world)]
+                        dist.all_gather(got_all, out_buf)
+                        rank_diff = sum(
+                            int((g.view(torch.int16) != got_all[0].view(torch.int16)).sum())
+                            for g in got_all[1:]
+                        )
+                        max_abs = float((out_buf.float() - want.float()).abs().max().item())
+                        scale = float(want.float().abs().max().item()) + 1e-6
+                        diffs.append(rank_diff + (0 if max_abs <= max(0.5, 0.02 * scale) else 1))
+                    else:
+                        diffs.append(
+                            int((out_buf.view(torch.int16) != want.view(torch.int16)).sum())
+                        )
+        except Exception as exc:  # noqa: BLE001 - every rank must reach the post-launch vote
+            run_err = f"{type(exc).__name__}: {exc}"
+        votes = dist_comm.tp_allgather((run_err, not run_err and not any(diffs)))
+
+        # Phase 3: agreed decision across all ranks.
+        run_errs = [e for e, _ in votes if e]
+        if run_errs or not all(ok for _, ok in votes):
+            detail = run_errs[0] if run_errs else f"diffs={diffs}"
+            raise RuntimeError(f"{TEP_GEMV_AR_ENV}: self-check failed ({detail})")
         logger.info(
             f"TEP fused GEMV+Lamport AR enabled ({TEP_GEMV_AR_ENV}=1): rank {rank} of {world}, "
             f"K={k}, M=1..{op.max_rows}, tc={op.tc_mode}(sk={op.tc_split_k}) (check passed)"
@@ -11834,7 +11924,7 @@ def _tep_gemv_ar_build(core, device):
 
 def _tep_out_proj_and_sum(core, x, weight_t, has_quant_or_mid: bool, site: str, dense_fn):
     """Run fused `bf16_gemv_lamport_ar` when `TEP_GEMV_AR_ENV=1` built it and the call matches
-    plain BF16 `[M<=4, K] x [K, 2560]` with no pending HC fusion; else fall back to
+    plain BF16 `[M<=max_rows, K] x [K, 2560]` with no pending HC fusion; else fall back to
     `core.tp_sum(_out_proj(...))`."""
     op = getattr(core, "_tep_gemv_ar", None)
     if (
@@ -12103,7 +12193,9 @@ def _tep_finar_serves(core, fin: _TepFinar, x, L: _LayerWeights, fp4, router_mm)
     """Whether a tep4 block takes the fused launch: a captured block of a row count every rank's
     route front serves (`fin.rows`), with the site's codes and the decode router. Host values
     only, the same on every rank."""
-    st = core._route_front
+    st = getattr(core, "_route_front", None)
+    if st is None:
+        return False
     rows = x.shape[0]
     _max_r = 64 if getattr(core, "attn_tp_size", 4) >= 8 else _TEP_FINAR.MAX_ROWS
     return (
@@ -12151,8 +12243,9 @@ def _tep_finar_routed(
         )
     fin.prev = layer
     logits = _tep_front_logits(st, x, L, router_mm)
+    rf_kw = {"after_route": after_route} if after_route is not None else {}
     fc2, _, _, _, wts = _route_front_run(
-        core, st, x, L, layer, logits, fp4, finalize=False, after_route=after_route
+        core, st, x, L, layer, logits, fp4, finalize=False, **rf_kw
     )
     if quarter_box is not None:
         quarter = quarter_box[0]
@@ -14126,7 +14219,11 @@ def _moe_block(
     quarter = _tep_finar_takes_quarter(core, x) and serves_finar
     # `TEP_ROUTE_FIRST_ENV`: defer shared launch after route_front on served TEP blocks while
     # preserving the pre-router side.wait_stream(main) fork (ABBA-verified on TEP4/TEP8).
-    tep_rf = serves_finar and core.dp_size == 1 and _tep_route_first_active(core, x.shape[0])
+    tep_rf = (
+        serves_finar
+        and getattr(core, "dp_size", 1) == 1
+        and _tep_route_first_active(core, x.shape[0])
+    )
     # Fork: the side stream reads `x` only after everything queued on `main` so far. What it
     # allocates is consumed on `main` after the join below.
     side.wait_stream(main)
@@ -15666,7 +15763,11 @@ def _decode_index_scores(
     (`TEP_INDEX_PREFETCH_ENV`; not under `INDEX_KEY_FP8_ENV`, whose e4m3 anchors only the fp8
     kernel reads)."""
     rows = q.shape[0]
-    rpr56 = p in (5, 6) and _qsa_index_rpr56_enabled()
+    rpr56 = p in (5, 6) and (
+        core._qsa_index_rpr56_on
+        if hasattr(core, "_qsa_index_rpr56_on")
+        else _qsa_index_rpr56_enabled()
+    )
     if (
         behind_prologue
         and getattr(core, "tep_index_prefetch", False)
@@ -18579,7 +18680,11 @@ class DecodeTarget:
         )
         if (
             fast
-            and _hc_lowm_v8_enabled()
+            and (
+                core._hc_lowm_v8_on
+                if hasattr(core, "_hc_lowm_v8_on")
+                else _hc_lowm_v8_enabled()
+            )
             and 1 <= hc.shape[0] <= _HC_LOWM_V8_MAX_ROWS
             and _can_use_hc_first_v8(
                 hc,
@@ -18716,7 +18821,14 @@ class DecodeTarget:
         )
         _fch_mm = (
             (lambda a, b: _decode_projection(a, b, 1 if getattr(core, "tep_proj", False) else 0, tep8_k768=True))
-            if (md.is_cuda_graph and _switch(FAST_MTP_FCH_ENV, default=False))
+            if (
+                md.is_cuda_graph
+                and (
+                    core._fast_mtp_fch_on
+                    if hasattr(core, "_fast_mtp_fch_on")
+                    else _switch(FAST_MTP_FCH_ENV, default=False)
+                )
+            )
             else gemm
         )
         x_h = torch.reshape(
@@ -18751,7 +18863,7 @@ class DecodeTarget:
             coords,
             gemm,
             cont,
-            fused_sum=_mtp_fuse_ar,
+            **({"fused_sum": True} if _mtp_fuse_ar else {}),
         )
         if not tp:
             x, mixed, inject = self._hc_site(
@@ -19310,7 +19422,11 @@ class DecodeTarget:
         fast = core.hc_decode_pairs
         if (
             fast
-            and _hc_lowm_v8_enabled()
+            and (
+                core._hc_lowm_v8_on
+                if hasattr(core, "_hc_lowm_v8_on")
+                else _hc_lowm_v8_enabled()
+            )
             and 1 <= hc.shape[0] <= _HC_LOWM_V8_MAX_ROWS
             and _can_use_hc_first_v8(
                 hc,
@@ -19644,7 +19760,9 @@ class DecodeTarget:
                 core,
                 o,
                 L.out,
-                L.out8 is not None or L.out_g is not None or L.out_m is not None,
+                getattr(L, "out8", None) is not None
+                or getattr(L, "out_g", None) is not None
+                or getattr(L, "out_m", None) is not None,
                 "gdn_out",
                 lambda: _dense_mm(
                     o, L.out, L.out8, core.decode_mm, "out", L.out_g, mid=L.out_m
@@ -19665,7 +19783,9 @@ class DecodeTarget:
             core,
             o,
             L.out,
-            L.out8 is not None or L.out_g is not None or L.out_m is not None,
+            getattr(L, "out8", None) is not None
+            or getattr(L, "out_g", None) is not None
+            or getattr(L, "out_m", None) is not None,
             "gdn_out",
             lambda: _dense_mm(o, L.out, L.out8, core.decode_mm, "out", L.out_g, mid=L.out_m),
         )
@@ -20479,7 +20599,11 @@ def _mtp_head_final(core, hidden_states: torch.Tensor) -> torch.Tensor:
         normed = stash.normed
     else:
         if (
-            _switch(MTP_HEAD_HC_PAIR_ENV, default=False)
+            (
+                core._mtp_head_hc_pair_on
+                if hasattr(core, "_mtp_head_hc_pair_on")
+                else _switch(MTP_HEAD_HC_PAIR_ENV, default=False)
+            )
             and getattr(core, "hc_decode_pairs", False)
             and getattr(core, "_decode", None) is not None
             and hidden_states.shape[0] <= _HC_DECODE_ROWS_MAX
@@ -20702,6 +20826,7 @@ class _MtpBf16DraftHead:
         self.core = core
         self.head = bf16_head
         self.max_rows = bf16_head.max_rows
+        self._pdl = bool(get_env_enable_pdl())
         self._fast_head = False
         self._peers_dev: torch.Tensor | None = None
         self._fast_scratch = None
@@ -20744,7 +20869,7 @@ class _MtpBf16DraftHead:
                 h.lm_head.weight,
                 vocab_offset=h.vocab_offset,
                 round_logits=h.round_logits,
-                pdl=get_env_enable_pdl(),
+                pdl=self._pdl,
                 exchange_epoch=h.exchange_epoch,
                 peers=self._peers_dev,
                 exchange_words=h.exchange_words,
@@ -20794,7 +20919,15 @@ class _VerifyBf16Head:
     `1 <= rows <= max_rows` (8 for hidden=2560 on SM90+), and `serves(lm_head)`.
     """
 
-    def __init__(self, lm_head, key_exchange, rows: int) -> None:
+    def __init__(
+        self,
+        lm_head,
+        key_exchange,
+        rows: int,
+        *,
+        greedy_on: bool = True,
+        gumbel_on: bool = False,
+    ) -> None:
         from tensorrt_llm._torch.modules.bf16_draft_head import SCRATCH_WORDS
 
         weight = lm_head.weight
@@ -20815,8 +20948,11 @@ class _VerifyBf16Head:
         self.exchange_words = 0
         self._peers_dev: torch.Tensor | None = None
         self._fast_scratch = None
+        self._pdl = bool(get_env_enable_pdl())
+        self._greedy_on = bool(greedy_on)
         self._gumbel_on = (
-            _switch(VERIFY_BF16_GUMBEL_ENV, default=False)
+            bool(gumbel_on)
+            and tp_size <= 16
             and weight.is_cuda
             and torch.cuda.get_device_capability(weight.device) == archs.SM_103
             and weight.dtype == torch.bfloat16
@@ -20835,7 +20971,7 @@ class _VerifyBf16Head:
         if self._gumbel_on:
             self._fast_scratch = _make_fast_bf16_head_scratch(weight.device)
         logger.info(
-            f"BF16 fused verify head ({weight.dtype}, {VERIFY_BF16_HEAD_ENV}=1, "
+            f"BF16 fused verify head ({weight.dtype}, greedy={self._greedy_on}, "
             f"gumbel={self._gumbel_on}): "
             f"shard {lm_head.out_features} x {self.hidden_size} "
             f"(offset {self.vocab_offset}, tp {tp_size}, ch {_VERIFY_KEY_EXCHANGE_CHANNEL}), "
@@ -20879,14 +21015,15 @@ class _VerifyBf16Head:
         if spec_metadata is None:
             return None
         is_greedy = bool(getattr(spec_metadata, "is_all_greedy_sample", False))
-        is_temp_only = bool(getattr(spec_metadata, "is_all_temperature_only", False))
-        if not is_greedy and not (self._gumbel_on and is_temp_only):
+        is_temp_only = bool(getattr(spec_metadata, "temperature_only", False))
+        if not (self._greedy_on and is_greedy) and not (self._gumbel_on and is_temp_only):
             return None
         if (
-            getattr(spec_metadata, "enable_penalty", False)
+            getattr(spec_metadata, "is_ragged_verify", False)
+            or getattr(spec_metadata, "enable_penalty", False)
             or getattr(spec_metadata, "can_hold_logprob_request", False)
             or getattr(spec_metadata, "has_logprob_request", False)
-            or getattr(spec_metadata, "is_watermark_active", False)
+            or getattr(spec_metadata, "watermark_ready", False) is True
             or getattr(worker, "guided_decoder", None) is not None
             or not getattr(worker, "verifies_on_target_shard", False)
             or type(logits_processor) is not LogitsProcessor
@@ -20900,11 +21037,18 @@ class _VerifyBf16Head:
             and self.serves(lm_head)
         ):
             return None
-        if is_greedy:
+        if is_greedy and self._greedy_on:
             if not getattr(worker, "_verifies_target_by_argmax", lambda: False)():
                 return None
             return self.sample(head_rows)
+        if not (self._gumbel_on and is_temp_only):
+            return None
         # Temperature-only Philox Gumbel-Max verify (W2-D Part 1B, SM103 CuTeDSL, M <= 4)
+        if (
+            getattr(spec_metadata, "use_rejection_sampling", False)
+            or not getattr(worker, "samples_sharded_temperature", False)
+        ):
+            return None
         rows = head_rows.shape[0]
         gumbel_seed = getattr(worker, "_gumbel_seed", None)
         if (
@@ -20925,7 +21069,7 @@ class _VerifyBf16Head:
             greedy_threshold=GREEDY_TEMPERATURE_THRESHOLD,
             advance_seed=True,
             round_logits=self.round_logits,
-            pdl=get_env_enable_pdl(),
+            pdl=self._pdl,
             exchange_epoch=self.exchange_epoch,
             peers=self._peers_dev,
             exchange_words=self.exchange_words,
@@ -20939,8 +21083,9 @@ def _build_verify_bf16_head(lm_head, worker, logits_processor) -> _VerifyBf16Hea
     """Build `_VerifyBf16Head` when `VERIFY_BF16_HEAD_ENV=1` or `VERIFY_BF16_GUMBEL_ENV=1` and the
     LM head, worker, logits processor and device allow it; otherwise None. Non-collective: every
     rank reaches the same decision from configuration and device capability."""
+    greedy_req = _switch(VERIFY_BF16_HEAD_ENV, default=False)
     gumbel_req = _switch(VERIFY_BF16_GUMBEL_ENV, default=False)
-    if not (_switch(VERIFY_BF16_HEAD_ENV, default=False) or gumbel_req):
+    if not (greedy_req or gumbel_req):
         return None
     from tensorrt_llm._torch.modules.bf16_draft_head import (
         MIN_SHARD_BYTES,
@@ -20954,13 +21099,19 @@ def _build_verify_bf16_head(lm_head, worker, logits_processor) -> _VerifyBf16Hea
     if (
         worker is None
         or not getattr(worker, "verifies_on_target_shard", False)
-        or not (
-            getattr(worker, "_verifies_target_by_argmax", lambda: False)()
-            or (gumbel_req and getattr(worker, "samples_from_vocab_shards", False))
-        )
         or type(logits_processor) is not LogitsProcessor
         or type(lm_head) is not LMHead
     ):
+        return None
+    greedy_ok = greedy_req and bool(
+        getattr(worker, "_verifies_target_by_argmax", lambda: False)()
+    )
+    gumbel_ok = (
+        gumbel_req
+        and bool(getattr(worker, "samples_sharded_temperature", False))
+        and lm_head.tp_size <= 16
+    )
+    if not (greedy_ok or gumbel_ok):
         return None
     weight = lm_head.weight
     if (
@@ -20974,6 +21125,16 @@ def _build_verify_bf16_head(lm_head, worker, logits_processor) -> _VerifyBf16Hea
         or (weight.stride(0) * weight.element_size()) % 16 != 0
         or weight.numel() * weight.element_size() < MIN_SHARD_BYTES
     ):
+        return None
+    if gumbel_ok and not (
+        torch.cuda.get_device_capability(weight.device) == archs.SM_103
+        and weight.dtype == torch.bfloat16
+        and weight.shape[1] % 128 == 0
+        and weight.is_contiguous()
+        and weight.data_ptr() % 32 == 0
+    ):
+        gumbel_ok = False
+    if not (greedy_ok or gumbel_ok):
         return None
     rows = max_rows(weight.shape[1], weight.device.index)
     if rows <= 0:
@@ -20992,7 +21153,9 @@ def _build_verify_bf16_head(lm_head, worker, logits_processor) -> _VerifyBf16Hea
             return None
     elif getattr(lm_head, "padding_size", 0) != 0:
         return None
-    return _VerifyBf16Head(lm_head, key_exchange, rows)
+    return _VerifyBf16Head(
+        lm_head, key_exchange, rows, greedy_on=greedy_ok, gumbel_on=gumbel_ok
+    )
 
 
 @torch.no_grad()
@@ -22519,7 +22682,15 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
                     # so `SpecWorkerBase.forward` does not mark the placeholder as a vocab shard.
                     spec_metadata.sharded_target_logits = False
                     verify_placeholder = verify_head.placeholder
-                    verify_source = VERIFY_BF16_HEAD_ENV
+                    verify_source = (
+                        VERIFY_BF16_GUMBEL_ENV
+                        if (
+                            getattr(verify_head, "_gumbel_on", False)
+                            and not getattr(spec_metadata, "is_all_greedy_sample", False)
+                            and getattr(spec_metadata, "temperature_only", False)
+                        )
+                        else VERIFY_BF16_HEAD_ENV
+                    )
         if shard_tokens is not None:
             logits = _ShardVerifyLogits(shard_tokens, self.model.vocab, source=verify_source)
         elif isinstance(self.logits_processor, _WideningLogitsProcessor):

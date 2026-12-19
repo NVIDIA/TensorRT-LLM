@@ -1688,6 +1688,11 @@ def launch(
     return output
 
 
+@functools.lru_cache(maxsize=None)
+def _device_capability(device_index: int) -> tuple[int, int]:
+    return tuple(torch.cuda.get_device_capability(device_index))
+
+
 def supports(
     q,
     k_cache,
@@ -1703,7 +1708,7 @@ def supports(
     other kernel where it says no."""
     if q.dim() != 3 or k_cache.dim() != 4 or selected_tokens.dim() != 2 or block_table.dim() != 2:
         return False
-    if not q.is_cuda or torch.cuda.get_device_capability(q.device) != (10, 3):
+    if not q.is_cuda or _device_capability(q.device.index or 0) != (10, 3):
         return False
     rows, heads, dim = q.shape
     if output_gate is not None:

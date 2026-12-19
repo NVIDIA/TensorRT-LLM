@@ -70,7 +70,7 @@ from cuda.bindings import driver as cuda
 from cuda.bindings.driver import CUstream
 from cutlass import Float32, Int32, Int64
 from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.cutlass_dsl import dsl_user_op
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
@@ -355,6 +355,8 @@ class NvlsMulticastArena:
         dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
         torch.cuda.synchronize(dev)
         if not int(ok.item()):
+            if rank == 0 and exported_payload is not None and exported_payload[0] == "posix":
+                os.close(exported_payload[2])
             if mc_handle is not None:
                 cuda.cuMemRelease(mc_handle)
             if uc_va is not None:
@@ -404,6 +406,8 @@ class NvlsMulticastArena:
         dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
         torch.cuda.synchronize(dev)
         if not int(ok.item()):
+            if rank == 0 and payload is not None and payload[0] == "posix":
+                os.close(payload[2])
             if imported_fd is not None:
                 os.close(imported_fd)
             if mc_handle is not None:
@@ -423,9 +427,31 @@ class NvlsMulticastArena:
         if imported_fd is not None:
             os.close(imported_fd)
 
+        # Phase A: every rank adds its device to the multicast object, then collectively vote
+        # BEFORE binding memory (no barrier inside try: so a single-rank failure never deadlocks).
         try:
             _ck_cu(cuda.cuMulticastAddDevice(mc_handle, cu_dev), "cuMulticastAddDevice")
-            dist.barrier(group=group)
+        except Exception as exc:  # noqa: BLE001
+            err = exc
+            ok.zero_()
+
+        dist.all_reduce(ok, op=dist.ReduceOp.MIN, group=group)
+        torch.cuda.synchronize(dev)
+        if not int(ok.item()):
+            if mc_handle is not None:
+                cuda.cuMemRelease(mc_handle)
+            if uc_va is not None:
+                cuda.cuMemUnmap(uc_va, size)
+                cuda.cuMemAddressFree(uc_va, size)
+            if uc_handle is not None:
+                cuda.cuMemRelease(uc_handle)
+            if err is not None:
+                raise err
+            raise RuntimeError("NvlsMulticastArena.allocate: cuMulticastAddDevice failed on a peer")
+
+        # Phase B: bind physical unicast memory and map the multicast VA.
+        mc_bound = False
+        try:
             if hasattr(cuda, "cuMulticastBindMem_v2"):
                 _ck_cu(
                     cuda.cuMulticastBindMem_v2(mc_handle, cu_dev, 0, uc_handle, 0, size, 0),
@@ -436,6 +462,7 @@ class NvlsMulticastArena:
                     cuda.cuMulticastBindMem(mc_handle, 0, uc_handle, 0, size, 0),
                     "cuMulticastBindMem",
                 )
+            mc_bound = True
             mc_va = _ck_cu(cuda.cuMemAddressReserve(size, align, 0, 0), "cuMemAddressReserve(mc)")
             _ck_cu(cuda.cuMemMap(mc_va, size, 0, mc_handle, 0), "cuMemMap(mc)")
             _ck_cu(cuda.cuMemSetAccess(mc_va, size, [_rw_access(cu_dev)], 1), "cuMemSetAccess(mc)")
@@ -450,6 +477,8 @@ class NvlsMulticastArena:
             if mc_va is not None:
                 cuda.cuMemUnmap(mc_va, size)
                 cuda.cuMemAddressFree(mc_va, size)
+            if mc_bound and mc_handle is not None and hasattr(cuda, "cuMulticastUnbind"):
+                cuda.cuMulticastUnbind(mc_handle, cu_dev, 0, size)
             if mc_handle is not None:
                 cuda.cuMemRelease(mc_handle)
             if uc_va is not None:
@@ -1110,7 +1139,12 @@ class TepNvlsGemvAr:
             and mat_b.data_ptr() % 16 == 0
         )
 
-    def __call__(self, mat_a: torch.Tensor, mat_b: torch.Tensor) -> torch.Tensor:
+    def __call__(
+        self,
+        mat_a: torch.Tensor,
+        mat_b: torch.Tensor,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if not self.takes(mat_a, mat_b):
             raise RuntimeError(
                 f"nvls_gemv_ar: invalid operands: mat_a {mat_a.dtype} {tuple(mat_a.shape)} "
@@ -1118,7 +1152,19 @@ class TepNvlsGemvAr:
                 f"strides {tuple(mat_b.stride())} (expected K={self.k}, N={HIDDEN}, M in 1..{GEMV_MAX_ROWS})"
             )
         rows = int(mat_a.shape[0])
-        out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=mat_a.device)
+        if out is None:
+            out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=mat_a.device)
+        elif not (
+            out.dtype == torch.bfloat16
+            and tuple(out.shape) == (rows, HIDDEN)
+            and out.is_contiguous()
+            and out.device == mat_a.device
+            and out.data_ptr() % 16 == 0
+        ):
+            raise RuntimeError(
+                f"nvls_gemv_ar: invalid out {out.dtype} {tuple(out.shape)} "
+                f"contiguous={out.is_contiguous()} device={out.device} ptr%16={out.data_ptr() % 16}"
+            )
         if rows == 1 and self.m1_counters is not None:
             uc, mc, ctrs = self.m1_uc_ptr, self.m1_mc_ptr, self.m1_counters
         else:
@@ -1206,6 +1252,7 @@ class TepNvlsFinar:
         shared=None,
         gate=None,
         pf_cfg=None,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if pf_cfg is not None:
             raise NotImplementedError("nvls_finar does not support xlayer pf_cfg")
@@ -1223,7 +1270,19 @@ class TepNvlsFinar:
         if wts.data_ptr() % 4:
             wts = wts.clone()
         r = int(rows)
-        out = torch.empty((r, HIDDEN), dtype=torch.bfloat16, device=fc2.device)
+        if out is None:
+            out = torch.empty((r, HIDDEN), dtype=torch.bfloat16, device=fc2.device)
+        elif not (
+            out.dtype == torch.bfloat16
+            and tuple(out.shape) == (r, HIDDEN)
+            and out.is_contiguous()
+            and out.device == fc2.device
+            and out.data_ptr() % 16 == 0
+        ):
+            raise RuntimeError(
+                f"nvls_finar: invalid out {out.dtype} {tuple(out.shape)} "
+                f"contiguous={out.is_contiguous()} device={out.device} ptr%16={out.data_ptr() % 16}"
+            )
         if r <= self.small_max_rows:
             launch_fn = self.fn_shared if with_shared else self.fn
         else:
@@ -1286,7 +1345,13 @@ class TepNvlsTpSum:
             and x.data_ptr() % 16 == 0
         )
 
-    def __call__(self, x: torch.Tensor, _slot=None, pf_cfg=None) -> torch.Tensor:
+    def __call__(
+        self,
+        x: torch.Tensor,
+        _slot=None,
+        pf_cfg=None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if pf_cfg is not None:
             raise NotImplementedError("nvls_tp_sum does not support xlayer pf_cfg")
         if not self.takes(x):
@@ -1294,7 +1359,19 @@ class TepNvlsTpSum:
                 f"nvls_tp_sum: invalid operand {x.dtype} {tuple(x.shape)} strides {tuple(x.stride())}"
             )
         rows = int(x.shape[0])
-        out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=x.device)
+        if out is None:
+            out = torch.empty((rows, HIDDEN), dtype=torch.bfloat16, device=x.device)
+        elif not (
+            out.dtype == torch.bfloat16
+            and tuple(out.shape) == (rows, HIDDEN)
+            and out.is_contiguous()
+            and out.device == x.device
+            and out.data_ptr() % 16 == 0
+        ):
+            raise RuntimeError(
+                f"nvls_tp_sum: invalid out {out.dtype} {tuple(out.shape)} "
+                f"contiguous={out.is_contiguous()} device={out.device} ptr%16={out.data_ptr() % 16}"
+            )
         if rows <= self.small_max_rows:
             launch_fn, ctrs = self.fn, self.counters
         else:

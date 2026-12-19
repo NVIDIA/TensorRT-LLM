@@ -1335,13 +1335,14 @@ def _device_sm_count(device_index: int) -> int:
     return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
 
 
-@functools.lru_cache(maxsize=None)
 def _default_scratch(device_index: int) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Per-device persistent scratch ``(parts, ctrl)``, always zeroed at launch end."""
-    dev = torch.device("cuda", device_index)
-    parts = torch.zeros(MAX_SCRATCH_CTAS * MAX_ROWS, dtype=torch.int64, device=dev)
-    ctrl = torch.zeros(64, dtype=torch.int32, device=dev)
-    return parts, ctrl
+    """Allocate a fresh scratch pair ``(parts, ctrl)`` on ``device_index`` when caller omits
+    ``scratch=``. Production callers should pass a pre-allocated ``make_scratch(device)`` pair."""
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "bf16_lm_head_argmax_pdl: pass a pre-allocated scratch=make_scratch(device) during CUDA graph capture"
+        )
+    return make_scratch(torch.device("cuda", device_index))
 
 
 def make_scratch(device: torch.device | int) -> Tuple[torch.Tensor, torch.Tensor]:

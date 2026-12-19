@@ -306,7 +306,22 @@ def _tep4_worker(rank: int, port: int) -> None:
             for i in range(n_layers):
                 _assert_bitwise(f"51-layer M={m} layer={i}", outs[i], refs[i])
 
-        # 6. Verify non-early PDL and PDL-off modes
+        # 6. Drive world==4 certified CELLS of bf16_gemv_lamport_ar (incl. explicit out= buffer)
+        for cell in op.bf16_gemv_lamport_ar.CELLS:
+            if cell.spec["world"] != world:
+                continue
+            cm = cell.spec["m"]
+            ck = cell.spec["k"]
+            assert ck == k
+            x = (torch.randn((cm, ck), generator=gen, device=dev) * 0.25).to(torch.bfloat16)
+            w_t = (torch.randn((op.HIDDEN, ck), generator=gen, device=dev) * 0.25).to(torch.bfloat16).t()
+            op.bf16_gemv_lamport_ar.is_valid(x, w_t, fused)
+            out_buf = torch.empty((cm, op.HIDDEN), dtype=torch.bfloat16, device=dev)
+            got = fused(x, w_t, out=out_buf)
+            assert got.data_ptr() == out_buf.data_ptr()
+            _assert_bitwise(f"CELLS({cell.why})", got, tpsum(bf16_gemv_pdl(x, w_t, pdl=True)))
+
+        # 7. Verify non-early PDL and PDL-off modes
         for use_pdl, early in ((True, False), (False, False)):
             alt = op.build(rank=rank, k=k, use_pdl=use_pdl, early=early, world=world)
             x = (torch.randn((4, k), generator=gen, device=dev) * 0.25).to(torch.bfloat16)
@@ -322,8 +337,25 @@ def _tep4_worker(rank: int, port: int) -> None:
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cell", op.bf16_gemv_lamport_ar.CELLS, ids=lambda c: c.why)
+def test_bf16_gemv_lamport_ar_cells_spec(cell):
+    spec = cell.spec
+    assert spec["world"] in (4, 8)
+    assert spec["k"] == (1536 if spec["world"] == 4 else 768)
+    assert spec["n"] == op.HIDDEN
+    assert 1 <= spec["m"] <= op.MAX_ROWS
+
+
 @_GPUS_4
 def test_tep4_bitwise_parity_and_graph_replays():
     import torch.multiprocessing as mp
 
-    mp.spawn(_tep4_worker, args=(_free_port(),), nprocs=4, join=True)
+    ctx = mp.spawn(_tep4_worker, args=(_free_port(),), nprocs=4, join=False)
+    deadline = time.monotonic() + 360.0
+    while not ctx.join(timeout=1.0):
+        if time.monotonic() >= deadline:
+            for proc in ctx.processes:
+                if proc.is_alive():
+                    proc.terminate()
+            raise TimeoutError("_tep4_worker timed out after 360s")

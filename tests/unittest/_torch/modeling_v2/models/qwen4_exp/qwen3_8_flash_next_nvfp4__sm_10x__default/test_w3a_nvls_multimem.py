@@ -397,6 +397,38 @@ def _tep4_nvls_worker(rank: int, port: int) -> None:
         for idx, (got, ref) in enumerate(zip(got_all, ref_all)):
             _assert_bitwise(f"102-collective site={idx} after 1000x", got, ref)
 
+        # Drive world==4 certified CELLS of nvls_gemv_ar, nvls_finar, nvls_tp_sum
+        for cell in op.nvls_gemv_ar.CELLS:
+            if cell.spec["world"] != world:
+                continue
+            cm = cell.spec["m"]
+            x = (torch.randn((cm, k), generator=gen, device=dev) * 0.25).to(torch.bfloat16)
+            w_t = (torch.randn((op.HIDDEN, k), generator=gen, device=dev) * 0.25).to(torch.bfloat16).t()
+            op.nvls_gemv_ar.is_valid(x, w_t, gemv_nvls)
+            out_buf = torch.empty((cm, op.HIDDEN), dtype=torch.bfloat16, device=dev)
+            got = gemv_nvls(x, w_t, out=out_buf)
+            assert got.data_ptr() == out_buf.data_ptr()
+            _assert_bitwise(f"nvls_gemv_ar.CELLS({cell.why})", got, tpsum_ref(bf16_gemv_pdl(x, w_t, pdl=True)))
+        for cell in op.nvls_tp_sum.CELLS:
+            if cell.spec["world"] != world:
+                continue
+            cr = cell.spec["rows"]
+            x = (torch.randn((cr, op.HIDDEN), generator=gen, device=dev) * 0.25).to(torch.bfloat16)
+            op.nvls_tp_sum.is_valid(x, tpsum_nvls)
+            out_buf = torch.empty((cr, op.HIDDEN), dtype=torch.bfloat16, device=dev)
+            got = tpsum_nvls(x, out=out_buf)
+            assert got.data_ptr() == out_buf.data_ptr()
+            _assert_bitwise(f"nvls_tp_sum.CELLS({cell.why})", got, tpsum_ref(x))
+        for cell in op.nvls_finar.CELLS:
+            if cell.spec["world"] != world:
+                continue
+            fc, wt, pm, sh, gt = fin_layers[0]
+            use_sh = cell.spec["shared"]
+            op.nvls_finar.is_valid(
+                fc, wt, pm, cell.spec["rows"], 0, finar_nvls,
+                shared=sh if use_sh else None, gate=gt if use_sh else None,
+            )
+
         torch.cuda.synchronize(dev)
         dist.barrier()
     finally:
@@ -405,8 +437,30 @@ def _tep4_nvls_worker(rank: int, port: int) -> None:
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "wrapper, cell",
+    [
+        *((op.nvls_gemv_ar, c) for c in op.nvls_gemv_ar.CELLS),
+        *((op.nvls_finar, c) for c in op.nvls_finar.CELLS),
+        *((op.nvls_tp_sum, c) for c in op.nvls_tp_sum.CELLS),
+    ],
+    ids=lambda x: x.why if hasattr(x, "why") else type(x).__name__,
+)
+def test_nvls_multimem_cells_spec(wrapper, cell):
+    assert cell.spec["world"] in (4, 8)
+    assert wrapper.ARCHS == frozenset({op.Arch.SM_103})
+
+
 @_GPUS_4
 def test_tep4_nvls_bundle_bitwise_parity_and_1000x_aba():
     import torch.multiprocessing as mp
 
-    mp.spawn(_tep4_nvls_worker, args=(_free_port(),), nprocs=4, join=True)
+    ctx = mp.spawn(_tep4_nvls_worker, args=(_free_port(),), nprocs=4, join=False)
+    deadline = time.monotonic() + 360.0
+    while not ctx.join(timeout=1.0):
+        if time.monotonic() >= deadline:
+            for proc in ctx.processes:
+                if proc.is_alive():
+                    proc.terminate()
+            raise TimeoutError("_tep4_nvls_worker timed out after 360s")

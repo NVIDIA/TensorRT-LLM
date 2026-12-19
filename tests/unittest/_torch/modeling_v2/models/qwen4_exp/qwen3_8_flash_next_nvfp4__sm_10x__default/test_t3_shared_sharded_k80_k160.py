@@ -38,8 +38,8 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.gemm.low_m_bf16_mm imp
 )
 
 _GPU = pytest.mark.skipif(
-    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
-    reason=f"Track T3 GPU tests require {archs.served_names()}",
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != archs.SM_103,
+    reason=f"Track T3 GPU tests require SM103 (GB300)",
 )
 
 _BF16_ULP = 2.0**-7  # 1 bf16 mantissa unit (matches test_wave1a_lowlat_kernels.py)

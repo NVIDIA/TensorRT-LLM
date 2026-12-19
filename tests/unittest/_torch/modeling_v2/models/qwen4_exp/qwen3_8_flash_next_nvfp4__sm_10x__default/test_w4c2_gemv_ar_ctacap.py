@@ -65,7 +65,14 @@ _GPUS_4 = pytest.mark.skipif(
     or torch.cuda.device_count() < 4
     or torch.cuda.get_device_capability() != (10, 3)
     or not nvls.is_nvls_multicast_supported(0),
-    reason="W4-C2 tests require 4 SM103 GPUs with NVLink Switch multicast support",
+    reason="W4-C2 NVLS tests require 4 SM103 GPUs with NVLink Switch multicast support",
+)
+
+_GPUS_4_P2P = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.device_count() < 4
+    or torch.cuda.get_device_capability() != (10, 3),
+    reason="W4-C2/W5 P2P Lamport tests require 4 SM103 GPUs",
 )
 
 
@@ -187,13 +194,26 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _wait_stream(what: str, seconds: float = 180.0) -> None:
+def _wait_stream(what: str, seconds: float = 180.0, stream=None) -> None:
     done = torch.cuda.Event()
-    done.record()
+    done.record(stream)
     deadline = time.monotonic() + seconds
     while not done.query():
         assert time.monotonic() < deadline, f"{what}: timed out after {seconds:.0f}s (hang)"
         time.sleep(0.005)
+
+
+def _spawn_with_timeout(fn, args, *, nprocs: int = 4, timeout_s: float = 360.0) -> None:
+    import torch.multiprocessing as mp
+
+    ctx = mp.spawn(fn, args=args, nprocs=nprocs, join=False)
+    deadline = time.monotonic() + timeout_s
+    while not ctx.join(timeout=1.0):
+        if time.monotonic() >= deadline:
+            for proc in ctx.processes:
+                if proc.is_alive():
+                    proc.terminate()
+            raise TimeoutError(f"{fn.__name__} timed out after {timeout_s:.0f}s")
 
 
 def _assert_bitwise(name: str, got: torch.Tensor, want: torch.Tensor) -> None:
@@ -357,9 +377,7 @@ def _tep4_w4c2_worker(rank: int, port: int) -> None:
 
 @_GPUS_4
 def test_tep4_w4c2_fast_parity_1000x_aba_and_48l_interleaved():
-    import torch.multiprocessing as mp
-
-    mp.spawn(_tep4_w4c2_worker, args=(_free_port(),), nprocs=4, join=True)
+    _spawn_with_timeout(_tep4_w4c2_worker, args=(_free_port(),))
 
 
 @pytest.mark.cpu_only
@@ -443,7 +461,7 @@ def _tep4_m8_worker(rank: int, port: int):
             for _ in range(125):  # 125 * 8 = 1,000 launches across 3-slot ring
                 with torch.cuda.stream(stream):
                     g.replay()
-            stream.synchronize()
+            _wait_stream(f"w5 m8 ABA cols={cols_opt} x1000", stream=stream)
             for idx, (got, want) in enumerate(zip(outs, wants)):
                 diff = int((got.view(torch.int16) != want.view(torch.int16)).sum())
                 assert diff == 0, f"ABA cols={cols_opt} idx={idx} M={seq[idx]} diff={diff}"
@@ -452,11 +470,9 @@ def _tep4_m8_worker(rank: int, port: int):
         dist.destroy_process_group()
 
 
-@_GPUS_4
+@_GPUS_4_P2P
 def test_tep4_m8_bitwise_parity_and_1000x_mixed_aba():
-    import torch.multiprocessing as mp
-
-    mp.spawn(_tep4_m8_worker, args=(_free_port(),), nprocs=4, join=True)
+    _spawn_with_timeout(_tep4_m8_worker, args=(_free_port(),))
 
 
 @pytest.mark.cpu_only
@@ -532,7 +548,7 @@ def _tep4_tc_m8_worker(rank: int, port: int):
             for _ in range(125):
                 with torch.cuda.stream(stream):
                     g.replay()
-            stream.synchronize()
+            _wait_stream(f"w5 tc m8 ABA tc={tc_mode} x1000", stream=stream)
             for idx, got in enumerate(outs):
                 got_all = [torch.empty_like(got) for _ in range(4)]
                 dist.all_gather(got_all, got)
@@ -544,10 +560,8 @@ def _tep4_tc_m8_worker(rank: int, port: int):
         dist.destroy_process_group()
 
 
-@_GPUS_4
+@_GPUS_4_P2P
 def test_tep4_tc_m8_parity_and_1000x_mixed_aba():
-    import torch.multiprocessing as mp
-
-    mp.spawn(_tep4_tc_m8_worker, args=(_free_port(),), nprocs=4, join=True)
+    _spawn_with_timeout(_tep4_tc_m8_worker, args=(_free_port(),))
 
 

@@ -43,7 +43,7 @@ from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
 
 #: Largest row count one launch serves; every row re-reads the weight from registers.
@@ -1343,7 +1343,7 @@ class Bf16ShardedGateUpSiluPdl(OpWrapper):
     `return_gate_logit=True`), for `1 <= M <= 16` and `inter_q in {80 (TEP8), 160 (TEP4)}`.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103})
 
     CELLS: tuple[Cell, ...] = (
         Cell("tep8 sharded gate_up+silu+logit M=4 (b=1), PDL on", dict(m=4, inter_q=80, gate=True, pdl=True)),
@@ -1428,7 +1428,7 @@ class Bf16ShardedDownFp32Pdl(OpWrapper):
     matching the fp32 partial contract of `modeling.py:_tep_finar_quarter` / `tep_finalize_allreduce`.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103})
 
     CELLS: tuple[Cell, ...] = (
         Cell("tep8 sharded down K=80 -> fp32 M=4 (b=1), PDL on", dict(m=4, n=2560, k=80, gate=False, pdl=True)),

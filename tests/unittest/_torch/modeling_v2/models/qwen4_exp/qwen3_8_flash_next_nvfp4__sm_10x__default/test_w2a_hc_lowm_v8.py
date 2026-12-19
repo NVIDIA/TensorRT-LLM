@@ -679,5 +679,20 @@ def _run_98site_abba_microbench() -> None:
     )
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "wrapper, cell",
+    [
+        *((v8_mod.qwen4_exp_hc_lowm_v8_first, c) for c in v8_mod.qwen4_exp_hc_lowm_v8_first.CELLS),
+        *((v8_mod.qwen4_exp_hc_lowm_v8_mix, c) for c in v8_mod.qwen4_exp_hc_lowm_v8_mix.CELLS),
+    ],
+    ids=lambda x: x.why if hasattr(x, "why") else type(x).__name__,
+)
+def test_hc_lowm_v8_cells_spec(wrapper, cell):
+    """Verify every certified cell of `qwen4_exp_hc_lowm_v8_{first,mix}.CELLS`."""
+    assert 1 <= cell.spec["rows"] <= v8_mod.MAX_ROWS
+    assert wrapper.ARCHS == frozenset({v8_mod.Arch.SM_103})
+
+
 if __name__ == "__main__":
     _run_98site_abba_microbench()
