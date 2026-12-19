@@ -1665,27 +1665,19 @@ def test_selected_raw_logprobs():
         ranks = (reference > sampled[:, None]).sum(-1, dtype=torch.int32)
         for num_rows, top_k in ((5, 0), (5, 3), (5, 100), (1, 100)):
             reference_rows = reference[:num_rows]
-            # Exercise the contiguous candidate (radix_topk when compiled, torch.topk
-            # fallback otherwise) alongside strided logits.
-            candidates = (
-                (logits, logits.contiguous())
-                if vocab_size == 4099 and num_rows == 5 and top_k == 100
-                else (logits,)
+            values, actual_ranks, top_values, top_tokens = selected_raw_logprobs(
+                logits, rows[:num_rows], tokens[:num_rows], top_k
             )
-            for candidate_logits in candidates:
-                values, actual_ranks, top_values, top_tokens = selected_raw_logprobs(
-                    candidate_logits, rows[:num_rows], tokens[:num_rows], top_k
-                )
-                torch.testing.assert_close(values, sampled[:num_rows], atol=2e-6, rtol=1e-6)
-                torch.testing.assert_close(actual_ranks, ranks[:num_rows], atol=0, rtol=0)
-                torch.testing.assert_close(
-                    top_values, reference_rows.topk(top_k).values, atol=2e-6, rtol=1e-6
-                )
-                torch.testing.assert_close(
-                    top_values, reference_rows.gather(1, top_tokens.long()), atol=2e-6, rtol=1e-6
-                )
-                sorted_tokens = top_tokens.sort(-1).values
-                assert (sorted_tokens[:, 1:] != sorted_tokens[:, :-1]).all()
+            torch.testing.assert_close(values, sampled[:num_rows], atol=2e-6, rtol=1e-6)
+            torch.testing.assert_close(actual_ranks, ranks[:num_rows], atol=0, rtol=0)
+            torch.testing.assert_close(
+                top_values, reference_rows.topk(top_k).values, atol=2e-6, rtol=1e-6
+            )
+            torch.testing.assert_close(
+                top_values, reference_rows.gather(1, top_tokens.long()), atol=2e-6, rtol=1e-6
+            )
+            sorted_tokens = top_tokens.sort(-1).values
+            assert (sorted_tokens[:, 1:] != sorted_tokens[:, :-1]).all()
 
         sparse_logits = logits[:1].expand(65, -1)
         values, _, top_values, top_tokens = selected_raw_logprobs(

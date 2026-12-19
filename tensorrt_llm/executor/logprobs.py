@@ -59,8 +59,7 @@ class LogProbsResult(NamedTuple):
     prompt: TokenLogprobs | SimpleTokenLogprobs | None = None
 
 
-_RADIX_TOPK_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
-_TORCH_TOPK_CUDA_DTYPES = (torch.float32, torch.float16, torch.bfloat16, torch.float64)
+_STREAMING_CUDA_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
 def _reduce_prompt_logprobs_chunk_torch(
@@ -72,7 +71,10 @@ def _reduce_prompt_logprobs_chunk_torch(
     columns = []
     if token_ids is not None:
         targets = torch.tensor(token_ids, dtype=torch.int64, device=logprobs.device).unsqueeze(1)
-        target_logprobs = logprobs.gather(1, targets)
+        in_vocab = (targets >= 0) & (targets < logprobs.shape[-1])
+        target_logprobs = logprobs.gather(1, targets.clamp(0, logprobs.shape[-1] - 1)).masked_fill(
+            ~in_vocab, float("-inf")
+        )
         ranks = (logprobs > target_logprobs).sum(dim=1, keepdim=True) + 1
         columns += [target_logprobs, ranks]
     if top_k > 0:
@@ -88,16 +90,9 @@ def _reduce_prompt_logprobs_cuda_streaming(
     logits: torch.Tensor, token_ids: list[int] | None, top_k: int, normalized: bool
 ) -> torch.Tensor:
     """Streaming CUDA reduction that never materializes a ``[rows, vocab]`` log-softmax buffer."""
-    from tensorrt_llm._torch.pyexecutor.sampler.ops.flashinfer import (
-        radix_topk_op,
-        topk_module_ready,
-    )
     from tensorrt_llm._torch.pyexecutor.sampler.ops.triton import streaming_prompt_logprobs
 
     rows = logits.shape[0]
-    if rows == 0:
-        columns = (0 if token_ids is None else 2) + 2 * top_k
-        return torch.empty((0, columns), dtype=torch.float64)
     if token_ids is None and top_k <= 0:
         return torch.empty((rows, 0), dtype=torch.float64)
 
@@ -119,15 +114,17 @@ def _reduce_prompt_logprobs_cuda_streaming(
     if target_logprobs is not None and target_ranks is not None:
         columns += [target_logprobs.unsqueeze(1), target_ranks.unsqueeze(1)]
     if top_k > 0:
-        if logits.is_contiguous() and logits.dtype in _RADIX_TOPK_DTYPES and topk_module_ready():
-            top_values, top_ids = radix_topk_op(logits, top_k)
+        if logits.is_contiguous():
+            top_values, top_ids = torch.topk(logits, k=top_k, dim=-1)
         else:
-            topk_input = (
-                logits
-                if logits.dtype in _TORCH_TOPK_CUDA_DTYPES
-                else logits.to(dtype=torch.float32)
-            )
-            top_values, top_ids = torch.topk(topk_input, k=top_k, dim=-1)
+            # PyTorch CUDA topk copies non-contiguous inputs via .contiguous();
+            # bound that temporary copy to 16 MiB per slice.
+            step = max(1, (16 * 1024 * 1024) // (logits.element_size() * logits.shape[-1]))
+            parts = [
+                torch.topk(logits[s : s + step], k=top_k, dim=-1) for s in range(0, rows, step)
+            ]
+            top_values = torch.cat([part.values for part in parts])
+            top_ids = torch.cat([part.indices for part in parts])
         top_values = top_values.to(dtype=torch.float32)
         if not normalized:
             assert row_max is not None and row_log_sum is not None
@@ -135,14 +132,6 @@ def _reduce_prompt_logprobs_cuda_streaming(
         columns += [top_values, top_ids]
     # FP64 holds FP32 logprobs and integer ranks/token ids exactly.
     return torch.cat([column.to(torch.float64) for column in columns], dim=1).cpu()
-
-
-def _reduce_prompt_logprobs_chunk(
-    logits: torch.Tensor, token_ids: list[int] | None, top_k: int, normalized: bool
-) -> torch.Tensor:
-    if logits.is_cuda and logits.stride(-1) == 1:
-        return _reduce_prompt_logprobs_cuda_streaming(logits, token_ids, top_k, normalized)
-    return _reduce_prompt_logprobs_chunk_torch(logits, token_ids, top_k, normalized)
 
 
 def _reduce_prompt_logprobs_cpu_chunked(
@@ -164,16 +153,17 @@ def reduce_prompt_logprobs(
     """Reduce context logits to the values reported as prompt logprobs.
 
     The reduction runs on the logits' device and copies one small host tensor
-    per bounded chunk, so no per-token host synchronization is needed. On CUDA,
-    a fused streaming Triton kernel computes per-row log-sum-exp, target logprob
-    and rank in a single pass without materializing a ``[rows, vocab]`` FP32
-    log-softmax scratch tensor.
+    per bounded chunk, so no per-token host synchronization is needed. On CUDA
+    with unit last stride and FP32/FP16/BF16 inputs, a streaming Triton kernel
+    computes log-sum-exp stats and ranks without a ``[rows, vocab]`` buffer.
+    Raw logits with targets stream in two passes (stats then ranks), and top-k
+    runs separately.
 
     Args:
         logits: ``[rows, vocab]`` (or ``[1, rows, vocab]``) logits of any
             floating dtype; row ``t`` predicts ``token_ids[t]``.
         token_ids: Target token ids, one per used row, or None to report only
-            the top-k tokens.
+            the top-k tokens. Out-of-vocabulary ids report logprob ``-inf``.
         top_k: Number of most likely tokens to report per row.
         normalized: ``logits`` already hold log probabilities, so they are
             reported as is instead of being log-softmaxed again.
@@ -190,19 +180,21 @@ def reduce_prompt_logprobs(
     if logits.shape[0] == 0:
         columns = (0 if token_ids is None else 2) + 2 * top_k
         return torch.empty((0, columns), dtype=torch.float64)
-    if logits.is_cuda and logits.stride(-1) == 1:
-        # Streaming CUDA reduction uses O(rows * (1 + top_k)) scratch rather than
-        # [rows, vocab]. Chunk at 4096 rows to bound radix/topk workspace.
+    streaming = logits.is_cuda and logits.stride(-1) == 1 and logits.dtype in _STREAMING_CUDA_DTYPES
+    if streaming:
+        # Chunk at 4096 rows to bound per-chunk outputs and topk workspace.
         rows_per_chunk = 4096
+        reducer = _reduce_prompt_logprobs_cuda_streaming
     else:
-        # Bound softmax scratch independently of prompt length on CPU/strided inputs.
+        # Bound softmax scratch independently of prompt length on CPU/strided/other-dtype inputs.
         rows_per_chunk = max(1, (16 * 1024 * 1024) // (4 * logits.shape[-1]))
+        reducer = _reduce_prompt_logprobs_chunk_torch
     chunks = []
     for start in range(0, logits.shape[0], rows_per_chunk):
         chunk = logits[start : start + rows_per_chunk]
         tokens = None if token_ids is None else token_ids[start : start + chunk.shape[0]]
         try:
-            reduced = _reduce_prompt_logprobs_chunk(chunk, tokens, top_k, normalized)
+            reduced = reducer(chunk, tokens, top_k, normalized)
         except torch.OutOfMemoryError:
             if not chunk.is_cuda:
                 raise
