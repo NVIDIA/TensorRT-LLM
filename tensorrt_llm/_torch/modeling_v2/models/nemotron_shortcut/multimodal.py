@@ -17,6 +17,7 @@ from tensorrt_llm._torch.modeling_v2.multimodal import (
     MultimodalEncoderSpec,
     MultimodalModelForCausalLM,
 )
+from tensorrt_llm.inputs.multimodal import validate_multimodal_output_lengths
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import register_input_processor
 
@@ -112,6 +113,18 @@ class ShortcutMultimodalModel(MultimodalModelForCausalLM):
                 media.difference_update(spec.modalities)
             if media:
                 raise ValueError(f"No local multimodal encoder supports {sorted(media)}")
+
+    def validate_multimodal_request_data(self, mm_data: dict) -> None:
+        super().validate_multimodal_request_data(mm_data)
+        if getattr(self.llm.model, "is_first_pp", True) or self.model_config.disable_mm_encoder:
+            return
+        # Repeat stage 0's per-item length check for declared modalities without local towers.
+        if mm_data.get("multimodal_embedding") is None and any(
+            mm_data.get(modality) is not None
+            for spec in self.mm_encoder_specs.values()
+            for modality in spec.modalities
+        ):
+            validate_multimodal_output_lengths(mm_data)
 
     def get_language_model_extra_forward_kwargs(
         self, *, raw_input_ids: torch.Tensor | None, mm_inputs: PreparedLlmInputs, **kwargs: Any

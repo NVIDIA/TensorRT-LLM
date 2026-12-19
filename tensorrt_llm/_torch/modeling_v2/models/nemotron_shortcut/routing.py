@@ -304,6 +304,11 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
                 raise NoTarget(
                     "8-GPU BF16 attention-DP MTP does not support acceptance-rate cutoffs."
                 )
+    if compute_capability == archs.SM_90 and spec is not None and mapping.enable_attention_dp:
+        if spec.draft_len_schedule is not None or spec.max_concurrency is not None:
+            raise NoTarget("SM90 attention-DP MTP requires a fixed draft length.")
+        if spec.acceptance_rate_window_size and spec.acceptance_rate_threshold is not None:
+            raise NoTarget("SM90 attention-DP MTP does not support acceptance-rate cutoffs.")
     num_layers = len(cfg.block_types)
     if num_layers < mapping.pp_size:
         raise NoTarget("The checkpoint has fewer layers than pipeline stages.")

@@ -424,11 +424,15 @@ def test_decoder_allreduce_strategy_selection(monkeypatch):
             build(AR.AUTO, world=8, gpn=8)
         assert not ws_calls
 
-    # Intra-node TP8 inside multi-node PP2 x TP8 (2x8-GPU nodes): keep intra-node TP strategy.
+    # Intra-node TP8 inside PP2 x TP8 (2x8-GPU nodes): keep IPC strategies and downgrade NCCL_SYMMETRIC.
     for pp_stage_rank in (0, 8):
         assert run(AR.AUTO, world=16, tp=8, pp=2, rank=pp_stage_rank, gpn=8) == [int(AR.AUTO)]
         assert run(AR.ONESHOT, world=16, tp=8, pp=2, rank=pp_stage_rank, gpn=8) == [int(AR.ONESHOT)]
         assert not warnings
+        sym_pp2 = build(AR.NCCL_SYMMETRIC, world=16, tp=8, pp=2, rank=pp_stage_rank, gpn=8)
+        assert sym_pp2["strategy"] == int(AR.NCCL) and sym_pp2["workspace"] is None and not ws_calls
+        assert "NCCL_SYMMETRIC as NCCL for 8-rank attention-TP" in warnings[0][0]
+        warnings.clear()
         with pytest.raises(ValueError, match="allreduce_strategy=UB"):
             run(AR.UB, world=16, tp=8, pp=2, rank=pp_stage_rank, gpn=8)
 

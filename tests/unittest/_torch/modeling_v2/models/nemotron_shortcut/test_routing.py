@@ -1350,6 +1350,92 @@ def test_sm90_rejects_return_routed_experts(
         )
 
 
+@pytest.mark.parametrize(
+    "quant,world,spec,match",
+    [
+        (QuantAlgo.MXFP8, 4, _mtp(1, {1: 1}), "fixed draft"),
+        (QuantAlgo.MXFP8, 8, _mtp(1, c=1), "fixed draft"),
+        (QuantAlgo.MIXED_PRECISION, 4, _mtp(c=1), "fixed draft"),
+        (QuantAlgo.MIXED_PRECISION, 8, _mtp(2, {2: 2, 4: 0}), "fixed draft"),
+        (QuantAlgo.MXFP8, 8, _gate(1), "acceptance-rate"),
+        (QuantAlgo.MIXED_PRECISION, 4, _gate(1), "acceptance-rate"),
+    ],
+    ids=[
+        "mxfp8-dp4-schedule",
+        "mxfp8-dp8-max_concurrency",
+        "nvfp4-dp4-max_concurrency_bare",
+        "nvfp4-dp8-schedule",
+        "mxfp8-dp8-acceptance_cutoff",
+        "nvfp4-dp4-acceptance_cutoff",
+    ],
+)
+def test_sm90_attention_dp_mtp_rejects_dynamic_draft_length_options(
+    quant: QuantAlgo, world: int, spec: MTPDecodingConfig, match: str
+) -> None:
+    with pytest.raises(NoTarget, match=match):
+        _route(
+            quant,
+            world,
+            1,
+            attn_dp=True,
+            capability=(9, 0),
+            gpus_per_node=8,
+            spec=spec.model_copy(deep=True),
+        )
+
+
+@pytest.mark.parametrize(
+    "quant,world,attn_dp,spec,target",
+    [
+        (None, 8, False, _mtp(2, {2: 2, 3: 1}), "bf16__sm_90__default"),
+        (None, 8, False, _mtp(1, c=1), "bf16__sm_90__default"),
+        (None, 8, False, _gate(1), "bf16__sm_90__default"),
+        (QuantAlgo.MXFP8, 8, False, _mtp(2, {2: 2, 3: 1}), "mxfp8__sm_90__default"),
+        (QuantAlgo.MXFP8, 8, False, _mtp(1, c=1), "mxfp8__sm_90__default"),
+        (QuantAlgo.MXFP8, 8, False, _gate(1), "mxfp8__sm_90__default"),
+        (QuantAlgo.MIXED_PRECISION, 4, False, _mtp(2, {2: 2, 3: 1}), "nvfp4__sm_90__default"),
+        (QuantAlgo.MIXED_PRECISION, 4, False, _mtp(1, c=1), "nvfp4__sm_90__default"),
+        (QuantAlgo.MIXED_PRECISION, 4, False, _gate(1), "nvfp4__sm_90__default"),
+        (QuantAlgo.MXFP8, 8, True, _mtp(1), "mxfp8__sm_90__default"),
+        (QuantAlgo.MXFP8, 8, True, _gate(0), "mxfp8__sm_90__default"),
+        (QuantAlgo.MIXED_PRECISION, 4, True, _mtp(1), "nvfp4__sm_90__default"),
+        (QuantAlgo.MIXED_PRECISION, 4, True, _gate(0), "nvfp4__sm_90__default"),
+    ],
+    ids=[
+        "bf16-tp8-schedule",
+        "bf16-tp8-max_concurrency",
+        "bf16-tp8-acceptance_cutoff",
+        "mxfp8-tp8-schedule",
+        "mxfp8-tp8-max_concurrency",
+        "mxfp8-tp8-acceptance_cutoff",
+        "nvfp4-tp4-schedule",
+        "nvfp4-tp4-max_concurrency",
+        "nvfp4-tp4-acceptance_cutoff",
+        "mxfp8-dp8-fixed",
+        "mxfp8-dp8-cutoff_disabled",
+        "nvfp4-dp4-fixed",
+        "nvfp4-dp4-cutoff_disabled",
+    ],
+)
+def test_sm90_mtp_admits_attention_tp_dynamic_and_dp_fixed_options(
+    quant: QuantAlgo | None,
+    world: int,
+    attn_dp: bool,
+    spec: MTPDecodingConfig,
+    target: str,
+) -> None:
+    cls = _route(
+        quant,
+        world,
+        1 if attn_dp else 2,
+        attn_dp=attn_dp,
+        capability=(9, 0),
+        gpus_per_node=8,
+        spec=spec.model_copy(deep=True),
+    )
+    assert cls.__module__.split(".")[-2] == target
+
+
 def test_rejects_non_covering_static_expert_placement():
     slots = MoeLoadBalancerConfig(num_slots=8, layer_updates_per_iter=0)
     with pytest.raises(NoTarget, match="must cover every logical expert"):

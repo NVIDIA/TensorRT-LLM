@@ -275,8 +275,10 @@ class ShortcutDecoder(DecoderModel):
                 tp_spans_nodes = any(
                     mapping.get_node_rank(r) != mapping.node_rank for r in mapping.tp_group
                 )
-                is_8gpu_tp = mapping.world_size == 8 and self.tp_size == 8
-                if tp_spans_nodes or (is_8gpu_tp and strategy == AllReduceStrategy.NCCL_SYMMETRIC):
+                is_intra_node_tp8 = not tp_spans_nodes and self.tp_size == 8
+                if tp_spans_nodes or (
+                    is_intra_node_tp8 and strategy == AllReduceStrategy.NCCL_SYMMETRIC
+                ):
                     if strategy not in (AllReduceStrategy.AUTO, AllReduceStrategy.NCCL):
                         scope = "across nodes" if tp_spans_nodes else "for 8-rank attention-TP"
                         logger.warning_once(
@@ -292,7 +294,13 @@ class ShortcutDecoder(DecoderModel):
                         key=f"shortcut_allreduce_{strategy.name}",
                     )
                     strategy = AllReduceStrategy.AUTO
-                if is_8gpu_tp and not tp_spans_nodes and strategy != AllReduceStrategy.NCCL:
+                # _verify_single_node_tp8_mpi checks local_size == world_size, so it applies
+                # only to single-node 8-rank worlds (not 2x8 PP2 x TP8).
+                if (
+                    is_intra_node_tp8
+                    and mapping.world_size == 8
+                    and strategy != AllReduceStrategy.NCCL
+                ):
                     if not _verify_single_node_tp8_mpi(mapping.world_size):
                         if strategy != AllReduceStrategy.AUTO:
                             raise RuntimeError(

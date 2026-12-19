@@ -525,6 +525,12 @@ def test_pp2_non_first_rank_v2_composite_multimodal(monkeypatch: pytest.MonkeyPa
                 py_multimodal_data={"image": {}},
             )
         )
+    # Stage 1 mirrors stage 0's per-item output-length check for declared modalities.
+    pp1_enabled.validate_multimodal_request_data(sample_image.multimodal_data)
+    pp1_enabled.validate_multimodal_request_data({"image": {}, "multimodal_embedding": object()})
+    for kind in ("image", "video"):
+        with pytest.raises(ValueError, match="per-item output lengths"):
+            pp1_enabled.validate_multimodal_request_data({kind: {}})
 
     loaded = []
     monkeypatch.setattr(pp1_enabled.llm, "load_weights", loaded.append)
@@ -552,3 +558,4 @@ def test_pp2_non_first_rank_v2_composite_multimodal(monkeypatch: pytest.MonkeyPa
             _validate_multimodal_input(pp1_disabled, {kind: {}})
     with pytest.raises(ValueError, match="does not accept precomputed multimodal embeddings"):
         _validate_multimodal_input(pp1_disabled, {"multimodal_embedding": object()})
+    pp1_disabled.validate_multimodal_request_data({"image": {}})
