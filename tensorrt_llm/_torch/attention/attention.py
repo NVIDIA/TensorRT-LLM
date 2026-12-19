@@ -588,14 +588,17 @@ class Attention(nn.Module):
             disable_deep_gemm (bool): Whether to disable the use of DeepGEMM in Linear layers (currently only matters on SM100 + FP8).
             attn_output_gate (Optional[bool]): Determines whether to use an output gate in the attention Op. If False, the decision is automatically handled by the attention backend based on its capabilities.
             mapping_with_cp (Optional[Mapping]): Override mapping with CP configuration.
-            use_gqa_decode_fmha (bool): With the TRTLLM backend, serve generation calls with the GQA decode FMHA
-                library (backends/fmha/gqa_decode.py), offering it the output gate and the prologue's FP8 KV append.
+            use_gqa_decode_fmha (bool): Build GqaDecodeSetup for TRTLLM layers
+                without Helix CP and offer eligible GQA libraries the output
+                gate and the prologue's FP8 KV append. Include the desired GQA
+                libraries in fmha_libs.
             context_fmha_head_dim_per_stage_kv (int): See TrtllmAttention; 0 keeps the default context kernel.
             context_last_rows_only (bool): See TrtllmAttention; the layer reads only each context request's last row.
             register_to_config (bool): Register the layer in ``config.extra_attrs["attn_layers"]``, which the custom-op
                 path (torch.compile, breakable CUDA graph) uses to find it with the decoder's metadata. Encoder towers
                 that run with their own metadata pass False.
-            fmha_libs: Ordered FMHA names or classes for the TRTLLM backend. None uses the default candidates.
+            fmha_libs: Ordered FMHA names or classes for the TRTLLM backend.
+                None uses the selected backend's defaults, which can be model-specific.
         """
         super().__init__()
         self.layer_idx = layer_idx

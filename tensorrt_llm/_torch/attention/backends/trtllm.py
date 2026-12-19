@@ -4130,12 +4130,12 @@ class TrtllmAttention(AttentionBackend[TrtllmAttentionMetadata]):
                 used by DeepSeek-V4 and DSA on SM120/SM121.
             skip_correction_threshold (float): Runtime MLA threshold. Zero disables
                 skip-correction.
-            gqa_decode (GqaDecodeSetup): Enables the GQA decode FMHA library
-                (fmha/gqa_decode.py) for this layer.
+            gqa_decode (GqaDecodeSetup): Layer settings required by the GQA decode
+                FMHA libraries. Include the desired libraries in fmha_libs.
             context_fmha_head_dim_per_stage_kv (int): See the class attribute.
             context_last_rows_only (bool): See the class attribute.
-            fmha_libs: Ordered FMHA names or classes for this layer. None
-                uses the default candidates.
+            fmha_libs: Ordered FMHA names or classes for this layer. None uses
+                the global defaults unless a model adapter supplies its own list.
             use_fmha_libs_env: Apply TLLM_FMHA_LIBS to the layer's candidates.
         """
         super().__init__(layer_idx, num_heads, head_dim, num_kv_heads,
