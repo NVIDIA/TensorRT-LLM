@@ -26,7 +26,6 @@ from PIL import Image
 
 from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
-from tensorrt_llm._torch.visual_gen.offloading import _release_call_traceback
 from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema, RefSlotSpec, RoleSpec
 from tensorrt_llm._torch.visual_gen.pipeline_registry import PipelineComponent
 from tensorrt_llm._utils import mpi_disabled
@@ -331,7 +330,7 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                             runtime.components["text_encoder"] if runtime else self.text_encoder
                         )
                         candidate = None
-                        _release_call_traceback(error)
+                        self.offloader.release_call_traceback(error)
                         gc.collect()
                         if self.device.type == "cuda":
                             torch.cuda.empty_cache()

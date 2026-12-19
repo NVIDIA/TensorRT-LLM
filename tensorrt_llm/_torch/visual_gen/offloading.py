@@ -781,6 +781,9 @@ class PipelineOffloader:
     and brings stages on/off the GPU at explicit call sites.
     """
 
+    # A wrapper would change the caller-owned cleanup boundary.
+    release_call_traceback = staticmethod(_release_call_traceback)
+
     def __init__(self, pipeline: "BasePipeline") -> None:
         # Hold the owning pipeline weakly: the pipeline owns this offloader
         # (``pipeline.offloader``), so a strong back-reference would form a
