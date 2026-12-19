@@ -60,7 +60,7 @@ from ..executor.request import DEFAULT_REQUEST_PRIORITY, PostprocParams
 from ..executor.startup_checks import (check_architecture_registered,
                                        check_quantization_compute_capability,
                                        check_visible_gpus)
-from ..executor.utils import (RequestError, create_mpi_comm_session,
+from ..executor.utils import (RequestRejectedError, create_mpi_comm_session,
                               get_spawn_proxy_process_env)
 from ..inputs import (GenerationInputs, PromptInputs, TokensPrompt,
                       create_input_processor, create_input_processor_with_hash,
@@ -2192,7 +2192,7 @@ class BaseLLM:
             target_logprobs_unsupported=spec_sampler_base.
             target_logprobs_unsupported_reason(self.args.speculative_config))
         if reason is not None:
-            raise RequestError(reason)
+            raise RequestRejectedError(reason)
 
     def _check_arguments(self, prompt_len: int, sampling_params: SamplingParams,
                          is_gen_only: bool) -> None:
@@ -2211,7 +2211,7 @@ class BaseLLM:
                     and parallel.cp_config.cp_type == CpType.ULYSSES):
                 cp_size = 1
             if max_num_tokens and prompt_len > max_num_tokens * cp_size:
-                raise RequestError(
+                raise RequestRejectedError(
                     f"The prompt length ({prompt_len / cp_size}) should not exceed "
                     f"max_num_tokens ({max_num_tokens})")
         self._check_one_model_speculative_sampling(sampling_params)

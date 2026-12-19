@@ -90,6 +90,7 @@ class Attention(nn.Module):
         enable_sequence_parallel: bool = True,
         async_ulysses: bool = False,
         separate_qkv_is_self_attention: bool = False,
+        cross_attention_layer: bool = False,
         fused_qkv_is_cross_attention: bool = False,
     ):
         super().__init__()
@@ -144,6 +145,9 @@ class Attention(nn.Module):
         is_separate_qkv_cross_attention = (
             self.qkv_mode == QKVMode.SEPARATE_QKV and self.is_cross_attention
         )
+        # A fused projection can also attend to an additional K/V prefix. Keep
+        # this separate CE eligibility flag even when the backend sees self-attention.
+        self._is_cross_attention_layer = cross_attention_layer or self.is_cross_attention
         cudnn_fp8_fallback = base_backend == "TRTLLM" and _needs_cudnn_fp8_fallback(
             config.attention
         )
@@ -387,6 +391,21 @@ class Attention(nn.Module):
     ) -> tuple[AttentionBackend, AttentionBackend | None]:
         """Build native backend stacks with fixed recipes and independent plan caches."""
 
+        head_plan = config.parallel.ulysses_head_plan
+        if (
+            head_plan is not None
+            and self._is_cross_attention_layer
+            and parallel_kwargs.get("use_ulysses")
+        ):
+            # CE head groups handle self-attention only. Cross-attention may have
+            # different K/V lengths or additional replicated K/V prefixes.
+            logger.warning_once(
+                f"Ulysses CE head plan {head_plan!r} applies to self-attention; "
+                f"cross-attention {self.module_name} uses the existing NCCL all-to-all.",
+                key=(type(self).__name__, "ulysses_ce_cross_attention", head_plan),
+            )
+            head_plan = None
+
         def build(metadata_state, *, skip_quantization: bool = False):
             inner = create_attention(
                 backend=backend or self.attn_backend,
@@ -403,7 +422,16 @@ class Attention(nn.Module):
                 sparse_params=self.sparse_params,
             )
             return wrap_parallel_attention(
-                inner, visual_gen_mapping=config.visual_gen_mapping, **parallel_kwargs
+                inner,
+                visual_gen_mapping=config.visual_gen_mapping,
+                ulysses_head_plan=head_plan,
+                ulysses_ce_context=(config.attention_metadata_state or {}).get(
+                    "_ulysses_ce_context"
+                ),
+                head_group_fullgraph=(
+                    config.torch_compile.enable and config.torch_compile.enable_fullgraph
+                ),
+                **parallel_kwargs,
             )
 
         if self._quantization_excluded:

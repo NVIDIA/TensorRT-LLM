@@ -50,7 +50,8 @@ from tensorrt_llm.executor.request import (PROFILE_ALREADY_IN_PROGRESS,
                                            PROFILE_STOP_TIMEOUT, PostprocArgs,
                                            PostprocParams)
 from tensorrt_llm.executor.rpc import RPCError
-from tensorrt_llm.executor.utils import CONTEXT_LENGTH_EXCEEDED_CODE
+from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
+                                         is_request_rejection)
 from tensorrt_llm.inputs import prompt_inputs
 from tensorrt_llm.inputs.data import TokensPrompt
 from tensorrt_llm.inputs.media_io import (BaseMediaIO,
@@ -199,6 +200,18 @@ from .harmony_adapter import HarmonyAdapter, get_harmony_adapter
 
 if TYPE_CHECKING:
     from tensorrt_llm.visual_gen import VisualGen
+
+
+def _log_request_error(e: Exception) -> None:
+    """Log a failed request once, from inside its ``except`` block.
+
+    A rejected request is a client error, so it logs one line without a
+    traceback.
+    """
+    if is_request_rejection(e):
+        logger.warning(f"Request rejected: {sanitize_opaque_state_text(str(e))}")
+    else:
+        logger.error(sanitize_opaque_state_text(traceback.format_exc()))
 
 
 def _preprocess_in_conversation(
@@ -3327,9 +3340,11 @@ class OpenAIServer:
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except ValueError as e:
+            if is_request_rejection(e):
+                _log_request_error(e)
             return self._create_error_response_for_exception(e)
         except Exception as e:
-            logger.error(sanitize_opaque_state_text(traceback.format_exc()))
+            _log_request_error(e)
             return self._create_error_response_for_exception(e)
         finally:
             _record_input_processing("total", input_started)
@@ -3790,7 +3805,7 @@ class OpenAIServer:
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
-            logger.error(traceback.format_exc())
+            _log_request_error(e)
             return self._create_error_response_for_exception(e)
         finally:
             _record_input_processing("total", input_started)
@@ -4042,7 +4057,7 @@ class OpenAIServer:
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
-            logger.error(sanitize_opaque_state_text(traceback.format_exc()))
+            _log_request_error(e)
             return self._create_error_response_for_exception(e)
         finally:
             # A later prompt can fail or be cancelled while earlier requests
@@ -4213,8 +4228,13 @@ class OpenAIServer:
                 return JSONResponse(response.model_dump())
 
         except ValueError as e:
+            if is_request_rejection(e):
+                _log_request_error(e)
             return self._create_error_response_for_exception(e)
         except Exception as e:
+            if is_request_rejection(e):
+                _log_request_error(e)
+                return self._create_error_response_for_exception(e)
             logger.error("Error in harmony chat completion: %s",
                          sanitize_opaque_state_text(str(e)))
             logger.debug("Error details: %s",
@@ -4556,7 +4576,7 @@ class OpenAIServer:
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
-            logger.error(sanitize_opaque_state_text(traceback.format_exc()))
+            _log_request_error(e)
             return self._create_error_response_for_exception(e)
 
         finally:
