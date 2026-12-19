@@ -1,13 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Blackwell SM100+ CuTe-DSL fused Video VAE QKV GEMM + bias + QK-RMSNorm + partial RoPE.
+"""Blackwell SM100 CuTe-DSL fused Video VAE QKV GEMM + bias + QK-RMSNorm + partial RoPE.
 
-SM100 Blackwell 2-CTA persistent CLC CuTe-DSL Video VAE QKV+QK-Norm+RoPE kernel
-(``06-vae-qkv-qk-rope``, proven on GB200 at ``477.54 us`` B=16 ``1.569x`` / ``349.57 us`` B=12
-``1.688x``, ``-130.22 ms`` over stock compiled 3x GEMM + 5x Inductor norms/RoPE,
-``parity_pass=True`` with ``rel_l2_vs_stock=3.97e-6``) in a ``torch.compile(fullgraph=True)``
-safe custom op ``trtllm::minimax_h3_v2_vae_qkv_qk_rope_cute``.
+2-CTA persistent CLC CuTe-DSL kernel exposed via the ``torch.compile(fullgraph=True)``-safe
+custom op ``trtllm::minimax_h3_v2_vae_qkv_qk_rope_cute``.
 
 Contract:
     - ``x``:      CUDA FP16 ``[B, 1797, 2048]`` (contiguous)
@@ -24,7 +21,6 @@ import torch
 import torch.nn.functional as F
 
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.logger import logger
 
 try:
     import cuda.bindings.driver as cuda
@@ -765,45 +761,45 @@ if _CUTE_AVAILABLE and cutlass is not None and cute is not None:
             stream=stream,
         )
 
-    # Cache executable code by device and token count.
-    _compiled: dict[tuple[int, int], object] = {}
 
-    def _get_compiled_vae_qkv_qk_rope_cute(tensors):
-        device_idx = (
-            tensors[0].device.index
-            if tensors[0].device.index is not None
-            else torch.cuda.current_device()
+# Cache executable code by device and token count.
+_compiled: dict[tuple[int, int], object] = {}
+
+
+def _get_compiled_vae_qkv_qk_rope_cute(tensors):
+    device_idx = (
+        tensors[0].device.index
+        if tensors[0].device.index is not None
+        else torch.cuda.current_device()
+    )
+    key = (device_idx, tensors[0].shape[0])
+    executable = _compiled.get(key)
+    if executable is None:
+        args = tuple(from_dlpack(t, assumed_align=32, enable_tvm_ffi=True) for t in tensors)
+        stream = make_fake_stream(use_tvm_ffi_env_stream=True)
+        executable = cute.compile(
+            launch,
+            *args,
+            stream,
+            options="--enable-tvm-ffi",
         )
-        key = (device_idx, tensors[0].shape[0])
-        executable = _compiled.get(key)
-        if executable is None:
-            args = tuple(from_dlpack(t, assumed_align=32, enable_tvm_ffi=True) for t in tensors)
-            stream = make_fake_stream(use_tvm_ffi_env_stream=True)
-            executable = cute.compile(
-                launch,
-                *args,
-                stream,
-                options="--enable-tvm-ffi",
-            )
-            _compiled[key] = executable
-        return executable
-
-    def _run_vae_qkv_qk_rope_cute(x, weight, bias, cos, sin, q_out, k_out, v_out):
-        tensors = (
-            x.view(-1, VAE_QKV_HIDDEN_DIM),
-            weight,
-            bias,
-            cos.view(-1, VAE_QKV_ROTARY_DIM),
-            sin.view(-1, VAE_QKV_ROTARY_DIM),
-            q_out.view(-1, VAE_QKV_HIDDEN_DIM),
-            k_out.view(-1, VAE_QKV_HIDDEN_DIM),
-            v_out.view(-1, VAE_QKV_HIDDEN_DIM),
-        )
-        executable = _get_compiled_vae_qkv_qk_rope_cute(tensors)
-        executable(*tensors)
+        _compiled[key] = executable
+    return executable
 
 
-_FAILED_DEVICES: set[int] = set()
+def _run_vae_qkv_qk_rope_cute(x, weight, bias, cos, sin, q_out, k_out, v_out):
+    tensors = (
+        x.view(-1, VAE_QKV_HIDDEN_DIM),
+        weight,
+        bias,
+        cos.view(-1, VAE_QKV_ROTARY_DIM),
+        sin.view(-1, VAE_QKV_ROTARY_DIM),
+        q_out.view(-1, VAE_QKV_HIDDEN_DIM),
+        k_out.view(-1, VAE_QKV_HIDDEN_DIM),
+        v_out.view(-1, VAE_QKV_HIDDEN_DIM),
+    )
+    executable = _get_compiled_vae_qkv_qk_rope_cute(tensors)
+    executable(*tensors)
 
 
 def _is_sm100_device(device: torch.device | None = None) -> bool:
@@ -816,14 +812,7 @@ def _is_sm100_device(device: torch.device | None = None) -> bool:
 
 def vae_qkv_qk_rope_cute_available(device: torch.device | None = None) -> bool:
     """Return True when Blackwell SM100 CuTe-DSL fused Video VAE QKV+QK-Norm+RoPE is usable."""
-    if not (_CUTE_AVAILABLE and _is_sm100_device(device)):
-        return False
-    dev_idx = (
-        device.index
-        if device is not None and device.index is not None
-        else torch.cuda.current_device()
-    )
-    return dev_idx not in _FAILED_DEVICES
+    return bool(_CUTE_AVAILABLE and _is_sm100_device(device))
 
 
 def _fallback_vae_qkv_qk_rope(
@@ -909,43 +898,14 @@ def _vae_qkv_qk_rope_cute_op(
     if not vae_qkv_qk_rope_cute_available(x.device):
         return _fallback_vae_qkv_qk_rope(x, weight, bias, cos, sin)
 
-    dev_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
-
-    def _prepare_and_compile():
-        x_c = _ensure_aligned_32(x)
-        w_c = _ensure_aligned_32(weight)
-        b_c = _ensure_aligned_32(bias)
-        cos_c = _ensure_aligned_32(cos)
-        sin_c = _ensure_aligned_32(sin)
-        q_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
-        k_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
-        v_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
-        tensors = (
-            x_c.view(-1, VAE_QKV_HIDDEN_DIM),
-            w_c,
-            b_c,
-            cos_c.view(-1, VAE_QKV_ROTARY_DIM),
-            sin_c.view(-1, VAE_QKV_ROTARY_DIM),
-            q_out.view(-1, VAE_QKV_HIDDEN_DIM),
-            k_out.view(-1, VAE_QKV_HIDDEN_DIM),
-            v_out.view(-1, VAE_QKV_HIDDEN_DIM),
-        )
-        with torch.cuda.device(x_c.device):
-            _get_compiled_vae_qkv_qk_rope_cute(tensors)
-        return x_c, w_c, b_c, cos_c, sin_c, q_out, k_out, v_out
-
-    try:
-        x_c, w_c, b_c, cos_c, sin_c, q_out, k_out, v_out = _prepare_and_compile()
-    except torch.cuda.OutOfMemoryError:
-        raise
-    except Exception as exc:
-        _FAILED_DEVICES.add(dev_idx)
-        logger.warning(
-            "MiniMax-H3 CuTe-DSL VAE QKV compile failed on cuda:%d (%s); falling back to Triton.",
-            dev_idx,
-            exc,
-        )
-        return _fallback_vae_qkv_qk_rope(x, weight, bias, cos, sin)
+    x_c = _ensure_aligned_32(x)
+    w_c = _ensure_aligned_32(weight)
+    b_c = _ensure_aligned_32(bias)
+    cos_c = _ensure_aligned_32(cos)
+    sin_c = _ensure_aligned_32(sin)
+    q_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
+    k_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
+    v_out = torch.empty(out_shape, dtype=torch.float16, device=x.device)
     with torch.cuda.device(x_c.device):
         _run_vae_qkv_qk_rope_cute(x_c, w_c, b_c, cos_c, sin_c, q_out, k_out, v_out)
     return q_out, k_out, v_out

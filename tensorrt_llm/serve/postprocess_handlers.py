@@ -14,10 +14,12 @@
 # limitations under the License.
 import json
 import time
+from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass, field
 from io import StringIO
-from typing import Any, List, Literal, Optional, Set, Tuple, Union
+from typing import (Any, Awaitable, Callable, List, Literal, Optional, Set,
+                    Tuple, Union)
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.responses_utils import ResponsesStreamingProcessor
@@ -25,9 +27,10 @@ from tensorrt_llm.serve.responses_utils import \
     create_response_non_store as responses_api_create_response_non_store
 
 from .._utils import nvtx_range_debug
+from ..disaggregated_params import DisaggregatedParams as LlmDisaggregatedParams
 from ..executor import (DetokenizedGenerationResultBase, GenerationResult,
                         GenerationResultBase)
-from ..executor.request import PostprocArgs
+from ..executor.request import PostprocArgs, PostprocParams
 from ..llmapi import SamplingParams
 from ..llmapi.disagg_utils import (get_usage_tokens_from_ctx,
                                    rewrite_usage_info_from_ctx,
@@ -40,6 +43,8 @@ from ..llmapi.reasoning_parser import (BaseReasoningParser,
 from ..llmapi.tokenizer import TransformersTokenizer
 # yapf: disable
 from .chat_utils import make_tool_call_id
+from .disagg_auth import (is_context_only_disagg_params,
+                          redact_response_opaque_state)
 from .harmony_adapter import (handle_non_streaming_response,
                               handle_streaming_response)
 from .openai_protocol import (ChatCompletionLogProbs,
@@ -54,17 +59,29 @@ from .openai_protocol import (ChatCompletionLogProbs,
                               CompletionResponse, CompletionResponseChoice,
                               CompletionResponseStreamChoice,
                               CompletionStreamResponse, DeltaFunctionCall,
-                              DeltaMessage, DeltaToolCall, FunctionCall,
-                              PromptTokensDetails, ResponsesRequest,
-                              ResponsesResponse, SpeculativeDecodingStats,
-                              StreamOptions, ToolCall, UsageInfo,
-                              to_disaggregated_params)
+                              DeltaMessage, DeltaToolCall, DisaggregatedParams,
+                              FunctionCall, PromptTokensDetails,
+                              ResponsesRequest, ResponsesResponse,
+                              SpeculativeDecodingStats, StreamOptions, ToolCall,
+                              UsageInfo, to_disaggregated_params)
 from .tool_parser.base_tool_parser import (BaseToolParser,
                                            warn_if_tool_call_unparsed)
 from .tool_parser.core_types import StreamingParseResult, ToolCallItem
 from .tool_parser.tool_parser_factory import ToolParserFactory
 
 # yapf: enable
+
+
+def _response_disaggregated_params(
+    tllm_disagg_params: LlmDisaggregatedParams | None,
+) -> DisaggregatedParams | None:
+    """Convert response handoff params, keeping opaque state only for context_only."""
+    if tllm_disagg_params is None:
+        return None
+    disaggregated_params = to_disaggregated_params(tllm_disagg_params)
+    if not is_context_only_disagg_params(disaggregated_params):
+        disaggregated_params.encoded_opaque_state = None
+    return disaggregated_params
 
 
 def _ctx_usage_from_outputs(outputs: List[Any]) -> Optional[UsageInfo]:
@@ -528,7 +545,7 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
                 )
         args.first_iteration = False
 
-    if not ranks_stable and not rsp._done:
+    if not ranks_stable and not rsp.finished:
         return res
 
     for output in rsp.outputs:
@@ -537,8 +554,8 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
         if finish_reason_sent.get(i, False):
             continue
 
-        emit_finish = (ranks_stable or rsp._done) and (output.finish_reason
-                                                       is not None)
+        emit_finish = (ranks_stable or rsp.finished) and (output.finish_reason
+                                                          is not None)
         token_ids = output.token_ids_diff if ranks_stable else output.token_ids
         logprobs = output.logprobs_diff if ranks_stable else output.logprobs
         has_token_delta = bool(token_ids)
@@ -549,6 +566,7 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
         # A constrained forced call skips the reasoning parser: the prompt ends
         # inside the tool call and guided decoding allows only the arguments
         # value, so none of the output is reasoning.
+        reasoning_delta_text = None
         if not constrained_forced_call:
             delta_text, reasoning_delta_text = apply_reasoning_parser(
                 args, i, delta_text, True, finished=emit_finish)
@@ -703,7 +721,7 @@ def chat_stream_post_processor(rsp: GenerationResultBase,
             data = chunk.model_dump_json(exclude_none=True)
             res.append(f"data: {data}\n\n")
 
-    if include_usage and rsp._done:
+    if include_usage and rsp.finished:
         completion_tokens = sum(output.length for output in rsp.outputs)
         final_usage = UsageInfo(
             prompt_tokens=prompt_tokens,
@@ -833,7 +851,7 @@ def chat_response_post_processor(
                                   content=text,
                                   reasoning_content=reasoning_text,
                                   tool_calls=tool_calls)
-        disaggregated_params = to_disaggregated_params(
+        disaggregated_params = _response_disaggregated_params(
             output.disaggregated_params)
         if (disaggregated_params is not None and args.chat_template_kwargs
                 and args.reasoning_parser
@@ -1059,15 +1077,15 @@ def completion_stream_post_processor(rsp: DetokenizedGenerationResultBase,
         include_usage = False
         include_continuous_usage = False
 
-    if not ranks_stable and not rsp._done:
+    if not ranks_stable and not rsp.finished:
         return res
 
     for output in rsp.outputs:
         i = output.index
         if finish_reason_sent.get(i, False):
             continue
-        emit_finish = (ranks_stable or rsp._done) and (output.finish_reason
-                                                       is not None)
+        emit_finish = (ranks_stable or rsp.finished) and (output.finish_reason
+                                                          is not None)
         delta_text = output.text_diff if ranks_stable else output.text
         token_ids = output.token_ids_diff if ranks_stable else output.token_ids
         logprobs = output.logprobs_diff if ranks_stable else output.logprobs
@@ -1127,7 +1145,7 @@ def completion_stream_post_processor(rsp: DetokenizedGenerationResultBase,
         data = chunk.model_dump_json(exclude_unset=False)
         res.append(f"data: {data}\n\n")
 
-    if include_usage and rsp._done:
+    if include_usage and rsp.finished:
         completion_tokens = sum(output.length for output in rsp.outputs)
         final_usage = UsageInfo(
             prompt_tokens=prompt_tokens,
@@ -1160,7 +1178,7 @@ def completion_response_post_processor(
         text = output.text
         if args.echo:
             text = args.prompt + text
-        disaggregated_params = to_disaggregated_params(
+        disaggregated_params = _response_disaggregated_params(
             output.disaggregated_params)
         choice = CompletionResponseChoice(
             text=text if args.detokenize else "",
@@ -1247,7 +1265,7 @@ def chat_harmony_post_processor(
     )
     ctx_usage = _ctx_usage_for_postproc(args, rsp.outputs)
     rewrite_usage_response_from_ctx(response, ctx_usage)
-    return response
+    return redact_response_opaque_state(response, preserve_context_only=True)
 
 
 @nvtx_range_debug("chat_harmony_streaming_post_processor")
@@ -1273,7 +1291,7 @@ def chat_harmony_streaming_post_processor(
         result=rsp,
         model=args.model,
         request_id=str(rsp.id),
-        done=rsp._done,
+        done=rsp.finished,
         num_prompt_tokens=prompt_tokens,
         first_iteration=args.first_iteration,
         stream_options=args.stream_options,
@@ -1310,7 +1328,7 @@ class ResponsesAPIPostprocArgs(PostprocArgs):
 def responses_api_post_processor(
         rsp: GenerationResult,
         args: ResponsesAPIPostprocArgs) -> ResponsesResponse:
-    return responses_api_create_response_non_store(
+    response = responses_api_create_response_non_store(
         generation_result=rsp,
         request=args.request,
         sampling_params=args.sampling_params,
@@ -1321,6 +1339,9 @@ def responses_api_post_processor(
         num_prompt_tokens=args.usage_num_prompt_tokens(),
         tokenizer=args.tokenizer,
     )
+    if not is_context_only_disagg_params(args.request.disaggregated_params):
+        response = redact_response_opaque_state(response)
+    return response
 
 
 @nvtx_range_debug("responses_api_streaming_post_processor")
@@ -1330,8 +1351,58 @@ def responses_api_streaming_post_processor(
         raise ValueError(
             "streaming_processor is required for streaming post-processing")
     outputs = args.streaming_processor.process_single_output(rsp)
-    if rsp._done:
+    if rsp.finished:
         outputs.append(
             args.streaming_processor.get_final_response_non_store(
                 rsp, args.usage_num_prompt_tokens(), tokenizer=args.tokenizer))
     return outputs
+
+
+class PostprocStrategy(ABC):
+    """How a handler gets the post-processed result of one engine response.
+
+    A server chooses one strategy at construction from
+    num_postprocess_workers. WorkerPostprocStrategy: a postproc worker
+    already ran the post-processor and the frontend stored its return value
+    on outputs[0]. InlinePostprocStrategy: run the post-processor in the
+    server process.
+
+    With n > 1 the two are not equivalent in what the frontend records: in
+    worker mode only outputs[0] carries the result and the metrics arrive
+    merged, while inline mode records metrics per candidate. That difference
+    is known and deliberately not changed here.
+    """
+
+    @abstractmethod
+    def apply(self, result: GenerationResultBase,
+              postproc_params: Optional[PostprocParams]) -> Any:
+        """Return the post-processed value for one engine response."""
+
+    @abstractmethod
+    async def apply_async(self, result: GenerationResultBase,
+                          inline: Callable[[], Awaitable[Any]]) -> Any:
+        """Like apply, for in-server post-processing that is a coroutine."""
+
+
+class WorkerPostprocStrategy(PostprocStrategy):
+
+    def apply(self, result, postproc_params):
+        return result.outputs[0].postprocess_result
+
+    async def apply_async(self, result, inline):
+        return result.outputs[0].postprocess_result
+
+
+class InlinePostprocStrategy(PostprocStrategy):
+
+    def apply(self, result, postproc_params):
+        return postproc_params.post_processor(result,
+                                              postproc_params.postproc_args)
+
+    async def apply_async(self, result, inline):
+        return await inline()
+
+
+def select_postproc_strategy(postproc_worker_enabled: bool) -> PostprocStrategy:
+    return (WorkerPostprocStrategy()
+            if postproc_worker_enabled else InlinePostprocStrategy())

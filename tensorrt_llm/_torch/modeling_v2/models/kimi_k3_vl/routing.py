@@ -40,7 +40,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.quantization.modelopt_config import canonicalize_quant_algo
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
+from ..._router_index import NoTarget, engine_kv_cache_quant_algo, require_checkpoint_router, routes
 from . import drafter_config as _drafter_config
 from . import engine_settings as _engine_settings
 from . import environment as _environment
@@ -750,6 +750,13 @@ def _check_sm107_ull(model_config: ModelConfig, llm_args: TorchLlmArgs, mapping:
         )
 
 
+def _rubin_helpers_available() -> bool:
+    """Defer the CuTe DSL import until a target needs Rubin routed experts."""
+    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
+
+    return IS_CUTLASS_DSL_RUBIN_AVAILABLE
+
+
 def _check_sm107(model_config: ModelConfig, llm_args: TorchLlmArgs) -> str:
     """Return the sm107 target directory, or raise ``NoTarget`` saying why none fits."""
     pretrained_config = model_config.pretrained_config
@@ -817,8 +824,27 @@ def _check_sm107(model_config: ModelConfig, llm_args: TorchLlmArgs) -> str:
         raise NoTarget(
             f"{seen}: no sm107 Kimi K3 target serves this layout. The targets: {layouts}"
         )
+    if target in (
+        "kimi_k3_nvfp4__sm_107__tp1",
+        "kimi_k3_nvfp4__sm_107__helix8_moeep8",
+        "kimi_k3_nvfp4__sm_107__helix8_moetp2ep4",
+    ):
+        if not _rubin_helpers_available():
+            raise NoTarget(f"{target}: {backend} on SM107 requires the Rubin CuTe DSL helpers")
+        try:
+            _engine_settings.cutedsl_nvfp4_inter_part(
+                getattr(text, "routed_expert_hidden_size", None),
+                getattr(text, "moe_intermediate_size", None),
+                mapping.moe_tp_size,
+                sm=107,
+                fc12=backend == "CUTEDSL_FC12",
+            )
+        except ValueError as exc:
+            raise NoTarget(f"{target}: {exc}") from exc
     if target == "kimi_k3_nvfp4__sm_107__helix16_moetp16ep1":
         _check_sm107_ull(model_config, llm_args, mapping)
+    if target == "kimi_k3_nvfp4__sm_107__dep16":
+        require_checkpoint_router(llm_args)
     logger.info(
         f"modeling_v2 kimi_k3_vl: {target} rank={mapping.rank} {seen} kv={kv_algo} "
         f"spec={spec_config.spec_dec_mode.name}"

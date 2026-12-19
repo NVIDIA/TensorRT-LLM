@@ -78,6 +78,7 @@ class CppExecutorError(RuntimeError):
 
 
 class GenerationExecutor(ABC):
+    is_external_grpc_engine: bool = False
 
     def __init__(self,
                  num_postprocess_workers: int = 0,
@@ -351,6 +352,16 @@ class GenerationExecutor(ABC):
         """Return True if the executor is shutting down or fatally errored."""
         return self.doing_shutdown or self._fatal_error is not None
 
+    @property
+    def fatal_error(self) -> Optional[BaseException]:
+        """The unrecoverable engine error recorded by ``_set_fatal_error``, or None."""
+        return self._fatal_error
+
+    @property
+    def engine_dead(self) -> bool:
+        """Whether the engine is known dead (an unrecoverable error was recorded)."""
+        return self._fatal_error is not None
+
     def check_health(self) -> bool:
         """Check whether the executor is healthy and able to process requests.
 
@@ -396,7 +407,12 @@ class GenerationExecutor(ABC):
                       output_dir: Optional[str] = None,
                       num_steps: Optional[int] = None,
                       start_step: int = 0,
-                      activities: Optional[List[str]] = None) -> None:
+                      activities: Optional[List[str]] = None,
+                      *,
+                      with_stack: bool = False,
+                      record_shapes: bool = True,
+                      profile_memory: bool = False,
+                      profile_prefix: Optional[str] = None) -> None:
         """Start runtime profiling in the backend engine.
 
         Default implementation logs a warning. Subclasses that back a
@@ -644,58 +660,49 @@ class GenerationExecutor(ABC):
                                      validate_engine_endpoint)
 
             # Reject a malformed endpoint before any tokenizer download.
-            validate_engine_endpoint(engine_endpoint)
-            raw_tok_dir = args.get("tokenizer_dir")
-            if raw_tok_dir is None and llm_args is not None:
-                cand_tok = getattr(llm_args, "tokenizer", None)
-                if isinstance(cand_tok, (str, Path)) and str(cand_tok).strip():
-                    raw_tok_dir = cand_tok
-            if raw_tok_dir is None and tokenizer is not None:
+            engine_endpoint = validate_engine_endpoint(engine_endpoint)
+            from ..llm_utils import (resolve_remote_tokenizer_dir,
+                                     tokenizer_source)
+
+            # Reuse a failed lookup too. The tokenizer object can name a different source.
+            unresolved = args.get("unresolved_tokenizer")
+            source = tokenizer_source(unresolved or args.get("tokenizer_dir"))
+            if source is None:
+                source = tokenizer_source(getattr(llm_args, "tokenizer", None))
+            if source is None and tokenizer is not None:
                 hf_tok = getattr(tokenizer, "tokenizer", None) or tokenizer
-                cand_name = getattr(hf_tok, "name_or_path", None)
-                if isinstance(cand_name,
-                              (str, Path)) and str(cand_name).strip():
-                    raw_tok_dir = cand_name
-            resolved_tok_dir: Optional[Path] = None
-            has_distinct_tok_source = False
-            if isinstance(raw_tok_dir,
-                          (str, Path)) and str(raw_tok_dir).strip():
-                raw_tok_str = str(raw_tok_dir).strip()
-                cand_path = Path(raw_tok_str)
-                if cand_path.is_dir():
-                    resolved_tok_dir = cand_path
-                else:
-                    model_name = (getattr(llm_args, "model", None)
-                                  if llm_args is not None else None)
-                    same_as_model = ((hf_model_dir is not None
-                                      and raw_tok_str == str(hf_model_dir))
-                                     or (isinstance(model_name, (str, Path))
-                                         and raw_tok_str == str(model_name)))
-                    has_distinct_tok_source = not same_as_model
-                    if has_distinct_tok_source:
-                        resolved_tok_dir = (GenerationExecutorGrpcProxy.
-                                            _resolve_hub_tokenizer_dir(
-                                                raw_tok_str, llm_args=llm_args))
-            if (resolved_tok_dir is None and not has_distinct_tok_source
-                    and hf_model_dir is not None):
-                model_path = Path(hf_model_dir)
-                if model_path.is_dir():
-                    resolved_tok_dir = model_path
-            # Never hash the model directory's tokenizer files for a tokenizer
-            # that came from elsewhere: when that source did not resolve, only
-            # the in-memory tokenizer fields are checked.
-            verify_tokenizer_files = not (has_distinct_tok_source
-                                          and resolved_tok_dir is None)
-            if not verify_tokenizer_files:
-                logger.warning(
-                    f"Tokenizer source {str(raw_tok_dir).strip()!r} could not be "
-                    "resolved to local files; the engine tokenizer fingerprint "
-                    "check compares vocab size and special token ids only.")
-            endpoint_str = engine_endpoint.strip()
-            if endpoint_str:
-                logger.info(
-                    f"Connecting to external trtllm.engine.v1 server at "
-                    f"{endpoint_str!r}")
+                source = tokenizer_source(getattr(hf_tok, "name_or_path", None))
+            model = getattr(llm_args, "model", None)
+            model_dir = tokenizer_source(hf_model_dir)
+            resolved_tok_dir: Path | None = None
+            verify_tokenizer_files = True
+            if isinstance(source, Path):
+                resolved_tok_dir = source
+            elif source is None or source in (model_dir,
+                                              tokenizer_source(model)):
+                if isinstance(model_dir, Path):
+                    resolved_tok_dir = model_dir
+            else:
+                if unresolved is None:
+                    resolved_tok_dir = resolve_remote_tokenizer_dir(
+                        source,
+                        model_spec=model,
+                        revision=getattr(llm_args, "revision", None),
+                        tokenizer_revision=getattr(llm_args,
+                                                   "tokenizer_revision", None),
+                        trust_remote_code=getattr(llm_args, "trust_remote_code",
+                                                  False),
+                        strict_revision=False)
+                # Never hash model files for an unresolved, distinct tokenizer.
+                verify_tokenizer_files = resolved_tok_dir is not None
+                if not verify_tokenizer_files:
+                    logger.warning(
+                        f"Tokenizer source {source!r} could not be resolved to local files. "
+                        "The fingerprint check compares vocab size and special token ids only."
+                    )
+            logger.info(
+                f"Connecting to external trtllm.engine.v1 server at {engine_endpoint!r}"
+            )
             return GenerationExecutorGrpcProxy(
                 engine_endpoint,
                 tokenizer=tokenizer,
@@ -703,6 +710,8 @@ class GenerationExecutor(ABC):
                 hf_model_dir=hf_model_dir,
                 tokenizer_dir=resolved_tok_dir,
                 verify_tokenizer_files=verify_tokenizer_files,
+                generation_eos_token_ids=args.get("generation_eos_token_ids",
+                                                  ()),
                 want_iteration_stats=bool(
                     getattr(llm_args, "enable_iter_perf_stats", False)),
                 postproc_worker_config=postproc_worker_config,
@@ -836,8 +845,8 @@ class GenerationExecutor(ABC):
 
         # clear already-finished requests
         for f in futures:
-            if f._done:
-                wait_set.pop(f)
+            if f._done and f in wait_set:
+                wait_set.remove(f)
                 yield f
 
         # wait remaining active requests

@@ -35,6 +35,7 @@ worker_config:
     backend: NIXL
     transceiver_runtime: PYTHON
   kv_cache_config:
+    enable_block_reuse: false
     max_tokens: null
     free_gpu_memory_fraction: 0.8
     host_cache_size: 2147483648
@@ -49,7 +50,8 @@ context_config:
   cuda_graph_config: null
   disable_overlap_scheduler: true
 
-generation_config: {}
+generation_config:
+  return_perf_metrics: true
 
 env:
   OMPI_ALLOW_RUN_AS_ROOT: "1"
@@ -79,6 +81,7 @@ stress:
 
 accuracy:
   model_name: deepseek-ai/DeepSeek-V4.1-Flash
-  quant_algo: MIXED_PRECISION
+  ref_accuracy: 91.96
+  threshold: 90.05
   scores_filter: exact_match,flexible-extract
   min_acceptance_length: 3.0

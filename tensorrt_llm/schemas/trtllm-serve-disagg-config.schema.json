@@ -109,6 +109,13 @@
           "title": "Enable Balance",
           "type": "boolean"
         },
+        "enable_cuda_graph_bucket_routing": {
+          "default": false,
+          "description": "Place a new request without an attention_dp_rank first on the attention-DP ranks whose next captured decode CUDA graph batch size is smallest, then by token load. Requires cuda_graph_config.enable_padding. Has no effect on requests placed by enable_kv_balanced_admission, on rounds with context-only or multi-return (child) requests, with kv_cache_routing_conversation_affinity, or when enable_kv_cache_aware_routing uses the KV cache-aware router (KV cache block reuse on, no helix context parallelism).",
+          "status": "prototype",
+          "title": "Enable Cuda Graph Bucket Routing",
+          "type": "boolean"
+        },
         "enable_kv_balanced_admission": {
           "default": false,
           "description": "Admit generation-only requests by per-rank KV load. When True and the first 32 queued requests are all generation-only requests without an attention_dp_rank, the attention DP router chooses which of them to admit and which rank takes each, keeping the largest per-rank request count and KV token count low, instead of admitting them in queue order. Request priorities are respected, and a request passed over in 64 admitting rounds is admitted next. Useful on disaggregated generation workers. Has no effect with kv_cache_routing_conversation_affinity, or with enable_kv_cache_aware_routing when KV cache block reuse is enabled.",
@@ -540,7 +547,7 @@
         },
         "policy": {
           "default": "all_reusable",
-          "description": "KV cache manager v2 block reuse policy. 'all_reusable' commits reusable blocks after every context chunk; 'per_request' commits them only after the final context chunk; 'per_conversation' uses 'per_request' commits and retains committed SWA-window blocks and Mamba stable-boundary state for up to `max_num_turns` completed turns. Periodic Mamba state snapshots are disabled with 'per_conversation'. All reusable blocks remain subject to normal cache eviction. Requests without conversation params use 'per_request' behavior. When 'all_reusable' and SWA scratch reuse are both enabled, only non-scratch blocks are committed for reuse.",
+          "description": "KV cache manager v2 block reuse policy. 'all_reusable' commits reusable blocks after every context chunk; 'per_request' commits them only after the final context chunk; 'per_conversation' uses 'per_request' commits and retains committed SWA-window blocks and Mamba stable-boundary state for up to `max_num_turns` completed turns. All reusable blocks remain subject to normal cache eviction. Requests without conversation params use 'per_request' behavior. When 'all_reusable' and SWA scratch reuse are both enabled, only non-scratch blocks are committed for reuse.",
           "enum": [
             "all_reusable",
             "per_request",
@@ -859,7 +866,8 @@
       "enum": [
         "auto",
         "native",
-        "rank_striped_read_ahead"
+        "rank_striped_read_ahead",
+        "model_streamer"
       ],
       "title": "CheckpointIOPolicy",
       "type": "string"
@@ -1004,6 +1012,30 @@
         }
       },
       "title": "ColdPageQuantizationCompressionConfig",
+      "type": "object"
+    },
+    "ContextChunkCapConfig": {
+      "additionalProperties": false,
+      "description": "Per-request cap on prompt tokens computed per step in KVCacheV2Scheduler.",
+      "properties": {
+        "max_tokens_per_request": {
+          "description": "Prompt tokens one context request computes at most per step while the cap applies. A capped chunk that ends before a forced snapshot point or the prompt end is rounded down to the chunk unit.",
+          "exclusiveMinimum": 0,
+          "title": "Max Tokens Per Request",
+          "type": "integer"
+        },
+        "min_waiting_requests": {
+          "default": 24,
+          "description": "The cap applies only in steps where at least this many context requests wait to be scheduled, so a request that runs alone still gets the whole step budget. 0 applies it in every step.",
+          "minimum": 0,
+          "title": "Min Waiting Requests",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_tokens_per_request"
+      ],
+      "title": "ContextChunkCapConfig",
       "type": "object"
     },
     "ContextChunkingPolicy": {
@@ -1529,6 +1561,21 @@
           "title": "Confidence Min Predicted Gain",
           "type": "number"
         },
+        "context_kv_dtype": {
+          "const": "auto",
+          "default": "auto",
+          "description": "Use the standalone DSpark drafter's native context KV storage dtype. Only 'auto' is supported.",
+          "status": "prototype",
+          "title": "Context Kv Dtype",
+          "type": "string"
+        },
+        "context_kv_only": {
+          "default": false,
+          "description": "On a disaggregated context server, fold the standalone DSpark drafter's projection into target hidden-state capture during prefill. Requires a target that declares support for projected capture and draft KV transfer. Leave disabled on generation servers.",
+          "status": "prototype",
+          "title": "Context Kv Only",
+          "type": "boolean"
+        },
         "context_recompute_tail": {
           "anyOf": [
             {
@@ -1871,7 +1918,7 @@
             }
           ],
           "default": null,
-          "description": "Sampling variants captured as CUDA graphs with one-engine speculative decoding. 'greedy' serves decode batches whose requests all decode greedily; 'advanced' serves batches with a sampled request, one whose temperature, top-k, top-p or min-p does not resolve to greedy decoding (a seed or a penalty alone does not); 'temperature_only' serves sampled batches whose sampled requests are unseeded and set only a temperature of at least 1e-4, where the target tokens are sampled from vocabulary-sharded logits or a fused Blackwell BF16 Gumbel-Max target head: MTP-Eagle one-model decode with spec-decode fast paths, or with TLLM_SPEC_VOCAB_PARALLEL_TEMPERATURE=1 and an eligible vocabulary-sharded LM head. Both MTP-Eagle paths require tensor parallelism without attention DP, relaxed acceptance, guided decoding or watermark_config. Embedded DSpark drafts in the target checkpoint (the DeepSeek-V4 family) support this without pipeline parallelism: from vocabulary shards (with tensor parallelism, or with attention DP and enable_lm_head_tp_in_adp), or from a replicated BF16 LM head on Blackwell (SM100/SM103). Both need no rejection sampling or penalties; elsewhere the first capture rejects it. By default every variant the engine supports is captured. Without 'temperature_only', temperature-only batches use 'advanced'. Without 'greedy', greedy batches use the sampled graphs ('temperature_only' if listed, else 'advanced') and still decode greedily, but add sampling-parameter and RNG-state uploads, take the sampled path in eager steps too, can break exact ties differently on 'advanced', and lose the argmax fast paths: with rejection sampling, argmax drafting and its LM-head-TP path, and the vocabulary-sharded target argmax where the model has one (models with the spec-decode fast paths and embedded DSpark drafts keep it by listing 'temperature_only', unless they use rejection sampling; DFlash with tensor parallelism keeps its shard selection without rejection sampling and with advanced_sampling_mode 'no_topk_no_topp'). Without 'advanced', a sampled batch that 'temperature_only' does not serve runs eagerly; under attention DP the whole step then runs eagerly on every rank.",
+          "description": "Sampling variants captured as CUDA graphs with one-engine speculative decoding. 'greedy' serves decode batches whose requests all decode greedily and none asks for target logprobs; 'advanced' serves batches with a sampled request, one whose temperature, top-k, top-p or min-p does not resolve to greedy decoding (a seed or a penalty alone does not); 'temperature_only' serves sampled batches whose sampled requests are unseeded and set only a temperature of at least 1e-4, where the target tokens are sampled from vocabulary-sharded logits or a fused Blackwell BF16 Gumbel-Max target head: MTP-Eagle one-model decode with spec-decode fast paths, or with TLLM_SPEC_VOCAB_PARALLEL_TEMPERATURE=1 and an eligible vocabulary-sharded LM head. Both MTP-Eagle paths require tensor parallelism without attention DP, relaxed acceptance, guided decoding or watermark_config. Embedded DSpark drafts in the target checkpoint (the DeepSeek-V4 family) support this without pipeline parallelism: from vocabulary shards (with tensor parallelism, or with attention DP and enable_lm_head_tp_in_adp), or from a replicated BF16 LM head on Blackwell (SM100/SM103). Both need no rejection sampling or penalties; elsewhere the first capture rejects it. By default every variant the engine supports is captured. Without 'temperature_only', temperature-only batches use 'advanced'. Without 'greedy', greedy batches use the sampled graphs ('temperature_only' if listed, else 'advanced') and still decode greedily, but add sampling-parameter and RNG-state uploads, take the sampled path in eager steps too, can break exact ties differently on 'advanced', and lose the argmax fast paths: with rejection sampling, argmax drafting and its LM-head-TP path, and the vocabulary-sharded target argmax where the model has one (models with the spec-decode fast paths and embedded DSpark drafts keep it by listing 'temperature_only', unless they use rejection sampling; DFlash with tensor parallelism keeps its shard selection without rejection sampling and with advanced_sampling_mode 'no_topk_no_topp'). Without 'advanced', a sampled batch that 'temperature_only' does not serve runs eagerly; under attention DP the whole step then runs eagerly on every rank.",
           "status": "prototype",
           "title": "Sampling Variants"
         }
@@ -2645,7 +2692,7 @@
         },
         "batch_wait_timeout_iters": {
           "default": 0,
-          "description": "Maximum number of iterations the scheduler will wait to accumulate new coming requests for improved GPU utilization efficiency. If greater than 0, the scheduler will delay batch processing to gather more requests up to the specified iteration limit. If 0, disables timeout-iters-based batching delays.",
+          "description": "Maximum number of iterations the scheduler will wait to accumulate new coming requests for improved GPU utilization efficiency. If greater than 0, the scheduler will delay batch processing to gather more requests up to the specified iteration limit. If 0, disables timeout-iters-based batching delays. Context is held only while generation requests are scheduled and the scheduled tokens stay below batch_wait_max_tokens_ratio * max_num_tokens, so a hold needs batch_wait_max_tokens_ratio > 0. Each request is held for at most this many iterations in total and is never held again once released, so continuation chunks of a chunked prompt are not held.",
           "minimum": 0,
           "status": "prototype",
           "title": "Batch Wait Timeout Iters",
@@ -2709,7 +2756,7 @@
         "checkpoint_io_policy": {
           "$ref": "#/$defs/CheckpointIOPolicy",
           "default": "auto",
-          "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' preserves the existing loader. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. Incompatible configurations select native I/O before optimized reader or collective setup. Runtime-ineligible loads fall back to native before model mutation.",
+          "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' preserves the existing loader. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. For 'auto' and 'rank_striped_read_ahead', incompatible configurations select native I/O before optimized reader or collective setup, and runtime-ineligible loads fall back to native before model mutation. 'model_streamer' streams the SafeTensors tensors that each node needs to GPU with Run:ai Model Streamer. It requires a model that implements plan_model_streamer_load(), load_format='AUTO', the built-in HF checkpoint loader, and runai-model-streamer>=0.18.0, which TensorRT-LLM does not install. It never falls back: an unsupported configuration raises an error.",
           "status": "prototype"
         },
         "checkpoint_loader": {
@@ -2773,7 +2820,7 @@
         },
         "disable_mm_encoder": {
           "default": false,
-          "description": "Skip instantiating and loading the multimodal (e.g. vision) encoder of a multimodal checkpoint and serve it text-only. Saves the encoder's GPU memory (enlarging the KV cache pool) for workloads that never send image/video/audio inputs; such requests are rejected. Only takes effect for model implementations that support it (currently Mistral3 and the Qwen3-VL / Qwen3.5-VL family); a no-op otherwise. Defaults to False.",
+          "description": "Run no multimodal (e.g. vision) encoder on this worker. Prefill requests with raw image, video or audio input are rejected; attached embeddings are accepted when the model supports them. Many multimodal models also skip building and loading the encoder, which saves its GPU memory for the KV cache pool. TLLM_MULTIMODAL_DISAGGREGATED=1 sets this on every worker except the encoder worker (mm_encoder_only). Defaults to False.",
           "status": "prototype",
           "title": "Disable Mm Encoder",
           "type": "boolean"
@@ -3913,7 +3960,22 @@
               "gemma4",
               "kimi_k2",
               "kimi_k25",
-              "k-exaone"
+              "k-exaone",
+              "beam_harmony_text",
+              "deepseek_v4",
+              "deepseek_v41",
+              "glm",
+              "glm45",
+              "glm47",
+              "glm_moe_dsa",
+              "inkling",
+              "kimi_k3",
+              "kimi_k31",
+              "minimax_m3",
+              "mistral_large_4",
+              "musespark",
+              "nemotron-v3",
+              "qwen4"
             ]
           },
           "title": "Reasoning Parser"
@@ -3978,6 +4040,33 @@
           "allOf": [
             {
               "if": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "active_kv_ttl_s"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "active_kv_inflight_weight"
+                    ]
+                  }
+                ]
+              },
+              "then": {
+                "properties": {
+                  "type": {
+                    "pattern": "^[cC][oO][nN][vV][eE][rR][sS][aA][tT][iI][oO][nN]$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              }
+            },
+            {
+              "if": {
                 "properties": {
                   "max_queue_wait_s": {
                     "type": "number"
@@ -4033,6 +4122,19 @@
             }
           ],
           "properties": {
+            "active_kv_inflight_weight": {
+              "default": 0.5,
+              "description": "Weight of normalized in-flight requests in the active KV score.",
+              "minimum": 0,
+              "type": "number"
+            },
+            "active_kv_ttl_s": {
+              "default": 0,
+              "description": "Conversation KV residency lifetime in seconds. Zero disables tracking.",
+              "minimum": 0,
+              "type": "number"
+            },
+            "args": false,
             "max_queue_wait_s": {
               "description": "Pooled generation dispatch: seconds after which a waiting request goes first (needs max_requests_per_server).",
               "exclusiveMinimum": 0,
@@ -4289,6 +4391,22 @@
           "default": null,
           "description": "Speculative decoding config.",
           "title": "Speculative Config"
+        },
+        "store_host_donor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StoreHostDonorConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Host memory this server lends to a Mooncake store pool, registered by the worker itself; needs no KV connector.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          }
         },
         "stream_interval": {
           "default": 1,
@@ -6251,6 +6369,13 @@
           "title": "Enable Block Reuse",
           "type": "boolean"
         },
+        "enable_disagg_completion_reservation": {
+          "default": false,
+          "description": "Reserve logical GPU KV capacity for completion on a disaggregated server using KV cache manager v2, no host or disk tier, beam width 1, one pipeline stage, and full attention on every layer. Explicit V1 or offload configurations are rejected; other unmet conditions are logged and disable reservation. Context-only requests reserve their remaining prompt; every decoding request also reserves output growth, including local full requests. Bounds are capped at idle pool capacity. A deferred request holds back later admissions while admitted work continues. No pages are allocated early. A connector can enable this policy through requires_completion_reservation.",
+          "status": "prototype",
+          "title": "Enable Disagg Completion Reservation",
+          "type": "boolean"
+        },
         "enable_kv_pool_rebalance": {
           "default": false,
           "description": "Opt in to the KVCacheManagerV2 auto-tuner (``adjust()``) for rebalancing pool-group ratios between iterations. When True the PyExecutor calls ``adjust()`` opportunistically; the auto-tuner itself remains gated by the ``kv_pool_rebalance_config`` thresholds (2000 samples / 120s by default). When False (default) the rebalance hook is skipped entirely and pool ratios remain at their warmup-derived values. Beta: enable at your own risk. Only used when using KV cache manager v2 (experimental). This option is incompatible with dtype='fp8_ds_mla' and with CSA2 sparse attention.",
@@ -6643,6 +6768,12 @@
           "default": null,
           "description": "The class name of the worker within the module.",
           "title": "Connector Worker Class"
+        },
+        "context_only": {
+          "default": false,
+          "description": "Declares a server that only runs context phases, i.e. a disaggregated context server. A connector that transfers KV is then allowed with DSpark speculative decoding: drafts are verified, and rejected, only on the generation server, so the page lists this connector tracks never shrink. Admission rejects, with a per-request error, any request that needs decode; context-only requests and beam-width-one requests with max_tokens=1 are accepted.",
+          "title": "Context Only",
+          "type": "boolean"
         },
         "control_grace_sec": {
           "default": 60.0,
@@ -7498,7 +7629,7 @@
         },
         "fuse_qkv_index_projection": {
           "default": false,
-          "description": "Fuse Q/K/V and index-Q/index-K into one quantized projection. Index-Q is sharded with the KV heads and index-K is replicated. MSA batches also use a horizontal norm/RoPE/cache-insertion producer for prefill, mixed, and CUDA-graph decode execution. The MiniMax-M3-specific path requires the MSA implementation, indexer_kv_dtype='fp8', and an FP8 or NVFP4 main KV cache. With enable_kv_cache_offload, layers with an NVFP4 main KV cache skip the producer and run the unfused norm, RoPE and cache writes.",
+          "description": "Fuse Q/K/V and index-Q/index-K into one quantized projection. Index-Q is sharded with the KV heads and index-K is replicated. MSA batches also use a horizontal norm/RoPE/cache-insertion producer for prefill, mixed, and CUDA-graph decode execution. The MiniMax-M3-specific path requires the MSA implementation, indexer_kv_dtype='fp8' or 'nvfp4', and an FP8 or NVFP4 main KV cache. With enable_kv_cache_offload, layers with an NVFP4 main KV cache skip the producer and run the unfused norm, RoPE and cache writes.",
           "status": "prototype",
           "title": "Fuse Qkv Index Projection",
           "type": "boolean"
@@ -7516,10 +7647,11 @@
         },
         "indexer_kv_dtype": {
           "default": "bf16",
-          "description": "Storage and score-compute dtype for normalized index Q/K. 'fp8' uses unscaled E4M3 values with FP32 score accumulation and is supported only by the MSA implementation.",
+          "description": "Storage and score-compute dtype for normalized index Q/K. 'fp8' uses unscaled E4M3 values with FP32 score accumulation and is supported only by the MSA implementation. 'nvfp4' stores index-K as packed NVFP4 pages (E2M1 with E4M3 16-element scales, no global scale; 72 bytes per token instead of 128) with E4M3 index-Q: decode scores the pages directly, prefill dequantizes them to E4M3 first. It is not exact against 'fp8' (it changes which blocks are selected). It is supported only by the MiniMax-M3.1-Flash Modeling V2 targets on the MSA implementation.",
           "enum": [
             "bf16",
-            "fp8"
+            "fp8",
+            "nvfp4"
           ],
           "status": "prototype",
           "title": "Indexer Kv Dtype",
@@ -7678,9 +7810,113 @@
       "title": "ModelExpressConfig",
       "type": "object"
     },
+    "MoeAdaptiveLoadBalancerConfig": {
+      "additionalProperties": false,
+      "description": "Configure decode-time adaptive EPLB.",
+      "properties": {
+        "balance": {
+          "anyOf": [
+            {
+              "enum": [
+                "on",
+                "off"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            }
+          ],
+          "default": "on",
+          "description": "`on` balances the decode steps. `off` runs every balanced MoE layer as without a load balancer, on the home slots that hold one copy of each expert: no replica, route table lookup or statistics, the backend's kernel of the expert count per rank.",
+          "status": "prototype",
+          "title": "Balance"
+        },
+        "calibration_cache_dir": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Directory of the calibrations `time_model: auto` measures, one file per run identity, which rank 0 reads and writes; beside each, `<file>.times.json` keeps every bucket's design times to audit or replay its fit. Defaults to `adaptive_eplb` under `TRTLLM_CACHE_DIR`, where the autotuner keeps its cache; without either, or when the directory is not writable, a calibration lives in memory for the run only. After writing one, rank 0 deletes the oldest beyond the 32 newest by write time, each with its `.times.json`; only files that parse as calibrations count or are deleted, so a shared directory keeps everything else.",
+          "status": "prototype",
+          "title": "Calibration Cache Dir"
+        },
+        "mode": {
+          "const": "adaptive",
+          "default": "adaptive",
+          "description": "EPLB mode. `adaptive` keeps one copy of every expert on its home slot and, while decoding, replicates hot experts into the remaining slots when the MoE backend's time model predicts that the replication repays its measured copy cost. Routing and statistics run inside CUDA graphs. Requires a MoE backend that supports adaptive EPLB (currently `MEGAMOE_CUTEDSL`).",
+          "status": "prototype",
+          "title": "Mode",
+          "type": "string"
+        },
+        "num_slots": {
+          "description": "Total number of expert slots across all EP ranks. Must be divisible by `ep_size` and at least the number of experts; the slots beyond one per expert hold replicas. A placement fills at most half of the replica slots (rounded up per rank); the other half stays empty so that every install has free slots to copy new replicas into.",
+          "exclusiveMinimum": 0,
+          "status": "prototype",
+          "title": "Num Slots",
+          "type": "integer"
+        },
+        "rows_per_expert": {
+          "default": 512,
+          "description": "Routed rows a statistics window collects per expert before the policy decides. A window lasts as many forwards as the previous window's rows per forward need to reach it, so the counting noise of the per-expert load it measures is about 1/sqrt(rows_per_expert) (4.4 % at the default) at any batch size or draft length. That is a lower bound: measured on GB300 (DeepSeek-V4-Pro decode, EP16/EP32), a window's per-expert load differed from the next window's by about 6-11 % for varied prompts, and by up to about 30 % for one templated prompt set at large batches. The default is derived from the counting-noise bound, not tuned per model or platform.",
+          "exclusiveMinimum": 0,
+          "status": "prototype",
+          "title": "Rows Per Expert",
+          "type": "integer"
+        },
+        "time_model": {
+          "anyOf": [
+            {
+              "enum": [
+                "auto",
+                "off"
+              ],
+              "type": "string"
+            },
+            {
+              "const": false,
+              "type": "boolean"
+            }
+          ],
+          "default": "auto",
+          "description": "Where the MoE backend's decode time model comes from. `auto`: the calibration of this run (GPU, EP group, slots and decode kernels) cached under `calibration_cache_dir`, else one measured during the CUDA graph warmup, before capture, and cached. `off`: none. Adaptive EPLB stays off with a warning when the time model is off or no measured bucket passes its hold-out check; a bucket that fails it has no trusted model, so no layout decision is made while the batch runs in that bucket.",
+          "status": "prototype",
+          "title": "Time Model"
+        }
+      },
+      "required": [
+        "num_slots"
+      ],
+      "title": "MoeAdaptiveLoadBalancerConfig",
+      "type": "object"
+    },
     "MoeConfig": {
       "additionalProperties": false,
       "description": "Configuration for MoE.",
+      "if": {
+        "properties": {
+          "load_balancer": {
+            "properties": {
+              "mode": {
+                "const": "adaptive"
+              }
+            },
+            "required": [
+              "mode"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "load_balancer"
+        ],
+        "type": "object"
+      },
       "not": {
         "properties": {
           "backend": {
@@ -7736,6 +7972,12 @@
               ]
             },
             {
+              "$ref": "#/$defs/MoeAdaptiveLoadBalancerConfig",
+              "required": [
+                "mode"
+              ]
+            },
+            {
               "type": [
                 "string",
                 "null"
@@ -7743,7 +7985,7 @@
             }
           ],
           "default": null,
-          "description": "Configuration for standard or per-layer dynamic EPLB.",
+          "description": "Configuration for standard, per-layer dynamic or adaptive EPLB.",
           "title": "Load Balancer"
         },
         "max_num_tokens": {
@@ -7785,6 +8027,16 @@
           "description": "Use low precision combine in MoE operations (only for NVFP4 quantization). When enabled, uses lower precision for combining expert outputs to improve performance.",
           "title": "Use Low Precision Moe Combine",
           "type": "boolean"
+        }
+      },
+      "then": {
+        "properties": {
+          "backend": {
+            "enum": [
+              "AUTO",
+              "MEGAMOE_CUTEDSL"
+            ]
+          }
         }
       },
       "title": "MoeConfig",
@@ -8087,8 +8339,80 @@
     },
     "MooncakeStoreConfig": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "exclusive_pool": {
+                "const": true
+              }
+            },
+            "required": [
+              "exclusive_pool"
+            ]
+          },
+          "then": {
+            "properties": {
+              "host_tier_chain": {
+                "const": true
+              }
+            },
+            "required": [
+              "host_tier_chain"
+            ]
+          }
+        }
+      ],
       "description": "How this server joins a Mooncake store pool.\n\nThe settings every participant shares come from the master named by\n`pool`; what is left here is per-server. Setting this makes\n`trtllm-serve` render the Mooncake client config and export\n`MOONCAKE_CONFIG_PATH`; an inherited `MOONCAKE_CONFIG_PATH` wins.",
       "properties": {
+        "async_load": {
+          "default": false,
+          "description": "Load a prefix the pool serves on background threads while the request waits outside the batch, instead of inside the executor iteration, so other requests keep computing during the transfer. A page that is gone by load time restarts only that request on a single rank or an attention-DP owner, and fails the server under tensor parallelism. Validated with disable_overlap_scheduler. Ignored unless role reads the pool ('both' or 'consumer').",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Async Load",
+          "type": "boolean"
+        },
+        "async_load_workers": {
+          "default": 1,
+          "description": "Background load threads per rank when async_load is set. Each has its own CUDA stream and, under stage_through_host, an equal share of staging_buffer_bytes.",
+          "exclusiveMinimum": 0,
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Async Load Workers",
+          "type": "integer"
+        },
+        "exclusive_pool": {
+          "default": false,
+          "description": "With host_tier_chain, keep each block in one tier: a pool hit loaded into GPU pages has its pool copy removed 12 s after the load, retried until 16.5 s. A server that finds a block relies on the read lease its lookup takes (the master's --default_kv_lease_ttl, 10 s by default) to keep the block until it loads, and a removal the lease still refuses keeps the copy, so the lease must outlast that lookup-to-load gap and stay below 16.5 s.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Exclusive Pool",
+          "type": "boolean"
+        },
+        "group_blocks": {
+          "default": false,
+          "description": "Put every page of a block (all layer groups and tensor-parallel shards) into one Mooncake eviction group, so the master evicts a block whole rather than leaving pages that hold space but can never hit. Mostly matters under tensor parallelism. Ignored unless the role writes; needs Mooncake 0.3.13 or newer.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Group Blocks",
+          "type": "boolean"
+        },
+        "host_tier_chain": {
+          "default": false,
+          "description": "Put the pool behind this server's host cache tier: nothing is written to the pool on compute, and a page the host tier drops is put to the pool instead. Covers prompt blocks only. Needs a host tier with no tier below it, a role that writes to the pool, and no cold-page codec. Multimodal requests are not put.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Host Tier Chain",
+          "type": "boolean"
+        },
         "local_hostname": {
           "anyOf": [
             {
@@ -8104,6 +8428,19 @@
             "exclude": true
           },
           "title": "Local Hostname"
+        },
+        "local_reuse_backoff": {
+          "default": "off",
+          "description": "How a local prefix match is handled under one-model speculative decoding, whose draft reads prompt tokens past each position and so backs every local reuse match off by that lookahead. 'off' drops the backoff: local hits are used whole, and the draft KV at the tail of a reused block may belong to a different next token, which can lower draft acceptance. Strict acceptance preserves greedy output, but relaxed acceptance and seeded sampling can produce different text. 'align' keeps the backoff and aligns the match down to a block boundary, so the pool serves the trimmed block (a transfer) along with the rest of the prefix. Has no effect without one-model speculative decoding or for a role that does not read the pool.",
+          "enum": [
+            "off",
+            "align"
+          ],
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Local Reuse Backoff",
+          "type": "string"
         },
         "master_timeout": {
           "default": 60.0,
@@ -8181,14 +8518,64 @@
           "description": "Host memory each of this server's ranks contributes to the pool, as a binary size ('16GiB') or a byte count; ambiguous units such as 'GB' are refused. A node's demand is ranks_on_node x segment_size, checked against available memory at startup. Zero lends nothing, leaving the server to use only capacity its peers hold.",
           "title": "Segment Size"
         },
+        "soft_pin_ttl_ms": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Soft-pin every page this server writes for this many milliseconds, so the master evicts the pool by age instead of refilling an eviction shortfall in shard order, which punches holes into prefixes still in use. Must not exceed the master's --max_kv_soft_pin_ttl (24 h by default), or every put is refused, and the master must allow evicting soft-pinned objects (Mooncake's default). Ignored unless the role writes; needs Mooncake 0.3.13 or newer.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Soft Pin Ttl Ms"
+        },
         "stage_through_host": {
           "default": false,
-          "description": "Copy pages through a pinned host buffer instead of registering the KV pools with Mooncake. For a host whose HCA cannot pin GPU pages; costs a copy each way. Ignored when role is 'capacity'.",
+          "description": "Copy pages through a pinned host buffer instead of registering the KV pools with Mooncake. For a host whose HCA cannot pin GPU pages; costs a copy each way. Ignored when role is 'capacity'. Pinned memory per direction is staging_buffer_bytes.",
           "telemetry": {
             "exclude": true
           },
           "title": "Stage Through Host",
           "type": "boolean"
+        },
+        "staging_buffer_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": "1GiB",
+          "description": "Pinned host memory per transfer direction when stage_through_host is set, as a binary size ('512MiB') or a byte count; ambiguous units such as 'GB' are refused. It bounds how many pages one store call stages, not how large a page may be. With async_load the load direction's share is split evenly across async_load_workers. Counted per rank in the node memory check. Ignored without stage_through_host.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Staging Buffer Bytes"
+        },
+        "stats_interval": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Seconds between per-rank info-level log lines counting prefix lookups stopped by a hole the pool evicted from a prefix it otherwise still holds, and timing each phase of a prefix load. Only a role that reads the pool counts anything. None disables the counters at no cost.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Stats Interval"
         },
         "transfer_batch_size": {
           "default": 64,
@@ -10393,6 +10780,19 @@
           "default": "GUARANTEED_NO_EVICT",
           "description": "The capacity scheduler policy to use"
         },
+        "context_chunk_cap": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContextChunkCapConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Cap the prompt tokens each context request computes per step while enough context requests wait. KV cache manager V2 scheduler with chunked prefill only; ignored otherwise. Disabled when unset.",
+          "status": "prototype"
+        },
         "context_chunking_policy": {
           "anyOf": [
             {
@@ -10605,6 +11005,413 @@
         }
       },
       "title": "SparseKvCacheOffloadConfig",
+      "type": "object"
+    },
+    "StoreHostDonorConfig": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "late_size_per_node": {
+                "const": "auto"
+              }
+            },
+            "required": [
+              "late_size_per_node"
+            ]
+          },
+          "then": {
+            "properties": {
+              "late_auto": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "late_auto"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "late_auto": {
+                "type": "object"
+              }
+            },
+            "required": [
+              "late_auto"
+            ]
+          },
+          "then": {
+            "properties": {
+              "late_size_per_node": {
+                "const": "auto"
+              }
+            },
+            "required": [
+              "late_size_per_node"
+            ]
+          }
+        }
+      ],
+      "description": "Plain host memory this server lends to a Mooncake store pool.\n\nThe worker itself registers the memory with the pool's master, so no KV\nconnector and no helper process is needed; a server that also runs the\n'mooncake-store' connector keeps its connector client separate. Each\nper-node size is split evenly over the node's CPU NUMA nodes and one of\nthis server's ranks per NUMA node registers that share with its memory\nbound there (in a container this needs --cap-add SYS_NICE). Every server\non a node lends the sizes, and in a disaggregated config a top-level\nstore_host_donor is copied into every server section.\nTLLM_DISABLE_STORE_HOST_DONOR=1 turns it off.",
+      "properties": {
+        "device_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "RDMA devices, comma separated. Defaults to every active InfiniBand device at the host's highest link rate. Mooncake's own discovery ('auto-discovery', MC_MS_AUTO_DISC) and MC_FORCE_TCP are refused: they can register over tcp.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Device Name"
+        },
+        "late_auto": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StoreHostDonorLateAutoConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Budget the late size is computed from when late_size_per_node is 'auto'.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          }
+        },
+        "late_delay_seconds": {
+          "default": 0.0,
+          "description": "0 registers the late size after warmup, before the executor starts serving. A positive value registers it that many seconds after the executor started, on a background thread.",
+          "minimum": 0,
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Late Delay Seconds",
+          "type": "number"
+        },
+        "late_mode": {
+          "default": "auto",
+          "description": "How the late size is registered: mounted on the startup client ('same_client'), through a second client ('new_client'), or the former when the Mooncake bindings support it ('auto').",
+          "enum": [
+            "auto",
+            "same_client",
+            "new_client"
+          ],
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Late Mode",
+          "type": "string"
+        },
+        "late_size_per_node": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "Host bytes per node, for this server's ranks on it, registered after this server's ranks finished warmup and CUDA graph capture; other servers on the node may still be starting. 'auto' sizes it per GPU from the late_auto budget.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Late Size Per Node"
+        },
+        "local_buffer_size": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": "1GiB",
+          "description": "Transfer buffer of each donor client, on top of the lent sizes.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Local Buffer Size"
+        },
+        "local_hostname": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Address the segments are registered under. Defaults to the interface that routes to the master.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Local Hostname"
+        },
+        "master": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The pool: a master's 'host:port', or the 'file://<manifest>' a master published (as mooncake_store.pool). Defaults to $MOONCAKE_MASTER, then to $MOONCAKE_CONFIG_PATH.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Master"
+        },
+        "master_timeout": {
+          "default": 60.0,
+          "description": "Seconds to wait for a 'file://' pool manifest to appear. Expiring fails the server at startup.",
+          "exclusiveMinimum": 0,
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Master Timeout",
+          "type": "number"
+        },
+        "numa_nodes": {
+          "anyOf": [
+            {
+              "items": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "minItems": 1,
+              "type": "array",
+              "uniqueItems": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "CPU NUMA nodes to split each node's sizes over. Defaults to every NUMA node with CPUs that this process may allocate on.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Numa Nodes"
+        },
+        "protocol": {
+          "const": "rdma",
+          "default": "rdma",
+          "description": "Transport the pool reaches this memory over. Only rdma: a tcp segment is committed only when the pool writes it, so the room checks before registration could not hold.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Protocol",
+          "type": "string"
+        },
+        "startup_size_per_node": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": 0,
+          "description": "Host bytes per node, for this server's ranks on it, registered while the model loads, as a binary size ('512GiB') or a byte count. Each server on a node lends this much.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Startup Size Per Node"
+        }
+      },
+      "title": "StoreHostDonorConfig",
+      "type": "object"
+    },
+    "StoreHostDonorLateAutoConfig": {
+      "additionalProperties": false,
+      "description": "Size the late donation per GPU from a host-memory budget.\n\nAfter warmup each GPU (rank) lends\n``max(0, host_budget_per_gpu - store_per_gpu - peak - margin_per_gpu\n- startup)``, where ``peak`` is ``head_process_peak_per_gpu`` on the head\nnode (the node that runs the pool master and the frontend) and\n``process_peak_per_gpu`` elsewhere, and ``startup`` is\n``startup_size_per_node`` over this server's ranks on the node. The\nresult is cut to the job's memory bound and rounded down to\n``granularity`` per NUMA node. AUTO needs a bound: a cgroup v2\nmemory.max above the process, or ``job_memory_limit``.",
+      "properties": {
+        "granularity": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": "1GiB",
+          "description": "Each NUMA node's late share is rounded down to a multiple of this.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Granularity"
+        },
+        "head_hosts": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "\\S",
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Host names that count as head nodes. Default: the node the pool master runs on. A node whose role cannot be determined counts as a head node.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Head Hosts"
+        },
+        "head_process_peak_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Peak process memory per GPU on the head node, frontend included, measured over a full run.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Head Process Peak Per Gpu"
+        },
+        "host_budget_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Host memory one GPU may account for (store plus process), e.g. a quarter of the node's memory on a 4-GPU node.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Host Budget Per Gpu"
+        },
+        "job_memory_limit": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Memory limit of this job on the node, checked against the host memory in use on the node, in addition to any cgroup v2 memory.max above this process. Device memory on GPU NUMA nodes is not counted; host pages placed there are. Required for 'auto' when no cgroup limit applies.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Job Memory Limit"
+        },
+        "margin_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": "2560MiB",
+          "description": "Memory per GPU kept out of the donation.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Margin Per Gpu"
+        },
+        "process_peak_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Peak process memory per GPU on a node without the frontend, measured over a full run.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Process Peak Per Gpu"
+        },
+        "store_per_gpu": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Host store this GPU already holds outside the donor (the KV connector's global segment). Checked against global_segment_size in $MOONCAKE_CONFIG_PATH when that file is readable.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Store Per Gpu"
+        }
+      },
+      "required": [
+        "host_budget_per_gpu",
+        "store_per_gpu",
+        "process_peak_per_gpu",
+        "head_process_peak_per_gpu"
+      ],
+      "title": "StoreHostDonorLateAutoConfig",
       "type": "object"
     },
     "TelemetryConfig": {
@@ -11117,7 +11924,7 @@
       "type": "object"
     }
   },
-  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc7/_static/schemas/trtllm-serve-disagg-config.schema.json",
+  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc8/_static/schemas/trtllm-serve-disagg-config.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -11499,7 +12306,7 @@
     },
     "batch_wait_timeout_iters": {
       "default": 0,
-      "description": "Maximum number of iterations the scheduler will wait to accumulate new coming requests for improved GPU utilization efficiency. If greater than 0, the scheduler will delay batch processing to gather more requests up to the specified iteration limit. If 0, disables timeout-iters-based batching delays.",
+      "description": "Maximum number of iterations the scheduler will wait to accumulate new coming requests for improved GPU utilization efficiency. If greater than 0, the scheduler will delay batch processing to gather more requests up to the specified iteration limit. If 0, disables timeout-iters-based batching delays. Context is held only while generation requests are scheduled and the scheduled tokens stay below batch_wait_max_tokens_ratio * max_num_tokens, so a hold needs batch_wait_max_tokens_ratio > 0. Each request is held for at most this many iterations in total and is never held again once released, so continuation chunks of a chunked prompt are not held.",
       "minimum": 0,
       "status": "prototype",
       "title": "Batch Wait Timeout Iters",
@@ -11558,7 +12365,7 @@
     "checkpoint_io_policy": {
       "$ref": "#/$defs/CheckpointIOPolicy",
       "default": "auto",
-      "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' preserves the existing loader. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. Incompatible configurations select native I/O before optimized reader or collective setup. Runtime-ineligible loads fall back to native before model mutation.",
+      "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' preserves the existing loader. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. For 'auto' and 'rank_striped_read_ahead', incompatible configurations select native I/O before optimized reader or collective setup, and runtime-ineligible loads fall back to native before model mutation. 'model_streamer' streams the SafeTensors tensors that each node needs to GPU with Run:ai Model Streamer. It requires a model that implements plan_model_streamer_load(), load_format='AUTO', the built-in HF checkpoint loader, and runai-model-streamer>=0.18.0, which TensorRT-LLM does not install. It never falls back: an unsupported configuration raises an error.",
       "status": "prototype"
     },
     "checkpoint_loader": {
@@ -11678,7 +12485,7 @@
     },
     "disable_mm_encoder": {
       "default": false,
-      "description": "Skip instantiating and loading the multimodal (e.g. vision) encoder of a multimodal checkpoint and serve it text-only. Saves the encoder's GPU memory (enlarging the KV cache pool) for workloads that never send image/video/audio inputs; such requests are rejected. Only takes effect for model implementations that support it (currently Mistral3 and the Qwen3-VL / Qwen3.5-VL family); a no-op otherwise. Defaults to False.",
+      "description": "Run no multimodal (e.g. vision) encoder on this worker. Prefill requests with raw image, video or audio input are rejected; attached embeddings are accepted when the model supports them. Many multimodal models also skip building and loading the encoder, which saves its GPU memory for the KV cache pool. TLLM_MULTIMODAL_DISAGGREGATED=1 sets this on every worker except the encoder worker (mm_encoder_only). Defaults to False.",
       "status": "prototype",
       "title": "Disable Mm Encoder",
       "type": "boolean"
@@ -12902,7 +13709,22 @@
           "gemma4",
           "kimi_k2",
           "kimi_k25",
-          "k-exaone"
+          "k-exaone",
+          "beam_harmony_text",
+          "deepseek_v4",
+          "deepseek_v41",
+          "glm",
+          "glm45",
+          "glm47",
+          "glm_moe_dsa",
+          "inkling",
+          "kimi_k3",
+          "kimi_k31",
+          "minimax_m3",
+          "mistral_large_4",
+          "musespark",
+          "nemotron-v3",
+          "qwen4"
         ]
       },
       "title": "Reasoning Parser"
@@ -13207,6 +14029,22 @@
       "description": "Speculative decoding config.",
       "title": "Speculative Config"
     },
+    "store_host_donor": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StoreHostDonorConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Host memory this server lends to a Mooncake store pool, registered by the worker itself; needs no KV connector.",
+      "status": "prototype",
+      "telemetry": {
+        "exclude": true
+      }
+    },
     "stream_interval": {
       "default": 1,
       "description": "The iteration interval to create responses under the streaming mode. Set this to a larger value when the batch size is large, which helps reduce the streaming overhead.",
@@ -13369,6 +14207,6 @@
     }
   },
   "required": [],
-  "title": "TensorRT-LLM 1.4.0rc7 trtllm-serve disaggregated --config",
+  "title": "TensorRT-LLM 1.4.0rc8 trtllm-serve disaggregated --config",
   "type": "object"
 }

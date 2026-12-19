@@ -209,6 +209,14 @@ class KVCacheStatsDelta:
     alloc_new_blocks: int = 0
     reused_blocks: int = 0
     missed_blocks: int = 0
+    def add(self, other: KVCacheStatsDelta) -> None: ...
+    def subtract(self, other: KVCacheStatsDelta) -> None: ...
+    def copy(self) -> KVCacheStatsDelta: ...
+    def clear(self) -> None: ...
+    @property
+    def empty(self) -> bool: ...
+
+_KV_CACHE_ITERATION_STATS_DELTA_FIELDS: tuple[str, ...]
 
 @dataclass(slots=True)
 class KVCacheIterationStatsDelta:
@@ -227,6 +235,14 @@ class KVCacheIterationStatsDelta:
     iter_intra_device_copy_bytes: int = 0
     iter_host_dropped_blocks: int = 0
     iter_host_dropped_bytes: int = 0
+    def add(self, other: KVCacheIterationStatsDelta) -> None: ...
+    def subtract(self, other: KVCacheIterationStatsDelta) -> None: ...
+    def copy(self) -> KVCacheIterationStatsDelta: ...
+    def clear(self) -> None: ...
+    @property
+    def empty(self) -> bool: ...
+    @property
+    def iter_cache_hit_rate(self) -> float: ...
 
 @dataclass(slots=True)
 class ReusedBlocksByLevel:
@@ -247,6 +263,12 @@ class SsmSnapshotIterationStatsDelta:
     iter_unreused_tokens: int = 0
     iter_aligned_snapshot_hits: int = 0
     iter_unaligned_snapshot_hits: int = 0
+    def add(self, other: SsmSnapshotIterationStatsDelta) -> None: ...
+    def subtract(self, other: SsmSnapshotIterationStatsDelta) -> None: ...
+    def copy(self) -> SsmSnapshotIterationStatsDelta: ...
+    def clear(self) -> None: ...
+    @property
+    def empty(self) -> bool: ...
     @property
     def iter_snapshot_hit_rate(self) -> float: ...
 
@@ -747,6 +769,13 @@ class StreamingEventSink:
 class KVCacheEventManager:
     @staticmethod
     def _hash_cache_salt(salt: str) -> int: ...
+    @staticmethod
+    def _hash_block_key(
+        tokens: Sequence[int],
+        parent_hash: int = 0,
+        lora_task_id: int | None = None,
+        cache_salt_id: int | None = None,
+    ) -> int: ...
     def __init__(
         self,
         max_kv_event_entries: int,
@@ -880,6 +909,11 @@ class _KVCache:
     def commit_pending_stats(self) -> KVCacheStatsDelta: ...
     def discard_pending_stats(self) -> None: ...
     def record_connector_reuse(self, token_begin: int, token_end: int) -> None: ...
+    def drop_cached_token_attribution(self) -> None: ...
+    def drop_partial_block_cached_token_attribution(self) -> None: ...
+    def _get_num_reusable_tokens_before_hybrid_pruning(self) -> int: ...
+    def _get_num_reusable_tokens_before_pruning(self) -> int: ...
+    def _get_num_reusable_tokens_before_alignment(self) -> int: ...
     def close(self) -> None: ...
     @property
     def beam_width(self) -> BeamIndex: ...
@@ -896,6 +930,9 @@ class _KVCache:
     def get_base_page_indices(
         self, layer_group_id: LayerGroupId, beam_id: BeamIndex = DEFAULT_BEAM_INDEX
     ) -> IndexSeq: ...
+    def get_page_priorities(
+        self, layer_group_id: LayerGroupId, beam_index: BeamIndex = DEFAULT_BEAM_INDEX
+    ) -> list[Priority]: ...
     def get_ssm_block_base_index(self, layer_group_id: int, beam_id: int = 0) -> int: ...
     def get_aggregated_page_indices(
         self,
@@ -962,6 +999,8 @@ class _KVCache:
     def pending_ssm_snapshot_slot(self) -> int | None: ...
     def release_ssm_snapshot_slot(self) -> None: ...
     @property
+    def num_committed_blocks(self) -> int: ...
+    @property
     def num_committed_tokens(self) -> int: ...
     @property
     def cached_tokens_by_level(self) -> list[int]: ...
@@ -970,6 +1009,7 @@ class _KVCache:
     def reuse_status(self) -> Sequence[ReuseGroupStatus]: ...
     @property
     def committed_tokens(self) -> list[TokenIdExt]: ...
+    def _get_committed_prefix_key(self, num_tokens: int, /) -> bytes | None: ...
     @property
     def reuse_scope(self) -> ReuseScope: ...
     @property
@@ -1381,6 +1421,7 @@ class Batch:
         pair matters.
         """
 
+    def peek_copied_slices(self) -> int: ...
     def reset_hit_miss_counter(self) -> None:
         """Zero the cumulative pair, enqueued on the Batch's stream."""
 
@@ -1840,6 +1881,8 @@ class Batch:
         """``int32[max_batch]`` per-row capacity, in tokens. See :meth:`history_lengths`."""
 
 class KVCacheManager:
+    @property
+    def enable_swa_scratch_reuse(self) -> bool: ...
     def __init__(
         self,
         config: KVCacheManagerConfig,
@@ -1849,11 +1892,23 @@ class KVCacheManager:
     def __del__(self) -> None: ...
     def shutdown(self) -> None: ...
     def clear_reusable_blocks(self) -> None:
-        """Clear prefixes after draining users; private noncommitting padding may remain.
+        """Invalidate every reusable block; open KV caches keep their active pages and stop committing.
 
-        Raises RuntimeError if any other cache is open. Does not free pool backing.
+        Does not free pool backing.
         """
         ...
+    def resize_many(
+        self,
+        caches: Sequence[_KVCache],
+        capacities: Sequence[int | None],
+        history_lengths: Sequence[int | None],
+    ) -> list[bool]: ...
+    def get_ssm_block_base_indices(
+        self,
+        caches: Sequence[_KVCache],
+        layer_group_id: int,
+        out: Any,
+    ) -> None: ...
     def release_gpu_memory(self, discard: bool = False) -> None:
         """Release native backing after owner-thread and GPU work is quiescent.
 
@@ -2023,6 +2078,9 @@ class KVCacheManager:
     def resize(self, cache_level: CacheLevel, quota: int, best_efforts: bool = False) -> bool: ...
     def get_quota(self, cache_level: CacheLevel) -> int: ...
     def get_storage_statistics(self, cache_level: CacheLevel = ...) -> list[StorageStatistics]: ...
+    def set_gil_fast_path(self, enabled: bool) -> None: ...
+    @property
+    def gil_fast_path(self) -> bool: ...
     def get_life_cycle_pool_group_indices(
         self, cache_level: CacheLevel = ...
     ) -> list[PoolGroupIndex]: ...
@@ -2117,51 +2175,20 @@ class KVCacheManager:
     def get_aggregated_pages(self, buffers: Iterable[BufferId]) -> Iterator[AggregatedPageDesc]: ...
     @property
     def pool_group_descs(self) -> Sequence[PoolGroupDesc]: ...
-    def set_host_drop_hook(
-        self, callback: Callable[[list[tuple[bytes, int, int, int, int]]], None] | None
-    ) -> None:
-        """Hand the committed pages the last host-memory level drops to `callback`; None removes it.
-
-        `callback` gets one list per drop, of `(key, life_cycle, num_tokens, address, bytes)`
-        tuples: the radix block key, the page's life cycle, the tokens it holds, and the host
-        address and size in bytes of its cold-page form. `address` is valid only during the call.
-
-        The hook runs synchronously on the evicting thread, inside eviction and under the
-        manager's exclusive lock, and delays the eviction for as long as it runs. It must not
-        call the manager: `set_host_drop_hook()` and `host_drop_ring()` raise if called from it,
-        and other methods are not guarded. An exception it raises is logged and
-        counted in `host_drop_stats()["errors"]`, and eviction goes on. `shutdown()` removes the
-        hook; until then the manager holds a reference to `callback`, so a hook that refers back
-        to its owner keeps both alive. Ignored once `host_drop_ring()` is set up.
-        """
-        ...
-    def host_drop_ring(
-        self,
-        ring_bytes: int,
-        prefer_kernel: bool = True,
-        lossless: bool = False,
-        lossless_max_wait_s: float = 2.0,
-        lossless_chunk: int = 64,
-    ) -> tuple[int, int, int, bool]:
+    def host_drop_ring(self, ring_bytes: int) -> tuple[int, int, int, bool]:
         """Set up the pinned ring the last host-memory level copies its drops into.
 
         Returns `(address, slot_bytes, num_slots, kernel_copy)`. The ring holds as many slots as
         fit in `ring_bytes`, but never fewer than 16: `host_drop_ring(0)`, or any size under 16
-        slots, still allocates 16, so the ring can exceed `ring_bytes`. From then on the hook is
-        no longer called: each dropped committed page is copied into a free slot on a dedicated
-        stream, and the consumer gets it from `drain_host_drops()`. A page that finds no free
-        slot is dropped without a hand-off and counted in `ring_full`.
+        slots, still allocates 16, so the ring can exceed `ring_bytes`. From then on each dropped
+        committed page is copied into a free slot on a dedicated stream, and the consumer gets it
+        from `drain_host_drops()`. A page that finds no free slot is dropped without a hand-off
+        and counted in `ring_full`.
 
-        With `lossless`, capacity eviction waits for released slots instead, `lossless_chunk` at
-        a time. All waits share a budget: within any interval of twice `lossless_max_wait_s`
-        (finite, in (0, 60]), they total at most `lossless_max_wait_s`; while it is spent, pages
-        are dropped without waiting. The wait holds the manager's exclusive lock and releases the
-        GIL. Forced eviction (resize, defragmentation) and pages destroyed outside eviction never
-        wait, and can still count in `ring_full` with budget left.
-
-        `prefer_kernel=False` forces the host-callback copy; `kernel_copy` says which one runs.
-        A repeated call must pass the same arguments and returns the same ring. Must not be
-        called from inside a manager callback.
+        Copies use the batched page-copy kernel where the device offers it, and a host-callback
+        copy otherwise; `kernel_copy` says which one runs. A repeated call must pass the same
+        `ring_bytes` and returns the same ring. Must not be called from inside a manager
+        callback.
 
         At `shutdown()` the ring closes: `drain_host_drops()` returns nothing more, records not
         yet drained move from `handed` to `ring_full`, and shutdown waits up to 5 s for every
@@ -2177,13 +2204,6 @@ class KVCacheManager:
         `max_records` is a soft cap: a batch is never split, so one call may return more. Runs on
         any thread, without the manager's lock, and never waits for it. Empty once the ring is
         closed or the manager is poisoned.
-
-        Between this call and `release_host_drop_slots()` the consumer must not take the
-        manager's lock or call a manager method that does, since an evicting thread may hold it
-        while waiting for slots. That includes finalizers: dropping the last reference to an
-        open `KVCacheManager`-owned object such as an unclosed `_KVCache` or a
-        `PlannedDropHandle` takes the lock, and a garbage-collection pass on the consumer thread
-        can run one. Closed caches do not take it.
         """
         ...
     def release_host_drop_slots(self, slots: Sequence[int]) -> None:
@@ -2197,8 +2217,7 @@ class KVCacheManager:
     def host_drop_stats(self) -> dict[str, int]:
         """Cumulative hand-off counters, in pages. Lock-free.
 
-        Keys: `handed`, `ring_full`, `errors`, and for a lossless ring `waits`, `wait_ns` and
-        `timeouts`.
+        Keys: `handed`, `ring_full` and `errors`.
         """
         ...
     def cold_page_bytes(self, layer_group_id: int) -> int:

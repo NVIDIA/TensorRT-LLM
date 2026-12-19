@@ -559,6 +559,18 @@ public:
     void registerKvCache(KvCache* kvc);
     void unregisterKvCache(KvCache* kvc);
 
+    //! Batched KvCache::resize(): one API lock and one Python GIL hand-off per iteration instead
+    //! of one per active request (the executor's update_resources / scheduler loops call resize()
+    //! once per generation request per step). Per-cache semantics are exactly KvCache::resize();
+    //! entry i of the result is that cache's return value. Sizes must match.
+    std::vector<bool> resizeMany(std::vector<std::shared_ptr<KvCache>> const& caches,
+        std::vector<std::optional<int>> const& capacities, std::vector<std::optional<int>> const& historyLengths);
+
+    //! Batched KvCache::getSsmBlockBaseIndex() for ACTIVE caches; writes caches.size() values to out.
+    //! Lock-free like the scalar version (an ACTIVE cache holds its SSM page locked).
+    void getSsmBlockBaseIndices(
+        std::vector<std::shared_ptr<KvCache>> const& caches, LayerGroupId lgId, BeamIndex beamIdx, int* out) const;
+
     // Moving-average updates from closed KvCaches.
     void updateAvgReusedLength(double v)
     {
@@ -616,6 +628,25 @@ public:
     [[nodiscard]] ReentrantSharedMutex::Guard lockShared() const
     {
         return mApiMutex.lockShared();
+    }
+
+    //! Exclusive lock if it is free now, without waiting (see ReentrantSharedMutex::TryExclusiveGuard).
+    //! For bindings that keep the GIL across a short call when nothing contends for the lock.
+    [[nodiscard]] ReentrantSharedMutex::TryExclusiveGuard tryLockExclusive() const
+    {
+        return mApiMutex.tryLockExclusive();
+    }
+
+    //! Whether bindings may run short calls with the GIL held when the API lock is free (off by
+    //! default; a model opts its managers in).
+    [[nodiscard]] bool gilFastPath() const
+    {
+        return mGilFastPath.load(std::memory_order_relaxed);
+    }
+
+    void setGilFastPath(bool enabled)
+    {
+        mGilFastPath.store(enabled, std::memory_order_relaxed);
     }
 
     // White-box introspection (incl. test-only auto-tuner state mutation) reaches
@@ -728,6 +759,7 @@ private:
 
     //! Guards all mutable state reachable from this manager. See the scope note above.
     mutable ReentrantSharedMutex mApiMutex;
+    std::atomic<bool> mGilFastPath{false};
 
     //! One layer's run within its life cycle's sparse buffer list, as the sparse entry
     //! points name it: they take a layer's buffers and address them as a range.

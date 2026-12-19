@@ -93,7 +93,7 @@ def _land_failed_receipt(execution, item: QueueItem, task: Task, decision: str) 
 
 def _target_rel(execution) -> str:
     """The run's target directory, repo-relative; empty before preflight names it."""
-    return str(getattr(getattr(execution.workflow, "_preflight", None), "target_rel", "") or "")
+    return str(getattr(getattr(execution.workflow, "preflight", None), "target_rel", "") or "")
 
 
 def _landing(execution, item: QueueItem, task: Task | None) -> tuple[str, tuple[str, ...] | None]:
@@ -157,6 +157,7 @@ def _kernel_writer_prompt(
             task_id=task.id if task else "",
             task_kind=task.kind if task else "kernel",
             tags=tuple(task.tags) if task else (),
+            touches=tuple(task.touches) if task else None,
             tier=row.get("tier"),
             landing=landing,
             paths=paths,

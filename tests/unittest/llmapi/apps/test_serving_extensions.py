@@ -15,10 +15,11 @@
 """Contract tests for the per-model serving-extension registry."""
 
 import sys
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 
+from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
 from tensorrt_llm.serve import serving_extensions
 from tensorrt_llm.serve.serving_extensions import (
     ServingExtension,
@@ -228,7 +229,6 @@ class TestStructuredOutputDispatch:
                 enable_store=False,
                 use_harmony=False,
                 reasoning_parser=reasoning_parser,
-                thinking_budget_processor=False,
             )
         )
         guided = sp.guided_decoding
@@ -271,6 +271,7 @@ class TestBuiltinExtensions:
 
         from tensorrt_llm.serve.extensions.kimi_k3 import KimiK3ServingExtension
 
+        assert isinstance(hook, MethodType)
         assert isinstance(hook.__self__, KimiK3ServingExtension)
         assert isinstance(serving_extensions._BY_MODEL_TYPE["kimi_k3"], KimiK3ServingExtension)
 
@@ -298,6 +299,7 @@ class TestBuiltinExtensions:
 
         from tensorrt_llm.serve.extensions.gpt_oss import GptOssServingExtension
 
+        assert isinstance(hook, MethodType)
         assert isinstance(hook.__self__, GptOssServingExtension)
         # gpt-oss is also registered by model_type, which owns its Harmony
         # prompt rendering and output mode.
@@ -363,6 +365,7 @@ class TestBuiltinExtensions:
 
         from tensorrt_llm.serve.extensions.mistral_large_4 import MistralLarge4ServingExtension
 
+        assert isinstance(hook, MethodType)
         assert isinstance(hook.__self__, MistralLarge4ServingExtension)
         for response_format, field in (
             (ResponseFormat(type="json_object"), "json_object"),
@@ -593,6 +596,64 @@ class TestOpenAIChatIntegration:
         assert response.status_code == 400, response.text
         assert "tool_choice='required' is not supported" in response.text
 
+    @pytest.mark.parametrize(
+        "tool_parser, backend, tool_choice, strict_val, expect_tag",
+        [
+            ("kimi_k3", "xgrammar", "auto", None, True),
+            ("kimi_k3", "xgrammar", "none", None, False),
+            ("kimi_k3", "llguidance", "auto", None, False),
+            ("kimi_k3", None, "auto", None, False),
+            ("qwen3", "xgrammar", "none", True, False),
+        ],
+        ids=[
+            "kimi-xgrammar-auto",
+            "kimi-xgrammar-none",
+            "kimi-llguidance-auto",
+            "kimi-none-backend-auto",
+            "qwen3-strict-none",
+        ],
+    )
+    def test_strict_tool_default_route_wiring(
+        self,
+        chat_client,
+        monkeypatch: pytest.MonkeyPatch,
+        tool_parser: str,
+        backend: str | None,
+        tool_choice: str,
+        strict_val: bool | None,
+        expect_tag: bool,
+    ) -> None:
+        """Route-level guard: tool_choice='none' and non-xgrammar backends skip strict tags."""
+        client, _events, rendered = chat_client
+        server = client.app.state.server
+        server.tool_parser = tool_parser
+        server.generator.args.guided_decoding_backend = backend
+        monkeypatch.setenv("TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR", "1")
+
+        tool = {
+            "type": "function",
+            "function": dict(_WEATHER_TOOL["function"]),
+        }
+        if strict_val is not None:
+            tool["function"]["strict"] = strict_val
+
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [tool],
+                "tool_choice": tool_choice,
+                "max_tokens": 4,
+            },
+        )
+        assert response.status_code == 200, response.text
+        guided = rendered["generation"]["sampling_params"].guided_decoding
+        if expect_tag:
+            assert guided is not None and guided.structural_tag is not None
+        else:
+            assert guided is None
+
     def test_extension_hooks_drive_tools_and_the_usage_offset(self, chat_client) -> None:
         client, _events, rendered = chat_client
         asked = []
@@ -665,6 +726,7 @@ class TestOpenAIChatIntegration:
         server.tool_parser = "qwen3_coder"
         server.generator.args.reasoning_parser = "nemotron-v3"
         server.generator.args.guided_decoding_backend = "xgrammar"
+        server.generator.args.cache_transceiver_config = CacheTransceiverConfig(backend="DEFAULT")
 
         async def render_prompt(**kwargs):
             thinking = rendered.get("thinking", True)

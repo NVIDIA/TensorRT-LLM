@@ -595,9 +595,9 @@ def test_fp8_lowm_matches_dequant_reference(m):
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     ref = x.float() @ dequant_mxfp8_weight(w, s).t()
     # BF16 output rounding only: the kernel accumulates the exact dequantized products in FP32.
-    torch.testing.assert_close(
-        mxfp8_lowm_linear(x, w, s).float(), ref, rtol=1e-2, atol=1e-2 * ref.abs().max().item()
-    )
+    output = mxfp8_lowm_linear(x, w, s)
+    assert isinstance(output, torch.Tensor)
+    torch.testing.assert_close(output.float(), ref, rtol=1e-2, atol=1e-2 * ref.abs().max().item())
 
 
 @_skip_no_lowm_fp8
@@ -613,17 +613,23 @@ def test_fp8_lowm_rms_norm_matches_norm_then_gemm(m):
     gamma = (torch.rand(k, device="cuda", generator=g) + 0.5).to(torch.bfloat16)
     normalized = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + eps)
     ref = (normalized * gamma.float()) @ dequant_mxfp8_weight(w, s).t()
-    actual = mxfp8_lowm_linear(x, w, s, rms_norm=(gamma, eps)).float()
+    actual = mxfp8_lowm_linear(x, w, s, rms_norm=(gamma, eps))
+    assert isinstance(actual, torch.Tensor)
+    actual = actual.float()
     torch.testing.assert_close(actual, ref, rtol=1e-2, atol=1e-2 * ref.abs().max().item())
-    separate = mxfp8_lowm_linear((normalized * gamma.float()).to(torch.bfloat16), w, s).float()
+    separate = mxfp8_lowm_linear((normalized * gamma.float()).to(torch.bfloat16), w, s)
+    assert isinstance(separate, torch.Tensor)
+    separate = separate.float()
     torch.testing.assert_close(actual, separate, rtol=1e-2, atol=1e-2 * ref.abs().max().item())
     # Output RoPE rotates each pair with the row scale on both partners.
     positions = torch.randint(0, 64, (m,), device="cuda", dtype=torch.int32, generator=g)
     rope = (positions, torch.randn(64, 2, 32, device="cuda", generator=g), 128)
-    roped = mxfp8_lowm_linear(x, w, s, rms_norm=(gamma, eps), rope=rope).float()
-    separate = mxfp8_lowm_linear(
-        (normalized * gamma.float()).to(torch.bfloat16), w, s, rope=rope
-    ).float()
+    roped = mxfp8_lowm_linear(x, w, s, rms_norm=(gamma, eps), rope=rope)
+    assert isinstance(roped, torch.Tensor)
+    roped = roped.float()
+    separate = mxfp8_lowm_linear((normalized * gamma.float()).to(torch.bfloat16), w, s, rope=rope)
+    assert isinstance(separate, torch.Tensor)
+    separate = separate.float()
     torch.testing.assert_close(roped, separate, rtol=1e-2, atol=1e-2 * separate.abs().max().item())
 
 
@@ -708,6 +714,7 @@ def test_fp8_lowm_index_query_matches_packed_rope_projection(m):
     positions = torch.randint(0, 64, (m,), device="cuda", dtype=torch.int32, generator=g)
     cos_sin = torch.randn(64, 2, 32, device="cuda", generator=g)
     query = mxfp8_lowm_linear(x, w, s, rope=(positions, cos_sin, 128), scale_swizzled=True)
+    assert isinstance(query, torch.Tensor)
     expected = pack_index_queries_split(query.view(m, n // 128, 128))
     for got, want in zip(mxfp8_lowm_index_query(x, w, s, positions, cos_sin), expected):
         assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))

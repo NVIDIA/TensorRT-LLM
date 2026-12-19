@@ -120,6 +120,16 @@ foreach(DEP_IDX RANGE ${DEP_COUNT_MINUS_ONE})
           "but fetch_content.json selects ${TRTLLM_CUTLASS_TAG}. Revalidate MSA and "
           "update MSA_VALIDATED_CUTLASS_TAG.")
     endif()
+  elseif(DEP_NAME STREQUAL "msa_v1")
+    # MSA v1 JIT-compiles against the same staged CUTLASS headers.
+    set(MSA_V1_VALIDATED_CUTLASS_TAG "v4.8.0")
+    if(NOT MSA_V1_VALIDATED_CUTLASS_TAG STREQUAL TRTLLM_CUTLASS_TAG)
+      message(
+        FATAL_ERROR
+          "MSA v1 ${DEP_GIT_TAG} was validated with CUTLASS ${MSA_V1_VALIDATED_CUTLASS_TAG}, "
+          "but fetch_content.json selects ${TRTLLM_CUTLASS_TAG}. Revalidate MSA v1 and "
+          "update MSA_V1_VALIDATED_CUTLASS_TAG.")
+    endif()
   endif()
 
   # Build FetchContent_Declare arguments

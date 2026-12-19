@@ -383,13 +383,21 @@ the video's grid and timing.
    tensors; cast float64 embeddings before sending them. Tensors holding NaN,
    Inf or values outside +-1024 are rejected. The bound catches malformed
    input; it does not make embeddings from untrusted clients safe. On a model
-   served in float16, rows crafted within the bound can still overflow, and
-   the NaN logits of a sampled request can then fail the sampler's device-side
-   assert, which ends every in-flight request until the server is restarted.
-   Until that is fixed, keep ``image_embeds`` and ``video_embeds`` parts from
-   untrusted clients away from a model served in float16, for example with a
-   gateway that drops them, or with ``TRTLLM_MM_EMBEDS_MAX_BYTES=1`` on every
-   server of the deployment, which refuses every embeddings part with a 400.
+   served in float16, rows crafted within the bound can still overflow. The
+   server then fails that request with a non-finite logits error, and the
+   other requests continue. Completions and non-streaming chat return the
+   error; a streamed chat request ends without an error event.
+   GLM-5.3-Flash-NVFP4 with MTP is an exception when the server logs that
+   the glm5_next tp4 target does not run the deployment: the overflow also
+   reaches the other prompts prefilled in the same step, so those requests
+   fail too. Under one-model speculative decoding, the server checks the
+   final hidden states instead of the logits. It does not see an overflow
+   that starts later, in the LM head or in a final norm or collapse (for
+   example in DeepSeek-V4, Qwen4-Exp and Step3.7). Such a request can return
+   incorrect text without an error. To refuse embeddings parts from
+   untrusted clients, drop them at a gateway, or set
+   ``TRTLLM_MM_EMBEDS_MAX_BYTES=1`` on every server of the deployment, which
+   refuses every embeddings part with a 400.
 
 **Audio**
 
@@ -563,6 +571,11 @@ measured iterations do not have the key. There are two kinds of such records:
   the engine exports the queued counts. An unchanged snapshot is exported at most
   once per second.
 
+``gpuMemUsage`` in such a record repeats the value that the engine read last, at
+startup or for its latest measured iteration. The engine does not query the
+device for these records, so the value stays the same until the next measured
+iteration.
+
 The record that the engine exports at startup, before any request, also has
 ``iterLatencyMS`` ``0`` and is not marked.
 
@@ -675,6 +688,7 @@ Start a profile window. All fields in the JSON body are optional.
    * - ``output_dir``
      - string
      - Directory where chrome traces are written. Defaults to ``$TLLM_TORCH_PROFILER_DIR`` if set, otherwise a temporary directory. One trace file per rank is written as ``trtllm-trace-<profile_id>-rank-<N>.json``; ``<profile_id>`` is a timestamp + short uuid so successive cycles don't collide.
+       Without runtime-control request signing, an explicit path requires a nonempty ``TLLM_TORCH_PROFILER_DIR``, must be written under ``TLLM_TORCH_PROFILER_DIR`` or its real path, and must resolve within it (relative paths resolve from ``TLLM_TORCH_PROFILER_DIR``; the server forwards the configured-root spelling so each rank resolves ``TLLM_TORCH_PROFILER_DIR`` through its own mounts). Signed requests may specify any server-side path (signed relative paths resolve from the worker's current working directory).
    * - ``num_steps``
      - int
      - Number of engine iterations to capture. When set, the engine stops the window automatically and you do not need to call ``/stop_profile``. When omitted, profiling runs until ``/stop_profile`` is called.
@@ -683,24 +697,38 @@ Start a profile window. All fields in the JSON body are optional.
      - Iterations to skip after the call before profiling starts. Use to exclude warmup-like transients from the capture.
    * - ``activities``
      - list of string
-     - Subset of ``["CPU", "GPU", "CUDA_PROFILER"]`` (default ``["CPU", "GPU"]``). When ``["CUDA_PROFILER"]`` is specified, ``torch.profiler`` is not started and only ``cudaProfilerStart`` / ``cudaProfilerStop`` are called — this composes cleanly with ``nsys profile -c cudaProfilerApi``.
+     - Non-empty subset of ``["CPU", "GPU", "CUDA", "MEM", "CUDA_PROFILER"]`` (case-insensitive, default ``["CPU", "GPU"]``). ``MEM`` enables memory profiling and defaults to ``CPU`` and ``GPU`` when no torch activity is selected. When ``["CUDA_PROFILER"]`` is specified by itself, ``torch.profiler`` is not started and only ``cudaProfilerStart`` / ``cudaProfilerStop`` are called — this composes cleanly with ``nsys profile -c cudaProfilerApi``.
+   * - ``with_stack``
+     - bool (default ``false``)
+     - Record source stack traces.
+   * - ``record_shapes``
+     - bool (default ``true``)
+     - Record operator input shapes.
+   * - ``profile_memory``
+     - bool (default ``false``)
+     - Track tensor memory allocations.
+   * - ``profile_prefix``
+     - string (optional)
+     - Prefix prepended to each trace filename (``<profile_prefix>-trtllm-trace-<profile_id>-rank-<N>.json``). Must be non-empty without path separators (``/``, ``\``), ``..``, or NUL bytes, and the trace basename must fit within 240 UTF-8 bytes.
 
-Response: ``200`` with ``{"message": "Profiling started"}`` on success. ``409`` with ``{"success": false, "message": ...}`` if a profile window is already active or pending (the backend does not silently queue a second window).
+Response: ``200`` with ``{"message": "Profiling started"}`` on success. Invalid parameters or an unsigned request with an explicit ``output_dir`` outside the configured root (or without a configured root) return ``400``. ``409`` with ``{"success": false, "message": ...}`` if a profile window is already active or pending (the backend does not silently queue a second window). ``501`` when the frontend or executor explicitly rejects profiling as unsupported (for example, an external ``trtllm.engine.v1`` gRPC frontend), ``504`` if waiting for the worker acknowledgment times out, and ``500`` on other backend failures.
 
 POST /stop_profile
 ~~~~~~~~~~~~~~~~~~
 
-Stop an in-progress profile window and flush the chrome trace to disk. Takes no body. The call blocks until ``export_chrome_trace()`` has run on the backend thread, so by the time the handler returns the file is on disk. Call this only if ``/start_profile`` was invoked without ``num_steps``; otherwise the window self-terminates.
+Stop an in-progress or pending profile window. Takes no body. When stopping an active ``torch.profiler`` window, the call blocks until ``export_chrome_trace()`` finishes on the backend thread so the chrome trace is on disk when ``200`` returns (cancelling a pending window before ``start_step`` or stopping a ``CUDA_PROFILER``-only window also returns ``200`` without writing a chrome trace). Call this only if ``/start_profile`` was invoked without ``num_steps``; otherwise the window self-terminates.
+
+Response: ``200`` with ``{"message": "Profiling stopped"}`` on success. Returns ``400`` with ``{"error": ...}`` on invalid request, ``501`` when the frontend or executor explicitly rejects profiling as unsupported (for example, an external ``trtllm.engine.v1`` gRPC frontend), ``504`` with ``{"error": ...}`` if the profile window does not finish before the stop timeout (the trace may still be written), and ``500`` with ``{"error": ...}`` on backend or trace export failures.
 
 Example
 ~~~~~~~
 
 .. code-block:: bash
 
-   # Start a 30-iteration profile window into /tmp/traces.
+   # Start a 30-iteration window on a server launched with TLLM_TORCH_PROFILER_DIR=/tmp/traces.
    curl -s -X POST http://127.0.0.1:8000/start_profile \
        -H "Content-Type: application/json" \
-       -d '{"output_dir": "/tmp/traces", "num_steps": 30}'
+       -d '{"num_steps": 30}'
 
    # ... drive load via /v1/completions or /v1/chat/completions ...
 

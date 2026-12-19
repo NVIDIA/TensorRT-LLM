@@ -18,6 +18,7 @@
 #pragma once
 
 #include "tensorrt_llm/common/logger.h"
+#include "tensorrt_llm/common/stringUtils.h"
 
 #include <algorithm>
 #include <array>
@@ -192,6 +193,35 @@ struct BounceConfig
     // memory instead of staging them in device scratch first. Faster at every plan size (same
     // bytes over the bus, but no H2D-then-kernel serialization), so on by default.
     bool useZeroCopyArguments{true};
+    // scatter_on_order_stream: once the owner hands the transport the stream its model forwards run
+    // on (BounceTransport::setScatterOrderStream), receive-side scatters are enqueued on THAT stream
+    // instead of a private copy stream. Each scatter then runs strictly between two forwards: it
+    // never shares SMs with a forward that assumes it owns the whole GPU (persistent cross-rank
+    // kernels with an SM-count grid), and it never writes KV pages while a forward reads them. The
+    // RDMA transfer itself still overlaps the forward; only the device-side copy is serialized.
+    // Without a registered stream (or with this off, the default) scatters keep the private-stream path.
+    bool scatterOnOrderStream{false};
+    // scatter_blocking_sync: with scatter_on_order_stream, a scatter worker waiting for its ordered
+    // scatter (queued behind the forward on the order stream) blocks in the driver instead of spinning
+    // a CPU core (cudaEventBlockingSync on the copy contexts' events). Off: the worker spin-waits on the event.
+    bool scatterBlockingSync{true};
+    // scatter_copy_engine: receive-side scatters with NO registered order stream run on the GPU copy
+    // engines (one cudaMemcpy3DBatchAsync per chunk, one 2D copy per coalesced run) instead of the SM copy
+    // kernel, on the private copy stream. Copy engines use no SMs, so such a scatter can never take an SM
+    // from a forward whose persistent grid needs every SM (cross-rank kernels with an SM-count grid). With
+    // a registered order stream the kernel scatter stays on it (between forwards, and faster than the copy
+    // engines on small pieces). A chunk the copy engines reject falls back to the kernel path. Off (the
+    // default): every scatter uses the kernel path.
+    bool scatterCopyEngine{false};
+    // copy_stream_priority: priority of the private gather/scatter copy streams. "greatest" (default)
+    // lets copy blocks take any SM that frees up first; "default" queues them with model work (for
+    // persistent SM-count grids, which greatest-priority copies can starve of SMs).
+    enum class StreamPriority : std::uint8_t
+    {
+        kGreatest = 0,
+        kDefault,
+    };
+    StreamPriority copyStreamPriority{StreamPriority::kGreatest};
 
     /// Re-derive the lease/quarantine values from the one user-visible timeout (see the field
     /// comments): the lease must exceed the peers' request timeout, and time is the only write
@@ -209,6 +239,22 @@ struct BounceConfig
                                     std::int64_t{2} * requestTimeoutMs, std::numeric_limits<int>::max()))
                                                      : 0;
         quarantineMs = requestTimeoutMs;
+    }
+
+    /// Case-insensitive greatest/default -> StreamPriority, anything else -> nullopt.
+    [[nodiscard]] static std::optional<StreamPriority> parseStreamPriority(std::string const& raw)
+    {
+        std::string s = raw;
+        tensorrt_llm::common::toLower(s);
+        if (s == "greatest")
+        {
+            return StreamPriority::kGreatest;
+        }
+        if (s == "default")
+        {
+            return StreamPriority::kDefault;
+        }
+        return std::nullopt;
     }
 
     /// Apply one knob given as a (key, value) string pair. Returns false when the key is unknown.
@@ -328,6 +374,29 @@ struct BounceConfig
         {
             setBool(cfg.useZeroCopyArguments);
         }
+        else if (key == "scatter_on_order_stream")
+        {
+            setBool(cfg.scatterOnOrderStream);
+        }
+        else if (key == "scatter_copy_engine")
+        {
+            setBool(cfg.scatterCopyEngine);
+        }
+        else if (key == "scatter_blocking_sync")
+        {
+            setBool(cfg.scatterBlockingSync);
+        }
+        else if (key == "copy_stream_priority")
+        {
+            if (auto p = parseStreamPriority(value))
+            {
+                cfg.copyStreamPriority = *p;
+            }
+            else
+            {
+                warnBad();
+            }
+        }
         else
         {
             return false;
@@ -344,7 +413,7 @@ struct BounceConfig
         // KEEP IN SYNC with AGENT_BOUNCE_PARAM_KEYS in
         // tensorrt_llm/_torch/disaggregation/nixl/bounce_knobs.py, which the llm_args validator
         // uses to reject unknown agent_bounce_params keys upfront.
-        static constexpr std::array<std::pair<char const*, char const*>, 11> kEnvKnobs{{
+        static constexpr std::array<std::pair<char const*, char const*>, 15> kEnvKnobs{{
             {"max_chunk_size", "TRTLLM_NIXL_BOUNCE_MAX_CHUNK_SIZE_BYTES"},
             {"arena_allocation_granularity", "TRTLLM_NIXL_BOUNCE_ARENA_ALLOCATION_GRANULARITY_BYTES"},
             {"max_average_descriptor_size", "TRTLLM_NIXL_BOUNCE_MAX_AVERAGE_DESCRIPTOR_SIZE_BYTES"},
@@ -356,6 +425,10 @@ struct BounceConfig
             {"disable_fabric_memory", "TRTLLM_NIXL_BOUNCE_DISABLE_FABRIC_MEMORY"},
             {"enable_eager_gather", "TRTLLM_NIXL_BOUNCE_ENABLE_EAGER_GATHER"},
             {"use_zero_copy_arguments", "TRTLLM_NIXL_BOUNCE_USE_ZERO_COPY_ARGUMENTS"},
+            {"scatter_on_order_stream", "TRTLLM_NIXL_BOUNCE_SCATTER_ON_ORDER_STREAM"},
+            {"scatter_copy_engine", "TRTLLM_NIXL_BOUNCE_SCATTER_COPY_ENGINE"},
+            {"scatter_blocking_sync", "TRTLLM_NIXL_BOUNCE_SCATTER_BLOCKING_SYNC"},
+            {"copy_stream_priority", "TRTLLM_NIXL_BOUNCE_COPY_STREAM_PRIORITY"},
         }};
         BounceConfig cfg;
         for (auto const& [paramKey, envName] : kEnvKnobs)

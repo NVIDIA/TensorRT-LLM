@@ -30,12 +30,13 @@ Both compute the same formula, so a request decodes the same way whichever path
 serves it.
 """
 
-from dataclasses import dataclass
-from typing import Optional, Protocol
+from dataclasses import dataclass, field
+from typing import Callable, Optional, Protocol
 
 import torch
 
 from tensorrt_llm._utils import nvtx_range, prefer_pinned
+from tensorrt_llm.bindings.executor import Request
 
 from ..llm_request import LlmRequest
 from .ops.vanilla import Fusions, occurrence_penalized_logits
@@ -53,7 +54,8 @@ __all__ = [
 ]
 
 
-def has_occurrence_penalty(request: LlmRequest) -> bool:
+def has_occurrence_penalty(request: LlmRequest | Request) -> bool:
+    """Return whether sampling needs token counts for occurrence penalties."""
     sampling_config = request.sampling_config
     repetition = sampling_config.repetition_penalty
     presence = sampling_config.presence_penalty
@@ -708,6 +710,9 @@ class PenaltyState:
     frequency: torch.Tensor
     active: torch.Tensor
     dummy_row: int
+    # Each row's current request (sampler_common.slot_owner_ref), so a request that reaches
+    # its slot without a context step (disaggregated generation) is still detected as new.
+    slot_owner: list[Optional[Callable[[], object]]] = field(default_factory=list, repr=False)
 
     @classmethod
     def create(
@@ -732,6 +737,7 @@ class PenaltyState:
             frequency=torch.zeros((rows,), dtype=torch.float32, device=device),
             active=torch.zeros((rows,), dtype=torch.bool, device=device),
             dummy_row=slot_capacity,
+            slot_owner=[None] * rows,
         )
 
 

@@ -45,6 +45,8 @@ async def prepared_encode(*args):
 def encoder_inference(tmp_path, monkeypatch):
     llm, _ = model()
     llm.args = SimpleNamespace(mm_encoder_only=True, guided_decoding_backend=None)
+    llm.check_health = lambda: True
+    llm.engine_dead = False
     result, _source_tensors = native_result()
 
     class Handle:
@@ -116,6 +118,7 @@ async def test_encoder_health_skips_language_probe_without_masking_unhealthy_eng
         ("format_error", False),
         ("cancelled", False),
         ("abort_late", False),
+        ("abort_echoed_input", False),
         ("cancel_in_release", False),
         ("release_error", False),
         ("release_error", True),
@@ -127,7 +130,7 @@ async def test_prefill_reclaims_native_mrope_results_on_every_exit(monkeypatch, 
     llm, _ = model()
     llm.args = SimpleNamespace(guided_decoding_backend=None)
     llm.tokenizer = None
-    llm._check_health = lambda: True
+    llm.check_health = lambda: True
     fresh, _source_tensors = native_result()
     params = fresh.disaggregated_params
     SharedTensorContainer.release_dict(params.multimodal_embedding_handles.pop())
@@ -153,12 +156,12 @@ async def test_prefill_reclaims_native_mrope_results_on_every_exit(monkeypatch, 
 
     class Handle:
         disaggregated_params = DisaggregatedParams(request_type="context_only")
-        finished = ending != "abort_late"
+        finished = ending not in ("abort_late", "abort_echoed_input")
         error = "native failure" if ending == "error" else None
         aborted = False
 
         async def __aiter__(self):
-            if ending == "abort_late":
+            if ending in ("abort_late", "abort_echoed_input"):
                 raise asyncio.CancelledError
             if ending == "postprocess":
                 self.outputs = [SimpleNamespace(disaggregated_params=params)]
@@ -208,10 +211,20 @@ async def test_prefill_reclaims_native_mrope_results_on_every_exit(monkeypatch, 
     inference = servicer.OpenEngineInferenceServicer(llm, "qwen")
     if epd:
         inference.encoder_role = "consume"
-    if ending == "abort_late":
+    if ending in ("abort_late", "abort_echoed_input"):
 
         async def load_multimodal_input(*args):
-            return SimpleNamespace(multimodal_params=SimpleNamespace())
+            mm_data = (
+                {
+                    "mrope_config": {
+                        "mrope_position_ids": dict(expected[0]),
+                        "mrope_position_deltas": dict(expected[1]),
+                    }
+                }
+                if ending == "abort_echoed_input"
+                else None
+            )
+            return SimpleNamespace(multimodal_params=SimpleNamespace(multimodal_data=mm_data))
 
         monkeypatch.setattr(servicer, "_load_prepared_input", load_multimodal_input)
     if ending == "cancel_in_release":
@@ -235,12 +248,12 @@ async def test_prefill_reclaims_native_mrope_results_on_every_exit(monkeypatch, 
             await asyncio.gather(rpc, return_exceptions=True)
             if drain is not None:
                 await drain
-    elif ending == "abort_late":
+    elif ending in ("abort_late", "abort_echoed_input"):
         with pytest.raises(asyncio.CancelledError):
             _ = [value async for value in inference.Generate(req, context)]
     else:
         _ = [value async for value in inference.Generate(req, context)]
-    if ending in ("aggregate", "decode"):
+    if ending in ("aggregate", "decode", "abort_echoed_input"):
         assert not released
         for handle in expected:
             release(handle)
@@ -275,7 +288,7 @@ async def test_prefill_cancel_waits_for_late_exports_only_for_multimodal_inputs(
     llm, _ = model()
     llm.args = SimpleNamespace(guided_decoding_backend=None)
     llm.tokenizer = None
-    llm._check_health = lambda: True
+    llm.check_health = lambda: True
     waits = []
 
     class Handle:
@@ -373,7 +386,7 @@ async def test_encode_export_release_failure_withdraws_readiness(
     llm, _ = model()
     llm.args = SimpleNamespace(mm_encoder_only=True, guided_decoding_backend=None)
     llm.tokenizer = None
-    llm._check_health = lambda: True
+    llm.check_health = lambda: True
     result, _source_tensors = native_result()
     params = result.disaggregated_params
     expected = [

@@ -591,6 +591,7 @@ class CrashingValidationPipeline(CountingPipeline):
 
     def validate_input(self, state, name, value):
         if value == 13:
+            # pyrefly: ignore [missing-attribute]
             value.strip()  # AttributeError: an int has none
 
 
@@ -1424,6 +1425,8 @@ def test_ready_signal_tells_the_client_whether_the_pipeline_has_sessions(monkeyp
         startup=contextlib.nullcontext, claim_weights=lambda pipeline: None, arm=lambda: None
     )
     ex.visual_gen_args = SimpleNamespace(compilation_config=SimpleNamespace(skip_warmup=True))
+    # The engine log line reads settings this stand-in does not have; it is tested on its own.
+    ex._log_engine = lambda: None
     ex.response_queue = queue.Queue()
     ex._load_pipeline()
     ready = ex.response_queue.get_nowait()
