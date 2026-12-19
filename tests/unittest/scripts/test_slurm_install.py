@@ -1708,6 +1708,194 @@ def test_fat_build_inline_forwards_pip_index_url_to_enroot_start(
         assert "--env" not in start_args
 
 
+@pytest.mark.parametrize(
+    ("pip_index_url", "constraint_content"),
+    [
+        ("https://mirror.example/simple", "foo==1.0\n"),
+        ("", ""),
+    ],
+    ids=("with-index-and-constraint", "defaults-and-empty-constraint"),
+)
+def test_fat_build_inline_installs_with_uv_and_removes_wheel(
+    tmp_path: Path, pip_index_url: str, constraint_content: str
+) -> None:
+    """Verify that install.sh installs packages with uv without cache and deletes the wheel."""
+    fat_build_inline = REPO_ROOT / "jenkins" / "scripts" / "fat_build_inline.sh"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fat_root = tmp_path / "opt-trtllm-fat"
+    cmd_log = tmp_path / "cmds.jsonl"
+    constraint_file = tmp_path / "constraint.txt"
+    constraint_file.write_text(constraint_content, encoding="utf-8")
+
+    # Stub enroot start so it runs the generated install.sh against a temporary root.
+    _write_executable(
+        bin_dir / "enroot",
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import os, pathlib, subprocess, sys
+
+            subcmd = sys.argv[1]
+            args = sys.argv[2:]
+            if subcmd in ("create", "remove"):
+                sys.exit(0)
+            if subcmd == "export":
+                out_path = args[args.index("--output") + 1]
+                pathlib.Path(out_path).touch()
+                sys.exit(0)
+            if subcmd == "start":
+                mount = args[args.index("--mount") + 1]
+                host_work = mount.split(":", 1)[0]
+                sep = args.index("--")
+                assert args[sep + 1 : sep + 3] == ["bash", "/work/install.sh"]
+                script_args = args[sep + 3 :]
+                script_path = pathlib.Path(host_work) / "install.sh"
+                rewritten = (
+                    script_path.read_text(encoding="utf-8")
+                    .replace("/opt/trtllm-fat", {str(fat_root)!r})
+                    .replace("/work/", host_work + "/")
+                )
+                rewritten_path = pathlib.Path(host_work) / "install_rewritten.sh"
+                rewritten_path.write_text(rewritten, encoding="utf-8")
+                env = os.environ.copy()
+                if "--env" not in args or args[args.index("--env") + 1] != "PIP_INDEX_URL":
+                    env.pop("PIP_INDEX_URL", None)
+                proc = subprocess.run(["bash", str(rewritten_path), *script_args], env=env)
+                sys.exit(proc.returncode)
+            sys.exit(1)
+            """
+        ),
+    )
+
+    _write_executable(
+        bin_dir / "tar",
+        textwrap.dedent(
+            """\
+            #!/bin/bash
+            set -euo pipefail
+            mkdir -p TensorRT-LLM/src
+            touch TensorRT-LLM/src/requirements-dev.txt
+            touch TensorRT-LLM/src/requirements-grpc-smg.txt
+            touch TensorRT-LLM/tensorrt_llm-1.0.0-cp312-cp312-linux_x86_64.whl
+            """
+        ),
+    )
+    _write_executable(bin_dir / "apt-get", "#!/bin/bash\nexit 0\n")
+
+    recorder = textwrap.dedent(
+        f"""\
+        #!{sys.executable}
+        import json, os, sys
+
+        with open({str(cmd_log)!r}, "a", encoding="utf-8") as fp:
+            fp.write(
+                json.dumps(
+                    {{
+                        "tool": os.path.basename(sys.argv[0]),
+                        "args": sys.argv[1:],
+                        "env": {{
+                            k: os.environ.get(k)
+                            for k in ("PIP_INDEX_URL", "UV_HTTP_RETRIES", "UV_HTTP_TIMEOUT")
+                        }},
+                    }}
+                )
+                + "\\n"
+            )
+        """
+    )
+    _write_executable(bin_dir / "pip3", recorder)
+    _write_executable(bin_dir / "uv", recorder)
+
+    fake_fetch = tmp_path / "fetch_build_artifact.sh"
+    _write_executable(fake_fetch, '#!/bin/bash\ntouch "$2"\n')
+
+    fat_sqsh = tmp_path / "fat.sqsh"
+    base_sqsh = tmp_path / "base.sqsh"
+    base_sqsh.write_text("", encoding="utf-8")
+
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in ("ARTIFACTORY_NETRC", "BASH_ENV", "PIP_DEFAULT_TIMEOUT")
+        and not name.startswith("SLURM_")
+    }
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', os.defpath)}"
+    env["FAT_FETCH_HELPER_PATH"] = str(fake_fetch)
+    env["PIP_CONSTRAINT"] = str(constraint_file)
+    if pip_index_url:
+        env["PIP_INDEX_URL"] = pip_index_url
+    else:
+        env.pop("PIP_INDEX_URL", None)
+
+    artifact_path = "example/builds/1/TensorRT-LLM.tar.gz"
+    subprocess.run(
+        [
+            "bash",
+            str(fat_build_inline),
+            str(fat_sqsh),
+            str(base_sqsh),
+            artifact_path,
+            "TensorRT-LLM.tar.gz",
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    records = [json.loads(line) for line in cmd_log.read_text(encoding="utf-8").splitlines()]
+    pip_installs = [r for r in records if r["tool"] == "pip3" and r["args"][:1] == ["install"]]
+    assert len(pip_installs) == 1
+    pip_args = pip_installs[0]["args"]
+    assert "--no-user" in pip_args
+    assert "--no-cache-dir" in pip_args
+    assert pip_args[pip_args.index("--retries") + 1] == "10"
+    assert any(arg.startswith("uv==") for arg in pip_args)
+
+    uv_installs = [r for r in records if r["tool"] == "uv" and r["args"][:2] == ["pip", "install"]]
+    assert len(uv_installs) == 2
+
+    dep_call, wheel_call = uv_installs
+    dep_args = dep_call["args"]
+    for flag in ("--system", "--break-system-packages", "--no-cache", "--link-mode=copy"):
+        assert flag in dep_args
+    assert dep_args[dep_args.index("--index-strategy") + 1] == "unsafe-best-match"
+    assert dep_call["env"]["UV_HTTP_RETRIES"] == "10"
+    assert dep_call["env"]["UV_HTTP_TIMEOUT"] == "100"
+    pairs = list(zip(dep_args, dep_args[1:]))
+    assert ("-r", "TensorRT-LLM/src/requirements-dev.txt") in pairs
+    assert ("-r", "TensorRT-LLM/src/requirements-grpc-smg.txt") in pairs
+    assert "opencv-python-headless" in dep_args
+    assert "ray[default]==2.55.1" in dep_args
+    if pip_index_url:
+        assert dep_args[dep_args.index("--default-index") + 1] == pip_index_url
+    else:
+        assert "--default-index" not in dep_args
+    if constraint_content:
+        assert dep_args[dep_args.index("-c") + 1] == str(constraint_file)
+    else:
+        assert "-c" not in dep_args
+
+    wheel_args = wheel_call["args"]
+    for flag in (
+        "--system",
+        "--break-system-packages",
+        "--no-cache",
+        "--link-mode=copy",
+        "--reinstall",
+        "--no-deps",
+    ):
+        assert flag in wheel_args
+    assert "--default-index" not in wheel_args
+    assert "TensorRT-LLM/tensorrt_llm-1.0.0-cp312-cp312-linux_x86_64.whl" in wheel_args
+
+    assert list((fat_root / "TensorRT-LLM").glob("*.whl")) == []
+    assert (fat_root / "TensorRT-LLM" / "src").is_dir()
+    assert (fat_root / "trtllm_installed.txt").read_text(encoding="utf-8").strip() == artifact_path
+
+
 def test_slurm_run_canonicalizes_fat_sqsh_symlink_rootdir(tmp_path: Path) -> None:
     """When fat_sqsh links resourcePathNode/TensorRT-LLM, slurm_run.sh canonicalizes --rootdir."""
     slurm_run = REPO_ROOT / "jenkins" / "scripts" / "slurm_run.sh"
