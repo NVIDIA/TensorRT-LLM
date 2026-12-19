@@ -767,6 +767,54 @@ def test_full_dim_norm_packed_v_unchanged():
     torch.testing.assert_close(qkv[:, 2 * hidden :], v_original, rtol=0, atol=0)
 
 
+def test_full_dim_norm_odd_token_count_many_heads_per_head_fp32_cos():
+    """65 tokens, 64 heads of 128 with per-head fp32 cos/sin: two token rows fit one CTA on a
+    device with enough shared memory, so the last block holds a single row; one row per CTA
+    where it does not (SM120). Q and K match the reference and V is untouched."""
+    device = "cuda"
+    torch.random.manual_seed(0)
+    num_heads, head_dim, num_tokens = 64, 128, 65
+    hidden = num_heads * head_dim
+    qkv = torch.randn(num_tokens, 3 * hidden, dtype=torch.bfloat16, device=device) * 0.5
+    qkv_copy = qkv.clone()
+    v_original = qkv[:, 2 * hidden :].clone()
+    q_weight = torch.randn(hidden, dtype=torch.bfloat16, device=device) * 5.0
+    k_weight = torch.randn(hidden, dtype=torch.bfloat16, device=device) * 5.0
+    cos_2d, sin_2d = _make_per_head_cos_full_dim(
+        num_tokens, num_heads, head_dim, device, dtype=torch.float32
+    )
+
+    _call_fused_kernel(
+        qkv,
+        num_heads,
+        num_heads,
+        num_heads,
+        head_dim,
+        1e-6,
+        q_weight,
+        k_weight,
+        None,
+        None,
+        cos_2d,
+        sin_2d,
+        -1,
+        interleave=False,
+    )
+    ref = torch_ref_full_dim(
+        qkv_copy,
+        num_heads,
+        head_dim,
+        1e-6,
+        q_weight,
+        k_weight,
+        cos_2d,
+        sin_2d,
+        interleave=False,
+    )
+    torch.testing.assert_close(qkv[:, : 2 * hidden], ref[:, : 2 * hidden], rtol=2e-2, atol=5e-3)
+    torch.testing.assert_close(qkv[:, 2 * hidden :], v_original, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("tp_size", [2, 4])
 def test_per_head_rank_slice_matches_full(tp_size):
     """A tensor-parallel rank holds a contiguous slice of the heads in its packed QKV.
