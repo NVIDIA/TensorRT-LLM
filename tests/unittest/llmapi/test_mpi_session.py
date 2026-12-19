@@ -150,6 +150,22 @@ def _submit_sync(session, task, *args, **kwargs):
 
 
 @pytest.mark.cpu_only
+def test_mpi_pool_finalizer_with_cleared_globals(monkeypatch):
+    from tensorrt_llm.executor import mpi_session
+
+    monkeypatch.setattr(MpiPoolSession, "_start_mpi_pool", lambda self: None)
+    session = MpiPoolSession(n_workers=1)
+    pool = Mock()
+    session.mpi_pool = pool
+    monkeypatch.setattr(mpi_session, "sys", None)
+    monkeypatch.setattr(mpi_session, "logger", None)
+
+    session.__del__()
+    pool.shutdown.assert_called_once_with(wait=False)
+    assert session.mpi_pool is None
+
+
+@pytest.mark.cpu_only
 @pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
 def test_mpi_session_basic() -> None:
     with _pool_session(4, wait_shutdown=True) as executor:

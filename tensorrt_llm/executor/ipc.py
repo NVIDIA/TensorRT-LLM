@@ -1107,6 +1107,7 @@ class FusedIpcQueue:
                  queue_cls=ZeroMqQueue,
                  **kwargs):
 
+        self._closed = False
         self.queue = queue_cls(address=address, is_server=is_server, **kwargs)
         self.fuse_message = fuse_message
         self.error_queue = error_queue
@@ -1164,9 +1165,10 @@ class FusedIpcQueue:
             abandon()
 
     def __del__(self):
-        if getattr(self, "_skip_del_close", False):
+        if getattr(self, "_skip_del_close",
+                   False) or not hasattr(self, "queue"):
             return
-        self.close()
+        self._close_resources()
 
     def print_fuse_stats(self):
         if self._message_counter > 0:
@@ -1174,13 +1176,19 @@ class FusedIpcQueue:
                 f"IPCQueue: {self._message_counter} messages, {self._obj_counter} objects sent, average: {self._obj_counter/self._message_counter}.\n",
                 "green")
 
-    def close(self):
-        self.queue.close()
+    def _close_resources(self) -> bool:
+        if self._closed:
+            return False
 
+        self.queue.close()
         if self._send_thread is not None:
             self._send_thread.stop()
             self._send_thread.join()
             self._send_thread = None
 
-        if enable_llm_debug():
+        self._closed = True
+        return True
+
+    def close(self):
+        if self._close_resources() and enable_llm_debug():
             self.print_fuse_stats()
