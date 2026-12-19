@@ -66,6 +66,8 @@ from tensorrt_llm.serve.disagg_coordinator import (CoordinatorClient,
                                                    DisaggCoordinatorService)
 from tensorrt_llm.serve.kv_hints import KvHintsRoute
 from tensorrt_llm.serve.middleware.register import register_middlewares
+from tensorrt_llm.serve.middleware.request_trace import (
+    INTERNAL_DISAGG_HOP_HEADER, RequestTrace)
 from tensorrt_llm.serve.openai_client import (OpenAIClient, OpenAIHttpClient,
                                               _server_base_url)
 from tensorrt_llm.serve.openai_disagg_service import (
@@ -82,6 +84,7 @@ from tensorrt_llm.serve.prompt_embeds import (has_prompt_embeds_parts,
 from tensorrt_llm.serve.responses_utils import (UCompletionResponseOrGenerator,
                                                 get_steady_clock_now_in_seconds,
                                                 guard_responses_stream,
+                                                note_stream_termination,
                                                 stream_error_event)
 from tensorrt_llm.serve.router import Router
 from tensorrt_llm.serve.seat_pool import NoGenerationSeatError
@@ -137,6 +140,24 @@ class _ClientDisconnected(Exception):
     """The client closed its connection before the response started."""
 
 
+def _ctx_request_id_from_response(response: UCompletionResponse) -> Optional[int]:
+    """Extract ctx_request_id from a context worker's reply (Responses or chat/completions)."""
+    params = getattr(response, "disaggregated_params", None)
+    if params is not None:
+        ctx_id = getattr(params, "ctx_request_id", None)
+        if ctx_id is not None:
+            return ctx_id
+    choices = getattr(response, "choices", None)
+    if choices:
+        for choice in choices:
+            c_params = getattr(choice, "disaggregated_params", None)
+            if c_params is not None:
+                ctx_id = getattr(c_params, "ctx_request_id", None)
+                if ctx_id is not None:
+                    return ctx_id
+    return None
+
+
 class RawRequestResponseHooks(ResponseHooks):
     def __init__(self, raw_req: Request, queue_latency_metric,
                  collect_perf_metrics: bool):
@@ -152,6 +173,9 @@ class RawRequestResponseHooks(ResponseHooks):
         self.ctx_dispatch_time = 0
         self.ctx_metrics = None
         self.gen_metrics = None
+        # What the request trace wants to know from this side (None: trace off
+        # or request not recorded); see serve/middleware/request_trace.py.
+        self.trace_facts = getattr(raw_req.state, "request_trace", None)
 
     def on_req_begin(self, request: UCompletionRequest):
         params = request.disaggregated_params
@@ -159,6 +183,10 @@ class RawRequestResponseHooks(ResponseHooks):
             self.disagg_request_id = params.disagg_request_id
             request_id = params.disagg_request_id or params.ctx_request_id
             self.request_id = str(request_id or "")
+            if self.trace_facts is not None:
+                self.trace_facts.note_disaggregated(
+                    disagg_request_id=params.disagg_request_id,
+                    ctx_request_id=params.ctx_request_id)
         self.queue_latency_metric.observe(
             get_steady_clock_now_in_seconds() - self.request_arrival_time)
 
@@ -168,6 +196,9 @@ class RawRequestResponseHooks(ResponseHooks):
         # A route that names its reply after the request (Anthropic Messages)
         # reads it here, the id the perf metrics record.
         self.raw_req.state.disagg_request_id = disagg_request_id
+        if self.trace_facts is not None:
+            self.trace_facts.note_disaggregated(
+                disagg_request_id=disagg_request_id)
 
     def on_ctx_dispatch(self, request: UCompletionRequest):
         self.ctx_dispatch_time = get_steady_clock_now_in_seconds()
@@ -182,17 +213,38 @@ class RawRequestResponseHooks(ResponseHooks):
 
     def on_ctx_resp(self, ctx_server: str, response: UCompletionResponse):
         self.ctx_server = ctx_server
+        if self.trace_facts is None:
+            return
+        # The context worker's reply is the one place this server sees the
+        # tokenized prompt: it relays the ids to the generation worker and
+        # never hands them to the client. The trace digests them on its
+        # writer's thread; only the digest reaches the line.
+        try:
+            self.trace_facts.note_disaggregated(
+                ctx_server=ctx_server,
+                ctx_request_id=_ctx_request_id_from_response(response))
+            self.trace_facts.set_context_prompt_tokens(
+                getattr(response, "prompt_token_ids", None),
+                b64=getattr(response, "prompt_token_ids_b64", None),
+                replace=True)
+        except Exception as error:  # noqa: BLE001 - a trace must not break serving
+            logger.warning("Request trace: cannot record the context "
+                           f"worker's prompt digest: {error}")
 
     def on_first_token(
             self, gen_server: str, request: UCompletionRequest,
             response: UCompletionResponse = None):
         self.gen_server = gen_server
         self.server_first_token_time = get_steady_clock_now_in_seconds()
+        if self.trace_facts is not None:
+            self.trace_facts.note_disaggregated(gen_server=gen_server or None)
 
     def on_resp_done(
             self, gen_server: str, request: UCompletionRequest,
             response: UCompletionResponse = None):
         self.gen_server = gen_server
+        if self.trace_facts is not None:
+            self.trace_facts.note_disaggregated(gen_server=gen_server or None)
         if not self.collect_perf_metrics:
             return
         disagg_phase = {
@@ -288,6 +340,8 @@ class OpenAIDisaggServer:
             or config.perf_metrics_output_dir is not None)
         self._perf_metrics_writer = PerfMetricsJsonlWriter(
             config.perf_metrics_output_dir, "disagg")
+        # None unless TRTLLM_REQUEST_TRACE_DIR is set; see serve/middleware/request_trace.py.
+        self._request_trace = RequestTrace.from_env()
 
         self._disagg_cluster_storage = None
         if config.disagg_cluster_config:
@@ -336,11 +390,21 @@ class OpenAIDisaggServer:
         @asynccontextmanager
         async def lifespan(app) -> None:
             # The cluster manager (via setup) owns server preparation + monitoring.
-            await self._perf_metrics_writer.start()
-            await self._service.setup()
-            yield
-            await self._service.teardown()
-            await self._perf_metrics_writer.close()
+            try:
+                await self._perf_metrics_writer.start()
+                try:
+                    if self._request_trace is not None:
+                        await self._request_trace.start()
+                    await self._service.setup()
+                    try:
+                        yield
+                    finally:
+                        await self._service.teardown()
+                finally:
+                    if self._request_trace is not None:
+                        await self._request_trace.close()
+            finally:
+                await self._perf_metrics_writer.close()
 
         self.app = FastAPI(lifespan=lifespan)
         self.app.state.trust_kv_hints = envs.TRTLLM_TRUST_KV_HINTS
@@ -350,9 +414,12 @@ class OpenAIDisaggServer:
             register_middlewares(self.app,
                                  collect_perf_metrics=True,
                                  expose_perf_metrics=self._expose_perf_metrics,
-                                 perf_metrics_writer=self._perf_metrics_writer)
+                                 perf_metrics_writer=self._perf_metrics_writer,
+                                 request_trace=self._request_trace)
         else:
-            register_middlewares(self.app, collect_perf_metrics=False)
+            register_middlewares(self.app,
+                                 collect_perf_metrics=False,
+                                 request_trace=self._request_trace)
 
         # Log request-body validation failures so a client/server schema mismatch
         # shows up server-side. Throttled (first, then every 1000th) to avoid
@@ -572,10 +639,18 @@ class OpenAIDisaggServer:
         response_or_generator = await entry_point(req, hooks)
         if req.stream:
             stream = response_or_generator
+            trace_facts = getattr(hooks, "trace_facts", None)
             if isinstance(req, ResponsesRequest):
                 # A relayed Responses stream that fails ends with an
                 # `error` event, even before its first frame.
-                stream = guard_responses_stream(stream, stream_error_event)
+                stream = guard_responses_stream(
+                    stream,
+                    stream_error_event,
+                    on_termination=None if trace_facts is None else
+                    trace_facts.note_termination)
+            elif trace_facts is not None:
+                stream = note_stream_termination(
+                    stream, trace_facts.note_termination)
             # Hold the headers until the first chunk: a chat or completion
             # stream that fails before it becomes an HTTP error, not a 200
             # whose body is cut off. Anthropic streams ping instead.
@@ -952,7 +1027,8 @@ class OpenAIDisaggServer:
 
         async def set_steady_clock_offset(session: aiohttp.ClientSession, server_url: str, offset: float) -> None:
             payload = {"offset": offset}
-            async with session.post(server_url, json=payload) as response:
+            headers = {INTERNAL_DISAGG_HOP_HEADER: "1"}
+            async with session.post(server_url, json=payload, headers=headers) as response:
                 if response.status != 200:
                     logger.warning(f"Cannot set disagg server steady clock offset for server {server_url}, the perf metrics timestamps could be mis-aligned")
 

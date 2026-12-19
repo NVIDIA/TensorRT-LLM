@@ -100,6 +100,8 @@ if TYPE_CHECKING:
     TRTLLM_PROMPT_EMBEDS_MAX_BYTES: Optional[str]
     TLLM_TORCH_PROFILER_DIR: Optional[str]
     TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE: Optional[str]
+    TRTLLM_REQUEST_TRACE_DIR: str
+    TRTLLM_REQUEST_TRACE_IDENTITY: str
     # Launcher-internal variables.
     TRTLLM_DISAGG_CONFIG_FILE: str
     TRTLLM_DISAGG_COORDINATOR_URL: str
@@ -653,6 +655,25 @@ _DEPLOY: tuple[EnvVar, ...] = (
         also_read_by=(
             "tensorrt_llm/_torch/pyexecutor/model_loader.py",
             "tests/integration/defs/perf/test_perf_sanity.py",
+        ),
+    ),
+    EnvVar(
+        "TRTLLM_REQUEST_TRACE_DIR",
+        "deploy",
+        _raw("TRTLLM_REQUEST_TRACE_DIR", ""),
+        default="empty: request trace disabled, no middleware installed",
+        description=(
+            "Directory where trtllm-serve writes per-request and per-response JSONL trace files."
+        ),
+    ),
+    EnvVar(
+        "TRTLLM_REQUEST_TRACE_IDENTITY",
+        "deploy",
+        _raw("TRTLLM_REQUEST_TRACE_IDENTITY", ""),
+        default="empty: no identity plugin loaded",
+        description=(
+            "Optional '<module>:<callable>' plugin that adds deployment-specific identity fields "
+            "to each request-trace line when TRTLLM_REQUEST_TRACE_DIR is set."
         ),
     ),
 )
