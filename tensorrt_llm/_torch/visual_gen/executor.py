@@ -3,6 +3,7 @@
 
 import asyncio
 import atexit
+import contextlib
 import os
 import queue
 import socket
@@ -26,6 +27,7 @@ from typing import (
     Iterator,
     List,
     Literal,
+    Mapping,
     Optional,
     Set,
     Tuple,
@@ -168,11 +170,110 @@ def _reap_worker_process(process: mp.Process) -> bool:
     return True
 
 
+def _available_cpu_count() -> int:
+    """Return the number of CPUs the calling thread may run on."""
+    try:
+        return len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+def _local_worker_env_overrides(world_size: int, cpu_count: int) -> dict[str, str]:
+    """Return the environment each locally spawned worker needs to share the host CPUs.
+
+    Workers on one host split ``cpu_count`` CPUs evenly for OpenMP/intra-op
+    threads. ``_spawn_environ`` decides under its lock whether a user value
+    takes precedence.
+    """
+    if world_size <= 1:
+        return {}
+    return {"OMP_NUM_THREADS": str(max(1, cpu_count // world_size))}
+
+
+# Serializes the temporary os.environ edits made while spawning workers.
+_SPAWN_ENVIRON_LOCK = threading.Lock()
+# Bounds the wait for another spawn batch, whose Process.start() may never return.
+_SPAWN_ENVIRON_LOCK_TIMEOUT = 30.0
+# Slice of the lock wait between checks for a cancelled spawn batch.
+_SPAWN_ENVIRON_LOCK_POLL_INTERVAL = 0.05
+
+
+@contextlib.contextmanager
+def _spawn_environ(overrides: Mapping[str, str], cancelled: threading.Event) -> Iterator[None]:
+    """Apply ``overrides`` to os.environ while spawn children are started.
+
+    A spawn child copies this process's environment at ``Process.start()``,
+    before it imports anything. Other threads of this process can observe the
+    overrides until the context exits, which restores the previous values.
+    A key that already has a non-empty value when the lock is acquired keeps
+    that value. Every batch, also one with no overrides, holds the lock while
+    its children start, so no child starts while another batch's overrides
+    are applied. The overrides are not applied if ``cancelled`` is set while
+    waiting for the lock or if another spawn batch holds the lock past the
+    timeout.
+    """
+    deadline = time.monotonic() + _SPAWN_ENVIRON_LOCK_TIMEOUT
+    acquired = False
+    while not cancelled.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if overrides:
+                requested = ", ".join(f"{key}={value}" for key, value in sorted(overrides.items()))
+                # Snapshot read without the lock; the lock holder may change these values
+                # afterwards.
+                current_values = {key: os.environ.get(key) for key in sorted(overrides)}
+                current = ", ".join(
+                    f"{key} was {'unset' if value is None else 'empty' if not value else value} when the wait timed out"
+                    for key, value in current_values.items()
+                )
+                logger.warning(
+                    f"DiffusionClient: Could not apply {requested} because another worker spawn "
+                    f"batch has held the environment lock for {_SPAWN_ENVIRON_LOCK_TIMEOUT:.0f}s; "
+                    f"workers inherit the current environment ({current})"
+                )
+            else:
+                logger.warning(
+                    "DiffusionClient: Starting workers while another worker spawn batch has "
+                    f"held the environment lock for {_SPAWN_ENVIRON_LOCK_TIMEOUT:.0f}s; "
+                    "workers inherit the current environment"
+                )
+            break
+        if _SPAWN_ENVIRON_LOCK.acquire(timeout=min(remaining, _SPAWN_ENVIRON_LOCK_POLL_INTERVAL)):
+            acquired = True
+            break
+    if not acquired:
+        yield
+        return
+    applied = {key: value for key, value in overrides.items() if not os.environ.get(key)}
+    previous = {key: os.environ.get(key) for key in applied}
+    try:
+        if applied:
+            os.environ.update(applied)
+            logger.info(
+                "DiffusionClient: Starting each worker with "
+                + ", ".join(f"{key}={value}" for key, value in sorted(applied.items()))
+                + "; set OMP_NUM_THREADS to override"
+            )
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        _SPAWN_ENVIRON_LOCK.release()
+
+
 class _WorkerProcessSpawner:
     """Spawn workers off the signal-handling thread and reap late starts."""
 
-    def __init__(self, processes: List[mp.Process]):
+    def __init__(
+        self,
+        processes: list[mp.Process],
+        env_overrides: Mapping[str, str] | None = None,
+    ) -> None:
         self._processes = processes
+        self._env_overrides = dict(env_overrides or {})
         self._spawn_cancelled = _Event()
         self._spawn_complete = _Event()
         self._thread_entered = _Event()
@@ -224,10 +325,11 @@ class _WorkerProcessSpawner:
     def _run(self) -> None:
         try:
             self._thread_entered.set()
-            for process in self._processes:
-                if self._spawn_cancelled.is_set():
-                    break
-                process.start()
+            with _spawn_environ(self._env_overrides, self._spawn_cancelled):
+                for process in self._processes:
+                    if self._spawn_cancelled.is_set():
+                        break
+                    process.start()
         except BaseException as e:
             self._spawn_error = e
             logger.error(f"VisualGen worker process spawn failed: {e}")
@@ -1590,12 +1692,16 @@ class DiffusionRemoteClient:
                     )
                     self.worker_processes.append(p)
 
+                env_overrides = _local_worker_env_overrides(self.n_workers, _available_cpu_count())
+
                 # Process.start() can block during spawn bootstrap. Run the
                 # finite spawn batch away from Python's signal-handling thread
                 # so shutdown can remain bounded. This thread exits as soon as
                 # spawning finishes; worker lifetime follows the coordinator
                 # process through the native watchdog instead.
-                self._worker_spawner = _WorkerProcessSpawner(self.worker_processes)
+                self._worker_spawner = _WorkerProcessSpawner(
+                    self.worker_processes, env_overrides=env_overrides
+                )
                 self._worker_spawner.start()
                 self._worker_spawner.wait_for_spawn()
                 self._monitor_worker_liveness = True
