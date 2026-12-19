@@ -772,7 +772,8 @@ class DFlashForCausalLM(nn.Module):
         - input_adapter maps the target's token embeddings to hidden_size
           before the first draft layer.
         - output_adapter maps the draft's output to target_hidden_size after
-          the final norm, so the target's LM head can read it.
+          the final norm, so the target's LM head can read it. On one GPU, a
+          folded LM head can replace both (see _build_folded_lm_head).
         Only generic DFlash drafters support them.
         """
         target_hidden_size = getattr(pretrained_config, "target_hidden_size", None)
@@ -956,8 +957,8 @@ class DFlashForCausalLM(nn.Module):
         # Built in load_weights() for a drafter of another width than the target.
         self.input_adapter = None
         self.output_adapter = None
-        # The target's LM head with output_adapter folded in. Set by
-        # load_weights_from_target_model() and filled by cache_derived_state().
+        # The target's LM head with output_adapter folded in.
+        # load_weights_from_target_model() sets it and cache_derived_state() fills it.
         # It is not a submodule, so checkpoint loading and refit do not look for
         # its weight.
         self._folded_lm_head: Optional[LMHead] = None
@@ -1551,7 +1552,11 @@ class DFlashForCausalLM(nn.Module):
             )
 
     def load_weights_from_target_model(self, target_model: torch.nn.Module) -> None:
-        """Share embed_tokens and lm_head from the target model."""
+        """Share embed_tokens and lm_head from the target, and make or keep the folded LM head.
+
+        For a narrower draft on one GPU, the folded LM head is a new
+        [vocab_size, hidden_size] tensor in GPU memory.
+        """
         self.draft_model_full.model.embed_tokens = target_model.model.embed_tokens
         self.draft_model_full.lm_head = target_model.lm_head
         self.lm_head = target_model.lm_head
@@ -1563,7 +1568,7 @@ class DFlashForCausalLM(nn.Module):
         return self.lm_head if self._folded_lm_head is None else self._folded_lm_head
 
     def _fold_blocker(self) -> Optional[str]:
-        """Why ``output_adapter`` cannot be folded into the LM head, or None if it can.
+        """Give the reason why the drafter cannot fold ``output_adapter`` into the LM head, or None.
 
         The fold supports only a draft narrower than the target on one GPU, a
         dense bfloat16 LM head without a bias, and a bfloat16 ``output_adapter``.
@@ -1591,13 +1596,15 @@ class DFlashForCausalLM(nn.Module):
         return None
 
     def _build_folded_lm_head(self) -> None:
-        """Make the folded LM head for a drafter of another width than the target.
+        """Make or keep the folded LM head of a draft narrower than the target.
 
         The draft logits are ``lm_head(output_adapter(h)) = (W_head @ W_out) h``.
         A head that holds ``W_head @ W_out`` [vocab, hidden_size] gives them in
         one GEMM, and it reads hidden_size instead of target_hidden_size.
-        This makes the head and leaves its weight empty: cache_derived_state()
-        fills it. Other heads keep ``output_adapter``.
+        A new head has an empty weight until cache_derived_state() fills it.
+        A head that still fits stays, because captured CUDA graphs read its weight.
+        When the fold does not apply, ``_folded_lm_head`` is None and the drafter
+        keeps ``output_adapter``.
 
         ``TRTLLM_DFLASH_FOLD_LM_HEAD=0`` keeps the two GEMMs.
         """
@@ -1632,11 +1639,11 @@ class DFlashForCausalLM(nn.Module):
                 output_dtype=lm_head.output_dtype,
             )
         folded.weight.requires_grad_(False)
-        # Not assigned through nn.Module, which would make it a submodule.
+        # object.__setattr__ keeps it out of the submodules.
         object.__setattr__(self, "_folded_lm_head", folded)
         logger.info(
             f"{type(self).__name__}: output_adapter is folded into the LM head "
-            f"(weight {list(shape)})."
+            f"(weight {list(shape)}, {folded.weight.nbytes / 1e6:.0f} MB)."
         )
 
     # Rows of the LM head that each FP32 product of the fold reads.
@@ -1645,9 +1652,9 @@ class DFlashForCausalLM(nn.Module):
     def cache_derived_state(self) -> None:
         """Fill the folded LM head from the current LM head and output_adapter.
 
-        The product is in FP32 with one rounding to the head's dtype. It is
-        written in place, so captured CUDA graphs read the new weight after a
-        refit.
+        The product is in FP32 with one rounding to the head's dtype. This
+        method writes it in place, so captured CUDA graphs read the new weight
+        after a refit.
         """
         folded = self._folded_lm_head
         if folded is None:
@@ -1660,7 +1667,7 @@ class DFlashForCausalLM(nn.Module):
                 folded.weight[start : start + self._FOLD_ROWS].copy_(rows @ out_weight)
 
     def post_load_weights(self) -> None:
-        """Run after every weight load and refit."""
+        """Refill the folded LM head from the loaded weights."""
         self.cache_derived_state()
 
     def precompute_context_kv(

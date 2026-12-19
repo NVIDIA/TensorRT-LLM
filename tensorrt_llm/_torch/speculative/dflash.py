@@ -3136,10 +3136,10 @@ class DFlashWorker(SpecWorkerBase):
                             attn_metadata,
                             True,
                         )
-                        # The drafter shares the target's LM head but not its logits
-                        # processor, so apply the transform its config declares,
-                        # before any refinement: a DSpark Markov bias is added to
-                        # the transformed logits.
+                        # The drafter uses the target's LM head, or its folded copy,
+                        # but not the target's logits processor. So apply the
+                        # transform that its config declares, before any refinement:
+                        # DSpark adds its Markov bias to the transformed logits.
                         gen_logits = draft_model.apply_draft_logit_transform(gen_logits)
 
                         vocab_size = gen_logits.shape[-1]
