@@ -1374,8 +1374,9 @@ def test_detect_without_config_is_a_failure(tmp_path):
     [
         ("glm_moe_dsa", "glm_moe_dsa"),  # GLM-5, GLM-5.2
         # GLM-4.5/4.6 and GLM-4.7 share glm4_moe but differ on whether the
-        # template prefills <think>; GLM-5.3-Flash prefills it whatever
-        # enable_thinking says. Neither is resolved automatically.
+        # template prefills <think>, so without a template glm4_moe is not
+        # resolved (see test_auto_detect_glm4_moe); GLM-5.3-Flash prefills it
+        # whatever enable_thinking says and is not resolved either.
         ("glm4_moe", None),
         ("glm5_next", None),
     ])
@@ -2461,3 +2462,57 @@ def test_minimax_m3_streaming_matches_parse_on_random_text(
         chunks = [text[i:j] for i, j in zip([0] + cuts, cuts + [len(text)])]
         expected = (whole.content, whole.reasoning_content)
         assert _m3_stream(kwargs, chunks) == expected, chunks
+
+
+# Generation prompts of the GLM-4.6 and GLM-4.7 chat templates, which both
+# report model_type "glm4_moe". GLM-4.6 re-renders reasoning of past assistant
+# turns in a <think> block, so only its generation prompt tells it apart.
+_GLM46_TEMPLATE = ("{%- for m in messages -%}{%- if m.role == 'assistant' -%}"
+                   "<|assistant|>\n<think>{{ m.reasoning_content }}</think>"
+                   "{{ m.content }}{%- endif -%}{%- endfor -%}"
+                   "{%- if add_generation_prompt -%}<|assistant|>"
+                   "{{- '\n<think></think>' if (enable_thinking is defined and "
+                   "not enable_thinking) else '' -}}{%- endif -%}")
+_GLM47_TEMPLATE = ("{%- if add_generation_prompt -%}<|assistant|>"
+                   "{{- '</think>' if (enable_thinking is defined and "
+                   "not enable_thinking) else '<think>' -}}{%- endif -%}")
+
+
+@pytest.mark.parametrize(("jinja", "expected"), [
+    pytest.param(_GLM46_TEMPLATE, "glm45", id="glm-4.6"),
+    pytest.param(_GLM47_TEMPLATE, "glm47", id="glm-4.7"),
+    pytest.param(None, None, id="no-template"),
+])
+def test_auto_detect_glm4_moe(tmp_path, jinja, expected):
+    """glm4_moe picks glm47 when the template prefills <think>, else glm45.
+
+    Without a template GLM-4.5/4.6 and GLM-4.7 cannot be told apart.
+    """
+    model_dir = str(tmp_path / "GLM")
+    _write_qwen3_checkpoint(model_dir,
+                            "glm4_moe",
+                            jinja=jinja,
+                            tokenizer_config=_TOKENIZER_CONFIG_WITHOUT_TEMPLATE)
+
+    assert detect_auto_reasoning_parser(model_dir) == AutoReasoningParserResult(
+        expected)
+
+
+@pytest.mark.parametrize(("jinja", "expected"), [
+    pytest.param(_GLM47_TEMPLATE, "glm47", id="glm-4.7"),
+    pytest.param(_GLM46_TEMPLATE, "glm45", id="glm-4.6"),
+    pytest.param(None, None, id="no-template"),
+])
+def test_auto_detect_glm4_moe_lite(tmp_path, jinja, expected):
+    """GLM-4.7-Flash reports glm4_moe_lite and ships the GLM-4.7 template.
+
+    It is resolved from the template like glm4_moe, not from the model type.
+    """
+    model_dir = str(tmp_path / "GLM-4.7-Flash")
+    _write_qwen3_checkpoint(model_dir,
+                            "glm4_moe_lite",
+                            jinja=jinja,
+                            tokenizer_config=_TOKENIZER_CONFIG_WITHOUT_TEMPLATE)
+
+    assert detect_auto_reasoning_parser(model_dir) == AutoReasoningParserResult(
+        expected)

@@ -756,6 +756,10 @@ MODEL_TYPE_TO_REASONING_PARSER: dict[str, str] = {
     "nemotron4_text": "nemotron-v3",
     "exaone_moe": "k-exaone",
     "gemma4": "gemma4",
+    # GLM-4.5/4.6; GLM-4.7 shares the type and is told apart by its template.
+    "glm4_moe": "glm45",
+    # GLM-4.7-Flash, with the GLM-4.7 template.
+    "glm4_moe_lite": "glm47",
     "glm_moe_dsa": "glm_moe_dsa",
     "kimi_k2": "kimi_k2",
     "kimi_k25": "kimi_k25",
@@ -776,6 +780,13 @@ _QWEN3_MODEL_TYPES = frozenset({
     "qwen3_5",
     "qwen3_5_moe",
     "qwen3_next",
+})
+
+# GLM-4.5/4.6/4.7 (glm4_moe) and GLM-4.7-Flash (glm4_moe_lite), resolved from
+# the chat template.
+_GLM4_MOE_MODEL_TYPES = frozenset({
+    "glm4_moe",
+    "glm4_moe_lite",
 })
 
 # An empty, closed reasoning block, such as the "<think>\n\n</think>" that
@@ -881,6 +892,33 @@ def _generation_prompt_source(chat_template: str) -> str:
     return template if start < 0 else template[start:]
 
 
+def _resolve_glm4_moe_reasoning_parser(model: str) -> AutoReasoningParserResult:
+    """Tell GLM-4.7 from GLM-4.5/4.6; all report ``glm4_moe``.
+
+    GLM-4.7-Flash (``glm4_moe_lite``) ships the GLM-4.7 template and is
+    resolved the same way.
+
+    GLM-4.7 prefills ``<think>`` in the generation prompt (``glm47``).
+    GLM-4.5/4.6 write at most an empty ``<think></think>`` there, to turn
+    thinking off, and otherwise let the model open the block (``glm45``).
+    Without a readable template the two cannot be told apart, so detection
+    fails rather than guess.
+    """
+    chat_template = _read_chat_template(model)
+    if chat_template is None:
+        logger.warning(
+            "Cannot read a chat template for GLM model at '%s'. Pass "
+            "'--reasoning_parser glm45' for GLM-4.5/4.6 or 'glm47' for "
+            "GLM-4.7.",
+            model,
+        )
+        return AutoReasoningParserResult(None)
+    if "<think>" in _EMPTY_THINK_BLOCK.sub(
+            "", _generation_prompt_source(chat_template)):
+        return AutoReasoningParserResult("glm47")
+    return AutoReasoningParserResult("glm45")
+
+
 def _resolve_qwen3_reasoning_parser(model: str) -> AutoReasoningParserResult:
     """Distinguish Qwen3 hybrid / forced-thinking / forced-non-thinking models.
 
@@ -983,8 +1021,14 @@ def detect_auto_reasoning_parser(model: str) -> AutoReasoningParserResult:
     reports ``no_parser_needed``. It requires a Qwen ChatML
     (``<|im_start|>``) generation prompt that opens no ``<think>`` block,
     and a template that writes no reasoning elsewhere unless that prompt
-    closes an empty ``<think></think>`` block. Every other None result is a
-    detection failure.
+    closes an empty ``<think></think>`` block.
+
+    For GLM-4.5/4.6/4.7 (``glm4_moe``) and GLM-4.7-Flash (``glm4_moe_lite``),
+    picks ``glm47`` when the template's generation prompt prefills
+    ``<think>`` and ``glm45`` otherwise; without a readable template the
+    result is None.
+
+    Every other None result is a detection failure.
     """
     config_path = Path(model) / "config.json"
     if not config_path.exists():
@@ -1002,6 +1046,9 @@ def detect_auto_reasoning_parser(model: str) -> AutoReasoningParserResult:
 
     if model_type in _QWEN3_MODEL_TYPES:
         return _resolve_qwen3_reasoning_parser(model)
+
+    if model_type in _GLM4_MOE_MODEL_TYPES:
+        return _resolve_glm4_moe_reasoning_parser(model)
 
     return AutoReasoningParserResult(
         MODEL_TYPE_TO_REASONING_PARSER.get(model_type))
