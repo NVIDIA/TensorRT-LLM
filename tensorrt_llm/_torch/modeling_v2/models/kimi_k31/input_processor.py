@@ -358,32 +358,19 @@ class K31InputProcessor(
 
         An item costs its pre-merge patches and yields one embedding per merged cell of its grid.
         """
-        prepared = super().get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order)
         image_data = multimodal_data.get("image")
         if (
             multimodal_data.get("multimodal_embedding") is not None
             or not isinstance(image_data, dict)
             or image_data.get("image_grid_thw") is None
         ):
-            return prepared
+            return super().get_mm_item_metadata(prompt_token_ids, multimodal_data, mm_item_order)
+        # The processor and the vision tower both consume images in payload order.
         encoder_lengths, output_lengths = self._media_item_lengths(image_data)
-        if mm_item_order:
-            item_refs = [(entry["modality"], entry["index"]) for entry in mm_item_order]
-        elif prepared is not None:
-            item_refs = list(prepared.item_refs)
-        else:
-            item_refs = [("image", index) for index in range(len(encoder_lengths))]
-        if len(item_refs) != len(encoder_lengths) or any(
-            modality != "image" or not 0 <= index < len(encoder_lengths)
-            for modality, index in item_refs
-        ):
-            raise ValueError(
-                f"Prompt multimodal items {item_refs} do not match the {len(encoder_lengths)} processed Kimi images"
-            )
         return MultimodalItemMetadata(
-            item_refs,
-            encoder_token_lengths=[encoder_lengths[index] for _, index in item_refs],
-            output_embedding_lengths=[output_lengths[index] for _, index in item_refs],
+            item_refs=[("image", index) for index in range(len(encoder_lengths))],
+            encoder_token_lengths=encoder_lengths,
+            output_embedding_lengths=output_lengths,
         )
 
     @torch.inference_mode()

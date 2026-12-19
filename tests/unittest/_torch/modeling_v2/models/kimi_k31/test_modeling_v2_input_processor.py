@@ -339,6 +339,26 @@ def _fake_kimi_processor(processor_cls, *, include_sep: bool = True, add_bos: bo
     return proc, raw_tok
 
 
+def test_k31_rejects_reversed_image_references() -> None:
+    from tensorrt_llm.inputs import create_input_processor_with_hash
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    proc, tok = _fake_kimi_processor(K31InputProcessor)
+    wrapped = create_input_processor_with_hash(proc)
+    images = [Image.new("RGB", (28, 28), color) for color in ("red", "blue")]
+    prompt = "<|kimi_image_placeholder|> then <|kimi_image_placeholder|>"
+    for form in ({"prompt": prompt}, {"prompt_token_ids": tok.encode(prompt)}):
+        with pytest.raises(ValueError, match="prompt item order"):
+            wrapped(
+                {
+                    **form,
+                    "multi_modal_data": {"image": images},
+                    "mm_item_order": [{"modality": "image", "index": i} for i in (1, 0)],
+                },
+                SamplingParams(),
+            )
+
+
 @pytest.mark.parametrize(
     "processor_cls", [K31InputProcessor, modeling_kimi_k3_vl.KimiK3InputProcessor]
 )
