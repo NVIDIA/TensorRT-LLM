@@ -31,8 +31,8 @@ from pydantic import ValidationError
 
 from tensorrt_llm.inputs.chat_template_guard import validate_chat_template_kwargs
 from tensorrt_llm.serve import responses_utils
-from tensorrt_llm.serve.anthropic_adapter import convert_anthropic_request
-from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
+from tensorrt_llm.serve.api.anthropic.adapter import convert_anthropic_request
+from tensorrt_llm.serve.api.anthropic.protocol import AnthropicMessagesRequest
 from tensorrt_llm.serve.harmony_adapter import maybe_transform_reasoning_effort
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
