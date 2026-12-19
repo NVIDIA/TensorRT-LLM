@@ -213,6 +213,7 @@ l0_b200:
   - unittest/_torch/modules/test_mxfp8_linear.py
   - unittest/_torch/modules/test_group_rmn_norm.py
   - unittest/_torch/modules/test_swiglu_2in.py
+  - unittest/_torch/modules/test_swiglu_flashinfer_eager.py
   - unittest/_torch/modules/test_gated_mlp_split.py
   - unittest/_torch/modules/test_low_m_gemm.py
   - unittest/_torch/modules/test_low_m_mma_gemm.py

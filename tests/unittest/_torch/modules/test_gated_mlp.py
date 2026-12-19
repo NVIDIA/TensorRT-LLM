@@ -65,6 +65,7 @@ def test_diffusion_config_without_locality_domain_policy() -> None:
         assert projection._locality_domain_weight_shards is None
 
 
+@pytest.mark.cpu_only
 def test_gate_up_partition_falls_back_to_swiglu(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -76,8 +77,8 @@ def test_gate_up_partition_falls_back_to_swiglu(
 
     gate, up = projected.chunk(2, dim=-1)
     activated = F.silu(gate) * up
-    swiglu = Mock(side_effect=lambda value, **kwargs: F.silu(value[..., :2]) * value[..., 2:])
-    monkeypatch.setattr(gated_mlp_module, "swiglu", swiglu)
+    swiglu = Mock(side_effect=lambda value: F.silu(value[..., :2]) * value[..., 2:])
+    monkeypatch.setattr(gated_mlp_module, "swiglu_flashinfer_eager", swiglu)
     fused_gate_up_swiglu = Mock(side_effect=AssertionError("Blackwell fused op must not run"))
     monkeypatch.setattr(mlp, "_fused_gate_up_swiglu", fused_gate_up_swiglu)
 
@@ -86,17 +87,53 @@ def test_gate_up_partition_falls_back_to_swiglu(
 
     assert not mlp._can_fuse_gate_up_swiglu()
     mlp.gate_up_proj.forward.assert_called_once_with(inputs)
-    # ``GatedMLP`` forwards all three SwiGLU shape parameters on every call;
-    # they are None here because this layer is plain SwiGLU.
-    swiglu.assert_called_once_with(
-        projected, swiglu_limit=None, swiglu_alpha=None, swiglu_beta=None
-    )
+    # A plain SwiGLU layer (no limit, alpha or beta) runs swiglu_flashinfer_eager.
+    swiglu.assert_called_once_with(projected)
     mlp.down_proj.forward.assert_called_once()
     down_args, down_kwargs = mlp.down_proj.forward.call_args
     torch.testing.assert_close(down_args[0], activated)
     assert down_kwargs == {"all_reduce_params": None, "layer_idx": None}
     fused_gate_up_swiglu.assert_not_called()
     torch.testing.assert_close(output, activated + 1)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "swiglu_kwargs",
+    [
+        pytest.param({}, id="plain"),
+        pytest.param({"swiglu_limit": 7.0}, id="limit"),
+        pytest.param({"swiglu_alpha": 1.702, "swiglu_beta": 1.0}, id="swiglu-oai"),
+        pytest.param({"swiglu_alpha": 1.0}, id="explicit-alpha"),
+    ],
+)
+def test_unquantized_activation_routing(
+    monkeypatch: pytest.MonkeyPatch,
+    swiglu_kwargs: dict,
+) -> None:
+    """Only a layer with no limit, alpha or beta runs swiglu_flashinfer_eager."""
+    mlp = GatedMLP(hidden_size=2, intermediate_size=2, bias=False, **swiglu_kwargs)
+    eager = Mock(return_value="eager")
+    swiglu = Mock(return_value="swiglu")
+    monkeypatch.setattr(gated_mlp_module, "swiglu_flashinfer_eager", eager)
+    monkeypatch.setattr(gated_mlp_module, "swiglu", swiglu)
+    x = torch.zeros(1, 4)
+
+    result = mlp._apply_activation(x)
+
+    if swiglu_kwargs:
+        assert result == "swiglu"
+        eager.assert_not_called()
+        swiglu.assert_called_once_with(
+            x,
+            swiglu_limit=swiglu_kwargs.get("swiglu_limit"),
+            swiglu_alpha=swiglu_kwargs.get("swiglu_alpha"),
+            swiglu_beta=swiglu_kwargs.get("swiglu_beta"),
+        )
+    else:
+        assert result == "eager"
+        eager.assert_called_once_with(x)
+        swiglu.assert_not_called()
 
 
 @pytest.mark.parametrize(
