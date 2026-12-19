@@ -4960,6 +4960,10 @@ class PyExecutor:
         active = {id(req) for req in self.active_requests}
         return [req for req in new_requests if id(req) in active]
 
+    def _early_fetched_ids(self) -> Set[int]:
+        """Object ids of the requests the early fetch activated that wait for the next schedule."""
+        return {id(req) for req in self._adp_early_requests}
+
     def _has_pending_connector_transfers(self) -> bool:
         connector = getattr(self, "kv_connector_manager", None)
         if connector is None:
@@ -15715,8 +15719,19 @@ class PyExecutor:
                 # responses, to stay peer-aligned.
                 self._enqueue_responses(waiting_responses)
 
-        failed_requests = (list(self.active_requests)
-                           if requests is None else requests)
+        # Requests an early fetch activated after the failed step's launch
+        # (_adp_fetch_after_launch) took no part in it: a recoverable error
+        # without a request subset leaves them active for the next schedule.
+        early_ids = (self._early_fetched_ids() if requests is None
+                     and not is_fatal and self._adp_early_requests else None)
+        if requests is None:
+            failed_requests = (list(self.active_requests)
+                               if early_ids is None else [
+                                   request for request in self.active_requests
+                                   if id(request) not in early_ids
+                               ])
+        else:
+            failed_requests = requests
         if not is_fatal:
             # Async work enqueued before the failure -- the model engine's
             # input H2D copy in particular -- can still be reading the failed
@@ -15804,11 +15819,13 @@ class PyExecutor:
                 ends_sequence_group=group is not None and group.size > 1)
         if requests is None:
             parked = self._held_transfer_failures()
-            if parked:
-                held_ids = {id(request) for request, _ in parked.values()}
+            if parked or early_ids:
+                kept_ids = {id(request) for request, _ in parked.values()}
+                if early_ids:
+                    kept_ids |= early_ids
                 self.active_requests = [
                     request for request in self.active_requests
-                    if id(request) in held_ids
+                    if id(request) in kept_ids
                 ]
             else:
                 self.active_requests.clear()

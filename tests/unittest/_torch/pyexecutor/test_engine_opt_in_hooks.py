@@ -4,7 +4,7 @@
 nothing, and does what its field says when declared. Device-free: the engine objects are built without
 their constructors and given only the state the code under test reads."""
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -603,3 +603,54 @@ def test_requests_failed_after_the_early_fetch_are_not_scheduled():
 
     assert executor._take_adp_early_fetch() == [live]
     assert (executor.num_fetch_requests, executor.num_fetch_requests_cur_rank) == (2, 2)
+
+
+# ---- adp_fetch_after_launch: recoverable errors ----------------------------------------------------
+
+
+def _request(request_id):
+    return SimpleNamespace(
+        py_request_id=request_id,
+        is_child=False,
+        parent_request_id=None,
+        py_client_id=None,
+        context_remaining_length=0,
+        py_sequence_group=None,
+    )
+
+
+def _error_executor(active, early):
+    executor = Mock(
+        enable_attention_dp=False,
+        kv_connector_manager=None,
+        _fatal_error=None,
+        active_requests=list(active),
+        _adp_early_requests=list(early),
+        _pending_transfer_responses=[],
+        _pending_response_terminations=[],
+    )
+    executor._early_fetched_ids = MethodType(PyExecutor._early_fetched_ids, executor)
+    executor._publish_responses_and_terminate = MethodType(
+        PyExecutor._publish_responses_and_terminate, executor
+    )
+    executor._transfer_owns_request_blocks.return_value = False
+    executor._held_transfer_failures.return_value = {}
+    executor._ended_sequence_groups.return_value = {}
+    return executor
+
+
+@pytest.mark.parametrize("early_fetched", [False, True])
+def test_an_unscoped_recoverable_error_leaves_early_fetched_arrivals_schedulable(early_fetched):
+    failed = [_request(11), _request(12)]
+    arrival = _request(13)
+    executor = _error_executor([*failed, arrival], [arrival] if early_fetched else [])
+
+    PyExecutor._handle_errors(executor, "sampler failed", charge_budget=False)
+
+    terminated = [call.args[0] for call in executor._terminate_request.call_args_list]
+    if early_fetched:
+        assert terminated == failed
+        assert executor.active_requests == [arrival]
+    else:
+        assert terminated == [*failed, arrival]
+        assert executor.active_requests == []
