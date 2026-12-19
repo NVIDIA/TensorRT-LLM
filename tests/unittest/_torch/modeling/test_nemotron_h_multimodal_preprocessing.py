@@ -2358,7 +2358,8 @@ class TestFastPathVideoWithExtractedAudio:
         audio_features = proc._audio_extractor.audio_token_count(len(audio.samples))
         assert lengths[audio_index] - lengths[1 - audio_index] == audio_features
 
-    def test_one_evs_video_is_placed_by_its_run_count(self):
+    @staticmethod
+    def _make_evs_processor() -> NemotronHMultimodalInputProcessor:
         proc = _make_fast_path_audio_processor(video_target_num_patches=4)
         proc.video_pruning_rate = 0.5
         tokens = {proc.img_context_token: 20, proc.img_start_token: 500, proc.img_end_token: 501}
@@ -2368,6 +2369,28 @@ class TestFastPathVideoWithExtractedAudio:
             return torch.tensor([ids]) if kwargs.get("return_tensors") == "pt" else ids
 
         proc.tokenizer.encode.side_effect = encode
+        return proc
+
+    def test_evs_requires_payload_order_for_same_shape_videos(self) -> None:
+        process = create_input_processor_with_hash(self._make_evs_processor())
+        videos = [
+            VideoData([Image.new("RGB", (64, 64), color)] * 2, self._video_metadata())
+            for color in ("red", "blue")
+        ]
+        order = [{"modality": "video", "index": i} for i in (0, 1)]
+        request = {
+            "prompt_token_ids": [21, 55, 21],
+            "multi_modal_data": {"video": videos},
+            "mm_item_order": order,
+        }
+        _, extra = process(request, None)
+        assert extra["multimodal_input"].multimodal_item_run_cu_offsets == [0, 2, 4]
+        order.reverse()
+        with pytest.raises(ValueError, match="prompt item order"):
+            process(request, None)
+
+    def test_one_evs_video_is_placed_by_its_run_count(self):
+        proc = self._make_evs_processor()
         video = VideoData([Image.new("RGB", (64, 64))] * 2, self._video_metadata())
         ids, extra = proc.call_with_token_ids(
             {"prompt_token_ids": [21], "multi_modal_data": {"video": [video]}}, None

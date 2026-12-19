@@ -2592,9 +2592,10 @@ class NemotronHMultimodalInputProcessor(
             # The markers give the prompt order. The wrapper checks the
             # caller's item order against it.
             refs = self._prompt_item_refs(text_prompt, mm_data)
-        elif manifest:
+        elif manifest and not (videos is not None and self.video_pruning_rate > 0):
             refs = [(entry["modality"], entry["index"]) for entry in manifest]
         else:
+            # EVS rewrites the prompt with per-tubelet counts in video payload order.
             refs = [(modalities[0], i) for i in range(len(output_lengths[modalities[0]]))]
         if refs:
             multimodal_data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
