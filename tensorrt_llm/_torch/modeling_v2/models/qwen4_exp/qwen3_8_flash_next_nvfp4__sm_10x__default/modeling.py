@@ -19638,6 +19638,50 @@ class _DpShardDraftHead:
         return out
 
 
+class _MtpBf16DraftHead:
+    """Fused greedy draft head (`trtllm::lm_head_argmax`) for `MTPLayer`, installed on the spec
+    worker's `draft_head` hook when `_DpShardDraftHead` is not attached. Runs the MTP module's
+    stack-final hyper-connection mixer (`_mtp_head_final`), then delegates to `BF16DraftHead` so
+    the BF16 LM-head GEMV, shard argmax and TP key exchange run in one CUDA launch with no
+    materialized logits."""
+
+    def __init__(self, core, bf16_head) -> None:
+        self.core = core
+        self.head = bf16_head
+        self.max_rows = bf16_head.max_rows
+
+    def supports(self, rows: int) -> bool:
+        return self.head.supports(rows)
+
+    def serves(self, lm_head) -> bool:
+        return self.head.serves(lm_head)
+
+    def sample(self, hidden_states: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+        """Greedy draft tokens, int32 `[rows]` (into `out` when given)."""
+        final = _mtp_head_final(self.core, hidden_states)
+        return self.head.sample(final, out=out)
+
+
+def _build_mtp_bf16_draft_head(core, lm_head, worker) -> _MtpBf16DraftHead | None:
+    """Build `_MtpBf16DraftHead` over `trtllm::lm_head_argmax` when the LM head, worker and
+    device allow it; otherwise None (logged by `build_bf16_draft_head`). Non-collective: every
+    rank reaches the same decision from configuration and device capability."""
+    from tensorrt_llm._torch.modules.bf16_draft_head import build_bf16_draft_head
+    from tensorrt_llm._torch.speculative.vocab_parallel import is_vocab_sharded_lm_head
+
+    if type(lm_head) is not LMHead:
+        return None
+    if lm_head.tp_size > 1:
+        if not is_vocab_sharded_lm_head(lm_head):
+            return None
+    elif getattr(lm_head, "padding_size", 0) != 0:
+        return None
+    bf16_head = build_bf16_draft_head(lm_head, getattr(worker, "key_exchange", None))
+    if bf16_head is None:
+        return None
+    return _MtpBf16DraftHead(core, bf16_head)
+
+
 @torch.no_grad()
 def _dp_head_shard_check(group, lm_head, counts) -> list:
     """The row counts in `counts` at which this rank's slice logits (the group's GEMM over
@@ -19900,6 +19944,12 @@ class DraftModel:
     through the core on every read: this container is built while parameters are meta
     tensors, and materialization replaces the tensor objects."""
 
+    # The MTP layer is one sparse-GQA + MoE layer (no GDN or PLE sublayer), so target GDN
+    # recurrent-state promotion (`_commit_accepted_base_state`) shares zero writable buffers
+    # with the draft loop and may overlap on `_promotion_stream` even without `do_multi_stream()`.
+    promotes_target_state_beside = True
+    promotes_beside_without_multi_stream = True
+
     def __init__(self, core: Qwen4ExpDefaultModelingV2, lm_head, logits_processor) -> None:
         self.core = core
         self.mtp_layers = [MTPLayer(core, logits_processor)]
@@ -19908,6 +19958,30 @@ class DraftModel:
     @property
     def embed_tokens(self) -> torch.Tensor:
         return self.core.w["embed"]
+
+    @property
+    def commits_auxiliary_state_beside(self) -> bool:
+        """True when trunk and draft bind distinct non-compact QSA side planes (separate draft KV
+        manager and not C1 `hot_compact_index`), so `SpeculativeRollback.commit_speculative_states`
+        shares zero buffers with the MTP draft loop.
+
+        Under `hot_compact_index`, draft step d=0 still stages the draft layer's raw K into
+        `core.spec_rollback` and reads `core._bound.cm.qsa_tail_cache()` (shared with the trunk
+        tail pools updated by `commit_speculative_states`), so auxiliary commit must remain
+        serialized after the draft loop."""
+        tb = getattr(self.core, "_bound", None)
+        db = getattr(self.core, "_draft_bound", None)
+        rb = getattr(self.core, "spec_rollback", None)
+        return bool(
+            not getattr(self.core, "hot_compact_index", False)
+            and not getattr(rb, "_compact", False)
+            and tb is not None
+            and db is not None
+            and tb.cm is not db.cm
+            and tb.pools.position_cache is not None
+            and db.position_cache is not None
+            and tb.pools.position_cache.data_ptr() != db.position_cache.data_ptr()
+        )
 
 
 class SpeculativeRollback:
@@ -20197,11 +20271,17 @@ class SpeculativeRollback:
         num_accepted_tokens: torch.Tensor,
         state_indices: torch.Tensor,
         num_contexts: int,
-    ) -> None:
-        """Rewrite the staged planes to the accepted prefix. Called by the spec worker."""
+    ) -> dict | None:
+        """Rewrite the staged planes to the accepted prefix. Called by the spec worker.
+
+        Returns the consumed staged-tensor dict so callers running this commit on a secondary
+        stream during CUDA graph capture (`commits_auxiliary_state_beside`) can keep every
+        main-stream-allocated staged tensor alive until the join event (`wait_event`), preventing
+        the graph memory pool from recycling `pages`/`within`/`index_all` into the concurrent
+        draft loop."""
         pending, self._pending = self._pending, None
         if pending is None:
-            return
+            return None
         n, p = pending["n"], pending["p"]
         assert num_contexts == pending["num_contexts"], (
             f"the worker commits with {num_contexts} context requests and the forward staged "
@@ -20243,7 +20323,7 @@ class SpeculativeRollback:
                     logical_positions=pending["logical_positions"],
                     n_tail_layers=self._n_tail_layers,
                 )
-                return
+                return pending
             accepted = num_accepted_tokens[num_contexts : num_contexts + n].to(torch.long)
             slots = state_indices[num_contexts:].to(torch.long)
             rows = torch.arange(n, device=accepted.device)
@@ -20269,8 +20349,34 @@ class SpeculativeRollback:
                 p,
                 self._n_tail_layers,
             )
-            return
+            return pending
         position, position_old = pending["position"]
+        # When called on a secondary promotion stream (`commits_auxiliary_state_beside`) in eager
+        # mode, keep every staged tensor allocated on the trunk/PLE stream alive until this stream
+        # finishes reading it (covers both fused and non-fused eager rollback paths).
+        if num_accepted_tokens.is_cuda and not torch.cuda.is_current_stream_capturing():
+            cur = torch.cuda.current_stream()
+            for t in (
+                num_accepted_tokens,
+                state_indices,
+                pending.get("ngram_stream"),
+                pending.get("ngram_candidates"),
+                pending.get("conv_prev"),
+                pending.get("conv_x"),
+                position_old,
+                pages,
+                within,
+                pending.get("index_all"),
+            ):
+                if isinstance(t, torch.Tensor) and t.is_cuda:
+                    try:
+                        t.record_stream(cur)
+                    except RuntimeError as e:
+                        if (
+                            torch.cuda.memory.get_allocator_backend() != "cudaMallocAsync"
+                            or "ptr not found in ptr_info" not in str(e)
+                        ):
+                            raise
         if pending["fused"]:
             spec_rollback_commit(
                 num_accepted_tokens[num_contexts : num_contexts + n],
@@ -20288,7 +20394,7 @@ class SpeculativeRollback:
                 strides,
                 pending["index_all"],
             )
-            return
+            return pending
         accepted = num_accepted_tokens[num_contexts : num_contexts + n].to(torch.long)
         slots = state_indices[num_contexts:].to(torch.long)
         rows = torch.arange(n, device=accepted.device)
@@ -20306,6 +20412,7 @@ class SpeculativeRollback:
         position[pages, within] = torch.where(
             rejected[:, None], position_old, position[pages, within]
         )
+        return pending
 
 
 # -------------------------------------------------------------------- shell ---
@@ -21125,10 +21232,20 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
         super().post_load_weights()
         self.model.post_load_weights()
         if self.one_rank:
+            # TP1 runs its draft head on the FP8/NVFP4 `_Fp8Head` (2x-4x less weight bandwidth
+            # than BF16 `lm_head_argmax`), so keep `spec_worker.draft_head` unset here.
             self._build_heads(self.lm_head.weight.data)
-        elif self.spec_worker is not None and self._dp_head_shard is None:
-            # Collective where set (every rank of the attention-DP group builds it).
-            self._dp_head_shard = _dp_head_shard_build(self, self.lm_head.weight.device)
+        elif self.spec_worker is not None:
+            if self._dp_head_shard is None:
+                # Collective where set (every rank of the attention-DP group builds it).
+                self._dp_head_shard = _dp_head_shard_build(self, self.lm_head.weight.device)
+            if (
+                getattr(self.spec_worker, "is_mtp_eagle", False)
+                and getattr(self.spec_worker, "draft_head", 1) is None
+            ):
+                self.spec_worker.draft_head = _build_mtp_bf16_draft_head(
+                    self.model, self.lm_head, self.spec_worker
+                )
 
     def _build_heads(self, weight: torch.Tensor) -> None:
         """The tp1 heads' copies of `weight`: the draft head's FP8 copies (per row, and packed
