@@ -819,24 +819,79 @@ def test_startup_failure_after_trace_start_closes_writer(serve_env, monkeypatch)
 @through_the_server
 @pytest.mark.asyncio
 async def test_trace_start_cancellation_closes_writer(serve_env, monkeypatch):
+    from tensorrt_llm.inputs.media_io import BaseMediaIO
+
     server, _ = _server_with_trace(serve_env)
-    closed = []
-    orig_close = server._request_trace.close
+    events = []
+    orig_trace_close = server._request_trace.close
+    orig_metrics_close = server._perf_metrics_writer.close
+    orig_generator_shutdown = server.generator.shutdown
+    orig_metrics_exec_shutdown = server._metrics_stats_executor.shutdown
+    orig_media_exec_shutdown = server._media_load_executor.shutdown
 
     async def _cancelled_start():
         raise asyncio.CancelledError()
 
-    async def _recording_close():
-        closed.append(True)
-        await orig_close()
+    async def _recording_trace_close():
+        events.append("trace_close")
+        await orig_trace_close()
+
+    async def _recording_metrics_close():
+        events.append("metrics_close")
+        await orig_metrics_close()
+
+    async def _unexpected_encode_batcher_shutdown():
+        events.append("encode_batcher_shutdown")
+
+    async def _unexpected_deregister():
+        events.append("deregister_server")
+
+    def _recording_generator_shutdown():
+        events.append("generator_shutdown")
+        orig_generator_shutdown()
+
+    def _recording_metrics_exec_shutdown(*args, **kwargs):
+        events.append("metrics_executor_shutdown")
+        return orig_metrics_exec_shutdown(*args, **kwargs)
+
+    def _recording_media_exec_shutdown(*args, **kwargs):
+        events.append("media_executor_shutdown")
+        return orig_media_exec_shutdown(*args, **kwargs)
 
     monkeypatch.setattr(server._request_trace, "start", _cancelled_start)
-    monkeypatch.setattr(server._request_trace, "close", _recording_close)
+    monkeypatch.setattr(server._request_trace, "close", _recording_trace_close)
+    monkeypatch.setattr(server._perf_metrics_writer, "close", _recording_metrics_close)
+    monkeypatch.setattr(
+        server,
+        "_tokenization_owners",
+        SimpleNamespace(close=lambda: events.append("tokenization_owners_close")),
+    )
+    monkeypatch.setattr(
+        server,
+        "encode_batcher",
+        SimpleNamespace(shutdown=_unexpected_encode_batcher_shutdown),
+    )
+    monkeypatch.setattr(server, "_deregister_server", _unexpected_deregister)
+    monkeypatch.setattr(server.generator, "shutdown", _recording_generator_shutdown)
+    monkeypatch.setattr(
+        server._metrics_stats_executor, "shutdown", _recording_metrics_exec_shutdown
+    )
+    monkeypatch.setattr(server._media_load_executor, "shutdown", _recording_media_exec_shutdown)
 
     with pytest.raises(asyncio.CancelledError):
         async with server.app.router.lifespan_context(server.app):
             pass
-    assert closed == [True]
+
+    assert events == [
+        "trace_close",
+        "metrics_close",
+        "tokenization_owners_close",
+        "generator_shutdown",
+        "metrics_executor_shutdown",
+        "media_executor_shutdown",
+    ]
+    assert server.generator._executor.doing_shutdown is True
+    assert BaseMediaIO._executor is not server._media_load_executor
 
 
 @pytest.mark.asyncio
