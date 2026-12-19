@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Python extensions for executor requests."""
 
+import bisect
 import itertools
 import operator
 from copy import copy, deepcopy
@@ -1821,9 +1822,11 @@ def get_mm_max_resident_embeddings(
     Without context chunking, or without `multimodal_embed_mask_cumsum` to
     place item rows in the prompt, prefill uses every item at once. Otherwise
     prefill holds only the items of its current chunk and releases each item
-    after consuming it. A chunk can end at any multiple of
-    `context_chunk_unit_size`, so the items that share one unit of the prompt
-    are the ones that must be resident together.
+    after consuming it. When `mm_bidirectional_blocks` is set, each
+    bidirectional run is indivisible and `MultimodalScheduler._get_chunk_size_before_item`
+    can cut between adjacent runs, so resident embeddings are sized per run;
+    otherwise a chunk can end at any multiple of `context_chunk_unit_size`, so
+    items sharing a unit are sized together.
     """
     mm_data = request.py_multimodal_data
     cumsum = (mm_data.get("multimodal_embed_mask_cumsum") if isinstance(
@@ -1842,14 +1845,133 @@ def get_mm_max_resident_embeddings(
     positions = torch.searchsorted(
         cumsum, torch.tensor(first_rows + last_rows,
                              dtype=cumsum.dtype)).tolist()
+    items = list(
+        zip(positions[:len(lengths)], positions[len(lengths):], lengths))
+    runs = get_mm_bidirectional_runs(request)
+    if runs:
+        run_rows = [0] * len(runs)
+        for first, last, length in items:
+            run_idx = max(0, bisect.bisect_left(runs, (first + 1, 0)) - 1)
+            while run_idx < len(runs) and runs[run_idx][0] <= last:
+                if runs[run_idx][1] > first:
+                    run_rows[run_idx] += length
+                run_idx += 1
+        return max(run_rows, default=0)
     unit_ranges = [(first // context_chunk_unit_size,
-                    last // context_chunk_unit_size) for first, last in zip(
-                        positions[:len(lengths)], positions[len(lengths):])]
+                    last // context_chunk_unit_size)
+                   for first, last, _ in items]
     # A unit shared by several items is the last unit of the first of them.
     return max((sum(length
                     for (first, last), length in zip(unit_ranges, lengths)
                     if first <= unit <= last) for _, unit in unit_ranges),
                default=0)
+
+
+def get_mm_bidirectional_runs(request: LlmRequest) -> list[tuple[int, int]]:
+    """Return sorted half-open prompt spans ``[start, end)`` of bidirectional MM runs."""
+    mm_data = getattr(request, "py_multimodal_data", None)
+    if not isinstance(mm_data, dict) or not mm_data.get(
+            "mm_bidirectional_blocks", False):
+        return []
+    cumsum = mm_data.get("multimodal_embed_mask_cumsum")
+    if cumsum is None:
+        return []
+    cached = getattr(request, "_py_mm_bidirectional_runs_cache", None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] is cumsum:
+        return cached[1]
+    cumsum_arr = (cumsum.detach().cpu().numpy() if isinstance(
+        cumsum, torch.Tensor) else np.asarray(cumsum))
+    cumsum_i64 = np.asarray(cumsum_arr, dtype=np.int64)
+    if cumsum_i64.size == 0:
+        runs: list[tuple[int, int]] = []
+    else:
+        multimodal = np.diff(cumsum_i64, prepend=0) == 1
+        edges = np.flatnonzero(
+            np.diff(
+                np.concatenate([[False], multimodal, [False]]).astype(np.int8)))
+        runs = [(int(start), int(end))
+                for start, end in zip(edges[::2], edges[1::2])]
+    try:
+        setattr(request, "_py_mm_bidirectional_runs_cache", (cumsum, runs))
+    except (AttributeError, TypeError):
+        pass
+    return runs
+
+
+def mm_boundary_splits_run(runs: Sequence[tuple[int, int]], pos: int) -> bool:
+    """Return True when ``pos`` lies strictly inside a bidirectional MM run."""
+    if not runs or pos <= 0:
+        return False
+    run_idx = bisect.bisect_left(runs, (pos, -1)) - 1
+    return run_idx >= 0 and runs[run_idx][0] < pos < runs[run_idx][1]
+
+
+def find_mm_aligned_boundary_below(
+    runs: Sequence[tuple[int, int]],
+    limit: int,
+    floor_pos: int,
+    unit_size: int,
+) -> int:
+    """Return the largest ``unit_size``-aligned position in ``(floor_pos, limit]``
+    that does not split any run in ``runs``, or ``0`` if none exists."""
+    pos = (limit // unit_size) * unit_size if unit_size > 0 else limit
+    while pos > floor_pos:
+        run_idx = bisect.bisect_left(runs, (pos, -1)) - 1
+        if run_idx >= 0 and runs[run_idx][0] < pos < runs[run_idx][1]:
+            run_start = runs[run_idx][0]
+            pos = ((run_start // unit_size) *
+                   unit_size if unit_size > 0 else run_start)
+        else:
+            return pos
+    return 0
+
+
+def find_mm_aligned_boundary_above(
+    runs: Sequence[tuple[int, int]],
+    min_pos: int,
+    prompt_len: int,
+    unit_size: int,
+) -> int:
+    """Return the smallest ``unit_size``-aligned position (or ``prompt_len``)
+    at or above ``min_pos`` that does not split any run in ``runs``."""
+    if unit_size > 0 and min_pos < prompt_len:
+        pos = ((min_pos + unit_size - 1) // unit_size) * unit_size
+    else:
+        pos = min_pos
+    pos = min(pos, prompt_len)
+    while 0 < pos < prompt_len:
+        run_idx = bisect.bisect_left(runs, (pos, -1)) - 1
+        if run_idx >= 0 and runs[run_idx][0] < pos < runs[run_idx][1]:
+            run_end = runs[run_idx][1]
+            if unit_size > 0 and run_end < prompt_len:
+                pos = min(((run_end + unit_size - 1) // unit_size) * unit_size,
+                          prompt_len)
+            else:
+                pos = min(run_end, prompt_len)
+        else:
+            return pos
+    return pos
+
+
+def get_mm_next_chunk_end(
+    request: LlmRequest,
+    begin: int,
+    context_chunk_unit_size: int,
+) -> int:
+    """Return the prompt end of the smallest next chunk starting at ``begin``.
+
+    When ``context_chunk_size`` is zero and ``begin + context_chunk_unit_size``
+    falls inside a bidirectional MM run, extend to the end of that run so every
+    item belonging to the run is retained together across encoder steps.
+    """
+    end = begin + (request.context_chunk_size or context_chunk_unit_size)
+    if not request.context_chunk_size and end > begin:
+        runs = get_mm_bidirectional_runs(request)
+        if runs:
+            run_idx = bisect.bisect_left(runs, (end, -1)) - 1
+            if run_idx >= 0 and runs[run_idx][0] < end < runs[run_idx][1]:
+                end = runs[run_idx][1]
+    return end
 
 
 def needs_multimodal_item_encoding(mm_data: Optional[dict]) -> bool:
@@ -1959,6 +2081,25 @@ def get_mm_context_chunk_start(request: LlmRequest) -> int:
     return request.context_current_position
 
 
+def get_mm_item_prompt_start(request: LlmRequest, item_idx: int,
+                             begin: int) -> int:
+    """Return the prompt position of an item's first row at or after ``begin``,
+    or ``begin`` if unknown."""
+    mm_data = request.py_multimodal_data
+    cumsum = (mm_data.get("multimodal_embed_mask_cumsum") if isinstance(
+        mm_data, dict) else None)
+    state = request.py_mm_encoder_state
+    if cumsum is None or state is None:
+        return begin
+    num_positions = len(cumsum)
+    if num_positions == 0 or begin >= num_positions:
+        return begin
+    item_row_start = sum(state.embedding_lengths[:item_idx])
+    rows_before_begin = int(cumsum[begin - 1]) if begin > 0 else 0
+    row_start = max(item_row_start, rows_before_begin)
+    return int(torch.searchsorted(cumsum, row_start + 1).item())
+
+
 def get_mm_items_for_chunk(request: LlmRequest, chunk_start: int,
                            chunk_end: int) -> List[int]:
     """Return the MM items whose encoder rows a prompt range uses, in prompt order.
@@ -2004,7 +2145,8 @@ def get_mm_pending_items(
         request: The request whose encoder items are checked.
         context_chunk_unit_size: With None, search the remaining prompt.
             Otherwise use the current chunk size, falling back to one unit
-            when that size is zero after a chunk completes.
+            (extended through any overlapping bidirectional MM run) when that
+            size is zero after a chunk completes.
     """
     state = request.py_mm_encoder_state
     if state is None or not request.is_context_init_state:
@@ -2014,7 +2156,7 @@ def get_mm_pending_items(
         end = request.prompt_len
     else:
         # A completed chunk resets its size before the next scheduling pass.
-        end = begin + (request.context_chunk_size or context_chunk_unit_size)
+        end = get_mm_next_chunk_end(request, begin, context_chunk_unit_size)
     return [
         item_idx for item_idx in get_mm_items_for_chunk(request, begin, end)
         if not state.item_ready[item_idx]

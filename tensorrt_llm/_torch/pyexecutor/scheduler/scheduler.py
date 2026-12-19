@@ -3,6 +3,7 @@
 
 """Request schedulers used by the PyTorch executor."""
 
+import bisect
 import dataclasses
 import inspect
 from abc import ABC, abstractmethod
@@ -12,7 +13,6 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Optional, TypeAlias, TypeVar, cast
 
-import torch
 from strenum import StrEnum
 
 from tensorrt_llm.bindings import internal as tb_internal
@@ -26,10 +26,15 @@ from ..llm_request import (
     LlmRequest,
     LlmRequestState,
     MultimodalEncoderRequestState,
+    find_mm_aligned_boundary_below,
+    get_mm_bidirectional_runs,
     get_mm_context_chunk_start,
+    get_mm_item_prompt_start,
     get_mm_items_for_chunk,
+    get_mm_next_chunk_end,
     get_mm_pending_items,
     make_mm_encoder_transient_cache_key,
+    mm_boundary_splits_run,
     release_consumed_mm_items,
 )
 
@@ -431,13 +436,18 @@ class RequestScheduler(ABC):
     def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
         """Requests the scheduler could not schedule, which the executor must
         fail one by one, with their error messages: requests whose KV pages a
-        failed remote cache level took, and requests whose completion no longer
-        fits the KV cache.
+        failed remote cache level took, requests that hit an oversized
+        uncomputed bidirectional MM block, and requests whose completion no
+        longer fits the KV cache.
 
         Only the KV cache manager V2 scheduler reports these; the default has
         none.
         """
         return []
+
+    def pending_failed_request_ids(self) -> frozenset[int]:
+        """Request IDs queued for per-request failure in the last scheduling pass."""
+        return frozenset()
 
     def set_disagg_transfer_admission_controller(self, controller) -> None:
         """Register the executor's disaggregated KV-transfer window
@@ -839,6 +849,9 @@ class MultimodalScheduler(RequestScheduler):
     def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
         return self.scheduler.take_lost_kv_requests()
 
+    def pending_failed_request_ids(self) -> frozenset[int]:
+        return self.scheduler.pending_failed_request_ids()
+
     def set_transfer_held_requests(self, requests: RequestList) -> None:
         self.scheduler.set_transfer_held_requests(requests)
 
@@ -1118,16 +1131,10 @@ class MultimodalScheduler(RequestScheduler):
     @staticmethod
     def _get_item_prompt_start(request: LlmRequest, item_idx: int, begin: int) -> int:
         """Return the prompt position of an item's first row, or ``begin`` if unknown."""
-        mm_data = request.py_multimodal_data
-        cumsum = mm_data.get("multimodal_embed_mask_cumsum") if isinstance(mm_data, dict) else None
-        state = request.py_mm_encoder_state
-        if cumsum is None or state is None:
-            return begin
-        row_start = sum(state.embedding_lengths[:item_idx])
-        return int(torch.searchsorted(cumsum, row_start + 1).item())
+        return get_mm_item_prompt_start(request, item_idx, begin)
 
     def _get_chunk_size_before_item(self, chunk: ContextChunk, item_idx: int) -> int:
-        """Return an aligned context chunk size that ends before the given item."""
+        """Return a context chunk size ending before the given item without splitting bidirectional MM runs."""
         unit_size = self.context_chunk_unit_size
         if unit_size is None:
             return 0
@@ -1137,8 +1144,21 @@ class MultimodalScheduler(RequestScheduler):
             chunk.end,
         )
         aligned_end = (limit // unit_size) * unit_size
+        runs = get_mm_bidirectional_runs(request)
+        if runs:
+            aligned_end = find_mm_aligned_boundary_below(runs, limit, begin, unit_size)
+            if aligned_end <= begin and begin < limit:
+                exact_end = find_mm_aligned_boundary_below(runs, limit, begin, 1)
+                if exact_end > begin:
+                    run_idx = bisect.bisect_left(runs, (exact_end, -1)) - 1
+                    if run_idx >= 0 and runs[run_idx][1] > begin:
+                        aligned_end = exact_end
         snapshot_end = max(
-            (point for point in request.expect_snapshot_points if begin < point <= limit),
+            (
+                point
+                for point in request.expect_snapshot_points
+                if begin < point <= limit and not mm_boundary_splits_run(runs, point)
+            ),
             default=0,
         )
         return max(0, max(aligned_end, snapshot_end) - begin)
@@ -1284,7 +1304,7 @@ class MultimodalScheduler(RequestScheduler):
                 # A request that cannot run any chunk keeps the items of its
                 # smallest next chunk, so their outputs accumulate when they
                 # do not fit one encoder step together.
-                kept_end = begin + (request.context_chunk_size or self.context_chunk_unit_size or 0)
+                kept_end = get_mm_next_chunk_end(request, begin, self.context_chunk_unit_size or 0)
                 final_items = set(get_mm_items_for_chunk(request, begin, kept_end))
                 for item_idx in chunk_items:
                     if item_idx not in final_items:
@@ -1363,7 +1383,13 @@ class MultimodalScheduler(RequestScheduler):
         context_requests = [chunk.request for chunk in chunks]
         selects_whole_requests = self._selects_whole_requests(context_requests)
         output_capacity_blocked_ids: set[int] = set()
-        paused_ids = {request.request_id for request in scheduler_output.paused_requests}
+        pending_failed_fn = getattr(self.scheduler, "pending_failed_request_ids", None)
+        pending_failed_ids = pending_failed_fn() if callable(pending_failed_fn) else frozenset()
+        paused_ids = (
+            {request.request_id for request in scheduler_output.paused_requests}
+            | {request.request_id for request in (scheduler_output.failed_requests or ())}
+            | set(pending_failed_ids)
+        )
         if selects_whole_requests:
             self._select_items(context_requests, step)
             context_requests = [

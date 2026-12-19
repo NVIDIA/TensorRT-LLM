@@ -1120,6 +1120,98 @@ def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
     )
 
 
+def test_oversized_bidirectional_mm_block_rejected_per_request() -> None:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import _settle_context_cursor
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+    from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextChunkingPolicy
+
+    def make_request(request_id: int, prompt_len: int, spans: list[tuple[int, int]]) -> LlmRequest:
+        mask = torch.zeros(prompt_len, dtype=torch.int64)
+        for start_pos, end_pos in spans:
+            mask[start_pos:end_pos] = 1
+        request = LlmRequest(
+            request_id=request_id,
+            max_new_tokens=4,
+            input_tokens=[1] * prompt_len,
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+        )
+        request.py_multimodal_data = {
+            "mm_bidirectional_blocks": True,
+            "multimodal_embed_mask_cumsum": mask.cumsum(0),
+        }
+        return request
+
+    oversized_miss = make_request(1, 160, [(16, 112)])
+    oversized_hit = make_request(2, 160, [(16, 112)])
+    leading_chunk_req = make_request(3, 224, [(80, 176)])
+
+    mgr = make_host_cache_manager(max_batch_size=8)
+
+    # Enter through real admission validation (_validate_request_budget must not
+    # prematurely reject prompts whose oversized run may be covered by prefix reuse).
+    admission_executor = _make_admission_executor(
+        None, [oversized_miss, oversized_hit, leading_chunk_req]
+    )
+    admission_executor._is_kv_manager_v2 = True
+    admission_executor.kv_cache_manager = mgr
+    admission_executor.model_engine.max_num_tokens = 64
+    admission_executor.resource_manager = types.SimpleNamespace(
+        get_resource_manager=Mock(return_value=None),
+        get_request_kv_block_budgets=Mock(return_value=[]),
+    )
+    admission_executor._validate_encoder_output_len = Mock()
+    admission_executor._validate_request_budget = types.MethodType(
+        PyExecutor._validate_request_budget, admission_executor
+    )
+    admitted = PyExecutor._fetch_and_activate_new_requests(admission_executor)
+    assert admitted == [oversized_miss, oversized_hit, leading_chunk_req]
+    admission_executor._handle_errors.assert_not_called()
+
+    def prepare_with_prefix_hit(req: LlmRequest) -> bool:
+        if req.py_request_id == 2:
+            _settle_context_cursor(req, 128, 32)
+        return True
+
+    mgr.prepare_context = prepare_with_prefix_hit
+    mgr.resize_context = lambda req, tokens: True
+    mgr.context_replay_tokens = lambda req: None
+    sched = KVCacheV2Scheduler(
+        max_batch_size=8,
+        max_num_tokens=64,
+        kv_cache_manager=mgr,
+        scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+        ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 32),
+    )
+
+    executor = _make_batch_wait_executor(timeout_iters=0, ratio=0, max_num_tokens=64)
+    executor.ctx_decoder_batcher = None
+    executor.kv_cache_manager = mgr
+    executor.scheduler = sched
+    executor._handle_errors = Mock()
+    executor.active_requests = [oversized_miss, oversized_hit]
+
+    scheduled, _, _ = PyExecutor._schedule(executor)
+
+    assert scheduled.context_requests == [oversized_hit]
+    assert oversized_hit.context_chunk_size == 32
+    executor._handle_errors.assert_called_once()
+    err_msg = executor._handle_errors.call_args.args[0]
+    assert "96 tokens exceeds max_context_length=64" in err_msg
+    assert executor._handle_errors.call_args.kwargs == {
+        "requests": [oversized_miss],
+        "charge_budget": False,
+    }
+
+    # A legal leading chunk before a later oversized run is still selected so a
+    # post-selection KV connector can load a covering prefix.
+    executor.active_requests = [leading_chunk_req]
+    scheduled_lead, _, _ = PyExecutor._schedule(executor)
+    assert scheduled_lead.context_requests == [leading_chunk_req]
+    assert leading_chunk_req.context_chunk_size == 64
+    assert executor._handle_errors.call_count == 1
+
+
 def test_model_validation_fails_only_the_request_it_rejects() -> None:
     requests = [_make_admission_request(i) for i in range(3)]
 

@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import bisect
 import enum
 import os
 import time
@@ -33,7 +34,12 @@ from ...disaggregation import diagnostics as disagg_diagnostics
 from ..llm_request import (
     LlmRequest,
     LlmRequestState,
+    MultimodalEncoderRequestState,
+    find_mm_aligned_boundary_above,
+    find_mm_aligned_boundary_below,
     get_draft_token_length,
+    get_mm_bidirectional_runs,
+    mm_boundary_splits_run,
     rewind_context_after_cache_drop,
 )
 from . import ctx_decoder_batch
@@ -254,6 +260,10 @@ def _in_other_locality_domain(victim, locality_domain_id) -> bool:
     )
 
 
+class _OversizedBidirectionalMMBlockError(ValueError):
+    """Raised when a bidirectional MM run exceeds max_context_length."""
+
+
 class KVCacheV2Scheduler(RequestScheduler):
     """Interleaved scheduler for KV Cache Manager V2.
 
@@ -265,8 +275,9 @@ class KVCacheV2Scheduler(RequestScheduler):
     # by _try_allocate_generation and by the context and disagg generation-init admissions, consumed by
     # _on_lost_kv_cache.
     _lost_kv_error: Optional[RemoteMemError] = None
-    # (request, error message) of requests to fail alone: those that lost KV pages and cannot recompute them, and
-    # under GUARANTEED_NO_EVICT those that can never fit; take_lost_kv_requests.
+    # (request, error message) of requests to fail alone: those that lost KV pages and cannot recompute them,
+    # uncomputed oversized bidirectional MM blocks, and under GUARANTEED_NO_EVICT those that can never fit;
+    # drained via take_lost_kv_requests.
     _lost_kv_requests: tuple = ()
     # Whether the scheduler runs GUARANTEED_NO_EVICT; see __init__.
     _guarantees_completion: bool = False
@@ -823,7 +834,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         if not self._swa_scratch_reuse:
             return 0
         kv_cache = self.kv_cache_manager.kv_cache_map.get(req.py_request_id)
-        if kv_cache is None:
+        if kv_cache is None or getattr(kv_cache, "enable_swa_scratch_reuse", True) is False:
             return 0
         grown = (
             kv_cache.capacity
@@ -1642,7 +1653,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if (
                     self.chunking_enabled
                     and req.state_value == self._context_init_state_value
-                    and not self._has_context_chunk_budget(budget)
+                    and not self._has_context_chunk_budget(
+                        budget, self._pregrown_context_tokens(req)
+                    )
                 ):
                     uncount(req)
                     continue
@@ -2580,6 +2593,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         ``KVCacheManagerV2`` min-reduces across ranks at construction, and from padding allocations those peers make
         alike. A failed remote cache level, by contrast, is seen by one rank only (``_on_lost_kv_cache``).
         """
+        self._clear_request_runtime_state(req)
         logger.error(f"[V2Scheduler] Failing request {req.py_request_id}: {message}")
         if all(rejected is not req for rejected, _ in self._lost_kv_requests):
             self._lost_kv_requests = (*self._lost_kv_requests, (req, message))
@@ -2688,13 +2702,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             return None
         return max(self._ctx_req_chunk_cap, self.chunk_unit_size)
 
-    def _has_context_chunk_budget(self, budget: BudgetTracker) -> bool:
+    def _has_context_chunk_budget(self, budget: BudgetTracker, pregrown: int = 0) -> bool:
         remaining = budget.remaining_tokens
         return remaining is None or (
             remaining > 0
             and (
                 self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK
                 or remaining >= self.chunk_unit_size
+                or (pregrown > 0 and remaining >= pregrown)
             )
         )
 
@@ -2762,7 +2777,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             # must not outlive that pass.
             req.py_mamba_inforward_snapshot_point = None
 
-        if not self._has_context_chunk_budget(budget):
+        if not self._has_context_chunk_budget(budget, self._pregrown_context_tokens(req)):
             return ScheduleAction.SKIP, 0, False
 
         # Prepare context (create _KVCache, block reuse, resume — no resize)
@@ -2775,6 +2790,16 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._oop_gate_fail_kind = "prepare"
             self._oop_gate_fail_chunk = 0
             return ScheduleAction.SKIP, 0, False
+        if self._swa_scratch_reuse and isinstance(
+            getattr(req, "py_mm_encoder_state", None), MultimodalEncoderRequestState
+        ):
+            # Chunked MM encoder item scheduling can shorten a context chunk after
+            # resize_context grew KV for the full chunk, so it needs persistent SWA
+            # pages for the next chunk's sliding window. Unchunked requests schedule
+            # whole requests in _try_schedule_context_full and keep scratch reuse.
+            kv_cache = self.kv_cache_manager.kv_cache_map.get(req.py_request_id)
+            if kv_cache is not None:
+                kv_cache.enable_swa_scratch_reuse = False
 
         if req.py_request_id in self._ctx_unverified_short:
             # Ordered as short on the router's estimate alone; the reuse claimed
@@ -2884,17 +2909,16 @@ class KVCacheV2Scheduler(RequestScheduler):
             chunk_size = min(chunk_size, sizing_budget)
         oop_gate_budget_chunk = chunk_size
 
-        # Round down to chunk_unit_size boundary only when not hitting the end
-        # or a checkpoint.
-        if chunk_size < budget_context_remaining and not (
-            force_chunk and _is_forced_context_chunk_boundary(req, chunk_size)
-        ):
-            chunk_size = (chunk_size // self.chunk_unit_size) * self.chunk_unit_size
-
         if pregrown > 0:
             if chunk_size < pregrown:
                 return ScheduleAction.SKIP, 0, False
             chunk_size = pregrown
+        elif chunk_size < budget_context_remaining and not (
+            force_chunk and _is_forced_context_chunk_boundary(req, chunk_size)
+        ):
+            # Round down to chunk_unit_size boundary only when not hitting the end
+            # or a checkpoint.
+            chunk_size = (chunk_size // self.chunk_unit_size) * self.chunk_unit_size
 
         if chunk_size <= 0:
             # Out of token budget rather than out of pages, so releasing pages
@@ -2905,13 +2929,16 @@ class KVCacheV2Scheduler(RequestScheduler):
         # A pre-grown chunk was MM-aligned from this same position when it was
         # first sized, and either snap direction would break the exact replay.
         if pregrown == 0:
-            chunk_size = self._align_chunk_to_mm_block(
-                req, chunk_size, hard_budget, context_remaining, limit=limit
-            )
-        # Alignment returns 0 when neither snap-up nor snap-down can preserve
-        # bidirectional MM attention this iteration — defer the request rather
-        # than schedule a chunk that would corrupt attention. Next iteration
-        # gets a fresh budget; under steady-state load this resolves quickly.
+            try:
+                chunk_size = self._align_chunk_to_mm_block(
+                    req, chunk_size, hard_budget, context_remaining, limit=limit
+                )
+            except _OversizedBidirectionalMMBlockError as error:
+                self._reject_request(req, str(error))
+                return ScheduleAction.SKIP, 0, False
+        # Alignment returns 0 when no legal non-MM boundary fits this
+        # iteration's budget — defer the request rather than schedule a chunk
+        # that would split bidirectional MM attention.
         if chunk_size <= 0:
             return ScheduleAction.SKIP, 0, False
         # Defer before the decoder hold: a held chunk is marked as held once and
@@ -3159,36 +3186,39 @@ class KVCacheV2Scheduler(RequestScheduler):
         should SKIP this request this iteration (defer to next iteration with
         a fresh budget).
 
-        Two-pronged strategy:
-          1. snap-UP: extend the chunk to swallow the rest of the block
-             (preferred — block lands wholly in this iteration).
-          2. snap-DOWN fallback: if budget / max_context_length / context_remaining
-             can't absorb snap-up, shrink the chunk to end *before* the block
-             starts; the block lands wholly in the next iteration.
+        Strategy:
+          1. Aligned snap-UP: round up to ``chunk_unit_size`` past any crossed
+             runs (preferred when it fits budget, ``max_context_length``, and
+             ``limit``; ``limit`` may be exceeded when aligned snap-down would
+             zero the chunk).
+          2. Aligned snap-DOWN: round down to ``chunk_unit_size`` before the
+             block without splitting an earlier run.
+          3. Unaligned / ``tokens_per_block`` fallback: when aligned snap-up
+             crossed another run or exceeded ``max_context_length`` and aligned
+             snap-down zeroed the chunk, try a ``tokens_per_block``-aligned cut
+             in the gap or the exact block end (exceeding ``limit`` only when
+             no earlier MM run precedes this block); otherwise, when an earlier
+             MM run precedes it or neither snap-up fits ``max_context_length``,
+             cut at a ``tokens_per_block``-aligned gap position or the exact
+             block start. If aligned snap-up fits ``max_context_length``, does
+             not cross a later run, and misses only this pass's token budget,
+             the scheduler does not try exact snap-up; if aligned snap-down
+             also fails, it can still cut before the current run when an
+             earlier run is in the chunk, and otherwise defers.
 
-        Last-resort defer (return 0): if the block starts at the chunk's
-        left boundary (snap-down would zero the chunk anyway), defer the
-        request. We never let a bidirectional MM block straddle a chunk
-        boundary — it would silently break attention correctness.
+        Last-resort defer (return 0): defer when no legal cut fits the current
+        pass. We never let a bidirectional MM block straddle a chunk boundary.
 
-        Raises ``ValueError`` if the block itself exceeds max_context_length —
-        no chunk size can fit it, deferring would livelock; surface the
-        config error loudly rather than spin silently.
+        Raises ``_OversizedBidirectionalMMBlockError`` (a ``ValueError``
+        subclass) if the block itself exceeds ``max_context_length``;
+        ``_try_schedule_context_chunked`` catches it and queues the request
+        for per-request cleanup via ``take_lost_kv_requests``.
 
         Gated on ``mm_bidirectional_blocks`` written by the input processor —
         causal-MM models (Llava, Qwen-VL) skip this entirely.
         """
-        # `getattr(..., None) or {}` is not enough: on a Mock req the attribute
-        # exists as a Mock (truthy) and `.get` returns another Mock (also
-        # truthy). Require an actual dict — that's also what the input
-        # processor writes in inputs/registry.py.
-        mm_data = getattr(req, "py_multimodal_data", None)
-        if not isinstance(mm_data, dict):
-            return chunk_size
-        if not mm_data.get("mm_bidirectional_blocks", False):
-            return chunk_size
-        cumsum = mm_data.get("multimodal_embed_mask_cumsum")
-        if cumsum is None:
+        runs = get_mm_bidirectional_runs(req)
+        if not runs:
             return chunk_size
 
         unit_size = self.chunk_unit_size
@@ -3198,55 +3228,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         if end_abs >= prompt_len or end_abs <= 0:
             return chunk_size
 
-        # Cumsum is INCLUSIVE [P] (length prompt_len) with
-        # cumsum[i] = sum(mask[0..i]). So mask[i] = cumsum[i]-cumsum[i-1] for
-        # i>=1, and mask[0] = cumsum[0]. Aligned with inputs/registry.py
-        # (``embed_mask.cumsum(0)``) and MultimodalRuntimeData.
-        #
-        # Three-cumsum boundary-in-block detection: positions end_abs-1 and
-        # end_abs are both MM iff mask[end_abs-1]==1 AND mask[end_abs]==1.
-        # Gemma4's HF processor wraps every soft-token run with non-MM
-        # specials (boi/eoi/boa/eoa, embed_mask=0), so two consecutive
-        # embed_mask=1 positions always belong to the same block.
-        cs_prev = int(cumsum[end_abs - 1].item())
-        cs_cur = int(cumsum[end_abs].item())
-        if (cs_cur - cs_prev) != 1:
-            return chunk_size  # mask[end_abs] != 1
-        if end_abs == 1:
-            if cs_prev != 1:
-                return chunk_size  # mask[0] != 1
-        else:
-            if (cs_prev - int(cumsum[end_abs - 2].item())) != 1:
-                return chunk_size  # mask[end_abs - 1] != 1
+        run_idx = bisect.bisect_left(runs, (end_abs, -1)) - 1
+        if run_idx < 0 or not (runs[run_idx][0] < end_abs < runs[run_idx][1]):
+            return chunk_size
 
-        # --- compute block extent (forward + backward walks from end_abs) ---
-        # Forward walk: advance while position block_end_abs is MM
-        # (mask[block_end_abs] == cumsum[block_end_abs]-cumsum[block_end_abs-1]).
-        # Final block_end_abs is the first non-MM position (exclusive end),
-        # or prompt_len if the block extends through EOS.
-        # Backward walk uses ``> 0`` (not ``> lo``) so block_size below
-        # reflects the TRUE block size — important for the impossibility
-        # check, which must not be undercounted if a prior iteration somehow
-        # advanced into a block (would otherwise mask a real config error).
-        block_end_abs = end_abs
-        while block_end_abs < prompt_len:
-            if (int(cumsum[block_end_abs].item()) - int(cumsum[block_end_abs - 1].item())) != 1:
-                break
-            block_end_abs += 1
-
-        # Backward walk: decrement while position (block_start_abs - 1) is MM.
-        # Final block_start_abs is the first MM position (inclusive start),
-        # or 0 if the block extends to BOS.
-        block_start_abs = end_abs
-        while block_start_abs > 1:
-            if (
-                int(cumsum[block_start_abs - 1].item()) - int(cumsum[block_start_abs - 2].item())
-            ) != 1:
-                break
-            block_start_abs -= 1
-        # Position 0: mask[0] == cumsum[0]; no cumsum[-1] sentinel.
-        if block_start_abs == 1 and int(cumsum[0].item()) == 1:
-            block_start_abs = 0
+        block_start_abs, block_end_abs = runs[run_idx]
 
         # --- impossibility check ---
         # If the block itself exceeds max_context_length, no chunk size can
@@ -3254,7 +3240,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # config error rather than letting the scheduler thrash silently.
         block_size = block_end_abs - block_start_abs
         if self.max_context_length is not None and block_size > self.max_context_length:
-            raise ValueError(
+            raise _OversizedBidirectionalMMBlockError(
                 f"req {req.py_request_id}: bidirectional multimodal block of "
                 f"{block_size} tokens exceeds max_context_length="
                 f"{self.max_context_length}. The block must fit in a single "
@@ -3262,28 +3248,16 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"livelock. Increase max_num_tokens to at least {block_size}."
             )
 
-        def _is_mm(pos: int) -> bool:
-            return (
-                int(cumsum[0].item()) == 1
-                if pos == 0
-                else (int(cumsum[pos].item()) - int(cumsum[pos - 1].item())) == 1
-            )
-
         # --- snap-up target ---
-        # Round up to unit_size so setPrepopulatedPromptLen's downstream
-        # floor() doesn't clip the extension back into the block.
+        # Prefer a unit_size-aligned end that does not split any later run.
         if unit_size > 0 and block_end_abs < prompt_len:
-            up_block_end = ((block_end_abs + unit_size - 1) // unit_size) * unit_size
+            initial_up_end = min(
+                ((block_end_abs + unit_size - 1) // unit_size) * unit_size, prompt_len
+            )
         else:
-            up_block_end = block_end_abs
-        up_block_end = min(up_block_end, prompt_len)
-        while 0 < up_block_end < prompt_len and _is_mm(up_block_end - 1) and _is_mm(up_block_end):
-            while up_block_end < prompt_len and _is_mm(up_block_end):
-                up_block_end += 1
-            if unit_size > 0 and up_block_end < prompt_len:
-                up_block_end = min(
-                    ((up_block_end + unit_size - 1) // unit_size) * unit_size, prompt_len
-                )
+            initial_up_end = min(block_end_abs, prompt_len)
+        up_crossed_mm = initial_up_end < prompt_len and mm_boundary_splits_run(runs, initial_up_end)
+        up_block_end = find_mm_aligned_boundary_above(runs, block_end_abs, prompt_len, unit_size)
         up_chunk_size = up_block_end - lo
 
         up_fits_budget = remaining_budget is None or up_chunk_size <= remaining_budget
@@ -3293,18 +3267,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         up_fits_remaining = up_chunk_size <= context_remaining
 
         # --- snap-down fallback ---
-        # Round down to unit_size so the next chunk starts on a kv-block boundary.
-        if unit_size > 0:
-            down_block_start = (block_start_abs // unit_size) * unit_size
-        else:
-            down_block_start = block_start_abs
-        while down_block_start > lo and _is_mm(down_block_start - 1) and _is_mm(down_block_start):
-            while down_block_start > lo and _is_mm(down_block_start - 1):
-                down_block_start -= 1
-            if unit_size > 0:
-                down_block_start = (down_block_start // unit_size) * unit_size
+        # Prefer a unit_size-aligned end before the block.
+        down_block_start = find_mm_aligned_boundary_below(runs, block_start_abs, lo, unit_size)
 
-        # Allow snap-up past a per-request cap only when snap-down would zero the chunk.
+        # Allow aligned snap-up past a per-request cap when aligned snap-down would zero the chunk.
         up_fits_limit = limit is None or up_chunk_size <= limit or down_block_start <= lo
         if (
             up_fits_budget
@@ -3315,25 +3281,75 @@ class KVCacheV2Scheduler(RequestScheduler):
         ):
             return up_chunk_size
 
-        if down_block_start <= lo:
-            logger.warning(
-                "req %s: MM block at chunk left edge "
-                "(lo=%s, block=[%s, %s)); snap-up does not fit "
-                "(up_size=%s, budget=%s, max_ctx=%s, ctx_rem=%s) and "
-                "snap-down would zero the chunk. Deferring request to next "
-                "iteration to preserve bidirectional MM attention.",
-                req.py_request_id,
-                lo,
-                block_start_abs,
-                block_end_abs,
-                up_chunk_size,
-                remaining_budget,
-                self.max_context_length,
-                context_remaining,
-            )
-            return 0
+        if down_block_start > lo:
+            return down_block_start - lo
 
-        return down_block_start - lo
+        tpb = (
+            self.tokens_per_block
+            if isinstance(self.tokens_per_block, int) and self.tokens_per_block > 0
+            else 0
+        )
+        has_earlier_mm = run_idx > 0 and runs[run_idx - 1][1] > lo
+        next_run_start = runs[run_idx + 1][0] if run_idx + 1 < len(runs) else prompt_len
+        prev_run_end = runs[run_idx - 1][1] if run_idx > 0 else 0
+
+        exact_up_allowed = up_crossed_mm or not up_fits_max_ctx
+        exact_up_fits_max_ctx = False
+        if exact_up_allowed:
+            exact_up_end = block_end_abs
+            if 0 < tpb < unit_size and block_end_abs < prompt_len:
+                tpb_up = min(((block_end_abs + tpb - 1) // tpb) * tpb, prompt_len)
+                tpb_up_chunk = tpb_up - lo
+                if (
+                    block_end_abs < tpb_up <= next_run_start
+                    and (remaining_budget is None or tpb_up_chunk <= remaining_budget)
+                    and (self.max_context_length is None or tpb_up_chunk <= self.max_context_length)
+                    and tpb_up_chunk <= context_remaining
+                    and (limit is None or tpb_up_chunk <= limit or not has_earlier_mm)
+                ):
+                    exact_up_end = tpb_up
+            exact_up_chunk = exact_up_end - lo
+            exact_up_fits_budget = remaining_budget is None or exact_up_chunk <= remaining_budget
+            exact_up_fits_max_ctx = (
+                self.max_context_length is None or exact_up_chunk <= self.max_context_length
+            )
+            exact_up_fits_remaining = exact_up_chunk <= context_remaining
+            exact_up_fits_limit = limit is None or exact_up_chunk <= limit or not has_earlier_mm
+            if (
+                exact_up_fits_budget
+                and exact_up_fits_max_ctx
+                and exact_up_fits_remaining
+                and exact_up_fits_limit
+                and exact_up_chunk > chunk_size
+            ):
+                return exact_up_chunk
+
+        if block_start_abs > lo and (
+            has_earlier_mm or not (up_fits_max_ctx or exact_up_fits_max_ctx)
+        ):
+            exact_down_end = block_start_abs
+            if 0 < tpb < unit_size:
+                tpb_down = (block_start_abs // tpb) * tpb
+                if tpb_down > lo and tpb_down >= prev_run_end:
+                    exact_down_end = tpb_down
+            return exact_down_end - lo
+
+        logger.warning(
+            "req %s: MM block at chunk left edge "
+            "(lo=%s, block=[%s, %s)); snap-up does not fit "
+            "(up_size=%s, budget=%s, max_ctx=%s, ctx_rem=%s) and "
+            "snap-down would zero the chunk. Deferring request to next "
+            "iteration to preserve bidirectional MM attention.",
+            req.py_request_id,
+            lo,
+            block_start_abs,
+            block_end_abs,
+            up_chunk_size,
+            remaining_budget,
+            self.max_context_length,
+            context_remaining,
+        )
+        return 0
 
     @staticmethod
     def _get_optional_encoder_output_len(req: LlmRequest) -> Optional[int]:
@@ -3633,10 +3649,15 @@ class KVCacheV2Scheduler(RequestScheduler):
                     "drop the same pages or requests, so the executor stops instead of diverging from them."
                 )
 
+    def pending_failed_request_ids(self) -> frozenset[int]:
+        """Request IDs queued for per-request failure in ``_lost_kv_requests``."""
+        return frozenset(req.request_id for req, _ in self._lost_kv_requests)
+
     def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
         """Requests the last passes failed alone, with their error messages; the executor fails each of them alone.
 
-        They could not be recomputed after a remote cache level failed, or their completion can never fit the KV cache.
+        They could not be recomputed after a remote cache level failed, hit an uncomputed bidirectional MM block
+        exceeding ``max_context_length``, or their completion can never fit the KV cache.
         """
         lost, self._lost_kv_requests = self._lost_kv_requests, ()
         return list(lost)
@@ -3841,9 +3862,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         candidates count alongside generation ones because a disaggregated
         prefill server has no generation requests at all.
         """
-        # A request queued to fail alone leaves the active list once the
-        # executor takes it, so the pass must return for that to happen.
-        if made_progress or self._lost_kv_requests:
+        if made_progress:
             if self._stalled_schedules:
                 logger.debug(
                     f"[V2Scheduler] Stall cleared after {self._stalled_schedules} pass(es); "
@@ -3852,21 +3871,26 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._stalled_schedules = 0
             return
 
+        queued_failed_ids = {req.py_request_id for req, _ in self._lost_kv_requests}
         num_gen_candidates = sum(
             1
             for r in active_requests
             if r.is_generation_in_progress_state
             and not r.is_generation_to_complete_state
+            and r.py_request_id not in queued_failed_ids
             and r.request_id not in inflight_request_ids
             and not self._has_pending_connector_load(r)
         )
         num_ctx_candidates = sum(
             1
             for r in pending_ctx
-            if r.py_request_id not in preempted_ids and r.request_id not in inflight_request_ids
+            if r.py_request_id not in preempted_ids
+            and r.py_request_id not in queued_failed_ids
+            and r.request_id not in inflight_request_ids
         )
         num_gen_init_candidates = sum(
             r.state_value == self._disagg_gen_init_state_value
+            and r.py_request_id not in queued_failed_ids
             and r.request_id not in inflight_request_ids
             for r in active_requests
         )
@@ -3918,6 +3942,18 @@ class KVCacheV2Scheduler(RequestScheduler):
                     "transfers in flight will release pages; stall cleared."
                 )
             self._stalled_schedules = 0
+            return
+
+        if any(
+            self._holds_context_cache(req) or self.kv_cache_manager.is_completion_waiter(req)
+            for req, _ in self._lost_kv_requests
+        ):
+            # Queued per-request failures that still hold a cache or the
+            # completion-reservation admission gate release those resources
+            # when the executor drains `take_lost_kv_requests()`; preserve
+            # `_stalled_schedules` and wait for that cleanup before failing
+            # another request. Ordinary first-chunk failures holding neither
+            # cache nor gate must not delay recovery.
             return
 
         self._stalled_schedules += 1
@@ -3983,6 +4019,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             for req in active_requests
             if req.is_generation_in_progress_state
             and not req.is_generation_to_complete_state
+            and req.py_request_id not in queued_failed_ids
             and req.request_id not in inflight_request_ids
             and not self._has_pending_connector_load(req)
         ]
@@ -3990,6 +4027,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         for req in pending_ctx:
             if (
                 req.py_request_id not in failed_ids
+                and req.py_request_id not in queued_failed_ids
                 and req.py_request_id not in preempted_ids
                 and req.request_id not in inflight_request_ids
             ):
@@ -4001,6 +4039,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             if (
                 req.state_value == self._disagg_gen_init_state_value
                 and req.py_request_id not in failed_ids
+                and req.py_request_id not in queued_failed_ids
                 and req.request_id not in inflight_request_ids
             ):
                 candidates.append(req)
@@ -4031,22 +4070,28 @@ class KVCacheV2Scheduler(RequestScheduler):
         Re-derives the blocked candidates so the per-pass detector stays
         cheap, this running only on the rare logging branches.
         """
+        queued_failed_ids = {req.py_request_id for req, _ in self._lost_kv_requests}
         gen = [
             r
             for r in active_requests
             if r.is_generation_in_progress_state
             and not r.is_generation_to_complete_state
+            and r.py_request_id not in queued_failed_ids
             and r.request_id not in inflight_request_ids
+            and not self._has_pending_connector_load(r)
         ]
         ctx = [
             r
             for r in pending_ctx
-            if r.py_request_id not in preempted_ids and r.request_id not in inflight_request_ids
+            if r.py_request_id not in preempted_ids
+            and r.py_request_id not in queued_failed_ids
+            and r.request_id not in inflight_request_ids
         ]
         gen_init = [
             r
             for r in active_requests
             if r.state_value == self._disagg_gen_init_state_value
+            and r.py_request_id not in queued_failed_ids
             and r.request_id not in inflight_request_ids
         ]
         states = Counter(LlmRequestState(r.state_value).name for r in gen + ctx + gen_init)

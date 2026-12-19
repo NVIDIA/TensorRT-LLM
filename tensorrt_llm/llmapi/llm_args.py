@@ -6429,7 +6429,9 @@ class ContextChunkCapConfig(StrictBaseModel):
     max_tokens_per_request: PositiveInt = Field(
         description="Prompt tokens one context request computes at most per "
         "step while the cap applies. A capped chunk that ends before a forced "
-        "snapshot point or the prompt end is rounded down to the chunk unit.")
+        "snapshot point or the prompt end is rounded down to the chunk unit, "
+        "except when preserving a bidirectional multimodal block requires "
+        "snapping up past the cap or cutting at a non-unit boundary.")
 
     min_waiting_requests: NonNegativeInt = Field(
         default=24,

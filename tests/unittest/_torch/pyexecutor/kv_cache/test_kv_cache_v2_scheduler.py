@@ -627,6 +627,7 @@ def make_kv_cache_manager(
     # Completion headroom is plentiful unless a test says otherwise.
     mgr.reserve_context_completion.return_value = True
     mgr.completion_admission_blocked.return_value = False
+    mgr.is_completion_waiter.return_value = False
     return mgr
 
 
@@ -6024,9 +6025,6 @@ class TestMultimodalAwareChunkingV2:
         """When alignment returns 0 (last-resort defer), the caller must SKIP
         the request — it must not appear in scheduled context_requests, and
         resize_context must not be called for it."""
-        # block_size=18 ≤ max_context_length=20 (no impossibility raise),
-        # but unit_size=8 round-up pushes up_block_end to 24 > 20, so
-        # snap-up fails. Block at lo=0 → snap-down zeros → defer.
         resize_calls = []
 
         def track_resize(req, n):
@@ -6034,11 +6032,280 @@ class TestMultimodalAwareChunkingV2:
             return True
 
         mgr = make_kv_cache_manager(tokens_per_block=8, resize_context_fn=track_resize)
-        sched = make_scheduler(mgr, max_num_tokens=20, ctx_chunk_config=(None, 8))
-        req = self._make_mm_req(0, context_remaining=32, mm_runs=[(0, 18)])
-        out = sched.schedule_request([req], set())
-        assert ids(out.context_requests) == []
-        assert resize_calls == []  # SKIP path: no commit to KV cache
+        sched = make_scheduler(mgr, max_num_tokens=32, ctx_chunk_config=(None, 8))
+        filler = make_ctx_request(0, context_remaining_length=16, prompt_len=16)
+        req = self._make_mm_req(1, context_remaining=32, mm_runs=[(0, 18)])
+        out = sched.schedule_request([filler, req], set())
+        assert ids(out.context_requests) == [0]
+        assert resize_calls == [(0, 16)]  # SKIP path: no commit to KV cache for deferred req
+
+    def test_consecutive_narrow_gap_blocks_progress_without_splitting(self) -> None:
+        """Adjacent bidirectional blocks separated by gaps narrower than unit_size
+        must still make forward progress chunk by chunk without splitting any block."""
+        unit_size = 32
+        runs = []
+        cursor = 6
+        for _ in range(4):
+            runs.append((cursor, cursor + 100))
+            cursor += 102
+        prompt_len = cursor + 8
+        sched = self._make_sched(chunk_unit_size=unit_size, max_num_tokens=192)
+        req = self._make_mm_req(0, context_remaining=prompt_len, mm_runs=runs)
+
+        boundaries = []
+        while req.context_remaining_length > 0:
+            out = sched.schedule_request([req], set())
+            assert ids(out.context_requests) == [0]
+            assert req.context_chunk_size > 0
+            assert req.context_chunk_size <= 192
+            end_pos = req.context_current_position + req.context_chunk_size
+            for run_start, run_end in runs:
+                assert not (run_start < end_pos < run_end)
+            boundaries.append(end_pos)
+            req.context_current_position = end_pos
+            req.context_remaining_length = prompt_len - end_pos
+            req.context_chunk_size = 0
+        assert boundaries[-1] == prompt_len
+        assert len(boundaries) == 4
+
+    def test_exact_snap_up_when_unit_rounding_crosses_next_block(self) -> None:
+        """When rounding up to unit_size lands inside a later block and chains past
+        max_context_length, snap up to the exact end of the current block."""
+        sched = self._make_sched(chunk_unit_size=32, max_num_tokens=160)
+        runs = [(6, 106), (108, 208), (210, 310)]
+        req = self._make_mm_req(0, context_remaining=320, mm_runs=runs)
+        out = sched._align_chunk_to_mm_block(
+            req, chunk_size=96, remaining_budget=160, context_remaining=320
+        )
+        assert out == 106
+
+    def test_tokens_per_block_alignment_preferred_when_unit_size_is_larger(self) -> None:
+        """When chunk_unit_size exceeds tokens_per_block and the gap holds a
+        tokens_per_block multiple, use that multiple for both snap-down and snap-up."""
+        mgr = make_kv_cache_manager(tokens_per_block=32)
+        sched = make_scheduler(mgr, max_num_tokens=512, ctx_chunk_config=(None, 256))
+
+        runs_down = [(6, 260), (295, 580)]
+        req_down = self._make_mm_req(0, context_remaining=600, mm_runs=runs_down)
+        out_down = sched._align_chunk_to_mm_block(
+            req_down, chunk_size=512, remaining_budget=512, context_remaining=600
+        )
+        assert out_down == 288
+
+        runs_up = [(6, 270), (295, 580)]
+        req_up = self._make_mm_req(1, context_remaining=600, mm_runs=runs_up)
+        out_up = sched._align_chunk_to_mm_block(
+            req_up, chunk_size=256, remaining_budget=512, context_remaining=600
+        )
+        assert out_up == 288
+
+    def test_narrow_gap_respects_context_chunk_cap_when_aligned_up_exceeds_max_ctx(self) -> None:
+        """When aligned snap-up exceeds max_context_length and a cap limit is active,
+        exact snap-down respects the cap instead of overflowing it."""
+        sched = self._make_sched(chunk_unit_size=32, max_num_tokens=260)
+        runs = [(6, 106), (108, 208), (210, 310)]
+        req = self._make_mm_req(0, context_remaining=320, mm_runs=runs)
+        out = sched._align_chunk_to_mm_block(
+            req, chunk_size=160, remaining_budget=260, context_remaining=320, limit=160
+        )
+        assert out == 108
+
+    def test_last_bidirectional_block_matching_exact_budget_does_not_deadlock(self) -> None:
+        """When a lone bidirectional block matches max_num_tokens exactly (even with
+        tokens_per_block == chunk_unit_size and no following image), scheduling falls
+        back to the exact block end instead of deferring forever."""
+        runs = [(6, 1095), (1097, 2186)]
+        prompt_len = 2200
+        sched = self._make_sched(chunk_unit_size=32, max_num_tokens=1089)
+        req = self._make_mm_req(0, context_remaining=prompt_len, mm_runs=runs)
+
+        chunks = []
+        while req.context_remaining_length > 0:
+            out = sched.schedule_request([req], set())
+            assert ids(out.context_requests) == [0]
+            assert 0 < req.context_chunk_size <= 1089
+            end_pos = req.context_current_position + req.context_chunk_size
+            for run_start, run_end in runs:
+                assert not (run_start < end_pos < run_end)
+            chunks.append(req.context_chunk_size)
+            req.context_current_position = end_pos
+            req.context_remaining_length = prompt_len - end_pos
+            req.context_chunk_size = 0
+        assert chunks == [6, 1089, 2, 1089, 14]
+
+    def test_pregrown_exact_mm_chunk_replays_at_exact_budget(self) -> None:
+        """An unaligned exact MM chunk retained after a skipped forward under SWA
+        scratch reuse must replay when the budget equals its exact token count."""
+        mgr = make_kv_cache_manager(tokens_per_block=32)
+        mgr.enable_swa_scratch_reuse = True
+        sched = make_scheduler(mgr, max_num_tokens=1089, ctx_chunk_config=(None, 32))
+
+        prompt_len = 2200
+        runs = [(6, 1095), (1097, 2186)]
+        req = self._make_mm_req(0, context_remaining=prompt_len, mm_runs=runs)
+        req.context_current_position = 6
+        req.context_remaining_length = prompt_len - 6
+        req.is_first_context_chunk = False
+        mgr.kv_cache_map[0].capacity = 6 + 1089 + mgr.num_extra_kv_tokens
+
+        for _ in range(2):
+            req.context_chunk_size = 0
+            out = sched.schedule_request([req], set())
+            assert ids(out.context_requests) == [0]
+            assert req.context_chunk_size == 1089
+
+        # A pre-grown exact chunk smaller than chunk_unit_size must also replay
+        # under DEFAULT policy when remaining budget fits pregrown (< unit_size),
+        # while an ordinary request still requires chunk_unit_size.
+        small_mgr = make_kv_cache_manager(tokens_per_block=32)
+        small_mgr.enable_swa_scratch_reuse = True
+        small_sched = make_scheduler(small_mgr, max_num_tokens=60, ctx_chunk_config=(None, 64))
+        small_req = self._make_mm_req(1, context_remaining=200, mm_runs=[(2, 60), (62, 120)])
+        small_req.context_current_position = 2
+        small_req.context_remaining_length = 198
+        small_req.is_first_context_chunk = False
+        small_mgr.kv_cache_map[1].capacity = 2 + 58 + small_mgr.num_extra_kv_tokens
+        ordinary_req = make_ctx_request(2, context_remaining_length=200, prompt_len=200)
+
+        out = small_sched.schedule_request([ordinary_req, small_req], set())
+        assert ids(out.context_requests) == [1]
+        assert small_req.context_chunk_size == 58
+
+    @pytest.mark.parametrize(
+        (
+            "unit",
+            "tpb",
+            "max_num_tokens",
+            "prompt_len",
+            "runs",
+            "chunk",
+            "budget",
+            "limit",
+            "expected",
+        ),
+        [
+            (256, 32, 512, 600, [(6, 270), (280, 580)], 256, 512, None, 270),
+            (256, 32, 512, 600, [(6, 290), (295, 580)], 512, 512, None, 295),
+            (256, 32, 290, 320, [(20, 300)], 256, 290, None, 20),
+            (32, 32, 512, 1024, [(8, 300), (302, 600)], 256, 512, 256, 300),
+            (32, 32, 512, 320, [(6, 106), (108, 208)], 96, 100, None, 0),
+        ],
+    )
+    def test_exact_and_block_fallback_guard_cases(
+        self,
+        unit: int,
+        tpb: int,
+        max_num_tokens: int,
+        prompt_len: int,
+        runs: list[tuple[int, int]],
+        chunk: int,
+        budget: int,
+        limit: int | None,
+        expected: int,
+    ) -> None:
+        mgr = make_kv_cache_manager(tokens_per_block=tpb)
+        sched = make_scheduler(mgr, max_num_tokens=max_num_tokens, ctx_chunk_config=(None, unit))
+        req = self._make_mm_req(0, context_remaining=prompt_len, mm_runs=runs)
+        out = sched._align_chunk_to_mm_block(
+            req,
+            chunk_size=chunk,
+            remaining_budget=budget,
+            context_remaining=prompt_len,
+            limit=limit,
+        )
+        assert out == expected
+
+    def test_oversized_bidirectional_mm_run_rewind_and_multi_run(self) -> None:
+        """Separately fitting multi-run prompts still schedule, while a failed
+        load rewound into an oversized run fails only that request via
+        ``take_lost_kv_requests``."""
+        mgr = make_kv_cache_manager(tokens_per_block=32)
+        sched = make_scheduler(mgr, max_num_tokens=64, ctx_chunk_config=(None, 32))
+
+        # Two 40-token runs (combined 80 > 64) fit separately and schedule cleanly.
+        multi_run_req = self._make_mm_req(1, context_remaining=160, mm_runs=[(2, 42), (44, 84)])
+        out = sched.schedule_request([multi_run_req], set())
+        assert ids(out.context_requests) == [1]
+        assert sched.take_lost_kv_requests() == []
+
+        # Failed load rewound back to position 0 on an oversized run [16, 112)
+        # fails per request without crashing the scheduler.
+        rewound_req = self._make_mm_req(3, context_remaining=160, mm_runs=[(16, 112)])
+        rewound_req.is_first_context_chunk = False
+        out = sched.schedule_request([rewound_req], set())
+        assert out.context_requests == []
+        assert sched.pending_failed_request_ids() == frozenset({3})
+        [(failed, message)] = sched.take_lost_kv_requests()
+        assert failed is rewound_req
+        assert "96 tokens exceeds max_context_length=64" in message
+
+    def test_queued_oversized_mm_failure_defers_deadlock_victim_selection(self) -> None:
+        """A queued oversized MM failure that still holds KV pages defers
+        deadlock victim selection until executor cleanup runs, while a fresh
+        first-chunk oversized arrival whose admission was already released does
+        not freeze stall detection for an unrelated stalled holder."""
+        resumable = {1: False, 2: False}
+
+        def prepare_context(req, reuse_limit=None):
+            ok = resumable.get(req.py_request_id, True)
+            if ok and req.py_request_id not in mgr.kv_cache_map:
+                mgr._create_kv_cache(req.py_request_id)
+            return ok
+
+        mgr = make_kv_cache_manager(tokens_per_block=32, prepare_context_fn=prepare_context)
+        mgr.free_resources.side_effect = lambda req: mgr.kv_cache_map.pop(req.py_request_id, None)
+        mgr._create_kv_cache(1)
+        mgr._create_kv_cache(2)
+
+        sched = make_scheduler(mgr, max_num_tokens=64, ctx_chunk_config=(None, 32))
+        sched._DEADLOCK_STALL_ITERS = 3
+
+        oversized_holder = self._make_mm_req(1, context_remaining=256, mm_runs=[(80, 176)])
+        oversized_holder.context_current_position = 64
+        oversized_holder.context_remaining_length = 192
+        oversized_holder.is_first_context_chunk = False
+        healthy_holder = make_ctx_request(2, 128, prompt_len=192, is_first_context_chunk=False)
+        healthy_holder.context_current_position = 64
+
+        for expected_stall in (1, 2):
+            out = sched.schedule_request([oversized_holder, healthy_holder], set())
+            assert out.context_requests == []
+            assert out.failed_requests == []
+            assert sched._stalled_schedules == expected_stall
+
+        # Threshold pass: started req 1 still holds its cache when it queues its
+        # oversized-run failure, so stall detection waits for executor cleanup.
+        resumable[1] = True
+        out = sched.schedule_request([oversized_holder, healthy_holder], set())
+        assert out.context_requests == []
+        assert out.failed_requests == []
+        assert sched._stalled_schedules == 2
+        [(failed, _)] = sched.take_lost_kv_requests()
+        assert failed is oversized_holder
+        mgr.free_resources(oversized_holder)
+
+        # Once req 1's pages are freed, req 2 schedules and clears the stall.
+        resumable[2] = True
+        out = sched.schedule_request([healthy_holder], set())
+        assert ids(out.context_requests) == [2]
+        assert out.failed_requests == []
+        assert sched._stalled_schedules == 0
+
+        # Fresh first-chunk oversized newcomers release their cache in
+        # `_try_schedule_context` before `_detect_deadlock`, so one arrival per
+        # pass must not suppress deadlock recovery for stalled req 2.
+        resumable[2] = False
+        for pass_idx in range(3):
+            newcomer = self._make_mm_req(10 + pass_idx, context_remaining=160, mm_runs=[(16, 112)])
+            out = sched.schedule_request([healthy_holder, newcomer], set())
+            assert newcomer.py_request_id not in mgr.kv_cache_map
+            [(failed, _)] = sched.take_lost_kv_requests()
+            assert failed is newcomer
+            if pass_idx < 2:
+                assert out.failed_requests == []
+                assert sched._stalled_schedules == pass_idx + 1
+            else:
+                assert ids(out.failed_requests) == [2]
 
 
 class TestPrefixAwareSkip:

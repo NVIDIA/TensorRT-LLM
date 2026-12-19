@@ -1018,7 +1018,7 @@
       "description": "Per-request cap on prompt tokens computed per step in KVCacheV2Scheduler.",
       "properties": {
         "max_tokens_per_request": {
-          "description": "Prompt tokens one context request computes at most per step while the cap applies. A capped chunk that ends before a forced snapshot point or the prompt end is rounded down to the chunk unit.",
+          "description": "Prompt tokens one context request computes at most per step while the cap applies. A capped chunk that ends before a forced snapshot point or the prompt end is rounded down to the chunk unit, except when preserving a bidirectional multimodal block requires snapping up past the cap or cutting at a non-unit boundary.",
           "exclusiveMinimum": 0,
           "title": "Max Tokens Per Request",
           "type": "integer"
