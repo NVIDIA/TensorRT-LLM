@@ -268,6 +268,10 @@ class TestBaseToolParser:
         assert parser._ends_with_partial_token("text [TOOL_CALLS] ",
                                                "[TOOL_CALLS] ") == 0
 
+        # The longest partial match wins when bot_token repeats its first char
+        assert parser._ends_with_partial_token("Hi <|open|>tools<",
+                                               "<|open|>tools<|sep|>") == 14
+
     def test_parse_streaming_increment_no_tool_call(self, sample_tools):
         """Test streaming parser returns normal text when no tool call present."""
         parser = ConcreteToolParser()
@@ -7626,6 +7630,26 @@ class TestKimiK3ToolParser(BaseToolParserTestClass):
     def test_initialization(self, parser):
         assert parser.bot_token == self.BOT
         assert parser.eot_token == self.EOT
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("marker_prefix", [14, 15])
+    def test_streaming_repeated_marker_prefix_matches_whole(
+            self, sample_tools: list[ChatCompletionToolsParam],
+            marker_prefix: int) -> None:
+        text = "Hi " + self._section(
+            self._call("get_weather", 1,
+                       self._argument("location", "string", "NYC")))
+        expected = self.make_parser().detect_and_parse(text, sample_tools)
+        parser = self.make_parser()
+        cut = len("Hi ") + marker_prefix
+        parts = [
+            parser.parse_streaming_increment(text[:cut], sample_tools),
+            parser.parse_streaming_increment(text[cut:], sample_tools),
+            parser.finish(sample_tools)
+        ]
+        assert "".join(part.normal_text
+                       for part in parts) == expected.normal_text
+        assert [call for part in parts for call in part.calls] == expected.calls
 
     def test_undefined_tool(self, sample_tools, parser, tool_parser_test_cases):
         """Keep undefined-tool calls at their positional index.
