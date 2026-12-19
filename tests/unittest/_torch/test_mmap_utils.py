@@ -16,20 +16,90 @@
 import mmap
 import os
 from pathlib import Path
+from unittest.mock import ANY, Mock, call
 
 import pytest
+import torch
 
 from tensorrt_llm._torch import mmap_utils
 from tensorrt_llm._torch.mmap_utils import (
     has_lustre_client,
     lustre_lock_max_age_ms,
     page_cache_bytes,
+    pageout_copied_weights,
     populate_file_pages,
     release_file_page_cache,
     wait_for_page_migration_to_settle,
 )
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_weight_pageout_waits_for_copies_only_when_needed(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = Mock()
+    monkeypatch.setattr(torch.cuda, "current_stream", calls.current_stream)
+    monkeypatch.setattr(mmap_utils, "advise_tensor_pageout", calls.advise)
+    monkeypatch.setattr("tensorrt_llm._utils.is_device_integrated", lambda: False)
+    monkeypatch.delenv("TLLM_PAGEOUT_HOST_WEIGHTS", raising=False)
+    device = torch.device("cuda:1")
+    host = torch.zeros(2 * mmap.PAGESIZE, dtype=torch.uint8)
+    pageout_copied_weights(device, [host])
+    monkeypatch.setenv("TLLM_PAGEOUT_HOST_WEIGHTS", "1")
+    pageout_copied_weights(torch.device("cpu"), [host])
+    pageout_copied_weights(device, [host[::2], torch.empty_like(host, device="meta")])
+    assert not calls.mock_calls
+
+    # The same anonymous bytes can back more than one projection.
+    first, second = host.chunk(2)
+    calls.advise.side_effect = [OSError("locked pages"), None]
+    pageout_copied_weights(device, [first, first.view(2, -1), second])
+    assert calls.mock_calls == [
+        call.current_stream(device),
+        call.current_stream().synchronize(),
+        call.advise(ANY, mode="pageout"),
+        call.advise(ANY, mode="pageout"),
+    ]
+    assert {c.args[0].data_ptr() for c in calls.advise.call_args_list} == {
+        first.data_ptr(),
+        second.data_ptr(),
+    }
+
+
+def test_weight_pageout_protects_private_mappings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "weights.bin"
+    size = 3 * mmap.PAGESIZE
+    path.write_bytes(b"x" * size)
+    shared = torch.from_file(str(path), shared=True, size=size, dtype=torch.uint8)
+    private = torch.from_file(str(path), shared=False, size=size, dtype=torch.uint8)
+    private.fill_(1)
+    calls = Mock()
+    monkeypatch.setattr(torch.cuda, "current_stream", calls.current_stream)
+    monkeypatch.setattr(mmap_utils, "madvise_range", calls.advise)
+    device = torch.device("cuda")
+    monkeypatch.setattr("tensorrt_llm._utils.is_device_integrated", lambda: True)
+    monkeypatch.delenv("TLLM_PAGEOUT_HOST_WEIGHTS", raising=False)
+    pageout_copied_weights(device, [shared.clone()])
+    calls.advise.assert_called_once_with(ANY, ANY, "pageout")
+
+    calls.reset_mock()
+    monkeypatch.setenv("TLLM_PAGEOUT_HOST_WEIGHTS", "1")
+    pageout_copied_weights(device, [private, shared[1:-1]])
+    assert calls.mock_calls == [
+        call.current_stream(device),
+        call.current_stream().synchronize(),
+        call.advise(private.data_ptr(), size, "pageout"),
+        call.advise(shared.data_ptr() + mmap.PAGESIZE, mmap.PAGESIZE, "dontneed"),
+    ]
+
+    calls.reset_mock()
+    monkeypatch.setattr("tensorrt_llm._utils.is_device_integrated", lambda: False)
+    pageout_copied_weights(device, [private, shared])
+    assert calls.advise.call_args_list == [
+        call(private.data_ptr(), size, "pageout"),
+        call(shared.data_ptr(), size, "pageout"),
+    ]
 
 
 def test_populate_file_pages_reports_exact_bounded_progress(tmp_path):
