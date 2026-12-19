@@ -12,10 +12,14 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import sm103_indexer_supported
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+if IS_CUTLASS_DSL_AVAILABLE:
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import cute_dsl_fp4_paged_mqa_logits
 from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
+from tensorrt_llm._torch.utils import is_torch_compiling
 from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, maybe_pin_memory
 
 try:
@@ -31,7 +35,12 @@ try:
 except ImportError:  # The bundled DeepGEMM predates the sparse indexer kernels
     _HAS_SPARSE_MQA_LOGITS = False
 
-from ..dsa.indexer import _INDEXER_MQA_LOGITS_ELEM_BUDGET, Indexer, _split_prefill_queries
+from ..dsa.indexer import (
+    _INDEXER_MQA_LOGITS_ELEM_BUDGET,
+    Indexer,
+    _omit_fp4_emission_buffers,
+    _split_prefill_queries,
+)
 from ..dsa.params import DSAParams
 from ..params import use_self_sampling_gvr
 from .block_select import PUBLISH_BLOCK, block_select_
@@ -1093,7 +1102,7 @@ class CSA2Indexer(Indexer):
             weights = F.pad(weights, (0, padded_heads - self.n_heads))
             q_scale = F.pad(q_scale, (0, padded_heads - self.n_heads))
         if use_dsl:
-            return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+            return cute_dsl_fp4_paged_mqa_logits(
                 q_data.view(torch.uint8),
                 q_scale,
                 metadata.csa2_indexer_k_cache,
@@ -1130,7 +1139,7 @@ class CSA2Indexer(Indexer):
                 if block_max is not None:
                     inputs.extend((block_max, visible))
                 return Fp4PagedMqaLogitsRunner(inputs[0], width).run(inputs)
-            return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+            return cute_dsl_fp4_paged_mqa_logits(
                 *inputs,
                 width,
                 row_heads=self.n_heads,
@@ -1898,7 +1907,8 @@ class CSA2Indexer(Indexer):
     ) -> bool:
         """Whether the split-row scorer writes block maxima for ``block_select_``."""
         return (
-            getattr(metadata, "csa2_indexer_split_heads", 0) == self.n_heads
+            not (torch.compiler.is_compiling() or is_torch_compiling())
+            and getattr(metadata, "csa2_indexer_split_heads", 0) == self.n_heads
             and block_select_batch(
                 decode_count,
                 metadata.csa2_indexer_max_seq_len,
@@ -1937,8 +1947,9 @@ class CSA2Indexer(Indexer):
             .view(torch.int32)
             .reshape(decode_count, 1, self.n_heads)
         )
+        omit_emission = _omit_fp4_emission_buffers(q_data)
         block_max = None
-        if self._block_select_applies(
+        if not omit_emission and self._block_select_applies(
             metadata, decode_count, prior, publish, publication, q_data.device
         ):
             aligned = -(-metadata.csa2_indexer_max_seq_len // 256) * 256
@@ -1950,7 +1961,7 @@ class CSA2Indexer(Indexer):
                 torch.cuda.is_current_stream_capturing(),
             )
         emission_kwargs = {}
-        if self.options.use_gvr_emission and prior is not None:
+        if self.options.use_gvr_emission and prior is not None and not omit_emission:
             emission_kwargs = self.top_k.prepare_gvr_emission(
                 decode_count,
                 metadata.csa2_indexer_max_seq_len,

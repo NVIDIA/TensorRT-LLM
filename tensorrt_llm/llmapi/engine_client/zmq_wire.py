@@ -27,7 +27,6 @@ from copy import copy
 from dataclasses import fields, is_dataclass
 
 from google.protobuf.message import DecodeError
-from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
@@ -39,7 +38,7 @@ from tensorrt_llm.executor.request import (
     StartProfileRequest,
     StopProfileRequest,
 )
-from tensorrt_llm.executor.utils import ErrorResponse, ResponseWrapper
+from tensorrt_llm.executor.utils import ErrorResponse, RequestRejectedError, ResponseWrapper
 from tensorrt_llm.executor.worker_process_monitor import (
     WorkerProcessIdentity,
     is_worker_process_dead,
@@ -115,7 +114,7 @@ _PROXY_CONSUMED_SEQ: dict[int | tuple[object, int], int] = {}
 # Outstanding request-side SHM locations keyed by (state_key, handle). Entries are added once a
 # request carrying SHM tensors is sent and removed when any response for that handle arrives
 # (proving the worker read the frame and unlinked its SHM), or unlinked on engine death / reset.
-_PROXY_PENDING_SHM: dict[int | tuple[object, int], dict[int, list[ProtoMessage]]] = {}
+_PROXY_PENDING_SHM: dict[int | tuple[object, int], dict[int, list[pb.common_pb2.ShmLocation]]] = {}
 # Deduplication keys (exc_type_name, code_field) for auto-mode pickle fallback warnings.
 _AUTO_FALLBACK_LOGGED: set[tuple[str, str]] = set()
 
@@ -413,9 +412,9 @@ def _pop_pending_shm_locked(
     frontend_id: int | None = None,
     *,
     session_key: object = None,
-) -> list[ProtoMessage]:
+) -> list[pb.common_pb2.ShmLocation]:
     """Remove and return tracked request SHM locations matching the given scope."""
-    stale_locs: list[ProtoMessage] = []
+    stale_locs: list[pb.common_pb2.ShmLocation] = []
     removed_retained = False
     for key in _matching_pending_shm_keys_locked(frontend_id, session_key=session_key):
         if key in _RETAINED_UNDEFERRABLE_SHM_KEYS:
@@ -438,7 +437,7 @@ def _pop_pending_shm_locked(
 def _track_pending_shm(
     state_key: int | tuple[object, int],
     handle: int,
-    shm_locs: Sequence[ProtoMessage],
+    shm_locs: Sequence[pb.common_pb2.ShmLocation],
 ) -> None:
     if not shm_locs:
         return
@@ -2523,7 +2522,35 @@ def proxy_decode_raw_frame(
             return pre_out
         return step_rsps
 
-    return finalize_step_responses(step_rsps, results_map=results_map, row_errors=row_errors)
+    # The native decoder leaves a frame with error rows to this path. Keyed by
+    # message too, so a local decode failure of the same request stays one.
+    rejected = {(sr.client_id, sr.error_msg) for sr in step_rsps if _is_rejection(sr)}
+    out = finalize_step_responses(step_rsps, results_map=results_map, row_errors=row_errors)
+    if not rejected:
+        return out
+    return [
+        _rejection(rsp)
+        if isinstance(rsp, ErrorResponse) and (rsp.client_id, rsp.error_msg) in rejected
+        else rsp
+        for rsp in out
+    ]
+
+
+def _is_rejection(rsp: ZmqStepResponse) -> bool:
+    """Whether the worker refused the request, which it sends as INVALID_ARGUMENT."""
+    return (
+        rsp.has_error()
+        and (rsp.error_info or {}).get("code") == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    )
+
+
+def _rejection(rsp: ZmqStepResponse | ErrorResponse) -> ErrorResponse:
+    """The refusal as a RequestRejectedError, as the pickled path delivers it.
+
+    Only the ZeroMQ proxy rebuilds it: the gRPC proxy turns the error row into
+    its own structured error.
+    """
+    return ErrorResponse(rsp.client_id, RequestRejectedError(str(rsp.error_msg)), rsp.request_id)
 
 
 def finalize_step_responses(

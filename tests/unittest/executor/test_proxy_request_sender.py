@@ -5974,7 +5974,6 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
         p9e._reported_shutdown_errors = []
         p9e._request_transport_closed = False
         p9e._request_queue_closed = False
-        p9e._result_queue_closed = True
         p9e._active_shutdown_deadline = None
         p9e._request_shutdown_deadline = None
         p9e._serve_engine_wire_mode = "off"
@@ -6151,7 +6150,6 @@ def test_proxy_shutdown_round19_remote_rank1_sentinel_local_shm_lock_budget_and_
             p9f._reported_shutdown_errors = []
             p9f._request_transport_closed = True
             p9f._request_queue_closed = True
-            p9f._result_queue_closed = True
             p9f._active_shutdown_deadline = None
             p9f._request_shutdown_deadline = None
             p9f._serve_engine_wire_mode = wire_mode_9f
