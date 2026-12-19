@@ -88,7 +88,7 @@ def test_forward_core_channel_last_matches_channel_major(ctx_lens, n_dec):
     )
 
     def run(channel_last):
-        mixer._token_major_conv = channel_last
+        mixer._dispatch.token_major_conv = channel_last
         conv, ssm = conv0.clone(), ssm0.clone()
         layer_cache = SimpleNamespace(
             conv=conv,

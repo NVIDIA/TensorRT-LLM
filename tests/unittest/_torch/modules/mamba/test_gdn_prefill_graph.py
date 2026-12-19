@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch.modules.fla import gdn_dispatch, gdn_infra
 from tensorrt_llm._torch.modules.fla.flashinfer_chunk import invalidate_int32_cu_seqlens_cache
 from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
 from tensorrt_llm._torch.modules.fla.inforward_snapshot import InforwardSnapshotEntry
@@ -19,7 +20,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not gdn_mixer._use_flashinfer_gdn_prefill(),
+    not torch.cuda.is_available() or not gdn_dispatch.use_flashinfer_gdn_prefill(),
     reason="needs the FlashInfer GDN prefill",
 )
 
@@ -44,6 +45,15 @@ def _make_layer() -> Qwen3NextGatedDeltaNet:
     )
     layer.A_log = torch.randn(8, device="cuda") * 0.1
     layer.dt_bias = torch.randn(8, device="cuda") * 0.1
+    layer._dispatch = gdn_dispatch.GDNKernelDispatch(
+        head_k_dim=128,
+        head_v_dim=128,
+        num_k_heads_per_tp=4,
+        num_v_heads_per_tp=8,
+        conv_dim_per_tp=QKV_DIM,
+        conv_kernel_size=D_CONV,
+        activation="silu",
+    )
     return layer
 
 
@@ -245,7 +255,7 @@ def test_prefill_graph_never_writes_into_the_shared_scratch(harness):
     # The shared scratch grows on demand and frees the buffer it replaces, so a graph
     # captured against it would replay into memory that then belongs to something else.
     device, bf16 = torch.device("cuda", torch.cuda.current_device()), torch.bfloat16
-    scratch = gdn_mixer._gdn_prefill_scratch
+    scratch = gdn_infra._gdn_prefill_scratch
     live = [
         scratch.conv_out(QKV_DIM, NUM_TOKENS, bf16, device),
         *scratch.post_conv(NUM_TOKENS, 4, 128, 8, 128, bf16, device),

@@ -422,7 +422,7 @@ def test_fused_gdn_post_conv_empty():
 @skip_no_cuda
 def test_gdn_gating_strided_views():
     """a sliced out of the packed ba projection must match packed inputs."""
-    from tensorrt_llm._torch.modules.mamba.gdn_mixer import fused_gdn_gating
+    from tensorrt_llm._torch.modules.fla.gdn_infra import fused_gdn_gating
 
     torch.manual_seed(42)
     device = torch.device("cuda")
@@ -443,7 +443,7 @@ def test_gdn_gating_strided_views():
 def test_gdn_gating_strided_view_rows_past_int32():
     """(batch - 1) * stride_a_row = 94787 * 22656 passes INT32_MAX: the last rows of
     a view sliced out of the packed projection are read at int64 offsets."""
-    from tensorrt_llm._torch.modules.mamba.gdn_mixer import fused_gdn_gating
+    from tensorrt_llm._torch.modules.fla.gdn_infra import fused_gdn_gating
 
     batch, row_width, num_heads = 94788, 22656, 32
     free, _ = torch.cuda.mem_get_info()
@@ -876,34 +876,40 @@ def test_gdn_attaches_only_static_fp8_scale():
 def test_gdn_replay_verify_dispatches_by_history_layout(monkeypatch, ring_mode):
     """Triton replay addresses the history by the replay slots; ring replay gathers the
     cursors at the replay slots, which equal the state slots for rings."""
+    from tensorrt_llm._torch.modules.fla import gdn_dispatch
     from tensorrt_llm._torch.modules.fla.cache_manager import (
         GDNVerifyMode,
         ReplayStateUpdateMetadata,
     )
-    from tensorrt_llm._torch.modules.mamba import gdn_mixer
 
-    layer = gdn_mixer.Qwen3NextGatedDeltaNet.__new__(gdn_mixer.Qwen3NextGatedDeltaNet)
-    torch.nn.Module.__init__(layer)
-    layer.A_log = torch.zeros(4)
-    layer.dt_bias = torch.zeros(4)
+    dispatch = gdn_dispatch.GDNKernelDispatch(
+        head_k_dim=8,
+        head_v_dim=8,
+        num_k_heads_per_tp=2,
+        num_v_heads_per_tp=4,
+        conv_dim_per_tp=64,
+        conv_kernel_size=4,
+        activation="silu",
+    )
+    A_log = torch.zeros(4)
+    dt_bias = torch.zeros(4)
     calls = {}
     monkeypatch.setattr(
-        gdn_mixer,
+        gdn_dispatch,
         "flashinfer_cached_replay_update",
         lambda **kwargs: calls.setdefault("flashinfer", kwargs),
     )
     monkeypatch.setattr(
-        gdn_mixer,
+        gdn_dispatch,
         "fused_recurrent_gated_delta_rule_cached_replay_update",
         lambda **kwargs: calls.setdefault("triton", kwargs),
     )
 
     prev_num_accepted_tokens = torch.tensor([0, 3, 9, 13, 5, 7], dtype=torch.int32)
     cache_buf_idx = torch.zeros(6, dtype=torch.int32)
+    verify_mode = GDNVerifyMode.FLASHINFER_RING_REPLAY if ring_mode else GDNVerifyMode.CACHED_REPLAY
     layer_cache = SimpleNamespace(
-        gdn_verify_mode=(
-            GDNVerifyMode.FLASHINFER_RING_REPLAY if ring_mode else GDNVerifyMode.CACHED_REPLAY
-        ),
+        gdn_verify_mode=verify_mode,
         prev_num_accepted_tokens=prev_num_accepted_tokens,
         cache_buf_idx=cache_buf_idx,
         cache_base=torch.tensor([0, 1, 2, 30, 4, 5], dtype=torch.int32) if ring_mode else None,
@@ -916,21 +922,27 @@ def test_gdn_replay_verify_dispatches_by_history_layout(monkeypatch, ring_mode):
         old_dA_cumsum="old_dA_cumsum",
     )
 
-    layer._replay_verify_recurrent(
-        "q",
-        "k",
-        "v",
-        "a",
-        "b",
-        "pool",
-        state_indices_d=torch.tensor([3, 1, 5, 0], dtype=torch.int32),
+    dispatch._run_cached_or_ring_replay(
+        verify_mode=verify_mode,
+        query="q",
+        key="k",
+        value="v",
+        a="a",
+        b="b",
+        A_log=A_log,
+        dt_bias=dt_bias,
+        ssm_states="pool",
+        state_indices=torch.tensor([3, 1, 5, 0], dtype=torch.int32),
+        replay_indices=torch.tensor([3, 1, 5, 0] if ring_mode else [4, 2, 0, 1]).int(),
         num_decodes=3,
         draft_token_num=4,
         replay_metadata=ReplayStateUpdateMetadata(prev_num_accepted_tokens, cache_buf_idx, 4, 16),
         layer_cache=layer_cache,
         replay_work_items=None,
         replay_n_writes=None,
-        replay_indices_d=torch.tensor([3, 1, 5, 0] if ring_mode else [4, 2, 0, 1]).int(),
+        output_d=None,
+        packed_qkv=None,
+        use_all_layer_commit=False,
     )
 
     if ring_mode:
@@ -951,21 +963,23 @@ def test_gdn_replay_verify_dispatches_by_history_layout(monkeypatch, ring_mode):
 def test_gdn_mtp_replay_verify_addresses_history_by_replay_slot(monkeypatch):
     """GDN MTP replay reads the checkpoint and Conv state at the state slots, the
     history at the replay slots, and hands the kernel per-request [T, C] raw rows."""
+    from tensorrt_llm._torch.modules.fla import gdn_dispatch
     from tensorrt_llm._torch.modules.fla.cache_manager import ReplayStateUpdateMetadata
-    from tensorrt_llm._torch.modules.mamba import gdn_mixer
 
     num_decodes, tokens, heads, channels = 3, 4, 2, 24
-    layer = gdn_mixer.Qwen3NextGatedDeltaNet.__new__(gdn_mixer.Qwen3NextGatedDeltaNet)
-    torch.nn.Module.__init__(layer)
-    layer.A_log = torch.zeros(heads)
-    layer.dt_bias = torch.zeros(heads)
-    layer.conv1d = SimpleNamespace(weight="conv_weight", bias=None)
-    layer.activation = "silu"
-    layer.conv_dim_per_tp = channels
-    layer.num_v_heads_per_tp = heads
-    layer.head_v_dim = 8
+    dispatch = gdn_dispatch.GDNKernelDispatch(
+        head_k_dim=4,
+        head_v_dim=8,
+        num_k_heads_per_tp=1,
+        num_v_heads_per_tp=heads,
+        conv_dim_per_tp=channels,
+        conv_kernel_size=4,
+        activation="silu",
+    )
+    A_log = torch.zeros(heads)
+    dt_bias = torch.zeros(heads)
     calls = {}
-    monkeypatch.setattr(gdn_mixer, "gdn_mtp_replay", lambda **kwargs: calls.update(kwargs))
+    monkeypatch.setattr(gdn_dispatch, "gdn_mtp_replay", lambda **kwargs: calls.update(kwargs))
     history_len = torch.tensor([0, 3, 9, 13, 5, 7], dtype=torch.int32)
     candidates = torch.zeros(8, tokens, channels)
     layer_cache = SimpleNamespace(
@@ -980,12 +994,16 @@ def test_gdn_mtp_replay_verify_addresses_history_by_replay_slot(monkeypatch):
     raw_x = projection[:, :channels]
     is_dummy = torch.tensor([False, True, False])
 
-    output = layer._replay_verify(
+    output = dispatch._run_mtp_replay(
         raw_x=raw_x,
         b="beta",
         a="decay",
+        conv_weight="conv_weight",
+        conv_bias=None,
         conv_states="conv",
         ssm_states="pool",
+        A_log=A_log,
+        dt_bias=dt_bias,
         state_indices=torch.tensor([3, 1, 5, 0], dtype=torch.int32),
         replay_indices=torch.tensor([4, 2, 0, 1], dtype=torch.int32),
         num_decodes=num_decodes,
@@ -993,6 +1011,7 @@ def test_gdn_mtp_replay_verify_addresses_history_by_replay_slot(monkeypatch):
         replay_metadata=ReplayStateUpdateMetadata(history_len, None, tokens, 16),
         layer_cache=layer_cache,
         is_dummy=is_dummy,
+        output=None,
     )
 
     assert calls["state_indices"].tolist() == [3, 1, 5]
@@ -1006,12 +1025,16 @@ def test_gdn_mtp_replay_verify_addresses_history_by_replay_slot(monkeypatch):
     assert calls["raw_x"].stride() == (tokens * 40, 40, 1)
     assert output.shape == (num_decodes, tokens, heads, 8)
     with pytest.raises(AssertionError, match="dynamic draft length"):
-        layer._replay_verify(
+        dispatch._run_mtp_replay(
             raw_x=raw_x,
             b="beta",
             a="decay",
+            conv_weight="conv_weight",
+            conv_bias=None,
             conv_states="conv",
             ssm_states="pool",
+            A_log=A_log,
+            dt_bias=dt_bias,
             state_indices=torch.tensor([3, 1, 5], dtype=torch.int32),
             replay_indices=torch.tensor([4, 2, 0], dtype=torch.int32),
             num_decodes=num_decodes,
@@ -1019,6 +1042,7 @@ def test_gdn_mtp_replay_verify_addresses_history_by_replay_slot(monkeypatch):
             replay_metadata=ReplayStateUpdateMetadata(history_len, None, tokens, 16),
             layer_cache=layer_cache,
             is_dummy=is_dummy,
+            output=None,
         )
 
 
@@ -1026,6 +1050,8 @@ def test_gdn_mtp_replay_in_mixed_step_takes_the_raw_decode_rows(monkeypatch):
     """A mixed prefill + verify step hands GDN MTP replay the raw (pre-conv)
     decode rows and their b / a gate rows, without the standalone conv1d update or the
     q/k/v pack, and concatenates its output after the prefill rows."""
+    from tensorrt_llm._torch.modules.fla import gdn_dispatch
+    from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNVerifyMode
     from tensorrt_llm._torch.modules.mamba import gdn_mixer
 
     num_prefill_tokens, num_decodes, tokens, heads, head_dim, channels = 5, 2, 4, 2, 8, 24
@@ -1033,26 +1059,43 @@ def test_gdn_mtp_replay_in_mixed_step_takes_the_raw_decode_rows(monkeypatch):
     torch.nn.Module.__init__(layer)
     layer.A_log = torch.zeros(heads)
     layer.dt_bias = torch.zeros(heads)
+    layer.conv1d = SimpleNamespace(weight="conv_weight", bias=None)
+    layer.activation = "silu"
     layer.num_v_heads, layer.attn_tp_size, layer.head_v_dim = heads, 1, head_dim
     layer.num_v_heads_per_tp, layer.num_k_heads_per_tp, layer.head_k_dim = heads, 1, head_dim
-    layer._prefill_conv = lambda *args: "prefill_conv_out"
-    monkeypatch.setattr(gdn_mixer, "fused_gdn_post_conv", lambda *args, **kwargs: ("p",) * 5)
+    layer.conv_dim_per_tp = channels
+    dispatch = gdn_dispatch.GDNKernelDispatch(
+        head_k_dim=head_dim,
+        head_v_dim=head_dim,
+        num_k_heads_per_tp=1,
+        num_v_heads_per_tp=heads,
+        conv_dim_per_tp=channels,
+        conv_kernel_size=4,
+        activation="silu",
+    )
+    layer._dispatch = dispatch
     monkeypatch.setattr(
-        gdn_mixer,
-        "chunk_gated_delta_rule",
+        gdn_dispatch.GDNKernelDispatch,
+        "_run_causal_conv_prefill",
+        lambda _self, *args, **kwargs: "prefill_conv_out",
+    )
+    monkeypatch.setattr(gdn_dispatch, "fused_gdn_post_conv", lambda *args, **kwargs: ("p",) * 5)
+    monkeypatch.setattr(
+        dispatch,
+        "prefill_chunk_fn",
         lambda **kwargs: (torch.ones(1, num_prefill_tokens, heads, head_dim), None),
     )
     for name in ("causal_conv1d_update_triton", "pack_gdn_decode_qkv"):
         monkeypatch.setattr(
-            gdn_mixer, name, lambda *a, _name=name, **k: pytest.fail(f"{_name} called")
+            gdn_dispatch, name, lambda *a, _name=name, **k: pytest.fail(f"{_name} called")
         )
     captured = {}
 
-    def fake_replay_verify(**kwargs):
+    def fake_mtp_replay(_self, **kwargs):
         captured.update(kwargs)
         return torch.full((num_decodes, tokens, heads, head_dim), 2.0)
 
-    layer._replay_verify = fake_replay_verify
+    monkeypatch.setattr(gdn_dispatch.GDNKernelDispatch, "_run_mtp_replay", fake_mtp_replay)
     rows = num_prefill_tokens + num_decodes * tokens
     mixed_qkv = torch.randn(rows, channels)
     ba = torch.randn(rows, 2 * heads)
@@ -1084,8 +1127,7 @@ def test_gdn_mtp_replay_in_mixed_step_takes_the_raw_decode_rows(monkeypatch):
         num_prefill=1,
         num_decodes=num_decodes,
         g_linear=False,
-        use_replay=True,
-        use_mtp_replay=True,
+        verify_mode=GDNVerifyMode.MTP_REPLAY,
         replay_state_indices_d=replay_indices_d,
         replay_is_dummy=is_dummy,
         replay_metadata="metadata",
@@ -1112,10 +1154,8 @@ def test_verify_intermediate_state_indices_reuses_buffers():
     return a view of it (no copy, no allocation); without one it must fall back
     to a process-cached arange sized to the pool, again returned as a view.
     """
-    from tensorrt_llm._torch.modules.mamba.gdn_mixer import (
-        _cached_arange,
-        _verify_intermediate_state_indices,
-    )
+    from tensorrt_llm._torch.modules.fla.gdn_infra import _verify_intermediate_state_indices
+    from tensorrt_llm._torch.modules.mamba.mamba2_mixer import _cached_arange
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     pool_size = 8

@@ -49,7 +49,7 @@ def test_fi_mtp_verify_matches_triton(draft_token_num, num_decodes, H, HV):
     from tensorrt_llm._torch.modules.fla.fused_recurrent import (
         fused_recurrent_gated_delta_rule_update,
     )
-    from tensorrt_llm._torch.modules.mamba.gdn_mixer import fused_gdn_gating
+    from tensorrt_llm._torch.modules.fla.gdn_infra import fused_gdn_gating
 
     torch.manual_seed(0)
     dev = "cuda"
@@ -316,23 +316,36 @@ def test_fi_mtp_verify_misaligned_ab_slices():
 
 @skip_unsupported
 def test_fi_verify_gate_env_killswitch(monkeypatch):
-    """The dispatch gate honors the disable env vars and shape constraints."""
+    """GDNKernelDispatch honors disable env vars and shape gates for FlashInfer verify."""
     import tensorrt_llm._torch.modules.fla.fused_sigmoid_gating_recurrent as fsg
+    from tensorrt_llm._torch.modules.fla.gdn_dispatch import GDNKernelDispatch
+
+    def _make_dispatch(head_k_dim=128, head_v_dim=128):
+        return GDNKernelDispatch(
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+            num_k_heads_per_tp=4,
+            num_v_heads_per_tp=8,
+            conv_dim_per_tp=4 * head_k_dim * 2 + 8 * head_v_dim,
+            conv_kernel_size=4,
+            activation="silu",
+        )
 
     pool = torch.zeros(4, 8, 128, 128, device="cuda", dtype=torch.bfloat16)
-    assert fsg._can_use_flashinfer_gdn_verify(pool, 128, 128, 4)
+    assert _make_dispatch()._can_use_flashinfer_verify(pool, 4)
 
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN_VERIFY", "1")
-    assert not fsg._can_use_flashinfer_gdn_verify(pool, 128, 128, 4)
+    assert not _make_dispatch()._can_use_flashinfer_verify(pool, 4)
     monkeypatch.delenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN_VERIFY")
 
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "1")
-    assert not fsg._can_use_flashinfer_gdn_verify(pool, 128, 128, 4)
+    assert not _make_dispatch()._can_use_flashinfer_verify(pool, 4)
     monkeypatch.delenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN")
 
     # Shape/dtype constraints
-    assert not fsg._can_use_flashinfer_gdn_verify(pool.float(), 128, 128, 4)
-    assert not fsg._can_use_flashinfer_gdn_verify(pool, 64, 128, 4)
-    assert not fsg._can_use_flashinfer_gdn_verify(pool, 128, 128, 0)
-    assert not fsg._can_use_flashinfer_gdn_verify(pool, 128, 128, fsg._FI_GDN_MAX_MTP_T + 1)
-    assert not fsg._can_use_flashinfer_gdn_verify(None, 128, 128, 4)
+    dispatch = _make_dispatch()
+    assert not dispatch._can_use_flashinfer_verify(pool.float(), 4)
+    assert not _make_dispatch(head_k_dim=64)._can_use_flashinfer_verify(pool, 4)
+    assert not dispatch._can_use_flashinfer_verify(pool, 0)
+    assert not dispatch._can_use_flashinfer_verify(pool, fsg._FI_GDN_MAX_MTP_T + 1)
+    assert not dispatch._can_use_flashinfer_verify(None, 4)
