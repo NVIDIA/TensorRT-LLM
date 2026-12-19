@@ -173,6 +173,7 @@ def memory(monkeypatch):
         start_address=1000,
         rank_stride=256,
         address_offset=32,
+        use_fabric=True,
     )
     obj = _TestMnnvlMemory.__new__(_TestMnnvlMemory)
     obj.ptr = 1032
@@ -220,7 +221,7 @@ def test_checkpoint_restore_reuses_layout_with_fresh_handles(memory, monkeypatch
 
     assert obj.checkpoint_restore(restored_comm)
 
-    create_and_map.assert_called_once_with(restored_comm, 64, 1000, 256, 32)
+    create_and_map.assert_called_once_with(restored_comm, 64, 1000, 256, 32, use_fabric=True)
     assert obj.ptr == 1032
     assert not obj.mapped
     assert record.state is mnnvl._MnnvlAllocationState.RESTORING
@@ -564,7 +565,7 @@ def test_create_and_map_handles_cleans_partial_allocation(monkeypatch):
     monkeypatch.setattr(mnnvl.cuda, "cuMemRelease", release_memory)
 
     with pytest.raises(RuntimeError, match="map failed"):
-        _TestMnnvlMemory._create_and_map_handles(comm, 64, 1000, 256, 32)
+        _TestMnnvlMemory._create_and_map_handles(comm, 64, 1000, 256, 32, use_fabric=True)
 
     unmap_memory.assert_called_once_with(1032, 64)
     assert [call.args[0] for call in release_memory.call_args_list] == [11, 22]
@@ -608,7 +609,7 @@ def test_create_and_map_handles_releases_local_handle_on_export_failure(monkeypa
     monkeypatch.setattr(mnnvl.cuda, "cuMemRelease", release_memory)
 
     with pytest.raises(RuntimeError, match="export failed"):
-        _TestMnnvlMemory._create_and_map_handles(comm, 64, 1000, 256, 32)
+        _TestMnnvlMemory._create_and_map_handles(comm, 64, 1000, 256, 32, use_fabric=True)
 
     release_memory.assert_called_once_with(11)
 
@@ -631,6 +632,8 @@ def test_create_and_map_handles_preserves_pidfd_error_hint(monkeypatch, errno_va
                 "handle": 101,
                 "is_fabric": False,
                 "pid": 1001,
+                "host_info": value["host_info"],
+                "pid_ns": value["pid_ns"],
             },
         ]
         if isinstance(value, dict)
@@ -657,13 +660,16 @@ def test_create_and_map_handles_preserves_pidfd_error_hint(monkeypatch, errno_va
     monkeypatch.setattr(mnnvl.cuda, "cuMemRelease", Mock(return_value=None))
     monkeypatch.setattr(mnnvl.ctypes, "CDLL", Mock(return_value=SimpleNamespace(syscall=syscall)))
     monkeypatch.setattr(mnnvl.ctypes, "get_errno", Mock(return_value=errno_value))
+    scm_fallback = Mock(side_effect=OSError("scm socket unavailable"))
+    monkeypatch.setattr(mnnvl, "exchange_posix_fd_via_scm_rights", scm_fallback)
     close_fd = Mock()
     monkeypatch.setattr(mnnvl.os, "close", close_fd)
 
     with pytest.raises(RuntimeError, match=expected_hint):
-        _TestMnnvlMemory._create_and_map_handles(comm, 64, 1000, 256, 32)
+        _TestMnnvlMemory._create_and_map_handles(comm, 64, 1000, 256, 32, use_fabric=False)
 
     assert comm.allgather.call_count == 2
+    scm_fallback.assert_called_once_with(comm, 100, [mnnvl.os.getpid(), 1001])
     assert [call.args[0] for call in close_fd.call_args_list] == [10, 11, 100]
 
 
@@ -681,6 +687,8 @@ def test_create_and_map_handles_close_failure_does_not_mask_original_error(monke
                 "handle": 101,
                 "is_fabric": False,
                 "pid": 1001,
+                "host_info": value["host_info"],
+                "pid_ns": value["pid_ns"],
             },
         ]
         if isinstance(value, dict)
@@ -713,11 +721,16 @@ def test_create_and_map_handles_close_failure_does_not_mask_original_error(monke
     monkeypatch.setattr(
         mnnvl,
         "os",
-        SimpleNamespace(close=close_fd, getpid=mnnvl.os.getpid, strerror=mnnvl.os.strerror),
+        SimpleNamespace(
+            close=close_fd,
+            getpid=mnnvl.os.getpid,
+            stat=mnnvl.os.stat,
+            strerror=mnnvl.os.strerror,
+        ),
     )
 
     with pytest.raises(RuntimeError, match="map failed"):
-        _TestMnnvlMemory._create_and_map_handles(comm, 64, 1000, 256, 32)
+        _TestMnnvlMemory._create_and_map_handles(comm, 64, 1000, 256, 32, use_fabric=False)
 
     assert comm.allgather.call_count == 2
     assert [call.args[0] for call in close_fd.call_args_list] == [10, 11, 20, 21, 100]

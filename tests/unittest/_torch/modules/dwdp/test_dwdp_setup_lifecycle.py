@@ -68,6 +68,13 @@ def _setup_mocks(stack: ExitStack) -> tuple[MagicMock, MagicMock, MagicMock]:
     )
     stack.enter_context(patch.object(dwdp_setup_module, "_agree_on_partition"))
     stack.enter_context(
+        patch.object(
+            dwdp_setup_module,
+            "agree_on_transport",
+            return_value=(object(), []),
+        )
+    )
+    stack.enter_context(
         patch.object(dwdp_setup_module, "get_allocation_granularity", return_value=2 << 20)
     )
     stack.enter_context(
