@@ -1092,8 +1092,6 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         self._prefix_requests: Dict[int, LlmRequest] = {}
         self._prefix_loads: Dict[int, PrefixLoad] = {}
         self._prefix_load_requests: Dict[int, LlmRequest] = {}
-        self._bound_scheduler_output: Optional[SchedulerOutput] = None
-        self._bound_prefix_load_ids: Set[int] = set()
         self._dispatched_prefix_load_ids: Set[int] = set()
         # Decoder layers whose hooks wait for loads, and whether this pass
         # started loads that no forward has waited for yet.
@@ -1391,10 +1389,13 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             request.py_num_connector_matched_tokens = end - start
 
     def mark_prefix_loads_dispatched(self) -> None:
-        """Retain destination ownership before the worker can enqueue a write."""
-        self._dispatched_prefix_load_ids.update(self._bound_prefix_load_ids)
-        self._bound_prefix_load_ids.clear()
-        self._bound_scheduler_output = None
+        """Bind the final prefix plan and retain destinations before the worker can write."""
+        output = self._scheduler_output
+        if output is None:
+            return
+        reservation_ids = [load.reservation_id for load in output.prefix_loads]
+        self._bind_metadata(output)
+        self._dispatched_prefix_load_ids.update(reservation_ids)
 
     def has_pending_load(self, request: LlmRequest) -> bool:
         request_id = request.request_id
@@ -1426,11 +1427,9 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             del self._prefix_loads[reservation_id]
             self._prefix_completion_tracker.forget(reservation_id)
             self._prefix_load_requests.pop(request.request_id)
-            self._bound_prefix_load_ids.discard(reservation_id)
             self.scheduler_output_manager.external_loads.pop(request.request_id, None)
-            for output in (self._scheduler_output, self._bound_scheduler_output):
-                if output is None:
-                    continue
+            output = self._scheduler_output
+            if output is not None:
                 output.prefix_loads = [
                     item for item in output.prefix_loads if item.reservation_id != reservation_id
                 ]
@@ -1440,11 +1439,6 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 output.cached_requests = [
                     item for item in output.cached_requests if item.request_id != request.request_id
                 ]
-            if self._bound_scheduler_output is not None:
-                metadata = self._run_on_leader(
-                    lambda: self.scheduler.build_connector_meta(self._bound_scheduler_output)
-                )
-                self.worker.bind_connector_meta(metadata)
 
     def defer_load_termination(self, request: LlmRequest) -> bool:
         """Remember termination while a load still owns the request's pages."""
@@ -1920,20 +1914,18 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                     allowed_context_requests.append(req)
             setattr(scheduled_requests, key, allowed_context_requests)
 
-    def handle_metadata(self) -> object:
-        if self._scheduler_output is None:
+    def handle_metadata(self) -> None:
+        """Bind ordinary batches now. Keep prefix loads cancellable until dispatch."""
+        output = self._scheduler_output
+        if output is None or output.prefix_loads:
             return
+        self._bind_metadata(output)
 
-        metadata = self._run_on_leader(
-            lambda: self.scheduler.build_connector_meta(self._scheduler_output)
-        )
-
-        self._bound_prefix_load_ids.update(
-            load.reservation_id for load in self._scheduler_output.prefix_loads
-        )
-        self._bound_scheduler_output = self._scheduler_output
+    def _bind_metadata(self, output: SchedulerOutput) -> None:
+        # A stateful scheduler can consume its load offers and append page deltas
+        # during this call. Build its plan only once, after the last cancellation.
+        metadata = self._run_on_leader(lambda: self.scheduler.build_connector_meta(output))
         self._scheduler_output = None
-
         self.worker.bind_allocation_fence(self._allocation_fence)
         self._allocation_fence = None
         self.worker.bind_connector_meta(metadata)

@@ -194,10 +194,10 @@ def test_confirmed_async_load_survives_a_second_output_build(manager, req):
     assert manager.worker.get_connector_meta().new_requests == []
 
 
-@pytest.mark.parametrize("already_bound", [False, True])
-def test_unstarted_load_can_be_released_without_dispatch(manager, req, already_bound):
+@pytest.mark.parametrize("after_handle_metadata", [False, True])
+def test_unstarted_load_can_be_released_without_dispatch(manager, req, after_handle_metadata):
     reservation = accept(manager, req)
-    if already_bound:
+    if after_handle_metadata:
         manager.handle_metadata()
     manager.release_unstarted_prefix_loads(req)
     manager.handle_metadata()
@@ -206,6 +206,52 @@ def test_unstarted_load_can_be_released_without_dispatch(manager, req, already_b
     assert manager.worker.started == []
     assert manager.scheduler.releases == [(reservation.reservation_id, 32, 96)]
     assert not manager.has_pending_loads()
+
+
+def test_cancel_before_dispatch_consumes_peer_deltas_once(
+    manager: connector.KvCacheConnectorManager,
+    req: connector.LlmRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accept(manager, req)
+    delta = connector.RequestData(
+        request_id=1,
+        new_tokens=list(range(32)),
+        new_block_ids=[10, 11],
+        computed_position=0,
+        num_scheduled_tokens=16,
+    )
+    manager.set_scheduler_output(connector.SchedulerOutput(new_requests=[delta]))
+    builds = 0
+    tokens: list[int] = []
+    pages: list[int] = []
+
+    def build(output: connector.SchedulerOutput) -> SimpleNamespace:
+        nonlocal builds
+        builds += 1
+        plan = SimpleNamespace(prefix_loads=output.prefix_loads.copy(), loads=[], saves=[])
+        for peer in output.new_requests:
+            # The first pass consumes the offered prefix and schedules the remaining page.
+            if not pages:
+                plan.loads.append((peer.request_id, peer.new_block_ids[:1]))
+                plan.saves.append((peer.request_id, peer.new_block_ids[1:]))
+            tokens.extend(peer.new_tokens)
+            pages.extend(peer.new_block_ids)
+        return plan
+
+    monkeypatch.setattr(manager.scheduler, "build_connector_meta", build)
+    manager.handle_metadata()
+    manager.release_unstarted_prefix_loads(req)
+    dispatch(manager)
+
+    assert builds == 1
+    assert tokens == list(range(32))
+    assert pages == [10, 11]
+    plan = manager.worker.get_connector_meta()
+    assert isinstance(plan, SimpleNamespace)
+    assert plan.loads == [(1, [10])]
+    assert plan.saves == [(1, [11])]
+    assert manager.worker.started == []
 
 
 def test_cancelled_load_waits_for_every_rank(manager, req):
