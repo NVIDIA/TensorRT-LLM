@@ -835,10 +835,10 @@ def compute_slots_for_batch(
 def tier_allocation_granularity(
     tier: Any, quota: int, gpu_max_piece_exponent: Optional[int] = None
 ) -> int:
-    """Return the unit a ``tier`` of ``quota`` bytes allocates its pools in.
+    """Return the unit a `tier` of `quota` bytes allocates its pools in.
 
-    ``gpu_max_piece_exponent`` is the GPU tier's piece cap
-    (``GpuCacheTierConfig.max_phys_piece_exponent``); None keeps the native default.
+    `gpu_max_piece_exponent` is the GPU tier's piece cap
+    (`GpuCacheTierConfig.max_phys_piece_exponent`); None keeps the native default.
     """
     if gpu_max_piece_exponent is None:
         return _cpp().tier_allocation_granularity(tier, quota)

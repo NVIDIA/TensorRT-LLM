@@ -1697,13 +1697,13 @@ def _derive_request_windows_from_layer_types(
 
 
 # Exponent of the largest GPU physical piece (2 MiB << exponent) this process's managers map, or None for the native
-# default (32 MiB). Set by the KV cache creator from the model's RuntimeHooks.kv_gpu_phys_piece_max_mib before any
+# default (32 MiB). Set by the executor creator from the model's RuntimeHooks.kv_gpu_phys_piece_max_mib before any
 # sizing (set_gpu_phys_piece_max_mib).
 _GPU_PHYS_PIECE_MAX_EXPONENT: Optional[int] = None
 
 
 def set_gpu_phys_piece_max_mib(mib: Optional[int]) -> None:
-    """Cap this process's GPU physical pieces at ``mib`` (a power of two from 2 to 512), or restore the native
+    """Cap this process's GPU physical pieces at `mib` (a power of two from 2 to 512), or restore the native
     default with None."""
     global _GPU_PHYS_PIECE_MAX_EXPONENT
     if mib is None:
@@ -1717,15 +1717,15 @@ def set_gpu_phys_piece_max_mib(mib: Optional[int]) -> None:
 
 
 def _gpu_tier_config(quota: int, **kwargs) -> GpuCacheTierConfig:
-    """``GpuCacheTierConfig(quota, **kwargs)`` with this process's piece cap when one is set."""
+    """`GpuCacheTierConfig(quota, **kwargs)` with this process's piece cap when one is set."""
     if _GPU_PHYS_PIECE_MAX_EXPONENT is not None:
         kwargs["max_phys_piece_exponent"] = _GPU_PHYS_PIECE_MAX_EXPONENT
     return GpuCacheTierConfig(quota=quota, **kwargs)
 
 
 def _gpu_alloc_granularity(quota: int) -> int:
-    """Return the native GPU pool allocation unit for ``quota`` bytes, under this process's piece cap
-    (``set_gpu_phys_piece_max_mib``) when one is set."""
+    """Return the native GPU pool allocation unit for `quota` bytes, under this process's piece cap
+    (`set_gpu_phys_piece_max_mib`) when one is set."""
     return _introspection.tier_allocation_granularity(
         CacheTier.GPU_MEM, quota, _GPU_PHYS_PIECE_MAX_EXPONENT
     )
@@ -14673,24 +14673,24 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def enable_generation_resize_guard(self) -> None:
         """Let a generation update that no longer fits its cache be clamped or skipped instead of raising
-        (a model opt-in, RuntimeHooks.adp_resize_guard; see ``_guard_generation_resize``)."""
+        (a model opt-in, RuntimeHooks.adp_resize_guard; see `_guard_generation_resize`)."""
         if self._resize_guard_counts is None:
             self._resize_guard_counts = {"clamped": 0, "skipped": 0, "dummy": 0}
 
     def _guard_generation_resize(
         self, req: LlmRequest, kv_cache, new_capacity: Optional[int], history_length: int
     ) -> tuple[Optional[int], int, bool]:
-        """Fit one generation update to the cache it resizes: ``(new_capacity, history_length, skip)``.
+        """Fit one generation update to the cache it resizes: `(new_capacity, history_length, skip)`.
 
         The update was computed when its batch was scheduled. Under attention DP a vetoed iteration can revert the
-        capacity growth (``revert_allocate_generation``) or recycle the pad dummy's cache before the held batch is
-        processed, so the history the update carries can exceed the cache's capacity, which ``resize`` refuses.
+        capacity growth (`revert_allocate_generation`) or recycle the pad dummy's cache before the held batch is
+        processed, so the history the update carries can exceed the cache's capacity, which `resize` refuses.
 
-        * A history behind the live cache's (``resize`` never moves history back) is raised to the live one.
-        * A cache at least ``history_length`` long whose shrink would go below it is not shrunk (capacity None; the
+        * A history behind the live cache's (`resize` never moves history back) is raised to the live one.
+        * A cache at least `history_length` long whose shrink would go below it is not shrunk (capacity None; the
           history still moves). Growth is relative to the capacity, so shrinking to the history could leave the
           request one slot short; not shrinking keeps at most the draft width of slack.
-        * A cache shorter than ``history_length`` skips the update: the request keeps up to the draft width of
+        * A cache shorter than `history_length` skips the update: the request keeps up to the draft width of
           extra slots (slack, never a shortfall).
 
         Target and draft managers decide independently, each from its own cache. Only the bookkeeping of this one

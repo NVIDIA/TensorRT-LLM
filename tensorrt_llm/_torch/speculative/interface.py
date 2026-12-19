@@ -1326,7 +1326,7 @@ class SpecMetadata:
         return self._rng_target_slots + self.max_draft_len
 
     def forget_batch_slot_ids_upload(self) -> None:
-        """Drop the record of the last slot-id copy (``slot_ids_changed_only``).
+        """Drop the record of the last slot-id copy (`slot_ids_changed_only`).
 
         For a step whose staged copies were discarded before they were issued:
         the next upload copies the ids again.
@@ -1336,9 +1336,9 @@ class SpecMetadata:
             last[0] = last[1] = None
 
     def _upload_batch_slot_ids(self, per_request_slot_ids) -> None:
-        """Copy the batch's slot ids into ``batch_slot_ids``.
+        """Copy the batch's slot ids into `batch_slot_ids`.
 
-        With ``slot_ids_changed_only`` the copy is skipped when the same ids were
+        With `slot_ids_changed_only` the copy is skipped when the same ids were
         last copied into this same buffer (nothing else writes it, so it already
         holds them); otherwise this is the plain copy and no record is kept.
         """
@@ -3350,10 +3350,10 @@ class SpecWorkerBase(nn.Module, ABC):
         (`force_num_accepted_tokens` non-zero) and the step is not an eager
         CUDA-graph warmup. It forces every generation row: it must leave the
         accepted counts and the forced-acceptance RNG counter exactly as the
-        stock lines would with no row mask (``_real_draft_rows`` None) and
+        stock lines would with no row mask (`_real_draft_rows` None) and
         return the accepted counts, or return None having written nothing, and
         the stock lines run. Where the stock lines force only some rows
-        (``spec_metadata.real_draft_rows`` or ``tree_valid``), the worker puts
+        (`spec_metadata.real_draft_rows` or `tree_valid`), the worker puts
         the natural counts back on the other rows of the returned counts; the
         RNG counter and the draws do not depend on the mask.
         """

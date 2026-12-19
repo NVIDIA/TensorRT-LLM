@@ -417,10 +417,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._remote_tail_generation_ids: frozenset[int] = frozenset()
         self.max_num_tokens = max_num_tokens
         self._stalled_schedules = 0
-        # Never mix context chunks and generation rows in one step (RuntimeHooks.no_mix_steps): a step
-        # that would carry both runs the context chunks alone, and the generation rows run in the next,
-        # decode-only step (see _no_mix_split). After each context step, no_mix_decode_interval
-        # decode-only steps run before context is admitted again (RuntimeHooks.no_mix_decode_interval).
+        # RuntimeHooks.no_mix_steps and no_mix_decode_interval (see _no_mix_pre_phase2 and _no_mix_split).
+
         self._no_mix = no_mix
         self._no_mix_decode_interval = max(0, no_mix_decode_interval) if no_mix else 0
         self._no_mix_interval_remaining = 0
@@ -3931,7 +3929,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         scheduled_gen: RequestList,
         exclusive_remote_mode,
     ) -> tuple[bool, RequestList]:
-        """``(context_first, context_candidates)`` for this pass.
+        """`(context_first, context_candidates)` for this pass.
 
         A pass with context candidates and generation rows runs context first;
         decode runs only when no context chunk can be scheduled. The one bound on
@@ -3955,9 +3953,9 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         Each dropped row gives back the KV growth phase 1 gave it (the revert the
         executor applies to a skipped attention-DP batch) and keeps its overlap
-        bookkeeping (``py_batch_idx``) until its previous step's sample is
+        bookkeeping (`py_batch_idx`) until its previous step's sample is
         harvested: the executor clears it once that harvest runs while this
-        context step is launched (``_process_previous_batch``), so the next step
+        context step is launched (`_process_previous_batch`), so the next step
         takes the host token. If the fleet vetoes this step, the harvest does not
         run and the row still reads its pending sample from the previous batch.
         """
