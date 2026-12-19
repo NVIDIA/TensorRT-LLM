@@ -398,9 +398,11 @@ def test_gen_admission_retries_require_final_admission(admitted: bool, cancelled
         assert final_event["pp_reconciliation_rollback_count"] == 1
     else:
         assert not _timings(result)
+
+    if not admitted or cancelled:
         assert participant["unmeasured"] == [
             {
-                "phase": "gen_admission_wait",
+                "phase": "gen_admission_to_receive" if admitted else "gen_admission_wait",
                 "correlation": {},
                 "reason": "unmatched_observed_boundary",
                 "start_count": 1,
@@ -421,13 +423,15 @@ def test_repeated_admission_records_remain_explicitly_ambiguous() -> None:
         ]
     )
     assert not _timings(result)
-    assert result["requests"][0]["participants"][0]["unmeasured"][0] == {
-        "phase": "gen_admission_wait",
-        "correlation": {},
-        "reason": "ambiguous_repeated_boundary",
-        "start_count": 1,
-        "end_count": 2,
-    }
+    gaps = {item["phase"]: item for item in result["requests"][0]["participants"][0]["unmeasured"]}
+    for phase, starts, ends in (("gen_admission_wait", 1, 2), ("gen_admission_to_receive", 2, 1)):
+        assert gaps[phase] == {
+            "phase": phase,
+            "correlation": {},
+            "reason": "ambiguous_repeated_boundary",
+            "start_count": starts,
+            "end_count": ends,
+        }
 
 
 @pytest.mark.parametrize(
