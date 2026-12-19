@@ -398,6 +398,8 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     def _initialize_triattention(self) -> None:
         """Bind the local calibration and compile the score pipeline."""
+        if self.kv_cache_manager.kv_factor != 2:
+            raise ValueError("TriAttention scoring requires paired K/V heads")
         layout = build_kv_layout(self.kv_cache_manager, *self._resolve_attention_layers())
         anchor_pool = layout["layer_pools"][layout["dense_layers"][0]]
         self._device = device = anchor_pool.device

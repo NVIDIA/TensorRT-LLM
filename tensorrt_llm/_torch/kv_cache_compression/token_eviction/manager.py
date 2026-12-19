@@ -23,7 +23,9 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 import torch
 
+from ...distributed import allgather
 from ...distributed.communicator import Distributed
+from ...pyexecutor.llm_request import LlmRequestState
 from ...pyexecutor.resource_manager import KVCacheCompressionManager
 from ..buffers import use_buffers
 from .compaction import TokenCompaction, compact
@@ -62,7 +64,13 @@ class TokenEvictionManager(KVCacheCompressionManager):
             with use_buffers(compaction.last_use, consumer=self.kv_cache_manager._stream) as stream:
                 compaction.prepare_inputs(batch, stream)
                 self.select_tokens(batch, buffer)
-                compact(compaction.params, len(batch))
+                positions = None
+                if compaction.position_mapping is not None:
+                    # Rank zero owns the decision. The pack kernel reads the first rank's rows.
+                    positions = allgather(
+                        compaction.kept_positions[: len(batch)], compaction.position_mapping, dim=0
+                    )
+                compact(compaction.params, len(batch), positions=positions)
             self._update_cache_lengths(batch)
 
     def should_evict(self, request: LlmRequest, num_decode_tokens: int) -> bool:
@@ -82,12 +90,20 @@ class TokenEvictionManager(KVCacheCompressionManager):
         self, requests: Iterable[LlmRequest], reserved_ids: Collection[int]
     ) -> list[EvictionRequest]:
         manager, draft = self.kv_cache_manager, self.draft_kv_cache_manager
-        mapping = self._shared_score_mapping
+        mapping = self._shared_score_mapping or self.compaction.position_mapping
         group = Distributed.get(mapping) if mapping is not None else None
         candidates = []
         try:
             for request in requests:
                 if request.is_dummy:
+                    continue
+                # Context workers can already be sending these pages. Decode must finish import first.
+                if getattr(request, "is_context_only_request", False):
+                    continue
+                if getattr(request, "is_generation_only_request", False) and request.state not in (
+                    LlmRequestState.GENERATION_IN_PROGRESS,
+                    LlmRequestState.GENERATION_TO_COMPLETE,
+                ):
                     continue
                 rid = request.py_request_id
                 target_cache = manager.kv_cache_map.get(rid)

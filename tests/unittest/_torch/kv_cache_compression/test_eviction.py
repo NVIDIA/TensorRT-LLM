@@ -142,7 +142,7 @@ def test_explicit_eviction_skips_missing_or_short_caches() -> None:
             2: SimpleNamespace(is_active=True, capacity=8, history_length=4),
         },
     )
-    method.compaction = SimpleNamespace(keep_count=3)
+    method.compaction = SimpleNamespace(keep_count=3, position_mapping=None)
     with mock.patch.object(method, "select_tokens") as execute:
         method.evict([make_request(i, py_prompt_len=4) for i in range(3)])
         execute.assert_not_called()
@@ -202,3 +202,145 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
         method.on_generation_step_end(SimpleNamespace(generation_requests=requests[:1]))
         group.assert_not_called()
         assert stage.call_count == 3
+
+
+@pytest.mark.cpu_only
+def test_disaggregated_eviction_waits_for_generation():
+    """The context sender and the generation import still own the original page table."""
+    method = make_triattention(budget=4, beta=4)
+    request = make_request(7, py_prompt_len=2, is_context_only_request=True)
+    cache = SimpleNamespace(
+        is_active=True, capacity=10, history_length=2, resize=mock.Mock(return_value=True)
+    )
+    method.kv_cache_manager.kv_cache_map = {7: cache}
+    with mocked_eviction_gpu(method) as prepare:
+        method.evict([request])
+        request.is_context_only_request = False
+        request.is_generation_only_request = True
+        for state in (
+            LlmRequestState.DISAGG_GENERATION_INIT,
+            LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+            LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE,
+        ):
+            request.state = state
+            method.evict([request])
+        prepare.assert_not_called()
+        cache.resize.assert_not_called()
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        method.evict([request])
+        prepare.assert_called_once()
+        cache.resize.assert_called_once_with(6, None)
+
+
+@pytest.mark.parametrize("index_dtype", [None, "fp8", "fp4"], ids=["mla", "dsa-fp8", "dsa-fp4"])
+def test_mla_compacts_latents_and_indexer_with_one_decision(index_dtype):
+    """Use real V2 slots, shared indexer layers, unequal prefixes and one pending tail."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.cache_manager import DSACacheManagerV2
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import _compute_slot_mappings
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.bindings import DataType
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType
+    from tensorrt_llm.llmapi.llm_args import DeepSeekSparseAttentionConfig, KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
+
+    block = 32
+    kwargs = {}
+    if index_dtype:
+        kwargs.update(
+            sparse_attention_config=DeepSeekSparseAttentionConfig(
+                index_head_dim=128, indexer_k_dtype=index_dtype
+            ),
+            pretrained_config=SimpleNamespace(
+                num_hidden_layers=3, index_topk_pattern=["F", "S", "F"]
+            ),
+        )
+    cls = DSACacheManagerV2 if index_dtype else KVCacheManagerV2
+    cache = cls(
+        KvCacheConfig(
+            enable_block_reuse=False, max_tokens=384, host_cache_size=0, max_util_for_resume=1.0
+        ),
+        CacheType.SELFKONLY,
+        num_layers=3,
+        num_kv_heads=1,
+        head_dim=576,
+        tokens_per_block=block,
+        max_seq_len=128,
+        max_batch_size=2,
+        mapping=Mapping(world_size=1, rank=0, tp_size=1),
+        dtype=DataType.BF16,
+        vocab_size=128,
+        **kwargs,
+    )
+    ids, lengths, prompts = [7, 8], [92, 90], [4, 9]
+    policy = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
+    allocated = []
+    try:
+        allocated = cache.add_dummy_requests(ids, lengths)
+        assert allocated is not None
+        requests = [make_request(rid, py_prompt_len=p) for rid, p in zip(ids, prompts)]
+        for rid, n, p in zip(ids, lengths, prompts):
+            assert cache.kv_cache_map[rid].resize(n, p)
+        policy.bind_kv_cache_managers(cache)
+        policy.positions = torch.tensor(
+            [list(range(p + 1, p + 70, 2)) for p in prompts], dtype=torch.int32, device="cuda"
+        )
+        policy.compaction = TokenCompaction(
+            cache, None, build_kv_layout(cache), torch.empty_like(policy.positions)
+        )
+        if index_dtype:
+            assert isinstance(cache, DSACacheManagerV2)
+            assert cache.indexer_k_cache_local_layer_mask == [True, False, True]
+            assert cache.indexer_k_cache_page_scale != cache.get_layer_page_index_scale(0)
+
+        # Address the index through the actual DSA reader, independently of the mover.
+        checks = []
+        for layer in cache.pp_layers:
+            latent = cache.get_buffers(layer).view(torch.uint8)[:, 0, :, 0]
+            for row, (rid, n, p) in enumerate(zip(ids, lengths, prompts)):
+                pages = torch.tensor(
+                    cache.get_batch_cache_indices([rid], layer_idx=layer)[0], device="cuda"
+                )
+                positions = torch.arange(n, device="cuda")
+                keep = [*range(p), *range(p + 1, p + 70, 2)]
+                if row == 0:
+                    keep.append(n - 1)
+                indices = (pages[positions // block], positions % block)
+                latent[indices] = torch.randint(
+                    256, (n, latent.shape[-1]), device="cuda", dtype=torch.uint8
+                )
+                checks.append(
+                    (latent, tuple(idx[: len(keep)] for idx in indices), latent[indices][keep])
+                )
+                if isinstance(cache, DSACacheManagerV2) and layer != 1:
+                    index = cache.get_indexer_k_cache_buffers(layer).flatten()
+                    table = (
+                        cache.get_pool_block_indices(1, request_ids=[rid]).cuda()
+                        * cache.indexer_k_cache_page_scale
+                    )
+                    width = 64 if index_dtype == "fp4" else 128
+                    offsets = _compute_slot_mappings(
+                        positions,
+                        table,
+                        torch.zeros_like(positions),
+                        128,
+                        block,
+                        128,
+                        data_bytes_per_token=width,
+                    )
+                    for starts, size in zip(offsets, (width, 4)):
+                        addresses = starts[:, None] + torch.arange(size, device="cuda")
+                        index[addresses] = torch.randint(
+                            256, (n, size), device="cuda", dtype=torch.uint8
+                        )
+                        checks.append((index, addresses[: len(keep)], index[addresses][keep]))
+        policy.evict(requests, reserved_ids={7})
+        for pool, indices, expected in checks:
+            assert torch.equal(pool[indices], expected)
+        for i, request in enumerate(requests):
+            assert cache.kv_cache_map[request.py_request_id].capacity == prompts[i] + 35 + (i == 0)
+            assert request.py_num_compressed_tokens == lengths[i] - prompts[i] - 35 - (i == 0)
+    finally:
+        policy.shutdown()
+        for req in allocated or ():
+            cache.free_resources(req)
+        cache.shutdown()

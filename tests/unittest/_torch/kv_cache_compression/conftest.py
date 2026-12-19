@@ -232,6 +232,12 @@ def make_fake_v2(enable_block_reuse=False, *, is_draft=False):
     fake_v2.is_draft = is_draft
     fake_v2.kv_compression_manages_history = False
     fake_v2.kv_factor = 2
+    fake_v2.mapping = SimpleNamespace(
+        tp_size=1, tp_rank=0, tp_group_shares_requests=True, cp_size=1, helix_repurposed_cp_size=1
+    )
+    fake_v2._sparse_kv_offload = None
+    fake_v2.mixed_precision_high_layers = {}
+    fake_v2._buffer_roles = set()
     fake_v2.max_beam_width = 1
     fake_v2.max_batch_size = 8
     fake_v2.num_extra_kv_tokens = 0
@@ -351,6 +357,7 @@ def make_request(request_id, **overrides):
 def mocked_eviction_gpu(manager):
     """Exercise scheduling, publication and resize without running CUDA."""
     moves = SimpleNamespace(
+        position_mapping=None,
         keep_count=manager.budget,
         last_use=None,
         draft_tail=1,
@@ -461,7 +468,6 @@ def make_cute_buffers(
         target._generation_kv_capacity_headroom = protected_tail_capacity
         target.tokens_per_block = target._ledger_tokens_per_block = int(layer_pools[0].shape[3])
         target.max_blocks_per_seq = target._get_max_blocks_per_seq(seq_len)
-        target.mapping = SimpleNamespace(tp_size=1, tp_rank=0, tp_group_shares_requests=True)
         target._stream = torch.cuda.current_stream(layer_pools[0].device)
         target.pp_layers = list(range(num_layers))
         target.layer_offsets = list(range(num_layers))

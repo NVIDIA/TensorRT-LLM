@@ -33,8 +33,9 @@ from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils impo
     copy_batch_block_offsets_to_device,
 )
 
-from ...pyexecutor.kv_cache.kv_cache_manager_v2 import _check_page_table_is_gpu_addressable
+from ...pyexecutor.kv_cache.kv_cache_manager_v2 import Role, _check_page_table_is_gpu_addressable
 from ..buffers import reserve_rows
+from .mla import compact_mla, mla_planes
 
 if TYPE_CHECKING:
     from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -47,24 +48,45 @@ def build_kv_layout(
     swa_layers: Sequence[int] = (),
     swa_window: int | None = None,
 ):
-    """Bind HND K/V views and the page-table pool for each local layer."""
+    """Bind only rank-local layers. The storage layout determines the physical mover."""
     layers = tuple(map(int, manager.pp_layers))
+    if manager.mapping.cp_size > 1 or manager.mapping.helix_repurposed_cp_size > 1:
+        raise ValueError("Token compaction requires a complete, unsharded token sequence")
+    if manager._sparse_kv_offload is not None:
+        raise ValueError("Token compaction cannot move a host-backed sparse cache")
+    if manager.mixed_precision_high_layers:
+        raise ValueError("Token compaction requires a single active cache representation")
     pools = [manager.get_buffers(i, kv_layout="HND") for i in layers]
-    if not pools or any(pool is None or pool.ndim != 5 or pool.shape[1] != 2 for pool in pools):
-        raise ValueError("Token compaction requires paired K/V pages in HND layout")
-    return dict(
+    factor = manager.kv_factor
+    if not pools or any(
+        pool is None or pool.ndim != 5 or pool.shape[1] != factor for pool in pools
+    ):
+        raise ValueError("Expected paired K/V or single-plane MLA pages for every local layer")
+    pool_ids = tuple(manager.layer_to_pool_mapping_dict[manager.layer_offsets[i]] for i in layers)
+    layout = dict(
         layer_pools=pools,
         dense_layers=range(len(pools)) if dense_layers is None else dense_layers,
         swa_layers=swa_layers,
         swa_window=swa_window,
-        layer_pool_ids=tuple(
-            manager.layer_to_pool_mapping_dict[manager.layer_offsets[i]] for i in layers
-        ),
+        layer_pool_ids=pool_ids,
     )
+    if factor == 1:
+        if (
+            swa_layers
+            or swa_window is not None
+            or tuple(layout["dense_layers"]) != tuple(range(len(pools)))
+        ):
+            raise ValueError("MLA compaction requires one decision across all local layers")
+        layout["mla_planes"] = mla_planes(manager, pools, pool_ids)
+    elif any(manager.has_buffer(manager.layer_offsets[i], Role.INDEX_KEY) for i in layers):
+        raise ValueError("Paired K/V compaction cannot leave a separate sparse index cache behind")
+    return layout
 
 
 class TokenCompaction:
     """Own stable inputs for scoring and the native fixed-width KV moves."""
+
+    position_mapping = None
 
     def __init__(
         self,
@@ -73,6 +95,11 @@ class TokenCompaction:
         layout,
         kept_positions: torch.Tensor,
     ):
+        if "mla_planes" in layout:
+            # The latent is replicated across TP ranks that process the same requests.
+            mapping = target.mapping
+            if mapping.tp_size > 1 and mapping.tp_group_shares_requests:
+                self.position_mapping = mapping
         self.kept_positions = kept_positions
         self.keep_count = kept_positions.shape[1]
         self.window = layout["swa_window"]
@@ -271,6 +298,9 @@ class CompactionParams:
     pack_args: Tuple[Optional[torch.Tensor], ...] = ()
     pack_constexprs: Dict[str, object] = field(default_factory=dict)
     compact_args: List[Tuple[object, ...]] = field(default_factory=list)
+    mla_args: Optional[
+        Tuple[torch.Tensor, int, int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ] = None
 
 
 def build_compaction_params(
@@ -305,6 +335,8 @@ def build_compaction_params(
             f"unsupported decision layout: {params.decision_rows} rows for "
             f"{num_kv_heads} heads x {len(dense_layers)} dense layers"
         )
+    if "mla_planes" in layout and params.decision_rows != 1:
+        raise ValueError("MLA requires one row of kept positions per request")
     per_layer_sources = (
         len(dense_layers) > 1 and params.decision_rows == len(dense_layers) * num_kv_heads
     )
@@ -354,6 +386,19 @@ def build_compaction_params(
         SWA_TOTAL=int(swa_move_indices.shape[-1]) if swa_move_indices is not None else 0,
         SWA_WINDOW=swa_window,
     )
+    if "mla_planes" in layout:
+        planes, width = layout["mla_planes"]
+        params.mla_args = (
+            planes,
+            width,
+            first_pool.shape[3],
+            block_offsets,
+            dense_move_indices,
+            dense_move_offsets,
+            dense_destination_bases,
+        )
+        return params
+
     for layers, move_indices, move_offsets, bases, per_layer in move_groups:
         # Keep each layer's original decision slot when grouping pools for a single launch.
         grouped = {}
@@ -388,6 +433,8 @@ def build_compaction_params(
 def compact(
     params: Sequence[CompactionParams],
     request_count: int,
+    *,
+    positions: Optional[torch.Tensor] = None,
 ) -> None:
     """Pack each cache's move sources and fire its native compacts, in order
     (pure mover: the caller owns the decision rows and the round's completion ordering).
@@ -395,8 +442,13 @@ def compact(
     from the page-table view's row count and validates the companion tensors against it."""
     # One launch per (cache, pool group); each launch covers every layer in the group.
     for cache_params in params:
+        operands = cache_params.pack_args
+        if positions is not None:
+            operands = (positions, *operands[1:])
         _pack_move_sources_kernel[(request_count, cache_params.decision_rows)](
-            *cache_params.pack_args, **cache_params.pack_constexprs
+            *operands, **cache_params.pack_constexprs
         )
+        if cache_params.mla_args is not None:
+            compact_mla(*cache_params.mla_args, request_count)
         for args in cache_params.compact_args:
             torch.ops.trtllm.sparse_kv_cache_compact_layers(*args)
