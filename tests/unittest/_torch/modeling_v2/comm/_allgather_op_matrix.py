@@ -36,10 +36,7 @@ ranks reach the catalog by absolute import, so neither needs a package.
 import functools
 import os
 import random
-import signal
-import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
@@ -107,28 +104,9 @@ def _payload(
     dtype: torch.dtype = torch.bfloat16,
     trailing: Tuple[int, ...] = (HIDDEN,),
 ) -> torch.Tensor:
-    """One rank's contribution: values distinct per (rank, seed), exact in dtype.
+    from _collective_inputs import gather_payload
 
-    Every rank can regenerate every other rank's payload — cuRAND is
-    deterministic for a given (seed, shape, dtype) — which is what lets the
-    reference below be arithmetic rather than a second collective. The float
-    value sets are multiples of 1/8 (bounded at 2.0 for e4m3, which only
-    represents that spacing below it), so a payload survives the dtype cast
-    exactly and every assertion in this file can be bitwise.
-    """
-    gen = torch.Generator(device="cuda").manual_seed(seed * 977 + rank + 1)
-    shape = (rows, *trailing)
-    if dtype is torch.uint8:
-        return torch.randint(0, 256, shape, generator=gen, device="cuda", dtype=torch.int32).to(
-            torch.uint8
-        )
-    if dtype in (torch.int32, torch.int64):
-        return torch.randint(
-            -(2**20), 2**20, shape, generator=gen, device="cuda", dtype=torch.int64
-        ).to(dtype)
-    amp = 16 if dtype is torch.float8_e4m3fn else 120
-    raw = torch.randint(-amp, amp + 1, shape, generator=gen, device="cuda", dtype=torch.int32)
-    return (raw.float() / 8.0).to(dtype)
+    return gather_payload(rank, rows, seed, dtype, trailing)
 
 
 def _gather_ref(
@@ -212,109 +190,24 @@ def _gather_on_a_side_stream(x: torch.Tensor, side: torch.cuda.Stream) -> torch.
 
 
 def _warm_up_off_capture_stream(body, reps: int = 2) -> None:
-    """Run `body` on a side stream, then rejoin, so a capture can follow.
+    from _collective_graphs import warm_up
 
-    Two things have to be done before a capture and cannot be done inside one:
-    torch wants the work warmed on a non-default stream
-    before a capture (the communicator itself already exists -- see
-    check_cuda_graph_captures_a_cold_first_call).
-    """
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        for _ in range(reps):
-            body()
-    torch.cuda.current_stream().wait_stream(side)
-    torch.cuda.synchronize()
-    dist.barrier()
+    warm_up(body, dist.barrier, reps)
 
 
-def _capture_per_batch_size(
-    sites: int = 1, seed: int = 11000
-) -> Tuple[Dict[int, List[torch.Tensor]], Dict[int, Any], Dict[int, List[torch.Tensor]]]:
-    """One graph per GRAPH_BATCH_SIZES entry, one shared pool, all left alive.
+def _capture_per_batch_size(sites: int = 1, seed: int = 11000):
+    from _collective_graphs import CollectiveGraphs
 
-    That is the state a graph runner ends up in: every capture after the first
-    goes into the first one's pool, and none of them is ever destroyed.
-    `sites` gathers go into each graph, each reading its own persistent input
-    buffer, so the payload of every site can be moved independently.
-    Returns (inputs, graphs, outputs), all keyed by row count.
-    """
-    inputs: Dict[int, List[torch.Tensor]] = {}
-    graphs: Dict[int, Any] = {}
-    outputs: Dict[int, List[torch.Tensor]] = {}
-    pool = None
-    for rows in GRAPH_BATCH_SIZES:
-        xs = [_payload(RANK, rows, seed + 13 * s) for s in range(sites)]
-
-        def body(xs: List[torch.Tensor] = xs) -> List[torch.Tensor]:
-            return [allgather(x, None, GROUP) for x in xs]
-
-        # Persistent output buffers outside the shared pool; see the reduce-scatter
-        # matrix for why -- a burst of replays with no sync lets pooled outputs
-        # alias, and the copy inside the capture, ordered after this graph's
-        # gather, reads the right value before the next graph overwrites the pool.
-        persistent = [
-            torch.empty(rows * WORLD, HIDDEN, dtype=torch.bfloat16, device="cuda")
-            for _ in range(sites)
-        ]
-
-        def capture_body() -> List[torch.Tensor]:
-            produced = body()
-            for dst, src in zip(persistent, produced):
-                dst.copy_(src)
-            return persistent
-
-        _warm_up_off_capture_stream(body)
-        graph = torch.cuda.CUDAGraph()
-        ctx = torch.cuda.graph(graph) if pool is None else torch.cuda.graph(graph, pool=pool)
-        with ctx:
-            outputs[rows] = capture_body()
-        # Without this a capture that returned nothing would make every
-        # `_verify_replay` below an empty loop, i.e. a vacuous pass.
-        assert len(outputs[rows]) == sites, (
-            f"rows={rows}: captured {len(outputs[rows])} outputs, expected {sites}"
-        )
-        if pool is None:
-            pool = graph.pool()
-        inputs[rows], graphs[rows] = xs, graph
-        dist.barrier()
-    return inputs, graphs, outputs
-
-
-def _replay_orders() -> List[Tuple[str, List[int]]]:
-    """Four ways a served batch size moves through the captured set."""
-    asc = list(GRAPH_BATCH_SIZES)
-    shuffled = list(asc)
-    random.Random(1234).shuffle(shuffled)
-    # The largest jump still available at every step: 256, 1, 128, 2, 64, 3...
-    extremes: List[int] = []
-    lo, hi = 0, len(asc) - 1
-    while lo <= hi:
-        extremes.append(asc[hi])
-        if lo != hi:
-            extremes.append(asc[lo])
-        lo, hi = lo + 1, hi - 1
-    return [
-        ("ascending", asc),
-        ("descending", list(reversed(asc))),
-        ("shuffled", shuffled),
-        ("extremes", extremes),
-    ]
-
-
-def _fresh_payload(inputs: Dict[int, List[torch.Tensor]], rows: int, seed: int) -> None:
-    """Overwrite every site's persistent input buffer for this row count."""
-    for site, x in enumerate(inputs[rows]):
-        x.copy_(_payload(RANK, rows, seed + 13 * site))
-
-
-def _verify_replay(
-    outputs: Dict[int, List[torch.Tensor]], rows: int, seed: int, where: str
-) -> None:
-    """Every site's captured output tensor holds this payload's gather, bitwise."""
-    for site, out in enumerate(outputs[rows]):
-        _assert_bitwise(out, _gather_ref([rows] * WORLD, seed + 13 * site), f"{where} site={site}")
+    return CollectiveGraphs(
+        GRAPH_BATCH_SIZES,
+        sites,
+        seed,
+        make_input=lambda rows, seed: _payload(RANK, rows, seed),
+        collective=lambda x: allgather(x, None, GROUP),
+        output_shape=lambda rows: (rows * WORLD, HIDDEN),
+        reference=lambda rows, seed: _gather_ref([rows] * WORLD, seed),
+        barrier=dist.barrier,
+    )
 
 
 def check_cuda_graph_captures_a_cold_first_call() -> None:
@@ -516,28 +409,9 @@ def check_cuda_graph_at_every_engine_batch_size() -> None:
     queued as one run of work, which is the only pass that can catch a hazard
     that needs the next call to already be in flight.
     """
-    inputs, graphs, outputs = _capture_per_batch_size()
-    assert len(graphs) == len(GRAPH_BATCH_SIZES) == 35
-    seed = 110000
-    for name, order in _replay_orders():
-        for pos, rows in enumerate(order):
-            seed += 1000
-            _fresh_payload(inputs, rows, seed)
-            graphs[rows].replay()
-            torch.cuda.synchronize()
-            _verify_replay(outputs, rows, seed, f"{name}/checked@{pos} rows={rows}")
-        dist.barrier()
-        staged: Dict[int, int] = {}
-        for rows in order:
-            seed += 1000
-            staged[rows] = seed
-            _fresh_payload(inputs, rows, seed)
-        for rows in order:
-            graphs[rows].replay()
-        torch.cuda.synchronize()
-        for pos, rows in enumerate(order):
-            _verify_replay(outputs, rows, staged[rows], f"{name}/burst@{pos} rows={rows}")
-        dist.barrier()
+    graphs = _capture_per_batch_size()
+    assert len(graphs.graphs) == len(GRAPH_BATCH_SIZES) == 35
+    seed = graphs.check_orders(110000, all_orders=True)
     # Discrimination for a gate of exactly 0: what a replay that did not happen
     # leaves behind is the previous payload's gather. Measured by mutating this
     # file to skip one row count's refresh — the checked pass then failed on all
@@ -548,7 +422,7 @@ def check_cuda_graph_at_every_engine_batch_size() -> None:
     last = _gather_ref([16] * WORLD, seed)
     margin = (last.float() - prev.float()).abs().max().item()
     assert margin > 8.0, f"stale-replay margin {margin}"
-    del graphs, outputs, inputs
+    del graphs
     dist.barrier()
 
 
@@ -561,28 +435,9 @@ def check_cuda_graph_one_site_per_moe_layer_in_every_batch_size_graph() -> None:
     rather than four: the per-order cost is 29x the single-site test's and the
     axis this one adds is site count, not order.
     """
-    inputs, graphs, outputs = _capture_per_batch_size(sites=SITES_PER_DECODE_GRAPH, seed=21000)
-    seed = 310000
-    for name, order in _replay_orders()[2:]:
-        for pos, rows in enumerate(order):
-            seed += 1000
-            _fresh_payload(inputs, rows, seed)
-            graphs[rows].replay()
-            torch.cuda.synchronize()
-            _verify_replay(outputs, rows, seed, f"{name}/checked@{pos} rows={rows}")
-        dist.barrier()
-        staged: Dict[int, int] = {}
-        for rows in order:
-            seed += 1000
-            staged[rows] = seed
-            _fresh_payload(inputs, rows, seed)
-        for rows in order:
-            graphs[rows].replay()
-        torch.cuda.synchronize()
-        for pos, rows in enumerate(order):
-            _verify_replay(outputs, rows, staged[rows], f"{name}/burst@{pos} rows={rows}")
-        dist.barrier()
-    del graphs, outputs, inputs
+    graphs = _capture_per_batch_size(sites=SITES_PER_DECODE_GRAPH, seed=21000)
+    graphs.check_orders(310000, all_orders=False)
+    del graphs
     dist.barrier()
 
 
@@ -593,7 +448,7 @@ def check_cuda_graph_replays_survive_eager_calls_of_other_shapes() -> None:
     ragged gather — the other transport this op has — runs eagerly on the same
     communicator the graphs baked in.
     """
-    inputs, graphs, outputs = _capture_per_batch_size(seed=41000)
+    graphs = _capture_per_batch_size(seed=41000)
     seed = 510000
     for i, rows in enumerate(reversed(GRAPH_BATCH_SIZES)):
         wide = (2048, 8192, 1500)[i % 3]
@@ -609,12 +464,9 @@ def check_cuda_graph_replays_survive_eager_calls_of_other_shapes() -> None:
             f"eager ragged {ragged}",
         )
         seed += 1000
-        _fresh_payload(inputs, rows, seed)
-        graphs[rows].replay()
-        torch.cuda.synchronize()
-        _verify_replay(outputs, rows, seed, f"after-eager@{i} rows={rows}")
+        graphs.replay_checked(rows, seed, f"after-eager@{i}")
         dist.barrier()
-    del graphs, outputs, inputs
+    del graphs
     dist.barrier()
 
 
@@ -1013,84 +865,6 @@ def _run_one_rank(device: Optional[int] = None) -> int:
     os._exit(0)
 
 
-def _spawn_ranks() -> None:
-    """Start one worker process per claimed device; no external launcher.
-
-    The ranks rendezvous through torch.distributed's env:// method, on a store
-    this launcher hosts. Each child gets its own session; on the
-    first nonzero exit or on the deadline, every session is killed, which is
-    what keeps one wedged collective from outliving the run.
-    """
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    assert visible, (
-        "set CUDA_VISIBLE_DEVICES to the devices this run owns, "
-        "e.g. export CUDA_VISIBLE_DEVICES=0,1,2,3"
-    )
-    world_size = len([d for d in visible.split(",") if d.strip()])
-    assert world_size >= 2, (
-        f"CUDA_VISIBLE_DEVICES names {world_size} device(s); a collective test needs at least 2"
-    )
-    # The launcher hosts the rendezvous store, so the port stays bound until
-    # the ranks are reaped. TORCHELASTIC_USE_AGENT_STORE makes every rank,
-    # rank 0 included, join it as a client (the switch torchrun sets).
-    store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False)
-    port = store.port
-    env = dict(
-        os.environ,
-        MASTER_ADDR="127.0.0.1",
-        MASTER_PORT=str(port),
-        WORLD_SIZE=str(world_size),
-        TLLM_DISABLE_MPI="1",
-        TORCHELASTIC_USE_AGENT_STORE="True",
-    )
-
-    # Drop the launching srun step's PMIx/PMI/OMPI namespace from the children:
-    # they inherit it and are then registered as participants of that step, so
-    # the first one to exit (hard, as a failing rank does) trips srun's pmix
-    # errhandler, which SIGKILLs the whole step -- launcher and real error with
-    # it -- before anything is reported. These ranks rendezvous through
-    # torch.distributed's own env://, not pmix.
-    env = {k: v for k, v in env.items() if not k.startswith(("PMIX_", "PMI_", "OMPI_", "SLURM_"))}
-    print(f"[launcher] spawning {world_size} ranks, rendezvous on :{port}", flush=True)
-    children = [
-        subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), _WORKER_FLAG],
-            env=dict(env, RANK=str(r)),
-            start_new_session=True,
-        )
-        for r in range(world_size)
-    ]
-
-    def _kill_all() -> None:
-        for p in children:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        for p in children:
-            p.wait()
-
-    deadline = time.monotonic() + DEADLINE_S
-    live = set(range(world_size))
-    failure = None
-    while live and failure is None:
-        if time.monotonic() > deadline:
-            failure = f"did not finish in {DEADLINE_S}s (wedged)"
-            break
-        for r in sorted(live):
-            code = children[r].poll()
-            if code is None:
-                continue
-            live.discard(r)
-            if code != 0:
-                failure = f"rank {r} exited {code}"
-                break
-        time.sleep(0.5)
-    if failure is not None:
-        _kill_all()
-        raise AssertionError(f"the {world_size}-rank run failed: {failure}")
-
-
 if __name__ == "__main__":
     if _WORKER_FLAG in sys.argv:
         sys.exit(_run_one_rank())
@@ -1098,5 +872,7 @@ if __name__ == "__main__":
         import _rank_job
 
         sys.exit(_run_one_rank(device=_rank_job.adopt_srun_env()))
-    _spawn_ranks()
+    from _rank_job import spawn_pg
+
+    spawn_pg(__file__, DEADLINE_S)
     print("OK")
