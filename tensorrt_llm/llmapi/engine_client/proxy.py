@@ -4857,9 +4857,8 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         return True
 
     def _engine_unreachable(self) -> bool:
-        return bool(
-            getattr(self, "_engine_dead", False)
-            or getattr(self, "_fatal_error", None) is not None)
+        """Return False because a local frontend error does not establish shared engine death."""
+        return False
 
     def pre_shutdown(self):
         if self.doing_shutdown:
@@ -4935,7 +4934,9 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             self._drain_error_queue()
         # Keep queued request SHM segments readable while the worker process is
         # still alive; only unlink orphaned segments when the engine is known dead.
-        engine_dead = self._engine_unreachable()
+        engine_dead = bool(
+            getattr(self, "_engine_dead", False)
+            or getattr(self, "_fatal_error", None) is not None)
         self._reset_proxy_wire_state(unlink_pending_shm=engine_dead)
         if request_closed and rpc_closed and close_err is None:
             self._shutdown_complete = True
