@@ -153,6 +153,8 @@ from .iteration_stats import IterationStatsRecord
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            MixedMambaHybridCacheManager)
+from .kv_cache.mamba_cache_manager.common import (has_non_last_pp_mamba_layers,
+                                                  is_non_linear_spec_tree)
 from .kv_cache_load import KvLoadTracker, aggregate_load
 from .kv_cache_stats import (ConversationActivityStats,
                              append_kv_cache_iteration_stats)
@@ -180,8 +182,8 @@ from .request_utils import (RequestBroadcaster,
                             queued_prompt_length)
 from .resource_manager import (BaseResourceManager, KVCacheManager,
                                NoFreeSlotsError, ResourceManager,
-                               ResourceManagerType, is_context_only_kv_cache,
-                               request_context)
+                               ResourceManagerType, cache_keeps_recurrent_state,
+                               is_context_only_kv_cache, request_context)
 from .response_utils import prepare_response, publish_execution_metadata
 from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
 from .sampler import (NONFINITE_LOGITS_ERROR, AsyncWorkerMixin, Sampler,
@@ -853,6 +855,7 @@ class BatchStatePP(BatchState):
     # ranks, so every rank fails them when it handles the microbatch.
     guided_decoder_failures: List[Tuple[int, str]] = dataclasses.field(
         default_factory=list)
+    needs_pp_mamba_speculative_commit: bool = False
 
 
 @dataclasses.dataclass
@@ -1050,6 +1053,9 @@ class PyExecutor:
     # True while the overlap loop runs with the execution stream current
     # (_overlap_loop_stream_scope).
     _loop_on_execution_stream = False
+    # Whether this non-last PP stage commits deferred speculative Mamba states
+    # when acceptance returns from the last PP stage.
+    _has_pp_speculative_mamba_commit = False
     # Whether the model opted into running the overlap loop on the execution
     # stream (RuntimeHooks.loop_on_execution_stream); read once at construction.
     _execution_stream_loop_armed = False
@@ -1797,6 +1803,7 @@ class PyExecutor:
         # into a PP deadlock by GIL-holding native calls. "0": relay inline.
         self.pp_async_broadcast_sample_state = os.environ.get(
             "TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE", "0") == "1"
+        self._configure_pp_mamba_speculative_commit()
 
         # list of requests in each PP micro batch
         # The synchronous relay retires each microbatch within its own
@@ -6108,7 +6115,12 @@ class PyExecutor:
                     # per-iteration boundaries to downstream trace viewers.
                     # Elided entirely when no profile window is active.
                     guided_decoder_failed_requests = None
+                    needs_pp_mamba_speculative_commit = False
                     if not self.dist.is_last_pp_rank:
+                        if self._has_pp_speculative_mamba_commit:
+                            with CudaStreamScope(self.execution_stream):
+                                self.kv_cache_manager.select_pp_speculative_bank(
+                                    microbatch_id)
                         with torch.cuda.nvtx.range(
                                 f"_forward_step_inter_pp pp_rank {self.dist.pp_rank}"
                         ), self._step_scope(scheduled_batch):
@@ -6117,6 +6129,12 @@ class PyExecutor:
                                 gpu_forward_start,
                                 gpu_forward_end,
                                 microbatch_id=microbatch_id)
+                        if self._has_pp_speculative_mamba_commit:
+                            needs_pp_mamba_speculative_commit = (
+                                self._needs_pp_mamba_speculative_commit(
+                                    scheduled_batch,
+                                    runtime_draft_len=sample_state.
+                                    runtime_draft_len))
                     else:
                         with torch.cuda.nvtx.range(
                                 f"_forward_step_last_pp pp_rank {self.dist.pp_rank}"
@@ -6192,6 +6210,8 @@ class PyExecutor:
                         microbatch_id=microbatch_id,
                         guided_decoder_failures=guided_decoder_failed_requests
                         or [],
+                        needs_pp_mamba_speculative_commit=
+                        needs_pp_mamba_speculative_commit,
                     )
 
                 self.micro_batches[microbatch_id] = batch_state
@@ -6761,7 +6781,9 @@ class PyExecutor:
         finished_requests = []
         if executed_batch is not None:
             with torch.cuda.nvtx.range("_handle_executed_batch_pp"):
-                self._update_requests(executed_batch.sample_state)
+                updated = self._update_requests(executed_batch.sample_state)
+                if updated is not False:
+                    self._commit_pp_mamba_speculative_states(executed_batch)
                 if self.speculation_gate is not None:
                     self._update_batch_acceptance_rate(
                         executed_batch.scheduled_requests,
@@ -9938,6 +9960,11 @@ class PyExecutor:
             return
 
         torch.cuda.current_stream().synchronize()
+        execution_stream = getattr(self, "execution_stream", None)
+        if execution_stream is not None:
+            # Non-last PP speculative Mamba commits and forward steps enqueue
+            # on execution_stream; their writes must land before pages move.
+            execution_stream.synchronize()
         if self.pp_multi_stream_sample:
             # Sampling for the last microbatch runs on its own stream; its
             # writes must land before pages move underneath them.
@@ -10672,11 +10699,157 @@ class PyExecutor:
         sampler_event.record()
         self._update_request_states(scheduled_batch)
         sampling_requests = scheduled_batch.context_requests_last_chunk + scheduled_batch.generation_requests
-        return self.sampler.SampleState(
-            requests=sampling_requests,
-            sampler_event=SamplerEvent(cuda_event=sampler_event),
-            runtime_draft_len=self.runtime_draft_len,
-        )
+        state_kwargs: dict[str, object] = {
+            "requests": sampling_requests,
+            "sampler_event": SamplerEvent(cuda_event=sampler_event),
+            "runtime_draft_len": self.runtime_draft_len,
+        }
+        if isinstance(self.sampler, SpecSampler):
+            state_kwargs["draft_lens"] = [
+                min(r.py_draft_tokens_effective_len, get_draft_token_length(r))
+                if r.py_draft_tokens_effective_len is not None else
+                get_draft_token_length(r) for r in sampling_requests
+            ]
+        return self.sampler.SampleState(**state_kwargs)
+
+    @staticmethod
+    def _has_local_recurrent_layers(kv_cache_manager: object) -> bool:
+        """Whether ``kv_cache_manager`` owns recurrent layers on this rank."""
+        if not cache_keeps_recurrent_state(kv_cache_manager):
+            return False
+        local_count = getattr(kv_cache_manager, "local_num_mamba_layers", None)
+        if isinstance(local_count, int):
+            return local_count > 0
+        impl = getattr(kv_cache_manager, "_impl", None)
+        layer_offsets = getattr(impl, "mamba_layer_offsets", None)
+        if layer_offsets is not None:
+            return len(layer_offsets) > 0
+        return True
+
+    def _configure_pp_mamba_speculative_commit(self) -> None:
+        spec_config = self.model_engine.spec_config
+        kv_mgr = self.kv_cache_manager
+        self._has_pp_speculative_mamba_commit = (
+            self.dist.pp_size > 1 and not self.dist.is_last_pp_rank
+            and spec_config is not None and bool(
+                getattr(kv_mgr, "supports_pp_speculative_state_commit", False)))
+        local_requires_ctx_only = (getattr(
+            kv_mgr,
+            "requires_context_only_requests",
+            False,
+        ) is True)
+        self._requires_pp_mamba_context_only_requests = local_requires_ctx_only
+        if self.dist.pp_size <= 1 or spec_config is None:
+            return
+        layout = getattr(kv_mgr, "_state_layout", None)
+        local_is_ctx_only = (
+            local_requires_ctx_only
+            or getattr(kv_mgr, "is_context_only_cache", False) is True
+            or getattr(kv_mgr, "_context_only", False) is True
+            or (layout is not None
+                and getattr(layout, "is_context_only", False) is True))
+        local_unsupported_pp_recurrent = (
+            not self.dist.is_last_pp_rank
+            and not self._has_pp_speculative_mamba_commit
+            and not local_is_ctx_only
+            and self._has_local_recurrent_layers(kv_mgr))
+        if isinstance(self.dist, Distributed):
+            votes = self.dist.allgather(
+                (self._has_pp_speculative_mamba_commit, local_requires_ctx_only,
+                 local_unsupported_pp_recurrent))
+            uses_banks = any(b for b, _, _ in votes)
+            self._requires_pp_mamba_context_only_requests = any(
+                r for _, r, _ in votes)
+            unsupported_pp_recurrent = any(u for _, _, u in votes)
+        else:
+            uses_banks = self._has_pp_speculative_mamba_commit or bool(
+                getattr(kv_mgr, "uses_pp_speculative_state_banks", False))
+            unsupported_pp_recurrent = local_unsupported_pp_recurrent or (
+                not uses_banks and not local_is_ctx_only
+                and cache_keeps_recurrent_state(kv_mgr) and
+                ((layout is not None and has_non_last_pp_mamba_layers(layout))
+                 or
+                 (layout is None and self._has_local_recurrent_layers(kv_mgr))))
+        if unsupported_pp_recurrent:
+            raise ValueError(
+                "Speculative decoding with pipeline parallelism and recurrent "
+                "layers on non-last PP stages supports only V2 non-replay "
+                "Mamba2State caches (ReplayHistory, GDN, KDA, and legacy V1 "
+                "recurrent caches are not supported on non-last PP stages).")
+        if uses_banks:
+            if is_non_linear_spec_tree(spec_config):
+                raise ValueError(
+                    "Non-linear or dynamic-tree speculative decoding is not "
+                    "supported when pipeline parallelism places Mamba2 layers "
+                    "on non-last PP stages.")
+            if (not spec_config.is_linear_tree
+                    and (spec_config.draft_len_schedule is not None
+                         or spec_config.max_concurrency is not None)):
+                raise ValueError(
+                    "Dynamic draft-length scheduling (draft_len_schedule / "
+                    "max_concurrency) with use_dynamic_tree=True is not "
+                    "supported when pipeline parallelism places Mamba2 layers "
+                    "on non-last PP stages.")
+            if self.pp_async_broadcast_sample_state:
+                # Bound in-flight microbatches to pp_size on every PP rank when any
+                # non-last stage allocates pp_size-banked speculative Mamba scratch.
+                logger.warning(
+                    "Disabling TLLM_PP_ASYNC_BROADCAST_SAMPLE_STATE because "
+                    "non-last PP stages use pp_size-banked speculative Mamba state "
+                    "buffers.")
+                self.pp_async_broadcast_sample_state = False
+
+    def _needs_pp_mamba_speculative_commit(
+            self,
+            scheduled_batch: ScheduledRequests,
+            *,
+            runtime_draft_len: int | None = None) -> bool:
+        """Whether this non-last PP microbatch wrote decode states to scratch."""
+        draft_len = (self.runtime_draft_len
+                     if runtime_draft_len is None else runtime_draft_len)
+        return (self._has_pp_speculative_mamba_commit
+                and self.enable_spec_decode and draft_len > 0
+                and bool(scheduled_batch.generation_requests))
+
+    def _commit_pp_mamba_speculative_states(
+            self, executed_batch: BatchStatePP) -> None:
+        if (not self._has_pp_speculative_mamba_commit
+                or not executed_batch.needs_pp_mamba_speculative_commit):
+            return
+        gen_requests = executed_batch.scheduled_requests.generation_requests
+        if not gen_requests:
+            return
+        host = executed_batch.sample_state.host
+        new_tokens_lens_t = getattr(host, "new_tokens_lens", None)
+        if new_tokens_lens_t is None:
+            raise RuntimeError(
+                "Missing sample_state.host.new_tokens_lens while committing "
+                "PP speculative Mamba state for microbatch "
+                f"{executed_batch.microbatch_id}.")
+        new_tokens_lens = new_tokens_lens_t.tolist()
+        accepted_lens: list[int] = []
+        for req in gen_requests:
+            if req.is_dummy:
+                accepted_lens.append(1)
+                continue
+            seq_slot = req.py_seq_slot
+            if seq_slot is None or not (0 <= seq_slot < len(new_tokens_lens)):
+                raise RuntimeError(
+                    f"Missing or invalid py_seq_slot={seq_slot!r} for request "
+                    f"{req.py_request_id} while committing PP speculative "
+                    f"Mamba state for microbatch "
+                    f"{executed_batch.microbatch_id}.")
+            accepted_lens.append(int(new_tokens_lens[seq_slot]))
+        runtime_draft_len = executed_batch.sample_state.runtime_draft_len
+        max_accepted_tokens = (runtime_draft_len +
+                               1 if isinstance(runtime_draft_len, int)
+                               and runtime_draft_len >= 0 else None)
+        with CudaStreamScope(self.execution_stream):
+            self.kv_cache_manager.commit_pp_speculative_states(
+                executed_batch.microbatch_id,
+                gen_requests,
+                accepted_lens,
+                max_accepted_tokens=max_accepted_tokens)
 
     def _validate_token_id_range(self, request: LlmRequest) -> None:
         if self._num_embeddings is None:
@@ -10967,6 +11140,25 @@ class PyExecutor:
                          or not self.disable_overlap_scheduler))):
                 raise ValueError(
                     "A DeepSeek-V4.1 DSpark context worker cannot run decode. "
+                    "Send generation requests through the disaggregated server."
+                )
+
+        requires_ctx_only = getattr(self,
+                                    "_requires_pp_mamba_context_only_requests",
+                                    None)
+        if requires_ctx_only is None:
+            requires_ctx_only = (getattr(
+                getattr(self, "kv_cache_manager", None),
+                "requires_context_only_requests",
+                False,
+            ) is True)
+        if requires_ctx_only is True:
+            if (request.is_generation_only_request
+                    or (not request.is_context_only_request
+                        and request.max_new_tokens > 1)):
+                raise ValueError(
+                    "A disaggregated context worker with non-last PP "
+                    "speculative Mamba2 state cannot run multi-step decode. "
                     "Send generation requests through the disaggregated server."
                 )
 
@@ -15028,9 +15220,10 @@ class PyExecutor:
 
     @nvtx_range("_update_requests")
     @record_workflow_scope("trtllm::update_requests")
-    def _update_requests(self,
-                         sample_state: SampleState,
-                         resource_manager: Optional[ResourceManager] = None):
+    def _update_requests(
+            self,
+            sample_state: SampleState,
+            resource_manager: Optional[ResourceManager] = None) -> bool:
         """Apply sampled results and route sampling errors to the executor."""
         try:
             self.sampler.update_requests(sample_state, resource_manager)
@@ -15039,11 +15232,13 @@ class PyExecutor:
                 if request.py_request_id in failing:
                     request.py_nonfinite_logits = True
             self._accumulate_spec_dec_stats(sample_state)
+            return True
         except Exception as e:
             traceback.print_exc()
             error_msg = str(e)
             logger.error(f"Encountered an error in sampling: {error_msg}")
             self._handle_errors(error_msg)
+            return False
 
     @staticmethod
     def _nonfinite_failing_ids(sample_state: Optional[SampleState]) -> Set[int]:

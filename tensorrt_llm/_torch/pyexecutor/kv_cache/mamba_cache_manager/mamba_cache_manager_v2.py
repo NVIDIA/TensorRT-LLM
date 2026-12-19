@@ -25,9 +25,11 @@ from typing import (
     List,
     Literal,
     Optional,
+    Protocol,
     Sequence,
     Tuple,
     cast,
+    runtime_checkable,
 )
 
 import torch
@@ -38,6 +40,7 @@ else:
     from typing_extensions import override
 
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _RESERVED_REQUEST_IDS,
@@ -83,12 +86,14 @@ from .common import (
     MambaState,
     MambaStateLayout,
     _estimate_mamba_hybrid_cache_cost,
+    _is_disagg_context_server,
     _mamba_effective_tp_size,
     _mamba_regular_snapshot_interval,
     _mamba_snapshot_rule_counts,
     _num_reserved_dummy_slots,
     _PrefixReuseDiagnostics,
     _resolve_layout_from_base_planes,
+    has_non_last_pp_mamba_layers,
 )
 
 if TYPE_CHECKING:
@@ -99,6 +104,15 @@ if TYPE_CHECKING:
     from tensorrt_llm.sampling_params import SamplingParams
 
 GB = 1 << 30
+
+
+@runtime_checkable
+class _BankedSpeculativeMambaState(Protocol):
+    """Recurrent state providing per-microbatch intermediate scratch banks for PP."""
+
+    def select_intermediate_bank(self, bank_id: int) -> None: ...
+
+    def intermediate_indices_for_bank(self, bank_id: int) -> torch.Tensor: ...
 
 
 def _equal_state_slices(capacity: int, num_states: int) -> List[KVCacheDesc]:
@@ -456,6 +470,10 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
                 conv_section_dims=resolved_section_dims,
                 conv_state_layout=(
                     None if conv_section_widths is not None else resolved_conv_layout
+                ),
+                is_context_only=(
+                    state_layout.is_context_only
+                    or _is_disagg_context_server(kwargs.get("is_disagg", False))
                 ),
             )
         else:
@@ -1334,6 +1352,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self._generation_state_indices = torch.arange(
             self.max_batch_size, dtype=torch.int32, device="cuda"
         )
+        self._pp_commit_meta_buf: Optional[torch.Tensor] = None
 
         if self.local_num_mamba_layers > 0:
             first_mamba_local_layer = self.layer_offsets[self.mamba_pp_layers[0]]
@@ -1858,6 +1877,182 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         """Apply acceptance to the selected model state."""
         self._speculative_state.update(batch)
 
+    def _banked_speculative_state(self) -> _BankedSpeculativeMambaState | None:
+        state = self._speculative_state
+        if isinstance(state, _BankedSpeculativeMambaState):
+            return state
+        return None
+
+    def _is_context_only_layout(self) -> bool:
+        layout = getattr(self, "_state_layout", None)
+        return bool(getattr(self, "_context_only", False)) or (
+            layout is not None and layout.is_context_only
+        )
+
+    def _has_non_last_pp_mamba_layers(self) -> bool:
+        """Whether the global PP partition places any base Mamba layer before the last stage."""
+        layout = getattr(self, "_state_layout", None)
+        return layout is not None and has_non_last_pp_mamba_layers(layout)
+
+    @property
+    def supports_pp_speculative_state_commit(self) -> bool:
+        """Whether this non-last PP rank uses multi-bank deferred Mamba commit."""
+        layout = getattr(self, "_state_layout", None)
+        return (
+            layout is not None
+            and layout.mapping.pp_size > 1
+            and not layout.mapping.is_last_pp_rank()
+            and not self._is_context_only_layout()
+            and self.local_num_mamba_layers > 0
+            and self.spec_config is not None
+            and self._banked_speculative_state() is not None
+        )
+
+    @property
+    def uses_pp_speculative_state_banks(self) -> bool:
+        """Whether any non-last PP stage allocates pp_size-banked speculative Mamba scratch.
+
+        Evaluated from the global layer mask and mapping so every PP rank reaches the
+        same microbatch-bound decision, including the last stage and stages without local
+        Mamba layers.
+        """
+        if (
+            self._is_context_only_layout()
+            or self.spec_config is None
+            or self._banked_speculative_state() is None
+        ):
+            return False
+        return self._has_non_last_pp_mamba_layers()
+
+    @property
+    def requires_context_only_requests(self) -> bool:
+        """Whether this context-only worker omits multi-bank PP recurrent commit state.
+
+        Non-last PP stages on disaggregated context workers disable deferred
+        commit, so admission must reject multi-step decode requests before they
+        enter speculative verification.
+        """
+        return (
+            self._is_context_only_layout()
+            and self.spec_config is not None
+            and self._has_non_last_pp_mamba_layers()
+        )
+
+    def select_pp_speculative_bank(self, bank_id: int) -> None:
+        """Select the intermediate scratch bank for an in-flight PP microbatch.
+
+        Updates the fixed-address intermediate index buffer so subsequent
+        forward kernels (including replayed CUDA graphs) write into the
+        microbatch's isolated bank. No-op when deferred PP commit is inactive.
+
+        Args:
+            bank_id: Scratch bank index corresponding to the microbatch's
+                ``microbatch_id`` in ``[0, pp_size)``.
+        """
+        if not self.supports_pp_speculative_state_commit:
+            return
+        state = self._banked_speculative_state()
+        if state is not None:
+            state.select_intermediate_bank(bank_id)
+
+    def commit_pp_speculative_states(
+        self,
+        bank_id: int,
+        generation_requests: Sequence[LlmRequest],
+        num_accepted_tokens: Sequence[int],
+        *,
+        max_accepted_tokens: int | None = None,
+    ) -> None:
+        """Promote accepted intermediate states for a non-last PP microbatch.
+
+        Args:
+            bank_id: Scratch bank index selected when this microbatch ran forward.
+            generation_requests: Generation requests in the exact scratch row order used
+                during forward (including any dummy placeholder rows).
+            num_accepted_tokens: 1-based accepted token counts aligned with
+                ``generation_requests`` (including the golden token; reads scratch step
+                ``accepted - 1``).
+            max_accepted_tokens: Effective verification width executed for this microbatch
+                (``runtime_draft_len + 1``); defaults to ``spec_config.tokens_per_gen_step``.
+        """
+        if not self.supports_pp_speculative_state_commit or not generation_requests:
+            return
+        state = self._banked_speculative_state()
+        spec_config = self.spec_config
+        if state is None or spec_config is None:
+            return
+        allocated_steps = spec_config.tokens_per_gen_step
+        if max_accepted_tokens is None:
+            max_steps = allocated_steps
+        else:
+            if not 1 <= max_accepted_tokens <= allocated_steps:
+                raise ValueError(
+                    f"PP speculative commit max_accepted_tokens={max_accepted_tokens} "
+                    f"outside [1, {allocated_steps}]"
+                )
+            max_steps = max_accepted_tokens
+        bank_indices = state.intermediate_indices_for_bank(bank_id)
+        if len(generation_requests) > bank_indices.shape[0]:
+            raise ValueError(
+                f"PP speculative commit received {len(generation_requests)} generation "
+                f"requests exceeding bank capacity {bank_indices.shape[0]}"
+            )
+        device = bank_indices.device
+        src_rows: list[int] = []
+        dst_slots: list[int] = []
+        accepted_list: list[int] = []
+        for row_idx, (req, accepted) in enumerate(
+            zip(generation_requests, num_accepted_tokens, strict=True)
+        ):
+            if req.is_dummy:
+                continue
+            kv_cache = self.kv_cache_map.get(req.py_request_id)
+            if kv_cache is None or not kv_cache.is_active:
+                continue
+            dst_slot = kv_cache.get_ssm_block_base_index(self.ssm_layer_group_id)
+            if dst_slot < 0:
+                continue
+            if not 1 <= accepted <= max_steps:
+                raise ValueError(
+                    f"PP speculative commit received num_accepted_tokens={accepted} "
+                    f"outside [1, {max_steps}] for request {req.py_request_id}"
+                )
+            src_rows.append(row_idx)
+            dst_slots.append(dst_slot)
+            accepted_list.append(int(accepted))
+        if not src_rows:
+            return
+        n = len(src_rows)
+        cap = bank_indices.shape[0]
+        meta_buf = getattr(self, "_pp_commit_meta_buf", None)
+        if meta_buf is None or meta_buf.device != device or meta_buf.numel() < 4 * cap:
+            meta_buf = torch.empty(4 * cap, dtype=torch.int32, device=device)
+            self._pp_commit_meta_buf = meta_buf
+        meta_dev = meta_buf[: 4 * n].view(4, n)
+        pin = device.type == "cuda" and prefer_pinned()
+        meta_host = torch.tensor(
+            [src_rows, dst_slots, accepted_list, [a - 1 for a in accepted_list]],
+            dtype=torch.int32,
+            pin_memory=pin,
+        )
+        device_copy.copy(device_copy.CopySite.MAMBA_PP_COMMIT_METADATA, meta_dev, meta_host)
+        if device_copy.CHECK_MODE:
+            device_copy.expect_landed(device_copy.CopySite.MAMBA_PP_COMMIT_METADATA, meta_dev)
+        src_row_t, dst_state_indices, accepted_t, accepted_positions = meta_dev
+        src_state_indices = bank_indices.index_select(0, src_row_t)
+        self._update_model_state(
+            MambaAcceptanceBatch(
+                attention_metadata=None,
+                num_contexts=0,
+                num_generations=n,
+                num_accepted_tokens=accepted_t,
+                accepted_positions=accepted_positions,
+                source_state_indices=src_state_indices,
+                destination_state_indices=dst_state_indices,
+                is_dummy_request=None,
+            )
+        )
+
     @override
     def try_commit_blocks(self, request: LlmRequest, kv_cache=None) -> None:
         if self.is_draft:
@@ -2293,6 +2488,7 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
         self._dummy_request_mask_buffer = None
         self._dummy_request_mask_host = None
         self._generation_state_indices = None
+        self._pp_commit_meta_buf = None
         self._branch_snapshot_points.clear()
         super().shutdown()
 

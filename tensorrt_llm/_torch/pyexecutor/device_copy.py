@@ -141,6 +141,9 @@ class CopySite(CopySiteEnum):
     SPEC_RNG_OFFSETS = ("spec.rng_offsets", Direction.H2D)
     # SpecMetadata: the per-request divisors of the target-logprob kernel.
     SPEC_LOGPROB_DIVISORS = ("spec.logprob_divisors", Direction.H2D)
+    # Mamba2 PP speculative commit: per-microbatch bank selection and retire-time commit metadata.
+    MAMBA_PP_BANK_INDICES = ("mamba.pp_bank_indices", Direction.D2D)
+    MAMBA_PP_COMMIT_METADATA = ("mamba.pp_commit_metadata", Direction.H2D)
 
 
 class PrologueOp(Protocol):
