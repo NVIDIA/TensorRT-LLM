@@ -78,6 +78,8 @@ from tensorrt_llm.logger import logger
 
 from ..msa import engine as _msa_engine
 from ..msa.cache_manager import MiniMaxM31ZeroedKVCacheManagerV2
+from ..msa.kernels.index_k_producer import index_k_producer_cache as _index_k_producer_cache
+from ..msa.kernels.index_k_producer import pack_nvfp4_index_k as _pack_nvfp4_index_k
 from ..msa.kernels.msa_utils import require_msa_module
 from ..msa.msa_backend import MiniMaxM31MsaSparseAttention
 from ..ops import gqamix_sparse_decode as _gqamix_kernel
@@ -1204,8 +1206,8 @@ def _sparse_qkv_producer(
             and (buffers.stride(0) % 4 == 0)
             and (buffers.stride(1) % 4 == 0)
         )
-    # E4M3 index-K [pages, 1, 128, 128], or the raw NVFP4 index-K page [pages, 1, 128, 72] uint8 that
-    # minimax_m3_nvfp4_qkv_indexer_norm_rope_kv_insert quantizes into.
+    # E4M3 index-K [pages, 1, 128, 128], or the raw NVFP4 index-K page [pages, 1, 128, 72] uint8 that the QKV GEMV
+    # producer fold writes, or that is packed from the cache manager's E4M3 sink after the C++ insert.
     index_nvfp4 = index_k_cache.dtype == torch.uint8 and layer_uses_nvfp4
     index_row_bytes = 72 if index_nvfp4 else 128
     supported_index = (
@@ -1257,7 +1259,7 @@ def _sparse_qkv_producer(
         and _producer_layout(buffers, scale_buffers)
     ):
         # NVFP4 index-K: the GEMV producer fold writes it in its epilogue. m3_producer writes E4M3 index-K only, so a
-        # declined fold takes the GEMV + C++ NVFP4 insert below.
+        # declined fold takes the GEMV + C++ insert into the E4M3 sink + NVFP4 pack below.
         folded = _qkv_producer_fold(
             core,
             i,
@@ -1329,8 +1331,8 @@ def _sparse_qkv_producer(
             # Not a miss: m3_producer (and its GEMV fold) write E4M3 index-K only.
             uncovered(
                 PRODUCER.path,
-                "NVFP4 index-K outside the QKV GEMV producer fold: the C++ NVFP4 QKV "
-                "insert writes it",
+                "NVFP4 index-K outside the QKV GEMV producer fold: the C++ QKV insert writes "
+                "the cache manager's E4M3 sink, packed into the NVFP4 pages after it",
             )
         elif layer_uses_nvfp4 and covered:
             missed(
@@ -1346,11 +1348,14 @@ def _sparse_qkv_producer(
             )
         if deferred is not None:
             packed = deferred.materialize()
+        # The C++ insert writes E4M3 index-K only: an NVFP4 index-K layer goes through the FP8 sink and is packed
+        # into its NVFP4 pages right after.
+        index_k_target, nvfp4_index_pages = _index_k_producer_cache(manager, index_k_cache)
         q, index_q = m3_qkv_insert(
             packed.contiguous(),
             buffers.view(torch.uint8) if layer_uses_nvfp4 else buffers,
             scale_buffers,
-            index_k_cache,
+            index_k_target,
             out_cache_loc[:rows],
             kv_quant_scale,
             core.heads,
@@ -1366,6 +1371,7 @@ def _sparse_qkv_producer(
             cos_sin,
             pos,
         )
+        _pack_nvfp4_index_k(nvfp4_index_pages, index_k_target, out_cache_loc, rows)
     return (q.flatten(1), index_q.flatten(1))
 
 
@@ -2257,8 +2263,8 @@ class PrefillTarget:
                 (
                     "MiniMax-M3 sparse layer "
                     f"{i}"
-                    ": no horizontal producer takes this step's caches (an FP8 or NVF"
-                    "P4 HND pool with an FP8 index-K cache)"
+                    ": no horizontal producer takes this step's caches (an NVFP4 HND pool "
+                    "with an NVFP4 index-K cache)"
                 )
             )
         q, idx_q = horizontal
@@ -2964,8 +2970,8 @@ class DecodeTarget:
                 (
                     "MiniMax-M3 sparse layer "
                     f"{i}"
-                    ": no horizontal producer takes this step's caches (an FP8 or NVF"
-                    "P4 HND pool with an FP8 index-K cache)"
+                    ": no horizontal producer takes this step's caches (an NVFP4 HND pool "
+                    "with an NVFP4 index-K cache)"
                 )
             )
         q, idx_q = horizontal
