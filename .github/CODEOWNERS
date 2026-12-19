@@ -195,6 +195,7 @@
 /scripts/generate_config_database_tests.py @NVIDIA/trt-llm-models-devs @NVIDIA/trt-llm-doc-owners
 /scripts/generate_config_table.py @NVIDIA/trt-llm-models-devs @NVIDIA/trt-llm-doc-owners
 /tensorrt_llm/_torch/models @NVIDIA/trt-llm-models-devs
+/tensorrt_llm/_torch/models/checkpoints/model_streamer/ @NVIDIA/trt-llm-models-devs @yijingl-nvidia
 /tensorrt_llm/_torch/modules @NVIDIA/trt-llm-models-devs
 /tensorrt_llm/_torch/modules/dwdp @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/_torch/modules/linear.py @NVIDIA/trt-llm-runtime-devs
@@ -572,11 +573,9 @@
 /tests/integration/defs/accuracy/modeling_v2/kimi_k31 @jasxu-nvidia @xguannv @NVIDIA/trt-llm-modeling-fallback
 
 # MiniMax M3
-/tensorrt_llm/_torch/modeling_v2/models/minimax_m3 @peihu-nv @NVIDIA/trt-llm-modeling-fallback
-/tests/unittest/_torch/modeling_v2/models/minimax_m3 @peihu-nv @NVIDIA/trt-llm-modeling-fallback
-/tests/integration/defs/accuracy/modeling_v2/minimax_m3 @peihu-nv @NVIDIA/trt-llm-modeling-fallback
-/tensorrt_llm/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx @brb-nv @peihu-nv @NVIDIA/trt-llm-modeling-fallback
-/tests/unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx @brb-nv @peihu-nv @NVIDIA/trt-llm-modeling-fallback
+/tensorrt_llm/_torch/modeling_v2/models/minimax_m3 @peihu-nv @brb-nv @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/minimax_m3 @peihu-nv @brb-nv @NVIDIA/trt-llm-modeling-fallback
+/tests/integration/defs/accuracy/modeling_v2/minimax_m3 @peihu-nv @brb-nv @NVIDIA/trt-llm-modeling-fallback
 
 # Nemotron shortcut
 /tensorrt_llm/_torch/modeling_v2/models/nemotron_shortcut @BoyueZ
