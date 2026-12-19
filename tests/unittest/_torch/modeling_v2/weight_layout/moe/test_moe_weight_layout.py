@@ -585,7 +585,9 @@ def test_bf16_trtllm_gen_fc2_block_major_k_coordinates() -> None:
 
 
 def test_fc1_sm90_modelopt_int4_repacks_nibbles_along_k() -> None:
-    layout = build_moe_weight_layout("WInt4AFP8FusedMoEMethod", sm=90)
+    layout = build_moe_weight_layout(
+        "WInt4AFP8FusedMoEMethod", hidden_size=_H, inter_part=_I, sm=90
+    )
     packed_rows = torch.zeros((_N // 2, _H), dtype=_I8)
     packed_rows[0, 0] = 0x21
     packed_rows[0, 1] = 0x43
@@ -781,7 +783,7 @@ def test_triton_mxfp4_blackwell_fc2_column_major_with_k_padding() -> None:
 
 def test_sm89_wint4_mixed_gemm_applies_register_order_and_signed_bias() -> None:
     layout = build_moe_weight_layout(
-        "WInt4AFP8FusedMoEMethod", hidden_size=_H, inter_part=_I, sm=89
+        "WInt4AFP8FusedMoEMethod", hidden_size=_H, inter_part=_I, sm=89, wint4_custom=True
     )
     logical = torch.zeros((1, _N, _H // 2), dtype=_I8)
     logical[0, 0, 0] = 0x21
@@ -830,7 +832,7 @@ def test_wint4_scale_storage_and_normalization(
         (layout.fc2_scale, _H, _I // 128, 1, "fc2_weight_scale_2", [2.005, 1.003]),
     ):
         # Give each expert and group distinct values and use divisors that round in BF16.
-        raw = _sample((_E, rows, groups), _F32, seed=59)
+        raw = _sample((_E, rows, groups), _F32, seed=59) / 31
         divisors = torch.tensor(factors)
         if not custom:
             with pytest.raises(KeyError, match=factor_name):
@@ -839,8 +841,7 @@ def test_wint4_scale_storage_and_normalization(
         kernel_dtype = torch.float16 if sm == 89 else _BF16
         expected = raw.to(kernel_dtype)
         if not custom:
-            rounded_divisors = divisors.to(act_dtype).float()
-            expected = (expected.float() / rounded_divisors[:, None, None]).to(kernel_dtype)
+            expected = (raw.float() / divisors.float()[:, None, None]).to(kernel_dtype)
         # A tile contains consecutive K groups for row 0, then row 1, etc.
         expected = torch.stack(
             [expected[..., start : start + tile].flatten(1) for start in range(0, groups, tile)],
@@ -849,6 +850,9 @@ def test_wint4_scale_storage_and_normalization(
         assert packed.dtype == act_dtype
         _assert_bytes(packed.view(kernel_dtype), expected)
         assert packed.stride() == expected.stride()
+        if sm == 89 and not custom:
+            scalar_packed = scale.apply(torch.full_like(raw, 1 + 2**-12), {factor_name: 1 - 2**-12})
+            _assert_bytes(scalar_packed.view(kernel_dtype), torch.full_like(expected, 1 + 2**-10))
 
 
 def test_int8_woq_uses_sm80_byte_order_on_later_architectures() -> None:

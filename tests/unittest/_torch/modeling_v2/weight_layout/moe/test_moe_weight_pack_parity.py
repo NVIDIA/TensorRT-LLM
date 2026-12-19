@@ -343,15 +343,14 @@ def test_int8_woq_fc1_padding_and_mixed_gemm_match_legacy(sm: int) -> None:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(("sm", "custom"), [(89, True), (90, False), (90, True)])
+@pytest.mark.parametrize(("sm", "custom"), [(89, False), (89, True), (90, False), (90, True)])
 def test_wint4_packed_axis_and_mixed_gemm_match_legacy(sm: int, custom: bool) -> None:
     hidden, inter = 256, 128
     layout = build_moe_weight_layout(
         "WInt4AFP8FusedMoEMethod", hidden_size=hidden, inter_part=inter, sm=sm, wint4_custom=custom
     )
-    raw_shape = (inter // 2, hidden) if sm == 90 and not custom else (inter, hidden // 2)
-    up = _random_bytes(raw_shape, 61).view(torch.int8)
-    gate = _random_bytes(raw_shape, 62).view(torch.int8)
+    fc1_shape = (inter // 2, hidden) if not custom else (inter, hidden // 2)
+    fc2_shape = (hidden // 2, inter) if not custom else (hidden, inter // 2)
     module = nn.Module()
     module.tp_size = 1
     module.tp_rank = 0
@@ -359,11 +358,30 @@ def test_wint4_packed_axis_and_mixed_gemm_match_legacy(sm: int, custom: bool) ->
     module.weight_loading_mode = (
         legacy.MoEWeightLoadingMode.W4A8_CUSTOM if custom else legacy.MoEWeightLoadingMode.VANILLA
     )
-    actual = torch.empty((2 * inter, hidden // 2), dtype=torch.int8)
-    legacy.WInt4AFP8FusedMoEMethod().load_expert_w3_w1_weight(module, gate, up, actual)
+    producer = legacy.WInt4AFP8FusedMoEMethod()
+    for checkpoint_dtype in (torch.int8,) if custom else (torch.int8, torch.uint8):
+        up = _random_bytes(fc1_shape, 61).view(checkpoint_dtype)
+        gate = _random_bytes(fc1_shape, 62).view(checkpoint_dtype)
+        down = _random_bytes(fc2_shape, 63).view(checkpoint_dtype)
+        actual_fc1 = torch.empty((2 * inter, hidden // 2), dtype=torch.int8)
+        actual_fc2 = torch.empty((hidden, inter // 2), dtype=torch.int8)
+        producer.load_expert_w3_w1_weight(module, gate, up, actual_fc1)
+        producer.load_expert_w2_weight(module, down, actual_fc2)
 
-    logical = prepare_logical_fc1(up, gate, half_order=layout.fc1_half_order)
-    _assert_bit_equal(actual.unsqueeze(0), layout.fc1_weight.apply(logical.unsqueeze(0)))
+        logical_fc1 = prepare_logical_fc1(up, gate, half_order=layout.fc1_half_order)
+        logical_fc2 = prepare_logical_fc2(down)
+        for actual, logical, apply_weight in (
+            (actual_fc1.unsqueeze(0), logical_fc1.unsqueeze(0), layout.apply_fc1),
+            (actual_fc2.unsqueeze(0), logical_fc2.unsqueeze(0), layout.apply_fc2),
+        ):
+            expected = apply_weight(logical)[0]
+            _assert_bit_equal(actual, expected)
+            assert actual.stride() == expected.stride()
+            rows, cols = logical.shape[-2:]
+            incompatible_shape = (rows // 2, cols * 2) if custom else (rows * 2, cols // 2)
+            incompatible = logical.reshape(*logical.shape[:-2], *incompatible_shape)
+            with pytest.raises(ValueError, match="does not equal factor product"):
+                apply_weight(incompatible)
 
 
 def test_sm90_wint4_vanilla_checkpoint_scales_match_legacy(monkeypatch: pytest.MonkeyPatch) -> None:

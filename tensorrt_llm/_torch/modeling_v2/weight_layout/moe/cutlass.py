@@ -233,7 +233,7 @@ def _cutlass_int8_woq(params: _LayoutParams) -> MoEWeightLayout:
 
 @dataclass(frozen=True)
 class _WInt4ScaleNormalization:
-    """Normalize kernel-dtype group scales with the divisor rounded as it is for alpha."""
+    """Normalize checkpoint group scales in FP32 before rounding to kernel storage."""
 
     factor: str
     divisor_dtype: torch.dtype
@@ -250,7 +250,7 @@ class _WInt4ScaleNormalization:
             divisor = divisor.reshape(-1, 1, 1)
         else:
             raise ValueError(f"{self.factor} must be a scalar or have one value per expert")
-        return (x.float() / divisor.float()).to(x.dtype)
+        return x.float() / divisor.float()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -261,8 +261,11 @@ class _WInt4ScaleNormalization:
 
 
 def _cutlass_wint4_afp8(params: _LayoutParams) -> MoEWeightLayout:
-    """SM89 inputs pack K, SM90 ModelOpt packs N, and SM90 custom packs K.
+    """ModelOpt inputs pack N and custom inputs pack K on SM89 and SM90.
 
+    ModelOpt bytes may be uint8 or int8; kernel weights remain int8.
+    Each expert's unpacked (N, K) matrix is stored as (N // 2, K) for ModelOpt
+    and (N, K // 2) for custom checkpoints.
     Vanilla scales require a scalar or per-expert divisor in the transform context.
     Use the max of w3 and w1 weight_scale_2 for fc31_weight_scale_2 and the w2
     divisor for fc2_weight_scale_2. Custom checkpoints store the normalized scale.
@@ -276,11 +279,22 @@ def _cutlass_wint4_afp8(params: _LayoutParams) -> MoEWeightLayout:
         raise ValueError("WInt4 AFP8 reduction dimensions must be divisible by 128")
 
     def weight(rows: int, cols: int) -> wt.WeightTransform:
+        packed_rows, packed_cols = (rows, cols // 2) if params.wint4_custom else (rows // 2, cols)
         if sm == 89:
-            return _transform(_I8, *cutlass_wint4_afp8_sm89_steps((params.num_experts, rows, cols)))
-        if params.wint4_custom:
-            return _transform(_I8, ROW_MAJOR_2D)
-        return _transform(_I8, wt.BitUnpack(4, axis=-2), wt.BitPack(4, _I8))
+            steps = cutlass_wint4_afp8_sm89_steps(
+                (params.num_experts, rows, cols),
+                packed_axis=-1 if params.wint4_custom else -2,
+            )
+        elif params.wint4_custom:
+            steps = ()
+        else:
+            steps = (wt.BitUnpack(4, axis=-2), wt.BitPack(4, _I8))
+        return _transform(
+            _I8,
+            wt.ReshapePermute(in_factors=((packed_rows,), (packed_cols,)), perm=(0, 1)),
+            *steps,
+            input_dtype_aliases=() if params.wint4_custom else (_U8,),
+        )
 
     def scale(cols: int, factor: str) -> wt.WeightTransform:
         tile = 1
@@ -289,13 +303,11 @@ def _cutlass_wint4_afp8(params: _LayoutParams) -> MoEWeightLayout:
                 tile = 4
             elif cols % 256 == 0:
                 tile = 2
-        normalize = (
-            () if params.wint4_custom else (_WInt4ScaleNormalization(factor, params.act_dtype),)
-        )
+        normalize = () if params.wint4_custom else (_WInt4ScaleNormalization(factor, _FP32),)
         return _transform(
             params.act_dtype,
-            wt.CastValue(_FP16 if sm == 89 else _BF16),
             *normalize,
+            wt.CastValue(_FP16 if sm == 89 else _BF16),
             group_scale_interleave(tile),
             wt.DtypeView(params.act_dtype),
             input_dtype_aliases=_scale_input_aliases(params.act_dtype),

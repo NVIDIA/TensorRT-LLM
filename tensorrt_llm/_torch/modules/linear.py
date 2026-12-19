@@ -3693,7 +3693,7 @@ class W4A8_AWQ_LinearMethod(LinearMethodBase):
                                        name=shard_key,
                                        scale_span=scale_span)
 
-                weight_scale.append(ws.to(torch.float16))
+                weight_scale.append(ws.float())
             if "weight_scale_2" in w:
                 if weight_scale_2 is None:
                     weight_scale_2 = w["weight_scale_2"][...]
@@ -3701,8 +3701,9 @@ class W4A8_AWQ_LinearMethod(LinearMethodBase):
                     assert weight_scale_2 == w["weight_scale_2"][
                         ...], "The weight_scale_2 should be same for all the weights"
 
+        weight_scale_2 = weight_scale_2.float()
         # Compute scaling factor and alpha required by GEMM kernels (rescale the gemm output in fp8)
-        alpha = (input_scale.float() * weight_scale_2.float())
+        alpha = (input_scale.float() * weight_scale_2)
 
         return input_scale, weight_scale, alpha, weight_scale_2
 
@@ -3713,20 +3714,21 @@ class W4A8_AWQ_LinearMethod(LinearMethodBase):
         # Use the same device as the weight tensor
         # as we register pre_quant_scale after sharded model weights are moved to respective gpus
         device = module.weight.device
-        pre_quant_scale = module.load_shard(
-            weights[0]["pre_quant_scale"],
-            # pre_quant_scale applies to activation as opposed to weight, so flip tp_mode the other way around
-            flip_tp=True,
-            device=device,
-        )
-
-        assert pre_quant_scale.dtype == module.dtype
-
-        module.pre_quant_scale = Parameter(
-            torch.empty((module.in_features, ), dtype=pre_quant_scale.dtype),
-            requires_grad=False).to(device=device)
-
-        copy_weight(module.pre_quant_scale, pre_quant_scale)
+        if (module.quant_config.pre_quant_scale or "pre_quant_scale"
+                not in module.quant_config.model_fields_set):
+            pre_quant_scale = module.load_shard(
+                weights[0]["pre_quant_scale"],
+                flip_tp=True,
+                device=device,
+            )
+            assert pre_quant_scale.dtype == module.dtype
+            module.pre_quant_scale = Parameter(
+                torch.empty((module.in_features, ),
+                            dtype=pre_quant_scale.dtype),
+                requires_grad=False).to(device=device)
+            copy_weight(module.pre_quant_scale, pre_quant_scale)
+        else:
+            module.pre_quant_scale = None
 
         input_scale, weight_scale, alpha, weight_scale_2 = self.load_weight_scales_w4a8(
             module, weights)
@@ -3771,7 +3773,9 @@ class W4A8_AWQ_LinearMethod(LinearMethodBase):
         module.alpha_value = alpha.item()
         # NOTE: pre_quant_scale is the same for q,k,v since modelopt checks which layer shared the same input and create an avg pre_quant_scale
         # Usually when modelopt exports the quantized model, pre_quant_Scale is fused in the layer norm (this case relevant if fused is disabled - modelopt internal)
-        if "pre_quant_scale" in weights[0].keys():
+        if "pre_quant_scale" in weights[0] and (
+                module.quant_config.pre_quant_scale or "pre_quant_scale"
+                not in module.quant_config.model_fields_set):
             # Use the same device as the weight tensor
             # as we register pre_quant_scale after sharded model weights are moved to respective gpus
             device = module.weight.device
@@ -3787,6 +3791,8 @@ class W4A8_AWQ_LinearMethod(LinearMethodBase):
                 requires_grad=False).to(device=torch.device('cuda'))
 
             copy_weight(module.pre_quant_scale, pre_quant_scale)
+        else:
+            module.pre_quant_scale = None
 
     def load_weights_fused_gate_up_linear(self, module: Linear,
                                           weights: List[Dict]):
@@ -3814,7 +3820,9 @@ class W4A8_AWQ_LinearMethod(LinearMethodBase):
 
         module.alpha_value = alpha.item()
 
-        if "pre_quant_scale" in weights[0].keys():
+        if "pre_quant_scale" in weights[0] and (
+                module.quant_config.pre_quant_scale or "pre_quant_scale"
+                not in module.quant_config.model_fields_set):
             # Use the same device as the weight tensor
             # as we register pre_quant_scale after sharded model weights are moved to respective gpus
             device = module.weight.device
@@ -3831,6 +3839,8 @@ class W4A8_AWQ_LinearMethod(LinearMethodBase):
                 requires_grad=False).to(device=torch.device('cuda'))
 
             copy_weight(module.pre_quant_scale, pre_quant_scale)
+        else:
+            module.pre_quant_scale = None
 
 
 class W4A8MXFP4MXFP8LinearMethod(W4A8MXFP4FP8LinearMethod):
