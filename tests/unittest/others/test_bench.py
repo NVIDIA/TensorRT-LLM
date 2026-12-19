@@ -489,6 +489,26 @@ def test_mismatched_weights_length_raises():
         PercentileStats.from_iterable([1.0, 2.0, 3.0], weights=[1.0, 2.0])
 
 
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        # 1..100: the p-th percentile is the p-th smallest value, and p99 is not the maximum.
+        (list(range(1, 101)), (50, 90, 95, 99)),
+        # One slow request out of 100 is above the 99th percentile.
+        ([100.0] * 99 + [5000.0], (100.0, 100.0, 100.0, 100.0)),
+        # Ten samples: p90 is the 9th smallest value.
+        (list(range(1, 11)), (5, 9, 10, 10)),
+        # The median of two samples is the lower one.
+        ([1.0, 2.0], (1.0, 2.0, 2.0, 2.0)),
+        ([7.0], (7.0, 7.0, 7.0, 7.0)),
+    ],
+)
+def test_percentiles_use_nearest_rank(values, expected):
+    """Percentiles are the ceil(q * n)-th smallest value, not the next one."""
+    stats = PercentileStats.from_iterable(values)
+    assert (stats.p50, stats.p90, stats.p95, stats.p99) == expected
+
+
 def _perf_item(rid, num_out, decoding_iteration, start_ns=0):
     """Build a final PerfItemTuple for a single request.
 
