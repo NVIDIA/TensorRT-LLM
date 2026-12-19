@@ -10058,10 +10058,10 @@ class PyExecutor:
             ranks pulled in        8.1 ms  = 0.3 drain + 7.3 sync/agree +  0.5 rebalance
 
         So an uninvolved rank pays ~8 ms, not the 0.04 ms its no-op ``adjust()``
-        suggests, and the dominant term is the pre-existing
-        ``torch.cuda.current_stream().synchronize()`` below rather than anything
-        this agreement adds -- a check that decides *not* to rebalance, which
-        skips that sync, costs 0.1-1.5 ms.
+        suggests, and the dominant term is the pre-existing wait for the
+        current stream below (``synchronize_stream``) rather than anything this
+        agreement adds -- a check that decides *not* to rebalance, which skips
+        that wait, costs 0.1-1.5 ms.
 
         Note the cooldown couples too: ``adjust()`` stamps
         ``_last_adjustment_time`` unconditionally, so a rank dragged into a peer's

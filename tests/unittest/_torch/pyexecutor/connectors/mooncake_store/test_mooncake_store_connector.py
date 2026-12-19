@@ -2383,7 +2383,9 @@ def staged_copies(monkeypatch):
         lambda dst, src, size, kind, stream: copies.append((int(dst), int(src), int(size))),
     )
     # Imported into the worker by name, so replace the worker's binding.
-    monkeypatch.setattr(worker_module, "synchronize_stream", lambda _stream, _kind: None)
+    monkeypatch.setattr(
+        worker_module, "synchronize_stream", lambda _stream, _kind, device=None: None
+    )
     return copies
 
 
@@ -2419,6 +2421,26 @@ def fake_cuda(monkeypatch):
     monkeypatch.setattr(torch.cuda, "Stream", lambda *_args, **_kwargs: SimpleNamespace())
     monkeypatch.setattr(worker_module, "HostStagingPool", StubStagingPool)
     return recorded
+
+
+def test_staged_waits_wrap_the_raw_stream_for_the_workers_device(
+    store_config, fake_store, staged_copies, monkeypatch
+):
+    """The staged load's scatter and the staged save's gather wait on the staging stream by its raw
+    handle, which the wait wraps for a device: the one the worker captured, not the thread's current
+    one. Fail-before: neither wait passed a device."""
+    waits = []
+    monkeypatch.setattr(
+        worker_module,
+        "synchronize_stream",
+        lambda _stream, kind, device=None: waits.append((kind, device)),
+    )
+    with make_staged_worker(fake_store, store_config, layout=make_layout()) as worker:
+        worker._device_index = 7  # as a worker on device 7 captures it
+        bind_one_load(worker, fake_store, b"\x0d" * 16)
+        worker.start_load_kv(None)
+        worker._put([RequestTransfers(1, [PageTransfer(b"\x0e" * 16, 0, 1)])])
+    assert waits == [("result", 7), ("background", 7)]
 
 
 def test_staging_put_hands_the_store_one_host_buffer_per_page(
@@ -2550,7 +2572,7 @@ def test_a_staged_scatter_waits_with_its_callers_kind(
     connector handoff off the executor thread."""
     waits = []
 
-    def record_wait(stream, kind):
+    def record_wait(stream, kind, device=None):
         waits.append((kind, threading.current_thread().name.startswith("mooncake-store-load-")))
 
     monkeypatch.setattr(worker_module, "synchronize_stream", record_wait)

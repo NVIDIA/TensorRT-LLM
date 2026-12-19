@@ -1984,7 +1984,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                             staging, batch_addresses, batch_sizes, handle, only=landed
                         )
                     with _timed_phase(phases, "sync"):
-                        synchronize_stream(handle, wait_kind)
+                        synchronize_stream(handle, wait_kind, device=self._device_index)
                 except BaseException:
                     # Copies already submitted may still read the slots and
                     # write the device pages, so neither may be reused or freed.
@@ -2561,7 +2561,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     staging, source_addresses, source_sizes, handle
                 )
                 # The store reads the slots on this thread, so fill them first.
-                synchronize_stream(handle, "background")
+                synchronize_stream(handle, "background", device=self._device_index)
             put_args = ([batch_keys[i] for i in pending], source_addresses, source_sizes)
             if self._group_blocks:
                 # One group per key that survived the existence filter.

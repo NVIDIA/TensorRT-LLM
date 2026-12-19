@@ -14,7 +14,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch import host_completion
-from tensorrt_llm._torch.distributed.communicator import MPIDist, TorchDist
+from tensorrt_llm._torch.distributed.communicator import Distributed
 from tensorrt_llm._torch.host_completion import (
     HOST_COMPLETION_KINDS,
     host_completion_blocking,
@@ -88,15 +88,30 @@ def test_invalid_value_is_rejected(monkeypatch: pytest.MonkeyPatch, value: str) 
         host_completion_policy()
 
 
-@pytest.mark.parametrize("dist_class", [MPIDist, TorchDist])
-def test_communicator_setup_rejects_an_invalid_value(
-    monkeypatch: pytest.MonkeyPatch, dist_class: type
+def test_the_executor_reads_the_setting_before_its_communicator(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Every rank sets up its communicator before any collective, so a bad
-    # value stops all ranks there, not one rank inside a collective.
+    """Each rank reads TLLM_HOST_COMPLETION_EVENTS right before it gets its executor's
+    communicator, so a bad value set on every rank stops them all before the first collective.
+    Distributed itself does not read it, so a user of Distributed that never waits on these events
+    (VisualGen's autotuner, for one) is not stopped by it. Fail-before: Distributed's constructor
+    read it, for every user, and the executor did not."""
+    from tensorrt_llm._torch.pyexecutor import py_executor_creator
+
+    get = Mock()
+    monkeypatch.setattr(py_executor_creator.Distributed, "get", get)
+    mapping = Mapping()
     monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", "blocking")
-    with pytest.raises(ValueError, match="TLLM_HOST_COMPLETION_EVENTS"):
-        dist_class(Mapping())
+    with pytest.raises(ValueError, match="must be one of auto, 0"):
+        py_executor_creator._executor_dist(mapping)
+    get.assert_not_called()
+    holder = SimpleNamespace()
+    Distributed.__init__(holder, mapping)
+    assert holder.mapping is mapping
+
+    monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", "auto")
+    assert py_executor_creator._executor_dist(mapping) is get.return_value
+    get.assert_called_once_with(mapping)
 
 
 @pytest.mark.parametrize(

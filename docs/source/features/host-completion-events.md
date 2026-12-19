@@ -40,12 +40,12 @@ one job per mode to compare them.
 | `0` | None of the waits this setting covers. Their events are CUDA's default events, and their stream waits call `Stream.synchronize()`, as without this feature. |
 
 `0` turns the feature off, and the default is `auto`. Any other value raises a
-`ValueError` that names the
-accepted values. Each rank checks the value when it sets up its communicator,
-before that communicator's first collective, so a bad value set on every rank
-stops them all at the same point. A rank that alone has a bad value stops there
-too, and its peers wait in their next collective until the job is stopped, as
-with any other error on one rank during setup.
+`ValueError` that names the accepted values. Each rank checks the value when it
+creates its executor, before the executor's communicator runs its first
+collective. So a bad value set on every rank stops them all at the same point. A
+rank that alone has a bad value stops there too. Its peers then wait in their
+next collective until the job is stopped, as with any other error on one rank
+during setup.
 
 ## Scope
 
