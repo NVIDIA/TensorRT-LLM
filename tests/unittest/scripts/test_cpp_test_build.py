@@ -210,6 +210,7 @@ def _run_padding_unit_test(
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     return result, bundle, run_marker, build_marker
 
