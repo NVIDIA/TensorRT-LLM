@@ -310,3 +310,108 @@ def test_a_stopping_worker_delivers_its_held_slices_and_exits(monkeypatch):
     sender._process_task_queue(0)
 
     assert dispatched == [queued] and sender._parked_blocked[0] == {}
+
+
+@pytest.mark.timeout(60)
+def test_a_rejection_of_a_parked_stream_waits_behind_the_parked_write(monkeypatch):
+    sender = _worker_sender(monkeypatch)
+    sender._num_threads = 1
+    sent = []
+    sender._get_or_connect_thread_dealer = lambda endpoint: SimpleNamespace(
+        send=lambda message: sent.append((endpoint, message))
+    )
+    sender._settle_kv_submission = lambda *args: None
+    status = _Status()
+    sender._park_kv_send(_record(status))
+    # One rejection of the parked stream (5, 1) and one of another stream.
+    info = SimpleNamespace(unique_rid=5, instance_rank=1)
+    sender._route_result_messages_to_receiver(info, "gen", [["FAILED"]], defer_to_worker=True)
+    other = SimpleNamespace(unique_rid=6, instance_rank=1)
+    sender._route_result_messages_to_receiver(other, "gen", [["OTHER"]], defer_to_worker=True)
+    polls = []
+
+    def poll(timeout_ms=None):
+        polls.append(timeout_ms)
+        if len(polls) == 3:
+            assert sent == [("gen", ["OTHER"])]
+            status.finish()
+        return _Status.wait(status, timeout_ms)
+
+    status.wait = poll
+    sender._send_task_queues[0].put(None)
+
+    sender._process_task_queue(0)
+
+    assert sent == [("gen", ["OTHER"]), ("gen", ["FAILED"])]
+    assert sender._parked_sends[0] == [] and sender._parked_blocked[0] == {}
+
+
+def test_a_rejection_without_a_deadline_keeps_its_two_field_record():
+    sender = _sender(None)
+    sender._num_threads = 1
+    sender._send_task_queues = [queue.Queue()]
+    info = SimpleNamespace(unique_rid=5, instance_rank=1)
+
+    sender._route_result_messages_to_receiver(info, "gen", [["FAILED"]], defer_to_worker=True)
+
+    assert sender._send_task_queues[0].get_nowait() == ("gen", ["FAILED"])
+
+
+def _quiescing_sender(deadline_ms):
+    sender = _sender(deadline_ms)
+    sender._num_threads = 1
+    sender._sessions_lock = threading.Lock()
+    sender._pre_cancelled_rids = {5}
+    sender._get_session = lambda rid: None
+    sender._pending_session_quiescence = {}
+    sender._instance_rank = 0
+    sent = []
+    sender._get_or_connect_thread_dealer = lambda endpoint: SimpleNamespace(send=sent.append)
+    return sender, sent
+
+
+def test_a_session_quiesced_ack_waits_for_a_parked_write_of_its_stream():
+    sender, sent = _quiescing_sender(30_000)
+    status = _Status()
+    sender._park_kv_send(_record(status))
+    marker = transfer._SessionQuiescence(5, 1, "gen")
+
+    assert not sender._send_session_quiesced(marker)
+    assert sent == []
+
+    sender._settle_kv_submission = lambda *args: None
+    status.finish()
+    sender._poll_parked_kv_sends(0)
+    assert sender._send_session_quiesced(marker)
+    assert len(sent) == 1 and sent[0][0] == transfer.MessageType.SESSION_QUIESCED
+
+
+def test_a_session_quiesced_ack_ignores_other_streams_and_senders_without_a_deadline():
+    sender, sent = _quiescing_sender(30_000)
+    sender._park_kv_send(_record(_Status(), rid=6))
+    assert sender._send_session_quiesced(transfer._SessionQuiescence(5, 1, "gen"))
+
+    stock, stock_sent = _quiescing_sender(None)
+    assert stock._send_session_quiesced(transfer._SessionQuiescence(5, 1, "gen"))
+    assert len(sent) == len(stock_sent) == 1
+
+
+@pytest.mark.parametrize(
+    "deadline_ms, recover_agent, agent, unparkable",
+    [
+        (None, None, SimpleNamespace(), False),
+        (30_000, None, SimpleNamespace(bounce_enabled=False), False),
+        (30_000, Mock(), SimpleNamespace(bounce_enabled=False), True),
+        (30_000, None, SimpleNamespace(), True),
+    ],
+    ids=["no_deadline", "parkable", "agent_recovery", "status_without_in_progress"],
+)
+def test_the_setup_diagnostic_names_a_deadline_no_write_can_use(
+    deadline_ms, recover_agent, agent, unparkable
+):
+    sender = _sender(deadline_ms)
+    sender._recover_agent = recover_agent
+
+    reason = transfer._send_deadline_unparkable_reason(sender, agent)
+
+    assert (reason is not None) is unparkable
