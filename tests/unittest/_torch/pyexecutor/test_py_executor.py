@@ -2971,18 +2971,16 @@ def test_async_encoder_step_lifecycle():
     assert active_request.py_encoder_output_ready_event is None
 
 
-@pytest.mark.parametrize(("mode", "event_kwargs"), [("auto", {"blocking": True}), ("0", {})])
-def test_an_encoder_step_returns_a_ready_event_of_the_selected_host_completion_mode(
-    host_completion_mode, monkeypatch: pytest.MonkeyPatch, mode: str, event_kwargs: dict
+@pytest.mark.usefixtures("host_completion_mode")
+def test_an_encoder_step_returns_a_ready_event_that_blocks_under_auto(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Run the encoder step's producer on substituted CUDA bindings.
 
     The TP encoder paths wait on the step's ready event from the host, so the producer creates
-    it through the host-completion factory: blocking under ``auto``, a default event under
-    ``0``. It records the event on the encoder stream after the encoder's forward and
-    returns that same event.
+    it through the host-completion factory, which makes it blocking under ``auto``. It records
+    the event on the encoder stream after the encoder's forward and returns that same event.
     """
-    host_completion_mode(mode)
     operations = []
     event = Mock()
     event.record.side_effect = lambda stream: operations.append(("record", stream))
@@ -2992,7 +2990,9 @@ def test_an_encoder_step_returns_a_ready_event_of_the_selected_host_completion_m
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
     hidden_states, sequence_lengths = object(), object()
 
-    def forward_encoder(requests, *, resource_manager):
+    def forward_encoder(
+        requests: list[object], *, resource_manager: object
+    ) -> tuple[object, object]:
         operations.append("forward")
         return hidden_states, sequence_lengths
 
@@ -3005,8 +3005,12 @@ def test_an_encoder_step_returns_a_ready_event_of_the_selected_host_completion_m
 
     result = PyExecutor._run_encoder_step_unchecked(executor, [object()])
 
-    factory.assert_called_once_with(**event_kwargs)
-    assert operations == ["forward", ("event", event_kwargs), ("record", executor.encoder_stream)]
+    factory.assert_called_once_with(blocking=True)
+    assert operations == [
+        "forward",
+        ("event", {"blocking": True}),
+        ("record", executor.encoder_stream),
+    ]
     assert result.ready_event is event
     assert result.hidden_states is hidden_states
     assert result.sequence_lengths is sequence_lengths

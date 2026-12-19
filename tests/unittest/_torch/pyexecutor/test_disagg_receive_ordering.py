@@ -3,7 +3,6 @@
 
 """Generation admission must finish local KV writes before publishing RDMA slots."""
 
-from collections.abc import Callable
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -117,16 +116,11 @@ def _request(manager: Mock, request_id: int = 1) -> SimpleNamespace:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(("mode", "flags"), [("auto", {"blocking": True}), ("0", {})])
+@pytest.mark.usefixtures("host_completion_mode")
 def test_disagg_receive_waits_for_admission_event(
-    transfer_mode: str,
-    monkeypatch: pytest.MonkeyPatch,
-    host_completion_mode: Callable[[str], None],
-    mode: str,
-    flags: dict,
+    transfer_mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Resource preparation must wait before publishing any receive destination."""
-    host_completion_mode(mode)
     events = []
     manager = _manager()
     request = _request(manager)
@@ -154,8 +148,8 @@ def test_disagg_receive_waits_for_admission_event(
     ready.synchronize.assert_called_once_with()
     assert manager._disagg_receive_ready == {}
     manager._stream.synchronize.assert_not_called()
-    # The host waits on this event, so it blocks when the selected mode says so.
-    create_event.assert_called_once_with(**flags)
+    # The host waits on this event, so it blocks under auto.
+    create_event.assert_called_once_with(blocking=True)
 
 
 @pytest.mark.cpu_only

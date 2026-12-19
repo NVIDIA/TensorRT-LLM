@@ -173,7 +173,7 @@ def test_pending_context_logits_host_copy(monkeypatch, consumer):
     class CopyEvent:
         recorded = False
 
-        def __init__(self, **flags):
+        def __init__(self, **flags: bool) -> None:
             created.append(flags)
 
         def record(self):

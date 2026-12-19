@@ -31,7 +31,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from enum import Enum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -40,6 +40,7 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import torch
 
+from tensorrt_llm._torch.host_completion import HostCompletionKind
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
     KvCacheConnectorManager,
     KvCacheConnectorShutdownIncomplete,
@@ -1454,7 +1455,7 @@ def test_worker_reports_the_saves_it_queued(store_config, fake_store, monkeypatc
     """Only saves `wait_for_save` handed to the save thread are reported, once."""
 
     class FakeEvent:
-        def __init__(self, **flags):
+        def __init__(self, **flags: bool) -> None:
             pass
 
         def record(self, stream):
@@ -1498,7 +1499,7 @@ def test_worker_reports_a_pass_with_only_confirmations(store_config, fake_store,
     """A pass with nothing to save still reports the requests it was bound to confirm."""
 
     class FakeEvent:
-        def __init__(self, **flags):
+        def __init__(self, **flags: bool) -> None:
             pass
 
         def record(self, stream):
@@ -2430,8 +2431,11 @@ def fake_cuda(monkeypatch):
 
 
 def test_staged_waits_wrap_the_raw_stream_for_the_workers_device(
-    store_config, fake_store, staged_copies, monkeypatch
-):
+    store_config: Path,
+    fake_store: FakeStore,
+    staged_copies: list[tuple[int, int, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The staged load's scatter and the staged save's gather wait on the staging stream by its raw
     handle, which the wait wraps for a device: the one the worker captured, not the thread's current
     one. Fail-before: neither wait passed a device."""
@@ -2571,14 +2575,18 @@ def test_staged_load_raising_mid_transfer_keeps_its_buffers(
 
 @pytest.mark.parametrize("path", ["executor", "load_thread"])
 def test_a_staged_scatter_waits_with_its_callers_kind(
-    store_config, fake_store, staged_copies, monkeypatch, path
-):
+    store_config: Path,
+    fake_store: FakeStore,
+    staged_copies: list[tuple[int, int, int]],
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
     """A staged scatter's host wait takes the kind of the wait it serves: "result" on the executor's
     synchronous load, whose forward pass reads the pages, and "background" on a load thread, a
     connector handoff off the executor thread."""
     waits = []
 
-    def record_wait(stream, kind, device=None):
+    def record_wait(stream: int, kind: HostCompletionKind, device: int | None = None) -> None:
         waits.append((kind, threading.current_thread().name.startswith("mooncake-store-load-")))
 
     monkeypatch.setattr(worker_module, "synchronize_stream", record_wait)
@@ -5192,7 +5200,7 @@ def test_codec_save_drains_save_stream_when_store_put_raises(store_config, fake_
     monkeypatch.setattr(worker_module, "_wait_event", lambda _event: None)
     drains = []
 
-    def drain(stream, kind):
+    def drain(stream: torch.cuda.Stream, kind: HostCompletionKind) -> None:
         drains.append(kind)
         stream.synchronize()
 
@@ -5238,20 +5246,34 @@ def test_codec_save_drains_save_stream_when_store_put_raises(store_config, fake_
 class TimelineCodec(FakeCodec):
     """A FakeCodec that also logs each decode as ("decode",) and each encode as ("encode",)."""
 
-    def __init__(self, page_bytes, log):
+    def __init__(self, page_bytes: dict[int, int], log: list[tuple]) -> None:
         super().__init__(page_bytes)
         self._log = log
 
-    def encode(self, layer_group_id, base, slots, pages, stream):
+    def encode(
+        self,
+        layer_group_id: int,
+        base: int,
+        slots: Sequence[int],
+        pages: Sequence[int],
+        stream: int,
+    ) -> None:
         super().encode(layer_group_id, base, slots, pages, stream)
         self._log.append(("encode",))
 
-    def decode(self, layer_group_id, base, pages, slots, stream):
+    def decode(
+        self,
+        layer_group_id: int,
+        base: int,
+        pages: Sequence[int],
+        slots: Sequence[int],
+        stream: int,
+    ) -> None:
         super().decode(layer_group_id, base, pages, slots, stream)
         self._log.append(("decode",))
 
 
-def _host_wait_events(monkeypatch, log):
+def _host_wait_events(monkeypatch: pytest.MonkeyPatch, log: list[tuple]) -> list[Mock]:
     """Stand in for the worker's event factory and for plain CUDA events.
 
     Each factory event is logged with its kind and index when it is recorded,
@@ -5260,7 +5282,7 @@ def _host_wait_events(monkeypatch, log):
     """
     events = []
 
-    def make_event(kind):
+    def make_event(kind: HostCompletionKind) -> Mock:
         index = len(events)
         event = Mock(name=f"{kind}_event{index}")
         event.query.return_value = False
@@ -5275,7 +5297,9 @@ def _host_wait_events(monkeypatch, log):
     return events
 
 
-def test_codec_load_refills_a_half_after_a_host_wait_on_its_result_event(monkeypatch):
+def test_codec_load_refills_a_half_after_a_host_wait_on_its_result_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Each batch's event is recorded after its decode, and the store reads into an arena half
     again only after the host waits on the event of the decode that last read it."""
     log = []
@@ -5324,8 +5348,8 @@ def test_codec_load_refills_a_half_after_a_host_wait_on_its_result_event(monkeyp
 
 
 def test_codec_save_lets_the_store_read_a_half_after_a_host_wait_on_its_background_event(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Each batch's event is recorded after its encode, the store writes a batch from the arena
     only after the host waits on that event, and the save stream is drained as a background
     wait."""

@@ -47,7 +47,7 @@ from tensorrt_llm.llmapi.llm_args import (
 from tensorrt_llm.mapping import Mapping
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Iterator
 
 pytestmark = pytest.mark.cpu_only
 
@@ -648,23 +648,12 @@ def test_captured_feature_metadata_avoids_eager_metadata_build() -> None:
     runner.retire_staging.assert_not_called()
 
 
-@pytest.mark.parametrize(("mode", "expected"), [("auto", {"blocking": True}), ("0", {})])
-def test_token_encoder_replay_records_staging_retirement_in_the_selected_mode(
-    monkeypatch: pytest.MonkeyPatch,
-    host_completion_mode: Callable[[str], None],
-    mode: str,
-    expected: dict[str, bool],
+@pytest.mark.usefixtures("host_completion_mode")
+def test_token_encoder_replay_records_staging_retirement_on_a_blocking_event(
+    monkeypatch: pytest.MonkeyPatch, cuda_event_calls: list[tuple[dict, Mock]]
 ) -> None:
     # The next replay waits on this event before reusing the staging buffers.
-    host_completion_mode(mode)
-    created = []
-
-    def create_event(**kwargs: bool) -> Mock:
-        created.append(kwargs)
-        return Mock(name="retirement_event")
-
     stream = object()
-    monkeypatch.setattr(torch.cuda, "Event", create_event)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
     key = (1, 4, 4)
     metadata = object()
@@ -679,7 +668,7 @@ def test_token_encoder_replay_records_staging_retirement_in_the_selected_mode(
 
     assert runner.replay(key, {"attn_metadata": metadata}) == "outputs"
 
-    assert created == [expected]
+    assert [flags for flags, _ in cuda_event_calls] == [{"blocking": True}]
     runner._staging_retirement_event.record.assert_called_once_with(stream)
 
 

@@ -2,10 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared lifetime fixtures for PyTorch runtime unit tests."""
 
-from collections.abc import Callable, Iterator
+import threading
+from collections.abc import Iterator
 from contextlib import ExitStack
+from unittest.mock import Mock
 
 import pytest
+import torch
 
 
 @pytest.fixture
@@ -26,21 +29,38 @@ def isolate_guided_decoder(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def host_completion_mode(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[str], None]]:
+def host_completion_mode(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Pin ``TLLM_HOST_COMPLETION_EVENTS`` to ``auto`` for one test, whatever the environment says.
 
-    The mode is read once per process, so the cache is cleared after every change and again at
-    teardown. The yielded function sets another mode. The executor thread counts as not pinned,
-    whatever a model engine built earlier in the process recorded.
+    The mode is read once per process, so the cache is cleared at setup and again at teardown. A
+    test that wants ``0`` sets the variable before its first read. The executor thread counts as
+    not pinned, whatever a model engine built earlier in the process recorded, and stream waits
+    start with no tail events from earlier tests.
     """
     from tensorrt_llm._torch import host_completion
     from tensorrt_llm._torch.host_completion import host_completion_policy
 
-    def set_mode(mode: str) -> None:
-        monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", mode)
-        host_completion_policy.cache_clear()
-
+    monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", "auto")
     monkeypatch.setattr(host_completion, "_executor_thread_pinned", False)
-    set_mode("auto")
-    yield set_mode
+    monkeypatch.setattr(host_completion, "_tail_events", threading.local())
     host_completion_policy.cache_clear()
+    yield
+    host_completion_policy.cache_clear()
+
+
+@pytest.fixture
+def cuda_event_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[dict, Mock]]:
+    """Replace ``torch.cuda.Event`` for one test with a recorder that needs no GPU.
+
+    Each call appends its keyword flags and the ``Mock`` it returns, named ``event<n>`` after its
+    index in the returned list.
+    """
+    calls: list[tuple[dict, Mock]] = []
+
+    def create_event(**flags: bool) -> Mock:
+        event = Mock(name=f"event{len(calls)}")
+        calls.append((flags, event))
+        return event
+
+    monkeypatch.setattr(torch.cuda, "Event", create_event)
+    return calls

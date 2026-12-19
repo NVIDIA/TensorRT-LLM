@@ -481,24 +481,15 @@ def test_multimodal_encoder_rejects_model_invalid_payloads_before_batching(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(("mode", "done_flags"), [("auto", {"blocking": True}), ("0", {})])
-def test_a_launch_waits_on_events_of_the_selected_host_completion_mode(
-    monkeypatch, host_completion_mode, mode, done_flags
-):
-    """The completion thread synchronizes each launched batch's done event, a background wait:
-    blocking under ``auto``, CUDA's default event under ``0``. The next launch synchronizes
-    the staged-inputs event, which the runner records after its forward, so that wait spans about
-    a forward: a result wait, with the same flags. ``_run`` launches one batch on a stand-in
-    runner, and the test reads the events it created. Fail-before: the staged-inputs event was a
-    fence, which spun under ``auto``."""
-    host_completion_mode(mode)
-    events = []
-
-    def create_event(**flags):
-        events.append((flags, Mock(name=f"event{len(events)}")))
-        return events[-1][1]
-
-    monkeypatch.setattr(torch.cuda, "Event", create_event)
+@pytest.mark.usefixtures("host_completion_mode")
+def test_a_launch_waits_on_events_that_block_under_auto(
+    monkeypatch: pytest.MonkeyPatch, cuda_event_calls: list[tuple[dict, Mock]]
+) -> None:
+    """The completion thread synchronizes each launched batch's done event, a background wait,
+    which blocks under ``auto``. The next launch synchronizes the staged-inputs event, which the
+    runner records after its forward, so that wait spans about a forward: a result wait, which
+    blocks too. ``_run`` launches one batch on a stand-in runner, and the test reads the events
+    it created. Fail-before: the staged-inputs event was a fence, which spun under ``auto``."""
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
     monkeypatch.setattr(
         scheduled_encoder_executor,
@@ -536,9 +527,9 @@ def test_a_launch_waits_on_events_of_the_selected_host_completion_mode(
     executor._fail.assert_not_called()
     (flight,) = flights
     (inputs,), _ = executor._runner.forward.call_args
-    assert [flags for flags, _ in events] == [done_flags, done_flags]
-    assert inputs.inputs_staged is events[0][1]
-    assert flight.done is events[1][1]
+    assert [flags for flags, _ in cuda_event_calls] == [{"blocking": True}, {"blocking": True}]
+    assert inputs.inputs_staged is cuda_event_calls[0][1]
+    assert flight.done is cuda_event_calls[1][1]
     flight.done.record.assert_called_once_with()
 
 

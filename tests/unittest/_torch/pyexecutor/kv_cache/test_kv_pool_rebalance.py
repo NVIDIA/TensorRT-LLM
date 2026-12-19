@@ -52,7 +52,7 @@ pytestmark = pytest.mark.cpu_only
 
 
 @pytest.fixture(autouse=True)
-def stream_tail_waits(monkeypatch):
+def stream_tail_waits(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     """The executor's stream-tail waits, recorded: these CPU tests have no CUDA stream to wait on."""
     waits = MagicMock()
     monkeypatch.setattr("tensorrt_llm._torch.pyexecutor.py_executor.synchronize_stream", waits)
@@ -313,7 +313,9 @@ class TestMaybeRebalanceKvPools:
         exe.kv_cache_manager.suspend_request.assert_not_called()
         exe.kv_cache_manager.resume_request.assert_not_called()
 
-    def test_fires_full_cycle(self, monkeypatch, stream_tail_waits):
+    def test_fires_full_cycle(
+        self, monkeypatch: pytest.MonkeyPatch, stream_tail_waits: MagicMock
+    ) -> None:
         reqs = [_make_request(1), _make_request(2)]
         exe = _make_executor(active_requests=reqs)
         # Stub the consume helper (its own behavior is covered below).
@@ -1146,8 +1148,8 @@ class TestMaybeFinishPpRebalance:
         assert exe._pp_rebalance_drain_iters is None
 
     def test_sample_stream_is_synced_when_multi_stream_sampling(
-        self, monkeypatch, stream_tail_waits
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, stream_tail_waits: MagicMock
+    ) -> None:
         # Sampling for the last microbatch runs on its own stream; its writes
         # must land before adjust() moves pages underneath them.
         exe = self._exe(
@@ -1166,8 +1168,8 @@ class TestMaybeFinishPpRebalance:
         ]
 
     def test_sample_stream_untouched_without_multi_stream_sampling(
-        self, monkeypatch, stream_tail_waits
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, stream_tail_waits: MagicMock
+    ) -> None:
         exe = self._exe(
             monkeypatch,
             num_micro_batches=2,

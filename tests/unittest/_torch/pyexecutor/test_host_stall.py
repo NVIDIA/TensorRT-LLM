@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Executor thread pin planning without a node-unique GPU identity."""
 
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -90,7 +91,9 @@ def test_the_executor_pin_is_known_before_its_thread_exists(
 
     pins: list[int] = []
 
-    def pin_executor_thread(ncores: int, reserve_tail: int | None = None, stop=None) -> tuple:
+    def pin_executor_thread(
+        ncores: int, reserve_tail: int | None = None, stop: threading.Event | None = None
+    ) -> tuple:
         pins.append(ncores)
         return "cpus=0", None
 

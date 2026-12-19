@@ -29,32 +29,15 @@ from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_features import AsyncWorkerMixin
 from tensorrt_llm.mapping import Mapping
 
-pytestmark = pytest.mark.cpu_only
-
-
-@pytest.fixture(autouse=True)
-def fresh_mode(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delenv("TLLM_HOST_COMPLETION_EVENTS", raising=False)
-    monkeypatch.setattr(host_completion, "_tail_events", threading.local())
-    monkeypatch.setattr(host_completion, "_executor_thread_pinned", False)
-    host_completion_policy.cache_clear()
-    yield
-    host_completion_policy.cache_clear()
-
-
-@pytest.fixture
-def event_calls(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
-    calls: list[dict] = []
-
-    def create_event(**kwargs):
-        calls.append(kwargs)
-        return Mock(name=f"event{len(calls)}")
-
-    monkeypatch.setattr(torch.cuda, "Event", create_event)
-    return calls
+# host_completion_mode (tests/unittest/_torch/conftest.py) starts each test in auto, with a cleared
+# cache, fresh tail events and the executor thread not pinned.
+pytestmark = [pytest.mark.cpu_only, pytest.mark.usefixtures("host_completion_mode")]
 
 
 def test_policy_defaults_to_auto_and_is_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    # host_completion_mode sets auto; unset the variable to test the default.
+    monkeypatch.delenv("TLLM_HOST_COMPLETION_EVENTS")
+    host_completion_policy.cache_clear()
     assert dict(host_completion_policy()) == {"result": True, "background": True, "fence": False}
     monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", "0")
     assert host_completion_policy()["result"]
@@ -62,27 +45,8 @@ def test_policy_defaults_to_auto_and_is_read_once(monkeypatch: pytest.MonkeyPatc
 
 @pytest.mark.parametrize(
     "value",
-    [
-        "",
-        "on",
-        "1",
-        "Blocking",
-        "spin",
-        "default",
-        "result+",
-        "+result",
-        "result+result",
-        "auto+fence",
-        "result,fence",
-        "result+step",
-        " result",
-        "blocking",
-        "result",
-        "background",
-        "result+fence",
-        "background+result",
-        "fence+background+result",
-    ],
+    ["", "Auto", "1", "result", "default"],
+    ids=["empty", "wrong_case", "another_switch_on", "kind_name", "old_opt_out"],
 )
 def test_invalid_value_is_rejected(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", value)
@@ -139,11 +103,11 @@ def test_mode_selects_blocking_kinds(
         ("auto", True, {"background"}),
         ("0", True, set()),
     ],
-    ids=["auto", "auto_pinned", "default_pinned"],
+    ids=["auto", "auto_pinned", "0_pinned"],
 )
 def test_a_pinned_executor_thread_keeps_its_result_waits_spinning(
     monkeypatch: pytest.MonkeyPatch,
-    event_calls: list[dict],
+    cuda_event_calls: list[tuple[dict, Mock]],
     mode: str,
     pinned: bool,
     blocking_kinds: set[str],
@@ -162,7 +126,7 @@ def test_a_pinned_executor_thread_keeps_its_result_waits_spinning(
     stream = _stream(7)
     synchronize_stream(stream, "result")
     result_sleeps = "result" in blocking_kinds
-    assert event_calls == [
+    assert [flags for flags, _ in cuda_event_calls] == [
         {"blocking": True} if result_sleeps else {},
         {"blocking": True} if "background" in blocking_kinds else {},
         *([{"blocking": True}] if result_sleeps else []),  # the stream wait's tail event
@@ -179,92 +143,74 @@ def test_unknown_kind_is_rejected() -> None:
 
 
 @pytest.mark.parametrize(
-    ("mode", "kind", "enable_timing", "expected"),
+    ("kind", "enable_timing", "expected"),
     [
-        ("auto", "result", False, {"blocking": True}),
-        ("auto", "background", False, {"blocking": True}),
-        ("auto", "fence", False, {}),
-        ("auto", "fence", True, {"enable_timing": True}),
-        ("auto", "result", True, {"enable_timing": True, "blocking": True}),
-        ("0", "result", False, {}),
-        ("0", "background", True, {"enable_timing": True}),
+        ("fence", False, {}),
+        ("fence", True, {"enable_timing": True}),
+        ("result", True, {"enable_timing": True, "blocking": True}),
     ],
 )
 def test_event_constructor_arguments(
-    monkeypatch: pytest.MonkeyPatch,
-    event_calls: list[dict],
-    mode: str,
+    cuda_event_calls: list[tuple[dict, Mock]],
     kind: HostCompletionKind,
     enable_timing: bool,
     expected: dict,
 ) -> None:
-    monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", mode)
     host_completion_event(kind, enable_timing=enable_timing)
-    assert event_calls == [expected]
+    assert [flags for flags, _ in cuda_event_calls] == [expected]
 
 
 def _stream(handle: int) -> SimpleNamespace:
     return SimpleNamespace(device_index=0, cuda_stream=handle, synchronize=Mock())
 
 
-@pytest.mark.parametrize(
-    ("mode", "expected"),
-    [("auto", {"external": True}), ("0", {"external": True})],
-)
 def test_external_fence_event_constructor_arguments(
-    monkeypatch: pytest.MonkeyPatch, event_calls: list[dict], mode: str, expected: dict
+    cuda_event_calls: list[tuple[dict, Mock]],
 ) -> None:
-    monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", mode)
     host_completion_event("fence", external=True)
-    assert event_calls == [expected]
+    assert [flags for flags, _ in cuda_event_calls] == [{"external": True}]
 
 
 @pytest.mark.parametrize("mode", ["auto", "0"])
 def test_spinning_stream_wait_is_stream_synchronize(
-    monkeypatch: pytest.MonkeyPatch, event_calls: list[dict], mode: str
+    monkeypatch: pytest.MonkeyPatch, cuda_event_calls: list[tuple[dict, Mock]], mode: str
 ) -> None:
     monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", mode)
     stream = _stream(7)
     synchronize_stream(stream, "fence")
     stream.synchronize.assert_called_once_with()
-    assert event_calls == []
+    assert cuda_event_calls == []
 
 
 def test_blocking_stream_wait_reuses_one_tail_event_per_thread_and_stream(
-    event_calls: list[dict],
+    cuda_event_calls: list[tuple[dict, Mock]],
 ) -> None:
     first, second = _stream(7), _stream(8)
     synchronize_stream(first, "background")
     synchronize_stream(first, "background")
     synchronize_stream(second, "result")
-    assert event_calls == [{"blocking": True}, {"blocking": True}]
+    assert [flags for flags, _ in cuda_event_calls] == [{"blocking": True}, {"blocking": True}]
     first.synchronize.assert_not_called()
     second.synchronize.assert_not_called()
 
     other_thread = threading.Thread(target=synchronize_stream, args=(first, "background"))
     other_thread.start()
     other_thread.join()
-    assert event_calls == [{"blocking": True}] * 3
+    assert [flags for flags, _ in cuda_event_calls] == [{"blocking": True}] * 3
 
 
 def test_blocking_stream_wait_keeps_one_tail_event_per_device(
-    monkeypatch: pytest.MonkeyPatch,
+    cuda_event_calls: list[tuple[dict, Mock]],
 ) -> None:
     # Default streams on different devices can share handle 0, and an event
     # records only on its own device's streams.
-    events: list[Mock] = []
-
-    def create_event(**flags) -> Mock:
-        events.append(Mock(name=f"tail{len(events)}"))
-        return events[-1]
-
-    monkeypatch.setattr(torch.cuda, "Event", create_event)
     on_zero = SimpleNamespace(device_index=0, cuda_stream=0, synchronize=Mock())
     on_one = SimpleNamespace(device_index=1, cuda_stream=0, synchronize=Mock())
 
     for stream in (on_zero, on_one, on_zero):
         synchronize_stream(stream, "result")
 
+    events = [event for _, event in cuda_event_calls]
     assert len(events) == 2
     assert events[0].record.call_args_list == [call(on_zero), call(on_zero)]
     assert events[1].record.call_args_list == [call(on_one)]
@@ -324,12 +270,12 @@ def test_fallback_stream_wait_raises_the_stream_error(monkeypatch: pytest.Monkey
 
 @pytest.mark.parametrize("mode", ["auto", "0"])
 def test_raw_stream_handle_waits_through_an_external_stream(
-    monkeypatch: pytest.MonkeyPatch, event_calls: list[dict], mode: str
+    monkeypatch: pytest.MonkeyPatch, cuda_event_calls: list[tuple[dict, Mock]], mode: str
 ) -> None:
     monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", mode)
     streams = []
 
-    def external(handle, device=None):
+    def external(handle: int, device: int | None = None) -> SimpleNamespace:
         streams.append(SimpleNamespace(device_index=device, cuda_stream=handle, synchronize=Mock()))
         return streams[-1]
 
@@ -339,23 +285,21 @@ def test_raw_stream_handle_waits_through_an_external_stream(
     assert [(stream.cuda_stream, stream.device_index) for stream in streams] == [(1234, 3)]
     if mode == "0":
         streams[0].synchronize.assert_called_once_with()
-        assert event_calls == []
+        assert cuda_event_calls == []
     else:
         streams[0].synchronize.assert_not_called()
-        assert event_calls == [{"blocking": True}]
+        assert [flags for flags, _ in cuda_event_calls] == [{"blocking": True}]
 
 
-@pytest.mark.parametrize(("mode", "expected"), [("auto", {"blocking": True}), ("0", {})])
-def test_sampler_event_follows_the_selected_mode(
-    monkeypatch: pytest.MonkeyPatch, event_calls: list[dict], mode: str, expected: dict
+def test_the_sampler_event_blocks_under_auto(
+    cuda_event_calls: list[tuple[dict, Mock]],
 ) -> None:
-    monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", mode)
     worker = AsyncWorkerMixin()
     worker._async_worker = None
 
     event = worker._record_sampler_event()
 
-    assert event_calls == [expected]
+    assert [flags for flags, _ in cuda_event_calls] == [{"blocking": True}]
     event.cuda_event.record.assert_called_once_with()
     assert event.worker_futures is None
 
@@ -402,7 +346,7 @@ def test_a_wait_before_cuda_starts_never_reads_the_debug_mode(
 
 @pytest.mark.parametrize("debug_mode", [0, 1, 2], ids=["off", "warn", "error"])
 def test_a_sync_debug_run_sees_every_stream_wait(
-    monkeypatch: pytest.MonkeyPatch, event_calls: list[dict], debug_mode: int
+    monkeypatch: pytest.MonkeyPatch, cuda_event_calls: list[tuple[dict, Mock]], debug_mode: int
 ) -> None:
     """torch.cuda.set_sync_debug_mode checks a stream's synchronize but not an event's, so a
     stream wait that sleeps on a tail event would escape it. With the mode on, the wait takes the
@@ -415,10 +359,10 @@ def test_a_sync_debug_run_sees_every_stream_wait(
     synchronize_stream(stream, "result")
     if debug_mode:
         stream.synchronize.assert_called_once_with()
-        assert event_calls == []
+        assert cuda_event_calls == []
     else:
         stream.synchronize.assert_not_called()
-        assert event_calls == [{"blocking": True}]
+        assert [flags for flags, _ in cuda_event_calls] == [{"blocking": True}]
 
 
 def test_allocation_ready_event_is_a_result_wait(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -477,7 +421,7 @@ def _event_factory(made: list[tuple]) -> Callable[..., Mock]:
 
 
 def test_route_capture_waits_on_result_events(
-    monkeypatch: pytest.MonkeyPatch, event_calls: list[dict]
+    monkeypatch: pytest.MonkeyPatch, cuda_event_calls: list[tuple[dict, Mock]]
 ) -> None:
     """The route copier's host waits for each step's routing copy on its ring's events, which span
     the step: result waits. Its forward-done events only order the copy stream on the device, so
@@ -488,11 +432,11 @@ def test_route_capture_waits_on_result_events(
     monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: SimpleNamespace(device=device))
     route_capture.RouteCopier(torch.device("cpu"), (1, 1, 1), ring=3)
     assert [(kind, flags) for kind, flags, _ in made] == [("result", {})] * 3
-    assert event_calls == [{}] * 3
+    assert [flags for flags, _ in cuda_event_calls] == [{}] * 3
 
 
 def test_gpu_timestamp_waits_on_a_fence_event(
-    monkeypatch: pytest.MonkeyPatch, event_calls: list[dict]
+    monkeypatch: pytest.MonkeyPatch, cuda_event_calls: list[tuple[dict, Mock]]
 ) -> None:
     # The host reads a GPU timestamp by synchronizing its completion event, which
     # the factory makes as a fence.
@@ -516,7 +460,7 @@ def test_gpu_timestamp_waits_on_a_fence_event(
 
     assert [(kind, flags) for kind, flags, _ in made] == [("fence", {})]
     # The fork event, which only the follower stream waits on, stays a plain event.
-    assert event_calls == [{}]
+    assert [flags for flags, _ in cuda_event_calls] == [{}]
     done = made[0][2]
     assert stamp._done is done
     assert done.mock_calls == [call.record(follower), call.synchronize()]

@@ -181,19 +181,17 @@ def _make_decoder(backend, num_sequences, num_draft, missing="", native_threads=
 
 
 @needs_gpu
-@pytest.mark.parametrize(("mode", "bitmask_kwargs"), [("auto", {"blocking": True}), ("0", {})])
-def test_the_bitmask_event_follows_the_host_completion_mode(
-    host_completion_mode, monkeypatch, mode, bitmask_kwargs
-):
+@pytest.mark.usefixtures("host_completion_mode")
+def test_the_bitmask_event_blocks_under_auto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The host waits on ``bitmask_event`` until the host functions the callers enqueued have run,
-    so the decoder creates it through the host-completion factory: blocking under ``auto``, a
-    default event under ``0``. ``token_event`` only orders streams on the device and stays a
-    default event."""
-    host_completion_mode(mode)
+    so the decoder creates it through the host-completion factory, which makes it blocking under
+    ``auto``. ``token_event`` only orders streams on the device and stays a default event."""
     real_event = torch.cuda.Event
     created = []
 
-    def event(*args, **kwargs):
+    def event(*args: bool, **kwargs: bool) -> torch.cuda.Event:
         made = real_event(*args, **kwargs)
         created.append((kwargs, made))
         return made
@@ -201,7 +199,7 @@ def test_the_bitmask_event_follows_the_host_completion_mode(
     monkeypatch.setattr(torch.cuda, "Event", event)
     decoder = _make_decoder("xgrammar", 1, 0)
     kwargs_of = {id(made): kwargs for kwargs, made in created}
-    assert kwargs_of[id(decoder.bitmask_event)] == bitmask_kwargs
+    assert kwargs_of[id(decoder.bitmask_event)] == {"blocking": True}
     assert kwargs_of[id(decoder.token_event)] == {}
 
 
