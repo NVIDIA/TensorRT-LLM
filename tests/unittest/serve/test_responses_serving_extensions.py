@@ -279,14 +279,12 @@ def _probe_tokenizer() -> TransformersTokenizer:
 def scratch_model() -> Iterator[SimpleNamespace]:
     """A registered recording extension and a model config that resolves to it."""
     model_type = "responses-hooks-test-model"
-    register_serving_extension(model_types=(model_type,))(_RecordingExtension)
-    try:
+    with serving_extensions.SERVING_EXTENSIONS.isolated():
+        register_serving_extension(model_types=(model_type,))(_RecordingExtension)
         yield SimpleNamespace(
             extension=serving_extensions.get_serving_extension(model_type),
             model_config=type("ScratchConfig", (), {"model_type": model_type})(),
         )
-    finally:
-        serving_extensions._BY_MODEL_TYPE.pop(model_type, None)
 
 
 def _preprocess(
@@ -489,46 +487,46 @@ class TestRequestPreprocess:
         # Exercise the real serving extension without loading a GPU model implementation.
         model_type = scratch_model.model_config.model_type
         muse_extension_type = type(serving_extensions.get_serving_extension("muse_spark"))
-        register_serving_extension(model_types=(model_type,))(muse_extension_type)
-        extension = serving_extensions.get_serving_extension(model_type)
-        calls = []
+        with serving_extensions.SERVING_EXTENSIONS.isolated({model_type: muse_extension_type()}):
+            extension = serving_extensions.get_serving_extension(model_type)
+            calls = []
 
-        def prepare(messages):
-            calls.append(list(messages))
-            return [*messages, {"role": "user", "content": "hook note"}]
+            def prepare(messages):
+                calls.append(list(messages))
+                return [*messages, {"role": "user", "content": "hook note"}]
 
-        monkeypatch.setattr(extension, "prepare_responses_history", prepare)
-        template = (
-            "{% set deferred_render_mode = deferred_render_mode | default('native') %}"
-            "{% for tool in tools %}[{{ tool.type }}:{{ tool.name }}]{% endfor %}"
-            + ("[effort:{{ reasoning_effort }}]" if reads_effort else "")
-            + PROBE_TEMPLATE
-        )
-        tokenizer = _probe_tokenizer()
-        tokenizer.tokenizer.chat_template = template
-        request = _request(
-            reasoning={"effort": "none"},
-            tools=[
-                {
-                    "type": "namespace",
-                    "name": "agent",
-                    "description": "Agent tools.",
-                    "tools": [{"type": "function", "name": "exec"}],
-                }
-            ],
-        )
-        input_tokens, _ = _preprocess(request, scratch_model.model_config, tokenizer)
+            monkeypatch.setattr(extension, "prepare_responses_history", prepare)
+            template = (
+                "{% set deferred_render_mode = deferred_render_mode | default('native') %}"
+                "{% for tool in tools %}[{{ tool.type }}:{{ tool.name }}]{% endfor %}"
+                + ("[effort:{{ reasoning_effort }}]" if reads_effort else "")
+                + PROBE_TEMPLATE
+            )
+            tokenizer = _probe_tokenizer()
+            tokenizer.tokenizer.chat_template = template
+            request = _request(
+                reasoning={"effort": "none"},
+                tools=[
+                    {
+                        "type": "namespace",
+                        "name": "agent",
+                        "description": "Agent tools.",
+                        "tools": [{"type": "function", "name": "exec"}],
+                    }
+                ],
+            )
+            input_tokens, _ = _preprocess(request, scratch_model.model_config, tokenizer)
 
-        assert calls == [
-            [
-                {"role": "system", "content": "Be brief."},
-                {"role": "user", "content": "hi"},
+            assert calls == [
+                [
+                    {"role": "system", "content": "Be brief."},
+                    {"role": "user", "content": "hi"},
+                ]
             ]
-        ]
-        effort = "[effort:low]" if reads_effort else ""
-        assert tokenizer.decode(input_tokens) == (
-            f"[namespace:agent]{effort}<|system|>Be brief.<|user|>hi<|user|>hook note<|assistant|>"
-        )
+            effort = "[effort:low]" if reads_effort else ""
+            assert tokenizer.decode(input_tokens) == (
+                f"[namespace:agent]{effort}<|system|>Be brief.<|user|>hi<|user|>hook note<|assistant|>"
+            )
 
     def test_a_generic_model_is_preprocessed_as_before(self) -> None:
         """Without a registered extension the request and its sampling parameters are untouched."""
@@ -623,17 +621,15 @@ def test_a_registered_extension_hooks_are_reachable_through_the_registry() -> No
     """The decorator registers one instance whose Responses hooks the registry hands back."""
     model_type = "responses-hooks-registered-model"
 
-    @register_serving_extension(model_types=(model_type,))
     class Registered(ServingExtension):
         def prepare_responses_history(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             return [*messages, {"role": "user", "content": "registered"}]
 
-    try:
+    with serving_extensions.SERVING_EXTENSIONS.isolated():
+        register_serving_extension(model_types=(model_type,))(Registered)
         extension = serving_extensions.get_serving_extension(model_type)
         assert isinstance(extension, Registered)
         assert chat_messages_from_responses_input(_request(), [], extension)[-1] == {
             "role": "user",
             "content": "registered",
         }
-    finally:
-        serving_extensions._BY_MODEL_TYPE.pop(model_type, None)

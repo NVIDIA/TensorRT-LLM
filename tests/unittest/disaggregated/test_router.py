@@ -3335,7 +3335,6 @@ def responses_extension_model() -> Any:
 
     model_type = "router-test-responses-extension"
 
-    @register_serving_extension(model_types=(model_type, ))
     class _ResponsesExtension(ServingExtension):
 
         def apply_chat_extensions(self, request: Any) -> None:
@@ -3390,10 +3389,10 @@ def responses_extension_model() -> Any:
                 prepared.append(message)
             return [*prepared, _message("user", "note from the extension")]
 
-    try:
+    with serving_extensions.SERVING_EXTENSIONS.isolated():
+        register_serving_extension(
+            model_types=(model_type, ))(_ResponsesExtension)
         yield model_type
-    finally:
-        serving_extensions._BY_MODEL_TYPE.pop(model_type, None)
 
 
 _REJECTED_BY_THE_HISTORY_HOOK = "Reject this conversation."

@@ -195,17 +195,15 @@ def grammar_enforced(serve_env: Any) -> Iterator[_Served]:
     """
     model_type = "responses-test-grammar-required"
 
-    @register_serving_extension(model_types=(model_type,))
     class GrammarRequired(ServingExtension):
         def required_tool_choice_mode(self) -> RequiredToolChoiceMode:
             return "grammar"
 
-    served = _Served(serve_env, AggConfig(model_type="llama"))
-    served.server.model_config = type("GrammarConfig", (), {"model_type": model_type})()
-    try:
+    with serving_extensions.SERVING_EXTENSIONS.isolated():
+        register_serving_extension(model_types=(model_type,))(GrammarRequired)
+        served = _Served(serve_env, AggConfig(model_type="llama"))
+        served.server.model_config = type("GrammarConfig", (), {"model_type": model_type})()
         yield served
-    finally:
-        serving_extensions._BY_MODEL_TYPE.pop(model_type, None)
 
 
 # ---------------------------------------------------------------------------

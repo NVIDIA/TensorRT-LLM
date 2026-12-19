@@ -766,7 +766,7 @@ def preparation_context(
     thinking: Dict[str, bool] = {}
     if rendered.template_text and request.add_generation_prompt:
         # Deferred: the reasoning parsers module is only needed here.
-        from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+        from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 
         # For every parser that reads its mode off the prompt, not only the one this
         # renderer was configured with: that setting is not part of the compatibility

@@ -845,7 +845,7 @@ class TestCountTokens:
 
     @pytest.mark.parametrize("excluded", [2, 1000000])
     def test_the_count_leaves_out_the_tokens_the_usage_leaves_out(
-        self, tokenizer, monkeypatch, excluded
+        self, tokenizer, excluded
     ) -> None:
         from tensorrt_llm.serve import serving_extensions
         from tensorrt_llm.serve.serving_extensions import ServingExtension
@@ -854,20 +854,20 @@ class TestCountTokens:
             def prompt_tokens_excluded_from_usage(self, **facts) -> int:
                 return excluded
 
-        monkeypatch.setitem(serving_extensions._BY_MODEL_TYPE, MODEL_TYPE, ExcludingExtension())
+        with serving_extensions.SERVING_EXTENSIONS.isolated({MODEL_TYPE: ExcludingExtension()}):
 
-        def count(**server) -> int:
-            response = self._client(tokenizer, **server).post(
-                "/v1/messages/count_tokens", json=self.BODY
+            def count(**server) -> int:
+                response = self._client(tokenizer, **server).post(
+                    "/v1/messages/count_tokens", json=self.BODY
+                )
+                assert response.status_code == 200, response.text
+                return response.json()["input_tokens"]
+
+            assert count(model_type=MODEL_TYPE) == max(0, count() - excluded)
+            # A server-level chat template may end differently, so its usage is not adjusted.
+            assert count(model_type=MODEL_TYPE, chat_template=SERVER_TEMPLATE) == count(
+                chat_template=SERVER_TEMPLATE
             )
-            assert response.status_code == 200, response.text
-            return response.json()["input_tokens"]
-
-        assert count(model_type=MODEL_TYPE) == max(0, count() - excluded)
-        # A server-level chat template may end differently, so its usage is not adjusted.
-        assert count(model_type=MODEL_TYPE, chat_template=SERVER_TEMPLATE) == count(
-            chat_template=SERVER_TEMPLATE
-        )
 
 
 class TestKimiK3MessagesAndCountTokens:
@@ -1058,15 +1058,9 @@ class TestResponsesInputTokens:
         from tensorrt_llm.serve import serving_extensions
         from tensorrt_llm.serve.openai_protocol import ResponsesRequest
         from tensorrt_llm.serve.responses_utils import request_preprocess
-        from tensorrt_llm.serve.serving_extensions import (
-            get_serving_extension,
-            register_serving_extension,
-        )
+        from tensorrt_llm.serve.serving_extensions import get_serving_extension
 
         scratch_type = "render-callers-kimi-k3-responses-parity"
-        register_serving_extension(model_types=(scratch_type,))(
-            type(get_serving_extension("kimi_k3"))
-        )
         tokenizer = byte_level_tokenizer(
             "{{ thinking_effort | default('unset') }}|"
             "{{ reasoning_effort | default('unset') }}|"
@@ -1078,28 +1072,30 @@ class TestResponsesInputTokens:
             store=False,
             reasoning={"effort": "high"},
         )
-        built, patcher = _Router.build(tokenizer, ["server1"])
-        try:
-            built._model_path = "/model"
-            built._model_types["/model"] = scratch_type
+        with serving_extensions.SERVING_EXTENSIONS.isolated(
+            {scratch_type: get_serving_extension("kimi_k3")}
+        ):
+            built, patcher = _Router.build(tokenizer, ["server1"])
+            try:
+                built._model_path = "/model"
+                built._model_types["/model"] = scratch_type
 
-            router_ids = built._tokenize(request)[0]
-            worker_ids, _ = await request_preprocess(
-                request=request.model_copy(deep=True),
-                prev_response=None,
-                conversation_store=None,
-                enable_store=False,
-                use_harmony=False,
-                tokenizer=tokenizer,
-                model_config=SimpleNamespace(model_type=scratch_type),
-                processor=None,
-            )
+                router_ids = built._tokenize(request)[0]
+                worker_ids, _ = await request_preprocess(
+                    request=request.model_copy(deep=True),
+                    prev_response=None,
+                    conversation_store=None,
+                    enable_store=False,
+                    use_harmony=False,
+                    tokenizer=tokenizer,
+                    model_config=SimpleNamespace(model_type=scratch_type),
+                    processor=None,
+                )
 
-            assert tokenizer.decode(worker_ids) == "high|high|<user>hello world"
-            assert router_ids == worker_ids
-        finally:
-            patcher.stop()
-            serving_extensions._BY_MODEL_TYPE.pop(scratch_type, None)
+                assert tokenizer.decode(worker_ids) == "high|high|<user>hello world"
+                assert router_ids == worker_ids
+            finally:
+                patcher.stop()
 
     @pytest.mark.asyncio
     async def test_the_server_template_applies_to_responses_input(

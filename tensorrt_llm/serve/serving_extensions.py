@@ -14,15 +14,9 @@
 # limitations under the License.
 """Per-model extension hooks for the OpenAI-compatible serving layer.
 
-A model whose serving behavior goes beyond the generic request path registers
-a :class:`ServingExtension` here instead of adding name-conditioned branches
-to ``openai_protocol.py`` / ``openai_server.py``. Lookups are keyed two ways:
-
-- by the checkpoint's top-level ``model_type`` for chat-request preprocessing
-  and the other per-model hooks (:func:`apply_model_chat_extensions`,
-  :func:`get_serving_extension`), and
-- by reasoning-parser name for tool validation and structured-output placement
-  (:func:`validate_tools_for`, :func:`structured_output_format_for`).
+Extensions register by checkpoint model type. The first lookup imports the
+built-ins. Reasoning parsers own their tool restrictions and guided-decoding
+placement. Models without a parser can supply placement through the extension.
 
 The Responses API (``/v1/responses``) consults the same extension through its
 own hooks: :meth:`ServingExtension.apply_responses_extensions` preprocesses the
@@ -30,29 +24,25 @@ request, :meth:`ServingExtension.replay_stored_turn` decides how a stored turn
 of the conversation is replayed, and
 :meth:`ServingExtension.prepare_responses_history` adapts the converted chat
 messages before the chat template renders them.
-
-Built-in extensions live in :mod:`tensorrt_llm.serve.extensions`; importing
-that package registers them. The hook lookup functions import it on first use so
-the registry is populated wherever it is consulted (``openai_protocol`` reaches
-it from ``to_sampling_params`` without going through ``openai_server``). The
-import is deferred to call time because the built-ins import
-``openai_protocol``, which imports this module.
 """
 
 import enum
-import importlib
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Literal, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Literal, Optional
+
+from tensorrt_llm.llmapi._name_registry import NameRegistry
+from tensorrt_llm.llmapi.reasoning import REASONING_PARSERS, ReasoningParserFactory
 
 if TYPE_CHECKING:
     from xgrammar.structural_tag import StructuralTag
 
     from tensorrt_llm.sampling_params import GuidedDecodingParams
-    from tensorrt_llm.serve.openai_protocol import (
+    from tensorrt_llm.serve.openai_protocol.chat import (
         ChatCompletionMessageParam,
         ChatCompletionRequest,
-        ResponsesRequest,
     )
-    from tensorrt_llm.serve.tool_parser.base_tool_parser import BaseToolParser
+    from tensorrt_llm.serve.openai_protocol.responses import ResponsesRequest
+    from tensorrt_llm.serve.openai_protocol.sampling import StructuredOutputFormat
+    from tensorrt_llm.serve.parsers.tool.base_tool_parser import BaseToolParser
 
 
 # "template": the chat template asks for a tool call; "grammar": a mandatory
@@ -279,7 +269,7 @@ class ServingExtension:
     def structured_output_format(
         self, content: Dict[str, Any], chat_template_kwargs: Optional[Dict[str, Any]]
     ) -> Optional[Dict[str, Any]]:
-        """Structural-tag ``format`` dict wrapping ``content``.
+        """Place a constraint for models without their own reasoning parser.
 
         ``content`` is the guided-decoding constraint (json_schema / regex /
         grammar) to be placed relative to the model's reasoning markup.
@@ -297,45 +287,30 @@ class ServingExtension:
         return {}
 
 
-_BY_MODEL_TYPE: Dict[str, ServingExtension] = {}
-_BY_REASONING_PARSER: Dict[str, ServingExtension] = {}
-_BUILTINS_PACKAGE = "tensorrt_llm.serve.extensions"
-_builtins_loaded = False
+SERVING_EXTENSIONS = NameRegistry[ServingExtension](
+    "serving extension",
+    builtin_package="tensorrt_llm.serve.extensions",
+    builtin_modules=("tensorrt_llm.serve.extensions",),
+)
 
 
 def load_builtin_extensions() -> None:
-    """Import the built-in extension package once so it self-registers.
-
-    Servers call this at startup so a broken extension module fails the server
-    start instead of the first request that needs it.
-    """
-    global _builtins_loaded
-    if _builtins_loaded:
-        return
-    importlib.import_module(_BUILTINS_PACKAGE)
-    _builtins_loaded = True
+    """Load all built-ins at server startup so import failures surface early."""
+    SERVING_EXTENSIONS.load_builtins()
 
 
 _load_builtin_extensions = load_builtin_extensions
 
 
-def register_serving_extension(
-    *, model_types: Iterable[str] = (), reasoning_parsers: Iterable[str] = ()
-):
-    """Class decorator registering one instance under the given keys.
-
-    Example::
-
-        @register_serving_extension(model_types=("my_model",), reasoning_parsers=("my_parser",))
-        class MyServingExtension(ServingExtension): ...
-    """
+def register_serving_extension(*, model_types: Iterable[str] = ()):
+    """Register one shared extension instance for the given model types."""
 
     def decorator(cls):
         instance = cls()
         for key in model_types:
-            _BY_MODEL_TYPE[key] = instance
-        for key in reasoning_parsers:
-            _BY_REASONING_PARSER[key] = instance
+            SERVING_EXTENSIONS.register(
+                key, instance, origin=f"{cls.__module__}.{cls.__qualname__}"
+            )
         return cls
 
     return decorator
@@ -350,45 +325,39 @@ def get_serving_extension(model_type: Optional[str]) -> ServingExtension:
     The default extension matches the generic serving path, so callers can
     consult the hooks unconditionally instead of branching on a model name.
     """
-    _load_builtin_extensions()
-    extension = _BY_MODEL_TYPE.get(model_type) if model_type else None
+    extension = SERVING_EXTENSIONS.get(model_type) if model_type else None
     return _DEFAULT_EXTENSION if extension is None else extension
 
 
 def apply_model_chat_extensions(request, model_type: Optional[str]) -> None:
     """Run the registered chat-request preprocessing hook, if any."""
-    _load_builtin_extensions()
-    extension = _BY_MODEL_TYPE.get(model_type) if model_type else None
-    if extension is not None:
-        extension.apply_chat_extensions(request)
+    get_serving_extension(model_type).apply_chat_extensions(request)
 
 
 def normalize_reasoning_effort(effort: str, model_type: Optional[str]) -> Optional[str]:
-    """Run the effort normalizer registered for `model_type`; identity if none."""
-    _load_builtin_extensions()
-    extension = _BY_MODEL_TYPE.get(model_type) if model_type else None
-    return effort if extension is None else extension.normalize_reasoning_effort(effort)
+    """Normalize reasoning effort for the selected model."""
+    return get_serving_extension(model_type).normalize_reasoning_effort(effort)
 
 
 def validate_tools_for(reasoning_parser: Optional[str], tools: Optional[List[Any]]) -> None:
     """Validate tools against the active reasoning parser before generation."""
-    _load_builtin_extensions()
-    extension = _BY_REASONING_PARSER.get(reasoning_parser) if reasoning_parser else None
-    if extension is not None:
-        extension.validate_tools(tools)
+    if reasoning_parser and tools:
+        entry = REASONING_PARSERS.get(reasoning_parser.lower())
+        if entry is not None:
+            entry[0].validate_tools(tools)
 
 
-def structured_output_format_for(
-    reasoning_parser: Optional[str],
-) -> Optional[Callable[[Dict[str, Any], Optional[Dict[str, Any]]], Optional[Dict[str, Any]]]]:
-    """Structured-output hook registered for ``reasoning_parser``, or None."""
-    _load_builtin_extensions()
-    extension = _BY_REASONING_PARSER.get(reasoning_parser) if reasoning_parser else None
-    return None if extension is None else extension.structured_output_format
+def resolve_structured_output_format(
+    *, use_harmony: bool, extension: ServingExtension, reasoning_parser: Optional[str]
+) -> Optional["StructuredOutputFormat"]:
+    """Select the constraint placement for the active output path."""
+    if use_harmony:
+        return extension.structured_output_format
+    if reasoning_parser is None:
+        return None
+    return ReasoningParserFactory.structured_output_format(reasoning_parser)
 
 
 def required_tool_choice_mode(model_type: Optional[str]) -> Optional[RequiredToolChoiceMode]:
     """Return required-tool handling for native chat, or None if unsupported."""
-    _load_builtin_extensions()
-    extension = _BY_MODEL_TYPE.get(model_type) if model_type else None
-    return None if extension is None else extension.required_tool_choice_mode()
+    return get_serving_extension(model_type).required_tool_choice_mode()
