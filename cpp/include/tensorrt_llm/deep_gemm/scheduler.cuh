@@ -440,27 +440,51 @@ struct GroupedWithOffsetScheduler
     {
         ++current_iter;
         auto const next_block_idx = current_iter * gridDim.x + blockIdx.x;
-        uint32_t num_m_blocks;
+        uint32_t num_m_blocks = 0;
+        // Scan kGroupLookahead groups per step. The offsets are independent loads, issued together, and the
+        // per-group block counts are independent, so a step costs one memory round trip plus a short chain of
+        // adds instead of a dependent load and compare chain per group. At small M most groups are empty.
+        constexpr uint32_t kGroupLookahead = 8;
         while (true)
         {
-            // End of the task
-            if (curr_group_idx == kNumGroups)
+            if (curr_group_idx >= kNumGroups)
                 return false;
-            m_offset = __ldg(problem_m_offsets + curr_group_idx);
-            m_boundary = __ldg(problem_m_offsets + curr_group_idx + 1);
-            m_padded_4_offset = compute_padded_offset(m_offset, curr_group_idx);
-            auto m = m_boundary - m_offset;
-            // Within current group
-            num_m_blocks = ceil_div(m, static_cast<int64_t>(BLOCK_M));
-            auto current_m_block_cumsum = curr_cumsum + num_m_blocks;
-            if (next_block_idx < current_m_block_cumsum * kNumNBlocks)
+            uint32_t offs[kGroupLookahead + 1];
+#pragma unroll
+            for (uint32_t i = 0; i <= kGroupLookahead; ++i)
+                offs[i] = static_cast<uint32_t>(__ldg(problem_m_offsets + min(curr_group_idx + i, kNumGroups)));
+            uint32_t blocks[kGroupLookahead];
+#pragma unroll
+            for (uint32_t i = 0; i < kGroupLookahead; ++i)
+                blocks[i] = ceil_div(offs[i + 1] - offs[i], static_cast<uint32_t>(BLOCK_M));
+            uint32_t cumsum = curr_cumsum, found = kGroupLookahead, found_cumsum = 0;
+            uint32_t found_offset = 0, found_boundary = 0, found_blocks = 0;
+#pragma unroll
+            for (uint32_t i = 0; i < kGroupLookahead; ++i)
+            {
+                uint32_t const next_cumsum = cumsum + blocks[i];
+                bool const hit = found == kGroupLookahead and next_block_idx < next_cumsum * kNumNBlocks;
+                found = hit ? i : found;
+                found_cumsum = hit ? cumsum : found_cumsum;
+                found_offset = hit ? offs[i] : found_offset;
+                found_boundary = hit ? offs[i + 1] : found_boundary;
+                found_blocks = hit ? blocks[i] : found_blocks;
+                cumsum = next_cumsum;
+            }
+            // Groups past kNumGroups read the last offset, so they hold no blocks and are never found.
+            if (found != kGroupLookahead)
+            {
+                curr_group_idx += found;
+                curr_cumsum = found_cumsum;
+                m_offset = found_offset;
+                m_boundary = found_boundary;
+                num_m_blocks = found_blocks;
                 break;
-
-            // Move to check the next group
-            curr_group_idx++;
-            curr_cumsum = current_m_block_cumsum;
+            }
+            curr_group_idx = min(curr_group_idx + kGroupLookahead, kNumGroups);
+            curr_cumsum = cumsum;
         }
-
+        m_padded_4_offset = compute_padded_offset(m_offset, curr_group_idx);
         get_swizzled_block_idx<kNumTMAMulticast, kNumNBlocks, kNumNBlocksPerGroup>(
             num_m_blocks, next_block_idx - curr_cumsum * kNumNBlocks, m_block_idx, n_block_idx);
         return true;
@@ -523,27 +547,51 @@ struct GroupedWithOffsetSchedulerSwapAB
     {
         ++current_iter;
         auto const next_block_idx = current_iter * gridDim.x + blockIdx.x;
-        uint32_t num_n_blocks;
+        uint32_t num_n_blocks = 0;
+        // Scan kGroupLookahead groups per step. The offsets are independent loads, issued together, and the
+        // per-group block counts are independent, so a step costs one memory round trip plus a short chain of
+        // adds instead of a dependent load and compare chain per group. At small M most groups are empty.
+        constexpr uint32_t kGroupLookahead = 8;
         while (true)
         {
-            // End of the task
-            if (curr_group_idx == kNumGroups)
+            if (curr_group_idx >= kNumGroups)
                 return false;
-            n_offset = __ldg(problem_n_offsets + curr_group_idx);
-            n_boundary = __ldg(problem_n_offsets + curr_group_idx + 1);
-            n_padded_4_offset = compute_padded_offset(n_offset, curr_group_idx);
-            auto n = n_boundary - n_offset;
-            // Within current group
-            num_n_blocks = ceil_div(n, static_cast<int64_t>(BLOCK_N));
-            auto current_n_block_cumsum = curr_cumsum + num_n_blocks;
-            if (next_block_idx < current_n_block_cumsum * kNumMBlocks)
+            uint32_t offs[kGroupLookahead + 1];
+#pragma unroll
+            for (uint32_t i = 0; i <= kGroupLookahead; ++i)
+                offs[i] = static_cast<uint32_t>(__ldg(problem_n_offsets + min(curr_group_idx + i, kNumGroups)));
+            uint32_t blocks[kGroupLookahead];
+#pragma unroll
+            for (uint32_t i = 0; i < kGroupLookahead; ++i)
+                blocks[i] = ceil_div(offs[i + 1] - offs[i], static_cast<uint32_t>(BLOCK_N));
+            uint32_t cumsum = curr_cumsum, found = kGroupLookahead, found_cumsum = 0;
+            uint32_t found_offset = 0, found_boundary = 0, found_blocks = 0;
+#pragma unroll
+            for (uint32_t i = 0; i < kGroupLookahead; ++i)
+            {
+                uint32_t const next_cumsum = cumsum + blocks[i];
+                bool const hit = found == kGroupLookahead and next_block_idx < next_cumsum * kNumMBlocks;
+                found = hit ? i : found;
+                found_cumsum = hit ? cumsum : found_cumsum;
+                found_offset = hit ? offs[i] : found_offset;
+                found_boundary = hit ? offs[i + 1] : found_boundary;
+                found_blocks = hit ? blocks[i] : found_blocks;
+                cumsum = next_cumsum;
+            }
+            // Groups past kNumGroups read the last offset, so they hold no blocks and are never found.
+            if (found != kGroupLookahead)
+            {
+                curr_group_idx += found;
+                curr_cumsum = found_cumsum;
+                n_offset = found_offset;
+                n_boundary = found_boundary;
+                num_n_blocks = found_blocks;
                 break;
-
-            // Move to check the next group
-            curr_group_idx++;
-            curr_cumsum = current_n_block_cumsum;
+            }
+            curr_group_idx = min(curr_group_idx + kGroupLookahead, kNumGroups);
+            curr_cumsum = cumsum;
         }
-
+        n_padded_4_offset = compute_padded_offset(n_offset, curr_group_idx);
         get_swizzled_block_idx<kNumTMAMulticast, kNumMBlocks, kNumMBlocksPerGroup>(
             num_n_blocks, next_block_idx - curr_cumsum * kNumMBlocks, n_block_idx, m_block_idx);
         return true;
