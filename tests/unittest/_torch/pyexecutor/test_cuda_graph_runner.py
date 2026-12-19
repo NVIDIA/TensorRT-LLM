@@ -31,6 +31,7 @@ from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import (
     EncoderCUDAGraphRunnerConfig,
     GraphVariant,
     KeyType,
+    MultiItemEncoderKey,
     SampleType,
     _restore_spec_decode_capture_state,
     _save_spec_decode_capture_state,
@@ -42,6 +43,7 @@ from tensorrt_llm.bindings import SamplingConfig
 from tensorrt_llm.llmapi.llm_args import (
     BaseSparseAttentionConfig,
     DeepSeekSparseAttentionConfig,
+    EncodeExtraInputSpec,
     SeqLenAwareSparseAttentionConfig,
 )
 from tensorrt_llm.mapping import Mapping
@@ -577,6 +579,54 @@ def test_encoder_capture_discards_warmup_and_capture_outputs(
     runner.capture((1, 1, 1), Mock(return_value=torch.tensor(1)), {})
 
     assert discarded == [capture_inputs] * (runner.WARMUP_STEPS + 1)
+
+
+def test_multi_item_capture_rejects_unsupported_warmup_outputs() -> None:
+    runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    runner.is_warmup_only = False
+    runner.padding_enabled = False
+    runner.extra_input_specs = []
+    runner.graph_metadata = {}
+    runner.graphs = {}
+    runner.graph_outputs = {}
+    key = MultiItemEncoderKey((4,))
+    nested = torch.nested.nested_tensor([torch.ones(1), torch.ones(2)])
+    with patch("torch.cuda.CUDAGraph") as graph:
+        for output in (
+            {},
+            {"logits": torch.tensor(0.0)},
+            {"logits": torch.ones(3, 2)},
+            {"logits": torch.ones(4, 2), "aux": nested},
+        ):
+            assert (
+                runner.capture(key, Mock(return_value=output), {"attn_metadata": object()}) is None
+            )
+            assert key not in runner.graphs
+            assert key not in runner.graph_metadata
+            assert key not in runner.graph_outputs
+        graph.assert_not_called()
+
+
+def test_multi_item_upload_waits_before_overwriting_host_shadow() -> None:
+    runner = EncoderCUDAGraphRunner.__new__(EncoderCUDAGraphRunner)
+    runner.extra_input_specs = [
+        EncodeExtraInputSpec(name="bias", shape=("batch_size",), dtype="float32")
+    ]
+    shadow = torch.zeros(1)
+    runner.shared_static_tensors_cpu = {"bias": shadow}
+    runner.shared_static_tensors = {"bias": torch.empty_like(shadow)}
+    event = Mock()
+    event.query.side_effect = [True, False]
+    observed = []
+    event.synchronize.side_effect = lambda: observed.append(shadow.item())
+    runner._extra_input_h2d_events = {"bias": event}
+
+    for bias in (1.0, 2.0):
+        runner._stage_extra_inputs((1, 4, 4), {"bias": torch.tensor([bias])})
+
+    assert observed == [1.0]
+    assert event.record.call_count == 2
+    assert shadow.item() == 2.0
 
 
 def test_feature_encoder_capture_keys_are_reachable() -> None:

@@ -216,9 +216,8 @@ such as one larger than the largest bucket, runs eagerly: the result is the same
 not accelerated. More buckets cover more traffic at the cost of startup time and graph
 memory.
 
-Encoder CUDA graphs require the `TRTLLM` attention backend; with other backends every
-batch runs eagerly. Multi-item scoring batches also run eagerly. For encoder-decoder
-models, see `encoder_cuda_graph_config` in
+These buckets require the `TRTLLM` attention backend. For encoder-decoder models,
+see `encoder_cuda_graph_config` in
 [Use encoder-decoder models with the PyTorch backend](../models/encoder-decoder.md).
 
 The same `cuda_graph_config=EncodeCudaGraphConfig(...)` also enables encoder CUDA
@@ -227,6 +226,18 @@ graphs for encoder-only models served without `encode_only=True`, such as throug
 `extra_model_inputs` applies only to `llm.encode()`. Models whose output is a nested
 tensor, such as `Qwen2ForProcessRewardModel`, cannot be captured; they run eagerly with
 a warning.
+
+### Multi-item scoring
+
+For a single-GPU FlashInfer token encoder without MLA, set
+`EncodeCudaGraphConfig(multi_item_seq_lens=[[19, 20]])` to capture a batch of two
+packed requests in that order. Call `llm.encode(..., batch_indexed_model_output=False)`
+for per-token logits. With `enable_padding=True`, each request width rounds up to
+the next bucket. Batches without a matching ordered layout run eagerly.
+
+Even layouts within the encoder's shape limits can exhaust GPU memory during
+capture and prevent the worker from starting. Restart with fewer or smaller
+layouts, or omit `multi_item_seq_lens` to run multi-item scoring eagerly.
 
 ### Extra model inputs
 
@@ -283,9 +294,8 @@ Rules:
   raises `ValueError`. A non-tensor argument is allowed but runs that call eagerly.
 - Every declared input must be passed on every call, with the declared dtype and shape.
   To omit one, pass zeros.
-- These checks apply only to calls that can use a graph. Multi-item scoring batches
-  and non-`TRTLLM` attention backends always run eagerly, so their arguments pass
-  through unchecked.
+- On a captured multi-item layout, declared inputs must match their specs even
+  when extra arguments or per-token padding cause the call to run eagerly.
 - Pass tensors where they already live, on the host or on the device.
 - `input_ids`, `position_ids`, `seq_lens`, `multi_item_part_lens`, `attn_metadata` and
   `return_context_logits` are managed by the runtime and cannot be declared.

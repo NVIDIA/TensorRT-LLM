@@ -63,6 +63,7 @@ def build_attention_metadata(
     max_num_heads_per_kv: int | None = None,
     max_total_draft_tokens: int | None = None,
     enable_ragged_verification: bool = False,
+    flashinfer_workspace: torch.Tensor | None = None,
 ) -> AttentionMetadata:
     """Construct attention metadata and resolve model-derived inputs."""
     if draft_kv_cache_manager is kv_cache_manager:
@@ -96,6 +97,8 @@ def build_attention_metadata(
         else None
     )
     metadata_kwargs = {}
+    if flashinfer_workspace is not None:
+        metadata_kwargs["workspace_buffer"] = flashinfer_workspace
     if max_total_draft_tokens is not None:
         from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
