@@ -33,6 +33,7 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+from tensorrt_llm._torch.utils import get_moe_graph_padding
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
@@ -47,29 +48,25 @@ from .moe import clamped_relu2, grouped_experts, routing_weights
 _FIXED_LAUNCH_ROWS = 128
 
 
-def _use_breakable_prefill() -> bool:
-    """Return whether breakable prefill CUDA graph support is enabled on the model.
-
-    The engine enables prefill graph capture when ``prefill_cuda_graph_backend='breakable'``.
-    Model-side support defaults to on (``TLLM_SHORTCUT_BREAKABLE_PREFILL=1``) so the configured
-    backend runs without extra env vars; set ``TLLM_SHORTCUT_BREAKABLE_PREFILL=0`` to force eager
-    prefill for debugging or baseline comparisons, or ``FORCE_DETERMINISTIC=1`` for batch
-    invariance.
-    """
-    return (
-        os.environ.get("TLLM_SHORTCUT_BREAKABLE_PREFILL", "1") == "1"
-        and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
-    )
-
-
 def _breakable_prefill_cuda_graph(feature: PrefillCudaGraph) -> bool:
-    """Breakable mixed/prefill CUDA graphs are supported when configured and not disabled."""
-    return feature.backend == PrefillCudaGraphBackend.BREAKABLE and _use_breakable_prefill()
+    """Return True when the engine configures breakable prefill CUDA graphs."""
+    return feature.backend == PrefillCudaGraphBackend.BREAKABLE
 
 
 def _decode_left_uncompiled(feature: PrefillCudaGraph) -> bool:
-    """Breakable prefill graphs leave generation steps outside torch.compile."""
+    """Return True when the prefill backend leaves decode uncompiled."""
     return not feature.compiles_decode
+
+
+@dataclass(frozen=True)
+class _BcgStepState:
+    """Per-step host metadata consumed by BreakableCUDAGraph break closures."""
+
+    md: Any
+    live: int
+    step: dict[str, Any] | None
+    plan: IndexPlan | None
+    gdp_step: GdpStep | None
 
 
 _CALL_CONSTANTS = dict(
@@ -235,9 +232,6 @@ class _TokenEmbeddings(nn.Module):
 
 
 class ShortcutDecoder(DecoderModel):
-    # Breakable mixed/prefill CUDA graph support (active when the engine configures
-    # prefill_cuda_graph_backend='breakable'; set TLLM_SHORTCUT_BREAKABLE_PREFILL=0 to opt out).
-    supports_prefill_cuda_graph = True
     nvfp4_kv = False
 
     def __init__(self, model_config: Any) -> None:
@@ -391,13 +385,6 @@ class ShortcutDecoder(DecoderModel):
                 self.num_experts,
                 self.topk,
             )
-        self.supports_prefill_cuda_graph = (
-            _use_breakable_prefill()
-            and not self.batch_invariant
-            and not self.eplb._online
-            and model_config.lora_config is None
-        )
-
         attention_layers = [i for i, kind in enumerate(self.kinds) if kind == _ATTN_MOE]
         if self.mtp_enabled:
             attention_layers.append(self.num_layers)
@@ -485,31 +472,28 @@ class ShortcutDecoder(DecoderModel):
         self.decode_target = DecodeTarget(self)
 
     def _init_bcg_state(self) -> None:
-        """Initialize mutable replay state and graph-break closures for BreakableCUDAGraph."""
-        self._bcg_md: Any = None
-        self._bcg_live: int = 0
-        self._bcg_step: dict[str, Any] | None = None
-        self._bcg_plan: IndexPlan | None = None
-        self._bcg_gdp_step: GdpStep | None = None
-        self._bcg_prepped: bool = False
+        """Initialize replay state and graph-break closures for BreakableCUDAGraph."""
+        self._bcg_state: _BcgStepState | None = None
 
         @eager_on_graph
         def _bcg_gdp_break(layer_idx: int, x: torch.Tensor, out_buf: torch.Tensor) -> None:
-            live = self._bcg_live
+            state = self._bcg_state
+            assert state is not None
+            live = state.live
             if live == 0:
                 out_buf.zero_()
                 return
             p = self._layers[layer_idx]
-            out_live = gdp_mixer(
-                self, p, x[:live], self._bcg_md, layer_idx, step=self._bcg_gdp_step
-            )
+            out_live = gdp_mixer(self, p, x[:live], state.md, layer_idx, step=state.gdp_step)
             out_buf[:live].copy_(out_live)
             if live < out_buf.shape[0]:
                 out_buf[live:].zero_()
 
         @eager_on_graph
         def _bcg_attn_break(layer_idx: int, x: torch.Tensor, out_buf: torch.Tensor) -> None:
-            live = self._bcg_live
+            state = self._bcg_state
+            assert state is not None
+            live = state.live
             if live == 0:
                 out_buf.zero_()
                 return
@@ -518,10 +502,10 @@ class ShortcutDecoder(DecoderModel):
                 self._kv_layer[layer_idx],
                 p,
                 x[:live],
-                self._bcg_step,
-                self._bcg_md,
+                state.step,
+                state.md,
                 self.tp_reduce,
-                self._bcg_plan,
+                state.plan,
                 layer_idx,
                 None,
             )
@@ -878,6 +862,9 @@ class ShortcutDecoder(DecoderModel):
             placement.prepare()
         logits = self.mm(routed_in, p["router"], out_dtype=torch.float32)
         weights, ids = routing_weights(logits, p["router_bias"], self.topk, self.routed_scale)
+        padding = get_moe_graph_padding()
+        if padding is not None:
+            ids = ids.masked_fill(padding[: ids.shape[0], None], -1)
         latent = self.mm(routed_in, p["fc1_latent"])
         if self.attn_dp:
             latent, ids, weights = [
@@ -986,12 +973,13 @@ class _DecoderTarget:
         core = self.core
         in_bcg = not self.decode and is_in_breakable_cuda_graph()
         if in_bcg:
-            core._bcg_prepped = False
+            state = core._bcg_state
+            assert state is not None
             return _PreparedStep(
                 metadata,
-                core._bcg_step,
-                core._bcg_plan,
-                core._bcg_gdp_step,
+                state.step,
+                state.plan,
+                state.gdp_step,
                 core._read_streams,
                 core.tp_reduce,
                 core.attn_dp and any(metadata.all_rank_num_tokens),
@@ -1041,8 +1029,6 @@ class _DecoderTarget:
                         core.moe(p, embedding, embedding, prepared.dp_sizes, core.tp_reduce)
             return embedding
         in_bcg = not self.decode and is_in_breakable_cuda_graph()
-        if in_bcg:
-            assert not lora_params, "BreakableCUDAGraph does not support LoRA adapters."
         n_rows = embedding.shape[0]
         step, plan = prepared.step, prepared.plan
         read_streams, tp_reduce = prepared.read_streams, prepared.tp_reduce
@@ -1277,26 +1263,17 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
         live = int(md.num_tokens)
         if live and not core._kv_layer:
             core._bind_cache_layout(md)
-        core._bcg_md = md
-        core._bcg_live = live
         if live == 0:
-            core._bcg_step = None
-            core._bcg_plan = None
-            core._bcg_gdp_step = None
-        else:
-            is_dec = md.num_contexts == 0
-            core._bcg_step = attention_step_args(md, n_rows=live, decode=is_dec)
-            core._bcg_plan = core.index.plan(md, live) if core.index is not None else None
-            core._bcg_gdp_step = prepare_gdp_step(md, live) if core.has_gdp else None
-        core._bcg_prepped = True
-
-    def prepare_breakable_cuda_graph_replay(self, kwargs: Mapping[str, Any]) -> None:
-        core = self.model
-        if getattr(core, "_bcg_prepped", False):
-            core._bcg_prepped = False
+            core._bcg_state = _BcgStepState(md=md, live=0, step=None, plan=None, gdp_step=None)
             return
-        self._prepare_bcg_step(kwargs["attn_metadata"])
-        core._bcg_prepped = False
+        is_dec = md.num_contexts == 0
+        core._bcg_state = _BcgStepState(
+            md=md,
+            live=live,
+            step=attention_step_args(md, n_rows=live, decode=is_dec),
+            plan=core.index.plan(md, live) if core.index is not None else None,
+            gdp_step=prepare_gdp_step(md, live) if core.has_gdp else None,
+        )
 
     def forward(
         self,
@@ -1311,9 +1288,9 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
         **kwargs: Any,
     ) -> Any:
         in_bcg = is_in_breakable_cuda_graph()
-        if in_bcg:
-            self._prepare_bcg_step(attn_metadata)
         try:
+            if in_bcg:
+                self._prepare_bcg_step(attn_metadata)
             with self.model.eplb.forward_scope():
                 if self.spec_worker is None:
                     return super().forward(
@@ -1359,11 +1336,7 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
                 )
         finally:
             if in_bcg:
-                self.model._bcg_prepped = False
-                self.model._bcg_md = None
-                self.model._bcg_step = None
-                self.model._bcg_plan = None
-                self.model._bcg_gdp_step = None
+                self.model._bcg_state = None
 
     def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
         self.weight_loader(self, weights)

@@ -267,10 +267,13 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             raise NoTarget(
                 "FORCE_DETERMINISTIC=1 does not support replicated expert placement slots."
             )
-    if (
-        llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE
-        and os.getenv("TLLM_SHORTCUT_BREAKABLE_PREFILL", "1") == "1"
-    ):
+    media = bool(getattr(cfg, "media_config", None))
+    if llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE:
+        if media and not llm_args.disable_mm_encoder:
+            raise NoTarget(
+                "Breakable prefill CUDA graphs do not support enabled multimodal encoders; "
+                "set disable_mm_encoder=True or prefill_cuda_graph_backend='disabled'."
+            )
         if online_eplb:
             raise NoTarget(
                 "Breakable prefill CUDA graphs do not support online expert placement; "
@@ -348,7 +351,6 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         mapping.moe_tp_size,
         mapping.moe_ep_size,
     )
-    media = bool(getattr(cfg, "media_config", None))
     if media and not llm_args.disable_mm_encoder:
         try:
             check_vision_config(cfg.get_media_config())
