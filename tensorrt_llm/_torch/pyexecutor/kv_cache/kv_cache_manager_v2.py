@@ -20,6 +20,7 @@ import os
 import sys
 import weakref
 from collections import OrderedDict, defaultdict, deque
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
 from functools import cached_property
@@ -177,6 +178,7 @@ from ..resource_manager import (
     scan_kv_buffer_for_invalid_values,
 )
 from ..scheduler import ScheduledRequests
+from .dkv import Dkv, PeerRegion, make_dkv, map_peer_regions
 from .page_table import ByHead, PageTableSpec, Replicated, explicit_layer_specs, kv_dtype_name
 from .regions import RegionLayout, RegionProvider, lay_out_regions
 from .sparse_offload_memory import (
@@ -1102,6 +1104,12 @@ def _disk_tier_init_error(cache_tiers: Sequence[object], error: Exception) -> Ru
     )
 
 
+def _swa_window_blocks(window_size: int, headroom: int, tokens_per_block: int) -> int:
+    # The live interval contains window_size + headroom - 1 tokens.
+    # Include the extra block that an unaligned interval can touch.
+    return ceil_div(window_size + headroom - 2, tokens_per_block) + 1
+
+
 def _estimate_swa_cache_size(
     layer_sizes: Sequence[int],
     attention_windows: Sequence[Optional[int]],
@@ -1121,11 +1129,8 @@ def _estimate_swa_cache_size(
         if window_size is not None and window_size > 0:
             layer = layer_specs[layer_idx] if layer_specs is not None else None
             sink_blocks = math.ceil((layer.num_sink_tokens or 0) / tokens_per_block) if layer else 0
-            # Match AttnLifeCycle.get_stale_range(): the live interval contains
-            # window_size + generation_capacity_headroom - 1 tokens. Across all
-            # page offsets, that interval touches at most the count below.
-            window_blocks = (
-                math.ceil((window_size + generation_capacity_headroom - 2) / tokens_per_block) + 1
+            window_blocks = _swa_window_blocks(
+                window_size, generation_capacity_headroom, tokens_per_block
             )
             window_tokens = (sink_blocks + window_blocks) * tokens_per_block
             if not context:
@@ -2144,7 +2149,7 @@ def _swa_branch_snapshot_point(
     num_lookup_tokens: int,
     reused: int,
     prompt_len: int,
-    tokens_per_block: int,
+    alignment: int,
 ) -> Optional[int]:
     """Return the fork to commit, or None when committing there gains nothing.
 
@@ -2157,7 +2162,7 @@ def _swa_branch_snapshot_point(
     # Align down: tokens past a block boundary come from a partial-match child
     # rather than a confirmed shared prefix, and an unaligned commit takes the
     # partial-block snapshot path.
-    point = divergence // tokens_per_block * tokens_per_block
+    point = divergence // alignment * alignment
     # Nothing to share, or reuse already reached the fork and its window is in
     # the tree, or the point is the prompt end, which is committed anyway.
     if point == 0 or point <= reused or point >= prompt_len:
@@ -2591,6 +2596,10 @@ class KVCacheManagerV2(BaseResourceManager):
     # Staging rows per batch for recurrent-state snapshots taken inside the
     # forward (the GDN cache manager's in-forward snapshots); 0 = none.
     inforward_snapshot_rows: int = 0
+    # The group sharing this manager's target attention blocks.
+    dkv: Optional[Dkv] = None
+    # Native layer IDs whose local heads store all tokens in each logical block.
+    independent_draft_layer_ids: frozenset[int] = frozenset()
     # Block width of a drafter whose layers share this manager, else 0.
     _shared_draft_block_width: int = 0
     # Deferred KvCache closes of finished generation-only requests (enable_deferred_close);
@@ -2840,6 +2849,7 @@ class KVCacheManagerV2(BaseResourceManager):
         draft_pool_fixes: bool = False,
         gen_completion_reservation: bool = False,
         guaranteed_no_evict: bool = False,
+        enable_dkv: bool = False,
         **kwargs,
     ) -> None:
         # A donation started before this manager (remote_donor.start_donation) is owned from here and closed by
@@ -2850,6 +2860,17 @@ class KVCacheManagerV2(BaseResourceManager):
             if remote_config is not None and remote_config.donor is not None:
                 self._planned_donation = remote_config
         self.mapping = mapping
+        if enable_dkv:
+            if kv_cache_config.enable_kv_pool_rebalance:
+                raise ValueError("DKV requires fixed GPU pools. Disable KV pool rebalance.")
+            if kv_connector_manager is not None:
+                raise ValueError("DKV does not support KV cache connectors")
+            if kv_cache_config.disk_cache_size:
+                raise ValueError("DKV does not support disk cache levels")
+            if not is_disagg and remote_config is not None and remote_config.level is not None:
+                raise ValueError("DKV requires disaggregated context for a remote cache level")
+            if sparse_kv_offload_config is not None:
+                raise ValueError("DKV requires GPU-backed attention pools")
         # Standalone-drafter opt-ins of this manager (see DRAFT_KV_OPT_IN_KWARGS).
         self._draft_kv_reserve_guard = draft_kv_reserve_guard
         self._draft_pool_fixes = draft_pool_fixes
@@ -2886,6 +2907,7 @@ class KVCacheManagerV2(BaseResourceManager):
             max_seq_len,
             dtype,
             cold_page_codec_provider=window_provider,
+            enable_dkv=enable_dkv,
         )
         # A subclass that declares sparse buffers whose history lives in host
         # memory passes their sizing; the manager then accounts for that memory.
@@ -3040,13 +3062,19 @@ class KVCacheManagerV2(BaseResourceManager):
         self.num_kv_heads = num_kv_heads
         self.head_dim = head_dim
         self.tokens_per_block = tokens_per_block
-        # Helix super-block ledger: bookkeeping runs in GLOBAL tokens, one
-        # ledger block = cp_size physical pages (one per rank), while
-        # self.tokens_per_block stays the PHYSICAL kernel page size.
         self._has_cp_helix = mapping.has_cp_helix()
         self._helix_cp_rank = mapping.cp_rank if self._has_cp_helix else 0
         self._helix_cp_size = mapping.cp_size if self._has_cp_helix else 1
-        self._ledger_tokens_per_block = tokens_per_block * self._helix_cp_size
+        if enable_dkv:
+            if is_draft:
+                raise ValueError("DKV does not support a separate draft manager")
+            if not is_disagg and self.draft_layer_ids:
+                raise ValueError("DKV requires disaggregated context for draft-owned layers")
+            self.dkv = make_dkv(mapping, tokens_per_block)
+        # tokens_per_block stays the physical page size. Each Helix or DKV
+        # ledger block covers one physical page per rank.
+        kv_shard_size = self.dkv.size if self.dkv is not None else self._helix_cp_size
+        self._ledger_tokens_per_block = tokens_per_block * kv_shard_size
         if self._has_cp_helix:
             if kv_cache_config.enable_block_reuse and is_disagg:
                 raise ValueError(
@@ -3056,10 +3084,12 @@ class KVCacheManagerV2(BaseResourceManager):
                     "agree on prefix hashes. "
                     "Set kv_cache_config.enable_block_reuse=False."
                 )
-            # K-only draft latents shard by page over CP like the target's.
-            if is_draft or any(
-                layer.owner is KVCacheLayerOwner.DRAFT and layer.kv_factor != 1
-                for layer in draft_layer_specs or ()
+            if is_draft or (
+                not is_disagg
+                and any(
+                    layer.owner is KVCacheLayerOwner.DRAFT and layer.kv_factor != 1
+                    for layer in draft_layer_specs or ()
+                )
             ):
                 raise ValueError(
                     "KVCacheManagerV2 does not support a draft cache manager or "
@@ -3292,7 +3322,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 self.event_manager = StreamingKVCacheEventManager(
                     kv_events_config,
                     data_parallel_rank=event_rank,
-                    block_size=self.tokens_per_block,
+                    block_size=self._ledger_tokens_per_block,
                     max_window_size=event_window_size,
                     mm_token_id_offset=vocab_size,
                 )
@@ -3478,6 +3508,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     f"Reserved {reserved} from the device KV budget. "
                     f"New quota is {quota / (1 << 30)}GiB"
                 )
+        gpu_byte_limit = quota
         if kv_cache_config.max_tokens is not None:
             quota_from_max_tokens = self._gpu_quota_for_max_tokens(
                 kv_cache_config.max_tokens, max_util_for_resume
@@ -3521,6 +3552,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # Sync resumable token capacity across ranks so the scheduler produces
         # identical batches. Normalize to tokens because cache costs vary
         # across PP ranks, including fixed per-rank costs.
+        local_quota = quota
         quota = self._sync_gpu_quota_across_ranks(quota, max_util_for_resume)
 
         logger.info(f"KV cache manager v2 device quota set to {quota / (1 << 30)}GiB")
@@ -3710,6 +3742,9 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         config = self._add_mixed_precision_layers(config)
         config = self._lay_out_regions(config)
+        # A model can append draft layers after virtual target layers during region registration.
+        independent_draft = self._independent_draft_layers()
+        self.independent_draft_layer_ids = frozenset(independent_draft)
         arena_bytes = sparse_arena_bytes(config, self.max_batch_size)
         if arena_bytes > reserved_arena_bytes:
             raise RuntimeError(
@@ -3759,14 +3794,13 @@ class KVCacheManagerV2(BaseResourceManager):
             if isinstance(self.event_manager, StreamingKVCacheEventManager)
             else self.event_manager
         )
-        # Aggregated helix CP ranks need a common verdict even without a host
-        # tier: a rank that fails to allocate would otherwise leave its peers
-        # waiting in the first collective. So do ranks with a remote tier,
-        # whose donation and claims can fail on one rank.
+        # All pipeline stages must enter the same collective. Only some stages
+        # may have independent draft layers to validate.
         sync_init_status = (
             has_host_cache_tier
             or kv_cache_config.remote_cache_config is not None
-            or (self._has_cp_helix and not is_disagg)
+            or self.dkv is not None
+            or self._has_cp_helix
         )
         if not sync_init_status:
             try:
@@ -3785,12 +3819,28 @@ class KVCacheManagerV2(BaseResourceManager):
                 local_init_status = _KVCacheManagerInitStatus.ABORT
             else:
                 try:
+                    if independent_draft:
+                        self._validate_draft_storage(config, independent_draft)
+                        if kv_cache_config.max_tokens is not None:
+                            # Only the final layout includes layers appended after virtual targets.
+                            gpu = config.cache_tiers[0]
+                            tokens = kv_cache_config.max_tokens
+                            if quota < local_quota:
+                                # Respect the smaller token limit from another pipeline stage.
+                                synced_tokens = self._max_tokens_for_gpu_quota(
+                                    quota, max_util_for_resume
+                                )
+                                tokens = int(min(tokens, synced_tokens))
+                            required = self._attention_quota_for_tokens(config, tokens)
+                            gpu.quota = min(gpu_byte_limit, max(gpu.quota, required))
                     candidate = self._allocate_cache_pools(
                         config,
                         event_manager=event_sink,
                         cold_page_codec=create_cold_page_codec(config),
                         max_gpu_total_bytes=kv_cache_config.max_gpu_total_bytes,
                     )
+                    if self.dkv is not None or independent_draft:
+                        self._configure_sharded_groups(config, candidate, independent_draft)
                 except Exception as error:
                     if isinstance(error, KVCacheDiskOOMError):
                         init_error = _disk_tier_init_error(config.cache_tiers, error)
@@ -4345,7 +4395,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if kv_cache is None:
             return
         committed = int(getattr(kv_cache, "num_committed_tokens", 0) or 0)
-        protected = (committed + self.tokens_per_block - 1) // self.tokens_per_block
+        protected = ceil_div(committed, self._ledger_tokens_per_block)
         num_blocks = int(kv_cache.num_blocks)
         state = self._fresh_pages_filled.setdefault(request_id, {})
         filled = 0
@@ -4462,6 +4512,102 @@ class KVCacheManagerV2(BaseResourceManager):
         if layer is not None:
             return layer.kv_factor
         return self.kv_factor
+
+    def _independent_draft_layers(self) -> set[int]:
+        """Return native draft IDs that require a separate window and full logical blocks."""
+        if self.dkv is None and not self._has_cp_helix:
+            return set()
+        draft = {self.layer_offsets[layer] for layer in self.draft_layer_ids}
+        if self.dkv is not None:
+            return draft
+        # Helix shards implicit model layers and K-only draft latents with the target.
+        return {
+            local_id
+            for local_id in draft
+            if (spec := self._explicit_layer_spec(local_id)) is not None and spec.kv_factor == 2
+        }
+
+    def _validate_draft_storage(self, config: KVCacheManagerConfigPy, draft: set[int]) -> None:
+        """Check that each local draft head can store every token in a logical block."""
+        attention = {
+            int(layer.layer_id): layer
+            for layer in config.layers
+            if isinstance(layer, AttentionLayerConfig)
+        }
+        for local_id in draft:
+            spec = self._explicit_layer_spec(local_id)
+            layer = attention.get(local_id)
+            if (
+                not self.is_disagg
+                or spec is None
+                or spec.kv_factor != 2
+                or layer is None
+                or layer.sliding_window_size is None
+            ):
+                raise ValueError(
+                    "DKV and Helix require disaggregated serving and an explicit history "
+                    "window for independent draft-owned K/V layers"
+                )
+            sizes = {buf.role: buf.size for buf in layer.buffers}
+            expected = {
+                role: spec.bytes_per_token(role) * self._ledger_tokens_per_block
+                for role in spec.buffer_roles
+            }
+            if sizes != expected:
+                raise ValueError(
+                    f"Draft layer {local_id} must store a full logical block for each local head"
+                )
+
+    def _attention_quota_for_tokens(self, config: KVCacheManagerConfigPy, max_tokens: int) -> int:
+        """Price each attention slot at its registered width before the native pool split."""
+        width = config.tokens_per_block
+        blocks = ceil_div(max_tokens, width)
+        context_blocks = ceil_div(min(max_tokens, self.max_num_tokens), width)
+        total = 0
+        for layer in config.layers:
+            if not isinstance(layer, AttentionLayerConfig):
+                continue
+            slots = blocks
+            if layer.sliding_window_size is not None:
+                # Retain one context chunk and the live windows of resident requests.
+                window = _swa_window_blocks(
+                    layer.sliding_window_size, self._generation_kv_capacity_headroom, width
+                ) + ceil_div(layer.num_sink_tokens or 0, width)
+                slots = min(
+                    blocks, context_blocks + self._get_generation_request_capacity() * window
+                )
+            total += slots * sum(buffer.size for buffer in layer.buffers)
+        return math.ceil(total / config.max_util_for_resume) + self._fixed_region_quota()
+
+    def _configure_sharded_groups(
+        self, config: KVCacheManagerConfigPy, impl: KVCacheManagerPy, draft: set[int]
+    ) -> None:
+        """Keep independent draft storage out of every target group and physical pool."""
+        targets = {
+            int(layer.layer_id)
+            for layer in config.layers
+            if isinstance(layer, AttentionLayerConfig)
+        } - draft
+        target_groups = []
+        draft_groups = set()
+        # A layer can split its buffers across several native groups.
+        for group, buffers in enumerate(impl.buffer_grouping):
+            layers = {int(buffer.layer_id) for buffer in buffers}
+            if not draft.isdisjoint(layers):
+                if not layers <= draft:
+                    raise ValueError("Target and draft layers cannot share a layer group")
+                draft_groups.add(group)
+            elif not targets.isdisjoint(layers):
+                target_groups.append(group)
+        if draft:
+            for pool in impl.pool_group_descs:
+                groups = {int(v.layer_group_id) for v in pool.slot_desc.variants}
+                if not draft_groups.isdisjoint(groups) and not groups <= draft_groups:
+                    raise ValueError("Target and draft layers cannot share a cache pool")
+        if self.dkv is not None:
+            if not target_groups:
+                raise ValueError("DKV requires at least one target attention group")
+            self.dkv.life_cycles = tuple(target_groups)
 
     @cached_property
     def _layer_ids_by_group(self) -> list[list[int]]:
@@ -4849,15 +4995,27 @@ class KVCacheManagerV2(BaseResourceManager):
         ratio_sized_quota = max(quota - self._fixed_region_quota(), 0)
         return self._get_max_tokens_from_quota(int(ratio_sized_quota * max_util_for_resume))
 
+    @property
+    def capacity_tokens_per_block(self) -> int:
+        """Report global DKV capacity and preserve the per-rank page size for Helix."""
+        return self._ledger_tokens_per_block if self.dkv is not None else self.tokens_per_block
+
+    def map_dkv_pools(self, *, verify: bool = False) -> AbstractContextManager[list[PeerRegion]]:
+        """Map peer attention pools after the manager finishes sizing the cache.
+
+        Args:
+            verify: Test each mapping before the cache stores any requests.
+        """
+        if self.dkv is None or self.is_estimating_kv_cache:
+            raise ValueError("Peer mapping requires a DKV manager with final pool sizes")
+        return map_peer_regions(self.dkv, self.impl, verify=verify)
+
     def _get_max_tokens_from_quota(self, quota: int) -> float:
-        """Rank-local byte quota -> token capacity (GLOBAL tokens under helix)."""
+        """Convert the rank-local byte quota to global token capacity."""
         tokens = self._get_max_tokens_from_quota_impl(quota)
-        if self._has_cp_helix and not math.isinf(tokens):
-            # Floor to whole physical pages before scaling: a ledger block
-            # allocates one full page on every CP rank, so a partial
-            # trailing page in the rank-local budget is never usable.
-            tokens = int(tokens) // self.tokens_per_block * self.tokens_per_block
-            tokens *= self._helix_cp_size
+        if self._ledger_tokens_per_block != self.tokens_per_block and not math.isinf(tokens):
+            # Only whole physical pages can contribute to the shared ledger.
+            tokens = int(tokens) // self.tokens_per_block * self._ledger_tokens_per_block
         return tokens
 
     def _get_max_tokens_from_quota_impl(self, quota: int) -> float:
@@ -4889,12 +5047,10 @@ class KVCacheManagerV2(BaseResourceManager):
         return self.max_num_tokens + (quota - context_limit_quota) / generation_size_per_token
 
     def _get_quota_from_max_tokens(self, max_tokens: int) -> int:
-        """Token capacity (GLOBAL tokens under helix) -> rank-local byte quota."""
-        if self._has_cp_helix:
-            # Round up to whole ledger blocks first: allocation is page-
-            # granular on every rank, so a request of N global tokens costs
-            # ceil(N / ledger_tpb) full physical pages per rank.
-            blocks = -(-int(max_tokens) // self._ledger_tokens_per_block)
+        """Convert global token capacity to the rank-local byte quota."""
+        if self._ledger_tokens_per_block != self.tokens_per_block:
+            # Every ledger block costs one physical page on each rank.
+            blocks = ceil_div(int(max_tokens), self._ledger_tokens_per_block)
             max_tokens = blocks * self.tokens_per_block
         return self._get_quota_from_max_tokens_impl(max_tokens)
 
@@ -6515,6 +6671,7 @@ class KVCacheManagerV2(BaseResourceManager):
         max_seq_len: int,
         dtype: DataType,
         cold_page_codec_provider: Optional[object] = None,
+        enable_dkv: bool = False,
     ) -> None:
         """Record the mixed-precision layout from kv_cache_config.dtype or the cold-page window."""
         # Local layer id -> layer id of its mixed-precision high layer.
@@ -6539,6 +6696,8 @@ class KVCacheManagerV2(BaseResourceManager):
             if mixed is not None
             else "kv_cache_compression_config.mixed_precision_first_n/last_n"
         )
+        if enable_dkv:
+            raise ValueError(f"DKV does not support mixed-precision KV from {requested}")
         if type(self) is not KVCacheManagerV2 and not self._supports_mixed_precision_kv:
             raise NotImplementedError(f"{requested} is not supported by {type(self).__name__}")
         if torch.cuda.get_device_capability()[0] not in (10, 12):
@@ -6960,6 +7119,10 @@ class KVCacheManagerV2(BaseResourceManager):
         with some fields replaced (``dataclasses.replace``); a role that moves and that its spec
         does not lay out makes ``get_page_table`` fail rather than guess. Under mixed-precision
         KV it names the layers (``_mixed_precision_layer_ids``)."""
+        if self.dkv is not None:
+            raise ValueError("KV sharing cannot describe DKV page ownership")
+        if self.independent_draft_layer_ids:
+            raise ValueError("KV sharing cannot describe independent draft K/V pages")
         latent = self.kv_factor == 1 and all(
             int(layer.kv_factor) == 1 for layer in explicit_layer_specs(self).values()
         )
@@ -7288,11 +7451,15 @@ class KVCacheManagerV2(BaseResourceManager):
             dtype = torch.int8
 
         layer_head_dim = self.head_dim_per_layer[layer_offset]
+        # A draft head can retain every token while the target stores one page per rank.
+        plane_tokens = self.tokens_per_block
+        if layer_offset in self.independent_draft_layer_ids:
+            plane_tokens = self._ledger_tokens_per_block
         if kv_layout == "NHD":
             shape = [
                 self.impl.get_page_index_upper_bound(layer_offset, Role.KEY) // layer_kv_factor,
                 layer_kv_factor,
-                self.tokens_per_block,
+                plane_tokens,
                 self.num_kv_heads_per_layer[layer_offset],
                 layer_head_dim // element_per_container,
             ]
@@ -7301,7 +7468,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 self.impl.get_page_index_upper_bound(layer_offset, Role.KEY) // layer_kv_factor,
                 layer_kv_factor,
                 self.num_kv_heads_per_layer[layer_offset],
-                self.tokens_per_block,
+                plane_tokens,
                 layer_head_dim // element_per_container,
             ]
 
@@ -8125,7 +8292,7 @@ class KVCacheManagerV2(BaseResourceManager):
         divergence = kv_cache._get_num_reusable_tokens_before_pruning()
         reused = kv_cache.num_committed_tokens
         point = _swa_branch_snapshot_point(
-            divergence, num_lookup_tokens, reused, req.prompt_len, self.tokens_per_block
+            divergence, num_lookup_tokens, reused, req.prompt_len, self._ledger_tokens_per_block
         )
         # A fresh lookup replaces the point of an earlier lookup of this request.
         # Points requested by waiting requests (request_prefix_snapshot) may
@@ -8192,7 +8359,8 @@ class KVCacheManagerV2(BaseResourceManager):
         chunk, or one grown under SWA scratch reuse whose forward was skipped)
         cannot end at the point any more.
         """
-        point = point // self.tokens_per_block * self.tokens_per_block
+        unit = self._ledger_tokens_per_block
+        point = point // unit * unit
         allocated_end = owner.context_current_position
         kv_cache = self.kv_cache_map.get(owner.py_request_id)
         if kv_cache is not None:
@@ -9343,6 +9511,8 @@ class KVCacheManagerV2(BaseResourceManager):
         larger than the pool is rejected when it arrives either way; see
         ``get_request_kv_block_budget``.
         """
+        if self.dkv is not None:
+            raise ValueError("DKV only supports the context side of disaggregated serving")
         if self.completion_admission_blocked(req):
             if self._reserves_completion and req.py_request_id in self.kv_cache_map:
                 # Its prefix match would pin pages the waiter needs.
@@ -13132,6 +13302,17 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         # Context request KV cache updates are handled by
         # update_context_resources, called separately from the executor loop.
+        # Batched path (native core): collect every per-request resize and issue
+        # them through one nanobind call = one GIL hand-off + one API lock per
+        # step instead of one per generation request.
+        impl = getattr(self, "impl", None)
+        resize_many = (
+            getattr(impl, "resize_many", None) if isinstance(impl, KVCacheManagerPy) else None
+        )
+        batch_reqs: list[LlmRequest] = []
+        batch_caches: list = []
+        batch_caps: list = []
+        batch_hists: list = []
         for req in scheduled_batch.generation_requests:
             if req.py_request_id not in self.kv_cache_map:
                 continue
@@ -13190,18 +13371,58 @@ class KVCacheManagerV2(BaseResourceManager):
             else:
                 new_capacity = kv_cache.capacity - rewind_len
             history_length = self._generation_history_length(req)
-            success = kv_cache.resize(new_capacity, history_length)
-            if not success:
+            batch_reqs.append(req)
+            batch_caches.append(kv_cache)
+            batch_caps.append(new_capacity)
+            batch_hists.append(history_length)
+        if batch_caches:
+            prev_caps = (
+                [kv_cache.capacity for kv_cache in batch_caches]
+                if self._sharing is not None
+                else None
+            )
+            try:
+                if resize_many is not None:
+                    try:
+                        results = resize_many(batch_caches, batch_caps, batch_hists)
+                    except TypeError:
+                        results = [
+                            kv_cache.resize(cap, hist)
+                            for kv_cache, cap, hist in zip(batch_caches, batch_caps, batch_hists)
+                        ]
+                else:
+                    results = [
+                        kv_cache.resize(cap, hist)
+                        for kv_cache, cap, hist in zip(batch_caches, batch_caps, batch_hists)
+                    ]
+            except Exception:
+                if prev_caps is not None:
+                    for req, kv_cache, prev_cap in zip(batch_reqs, batch_caches, prev_caps):
+                        if kv_cache.capacity < prev_cap:
+                            self._after_shrink(req.py_request_id, kv_cache)
+                raise
+            first_failure: Optional[tuple[LlmRequest, Optional[int], Optional[int]]] = None
+            for ok, req, kv_cache, cap, hist in zip(
+                results, batch_reqs, batch_caches, batch_caps, batch_hists
+            ):
+                if not ok:
+                    if first_failure is None:
+                        first_failure = (req, cap, hist)
+                    continue
+                # Inline check: without a lender this per-request hot path makes no extra call.
+                if cap is not None and self._sharing is not None:
+                    self._after_shrink(req.py_request_id, kv_cache)
+                self._allocated_draft_lens.pop(req.py_request_id, None)
+            for ok, req in zip(results, batch_reqs):
+                if ok:
+                    self.try_commit_generation_blocks(req)
+            if first_failure is not None:
+                req, cap, hist = first_failure
                 raise ValueError(
                     f"Failed to resize KV cache for request {req.py_request_id} "
-                    f"to capacity {new_capacity} and history length "
-                    f"{history_length} tokens at generation update"
+                    f"to capacity {cap} and history length "
+                    f"{hist} tokens at generation update"
                 )
-            # Inline check: without a lender this per-request hot path makes no extra call.
-            if new_capacity is not None and self._sharing is not None:
-                self._after_shrink(req.py_request_id, kv_cache)
-            self._allocated_draft_lens.pop(req.py_request_id, None)
-            self.try_commit_generation_blocks(req)
 
     def keep_growth_blocks(self) -> None:
         """Keep a decoding request's growth block across a draft shrink (``_kept_generation_capacity``),
@@ -13226,6 +13447,34 @@ class KVCacheManagerV2(BaseResourceManager):
         if new_capacity > capacity - rewind:
             self._kept_growth_slack[request_id] = new_capacity - (capacity - rewind)
         return new_capacity
+
+    def can_fuse_block_offsets_copy(self, dst_tensor: Optional[torch.Tensor]) -> bool:
+        """Allow a beam-one decode writer to replace a plain copy on the current stream.
+
+        Keep writes that track destination contents in the manager. Recheck the
+        layout and stream on each call because either can change between steps.
+        """
+        if (
+            type(self).copy_batch_block_offsets is not KVCacheManagerV2.copy_batch_block_offsets
+            or self.skip_unchanged_draft_block_offsets
+            or self._use_per_layer_page_tables
+            or self._page_table_materializer.uses_device_expansion
+            or self.kv_cache_type == CacheTypeCpp.CROSS
+        ):
+            return False
+        host = self.host_kv_cache_block_offsets
+        return (
+            dst_tensor is not None
+            and dst_tensor.dtype == host.dtype == torch.int32
+            and dst_tensor.dim() == host.dim() == 4
+            and dst_tensor.is_contiguous()
+            and host.is_contiguous()
+            and dst_tensor.shape[0] == host.shape[0]
+            and dst_tensor.shape[2] == host.shape[2] == 2
+            and dst_tensor.shape[3] == host.shape[3]
+            and host.shape[3] % 4 == 0
+            and self._stream.cuda_stream == torch.cuda.current_stream().cuda_stream
+        )
 
     def copy_batch_block_offsets(
         self,
@@ -13667,11 +13916,11 @@ class KVCacheManagerV2(BaseResourceManager):
           ``_context_reuse_tokens``, which owns the last-token exclusion and the
           draft lookahead that ``reuse_match_backoff`` adds as match evidence.
 
-        Returns None when block reuse is off, when the request has no tokens, or
-        when the first contributed block is not full -- there is no committed
-        block to key on yet.
+        Return None when reuse is off, the lookup has no tokens, or the
+        request would contribute no full block. DKV also returns None.
+        A rank-local key cannot decide which requests the group should defer.
         """
-        if not self.enable_block_reuse:
+        if not self.enable_block_reuse or self.dkv is not None:
             return None
         tokens = self._context_reuse_tokens(req)
         # Length test rather than truthiness: on the C++ backend this is the
@@ -13725,6 +13974,8 @@ class KVCacheManagerV2(BaseResourceManager):
         Raises:
             ValueError: Unsupported locality domains, an attached lender, or no backup tier.
         """
+        if self.dkv is not None:
+            raise ValueError("KV_CACHE sleep cannot preserve DKV peer mappings")
         if self.num_locality_domains > 1:
             raise ValueError(
                 "KV_CACHE sleep with multiple locality domains is not supported. "

@@ -1897,11 +1897,23 @@ class KVCacheManager:
     def __del__(self) -> None: ...
     def shutdown(self) -> None: ...
     def clear_reusable_blocks(self) -> None:
-        """Clear prefixes after draining users; private noncommitting padding may remain.
+        """Invalidate every reusable block; open KV caches keep their active pages and stop committing.
 
-        Raises RuntimeError if any other cache is open. Does not free pool backing.
+        Does not free pool backing.
         """
         ...
+    def resize_many(
+        self,
+        caches: Sequence[_KVCache],
+        capacities: Sequence[int | None],
+        history_lengths: Sequence[int | None],
+    ) -> list[bool]: ...
+    def get_ssm_block_base_indices(
+        self,
+        caches: Sequence[_KVCache],
+        layer_group_id: int,
+        out: Any,
+    ) -> None: ...
     def release_gpu_memory(self, discard: bool = False) -> None:
         """Release native backing after owner-thread and GPU work is quiescent.
 

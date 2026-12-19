@@ -109,6 +109,13 @@
           "title": "Enable Balance",
           "type": "boolean"
         },
+        "enable_cuda_graph_bucket_routing": {
+          "default": false,
+          "description": "Place a new request without an attention_dp_rank first on the attention-DP ranks whose next captured decode CUDA graph batch size is smallest, then by token load. Requires cuda_graph_config.enable_padding. Has no effect on requests placed by enable_kv_balanced_admission, on rounds with context-only or multi-return (child) requests, with kv_cache_routing_conversation_affinity, or when enable_kv_cache_aware_routing uses the KV cache-aware router (KV cache block reuse on, no helix context parallelism).",
+          "status": "prototype",
+          "title": "Enable Cuda Graph Bucket Routing",
+          "type": "boolean"
+        },
         "enable_kv_balanced_admission": {
           "default": false,
           "description": "Admit generation-only requests by per-rank KV load. When True and the first 32 queued requests are all generation-only requests without an attention_dp_rank, the attention DP router chooses which of them to admit and which rank takes each, keeping the largest per-rank request count and KV token count low, instead of admitting them in queue order. Request priorities are respected, and a request passed over in 64 admitting rounds is admitted next. Useful on disaggregated generation workers. Has no effect with kv_cache_routing_conversation_affinity, or with enable_kv_cache_aware_routing when KV cache block reuse is enabled.",
@@ -3952,7 +3959,22 @@
               "gemma4",
               "kimi_k2",
               "kimi_k25",
-              "k-exaone"
+              "k-exaone",
+              "beam_harmony_text",
+              "deepseek_v4",
+              "deepseek_v41",
+              "glm",
+              "glm45",
+              "glm47",
+              "glm_moe_dsa",
+              "inkling",
+              "kimi_k3",
+              "kimi_k31",
+              "minimax_m3",
+              "mistral_large_4",
+              "musespark",
+              "nemotron-v3",
+              "qwen4"
             ]
           },
           "title": "Reasoning Parser"
@@ -4017,6 +4039,33 @@
           "allOf": [
             {
               "if": {
+                "anyOf": [
+                  {
+                    "required": [
+                      "active_kv_ttl_s"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "active_kv_inflight_weight"
+                    ]
+                  }
+                ]
+              },
+              "then": {
+                "properties": {
+                  "type": {
+                    "pattern": "^[cC][oO][nN][vV][eE][rR][sS][aA][tT][iI][oO][nN]$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type"
+                ]
+              }
+            },
+            {
+              "if": {
                 "properties": {
                   "max_queue_wait_s": {
                     "type": "number"
@@ -4072,6 +4121,19 @@
             }
           ],
           "properties": {
+            "active_kv_inflight_weight": {
+              "default": 0.5,
+              "description": "Weight of normalized in-flight requests in the active KV score.",
+              "minimum": 0,
+              "type": "number"
+            },
+            "active_kv_ttl_s": {
+              "default": 0,
+              "description": "Conversation KV residency lifetime in seconds. Zero disables tracking.",
+              "minimum": 0,
+              "type": "number"
+            },
+            "args": false,
             "max_queue_wait_s": {
               "description": "Pooled generation dispatch: seconds after which a waiting request goes first (needs max_requests_per_server).",
               "exclusiveMinimum": 0,
@@ -13702,7 +13764,22 @@
           "gemma4",
           "kimi_k2",
           "kimi_k25",
-          "k-exaone"
+          "k-exaone",
+          "beam_harmony_text",
+          "deepseek_v4",
+          "deepseek_v41",
+          "glm",
+          "glm45",
+          "glm47",
+          "glm_moe_dsa",
+          "inkling",
+          "kimi_k3",
+          "kimi_k31",
+          "minimax_m3",
+          "mistral_large_4",
+          "musespark",
+          "nemotron-v3",
+          "qwen4"
         ]
       },
       "title": "Reasoning Parser"
