@@ -6530,14 +6530,27 @@ class TestPrefixAwareSkip:
         mgr4.probe_first_new_block_key.assert_not_called()
 
 
-@pytest.mark.parametrize("chunked", [False, True])
-def test_connector_credit_admits_another_request(chunked: bool) -> None:
+@pytest.mark.parametrize(
+    "max_num_tokens,ctx_chunk_config,expected_baseline_ids,expected_baseline_charges,expected_baseline_rejected",
+    [
+        pytest.param(128, None, [1], [96], 0, id="unchunked"),
+        pytest.param(64, (None, 32), [1], [64], 0, id="chunked"),
+        pytest.param(64, (None, 256), [], [], 2, id="chunked_small_budget"),
+    ],
+)
+def test_connector_credit_admits_another_request(
+    max_num_tokens: int,
+    ctx_chunk_config: tuple[object, int] | None,
+    expected_baseline_ids: list[int],
+    expected_baseline_charges: list[int],
+    expected_baseline_rejected: int,
+) -> None:
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
     from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import BudgetTracker
 
-    def run_with_offer(offered_tokens: int) -> tuple[object, list[int], Mock]:
+    def run_with_offer(offered_tokens: int) -> tuple[object, list[int], Mock, list]:
         mgr = make_kv_cache_manager(tokens_per_block=32, enable_block_reuse=True)
         mgr.is_draft = False
         connector = Mock(prefix_reservations_enabled=True, capacity_only=False)
@@ -6574,8 +6587,8 @@ def test_connector_credit_admits_another_request(chunked: bool) -> None:
             mgr.kv_cache_map[req.request_id].num_committed_tokens = 0
         scheduler = make_scheduler(
             mgr,
-            max_num_tokens=64 if chunked else 128,
-            ctx_chunk_config=(None, 32) if chunked else None,
+            max_num_tokens=max_num_tokens,
+            ctx_chunk_config=ctx_chunk_config,
         )
         original_commit = BudgetTracker.commit
         with patch.object(
@@ -6583,17 +6596,20 @@ def test_connector_credit_admits_another_request(chunked: bool) -> None:
         ) as commit:
             output = scheduler.schedule_request(requests, set())
         charges = [entry.args[2] for entry in commit.call_args_list]
+        rejected = scheduler.take_lost_kv_requests()
         connector.accept_prefix_load.assert_not_called()
-        return output, charges, mgr
+        return output, charges, mgr, rejected
 
-    baseline, baseline_charges, _ = run_with_offer(0)
-    credited, credited_charges, manager = run_with_offer(64)
+    baseline, baseline_charges, _, baseline_rejected = run_with_offer(0)
+    credited, credited_charges, manager, credited_rejected = run_with_offer(64)
 
-    assert ids(baseline.context_requests) == [1]
-    assert baseline_charges == [64 if chunked else 96]
+    assert ids(baseline.context_requests) == expected_baseline_ids
+    assert baseline_charges == expected_baseline_charges
+    assert len(baseline_rejected) == expected_baseline_rejected
     assert ids(credited.context_requests) == [1, 2]
     assert credited_charges == [32, 32]
     assert [call.args[1] for call in manager.resize_context.call_args_list] == [32, 32]
+    assert credited_rejected == []
 
 
 def test_pending_connector_load_is_not_a_recompute_or_eviction_victim() -> None:
@@ -7946,3 +7962,283 @@ class TestLongContextDemotionProbe:
                 _disagg_role(SimpleNamespace(env_overrides={"TRTLLM_DISAGG_ROLE": "gen0"}))
                 == "generation"
             )
+
+
+class TestSmallTokenBudgetChunking:
+    """Chunked scheduling when max_num_tokens is smaller than chunk_unit_size."""
+
+    @pytest.mark.parametrize("prompt_len", [16, 64])
+    def test_fitting_context_schedules_whole_below_chunk_unit_size(self, prompt_len: int):
+        mgr = make_kv_cache_manager(tokens_per_block=64)
+        sched = make_scheduler(mgr, max_num_tokens=64, ctx_chunk_config=(None, 256))
+        req = make_ctx_request(0, context_remaining_length=prompt_len)
+
+        out = sched.schedule_request([req], set())
+
+        assert ids(out.context_requests) == [0]
+        assert req.context_chunk_size == prompt_len
+        assert sched.take_lost_kv_requests() == []
+
+    def test_fitting_context_waits_when_remaining_budget_temporarily_small(self):
+        mgr = make_kv_cache_manager(tokens_per_block=64)
+        sched = make_scheduler(mgr, max_num_tokens=64, ctx_chunk_config=(None, 256))
+        first = make_ctx_request(0, context_remaining_length=40)
+        second = make_ctx_request(1, context_remaining_length=40)
+
+        out1 = sched.schedule_request([first, second], set())
+        assert ids(out1.context_requests) == [0]
+        assert first.context_chunk_size == 40
+        assert sched.take_lost_kv_requests() == []
+
+        out2 = sched.schedule_request([second], set())
+        assert ids(out2.context_requests) == [1]
+        assert second.context_chunk_size == 40
+        assert sched.take_lost_kv_requests() == []
+
+    @pytest.mark.parametrize("prefix_aware", [True, False])
+    def test_prefix_cached_context_respects_prefix_aware_scheduling(self, prefix_aware: bool):
+        mgr = make_kv_cache_manager(tokens_per_block=64)
+        mgr.probe_context_reuse.side_effect = lambda req: 64
+
+        def prepare(req, reuse_limit=None):
+            req.context_current_position = 64
+            req.context_remaining_length = 32
+            return True
+
+        mgr.prepare_context.side_effect = prepare
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=64,
+            ctx_chunk_config=(None, 256),
+            enable_prefix_aware_scheduling=prefix_aware,
+        )
+        req = make_ctx_request(0, context_remaining_length=96, prompt_len=96)
+
+        out = sched.schedule_request([req], set())
+        rejected = sched.take_lost_kv_requests()
+
+        if prefix_aware:
+            assert ids(out.context_requests) == [0]
+            assert req.context_chunk_size == 32
+            assert rejected == []
+        else:
+            assert out.context_requests == []
+            assert len(rejected) == 1
+            assert rejected[0][0] is req
+            assert "96 context tokens (prefix-aware scheduling disabled)" in rejected[0][1]
+            assert "uncached" not in rejected[0][1]
+            assert "max_num_tokens (64)" in rejected[0][1]
+
+    def test_unschedulable_context_rejects_alone_while_siblings_schedule(self):
+        mgr = make_kv_cache_manager(tokens_per_block=64)
+        sched = make_encoder_scheduler(mgr, max_num_tokens=64, ctx_chunk_config=(None, 256))
+        oversized = make_ctx_request(0, context_remaining_length=81)
+        fitting = make_ctx_request(1, context_remaining_length=32)
+        encoder = make_encoder_request(2, 16)
+
+        out = sched.schedule_request([oversized, fitting, encoder], set())
+        rejected = sched.take_lost_kv_requests()
+
+        assert ids(out.context_requests) == [1]
+        assert fitting.context_chunk_size == 32
+        assert ids(out.encoder_requests) == [2]
+        assert len(rejected) == 1
+        assert rejected[0][0] is oversized
+        assert "chunk_unit_size (256)" in rejected[0][1]
+        assert sched.take_lost_kv_requests() == []
+
+    def test_force_chunk_allows_fitting_snapshot_and_rejects_oversized_step(self):
+        mgr = make_kv_cache_manager(tokens_per_block=64)
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=16,
+            ctx_chunk_config=(ContextChunkingPolicy.FORCE_CHUNK, 64),
+        )
+        fitting = make_ctx_request(0, context_remaining_length=64, prompt_len=64)
+        fitting.expect_snapshot_points = [16]
+        oversized = make_ctx_request(1, context_remaining_length=64, prompt_len=64)
+        oversized.expect_snapshot_points = [48]
+
+        out = sched.schedule_request([oversized, fitting], set())
+        rejected = sched.take_lost_kv_requests()
+
+        assert ids(out.context_requests) == [0]
+        assert fitting.context_chunk_size == 16
+        assert len(rejected) == 1
+        assert rejected[0][0] is oversized
+        assert "max_num_tokens (16)" in rejected[0][1]
+
+    def test_force_chunk_discovers_snapshot_during_prepare_context(self):
+        mgr = make_kv_cache_manager(tokens_per_block=32, enable_block_reuse=True)
+
+        def prepare(req, reuse_limit=None):
+            del reuse_limit
+            req.expect_snapshot_points = [32]
+            return True
+
+        mgr.prepare_context.side_effect = prepare
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=32,
+            ctx_chunk_config=(ContextChunkingPolicy.FORCE_CHUNK, 64),
+        )
+        req = make_ctx_request(0, context_remaining_length=96, prompt_len=96)
+
+        out = sched.schedule_request([req], set())
+
+        assert ids(out.context_requests) == [0]
+        assert req.context_chunk_size == 32
+        assert sched.take_lost_kv_requests() == []
+
+    def test_force_chunk_cached_suffix_schedules_when_prefix_aware_disabled(self):
+        mgr = make_kv_cache_manager(tokens_per_block=64)
+
+        def prepare(req, reuse_limit=None):
+            del reuse_limit
+            req.context_current_position = 64
+            req.context_remaining_length = 16
+            return True
+
+        mgr.prepare_context.side_effect = prepare
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=16,
+            ctx_chunk_config=(ContextChunkingPolicy.FORCE_CHUNK, 64),
+            enable_prefix_aware_scheduling=False,
+        )
+        req = make_ctx_request(0, context_remaining_length=80, prompt_len=80)
+
+        out = sched.schedule_request([req], set())
+
+        assert ids(out.context_requests) == [0]
+        assert req.context_chunk_size == 16
+        assert sched.take_lost_kv_requests() == []
+
+    def test_joint_target_draft_reuse_rejects_when_draft_prefix_is_shorter(self):
+        mgr = make_kv_cache_manager(tokens_per_block=64, enable_joint_kv_cache_reuse=True)
+        draft_mgr = make_kv_cache_manager(tokens_per_block=64)
+        mgr.probe_context_reuse.side_effect = lambda req: 64
+        draft_mgr.probe_context_reuse.side_effect = lambda req: 16
+        draft_mgr.prepare_context_cache.side_effect = [16]
+        mgr.prepare_context_cache.side_effect = [16]
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=64,
+            ctx_chunk_config=(None, 256),
+            draft_kv_cache_manager=draft_mgr,
+        )
+        req = make_ctx_request(0, context_remaining_length=96, prompt_len=96)
+
+        def apply_prepopulated(reuse, tokens_per_block):
+            del tokens_per_block
+            req.context_current_position = reuse
+            req.context_remaining_length = req.prompt_len - reuse
+
+        req.set_prepopulated_prompt_len.side_effect = apply_prepopulated
+
+        out = sched.schedule_request([req], set())
+        rejected = sched.take_lost_kv_requests()
+
+        assert out.context_requests == []
+        assert len(rejected) == 1
+        assert rejected[0][0] is req
+        assert "requires 80 uncached tokens" in rejected[0][1]
+
+    def test_replay_exceeding_small_budget_rejects_without_raising(self):
+        mgr = make_kv_cache_manager(tokens_per_block=32)
+        replay_rows: dict[int, int] = {}
+        mgr.context_replay_tokens.side_effect = lambda req: replay_rows.get(req.py_request_id)
+
+        def prepare(req, reuse_limit=None):
+            del reuse_limit
+            replay_rows[req.py_request_id] = 32
+            req.context_current_position = 48
+            req.context_remaining_length = 48
+            return True
+
+        mgr.prepare_context.side_effect = prepare
+        sched = make_scheduler(mgr, max_num_tokens=64, ctx_chunk_config=(None, 256))
+        req = make_ctx_request(0, context_remaining_length=96, prompt_len=96)
+
+        out = sched.schedule_request([req], set())
+        rejected = sched.take_lost_kv_requests()
+
+        assert out.context_requests == []
+        assert len(rejected) == 1
+        assert rejected[0][0] is req
+        assert "32 replay tokens" in rejected[0][1]
+
+    @pytest.mark.parametrize("max_num_tokens", [64, 65])
+    def test_force_chunk_midchunk_snapshot_defers_on_leftover_budget(self, max_num_tokens: int):
+        mgr = make_kv_cache_manager(tokens_per_block=64)
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=max_num_tokens,
+            ctx_chunk_config=(ContextChunkingPolicy.FORCE_CHUNK, 128),
+        )
+        gens = [make_gen_request(idx) for idx in range(max_num_tokens - 63)]
+        req = make_ctx_request(10, context_remaining_length=80, prompt_len=80)
+        req.expect_snapshot_points = [64]
+        req.py_midchunk_snapshot_alignment = 64
+
+        out1 = sched.schedule_request([*gens, req], set())
+        assert ids(out1.generation_requests) == [gen.request_id for gen in gens]
+        assert out1.context_requests == []
+        assert sched.take_lost_kv_requests() == []
+
+        out2 = sched.schedule_request([req], set())
+        assert ids(out2.context_requests) == [10]
+        assert req.context_chunk_size == 64
+        assert sched.take_lost_kv_requests() == []
+
+    @pytest.mark.parametrize(
+        "max_num_tokens,prompt_len,snapshot_point,expected_needed",
+        [
+            pytest.param(63, 80, 64, 64, id="snapshot_smaller_than_unit"),
+            pytest.param(64, 768, 512, 128, id="unit_smaller_than_snapshot"),
+        ],
+    )
+    def test_force_chunk_midchunk_snapshot_rejects_when_full_budget_below_snapshot(
+        self, max_num_tokens: int, prompt_len: int, snapshot_point: int, expected_needed: int
+    ):
+        mgr = make_kv_cache_manager(tokens_per_block=64)
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=max_num_tokens,
+            ctx_chunk_config=(ContextChunkingPolicy.FORCE_CHUNK, 128),
+        )
+        req = make_ctx_request(0, context_remaining_length=prompt_len, prompt_len=prompt_len)
+        req.expect_snapshot_points = [snapshot_point]
+        req.py_midchunk_snapshot_alignment = 64
+
+        out = sched.schedule_request([req], set())
+        rejected = sched.take_lost_kv_requests()
+
+        assert out.context_requests == []
+        assert len(rejected) == 1
+        assert rejected[0][0] is req
+        assert f"requires {expected_needed} uncached tokens" in rejected[0][1]
+        assert f"max_num_tokens ({max_num_tokens})" in rejected[0][1]
+
+    def test_normal_budget_force_chunk_keeps_aligned_step_for_sibling(self):
+        mgr = make_kv_cache_manager(tokens_per_block=64)
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=256,
+            ctx_chunk_config=(ContextChunkingPolicy.FORCE_CHUNK, 128),
+        )
+        gens = [make_gen_request(idx) for idx in range(32)]
+        first = make_ctx_request(
+            100, context_remaining_length=300, prompt_len=300, is_last_context_chunk=False
+        )
+        first.expect_snapshot_points = [192]
+        first.py_midchunk_snapshot_alignment = 64
+        sibling = make_ctx_request(101, context_remaining_length=96, prompt_len=96)
+
+        out = sched.schedule_request([*gens, first, sibling], set())
+
+        assert len(out.generation_requests) == 32
+        assert ids(out.context_requests) == [100, 101]
+        assert first.context_chunk_size == 128
+        assert sibling.context_chunk_size == 96
+        assert sched.take_lost_kv_requests() == []

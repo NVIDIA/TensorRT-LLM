@@ -2325,3 +2325,35 @@ TEST_F(ForceChunkTest, FullSchedulerWithGeneration)
     // 10-token chunk-unit boundary.
     EXPECT_EQ(contextRequests[0]->getContextChunkSize(), 10);
 }
+
+TEST_F(MicroBatchSchedulerTest, EqualProgressPrefixReuseUsesComputeLength)
+{
+    constexpr SizeType32 maxBatchSize = 4;
+    constexpr SizeType32 maxNumTokens = 64;
+    constexpr SizeType32 chunkUnitSize = 256;
+    batch_scheduler::ContextChunkingConfig chunkConfig{ContextChunkingPolicy::kEQUAL_PROGRESS, chunkUnitSize};
+    auto scheduler = std::make_shared<MicroBatchScheduler>(chunkConfig, maxNumTokens);
+
+    auto req0 = createRequest(96, 1, 0);
+    auto req1 = createRequest(96, 1, 1);
+    req0->setEstimatedReusableTokens(56);
+    req1->setEstimatedReusableTokens(56);
+
+    ReqIdsSet inflightReqIds;
+    RequestVector activeRequests{req0, req1};
+    auto const [ctx1, gen1] = (*scheduler)(activeRequests, inflightReqIds, maxBatchSize, maxNumTokens);
+    EXPECT_TRUE(gen1.empty());
+    ASSERT_EQ(ctx1.size(), 1);
+    EXPECT_EQ(ctx1[0]->mRequestId, 0);
+    EXPECT_EQ(ctx1[0]->getContextChunkSize(), 96);
+
+    auto draftReq = createRequest(96, 1, 2, 1, 40);
+    draftReq->setEstimatedReusableTokens(64);
+    RequestVector draftRequests{draftReq};
+    auto const [ctx2, gen2] = (*scheduler)(draftRequests, inflightReqIds, maxBatchSize, maxNumTokens);
+    EXPECT_TRUE(gen2.empty());
+    ASSERT_EQ(ctx2.size(), 1);
+    EXPECT_EQ(ctx2[0]->mRequestId, 2);
+    EXPECT_EQ(ctx2[0]->getContextChunkSize(), 96);
+    EXPECT_EQ(ctx2[0]->getNumDraftTokens(), 32);
+}

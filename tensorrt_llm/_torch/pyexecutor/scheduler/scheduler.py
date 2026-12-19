@@ -656,6 +656,7 @@ class BindMicroBatchScheduler(MicroBatchScheduler):
         super(BindMicroBatchScheduler, self).__init__()
         self.max_batch_size = max_batch_size
         self.max_num_tokens = max_num_tokens
+        self.ctx_chunk_config = ctx_chunk_config
         self.no_schedule_until_state = no_schedule_until_state
         self.no_schedule_after_state = no_schedule_after_state
 
@@ -689,6 +690,70 @@ class BindMicroBatchScheduler(MicroBatchScheduler):
         return encoder_requests, context_requests, list(generation_requests)
 
 
+def _get_chunk_unit_size(ctx_chunk_config: Any) -> Optional[int]:
+    if ctx_chunk_config is None:
+        return None
+    if isinstance(ctx_chunk_config, tuple) and len(ctx_chunk_config) >= 2:
+        unit_size = ctx_chunk_config[1]
+    else:
+        unit_size = getattr(ctx_chunk_config, "chunk_unit_size", None)
+    return unit_size if isinstance(unit_size, int) else None
+
+
+def _filter_unschedulable_chunked_contexts(
+    fitting_requests: RequestList,
+    inflight_request_ids: set[int],
+    micro_batch_scheduler: MicroBatchScheduler,
+) -> tuple[RequestList, list[tuple[LlmRequest, str]]]:
+    """Drop context requests that cannot advance when max_num_tokens < chunk_unit_size."""
+    max_num_tokens = getattr(micro_batch_scheduler, "max_num_tokens", None)
+    chunk_unit_size = _get_chunk_unit_size(getattr(micro_batch_scheduler, "ctx_chunk_config", None))
+    if (
+        not isinstance(max_num_tokens, int)
+        or chunk_unit_size is None
+        or chunk_unit_size <= 0
+        or max_num_tokens >= chunk_unit_size
+    ):
+        return fitting_requests, []
+
+    until_state = getattr(
+        micro_batch_scheduler, "no_schedule_until_state", LlmRequestState.CONTEXT_INIT
+    )
+    after_state = getattr(
+        micro_batch_scheduler, "no_schedule_after_state", LlmRequestState.GENERATION_TO_COMPLETE
+    )
+    context_init_value = LlmRequestState.CONTEXT_INIT.value
+    if not (until_state.value <= context_init_value < after_state.value):
+        return fitting_requests, []
+
+    kept: list[LlmRequest] = []
+    rejected: list[tuple[LlmRequest, str]] = []
+    for req in fitting_requests:
+        if (
+            req.request_id not in inflight_request_ids
+            and req.is_context_init_state
+            and not is_decoder_context_request_waiting_for_encoder_output(req)
+        ):
+            remaining = req.context_remaining_length
+            reusable = min(
+                req.estimated_reusable_tokens if req.is_first_context_chunk else 0,
+                remaining,
+            )
+            compute_cost = _reuse_adjusted_compute(remaining, reusable, remaining)
+            if compute_cost > max_num_tokens:
+                error_msg = (
+                    f"Chunked context request {req.request_id} requires {compute_cost} "
+                    f"uncached tokens, which exceeds max_num_tokens ({max_num_tokens}) while "
+                    f"context chunk_unit_size ({chunk_unit_size}) is larger than max_num_tokens "
+                    "and cannot form a non-empty chunk."
+                )
+                logger.error(f"[Scheduler] Failing request {req.request_id}: {error_msg}")
+                rejected.append((req, error_msg))
+                continue
+        kept.append(req)
+    return kept, rejected
+
+
 class SimpleScheduler(RequestScheduler):
     def __init__(
         self, capacity_scheduler: CapacityScheduler, micro_batch_scheduler: MicroBatchScheduler
@@ -696,6 +761,7 @@ class SimpleScheduler(RequestScheduler):
         super(SimpleScheduler, self).__init__()
         self.capacity_scheduler = capacity_scheduler
         self.micro_batch_scheduler = micro_batch_scheduler
+        self._rejected_requests: list[tuple[LlmRequest, str]] = []
 
     @property
     def scheduling_state_range(self) -> tuple[LlmRequestState, LlmRequestState]:
@@ -704,6 +770,10 @@ class SimpleScheduler(RequestScheduler):
             self.micro_batch_scheduler.no_schedule_after_state,
         )
 
+    def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
+        rejected, self._rejected_requests = self._rejected_requests, []
+        return rejected
+
     def schedule_request(
         self, active_requests: RequestList, inflight_request_ids: set[int]
     ) -> SchedulerOutput:
@@ -711,9 +781,15 @@ class SimpleScheduler(RequestScheduler):
         fitting_requests, fitting_disagg_gen_init_requests, paused_requests = (
             self.capacity_scheduler.schedule_request(active_requests)
         )
+        batch_requests, rejected = _filter_unschedulable_chunked_contexts(
+            fitting_requests, inflight_request_ids, self.micro_batch_scheduler
+        )
+        for req, error_msg in rejected:
+            if all(existing is not req for existing, _ in self._rejected_requests):
+                self._rejected_requests.append((req, error_msg))
 
         encoder_requests, context_requests, generation_requests = (
-            self.micro_batch_scheduler.schedule(fitting_requests, inflight_request_ids)
+            self.micro_batch_scheduler.schedule(batch_requests, inflight_request_ids)
         )
         return SchedulerOutput(
             encoder_requests,
@@ -721,7 +797,7 @@ class SimpleScheduler(RequestScheduler):
             generation_requests,
             list(paused_requests),
             list(fitting_disagg_gen_init_requests),
-            len(fitting_requests),
+            len(fitting_requests) - len(rejected),
         )
 
     def can_schedule(self, requests: RequestList) -> bool:
@@ -1864,8 +1940,8 @@ class PyMicroBatchScheduler(MicroBatchScheduler):
                     req.context_chunk_size = past_size  # Revert
                     continue
 
-                # 2. Max Context Length
-                if self.max_context_length is not None and actual_size > self.max_context_length:
+                # 2. Max Context Length (in compute tokens, matching FCFS and C++)
+                if self.max_context_length is not None and actual_compute > self.max_context_length:
                     req.context_chunk_size = past_size  # Revert
                     continue
 
@@ -1980,7 +2056,14 @@ class PyMicroBatchScheduler(MicroBatchScheduler):
                 remaining_space = 0 if remainder == 0 else unit_size - remainder
 
                 if self.max_context_length is not None:
-                    remaining_context_len = self.max_context_length - req.context_chunk_size
+                    reusable = min(
+                        req.estimated_reusable_tokens if req.is_first_context_chunk else 0,
+                        req.context_remaining_length,
+                    )
+                    req_compute = _reuse_adjusted_compute(
+                        req.context_chunk_size, reusable, req.context_remaining_length
+                    )
+                    remaining_context_len = self.max_context_length - req_compute
                     remaining_space = min(remaining_space, remaining_context_len)
 
                 remaining_space = max(0, remaining_space)
@@ -2996,6 +3079,7 @@ class SimpleUnifiedScheduler(RequestScheduler):
             ctx_chunk_config=py_chunk_config,
             no_schedule_until_state=no_schedule_until_state,
         )
+        self._rejected_requests: list[tuple[LlmRequest, str]] = []
 
     @property
     def scheduling_state_range(self) -> tuple[LlmRequestState, LlmRequestState]:
@@ -3003,6 +3087,10 @@ class SimpleUnifiedScheduler(RequestScheduler):
             self.micro_batch_scheduler.no_schedule_until_state,
             self.micro_batch_scheduler.no_schedule_after_state,
         )
+
+    def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
+        rejected, self._rejected_requests = self._rejected_requests, []
+        return rejected
 
     def schedule_request(
         self, active_requests: RequestList, inflight_request_ids: set[int]
@@ -3012,10 +3100,16 @@ class SimpleUnifiedScheduler(RequestScheduler):
         fitting_requests, fitting_disagg_gen_init, paused_requests = (
             self.capacity_scheduler.schedule_request(active_requests)
         )
+        batch_requests, rejected = _filter_unschedulable_chunked_contexts(
+            fitting_requests, inflight_request_ids, self.micro_batch_scheduler
+        )
+        for req, error_msg in rejected:
+            if all(existing is not req for existing, _ in self._rejected_requests):
+                self._rejected_requests.append((req, error_msg))
 
         # Step 2: MicroBatch Check (Who fits in token budget? + Chunking)
         encoder_requests, context_requests, generation_requests = (
-            self.micro_batch_scheduler.schedule(fitting_requests, inflight_request_ids)
+            self.micro_batch_scheduler.schedule(batch_requests, inflight_request_ids)
         )
 
         return SchedulerOutput(
@@ -3024,7 +3118,7 @@ class SimpleUnifiedScheduler(RequestScheduler):
             generation_requests=generation_requests,
             paused_requests=paused_requests,
             fitting_disagg_gen_init_requests=fitting_disagg_gen_init,
-            num_fitting_requests=len(fitting_requests),
+            num_fitting_requests=len(fitting_requests) - len(rejected),
         )
 
     def can_schedule(self, requests: RequestList) -> bool:

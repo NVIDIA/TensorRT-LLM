@@ -116,19 +116,26 @@ void MicroBatchScheduler::fitDraftTokens(RequestVector& contextsToBeChunked,
 
             if (maxContextLength)
             {
-                // How much space is remaining before reaching maxContextLength?
-                SizeType32 remainingContextLength = maxContextLength.value() - llmReq->getContextChunkSize();
+                // How much compute space is remaining before reaching maxContextLength?
+                SizeType32 const contextRemaining = llmReq->getContextRemainingLength();
+                SizeType32 const reusable = llmReq->isFirstContextChunk()
+                    ? std::min(llmReq->getEstimatedReusableTokens(), contextRemaining)
+                    : 0;
+                SizeType32 const reqCompute
+                    = reuse_adjusted_compute(llmReq->getContextChunkSize(), reusable, contextRemaining);
+                SizeType32 remainingContextLength = maxContextLength.value() - reqCompute;
                 remainingSpaceForDraftTokens = std::min(remainingSpaceForDraftTokens, remainingContextLength);
             }
+            remainingSpaceForDraftTokens = std::max(SizeType32{0}, remainingSpaceForDraftTokens);
+            SizeType32 keptDrafts = std::min(llmReq->getNumDraftTokens(), remainingSpaceForDraftTokens);
             if (ctxTokensCapacity)
             {
                 // How much space is remaining before reaching ctxTokensCapacity?
-                remainingSpaceForDraftTokens
-                    = std::min(remainingSpaceForDraftTokens, ctxTokensCapacity.value() - numCtxTokens);
-                numCtxTokens += remainingSpaceForDraftTokens;
+                keptDrafts = std::max(SizeType32{0}, std::min(keptDrafts, ctxTokensCapacity.value() - numCtxTokens));
+                numCtxTokens += keptDrafts;
             }
             // Discard draft tokens.
-            SizeType32 const draftTokensToDiscard = llmReq->getNumDraftTokens() - remainingSpaceForDraftTokens;
+            SizeType32 const draftTokensToDiscard = llmReq->getNumDraftTokens() - keptDrafts;
             if (draftTokensToDiscard > 0)
             {
                 TLLM_LOG_DEBUG("Discarding %d draft tokens", draftTokensToDiscard);
@@ -187,7 +194,7 @@ void MicroBatchScheduler::setCtxRequestsChunkSize<MicroBatchScheduler::ContextCh
             SizeType32 const computeIncrement = actualCompute - pastCompute;
 
             if ((ctxTokensCapacity && numCtxTokens + computeIncrement > ctxTokensCapacity.value())
-                || (maxContextLength && actualChunkSize > maxContextLength.value()))
+                || (maxContextLength && actualCompute > maxContextLength.value()))
             {
                 llmReq->setContextChunkSize(pastChunkSize);
                 continue;
