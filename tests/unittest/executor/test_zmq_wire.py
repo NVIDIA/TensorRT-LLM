@@ -1228,6 +1228,14 @@ def test_proxy_send_request_round_trip() -> None:
     sender.send = sender.items.append
     assert proxy_send_request(q, _real_generation_request(), mode="strict", request_sender=sender)
     assert len(q.sent) == 1 and len(sender.items) == 1
+
+    req = _real_generation_request()
+    assert proxy_send_request(q, req, mode="auto")
+    assert req._wire_generated_only
+    no_hmac_q = types.SimpleNamespace(hmac_key=None)
+    assert proxy_send_request(no_hmac_q, req, mode="auto") is False
+    assert not req._wire_generated_only
+    assert get_global_wire_stats()["pickle_fallbacks"] == 1
     reset_global_wire_stats()
 
 
@@ -2500,11 +2508,11 @@ def test_watermarking_and_decoder_prefix_round_trip(watermarking: bool | None) -
 @pytest.mark.parametrize(
     "mm_data",
     [
-        {"image": {"pixel_values": [1, 2], "aspect_ratio": None}},
-        {"image": {"extra": {}}},
+        {"image": {"extra": object()}},
         {"image": {"a.b": [1, 2]}},
+        {"image": {None: [1, 2]}},
     ],
-    ids=["none", "empty_mapping", "dotted_key"],
+    ids=["non_pod", "dotted_key", "none_key"],
 )
 def test_multimodal_data_without_a_lossless_form_raises(mm_data: dict[str, object]) -> None:
     req = _MockGenerationRequest(
@@ -2543,10 +2551,8 @@ def test_multimodal_scalar_model_inputs_roundtrip() -> None:
     assert mi["image.num_frames"] == 8 and type(mi["image.num_frames"]) is int
     assert mi["image.fps"] == pytest.approx(2.5) and type(mi["image.fps"]) is float
     assert mi["image.layout"] == "nhwc"
-    assert mi["image.flags.__list__.0"] is True
-    assert mi["image.flags.__list__.1"] is False
-    assert mi["image.tags.__list__.0"] == "a"
-    assert mi["image.tags.__list__.1"] == "b"
+    assert mi["image.flags"] == [True, False]
+    assert mi["image.tags"] == ["a", "b"]
 
 
 def test_failed_encode_unlinks_the_shm_it_wrote(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2583,7 +2589,7 @@ def test_failed_encode_unlinks_the_shm_it_wrote(monkeypatch: pytest.MonkeyPatch)
         id=93,
         prompt_token_ids=[1, 2, 3],
         sampling_params=_MockSamplingParams(),
-        multimodal_params={"multimodal_data": {"image": {"bad_none": None}}},
+        multimodal_params={"multimodal_data": {"image": {"bad_object": object()}}},
     )
     with pytest.raises(TypeError):
         encode_generation_requests(
@@ -5229,7 +5235,7 @@ def test_failed_encode_rolls_back_only_new_blob_store_shm(
         id=handle + 1,
         prompt_token_ids=[1, 2, 3],
         sampling_params=_MockSamplingParams(),
-        multimodal_params={"multimodal_data": {"image": {"bad_none": None}}},
+        multimodal_params={"multimodal_data": {"image": {"bad_object": object()}}},
     )
     try:
         with pytest.raises(TypeError):
@@ -10521,6 +10527,68 @@ def test_empty_message_error_response_encodes_and_decodes_as_error_row() -> None
     assert dec_proxy.client_id == 2010
 
 
+def test_a_rejection_keeps_its_type_through_the_proxy_decoder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A RequestRejectedError crosses protobuf IPC as INVALID_ARGUMENT and is rebuilt.
+
+    Its frame also carries another request's error, a third request's output,
+    and a row of the rejected request that fails to decode locally, which keep
+    their kinds.
+    """
+    from tensorrt_llm.executor.utils import ErrorResponse, RequestError, RequestRejectedError
+    from tensorrt_llm.llmapi.engine_client import zmq_wire as proxy_wire
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+
+    done = ZmqStepResponse(
+        client_id=2013,
+        request_id=2013,
+        result=ZmqStepResult(
+            is_final=True,
+            is_request_done=True,
+            output_token_ids=[[5]],
+            finish_reasons=[ZmqFinishReason.LENGTH],
+        ),
+    )
+    smsg = encode_step_responses(
+        [
+            ErrorResponse(2011, RequestRejectedError("bad prompt"), 2011),
+            # Another request's internal error, with the same message.
+            ErrorResponse(2012, RequestError("bad prompt"), 2012),
+            done,
+            dataclasses.replace(done, client_id=2011, request_id=2011),
+        ],
+        frame_seq=1,
+    )
+    rows = wc.decode_frame(smsg.frame)
+    assert [require_row_extra(row).error.code for row in rows[:2]] == [
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        pb.common_pb2.ERROR_CODE_INTERNAL,
+    ]
+
+    key = os.urandom(32)
+    raw = pack_raw_frame(ChannelTag.SERVER_MESSAGE, 0, smsg.SerializeToString(), key)
+
+    def _fail(*args: object) -> None:
+        raise ValueError("unreadable")
+
+    # 2011's output row fails to decode on the proxy.
+    monkeypatch.setattr(proxy_wire, "_apply_empty_additional_outputs", _fail)
+    unreadable = types.SimpleNamespace(sampling_params=types.SimpleNamespace())
+    rejected, failed, output, undecoded = proxy_decode_raw_frame(
+        raw, key, results_map={2011: unreadable}
+    )
+    assert isinstance(rejected, ErrorResponse) and isinstance(failed, ErrorResponse)
+    assert (rejected.client_id, rejected.request_id) == (2011, 2011)
+    assert type(rejected.error_msg) is RequestRejectedError
+    assert str(rejected.error_msg) == "bad prompt"
+    assert (failed.client_id, failed.request_id) == (2012, 2012)
+    assert failed.error_msg == "bad prompt"
+    assert not isinstance(output, ErrorResponse)
+    assert output.client_id == 2013 and not output.has_error()
+    assert undecoded == ErrorResponse(2011, "Failed to decode response payload", 2011)
+
+
 def test_error_row_from_an_independent_protobuf_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     from google.protobuf import descriptor_pool, message_factory
 
@@ -10542,8 +10610,10 @@ def test_error_row_from_an_independent_protobuf_pool(monkeypatch: pytest.MonkeyP
     assert response.error_msg == "request failed"
 
 
-def test_multimodal_model_inputs_reject_tuple_and_numpy_and_preserve_mixed_list_types() -> None:
-    """Multimodal model_inputs reject tuple/numpy scalars/ndarrays and keep int vs float in mixed lists."""
+def test_legacy_multimodal_model_inputs_reject_tuple_and_numpy_and_preserve_mixed_list_types() -> (
+    None
+):
+    """Legacy inputs reject unsupported types and retain mixed-list element types."""
     import numpy as np
 
     from tensorrt_llm.executor.request import GenerationRequest
@@ -10573,15 +10643,15 @@ def test_multimodal_model_inputs_reject_tuple_and_numpy_and_preserve_mixed_list_
                 multimodal_params=MultimodalParams(multimodal_data={"image": {label: bad_val}}),
             ).set_id(idx)
             with pytest.raises(TypeError):
-                encode_generation_requests([req], strict=True)
+                encode_generation_requests([req], strict=True, legacy_multimodal=True)
 
             cap_auto = _CapQueue(key)
-            assert proxy_send_request(cap_auto, req, mode="auto") is False
+            assert proxy_send_request(cap_auto, req, mode="auto", peer_protocol_minor=2) is False
             assert cap_auto.sent == []
 
             cap_strict = _CapQueue(key)
             with pytest.raises(StrictProtoWireError):
-                proxy_send_request(cap_strict, req, mode="strict")
+                proxy_send_request(cap_strict, req, mode="strict", peer_protocol_minor=2)
             assert cap_strict.sent == []
 
         assert get_global_wire_stats()["pickle_fallbacks"] == len(rejected_values)

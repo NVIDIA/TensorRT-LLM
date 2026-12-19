@@ -382,6 +382,7 @@ def _fp4_paged_mqa_logits_into(
         atom,
         0,
         False,
+        None,  # Default tactic used by _compile below.
     )
     if key not in runner.kernel_cache:
         runner._compile(

@@ -237,7 +237,8 @@ _ACCEPT_DECLINES = {
     "int64 draft tokens": _set("spec.draft_tokens", lambda c: c.spec.draft_tokens.long()),
     "draft tokens of one request": _set("spec.draft_tokens", lambda c: c.spec.draft_tokens[:K]),
     "another KV cache manager": _set(
-        "attn.kv_cache_manager", SimpleNamespace(use_kda_replay_update=True)
+        "attn.kv_cache_manager",
+        SimpleNamespace(kda_verify_mode="fused_replay"),
     ),
     "another recurrent-state update": _set(
         "attn.kv_cache_manager", lambda c: _kda_manager(_OwnStateUpdate)

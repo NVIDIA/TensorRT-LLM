@@ -36,9 +36,10 @@ feature instead -- the ``*Store`` classes all live in their own modules.
 Resolving a request's sampling params lives in ``sampling_resolution``.
 """
 
+import weakref
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Optional, TypeAlias, cast
+from typing import Callable, Optional, TypeAlias, TypeVar, cast
 
 import torch
 
@@ -188,6 +189,21 @@ def request_random_seed(request: LlmRequest) -> Optional[int]:
     if seed is None:
         return None
     return seed - (1 << 64) if seed >= (1 << 63) else seed
+
+
+_Owner = TypeVar("_Owner")
+
+
+def slot_owner_ref(request: _Owner) -> Callable[[], Optional[_Owner]]:
+    """A reference to the request holding a sequence slot, for an owner table compared by identity.
+
+    Weak when the object allows it, so the table never keeps a finished request alive. Identity, not
+    the request id: warmup dummy requests reuse the ids real requests get.
+    """
+    try:
+        return weakref.ref(request)
+    except TypeError:
+        return lambda: request
 
 
 def _request_get_sampling_params(request: LlmRequest) -> UtilsSamplingParams:

@@ -22,9 +22,9 @@ source "${SCRIPT_DIR}/github_auth.sh"
 
 # Build-only ABI baseline; runtime libfabric is provided separately.
 LIBFABRIC_BUILD_VERSION="v1.21.0"
-# Source-build fallback from NIXL v1.5.2's manylinux dependency set.
+# Source-build fallback from NIXL v1.6.0's manylinux dependency set.
 HWLOC_VERSION=2.12.2
-NIXL_VERSION="v1.5.2"
+NIXL_VERSION="v1.6.0"
 
 GITHUB_URL="${GITHUB_MIRROR:-https://github.com}"
 NIXL_REPO="https://github.com/ai-dynamo/nixl.git"

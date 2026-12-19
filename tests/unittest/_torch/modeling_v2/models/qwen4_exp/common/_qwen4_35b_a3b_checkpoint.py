@@ -275,6 +275,33 @@ SHARED_CLAIMED_CASES = (
             cache_transceiver_config=dict(backend="NIXL", transceiver_runtime="PYTHON"),
         ),
     ),
+    (
+        "tp1-encoder-cuda-graph-disabled-mm",
+        "tp1",
+        {},
+        dict(
+            disable_mm_encoder=True,
+            multimodal_config=dict(encoder_cuda_graph={"vision": {"max_batch_size": 4}}),
+        ),
+    ),
+    (
+        "tp1-encoder-side-stream-disabled-mm",
+        "tp1",
+        {},
+        dict(
+            disable_mm_encoder=True,
+            multimodal_config=dict(encoder_side_stream_max_ahead=1),
+        ),
+    ),
+    (
+        "tp1-encoder-eager-disabled-mm",
+        "tp1",
+        {},
+        dict(
+            disable_mm_encoder=True,
+            multimodal_config=dict(encoder_scheduling_policy="EAGER"),
+        ),
+    ),
 )
 
 SHARED_DECLINED_CASES = (
@@ -386,6 +413,30 @@ SHARED_DECLINED_CASES = (
         {},
         dict(tensor_parallel_size=2, multimodal_config=dict(encoder_data_parallel_size=2)),
         "encoder_data_parallel_size",
+    ),
+    (
+        "encoder-cuda-graph",
+        "tp1",
+        None,
+        {},
+        dict(multimodal_config=dict(encoder_cuda_graph={"vision": {"max_batch_size": 4}})),
+        "encoder_cuda_graph",
+    ),
+    (
+        "encoder-side-stream",
+        "tp1",
+        None,
+        {},
+        dict(multimodal_config=dict(encoder_side_stream_max_ahead=1)),
+        "encoder_side_stream_max_ahead",
+    ),
+    (
+        "encoder-scheduling-eager",
+        "tp1",
+        None,
+        {},
+        dict(multimodal_config=dict(encoder_scheduling_policy="EAGER")),
+        "encoder_scheduling_policy",
     ),
     (
         "mm-encoder-only",
