@@ -450,7 +450,9 @@ def run(
     if comp.basis is not None:
         neig, rows, ut = 0, (None, None), comp.basis
     tr_addr = buffers["transform"].data_ptr() if qk_smoothing else 0
-    km_addr = comp.k_mean.data_ptr() if (qk_smoothing and comp.k_mean is not None) else 0
+    km_addr = 0
+    if qk_smoothing:
+        km_addr = (buffers["k_mean"] if comp.k_mean is None else comp.k_mean).data_ptr()
     fn(
         q.data_ptr(),
         k.data_ptr(),

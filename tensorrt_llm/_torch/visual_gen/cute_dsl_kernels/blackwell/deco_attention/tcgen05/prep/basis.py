@@ -353,7 +353,8 @@ def _gram(
       sample a row argument is [B, rows] and the batch element uses its own row. In a tensor of S tokens with lengths,
       a row r of a batch element of n valid tokens stands for token floor(r n / S) with mapped rows and for token
       min(r, n - 1) otherwise (token 0 when n is 0). Lengths of the keys alone need rows of k of their own (rows_k).
-    * smoothing: None, or (records, hadamard, write_record, skip_vh) for fused Q/K smoothing.
+    * smoothing: None, or (records, k_mean, hadamard, write_record, skip_vh) for fused Q/K smoothing; k_mean: the
+      FP32 [B, H, 128] output of the sampled K means (0: none), written with the record.
     """
     sRed = st.sRed
     if st.tidx == 0:
@@ -472,7 +473,7 @@ def _gram(
         _close_part(st, tm, Int32(0))
         gm = tm + 256
     if cutlass.const_expr(smoothing is not None):
-        records, hadamard, write_record, skip_vh = smoothing
+        records, k_mean, hadamard, write_record, skip_vh = smoothing
         record = records + Int64(bh) * Int64(TRANSFORM_BYTES)
         k_sum = _reduce_k_sum(st, row_sum)
         rows_k_count = Float32(nk * live)
@@ -494,6 +495,8 @@ def _gram(
             m = k_sum / nk_f
             m = Float32(cutlass.select_((nk * live > 0) & (m - m == zero), m, zero))
             _store_smoothing_factors(st, dga, dgb, m, k_sum, nq_f, nk_f, live, record, write_record)
+            if (write_record != 0) & (k_mean != Int64(0)):
+                cute.arch.store(gptr(Float32, k_mean + Int64(bh * 128 + st.tidx) * Int64(4)), m)
             d_i, k_i = st.sTau[st.tidx], st.sD[st.tidx]
             dga = dga * d_i * d_i
             dgb = cute.arch.fmax(dgb - (k_sum + k_sum) * m + rows_k_count * m * m, zero) * k_i * k_i
@@ -1790,7 +1793,11 @@ def _eig_body(
     # dm and zb hold the aligned Gram operand images until the MMAs complete. The normalized matrix is then staged in
     # VH, whose first reflector is written only after all paired-row math threads have loaded their register tiles.
     if cutlass.const_expr(grams is None):
-        sm_arg = (smoothing[0], hadamard, write_record, skip_vh) if smoothing is not None else None
+        sm_arg = (
+            (smoothing[0], smoothing[1], hadamard, write_record, skip_vh)
+            if smoothing is not None
+            else None
+        )
         _gram(
             st,
             qtens,

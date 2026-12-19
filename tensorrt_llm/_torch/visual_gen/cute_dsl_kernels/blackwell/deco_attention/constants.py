@@ -154,6 +154,15 @@ RESCALE_THRESHOLDS = {
 }
 
 
+# The FP8-PV kernels land P as 2^floor(t) (1 + frac(t)), not 2^t. Over a uniform frac(t), the mean of (1 + f) 2^-f is
+# 1 / (2 ln^2 2). Their LSE stores subtract its log2, so the LSE error of a key is from -0.040 to +0.020 (natural log).
+LSE_LANDING_BIAS_LOG2 = -math.log2(2.0 * math.log(2.0) ** 2)
+# The NVFP4-PV kernel lands an element from the f16 pattern of 6 (1.5 * 2^2): 6 * 2^t becomes
+# 4 * 2^floor(t + 1/2) (1 + frac(t + 1/2)). This multiplies the mean of the FP8-PV landing by sqrt(2) / 1.5. Its LSE
+# store subtracts the log2 of the product, so the LSE error of a key is also from -0.040 to +0.020.
+LSE_LANDING_BIAS_LOG2_NVFP4 = LSE_LANDING_BIAS_LOG2 + 0.5 - math.log2(1.5)
+
+
 def p_prescale_log2(rescale_threshold: float) -> int:
     """Return log2 of the E4M3 P of a score at the anchor of its row, floor(log2(448) - T) at the rescale threshold T:
     the P of a score T binades above the anchor is then within the E4M3 range. ValueError, while a kernel is traced,

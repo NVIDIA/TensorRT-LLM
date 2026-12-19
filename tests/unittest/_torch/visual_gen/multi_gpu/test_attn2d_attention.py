@@ -42,6 +42,7 @@ from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import (
 )
 from tensorrt_llm._torch.visual_gen.attention.backends.interface import AttentionTensorLayout
 
+from ._deco_inner import deco_check
 from ._worker_pool import run_distributed
 
 # FA4 kernel availability (separate from the combine kernel used by Attention2DAttention)
@@ -970,6 +971,19 @@ class TestAttn2DAttentionCuDNN:
     def test_attn2d_cudnn_4x1_mesh(self):
         """cuDNN inner backend, 4x1 mesh: the LSE row merge of 4 partials matches SDPA."""
         run_test_in_distributed(world_size=4, test_fn=_logic_attn2d_cudnn_4x1, use_cuda=True)
+
+
+def _logic_attn2d_deco_2x1(rank, world_size):
+    row_pg, col_pg = _make_process_groups(rank, world_size, 2, 1)
+    deco_check(rank, world_size, lambda inner: Attention2DAttention(inner, row_pg, col_pg))
+
+
+class TestAttn2DAttentionDeCo:
+    """Attention2DAttention with the DeCo-Attention inner backend."""
+
+    def test_attn2d_deco_2x1_mesh(self):
+        """DeCo inner backend, 2x1 mesh: the LSE row merge of 2 partials."""
+        run_test_in_distributed(world_size=2, test_fn=_logic_attn2d_deco_2x1, use_cuda=True)
 
 
 class TestAttn2DAttentionFlashAttn4:

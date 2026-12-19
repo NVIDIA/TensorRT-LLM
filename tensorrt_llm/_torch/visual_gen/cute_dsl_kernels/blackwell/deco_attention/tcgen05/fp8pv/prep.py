@@ -512,7 +512,9 @@ def run(
     )
     lens_addrs = 0 if lens is None else lens.map(torch.Tensor.data_ptr)
     records_addr = buffers["transform"].data_ptr() if qk_smoothing else 0
-    k_mean_addr = k_mean.data_ptr() if (qk_smoothing and k_mean is not None) else 0
+    k_mean_addr = 0
+    if qk_smoothing:
+        k_mean_addr = (buffers["k_mean"] if k_mean is None else k_mean).data_ptr()
     rot_t_addr = hadamard_t(dev).data_ptr() if qk_smoothing else 0
     pdl = pdl_enabled()
     config = (

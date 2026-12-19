@@ -21,12 +21,18 @@ Other calls read the mask as one valid prefix per sample. A layer with
 grouped K/V heads passes its K/V heads as they are: the kernels read the K/V head of each
 Q head in place.
 
+forward_with_lse also returns the FP32 log-sum-exp [B, H, SQ] in natural log, which Ring and
+Attention2D parallelism merge partial outputs with. The kernels write it in log2 units in
+[B, SQ, H] order; with Q/K smoothing it is that of the scores of the centered K, so the
+backend adds q k_mean^T / sqrt(D). A delegated call computes it from the FP32 scores.
+
 Tagged Q/K Grams weight the mean outer products of sampled visual rows by 0.7
 and those of all valid text/audio rows by the remaining weight. A single valid group gets
 full weight. Untagged inputs use uniform sampling. Warm up each kernel configuration before
 CUDA graph capture.
 """
 
+import math
 from typing import Any
 
 import torch
@@ -48,6 +54,8 @@ except (ImportError, OSError) as e:
 # Performance thresholds, including preparation. Short text refiners stay on VANILLA.
 MIN_SEQ_LEN = 8192
 MIN_CROSS_SEQ_LEN = 2048
+# Query rows per chunk of the FP32 scores of a delegated LSE
+LSE_CHUNK_ROWS = 1024
 
 
 def supported_v_dtypes() -> tuple[str, ...]:
@@ -161,6 +169,25 @@ class DeCoAttention(AttentionBackend):
         **kwargs,
     ) -> torch.Tensor:
         """Return attention over Q [B, SQ, H, D] and K/V [B, SK, Hkv, D] in [B, SQ, H, D] layout."""
+        return self._forward(q, k, v, False, **kwargs)[0]
+
+    def forward_with_lse(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        **kwargs,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the output of forward and the FP32 log-sum-exp [B, H, SQ] of its rows in natural log.
+
+        A row without a valid key gets -inf, as its output is zero.
+        """
+        return self._forward(q, k, v, True, **kwargs)
+
+    def _forward(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, with_lse: bool, **kwargs: Any
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Return the output and, with with_lse, the LSE of forward_with_lse."""
         key_padding_mask = kwargs.get("key_padding_mask")
         if key_padding_mask is not None and key_padding_mask.shape != k.shape[:2]:
             raise ValueError(
@@ -173,13 +200,13 @@ class DeCoAttention(AttentionBackend):
             reason = self._fallback_reason(q, k, v, attention_mask, key_padding_mask)
             if reason is None:
                 token_tags, kv_token_tags = kwargs.get("token_tags"), kwargs.get("kv_token_tags")
-                return self._launch(q, k, v, key_padding_mask, token_tags, kv_token_tags)
+                return self._launch(q, k, v, key_padding_mask, token_tags, kv_token_tags, with_lse)
             if not self._noted_unquantized:
                 self._note_unquantized(reason)
         if q.is_cuda and not torch.compiler.is_compiling():
             assert deco_attention is not None
             deco_attention.capture_graph(q.device)
-        return self._delegate(q, k, v, **kwargs)
+        return self._delegate(q, k, v, with_lse, **kwargs)
 
     def _shares_qk_sequence(
         self, q: torch.Tensor, k: torch.Tensor, kv_token_tags: torch.Tensor | None
@@ -215,9 +242,10 @@ class DeCoAttention(AttentionBackend):
         return None
 
     def _delegate(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any
-    ) -> torch.Tensor:
-        """Run VANILLA in HND layout. Only packed self-attention masks query rows."""
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, with_lse: bool, **kwargs: Any
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run VANILLA in HND layout; with with_lse, also return the LSE of its rows (_scores_lse). Only packed
+        self-attention masks query rows."""
         mask = kwargs.get("key_padding_mask")
         padded = None
         if mask is not None and k.shape[1] == v.shape[1]:
@@ -238,7 +266,39 @@ class DeCoAttention(AttentionBackend):
         out = self._vanilla.forward(
             q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), **kwargs
         ).transpose(1, 2)
-        return out if padded is None else out.masked_fill(padded, 0)
+        lse = None
+        if with_lse:
+            lse = self._scores_lse(
+                q, k, kwargs.get("key_padding_mask"), kwargs.get("attention_mask")
+            )
+            if padded is not None:
+                lse = lse.masked_fill(padded[:, :, :, 0].transpose(1, 2), -math.inf)
+        return (out if padded is None else out.masked_fill(padded, 0)), lse
+
+    def _scores_lse(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        valid: torch.Tensor | None,
+        attention_mask: Any,
+    ) -> torch.Tensor:
+        """Return the FP32 LSE [B, H, SQ] of the scores q k^T / sqrt(D) over the valid keys (valid [B, SK]), causal
+        under the CAUSAL mask, from FP32 scores in chunks of LSE_CHUNK_ROWS query rows."""
+        groups = q.shape[2] // k.shape[2]
+        kf = k.transpose(1, 2).float().repeat_interleave(groups, dim=1)
+        scale = 1.0 / math.sqrt(q.shape[3])
+        lse = torch.empty(q.shape[0], q.shape[2], q.shape[1], dtype=torch.float32, device=q.device)
+        keys = torch.arange(k.shape[1], device=q.device)
+        for r0 in range(0, q.shape[1], LSE_CHUNK_ROWS):
+            r1 = min(r0 + LSE_CHUNK_ROWS, q.shape[1])
+            scores = q[:, r0:r1].transpose(1, 2).float() @ kf.transpose(2, 3) * scale
+            if valid is not None:
+                scores.masked_fill_(~valid[:, None, None, :], -math.inf)
+            if attention_mask == PredefinedAttentionMask.CAUSAL:
+                rows = torch.arange(r0, r1, device=q.device)
+                scores.masked_fill_(keys[None, :] > rows[:, None], -math.inf)
+            lse[:, :, r0:r1] = scores.logsumexp(dim=-1)
+        return lse
 
     @torch.compiler.disable
     def _launch(
@@ -249,8 +309,10 @@ class DeCoAttention(AttentionBackend):
         key_padding_mask: torch.Tensor | None,
         token_tags: torch.Tensor | None,
         kv_token_tags: torch.Tensor | None,
-    ) -> torch.Tensor:
-        """Prepare operands and launch attention outside the compiled caller."""
+        with_lse: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Prepare operands and launch attention outside the compiled caller; with with_lse, also return the LSE of
+        forward_with_lse."""
         kernels = deco_attention
         assert kernels is not None
         kernels.capture_graph(q.device)
@@ -321,7 +383,18 @@ class DeCoAttention(AttentionBackend):
                 k_mean=k_mean,
                 valid_kv_lens=None if shared_sequence else valid_lengths,
             )
-            return kernels.attention(operands, torch.empty_like(q))
+            if not with_lse:
+                return kernels.attention(operands, torch.empty_like(q)), None
+            lse = torch.empty(q.shape[:3], dtype=torch.float32, device=q.device)
+            out = kernels.attention(operands, torch.empty_like(q), lse=lse)
+            # the kernels write log2 units in [B, SQ, H] order
+            lse = lse.transpose(1, 2) * math.log(2.0)
+            if operands.k_mean is not None:
+                # the scores of the centered K lack q k_mean^T / sqrt(D)
+                lse = lse + torch.einsum("bshd,bhd->bhs", q.float(), operands.k_mean) / math.sqrt(
+                    q.shape[3]
+                )
+            return out, lse
 
     @torch.compiler.disable
     def _note_unquantized(self, reason: str) -> None:
@@ -339,6 +412,10 @@ class DeCoAttention(AttentionBackend):
     @classmethod
     def support_fused_qkv(cls) -> bool:
         return False
+
+    @classmethod
+    def support_lse(cls) -> bool:
+        return True
 
     @classmethod
     def support_key_padding_mask(cls) -> bool:

@@ -342,7 +342,8 @@ def publish_diag_and_sum(st, acc, gq, k_sum, has_rows: cutlass.Constexpr):
 @cute.jit
 def channel_factors(st, has_rows: cutlass.Constexpr, k_mean_p, bh, record, write):
     """Thread c < 128: compute the K mean m and the factors of fused Q/K smoothing (common.expmath.smoothing_factors),
-    publish them into FACT_* arrays, and write (d, 1/d) BF16 bits to `record` when write != 0."""
+    publish them into FACT_* arrays, and write (d, 1/d) BF16 bits to `record` when write != 0. With has_rows, k_mean_p
+    is the FP32 [B, H, 128] output of the sampled means (0: none), written when write != 0; else the caller's means."""
     if st.tid < 128:
         fact = st.sb + st.tid * 4
         ga_diag = cute.arch.load(sptr(Float32, fact + FACT_QDIAG), Float32)
@@ -374,6 +375,9 @@ def channel_factors(st, has_rows: cutlass.Constexpr, k_mean_p, bh, record, write
         cute.arch.store(sptr(Float32, fact + FACT_MEAN), m)
         cute.arch.store(sptr(Float32, fact + FACT_SUM), sa)
         cute.arch.store(sptr(Float32, fact + FACT_CENTER), m * d_k)
+        if cutlass.const_expr(has_rows):
+            if (write != 0) & (k_mean_p != Int64(0)):
+                cute.arch.store(gptr(Float32, k_mean_p + Int64(bh * 128 + st.tid) * Int64(4)), m)
         if write != 0:
             cute.arch.store(gptr(Uint16, record + Int64(TRANSFORM_D + 2 * st.tid)), d_bits)
             cute.arch.store(gptr(Uint16, record + Int64(TRANSFORM_INV_D + 2 * st.tid)), inv_bits)
@@ -967,7 +971,8 @@ def _eig(
 
     * SQ, SK: the tokens of q and of k.
     * head_groups: the Q heads per head of k (chain.make_host): head h samples head h // head_groups of k.
-    * smoothing: None, or (tr_p, k_mean_p) for fused Q/K smoothing. When rank == (0, 0) with
+    * smoothing: None, or (tr_p, k_mean_p) for fused Q/K smoothing: the transform records and the K means (the
+      caller's with grams, else the output of the sampled ones, channel_factors). When rank == (0, 0) with
       smoothing, writes the per-head transform record and skips the eigensolve.
     * lens: None, or the valid lengths (constants.Lens).
     """
