@@ -2661,6 +2661,8 @@ def test_shutdown_sentinel_does_not_block_without_a_peer() -> None:
 
 
 def test_embedding_bias_sparse_and_dense_validation() -> None:
+    import torch
+
     from tensorrt_llm.executor.request import GenerationRequest
     from tensorrt_llm.executor.zmq_wire.worker_bridge import (
         get_global_wire_stats,
@@ -2675,6 +2677,30 @@ def test_embedding_bias_sparse_and_dense_validation() -> None:
     rebuilt = _send_real_request(req_sparse, mode="strict")
     assert isinstance(rebuilt.sampling_params.embedding_bias, tuple)
     assert rebuilt.sampling_params.embedding_bias == ((42, -0.5), (-1, -2.5), (999999, 1.0))
+
+    # The wire narrows a value to float32 before admission checks it: the largest value that
+    # rounds to float32 max arrives as float32 max, which admission accepts as it does when the
+    # value is submitted directly (test_embedding_bias_rejection_is_per_request). The sparse and
+    # dense forms agree, and from the value that rounds to inf the dense form is rejected.
+    overflow = 2.0**128 - 2.0**103
+    largest = math.nextafter(overflow, 0.0)
+    float32_max = struct.unpack("<f", bytes.fromhex("ffff7f7f"))[0]
+    dense_list = [0.0, 0.0, 0.0, largest, -largest]
+    forms = (
+        ((3, largest), (4, -largest)),
+        dense_list,
+        torch.tensor(dense_list, dtype=torch.float64),
+    )
+    for offset, bias in enumerate(forms):
+        sp = SamplingParams(max_tokens=4, embedding_bias=bias)
+        req = GenerationRequest([1, 2, 3], sampling_params=sp).set_id(203 + offset)
+        rebuilt = _send_real_request(req, mode="strict", worker=types.SimpleNamespace(vocab_size=5))
+        assert rebuilt.sampling_params.embedding_bias == ((3, float32_max), (4, -float32_max))
+    for offset, value in enumerate((overflow, -overflow)):
+        sp = SamplingParams(max_tokens=4, embedding_bias=[0.0, value])
+        req = GenerationRequest([1, 2, 3], sampling_params=sp).set_id(206 + offset)
+        with pytest.raises(StrictProtoWireError, match="values must be finite"):
+            _send_real_request(req, mode="strict")
 
     from tensorrt_llm.executor.utils import ErrorResponse
 
