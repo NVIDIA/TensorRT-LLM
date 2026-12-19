@@ -604,23 +604,35 @@ class GptOssForCausalLM(SpecDecOneEngineForCausalLM[Transformer, GptOssConfig]):
         self,
         model_config: ModelConfig[GptOssConfig],
     ):
-        # Map legacy non-HF config to HF format.
-        if (hasattr(model_config.pretrained_config, 'num_experts')
-                and hasattr(model_config.pretrained_config, 'experts_per_token')
-                and hasattr(model_config.pretrained_config,
-                            'rope_scaling_factor')):
-            model_config.pretrained_config.num_local_experts = model_config.pretrained_config.num_experts
-            model_config.pretrained_config.num_experts_per_tok = model_config.pretrained_config.experts_per_token
-            model_config.pretrained_config.rope_scaling = {
+        # Map legacy OpenAI-format checkpoint fields to HF format without
+        # disturbing native HF configs (which carry experts_per_token without
+        # the legacy rotary fields).
+        config = model_config.pretrained_config
+        if all(
+                hasattr(config, attr) for attr in (
+                    'experts_per_token',
+                    'rope_scaling_factor',
+                    'rope_ntk_beta',
+                    'rope_ntk_alpha',
+                    'initial_context_length',
+                )):
+            if hasattr(config, 'num_experts'):
+                config.num_local_experts = config.num_experts
+            config.num_experts_per_tok = config.experts_per_token
+            existing_rope_scaling = getattr(config, 'rope_scaling', None)
+            rope_scaling = dict(existing_rope_scaling) if isinstance(
+                existing_rope_scaling, dict) else {}
+            rope_scaling.update({
                 'factor':
-                model_config.pretrained_config.rope_scaling_factor,
+                config.rope_scaling_factor,
                 'beta_fast':
-                model_config.pretrained_config.rope_ntk_beta,
+                config.rope_ntk_beta,
                 'beta_slow':
-                model_config.pretrained_config.rope_ntk_alpha,
+                config.rope_ntk_alpha,
                 'original_max_position_embeddings':
-                model_config.pretrained_config.initial_context_length,
-            }
+                config.initial_context_length,
+            })
+            config.rope_scaling = rope_scaling
         if model_config.pretrained_config.torch_dtype is None:
             model_config.pretrained_config.torch_dtype = torch.bfloat16
 

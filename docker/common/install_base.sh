@@ -237,11 +237,18 @@ install_gcctoolset_rockylinux() {
   dnf install -y gcc gcc-c++ file libtool make wget bzip2 bison flex
   # https://catalog.ngc.nvidia.com/orgs/nvidia/containers/cuda
   echo 'export LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH' >> "${ENV}"
+  # Packages only needed by CI/dev images; NGC release images (IS_NGC_RELEASE=1) skip them.
+  local ci_only_packages=()
+  if [ "${IS_NGC_RELEASE:-0}" != "1" ]; then
+    ci_only_packages+=(
+      git-lfs
+    )
+  fi
   dnf install \
     patch \
     vim \
     wget \
-    git-lfs \
+    "${ci_only_packages[@]}" \
     gcc-toolset-11 \
     -y
   dnf install \

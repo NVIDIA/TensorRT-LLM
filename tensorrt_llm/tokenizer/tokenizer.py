@@ -258,6 +258,170 @@ def _hf_remote_code_guard(trust_remote_code: bool):
     return hf_remote_code_lock()
 
 
+_HF_FILE_PROBE_KEYS = (
+    "cache_dir",
+    "local_files_only",
+    "proxies",
+    "revision",
+    "token",
+)
+
+
+def _config_uses_mistral_common_backend(config: Any) -> bool:
+    """Return whether an explicit config resolves to MistralCommonBackend."""
+    from transformers.models.auto.tokenization_auto import (
+        TOKENIZER_MAPPING, TOKENIZER_MAPPING_NAMES)
+
+    if getattr(config, "model_type", None) == "encoder-decoder":
+        config = getattr(config, "encoder", config)
+    model_type = getattr(config, "model_type", None)
+    if TOKENIZER_MAPPING_NAMES.get(model_type) == "MistralCommonBackend":
+        return True
+    tokenizer_cls = TOKENIZER_MAPPING.get(type(config), None)
+    return getattr(tokenizer_cls, "__name__", None) == "MistralCommonBackend"
+
+
+def _has_hf_tokenizer_files(pretrained_model_dir: str,
+                            kwargs: Dict[str, Any],
+                            *,
+                            explicit_config: bool = False) -> bool:
+    """Return whether a local or Hub checkpoint provides HF config.json and tokenizer.json."""
+    probe_kwargs = {k: kwargs[k] for k in _HF_FILE_PROBE_KEYS if k in kwargs}
+    subfolder = str(kwargs.get("subfolder") or "").strip("/") or None
+    force_download = bool(kwargs.get("force_download"))
+
+    if not explicit_config and not force_download:
+        from transformers.utils import cached_file
+
+        def _exists(filename: str) -> bool:
+            return (cached_file(
+                pretrained_model_dir,
+                filename,
+                subfolder=subfolder,
+                _raise_exceptions_for_missing_entries=False,
+                _raise_exceptions_for_connection_errors=False,
+                _raise_exceptions_for_gated_repo=False,
+                **probe_kwargs,
+            ) is not None)
+
+        return _exists("config.json") and _exists("tokenizer.json")
+
+    if os.path.isdir(pretrained_model_dir):
+        base = (os.path.join(pretrained_model_dir, subfolder)
+                if subfolder else pretrained_model_dir)
+        return (os.path.isfile(os.path.join(base, "config.json"))
+                and os.path.isfile(os.path.join(base, "tokenizer.json")))
+
+    import httpx
+    from huggingface_hub import (_CACHED_NO_EXIST, hf_hub_download,
+                                 try_to_load_from_cache)
+    from huggingface_hub.errors import (EntryNotFoundError, HFValidationError,
+                                        LocalEntryNotFoundError,
+                                        RemoteEntryNotFoundError)
+
+    cache_dir = kwargs.get("cache_dir")
+    revision = kwargs.get("revision")
+    token = kwargs.get("token")
+    local_files_only = bool(kwargs.get("local_files_only"))
+
+    def _probe_dry_run(filename: str) -> Optional[bool]:
+        try:
+            hf_hub_download(
+                repo_id=pretrained_model_dir,
+                filename=filename,
+                subfolder=subfolder,
+                cache_dir=cache_dir,
+                revision=revision,
+                token=token,
+                local_files_only=local_files_only,
+                dry_run=True,
+            )
+            return True
+        except (RemoteEntryNotFoundError, HFValidationError):
+            return False
+        except (LocalEntryNotFoundError, EntryNotFoundError, httpx.HTTPError,
+                OSError, ValueError):
+            pass
+
+        rel_path = f"{subfolder}/{filename}" if subfolder else filename
+        try:
+            cached = try_to_load_from_cache(
+                repo_id=pretrained_model_dir,
+                filename=rel_path,
+                cache_dir=cache_dir,
+                revision=revision,
+            )
+        except HFValidationError:
+            return False
+        return False if cached is _CACHED_NO_EXIST else None
+
+    config_state = _probe_dry_run("config.json")
+    if config_state is False or (not explicit_config
+                                 and config_state is not True):
+        return False
+    return _probe_dry_run("tokenizer.json") is True
+
+
+def _is_hf_offline(kwargs: Dict[str, Any]) -> bool:
+    from huggingface_hub import constants as hf_constants
+
+    return bool(kwargs.get("local_files_only") or hf_constants.HF_HUB_OFFLINE)
+
+
+def _is_mistral_native_dir(model_dir: Path) -> bool:
+    """Return whether a directory has tekken.json without being a complete HF checkpoint."""
+    return ((model_dir / "tekken.json").is_file()
+            and not ((model_dir / "config.json").is_file() and
+                     (model_dir / "tokenizer.json").is_file()))
+
+
+def _is_mistral_common_legacy_error(err: ValueError) -> bool:
+    if "legacy" not in str(err):
+        return False
+    from transformers.tokenization_mistral_common import MistralCommonBackend
+
+    target_code = MistralCommonBackend.from_pretrained.__func__.__code__
+    tb = err.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code is target_code:
+            return True
+        tb = tb.tb_next
+    return False
+
+
+def _resolve_offline_cached_tekken_snapshot(
+        pretrained_model_dir: str,
+        kwargs: Dict[str, Any]) -> Optional[Tuple[Path, str, str, str]]:
+    """Return (snapshot_dir, commit_sha, rel_path, tekken_path) for an offline Tekken Hub repo."""
+    if (os.path.isdir(pretrained_model_dir) or kwargs.get("force_download")
+            or not _is_hf_offline(kwargs)):
+        return None
+
+    from huggingface_hub import try_to_load_from_cache
+    from huggingface_hub.errors import HFValidationError
+
+    subfolder = str(kwargs.get("subfolder") or "").strip("/") or None
+    rel_path = f"{subfolder}/tekken.json" if subfolder else "tekken.json"
+    try:
+        tekken_path = try_to_load_from_cache(
+            repo_id=pretrained_model_dir,
+            filename=rel_path,
+            cache_dir=kwargs.get("cache_dir"),
+            revision=kwargs.get("revision"),
+        )
+    except HFValidationError:
+        return None
+    if not isinstance(tekken_path, str):
+        return None
+    snapshot_dir = Path(tekken_path).parent
+    if not _is_mistral_native_dir(snapshot_dir):
+        return None
+    commit_dir = snapshot_dir
+    for _ in Path(subfolder).parts if subfolder else ():
+        commit_dir = commit_dir.parent
+    return snapshot_dir, commit_dir.name, rel_path, tekken_path
+
+
 class TransformersTokenizer(TokenizerBase):
     ''' A wrapper for the Transformers' tokenizer.
 
@@ -356,7 +520,8 @@ class TransformersTokenizer(TokenizerBase):
         return f"{self.__class__.__name__}({self.tokenizer})"
 
     @classmethod
-    def from_pretrained(cls, pretrained_model_dir: str, **kwargs):
+    def from_pretrained(cls, pretrained_model_dir: Union[str, Path], **kwargs):
+        pretrained_model_dir = os.fspath(pretrained_model_dir)
         # AutoTokenizer resolves the checkpoint config first, so any model_type
         # TRT-LLM overrides or gap-fills has to be in CONFIG_MAPPING by now; the
         # registration is an import side effect of tensorrt_llm._torch.configs.
@@ -365,10 +530,51 @@ class TransformersTokenizer(TokenizerBase):
         # with KeyError: '-' before the model is ever built.
         import tensorrt_llm._torch.configs  # noqa: F401
 
+        # AutoTokenizer prefers tekken.json when mistral-common is installed.
+        # Check config.json and tokenizer.json so HF checkpoints keep precedence
+        # without fetching tekken.json. Tekken-only checkpoints and explicit
+        # mistral_format, tokenizer_type, fix_mistral_regex, or non-Mistral
+        # config overrides keep their upstream behavior.
+        auto_kwargs = dict(kwargs)
+        online_cache_retry = bool(auto_kwargs.pop('_online_cache_retry', False))
+        default_legacy = bool(auto_kwargs.pop('_default_legacy', False))
+        load_dir = pretrained_model_dir
+        tekken_snapshot = None
+        config = auto_kwargs.get('config')
+        if (auto_kwargs.get('mistral_format') is None
+                and auto_kwargs.get('tokenizer_type') is None
+                and 'fix_mistral_regex' not in auto_kwargs and
+            (config is None or _config_uses_mistral_common_backend(config))):
+            tekken_snapshot = (None if config is None or online_cache_retry else
+                               _resolve_offline_cached_tekken_snapshot(
+                                   pretrained_model_dir, auto_kwargs))
+            if tekken_snapshot is not None:
+                load_dir = str(tekken_snapshot[0])
+                auto_kwargs.pop('subfolder', None)
+            elif _has_hf_tokenizer_files(pretrained_model_dir,
+                                         auto_kwargs,
+                                         explicit_config=config is not None):
+                auto_kwargs['mistral_format'] = False
         try:
-            with _hf_remote_code_guard(kwargs.get('trust_remote_code', False)):
-                tokenizer = AutoTokenizer.from_pretrained(
-                    pretrained_model_dir, **kwargs)
+            try:
+                with _hf_remote_code_guard(
+                        kwargs.get('trust_remote_code', False)):
+                    tokenizer = AutoTokenizer.from_pretrained(
+                        load_dir, **auto_kwargs)
+            except ValueError as e:
+                if (tekken_snapshot is not None and default_legacy
+                        and 'legacy' in auto_kwargs
+                        and _is_mistral_common_legacy_error(e)):
+                    retry_kwargs = {
+                        k: v
+                        for k, v in auto_kwargs.items() if k != 'legacy'
+                    }
+                    with _hf_remote_code_guard(
+                            kwargs.get('trust_remote_code', False)):
+                        tokenizer = AutoTokenizer.from_pretrained(
+                            load_dir, **retry_kwargs)
+                else:
+                    raise
         except Exception as e:
             # Three transformers 5.x regressions for model_types not
             # registered in CONFIG_MAPPING_NAMES. PreTrainedTokenizerFast reads
@@ -392,6 +598,19 @@ class TransformersTokenizer(TokenizerBase):
         tokenizer = maybe_fix_byte_level_tokenizer(tokenizer,
                                                    pretrained_model_dir,
                                                    **kwargs)
+        if tekken_snapshot is not None:
+            tokenizer.name_or_path = pretrained_model_dir
+            if isinstance(getattr(tokenizer, "init_kwargs", None), dict):
+                tokenizer.init_kwargs["name_or_path"] = pretrained_model_dir
+            if (cls is TransformersTokenizer
+                    and type(tokenizer).__name__ == "MistralCommonBackend"):
+                from tensorrt_llm._torch.models.checkpoints.mistral.tokenizer import \
+                    MistralTokenizer
+                _, commit_sha, rel_path, tekken_path = tekken_snapshot
+                result = MistralTokenizer(tokenizer)
+                result._hub_reload_spec = (pretrained_model_dir, commit_sha,
+                                           rel_path, tekken_path)
+                return result
         return cls(tokenizer)
 
     def save_pretrained(self, pretrained_model_dir: str, **kwargs):
@@ -714,10 +933,7 @@ def _load_mistral_common_tokenizer(
         other path, which keeps the AutoTokenizer route.
     """
     model_dir = Path(model_dir)
-    if not (model_dir / "tekken.json").is_file():
-        return None
-    if ((model_dir / "config.json").is_file()
-            and (model_dir / "tokenizer.json").is_file()):
+    if not _is_mistral_native_dir(model_dir):
         return None
     return load_custom_tokenizer("mistral_common",
                                  str(model_dir),
@@ -744,7 +960,10 @@ def tokenizer_factory(obj: Optional[Union[str, Path, PreTrainedTokenizerBase,
                 trust_remote_code=default_kwargs['trust_remote_code'],
                 use_fast=default_kwargs['use_fast'])) is not None:
             return tokenizer
-        return TransformersTokenizer.from_pretrained(obj, **default_kwargs)
+        return TransformersTokenizer.from_pretrained(obj,
+                                                     _default_legacy='legacy'
+                                                     not in kwargs,
+                                                     **default_kwargs)
     elif isinstance(obj, TokenizerBase):
         return obj
     elif isinstance(obj, PreTrainedTokenizerBase):
@@ -897,6 +1116,7 @@ def load_hf_tokenizer(model_dir: str,
             truncation_side='left',
             trust_remote_code=trust_remote_code,
             use_fast=use_fast,
+            _default_legacy=True,
             **kwargs)
         if trust_remote_code:
             maybe_register_transformers_modules_by_value()
@@ -912,6 +1132,7 @@ def load_hf_tokenizer(model_dir: str,
     # Same code block as before but with the specific usage of local_files_only to check if the tokenizer is available locally.
     # Can come in handy in cases like when the model is in a gated repo, was correctly downloaded locally but the environment has no HF Auth Key present.
     # See https://github.com/NVIDIA/TensorRT-LLM/issues/12805 for more details.
+    was_offline = _is_hf_offline(kwargs)
     try:
         kwargs['local_files_only'] = True
         tokenizer = TransformersTokenizer.from_pretrained(
@@ -921,6 +1142,8 @@ def load_hf_tokenizer(model_dir: str,
             truncation_side='left',
             trust_remote_code=trust_remote_code,
             use_fast=use_fast,
+            _default_legacy=True,
+            _online_cache_retry=not was_offline,
             **kwargs)
         if trust_remote_code:
             maybe_register_transformers_modules_by_value()

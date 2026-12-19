@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import os
 import weakref
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +27,8 @@ from tensorrt_llm._torch.models.modeling_cosmos3_edge import (
     Cosmos3EdgeImageProcessor,
     Cosmos3EdgeInputProcessor,
     Cosmos3EdgeModel,
+    Cosmos3EdgeProcessor,
+    Cosmos3EdgeVideoProcessor,
     _edge_positional_embedding_params,
     merge_spatial_patches,
     resize_positional_embeddings_packed,
@@ -578,3 +582,70 @@ def test_cosmos3_edge_init_preserves_caller_quant_config():
     assert model.mm_encoder.model_config.quant_config is not quant_config
     assert model.mm_encoder.model_config.quant_config.kv_cache_quant_algo is None
     assert model.mm_encoder.model_config.quant_config.quant_algo is None
+
+
+@pytest.mark.cpu_only
+def test_cosmos3_edge_input_processor_uses_trtllm_processor_classes(tmp_path: Path) -> None:
+    """Cosmos3EdgeInputProcessor.__init__ must load TRT-LLM's raster-order processor classes."""
+    from test_common.mistral_tekken import write_hf_tokenizer
+
+    write_hf_tokenizer(tmp_path)
+    (tmp_path / "processor_config.json").write_text(
+        json.dumps(
+            {
+                "processor_class": "Cosmos3EdgeProcessor",
+                "image_token": "<|image_pad|>",
+                "video_token": "<|video_pad|>",
+            }
+        )
+    )
+    (tmp_path / "preprocessor_config.json").write_text(
+        json.dumps(
+            {
+                "image_processor_type": "Cosmos3EdgeImageProcessor",
+                "patch_size": 16,
+                "max_num_patches": 256,
+            }
+        )
+    )
+    (tmp_path / "video_preprocessor_config.json").write_text(
+        json.dumps(
+            {
+                "video_processor_type": "Cosmos3EdgeVideoProcessor",
+                "patch_size": 16,
+                "merge_size": 2,
+                "temporal_patch_size": 1,
+            }
+        )
+    )
+    config = Cosmos3EdgeConfig(
+        text_config={
+            "model_type": "cosmos3_edge_text",
+            "vocab_size": 100,
+            "hidden_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "intermediate_size": 128,
+        },
+        vision_config={
+            "model_type": "cosmos3_edge_vision",
+            "hidden_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "intermediate_size": 128,
+            "patch_size": 16,
+        },
+    )
+
+    input_processor = Cosmos3EdgeInputProcessor(
+        str(tmp_path), config, tokenizer=None, trust_remote_code=False
+    )
+
+    assert isinstance(input_processor.processor, Cosmos3EdgeProcessor)
+    assert isinstance(
+        getattr(input_processor.processor, "image_processor", None), Cosmos3EdgeImageProcessor
+    )
+    assert isinstance(
+        getattr(input_processor.processor, "video_processor", None), Cosmos3EdgeVideoProcessor
+    )

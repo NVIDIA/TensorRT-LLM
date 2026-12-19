@@ -350,6 +350,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                                 BaseMultimodalDummyInputsBuilder):
 
     supports_tokenization_cache = True
+    hf_processor_class: ClassVar[Optional[type]] = None
 
     # The checkpoint's HF sampler. Qwen2-VL and Qwen2.5-VL checkpoints leave
     # sampling off; the Qwen3-VL family and EXAONE 4.5 inherit this rule.
@@ -460,7 +461,8 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
             and self._tokenizer.num_special_tokens_to_add() == 0,
             self._tokenizer)
         self._model_path = model_path
-        self._processor = AutoProcessor.from_pretrained(
+        processor_cls = self.hf_processor_class or AutoProcessor
+        self._processor = processor_cls.from_pretrained(
             model_path,
             use_fast=self.use_fast,
             trust_remote_code=trust_remote_code)

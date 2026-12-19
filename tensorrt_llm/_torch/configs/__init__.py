@@ -28,6 +28,7 @@ from tensorrt_llm._torch.configs.deepseek_v41 import (
     DeepseekV41VisionConfig,
 )
 from tensorrt_llm._torch.configs.deepseekv4 import DeepseekV4Config
+from tensorrt_llm._torch.configs.exaone4_5 import Exaone4_5Config
 from tensorrt_llm._torch.configs.gemma4 import (
     Gemma4AssistantConfig,
     Gemma4UnifiedAudioConfig,
@@ -78,8 +79,8 @@ def _register_custom_configs_with_transformers() -> None:
     # tokenizer can be constructed. Bypass AutoConfig.register's model_type
     # consistency check for aliases (for example, DeepseekV3Config.model_type
     # is "deepseek_v3") by writing into the underlying mapping directly.
-    # Registration only fills gaps: when the installed transformers already
-    # ships a model_type, the native class wins.
+    # Prefer native classes except where TRT-LLM needs config normalization
+    # that those classes do not provide.
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
 
@@ -104,6 +105,7 @@ def _register_custom_configs_with_transformers() -> None:
         "deepseek_v41": DeepseekV41Config,
         "deepseek_v41_text": DeepseekV41TextConfig,
         "deepseek_v41_vision": DeepseekV41VisionConfig,
+        "exaone4_5": Exaone4_5Config,
         "glm5_next": Glm5NextConfig,
         "glm5_next_text": Glm5NextTextConfig,
         "glm5_next_vision": Glm5NextVisionConfig,
@@ -148,12 +150,24 @@ def _register_custom_configs_with_transformers() -> None:
     # alias is only present in newer transformers releases.
     if "qwen3_vl_vision" not in CONFIG_MAPPING:
         CONFIG_MAPPING.register("qwen3_vl_vision", Qwen3VLVisionConfig, exist_ok=True)
+    # Edge requires interleaved mRoPE and projector-derived vision fields, and
+    # EXAONE 4.5 normalizes trailing MTP layer_types before validation.
+    # Preserve any explicitly registered application provider in _extra_content.
+    extra_content = CONFIG_MAPPING._extra_content
+    override_config_types = {
+        "cosmos3_edge",
+        "cosmos3_edge_text",
+        "cosmos3_edge_vision",
+        "exaone4_5",
+    }
     for model_type, config_class in custom_configs.items():
-        if model_type in CONFIG_MAPPING:
+        if model_type in extra_content:
+            continue
+        if model_type in CONFIG_MAPPING and model_type not in override_config_types:
             continue
         CONFIG_MAPPING.register(model_type, config_class, exist_ok=True)
 
-    # `nemotron_h` is the one model_type we override rather than gap-fill.
+    # `nemotron_h` also needs an override rather than gap-fill.
     # transformers 5.5.x ships a native NemotronHConfig, but it cannot represent
     # dense Nemotron-H checkpoints: `hybrid_override_pattern` strings containing
     # "-" (MLP) layers raise `KeyError: '-'` during config construction, so
@@ -185,6 +199,7 @@ __all__ = [
     "DeepseekV41TextConfig",
     "DeepseekV41VisionConfig",
     "DeepseekV4Config",
+    "Exaone4_5Config",
     "Glm5NextConfig",
     "Glm5NextTextConfig",
     "Glm5NextVisionConfig",

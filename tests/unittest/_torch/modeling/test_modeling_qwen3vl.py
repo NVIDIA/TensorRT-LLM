@@ -1678,9 +1678,8 @@ def test_cosmos3_prepares_all_video_frames_by_default(processor_cls) -> None:
     from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY
 
     base = _make_qwen_media_processor("qwen3")
-    with patch.object(
-        modeling_qwen2vl.AutoProcessor, "from_pretrained", return_value=base.processor
-    ):
+    processor_loader = processor_cls.hf_processor_class or modeling_qwen2vl.AutoProcessor
+    with patch.object(processor_loader, "from_pretrained", return_value=base.processor):
         processor = processor_cls("unused", base.config, base.processor.tokenizer)
 
     clip = VideoData(np.zeros((12, 32, 32, 3), dtype=np.uint8), {"fps": 30})
@@ -1917,6 +1916,8 @@ def test_qwen3_mixed_video_timestamps_use_explicit_source_indices() -> None:
     assert result.video_grid_thw[:, 0].tolist() == [3, 2]
     (prompt,) = tokenize.call_args.args[0]
     assert re.findall(r"<([\d.]+) seconds>", prompt) == ["1.0", "7.5", "10.0", "0.5", "1.9"]
+    assert prompt.count("<|vision_start|>") == 5
+    assert prompt.count("<|vision_end|>") == 5
     assert options["videos_kwargs"]["video_metadata"] == records
 
 
@@ -1991,8 +1992,13 @@ def test_qwen_mixed_media_rescale(model, image_kind, video_kind):
     actual = processor._preprocess(
         prompt, {"image": [image], "video": [VideoData(video, metadata)]}, options
     )
+    expected_prompt = (
+        prompt.replace("<|vision_start|><|video_pad|><|vision_end|>", "<|video_pad|>")
+        if model == "qwen3"
+        else prompt
+    )
     expected = processor.processor(
-        text=[prompt],
+        text=[expected_prompt],
         images=[image],
         videos=[video],
         padding=True,
@@ -2007,6 +2013,13 @@ def test_qwen_mixed_media_rescale(model, image_kind, video_kind):
         "video_grid_thw",
     ):
         assert torch.equal(actual[key], expected[key])
+    if model == "qwen3":
+        ids = actual["input_ids"][0].tolist()
+        vs = processor.processor.tokenizer.convert_tokens_to_ids("<|vision_start|>")
+        ve = processor.processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
+        expected_markers = int(actual["video_grid_thw"][0, 0]) + 1
+        assert ids.count(vs) == ids.count(ve) == expected_markers
+        assert ids[-2:] != [ve, ve]
 
 
 @pytest.mark.cpu_only
@@ -2978,9 +2991,7 @@ def test_rot_pos_emb_cos_sin_matches_old_repeat_chain():
 
 
 def test_rope_cos_sin_buffers_match_hf_rotary():
-    """The cos/sin cache exposed via `rotary_pos_emb.rotary_cos_sin` must
-    bit-match HF's `Qwen3VLVisionRotaryEmbedding(dim=36)(max_hw).cos()`
-    / `.sin()` output."""
+    """The cos/sin cache must match HF vision RoPE at positions `[0, max_hw)`."""
     from transformers.models.qwen3_vl.modeling_qwen3_vl import (
         Qwen3VLVisionRotaryEmbedding as HFQwen3VLVisionRotaryEmbedding,
     )
@@ -2993,7 +3004,8 @@ def test_rope_cos_sin_buffers_match_hf_rotary():
     cos_cache = vm.rotary_pos_emb.rotary_cos_sin[:, 0, :]
     sin_cache = vm.rotary_pos_emb.rotary_cos_sin[:, 1, :]
     for max_hw in [16, 32, 48, 64, 100, 128]:
-        ref_freqs = hf(max_hw)
+        position_ids = torch.arange(max_hw, device=hf.inv_freq.device, dtype=hf.inv_freq.dtype)
+        ref_freqs = hf(position_ids)
         torch.testing.assert_close(cos_cache[:max_hw], ref_freqs.cos(), atol=atol, rtol=rtol)
         torch.testing.assert_close(sin_cache[:max_hw], ref_freqs.sin(), atol=atol, rtol=rtol)
 

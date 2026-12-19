@@ -273,8 +273,16 @@ def test_exaone4_5_config_preserves_unexpected_layer_type_mismatch():
     assert isinstance(layer_types, list)
     layer_types.extend(["sliding_attention", "sliding_attention"])
 
-    with pytest.raises(StrictDataclassClassValidationError, match="number of layer types"):
+    with pytest.raises(
+        StrictDataclassClassValidationError, match=r"number of (?:layer types|`layer_types`)"
+    ):
         Exaone4_5Config(**config)
+
+
+@pytest.mark.cpu_only
+def test_exaone4_5_config_preserves_strict_class_validation() -> None:
+    with pytest.raises(StrictDataclassClassValidationError, match="output_attentions"):
+        Exaone4_5Config(output_attentions=True, attn_implementation="sdpa")
 
 
 @pytest.mark.cpu_only
