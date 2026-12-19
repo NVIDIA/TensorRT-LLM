@@ -2972,3 +2972,68 @@ def test_v2_estimation_reads_recurrent_state_spec_without_extract_mamba_params(m
         gdn_slope == 2 * 2 * gdn_config.num_key_value_heads * gdn_head_dim * torch.bfloat16.itemsize
     )
     assert gdn_intercept == 3 * 2 * gdn_geom.base_state_bytes_per_layer
+
+
+@skip_no_cuda
+def test_eka_two_requests_across_page_boundary():
+    """Exercise real Mamba slots and strided MLA views through the executor."""
+    from tensorrt_llm._torch.configs import EkaV1Config
+
+    cfg = EkaV1Config(
+        architectures=["EkaV1ForCausalLM"],
+        dtype="bfloat16",
+        hidden_size=2688,
+        vocab_size=256000,
+        num_attention_heads=32,
+        num_key_value_heads=32,
+        num_hidden_layers=6,
+        hybrid_override_pattern="MEMEM*",
+        kv_lora_rank=256,
+        qk_rope_head_dim=64,
+        mamba_num_heads=64,
+        mamba_head_dim=64,
+    )
+    config = ModelConfig(pretrained_config=cfg, quant_config=QuantConfig(), mapping=Mapping())
+    manager_cls = get_kv_cache_manager_cls(config, _kv_cache_config())
+    manager = _create_manager(config, manager_cls)
+    try:
+        assert isinstance(manager, MambaHybridCacheManagerV2)
+        assert manager.get_cache_bytes_per_token() == 640
+        slope, _ = manager_cls.get_cache_size_per_token(
+            config,
+            config.mapping,
+            max_batch_size=4,
+            kv_cache_config=_kv_cache_config(),
+            tokens_per_block=manager.tokens_per_block,
+            max_seq_len=2048,
+        )
+        assert slope == 640
+        cache = manager.mamba_layer_cache(0)
+        assert cache.conv.shape[1:] == (6144, 3)
+        assert cache.temporal.shape[1:] == (64, 64, 128)
+        width = manager.tokens_per_block
+        pool = manager.get_buffers(5)
+        assert pool.shape[1:] == (1, width, 1, 320)
+        assert pool.dtype == torch.bfloat16
+        requests = manager.add_dummy_requests([11, 12], token_nums=[width + 2, width + 2])
+        slots = manager.get_state_indices([11, 12])
+        assert slots[0] != slots[1]
+        tables = manager.get_batch_cache_indices([11, 12], layer_idx=5)
+        for value, slot, table in zip((1, 2), slots, tables, strict=True):
+            cache.temporal[slot].fill_(value)
+            for token in (width - 1, width, width + 1):
+                pool[table[token // width], 0, token % width].fill_(value)
+        assert manager.get_state_indices([12, 11]) == slots[::-1]
+        manager.free_resources(requests[0])
+        manager.add_dummy_requests([13], token_nums=[width + 2])
+        survivor, replacement = manager.get_state_indices([12, 13])
+        assert survivor != replacement
+        cache.temporal[replacement].zero_()
+        assert (cache.temporal[survivor] == 2).all()
+        old, new = manager.get_batch_cache_indices([12, 13], layer_idx=5)
+        for token in (width - 1, width, width + 1):
+            block, offset = divmod(token, width)
+            pool[new[block], 0, offset].fill_(3)
+            assert (pool[old[block], 0, offset] == 2).all()
+    finally:
+        manager.shutdown()
