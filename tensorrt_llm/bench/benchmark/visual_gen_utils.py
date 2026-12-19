@@ -227,9 +227,11 @@ def load_visual_gen_prompts(
                     continue
                 try:
                     data = json.loads(line)
-                    prompts.append(data.get("text", data.get("prompt", line)))
                 except json.JSONDecodeError:
-                    prompts.append(line)
+                    data = None
+                if isinstance(data, dict):
+                    line = data.get("text", data.get("prompt", line))
+                prompts.append(line)
     elif prompt:
         prompts.append(prompt)
     else:
