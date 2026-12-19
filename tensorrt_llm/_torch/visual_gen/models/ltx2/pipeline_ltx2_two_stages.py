@@ -11,9 +11,9 @@ from typing import Any, Callable, Dict, List, Optional, Union
 
 import safetensors.torch
 import torch
-import torch.distributed as dist
 from diffusers.utils.torch_utils import randn_tensor
 
+from tensorrt_llm._torch.distributed.pg_utils import new_process_group
 from tensorrt_llm._torch.modules.linear import Linear, UnquantizedLinearMethod
 from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunnerConfig, SharedGraphPool
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
@@ -1056,7 +1056,7 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
         uly_group = None
         # Every rank must create EVERY group (world-collective); keep only ours.
         for ranks in fold:
-            g = dist.new_group(ranks, use_local_synchronization=False)
+            g = new_process_group(ranks, use_local_synchronization=False)
             if self.rank in ranks:
                 uly_group = g
         flat = [r for ranks in fold for r in ranks]
@@ -1065,7 +1065,7 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
         else:
             # dist.new_group sorts its rank list; at tp=1 the plane spans
             # 0..world-1, so the cp-major flat order doubles as group ranks.
-            seq_group = dist.new_group(sorted(flat), use_local_synchronization=False)
+            seq_group = new_process_group(sorted(flat), use_local_synchronization=False)
             gather_index = flat
         return Stage2Groups(
             ulysses_group=uly_group,

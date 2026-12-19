@@ -469,6 +469,22 @@ def verify_skipped_device_copies(monkeypatch) -> None:
 
 
 @pytest.fixture
+def fresh_nccl_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Force NCCL2 selection and restore creator and flight-recorder registration."""
+    distributed = torch.distributed
+    distributed_state: Any = distributed.distributed_c10d
+    monkeypatch.setenv("TORCH_DIST_USE_NCCL2", "1")
+    monkeypatch.setattr(
+        distributed.Backend, "_plugins", {
+            key: value
+            for key, value in distributed.Backend._plugins.items()
+            if key != "NCCL"
+        })
+    monkeypatch.setattr(distributed_state, "_FR_SELF_RECORDING_BACKENDS",
+                        distributed_state._FR_SELF_RECORDING_BACKENDS.copy())
+
+
+@pytest.fixture
 def mpi_pool_size(request, mpi_pool_executor) -> int:
     """The pool size validated by the parametrized mpi_pool_executor fixture."""
     return request.node.callspec.params["mpi_pool_executor"]

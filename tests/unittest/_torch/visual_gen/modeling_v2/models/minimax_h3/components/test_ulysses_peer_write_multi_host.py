@@ -22,6 +22,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters.runtime import (
     H3AttentionRuntime,
@@ -80,7 +81,9 @@ def ranks_across_hosts() -> Iterator[tuple[int, int]]:
         env.setenv("TLLM_DISABLE_MPI", "1")
         rank, world_size = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
         torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
-        dist.init_process_group("nccl", rank=rank, world_size=world_size, timeout=_PG_TIMEOUT)
+        init_torch_distributed(
+            backend="nccl", rank=rank, world_size=world_size, timeout=_PG_TIMEOUT
+        )
         try:
             hosts = [""] * world_size
             dist.all_gather_object(hosts, socket.gethostname())

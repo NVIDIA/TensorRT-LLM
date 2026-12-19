@@ -43,6 +43,8 @@ from tensorrt_llm._profiler import (MISSING_METADATA, MetadataValue,
                                     record_function_metadata_scope,
                                     tensor_metadata)
 from tensorrt_llm._torch.distributed.mnnvl_memory import init_helix_cp_comm
+from tensorrt_llm._torch.distributed.pg_utils import (
+    nccl_process_group_options, new_process_group)
 from tensorrt_llm._torch.memory.monitor import names as monitor_names
 from tensorrt_llm._torch.memory.monitor import startup as monitor_startup
 from tensorrt_llm._utils import (local_mpi_size, mpi_allgather, mpi_barrier,
@@ -1458,7 +1460,9 @@ class TorchDist(Distributed):
             # Vote payloads are bytes-to-KB: a small CTA budget keeps these
             # communicators' spin-waiting kernels off the model's SMs.
             try:
-                options = dist.ProcessGroupNCCL.Options()
+                options = nccl_process_group_options()
+                if options is None:
+                    options = dist.ProcessGroupNCCL.Options()
                 options.config.max_ctas = 4
                 return options
             except (AttributeError, RuntimeError):
@@ -1470,9 +1474,9 @@ class TorchDist(Distributed):
             for ranks in sorted({d[dim] for d in all_dims if dim in d}):
                 pg = created.get(ranks)
                 if pg is None:
-                    pg = dist.new_group(ranks=list(ranks),
-                                        backend="nccl",
-                                        pg_options=_small_comm_options())
+                    pg = new_process_group(ranks=list(ranks),
+                                           backend="nccl",
+                                           pg_options=_small_comm_options())
                     created[ranks] = pg
                 if rank in ranks and dim not in self._cuda_obj_pgs:
                     self._cuda_obj_pgs[dim] = pg
@@ -1497,7 +1501,7 @@ class TorchDist(Distributed):
         for ranks in ip_to_ranks.values():
             # All global ranks from the default process group to participate in the call,
             # even if some ranks are not part of the new process group being created
-            pg = dist.new_group(ranks=ranks, backend='cuda:nccl,cpu:gloo')
+            pg = new_process_group(ranks=ranks, backend='cuda:nccl,cpu:gloo')
             if int(self.rank) in ranks:
                 logger.debug(
                     f"[Rank {self.rank}] Done setting local comm. ip_to_ranks: {ip_to_ranks}"

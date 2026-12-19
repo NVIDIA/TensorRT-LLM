@@ -298,7 +298,8 @@ def _setup_vendored_triton_kernels():
 
 def _prepare_environment() -> None:
     """Phase 1: environment and library preparation, before the Torch import."""
-    # The legacy NCCL process group honors the CUDA device selected by each worker.
+    # Legacy NCCL honors the worker's selected CUDA device. Some PyTorch 2.15
+    # builds report coalesced NCCL2 work complete before it finishes.
     os.environ.setdefault("TORCH_DIST_USE_NCCL2", "0")
     _set_numexpr_thread_default()
     _keep_inductor_compile_pool_alive()

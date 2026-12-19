@@ -22,6 +22,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.comm.ulysses_ce_exchange import (
     ulysses_ce_exchange,
@@ -42,8 +43,8 @@ def _attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any)
 
 def _run_cell(rank: int, world_size: int, rendezvous: str, spec: dict[str, Any]) -> None:
     torch.cuda.set_device(rank)
-    dist.init_process_group(
-        "nccl",
+    init_torch_distributed(
+        backend="nccl",
         init_method=rendezvous,
         rank=rank,
         world_size=world_size,

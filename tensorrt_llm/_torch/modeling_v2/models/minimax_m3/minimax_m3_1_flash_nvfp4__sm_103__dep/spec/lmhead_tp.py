@@ -79,6 +79,7 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.distributed.pg_utils import new_process_group
 from tensorrt_llm.logger import logger
 
 #: Ranks of the node-local head group.
@@ -641,7 +642,7 @@ def _setup_wide(lm_head, g: int, rows: int, node_groups, ns) -> Optional["_TPSta
     mine, mypg = None, None
     for i in range(0, world, g):  # world-collective, same order on every rank
         grp = sorted(flat[i : i + g])
-        pg = dist.new_group(ranks=grp)
+        pg = new_process_group(ranks=grp)
         if rank in grp:
             mine, mypg = grp, pg
     import torch.distributed._symmetric_memory as symm_mem
@@ -792,7 +793,7 @@ def _setup_collective(lm_head) -> None:
         return
     mine = None
     for g in groups:  # world-collective, same order on every rank
-        pg = dist.new_group(ranks=g)
+        pg = new_process_group(ranks=g)
         if rank in g:
             mine, mypg = g, pg
     import torch.distributed._symmetric_memory as symm_mem

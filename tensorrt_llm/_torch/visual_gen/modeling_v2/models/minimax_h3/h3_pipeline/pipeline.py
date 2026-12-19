@@ -24,6 +24,7 @@ import torch
 import torch.distributed as dist
 from PIL import Image
 
+from tensorrt_llm._torch.distributed.pg_utils import new_process_group
 from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema, RefSlotSpec, RoleSpec
@@ -150,7 +151,7 @@ class MiniMaxH3Pipeline(H3PipelineBase):
             if self.text_encoder_tp_size == world_size:
                 group = dist.group.WORLD
             else:
-                group = dist.new_group(
+                group = new_process_group(
                     ranks=text_encoder_tp_ranks,
                     use_local_synchronization=False,
                 )

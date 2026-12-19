@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import os
 
 import pytest
@@ -19,6 +22,27 @@ from tensorrt_llm.llmapi import KvCacheConfig
 from tensorrt_llm.llmapi.llm_args import RayPlacementConfig
 
 
+class NcclBackendInspector:
+    """Report the CUDA communication backend of a real Ray worker."""
+
+    device_id: int
+
+    def uses_nccl2(self) -> bool:
+        """Whether the worker's initialized CUDA process group uses NCCL2."""
+        import torch
+        import torch.distributed as dist
+
+        group = dist.group.WORLD
+        assert group is not None
+        device = torch.device("cuda", self.device_id)
+        backend = group._get_backend(device)
+        assert backend.name() in ("nccl", "nccl2")
+        uses_nccl2 = backend.name() == "nccl2"
+        if uses_nccl2:
+            assert group.bound_device_id == device
+        return uses_nccl2
+
+
 @pytest.mark.gpu2
 def test_worker_extension():
     llm = LLM(model=llm_models_root() / "Qwen3/Qwen3-0.6B",
@@ -31,7 +55,9 @@ def test_worker_extension():
 
 
 @pytest.mark.gpu4
-def test_placement_env_vars(setup_ray_cluster, monkeypatch):
+@pytest.mark.parametrize("use_nccl2", [False, True],
+                         ids=["nccl-legacy", "nccl2"])
+def test_placement_env_vars(setup_ray_cluster, monkeypatch, use_nccl2):
     port = setup_ray_cluster
     monkeypatch.setenv("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES", "1")
 
@@ -47,7 +73,8 @@ def test_placement_env_vars(setup_ray_cluster, monkeypatch):
                 "TRTLLM_RAY_PER_WORKER_GPUS": "0.8",
                 "TRTLLM_RAY_BUNDLE_INDICES": ",".join(map(str, bundle_indices)),
                 "RAY_ADDRESS": f"localhost:{port}",
-                "TLLM_RAY_FORCE_LOCAL_CLUSTER": "0"
+                "TLLM_RAY_FORCE_LOCAL_CLUSTER": "0",
+                "TORCH_DIST_USE_NCCL2": "1" if use_nccl2 else "0",
             }
         }
 
@@ -64,6 +91,9 @@ def test_placement_env_vars(setup_ray_cluster, monkeypatch):
             kv_cache_config=KvCacheConfig(free_gpu_memory_fraction=0.1),
             tensor_parallel_size=2,
             orchestrator_type="ray",
+            ray_worker_extension_cls=
+            ("_torch.ray_orchestrator.multi_gpu.test_executor.NcclBackendInspector"
+             ),
         )
 
         inference_actor_uuids = ray.get(
@@ -73,6 +103,8 @@ def test_placement_env_vars(setup_ray_cluster, monkeypatch):
 
         assert sorted(inference_actor_uuids) == sorted(expected_uuids), \
             f"Workers not placed on expected GPUs. Expected UUIDs: {expected_uuids}, Got: {inference_actor_uuids}"
+        assert ray.get(
+            llm._collective_rpc.remote("uses_nccl2")) == [use_nccl2] * 2
 
     finally:
         if pg is not None:

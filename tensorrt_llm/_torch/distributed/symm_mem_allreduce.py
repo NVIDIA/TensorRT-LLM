@@ -7,13 +7,14 @@ This module provides PyTorch Symmetric Memory-based allreduce operations,
 leveraging MULTIMEM hardware instructions.
 """
 
-from typing import Optional
+from typing import Optional, cast
 
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as torch_symm_mem
 from torch import nn
 
+from tensorrt_llm._torch.distributed.pg_utils import new_process_group
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -103,7 +104,7 @@ class SymmetricMemoryAllReduce(nn.Module):
                 return
             # Get actual TP group ranks from mapping (tp_group is a property, not a method)
             tp_group_ranks = mapping.tp_group
-            self.group = dist.new_group(tp_group_ranks) if len(tp_group_ranks) > 1 else None
+            self.group = new_process_group(tp_group_ranks) if len(tp_group_ranks) > 1 else None
 
         # Enable symmetric memory for this group
         try:
@@ -229,7 +230,7 @@ class SymmetricMemoryAllReduce(nn.Module):
 
         # Perform MULTIMEM allreduce
         # Pass group name string (matching vLLM's implementation)
-        group_name_str = str(self.group.group_name)
+        group_name_str = str(cast(dist.ProcessGroup, self.group).group_name)
         torch.ops.symm_mem.multimem_all_reduce_(
             self.buffer[: inp.numel()],
             "sum",

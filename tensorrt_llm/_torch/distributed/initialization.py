@@ -11,6 +11,7 @@ import os
 import socket
 import sys
 from collections.abc import Callable, Iterator
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import psutil
@@ -20,6 +21,8 @@ from torch.distributed.constants import default_pg_timeout
 
 from tensorrt_llm.bindings import set_nccl_env_defaults
 from tensorrt_llm.logger import logger
+
+from .pg_utils import nccl_process_group_options
 
 if TYPE_CHECKING:
     from mpi4py import MPI
@@ -244,6 +247,7 @@ def init_torch_distributed(
     store: dist.Store | None = None,
     init_method: str | None = None,
     device_id: torch.device | None = None,
+    timeout: timedelta | None = None,
 ) -> None:
     """Initialize a worker's default PyTorch process group with its launch settings.
 
@@ -257,15 +261,25 @@ def init_torch_distributed(
         world_size: Number of ranks in the default group.
         store: Launcher-provided rendezvous store, mutually exclusive with init_method.
         init_method: Rendezvous URL; PyTorch defaults to ``env://`` without a store.
-        device_id: CUDA device already assigned by the worker, when eager NCCL setup is needed.
+        device_id: Assigned CUDA device for eager NCCL setup. When unset, implicit
+            NCCL2 uses the current CUDA device with lazy options when supported.
+            The worker must select its assigned device before this call.
+        timeout: Process-group operation timeout; PyTorch's backend default when unset.
     """
-    # Pass only the rendezvous arguments that the caller set, so that each
-    # caller makes the same init_process_group() call as it would directly.
+    # Preserve caller-provided rendezvous arguments.
     rendezvous = {}
     if store is not None:
         rendezvous["store"] = store
     if init_method is not None:
         rendezvous["init_method"] = init_method
+    if timeout is not None:
+        rendezvous["timeout"] = timeout
+    options = nccl_process_group_options(backend) if device_id is None else None
+    if options is not None and torch.cuda.is_available():
+        rendezvous["pg_options"] = options
+        if timeout is not None:
+            options._timeout = timeout
+        device_id = torch.device("cuda", torch.cuda.current_device())
     dist.init_process_group(
         backend=backend,
         rank=rank,
@@ -562,7 +576,7 @@ def model_streamer_torch_distributed(rank: int, world_size: int) -> Iterator[Non
                 f"does not match the TRT-LLM mapping (rank {rank} of {world_size})"
             )
         backends = dict(entry.split(":", 1) for entry in dist.get_backend_config().split(","))
-        if backends.get("cuda") != "nccl":
+        if backends.get("cuda") not in ("nccl", "nccl2", "nccl-lazy"):
             raise RuntimeError(
                 f"Model Streamer distributed streaming only works with nccl, but got {backends}"
             )

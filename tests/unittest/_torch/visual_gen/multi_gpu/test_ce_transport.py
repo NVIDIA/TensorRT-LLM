@@ -15,11 +15,19 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransport
 
 
-def _exchange_and_recover(rank: int, world_size: int) -> None:
+def _exchange_and_recover(
+    rank: int, world_size: int, expected_backend: str, debug_detail: bool
+) -> None:
     from tensorrt_llm._torch.visual_gen.parallel import _wait_many, ce_transport
     from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransport
 
     device = torch.device("cuda", rank)
+    group = dist.group.WORLD
+    assert group is not None
+    backend = group._get_backend(device)
+    assert backend.name() == expected_backend
+    if debug_detail:
+        assert isinstance(backend, dist.distributed_c10d._ProcessGroupWrapper)
     with patch.object(
         ce_transport, "_peer_atomics_error", return_value="unavailable" if rank == 0 else ""
     ):
@@ -186,7 +194,16 @@ def _exercise_transport(transport: "CeTransport", nflags: int, *, expect_fused: 
     transport.close()
 
 
-def test_ce_transport() -> None:
+@pytest.mark.parametrize(
+    ("use_nccl2", "debug_detail"),
+    [
+        pytest.param(False, False, id="nccl-legacy"),
+        pytest.param(True, False, id="nccl2"),
+        pytest.param(False, True, id="nccl-legacy-debug"),
+        pytest.param(True, True, id="nccl2-debug"),
+    ],
+)
+def test_ce_transport(use_nccl2: bool, debug_detail: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     if torch.cuda.device_count() < 2:
         pytest.skip("Requires two GPUs")
     from cuda.bindings import runtime as cudart
@@ -198,4 +215,15 @@ def test_ce_transport() -> None:
         assert int(status) == 0, status
         if not supported:
             pytest.skip("Requires native peer atomics in both directions")
-    run_distributed(2, _exchange_and_recover, dist_backend="nccl", preload=("tensorrt_llm",))
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("TORCH_DIST_USE_NCCL2", "1" if use_nccl2 else "0")
+    monkeypatch.setenv("TORCH_DISTRIBUTED_DEBUG", "DETAIL" if debug_detail else "OFF")
+    run_distributed(
+        2,
+        _exchange_and_recover,
+        "nccl2" if use_nccl2 else "nccl",
+        debug_detail,
+        dist_backend="nccl",
+        preload=("tensorrt_llm",),
+        reuse=False,
+    )

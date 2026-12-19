@@ -313,6 +313,8 @@ def _run_process_group() -> bool:
     """Verify the process-group dispatcher path does not claim native probe
     metadata.
     """
+    from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+
     rank = tensorrt_llm.mpi_rank()
     torch.cuda.set_device(rank)
     port = None
@@ -321,7 +323,9 @@ def _run_process_group() -> bool:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
     port = MPI.COMM_WORLD.bcast(port, root=0)
-    dist.init_process_group("nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2)
+    init_torch_distributed(
+        backend="nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=2
+    )
     try:
         group = dist.distributed_c10d._get_default_group().boxed()
         local = torch.full((2, 4), rank + 1.0, device="cuda")

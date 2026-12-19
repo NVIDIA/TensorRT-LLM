@@ -154,13 +154,39 @@ def gloo_world():
         dist.destroy_process_group()
 
 
+def test_debug_wrapped_gloo_remains_unsupported(gloo_world: dist.ProcessGroup) -> None:
+    previous_level = dist.get_debug_level()
+    group = None
+    try:
+        dist.set_debug_level(dist.DebugLevel.DETAIL)
+        created = dist.new_group(backend="gloo")
+        assert isinstance(created, dist.ProcessGroup)
+        group = created
+        device = torch.device("cpu")
+        backend = group._get_backend(device)
+        assert isinstance(backend, dist.distributed_c10d._ProcessGroupWrapper)
+        assert backend.name() == "gloo"
+        assert "gloo" in " ".join(symm_mem_pool._nccl_backend_reasons(group, device))
+    finally:
+        if group is not None:
+            dist.destroy_process_group(group)
+        dist.set_debug_level(previous_level)
+
+
+@pytest.mark.parametrize("backend_name", ["nccl", "nccl2", "nccl-lazy"])
+def test_nccl_backend_names_are_supported(backend_name: str) -> None:
+    backend = SimpleNamespace(name=lambda: backend_name)
+    group = SimpleNamespace(_get_backend=lambda device: backend)
+    assert symm_mem_pool._nccl_backend_reasons(group, torch.device("cuda:0")) == []
+
+
 def test_probe_declines_gloo_without_cuda(gloo_world):
     ok, reason = probe_symmetric_memory(gloo_world, torch.device("cpu"))
     assert ok is False
     assert reason.startswith("rank 0: ")
     assert "needs >= 2 ranks" in reason
     assert "device cpu is not a CUDA device" in reason
-    assert "ProcessGroupGloo" in reason and "ProcessGroupNCCL" in reason
+    assert "gloo" in reason and "ProcessGroupNCCL" in reason
     # The same verdict with a string device and an explicit channel need.
     assert probe_symmetric_memory(gloo_world, "cpu", min_channels=4)[0] is False
     with pytest.raises(ValueError, match="process group"):

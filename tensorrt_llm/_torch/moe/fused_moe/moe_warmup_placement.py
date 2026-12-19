@@ -966,6 +966,7 @@ class WarmupPlacementController:
         import torch.distributed as dist
 
         from tensorrt_llm._torch.distributed.initialization import ensure_cutedsl_torch_distributed
+        from tensorrt_llm._torch.distributed.pg_utils import new_process_group
 
         ensure_cutedsl_torch_distributed(self.ep_size)
         if dist.get_world_size() != self.ep_size:
@@ -976,7 +977,7 @@ class WarmupPlacementController:
         options = dist.ProcessGroupNCCL.Options()
         options.config.min_ctas = 1
         options.config.max_ctas = _EXCHANGE_CTAS
-        group = dist.new_group(
+        group = new_process_group(
             list(range(self.ep_size)), backend="nccl", pg_options=options, sort_ranks=False
         )
         # The first NCCL call of the group involves every rank; later transfers pair only some.

@@ -6,9 +6,12 @@ the sampler's workspace reservation and the vocab-parallel Markov block's setup 
 merge hooks' operand checks. CPU only."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
+import torch.distributed as dist
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 
@@ -25,6 +28,60 @@ except NoTarget as exc:
     pytest.skip(str(exc), allow_module_level=True)
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.parametrize("scope", ["node", "wide"])
+def test_head_groups_keep_nccl2_parent_policy(
+    monkeypatch: pytest.MonkeyPatch, fresh_nccl_backend: None, scope: str
+) -> None:
+    options = dist.ProcessGroupNCCL.Options()
+    if not hasattr(options, "lazy_init"):
+        pytest.skip("requires NCCL2 lazy options")
+    options.lazy_init = True
+    parent = Mock(bound_device_id=torch.device("cuda", 1))
+    parent._get_backend.return_value.options = options
+    monkeypatch.setattr(dist, "group", SimpleNamespace(WORLD=parent))
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_backend", lambda group=None: "nccl")
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 1)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: 32)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    with FakeTensorMode():
+        head = SimpleNamespace(weight=torch.empty((64, 128), dtype=torch.bfloat16, device="cuda:1"))
+
+    # Only CUDA allocation and communication are replaced; both callers use the real group helper.
+    tensor, empty = torch.tensor, torch.empty
+    monkeypatch.setattr(torch, "tensor", lambda *a, **kw: tensor(*a, **{**kw, "device": "cpu"}))
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: empty(*a, **{**kw, "device": "cpu"}))
+
+    def gather_nodes(output: torch.Tensor, value: torch.Tensor) -> None:
+        row = value.tolist()
+        output.copy_(tensor([[row[0] + rank // lmhead_tp.TP, *row[1:]] for rank in range(32)]))
+
+    monkeypatch.setattr(dist, "all_gather_into_tensor", gather_nodes)
+    monkeypatch.setattr(dist, "all_reduce", lambda *a, **kw: None)
+    from cuda.bindings import driver as cu
+
+    monkeypatch.setattr(cu, "cuDeviceGetAttribute", lambda *a: (cu.CUresult.CUDA_SUCCESS, 1))
+
+    class GroupBoundary(Exception):
+        pass
+
+    nodes = [list(range(rank, rank + lmhead_tp.TP)) for rank in range(0, 32, lmhead_tp.TP)]
+    size = lmhead_tp.TP if scope == "node" else 16
+    expected_groups = [list(range(rank, rank + size)) for rank in range(0, 32, size)]
+    create_group = Mock(side_effect=[None] * (len(expected_groups) - 1) + [GroupBoundary])
+    monkeypatch.setattr(dist, "new_group", create_group)
+    monkeypatch.setattr(lmhead_tp, "_SETUP_DONE", False)
+    with pytest.raises(GroupBoundary):
+        if scope == "node":
+            lmhead_tp.setup(head)
+        else:
+            lmhead_tp._setup_wide(head, 16, 1, nodes, None)
+    assert [call.kwargs["ranks"] for call in create_group.call_args_list] == expected_groups
+    assert all(call.kwargs["pg_options"].lazy_init for call in create_group.call_args_list)
 
 
 def test_wide_group_holds_each_vocab_slice_once():

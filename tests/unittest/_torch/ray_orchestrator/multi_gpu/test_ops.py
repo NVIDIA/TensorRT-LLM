@@ -27,6 +27,8 @@ except ModuleNotFoundError:
     from tensorrt_llm.executor.ray import stub as ray
 
 from tensorrt_llm._torch.distributed.communicator import TorchDist
+from tensorrt_llm._torch.distributed.initialization import \
+    init_torch_distributed
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.mapping import DeviceMeshTopology, Mapping
 
@@ -137,7 +139,7 @@ class _DistributedRayWorkerBase:
         if self.rank != 0:
             self.store = self._create_tcp_store(port)
         assert self.store is not None
-        torch.distributed.init_process_group(
+        init_torch_distributed(
             backend="cuda:nccl,cpu:gloo",
             store=self.store,
             world_size=self.world_size,

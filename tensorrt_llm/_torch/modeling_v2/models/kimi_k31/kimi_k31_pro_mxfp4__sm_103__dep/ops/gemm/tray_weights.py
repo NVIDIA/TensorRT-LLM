@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.distributed as dist
@@ -15,6 +15,7 @@ import torch.distributed._symmetric_memory as symm_mem
 
 from tensorrt_llm._dlpack_utils import pack_strided_memory
 from tensorrt_llm._torch.distributed.initialization import ensure_cutedsl_torch_distributed
+from tensorrt_llm._torch.distributed.pg_utils import new_process_group
 from tensorrt_llm._torch.modules.dwdp import vmm
 from tensorrt_llm._utils import mpi_comm
 from tensorrt_llm.mapping import Mapping
@@ -49,7 +50,10 @@ def tray_process_group(mapping: Mapping) -> dist.ProcessGroup:
     ensure_cutedsl_torch_distributed(mapping.world_size)
     begin = mapping.tp_rank // GROUP_SIZE * GROUP_SIZE
     ranks = mapping.tp_group[begin : begin + GROUP_SIZE]
-    return dist.new_group(ranks=ranks, backend="nccl", use_local_synchronization=True)
+    return cast(
+        dist.ProcessGroup,
+        new_process_group(ranks=ranks, backend="nccl", use_local_synchronization=True),
+    )
 
 
 class TrayExchange:

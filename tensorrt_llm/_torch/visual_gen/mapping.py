@@ -28,12 +28,20 @@ import itertools
 import os
 from typing import Optional
 
+import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
 from tensorrt_llm._torch.device_mesh import DeviceMeshTopologyImpl, SingleProcessGroup
 from tensorrt_llm._torch.distributed.communicator import Distributed, TorchDist
+from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
+from tensorrt_llm._torch.distributed.pg_utils import (
+    device_mesh_backend_options,
+    flatten_device_mesh,
+    nccl_process_group_options,
+    new_process_group,
+)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -278,7 +286,7 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
             ranks = sorted(host_to_ranks[host])
             # All global ranks from the default process group to participate in the call,
             # even if some ranks are not part of the new process group being created
-            pg = dist.new_group(ranks=ranks, backend="cuda:nccl,cpu:gloo")
+            pg = new_process_group(ranks=ranks, backend="cuda:nccl,cpu:gloo")
             if int(self._rank) in ranks:
                 logger.debug(
                     f"[Rank {self._rank}] Done setting local comm. ip_to_ranks: {host_to_ranks}"
@@ -322,10 +330,19 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
 
         shape = tuple(self._dim_sizes[d] for d in self._dim_names)
 
+        if not dist.is_initialized():
+            options = nccl_process_group_options(dist.Backend.UNDEFINED)
+            if options is not None:
+                if torch.cuda.is_initialized():
+                    init_torch_distributed(backend=dist.Backend.UNDEFINED, rank=-1, world_size=-1)
+                else:
+                    dist.init_process_group(pg_options=options)
+
         cls.device_mesh = init_device_mesh(
             "cuda",
             mesh_shape=shape,
             mesh_dim_names=self._dim_names,
+            **device_mesh_backend_options(shape),
         )
         logger.debug(
             f"VisualGenMapping.build_mesh: dims={self._dim_names}, "
@@ -343,8 +360,8 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
                         "seq_mesh requires adjacent mesh dims cp_row, cp_col, ulysses; "
                         f"fix dim order (got {names!r})."
                     )
-                VisualGenMapping.seq_mesh = cls.device_mesh["cp_row", "cp_col", "ulysses"]._flatten(
-                    mesh_dim_name="seq"
+                VisualGenMapping.seq_mesh = flatten_device_mesh(
+                    cls.device_mesh["cp_row", "cp_col", "ulysses"], mesh_dim_name="seq"
                 )
             else:
                 cp_idx = self._dim_names.index("cp")
@@ -354,8 +371,8 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
                         "seq_mesh requires cp and ulysses adjacent; "
                         f"fix dim order (got {self._dim_names!r})"
                     )
-                VisualGenMapping.seq_mesh = cls.device_mesh["cp", "ulysses"]._flatten(
-                    mesh_dim_name="seq"
+                VisualGenMapping.seq_mesh = flatten_device_mesh(
+                    cls.device_mesh["cp", "ulysses"], mesh_dim_name="seq"
                 )
 
         if self._use_attn2d_plane:
@@ -370,7 +387,7 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
         cls = DeviceMeshTopologyImpl
         assert cls.device_mesh is not None
         cp_sub: DeviceMesh = cls.device_mesh["cp_row", "cp_col"]
-        self._cp_plane_mesh_flat = cp_sub._flatten(mesh_dim_name="cp")
+        self._cp_plane_mesh_flat = flatten_device_mesh(cp_sub, mesh_dim_name="cp")
         # Same row r, columns c \in [0, col): fiber along ``cp_col``.
         self._attn2d_row_group = cp_sub["cp_col"].get_group()
         # Same col c, rows r \in [0, row): fiber along ``cp_row``.
@@ -423,14 +440,14 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
         # use_local_synchronization=False since new_group is world-collective, so every
         # rank (including non-VAE ranks) must participate or the next world-wide
         # collective deadlocks.
-        pg = dist.new_group(self._vae_ranks, use_local_synchronization=False)
+        pg = new_process_group(self._vae_ranks, use_local_synchronization=False)
         if self._rank in self._vae_ranks:
             self._vae_group = pg
 
         adj_groups: list[Optional[ProcessGroup]] = [None] * (self.parallel_vae_size - 1)
         for i in range(self.parallel_vae_size - 1):
             ranks = [self._vae_ranks[i], self._vae_ranks[i + 1]]
-            pg = dist.new_group(ranks, use_local_synchronization=False)
+            pg = new_process_group(ranks, use_local_synchronization=False)
             if self._rank in ranks:
                 adj_groups[i] = pg
         if self._rank in self._vae_ranks:
@@ -551,7 +568,7 @@ class VisualGenMapping(DeviceMeshTopologyImpl):
                     return SingleProcessGroup.get_group()
                 return None
             cp_sub: DeviceMesh = cls.device_mesh["cp_row", "cp_col"]
-            self._cp_plane_mesh_flat = cp_sub._flatten(mesh_dim_name="cp")
+            self._cp_plane_mesh_flat = flatten_device_mesh(cp_sub, mesh_dim_name="cp")
         return self._cp_plane_mesh_flat.get_group()
 
     @property
