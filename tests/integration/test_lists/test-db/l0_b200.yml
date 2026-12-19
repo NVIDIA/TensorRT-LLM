@@ -426,6 +426,8 @@ l0_b200:
   - unittest/_torch/visual_gen/test_attention_perf.py
   - unittest/_torch/visual_gen/test_qwen_image_layered_registry.py
   - unittest/_torch/visual_gen/test_qwen_image_registry.py
+  - unittest/_torch/visual_gen/test_qwen_image_21_pipeline_contract.py
+  - unittest/_torch/visual_gen/test_qwen_image_21_quantization.py
   - unittest/_torch/visual_gen/test_model_loader.py
   - unittest/_torch/visual_gen/test_fp4_conv_autotuner.py
   - unittest/_torch/visual_gen/test_flux3_pipeline.py

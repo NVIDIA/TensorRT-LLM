@@ -280,6 +280,8 @@ l0_cpu:
   - unittest/utils/test_llm_data.py
   - unittest/utils/test_frame_stack_reserve.py
   - unittest/visual_gen/test_output.py
+  - unittest/visual_gen/test_qwen_image_21_config_schema.py
+  - unittest/visual_gen/test_qwen_image_21_production_artifacts.py
 - condition:
     ranges:
       system_gpu_count:

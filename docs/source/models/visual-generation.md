@@ -43,6 +43,7 @@ TensorRT-LLM **VisualGen** provides a unified inference stack for diffusion mode
 | `FastVideo/FastVideo-FastH3-8-Step-V2` | Text-to-Video (with Audio, 8-step distilled) |
 | `Qwen/Qwen-Image` | Text-to-Image |
 | `Qwen/Qwen-Image-2512` | Text-to-Image |
+| `Qwen/Qwen-Image-2.1` | Text-to-Image |
 | `Qwen/Qwen-Image-Layered` | Image-to-Image |
 | `Qwen/Qwen-Image-Edit-2511` | Image Editing (text+images-to-image) |
 | `nvidia/Cosmos3-Nano` | Text-to-Image, Text-to-Video, Image-to-Video |
@@ -79,6 +80,7 @@ Models are auto-detected from the checkpoint directory. Diffusers-format models 
 | **MiniMax-H3**† | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | No | Yes | Yes | No | No | Yes | Yes | No |
 | **FastH3**‡ | Yes | Yes | No | No | No | No | No | No | No | No | Yes | Yes | No | No | No | No | No |
 | **Qwen-Image** | Yes | Yes | Yes | Yes | No | No | Yes | Yes | No | Yes | Yes | Yes | Yes | Yes | No | No | No |
+| **Qwen-Image 2.1** | Yes | Yes | No | No | No | No | Yes | No | No | No | No | Yes | No | No | No | No | No |
 | **Qwen-Image-Layered** | Yes | No | No | Yes | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No |
 | **Qwen-Image-Edit-2511** | Yes | Yes | No | No | No | No | Yes | Yes | No | Yes | Yes | Yes | No | No | No | No | No |
 | **Cosmos3**\*\*\*\* | Yes | Yes | No | No | Yes\*\* | Yes | Yes | Yes | Yes | Yes | Yes | Yes | No | No | Yes | No | No |
@@ -215,6 +217,19 @@ FLUX.2, FLUX 3 and Qwen-Image-Edit accept a list of reference images on `image_r
 
 The same fields carry references over `trtllm-serve`; see [`examples/visual_gen/serve/`](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve) for request examples.
 
+## Qwen-Image 2.1
+
+TensorRT-LLM supports text-to-image generation only for this checkpoint.
+The image decoder requires a Diffusers build that exports `AutoencoderKLQwenImage21`,
+which is missing from the repository's pinned Diffusers 0.40.0.
+Review the [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE)
+before downloading or using the weights.
+
+To enable classifier-free guidance (CFG), set `guidance_scale` above 1 and
+supply a `negative_prompt` (an empty string also works). The default scale
+of 1 ignores negative prompts. With CFG enabled, set `parallel_config.cfg_size: 2`
+to split the positive and negative branches across two GPUs.
+
 ## FLUX 3 Notes
 
 - FLUX 3 encodes the prompt as given, without prompt upsampling. Write full scene captions, or
@@ -305,6 +320,13 @@ can use merged BF16 weights.
 
 Attention kernels use the same numbering with their own `ignore_steps` list;
 see [attention layer and step exclusions](../features/visualgen-quantized-attention.md#layer-and-step-exclusions).
+
+Qwen-Image 2.1 supports dynamic `FP8`, `FP8_BLOCK_SCALES`, and `NVFP4`
+quantization of transformer-block attention and feed-forward linear layers.
+Conditioning and input/output projections remain in BF16. Use `dynamic: true`
+with the original BF16 checkpoint; pre-quantized checkpoints are not supported.
+NVFP4 requires Blackwell or newer GPUs. Quantization is lossy; validate image
+quality for your prompts and settings.
 
 #### Wan VAE NVFP4
 
