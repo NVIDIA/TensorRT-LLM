@@ -3,9 +3,11 @@
 """``prompt_embeds`` on /v1/completions and as a chat content part (CPU, fake generator)."""
 
 import base64
+import dataclasses
 import gc
 import io
 import json
+import sys
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,9 +22,12 @@ from test_common.llm_data import llm_models_root
 from test_common.serve.app_factory import AggConfig, ServeTestEnv, isolated_serve_env
 from test_common.serve.fakes import FakeLLM
 
+import tensorrt_llm.serve.prompt_embeds as prompt_embeds_module
+from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
+from tensorrt_llm.inputs.registry import DefaultInputProcessor
 from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
-from tensorrt_llm.serve.chat_utils import parse_chat_messages_coroutines
+from tensorrt_llm.serve.chat_utils import MM_EMBEDS_MAX_BYTES_ENV, parse_chat_messages_coroutines
 from tensorrt_llm.serve.openai_protocol import ResponsesRequest
 from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.prompt_embeds import (
@@ -63,9 +68,13 @@ def serve_env(tmp_path: Path) -> Iterator[ServeTestEnv]:
         yield env
 
 
-def _client(env: ServeTestEnv, enabled: bool = True) -> tuple[OpenAIServer, TestClient]:
+def _client(
+    env: ServeTestEnv, enabled: bool = True, *, env_vars: tuple = ()
+) -> tuple[OpenAIServer, TestClient]:
     """Return (server, client) for a fake LLM server."""
-    server = env.build_openai_server(AggConfig(enable_prompt_embeds=enabled, hidden_size=HIDDEN))
+    server = env.build_openai_server(
+        AggConfig(enable_prompt_embeds=enabled, hidden_size=HIDDEN, env=env_vars)
+    )
     return server, env.client(server.app, lifespan=False)
 
 
@@ -170,9 +179,17 @@ def test_completion_malformed_payload(serve_env: ServeTestEnv) -> None:
 def test_completion_request_byte_limit(
     serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Payloads of one request share the byte limit."""
+    """Payloads of one request share the byte limit; too much base64 decodes none."""
     monkeypatch.setenv(PROMPT_EMBEDS_MAX_BYTES_ENV, "10000")
     payload = _b64(torch.zeros(16, HIDDEN))  # ~5 KB each
+    decodes = []
+    decode = prompt_embeds_module.load_base64_tensor_sized
+
+    def counting_decode(*args: Any, **kwargs: Any) -> Any:
+        decodes.append(args)
+        return decode(*args, **kwargs)
+
+    monkeypatch.setattr(prompt_embeds_module, "load_base64_tensor_sized", counting_decode)
     server, client = _client(serve_env)
     with client:
         assert _completion(client, prompt_embeds=payload).status_code == 200
@@ -180,6 +197,17 @@ def test_completion_request_byte_limit(
     assert response.status_code == 400
     assert "limit" in response.json()["message"]
     assert len(_generator(server).generate_calls) == 1
+    assert len(decodes) == 1
+    # At the base64 cutoff for two payloads decoding starts; one past it, none does.
+    # The base64 of 10000 bytes plus one extra payload's 2 padding bytes is
+    # 13336 characters; add 352 possible line breaks and those 2.
+    cutoff = 13690
+    for extra, starts in ((0, True), (1, False)):
+        decodes.clear()
+        first = "A" * (cutoff // 2)
+        with pytest.raises(ValueError):
+            decode_prompt_embeds([first, "A" * (cutoff - len(first) + extra)], max_bytes=10000)
+        assert bool(decodes) == starts
 
 
 def test_completion_byte_limit_counts_whole_storage(
@@ -205,12 +233,22 @@ def test_completion_byte_limit_counts_whole_storage(
     assert len(_generator(server).generate_calls) == 1
 
 
+@pytest.mark.parametrize("wrapped", [False, True], ids=["plain", "wrapped"])
 def test_completion_byte_limit_counts_whole_archive(
-    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch
+    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch, wrapped: bool
 ) -> None:
     """Each payload's whole decoded archive, not only its storage, is charged."""
-    payload = _b64(torch.zeros(16, HIDDEN))
+    # An archive of 1 mod 3 bytes: two such payloads, each with its own
+    # padding and MIME line breaks, still fit a limit of their decoded size.
+    payload = next(
+        p
+        for p in (_b64(torch.zeros(rows, HIDDEN)) for rows in range(16, 32))
+        if len(base64.b64decode(p)) % 3 == 1
+    )
     archive = len(base64.b64decode(payload))
+    if wrapped:
+        payload = base64.encodebytes(base64.b64decode(payload)).decode("ascii")
+        payload = payload.replace("\n", "\r\n")
     assert archive > torch.zeros(16, HIDDEN).untyped_storage().nbytes()
     for limit, status in ((2 * archive - 1, 400), (2 * archive, 200)):
         # The limit is read when the server starts.
@@ -221,16 +259,71 @@ def test_completion_byte_limit_counts_whole_archive(
         assert len(_generator(server).generate_calls) == (2 if status == 200 else 0)
 
 
-@pytest.mark.parametrize("value", ["256MiB", "", "0", "-1", str(2**64)])
-def test_bad_byte_limit_fails_startup(
-    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch, value: str
+@pytest.mark.parametrize(
+    ("env", "value"),
+    [(PROMPT_EMBEDS_MAX_BYTES_ENV, v) for v in ("256MiB", "", "0", "-1", str(2**64))]
+    + [(MM_EMBEDS_MAX_BYTES_ENV, "256MiB")],
+)
+def test_bad_byte_limit_fails_startup(serve_env: ServeTestEnv, env: str, value: str) -> None:
+    """A bad embeddings byte limit stops the server at startup."""
+    assert prompt_embeds_module.byte_limit_from_env(str(sys.maxsize), env, 1) == sys.maxsize
+    with pytest.raises(ValueError, match=env):
+        prompt_embeds_module.byte_limit_from_env(str(sys.maxsize + 1), env, 1)
+    with pytest.raises(ValueError, match=env):
+        _client(serve_env, env_vars=((env, value),))
+    if env == PROMPT_EMBEDS_MAX_BYTES_ENV:
+        # The variable is not read when prompt_embeds are disabled.
+        _client(serve_env, enabled=False)
+    else:
+        with pytest.raises(ValueError, match=env):
+            _client(serve_env, enabled=False)
+
+
+@pytest.mark.parametrize("source", ["env", "config"])
+def test_mm_byte_limit_is_read_at_startup(
+    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
-    """A bad TRTLLM_PROMPT_EMBEDS_MAX_BYTES stops a server that enables prompt_embeds."""
-    monkeypatch.setenv(PROMPT_EMBEDS_MAX_BYTES_ENV, value)
-    with pytest.raises(ValueError, match=PROMPT_EMBEDS_MAX_BYTES_ENV):
-        _client(serve_env)
-    # The variable is not read when prompt_embeds are disabled.
-    _client(serve_env, enabled=False)
+    """The multimodal embeddings limit set at startup holds for the server's life."""
+    for bad in (0, -1, True, 1.0, "1", sys.maxsize + 1):
+        with pytest.raises(ValueError, match="embeds_max_bytes"):
+            MultimodalServerConfig(embeds_max_bytes=bad)
+    for good in (1, sys.maxsize):
+        assert MultimodalServerConfig(embeds_max_bytes=good).embeds_max_bytes == good
+    # A model's media defaults sit under the server's options, on the server's copy.
+    monkeypatch.setattr(
+        "tensorrt_llm.serve.openai_server.BaseMultimodalInputProcessor", DefaultInputProcessor
+    )
+    monkeypatch.setattr(
+        DefaultInputProcessor,
+        "get_preferred_media_io_kwargs",
+        lambda self: {"video": {"num_frames": 8, "fps": 2}},
+        raising=False,
+    )
+    # The environment variable, when set, wins over the configured limit.
+    configured = 8 << 20 if source == "env" else 100000
+    shared = MultimodalServerConfig(
+        embeds_max_bytes=configured, media_io_kwargs={"video": {"num_frames": 4}}
+    )
+    config = AggConfig(hidden_size=HIDDEN, governor_queue=True, multimodal_server_config=shared)
+    if source == "env":
+        config = dataclasses.replace(config, env=((MM_EMBEDS_MAX_BYTES_ENV, "100000"),))
+    server = serve_env.build_openai_server(config)
+    client = serve_env.client(server.app, lifespan=False)
+    assert server.resource_governor.multimodal_server_config is server.multimodal_server_config
+    assert server.multimodal_server_config.media_io_kwargs == {"video": {"num_frames": 4, "fps": 2}}
+    # Neither a later environment nor another server built from the same
+    # config changes this server's limit.
+    serve_env.build_openai_server(
+        dataclasses.replace(config, env=((MM_EMBEDS_MAX_BYTES_ENV, str(2**30)),))
+    )
+    part = {"type": "image_embeds", "image_embeds": {"data": _b64(torch.zeros(512, HIDDEN))}}
+    with client:
+        response = _chat(client, [{"role": "user", "content": [part]}])
+    assert response.status_code == 400
+    assert "100000-byte limit" in response.text
+    assert not _generator(server).generate_calls
+    assert shared.embeds_max_bytes == configured
+    assert shared.media_io_kwargs == {"video": {"num_frames": 4}}
 
 
 @pytest.mark.parametrize("prompt", ["", None])
