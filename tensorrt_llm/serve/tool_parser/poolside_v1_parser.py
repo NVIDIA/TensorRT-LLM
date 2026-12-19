@@ -77,9 +77,11 @@ def _parse_argument_value(value: str, arg_type: str | None) -> Any:
             except (TypeError, ValueError):
                 return parsed
         if arg_type == "number" and not isinstance(parsed, bool):
+            if isinstance(parsed, (int, float)):
+                return parsed
             try:
-                return float(parsed)
-            except (TypeError, ValueError):
+                return _convert_number(str(parsed))
+            except (TypeError, ValueError, OverflowError):
                 return parsed
         return parsed
 
