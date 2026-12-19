@@ -487,8 +487,10 @@ def test_a_launch_waits_on_events_of_the_selected_host_completion_mode(
 ):
     """The completion thread synchronizes each launched batch's done event, a background wait:
     blocking under ``auto``, CUDA's default event under ``0``. The next launch synchronizes
-    the staged-inputs event, a fence: the default event under both. ``_run`` launches one batch on
-    a stand-in runner, and the test reads the events it created."""
+    the staged-inputs event, which the runner records after its forward, so that wait spans about
+    a forward: a result wait, with the same flags. ``_run`` launches one batch on a stand-in
+    runner, and the test reads the events it created. Fail-before: the staged-inputs event was a
+    fence, which spun under ``auto``."""
     host_completion_mode(mode)
     events = []
 
@@ -534,7 +536,7 @@ def test_a_launch_waits_on_events_of_the_selected_host_completion_mode(
     executor._fail.assert_not_called()
     (flight,) = flights
     (inputs,), _ = executor._runner.forward.call_args
-    assert [flags for flags, _ in events] == [{}, done_flags]
+    assert [flags for flags, _ in events] == [done_flags, done_flags]
     assert inputs.inputs_staged is events[0][1]
     assert flight.done is events[1][1]
     flight.done.record.assert_called_once_with()

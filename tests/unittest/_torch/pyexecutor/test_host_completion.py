@@ -418,6 +418,52 @@ def test_a_sync_debug_run_sees_every_stream_wait(
         assert event_calls == [{"blocking": True}]
 
 
+def test_allocation_ready_event_is_a_result_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A context request whose cache was allocated on the side stream gets a ready event there,
+    and its load waits on it while the allocation stream may still wait on a forward in flight:
+    a result wait, as the fallback's stream wait is. Fail-before: a fence, which spun under
+    auto."""
+    made = []
+    monkeypatch.setattr(kv_cache_manager_v2, "host_completion_event", _event_factory(made))
+    manager = SimpleNamespace(
+        _on_allocation_stream={5},
+        _allocation_stream=object(),
+        _allocation_ready={},
+        kv_cache_map={},
+        _stream=_stream(7),
+        _fresh_page_fill=None,
+    )
+    batch = SimpleNamespace(context_requests=[SimpleNamespace(py_request_id=5)])
+
+    kv_cache_manager_v2.KVCacheManagerV2._adopt_allocation_stream(manager, batch)
+    kv_cache_manager_v2.KVCacheManagerV2.wait_allocation_fences(manager, [5])
+
+    assert [(kind, flags) for kind, flags, _ in made] == [("result", {})]
+    ready = made[0][2]
+    assert manager._allocation_ready == {5: ready}
+    assert ready.mock_calls == [call.record(manager._allocation_stream), call.synchronize()]
+
+
+def test_the_host_function_drain_waits_on_a_result_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before a multimodal encoder step, the executor drains the host functions of the last graph
+    replay, waiting on an event recorded after the replay that spans the graph's work: a result
+    wait. Fail-before: a plain event, which spun under auto."""
+    from tensorrt_llm._torch import hostfunc
+
+    made = []
+    monkeypatch.setattr(hostfunc, "host_completion_event", _event_factory(made))
+    monkeypatch.setattr(hostfunc, "_replay_event", None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    hostfunc.record_hostfunc_graph_replay()
+    assert hostfunc.hostfuncs_pending()
+    hostfunc.drain_captured_hostfuncs()
+
+    assert [(kind, flags) for kind, flags, _ in made] == [("result", {})]
+    assert made[0][2].mock_calls == [call.record(), call.synchronize()]
+    assert not hostfunc.hostfuncs_pending()
+
+
 def _event_factory(made: list[tuple]) -> Callable[..., Mock]:
     # Stands in for host_completion_event: records each kind and flags with the event it returns.
     def make_event(kind: str, **flags) -> Mock:

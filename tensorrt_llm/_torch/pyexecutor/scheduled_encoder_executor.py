@@ -753,7 +753,9 @@ class ScheduledEncoderExecutor:
                 request.set_first_scheduled_time()
         batch = ScheduledRequests()
         batch.context_requests_last_chunk = requests
-        staged = host_completion_event("fence")
+        # The runner records it after its forward, so the next launch waits on it for about a
+        # forward: a result wait.
+        staged = host_completion_event("result")
         inputs = ScheduledInputs(
             batch=batch,
             gather_context_logits=any(request.py_return_context_logits for request in requests),

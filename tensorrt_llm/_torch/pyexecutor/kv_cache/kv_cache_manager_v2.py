@@ -7846,7 +7846,9 @@ class KVCacheManagerV2(BaseResourceManager):
         ]
         if not adopted:
             return
-        ready = host_completion_event("fence")
+        # Loads wait on it (wait_allocation_fences) while the allocation stream may still wait on a
+        # forward in flight: a result wait, as the fallback's stream wait is.
+        ready = host_completion_event("result")
         ready.record(self._allocation_stream)
         for request_id in adopted:
             self._on_allocation_stream.discard(request_id)
