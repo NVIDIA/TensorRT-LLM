@@ -1,0 +1,133 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Capabilities]
+//
+// Root engine capability snapshot (`EngineCapabilities`) and universal model/tokenizer descriptors.
+//
+// Integration model:
+//
+// * `EngineCapabilities` defines direct fields only for capabilities common to virtually all
+//   tokenized LLM engines (`model`, `tokenizer`, `sampling`, `stop`, `logprobs`).
+// * Optional or subsystem-specific capabilities live in their respective domain packages and are
+//   packed into `EngineCapabilities.custom_capabilities` (`trtllm.engine.capability`) only by
+//   engines that support those features. Minimal custom engines can omit `custom_capabilities`
+//   entirely.
+// * Absence of a capability message (or an `unsupported` parameter domain) means the feature is
+//   unavailable. Hosts reject undeclared request fields, out-of-domain values, or unregistered
+//   `google.protobuf.Any` extension `type_url` values per request with `ERROR_CODE_UNSUPPORTED`.
+
+syntax = "proto3";
+
+package trtllm.engine.capability.v2;
+
+import "engine/config/decoding/v2/sampling.proto";
+import "engine/config/decoding/v2/stop.proto";
+import "engine/config/output/v2/output.proto";
+import "engine/core/v2/build.proto";
+import "engine/core/v2/extension.proto";
+
+// Static model identity, sequence/batch admission limits, and default special tokens.
+message ModelCapabilities {
+  // Primary model identifier (for example a HuggingFace repository ID or local model directory
+  // name), treated as an atomic string.
+  string name = 1;
+
+  // External model aliases advertised by serving endpoints, each treated as an atomic string.
+  repeated string served_names = 2;
+
+  // Model architecture class identifier (for example `"LlamaForCausalLM"`).
+  string architecture = 3;
+
+  // Engine implementation identifier (for example `"trtllm-pytorch"`).
+  string engine_name = 4;
+
+  // Structured release version and build provenance of the engine.
+  trtllm.engine.core.v2.BuildVersion engine_version = 5;
+
+  // Model vocabulary size; valid token IDs lie in `[0, vocab_size)`.
+  uint32 vocab_size = 6;
+
+  // `true` for encoder-decoder architectures (enables `EncoderInput` in
+  // `InferenceRequest.extensions`).
+  bool is_encoder_decoder = 7;
+
+  // Maximum total sequence length (`prompt_tokens + completion_tokens`).
+  uint32 max_seq_len = 8;
+
+  // Maximum token budget scheduled per engine iteration. When `chunked_prefill` is `false`, this
+  // also caps single-request prompt length (scaled by active attention sequence/context sharding).
+  uint32 max_num_tokens = 9;
+
+  // Maximum concurrent batch size per engine iteration.
+  uint32 max_batch_size = 10;
+
+  // Whether chunked context prefill is enabled.
+  bool chunked_prefill = 11;
+
+  // Default end-of-sequence token IDs declared by the model configuration.
+  repeated sfixed32 eos_token_ids = 12;
+
+  // Beginning-of-sequence token ID; unset when the model defines none.
+  optional sfixed32 bos_token_id = 13;
+
+  // Default padding token ID; unset when none is defined (falls back to `eos_token_ids`).
+  optional sfixed32 pad_token_id = 14;
+
+  // Iteration cadence at which incremental streaming outputs are emitted (`>= 1`).
+  uint32 stream_interval = 15;
+
+  // Engine-recommended reasoning parser identifier; unset when none applies.
+  optional string default_reasoning_parser = 16;
+
+  // Engine-recommended tool-call parser identifier; unset when none applies.
+  optional string default_tool_call_parser = 17;
+}
+
+// Deterministic tokenizer consistency fingerprint verified by frontends at startup.
+message TokenizerFingerprint {
+  // Tokenizer vocabulary size.
+  uint32 vocab_size = 1;
+
+  // Canonical sorted set of end-of-sequence token IDs.
+  repeated sfixed32 eos_token_ids = 2;
+
+  // Beginning-of-sequence token ID, if defined.
+  optional sfixed32 bos_token_id = 3;
+
+  // Canonical 32-byte SHA-256 digest computed over key tokenizer asset files; empty when file
+  // digests are unavailable.
+  bytes files_sha256 = 4;
+}
+
+// Root capability snapshot published in `SessionAccepted.capabilities`,
+// `ControlService.GetInfo`, and `SessionNotice` (`CapabilitiesChangedNotice`).
+message EngineCapabilities {
+  // Static model identity and sequence/batch admission limits.
+  ModelCapabilities model = 1;
+
+  // Optional tokenizer verification fingerprint.
+  TokenizerFingerprint tokenizer = 2;
+
+  // Core random and greedy sampling parameter domains.
+  trtllm.engine.config.decoding.v2.SamplingCapabilities sampling = 3;
+
+  // Stop sequence, bad-word sequence, and minimum-length limits.
+  trtllm.engine.config.decoding.v2.StopCapabilities stop = 4;
+
+  // Generation and prompt log-probability limits.
+  trtllm.engine.config.output.v2.LogprobsCapabilities logprobs = 5;
+
+  // Maximum combined serialized byte size of all `TypedExtensionConfig` payloads carried on a
+  // single `InferenceRequest`.
+  uint32 max_extension_bytes = 6;
+
+  // Registry of all `google.protobuf.Any` extension schemas supported across extension categories
+  // on this host.
+  repeated trtllm.engine.core.v2.ExtensionDescriptor supported_extensions = 7;
+
+  // [#extension-category: trtllm.engine.capability]
+  // Optional and subsystem-specific capability payloads attached only when supported by the
+  // engine/host (at most one entry per `typed_config.type_url`).
+  repeated trtllm.engine.core.v2.TypedExtensionConfig custom_capabilities = 8;
+}

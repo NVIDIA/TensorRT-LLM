@@ -1,0 +1,94 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Scheduling]
+//
+// Request scheduling priority, attention data-parallel rank targeting, multi-agent / conversation
+// affinity configurations, and optional `SchedulingCapabilities` extension.
+
+syntax = "proto3";
+
+package trtllm.engine.config.scheduling.v2;
+
+import "engine/core/v2/extension.proto";
+
+// Single `(agent_type, node_id)` ancestor in a hierarchical multi-agent call tree.
+message AgentHierarchyNode {
+  // Logical agent role or class identifier, treated as an opaque name.
+  string agent_type = 1;
+
+  // Unique node identifier of this agent invocation (not tree depth).
+  int64 node_id = 2;
+}
+
+// Per-request scheduling and routing hints (`InferenceRequest.scheduling`).
+//
+// Requires `SchedulingCapabilities` in `EngineCapabilities.custom_capabilities` advertising support
+// for each populated field.
+message SchedulingConfig {
+  // Waiting-queue admission priority in `[0.0, 1.0]` where higher values are scheduled first;
+  // unset defaults to `0.5`. Gated by `SchedulingCapabilities.priority`.
+  optional float priority = 1;
+
+  // Preferred attention data-parallel (DP) rank target; unset allows any rank. Gated by
+  // `SchedulingCapabilities.dp_targeting`.
+  optional uint32 attention_dp_rank = 2;
+
+  // Whether the scheduler may overflow this request onto a non-target DP rank when
+  // `attention_dp_rank` is congested; unset defaults to `true`. Must be explicitly set to `false`
+  // when pairing a `DISAGG_SCHEDULE_STYLE_GENERATION_FIRST` context leg with a pinned
+  // `RendezvousTicket.attention_dp_rank`. Gated by `SchedulingCapabilities.dp_targeting`.
+  optional bool attention_dp_relax = 3;
+
+  // Root-to-leaf path in an agent execution tree; empty means none. Gated by
+  // `SchedulingCapabilities.agent_hierarchy`.
+  repeated AgentHierarchyNode agent_hierarchy = 4;
+
+  // Pre-verified sub-agent cache/routing affinity identifier, treated as an atomic key. Gated by
+  // `SchedulingCapabilities.subagent_affinity`.
+  optional string subagent_affinity_id = 5;
+
+  // Non-empty multi-turn conversation identifier for KV locality and session affinity, treated as
+  // an atomic key. Gated by `SchedulingCapabilities.conversation_id`.
+  optional string conversation_id = 6;
+
+  // Prior upstream queue wait time in microseconds used for age-aware admission ordering (does not
+  // shift `RequestTiming.host_accept_monotonic_ns`). Gated by `SchedulingCapabilities.queue_age`.
+  optional uint64 queue_age_us = 7;
+
+  // [#extension-category: trtllm.engine.scheduling]
+  // Pluggable scheduling policy hints.
+  repeated trtllm.engine.core.v2.TypedExtensionConfig extensions = 8;
+}
+
+// Support and scheduling effectiveness of `SchedulingConfig.priority`.
+message PriorityCapability {
+  // Whether `SchedulingConfig.priority` is accepted without `ERROR_CODE_UNSUPPORTED`.
+  bool supported = 1;
+
+  // Whether the engine's active waiting-queue policy actually reorders requests by `priority`.
+  bool effective = 2;
+}
+
+// [#extension: trtllm.engine.capability]
+// Optional capability payload advertised in `EngineCapabilities.custom_capabilities` by engines
+// supporting priority scheduling, DP rank targeting, or routing affinity hints.
+message SchedulingCapabilities {
+  // Waiting-queue priority support.
+  PriorityCapability priority = 1;
+
+  // Supports `SchedulingConfig.attention_dp_rank` and `SchedulingConfig.attention_dp_relax`.
+  bool dp_targeting = 2;
+
+  // Supports `SchedulingConfig.agent_hierarchy`.
+  bool agent_hierarchy = 3;
+
+  // Supports `SchedulingConfig.subagent_affinity_id`.
+  bool subagent_affinity = 4;
+
+  // Supports `SchedulingConfig.conversation_id`.
+  bool conversation_id = 5;
+
+  // Supports queue-wait admission ordering via `SchedulingConfig.queue_age_us`.
+  bool queue_age = 6;
+}

@@ -77,6 +77,7 @@ extensions = [
     'trtllm_config_selector',
     'trtllm_schema_assets',
     'trtllm_moe_dashboard',
+    'trtllm_proto_docs',
 ]
 
 if HAS_CPP_XML:

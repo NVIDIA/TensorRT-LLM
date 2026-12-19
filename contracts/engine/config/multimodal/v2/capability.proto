@@ -1,0 +1,152 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Multimodal Capabilities]
+//
+// Multimodal capability declarations (`MultimodalCapabilities`) advertised via
+// `EngineCapabilities.custom_capabilities`.
+
+syntax = "proto3";
+
+package trtllm.engine.config.multimodal.v2;
+
+import "engine/core/v2/extension.proto";
+import "engine/config/multimodal/v2/multimodal.proto";
+import "engine/type/v2/tensor.proto";
+
+// Schema constraints for a `ModelInputValue.tensor` entry.
+message TensorInputSpec {
+  // Expected tensor element type.
+  trtllm.engine.type.v2.DataType dtype = 1;
+
+  // Expected tensor rank (number of dimensions); unset allows variable rank validated by the
+  // model.
+  optional uint32 rank = 2;
+}
+
+// Schema constraints for a `ModelInputValue.list_value` entry.
+message ListInputSpec {
+  // Expected schema for each element of the `ModelInputList`.
+  ModelInputValueSpec element = 1;
+}
+
+// Schema constraints for a `ModelInputValue.map_value` entry.
+message MapInputSpec {
+  // Registered named entries permitted inside the nested `ModelInputMap`.
+  repeated ModelInputSpec entries = 1;
+}
+
+// Recursive schema descriptor mirroring `ModelInputValue`.
+message ModelInputValueSpec {
+  // Scalar or homogeneous primitive list branch of `ModelInputValue`.
+  enum ScalarKind {
+    // Unspecified scalar input kind.
+    UNSPECIFIED = 0;
+
+    // `ModelInputValue.int64_list`.
+    INT64_LIST = 1;
+
+    // `ModelInputValue.float64_list`.
+    FLOAT64_LIST = 2;
+
+    // `ModelInputValue.bool_value`.
+    BOOL = 3;
+
+    // `ModelInputValue.int64_value`.
+    INT64 = 4;
+
+    // `ModelInputValue.float64_value`.
+    FLOAT64 = 5;
+
+    // `ModelInputValue.string_value`.
+    STRING = 6;
+  }
+
+  // Concrete expected value schema.
+  oneof kind {
+    // Dense tensor constraints (`ModelInputValue.tensor`).
+    TensorInputSpec tensor = 1;
+
+    // Scalar or primitive list kind (`int64_list`, `float64_list`, `bool_value`, `int64_value`,
+    // `float64_value`, `string_value`).
+    ScalarKind scalar = 2;
+
+    // Ordered list schema (`ModelInputValue.list_value`).
+    ListInputSpec list = 3;
+
+    // Nested map schema (`ModelInputValue.map_value`).
+    MapInputSpec map = 4;
+  }
+}
+
+// Schema registration for one named entry in a `ModelInputMap` (`PreprocessedModeInput.model_inputs`).
+message ModelInputSpec {
+  // Atomic key name at this level of the `ModelInputMap` hierarchy (for example `"image"` at top
+  // level or `"pixel_values"` inside its nested `MapInputSpec`).
+  string name = 1;
+
+  // Expected recursive value schema for `name`.
+  ModelInputValueSpec value = 2;
+}
+
+// Registered dynamic media I/O keyword argument names for one `Modality`
+// (`DynamicParametersConfig.parameters_json`).
+message ModalityParameterSpec {
+  // Modality to which these I/O parameter names apply.
+  Modality modality = 1;
+
+  // Accepted top-level atomic JSON key names (for example `"num_frames"` or `"fps"`).
+  repeated string parameter_names = 2;
+}
+
+// [#extension: trtllm.engine.multimodal.mode]
+// Capability descriptor advertised in `MultimodalCapabilities.mode_capabilities` when the engine
+// accepts `MediaModeInput`.
+message MediaModeCapabilities {
+  // Supported raw media byte delivery sources in `MediaItem.source`.
+  repeated MediaSourceKind supported_media_sources = 1;
+
+  // Accepted dynamic I/O keyword argument keys per modality
+  // (`DynamicParametersConfig.parameters_json`).
+  repeated ModalityParameterSpec registered_io_parameters = 2;
+
+  // Accepted top-level atomic JSON key names in `DynamicProcessorOptions.parameters_json`.
+  repeated string registered_processor_parameters = 3;
+}
+
+// [#extension: trtllm.engine.multimodal.mode]
+// Capability descriptor advertised in `MultimodalCapabilities.mode_capabilities` when the engine
+// accepts `PreprocessedModeInput`.
+message PreprocessedModeCapabilities {
+  // Accepted top-level `PreprocessedModeInput.model_inputs` entries and recursive value schemas.
+  repeated ModelInputSpec registered_model_inputs = 1;
+
+  // Whether `PreprocessedModeInput.item_metadata` is mandatory.
+  bool requires_item_metadata = 2;
+
+  // Whether `PreprocessedModeInput.precomputed_embeddings` is supported.
+  bool precomputed_embeddings = 3;
+}
+
+// [#extension: trtllm.engine.capability]
+// Optional capability payload advertised in `EngineCapabilities.custom_capabilities` by multimodal
+// engines.
+//
+// Absence of `MultimodalCapabilities` indicates the model is text-only and rejects
+// `InferenceRequest.multimodal`.
+message MultimodalCapabilities {
+  // Supported media modalities.
+  repeated Modality supported_modalities = 1;
+
+  // [#extension-category: trtllm.engine.multimodal.mode]
+  // Supported multimodal execution modes and their mode-specific capability descriptors (such as
+  // `MediaModeCapabilities` and `PreprocessedModeCapabilities`; at most one entry per
+  // `typed_config.type_url`).
+  repeated trtllm.engine.core.v2.TypedExtensionConfig mode_capabilities = 2;
+
+  // Maximum multimodal items per request (`0` imposes no fixed item limit).
+  uint32 max_items_per_request = 3;
+
+  // Protocol version of image-aware KV routing conventions (`0` indicates unsupported).
+  uint32 image_routing_version = 4;
+}

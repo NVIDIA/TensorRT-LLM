@@ -1,0 +1,124 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Session Negotiation]
+//
+// Bidirectional session negotiation preferences (`SessionPreferences`), flow-control watermarks
+// (`SessionLimits`), and optional `TensorDeliveryCapabilities` extension.
+
+syntax = "proto3";
+
+package trtllm.engine.inference.v2;
+
+import "engine/type/v2/tensor.proto";
+import "google/protobuf/duration.proto";
+
+// Client-side preferences advertised in `SessionOpen.preferences` during session handshake.
+message SessionPreferences {
+  // Preferred large-tensor delivery mechanisms in descending order of preference (for example
+  // `[TENSOR_DELIVERY_METHOD_CUDA_IPC, TENSOR_DELIVERY_METHOD_SHARED_MEMORY, TENSOR_DELIVERY_METHOD_INLINE, TENSOR_DELIVERY_METHOD_BLOB_STORE]`).
+  // Empty defaults to `[TENSOR_DELIVERY_METHOD_INLINE, TENSOR_DELIVERY_METHOD_BLOB_STORE]`. The
+  // host selects an active delivery mechanism by intersecting this list in order with
+  // `TensorDeliveryCapabilities.supported_deliveries`.
+  repeated trtllm.engine.type.v2.TensorDeliveryMethod preferred_tensor_deliveries = 1;
+
+  // Maximum inline tensor byte size desired by the client (`0` uses the host default); the
+  // negotiated limit is `min(client_value, TensorDeliveryCapabilities.max_inline_bytes)`.
+  uint64 max_inline_tensor_bytes = 2;
+
+  // Request per-iteration `IterationStats` pushes on this session stream. To avoid duplicating
+  // high-rate telemetry across co-located frontends, the host pushes `IterationStats` only to the
+  // earliest active session with `subscribe_iteration_stats = true`.
+  bool subscribe_iteration_stats = 3;
+}
+
+// Host-enforced framing bounds, admission caps, and backpressure watermarks returned in
+// `SessionAccepted.limits`.
+message SessionLimits {
+  // Maximum number of output rows packed into a single `Frame`.
+  uint32 max_rows_per_frame = 1;
+
+  // Maximum serialized byte size of a single `Frame` (sized with headroom below the transport's
+  // maximum message size).
+  uint64 max_frame_bytes = 2;
+
+  // Maximum concurrent in-flight requests allowed in this session; excess submissions are rejected
+  // per request with `ERROR_CODE_OVERLOADED`.
+  uint32 max_inflight_requests = 3;
+
+  // Maximum number of `InferenceRequest` items allowed in a single `SubmitBatch`.
+  uint32 max_submit_batch_size = 4;
+
+  // Maximum serialized byte size of a single `SubmitBatch`.
+  uint64 max_submit_batch_bytes = 5;
+
+  // Maximum serialized byte size of an individual `InferenceRequest`. Payloads exceeding this cap
+  // must offload large inputs via `BlobService.UploadBlob` before submission.
+  uint64 max_request_bytes = 6;
+
+  // Negotiated maximum inline tensor size in bytes for this session.
+  uint64 max_inline_tensor_bytes = 7;
+
+  // Frame-count reporting cadence: the client must report `consumed_frame_seq` at least once every
+  // `progress_interval_frames` decoded frames.
+  uint32 progress_interval_frames = 8;
+
+  // Maximum elapsed time before unreported `consumed_frame_seq` progress must be flushed via a
+  // standalone `ConsumptionProgress` message. When unset or zero, clients default to a quarter of
+  // `stall_timeout`.
+  google.protobuf.Duration progress_interval = 9;
+
+  // Unacknowledged frame count (`emitted_frame_seq - consumed_frame_seq`) above which the host
+  // coalesces consecutive iterations into merged frames.
+  uint32 merge_unconsumed_frames = 10;
+
+  // Unacknowledged serialized byte backlog above which the host coalesces consecutive iterations
+  // into merged frames.
+  uint64 merge_unconsumed_bytes = 11;
+
+  // Soft unconsumed-byte watermark: while unacknowledged bytes exceed this threshold, new request
+  // submissions are rejected per row with `ERROR_CODE_OVERLOADED`.
+  uint64 soft_unconsumed_bytes = 12;
+
+  // Hard unconsumed-byte limit: exceeding this threshold classifies the session as a slow consumer,
+  // cancels all in-flight session requests, and closes the stream with gRPC `RESOURCE_EXHAUSTED`
+  // (`ERROR_CODE_SLOW_CONSUMER`).
+  uint64 hard_unconsumed_bytes = 13;
+
+  // Slow-consumer stall watchdog timeout. Active only while `emitted_frame_seq > consumed_frame_seq`
+  // and either the host outbox is non-empty or unacknowledged bytes exceed
+  // `merge_unconsumed_bytes`.
+  google.protobuf.Duration stall_timeout = 14;
+
+  // Total byte quota across active input blobs, output blobs, and pinned CUDA IPC exports owned by
+  // this session.
+  uint64 session_blob_quota_bytes = 15;
+
+  // Negotiated large-tensor delivery methods active for this session (the ordered intersection of
+  // `SessionPreferences.preferred_tensor_deliveries` and
+  // `TensorDeliveryCapabilities.supported_deliveries`). Append-only streaming `OutputTensor`
+  // segments use any negotiated method compatible with incremental delivery (`INLINE`,
+  // `BLOB_STORE`, or pre-sized `SHARED_MEMORY`/`CUDA_IPC` slices as described in `OutputTensor`).
+  repeated trtllm.engine.type.v2.TensorDeliveryMethod tensor_deliveries = 16;
+}
+
+// [#extension: trtllm.engine.capability]
+// Optional capability payload advertised in `EngineCapabilities.custom_capabilities` by hosts
+// supporting large tensor transport (`TensorReference`) or out-of-band `BlobService` storage.
+message TensorDeliveryCapabilities {
+  // Delivery methods supported on this host.
+  repeated trtllm.engine.type.v2.TensorDeliveryMethod supported_deliveries = 1;
+
+  // Host ceiling on inline tensor bytes per `TensorReference`.
+  uint64 max_inline_bytes = 2;
+
+  // Backstop retention TTL before unclaimed host blobs are reclaimed.
+  google.protobuf.Duration blob_ttl = 3;
+
+  // Per-session byte quota covering uploaded input blobs, pending output blobs, and pinned CUDA IPC
+  // allocations.
+  uint64 session_blob_quota_bytes = 4;
+
+  // Process-wide global byte quota across all sessions on this host.
+  uint64 host_blob_quota_bytes = 5;
+}

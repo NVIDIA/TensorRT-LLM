@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Guided Decoding]
+//
+// Backend-neutral structured decoding constraints (`trtllm.engine.guided_decoding.constraint`) and
+// optional capability descriptor (`GuidedDecodingCapabilities`).
+//
+// Every constraint applies to the full generated sequence from start to end-of-sequence.
+// Backend-specific constraints (such as `XGrammarConstraint`) live under
+// `contracts/engine/extensions/guided_decoding/`. Engines advertise every accepted constraint
+// `type_url` (portable and backend-specific alike) in
+// `GuidedDecodingCapabilities.supported_constraint_type_urls`.
+
+syntax = "proto3";
+
+package trtllm.engine.config.guided_decoding.v2;
+
+// [#extension: trtllm.engine.guided_decoding.constraint]
+// JSON Schema structured output constraint (`InferenceRequest.guided`).
+//
+// The entire generated output must be valid RFC 8259 JSON conforming to `json_schema`. To request
+// an arbitrary JSON object without restricting keys, pass `{"type": "object"}`.
+message JsonSchemaConstraint {
+  // JSON Schema document as a UTF-8 JSON string (Draft 2020-12 recommended).
+  string json_schema = 1;
+}
+
+// [#extension: trtllm.engine.guided_decoding.constraint]
+// Regular expression output constraint (`InferenceRequest.guided`).
+//
+// The entire generated output (implicitly anchored start-to-end) must match `pattern`. Only
+// regular-language constructs are portable; backreferences and arbitrary lookaround assertions are
+// not supported.
+message RegexConstraint {
+  // Regular expression pattern matched against the full UTF-8 generated output.
+  string pattern = 1;
+}
+
+// [#extension: trtllm.engine.guided_decoding.constraint]
+// Context-free grammar constraint written in GBNF (GGML BNF) notation
+// (`InferenceRequest.guided`).
+//
+// The entire generated output must conform to the grammar starting from its `root` entry rule.
+message GbnfGrammarConstraint {
+  // GBNF (GGML BNF) grammar text defining a `root` entry rule.
+  string grammar = 1;
+}
+
+// [#extension: trtllm.engine.guided_decoding.constraint]
+// Context-free grammar constraint written in Lark notation (`InferenceRequest.guided`).
+//
+// The entire generated output must conform to the grammar starting from its `start` entry rule.
+message LarkGrammarConstraint {
+  // Lark grammar text defining a `start` entry rule.
+  string grammar = 1;
+}
+
+// [#extension: trtllm.engine.guided_decoding.constraint]
+// Finite literal choice constraint (`InferenceRequest.guided`).
+//
+// The entire generated output must equal one of the UTF-8 strings in `choices` verbatim (no regex
+// or escape interpretation).
+message ChoiceConstraint {
+  // Non-empty list of allowed literal UTF-8 output strings.
+  repeated string choices = 1;
+}
+
+// [#extension: trtllm.engine.capability]
+// Optional `EngineCapabilities.custom_capabilities` entry advertising structured decoding support.
+// Absence indicates guided decoding is not enabled on the engine.
+message GuidedDecodingCapabilities {
+  // `TypedExtensionConfig.typed_config.type_url` values accepted in `InferenceRequest.guided`
+  // (portable constraints such as `JsonSchemaConstraint`, `GbnfGrammarConstraint`, or
+  // `LarkGrammarConstraint`, plus any backend-specific constraints such as `XGrammarConstraint`).
+  repeated string supported_constraint_type_urls = 1;
+}

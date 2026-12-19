@@ -1,0 +1,180 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Tensors]
+//
+// Dense tensor element types, shared-memory / CUDA-IPC / blob backing descriptors, and tensor
+// reference envelopes.
+
+syntax = "proto3";
+
+package trtllm.engine.type.v2;
+
+// Element data type of a dense tensor.
+enum DataType {
+  // Unset or invalid element data type.
+  DATA_TYPE_UNSPECIFIED = 0;
+
+  // 32-bit IEEE-754 single-precision floating point (4 bytes per element).
+  DATA_TYPE_FLOAT32 = 1;
+
+  // 16-bit IEEE-754 half-precision floating point (2 bytes per element).
+  DATA_TYPE_FLOAT16 = 2;
+
+  // 16-bit brain floating point `bfloat16` (2 bytes per element).
+  DATA_TYPE_BFLOAT16 = 3;
+
+  // 8-bit floating point `e4m3fn` (1 byte per element).
+  DATA_TYPE_FLOAT8_E4M3 = 4;
+
+  // 64-bit signed two's-complement integer (8 bytes per element).
+  DATA_TYPE_INT64 = 5;
+
+  // 32-bit signed two's-complement integer (4 bytes per element).
+  DATA_TYPE_INT32 = 6;
+
+  // 16-bit signed two's-complement integer (2 bytes per element). Used for
+  // `OUTPUT_TENSOR_KIND_ROUTED_EXPERTS`, where `-1` marks token positions skipped due to KV cache
+  // reuse.
+  DATA_TYPE_INT16 = 7;
+
+  // 8-bit signed two's-complement integer (1 byte per element).
+  DATA_TYPE_INT8 = 8;
+
+  // 8-bit unsigned integer (1 byte per element).
+  DATA_TYPE_UINT8 = 9;
+
+  // Boolean stored as 1 byte per element (`0` for `false`, `1` for `true`).
+  DATA_TYPE_BOOL = 10;
+
+  // 64-bit IEEE-754 double-precision floating point (8 bytes per element).
+  DATA_TYPE_FLOAT64 = 11;
+}
+
+// Transport mechanism used to transfer tensors or large binary payloads between client and host.
+enum TensorDeliveryMethod {
+  // Unspecified delivery method.
+  TENSOR_DELIVERY_METHOD_UNSPECIFIED = 0;
+
+  // Payload bytes embedded directly in the protobuf message (bounded by
+  // `SessionLimits.max_inline_tensor_bytes`).
+  TENSOR_DELIVERY_METHOD_INLINE = 1;
+
+  // Co-located POSIX shared-memory segment (`SharedMemorySlice`).
+  TENSOR_DELIVERY_METHOD_SHARED_MEMORY = 2;
+
+  // Co-located GPU device memory exported via CUDA Runtime IPC (`CudaIpcSlice`).
+  TENSOR_DELIVERY_METHOD_CUDA_IPC = 3;
+
+  // Host-managed object transferred out of band over `BlobService` (`BlobReference`).
+  TENSOR_DELIVERY_METHOD_BLOB_STORE = 4;
+}
+
+// Byte range `[byte_offset, byte_offset + byte_length)` inside a POSIX shared-memory segment on the
+// same host machine.
+message SharedMemorySlice {
+  // POSIX shared-memory object name passed as a whole to `shm_open` (including the leading `/`).
+  string segment_name = 1;
+
+  // Starting byte offset within the shared-memory segment.
+  uint64 byte_offset = 2;
+
+  // Size of the slice in bytes.
+  uint64 byte_length = 3;
+}
+
+// Byte range inside a CUDA device allocation exported via CUDA Runtime IPC on the same machine.
+//
+// Permitted only when `TensorDeliveryCapabilities.supported_deliveries` includes
+// `TENSOR_DELIVERY_METHOD_CUDA_IPC`.
+//
+// Lifetime and release contract:
+//
+// * **Host-produced outputs**: the host keeps the exported GPU allocation pinned until the client
+//   synchronizes its consuming CUDA stream and explicitly releases `export_id` (or the owning
+//   request `handle`) via `BlobService.ReleaseBlobs`, or closes the session. Advancing
+//   `consumed_frame_seq` alone does not release output CUDA IPC allocations.
+// * **Client-produced inputs**: the client must keep the exported GPU allocation alive until the
+//   owning request emits `ROW_FLAG_REQUEST_DONE` (or `SubmitAck.rejected`), or the session closes.
+message CudaIpcSlice {
+  // CUDA device ordinal on the producing host.
+  int32 device_ordinal = 1;
+
+  // Raw `cudaIpcMemHandle_t` payload (64 bytes).
+  bytes memory_handle = 2;
+
+  // Byte offset from the base of the exported allocation to the tensor start.
+  uint64 byte_offset = 3;
+
+  // Size of the tensor payload in bytes.
+  uint64 byte_length = 4;
+
+  // Optional raw `cudaIpcEventHandle_t` payload (64 bytes). When non-empty, the consumer must make
+  // its consuming CUDA stream wait on this event before reading `memory_handle`.
+  bytes sync_event_handle = 5;
+
+  // Host-assigned export identifier on host-produced output tensors (sharing the session's
+  // `ReleaseBlobsRequest.blob_ids` namespace) so the client can release pinned GPU memory after
+  // its consuming CUDA stream finishes reading; unset on client-produced inputs.
+  optional uint64 export_id = 6;
+}
+
+// Reference to a large binary object managed by the host's `BlobService`.
+//
+// A `blob_id` is valid only on the host process that minted it and is owned by the session (or
+// ephemeral administrative lease) associated with its creation.
+message BlobReference {
+  // Host-unique identifier of the blob object.
+  uint64 blob_id = 1;
+
+  // Byte size of the referenced blob (or covered byte range).
+  uint64 byte_length = 2;
+
+  // Optional 32-byte SHA-256 content digest for end-to-end integrity verification.
+  bytes sha256_digest = 3;
+}
+
+// Reference to a dense row-major tensor carried either inline or out of band.
+//
+// Invariant: total payload byte size must equal `product(shape) * sizeof(dtype)`.
+message TensorReference {
+  // Element data type.
+  DataType dtype = 1;
+
+  // Extent of each tensor dimension in row-major (C-contiguous) order.
+  repeated uint64 shape = 2;
+
+  // Originating memory residence: unset indicates host (CPU) memory; set indicates the CUDA device
+  // ordinal.
+  optional int32 device_ordinal = 3;
+
+  // Physical backing storage of the tensor elements; exactly one branch must be populated.
+  oneof storage {
+    // Densely packed little-endian element bytes embedded directly in the message.
+    bytes inline_bytes = 4;
+
+    // Co-located POSIX shared-memory slice.
+    SharedMemorySlice shared_memory = 5;
+
+    // Co-located GPU allocation exported via CUDA IPC.
+    CudaIpcSlice cuda_ipc = 6;
+
+    // Host blob store reference transferred via `BlobService`.
+    BlobReference blob = 7;
+  }
+}
+
+// Self-contained dense tensor whose element bytes are always inlined.
+//
+// Used inside cross-host envelopes such as `KvHandoff` that outlive a session and cannot reference
+// session-scoped blobs or machine-local shared memory.
+message InlineTensor {
+  // Element data type.
+  DataType dtype = 1;
+
+  // Extent of each tensor dimension in row-major order.
+  repeated uint64 shape = 2;
+
+  // Densely packed, row-major, little-endian element bytes (`product(shape) * sizeof(dtype)`).
+  bytes data = 3;
+}

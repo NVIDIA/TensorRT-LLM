@@ -1,0 +1,418 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Disaggregated KV Handoffs]
+//
+// Disaggregated prefill/decode KV cache handoff envelopes (`KvHandoff`, `SignedHandoff`),
+// generation-first `SignedRendezvousTicket` tokens, and per-request pairing parameters
+// (`DisaggRequestParams`).
+//
+// Coordination modes:
+//
+// * **Context-first** (`DISAGG_SCHEDULE_STYLE_CONTEXT_FIRST`): the context host populates
+//   `KvHandoff`, signs its serialized bytes into a `SignedHandoff`, and attaches it to the
+//   `FINISH_REASON_CONTEXT_DONE` row. The orchestrator forwards `SignedHandoff` byte-for-byte into
+//   `GenerationDisaggParams.context_handoff` of the `EXECUTION_PHASE_GENERATION_ONLY` request,
+//   where the generation host verifies the MAC prior to deserialization.
+// * **Generation-first** (`DISAGG_SCHEDULE_STYLE_GENERATION_FIRST`): the context host pre-issues
+//   `SignedRendezvousTicket` envelopes in `DisaggCapabilities.rendezvous_tickets`. The orchestrator
+//   passes a `GenerationFirstRendezvous` (`disagg_request_id` + `SignedRendezvousTicket`) in
+//   `GenerationDisaggParams.rendezvous` and submits both legs concurrently; all peer routing
+//   metadata is verified directly from the signed ticket.
+//
+// Generation-first invariants:
+//
+// * **Early context termination**: if the context leg's first generated token triggers
+//   `end_token_id`, `stop_sequences`, or `max_tokens == 1`, the context host still completes the
+//   rendezvous (delivering that first token and stop signal to the generation peer) so the admitted
+//   generation leg terminates cleanly instead of timing out at `gen_max_wait`.
+// * **Context failure**: if the context leg fails or is cancelled before transferring KV, the
+//   context transceiver aborts the rendezvous (causing the generation leg to fail promptly with
+//   `ERROR_CODE_KV_TRANSFER_FAILED`) and the orchestrator cancels any paired generation leg.
+// * **Multimodal inputs**: `MediaModeInput` is rejected pre-admission with
+//   `ERROR_CODE_UNSUPPORTED_IN_DISAGG` under `DISAGG_SCHEDULE_STYLE_GENERATION_FIRST` because
+//   placeholder expansion changes prompt length after generation-leg admission; multimodal
+//   generation-first requests must use `PreprocessedModeInput` (or `CONTEXT_FIRST`).
+
+syntax = "proto3";
+
+package trtllm.engine.disagg.v2;
+
+import "engine/core/v2/address.proto";
+import "engine/core/v2/extension.proto";
+import "engine/type/v2/tensor.proto";
+import "engine/type/v2/token.proto";
+import "engine/type/v2/usage.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+// Scheduling coordination order between disaggregated context and generation legs.
+enum DisaggScheduleStyle {
+  // Unset; rejected when `ExecutionPhase` is `EXECUTION_PHASE_CONTEXT_ONLY`.
+  DISAGG_SCHEDULE_STYLE_UNSPECIFIED = 0;
+
+  // Context leg executes first and emits a `SignedHandoff` forwarded to the generation leg.
+  DISAGG_SCHEDULE_STYLE_CONTEXT_FIRST = 1;
+
+  // Generation leg is admitted early holding a pre-issued `SignedRendezvousTicket` while context
+  // prefill runs concurrently.
+  DISAGG_SCHEDULE_STYLE_GENERATION_FIRST = 2;
+}
+
+
+// [#extension: trtllm.engine.disagg.transfer_backend]
+// NVIDIA Inference Xfer Library (NIXL) disaggregated KV transfer backend descriptor.
+message NixlTransferBackend {}
+
+// [#extension: trtllm.engine.disagg.transfer_backend]
+// Unified Communication X (UCX) disaggregated KV transfer backend descriptor.
+message UcxTransferBackend {}
+
+// [#extension: trtllm.engine.disagg.transfer_backend]
+// Message Passing Interface (MPI) disaggregated KV transfer backend descriptor.
+message MpiTransferBackend {}
+
+// [#extension: trtllm.engine.disagg.transfer_backend]
+// Mooncake disaggregated KV transfer backend descriptor.
+message MooncakeTransferBackend {}
+
+// Single top-k candidate token and its log-probability.
+message TopCandidateLogprob {
+  // Candidate vocabulary token ID.
+  sfixed32 token_id = 1;
+
+  // Log-probability of `token_id` (IEEE `-inf` permitted without clamping).
+  float logprob = 2;
+}
+
+// First-token log-probability record for one beam transferred from context to generation.
+message FirstTokenLogprob {
+  // Sampled token ID on this beam.
+  sfixed32 token_id = 1;
+
+  // Log-probability of `token_id` (IEEE `-inf` permitted).
+  float logprob = 2;
+
+  // 1-based rank of `token_id` in the full vocabulary; `0` means rank was not computed.
+  uint32 rank = 3;
+
+  // Top-k candidate tokens sorted in descending log-probability order.
+  repeated TopCandidateLogprob top_candidates = 4;
+}
+
+// [#extension: trtllm.engine.disagg.multimodal_state]
+// Optional `MultimodalHandoff.state_extensions` payload transferring multi-dimensional RoPE
+// (mRoPE) position state across disaggregated prefill and decode instances.
+message MropeHandoffState {
+  // Inline multimodal RoPE position IDs tensor.
+  trtllm.engine.type.v2.InlineTensor mrope_position_ids = 1;
+
+  // Inline multimodal RoPE position deltas tensor.
+  trtllm.engine.type.v2.InlineTensor mrope_position_deltas = 2;
+}
+
+// Multimodal prompt layout transferred across disaggregated prefill and decode instances
+// (`KvHandoff.multimodal`).
+message MultimodalHandoff {
+  // Token spans `[start_position, start_position + token_length)` of each multimodal item in the
+  // expanded prompt.
+  repeated trtllm.engine.type.v2.TokenSpan item_spans = 1;
+
+  // [#extension-category: trtllm.engine.disagg.multimodal_state]
+  // Optional model-specific multimodal positional or attention state (such as
+  // `MropeHandoffState`).
+  repeated trtllm.engine.core.v2.TypedExtensionConfig state_extensions = 2;
+}
+
+// Effective `max_tokens` generation budget established by the context instance.
+message EffectiveMaxTokens {
+  // Effective maximum generation token count. A generation peer whose local sequence limit cannot
+  // accommodate `value` rejects the request before admission with `ERROR_CODE_PEER_INCOMPATIBLE`
+  // rather than silently truncating.
+  uint32 value = 1;
+
+  // `true` if the caller's requested `StopConfig.max_tokens` was clamped down to `value`.
+  bool clamped = 2;
+}
+
+// Compatibility digest of an engine's physical KV cache layout verified by orchestrators when
+// pairing context and generation instances.
+message KvLayoutFingerprint {
+  // KV cache element data type.
+  trtllm.engine.type.v2.DataType dtype = 1;
+
+  // Deterministic binary digest encoding layer count, head geometry, block size, quantization, and
+  // paging format.
+  bytes layout_digest = 2;
+}
+
+// Cryptographic integrity configuration protecting `SignedHandoff` and `SignedRendezvousTicket`
+// envelopes.
+message IntegrityConfig {
+  // Cryptographic authenticity scheme protecting `SignedHandoff` and `SignedRendezvousTicket`
+  // envelopes.
+  enum Scheme {
+    // No cryptographic MAC (suitable only for trusted isolated networks or local testing).
+    NONE = 0;
+
+    // Keyed HMAC-SHA256 using shared deployment keys.
+    HMAC_SHA256 = 1;
+  }
+
+  // Active integrity verification scheme.
+  Scheme scheme = 1;
+
+  // Accepted signing key identifiers (multiple IDs may coexist during zero-downtime key rotation;
+  // outbound signing uses the primary active key).
+  repeated string accepted_key_ids = 2;
+}
+
+// Pre-authorized generation-first rendezvous ticket payload serialized inside
+// `SignedRendezvousTicket`.
+message RendezvousTicket {
+  // Unique instance identifier of the issuing context host (`DisaggCapabilities.instance_id`).
+  string ctx_instance_id = 1;
+
+  // [#extension-category: trtllm.engine.disagg.transfer_backend]
+  // KV transfer fabric descriptor of the issuing context host (such as `NixlTransferBackend`,
+  // `UcxTransferBackend`, `MpiTransferBackend`, or `MooncakeTransferBackend`).
+  trtllm.engine.core.v2.TypedExtensionConfig transfer_backend = 2;
+
+  // Target attention DP rank on the context host; unset indicates broadcast across all DP ranks.
+  // When populated, the paired `EXECUTION_PHASE_CONTEXT_ONLY` submission must set
+  // `SchedulingConfig.attention_dp_rank` to the same rank and `SchedulingConfig.attention_dp_relax`
+  // to `false` so the context scheduler does not overflow onto another DP rank.
+  optional uint32 attention_dp_rank = 3;
+
+  // Context transceiver rendezvous address.
+  trtllm.engine.core.v2.EndpointAddress endpoint = 4;
+
+  // Wall-clock issuance timestamp (UTC).
+  google.protobuf.Timestamp issued_at = 5;
+
+  // Validity window measured from `issued_at`.
+  google.protobuf.Duration ttl = 6;
+}
+
+// Cryptographically authenticated wire envelope wrapping serialized `RendezvousTicket` bytes.
+//
+// When `IntegrityConfig.scheme` is `IntegrityConfig.HMAC_SHA256`, `mac` is computed as
+// `HMAC-SHA256(key[key_id], "trtllm.engine.disagg.v2.SignedRendezvousTicket\0" || u32_le(len(key_id)) || utf8(key_id) || ticket_bytes)`.
+// Generation hosts verify `mac` over raw `ticket_bytes` prior to protobuf deserialization.
+// Intermediaries must forward `SignedRendezvousTicket` byte-for-byte unchanged.
+message SignedRendezvousTicket {
+  // Serialized `RendezvousTicket` protobuf bytes, forwarded without re-serialization.
+  bytes ticket_bytes = 1;
+
+  // 32-byte HMAC-SHA256 authentication tag; empty when `IntegrityConfig.scheme` is
+  // `IntegrityConfig.NONE`.
+  bytes mac = 2;
+
+  // Identifier of the deployment HMAC key used to produce `mac`; empty when unsigned.
+  string key_id = 3;
+}
+
+// Disaggregated context-to-generation handoff payload serialized inside `SignedHandoff` for
+// `DISAGG_SCHEDULE_STYLE_CONTEXT_FIRST`.
+//
+// Note: Orchestrators and frontends may inspect read-only copies of routing metadata
+// (`disagg_request_id`, `ctx_instance_id`, `schedule_style`, `remote_tail_start`, `expires_after`,
+// `expanded_prompt_tokens`, `effective_max_tokens`), but must always forward the enclosing
+// `SignedHandoff` byte-for-byte unchanged.
+message KvHandoff {
+  // --- Pairing & transport ---
+
+  // Global pairing key shared by the context and generation legs (`ContextDisaggParams.request_id`,
+  // or the context engine's assigned pairing ID when omitted on context-first prefill).
+  fixed64 disagg_request_id = 1;
+
+  // Unique identifier of the producing context host (`DisaggCapabilities.instance_id`).
+  string ctx_instance_id = 2;
+
+  // Context engine's local request identifier, used strictly for log and trace correlation.
+  optional uint64 ctx_engine_request_id = 3;
+
+  // Context attention DP rank owning the KV blocks; unset instructs the generation peer to
+  // broadcast across all context DP ranks (distinct from explicit rank `0`).
+  optional uint32 ctx_dp_rank = 4;
+
+  // Rendezvous endpoint advertised by the context KV transceiver.
+  trtllm.engine.core.v2.EndpointAddress ctx_endpoint = 5;
+
+  // [#extension-category: trtllm.engine.disagg.transfer_backend]
+  // KV transfer backend descriptor used by the context producer; incompatible generation peers fail
+  // with `ERROR_CODE_PEER_INCOMPATIBLE`.
+  trtllm.engine.core.v2.TypedExtensionConfig transfer_backend = 6;
+
+  // Opaque binary communication state emitted by the KV transceiver library.
+  bytes transceiver_state = 7;
+
+  // Disaggregated scheduling style of this request.
+  DisaggScheduleStyle schedule_style = 8;
+
+  // --- Prefill outputs & state ---
+
+  // First generated token ID per beam (including beams that immediately hit `end_token_id`); empty
+  // when `remote_tail_start` is set.
+  repeated sfixed32 first_gen_tokens = 9;
+
+  // Per-beam first-token logprobs; required when `beam_width > 1` so the generation peer can seed
+  // cumulative beam scores.
+  repeated FirstTokenLogprob first_gen_logprobs = 10;
+
+  // Optional per-beam vocabulary-sized first-token logit vectors, gated by
+  // `DisaggFeatureSupport.first_gen_logits`.
+  repeated trtllm.engine.type.v2.InlineTensor first_gen_logits = 11;
+
+  // Speculative draft tokens produced by the context leg.
+  repeated sfixed32 draft_tokens = 12;
+
+  // Prompt token index from which the generation peer must replay suffix prefill when remote-tail
+  // mode is active.
+  optional uint32 remote_tail_start = 13;
+
+  // Multimodal layout and optional model-specific positional state when multimodal prefill/decode
+  // disaggregation is active.
+  MultimodalHandoff multimodal = 14;
+
+  // Placeholder-expanded prompt tokens produced for `MediaModeInput`, which the generation leg
+  // must supply as `InferenceRequest.prompt_tokens`.
+  trtllm.engine.type.v2.TokenSequence expanded_prompt_tokens = 15;
+
+  // Effective `max_tokens` budget derived by the context leg.
+  EffectiveMaxTokens effective_max_tokens = 16;
+
+  // --- Integrity & expiry ---
+
+  // 32-byte SHA-256 consistency digest computed over the deterministic canonical encoding defined
+  // by `digest_version` (domain prefix `"trtllm.engine.disagg.v2.RequestDigest\0"` +
+  // `u32_le(digest_version)` + little-endian length-prefixed allowlisted request fields sorted by
+  // field tag, excluding unknown protobuf fields). Verified by the generation host before
+  // admission (`ERROR_CODE_HANDOFF_INVALID` on mismatch).
+  bytes request_digest = 17;
+
+  // Schema version of the request-consistency allowlist and canonical encoding used to compute
+  // `request_digest` (must appear in both peers' `DisaggCapabilities.supported_digest_versions`).
+  uint32 digest_version = 18;
+
+  // Time-to-live of the context-side KV reservation measured from `FINISH_REASON_CONTEXT_DONE`
+  // emission.
+  google.protobuf.Duration expires_after = 19;
+
+  // --- Extensions ---
+
+  // [#extension-category: trtllm.engine.disagg.handoff]
+  // Pluggable engine-specific, encoder-disaggregation, or multi-sequence handoff extensions.
+  repeated trtllm.engine.core.v2.TypedExtensionConfig extensions = 20;
+}
+
+// Cryptographically authenticated wire envelope wrapping serialized `KvHandoff` bytes for
+// `DISAGG_SCHEDULE_STYLE_CONTEXT_FIRST`.
+//
+// When `IntegrityConfig.scheme` is `IntegrityConfig.HMAC_SHA256`, `mac` is computed as
+// `HMAC-SHA256(key[key_id], "trtllm.engine.disagg.v2.SignedHandoff\0" || u32_le(len(key_id)) || utf8(key_id) || handoff_bytes)`.
+// Generation hosts verify `mac` over raw `handoff_bytes` prior to protobuf deserialization.
+message SignedHandoff {
+  // Serialized `KvHandoff` protobuf bytes, forwarded without re-serialization by intermediaries.
+  bytes handoff_bytes = 1;
+
+  // 32-byte HMAC-SHA256 authentication tag; empty when `IntegrityConfig.scheme` is
+  // `IntegrityConfig.NONE`.
+  bytes mac = 2;
+
+  // Identifier of the deployment key used to produce `mac`; empty when unsigned.
+  string key_id = 3;
+}
+
+// Globally unique identifier of a context-side KV handoff reservation, used by
+// `ControlService.ReleaseHandoffs`.
+message HandoffKey {
+  // Owning context host instance identifier (`KvHandoff.ctx_instance_id`).
+  string ctx_instance_id = 1;
+
+  // Request pairing key (`KvHandoff.disagg_request_id`).
+  fixed64 disagg_request_id = 2;
+}
+
+// Pre-authorized generation-first rendezvous parameters pairing an early-admitted generation leg
+// with its concurrent context peer.
+//
+// All peer routing metadata (`ctx_instance_id`, `transfer_backend`, `attention_dp_rank`,
+// `endpoint`) is extracted strictly from the authenticated `ticket` rather than unsigned wrapper
+// fields.
+message GenerationFirstRendezvous {
+  // Shared 64-bit KV transfer pairing key matching the paired context leg's
+  // `ContextDisaggParams.request_id`.
+  fixed64 disagg_request_id = 1;
+
+  // Cryptographically authenticated context rendezvous ticket from
+  // `DisaggCapabilities.rendezvous_tickets`.
+  SignedRendezvousTicket ticket = 2;
+}
+
+// Context-leg disaggregated serving parameters (`EXECUTION_PHASE_CONTEXT_ONLY`).
+message ContextDisaggParams {
+  // Shared 64-bit KV transfer pairing key:
+  //
+  // * `DISAGG_SCHEDULE_STYLE_CONTEXT_FIRST`: optional (when unset, the context engine assigns one
+  //   and reports it in `KvHandoff.disagg_request_id`).
+  // * `DISAGG_SCHEDULE_STYLE_GENERATION_FIRST`: required (must match
+  //   `GenerationFirstRendezvous.disagg_request_id`).
+  //
+  // Duplicate IDs on the same context instance fail with `ERROR_CODE_ALREADY_EXISTS`.
+  optional fixed64 request_id = 1;
+
+  // Scheduling coordination style (required; gated by
+  // `DisaggCapabilities.supported_schedule_styles`).
+  DisaggScheduleStyle schedule_style = 2;
+}
+
+// Generation-leg disaggregated serving parameters (`EXECUTION_PHASE_GENERATION_ONLY`).
+message GenerationDisaggParams {
+  // Handoff source matching the disaggregated scheduling style.
+  oneof source {
+    // Context-first authenticated handoff emitted on `FINISH_REASON_CONTEXT_DONE`.
+    SignedHandoff context_handoff = 1;
+
+    // Generation-first pre-authorized rendezvous pointing at the concurrent context peer.
+    GenerationFirstRendezvous rendezvous = 2;
+  }
+
+  // Context-leg token usage echoed by the frontend for accounting and consistency validation
+  // (optional in generation-first when prefill has not yet finished).
+  trtllm.engine.type.v2.PrefillUsage prefill_usage = 3;
+
+  // Number of leading prompt tokens omitted on the wire (restored as zeros by the generation
+  // worker when only the prompt tail is required). `0` indicates `InferenceRequest.prompt_tokens`
+  // contains the full prompt.
+  uint32 prompt_tail_omitted_tokens = 4;
+}
+
+// [#extension: trtllm.engine.disagg.request]
+// Optional `DisaggRequestParams.extensions` payload preserving caller-side local request pairing
+// metadata when `disagg_request_id` was omitted or differs from `KvHandoff.disagg_request_id`.
+message LocalDisaggRequestMetadata {
+  // Explicit caller-specified `disagg_request_id`; unset when the caller intentionally omitted
+  // `disagg_request_id` and fell back to `ctx_engine_request_id` for handoff pairing.
+  optional fixed64 disagg_request_id = 1;
+}
+
+// Per-request disaggregated serving parameters (`InferenceRequest.disagg`).
+//
+// Omitted for `EXECUTION_PHASE_AGGREGATED` requests. When present, the populated `params` branch
+// selects the request's execution phase (`context` for `EXECUTION_PHASE_CONTEXT_ONLY`,
+// `generation` for `EXECUTION_PHASE_GENERATION_ONLY`).
+message DisaggRequestParams {
+  // Phase-specific disaggregated serving parameters.
+  oneof params {
+    // Context-leg parameters (`EXECUTION_PHASE_CONTEXT_ONLY`).
+    ContextDisaggParams context = 1;
+
+    // Generation-leg parameters (`EXECUTION_PHASE_GENERATION_ONLY`).
+    GenerationDisaggParams generation = 2;
+  }
+
+  // [#extension-category: trtllm.engine.disagg.request]
+  // Pluggable per-request disaggregation extensions (such as `LocalDisaggRequestMetadata`).
+  repeated trtllm.engine.core.v2.TypedExtensionConfig extensions = 3;
+}

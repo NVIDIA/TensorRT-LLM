@@ -1,0 +1,34 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Hash Algorithms]
+//
+// Content-hashing algorithms used to compute prefix KV cache block hashes.
+
+syntax = "proto3";
+
+package trtllm.engine.type.v2;
+
+// Deterministic digest algorithm used by the KV cache manager to hash prefix blocks.
+enum HashAlgorithm {
+  // Unspecified hash algorithm.
+  HASH_ALGORITHM_UNSPECIFIED = 0;
+
+  // Block hashing disabled.
+  HASH_ALGORITHM_NONE = 1;
+
+  // Cryptographic SHA-256 hash.
+  HASH_ALGORITHM_SHA256 = 2;
+
+  // BLAKE3 hash.
+  HASH_ALGORITHM_BLAKE3 = 3;
+
+  // 64-bit XXH3 non-cryptographic hash.
+  HASH_ALGORITHM_XXH3_64 = 4;
+
+  // TensorRT-LLM default 64-bit block key hash (`v1_block_key`).
+  HASH_ALGORITHM_TRTLLM_BLOCK_KEY = 5;
+
+  // 64-bit truncated SHA-256 hash taking the first 8 bytes in big-endian order (`v2_sha256_64`).
+  HASH_ALGORITHM_SHA256_64 = 6;
+}

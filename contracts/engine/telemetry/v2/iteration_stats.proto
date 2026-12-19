@@ -1,0 +1,427 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Iteration Statistics]
+//
+// Per-iteration engine telemetry (`IterationStats`), batching scheduler counters, and multi-tier
+// KV cache pool utilization records.
+
+syntax = "proto3";
+
+package trtllm.engine.telemetry.v2;
+
+import "engine/core/v2/extension.proto";
+import "google/protobuf/timestamp.proto";
+
+// KV cache block utilization and prefix-reuse counters for one engine iteration.
+message KvCacheIterationStats {
+  // Total block capacity of the pool.
+  uint32 max_num_blocks = 1;
+
+  // Currently free blocks in the pool.
+  uint32 free_num_blocks = 2;
+
+  // Currently allocated blocks in the pool.
+  uint32 used_num_blocks = 3;
+
+  // Number of tokens stored per block.
+  uint32 tokens_per_block = 4;
+
+  // Cumulative blocks allocated up to this iteration.
+  uint64 alloc_total_blocks = 5;
+
+  // Newly allocated blocks in this iteration.
+  uint32 alloc_new_blocks = 6;
+
+  // Blocks satisfied via prefix cache reuse in this iteration.
+  uint32 reused_blocks = 7;
+
+  // Blocks that missed the prefix cache in this iteration.
+  uint32 missed_blocks = 8;
+
+  // Prefix cache block hit ratio `reused_blocks / (reused_blocks + missed_blocks)` (`0.0` when the
+  // denominator is zero).
+  float cache_hit_rate = 9;
+}
+
+// Named KV cache pool or lifecycle slice of iteration statistics (for multi-window, hybrid, or
+// tiered KV cache managers).
+message NamedKvPoolIterationStats {
+  // Atomic pool group, window, or lifecycle identifier.
+  string pool_name = 1;
+
+  // Block statistics of this pool slice during the iteration.
+  KvCacheIterationStats stats = 2;
+}
+
+// Secondary/tiered KV storage utilization entry for one storage tier.
+message KvTierStorageStats {
+  // Zero-based cache tier index (`0` = primary GPU pool, `1` = host DRAM pool, `2` = disk/NVMe
+  // pool).
+  uint32 cache_level = 1;
+
+  // Atomic tier label (for example `"gpu"`, `"host"`, or `"disk"`).
+  string tier_label = 2;
+
+  // Maximum blocks configured at this tier.
+  uint64 max_blocks = 3;
+
+  // Currently used blocks at this tier.
+  uint64 used_blocks = 4;
+
+  // Tokens served from this cache tier during the iteration.
+  uint64 cached_tokens = 5;
+}
+
+// Extended multi-pool, multi-tier, and connector KV cache statistics for one engine iteration.
+message KvCacheExtendedIterationStats {
+  // Per-window or per-layer-group active pool statistics.
+  repeated NamedKvPoolIterationStats by_pool_group = 1;
+
+  // Cold/secondary pool group statistics.
+  repeated NamedKvPoolIterationStats by_cold_pool_group = 2;
+
+  // Statistics partitioned by KV state lifecycle.
+  repeated NamedKvPoolIterationStats by_lifecycle = 3;
+
+  // Per-tier capacity, occupancy, and cached-token breakdowns.
+  repeated KvTierStorageStats tiers = 4;
+
+  // Active tracked conversations in conversation-aware KV managers.
+  optional uint32 num_conversations = 5;
+
+  // Requests suspended (swapped/evicted) during this iteration.
+  optional uint32 suspended_requests = 6;
+
+  // Suspended requests resumed during this iteration.
+  optional uint32 resumed_requests = 7;
+
+  // Blocks prefetched from secondary storage during this iteration.
+  optional uint64 disk_prefetch_blocks = 8;
+
+  // Tokens retrieved via external KV cache connectors during this iteration.
+  optional uint64 connector_cached_tokens = 9;
+
+  // Connector-cached tokens forfeited due to block alignment constraints.
+  optional uint64 alignment_forfeited_connector_tokens = 10;
+
+  // Prompt tokens recomputed due to block alignment constraints.
+  optional uint64 alignment_forfeited_recomputed_tokens = 11;
+}
+
+// [#extension: trtllm.engine.telemetry.iteration_stats]
+// Optional `IterationStats.extensions` payload carrying cross-attention KV cache statistics for
+// encoder-decoder architectures.
+message CrossAttentionKvCacheStats {
+  // Cross-attention KV cache block counters for this iteration.
+  KvCacheIterationStats stats = 1;
+}
+
+// [#extension: trtllm.engine.telemetry.iteration_stats]
+// Optional `IterationStats.extensions` payload carrying backend-specific or untyped native
+// iteration statistics fields as an RFC 8259 UTF-8 JSON object.
+message NativeIterationStatsExtras {
+  // RFC 8259 UTF-8 encoded JSON object bytes (finite numbers only; `NaN` and `Infinity` are
+  // invalid) carrying supplementary native iteration statistics fields outside the typed
+  // `IterationStats` schema.
+  bytes json_bytes = 1;
+}
+
+// [#extension: trtllm.engine.telemetry.batching_stats]
+// Scheduler counters under static batching execution (`IterationStats.batching_stats`).
+message StaticBatchingStats {
+  // Total requests scheduled in this iteration.
+  uint32 num_scheduled_requests = 1;
+
+  // Context-phase requests scheduled in this iteration.
+  uint32 num_context_requests = 2;
+
+  // Total context tokens processed in this iteration.
+  uint32 num_ctx_tokens = 3;
+
+  // Total generation tokens processed in this iteration.
+  uint32 num_gen_tokens = 4;
+
+  // Unused generation batch slots in this iteration.
+  uint32 empty_gen_slots = 5;
+}
+
+// [#extension: trtllm.engine.telemetry.batching_stats]
+// Scheduler counters under in-flight (continuous) batching execution
+// (`IterationStats.batching_stats`).
+message InflightBatchingStats {
+  // Total requests scheduled in this micro-batch/iteration.
+  uint32 num_scheduled_requests = 1;
+
+  // Scheduled requests in the context (prefill) phase.
+  uint32 num_context_requests = 2;
+
+  // Scheduled requests in the generation (decode) phase.
+  uint32 num_gen_requests = 3;
+
+  // Active requests temporarily paused due to resource pressure.
+  uint32 num_paused_requests = 4;
+
+  // Context tokens computed in this iteration.
+  uint32 num_ctx_tokens = 5;
+
+  // Pipeline micro-batch identifier.
+  uint32 micro_batch_id = 6;
+
+  // Mean decoded tokens per iteration across scheduled decode requests.
+  float avg_num_decoded_tokens_per_iter = 7;
+
+  // Context tokens read from KV cache (prefix hits and prior chunked-prefill chunks).
+  uint32 num_ctx_kv_tokens = 8;
+
+  // Sum of KV context lengths across scheduled decode requests.
+  uint32 num_gen_kv_tokens = 9;
+
+  // Waiting context requests in the admission queue.
+  uint32 num_queued_context_requests = 10;
+
+  // Total prompt tokens across waiting context requests.
+  uint32 num_queued_ctx_tokens = 11;
+
+  // Waiting generation-only requests pending disaggregated KV transfer.
+  uint32 num_queued_gen_requests = 12;
+
+  // Total KV token budget of waiting generation-only requests.
+  uint32 num_queued_gen_kv_tokens = 13;
+
+  // Total KV tokens held by paused requests.
+  uint32 num_paused_kv_tokens = 14;
+}
+
+// Engine-wide speculative decoding statistics for one iteration.
+message IterSpeculativeDecodingStats {
+  // Total draft tokens proposed across requests in this iteration.
+  uint64 num_draft_tokens = 1;
+
+  // Total proposed draft tokens accepted by target verification in this iteration.
+  uint64 num_accepted_tokens = 2;
+
+  // Number of scheduled requests carrying at least one draft token.
+  uint64 num_requests_with_draft_tokens = 3;
+
+  // Mean accepted tokens per step across requests with draft tokens.
+  double acceptance_length = 4;
+
+  // Iteration latency attributable to draft generation, in milliseconds.
+  double draft_latency_ms = 5;
+
+  // Fraction of iteration latency spent on drafting (`[0.0, 1.0]`).
+  double draft_overhead = 6;
+}
+
+// Execution lifecycle stage of an active engine request.
+enum RequestStage {
+  // Unspecified request stage.
+  REQUEST_STAGE_UNSPECIFIED = 0;
+
+  // Waiting in the scheduler queue before execution begins.
+  REQUEST_STAGE_QUEUED = 1;
+
+  // Running encoder forward pass (encoder-decoder or multimodal encoder).
+  REQUEST_STAGE_ENCODER_IN_PROGRESS = 2;
+
+  // Running context prefill.
+  REQUEST_STAGE_CONTEXT_IN_PROGRESS = 3;
+
+  // Running autoregressive token generation.
+  REQUEST_STAGE_GENERATION_IN_PROGRESS = 4;
+
+  // Generation finished.
+  REQUEST_STAGE_GENERATION_COMPLETE = 5;
+}
+
+// Per-request disaggregated KV transfer metrics recorded on an iteration snapshot.
+message DisaggRequestIterationStats {
+  // Total KV cache transfer duration, in milliseconds.
+  double kv_transfer_ms = 1;
+
+  // Total KV cache bytes transferred.
+  uint64 kv_size_bytes = 2;
+}
+
+// Per-request state snapshot within `IterationStats.request_stats` (populated when
+// `MetricsCapabilities.request_iteration_stats` is `true`).
+message RequestIterationStats {
+  // Engine-local request identifier (`PromptInfo.engine_request_id`).
+  uint64 engine_request_id = 1;
+
+  // Current execution stage.
+  RequestStage stage = 2;
+
+  // Current prefill token offset under chunked prefill.
+  uint32 context_prefill_position = 3;
+
+  // Total output tokens generated so far.
+  uint32 num_generated_tokens = 4;
+
+  // Mean decoded tokens per iteration for this request so far.
+  float avg_decoded_tokens_per_iter = 5;
+
+  // `true` if scheduled in this iteration.
+  bool scheduled = 6;
+
+  // `true` if currently paused.
+  bool paused = 7;
+
+  // Optional disaggregated KV transfer metrics for this request.
+  DisaggRequestIterationStats disagg_transfer = 8;
+
+  // Cumulative KV blocks allocated for this request.
+  uint32 alloc_total_blocks = 9;
+
+  // New KV blocks allocated for this request in this iteration.
+  uint32 alloc_new_blocks = 10;
+
+  // Prefix-cached KV blocks reused by this request.
+  uint32 reused_blocks = 11;
+
+  // KV blocks that missed prefix cache for this request.
+  uint32 missed_blocks = 12;
+
+  // Per-request KV cache block hit ratio.
+  float kv_cache_hit_rate = 13;
+}
+
+// Static, auto-tuner recommended, and effective runtime batch limits for one iteration
+// (`IterationStats.batch_limits`).
+message IterationBatchLimits {
+  // Configured static maximum batch size.
+  uint32 max_batch_size_static = 1;
+
+  // Auto-tuner recommended maximum batch size.
+  uint32 max_batch_size_tuner_recommended = 2;
+
+  // Effective runtime maximum batch size in this iteration.
+  uint32 max_batch_size_runtime = 3;
+
+  // Configured static maximum tokens per iteration.
+  uint32 max_num_tokens_static = 4;
+
+  // Auto-tuner recommended maximum tokens per iteration.
+  uint32 max_num_tokens_tuner_recommended = 5;
+
+  // Effective runtime maximum tokens per iteration.
+  uint32 max_num_tokens_runtime = 6;
+}
+
+// Engine memory footprint sampled at one iteration (`IterationStats.memory_usage`).
+message IterationMemoryUsage {
+  // Engine GPU memory footprint, in bytes.
+  uint64 gpu_bytes = 1;
+
+  // Engine host CPU memory footprint, in bytes.
+  uint64 cpu_bytes = 2;
+
+  // Engine page-locked (pinned) host memory footprint, in bytes.
+  uint64 pinned_bytes = 3;
+}
+
+// Fine-grained host/device step latency breakdown for one iteration (`IterationStats.step_timing`).
+message IterationStepTiming {
+  // Host CPU step preparation time, in milliseconds.
+  optional double host_step_ms = 1;
+
+  // Previous iteration's GPU execution time under overlap scheduling, in milliseconds.
+  optional double prev_device_step_ms = 2;
+
+  // GPU model forward time, in milliseconds.
+  optional double gpu_forward_ms = 3;
+}
+
+// Complete telemetry record for a single engine iteration.
+message IterationStats {
+  // Host/device loop overlap mode of the executor scheduler.
+  enum SchedulerMode {
+    // Unspecified scheduler mode.
+    UNSPECIFIED = 0;
+
+    // Synchronous host-then-device execution per step.
+    NON_OVERLAP = 1;
+
+    // Pipelined host/device overlap mode (reported `iter_latency_ms` may span overlapped steps).
+    OVERLAP = 2;
+  }
+
+  // --- Iteration identity & timing ---
+
+  // Monotonically increasing engine iteration number (correlates with `Frame.iter_first`,
+  // `Frame.iter_last`, `RequestTiming.first_iter`, and `RequestTiming.last_iter`).
+  uint64 iter = 1;
+
+  // Host monotonic steady-clock timestamp at iteration completion (nanoseconds; valid for
+  // same-machine intervals and correlation only).
+  uint64 completed_monotonic_ns = 2;
+
+  // Optional UTC wall-clock timestamp when the iteration completed.
+  google.protobuf.Timestamp wall_time = 3;
+
+  // End-to-end latency of this iteration, in milliseconds.
+  double iter_latency_ms = 4;
+
+  // Aggregate queue wait latency across requests newly activated in this iteration, in
+  // milliseconds.
+  double new_active_requests_queue_latency_ms = 5;
+
+  // Active executor scheduler overlap mode.
+  SchedulerMode scheduler_mode = 6;
+
+  // Originating attention DP rank; unset when aggregated or DP is disabled.
+  optional uint32 dp_rank = 7;
+
+  // --- Request & batch counts ---
+
+  // Requests transitioning from queued to active in this iteration.
+  uint32 num_new_active_requests = 8;
+
+  // Total active requests in this iteration.
+  uint32 num_active_requests = 9;
+
+  // Total queued requests waiting for admission.
+  uint32 num_queued_requests = 10;
+
+  // Requests completing in this iteration.
+  uint32 num_completed_requests = 11;
+
+  // Current ceiling on simultaneously active requests.
+  uint32 max_num_active_requests = 12;
+
+  // --- Subsystem telemetry ---
+
+  // Static, auto-tuner recommended, and effective runtime batch limits.
+  IterationBatchLimits batch_limits = 13;
+
+  // Engine GPU, host CPU, and pinned memory footprints.
+  IterationMemoryUsage memory_usage = 14;
+
+  // Fine-grained host/device step latency breakdown.
+  IterationStepTiming step_timing = 15;
+
+  // Primary self-attention KV cache statistics; unset when not applicable.
+  KvCacheIterationStats kv_cache = 16;
+
+  // Extended multi-pool / multi-tier KV cache telemetry; unset when single-pool.
+  KvCacheExtendedIterationStats extended_kv_cache = 17;
+
+  // [#extension-category: trtllm.engine.telemetry.batching_stats]
+  // Batching scheduler counters for the active batching discipline (`InflightBatchingStats` or
+  // `StaticBatchingStats`).
+  trtllm.engine.core.v2.TypedExtensionConfig batching_stats = 18;
+
+  // Engine-level speculative decoding counters; unset when speculation is inactive.
+  IterSpeculativeDecodingStats spec_decoding = 19;
+
+  // Per-request breakdown (present when `MetricsCapabilities.request_iteration_stats` is `true`).
+  repeated RequestIterationStats request_stats = 20;
+
+  // --- Extensions ---
+
+  // [#extension-category: trtllm.engine.telemetry.iteration_stats]
+  // Optional architecture-specific or custom telemetry extensions (such as
+  // `CrossAttentionKvCacheStats` or `NativeIterationStatsExtras`).
+  repeated trtllm.engine.core.v2.TypedExtensionConfig extensions = 21;
+}

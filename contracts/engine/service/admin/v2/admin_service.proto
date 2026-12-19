@@ -1,0 +1,221 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Admin Service]
+//
+// Operational profiling, runtime GPU memory sleep/wakeup, online RL weight synchronization, KV
+// prefix cache management, GPU memory reporting, and extensible administrative RPCs
+// (`AdminService`).
+//
+// Every RPC on `AdminService` is gated by a capability flag in `AdminCapabilities` (or
+// `trtllm.engine.admin.command` in `EngineCapabilities.supported_extensions` for
+// `AdminService.ExecuteExtension`); invoking an unadvertised operation returns gRPC
+// `UNIMPLEMENTED`.
+
+syntax = "proto3";
+
+package trtllm.engine.service.admin.v2;
+
+import "engine/admin/v2/memory_report.proto";
+import "engine/admin/v2/memory_status.proto";
+import "engine/admin/v2/prefix_cache.proto";
+import "engine/core/v2/extension.proto";
+import "engine/type/v2/tensor.proto";
+import "google/protobuf/duration.proto";
+
+// Request to start a profiling capture window on the engine.
+//
+// Calling `AdminService.StartProfile` while a profiling window is already active or pending fails
+// with `ERROR_CODE_FAILED_PRECONDITION`.
+message StartProfileRequest {
+  // Number of engine iterations to capture (`>= 1`); unset profiles continuously until
+  // `AdminService.StopProfile` is called.
+  optional uint32 num_steps = 1;
+
+  // Number of engine iterations to skip before capture begins (`0` starts immediately).
+  uint32 start_step = 2;
+
+  // [#extension-category: trtllm.engine.admin.profiler]
+  // Profiler backends activated for this capture window (such as `TorchProfilerConfig` and/or
+  // `CudaProfilerConfig`; empty uses the engine default).
+  repeated trtllm.engine.core.v2.TypedExtensionConfig profilers = 3;
+}
+
+// Response confirming profiling window activation.
+message StartProfileResponse {
+  // Human-readable confirmation message.
+  string message = 1;
+}
+
+// Request to stop an active profiling capture window.
+message StopProfileRequest {}
+
+// Response confirming profiling window termination.
+message StopProfileResponse {
+  // Human-readable confirmation message.
+  string message = 1;
+}
+
+// Request to release physical GPU backing pages for selected engine memory subsystems.
+message SleepRequest {
+  // Subsystem tags to release; empty selects the engine's configured default sleep set.
+  repeated trtllm.engine.admin.v2.ExecutorMemoryTag tags = 1;
+}
+
+// Response after completing or initiating a `Sleep` transition.
+message SleepResponse {
+  // Resulting runtime memory status.
+  trtllm.engine.admin.v2.RuntimeMemoryStatus status = 1;
+}
+
+// Request to restore physical GPU backing pages for previously parked memory subsystems.
+message WakeupRequest {
+  // Subsystem tags to restore; empty restores all parked subsystems in the default sleep set.
+  repeated trtllm.engine.admin.v2.ExecutorMemoryTag tags = 1;
+}
+
+// Response after completing a `Wakeup` transition.
+message WakeupResponse {
+  // Resulting runtime memory status.
+  trtllm.engine.admin.v2.RuntimeMemoryStatus status = 1;
+}
+
+// Single message on a client-streaming `AdminService.UpdateWeights` transaction.
+//
+// A weight update transaction is scoped to one gRPC stream: the caller sends one or more messages
+// carrying a `source`, and commits the transaction by setting `finalize = true` on the final
+// message (which may omit `source` to finalize previously staged batches and run post-load
+// quantization/fusion hooks). Cancelling or closing the stream without `finalize = true` aborts
+// the transaction and discards staged weights; concurrent `UpdateWeights` streams fail with
+// `ERROR_CODE_FAILED_PRECONDITION`.
+message UpdateWeightsRequest {
+  // [#extension-category: trtllm.engine.admin.weight_source]
+  // Weight payload source (such as `CheckpointWeightSource`, `IpcWeightBundle`, or a pluggable
+  // collective/RDMA transport); may be omitted on the final `finalize = true` message.
+  trtllm.engine.core.v2.TypedExtensionConfig source = 1;
+
+  // When `true` (must be the final message on the stream), commits the weight update transaction
+  // and executes post-load model hooks.
+  bool finalize = 2;
+}
+
+// Response confirming weight update staging or finalization.
+message UpdateWeightsResponse {
+  // Human-readable status message.
+  string message = 1;
+}
+
+// Request to evict all reusable blocks from the prefix KV cache.
+message ResetPrefixCacheRequest {}
+
+// Response confirming prefix KV cache reset.
+message ResetPrefixCacheResponse {
+  // Human-readable status message.
+  string message = 1;
+}
+
+// Batch request to truncate one or more cached KV prefixes.
+message TruncateKvCacheRequest {
+  // Prefix truncation directives executed atomically as a batch.
+  repeated trtllm.engine.admin.v2.KvPrefixTruncation entries = 1;
+}
+
+// Response confirming KV prefix truncation.
+message TruncateKvCacheResponse {
+  // Human-readable status message.
+  string message = 1;
+}
+
+// Request to query current runtime memory parking status.
+message GetMemoryStatusRequest {}
+
+// Response carrying current `RuntimeMemoryStatus`.
+message GetMemoryStatusResponse {
+  // Current runtime memory state and parked tags.
+  trtllm.engine.admin.v2.RuntimeMemoryStatus status = 1;
+}
+
+// Request to gather structured GPU memory reports across all worker ranks.
+message GetMemoryReportRequest {}
+
+// Out-of-band blob lease storing a serialized `MemoryReportArchive` protobuf payload.
+message MemoryReportBlob {
+  // Blob storing the serialized `MemoryReportArchive` message.
+  trtllm.engine.type.v2.BlobReference blob = 1;
+
+  // Ephemeral owner lease identifier for `BlobService.FetchBlob` and `BlobService.ReleaseBlobs`.
+  uint64 blob_session_id = 2;
+
+  // Automatic retention TTL before host reclamation.
+  google.protobuf.Duration blob_ttl = 3;
+}
+
+// Response carrying structured per-rank GPU memory diagnostics.
+//
+// When the serialized `MemoryReportArchive` fits within single-RPC message limits, `inline_archive`
+// is populated directly. When large allocation call-site tables exceed single-RPC limits,
+// `out_of_band` provides an ephemeral `BlobService` lease (`MemoryReportBlob`) that callers fetch
+// via `BlobService.FetchBlob` (and optionally release via `BlobService.ReleaseBlobs`).
+message GetMemoryReportResponse {
+  // Inline or out-of-band `MemoryReportArchive` delivery.
+  oneof payload {
+    // Inline per-rank structured memory reports (`rank 0` first).
+    trtllm.engine.admin.v2.MemoryReportArchive inline_archive = 1;
+
+    // Out-of-band `BlobService` lease storing a serialized `MemoryReportArchive` message.
+    MemoryReportBlob out_of_band = 2;
+  }
+}
+
+// Request executing a custom engine or RL administrative extension command.
+message ExecuteAdminExtensionRequest {
+  // [#extension-category: trtllm.engine.admin.command]
+  // Typed extension command whose `type_url` must be advertised in
+  // `EngineCapabilities.supported_extensions`.
+  trtllm.engine.core.v2.TypedExtensionConfig command = 1;
+}
+
+// Response returned by a custom administrative extension command.
+message ExecuteAdminExtensionResponse {
+  // Human-readable status summary.
+  string message = 1;
+
+  // [#extension-category: trtllm.engine.admin.result]
+  // Optional strongly typed command result payload.
+  trtllm.engine.core.v2.TypedExtensionConfig result = 2;
+}
+
+// Session-independent operational, profiling, memory-parking, and RL control service.
+service AdminService {
+  // Start an engine profiling capture window (`AdminCapabilities.profiling`).
+  rpc StartProfile(StartProfileRequest) returns (StartProfileResponse);
+
+  // Stop an active engine profiling capture window (`AdminCapabilities.profiling`).
+  rpc StopProfile(StopProfileRequest) returns (StopProfileResponse);
+
+  // Release physical GPU pages for selected memory subsystems (`AdminCapabilities.sleep_wakeup`).
+  rpc Sleep(SleepRequest) returns (SleepResponse);
+
+  // Restore physical GPU pages for parked memory subsystems (`AdminCapabilities.sleep_wakeup`).
+  rpc Wakeup(WakeupRequest) returns (WakeupResponse);
+
+  // Stream and atomically commit an online model weight update transaction
+  // (`AdminCapabilities.update_weights`).
+  rpc UpdateWeights(stream UpdateWeightsRequest) returns (UpdateWeightsResponse);
+
+  // Clear all reusable blocks in the prefix KV cache (`AdminCapabilities.reset_prefix_cache`).
+  rpc ResetPrefixCache(ResetPrefixCacheRequest) returns (ResetPrefixCacheResponse);
+
+  // Truncate cached KV blocks beyond specified token prefixes
+  // (`AdminCapabilities.truncate_kv_cache`).
+  rpc TruncateKvCache(TruncateKvCacheRequest) returns (TruncateKvCacheResponse);
+
+  // Query runtime memory sleep/wakeup admission state (`AdminCapabilities.memory_status`).
+  rpc GetMemoryStatus(GetMemoryStatusRequest) returns (GetMemoryStatusResponse);
+
+  // Gather structured per-rank GPU memory diagnostics (`AdminCapabilities.memory_report`).
+  rpc GetMemoryReport(GetMemoryReportRequest) returns (GetMemoryReportResponse);
+
+  // Execute a pluggable typed administrative command (`trtllm.engine.admin.command`).
+  rpc ExecuteExtension(ExecuteAdminExtensionRequest) returns (ExecuteAdminExtensionResponse);
+}

@@ -1,0 +1,63 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// [#protodoc-title: Weight Updates]
+//
+// Model weight checkpoint and multi-device IPC payloads for online RL weight synchronization
+// (`AdminService.UpdateWeights`).
+
+syntax = "proto3";
+
+package trtllm.engine.admin.v2;
+
+import "engine/type/v2/tensor.proto";
+
+// Model weight checkpoint storage layout.
+enum ModelCheckpointFormat {
+  // Unspecified checkpoint format (uses engine default).
+  MODEL_CHECKPOINT_FORMAT_UNSPECIFIED = 0;
+
+  // HuggingFace `safetensors` directory layout.
+  MODEL_CHECKPOINT_FORMAT_HUGGING_FACE_SAFETENSORS = 1;
+
+  // PyTorch serialized state-dict layout.
+  MODEL_CHECKPOINT_FORMAT_PYTORCH = 2;
+}
+
+// [#extension: trtllm.engine.admin.weight_source]
+// Filesystem checkpoint directory weight update source (`UpdateWeightsRequest.source`).
+message CheckpointWeightSource {
+  // Filesystem directory path containing updated model weights, treated as an atomic path.
+  string directory_path = 1;
+
+  // Checkpoint serialization format.
+  ModelCheckpointFormat format = 2;
+}
+
+// Named model parameter tensor update entry.
+message ParameterWeight {
+  // Canonical model parameter identifier (for example `"model.layers.0.self_attn.q_proj.weight"`),
+  // matched as an opaque parameter key against the model's parameter registry.
+  string parameter_name = 1;
+
+  // Backing weight tensor (typically `CudaIpcSlice` for co-located RL trainers, or
+  // `SharedMemorySlice` / `BlobReference`).
+  trtllm.engine.type.v2.TensorReference tensor = 2;
+}
+
+// Per-device batch of updated parameter tensors for co-located multi-GPU weight synchronization.
+message DeviceWeightBatch {
+  // Target GPU device UUID, matched as a whole against worker device UUIDs.
+  string device_uuid = 1;
+
+  // Parameter tensors resident on `device_uuid`.
+  repeated ParameterWeight weights = 2;
+}
+
+// [#extension: trtllm.engine.admin.weight_source]
+// Multi-device IPC tensor bundle for online RL weight synchronization
+// (`UpdateWeightsRequest.source`).
+message IpcWeightBundle {
+  // Per-GPU weight tensor batches across participating devices.
+  repeated DeviceWeightBatch devices = 1;
+}
