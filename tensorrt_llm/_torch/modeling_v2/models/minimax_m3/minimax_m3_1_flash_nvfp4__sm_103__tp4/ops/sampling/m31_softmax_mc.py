@@ -3,7 +3,8 @@
 """The spec sampler's softmax with its write pass on many CTAs per row.
 
 `mv2_minimax_m3::minimax_m31_softmax_mc` (the family library, csrc/m31/softmaxMcSm103.cu) computes
-`flashinfer.sampling.softmax(logits, temperature)` bit for bit. The target installs `softmax_mc` as the sampler's
+`flashinfer.sampling.softmax(logits, temperature)` with FlashInfer's Path A algorithm; it is not bit for bit
+FlashInfer's kernel (most elements differ in the last bits). The target installs `softmax_mc` as the sampler's
 softmax override (`sampler/ops/flashinfer.set_softmax_override`); it returns None, and the sampler keeps the stock
 FlashInfer call, whenever the input is outside the kernel's contract (FlashInfer's Path A shapes: rows <= 128 and
 vocab >= 24576; here also rows <= `MAX_ROWS`).

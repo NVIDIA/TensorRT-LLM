@@ -130,10 +130,6 @@ class FcShard:
             return None
         return shard
 
-    def row_counts(self) -> tuple:
-        """The row counts the shard serves."""
-        return tuple(self.rows)
-
     def applies(self, fc: torch.nn.Module, rows: int) -> bool:
         """Whether `fc` is the fc this shard was built from and `rows` is one of the shard's row counts."""
         return getattr(fc, "weight", None) is self.source and rows in self._row_set

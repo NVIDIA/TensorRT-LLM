@@ -3,13 +3,13 @@
 """The spec sampler's compute-probs override: softmax with temperature and the top-p renorm as one launch of the
 family's `minimax_m31_fused_softmax_topp` (`minimax_m3/ops/m31_fused_softmax_topp.py`).
 
-With this target's sampler overrides installed, `compute_probs_from_logits_op` without top-k runs the softmax
-override (`m31_softmax_mc`, FlashInfer's softmax bit for bit) and then the top-p renorm override (`m31_topp_det`:
+With this target's sampler overrides installed, `compute_probs_from_logits_op` without top-k runs the softmax override
+(`m31_softmax_mc`, FlashInfer's softmax algorithm, not bit for bit) and then the top-p renorm override (`m31_topp_det`:
 FlashInfer's deterministic renorm, with rows at top_p >= 1 keeping every element up to `KEEP_ALL_MAX_ROWS` rows). The
-fused op computes exactly those probabilities for calls of at most `KEEP_ALL_MAX_ROWS` rows (one request at draft
-length 7: the draft's 7 rows and the verify's 8), so `compute_probs` takes those calls the renorm override takes and
-that are inside the fused op's contract, and returns None otherwise, keeping the two steps (two requests: 14 / 16
-rows, where every row is renormed).
+fused op computes exactly those probabilities for calls of at most `KEEP_ALL_MAX_ROWS` rows (one request at draft length
+7: the draft's 7 rows and the verify's 8), so `compute_probs` takes those calls the renorm override takes and that are
+inside the fused op's contract, and returns None otherwise, keeping the two steps (two requests: 14 / 16 rows, where
+every row is renormed).
 
 `prebuild` allocates the fused op's workspace before warmup and any graph capture.
 """
