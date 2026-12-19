@@ -31,6 +31,7 @@ from tensorrt_llm.logger import logger
 
 from ..moe_comm_timeout_guard import get_moe_comm_timeout_budgets
 from ..nccl_ep_utils import (
+    get_nccl_ep_colocated_nvlink_unavailable_reason,
     is_nccl_ep_installed,
     nccl_ep_supports_group_timeout,
     nccl_ep_supports_version,
@@ -108,7 +109,7 @@ class CommunicationFactory:
         2. Auto-selection (tries in order):
            - NVLinkOneSided (highest priority for throughput)
            - NVLinkTwoSided (high priority for latency)
-           - NcclEP (requires Device API support and GIN between LSA teams)
+           - NcclEP (requires NVLink P2P between colocated EP peers, Device API support, and GIN between LSA teams)
            - DeepEP (if enabled via TRTLLM_CAN_USE_DEEP_EP)
            - DeepEPLowLatency (if enabled via TRTLLM_CAN_USE_DEEP_EP)
            - AllGather + ReduceScatter (fallback, always works)
@@ -276,6 +277,8 @@ class CommunicationFactory:
             moe_max_num_tokens,
             top_k,
         )
+        if nccl_ep_unavailable_reason is None:
+            nccl_ep_unavailable_reason = get_nccl_ep_colocated_nvlink_unavailable_reason(mapping)
         if nccl_ep_unavailable_reason is None:
             try:
                 strategy = NcclEP(

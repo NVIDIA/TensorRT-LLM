@@ -21,6 +21,9 @@ are created in ``communication/nccl_ep.py``. ``use_internal_fp8_dispatch`` gates
 the persistent FP8 scales receive buffer.
 """
 
+import json
+import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
@@ -59,10 +62,194 @@ class _EpCommState(NamedTuple):
 
 
 _ep_comm_cache: dict[_EpCommKey, _EpCommState] = {}
+_ep_nvlink_p2p_cache: dict[_EpCommKey, str | None] = {}
 
 
 def _ep_comm_key(mapping: Mapping) -> _EpCommKey:
     return (tuple(mapping.moe_ep_group), torch.cuda.current_device())
+
+
+def _create_ep_mpi_comm(mapping: Mapping) -> "MpiComm | None":
+    """Create an MPI communicator scoped to ``mapping.moe_ep_group``, or None when MPI is disabled."""
+    from tensorrt_llm._utils import mpi_comm, mpi_disabled
+
+    if mpi_disabled():
+        return None
+    # Lazy recreation involves only dispatching EP members, not every pipeline stage.
+    group = mpi_comm().Get_group()
+    try:
+        ep_group = group.Incl(mapping.moe_ep_group)
+        try:
+            return mpi_comm().Create_group(ep_group)
+        finally:
+            ep_group.Free()
+    finally:
+        group.Free()
+
+
+def _get_local_host_id() -> str | None:
+    """Return an identifier shared by processes running on the same physical host."""
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        if boot_id:
+            return boot_id
+    except OSError:
+        pass
+    return None
+
+
+def _ep_allgather(mapping: Mapping, ep_mpi_comm: "MpiComm | None", value: object) -> list[object]:
+    """All-gather a small JSON-serializable payload across the EP group.
+
+    Avoids ``torch.empty`` so it remains safe under ``MetaInitMode`` on Ray workers.
+    """
+    if ep_mpi_comm is not None:
+        return list(ep_mpi_comm.allgather(value))
+
+    import torch.distributed as dist
+
+    pg = mapping.moe_ep_group_pg
+    world_size = dist.get_world_size(pg)
+    use_cuda = dist.get_backend(pg) == "nccl"
+    device = torch.cuda.current_device() if use_cuda else None
+
+    encoded = json.dumps(value).encode("utf-8")
+    size_buf = torch.frombuffer(
+        bytearray(len(encoded).to_bytes(8, sys.byteorder, signed=True)),
+        dtype=torch.int64,
+    )
+    size_recv = [torch.frombuffer(bytearray(8), dtype=torch.int64) for _ in range(world_size)]
+    if use_cuda:
+        size_buf = size_buf.to(device)
+        size_recv = [buf.to(device) for buf in size_recv]
+    dist.all_gather(size_recv, size_buf, group=pg)
+    lengths = [int(buf.cpu().item()) for buf in size_recv]
+    max_len = max(lengths, default=0)
+    if max_len == 0:
+        return [None for _ in range(world_size)]
+
+    send_raw = bytearray(max_len)
+    send_raw[: len(encoded)] = encoded
+    send_buf = torch.frombuffer(send_raw, dtype=torch.uint8)
+    recv_bufs = [torch.frombuffer(bytearray(max_len), dtype=torch.uint8) for _ in range(world_size)]
+    if use_cuda:
+        send_buf = send_buf.to(device)
+        recv_bufs = [buf.to(device) for buf in recv_bufs]
+    dist.all_gather(recv_bufs, send_buf, group=pg)
+    return [
+        json.loads(buf.cpu().numpy().tobytes()[:length].decode("utf-8"))
+        for buf, length in zip(recv_bufs, lengths)
+    ]
+
+
+def _check_local_nvlink_p2p(local_uuid: str, colocated_peer_uuids: list[str]) -> str | None:
+    """Verify NVLink P2P from ``local_uuid`` to every colocated EP peer GPU."""
+    try:
+        import pynvml
+    except ImportError as exc:
+        return f"pynvml unavailable for colocated EP NVLink P2P check: {exc}"
+
+    try:
+        try:
+            pynvml.nvmlDeviceGetCount()
+        except pynvml.NVMLError:
+            pynvml.nvmlInit()
+
+        self_handle = pynvml.nvmlDeviceGetHandleByUUID(local_uuid)
+        for peer_uuid in colocated_peer_uuids:
+            peer_handle = pynvml.nvmlDeviceGetHandleByUUID(peer_uuid)
+            status = pynvml.nvmlDeviceGetP2PStatus(
+                self_handle,
+                peer_handle,
+                pynvml.NVML_P2P_CAPS_INDEX_NVLINK,
+            )
+            if status != pynvml.NVML_P2P_STATUS_OK:
+                return (
+                    f"colocated EP peers {local_uuid} and {peer_uuid} lack NVLink P2P "
+                    f"(NVML P2P status={status})"
+                )
+    except Exception as exc:
+        return f"NVML NVLink P2P query failed for colocated EP peers: {exc}"
+    return None
+
+
+def get_nccl_ep_colocated_nvlink_unavailable_reason(mapping: Mapping) -> str | None:
+    """Return why AUTO should skip ``NcclEP`` due to missing colocated NVLink P2P, or None.
+
+    Requires NVLink P2P between every pair of EP peers on the same physical host.
+    Preserves bridged NVLink islands (when all colocated EP peers lie within the
+    same NVLink bridge) and 1-GPU/node multi-node GIN deployments (where no EP
+    peers are colocated on a host).
+    """
+    if not is_nccl_ep_installed():
+        return "nccl.ep is unavailable"
+    if mapping.moe_ep_size <= 1:
+        return None
+
+    key = _ep_comm_key(mapping)
+    if key in _ep_nvlink_p2p_cache:
+        return _ep_nvlink_p2p_cache[key]
+
+    from tensorrt_llm._torch.utils import get_device_uuid
+    from tensorrt_llm._utils import mpi_disabled
+
+    operational_errors: tuple[type[BaseException], ...] = (RuntimeError, OSError)
+    if not mpi_disabled():
+        from mpi4py.MPI import Exception as MpiException
+
+        operational_errors += (MpiException,)
+
+    local_host = _get_local_host_id()
+    local_uuid: str | None = None
+    local_reason: str | None = None
+    if local_host is None:
+        local_reason = (
+            "unable to determine physical host identity for colocated EP NVLink P2P check"
+        )
+    else:
+        try:
+            local_uuid = get_device_uuid(torch.cuda.current_device())
+        except (RuntimeError, OSError) as exc:
+            local_reason = (
+                f"failed to query CUDA device UUID for colocated EP NVLink P2P check: {exc}"
+            )
+
+    ep_mpi_comm = None
+    try:
+        ep_mpi_comm = _create_ep_mpi_comm(mapping)
+        peers = _ep_allgather(mapping, ep_mpi_comm, (local_host, local_uuid))
+        if local_reason is None:
+            assert local_uuid is not None
+            colocated_peer_uuids = sorted(
+                {
+                    peer_uuid
+                    for peer_host, peer_uuid in peers
+                    if peer_host == local_host and peer_uuid is not None and peer_uuid != local_uuid
+                }
+            )
+            if colocated_peer_uuids:
+                local_reason = _check_local_nvlink_p2p(local_uuid, colocated_peer_uuids)
+        reasons = _ep_allgather(mapping, ep_mpi_comm, local_reason)
+    except Exception as exc:
+        if ep_mpi_comm is not None:
+            logger.warning(
+                "Leaving the EP MPI communicator allocated until worker exit after NVLink P2P check failure."
+            )
+        if not isinstance(exc, operational_errors):
+            raise
+        raise RuntimeInitError(f"NCCL EP colocated NVLink P2P check failed: {exc!r}") from exc
+
+    if ep_mpi_comm is not None:
+        try:
+            ep_mpi_comm.Free()
+        except Exception as exc:
+            logger.warning(f"NCCL EP MPI communicator cleanup failed: {exc!r}")
+
+    reason = next((r for r in reasons if r is not None), None)
+    if reason is not None:
+        logger.info(f"NCCL EP disabled for AUTO selection: {reason}")
+    _ep_nvlink_p2p_cache[key] = reason
+    return reason
 
 
 def _release_ep_nccl_comm(comm: "Communicator | None", ep_mpi_comm: "MpiComm | None") -> None:
@@ -143,7 +330,7 @@ def _create_ep_nccl_comm(mapping: Mapping) -> _EpCommState:
     from nccl.bindings.nccl import NCCLError
     from nccl.core.typing import NcclGinType, NcclInvalid
 
-    from tensorrt_llm._utils import mpi_comm, mpi_disabled
+    from tensorrt_llm._utils import mpi_disabled
 
     operational_errors = (NCCLError, NcclInvalid, RuntimeError, OSError)
     if not mpi_disabled():
@@ -152,17 +339,7 @@ def _create_ep_nccl_comm(mapping: Mapping) -> _EpCommState:
         operational_errors += (MpiException,)
     ep_mpi_comm = comm = None
     try:
-        if not mpi_disabled():
-            # Lazy recreation involves only dispatching EP members, not every pipeline stage.
-            group = mpi_comm().Get_group()
-            try:
-                ep_group = group.Incl(mapping.moe_ep_group)
-                try:
-                    ep_mpi_comm = mpi_comm().Create_group(ep_group)
-                finally:
-                    ep_group.Free()
-            finally:
-                group.Free()
+        ep_mpi_comm = _create_ep_mpi_comm(mapping)
         unique_id = _broadcast_ep_unique_id(mapping, ep_mpi_comm)
         comm = nccl_core.Communicator.init(
             nranks=mapping.moe_ep_size, rank=mapping.moe_ep_rank, unique_id=unique_id
@@ -710,3 +887,4 @@ def destroy_all_nccl_ep_contexts() -> None:
     for state in _ep_comm_cache.values():
         _release_ep_nccl_comm(state.comm, state.mpi)
     _ep_comm_cache.clear()
+    _ep_nvlink_p2p_cache.clear()
