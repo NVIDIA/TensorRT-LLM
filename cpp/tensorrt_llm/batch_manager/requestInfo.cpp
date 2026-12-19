@@ -16,6 +16,7 @@
  */
 
 #include "tensorrt_llm/batch_manager/dataTransceiver.h"
+#include "tensorrt_llm/common/assert.h"
 
 #include <utility>
 
@@ -71,6 +72,7 @@ RequestInfo RequestInfo::deserialize(std::istream& is)
     auto lastBlockKey = su::deserialize<decltype(mLastBlockKey)>(is);
     auto isArbitraryTransfer = su::deserialize<decltype(mIsArbitraryTransfer)>(is);
     auto transState = su::deserialize<decltype(mTransState)>(is);
+    TLLM_CHECK_WITH_INFO(!is.fail(), "Truncated RequestInfo");
     auto requestInfo = RequestInfo{requestId, std::move(transState), indexFromEnd, lastBlockKey};
     requestInfo.setIsArbitraryTransfer(isArbitraryTransfer);
     return requestInfo;

@@ -388,7 +388,7 @@ T deserialize(std::istream& is)
     // Fundamental types
     if constexpr (std::is_fundamental_v<T>)
     {
-        T data;
+        T data{};
         is.read(reinterpret_cast<char*>(&data), sizeof(data));
         return data;
     }
@@ -396,7 +396,7 @@ T deserialize(std::istream& is)
     else if constexpr (std::is_enum_v<T>)
     {
         using UnderlyingType = std::underlying_type_t<T>;
-        UnderlyingType value;
+        UnderlyingType value{};
         is.read(reinterpret_cast<char*>(&value), sizeof(value));
         return static_cast<T>(value);
     }

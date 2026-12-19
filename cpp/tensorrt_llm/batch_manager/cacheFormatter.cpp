@@ -1101,6 +1101,12 @@ void CacheFormatter::unformat(tensorrt_llm::batch_manager::TransferSession& sess
         TLLM_LOG_WARNING("CacheFormatter::inquireSupport: only support non-MLA");
         return false;
     }
+    if (!executor::kv_cache::isValidParallelConfig(selfConfig.getParallelConfig())
+        || !executor::kv_cache::isValidParallelConfig(destConfig.getParallelConfig()))
+    {
+        TLLM_LOG_WARNING("CacheFormatter::inquireSupport: invalid parallel config");
+        return false;
+    }
     // Helix CP for disagg serving: one side (context) must have CP=1, the other side (gen) can have CP>=1.
     if (selfConfig.getParallelConfig().mContextParallelism != 1
         && destConfig.getParallelConfig().mContextParallelism != 1)

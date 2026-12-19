@@ -201,25 +201,29 @@ struct NotificationInfo
     {
         namespace su = executor::serialize_utils;
         auto variantIdx = su::deserialize<std::size_t>(is);
+        TLLM_CHECK_WITH_INFO(!is.fail(), "Truncated NotificationInfo");
         constexpr std::size_t requestAndBufferInfoIdx{0};
         constexpr std::size_t notificationSyncInfoIdx{1};
         constexpr std::size_t readySignalInfoIdx{2};
+        std::optional<NotificationInfo> info;
         if (variantIdx == requestAndBufferInfoIdx)
         {
-            return NotificationInfo{RequestAndBufferInfo::deserialize(is)};
+            info.emplace(RequestAndBufferInfo::deserialize(is));
         }
         else if (variantIdx == notificationSyncInfoIdx)
         {
-            return NotificationInfo{NotificationSyncInfo::deserialize(is)};
+            info.emplace(NotificationSyncInfo::deserialize(is));
         }
         else if (variantIdx == readySignalInfoIdx)
         {
-            return NotificationInfo{ReadySignalInfo::deserialize(is)};
+            info.emplace(ReadySignalInfo::deserialize(is));
         }
         else
         {
             TLLM_THROW("Unknown variant type");
         }
+        TLLM_CHECK_WITH_INFO(!is.fail(), "Truncated NotificationInfo");
+        return std::move(*info);
     }
 
     static size_t serializedSize(NotificationInfo const& notificationInfo)
@@ -292,7 +296,7 @@ private:
     std::vector<std::optional<size_t>> mCacheBufferIds;
     std::vector<uint8_t> mBufferKinds;
     mutable SenderState mSenderState;
-    bool mNeedSendMetadata{true};
+    mutable std::atomic<bool> mNeedSendMetadata{true};
     bool mHasLoadRemoteAgent{false};
 };
 

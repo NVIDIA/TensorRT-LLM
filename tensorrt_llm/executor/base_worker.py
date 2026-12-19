@@ -730,8 +730,16 @@ class BaseWorker(GenerationExecutor):
                         "config file for disaggregated serving")
                 disagg_request_id = request.disaggregated_params.disagg_request_id
                 if request_type == tllm.RequestType.REQUEST_TYPE_GENERATION_ONLY:
-                    context_phase_params = request.disaggregated_params.get_context_phase_params(
-                    )
+                    try:
+                        context_phase_params = request.disaggregated_params.get_context_phase_params(
+                        )
+                    except RuntimeError as e:
+                        first_line = str(e).partition("\n")[0]
+                        logger.warning(
+                            f"Request {request.id}: invalid disaggregated_params: "
+                            f"{first_line}")
+                        raise RequestRejectedError(
+                            "Invalid disaggregated_params") from e
                     if (request.prompt_embeds is not None
                             and request.prompt_embeds.embeds is not None):
                         # The generation worker needs only the identity (it never
