@@ -35,7 +35,7 @@ from tensorrt_llm.executor.request import (
     StartProfileRequest,
     StopProfileRequest,
 )
-from tensorrt_llm.executor.utils import ErrorResponse, ResponseWrapper
+from tensorrt_llm.executor.utils import ErrorResponse, RequestRejectedError, ResponseWrapper
 from tensorrt_llm.executor.zmq_wire.codec import (
     DENSE_BIAS_SIZE_SUB_TAG,
     ZmqFinishReason,
@@ -1276,7 +1276,35 @@ def proxy_decode_raw_frame(
             return pre_out
         return step_rsps
 
-    return finalize_step_responses(step_rsps, results_map=results_map, row_errors=row_errors)
+    # The native decoder leaves a frame with error rows to this path. Keyed by
+    # message too, so a local decode failure of the same request stays one.
+    rejected = {(sr.client_id, sr.error_msg) for sr in step_rsps if _is_rejection(sr)}
+    out = finalize_step_responses(step_rsps, results_map=results_map, row_errors=row_errors)
+    if not rejected:
+        return out
+    return [
+        _rejection(rsp)
+        if isinstance(rsp, ErrorResponse) and (rsp.client_id, rsp.error_msg) in rejected
+        else rsp
+        for rsp in out
+    ]
+
+
+def _is_rejection(rsp: ZmqStepResponse) -> bool:
+    """Whether the worker refused the request, which it sends as INVALID_ARGUMENT."""
+    return (
+        rsp.has_error()
+        and (rsp.error_info or {}).get("code") == pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+    )
+
+
+def _rejection(rsp: ZmqStepResponse | ErrorResponse) -> ErrorResponse:
+    """The refusal as a RequestRejectedError, as the pickled path delivers it.
+
+    Only the ZeroMQ proxy rebuilds it: the gRPC proxy turns the error row into
+    its own structured error.
+    """
+    return ErrorResponse(rsp.client_id, RequestRejectedError(str(rsp.error_msg)), rsp.request_id)
 
 
 def finalize_step_responses(

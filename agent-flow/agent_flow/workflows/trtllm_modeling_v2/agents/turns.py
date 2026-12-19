@@ -23,7 +23,6 @@ written as the turn goes, so an operator can tail one while it runs::
 
 from __future__ import annotations
 
-import copy
 import dataclasses
 import itertools
 import json
@@ -31,7 +30,6 @@ import os
 import socket
 import threading
 import time
-from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -98,16 +96,6 @@ class TurnRequest:
 
 
 @dataclass(frozen=True)
-class TurnOutcome:
-    """The role's prose answer. **Not a control-plane input**: decisions are typed."""
-
-    role: str
-    text: str
-    #: The id of the turn's records (``turns/<id>.*``), where it has them.
-    request_id: str = ""
-
-
-@dataclass(frozen=True)
 class AnsweredTurn:
     """An earlier process's answered turn, adopted instead of asked again."""
 
@@ -119,9 +107,9 @@ class AnsweredTurn:
     result_file: Path
 
 
-#: Given a request, the :class:`agent_flow.AgentLayer` that runs it: its
-#: ``aforward(prompt)`` answers.
-LayerProvider = Callable[[TurnRequest], Any]
+ActivitySink = Callable[[str, Any], None]
+#: Create a stateless layer with the current turn's activity callback.
+LayerProvider = Callable[[TurnRequest, ActivitySink | None], Any]
 
 
 def _now_text(epoch: float | None = None) -> str:
@@ -247,7 +235,7 @@ class TurnRecord:
 
 
 class _TurnLog:
-    """Where an executor and its bound views keep their records, and the ids they share."""
+    """Records for this run, numbered across concurrent turns and restarts."""
 
     def __init__(self) -> None:
         self.root: Path | None = None
@@ -277,54 +265,6 @@ class _TurnLog:
         record = TurnRecord(root, request_id)
         record.begin(request, timeout_s)
         return record
-
-
-#: The record of the turn running in this context. A layer called in a turn's
-#: thread streams its events in that thread's context, so each event reaches
-#: its own turn's record however many turns of one layer run at once.
-_ACTIVE: ContextVar[TurnRecord | None] = ContextVar("in_process_turn_record", default=None)
-
-
-class _ActivityRouter:
-    """A layer's ``on_activity``: each event to the record of the turn it belongs to, then on."""
-
-    def __init__(self, previous: Callable[[str, Any], None] | None) -> None:
-        self.previous = previous
-
-    def __call__(self, kind: str, event: Any) -> None:
-        record = _ACTIVE.get()
-        if record is not None:
-            record.activity(kind, event)
-        if self.previous is not None:
-            self.previous(kind, event)
-
-
-_ROUTER_LOCK = threading.Lock()
-
-
-def _route_activity(layer: Any) -> None:
-    """Give ``layer`` the observer that writes its events to the running turn's record, once.
-
-    A layer is configured by whoever built it, and its observer is part of
-    that configuration; one it already had still sees every event, after the
-    record. A layer with no dataclass ``config.on_activity`` streams nothing
-    here.
-    """
-    with _ROUTER_LOCK:
-        config = getattr(layer, "config", None)
-        if (
-            config is None
-            or not dataclasses.is_dataclass(config)
-            or not hasattr(config, "on_activity")
-            or isinstance(config.on_activity, _ActivityRouter)
-        ):
-            return
-        try:
-            layer.config = dataclasses.replace(
-                config, on_activity=_ActivityRouter(config.on_activity)
-            )
-        except (AttributeError, TypeError):
-            return
 
 
 #: What a bounded call returns when its deadline cancelled the turn.
@@ -362,22 +302,13 @@ class InProcessTurnExecutor:
         return float(self.role_timeouts.get(role, self.timeout_s))
 
     def keep_records(self, root: Path | str) -> None:
-        """Leave each turn's files in ``root`` from now on, numbered on from those already there.
-
-        Shared with every view :meth:`bound` returns.
-        """
+        """Leave each turn's files in ``root`` from now on, numbered on from those already there."""
         self._log.keep_in(root)
 
     @property
     def records(self) -> Path | None:
         """Where turns leave their files, or ``None`` before :meth:`keep_records`."""
         return self._log.root
-
-    def bound(self, session: Any) -> "InProcessTurnExecutor":
-        """Pin every turn to ``session``, whatever the request asks for."""
-        view = copy.copy(self)
-        view._provider = lambda request: session
-        return view
 
     def _requests(self, role: str | None = None) -> list[tuple[str, dict]]:
         root = self.records
@@ -468,21 +399,17 @@ class InProcessTurnExecutor:
                 consumed.append(name)
         return consumed
 
-    def run(self, request: TurnRequest) -> TurnOutcome:
-        layer = self._provider(request)
-        if layer is None:
-            raise TurnExecutionError(f"no layer available for role {request.role!r}")
+    def run(self, request: TurnRequest) -> str:
+        """Return the native turn's text; only its separate decision file controls the flow."""
         timeout_s = self.timeout_for(request.role)
         record = self._log.open(request, timeout_s)
-        if record is not None:
-            _route_activity(layer)
-        token = _ACTIVE.set(record)
         outcome, text, error = "raised", None, ""
         try:
             with cli_stderr_to(_stderr_sink(record)):
-                answer = self._call(layer, request, timeout_s, record)
-            text = answer if isinstance(answer, str) else str(answer)
+                layer = self._provider(request, record.activity if record else None)
+                text = self._call(layer, request, timeout_s, record)
             outcome = "answered"
+            return text
         except TurnTimeout as exc:
             outcome, error = "timed out", str(exc)
             raise
@@ -491,17 +418,11 @@ class InProcessTurnExecutor:
             error = f"{type(exc).__name__}: {exc}"
             raise
         finally:
-            _ACTIVE.reset(token)
             if record is not None:
                 record.finish(outcome, text=text, error=error)
-        return TurnOutcome(
-            role=request.role,
-            text=text,
-            request_id=record.request_id if record is not None else "",
-        )
 
     @staticmethod
-    def _call(layer: Any, request: TurnRequest, timeout_s: float, record: TurnRecord | None) -> Any:
+    def _call(layer: Any, request: TurnRequest, timeout_s: float, record: TurnRecord | None) -> str:
         """``layer.aforward(prompt)``, cancelled at ``timeout_s``."""
 
         async def bounded() -> Any:
@@ -537,7 +458,7 @@ __all__ = [
     "InProcessTurnExecutor",
     "LayerProvider",
     "TurnExecutionError",
-    "TurnOutcome",
+    "ActivitySink",
     "TurnRecord",
     "TurnRequest",
     "TurnTimeout",

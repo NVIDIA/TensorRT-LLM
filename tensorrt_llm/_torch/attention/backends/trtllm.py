@@ -2706,9 +2706,12 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         self._steady_block_table_keys = tuple(keys)
 
     def prepare_steady_decode_step(
-            self,
-            kv_lens: List[int],
-            prompt_lens: Optional[List[int]] = None) -> None:
+        self,
+        kv_lens: List[int],
+        prompt_lens: Optional[List[int]] = None,
+        *,
+        precomputed_block_table_keys: Tuple[object, object] = (None, None)
+    ) -> None:
         """prepare() of a generation-only step that runs the batch of the previous prepare() one step later.
 
         Requires supports_steady_decode_step, the same request types and beam width as that prepare() and, without
@@ -2717,6 +2720,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         the block offsets of a KV cache manager only when its batch_block_table_key changed. Speculative decoding
         copies the full table width (max_blocks None), as prepare() does. With ``prompt_lens``, other requests
         took the rows: prompt_lens_cuda[:num_seqs] already holds their prompt lengths too.
+        Supply the target and draft keys for this step in ``precomputed_block_table_keys``.
+        A None entry asks the corresponding manager to compute its key.
         """
         AttentionMetadata.prepare(self)
         self._invalidate_mla_scheduler_buffers()
@@ -2739,13 +2744,16 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             f"exceeds the KV cache manager's maximum supported length "
             f"({self.kv_cache_manager.max_seq_len}).")
         keys = []
-        for manager, block_offsets, last_key in zip(
-            (self.kv_cache_manager, self.draft_kv_cache_manager),
-            (self.kv_cache_block_offsets, self.draft_kv_cache_block_offsets),
-                self._steady_block_table_keys):
+        for idx, (manager, block_offsets, last_key) in enumerate(
+                zip((self.kv_cache_manager, self.draft_kv_cache_manager),
+                    (self.kv_cache_block_offsets,
+                     self.draft_kv_cache_block_offsets),
+                    self._steady_block_table_keys)):
             key = None
             if manager is not None:
-                key = manager.batch_block_table_key(self.request_ids)
+                key = precomputed_block_table_keys[idx]
+                if key is None:
+                    key = manager.batch_block_table_key(self.request_ids)
                 if key is None or key != last_key:
                     manager.copy_batch_block_offsets(block_offsets,
                                                      self.request_ids,

@@ -63,7 +63,11 @@ from ..pyexecutor.sampler.ops import custom as fused_sampling
 from ..pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
 from ..pyexecutor.sampler.ops.vanilla import (GREEDY_TEMPERATURE_THRESHOLD,
                                               greedy_search_sampling_batch)
-from ..pyexecutor.sampler.sampler_common import request_random_seed
+from ..pyexecutor.sampler.sampler_common import (request_random_seed,
+                                                 slot_owner_ref)
+from ..pyexecutor.sampler.seed_manager import \
+    DEFAULT_SAMPLING_SEED as DEFAULT_SAMPLING_SEED
+from ..pyexecutor.sampler.seed_manager import _SeedManager
 from ..pyexecutor.sampler.watermark import WatermarkSpecState
 from . import logit_edits
 from .block_verification import block_verify, counter_uniforms
@@ -725,21 +729,9 @@ class SpeculativeDecodingMode(IntEnum):
         return SpeculativeDecodingMode[name.upper()]
 
 
-# Philox seed for requests that did not set ``SamplingParams.seed``. Fixed
-# rather than advanced per step so a run is reproducible: a row's stream is
-# separated from every other row's -- its own request's other rows, and every
-# other unseeded request's, past or present -- by the offset (see
-# ``SpecMetadata._take_rng_window_offsets``), which leaves the seed free to be a
-# constant.
-DEFAULT_SAMPLING_SEED = 42
-
 # Key of the worker outputs flagging the requests whose verify rows held NaN or
 # +-inf: bool ``[B]``, in output-row order.
 NONFINITE_REQUEST_FLAGS_KEY = "nonfinite_request_flags"
-
-# Key in ``SpecMetadata._rng_window_counter`` for the window counter shared by
-# all unseeded requests. A string so it cannot collide with a slot id.
-_UNSEEDED_RNG_WINDOW_KEY = "unseeded"
 
 # Philox offsets between consecutive slots of an offset window. The fused
 # kernel and the acceptance kernels need only distinct offsets, but the
@@ -1204,40 +1196,20 @@ class SpecMetadata:
     # those modes a seeded request's tokens still depend on its batch position.
     request_seeds: Optional[torch.Tensor] = None
     request_offsets: Optional[torch.Tensor] = None
-    # Count of RNG windows already handed out. Seeded requests are counted per
-    # py_seq_slot; every unseeded request draws from one shared counter under
-    # _UNSEEDED_RNG_WINDOW_KEY.
+    # Shared Philox RNG state manager (same lifecycle logic as TorchSampler):
+    # seeded requests are tracked per (py_seq_slot, py_request_id) and reset on
+    # slot reuse; unseeded and dummy requests draw from one monotonically
+    # advancing counter starting at UNSEEDED_OFFSET_BASE.
     #
-    # This deliberately does NOT read request.py_decoding_iter: the overlap
-    # scheduler runs _forward_step (where this is populated) before the
-    # previous batch's _update_requests, which is what increments that field.
-    # A request appearing in adjacent batches would therefore be seen at the
-    # same iteration twice and replay the same offset window. Counting the
-    # windows we hand out keeps the stream advancing once per sampling pass
-    # under either scheduler.
-    #
-    # Held in a dict so create_cuda_graph_metadata's copy.copy keeps graph and
-    # eager views sharing one counter. Seeded requests are keyed by slot rather
-    # than batch position because batch composition shifts between iterations;
-    # the slot keys are bounded by the slot pool, which SeqSlotManager frees
-    # and reuses on request completion.
-    #
-    # A slot's counter is reset when a different request takes the slot over
-    # (see ``_rng_slot_owner``), so a seeded request always starts at the
-    # beginning of its stream: with a fixed seed it reproduces bit-exactly
-    # regardless of which slot it lands on or that slot's history.
-    #
-    # Unseeded requests all share DEFAULT_SAMPLING_SEED, so a per-slot counter
-    # would give two requests on never-used slots the same (seed, offset) and
-    # hence the same tokens whenever they also share a batch row. SlotManager
-    # hands serial requests a fresh slot each time, so that is the common
-    # low-concurrency case. The shared counter guarantees every unseeded
-    # request an offset window no earlier request has used, and it counts from
-    # UNSEEDED_OFFSET_BASE so that a user seed equal to DEFAULT_SAMPLING_SEED
-    # does not replay those windows either.
-    _rng_window_counter: dict = field(default_factory=dict)
-    # seq_slot -> py_request_id mapping to track offset slot ownership.
-    _rng_slot_owner: dict = field(default_factory=dict)
+    # Held as one object so create_cuda_graph_metadata's shallow copy keeps
+    # graph and eager views sharing the exact same per-slot and unseeded
+    # counters. Deliberately does NOT read request.py_decoding_iter because the
+    # overlap scheduler populates this state before _update_requests increments
+    # that field.
+    _rng_state: _SeedManager = field(
+        default_factory=lambda: _SeedManager(global_seed=DEFAULT_SAMPLING_SEED),
+        repr=False,
+    )
     # The same state expanded to one entry per logits row, mirroring the
     # temperatures / top_ks / top_ps / min_ps layout, for the sampling calls that
     # consume rows rather than requests.
@@ -1333,39 +1305,6 @@ class SpecMetadata:
         """Window slot of the acceptance kernel."""
         return self._rng_target_slots + self.max_draft_len
 
-    def _take_rng_window_offsets(self, requests: list["LlmRequest"],
-                                 seeded: list[bool]) -> list[int]:
-        """
-        Hand each request the base of a fresh Philox offset window.
-
-        A window holds one ``_RNG_SLOT_SPAN``-wide slot per row the request
-        samples in a step: its target rows first, then its draft steps, then
-        the acceptance kernel. Distinct slots are what keep those rows' draws
-        apart.
-        """
-        window = (self.rng_accept_slot + 1) * _RNG_SLOT_SPAN
-        offsets: list[int] = []
-        for request, is_seeded in zip(requests, seeded):
-            # Dummy/padding requests (no slot) never have their output kept;
-            # they are unseeded, so they draw from the shared counter like any
-            # other unseeded request and never perturb a real slot's stream.
-            if is_seeded:
-                key = request.py_seq_slot
-                # A recycled slot still carries the finished request's counter.
-                # Start the newcomer at 0 so a seeded request's stream never
-                # depends on its slot's history.
-                if self._rng_slot_owner.get(key) != request.py_request_id:
-                    self._rng_slot_owner[key] = request.py_request_id
-                    self._rng_window_counter[key] = 0
-                base = 0
-            else:
-                key = _UNSEEDED_RNG_WINDOW_KEY
-                base = fused_sampling.UNSEEDED_OFFSET_BASE
-            step = self._rng_window_counter.get(key, 0)
-            self._rng_window_counter[key] = step + 1
-            offsets.append(base + step * window)
-        return offsets
-
     def _populate_request_rng_state(
         self,
         requests: list["LlmRequest"],
@@ -1400,8 +1339,9 @@ class SpecMetadata:
             OneModelSamplingParams.of_request(request).seed
             for request in requests
         ]
-        request_offsets = self._take_rng_window_offsets(
-            requests, [seed is not None for seed in user_seeds])
+        window = (self.rng_accept_slot + 1) * _RNG_SLOT_SPAN
+        request_seeds, request_offsets = self._rng_state.take_request_windows(
+            requests, window_size=window, user_seeds=user_seeds)
         num_tokens_per_request = np.array(
             [n for *_, n in per_request_normalized], dtype=np.int64)
         num_rows = int(num_tokens_per_request.sum())
@@ -1443,10 +1383,6 @@ class SpecMetadata:
         if self.is_all_greedy_sample:
             return None
 
-        request_seeds = [
-            DEFAULT_SAMPLING_SEED if seed is None else seed
-            for seed in user_seeds
-        ]
         if (defer_rows is not None and num_tokens_per_request.size and bool(
             (num_tokens_per_request == defer_rows).all())):
             # The steady MTP stager writes the four buffers from these values in
@@ -1664,19 +1600,16 @@ class SpecMetadata:
                             non_blocking=True)
 
     @staticmethod
-    def _request_prompt_tokens(request):
-        """The request's prompt token ids, or None when they are unavailable.
+    def _request_tokens(request):
+        """The token ids the request holds, or None when they are unavailable.
 
-        Sliced to ``py_orig_prompt_len`` so only the prompt is taken, never tokens
-        the model has already generated -- those belong to the output counts.
+        Its prompt, followed by every token it generated before it took its slot:
+        on a disaggregated context worker, or before a pause it replays.
         """
         get_tokens = getattr(request, "get_tokens", None)
         if get_tokens is None:
             return None
-        prompt_len = getattr(request, "py_orig_prompt_len", None)
         tokens = get_tokens(0)
-        if prompt_len is not None:
-            tokens = tokens[:prompt_len]
         if not len(tokens):
             return None
         return torch.tensor(tokens,
@@ -1740,17 +1673,24 @@ class SpecMetadata:
             presence.append(pre)
             frequency.append(freq)
             active.append(rep != 1.0 or pre != 0.0 or freq != 0.0)
-            # A context request is starting its sequence: drop whatever the slot's
-            # previous occupant accumulated, then seed the prompt this one starts
-            # from. Only penalized requests are seeded -- reading the prompt costs a
-            # host-side copy that an unpenalized request would never consult.
+            # A request is starting its sequence in this slot: drop whatever the
+            # slot's previous occupant accumulated, then seed the tokens this one
+            # starts from. Only penalized requests are seeded -- reading the tokens
+            # costs a host-side copy that an unpenalized request would never consult.
             #
-            # Gated on the LAST context chunk rather than merely on the context
-            # state: under chunked prefill ``is_context_init_state`` stays true for
-            # every chunk, so resetting on each one would repeatedly wipe the state
-            # the earlier chunks built and re-seed the prompt several times.
-            if getattr(request, "is_context_init_state", False) and getattr(
-                    request, "is_last_context_chunk", True):
+            # A context request starts at its LAST chunk, not merely in the context
+            # state. Under chunked prefill ``is_context_init_state`` stays true for
+            # every chunk. Resetting on each one would wipe the state the earlier
+            # chunks built and re-seed the prompt several times.
+            # A disaggregated generation request reaches the slot without a context
+            # step. It starts when it first holds the slot.
+            owner = state.slot_owner[slot]
+            if getattr(request, "is_context_init_state", False):
+                starts = getattr(request, "is_last_context_chunk", True)
+            else:
+                starts = owner is None or owner() is not request
+            if starts:
+                state.slot_owner[slot] = slot_owner_ref(request)
                 reset_slots.append(slot)
                 if active[-1]:
                     seed_requests.append((slot, request, ignore_len))
@@ -1790,9 +1730,25 @@ class SpecMetadata:
 
         # Seeded after the reset above, or the clear would wipe what we just wrote.
         for slot, request, ignore_len in seed_requests:
-            prompt = self._request_prompt_tokens(request)
-            if prompt is not None:
-                penalty_ops.seed_prompt(self, slot, prompt, ignore_len)
+            tokens = self._request_tokens(request)
+            # The ignored prefix stays within the prompt as submitted, never the
+            # tokens generated after it (a paused request's prompt grows to hold them).
+            prompt_len = getattr(request, "orig_prompt_len", None)
+            if prompt_len is not None:
+                ignore_len = min(ignore_len, prompt_len)
+            # Under disaggregated Helix each CP rank holds only its slice of the
+            # prompt (merge_helix_requests, which also sets py_helix_prompt_tail).
+            # The ranks sample the same logits and must stay in step, so only the
+            # tokens generated after the prompt, the same on every rank, are seeded.
+            if tokens is not None and getattr(request, "py_helix_prompt_tail",
+                                              None) is not None:
+                if prompt_len is not None and len(tokens) > prompt_len:
+                    tokens = tokens[prompt_len:]
+                    ignore_len = 0
+                else:
+                    tokens = None
+            if tokens is not None:
+                penalty_ops.seed_prompt(self, slot, tokens, ignore_len)
 
     def write_padding_onehot_draft_probs(self, padding_slot_ids, draft_len):
         """Write a one-hot draft-prob row (prob 1.0 at draft-vocab token id 0,
@@ -4607,7 +4563,7 @@ class SpecWorkerBase(nn.Module, ABC):
         block sampler flattens it into.
 
         ``slot`` picks the slot of this step's offset window the rows draw from
-        (see ``SpecMetadata._take_rng_window_offsets``); the ``repeat`` rows of
+        (see ``SpecMetadata._populate_request_rng_state``); the ``repeat`` rows of
         one request take consecutive slots from there.
         """
         seeds = spec_metadata.request_seeds[start:end]
