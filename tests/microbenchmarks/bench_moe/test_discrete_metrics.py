@@ -173,6 +173,15 @@ def test_mistral_5_flash_routed_experts() -> None:
             assert not ok and reason is not None
             assert expected_reason in reason
 
+    with pytest.raises(ValueError, match="MISTRAL_5_FLASH requires n_shared_experts=0"):
+        replace(model, n_shared_experts=1)
+    with pytest.raises(
+        ValueError, match="MISTRAL_5_FLASH requires routed_scale_after_combine=False"
+    ):
+        replace(model, routed_scale_after_combine=True)
+    with pytest.raises(ValueError, match="MISTRAL_5_FLASH requires top_k > 1"):
+        replace(model, top_k=1)
+
 
 def test_relu2_without_swiglu_clamp() -> None:
     model = replace(BUILT_IN_MODELS["glm_5_3_flash"], activation_type="RELU2", swiglu_clamp=None)
