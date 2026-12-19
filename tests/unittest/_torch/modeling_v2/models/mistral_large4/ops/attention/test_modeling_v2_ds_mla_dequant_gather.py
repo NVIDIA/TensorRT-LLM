@@ -9,8 +9,12 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch
 from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_dequant_gather import (
     ds_mla_dequant_gather as op,
+)
+from tensorrt_llm._torch.modeling_v2.models.mistral_large4.ops.attention.ds_mla_dequant_gather_tiled import (  # noqa: E501
+    ds_mla_dequant_gather_tiled as tiled_op,
 )
 
 __extra_import_path__ = ["../../../.."]
@@ -176,3 +180,28 @@ def test_is_valid_refuses_an_out_shorter_than_kv_req() -> None:
     assert _untouched(buf), "refused, yet the kernel wrote"
     with validating(op):
         _assert_bitwise(op(*args), ref)
+
+
+_TILED_CELLS = [
+    pytest.param(c, id=c.why[:60], marks=[pytest.mark.large] if c.spec.get("large") else [])
+    for c in tiled_op.CELLS
+]
+
+
+@pytest.mark.parametrize("cell", _TILED_CELLS)
+def test_tiled_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
+    sm = torch.cuda.get_device_capability()
+    if Arch.SM_107 in tiled_op.ARCHS and sm != (10, 7) and Arch.SM_103 not in tiled_op.ARCHS:
+        pytest.skip(
+            f"ds_mla_dequant_gather_tiled targets {sorted(a.value for a in tiled_op.ARCHS)}"
+        )
+    certifying(tiled_op)
+    args, buf = _build(cell.spec, zlib.crc32(cell.why.encode()))
+    n = args[2].shape[0]
+    out = tiled_op(*args)
+    ref = tiled_op.reference(*args)
+    assert out.data_ptr() == buf.data_ptr()
+    _assert_bitwise(out, ref)
+    assert not torch.isnan(ref.float()).any(), "the reference read a page the requests lack"
+    del ref
+    assert _untouched(buf[n:]), "the call wrote rows of the buffer past N"
