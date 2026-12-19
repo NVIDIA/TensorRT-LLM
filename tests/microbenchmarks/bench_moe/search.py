@@ -33,6 +33,7 @@ from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.moe.fused_moe.activation import (
     SwigluActivation,
     SwigluBiasActivation,
+    TanhClampedRelu2Activation,
     activation_constant_names,
 )
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
@@ -247,6 +248,17 @@ def is_candidate_valid(
     act_dtype: torch.dtype,
 ) -> Tuple[bool, Optional[str]]:
     """Return ``(ok, reason)`` based on backend / mapping / comm gates."""
+    if model.relu2_tanh_scale is not None:
+        if model.quant_algo_enum != QuantAlgo.NVFP4 or config.backend.upper() != "CUTEDSL":
+            return False, "Tanh-clamped ReLU2 requires NVFP4 with CUTEDSL grouped GEMM."
+        if config.comm_method.upper() == "DEEPEPLOWLATENCY":
+            from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import (
+                DeepEPLowLatency,
+            )
+
+            if model.hidden_size not in DeepEPLowLatency.SUPPORTED_HIDDEN_SIZES:
+                return False, f"DEEPEPLOWLATENCY does not support hidden_size={model.hidden_size}."
+
     # Backend can_implement gate.
     ok, reason = _check_backend_can_implement(
         config.backend,
@@ -256,7 +268,9 @@ def is_candidate_valid(
         model.activation_type_enum,
         expert_bias=model.swiglu_gptoss_style if model.expert_bias is None else model.expert_bias,
         activation_constants=(
-            activation_constant_names(SwigluActivation(clamp=model.swiglu_clamp))
+            activation_constant_names(TanhClampedRelu2Activation(model.relu2_tanh_scale))
+            if model.relu2_tanh_scale is not None
+            else activation_constant_names(SwigluActivation(clamp=model.swiglu_clamp))
             if model.swiglu_clamp is not None
             else activation_constant_names(
                 SwigluBiasActivation(

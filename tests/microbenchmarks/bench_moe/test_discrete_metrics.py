@@ -132,6 +132,38 @@ def test_swiglu_clamp_requires_positive_value(clamp: float) -> None:
         replace(BUILT_IN_MODELS["glm_5_3_flash"], swiglu_clamp=clamp)
 
 
+def test_mistral_5_flash_routed_experts() -> None:
+    """Check selection on corrected logits and weights on the original scores."""
+    from .search import is_candidate_valid
+    from .specs import ConfigSpec
+
+    model = BUILT_IN_MODELS["mistral_5_flash"]
+    assert (model.hidden_size, model.intermediate_size, model.num_experts, model.top_k) == (
+        1536,
+        7168,
+        512,
+        10,
+    )
+    assert model.relu2_tanh_scale == 16.0 and model.router_fp32
+    assert "relu2_tanh_scale" not in BUILT_IN_MODELS["glm_5_3"].to_dict()
+    logits = torch.linspace(-2, 2, model.num_experts).unsqueeze(0)
+    bias = torch.zeros_like(logits[0])
+    bias[0] = 5.0
+    router = model.routing_method_cls(model.top_k, bias, model.routed_scaling_factor)
+    ids, weights = router.apply(logits)
+    assert ids.sort().values.tolist() == [[0, *range(503, 512)]]
+    expected = logits.sigmoid().gather(1, ids.long())
+    torch.testing.assert_close(weights, 3.16 * expected / expected.sum(1, keepdim=True))
+    config = ConfigSpec(backend="CUTEDSL", parallel_mode="DEP")
+    for candidate, spec in (
+        (replace(config, backend="TRTLLM"), model),
+        (config, replace(model, quant_algo="W4A8_MXFP4_MXFP8")),
+        (replace(config, comm_method="DEEPEPLOWLATENCY"), model),
+    ):
+        ok, reason = is_candidate_valid(candidate, spec, 4, torch.bfloat16)
+        assert not ok and reason
+
+
 def test_relu2_without_swiglu_clamp() -> None:
     model = replace(BUILT_IN_MODELS["glm_5_3_flash"], activation_type="RELU2", swiglu_clamp=None)
     assert model.activation_type == "RELU2"
