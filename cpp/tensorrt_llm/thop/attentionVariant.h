@@ -293,10 +293,8 @@ protected:
     /// up to the group size; the kernels reset it at the end of each launch.
     [[nodiscard]] std::int32_t* getMultiCtasKvCounter(std::int64_t maxNumSequences, c10::Device device) const
     {
-        auto constexpr kCounterAlignment = std::int64_t{8};
-        auto const numCounters = std::max<std::int64_t>(num_heads * maxNumSequences, mMultiProcessorCount);
-        auto const alignedCounters = (numCounters + kCounterAlignment - 1) / kCounterAlignment * kCounterAlignment;
-        auto const counterBytes = alignedCounters * static_cast<std::int64_t>(sizeof(std::int32_t));
+        auto const counterBytes = tensorrt_llm::common::op::AttentionWorkspaceManager::multiCtasKvCounterBytes(
+            num_heads, maxNumSequences, mMultiProcessorCount);
         if (!mMultiCtasKvCounter.defined() || mMultiCtasKvCounter.device() != device
             || mMultiCtasKvCounter.numel() < counterBytes)
         {

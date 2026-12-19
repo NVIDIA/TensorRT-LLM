@@ -1,0 +1,226 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.fp8_k_nvfp4_v import packed_kv_width, split_kv_pages
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm.bindings import DataType
+from tensorrt_llm.bindings.internal.batch_manager import CacheType
+from tensorrt_llm.llmapi import KvCacheConfig
+from tensorrt_llm.mapping import Mapping
+
+
+@pytest.fixture
+def packed_cache_config():
+    return KvCacheConfig(
+        dtype="fp8_k_nvfp4_v",
+        use_kv_cache_manager_v2=True,
+        tokens_per_block=32,
+        max_gpu_total_bytes=32 << 20,
+        enable_block_reuse=False,
+    )
+
+
+@pytest.mark.cpu_only
+def test_packed_cache_cost(packed_cache_config):
+    model = SimpleNamespace(
+        pretrained_config=SimpleNamespace(
+            num_attention_heads=8, num_key_value_heads=2, head_dim=128
+        ),
+        quant_config=None,
+    )
+    slope, fixed = KVCacheManagerV2.get_cache_size_per_token(
+        model, Mapping(), num_layers=2, tokens_per_block=32, kv_cache_config=packed_cache_config
+    )
+    assert (slope, fixed) == (2 * 2 * (128 + 64 + 8), 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_packed_manager_pages(packed_cache_config):
+    manager = KVCacheManagerV2(
+        packed_cache_config,
+        CacheType.SELF,
+        num_layers=2,
+        num_kv_heads=2,
+        head_dim=128,
+        tokens_per_block=32,
+        max_seq_len=128,
+        max_batch_size=1,
+        mapping=Mapping(),
+        dtype=DataType.FP8,
+        vocab_size=4096,
+    )
+    requests = None
+    try:
+        assert manager.kv_factor == 1
+        assert manager.get_cache_bytes_per_token() == 2 * 2 * (128 + 64 + 8)
+        requests = manager.add_dummy_requests([1], token_nums=[40])
+        assert requests
+        pages = []
+        for layer in range(2):
+            cache = manager.get_buffers(layer, kv_layout="HND")
+            assert cache.shape[1:] == (1, 2, 32, 200)
+            (slots,) = manager.get_batch_cache_indices([1], layer_idx=layer, raw_indices=True)
+            (indices,) = manager.get_batch_cache_indices([1], layer_idx=layer)
+            assert indices == [slot * manager.get_layer_page_index_scale(layer) for slot in slots]
+            assert len(set(indices)) == 2 and 0 <= min(indices) <= max(indices) < len(cache)
+            for index in indices:
+                page = cache[index].view(torch.uint8)
+                page.fill_(len(pages) + 1)
+                pages.append(page)
+        for i, page in enumerate(pages, 1):
+            assert (page == i).all()
+    finally:
+        for request in requests or []:
+            manager.free_resources(request)
+        manager.shutdown()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("dim, width", [(128, 200), (256, 400)])
+@pytest.mark.parametrize("heads", [1, 2, 8])
+def test_packed_pages(dim: int, width: int, heads: int) -> None:
+    assert packed_kv_width(dim) == width
+    # Adjacent physical slots can contain pages for other layers.
+    raw = torch.zeros((6, 1, heads, 32, width), dtype=torch.uint8)
+    cache = raw[::2].view(torch.float8_e4m3fn)
+    k, v, sf = split_kv_pages(cache, dim)
+    n = heads * 32 * dim
+    for i, plane in enumerate((k, v, sf), 1):
+        assert plane.stride(0) == 2 * heads * 32 * width
+        plane[1].view(torch.uint8).fill_(i)
+    page = raw[2].flatten()
+    assert (page[:n] == 1).all()
+    assert (page[n : n + n // 2] == 2).all()
+    assert (page[n + n // 2 :] == 3).all()
+    assert raw.count_nonzero() == heads * 32 * width
+
+
+@pytest.mark.cpu_only
+def test_reject_homogeneous_pages() -> None:
+    with pytest.raises(ValueError, match="Invalid fp8_k_nvfp4_v cache"):
+        split_kv_pages(torch.empty((3, 2, 1, 32, 128), dtype=torch.float8_e4m3fn), 128)
+
+
+@pytest.mark.parametrize("dim, heads", [(128, 2), (256, 1)])
+def test_paged_prefill_and_graph_decode(dim: int, heads: int) -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("Requires SM100 or SM103")
+    from tensorrt_llm._torch.attention.kernels.blackwell.fp8_k_nvfp4_v import append_and_attend
+
+    with torch.cuda.stream(torch.cuda.Stream()), torch.device("cuda"):
+        torch.manual_seed(123)
+        fp8 = torch.float8_e4m3fn
+        cache = torch.zeros((4, 1, heads, 32, packed_kv_width(dim)), dtype=fp8)
+        table = torch.tensor([[2, 0, 3]], dtype=torch.int32)
+        q = torch.randn(67, heads * 4, dim, dtype=torch.bfloat16)
+        k = torch.randn(67, heads, dim, dtype=torch.bfloat16)
+        # Exactly representable E2M1 values, varying E4M3 scales per token and group.
+        sf = torch.randint(1, 9, (67, heads, dim // 16, 1)).float() / 16
+        pattern = torch.tensor([1, -6, 0, 3, -2, 4, 0.5, -1.5]).repeat(2)
+        v = (sf * pattern).reshape_as(k).bfloat16()
+        out = torch.empty_like(q)
+        workspace = torch.empty(64 << 20, dtype=torch.uint8)
+        rows = torch.zeros(67, dtype=torch.int32)
+        pos = torch.arange(67, dtype=torch.int32)
+        cu_kv = torch.tensor([0, 65], dtype=torch.int32)
+        lens = cu_kv[1:]
+        ptr = torch.tensor([0, 65], dtype=torch.int32)
+
+        def run(start: int, end: int) -> None:
+            append_and_attend(
+                q[start:end],
+                k[start:end],
+                v[start:end],
+                cache,
+                table,
+                rows[start:end],
+                pos[start:end],
+                lens,
+                ptr,
+                cu_kv,
+                end - start,
+                out[start:end],
+                dim**-0.5,
+                workspace,
+            )
+
+        run(0, 65)
+        ptr[1] = 1
+        lens.fill_(66)
+        run(65, 66)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run(65, 66)
+        q_ref = q.to(fp8).float()
+        k_ref = k.to(fp8).float().repeat_interleave(4, dim=1)
+        v_ref = v.float().repeat_interleave(4, dim=1)
+        scores = torch.einsum("thd,shd->hts", q_ref, k_ref) * dim**-0.5
+        scores.masked_fill_(torch.ones(67, 67, dtype=torch.bool).triu(1), -torch.inf)
+        ref = torch.einsum("hts,shd->thd", scores.softmax(-1), v_ref)
+        torch.testing.assert_close(out[:66].float(), ref[:66], atol=0.08, rtol=0.06)
+        for x in (q, k, v, pos):
+            x[65].copy_(x[66])
+        lens.fill_(67)
+        graph.replay()
+        torch.testing.assert_close(out[65].float(), ref[66], atol=0.08, rtol=0.06)
+        assert cache[1].view(torch.uint8).count_nonzero() == 0
+
+
+def test_mixed_long_decode_reuses_workspace() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("Requires SM100 or SM103")
+
+    # B1 with an 8K page table selects a multi-CTA reduction on GB200.
+    with torch.cuda.stream(torch.cuda.Stream()), torch.device("cuda"):
+        fp8 = torch.float8_e4m3fn
+        q = torch.zeros((1, 32, 128), dtype=fp8)
+        pages = torch.zeros((256, 1, 8, 32, packed_kv_width(128)), dtype=fp8)
+        _, values, scales = split_kv_pages(pages, 128)
+        values.fill_(0x22)  # Two E2M1 ones per byte.
+        scales[:128].fill_(0.25)
+        scales[128:].fill_(0.75)
+        table = torch.arange(256, dtype=torch.int32).unsqueeze(0)
+        cu_q = torch.tensor([0, 1], dtype=torch.int32)
+        cu_kv = torch.tensor([0, 4096], dtype=torch.int32)
+        out = torch.empty_like(q, dtype=torch.bfloat16)
+        workspace = torch.empty(64 << 20, dtype=torch.uint8)
+
+        def run(buffer: torch.Tensor) -> None:
+            torch.ops.trtllm.fmha_paged_fp8_k_nvfp4_v(
+                q, pages[:, 0], table, cu_kv[1:], cu_q, cu_kv, out, 1, 128**-0.5, buffer
+            )
+
+        with pytest.raises(RuntimeError, match="workspace"):
+            run(workspace[:256])
+        run(workspace)
+        torch.testing.assert_close(out, torch.full_like(out, 0.25))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run(workspace)
+        for length, expected in [(8192, 0.5), (4096, 0.25)]:
+            workspace.fill_(0xFF)
+            cu_kv[1:].fill_(length)
+            graph.replay()
+            torch.testing.assert_close(out, torch.full_like(out, expected))

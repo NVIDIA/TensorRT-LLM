@@ -5482,6 +5482,16 @@ def _create_kv_cache_manager(
         kv_cache_config = copy.copy(kv_cache_config)
         kv_cache_config.max_attention_window = derived_windows
 
+    if getattr(kv_cache_config, "dtype", None) == "fp8_k_nvfp4_v":
+        from ..attention.backends.flashinfer import FlashInferAttention
+        from ..attention.backends.utils import get_attention_backend
+        if (not issubclass(kv_cache_manager_cls, KVCacheManagerV2)
+                or get_attention_backend(
+                    _model_config.attn_backend) is not FlashInferAttention):
+            raise ValueError(
+                "fp8_k_nvfp4_v requires FlashInfer attention and KV cache manager V2."
+            )
+
     if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache():
         kv_cache_dtype = tensorrt_llm.bindings.DataType.FP8
     elif quant_config is not None and quant_config.quant_mode.has_fp4_kv_cache(

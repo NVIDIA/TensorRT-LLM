@@ -82,6 +82,7 @@ from .runtime_hooks import class_runtime_hooks
 _KV_CACHE_MAP = {
     "fp8": QuantAlgo.FP8.value,
     "fp8_ds_mla": QuantAlgo.FP8.value,
+    "fp8_k_nvfp4_v": QuantAlgo.FP8.value,
     "nvfp4": QuantAlgo.NVFP4.value,
     "auto": "auto",
     # Mixed-precision KV: the first/last tokens and attention use the second
@@ -91,9 +92,7 @@ _KV_CACHE_MAP = {
     "mixed_nvfp4_float16": None,
     "mixed_nvfp4_bfloat16": None,
 }
-_VALID_KV_CACHE_DTYPES = ("fp8", "fp8_ds_mla", "nvfp4", "auto",
-                          "mixed_nvfp4_fp8", "mixed_nvfp4_float16",
-                          "mixed_nvfp4_bfloat16")
+_VALID_KV_CACHE_DTYPES = tuple(_KV_CACHE_MAP)
 _SHADOW_WEIGHT_LOAD_PLAN_ENV = "TRTLLM_SHADOW_WEIGHT_LOAD_PLAN"
 _WEIGHT_LOAD_THREADS_ENV = "TLLM_WEIGHT_LOAD_THREADS"
 

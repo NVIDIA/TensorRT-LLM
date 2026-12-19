@@ -32,6 +32,7 @@ else:
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.fp8_k_nvfp4_v import packed_kv_width
 from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, upload
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
@@ -1114,6 +1115,8 @@ def _estimate_mamba_hybrid_cache_cost(
             if local_attention_layers > 0
             else 0
         )
+        if getattr(kv_cache_config, "dtype", None) == "fp8_k_nvfp4_v":
+            attention_slope = packed_kv_width(attention_slope // 2)
     if local_mamba_layers > 0:
         if isinstance(source, RecurrentStateSpec):
             bytes_per_layer = resolve_mamba_base_geometry(

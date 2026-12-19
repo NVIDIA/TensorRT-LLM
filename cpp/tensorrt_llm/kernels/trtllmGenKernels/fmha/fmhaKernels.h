@@ -36,6 +36,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "tensorrt_llm/common/attentionWorkspace.h"
 #include "tensorrt_llm/common/cudaDriverWrapper.h"
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/envUtils.h"
@@ -328,8 +329,9 @@ public:
         {
             return true;
         }
-        return options.mFmhaKernelType == FmhaKernelType::SwapsMmaAbForGeneration
-            && options.mDtypeKv != tg::Dtype::E2m1;
+        // Mixed FP8 K / NVFP4 V also ships SwapsMmaAb generation cubins.
+        return options.mFmhaKernelType == FmhaKernelType::SwapsMmaAbForGeneration && options.mDtypeKv != tg::Dtype::E2m1
+            && !fmha::isFp8KNvFp4V(options);
     }
 
     // The dynamic sparse MLA kernels compiled here have no precompiled fallback, and NVRTC 13.0 cannot build them: it
@@ -705,6 +707,14 @@ public:
                 "MultiCtasKvScratchPtr/MultiCtasKvCounterPtr must be non-null when fmha kernel uses gmem-based "
                 "multi-CTA reduction. "
                 "The dispatcher must allocate and pass these buffers.");
+            if (options.mUsesSharedPagedKvIdx && fmha::isFp8KNvFp4V(options))
+            {
+                // Mixed decode borrows scratch from FlashInfer, not persistent zeroed counters.
+                // Avoid a separate memset launch when the autotuner needs no global reduction.
+                auto const bytes = tensorrt_llm::common::op::AttentionWorkspaceManager::multiCtasKvCounterBytes(
+                    params.mNumHeadsQ, params.mBatchSize, params.mMultiProcessorCount);
+                TLLM_CUDA_CHECK(cudaMemsetAsync(params.multiCtasKvCounterPtr, 0, bytes, params.stream));
+            }
         }
 
         // The number of CtasQ and CtasKv per sequence, Ctas in the Y dimension, and Ctas in the Z
@@ -1300,6 +1310,11 @@ private:
 
         // Get qkv pointers.
         auto [qPtr, kPtr, vPtr] = getDevicePtrs(params, tg::dtypeGetNumBits(options.mDtypeK));
+        if (options.mUsesSharedPagedKvIdx && fmha::isFp8KNvFp4V(options))
+        {
+            TLLM_CHECK_WITH_INFO(params.vPtr && params.kvSfPtr, "Mixed paged KV requires packed V and its scales");
+            vPtr = params.vPtr;
+        }
         // Fill InputBuffers
         fmhaData.mInputBuffers.qBasePtr = qPtr;
         fmhaData.mInputBuffers.kBasePtr = kPtr;
@@ -1425,6 +1440,8 @@ private:
         options.mDtypeKv = dataTypeToDtype(mDtypeK);
         options.mDtypeK = dataTypeToDtype(mDtypeK);
         options.mDtypeV = dataTypeToDtype(mDtypeV);
+        // The compact page owns all three planes, so K and V use one [batch, pages] table.
+        options.mUsesSharedPagedKvIdx = isPagedKv(params.mQkvLayout) && fmha::isFp8KNvFp4V(options);
         options.mDtypeOut = dataTypeToDtype(mDtypeOut);
         options.mNumEltsPerSageAttnBlkQ = mNumEltsPerSageAttnBlkQ;
         options.mNumEltsPerSageAttnBlkK = mNumEltsPerSageAttnBlkK;
