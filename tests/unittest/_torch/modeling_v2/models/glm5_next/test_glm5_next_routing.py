@@ -186,6 +186,24 @@ def test_flash_routes_with_or_without_the_multimodal_encoder(
     assert _qualified(modeling_v2_resolve(config, llm_args)) == target
 
 
+def test_text_only_target_sets_disable_mm_encoder_on_its_frozen_config(monkeypatch):
+    """The engine reads the encoder setting from the target's config, which is frozen by then."""
+    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_nvfp4__sm_100__default import (
+        modeling,
+    )
+
+    def build_nothing(self, model_config):
+        torch.nn.Module.__init__(self)
+        self.model_config = model_config
+
+    monkeypatch.setattr(modeling.Glm5NextForCausalLM, "__init__", build_nothing)
+    config = _model_config(_flash_config())
+    config._frozen = True
+    target = modeling.ModelingV2Glm53FlashNvfp4Sm100Default
+    target.__init__(object.__new__(target), config)
+    assert config.disable_mm_encoder
+
+
 @pytest.mark.parametrize(
     "text_overrides, quant_algo, spec_config, mapping_kwargs, missed",
     [
@@ -603,32 +621,6 @@ def test_fp8_constructor_refuses_what_route_declines():
     config = _fp8_config(_mtp3(use_rejection_sampling=True))
     with pytest.raises(ValueError, match="rejection sampling; the vision encoder"):
         ModelingV2Glm53FlashFp8Sm10xTp4(config)
-
-
-@pytest.mark.parametrize(
-    "multimodal_data, refused",
-    [
-        (None, None),
-        ({}, None),
-        ({"image": {"pixel_values": torch.zeros(1)}}, "image"),
-        ({"video": {"pixel_values_videos": torch.zeros(1)}}, "video"),
-    ],
-    ids=["text", "empty-payload", "image", "video"],
-)
-def test_fp8_target_refuses_media_on_admission(multimodal_data, refused):
-    """The text-only target fails a media request on admission, as that request's own error."""
-    from types import SimpleNamespace
-
-    from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.modeling import (
-        ModelingV2Glm53FlashFp8Sm10xTp4,
-    )
-
-    request = SimpleNamespace(py_multimodal_data=multimodal_data)
-    if refused is None:
-        ModelingV2Glm53FlashFp8Sm10xTp4.validate_request(None, request)
-        return
-    with pytest.raises(ValueError, match=f"carries {refused} input"):
-        ModelingV2Glm53FlashFp8Sm10xTp4.validate_request(None, request)
 
 
 # The NVFP4 tp4 target: sm_100 and sm_103, with the engine it is written for.

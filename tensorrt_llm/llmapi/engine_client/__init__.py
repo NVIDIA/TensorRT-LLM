@@ -14,11 +14,10 @@
 # limitations under the License.
 """The LLM API's client of the engine host.
 
-Houses the frontend-side execution clients and result/post-processing helpers
-(``GenerationExecutor``, ``GenerationExecutorProxy``,
-``GenerationExecutorRpcProxy``, ``RayExecutor``, ``GenerationResult``,
-``PostprocWorker``, and ``postprocessor_hook``). It uses the requests, responses and queues defined by
-``tensorrt_llm.executor``; the remaining engine-to-frontend imports are
-tracked explicitly in ``tests/unittest/executor/test_layering.py``. Import the
-submodules directly.
+This package contains the execution clients and result processing helpers.
+They include ``GenerationExecutor``, ``GenerationExecutorProxy``, ``GenerationExecutorGrpcProxy``,
+``GenerationExecutorRpcProxy``, ``RayExecutor``, ``GenerationResult``, ``PostprocWorker``, and
+``postprocessor_hook``. The clients use requests, responses, and queues from
+``tensorrt_llm.executor``. The tests in ``tests/unittest/executor/test_layering.py`` track
+the remaining engine imports from the frontend. Import the submodules directly.
 """

@@ -32,6 +32,9 @@ sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm import LLM, SamplingParams
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import DecoderCudaGraphs
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
+from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.llmapi import CudaGraphConfig, Eagle3DecodingConfig, KvCacheConfig
 from tensorrt_llm.watermark import GumbelWatermarkDetector, WatermarkConfig
 
@@ -109,6 +112,14 @@ def _extract_runs(outputs) -> list[tuple[list[int], list[int]]]:
     return [(o.prompt_token_ids, list(o.outputs[0].token_ids)) for o in outputs]
 
 
+def _decoder_graphs(llm: LLM) -> DecoderCudaGraphs:
+    worker = llm._executor
+    assert isinstance(worker, BaseWorker) and worker.engine is not None
+    runner = worker.engine.model_engine._runner
+    assert isinstance(runner, DecoderRunner)
+    return runner._graphs
+
+
 def _common_prefix(a: list[int], b: list[int]) -> int:
     return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
 
@@ -171,7 +182,7 @@ def test_eagle3_watermark_matches_plain_decoding(dual_key: bool) -> None:
         )
     try:
         with llm_plain:
-            graphs = llm_plain._executor.engine.model_engine._runner._graphs
+            graphs = _decoder_graphs(llm_plain)
             plain_graph = _extract_runs(llm_plain.generate(PROMPTS, sampling_params))
             plain_eager = None
             if not dual_key:
@@ -213,7 +224,7 @@ def test_eagle3_watermark_matches_plain_decoding(dual_key: bool) -> None:
         )
     try:
         with llm_spec:
-            graphs = llm_spec._executor.engine.model_engine._runner._graphs
+            graphs = _decoder_graphs(llm_spec)
             spec_graph = _extract_runs(llm_spec.generate(PROMPTS, sampling_params))
             spec_eager = None
             opt_out_outputs = None

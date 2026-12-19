@@ -44,6 +44,10 @@ from unittest import mock
 import numpy as np
 import pytest
 import torch
+from _torch.modeling.test_modeling_multimodal import (
+    check_multimodal_constructor_admission,
+    tiny_text_config,
+)
 from transformers import AutoTokenizer, PretrainedConfig
 from utils.llm_data import llm_models_root
 from utils.util import skip_pre_blackwell_unittest
@@ -173,7 +177,7 @@ def _create_temp_video(
     try:
         import cv2
 
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")  # pyrefly: ignore [missing-attribute]
         writer = cv2.VideoWriter(path, fourcc, fps, (w, h))
         for frame in frames:
             # cv2 expects BGR
@@ -339,10 +343,22 @@ def test_kimi_k25_forward_with_attached_embeddings():
 
 
 @pytest.mark.cpu_only
+def test_multimodal_constructor_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The DeepSeek decoder allocates CUDA streams even with zero layers.
+    monkeypatch.setattr(torch.cuda, "Stream", mock.MagicMock())
+    config = PretrainedConfig(
+        text_config=PretrainedConfig(**tiny_text_config()),
+        vision_config=dict(vt_hidden_size=16, vt_num_hidden_layers=0, vt_num_attention_heads=1),
+    )
+    check_multimodal_constructor_admission("KimiK25ForConditionalGeneration", config)
+
+
+@pytest.mark.cpu_only
 def test_kimi_video_chunk_token_budgets():
     from PIL import Image
 
     class KimiK25VisionProcessor:
+        media_proc_cfg: dict[str, int | str]
         __module__ = "kimi_k25_vision_processing"
 
         def media_tokens_calculator(self, media):
@@ -563,6 +579,7 @@ class TestKimiK25Structure(unittest.TestCase):
         """get_mm_token_ids returns the media_placeholder_token_id."""
         tokenizer = AutoTokenizer.from_pretrained(_KIMI_K25_MODEL_DIR, trust_remote_code=True)
         processor = create_input_processor(_KIMI_K25_MODEL_DIR, tokenizer=tokenizer)
+        assert isinstance(processor, KimiK25InputProcessor)
 
         mm_ids = processor.get_mm_token_ids()
         self.assertIsNotNone(mm_ids)
@@ -577,6 +594,7 @@ class TestKimiK25Structure(unittest.TestCase):
 
         tokenizer = AutoTokenizer.from_pretrained(_KIMI_K25_MODEL_DIR, trust_remote_code=True)
         processor = create_input_processor(_KIMI_K25_MODEL_DIR, tokenizer=tokenizer)
+        assert isinstance(processor, KimiK25InputProcessor)
 
         # 224x224 image with patch_size=14, merge_kernel_size=2:
         # patches = (224/14)^2 = 256, after merge = 256/4 = 64
@@ -598,6 +616,7 @@ class TestKimiK25Structure(unittest.TestCase):
 
         tokenizer = AutoTokenizer.from_pretrained(_KIMI_K25_MODEL_DIR, trust_remote_code=True)
         processor = create_input_processor(_KIMI_K25_MODEL_DIR, tokenizer=tokenizer)
+        assert isinstance(processor, KimiK25InputProcessor)
 
         # Non-square: wide image (896x448)
         img_wide = Image.new("RGB", (896, 448), color=(100, 150, 200))
@@ -636,6 +655,7 @@ class TestKimiK25Structure(unittest.TestCase):
 
         tokenizer = AutoTokenizer.from_pretrained(_KIMI_K25_MODEL_DIR, trust_remote_code=True)
         processor = create_input_processor(_KIMI_K25_MODEL_DIR, tokenizer=tokenizer)
+        assert isinstance(processor, KimiK25InputProcessor)
 
         img1 = Image.new("RGB", (224, 224), color=(128, 0, 0))
         img2 = Image.new("RGB", (448, 448), color=(0, 128, 0))
@@ -1082,6 +1102,7 @@ class TestKimiK25E2ESmoke(unittest.TestCase):
             # this assert. Resetting to None puts the framework back in the
             # first-try state, so it falls back (registry.py:929) to calling
             # KimiK25InputProcessor directly, which handles the file path.
+            assert isinstance(self.llm.input_processor, KimiK25InputProcessor)
             saved = self.llm.input_processor.multimodal_hashing_supported
             self.llm.input_processor.multimodal_hashing_supported = None
             try:

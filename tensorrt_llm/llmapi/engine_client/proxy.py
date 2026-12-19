@@ -15,6 +15,7 @@
 import atexit
 import collections
 import concurrent.futures
+import contextlib
 import json
 import os
 import pickle  # nosec B403
@@ -47,7 +48,9 @@ from ...executor.ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
 from ...executor.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
                                      RemoteMpiCommSessionClient,
                                      validate_session_world_size)
-from ...executor.request import (CancellingRequest, GenerationRequest,
+from ...executor.request import (PROFILE_EXPORT_FAILED, PROFILE_START_TIMEOUT,
+                                 PROFILE_STOP_TIMEOUT, PROFILE_STOP_TIMEOUT_S,
+                                 CancellingRequest, GenerationRequest,
                                  StartProfileRequest, StopProfileRequest)
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import RPCError, get_unique_ipc_addr
@@ -362,12 +365,9 @@ class GenerationExecutorProxy(GenerationExecutor):
     # Total wait for the worker futures in an orderly shutdown. Generous
     # enough for the teardown of a large engine.
     _WORKER_SHUTDOWN_TIMEOUT_S = 180.0
-    # Bound wait for the result dispatcher thread during normal teardown so a
-    # worker exiting before delivering a shutdown sentinel cannot deadlock.
-    _DISPATCH_SHUTDOWN_TIMEOUT_S = 10.0
-    # Poll slice for result_queue.get() so dispatch_result_thread observes
-    # stop_event promptly when a worker exits without sending a sentinel.
-    _DISPATCH_RESULT_POLL_TIMEOUT_S = 0.2
+    _RESULT_RECV_TIMEOUT_S = 0.5
+    _DISPATCH_DRAIN_TIMEOUT_S = 5.0
+    _DISPATCH_STOP_TIMEOUT_S = 5.0
     # Set from gen_prompt_tail_tokens; None sends full prompts.
     _prompt_tail: Optional[PromptTailPolicy] = None
     # TLLM_ENGINE_PROTO_MODE mode, read once in __init__.
@@ -436,13 +436,12 @@ class GenerationExecutorProxy(GenerationExecutor):
                       or getattr(_llm_args, "cp_config", None))
         _cp_type = (_cp_config.get("cp_type") if isinstance(_cp_config, dict)
                     else getattr(_cp_config, "cp_type", None))
-        _is_helix = self._engine_cp_size > 1 and (
-            getattr(_cp_type, "name", None) == "HELIX"
-            or str(_cp_type).lower() == "helix")
+        _cp_name = getattr(_cp_type, "name", str(_cp_type)).upper()
         _kv_cache_config = getattr(_llm_args, "kv_cache_config", None)
         self._engine_max_seq_len_counts_whole_sequence = bool(
-            _is_helix and getattr(_kv_cache_config, "use_kv_cache_manager_v2",
-                                  None) is True)
+            self._engine_cp_size > 1
+            and (_cp_name == "ULYSSES" or (_cp_name == "HELIX" and getattr(
+                _kv_cache_config, "use_kv_cache_manager_v2", None) is True)))
         super().__init__(
             num_postprocess_workers=postproc_worker_config.
             num_postprocess_workers,
@@ -454,6 +453,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         if self._serve_engine_wire_mode != "off":
             self._configure_frontend_postproc(postproc_worker_config)
         self.worker_cls = worker_cls
+        self._admission_lock = threading.Lock()
 
         mpi_process_pre_spawned: bool = get_spawn_proxy_process_env()
         self._owns_mpi_session = mpi_session is None
@@ -782,6 +782,15 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         return True
 
+    @property
+    def engine_dead(self) -> bool:
+        """Whether the engine is known dead (a worker died or a fatal error was recorded).
+
+        ``_mark_engine_dead`` can set the sticky flag before the fatal error
+        is recorded, so check both.
+        """
+        return self._engine_dead or self._fatal_error is not None
+
     def _set_fatal_error(self, error: BaseException) -> None:
         """Record the fatal error, then unblock every pending request.
 
@@ -795,15 +804,17 @@ class GenerationExecutorProxy(GenerationExecutor):
 
     def _mark_engine_dead(self, error: Optional[BaseException] = None) -> None:
         """Set the sticky flag and push EngineDeadError onto pending results."""
-        if self._engine_dead:
-            return
-        self._engine_dead = True
+        with self._get_admission_lock():
+            if self._engine_dead:
+                return
+            self._engine_dead = True
+            pending_results = list(self._results.values())
         dead_error = EngineDeadError(error)
         pool = self._frontend_postproc_pool
         # Snapshot to avoid mutation-during-iteration; best-effort per result.
         # Use put() (not put_nowait()) so the async _SyncQueue path also wakes
         # the awaiting event loop, not just the sync Queue path.
-        for result in list(self._results.values()):
+        for result in pending_results:
             try:
                 if pool is not None:
                     pool.fail(result, dead_error,
@@ -942,6 +953,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                 is_server=True,
                 fuse_message=False,
                 socket_type=zmq.PULL,
+                recv_timeout=self._RESULT_RECV_TIMEOUT_S,
                 name="proxy_result_queue",
                 **self._serve_engine_queue_kwargs())
         else:
@@ -962,6 +974,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                 fuse_message=False,
                 socket_type=zmq.PULL if self.enable_postprocess_parallel
                 and self._frontend_postproc_pool is None else zmq.PAIR,
+                recv_timeout=self._RESULT_RECV_TIMEOUT_S,
                 name="proxy_result_queue",
                 **self._serve_engine_queue_kwargs())
         self.worker_init_status_queue = IpcQueue(
@@ -1059,52 +1072,44 @@ class GenerationExecutorProxy(GenerationExecutor):
             self._send_request(CancellingRequest(request_id))
 
     # Per-call timeouts for the synchronous worker round-trip. The stop
-    # path can take up to 30s because PyExecutor.stop_profile itself
-    # polls ``_profile_enabled`` for that long while the executor loop
-    # flushes the chrome trace; we add a small safety margin.
+    # path can take up to PROFILE_STOP_TIMEOUT_S while PyExecutor.stop_profile
+    # waits for the trace to flush. The IPC timeout includes a 5s safety margin.
     _START_PROFILE_ACK_TIMEOUT_S = 60.0
-    _STOP_PROFILE_ACK_TIMEOUT_S = 35.0
+    _STOP_PROFILE_ACK_TIMEOUT_S = PROFILE_STOP_TIMEOUT_S + 5.0
 
-    def _wait_profile_ack(self, expected_kind: str, timeout: float) -> None:
+    def _wait_profile_ack(self, expected_kind: str, request_id: str,
+                          timeout: float) -> None:
         """Block on the worker's ack queue for a profile control request.
 
         Waits for the worker to push an ack on ``profile_ack_queue``
-        matching ``expected_kind`` ("start" or "stop"), or until the
+        matching ``expected_kind`` ("start" or "stop") and ``request_id``, or until the
         cumulative ``timeout`` elapses across any number of stale-ack
         consumptions.
 
-        If a stale or out-of-order ack is read (e.g. the previous call
-        timed out and its ack arrived after we returned), we discard it
-        and keep waiting for the expected kind. Returning on a mismatch
-        would break the synchronous contract: the next call could return
-        before its own request has been processed, making the documented
-        guarantee ("trace is on disk by the time /stop_profile returns
-        200") unsound under back-to-back invocations.
+        Stale acks cannot complete the current request. An export failure
+        from a timed-out stop is reported on the next successful stop,
+        unless a successful start supersedes it. A matching successful
+        start also clears the IDs of stops that previously timed out.
 
-        If the worker reports a rejection (non-empty error message), we
-        re-raise as ``RuntimeError`` so the HTTP layer can map "already
-        in progress" / "pending" to 409. On true timeout we log a warning
-        and return — the chrome trace may still be flushing on the
-        backend, but blocking the FastAPI event loop indefinitely is
-        worse than a possibly-stale 200.
+        Validation errors retain their type across IPC. Other rejections
+        raise ``RuntimeError``. On ``stop`` timeout we raise ``RuntimeError``
+        carrying ``PROFILE_STOP_TIMEOUT`` so callers (and HTTP ``/stop_profile``
+        via 504) never mistake a slow flush for a completed trace on disk; on
+        ``start`` timeout we raise ``RuntimeError`` carrying
+        ``PROFILE_START_TIMEOUT`` so callers (and HTTP ``/start_profile`` via
+        504) never observe a silent success.
         """
+        timed_out_stop_ids: set[str] = getattr(self, "_timed_out_stop_ids",
+                                               set())
+        self._timed_out_stop_ids = timed_out_stop_ids
+        self._late_stop_error: str | None = getattr(self, "_late_stop_error",
+                                                    None)
         deadline = time.monotonic() + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                logger.warning(
-                    f"{expected_kind}_profile: timed out waiting for "
-                    f"worker ack after {timeout:.1f}s. The chrome trace "
-                    "may not be on disk yet.")
-                return
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
                 ack = self.profile_ack_queue.get(timeout=remaining)
             except Empty:
-                logger.warning(
-                    f"{expected_kind}_profile: timed out waiting for "
-                    f"worker ack after {timeout:.1f}s. The chrome trace "
-                    "may not be on disk yet.")
-                return
+                break
             if isinstance(ack, RawServeEngineFrame):
                 from ...executor.zmq_wire.worker_bridge import \
                     decode_profile_ack_raw_frame
@@ -1112,18 +1117,42 @@ class GenerationExecutorProxy(GenerationExecutor):
                     ack.data,
                     self.profile_ack_queue.hmac_key,
                     verify_hmac=False)
-            kind, error_msg = ack
-            if kind != expected_kind:
-                # Out-of-order ack from a previous call; discard and keep
-                # waiting for the ack that belongs to this request.
+            kind, error, *rest = ack
+            ack_id = rest[0] if len(rest) == 1 else None
+            if kind != expected_kind or ack_id != request_id:
+                if ack_id is not None:
+                    if kind == "stop" and ack_id in timed_out_stop_ids:
+                        timed_out_stop_ids.remove(ack_id)
+                        if error is not None and str(error).startswith(
+                                PROFILE_EXPORT_FAILED):
+                            self._late_stop_error = str(error)
+                    elif kind == "start" and error is None:
+                        self._late_stop_error = None
                 logger.warning(
-                    f"profile ack kind mismatch (expected "
-                    f"{expected_kind!r}, got {kind!r}); discarding stale "
-                    "ack and continuing to wait.")
+                    f"Discarding stale profile ack for {kind!r} "
+                    f"(request ID {ack_id!r}); "
+                    f"waiting for {expected_kind!r} (request ID {request_id!r})."
+                )
                 continue
-            if error_msg:
-                raise RuntimeError(error_msg)
+            if isinstance(error, ValueError):
+                raise error
+            if error is not None:
+                raise RuntimeError(error)
+            if expected_kind == "start":
+                timed_out_stop_ids.clear()
+                self._late_stop_error = None
+            elif expected_kind == "stop" and self._late_stop_error is not None:
+                late_error = self._late_stop_error
+                self._late_stop_error = None
+                raise RuntimeError(late_error)
             return
+        logger.warning(
+            f"{expected_kind}_profile: timed out waiting for worker ack "
+            f"after {timeout:.1f}s.")
+        if expected_kind == "stop":
+            timed_out_stop_ids.add(request_id)
+            raise RuntimeError(PROFILE_STOP_TIMEOUT)
+        raise RuntimeError(PROFILE_START_TIMEOUT)
 
     def _ensure_profile_ack_queue(self):
         """Bind the ack channel, once, on first profile control request.
@@ -1149,7 +1178,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         """
         request.ack_addr = self._ensure_profile_ack_queue()
         self._send_request(request)
-        self._wait_profile_ack(kind, timeout)
+        self._wait_profile_ack(kind, request.request_id, timeout)
 
     def _submit_profile_control(self, kind: str, request,
                                 timeout: float) -> None:
@@ -1182,7 +1211,12 @@ class GenerationExecutorProxy(GenerationExecutor):
                       output_dir=None,
                       num_steps=None,
                       start_step: int = 0,
-                      activities=None) -> None:
+                      activities=None,
+                      *,
+                      with_stack: bool = False,
+                      record_shapes: bool = True,
+                      profile_memory: bool = False,
+                      profile_prefix: Optional[str] = None) -> None:
         """Forward runtime profiling start to the IPC worker process.
 
         Blocks until the worker has processed the request, then
@@ -1199,22 +1233,87 @@ class GenerationExecutorProxy(GenerationExecutor):
         still sees worker rejections.
         """
         if self._proto_admin_client is not None:
-            from ...contracts.engine.v1.bindings import control_pb2
-            from ...executor.zmq_wire.control import ControlMethod
+            from ...contracts.engine.v1.bindings import common_pb2, control_pb2
+            from ...executor.zmq_wire.control import (ControlMethod,
+                                                      ZmqControlError)
 
-            command = control_pb2.StartProfileCommand(output_dir=output_dir,
-                                                      num_steps=num_steps,
-                                                      start_step=start_step,
-                                                      activities=activities)
-            self._proto_admin_client.call(
-                ControlMethod.ADMIN,
-                control_pb2.AdminRequest(start_profile=command),
-                timeout=self._START_PROFILE_ACK_TIMEOUT_S)
+            if (isinstance(start_step, bool) or not isinstance(start_step, int)
+                    or start_step < 0 or start_step > 0xFFFFFFFF):
+                raise ValueError(
+                    "start_profile: start_step must be a non-negative uint32 integer."
+                )
+            if num_steps is not None and (isinstance(num_steps, bool)
+                                          or not isinstance(num_steps, int)
+                                          or num_steps < 1
+                                          or num_steps > 0xFFFFFFFF):
+                raise ValueError(
+                    "start_profile: num_steps must be >= 1 and a uint32 integer if provided."
+                )
+            resolved_dir = None
+            if output_dir is not None:
+                try:
+                    resolved_dir = os.fspath(output_dir)
+                except TypeError as exc:
+                    raise ValueError(
+                        "start_profile: output_dir must be a non-empty string or path."
+                    ) from exc
+                if not isinstance(resolved_dir, str) or not resolved_dir:
+                    raise ValueError(
+                        "start_profile: output_dir must be a non-empty string or path."
+                    )
+            resolved_activities = None
+            if activities is not None:
+                if (not isinstance(activities, (list, tuple))
+                        or not activities):
+                    raise ValueError(
+                        "start_profile: activities must be a non-empty list or tuple."
+                    )
+                if not all(isinstance(a, str) for a in activities):
+                    raise ValueError(
+                        "start_profile: activities entries must be strings.")
+                resolved_activities = list(activities)
+            if not isinstance(with_stack, bool):
+                raise ValueError("start_profile: with_stack must be a bool.")
+            if not isinstance(record_shapes, bool):
+                raise ValueError("start_profile: record_shapes must be a bool.")
+            if not isinstance(profile_memory, bool):
+                raise ValueError(
+                    "start_profile: profile_memory must be a bool.")
+            if profile_prefix is not None and not isinstance(
+                    profile_prefix, str):
+                raise ValueError(
+                    "start_profile: profile_prefix must be a string or None.")
+
+            command = control_pb2.StartProfileCommand(
+                output_dir=resolved_dir,
+                num_steps=num_steps,
+                start_step=start_step,
+                activities=resolved_activities,
+                with_stack=with_stack,
+                record_shapes=record_shapes,
+                profile_memory=profile_memory,
+                profile_prefix=profile_prefix,
+            )
+            try:
+                self._proto_admin_client.call(
+                    ControlMethod.ADMIN,
+                    control_pb2.AdminRequest(start_profile=command),
+                    timeout=self._START_PROFILE_ACK_TIMEOUT_S)
+            except TimeoutError as exc:
+                raise RuntimeError(PROFILE_START_TIMEOUT) from exc
+            except ZmqControlError as exc:
+                if exc.error.code == common_pb2.ERROR_CODE_INVALID_ARGUMENT:
+                    raise ValueError(exc.error.message) from exc
+                raise
             return
         request = StartProfileRequest(output_dir=output_dir,
                                       num_steps=num_steps,
                                       start_step=start_step,
-                                      activities=activities)
+                                      activities=activities,
+                                      with_stack=with_stack,
+                                      record_shapes=record_shapes,
+                                      profile_memory=profile_memory,
+                                      profile_prefix=profile_prefix)
         self._submit_profile_control("start", request,
                                      self._START_PROFILE_ACK_TIMEOUT_S)
 
@@ -1235,36 +1334,24 @@ class GenerationExecutorProxy(GenerationExecutor):
             from ...contracts.engine.v1.bindings import control_pb2
             from ...executor.zmq_wire.control import ControlMethod
 
-            self._proto_admin_client.call(
-                ControlMethod.ADMIN,
-                control_pb2.AdminRequest(
-                    stop_profile=control_pb2.StopProfileCommand()),
-                timeout=self._STOP_PROFILE_ACK_TIMEOUT_S)
+            try:
+                self._proto_admin_client.call(
+                    ControlMethod.ADMIN,
+                    control_pb2.AdminRequest(
+                        stop_profile=control_pb2.StopProfileCommand()),
+                    timeout=self._STOP_PROFILE_ACK_TIMEOUT_S)
+            except TimeoutError as exc:
+                raise RuntimeError(PROFILE_STOP_TIMEOUT) from exc
             return
         self._submit_profile_control("stop", StopProfileRequest(),
                                      self._STOP_PROFILE_ACK_TIMEOUT_S)
 
-    def _get_result_queue_item(self) -> tuple[bool, object]:
-        """Receive one item from ``result_queue`` with a bounded poll when supported.
-
-        Returns ``(has_item, item)``. Returning ``(False, None)`` on poll timeout
-        lets ``ManagedThread`` re-check ``stop_event`` and exit before teardown
-        closes ``result_queue``.
-        """
-        result_queue = self.result_queue
-        if isinstance(result_queue, (FusedIpcQueue, IpcQueue)):
-            try:
-                return True, result_queue.get(
-                    timeout=self._DISPATCH_RESULT_POLL_TIMEOUT_S)
-            except Empty:
-                return False, None
-        return True, result_queue.get()
-
     def dispatch_result_task(self) -> bool:
         # TODO[chunweiy]: convert the dispatch_result_task to async, that should
         # benefit from zmq.asyncio.Context
-        has_item, res = self._get_result_queue_item()
-        if not has_item:
+        try:
+            res = self.result_queue.get()
+        except Empty:
             return True
         if res is None:
             return False  # shutdown the thread
@@ -1392,44 +1479,158 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         res = res if isinstance(res, list) else [res]
 
-        for i in res:
-            global_tracer().log_instant("IPC.get")
-            if i is None:
-                return False
-            if isinstance(i, PackedResponses):
-                # result_queue.get() authenticated the message that holds it.
-                for response in pickle.loads(i.payload):  # nosec B301
-                    process_res(response)
-                continue
-            process_res(i)
+        keep_running = True
+        try:
+            for i in res:
+                global_tracer().log_instant("IPC.get")
+                if i is None:
+                    keep_running = False
+                elif keep_running:
+                    if isinstance(i, PackedResponses):
+                        # result_queue.get() authenticated the message that holds it.
+                        for response in pickle.loads(i.payload):  # nosec B301
+                            process_res(response)
+                    else:
+                        process_res(i)
+                else:
+                    if isinstance(i, PackedResponses):
+                        try:
+                            # result_queue.get() authenticated the message that holds it.
+                            undelivered = pickle.loads(i.payload)  # nosec B301
+                            if not isinstance(undelivered, list):
+                                raise TypeError(
+                                    f"Expected packed response list, got {type(undelivered).__name__}"
+                                )
+                        except Exception as error:  # noqa: BLE001 - preserve sentinel exit and remaining cleanup
+                            logger.warning(
+                                f"Failed to unpack undelivered responses after shutdown sentinel: {error}"
+                            )
+                            continue
+                    else:
+                        undelivered = (i, )
+                    for response in undelivered:
+                        try:
+                            release_undelivered_response(response)
+                        except Exception as error:  # noqa: BLE001 - preserve sentinel exit and remaining cleanup
+                            logger.warning(
+                                f"Failed to release undelivered response after shutdown sentinel: {error}"
+                            )
+        finally:
+            if async_queues:
+                try:
+                    _SyncQueue.notify_many(event_loop, async_queues)
+                except AsyncQueue.EventLoopShutdownError:
+                    logger.warning(
+                        "proxy.py: EventLoopShutdownError because event loop is not running"
+                    )
 
-        if async_queues:
-            try:
-                _SyncQueue.notify_many(event_loop, async_queues)
-            except AsyncQueue.EventLoopShutdownError:
-                logger.warning(
-                    "proxy.py: EventLoopShutdownError because event loop is not running"
-                )
-
-        return True  # success
+        return keep_running
 
     # NOTE: _iteration_result_task, dispatch_stats_task, and dispatch_kv_cache_events_task
     # have been removed as stats and kv_events are now fetched via RPC directly.
 
+    def _get_admission_lock(self) -> threading.Lock:
+        lock = getattr(self, "_admission_lock", None)
+        if lock is None:
+            lock = self.__dict__.setdefault("_admission_lock", threading.Lock())
+        return lock
+
+    def _on_dispatch_thread_exit(self) -> None:
+        thread = getattr(self, "dispatch_result_thread", None)
+        if getattr(self, "doing_shutdown",
+                   False) or (thread is not None
+                              and thread.stop_event.is_set()):
+            self._finish_pending_requests()
+        close_now = False
+        with self._get_admission_lock():
+            self._dispatcher_exited = True
+            if getattr(self, "_result_queue_close_deferred", False):
+                self._result_queue_close_deferred = False
+                close_now = True
+        if close_now:
+            self._finish_pending_requests()
+            if getattr(self, "result_queue", None) is not None:
+                self.result_queue.close()
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _dispatch_thread_context(
+            proxy_ref: "weakref.ref[GenerationExecutorProxy]",
+            gc_threshold: Optional[int]):
+        with customized_gc_thresholds(gc_threshold):
+            try:
+                yield
+            finally:
+                proxy = proxy_ref()
+                if proxy is not None:
+                    proxy._on_dispatch_thread_exit()
+
     def _start_dispatch_threads(self):
-        if self.dispatch_result_thread is None:
-
-            self.dispatch_result_thread = ManagedThread(
-                weakref.WeakMethod(self.dispatch_result_task),
-                error_queue=self._error_queue,
-                name="proxy_dispatch_result_thread",
-                context=customized_gc_thresholds(
-                    self.garbage_collection_gen0_threshold),
-            )
-
-            self.dispatch_result_thread.start()
+        with self._get_admission_lock():
+            if getattr(self, "doing_shutdown", False):
+                raise RuntimeError("Executor is shutting down")
+            if self.dispatch_result_thread is None:
+                self._dispatcher_exited = False
+                self._result_queue_close_deferred = False
+                self.dispatch_result_thread = ManagedThread(
+                    weakref.WeakMethod(self.dispatch_result_task),
+                    error_queue=self._error_queue,
+                    name="proxy_dispatch_result_thread",
+                    context=self._dispatch_thread_context(
+                        weakref.ref(self),
+                        self.garbage_collection_gen0_threshold),
+                )
+                self.dispatch_result_thread.start()
 
         self._handle_background_error()
+
+    def _finish_pending_requests(self) -> None:
+        with self._get_admission_lock():
+            if getattr(self, "_engine_dead", False):
+                return
+            results_map = getattr(self, "_results", None)
+            if not results_map:
+                return
+            results = list(results_map.items())
+            results_map.clear()
+        for client_id, result in results:
+            try:
+                result.queue.put(
+                    ErrorResponse(client_id, 'Executor proxy shut down',
+                                  client_id))
+            except AsyncQueue.EventLoopShutdownError:
+                continue
+            except Exception as e:
+                logger.warning(
+                    f"Failed to deliver shutdown error to request {client_id}: {e}"
+                )
+
+    def _stop_dispatch_thread(self, *, drain: bool) -> bool:
+        """Join the result dispatcher before its socket is closed.
+
+        Returns True once the thread has exited (or was never started), and
+        False if it is still alive so the caller skips closing the ZMQ socket
+        from another thread.
+        """
+        thread = self.dispatch_result_thread
+        if thread is None or not thread.is_alive():
+            return True
+        if thread is threading.current_thread():
+            thread.stop()
+            logger.warning(
+                "Result dispatcher cannot join itself during shutdown")
+            return False
+        if drain:
+            thread.join(timeout=self._DISPATCH_DRAIN_TIMEOUT_S)
+        if thread.is_alive():
+            thread.stop()
+            thread.join(timeout=self._DISPATCH_STOP_TIMEOUT_S)
+        if thread.is_alive():
+            logger.warning(
+                "Result dispatcher did not stop within shutdown timeout; "
+                "leaving result_queue open to avoid cross-thread ZMQ close")
+            return False
+        return True
 
     def _abort_owned_session(self, reason: BaseException) -> None:
         """Force the worker world down, but only if this proxy created it.
@@ -1653,9 +1854,9 @@ class GenerationExecutorProxy(GenerationExecutor):
             return
         logger_debug('Proxy.pre_shutdown...\n', "yellow")
 
-        if self.doing_shutdown:
-            return
-        else:
+        with self._get_admission_lock():
+            if self.doing_shutdown:
+                return
             self.doing_shutdown = True
 
         self._worker_process_monitor.close()
@@ -1712,7 +1913,8 @@ class GenerationExecutorProxy(GenerationExecutor):
             True if the request was sent or queued for delivery, False if it was
             dropped by a closed ``_request_sender`` during shutdown.
         """
-        if self._serve_engine_wire_mode != "off":
+        wire_mode = self._serve_engine_wire_mode
+        if wire_mode != "off":
             original_request = None
             if (self._frontend_postproc_pool is not None
                     and isinstance(request, GenerationRequest)
@@ -1723,7 +1925,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             from .zmq_wire import proxy_send_request
             if proxy_send_request(self.request_queue,
                                   request,
-                                  mode=self._serve_engine_wire_mode,
+                                  mode=wire_mode,
                                   frontend_id=getattr(self, "_frontend_id", 0),
                                   request_sender=self._request_sender,
                                   session_key=getattr(self, "_wire_session_key",
@@ -1910,22 +2112,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 threading.current_thread() is not self._error_monitor_thread):
             self._error_monitor_thread.join(timeout=5)
 
-        dispatcher_still_alive = False
-        if self.dispatch_result_thread is not None and self.dispatch_result_thread.is_alive(
-        ):
-            self.dispatch_result_thread.stop()
-            # Bound the join even when _engine_dead is False: if a worker exits
-            # before delivering the shutdown sentinel, a blocking ZMQ recv would
-            # otherwise deadlock teardown.
-            dispatch_timeout = (5.0 if self._engine_dead else
-                                self._DISPATCH_SHUTDOWN_TIMEOUT_S)
-            self.dispatch_result_thread.join(timeout=dispatch_timeout)
-            if self.dispatch_result_thread.is_alive():
-                dispatcher_still_alive = True
-                logger.warning(
-                    "Proxy result dispatcher thread did not exit within "
-                    f"{dispatch_timeout:.1f}s; skipping result_queue.close() "
-                    "to avoid closing a ZMQ socket from another thread")
+        dispatcher_stopped = self._stop_dispatch_thread(
+            drain=not self._engine_dead)
 
         # Drain the profile-control executor before closing its sockets.
         # ``shutdown(wait=True)`` blocks until any in-flight
@@ -1949,7 +2137,16 @@ class GenerationExecutorProxy(GenerationExecutor):
         if not self._abandon_request_queue_if_sender_alive():
             self.request_queue.close()
         self.worker_init_status_queue.close()
-        if not dispatcher_still_alive:
+        close_result_queue = dispatcher_stopped
+        if not close_result_queue:
+            with self._get_admission_lock():
+                if getattr(self, "_dispatcher_exited", False):
+                    close_result_queue = True
+                else:
+                    self._result_queue_close_deferred = True
+        dispatcher_still_alive = not close_result_queue
+        if close_result_queue:
+            self._finish_pending_requests()
             self.result_queue.close()
         else:
             abandon = getattr(self.result_queue, "abandon_on_del", None)
@@ -2005,8 +2202,10 @@ class GenerationExecutorProxy(GenerationExecutor):
         Forwards the request to the workers through the request queue.
         """
 
-        if self.doing_shutdown or self._engine_dead or self._fatal_error is not None:
+        if self._engine_dead or self._fatal_error is not None:
             raise EngineDeadError(self._fatal_error)
+        if getattr(self, "doing_shutdown", False):
+            raise EngineDeadError(RuntimeError("Executor is shutting down"))
 
         self._start_dispatch_threads()
 
@@ -2060,19 +2259,22 @@ class GenerationExecutorProxy(GenerationExecutor):
                 disaggregated_params=request.disaggregated_params,
                 logprob_params=logprob_params)
             lock = getattr(self, "_thinking_lock", None)
-            if lock is not None:
-                with lock:
-                    if self.doing_shutdown:
+            with self._get_admission_lock():
+                if self._engine_dead or self._fatal_error is not None:
+                    raise EngineDeadError(self._fatal_error)
+                if lock is not None:
+                    with lock:
+                        if getattr(self, "doing_shutdown", False):
+                            raise EngineDeadError(
+                                RuntimeError("Frontend is shutting down"))
+                        self._results[request.id] = result
+                        if thinking is not None:
+                            self._thinking_requests[request.id] = thinking
+                else:
+                    if getattr(self, "doing_shutdown", False):
                         raise EngineDeadError(
                             RuntimeError("Frontend is shutting down"))
                     self._results[request.id] = result
-                    if thinking is not None:
-                        self._thinking_requests[request.id] = thinking
-            else:
-                if self.doing_shutdown:
-                    raise EngineDeadError(
-                        RuntimeError("Frontend is shutting down"))
-                self._results[request.id] = result
 
             # Close the submit-vs-death race: _mark_engine_dead() runs on the
             # error-monitor thread and its one-shot sweep snapshots _results, so a

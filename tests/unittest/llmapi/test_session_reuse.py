@@ -16,6 +16,9 @@ pytestmark = pytest.mark.cpu_only
 
 
 class _FakePool:
+    _reuse_uses: int
+    _reuse_worker_pids: tuple[tuple[int, bytes | None], ...]
+
     def __init__(self, n_workers, wait_shutdown=False, env_overrides=None):
         self.n_workers = n_workers
         self.wait_shutdown = wait_shutdown
@@ -44,11 +47,9 @@ class _FakePool:
 def reuse_cache(monkeypatch):
     monkeypatch.setenv("TRTLLM_TEST_REUSE_SESSION", "1")
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
-    cache = SessionReuseCache()
     # No real MPI / NVML in pure-logic tests: record the calls instead.
     resets = []
     monkeypatch.setattr(session_reuse, "submit_sync_per_worker", lambda s, fn: resets.append(s))
-    cache.resets = resets
 
     # Hermetic: the REAL prefetcher singleton must not start background MPI
     # builds from these tests; vend/record through a fake instead.
@@ -64,6 +65,12 @@ def reuse_cache(monkeypatch):
         def schedule_shadow(self, n):
             self.restocks.append(n)
 
+    class RecordingCache(SessionReuseCache):
+        resets: list[_FakePool]
+        prefetch: _FakePrefetcher
+
+    cache = RecordingCache()
+    cache.resets = resets
     cache.prefetch = _FakePrefetcher()
     monkeypatch.setattr(session_reuse, "_prefetcher", lambda: cache.prefetch)
     return cache
@@ -850,7 +857,7 @@ def cached_pool_hooks(reuse_cache, monkeypatch):
 def test_child_process_drains_cached_pools(cached_pool_hooks, capfd):
     hooks, pool = cached_pool_hooks
     hooks.pytest_runtest_setup(_PlainItem())
-    subprocess.run([sys.executable, "-c", "pass"], check=True)
+    subprocess.run([sys.executable, "-c", "pass"], check=True, timeout=60)
     assert pool.shut
     assert "draining before child process" in capfd.readouterr().out
     hooks.pytest_runtest_teardown(_PlainItem())
@@ -870,9 +877,9 @@ def test_device_query_keeps_cached_pools(cached_pool_hooks):
     # The skip-marker fixtures run nvidia-smi before most multi-GPU tests.
     hooks, pool = cached_pool_hooks
     hooks.pytest_runtest_setup(_PlainItem())
-    subprocess.run("nvidia-smi -L", shell=True, capture_output=True)
+    subprocess.run("nvidia-smi -L", shell=True, capture_output=True, timeout=60)
     with contextlib.suppress(FileNotFoundError):  # no driver on this host
-        subprocess.run(["nvidia-smi", "-L"], capture_output=True)
+        subprocess.run(["nvidia-smi", "-L"], capture_output=True, timeout=60)
     hooks.pytest_runtest_teardown(_PlainItem())
     assert not pool.shut
 
@@ -882,7 +889,7 @@ def test_spawn_after_teardown_keeps_cached_pools(cached_pool_hooks):
     hooks, pool = cached_pool_hooks
     hooks.pytest_runtest_setup(_PlainItem())
     hooks.pytest_runtest_teardown(_PlainItem())
-    subprocess.run([sys.executable, "-c", "pass"], check=True)
+    subprocess.run([sys.executable, "-c", "pass"], check=True, timeout=60)
     assert not pool.shut
 
 

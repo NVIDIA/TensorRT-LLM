@@ -34,7 +34,9 @@ class TextPrompt(TypedDict):
     mm_processor_kwargs: NotRequired[Dict[str, Any]]
     """
     Optional multi-modal processor kwargs to be forwarded to the
-    input processor for mm input processing.
+    input processor for mm input processing. Video sampling options select
+    frames of a complete clip, or at decode when the loader received them.
+    They have no effect on a clip that is already sampled.
     """
 
     chat_template_applied: NotRequired[bool]
@@ -73,7 +75,9 @@ class TokensPrompt(TypedDict):
     mm_processor_kwargs: NotRequired[Dict[str, Any]]
     """
     Optional multi-modal processor kwargs to be forwarded to the
-    input processor for mm input processing.
+    input processor for mm input processing. Video sampling options select
+    frames of a complete clip, or at decode when the loader received them.
+    They have no effect on a clip that is already sampled.
     """
 
     multi_item_part_lens: NotRequired[List[int]]
@@ -99,7 +103,8 @@ class TokensPrompt(TypedDict):
 
     Prototype: the prompt_embeds inputs may change. This is the prompt_embeds contract. Rows (float16, bfloat16 or float32)
     replace the input embedding module's output at their positions, so they must
-    include any scaling that module applies; ``generate`` snapshots them at submission. The ids at those
+    include any scaling that module applies. ``generate`` snapshots them at submission. It rejects
+    a view larger than its backing storage, such as an ``expand`` result. The ids at those
     positions are placeholders that still feed repetition penalties and prompt
     logprobs; on the V2 KV cache manager, KV cache events report each embedding
     position as a row key rather than its id. KV blocks are reused only across
@@ -113,7 +118,10 @@ class TokensPrompt(TypedDict):
     decoding, attention data parallelism and context parallelism are rejected.
     Disaggregated serving needs the V2 manager; the generation-only request
     takes the identity from the context result's ``disaggregated_params`` and
-    needs no rows (any it passes must match). CSA2 remote-tail replay
+    needs no rows (any it passes must match). With ``generation_first``
+    scheduling no context result exists yet, so the generation-only request
+    and the context request must carry the same prompt_embeds, or neither
+    carries any; the context worker fails both otherwise. CSA2 remote-tail replay
     (DeepSeek-V4.1 disaggregated serving) does not take prompt_embeds.
     """
 

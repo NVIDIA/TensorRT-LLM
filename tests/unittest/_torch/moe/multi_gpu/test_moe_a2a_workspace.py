@@ -92,6 +92,8 @@ def _run_worker(capture, in_workspace, low_precision, protocol):
                         )
                     )
                 first, second = communicators
+                assert isinstance(first.workspace, torch.Tensor)
+                assert isinstance(second.workspace, torch.Tensor)
                 assert first.workspace.data_ptr() == second.workspace.data_ptr()
                 failures, transports = _run_rounds(
                     first, second, rank, hidden, capacity, capture, in_workspace

@@ -176,14 +176,16 @@ The `py_executor.model_engine_creation_seconds` timing includes the total `model
 
 | Metric | Description |
 |--------|-------------|
-| `checkpoint_preparation_seconds` | Time spent warming up, parsing and preparing checkpoint tensors for the model. Some checkpoint formats can populate model storage directly during this phase. |
-| `weight_population_seconds` | Time spent copying prepared checkpoint tensors into model parameters on GPUs. This metric can be absent for formats that populate weights directly during the above checkpoint preparation phase. |
+| `checkpoint_preparation_seconds` | Time spent warming up, parsing and preparing checkpoint tensors for the model. Checkpoint format `MX` can populate model storage directly during this phase. |
+| `weight_population_seconds` | Time spent copying prepared checkpoint tensors into model parameters on GPUs. It can be absent with checkpoint format `MX`, which populates the weights during the checkpoint preparation phase. |
 | `checkpoint_finalization_seconds` | Time spent finalizing the checkpoint session after weight population. This includes loader-specific synchronization and cleanup. |
 | `draft_checkpoint_preparation_seconds` | Checkpoint preparation time for draft weights loaded as part of the model loader. |
 | `draft_weight_population_seconds` | Weight population time for draft weights loaded as part of the model loader. |
 | `draft_checkpoint_finalization_seconds` | Checkpoint finalization time for draft weights loaded as part of the model loader. |
 | `post_load_processing_seconds` | Time spent in format-specific hooks and model finalization, including post-load weight transformation, quantization, memory cleanup and other work. |
 | `total_model_loading_seconds` | Overall model loading interval, from loading and validating the checkpoint configuration to the end of post-load processing. It includes the named phases above. |
+
+For the prototype checkpoint I/O policy `model_streamer`, the weights are streamed from storage to GPU directly via [Model Streamer](https://github.com/dsx-ai-factory/model-streamer). We use `weight_population_seconds` to cover the total streaming time and set `checkpoint_preparation_seconds` and `checkpoint_finalization_seconds` to 0.
 
 `trtllm-serve` exposes the same rank-0 payload in the `startup_metrics` field of the
 `GET /server_info` response:
