@@ -14,12 +14,18 @@ import triton.language as tl
 # surface; its row-count PDL policy is reached as Python. The split-K buckets are this
 # entry's own: an NVFP4 tile needs 16 tokens where the bf16 one takes 64.
 from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import _qsa_pdl_enabled
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper, true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SERVED_ARCHS
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
+from ...kernels.attention._nvfp4_kv import _load_halves
+from ...kernels.attention._nvfp4_kv import _nvfp4_halves as _nvfp4_halves
+
 #: Base-2 online softmax: scores are scaled by log2(e) once.
 _LOG2_E = tl.constexpr(1.4426950408889634)
+#: Power-of-two prescale applied to softmax weights before FP16 cast to prevent underflow.
+_P_SCALE = tl.constexpr(32768.0)
+_P_INV_SCALE = tl.constexpr(1.0 / 32768.0)
 #: Values per e4m3 block scale, e2m1 values per byte, tokens per V scale group.
 _SF_VEC = 16
 _PER_BYTE = 2
@@ -118,103 +124,6 @@ def _dep4_context(segments, pool_pages) -> dict:
 
 
 @triton.jit
-def _e2m1_to_f32(code):
-    """e2m1 code (0..15, bit 3 the sign) -> its value, exactly."""
-    code = code.to(tl.int32)
-    magnitude_code = code & 7
-    exponent = magnitude_code >> 1
-    mantissa = (magnitude_code & 1).to(tl.float32)
-    magnitude = tl.where(
-        exponent == 0,
-        0.5 * mantissa,
-        (2.0 + mantissa) * (1 << exponent).to(tl.float32) * 0.25,
-    )
-    return tl.where((code & 8) != 0, -magnitude, magnitude)
-
-
-@triton.jit
-def _nvfp4_halves(packed, scales):
-    """`[N, D/2]` packed e2m1 bytes (low nibble the even element) and one e4m3 scale per byte
-    -> the even and the odd elements as two `[N, D/2]` f16 tensors, each `e2m1 * scale`:
-    `cvt.rn.f16x2.e2m1x2` and `cvt.rn.f16x2.e4m3x2`, then one f16x2 multiply, exact (two by
-    four significant bits, inside f16's range)."""
-    return tl.inline_asm_elementwise(
-        asm="""
-        {
-        .reg .b8 b0, b1, b2, b3, s0, s1, s2, s3;
-        .reg .b16 t0, t1, t2, t3;
-        .reg .b32 h0, h1, h2, h3, c0, c1, c2, c3;
-        mov.b32 {b0, b1, b2, b3}, $4;
-        mov.b32 {s0, s1, s2, s3}, $5;
-        mov.b16 t0, {s0, s0};
-        mov.b16 t1, {s1, s1};
-        mov.b16 t2, {s2, s2};
-        mov.b16 t3, {s3, s3};
-        cvt.rn.f16x2.e4m3x2 c0, t0;
-        cvt.rn.f16x2.e4m3x2 c1, t1;
-        cvt.rn.f16x2.e4m3x2 c2, t2;
-        cvt.rn.f16x2.e4m3x2 c3, t3;
-        cvt.rn.f16x2.e2m1x2 h0, b0;
-        cvt.rn.f16x2.e2m1x2 h1, b1;
-        cvt.rn.f16x2.e2m1x2 h2, b2;
-        cvt.rn.f16x2.e2m1x2 h3, b3;
-        mul.rn.f16x2 h0, h0, c0;
-        mul.rn.f16x2 h1, h1, c1;
-        mul.rn.f16x2 h2, h2, c2;
-        mul.rn.f16x2 h3, h3, c3;
-        prmt.b32 $0, h0, h1, 0x5410;
-        prmt.b32 $1, h2, h3, 0x5410;
-        prmt.b32 $2, h0, h1, 0x7632;
-        prmt.b32 $3, h2, h3, 0x7632;
-        }
-        """,
-        constraints="=r,=r,=r,=r,r,r",
-        args=[packed, scales],
-        dtype=(tl.float16, tl.float16),
-        is_pure=True,
-        pack=4,
-    )
-
-
-@triton.jit
-def _load_halves(
-    cache,
-    scale_rows,
-    pages,
-    kv_head,
-    tokens,
-    valid,
-    stride_page,
-    stride_head,
-    stride_token,
-    SCALE_STEP: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-):
-    """A tile's even and odd elements of one role plane. `scale_rows` points at each token's
-    first scale; its D/16 scales lie SCALE_STEP apart (K's token-major rows: 1; V's
-    four-token groups `[tpb/4, D/16, 4]`: 4). Each byte and each scale is read once."""
-    HALF: tl.constexpr = HEAD_DIM // 2
-    GROUPS: tl.constexpr = HEAD_DIM // 16
-    packed = tl.load(
-        cache
-        + pages[:, None] * stride_page
-        + kv_head * stride_head
-        + tokens[:, None] * stride_token
-        + tl.arange(0, HALF)[None, :],
-        mask=valid[:, None],
-        other=0,
-    )
-    scales = tl.load(
-        scale_rows[:, None] + tl.arange(0, GROUPS)[None, :] * SCALE_STEP,
-        mask=valid[:, None],
-        other=0,
-    )
-    scales = tl.reshape(tl.broadcast_to(scales[:, :, None], [BLOCK_N, GROUPS, 8]), [BLOCK_N, HALF])
-    return _nvfp4_halves(packed, scales)
-
-
-@triton.jit
 def _attend_tile(
     q_even,
     q_odd,
@@ -296,8 +205,9 @@ def _attend_tile(
     scores = tl.dot(q_odd, tl.trans(k_odd), scores)
     scores = tl.where(valid[None, :], scores * score_scale, -float("inf"))
     next_max = tl.maximum(running_max, tl.max(scores, axis=1))
-    correction = tl.math.exp2(running_max - next_max)
-    probabilities = tl.where(valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0)
+    safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
+    correction = tl.math.exp2(running_max - safe_max)
+    probabilities = tl.where(valid[None, :], tl.math.exp2(scores - safe_max[:, None]), 0.0)
 
     v_even, v_odd = _load_halves(
         v_cache,
@@ -317,7 +227,8 @@ def _attend_tile(
         BLOCK_N,
         HEAD_DIM,
     )
-    weights = probabilities.to(tl.float16)
+    # Prescale softmax weights by 2^15 before FP16 cast to preserve small probabilities.
+    weights = (probabilities * _P_SCALE).to(tl.float16)
     acc_even = tl.dot(weights, v_even, acc_even * correction[:, None])
     acc_odd = tl.dot(weights, v_odd, acc_odd * correction[:, None])
     running_sum = running_sum * correction + tl.sum(probabilities, axis=1)
@@ -440,15 +351,18 @@ def _nvfp4_sparse_gqa_prefill_kernel(
 
     denominator = tl.maximum(running_sum[:, None], 1.0e-20)
     has_values = running_sum[:, None] > 0
+    out_scale = v_global * _P_INV_SCALE
     out_ptr = (
         output
         + row * output_stride_row
         + query_heads[:, None] * output_stride_head
         + 2 * half_offsets[None, :]
     )
-    tl.store(out_ptr, tl.where(has_values, acc_even / denominator, 0.0) * v_global, mask=head_mask)
+    tl.store(out_ptr, tl.where(has_values, acc_even / denominator, 0.0) * out_scale, mask=head_mask)
     tl.store(
-        out_ptr + 1, tl.where(has_values, acc_odd / denominator, 0.0) * v_global, mask=head_mask
+        out_ptr + 1,
+        tl.where(has_values, acc_odd / denominator, 0.0) * out_scale,
+        mask=head_mask,
     )
 
 
@@ -466,6 +380,8 @@ def _nvfp4_sparse_gqa_splitk_kernel(
     partial_output,
     partial_lse,
     output,
+    fp8_out,
+    fp8_scale,
     softmax_scale,
     num_rows,
     num_cache_pages,
@@ -496,6 +412,7 @@ def _nvfp4_sparse_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    QUANT_FP8: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -573,8 +490,9 @@ def _nvfp4_sparse_gqa_splitk_kernel(
 
     has_values = running_sum > 0
     denominator = tl.maximum(running_sum[:, None], 1.0e-20)
-    even = tl.where(has_values[:, None], acc_even / denominator, 0.0) * v_global
-    odd = tl.where(has_values[:, None], acc_odd / denominator, 0.0) * v_global
+    out_scale = v_global * _P_INV_SCALE
+    even = tl.where(has_values[:, None], acc_even / denominator, 0.0) * out_scale
+    odd = tl.where(has_values[:, None], acc_odd / denominator, 0.0) * out_scale
     if NUM_SPLITS == 1:
         out_ptr = (
             output
@@ -600,6 +518,22 @@ def _nvfp4_sparse_gqa_splitk_kernel(
         )
     tl.store(out_ptr, even, mask=head_mask)
     tl.store(out_ptr + 1, odd, mask=head_mask)
+    if NUM_SPLITS == 1 and QUANT_FP8:
+        inv_s = tl.math.div_rn(1.0, tl.load(fp8_scale))
+        fp8_ptr = (
+            fp8_out
+            + row * output_stride_row
+            + query_heads[:, None] * output_stride_head
+            + 2 * half_offsets[None, :]
+        )
+        q_even = tl.clamp(even.to(tl.bfloat16).to(tl.float32) * inv_s, -448.0, 448.0).to(
+            tl.float8e4nv
+        )
+        q_odd = tl.clamp(odd.to(tl.bfloat16).to(tl.float32) * inv_s, -448.0, 448.0).to(
+            tl.float8e4nv
+        )
+        tl.store(fp8_ptr, q_even.to(tl.uint8, bitcast=True), mask=head_mask)
+        tl.store(fp8_ptr + 1, q_odd.to(tl.uint8, bitcast=True), mask=head_mask)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -609,6 +543,8 @@ def _nvfp4_merge_splitk_kernel(
     partial_output,
     partial_lse,
     output,
+    fp8_out,
+    fp8_scale,
     num_rows,
     output_stride_row,
     output_stride_head,
@@ -616,6 +552,7 @@ def _nvfp4_merge_splitk_kernel(
     NUM_SPLITS: tl.constexpr,
     BLOCK_SPLITS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    QUANT_FP8: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -644,13 +581,20 @@ def _nvfp4_merge_splitk_kernel(
     )
     merged = tl.sum(partials * weights[:, None], axis=0)
     merged = tl.where(denominator > 0, merged / denominator, 0.0)
-    tl.store(output + row * output_stride_row + head * output_stride_head + dim_offsets, merged)
+    out_off = row * output_stride_row + head * output_stride_head + dim_offsets
+    tl.store(output + out_off, merged)
+    if QUANT_FP8:
+        inv_s = tl.math.div_rn(1.0, tl.load(fp8_scale))
+        q_val = tl.clamp(merged.to(tl.bfloat16).to(tl.float32) * inv_s, -448.0, 448.0).to(
+            tl.float8e4nv
+        )
+        tl.store(fp8_out + out_off, q_val.to(tl.uint8, bitcast=True))
 
 
 def _splitk_launch_config(
     rows: int, num_kv_heads: int, selected_width: int
 ) -> tuple[int, int, int]:
-    """(BLOCK_N, splits, warps) by programs = rows x Hkv."""
+    """Select (BLOCK_N, splits, warps) from programs = rows x Hkv and selected width."""
     base_programs = rows * num_kv_heads
     if base_programs <= 4:
         block_n, target_splits, num_warps = 32, 64, 4
@@ -658,18 +602,16 @@ def _splitk_launch_config(
         block_n, target_splits, num_warps = 32, 16, 4
     elif base_programs <= 32:
         block_n, target_splits, num_warps = 32, 8, 4
-    elif base_programs <= 64:
-        block_n, target_splits, num_warps = 32, 4, 4
     elif base_programs <= 128:
-        block_n, target_splits, num_warps = 64, 4, 2
+        block_n, target_splits, num_warps = 32, 4, 4
     elif base_programs <= 256:
-        block_n, target_splits, num_warps = 32, 8, 2
-    elif base_programs <= 512:
-        block_n, target_splits, num_warps = 32, 4, 2
-    elif base_programs <= 1024:
-        block_n, target_splits, num_warps = 32, 2, 2
+        block_n, target_splits, num_warps = 64, 4, 4
     else:
-        block_n, target_splits, num_warps = 32, 1, 2
+        block_n, target_splits, num_warps = 128, 1, 4
+    if selected_width <= 32:
+        block_n = min(block_n, 32)
+    elif selected_width <= 64:
+        block_n = min(block_n, 64)
     num_tiles = triton.cdiv(selected_width, block_n)
     max_useful_splits = 1 << (num_tiles.bit_length() - 1)
     return block_n, min(max_useful_splits, target_splits), num_warps
@@ -691,6 +633,8 @@ def _sparse_gqa_nvfp4(
     query_positions: Optional[torch.Tensor] = None,
     compress_ratio: Optional[int] = None,
     batch_invariant: bool = False,
+    fp8_out: Optional[torch.Tensor] = None,
+    fp8_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Sparse GQA over the selected tokens of an NVFP4 HND paged pool (see the entry)."""
     if q.ndim != 3:
@@ -763,11 +707,37 @@ def _sparse_gqa_nvfp4(
             "NVFP4 sparse GQA: query_positions must be one contiguous int per row and "
             "compress_ratio positive"
         )
+    if (fp8_out is None) != (fp8_scale is None):
+        raise ValueError("NVFP4 sparse GQA: pass both fp8_out and fp8_scale, or neither")
+    if fp8_out is not None:
+        if q.dtype != torch.bfloat16:
+            raise ValueError("NVFP4 sparse GQA: inline fp8_out requires BF16 queries")
+        if query_positions is not None:
+            raise ValueError(
+                "NVFP4 sparse GQA: inline fp8_out is not supported with prefill query_positions"
+            )
+        if (
+            fp8_out.dtype not in (torch.float8_e4m3fn, torch.uint8)
+            or not fp8_out.is_contiguous()
+            or fp8_out.numel() != q.numel()
+        ):
+            raise ValueError(
+                "NVFP4 sparse GQA: fp8_out must be contiguous float8_e4m3fn/uint8 matching q numel"
+            )
+        if (
+            fp8_scale.dtype != torch.float32
+            or fp8_scale.numel() < 1
+            or not fp8_scale.is_contiguous()
+        ):
+            raise ValueError(
+                "NVFP4 sparse GQA: fp8_scale must be a non-empty contiguous fp32 tensor"
+            )
     if not (softmax_scale > 0 and softmax_scale < float("inf")):
         raise ValueError("NVFP4 sparse GQA: softmax_scale must be finite and positive")
     operands = (q, k_cache, v_cache, k_scale_cache, v_scale_cache, kv_scale_quant_orig)
     operands += (block_table, selected_tokens, request_indices)
     operands += () if query_positions is None else (query_positions,)
+    operands += () if fp8_out is None else (fp8_out, fp8_scale)
     if not all(t.is_cuda and t.device == q.device for t in operands):
         raise ValueError("NVFP4 sparse GQA: every operand must be on q's CUDA device")
 
@@ -847,6 +817,8 @@ def _sparse_gqa_nvfp4(
         partial_lse = torch.empty(
             (num_splits, rows, num_q_heads), dtype=torch.float32, device=q.device
         )
+    quant_fp8 = fp8_out is not None and fp8_scale is not None
+    quant_in_split1 = num_splits == 1 and quant_fp8
     _nvfp4_sparse_gqa_splitk_kernel[(rows, num_kv_heads, num_splits)](
         q,
         k_cache,
@@ -860,6 +832,8 @@ def _sparse_gqa_nvfp4(
         partial_output,
         partial_lse,
         output,
+        fp8_out.view(torch.uint8) if quant_in_split1 else k_cache,
+        fp8_scale if quant_in_split1 else kv_scale_quant_orig,
         softmax_scale,
         rows,
         num_pages,
@@ -881,9 +855,10 @@ def _sparse_gqa_nvfp4(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
+        QUANT_FP8=quant_in_split1,
         USE_PDL=use_pdl,
         num_warps=num_warps,
-        num_stages=2,
+        num_stages=1 if block_n >= 128 else 2,
         launch_pdl=use_pdl,
     )
     if num_splits == 1:
@@ -892,6 +867,8 @@ def _sparse_gqa_nvfp4(
         partial_output,
         partial_lse,
         output,
+        fp8_out.view(torch.uint8) if quant_fp8 else k_cache,
+        fp8_scale if quant_fp8 else kv_scale_quant_orig,
         rows,
         output.stride(0),
         output.stride(1),
@@ -899,6 +876,7 @@ def _sparse_gqa_nvfp4(
         NUM_SPLITS=num_splits,
         BLOCK_SPLITS=triton.next_power_of_2(num_splits),
         HEAD_DIM=head_dim,
+        QUANT_FP8=quant_fp8,
         USE_PDL=use_pdl,
         num_warps=2,
         num_stages=1,
@@ -1047,12 +1025,12 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
     `max_seq_len` 9216) and the trunk layout's 24 role pages a slot.
 
     Launch shapes at Hkv 2 (programs = rows x 2): split-K at 32-token tiles
-    64-way up to 2 rows, 16-way up to 8, 8-way up to 16 and 4-way up to 32
-    (4 warps); 64-token tiles 4-way up to 64 rows; 32-token tiles 8-way up to
-    128, 4-way up to 256 and 2-way up to 512 rows (2 warps); each followed by
-    the merge. Past 256 rows the prefill kernel (32-token tiles, 2 warps) when the pair
-    is passed; past 512 rows otherwise one split and no merge. The decode site
-    reaches 256 rows at max_draft_len 7 (32 requests x 8).
+    64-way up to 2 rows, 16-way up to 8, 8-way up to 16 and 4-way up to 64
+    (4 warps); 64-token tiles 4-way up to 128 rows (4 warps); each followed by
+    the merge. Past 128 rows (256 programs) one split with 128-token tiles
+    (4 warps, 1 stage) and no merge; past 256 rows the prefill kernel (32-token
+    tiles, 2 warps) when the prefill pair is passed. The decode site reaches
+    256 rows at max_draft_len 7 (32 requests x 8).
 
     Each byte is decoded once, into the even and the odd halves of the head
     dimension, which the kernels keep apart: q's halves against K's on two MMAs,
@@ -1131,6 +1109,8 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
         query_positions: Optional[torch.Tensor] = None,
         compress_ratio: Optional[int] = None,
         batch_invariant: bool = False,
+        fp8_out: Optional[torch.Tensor] = None,
+        fp8_scale: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         return _sparse_gqa_nvfp4(
             q=q,
@@ -1147,6 +1127,8 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
             query_positions=query_positions,
             compress_ratio=compress_ratio,
             batch_invariant=batch_invariant,
+            fp8_out=fp8_out,
+            fp8_scale=fp8_scale,
         )
 
     def reference(
@@ -1165,55 +1147,63 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
         query_positions: Optional[torch.Tensor] = None,
         compress_ratio: Optional[int] = None,
         batch_invariant: bool = False,
+        fp8_out: Optional[torch.Tensor] = None,
+        fp8_scale: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """fp32 sparse GQA over every resident selected token, rounded once.
+        """Compute FP32 sparse GQA over every resident selected token and round once.
 
-        K and V are dequantized in fp32 and rounded to `q`'s dtype, as the kernel
-        does. `query_positions` and `compress_ratio` are ignored: on a
-        prefix-packed selection the prefill kernel's bound reads exactly the valid
-        entries. `batch_invariant` only changes the kernel's reduction schedule.
-        Walked 32 rows at a time to bound the gathered K/V.
+        Dequantizes NVFP4 K and V with unit global scales in FP32, applies the K global
+        scale to scores and the V global scale to the weighted sum, and rounds to `q`'s
+        dtype once at the end. Ignores `query_positions`, `compress_ratio`, and
+        `batch_invariant` because prefix-packed selections match the prefill bound.
         """
         rows, num_q_heads, head_dim = q.shape
         num_pages, num_kv_heads = k_cache.shape[0], k_cache.shape[1]
         groups = num_q_heads // num_kv_heads
         num_requests, table_width = block_table.shape
         requests = request_indices.long()
+        k_global = kv_scale_quant_orig[1].float()
+        v_global = kv_scale_quant_orig[2].float()
+        unit_scale = torch.ones((), dtype=torch.float32, device=q.device)
         out = torch.empty(rows, num_q_heads, head_dim, dtype=torch.float32, device=q.device)
-        for start in range(0, rows, 32):
-            stop = min(start + 32, rows)
-            chunk = selected_tokens[start:stop].long()
-            logical_page = chunk.clamp_min(0) // tokens_per_block
-            in_page = chunk.clamp_min(0) % tokens_per_block
-            request = requests[start:stop]
-            owned = (request >= 0) & (request < num_requests)
-            physical = block_table[
-                request.clamp(0, num_requests - 1)[:, None].expand_as(logical_page),
-                logical_page.clamp(max=table_width - 1),
-            ].long()
-            resident = (
-                (chunk >= 0)
-                & owned[:, None]
-                & (logical_page < table_width)
-                & (physical >= 0)
-                & (physical < num_pages)
-            )
-            physical = physical.clamp(0, num_pages - 1)
-            keys = _dequantize_tokens(
-                k_cache, k_scale_cache, physical, in_page, kv_scale_quant_orig[1], grouped=False
-            )
-            values = _dequantize_tokens(
-                v_cache, v_scale_cache, physical, in_page, kv_scale_quant_orig[2], grouped=True
-            )
-            keys = keys.to(q.dtype).float()
-            values = values.to(q.dtype).float()
-            grouped = q[start:stop].reshape(-1, num_kv_heads, groups, head_dim).float()
-            scores = torch.einsum("bhgd,bkhd->bhgk", grouped, keys) * softmax_scale
-            scores = scores.masked_fill(~resident[:, None, None, :], float("-inf"))
-            weights = torch.nan_to_num(torch.softmax(scores, dim=-1), nan=0.0)
-            pooled = torch.einsum("bhgk,bkhd->bhgd", weights, values)
-            out[start:stop] = pooled.reshape(stop - start, num_q_heads, head_dim)
-        return out.to(q.dtype)
+        with true_fp32_matmul():
+            for start in range(0, rows, 32):
+                stop = min(start + 32, rows)
+                chunk = selected_tokens[start:stop].long()
+                logical_page = chunk.clamp_min(0) // tokens_per_block
+                in_page = chunk.clamp_min(0) % tokens_per_block
+                request = requests[start:stop]
+                owned = (request >= 0) & (request < num_requests)
+                physical = block_table[
+                    request.clamp(0, num_requests - 1)[:, None].expand_as(logical_page),
+                    logical_page.clamp(max=table_width - 1),
+                ].long()
+                resident = (
+                    (chunk >= 0)
+                    & owned[:, None]
+                    & (logical_page < table_width)
+                    & (physical >= 0)
+                    & (physical < num_pages)
+                )
+                physical = physical.clamp(0, num_pages - 1)
+                keys = _dequantize_tokens(
+                    k_cache, k_scale_cache, physical, in_page, unit_scale, grouped=False
+                )
+                values = _dequantize_tokens(
+                    v_cache, v_scale_cache, physical, in_page, unit_scale, grouped=True
+                )
+                grouped = q[start:stop].reshape(-1, num_kv_heads, groups, head_dim).float()
+                scores = torch.einsum("bhgd,bkhd->bhgk", grouped, keys) * (softmax_scale * k_global)
+                scores = scores.masked_fill(~resident[:, None, None, :], float("-inf"))
+                weights = torch.nan_to_num(torch.softmax(scores, dim=-1), nan=0.0)
+                pooled = torch.einsum("bhgk,bkhd->bhgd", weights, values) * v_global
+                out[start:stop] = pooled.reshape(stop - start, num_q_heads, head_dim)
+        result = out.to(q.dtype)
+        if fp8_out is not None and fp8_scale is not None:
+            inv_s = 1.0 / fp8_scale.float().reshape(())
+            q_fp8 = torch.clamp(result.float() * inv_s, -448.0, 448.0).to(torch.float8_e4m3fn)
+            fp8_out.view(torch.uint8).reshape(-1).copy_(q_fp8.view(torch.uint8).reshape(-1))
+        return result
 
 
 qsa_paged_sparse_gqa_nvfp4 = QsaPagedSparseGqaNvfp4()
