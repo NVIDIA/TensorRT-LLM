@@ -62,8 +62,8 @@ __all__ = [
     "MoEActivation",
     "MoEActivationSupport",
     "resolve_activation_support",
+    "Relu2Activation",
     "SimpleActivation",
-    "TanhClampedRelu2Activation",
     "SiTuActivation",
     "SwigluActivation",
     "SwigluBiasActivation",
@@ -226,27 +226,28 @@ class SiTuActivation:
 
 
 @dataclass(frozen=True, eq=False)
-class TanhClampedRelu2Activation:
-    """Non-gated squared ReLU with a smooth cap on the FC1 output.
+class Relu2Activation:
+    """Non-gated squared ReLU with an optional smooth cap on the FC1 output.
 
     Args:
-        scale: Positive, finite layer-wide scale for ``scale * tanh(x / scale)``.
+        tanh_clamp: Positive, finite layer-wide scale for ``scale * tanh(x / scale)``.
+            Use ``None`` for plain ReLU2.
     """
 
-    scale: float
+    tanh_clamp: float | None = None
     kind: ClassVar[ActivationType] = ActivationType.Relu2
 
     def __post_init__(self) -> None:
-        if not 0 < self.scale < float("inf"):
+        if self.tanh_clamp is not None and not 0 < self.tanh_clamp < float("inf"):
             raise ValueError("ReLU2 tanh scale must be finite and positive.")
 
     def constants(self) -> ActivationConstants:
-        return ActivationConstants(limit=self.scale)
+        return ActivationConstants(limit=self.tanh_clamp)
 
 
 @dataclass(frozen=True, eq=False)
 class SimpleActivation:
-    """A kind whose kernels take no activation constants (Silu, Geglu, Relu2 ...)."""
+    """A kind whose kernels take no activation constants (Silu, Geglu, Gelu ...)."""
 
     kind: ActivationType
 
@@ -268,11 +269,7 @@ class SimpleActivation:
 
 
 MoEActivation = (
-    SwigluActivation
-    | SwigluBiasActivation
-    | SiTuActivation
-    | SimpleActivation
-    | TanhClampedRelu2Activation
+    SwigluActivation | SwigluBiasActivation | SiTuActivation | Relu2Activation | SimpleActivation
 )
 
 
@@ -282,7 +279,7 @@ ACTIVATION_PAYLOAD: dict[ActivationType, type[MoEActivation]] = {
     ActivationType.Gelu: SimpleActivation,
     ActivationType.Relu: SimpleActivation,
     ActivationType.Silu: SimpleActivation,
-    ActivationType.Relu2: SimpleActivation,
+    ActivationType.Relu2: Relu2Activation,
     ActivationType.Geglu: SimpleActivation,
     ActivationType.Swiglu: SwigluActivation,
     ActivationType.SwigluBias: SwigluBiasActivation,
@@ -338,10 +335,9 @@ class MoEActivationSupport:
 
     def __post_init__(self) -> None:
         if self.relu2_tanh_clamp and (
-            ActivationType.Relu2 not in self.kinds
-            or self.limit is not ActivationParamShape.UNIFORM_SCALAR
+            ActivationType.Relu2 not in self.kinds or self.limit is ActivationParamShape.UNSUPPORTED
         ):
-            raise ValueError("ReLU2 tanh clamping requires Relu2 with a uniform limit.")
+            raise ValueError("ReLU2 tanh clamping requires Relu2 with limit support.")
         if self.limit_when_absent is not None and self.limit is ActivationParamShape.UNSUPPORTED:
             raise ValueError(
                 "limit_when_absent names the value a clamp-less layer must still pass, so it "

@@ -31,9 +31,9 @@ except ImportError:
 
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.moe.fused_moe.activation import (
+    Relu2Activation,
     SwigluActivation,
     SwigluBiasActivation,
-    TanhClampedRelu2Activation,
     activation_constant_names,
 )
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
@@ -41,6 +41,7 @@ from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
     MoEProblem,
     canonical_activation,
     canonical_quant,
+    check_activation_support,
     normalize_quant,
 )
 from tensorrt_llm._torch.moe.fused_moe.impl_environment import collect_moe_environment
@@ -165,7 +166,10 @@ def _check_backend_can_implement(
                 f"{backend_cls.__name__}.can_implement raised {type(exc).__name__}: {exc}"
             )
         if verdict.eligible:
-            return True, None
+            rejection = check_activation_support(backend_cls, problem)
+            if rejection is None:
+                return True, None
+            verdict = rejection
         reason = f"{verdict.reject_reason.value}: {verdict.detail}"
     return False, reason
 
@@ -248,18 +252,15 @@ def is_candidate_valid(
     act_dtype: torch.dtype,
 ) -> Tuple[bool, Optional[str]]:
     """Return ``(ok, reason)`` based on backend / mapping / comm gates."""
-    if model.relu2_tanh_scale is not None:
-        if model.quant_algo_enum != QuantAlgo.NVFP4 or config.backend.upper() != "CUTEDSL":
-            return False, "Tanh-clamped ReLU2 requires NVFP4 with CUTEDSL grouped GEMM."
-        if config.comm_method.upper() == "DEEPEPLOWLATENCY":
-            from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import (
-                DeepEPLowLatency,
-            )
+    if config.comm_method.upper() == "DEEPEPLOWLATENCY":
+        from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep_low_latency import (
+            DeepEPLowLatency,
+        )
 
-            if model.hidden_size not in DeepEPLowLatency.SUPPORTED_HIDDEN_SIZES:
-                return False, f"DEEPEPLOWLATENCY does not support hidden_size={model.hidden_size}."
+        if model.hidden_size not in DeepEPLowLatency.SUPPORTED_HIDDEN_SIZES:
+            return False, f"DEEPEPLOWLATENCY does not support hidden_size={model.hidden_size}."
 
-    # Backend can_implement gate.
+    # Check backend eligibility and activation support before resolving the layout.
     ok, reason = _check_backend_can_implement(
         config.backend,
         model.quant_algo_enum,
@@ -268,7 +269,7 @@ def is_candidate_valid(
         model.activation_type_enum,
         expert_bias=model.swiglu_gptoss_style if model.expert_bias is None else model.expert_bias,
         activation_constants=(
-            activation_constant_names(TanhClampedRelu2Activation(model.relu2_tanh_scale))
+            activation_constant_names(Relu2Activation(tanh_clamp=model.relu2_tanh_scale))
             if model.relu2_tanh_scale is not None
             else activation_constant_names(SwigluActivation(clamp=model.swiglu_clamp))
             if model.swiglu_clamp is not None

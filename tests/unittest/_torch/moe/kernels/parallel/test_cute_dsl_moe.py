@@ -1890,7 +1890,7 @@ def test_rubin_act_fusion_kernel_rejects_finite_swiglu_limit_for_non_swiglu(
     reason="Requires Blackwell or Rubin NVFP4 CuTe DSL",
 )
 def test_nvfp4_fc1_tanh_clamped_relu2() -> None:
-    """Exercise both cache orders with exactly representable FC1 inputs and scales."""
+    """Check BF16 rounding before tanh and reuse the unclamped kernel after both clamps."""
     rows, width = 128, 512
     ids = torch.zeros((rows, 1), device="cuda", dtype=torch.int32)
     groups, limits, _, permutation, _, tiles = torch.ops.trtllm.moe_sort(
@@ -1902,9 +1902,8 @@ def test_nvfp4_fc1_tanh_clamped_relu2() -> None:
     b = b.view(1, 4, 1).repeat(1, width // 4, width // 2)
     a_sf = torch.full((rows, width // 16), 0x38, device="cuda", dtype=torch.uint8)
     b_sf = torch.full((1, width, width // 16), 0x38, device="cuda", dtype=torch.uint8)
-    alpha = torch.tensor([32.0 / width], device="cuda")
     global_sf = torch.full((1,), 0.5, device="cuda")
-    x = torch.tensor([32.0, -32.0, 16.0, 64.0], device="cuda").repeat(rows, width // 4)
+    acc = width * torch.tensor([1.0, -1.0, 0.5, 2.0], device="cuda").repeat(rows, width // 4)
     rubin = get_sm_version() == 107
     op = (
         torch.ops.trtllm.cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin
@@ -1913,6 +1912,8 @@ def test_nvfp4_fc1_tanh_clamped_relu2() -> None:
     )
     kwargs = dict(output_tensor=None, output_sf_tensor=None) if rubin else {}
     for scale in (None, 16.0, 8.0, None):
+        # BF16 rounds 26.3125 to 26.25. Skipping this step changes the FP4 codes for both clamps.
+        alpha = torch.tensor([(32.0 if scale is None else 26.3125) / width], device="cuda")
         out, sf = op(
             a.view(torch.float4_e2m1fn_x2),
             b.view(torch.float4_e2m1fn_x2),
@@ -1933,7 +1934,8 @@ def test_nvfp4_fc1_tanh_clamped_relu2() -> None:
             relu2_clamp=scale,
             **kwargs,
         )
-        capped = x if scale is None else scale * torch.tanh(x / scale)
+        x = acc * alpha
+        capped = x if scale is None else scale * torch.tanh(x.bfloat16().float() / scale)
         ref = capped.bfloat16().relu().square()
         expected, expected_sf = torch.ops.trtllm.fp4_quantize(ref, global_sf, 16, False)
         assert torch.equal(out[:rows].view(torch.uint8), expected.view(torch.uint8))
@@ -3853,6 +3855,7 @@ def _assert_rubin_moe_op_schema(
                 "situ_linear_beta",
                 "swiglu_limit_scalar",
                 "precomputed_tactic",
+                "relu2_clamp",
             ),
             {
                 "scaling_vector_size": 16,
@@ -3862,6 +3865,7 @@ def _assert_rubin_moe_op_schema(
                 "situ_linear_beta": SITU_BETA_DISABLED,
                 "swiglu_limit_scalar": SWIGLU_LIMIT_SCALAR_DISABLED,
                 "precomputed_tactic": None,
+                "relu2_clamp": None,
             },
             {"output_tensor", "output_sf_tensor"},
             ("Optional[Tensor]", "Optional[Tensor]"),

@@ -104,7 +104,8 @@ def _canonicalize_relu2_clamp(activation_type: ActivationType,
     if activation_type != ActivationType.Relu2:
         raise ValueError("relu2_clamp requires ActivationType.Relu2")
     if not _F32_MIN_NORMAL <= relu2_clamp <= _F32_MAX_RECIP_NORMAL:
-        raise ValueError("relu2_clamp and its reciprocal must be normal float32")
+        raise ValueError(
+            "relu2_clamp and its reciprocal must be normal float32")
     if swiglu_limit != float("inf"):
         raise ValueError("relu2_clamp cannot be combined with swiglu_limit")
     return float(relu2_clamp)
@@ -19004,14 +19005,30 @@ if IS_CUTLASS_DSL_AVAILABLE:
             relu2_clamp: Optional[float] = None,
         ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
             return _run_nvfp4_gather_grouped_gemm_act_fusion_rubin(
-                input, weight, input_scale, weight_scale, alpha,
-                tile_idx_to_group_idx, tile_idx_to_mn_limit,
-                permuted_idx_to_expanded_idx, num_non_exiting_tiles, global_sf,
-                num_experts, top_k, num_local_experts, local_expert_offset,
-                tile_size, output_tensor, output_sf_tensor,
-                scaling_vector_size, partition_id,
-                ActivationType(activation_type), situ_beta, situ_linear_beta,
-                swiglu_limit_scalar, precomputed_tactic,
+                input,
+                weight,
+                input_scale,
+                weight_scale,
+                alpha,
+                tile_idx_to_group_idx,
+                tile_idx_to_mn_limit,
+                permuted_idx_to_expanded_idx,
+                num_non_exiting_tiles,
+                global_sf,
+                num_experts,
+                top_k,
+                num_local_experts,
+                local_expert_offset,
+                tile_size,
+                output_tensor,
+                output_sf_tensor,
+                scaling_vector_size,
+                partition_id,
+                ActivationType(activation_type),
+                situ_beta,
+                situ_linear_beta,
+                swiglu_limit_scalar,
+                precomputed_tactic,
                 "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_rubin",
                 relu2_clamp=relu2_clamp)
 

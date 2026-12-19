@@ -38,10 +38,11 @@ from pydantic import ValidationError
 from tensorrt_llm._torch.model_config import ModelConfig, MoESelection
 from tensorrt_llm._torch.moe.fused_moe import moe_resolution
 from tensorrt_llm._torch.moe.fused_moe.activation import (
+    ACTIVATION_PAYLOAD,
     ActivationParamShape,
     MoEActivationSupport,
+    Relu2Activation,
     SwigluActivation,
-    TanhClampedRelu2Activation,
     activation_constant_names,
     materialize_activation_params,
 )
@@ -2508,30 +2509,38 @@ _CUTEDSL_GROUPED_GEMM_IDS = (
 
 def test_tanh_clamped_relu2_requires_explicit_backend_support() -> None:
     """A SwiGLU limit must not opt other ReLU2 implementations into a tanh cap."""
+    assert ACTIVATION_PAYLOAD[ActivationType.Relu2] is Relu2Activation
+    assert not activation_constant_names(Relu2Activation())
     for scale in (0.0, -1.0, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="finite and positive"):
-            TanhClampedRelu2Activation(scale)
-    activation = TanhClampedRelu2Activation(16.0)
-    constants = activation_constant_names(activation)
-    assert constants == {"clamp"}
-    for leaf in (
-        TrtllmCutedslGroupedGemmNvfp4Impl,
-        TrtllmTrtllmGenNvfp4Impl,
-        TrtllmCutlassNvfp4Impl,
+            Relu2Activation(tanh_clamp=scale)
+    activation = Relu2Activation(tanh_clamp=16.0)
+    assert activation_constant_names(activation) == {"clamp"}
+    deployment = _single_rank_deployment(MoEEnvironment(sm=100))
+    for leaf, config in (
+        (TrtllmCutedslGroupedGemmNvfp4Impl, _cutedsl_model_config()),
+        (TrtllmTrtllmGenNvfp4Impl, _trtllm_gen_model_config()),
+        (TrtllmCutlassNvfp4Impl, _cutlass_model_config()),
     ):
-        support = leaf.activation_support
-        detail = support.rejection_detail(
-            leaf.__name__, activation.kind, clamp_after_silu=False, constants=constants
+        report = resolve_moe_impl(
+            config,
+            deployment=deployment,
+            activation=activation,
+            impl_id=leaf.descriptor.identity,
+            dtype=torch.bfloat16,
         )
+        support = leaf.activation_support
         if leaf is TrtllmCutedslGroupedGemmNvfp4Impl:
-            assert detail is None
+            assert impl_class_for(report) is leaf
             params = materialize_activation_params(
                 activation, support, num_local_experts=2, device="cpu", owner=leaf.__name__
             )
             assert params.activation_type == ActivationType.Relu2
             assert params.clamp == 16.0
         else:
-            assert detail and "tanh-clamped ReLU2" in detail
+            assert report.winner is None
+            assert report.rejected[-1].reason is MoERejectReason.ACTIVATION_UNSUPPORTED
+            assert "tanh-clamped ReLU2" in report.rejected[-1].detail
             with pytest.raises(ValueError, match="tanh-clamped ReLU2"):
                 materialize_activation_params(
                     activation, support, num_local_experts=2, device="cpu", owner=leaf.__name__

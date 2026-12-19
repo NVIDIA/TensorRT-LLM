@@ -133,7 +133,10 @@ def test_swiglu_clamp_requires_positive_value(clamp: float) -> None:
 
 
 def test_mistral_5_flash_routed_experts() -> None:
-    """Check selection on corrected logits and weights on the original scores."""
+    """Check routing and candidate selection for Mistral 5 Flash."""
+    from tensorrt_llm._torch.moe.fused_moe.impl_contract import MoEEnvironment
+    from tensorrt_llm._torch.moe.fused_moe.impl_environment import override_moe_environment
+
     from .search import is_candidate_valid
     from .specs import ConfigSpec
 
@@ -155,13 +158,20 @@ def test_mistral_5_flash_routed_experts() -> None:
     expected = logits.sigmoid().gather(1, ids.long())
     torch.testing.assert_close(weights, 3.16 * expected / expected.sum(1, keepdim=True))
     config = ConfigSpec(backend="CUTEDSL", parallel_mode="DEP")
-    for candidate, spec in (
-        (replace(config, backend="TRTLLM"), model),
-        (config, replace(model, quant_algo="W4A8_MXFP4_MXFP8")),
-        (replace(config, comm_method="DEEPEPLOWLATENCY"), model),
-    ):
-        ok, reason = is_candidate_valid(candidate, spec, 4, torch.bfloat16)
-        assert not ok and reason
+    with override_moe_environment(MoEEnvironment(sm=100)):
+        assert is_candidate_valid(config, model, 4, torch.bfloat16) == (True, None)
+        for candidate, spec, expected_reason in (
+            (replace(config, backend="TRTLLM"), model, "does not implement tanh-clamped ReLU2"),
+            (config, replace(model, quant_algo="W4A8_MXFP4_MXFP8"), "no CUTEDSL implementation"),
+            (
+                replace(config, comm_method="DEEPEPLOWLATENCY"),
+                model,
+                "does not support hidden_size=1536",
+            ),
+        ):
+            ok, reason = is_candidate_valid(candidate, spec, 4, torch.bfloat16)
+            assert not ok and reason is not None
+            assert expected_reason in reason
 
 
 def test_relu2_without_swiglu_clamp() -> None:
