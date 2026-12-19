@@ -121,7 +121,11 @@ def get_current_location(skip_frames: int = 2) -> str:
 
 
 def logger_debug_enabled() -> bool:
-    """Return whether logger_debug will emit a message."""
+    """Check the explicit debug channel and effective DEBUG levels.
+
+    Module overrides resolve to llmapi, matching logger_debug. Python logging
+    filters and handler levels are not checked.
+    """
     return enable_llmapi_debug() or (logger.is_debug_enabled()
                                      and logger.python_logger.isEnabledFor(
                                          logging.DEBUG))

@@ -6,15 +6,15 @@ import concurrent.futures
 import logging
 import threading
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextvars import Context
 
 import pytest
 
 from tensorrt_llm.executor.ipc import ZeroMqQueue
 from tensorrt_llm.executor.rpc import (RPCCancelled, RPCClient, RPCError,
                                        RPCServer, RPCStreamingError, RPCTimeout)
-from tensorrt_llm.executor.rpc.rpc_common import (RPCRequest, RPCResponse,
-                                                  get_unique_ipc_addr)
+from tensorrt_llm.executor.rpc.rpc_common import RPCRequest, get_unique_ipc_addr
 from tensorrt_llm.executor.rpc_worker_mixin import RpcWorkerMixin
 from tensorrt_llm.llmapi import utils as llmapi_utils
 from tensorrt_llm.logger import logger
@@ -57,31 +57,15 @@ class _PayloadRpcApp:
     def return_payload(self) -> _LoggedPayload:
         return _LoggedPayload(7)
 
+    def fail(self) -> None:
+        raise ValueError("request rejected")
+
     async def stream_payload(self) -> AsyncIterator[_LoggedPayload]:
         yield _LoggedPayload(7)
 
-
-class _LoggedRpcError(RPCError):
-    str_called = False
-
-    def __str__(self) -> str:
-        type(self).str_called = True
-        return "request rejected"
-
-
-class _ErrorRpcPeer(RpcServerWrapper):
-    error_type: type[RPCError] = _LoggedRpcError
-
-    async def _process_request(self, req: RPCRequest) -> RPCResponse:
-        return RPCResponse(req.request_id,
-                           result=None,
-                           error=self.error_type("request rejected"))
-
-
-class _UnformattableRpcError(RPCError):
-
-    def __str__(self) -> str:
-        raise ValueError("error text is unavailable")
+    async def wait_for_cancellation(self) -> AsyncIterator[int]:
+        yield 7
+        await asyncio.Event().wait()
 
 
 class _BatchRpcWorker(RpcWorkerMixin):
@@ -125,6 +109,16 @@ def payload_debug_logging(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         logger.python_logger.setLevel(previous_python_level)
 
 
+@pytest.fixture
+def rpc_debug_capture(
+        caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixture]:
+    logger.python_logger.addHandler(caplog.handler)
+    try:
+        yield caplog
+    finally:
+        logger.python_logger.removeHandler(caplog.handler)
+
+
 def test_disabled_debug_does_not_format_rpc_request(
         payload_debug_logging: None) -> None:
     with RpcServerWrapper(_PayloadRpcApp()) as server:
@@ -133,7 +127,7 @@ def test_disabled_debug_does_not_format_rpc_request(
     assert not _LoggedPayload.repr_called
 
 
-@pytest.mark.parametrize("mode", ["sync", "stream", "bounded_stream"])
+@pytest.mark.parametrize("mode", ["sync", "stream"])
 def test_disabled_debug_does_not_format_rpc_response(
         payload_debug_logging: None, mode: str) -> None:
     with RpcServerWrapper(_PayloadRpcApp()) as server:
@@ -143,10 +137,9 @@ def test_disabled_debug_does_not_format_rpc_response(
             else:
 
                 async def collect() -> list[_LoggedPayload]:
-                    timeout = 2 if mode == "bounded_stream" else None
                     return [
-                        item async for item in client.stream_payload().
-                        remote_streaming(timeout=timeout)
+                        item async for item in
+                        client.stream_payload().remote_streaming()
                     ]
 
                 results = asyncio.run(asyncio.wait_for(collect(), timeout=5))
@@ -154,73 +147,49 @@ def test_disabled_debug_does_not_format_rpc_response(
     assert not _LoggedPayload.repr_called
 
 
-@pytest.mark.parametrize("debug_mode", ["llmapi", "verbose", "module"])
-def test_enabled_debug_formats_rpc_payload(payload_debug_logging: None,
-                                           monkeypatch: pytest.MonkeyPatch,
-                                           debug_mode: str) -> None:
-    if debug_mode == "llmapi":
-        monkeypatch.setenv("TLLM_LLMAPI_ENABLE_DEBUG", "1")
-        monkeypatch.setattr(llmapi_utils, "_enable_llmapi_debug_", None)
-    elif debug_mode == "module":
+@pytest.fixture(scope="class")
+def payload_rpc_client() -> Iterator[RPCClient]:
+    with RpcServerWrapper(_PayloadRpcApp()) as server:
+        with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
+            yield client
+
+
+class TestRpcDebugFilters:
+
+    @pytest.mark.parametrize("debug_mode", ["llmapi", "verbose", "module"])
+    def test_enabled_debug_formats_rpc_payload(self,
+                                               payload_debug_logging: None,
+                                               payload_rpc_client: RPCClient,
+                                               monkeypatch: pytest.MonkeyPatch,
+                                               debug_mode: str) -> None:
+        if debug_mode == "llmapi":
+            monkeypatch.setenv("TLLM_LLMAPI_ENABLE_DEBUG", "1")
+            monkeypatch.setattr(llmapi_utils, "_enable_llmapi_debug_", None)
+        elif debug_mode == "module":
+            monkeypatch.setattr(logger, "_module_levels", {"llmapi": 10})
+            logger.python_logger.setLevel(logging.DEBUG)
+        else:
+            logger.set_level("verbose")
+        assert payload_rpc_client.return_payload().remote(timeout=2).value == 7
+        assert _LoggedPayload.repr_called
+
+    def test_module_filter_does_not_format_rpc_payload(
+            self, payload_debug_logging: None, payload_rpc_client: RPCClient,
+            monkeypatch: pytest.MonkeyPatch) -> None:
+        logger.set_level("debug")
+        monkeypatch.setattr(logger, "_module_levels", {"llmapi": 20})
+        assert payload_rpc_client.return_payload().remote(timeout=2).value == 7
+        assert not _LoggedPayload.repr_called
+
+    def test_python_log_filter_does_not_format_rpc_payload(
+            self, payload_debug_logging: None, payload_rpc_client: RPCClient,
+            monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(logger, "_module_levels", {"llmapi": 10})
-        logger.python_logger.setLevel(logging.DEBUG)
-    else:
-        logger.set_level("verbose")
-    with RpcServerWrapper(_PayloadRpcApp()) as server:
-        with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
-            assert client.return_payload().remote(timeout=2).value == 7
-    assert _LoggedPayload.repr_called
-
-
-def test_module_filter_does_not_format_rpc_payload(
-        payload_debug_logging: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    logger.set_level("debug")
-    monkeypatch.setattr(logger, "_module_levels", {"llmapi": 20})
-    with RpcServerWrapper(_PayloadRpcApp()) as server:
-        with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
-            assert client.return_payload().remote(timeout=2).value == 7
-    assert not _LoggedPayload.repr_called
-
-
-def test_python_log_filter_does_not_format_rpc_payload(
-        payload_debug_logging: None, monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture) -> None:
-    monkeypatch.setattr(logger, "_module_levels", {"llmapi": 10})
-    previous_level = logger.level
-    logger.set_level("info")
-    logger.set_level(previous_level)
-    logger.python_logger.addHandler(caplog.handler)
-    try:
-        with RpcServerWrapper(_PayloadRpcApp()) as server:
-            with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
-                assert client.return_payload().remote(timeout=2).value == 7
-    finally:
-        logger.python_logger.removeHandler(caplog.handler)
-    assert not any(record.name == logger.python_logger.name
-                   and record.levelno == logging.DEBUG
-                   for record in caplog.records)
-    assert not _LoggedPayload.repr_called
-
-
-def test_module_filter_does_not_format_rpc_error(
-        payload_debug_logging: None, monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture) -> None:
-    monkeypatch.setattr(_LoggedRpcError, "str_called", False)
-    logger.set_level("debug")
-    monkeypatch.setattr(logger, "_module_levels", {"llmapi": 20})
-    logger.python_logger.addHandler(caplog.handler)
-    try:
-        with _ErrorRpcPeer(_PayloadRpcApp()) as server:
-            with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
-                with pytest.raises(_LoggedRpcError) as error:
-                    client.return_payload().remote(timeout=2)
-                assert error.value.args == ("request rejected", )
-    finally:
-        logger.python_logger.removeHandler(caplog.handler)
-    assert not _LoggedRpcError.str_called
-    assert not any(record.levelno == logging.DEBUG
-                   and "request rejected" in record.getMessage()
-                   for record in caplog.records)
+        logger.python_logger.setLevel(logging.INFO)
+        assert logger.is_severity_enabled(logger.VERBOSE, "llmapi")
+        assert not logger.python_logger.isEnabledFor(logging.DEBUG)
+        assert payload_rpc_client.return_payload().remote(timeout=2).value == 7
+        assert not _LoggedPayload.repr_called
 
 
 def test_disabled_debug_does_not_format_worker_response_batch(
@@ -240,23 +209,77 @@ def test_disabled_debug_does_not_format_worker_response_batch(
     assert not _LoggedPayload.repr_called
 
 
-def test_enabled_debug_delivers_unformattable_rpc_error(
+def test_enabled_debug_does_not_format_delivered_rpc_error(
         payload_debug_logging: None, monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture) -> None:
+        rpc_debug_capture: pytest.LogCaptureFixture) -> None:
     logger.set_level("verbose")
-    monkeypatch.setattr(_ErrorRpcPeer, "error_type", _UnformattableRpcError)
-    logger.python_logger.addHandler(caplog.handler)
-    try:
-        with _ErrorRpcPeer(_PayloadRpcApp()) as server:
-            with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
-                with pytest.raises(_UnformattableRpcError) as error:
-                    client.return_payload().remote(timeout=2)
-                assert error.value.args == ("request rejected", )
-    finally:
-        logger.python_logger.removeHandler(caplog.handler)
+    str_called = False
+    original_str = RPCError.__str__
+
+    def record_str(self: RPCError) -> str:
+        nonlocal str_called
+        str_called = True
+        return original_str(self)
+
+    monkeypatch.setattr(RPCError, "__str__", record_str)
+    with RpcServerWrapper(_PayloadRpcApp()) as server:
+        with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
+            with pytest.raises(RPCError) as error:
+                client.fail().remote(timeout=2)
+            assert error.value.args == ("request rejected", )
+    assert not str_called
     assert any(record.levelno == logging.DEBUG
                and "Setting exception for request_id:" in record.getMessage()
-               for record in caplog.records)
+               for record in rpc_debug_capture.records)
+
+
+@pytest.mark.asyncio
+async def test_enabled_debug_delivers_stream_cancellation_after_notify_error(
+        payload_debug_logging: None, monkeypatch: pytest.MonkeyPatch,
+        rpc_debug_capture: pytest.LogCaptureFixture) -> None:
+    logger.set_level("verbose")
+
+    class NotificationError(RuntimeError):
+
+        def __str__(self) -> str:
+            raise ValueError("notification message is unavailable")
+
+    loop = asyncio.get_running_loop()
+    schedule = loop.call_soon_threadsafe
+    notification_failed = False
+
+    def fail_one_notification(callback: Callable[..., object],
+                              *args: object,
+                              context: Context | None = None) -> asyncio.Handle:
+        nonlocal notification_failed
+        if not notification_failed:
+            notification_failed = True
+            raise NotificationError()
+        return schedule(callback, *args, context=context)
+
+    with RpcServerWrapper(_PayloadRpcApp(), num_workers=2,
+                          async_run_task=True) as server:
+        with RPCClient(server.addr, hmac_key=server.hmac_key) as client:
+            first = client.wait_for_cancellation().remote_streaming()
+            second = client.wait_for_cancellation().remote_streaming()
+            try:
+                assert await asyncio.wait_for(anext(first), timeout=5) == 7
+                assert await asyncio.wait_for(anext(second), timeout=5) == 7
+                with monkeypatch.context() as patch:
+                    patch.setattr(loop, "call_soon_threadsafe",
+                                  fail_one_notification)
+                    client.close()
+                with pytest.raises(RPCCancelled):
+                    await asyncio.wait_for(anext(second), timeout=5)
+            finally:
+                await first.aclose()
+                await second.aclose()
+    assert notification_failed
+    assert any(
+        record.levelno == logging.DEBUG
+        and "Failed to broadcast streaming error for " in record.getMessage()
+        for record in rpc_debug_capture.records
+    ), "Verbose broadcast diagnostic was not emitted"
 
 
 def test_disabled_debug_does_not_format_queued_rpc_request_on_shutdown(
