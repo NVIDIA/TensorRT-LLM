@@ -568,6 +568,8 @@ send of a notice to remote followers fails, its loop fails as for unconfirmed
 last notices (above): the kill then ends the world even when a client has
 received the error. A same-node wake that fails after that notice went out
 does the same: a failed loop closes the remote channels without confirming it.
+Such a loop's teardown logs a close that fails, rather than raise it in place
+of the loop's error.
 
 A parked follower does not delay that containment: the launcher's kill ends it
 as it ends a follower in the original wait. In a two-node test under Slurm

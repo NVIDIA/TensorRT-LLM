@@ -5908,7 +5908,7 @@ def test_the_executor_contains_the_job_only_for_undelivered_notices(monkeypatch,
         assert gates == [gate, gate]
 
 
-@pytest.mark.parametrize("path", ["fanout", "channel", "node", "queue"])
+@pytest.mark.parametrize("path", ["fanout", "channel", "node", "queue", "queue-close"])
 def test_a_notice_the_leader_cannot_send_fails_its_loop_as_undelivered(monkeypatch, path) -> None:
     """A remote follower parks until the leader's notice reaches it: its receive has no bound, and
     its hang detector is paused. When the leader's send of that notice fails (the wake group's
@@ -5917,26 +5917,38 @@ def test_a_notice_the_leader_cannot_send_fails_its_loop_as_undelivered(monkeypat
     the executor's rank-crash kill armed once a client has the error. Fail-before: the send's own
     error ended the loop, and the kill stood down once a client had it. A same-node wake that
     fails after the channel took the notice ("node") counts as a failed send. Fail-before
-    ("node"): the wake's own error ended the loop."""
+    ("node"): the wake's own error ended the loop. Teardown logs a close that fails after the put
+    ("queue-close") and still closes the other queue. Fail-before ("queue-close"): the close's
+    error replaced the loop's."""
     import zmq
 
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm._torch.pyexecutor import remote_wake
+    from tensorrt_llm.logger import logger
 
     error = {
         "fanout": OSError(errno.EIO, "the wake group's send failed"),
         "channel": OSError(errno.ECONNRESET, "the peer reset the connection"),
         "node": OSError(errno.EFAULT, "the same-node wake failed"),
         "queue": zmq.ZMQError(errno.ENOTSOCK),
+        "queue-close": zmq.ZMQError(errno.ENOTSOCK),
     }[path]
     # Rank 0's node wake group, whose wake fails ("node").
     group = SimpleNamespace(publish=Mock(side_effect=error), close=Mock())
-    if path == "queue":
+    # "queue-close": the first queue's close fails after its put; the second queue closes.
+    closing = zmq.ZMQError(errno.ENOTSOCK)
+    failed_close, other_close, warning = Mock(side_effect=closing), Mock(), Mock()
+    monkeypatch.setattr(logger, "warning", warning)
+    if path in ("queue", "queue-close"):
         _, _, queues, comm, executor = _held_notice_group(monkeypatch, met=False)
+        if path == "queue-close":  # a second follower's queue
+            comm.gather.return_value.append(("tcp://192.0.2.3:1234", b"key"))
         worker = IdleNotificationRuntime(comm, None).worker(executor)
 
         def fail_the_send() -> None:
             queues[0].put = Mock(side_effect=error)
+            if path == "queue-close":
+                queues[0].close, queues[1].close = failed_close, other_close
 
     else:
         fabric = _FakeNiql()
@@ -5990,6 +6002,13 @@ def test_a_notice_the_leader_cannot_send_fails_its_loop_as_undelivered(monkeypat
     assert raised.value.__cause__ is error
     if path == "node":  # teardown still closes the group
         group.close.assert_called_once_with()
+    if path == "queue-close":
+        failed_close.assert_called_once_with()
+        other_close.assert_called_once_with()
+        assert [call.args[0] for call in warning.call_args_list] == [
+            f"MPI idle notification: a teardown close failed ({closing}); "
+            "keeping the undelivered notice's error"
+        ]
     # The loop failed: its ranks do not meet, and no teardown frees the communicator.
     comm.Ibarrier.assert_not_called()
     comm.Free.assert_not_called()

@@ -2323,6 +2323,8 @@ class IdleNotificationRuntime:
             # cannot end this wait.
             return receiver.get()
 
+        # An IdleNotificationUndelivered that ends the loop, which no cleanup error replaces.
+        undelivered: IdleNotificationUndelivered | None = None
         try:
             # Remote followers' transports (:meth:`_connect_followers`): RDMA on
             # each follower's fabric card, else TCP, unless the measure finds
@@ -2580,6 +2582,9 @@ class IdleNotificationRuntime:
             )
             executor.request_broadcaster.idle_notification = notification
             yield
+        except IdleNotificationUndelivered as error:
+            undelivered = error
+            raise
         finally:
             executor.request_broadcaster.idle_notification = None
             # The group points at the channels and the same-node word, which
@@ -2697,7 +2702,16 @@ class IdleNotificationRuntime:
                     f"followers {unconfirmed}, and not every rank reached teardown"
                 ) from cleanup_error
             if cleanup_error is not None:
-                raise cleanup_error
+                if undelivered is None:
+                    raise cleanup_error
+                # Raising it would replace that error, and the kill would stand down once a
+                # client had it. A remote follower may still wait for the notice.
+                from tensorrt_llm.logger import logger
+
+                logger.warning(
+                    f"MPI idle notification: a teardown close failed ({cleanup_error}); "
+                    "keeping the undelivered notice's error"
+                )
 
 
 def prepare_idle_notification(executor: PyExecutor) -> IdleNotificationRuntime | None:
