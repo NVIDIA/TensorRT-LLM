@@ -244,8 +244,6 @@ class _StoreLeaseTouch:
 
 
 def _in_other_locality_domain(victim, locality_domain_id) -> bool:
-    # Pages are allocated per locality domain, so a victim in another
-    # domain frees nothing for this request.
     victim_domain = getattr(victim, "py_locality_domain_id", None)
     return (
         isinstance(locality_domain_id, int)
@@ -3731,10 +3729,13 @@ class KVCacheV2Scheduler(RequestScheduler):
             victim
             for victim in reversed(requests_list[stop + 1 :])
             if victim.py_request_id not in protected_ids
-            and not _in_other_locality_domain(victim, locality_domain_id)
             and self._is_recompute_pause_candidate(victim, inflight_request_ids)
             and (not ctx_only or self._is_ctx_only_victim(victim))
         ]
+        # Allocation spills into another locality domain once the requester's
+        # own holds only live pages, so a victim anywhere frees usable pages;
+        # one in the requester's domain keeps them local.
+        candidates.sort(key=lambda victim: _in_other_locality_domain(victim, locality_domain_id))
         # An active request holds its pages on GPU, so preempting it always
         # frees GPU memory. Take a suspended request only when no active one is
         # left, only under Helix, where every candidate is behind the requester,
@@ -3750,8 +3751,17 @@ class KVCacheV2Scheduler(RequestScheduler):
         if active or not (self.has_cp_helix and self._short_pool_may_free_gpu()):
             candidates = active
         if self._ctx_preempt_least_progress and candidates:
-            # The least prefill progress; min() keeps the first of equal values, the newest.
-            candidates = [min(candidates, key=self._prefill_progress)]
+            # The least prefill progress, in the requester's domain first; min() keeps the first of
+            # equal values, the newest.
+            candidates = [
+                min(
+                    candidates,
+                    key=lambda victim: (
+                        _in_other_locality_domain(victim, locality_domain_id),
+                        self._prefill_progress(victim),
+                    ),
+                )
+            ]
         for victim in candidates:
             if not self._preempt_or_defer(victim, recompute_paused):
                 # A connector save parks the victim; it may still be on this pass's

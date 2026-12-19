@@ -90,6 +90,23 @@ def test_least_progress_victim_only_when_opted_in(monkeypatch, raw, expected):
     assert ids(out.context_requests) == []
 
 
+@pytest.mark.parametrize(("same_domain_victim", "expected"), [(True, 3), (False, 2)])
+def test_least_progress_victim_prefers_the_requester_locality_domain(
+    monkeypatch, same_domain_victim, expected
+):
+    """The least progressed started request in the requester's domain, else in another one."""
+    monkeypatch.setenv("TLLM_V2_CTX_PREEMPT_LEAST_PROGRESS", "1")
+    mgr = _preemptable()
+    sched = make_scheduler(mgr, max_num_tokens=1000)
+    reqs = [make_ctx_request(0, 100), _started(1, 4000), _started(2, 512), _started(3, 2048)]
+    for req, domain in zip(reqs, (0, 1, 1, 0 if same_domain_victim else 1)):
+        req.py_locality_domain_id = domain
+
+    sched.schedule_request(reqs, set())
+
+    assert _victims(mgr) == [expected]
+
+
 @pytest.mark.parametrize(
     "protect", [None, "kv_being_sent", "open_transfer", "scheduled_last_pass", "inflight"]
 )

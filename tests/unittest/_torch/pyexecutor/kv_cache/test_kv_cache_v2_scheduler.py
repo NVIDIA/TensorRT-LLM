@@ -3320,13 +3320,13 @@ class TestContextPreemption:
         assert ids(out.recompute_paused_requests) == [99]
         assert ids(out.context_requests) == []
 
-    def test_preemption_victim_must_share_the_locality_domain(self):
-        """Pages are per domain: a victim elsewhere frees nothing for the request."""
+    def test_preemption_prefers_a_victim_in_the_same_locality_domain(self):
+        """Its pages are local to the request that takes them."""
         mgr = make_kv_cache_manager(has_cache_tier_below_gpu=False)
         sched = make_scheduler(mgr, max_num_tokens=1000)
         same = make_gen_request(1)
         same.py_locality_domain_id = 0
-        # Newest, so it would be taken first without the domain filter.
+        # Newest, so it would be taken first without the domain preference.
         other = make_gen_request(2)
         other.py_locality_domain_id = 1
         recompute_paused = []
@@ -3337,6 +3337,21 @@ class TestContextPreemption:
 
         assert recompute_paused == [same]
         mgr.preempt_request.assert_called_once_with(same)
+
+    def test_preemption_takes_a_victim_in_another_locality_domain(self):
+        """Allocation spills into another domain once its own holds only live pages."""
+        mgr = make_kv_cache_manager(has_cache_tier_below_gpu=False)
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        other = make_gen_request(2)
+        other.py_locality_domain_id = 1
+        recompute_paused = []
+
+        assert sched._try_preempt_for_pages(
+            [other], set(), set(), recompute_paused, set(), 0, locality_domain_id=0
+        )
+
+        assert recompute_paused == [other]
+        mgr.preempt_request.assert_called_once_with(other)
 
     def test_a_failed_preemption_still_lets_the_pass_continue(self):
         """With nothing to give up there is no capacity to reserve."""

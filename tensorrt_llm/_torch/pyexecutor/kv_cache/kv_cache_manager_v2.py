@@ -7706,6 +7706,12 @@ class KVCacheManagerV2(BaseResourceManager):
         )
         return locality_domain_id
 
+    def _count_as_placed(self, req: LlmRequest) -> None:
+        """Count *req* among its domain's placed requests again after its cache closed early;
+        the next ``_create_kv_cache`` takes it back out."""
+        if self.num_locality_domains > 1 and not req.is_dummy:
+            self._locality_domain_pending[self._request_locality_domain_id(req)] += 1
+
     def get_num_available_tokens(
         self, *, token_num_upper_bound: int, batch_size: int = 1, max_num_draft_tokens: int = 0
     ) -> int:
@@ -8564,6 +8570,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     window_limit := self._mixed_precision_reuse_limit(req, kv_cache, back_off)
                 ) is not None:
                     self._remove_kv_cache(req.py_request_id)
+                    self._count_as_placed(req)
                     tokens = self._context_reuse_tokens(req, window_limit)
                     num_lookup_tokens = len(tokens)
                     kv_cache = create(tokens)
@@ -9859,6 +9866,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _release_preempted(self, req: LlmRequest) -> None:
         self.free_resources(req)
+        self._count_as_placed(req)
         # Ask the connector again on re-admission rather than reusing the
         # memoised offer, since the store now has more of this prefix than it
         # did when the request was first admitted.
