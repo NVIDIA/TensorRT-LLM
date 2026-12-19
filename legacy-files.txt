@@ -569,7 +569,6 @@ tests/unittest/_torch/modeling/test_modeling_qwen2_5vl.py
 tests/unittest/_torch/modeling/test_modeling_qwen_moe.py
 tests/unittest/_torch/modeling/test_modeling_siglip.py
 tests/unittest/_torch/modeling/test_modeling_vila.py
-tests/unittest/_torch/moe/test_fused_moe.py
 tests/unittest/_torch/modules/test_group_rmn_norm.py
 tests/unittest/_torch/moe/features/test_moe_load_balancer.py
 tests/unittest/_torch/moe/test_moe_routing.py

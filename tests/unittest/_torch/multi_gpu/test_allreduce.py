@@ -1332,9 +1332,8 @@ def test_mhc_allreduce_boundary_matches_allreduce_then_boundary(
 def run_mhc_moe_boundary_behind_lowm_fc2_single_rank(tp_size: int):
     """Captured layers of [attention boundary -> FC1-only MoE -> CuTe FC2 -> MoE boundary] on one
     MNNVL workspace, the MoE boundaries prefetching an o_b weight into L2, give the eager bits."""
-    from _torch.moe.test_moe_lowm_fc2 import (_DSV41_EP_RANK,
-                                              _DSV41_ROUTED_SCALE,
-                                              _bitwise_tactics, _dsv41_inputs)
+    from _torch.moe.kernels.serial.decode.test_moe_lowm_fc2 import (
+        _DSV41_EP_RANK, _DSV41_ROUTED_SCALE, _bitwise_tactics, _dsv41_inputs)
 
     from tensorrt_llm._torch.custom_ops.trtllm_gen_custom_ops import \
         FP4BlockScaleMoERunner

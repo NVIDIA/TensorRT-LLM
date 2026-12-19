@@ -23,13 +23,15 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import product
 from types import SimpleNamespace
-from typing import Callable, NamedTuple, Optional, cast
+from typing import Callable, Literal, NamedTuple, Optional, cast
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from transformers.configuration_utils import PretrainedConfig
 
 from tensorrt_llm._torch.autotuner import AutoTuner
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.moe.fused_moe import RenormalizeMoeRoutingMethod
 from tensorrt_llm._torch.moe.fused_moe.activation import (
     ACTIVATION_PAYLOAD,
@@ -40,7 +42,9 @@ from tensorrt_llm._torch.moe.fused_moe.activation import (
     SwigluBiasActivation,
     activation_constant_names,
 )
+from tensorrt_llm._torch.moe.fused_moe.create_moe import create_moe
 from tensorrt_llm._torch.moe.fused_moe.cutedsl import TrtllmCutedslFusedFc12Mxfp8Impl
+from tensorrt_llm._torch.moe.fused_moe.cutlass import TrtllmCutlassMxfp8Impl
 from tensorrt_llm._torch.moe.fused_moe.impl_base import MoEImplBase
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
     MoEDeployment,
@@ -51,14 +55,19 @@ from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
 )
 from tensorrt_llm._torch.moe.fused_moe.impl_environment import MoEDep, collect_moe_environment
 from tensorrt_llm._torch.moe.fused_moe.impl_identity import MOE_IMPL_REGISTRY, MoEImplId
+from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
 from tensorrt_llm._torch.moe.fused_moe.mega_moe import MegaMoECuteDsl
 from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import (
     is_megamoe_cute_dsl_runtime_available,
 )
 from tensorrt_llm._torch.moe.fused_moe.moe_resolution import IMPL_PRIORITY, backend_family_of
+from tensorrt_llm._torch.moe.fused_moe.quantization import (
+    MXFP8CuteDslFusedMoEMethod,
+    MXFP8CutlassFusedMoEMethod,
+)
 from tensorrt_llm._torch.utils import ActivationType, is_gated_activation
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.models.modeling_utils import QuantAlgo
+from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 G_LOGGER = logging.getLogger(__name__)
 
@@ -1786,3 +1795,169 @@ def count_separate_staging(patch: pytest.MonkeyPatch, staged: list) -> None:
                 name,
                 lambda *a, _op=staging_op, _name=name, **k: staged.append(_name) or _op(*a, **k),
             )
+
+
+class MXFP8RefitTestUtils:
+    """Build MXFP8 experts and compare their weights and scales byte for byte."""
+
+    NUM_EXPERTS = 4
+    TOP_K = 2
+    # create_weights asserts hidden_size and intermediate_size_per_partition are
+    # multiples of BLOCK_SIZE * BLOCK_SCALES_VEC_SIZE (= 128) for the int32 SF packing;
+    # the CuTe DSL fused FC12 method additionally needs hidden_size % 512 == 0.
+    HIDDEN_SIZE = 512
+    INTERMEDIATE_SIZE = 128
+    BLOCK_SIZE = 32
+
+    Backend = Literal["CUTLASS", "CUTEDSL"]
+    BACKENDS: list[Backend] = ["CUTLASS", "CUTEDSL"]
+    Weights = dict[str, torch.Tensor]
+    Snapshot = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+
+    @staticmethod
+    def requires_mxfp8_moe() -> pytest.MarkDecorator:
+        """Check the device only when a test requests this mark."""
+        from utils.util import getSMVersion
+
+        return pytest.mark.skipif(
+            not torch.cuda.is_available()
+            or getSMVersion() < 100
+            or not hasattr(torch.ops.trtllm, "block_scale_interleave"),
+            reason="MXFP8 MoE scale staging requires Blackwell + block_scale_interleave",
+        )
+
+    @classmethod
+    def _skip_if_backend_unavailable(cls, backend: Backend) -> None:
+        if backend == "CUTLASS":
+            reason = get_quick_skip_reason(
+                TrtllmCutlassMxfp8Impl.descriptor.impl_id,
+                QuantAlgo.MXFP8,
+                torch.bfloat16,
+                MoeModelConfig(
+                    num_experts=cls.NUM_EXPERTS,
+                    top_k=cls.TOP_K,
+                    hidden_size=cls.HIDDEN_SIZE,
+                    intermediate_size=cls.INTERMEDIATE_SIZE,
+                ),
+            )
+            if reason is not None:
+                pytest.skip(reason)
+        if backend == "CUTEDSL" and (reason := mxfp8_fused_fc12_skip_reason()) is not None:
+            pytest.skip(reason)
+
+    @classmethod
+    def make_module(
+        cls,
+        backend: Backend = "CUTLASS",
+        weight_loading_mode: MoEWeightLoadingMode = MoEWeightLoadingMode.VANILLA,
+    ) -> torch.nn.Module:
+        """Build an MXFP8 MoE for the given backend and checkpoint loading mode."""
+        cls._skip_if_backend_unavailable(backend)
+        pretrained_config = PretrainedConfig()
+        pretrained_config.num_experts = cls.NUM_EXPERTS
+        pretrained_config.hidden_size = cls.HIDDEN_SIZE
+        pretrained_config.moe_intermediate_size = cls.INTERMEDIATE_SIZE
+        pretrained_config.intermediate_size = cls.INTERMEDIATE_SIZE
+        pretrained_config.torch_dtype = torch.bfloat16
+        model_config = ModelConfig(
+            pretrained_config=pretrained_config,
+            moe_backend=backend,
+            quant_config=QuantConfig(quant_algo=QuantAlgo.MXFP8, group_size=cls.BLOCK_SIZE),
+        )
+        if backend == "CUTEDSL" and model_config.moe_disable_finalize_fusion:
+            pytest.skip("CuTe DSL MXFP8 requires fused finalize")
+        module = create_moe(
+            routing_method=RenormalizeMoeRoutingMethod(top_k=cls.TOP_K),
+            reduce_results=True,
+            model_config=model_config,
+            weight_loading_mode=weight_loading_mode,
+            allow_backend_degradation=False,
+        )
+        expected = (
+            MXFP8CuteDslFusedMoEMethod if backend == "CUTEDSL" else MXFP8CutlassFusedMoEMethod
+        )
+        actual = type(cls.backend_of(module).quant_method)
+        assert actual is expected, f"Expected {expected.__name__}, got {actual.__name__}"
+        module.cuda()
+        return module
+
+    @staticmethod
+    def backend_of(module: torch.nn.Module) -> torch.nn.Module:
+        """Return the implementation owned by a module or the module itself."""
+        return getattr(module, "backend", module)
+
+    @staticmethod
+    def bits(t: torch.Tensor) -> torch.Tensor:
+        """Bit pattern of a tensor, as uint8.
+
+        The comparisons here are exact-reload checks, so they must be bitwise.
+        ``torch.equal`` is the wrong tool for the e4m3 weights: 0x7F/0xFF are NaN
+        in float8_e4m3fn and NaN != NaN, so identical buffers would compare unequal
+        purely because of the payload bytes.
+        """
+        return t.view(torch.uint8) if t.dtype.itemsize == 1 else t.contiguous().view(torch.uint8)
+
+    @classmethod
+    def _snapshot(cls, module: torch.nn.Module) -> Snapshot:
+        b = cls.backend_of(module)
+        return (
+            cls.bits(b.w3_w1_weight.data).clone(),
+            cls.bits(b.w2_weight.data).clone(),
+            cls.bits(b.w3_w1_weight_scale.data).clone(),
+            cls.bits(b.w2_weight_scale.data).clone(),
+        )
+
+    @classmethod
+    def fresh_load(cls, module: torch.nn.Module, weights: Weights) -> Snapshot:
+        """Load all weights into a fresh module and capture the weight and scale bytes."""
+        module.load_weights([dict(weights)])
+        module.post_load_weights()
+        torch.cuda.synchronize()
+        return cls._snapshot(module)
+
+    @classmethod
+    def assert_matches(cls, module: torch.nn.Module, expected: Snapshot, label: str) -> None:
+        """Compare the refitted module to a fresh load, identifying the step by label."""
+        got = cls._snapshot(module)
+        names = ("w3_w1_weight", "w2_weight", "w3_w1_weight_scale", "w2_weight_scale")
+        for name, g, e in zip(names, got, expected):
+            assert torch.equal(g, e), (
+                f"{label}: {name} after bucketed refit differs from single-shot load "
+                f"(swizzle applied a wrong number of times)"
+            )
+
+    @classmethod
+    def expert_weights(cls, generator: torch.Generator) -> Weights:
+        """Generate VANILLA-layout MXFP8 weights and UE8M0 scales with the given CUDA generator.
+
+        w1/w3 are [I, H] (column-parallel), w2 is [H, I] (row-parallel); each scale
+        covers one 1x32 block along K, so it drops the last dim by BLOCK_SIZE.
+        """
+        weights: dict[str, torch.Tensor] = {}
+        for e in range(cls.NUM_EXPERTS):
+            for leaf, shape in (
+                ("w1", (cls.INTERMEDIATE_SIZE, cls.HIDDEN_SIZE)),
+                ("w3", (cls.INTERMEDIATE_SIZE, cls.HIDDEN_SIZE)),
+                ("w2", (cls.HIDDEN_SIZE, cls.INTERMEDIATE_SIZE)),
+            ):
+                w = torch.randint(
+                    0, 240, shape, generator=generator, device="cuda", dtype=torch.uint8
+                ).view(torch.float8_e4m3fn)
+                # UE8M0 exponents; keep them in a sane range so the values are
+                # representative rather than denormal/inf.
+                sf = torch.randint(
+                    110,
+                    140,
+                    (shape[0], shape[1] // cls.BLOCK_SIZE),
+                    generator=generator,
+                    device="cuda",
+                    dtype=torch.uint8,
+                )
+                weights[f"{e}.{leaf}.weight"] = w
+                weights[f"{e}.{leaf}.weight_scale_inv"] = sf
+        return weights
+
+    @staticmethod
+    def split(weights: Weights, leaves: set[str]) -> Weights:
+        """Select the projections in ``leaves`` from per-expert checkpoint weights."""
+        return {k: v for k, v in weights.items() if k.split(".")[1] in leaves}

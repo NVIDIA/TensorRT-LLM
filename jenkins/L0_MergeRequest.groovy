@@ -2006,7 +2006,7 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tests/unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_transport_peer.py",
         "tests/unittest/_torch/moe/features/test_megamoe_online_eplb.py",
         "tests/unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py",
-        "tests/unittest/_torch/moe/megamoe_live_rows_test_utils.py",
+        "tests/unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_megamoe_live_rows_helpers.py",
         "tests/unittest/kv_cache_manager_v2_tests/",
         "tests/unittest/_torch/multi_gpu_modeling/",
         "tests/unittest/_torch/visual_gen/conftest.py",
