@@ -15,7 +15,9 @@ sm_103 GPU. The ModelCore takes each of these paths unconditionally, on the stre
   contiguous K rows, at every row count the store serves;
 * `minimax_m31_tp8_router_tc_rows` against the shared `trtllm::minimax_m3_router_tc`;
 * `minimax_m31_tp8_sparse_decode_lc8` against the shared `trtllm::minimax_m3_tp8_sparse_decode_lc8`;
-* `minimax_m31_tp8_select_token_major` against the sm_103 tp4 ModelCore's select.
+* `minimax_m31_tp8_select_token_major` against the sm_103 tp4 ModelCore's select;
+* the MXFP8 copy of `minimax_m31_tp8_mc_allreduce_norm_ordered` and the MoE kernel's MXFP8 block quantization on
+  adjacent blocks whose scale codes are 0 and 1: the code-0 block quantizes to zeros, never NaN.
 """
 
 import importlib
@@ -273,3 +275,74 @@ def test_select_token_major_matches_the_tp4_select(ops, release):
     got = torch.full((rows, 1, 16), -1, dtype=torch.int32, device="cuda")
     ops.tp8.minimax_m31_tp8_select_token_major(scores, row_n, got, rows, 1, release)
     assert torch.equal(got, want)
+
+
+def _mx_scale_probe(kernel_module: str, amax: torch.Tensor) -> torch.Tensor:
+    """The ModelCore's in-kernel MXFP8 block quantization (`_mx_osc`, `_mx_words`) run on device for each block
+    absolute max: [UE8M0 code, the E4M3 word of (amax, 0, -amax, 0)] per block."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+
+    k = importlib.import_module(kernel_module)
+
+    @cute.kernel
+    def probe(a: cute.Tensor, out: cute.Tensor):
+        i = cute.arch.thread_idx()[0]
+        v = a[i]
+        code, osc = k._mx_osc(v)
+        words = k._mx_words([v, cutlass.Float32(0.0), -v, cutlass.Float32(0.0)], osc)
+        out[i, 0] = code
+        out[i, 1] = words[0]
+
+    @cute.jit
+    def run(a: cute.Tensor, out: cute.Tensor, n: cutlass.Constexpr):
+        probe(a, out).launch(grid=(1, 1, 1), block=(n, 1, 1))
+
+    out = torch.zeros(amax.numel(), 2, dtype=torch.int32, device="cuda")
+    run(from_dlpack(amax), from_dlpack(out), amax.numel())
+    torch.cuda.synchronize()
+    return out
+
+
+def _e4m3_word(values: torch.Tensor) -> int:
+    return int.from_bytes(bytes(values.to(torch.float8_e4m3fn).view(torch.uint8).tolist()), "little")
+
+
+def _check_mx_scale_codes_0_and_1(kernel_module: str):
+    # Adjacent blocks: amax 2^-130 rounds to scale code 0, amax 2^-118 to scale code 1 (scale 2^-126).
+    amax = torch.tensor([2.0**-130, 2.0**-118], device="cuda")
+    got = _mx_scale_probe(kernel_module, amax).cpu()
+    assert got[:, 0].tolist() == [0, 1]
+    # Code 0: every element of the block quantizes to a signed zero, never to NaN.
+    assert got[0, 1].item() & 0x7F7F7F7F == 0
+    # Code 1: the elements are scaled by 2^126.
+    v = 2.0**-118
+    assert got[1, 1].item() == _e4m3_word(torch.tensor([v, 0.0, -v, 0.0]) * 2.0**126)
+
+
+def test_moe_mx_scale_codes_0_and_1():
+    _check_mx_scale_codes_0_and_1(f"{_TP8}.ops.m3_moe.m3_moe_kernel")
+
+
+def test_mc_allreduce_norm_mxfp8_scale_codes_0_and_1(ops):
+    hidden, max_rows, empty = 6144, 8, -(2**31)
+    x = torch.zeros(1, hidden, dtype=torch.bfloat16, device="cuda")
+    residual = torch.ones(1, hidden, dtype=torch.bfloat16, device="cuda")
+    g = torch.Generator(device="cuda").manual_seed(0)
+    norm_w = torch.randn(hidden, generator=g, device="cuda").to(torch.bfloat16)
+    # Block 0 (columns 0..31) rounds to scale code 0 and block 1 to scale code 1; half of each block is zero.
+    norm_w[0:16], norm_w[16:32] = 2.0**-130, 0.0
+    norm_w[32:48], norm_w[48:64] = 2.0**-118, 0.0
+    ws = torch.full((2 * max_rows * (hidden // 2),), empty, dtype=torch.int32, device="cuda")
+    flags = torch.zeros(max_rows * 8, dtype=torch.int32, device="cuda")
+    normed, _, q, sf = ops.tp8.minimax_m31_tp8_mc_allreduce_norm_ordered(
+        x, None, residual, norm_w, 1e-6, ws, ws.data_ptr(), flags, 0, 1, 8, False, max_rows, 0, 7, None, None, 0,
+        True,
+    )  # fmt: skip
+    q = q.view(torch.uint8)[0]
+    assert sf[0].item() == 0 and sf[1].item() == 1
+    assert bool((q[:32] == 0).all())
+    want = (normed[0, 32:64].float() * 2.0**126).to(torch.float8_e4m3fn).view(torch.uint8)
+    assert torch.equal(q[32:64], want)
+    assert not bool(((q & 0x7F) == 0x7F).any())

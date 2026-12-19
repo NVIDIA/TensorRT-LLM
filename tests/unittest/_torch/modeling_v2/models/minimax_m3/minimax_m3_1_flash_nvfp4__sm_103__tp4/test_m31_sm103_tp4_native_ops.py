@@ -15,6 +15,7 @@ sm_103 GPU:
   RMSNorm.
 """
 
+import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -231,3 +232,51 @@ def test_select_token_major_matches_the_dep_select(ops, select_ref, cols, releas
     got = torch.full((rows, 1, 16), -1, dtype=torch.int32, device="cuda")
     ops.select(scores, row_n, got, rows, 1, release)
     assert torch.equal(got, want)
+
+
+def _mx_scale_probe(kernel_module: str, amax: torch.Tensor) -> torch.Tensor:
+    """The ModelCore's in-kernel MXFP8 block quantization (`_mx_osc`, `_mx_words`) run on device for each block
+    absolute max: [UE8M0 code, the E4M3 word of (amax, 0, -amax, 0)] per block."""
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+
+    k = importlib.import_module(kernel_module)
+
+    @cute.kernel
+    def probe(a: cute.Tensor, out: cute.Tensor):
+        i = cute.arch.thread_idx()[0]
+        v = a[i]
+        code, osc = k._mx_osc(v)
+        words = k._mx_words([v, cutlass.Float32(0.0), -v, cutlass.Float32(0.0)], osc)
+        out[i, 0] = code
+        out[i, 1] = words[0]
+
+    @cute.jit
+    def run(a: cute.Tensor, out: cute.Tensor, n: cutlass.Constexpr):
+        probe(a, out).launch(grid=(1, 1, 1), block=(n, 1, 1))
+
+    out = torch.zeros(amax.numel(), 2, dtype=torch.int32, device="cuda")
+    run(from_dlpack(amax), from_dlpack(out), amax.numel())
+    torch.cuda.synchronize()
+    return out
+
+
+def _e4m3_word(values: torch.Tensor) -> int:
+    return int.from_bytes(bytes(values.to(torch.float8_e4m3fn).view(torch.uint8).tolist()), "little")
+
+
+def _check_mx_scale_codes_0_and_1(kernel_module: str):
+    # Adjacent blocks: amax 2^-130 rounds to scale code 0, amax 2^-118 to scale code 1 (scale 2^-126).
+    amax = torch.tensor([2.0**-130, 2.0**-118], device="cuda")
+    got = _mx_scale_probe(kernel_module, amax).cpu()
+    assert got[:, 0].tolist() == [0, 1]
+    # Code 0: every element of the block quantizes to a signed zero, never to NaN.
+    assert got[0, 1].item() & 0x7F7F7F7F == 0
+    # Code 1: the elements are scaled by 2^126.
+    v = 2.0**-118
+    assert got[1, 1].item() == _e4m3_word(torch.tensor([v, 0.0, -v, 0.0]) * 2.0**126)
+
+
+def test_moe_mx_scale_codes_0_and_1():
+    _check_mx_scale_codes_0_and_1(f"{_PKG}.minimax_m3_1_flash_nvfp4__sm_103__tp4.ops.m3_moe.m3_moe_kernel_b2lag")

@@ -464,7 +464,7 @@ __global__ void __launch_bounds__(THREADS) mc_allreduce_norm_b1_kernel(__nv_bflo
         {
             __nv_fp8_e8m0 code;
             code.__x = __nv_cvt_float_to_e8m0(amax * rcp_approx_ftz(448.0f), __NV_SATFINITE, cudaRoundPosInf);
-            float const out_scale = amax != 0.f ? rcp_approx_ftz(static_cast<float>(code)) : 0.0f;
+            float const out_scale = amax != 0.f && code.__x != 0 ? rcp_approx_ftz(static_cast<float>(code)) : 0.0f;
             uint32_t packed[2];
 #pragma unroll
             for (int h = 0; h < 2; ++h)

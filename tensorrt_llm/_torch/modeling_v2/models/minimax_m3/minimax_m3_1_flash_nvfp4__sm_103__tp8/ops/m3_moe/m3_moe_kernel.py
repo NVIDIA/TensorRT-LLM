@@ -926,7 +926,9 @@ def _mx_osc(amax):
             ),
         )
     ).bitcast(cutlass.Float32)
-    return (code, cutlass.select_(amax != cutlass.Float32(0.0), _rcp(cf), cutlass.Float32(0.0)))
+    # A zero block, or a nonzero one whose code is 0 (its reciprocal flushes to inf), takes multiplier 0.
+    live = cutlass.select_(code == cutlass.Int32(0), cutlass.Float32(0.0), amax)
+    return (code, cutlass.select_(live != cutlass.Float32(0.0), _rcp(cf), cutlass.Float32(0.0)))
 
 
 def _mx_words(v, osc):
