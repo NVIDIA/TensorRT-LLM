@@ -6473,6 +6473,26 @@ def _check_nvfp4_quant_config(model_config: ModelConfig, text: PretrainedConfig)
         )
 
 
+def _moe_call_row_bound(model_config: ModelConfig, llm_args: TorchLlmArgs) -> int:
+    """Upper bound on rows submitted to any MoE runner call or tuning profile."""
+    if model_config.spec_config is None:
+        return _MOE_MAX_ROWS
+    mapping = model_config.mapping
+    dp_size = mapping.tp_size if mapping.enable_attention_dp else 1
+    engine_tokens = (
+        llm_args.max_num_tokens
+        if llm_args.max_num_tokens is not None
+        else model_config.max_num_tokens
+    )
+    if dp_size == 1:
+        if engine_tokens is None:
+            return _MOE_MAX_ROWS_TP
+        return _moe_max_rows(engine_tokens, 1)
+    if engine_tokens is None:
+        return _ADP_WINDOW_MAX_ROWS
+    return max(_MOE_MAX_ROWS, min(dp_size * engine_tokens, _ADP_WINDOW_MAX_ROWS))
+
+
 class ModelingV2Qwen435bA3bNvfp4Sm10xDefault(
     DecoderModelForCausalLM[Qwen435bA3bNvfp4Core, PretrainedConfig]
 ):
@@ -6508,6 +6528,19 @@ class ModelingV2Qwen435bA3bNvfp4Sm10xDefault(
         _deployment.check_deployment(
             model_config, llm_args, layout, compute_capability, gpus=archs.SERVED
         )
+        if getattr(llm_args, "ray_worker_extension_cls", None):
+            raise NoTarget(
+                f"ray_worker_extension_cls={llm_args.ray_worker_extension_cls!r}: the ModelCore "
+                "does not support partial weight reloads"
+            )
+        moe_cap = llm_args.moe_config.max_num_tokens
+        if moe_cap is not None:
+            bound = _moe_call_row_bound(model_config, llm_args)
+            if moe_cap < bound:
+                raise NoTarget(
+                    f"moe_config.max_num_tokens={moe_cap}: below this ModelCore's "
+                    f"{bound}-row MoE call/tuning bound"
+                )
         cfg = model_config.pretrained_config
         text = cfg.text_config
         _check_nvfp4_quant_config(model_config, text)
