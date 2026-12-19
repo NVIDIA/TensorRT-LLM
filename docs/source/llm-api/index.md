@@ -505,6 +505,8 @@ The following tips typically assist new LLM API users who are familiar with othe
 
   This limitation is applicable for multi-GPU inference only.
 
+  If `MPI_ABORT` instead reports **rank 0** following `LLM initialization failed` and `MpiSession shutdown timeout after 60s`, it is not a recursive spawn: an owned IPC worker pool failed during startup and a peer remained blocked past the 60-second `shutdown_abort()` grace period. See [Owned IPC Pool Initialization Failure Teardown](../developer-guide/overview.md#owned-ipc-pool-initialization-failure-teardown) for scope and behavior.
+
 ### Cannot quit after generation
 
   The LLM instance manages threads and processes, which may prevent its reference count from reaching zero. To address this issue, there are two common solutions:

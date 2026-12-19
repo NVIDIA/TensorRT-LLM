@@ -1898,3 +1898,193 @@ def test_stop_cli_exit_code_reports_the_ack(monkeypatch, acknowledged,
                         lambda: acknowledged)
     result = CliRunner().invoke(mgmn_leader_node.main, ["--action", "stop"])
     assert result.exit_code == exit_code
+
+
+@pytest.mark.cpu_only
+@pytest.mark.skipif(
+    not (sys.platform == "linux" and ENABLE_MULTI_DEVICE
+         and os.path.exists("/proc/self/ns/pid")),
+    reason="Linux multi-device MPI runtime with procfs required")
+def test_mpi_pool_init_failure_reaps_stuck_worker_under_mpirun(
+        tmp_path: Path) -> None:
+    """End-to-end mpirun -n 1 init failure must reap a stuck spawned worker."""
+    import shutil
+    import signal
+
+    import psutil
+    from test_common._session_utils import require_pidfd_signal_support
+
+    from .test_mpi_lifecycle import (_cleanup_processes, _live_processes,
+                                     _observe_processes)
+
+    if shutil.which("mpirun") is None:
+        pytest.skip("mpirun unavailable")
+    require_pidfd_signal_support()
+
+    grace_seconds = 2.0
+    bootstrap_budget = _POOL_TIMEOUT
+    teardown_budget = 30.0
+    worker_sleep_seconds = int(bootstrap_budget + grace_seconds +
+                               teardown_budget) + 60
+
+    worker_helper = tmp_path / "_stuck_init_worker.py"
+    worker_helper.write_text(
+        "import json, os, time\n"
+        "from pathlib import Path\n"
+        "import psutil\n"
+        f"STATE_DIR = Path({str(tmp_path)!r})\n"
+        "def stuck_init_worker_main(*args, **kwargs):\n"
+        "    from mpi4py import MPI\n"
+        "    rank = MPI.COMM_WORLD.Get_rank()\n"
+        "    proc = psutil.Process()\n"
+        "    tmp_marker = STATE_DIR / f'.identity-{rank}.json.tmp'\n"
+        "    tmp_marker.write_text(\n"
+        "        json.dumps({'rank': rank, 'pid': os.getpid(), 'created': proc.create_time()})\n"
+        "    )\n"
+        "    os.replace(tmp_marker, STATE_DIR / f'identity-{rank}.json')\n"
+        "    if rank == 1:\n"
+        "        raise RuntimeError('injected init failure on rank 1')\n"
+        f"    time.sleep({worker_sleep_seconds})\n",
+        encoding="utf-8",
+    )
+    driver = tmp_path / "_run_pool_init_failure.py"
+    driver.write_text(
+        "import os\n"
+        "import torch\n"
+        "import _stuck_init_worker\n"
+        "from tensorrt_llm.executor.mpi_session import MpiPoolSession\n"
+        "from tensorrt_llm.llmapi.engine_client import executor as executor_module\n"
+        "from tensorrt_llm.llmapi.engine_client import proxy as proxy_module\n"
+        "from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor\n"
+        "class _NoOpStream:\n"
+        "    def __init__(self, *args, **kwargs):\n"
+        "        pass\n"
+        "def main():\n"
+        "    if not torch.cuda.is_available():\n"
+        "        torch.cuda.Stream = _NoOpStream\n"
+        "    proxy_module.worker_main = _stuck_init_worker.stuck_init_worker_main\n"
+        "    executor_module.external_mpi_comm_available = lambda _: False\n"
+        "    executor_module.need_spawn_mpi_workers = lambda _: True\n"
+        "    session = MpiPoolSession(\n"
+        "        n_workers=2,\n"
+        "        env_overrides={'PYTHONPATH': os.environ['PYTHONPATH']},\n"
+        "    )\n"
+        "    orig_shutdown_abort = session.shutdown_abort\n"
+        "    session.shutdown_abort = lambda grace=60, reason=None: orig_shutdown_abort(\n"
+        f"        grace={grace_seconds}, reason=reason\n"
+        "    )\n"
+        "    try:\n"
+        "        GenerationExecutor.create(\n"
+        "            model_world_size=2,\n"
+        "            world_size=1,\n"
+        "            mpi_session=session,\n"
+        "            owns_mpi_session=True,\n"
+        "            is_llm_executor=True,\n"
+        "        )\n"
+        "    except Exception:\n"
+        "        session.shutdown()\n"
+        "        raise\n"
+        "if __name__ == '__main__':\n"
+        "    main()\n",
+        encoding="utf-8",
+    )
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("SLURM_", "OMPI_", "PMIX_", "PMI_",
+                               "MPI_")) and key not in (
+                                   "TLLM_SPAWN_PROXY_PROCESS",
+                                   "TLLM_SPAWN_PROXY_PROCESS_IPC_ADDR",
+                                   "TLLM_SPAWN_PROXY_PROCESS_IPC_HMAC_KEY",
+                                   "tllm_mpi_size",
+                               )
+    }
+    env.update(
+        PMIX_MCA_gds="hash",
+        OMPI_ALLOW_RUN_AS_ROOT="1",
+        OMPI_ALLOW_RUN_AS_ROOT_CONFIRM="1",
+        PRTE_ALLOW_RUN_AS_ROOT="1",
+        PRTE_ALLOW_RUN_AS_ROOT_CONFIRM="1",
+        TRTLLM_TEST_REUSE_SESSION="0",
+        CUDA_VISIBLE_DEVICES="",
+        PYTHONUNBUFFERED="1",
+    )
+    env["PYTHONPATH"] = os.pathsep.join([str(tmp_path)] + (
+        [env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+    command = [
+        "mpirun",
+        "--allow-run-as-root",
+        "--oversubscribe",
+        "-x",
+        "PYTHONPATH",
+        "-x",
+        "CUDA_VISIBLE_DEVICES",
+        "-x",
+        "TRTLLM_TEST_REUSE_SESSION",
+        "-x",
+        "PMIX_MCA_gds",
+        "-n",
+        "1",
+        sys.executable,
+        str(driver),
+    ]
+    identities: dict[int, float] = {}
+    log_path = tmp_path / "mpirun.log"
+    started = time.monotonic()
+    timed_out = False
+    survivors: list[int] = []
+    with log_path.open("w", encoding="utf-8") as log_file:
+        proc = subprocess.Popen(
+            command,
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        root = psutil.Process(proc.pid)
+        try:
+            workers_started_at: float | None = None
+            while proc.poll() is None:
+                _observe_processes(root, tmp_path, identities)
+                now = time.monotonic()
+                if (workers_started_at is None
+                        and len(list(tmp_path.glob("identity-*.json"))) == 2):
+                    workers_started_at = now
+                effective_deadline = (workers_started_at + grace_seconds +
+                                      teardown_budget if workers_started_at
+                                      is not None else started +
+                                      bootstrap_budget)
+                if now >= effective_deadline:
+                    timed_out = True
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    break
+                time.sleep(0.05)
+            proc.wait(timeout=10)
+            _observe_processes(root, tmp_path, identities)
+            cleanup_deadline = time.monotonic() + 3
+            while (_live_processes(identities)
+                   and time.monotonic() < cleanup_deadline):
+                time.sleep(0.05)
+            survivors = [child.pid for child in _live_processes(identities)]
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=10)
+            _cleanup_processes(identities)
+
+    output = log_path.read_text(encoding="utf-8")
+    recorded = sorted(tmp_path.glob("identity-*.json"))
+    assert not timed_out, f"mpirun hung until timeout:\n{output}"
+    assert proc.returncode != 0, output
+    assert len(recorded) == 2, f"Expected 2 worker markers:\n{output}"
+    assert survivors == [], (
+        f"Spawned workers survived mpirun exit: {survivors}\n{output}")
+    assert not _live_processes(identities), (
+        "Failed to clean up observed test processes")

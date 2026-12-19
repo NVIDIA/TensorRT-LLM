@@ -12,7 +12,10 @@ Policy stays in the layers: what to DO with a snapshot mismatch (discard vs
 proceed) is each layer's own decision.
 """
 
+import errno
 import os
+import signal
+import subprocess
 import sys
 
 # Workers freeze the parent environment AND sys.path at spawn time, so a
@@ -70,3 +73,39 @@ def _isinstance_transparent_shim(real_cls, factory):
             return f"<pool seam shim for {real_cls!r}>"
 
     return _SeamMeta("MpiPoolSession", (), {})
+
+
+_PIDFD_UNSUPPORTED_ERRNOS = frozenset(
+    code
+    for name in ("ENOSYS", "EPERM", "EACCES", "EOPNOTSUPP", "ENOTSUP")
+    if (code := getattr(errno, name, None)) is not None
+)
+
+
+def require_pidfd_signal_support() -> None:
+    """Skip only when the host lacks or denies Linux pidfd signaling."""
+    import pytest
+
+    pidfd_open = getattr(os, "pidfd_open", None)
+    pidfd_send_signal = getattr(signal, "pidfd_send_signal", None)
+    if pidfd_open is None or pidfd_send_signal is None:
+        pytest.skip("Linux pidfd_open/pidfd_send_signal unavailable")
+    probe_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    probe_fd = None
+    try:
+        try:
+            probe_fd = pidfd_open(probe_proc.pid)
+            pidfd_send_signal(probe_fd, 0)
+        except OSError as exc:
+            if exc.errno in _PIDFD_UNSUPPORTED_ERRNOS:
+                pytest.skip(f"Linux pidfd signaling unsupported on this host: {exc}")
+            raise
+    finally:
+        if probe_fd is not None:
+            try:
+                os.close(probe_fd)
+            except OSError:
+                pass
+        if probe_proc.poll() is None:
+            probe_proc.kill()
+            probe_proc.wait(timeout=5)

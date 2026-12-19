@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import os
 import select
+import signal
 import socket
 import threading
 from typing import Dict, List, NamedTuple, Optional
@@ -96,6 +97,7 @@ class WorkerProcessMonitor:
 
     def __init__(self) -> None:
         self._pidfd_to_identity: Dict[int, WorkerProcessIdentity] = {}
+        self._signalable_pidfds: set[int] = set()
         self._procfs_identities: List[WorkerProcessIdentity] = []
         self._dead_identity: Optional[WorkerProcessIdentity] = None
         self._poller = select.poll() if hasattr(select, "poll") else None
@@ -122,6 +124,7 @@ class WorkerProcessMonitor:
                     except OSError as error:
                         logger.debug("pidfd_open(%d) failed: %s", identity.pid, error)
                     else:
+                        verified_for_signal = False
                         if identity.start_time is not None:
                             try:
                                 process_state = _read_process_state(identity.pid)
@@ -140,7 +143,13 @@ class WorkerProcessMonitor:
                                     os.close(pidfd)
                                     self._dead_identity = identity
                                     continue
+                                verified_for_signal = (
+                                    self._local_pid_namespace is not None
+                                    and identity.pid_namespace is not None
+                                )
                         self._pidfd_to_identity[pidfd] = identity
+                        if verified_for_signal:
+                            self._signalable_pidfds.add(pidfd)
                         self._poller.register(
                             pidfd, select.POLLIN | select.POLLERR | select.POLLHUP
                         )
@@ -179,6 +188,35 @@ class WorkerProcessMonitor:
                     return identity
             return None
 
+    def signalable_process_keys(self) -> set[tuple[str, Optional[int], int]]:
+        """Return process keys with positively verified signalable pidfds."""
+        with self._lock:
+            keys: set[tuple[str, Optional[int], int]] = set()
+            for pidfd in self._signalable_pidfds:
+                identity = self._pidfd_to_identity.get(pidfd)
+                if identity is not None:
+                    keys.add((identity.hostname, identity.pid_namespace, identity.pid))
+            return keys
+
+    def terminate_workers(self) -> int:
+        """Send SIGKILL through retained pidfd handles for verified local workers."""
+        send_via_pidfd = getattr(signal, "pidfd_send_signal", None)
+        if send_via_pidfd is None:
+            return 0
+        self_pid = os.getpid()
+        killed = 0
+        with self._lock:
+            for pidfd in list(self._signalable_pidfds):
+                identity = self._pidfd_to_identity.get(pidfd)
+                if identity is None or identity.pid == self_pid:
+                    continue
+                try:
+                    send_via_pidfd(pidfd, signal.SIGKILL)
+                    killed += 1
+                except OSError:
+                    pass
+        return killed
+
     def close(self) -> None:
         """Close all process handles and reset the monitor."""
         with self._lock:
@@ -196,5 +234,6 @@ class WorkerProcessMonitor:
             except OSError:
                 pass
         self._pidfd_to_identity.clear()
+        self._signalable_pidfds.clear()
         self._procfs_identities.clear()
         self._dead_identity = None

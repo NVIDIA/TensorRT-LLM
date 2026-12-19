@@ -404,7 +404,20 @@ class GenerationExecutorProxy(GenerationExecutor):
         worker_cls: type = GenerationExecutorWorker,
         postproc_worker_config: Optional[PostprocWorkerConfig] = None,
         is_llm_executor: Optional[bool] = None,
+        owns_mpi_session: Optional[bool] = None,
     ) -> None:
+        """Initialize the IPC executor proxy.
+
+        Args:
+            owns_mpi_session: When ``mpi_session`` is ``None``, the proxy
+                creates and always owns the session. When a session is supplied,
+                it is borrowed by default (``None``/``False``); pass ``True`` to
+                delegate init-failure abort and teardown of a supplied spawned-pool
+                session to this proxy. Supplied ``MpiCommSession`` and
+                ``RemoteMpiCommSessionClient`` instances remain borrowed so
+                communicator-wide ``MPI_Abort`` is never armed on a shared
+                communicator.
+        """
         # Set first: __del__ -> shutdown() reads these even if __init__ raises.
         self.workers_started = False
         self._request_sender = None
@@ -456,7 +469,15 @@ class GenerationExecutorProxy(GenerationExecutor):
         self._admission_lock = threading.Lock()
 
         mpi_process_pre_spawned: bool = get_spawn_proxy_process_env()
-        self._owns_mpi_session = mpi_session is None
+        # Take ownership when this proxy creates the session, or when the caller
+        # explicitly delegates ownership of a supplied non-comm (spawned-pool)
+        # session. Supplied MpiCommSession / RemoteMpiCommSessionClient instances
+        # stay borrowed so owns_mpi_session=True never arms communicator-wide
+        # MPI_Abort on a shared communicator.
+        self._owns_mpi_session = (mpi_session is None) or (
+            bool(owns_mpi_session)
+            and not isinstance(mpi_session,
+                               (MpiCommSession, RemoteMpiCommSessionClient)))
 
         with _StartupTimer("mpi_session_setup"):
             if mpi_session is None:
@@ -1633,7 +1654,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         return True
 
     def _abort_owned_session(self, reason: BaseException) -> None:
-        """Force the worker world down, but only if this proxy created it.
+        """Force the worker world down, but only if this proxy owns the session.
 
         An externally owned (shared) session must stay alive for its owner to
         tear down.
@@ -1741,17 +1762,27 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         with _StartupTimer("worker_submit_to_ready") as startup_timer:
             with startup_timer.phase("worker_submit"):
-                self.mpi_futures = self.mpi_session.submit(
-                    worker_main,
-                    **mpi_worker_kwargs,
-                    worker_cls=self.worker_cls,
-                    tracer_init_kwargs=tracer_init_kwargs,
-                    _torch_external_model_modules=export_external_model_modules(
-                    ),
-                    ready_signal=GenerationExecutorProxy.READY_SIGNAL,
-                    worker_process_identities_signal=
-                    worker_process_identities_signal,
-                )
+                try:
+                    if (self._owns_mpi_session
+                            and isinstance(self.mpi_session, MpiPoolSession)):
+                        self.mpi_session.attach_worker_process_monitor(
+                            self._worker_process_monitor)
+                        self.mpi_session.submit_worker_process_identities()
+                    self.mpi_futures = self.mpi_session.submit(
+                        worker_main,
+                        **mpi_worker_kwargs,
+                        worker_cls=self.worker_cls,
+                        tracer_init_kwargs=tracer_init_kwargs,
+                        _torch_external_model_modules=
+                        export_external_model_modules(),
+                        ready_signal=GenerationExecutorProxy.READY_SIGNAL,
+                        worker_process_identities_signal=
+                        worker_process_identities_signal,
+                    )
+                except Exception as exc:
+                    if self._owns_mpi_session:
+                        self._fail_initialization(exc, exc.__cause__)
+                    raise
 
             self.workers_started = True
 
