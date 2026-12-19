@@ -226,6 +226,35 @@ def test_save_only_if_dirty_skips_unchanged_and_tracks_every_mutation(tmp_path, 
         # Clean again immediately after save.
         assert tracker.save(only_if_dirty=True) == first_path
         assert writes == expected_writes
+        # Repeating the identical record does not mark dirty or rewrite.
+        mutate()
+        assert tracker.save(only_if_dirty=True) == first_path
+        assert writes == expected_writes
+
+    # Replacing an existing outcome or diagnostic value marks dirty and persists the new value.
+    replacements = [
+        lambda: tracker.record_outcome("unit/test_a.py::test_one", "failed"),
+        lambda: tracker.note_process_diagnostic("worker-1", {"k": "v2"}),
+    ]
+    for replace in replacements:
+        replace()
+        assert tracker.save(only_if_dirty=True) == first_path
+        expected_writes += 1
+        assert writes == expected_writes
+        replace()
+        assert tracker.save(only_if_dirty=True) == first_path
+        assert writes == expected_writes
+
+    with sqlite3.connect(first_path) as connection:
+        parent_outcomes = connection.execute(
+            "SELECT case_stage.test, test_result.outcome "
+            "FROM test_result JOIN case_stage ON case_stage.id = test_result.case_stage_id"
+        ).fetchall()
+        parent_diagnostics = connection.execute(
+            "SELECT process, key, value FROM process_diagnostic_rows"
+        ).fetchall()
+    assert parent_outcomes == [("test_a.py::test_one", "failed")]
+    assert parent_diagnostics == [("worker-1", "k", "v2")]
 
     # Forked child (new PID) writes its own leaf file even when revision is unchanged.
     child_pid = os.getpid() + 100_000
@@ -239,10 +268,19 @@ def test_save_only_if_dirty_skips_unchanged_and_tracks_every_mutation(tmp_path, 
         touches = sorted(
             connection.execute("SELECT test, file, qualname FROM touch_rows").fetchall()
         )
+        outcomes = connection.execute(
+            "SELECT case_stage.test, test_result.outcome "
+            "FROM test_result JOIN case_stage ON case_stage.id = test_result.case_stage_id"
+        ).fetchall()
+        diagnostics = connection.execute(
+            "SELECT process, key, value FROM process_diagnostic_rows"
+        ).fetchall()
     assert touches == [
         ("unit/test_a.py::test_one", "tensorrt_llm/sample.py", "first"),
         ("unit/test_a.py::test_one", "tensorrt_llm/sample.py", "second"),
     ]
+    assert outcomes == [("test_a.py::test_one", "failed")]
+    assert diagnostics == [("worker-1", "k", "v2")]
 
 
 def test_periodic_save_does_not_rewrite_leaf_once_touches_stabilize(cbts_env):
@@ -255,7 +293,7 @@ def test_periodic_save_does_not_rewrite_leaf_once_touches_stabilize(cbts_env):
     env["CBTS_TEST_ID"] = "unit/test_steady.py::test_loop"
     env["PYTHONPATH"] = os.pathsep.join([str(workdir / "product"), env["PYTHONPATH"]])
     probe = textwrap.dedent(f"""
-        import glob, os, sqlite3, time
+        import glob, os, sitecustomize, sqlite3, threading, time
         import steady
 
         def read_qualnames(path):
@@ -268,28 +306,57 @@ def test_periodic_save_does_not_rewrite_leaf_once_touches_stabilize(cbts_env):
                     )
                 }}
 
+        cond = threading.Condition()
+        completed_ticks = 0
+        save_errors = []
+        real_save = sitecustomize._tracker.save
+
+        def counted_save(*args, **kwargs):
+            global completed_ticks
+            try:
+                result = real_save(*args, **kwargs)
+            except BaseException as exc:
+                with cond:
+                    save_errors.append(repr(exc))
+                    cond.notify_all()
+                raise
+            with cond:
+                completed_ticks += 1
+                cond.notify_all()
+            return result
+
+        sitecustomize._tracker.save = counted_save
+
+        def wait_for_ticks(target, timeout=5.0):
+            deadline = time.monotonic() + timeout
+            with cond:
+                while completed_ticks < target and not save_errors:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    cond.wait(remaining)
+                assert not save_errors, f"periodic save raised: {{save_errors}}"
+                return True
+
         steady.step(1)
         pattern = {str(workdir / ".cbtscov.*.sqlite")!r}
-        deadline = time.monotonic() + 5.0
-        leaf = None
-        while time.monotonic() < deadline:
-            matches = glob.glob(pattern)
-            if matches:
-                candidate = matches[0]
-                if "step" in read_qualnames(candidate):
-                    leaf = candidate
-                    break
-            time.sleep(0.05)
-        assert leaf is not None, "initial periodic save did not land"
-        # Let one more tick settle in case a late startup touch raced with the first save.
-        time.sleep(0.25)
+        # Two completed ticks after step() guarantees at least one tick started after the touch.
+        with cond:
+            initial_target = completed_ticks + 2
+        assert wait_for_ticks(initial_target), "periodic-save worker did not complete initial ticks"
+        matches = glob.glob(pattern)
+        assert matches, "initial periodic save did not land"
+        leaf = matches[0]
+        assert "step" in read_qualnames(leaf), "initial periodic save missed steady.step"
         stable_stat = os.stat(leaf)
         stable_sig = (stable_stat.st_ino, stable_stat.st_mtime_ns)
-        # Repeated calls to an already-recorded function across several periodic intervals
-        # must not trigger additional leaf rewrites.
-        for i in range(10):
+        # Call the already-recorded function and wait for multiple completed clean ticks;
+        # the leaf file must not be rewritten.
+        for i in range(5):
             steady.step(i)
-            time.sleep(0.06)
+        with cond:
+            clean_target = completed_ticks + 3
+        assert wait_for_ticks(clean_target), "periodic-save worker did not complete clean ticks"
         after_stat = os.stat(leaf)
         after_sig = (after_stat.st_ino, after_stat.st_mtime_ns)
         assert after_sig == stable_sig, f"leaf rewritten while clean: {{stable_sig}} -> {{after_sig}}"
@@ -297,17 +364,16 @@ def test_periodic_save_does_not_rewrite_leaf_once_touches_stabilize(cbts_env):
         # A later new touch before shutdown must still be flushed by a subsequent periodic tick,
         # proving the background worker remained alive through the clean ticks.
         steady.after_idle(2)
-        flush_deadline = time.monotonic() + 5.0
-        flushed = False
-        while time.monotonic() < flush_deadline:
-            if "after_idle" in read_qualnames(leaf):
-                flushed = True
-                break
-            time.sleep(0.05)
-        assert flushed, "periodic-save worker did not flush a later new touch before shutdown"
+        with cond:
+            dirty_target = completed_ticks + 2
+        assert wait_for_ticks(dirty_target), "periodic-save worker did not complete dirty ticks"
+        assert "after_idle" in read_qualnames(leaf), (
+            "periodic-save worker did not flush a later new touch before shutdown"
+        )
         final_stat = os.stat(leaf)
         final_sig = (final_stat.st_ino, final_stat.st_mtime_ns)
         assert final_sig != stable_sig, "leaf stat did not advance after flushing a new touch"
+        assert not save_errors, f"periodic save raised: {{save_errors}}"
         """)
     result = subprocess.run(
         [sys.executable, "-c", probe],
