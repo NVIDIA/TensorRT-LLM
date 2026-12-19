@@ -63,6 +63,26 @@ Images take `{"image": [{"mm_embeddings": rows, "image_grid_thw": [1, h, w]}]}`.
 
 The rows must come from the vision encoder of the same checkpoint; only the shape is checked, not where the rows come from. With rows from TensorRT-LLM's encoder and the grid and timing of the raw-media request, the model sees the same inputs as for the raw-media request, and greedy output typically matches it; chunked prefill and KV cache reuse can still change a token where two candidates are nearly tied. Rows from another implementation of the same encoder are numerically close but not bit-identical. Attached embeddings work with `LLM.preprocess` and speculative decoding, and on Qwen2.5-VL and Qwen3-VL with chunked prefill and KV cache reuse (keyed on the rows and their metadata); Qwen3.5 keeps KV cache reuse off unless a Mamba state snapshot policy is configured. For these Qwen models, `trtllm-serve` takes the same metadata keys in `image_embeds` and `video_embeds` chat parts, with the rows sent as a base64-encoded `torch.save` tensor in `data` instead of `mm_embeddings` (see [trtllm-serve](../commands/trtllm-serve/trtllm-serve.rst)). The sections below describe `prompt_embeds` only.
 
+## HTTP serving
+
+Start an aggregated server for a [supported model](#supported-models) with `trtllm-serve MODEL --enable_prompt_embeds`. The server rejects embedding payloads by default. The HTTP endpoints below require aggregated serving. The disaggregated workflow in [Limitations](#limitations) applies to the Python LLM API.
+
+Encode each tensor as a base64 string containing a `torch.save` archive. Each tensor must have shape `[num_tokens, hidden_size]` and dtype `float16`, `bfloat16`, or `float32`.
+
+```python
+import base64
+import io
+
+buffer = io.BytesIO()
+torch.save(rows, buffer)  # rows from the Python example above
+payload = base64.b64encode(buffer.getvalue()).decode("ascii")
+```
+
+- **`POST /v1/completions`** takes a top-level `prompt_embeds` string or list of strings. Each string represents one complete prompt, so the `prompt` field can be omitted. If you also supply text prompts, the server processes them as separate prompts after the embedding prompts.
+- **`POST /v1/chat/completions`** takes embedding rows in a message's `content` list. Use `{"type": "prompt_embeds", "prompt_embeds": {"data": payload}}` at the desired position alongside `text` parts. This requires the default text input processor and a chat template that preserves the position of each part. For models with a custom input processor, send whole-prompt embeddings to `/v1/completions`.
+
+The server caps the total decoded archive size per request at 16 MiB by default. Set `TRTLLM_PROMPT_EMBEDS_MAX_BYTES` before startup to change that limit. `/v1/responses` rejects `prompt_embeds`.
+
 ## Supported models
 
 A model accepts prompt embeddings when its class sets `supports_prompt_embeds = True`; the request is rejected on any other model, and the error names the reason. Opted-in models include the Llama, Mistral and Mixtral, Qwen2 to Qwen3.5 (dense, MoE and VL), Gemma3 and Gemma4, DeepSeek-V3, GLM, GPT-OSS, Nemotron and Phi-3 families. `modeling_v2` implementations do not accept them yet.
