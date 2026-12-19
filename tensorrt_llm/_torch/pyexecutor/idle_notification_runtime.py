@@ -789,12 +789,14 @@ def _leader_socket_source(
     link: str | None,
     vrf: str | None,
     port: int | None = None,
+    sockets: dict[tuple[str, int], tuple[str | None, str]] | None = None,
 ) -> tuple[str | None, str | None, tuple[str, int] | None, str | None]:
     """Where the leader's TCP connection to a follower whose address is on its card ``device`` leaves.
 
     From the leader's own card on that rail (:func:`_leader_rail_card`, for the
     follower's card's ``port``), at that card's IPv4 address
-    (``remote_wake.card_socket``).
+    (``remote_wake.card_socket``). ``sockets`` keeps one setup's lookups by
+    card (device and port), so the followers on one card share its lookup.
 
     Returns:
         ``(address, vrf, card, None)``, with the VRF that holds the address on
@@ -811,7 +813,12 @@ def _leader_socket_source(
     card = _leader_rail_card(topology, device, link, vrf, port)
     if card is None:
         return None, None, None, _no_rail_card(device, link, vrf)
-    address, vrf = remote_wake.card_socket(card)
+    if sockets is None:
+        sockets = {}
+    key = (card.device, card.port)
+    if key not in sockets:
+        sockets[key] = remote_wake.card_socket(card)
+    address, vrf = sockets[key]
     if address is None:
         return None, None, None, f"the leader's {card.device} has no IPv4 address"
     return address, vrf or None, (card.device, card.port), None
@@ -1796,13 +1803,17 @@ class IdleNotificationRuntime:
             described: dict[
                 tuple[str, int, str], tuple[remote_wake.Endpoint | None, str | None]
             ] = {}
+            # The leader's cards' socket addresses, each looked up once for this setup.
+            sockets: dict[tuple[str, int], tuple[str | None, str]] = {}
             for follower in wanted:
                 if offers[follower] is None:
                     continue  # its own failure arrives in the allgather
                 address, card, data, why = offers[follower]
                 local = vrf = source_card = None
                 if card is not None:
-                    local, vrf, source_card, refusal = _leader_socket_source(topology, *card)
+                    local, vrf, source_card, refusal = _leader_socket_source(
+                        topology, *card, sockets=sockets
+                    )
                     if refusal is not None:
                         led[follower] = refusal
                         continue

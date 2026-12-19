@@ -10700,6 +10700,31 @@ def test_the_leader_describes_each_port_of_a_device_at_its_own_address(monkeypat
     ]
 
 
+def test_the_leader_looks_up_its_cards_socket_address_once_per_setup(monkeypatch) -> None:
+    """Three followers on one InfiniBand card of the leader's, whose socket address NIQL
+    describes. The leader looks it up once per setup, by device and port, and the next worker's
+    setup looks again. Fail-before: the leader described its card again for each follower."""
+    reads = []
+
+    def leader(local_ip):
+        reads.append(local_ip)
+        return _endpoint("host0", "mlx5_0", "ib_p1r1", "127.0.0.1")
+
+    followers = {rank: ("mlx5_0", "ib_p1r1") for rank in (1, 2, 3)}
+    describe = {
+        rank: _endpoint(f"host{rank}", "mlx5_0", "ib_p1r1", "127.0.0.1") for rank in followers
+    }
+    describe[0] = leader
+    for _ in range(2):  # two workers
+        reads.clear()
+        run = _run_pin_pair(
+            monkeypatch, _pin_choice(**_PINNED), describe=describe, followers=followers, ipoib=True
+        )
+        assert [transport for transport, _ in run.results] == ["tcp"] * 4
+        # Its socket address (no local_ip) once, then its descriptor for the pairs.
+        assert reads == [None, "127.0.0.1"]
+
+
 def _two_port_roce_host(tmp_path) -> str:
     """A host tree NIQL reads (its ``sys_root``): GPU 0000:03:00.0 and a RoCE card, mlx5_0, behind
     one PCIe switch on NUMA node 0, whose two ports each hold an IPv4 GID on their own network
