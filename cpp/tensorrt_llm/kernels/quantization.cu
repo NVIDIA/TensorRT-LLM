@@ -478,7 +478,6 @@ __device__ float getMaxAbs(float4& vec)
     {
         absMaxVal = static_cast<float>(cuda_max(absMaxVec.x, absMaxVec.y));
     }
-    tensorrt_llm::common::blockReduceMaxV2<float, 1>(&absMaxVal);
     return absMaxVal;
 }
 
@@ -488,9 +487,13 @@ __global__ void computePerTokenGlobalScaleForFP4QuantizationKernel(
 {
     static constexpr int ElemsPerVec = 16 / sizeof(T);
     int batchIdx = blockIdx.x;
-    int realTokensNum = (tokensPerBatch == nullptr) ? m : tokensPerBatch[batchIdx];
     input += batchIdx * m * n;
     globalScale += batchIdx * m;
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    // Wait for preceding PDL kernels before reading device-side counters and activations.
+    cudaGridDependencySynchronize();
+#endif
+    int realTokensNum = (tokensPerBatch == nullptr) ? m : tokensPerBatch[batchIdx];
     for (int tokenIdx = blockIdx.y; tokenIdx < realTokensNum; tokenIdx += gridDim.y)
     {
         float perTokenMaxAbsVal = 0.f;
@@ -500,6 +503,9 @@ __global__ void computePerTokenGlobalScaleForFP4QuantizationKernel(
             float maxAbsVal = getMaxAbs<T>(vec);
             perTokenMaxAbsVal = cuda_max(perTokenMaxAbsVal, maxAbsVal);
         }
+        tensorrt_llm::common::blockReduceMaxV2<float, 1>(&perTokenMaxAbsVal);
+        // Fence the reduction staging buffer before the next token iteration writes it.
+        __syncthreads();
         float globalScaleVal = 448.f * 6.f / perTokenMaxAbsVal;
         if (threadIdx.x == 0)
         {

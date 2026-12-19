@@ -17,10 +17,15 @@
 
 #include "tensorrt_llm/runtime/mcastGroupComm.h"
 
+#include <cstdint>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <exception>
 #include <memory>
 #include <set>
+#include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace tensorrt_llm::runtime
@@ -89,6 +94,123 @@ IpcNvlsHandle* ipcNvlsAllocate(size_t size, std::set<int> ranks, std::shared_ptr
 
 void ipcNvlsFree(IpcNvlsHandle* handle);
 
+enum class IpcNvlsRendezvousKind
+{
+    kMPI,
+    kTorchDist,
+};
+
+//! An unsupported NVLS transport agreed by every rank before exchanging allocation handles.
+class IpcNvlsUnsupportedError : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
+
+//! An NVLS allocation failure agreed by every rank before exchanging allocation handles.
+class IpcNvlsAllocationError : public std::runtime_error
+{
+public:
+    IpcNvlsAllocationError(CUresult result, size_t rank)
+        : std::runtime_error("NVLS allocation failed on group rank " + std::to_string(rank) + " with CUDA result "
+            + std::to_string(static_cast<int>(result)))
+        , mResult(result)
+    {
+    }
+
+    [[nodiscard]] CUresult result() const
+    {
+        return mResult;
+    }
+
+private:
+    CUresult mResult;
+};
+
+//! Type-erased rendezvous used by NVLS allocations. Implementations own their
+//! communication group, so the group remains alive for the allocation lifetime.
+class IpcNvlsRendezvous
+{
+public:
+    virtual ~IpcNvlsRendezvous() = default;
+
+    virtual IpcNvlsHandle* allocate(size_t bytes) const = 0;
+    virtual void barrier() const = 0;
+    //! Gather equal-length host metadata in group-rank order, outside CUDA graph capture.
+    virtual std::vector<int64_t> allGather(std::vector<int64_t> const& values) const = 0;
+    [[nodiscard]] virtual int rank() const = 0;
+    [[nodiscard]] virtual int size() const = 0;
+    [[nodiscard]] virtual uintptr_t identity() const = 0;
+    [[nodiscard]] virtual IpcNvlsRendezvousKind kind() const = 0;
+    [[nodiscard]] virtual std::string describe() const = 0;
+
+    //! Exchange local allocation outcomes before any rank enters the handle exchange.
+    //! Prefer unexpected errors over OOM so optional-workspace fallback cannot hide them.
+    //! Return optional metadata in rank order, with each rank's result as its first field.
+    std::vector<int64_t> checkAllocationResult(CUresult result, std::vector<int64_t> metadata = {}) const
+    {
+        metadata.insert(metadata.begin(), static_cast<int64_t>(result));
+        auto const results = allGather(metadata);
+        size_t failedRank = results.size();
+        for (size_t peer = 0; peer < results.size() / metadata.size(); ++peer)
+        {
+            auto const peerResult = results[peer * metadata.size()];
+            if (peerResult != CUDA_SUCCESS)
+            {
+                if (failedRank == results.size())
+                {
+                    failedRank = peer;
+                }
+                if (peerResult != CUDA_ERROR_OUT_OF_MEMORY)
+                {
+                    failedRank = peer;
+                    break;
+                }
+            }
+        }
+        if (failedRank != results.size())
+        {
+            throw IpcNvlsAllocationError(static_cast<CUresult>(results[failedRank * metadata.size()]), failedRank);
+        }
+        return results;
+    }
+
+    //! Run a local setup phase on every rank and exchange its outcome before continuing.
+    //! The callback must not contain collectives. This cannot recover from process death
+    //! or a failure inside the rendezvous itself.
+    template <typename Setup>
+    void runLocalSetup(char const* phase, Setup&& setup) const
+    {
+        std::exception_ptr localError;
+        try
+        {
+            std::forward<Setup>(setup)();
+        }
+        catch (std::exception const&)
+        {
+            localError = std::current_exception();
+        }
+
+        auto const failures = allGather({localError ? 1 : 0});
+        if (localError)
+        {
+            std::rethrow_exception(localError);
+        }
+        for (size_t peer = 0; peer < failures.size(); ++peer)
+        {
+            if (failures[peer])
+            {
+                throw std::runtime_error(
+                    std::string("NVLS ") + phase + " failed on group rank " + std::to_string(peer));
+            }
+        }
+    }
+};
+
+using IpcNvlsRendezvousPtr = std::shared_ptr<IpcNvlsRendezvous const>;
+
+IpcNvlsRendezvousPtr makeMpiIpcNvlsRendezvous(std::set<int> ranks);
+
 template <typename T>
 class DeviceAllocationNvls
 {
@@ -100,47 +222,61 @@ public:
         this->free();
     }
 
-    void reset(size_t size, std::set<int> ranks)
+    void reset(size_t size, IpcNvlsRendezvousPtr rendezvous)
     {
         this->free();
-        _handle = ipcNvlsAllocate(size * sizeof(T), ranks);
-        _capacity = size;
+        mRendezvous = std::move(rendezvous);
+        if (!mRendezvous)
+        {
+            throw std::invalid_argument("NVLS rendezvous must not be null");
+        }
+        mHandle = mRendezvous->allocate(size * sizeof(T));
+        mCapacity = size;
+    }
+
+    // Preserve the existing MPI API.
+    void reset(size_t size, std::set<int> const& ranks)
+    {
+        reset(size, makeMpiIpcNvlsRendezvous(ranks));
     }
 
     // Return device pointer to multicast memory
     [[nodiscard]] T* getMulticastPointer() const
     {
-        return reinterpret_cast<T*>(_handle->mc_ptr);
+        return reinterpret_cast<T*>(mHandle->mc_ptr);
     }
 
     // Return device pointer for current rank
     [[nodiscard]] T* getUnicastPointer() const
     {
-        return reinterpret_cast<T*>(_handle->uc_ptr);
+        return reinterpret_cast<T*>(mHandle->uc_ptr);
     }
 
     // Return host list of device pointers to memory on each rank
     [[nodiscard]] T** getIpcUnicastPointers()
     {
-        return reinterpret_cast<T**>(_handle->ipc_uc_ptrs.data());
+        return reinterpret_cast<T**>(mHandle->ipc_uc_ptrs.data());
     }
 
     [[nodiscard]] size_t getCapacity() const
     {
-        return _capacity;
+        return mCapacity;
     }
 
     void free()
     {
-        if (_capacity > 0)
+        if (mHandle != nullptr)
         {
-            ipcNvlsFree(_handle);
-            _capacity = 0;
+            ipcNvlsFree(mHandle);
+            mHandle = nullptr;
         }
+        mCapacity = 0;
+        mRendezvous.reset();
     }
 
 private:
-    size_t _capacity = 0;
-    IpcNvlsHandle* _handle;
+    size_t mCapacity{0};
+    IpcNvlsHandle* mHandle{nullptr};
+    IpcNvlsRendezvousPtr mRendezvous;
 };
 } // namespace tensorrt_llm::runtime
