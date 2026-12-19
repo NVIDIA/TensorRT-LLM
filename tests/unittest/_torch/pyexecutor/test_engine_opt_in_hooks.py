@@ -427,7 +427,9 @@ def test_the_generation_rows_of_a_context_step_give_back_their_growth():
     assert scheduler._no_mix_split(rows) == []
     for manager in (scheduler.kv_cache_manager, scheduler._joint_draft_manager):
         assert [call.args[0] for call in manager.revert_allocate_generation.call_args_list] == rows
-    assert [row.py_batch_idx for row in rows] == [None, None]
+    # The batch indices stay until the executor harvests the previous step's samples, so a vetoed
+    # context step leaves the rows reading their pending samples.
+    assert [row.py_batch_idx for row in rows] == [0, 1]
 
 
 # ---- compute-probs override ----------------------------------------------------------------------
