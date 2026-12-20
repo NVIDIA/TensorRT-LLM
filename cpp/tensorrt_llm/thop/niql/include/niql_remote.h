@@ -1014,8 +1014,12 @@ typedef struct niql_remote_egress {
  * is not a netdev); -ENETUNREACH or another -errno of the kernel's or the socket's when no route
  * reaches peer_ipv4; -EADDRNOTAVAIL (a route without a source address); -EPROTO (no answer, or one
  * that names no output device); -ENXIO or if_indextoname's -errno (the device left after the
- * kernel answered). On any error but the first -EINVAL, src and dev are "". The Darwin test
- * backend has no route lookup: it answers 1, src niql_remote_egress_addr's and dev "". */
+ * kernel answered); rc8.34.10: -EOPNOTSUPP where an IPv4 policy rule selects by source port (ip
+ * rule sport), which a connection takes only at connect, after this lookup, so its route can leave
+ * through another device, or the -errno of the rule dump that could not be read (a kernel without
+ * IPv4 policy routing has no rules, so the lookup answers there). On any error but
+ * the first -EINVAL, src and dev are "". The Darwin test backend has no route lookup: it answers
+ * 1, src niql_remote_egress_addr's and dev "". */
 NIQL_API int32_t
 niql_remote_egress_route(const char *peer_ipv4,
                          uint16_t port,

@@ -2001,16 +2001,19 @@ typedef struct route4_more {
     /* rc8.34.8: /proc's lines, the first nproc of r; claimed, one byte each, set once a dump route
      * has claimed the line (rc8.34.9: every route, for its next hops as for the marks), and low,
      * the first line not claimed yet (the dump's order is /proc's, so the next route's line is low
-     * itself unless the table changed); marks, whether gates c and d's marks are wanted, and
-     * merr, their first failure */
+     * itself unless the table changed); marks, whether the marks are wanted (rc8.34.10, R3: by
+     * every reader), and merr, their first failure; alike (rc8.34.10, R3): the next hops of
+     * routes /proc prints alike join the first TOS-0 one's group (topo_routes' readers), where
+     * gates c and d keep each route's own group */
     int nproc;
     uint8_t *claimed;
-    int low, merr, marks;
+    int low, merr, marks, alike;
 } route4_more;
 
 /* rc8.34.4 (F1): a route's next hops that /proc/net/route leaves out (route4_more_route), each an
  * entry in the group of line at, the one the route claimed; at -1, no line of its key left (the
- * table was cut, or grew since /proc was read): a group of its own. 0, or m->err's -errno. */
+ * table was cut, or grew since /proc was read): a group of its own. tos (rc8.34.10, R3): the
+ * route's TOS. 0, or m->err's -errno. */
 static int
 route4_more_hops(route4_more *m,
                  uint32_t dest,
@@ -2018,7 +2021,8 @@ route4_more_hops(route4_more *m,
                  int metric,
                  const uint32_t *ifx,
                  int nh,
-                 int at) {
+                 int at,
+                 uint8_t tos) {
     int group = -1;
     for (int h = 0; h < nh; ++h) {
         char name[IFNAMSIZ];
@@ -2040,15 +2044,17 @@ route4_more_hops(route4_more *m,
                 return m->err = -EAGAIN;
             }
             group = m->r[at].group;
-            /* rc8.34.9 (#21362 CodeRabbit 6427864113): with the marks (gates c and d), each route
-             * keeps its own group, so a TOS route's mark stays on its own next hops; rc8.34.8 gave
-             * a later route's next hops the first alike line's group, where that line's TOS mark
-             * or group hid them from gate d. Without the marks a route's TOS is unread, and the
-             * readers take the first of the routes /proc prints alike (one with a TOS, or one
-             * appended): the next hops of all of them join its group, as before. */
-            for (int k = 0; k < at && !m->marks; ++k) {
+            /* rc8.34.9 (#21362 CodeRabbit 6427864113): for gates c and d each route keeps its own
+             * group, so a TOS route's mark stays on its own next hops; rc8.34.8 gave a later
+             * route's next hops the first alike line's group, where that line's TOS mark or group
+             * hid them from gate d. rc8.34.10 (R3): the other readers (alike) take the first TOS-0
+             * route of those /proc prints alike, as the kernel's TOS-0 lookups do, and the next
+             * hops of every TOS-0 one join its group (rc8.34.9's D1: an appended route's next hops
+             * count with the first's); a route with a TOS keeps its own group, which they skip
+             * (route_best). rc8.34.9 read no TOS there and joined every route printed alike. */
+            for (int k = 0; k < at && m->alike && !tos; ++k) {
                 if (m->r[k].dest == dest && m->r[k].mask == mask && m->r[k].metric == metric &&
-                    !strcmp(m->r[k].ifname, name)) {
+                    !m->r[k].tos && !strcmp(m->r[k].ifname, name)) {
                     group = m->r[k].group;
                     break;
                 }
@@ -2165,7 +2171,7 @@ route4_more_route(void *arg,
     if (at >= 0) {
         m->claimed[at] = 1;
     }
-    if (more && route4_more_hops(m, dest, mask, metric, ifx, nh, at) < 0) {
+    if (more && route4_more_hops(m, dest, mask, metric, ifx, nh, at, tos) < 0) {
         return;
     }
     if (m->marks && !m->merr) {
@@ -2188,14 +2194,16 @@ route4_more_route(void *arg,
  * stand-in is set (niql_test_set_rtnl_dump). rc8.34.8: merr (NULL: not wanted) asks for gates c
  * and d's marks (route4_more_mark): each route's TOS and kind on its line; one that could not be
  * read leaves *merr its -errno (0: all read, or no dump to read them from). rc8.34.9: each route
- * of the dump claims its line once, for its next hops and its marks alike (route4_more_route). */
+ * of the dump claims its line once, for its next hops and its marks alike (route4_more_route).
+ * rc8.34.10 (R3): alike, the grouping of topo_routes' readers (route4_more). */
 static int
 topo_routes_x(const char *root,
               topo_route **out,
               topo_nds *defaults,
               const char **why,
               scan_why *w,
-              int *merr) {
+              int *merr,
+              int alike) {
     *out = NULL;
     *why = NULL;
     if (merr) {
@@ -2273,7 +2281,8 @@ topo_routes_x(const char *root,
                          .defaults = defaults,
                          .next_group = (int)lines,
                          .nproc = n,
-                         .marks = merr != NULL};
+                         .marks = merr != NULL,
+                         .alike = alike};
         int dr = -ENOMEM; /* rc8.34.9: the claims (n bytes) serve the next hops too */
         if ((m.claimed = calloc(n ? (size_t)n : 1, 1))) {
             dr = route4_dump(route4_more_route, &m);
@@ -2300,10 +2309,25 @@ topo_routes_x(const char *root,
     return n;
 }
 
-/* topo_routes_x without the marks: every caller but gates c and d (niqlr_sys_pin_facts). */
+/* topo_routes_x for every caller but gates c and d (niqlr_sys_pin_facts): the storage scan, the
+ * path check and the netdev check. rc8.34.10 (R3): with the marks too, so a route with a TOS is
+ * none of theirs (route_best), as for the kernel's TOS-0 lookups, and the next hops of routes
+ * /proc prints alike join the first TOS-0 one's group (alike). Marks that could not be read leave
+ * the table not whole (ROUTES_MARKS): what a scan did not mark is unchecked, never clean, as for
+ * the next hops (ROUTES_HOPS). rc8.34.9 read no marks there. */
 static int
 topo_routes(const char *root, topo_route **out, topo_nds *defaults, const char **why, scan_why *w) {
-    return topo_routes_x(root, out, defaults, why, w, NULL);
+    int merr = 0;
+    const int n = topo_routes_x(root, out, defaults, why, w, &merr, 1);
+    if (n >= 0 && merr < 0) {
+        if (!*why) {
+            *why = ROUTES_MARKS;
+        }
+        if (w) {
+            why_add(w, ROUTES_MARKS, -merr);
+        }
+    }
+    return n;
 }
 
 /* The netdevs of IPv6 default routes (/proc/net/ipv6_route), other than lo and rejects, into
@@ -2363,12 +2387,13 @@ topo_defaults6(const char *root, topo_nds *defaults, scan_why *w) {
 }
 
 /* The entry of the longest matching route to ip (network order), the lowest metric, the first
- * listed; -1 none. */
+ * listed; -1 none. rc8.34.10 (R3): a route with a TOS is none, as for the kernel's TOS-0 lookups
+ * (topo_routes reads each route's TOS from the route dump; a table read without it has none). */
 static int
 route_best(const topo_route *r, int n, uint32_t ip) {
     int best = -1, bits = -1;
     for (int k = 0; k < n; ++k) {
-        if ((ip & r[k].mask) != r[k].dest) {
+        if (r[k].tos || (ip & r[k].mask) != r[k].dest) {
             continue;
         }
         int b = __builtin_popcount(r[k].mask);
@@ -4577,7 +4602,7 @@ niqlr_sys_pin_facts(const char *root, const char *netdev, const char *ipv4, niql
          * a throw route (printed by "*") as an ordinary one. */
         const char *rwhy = NULL;
         int merr = 0;
-        int nr = topo_routes_x(root, &r, defaults, &rwhy, NULL, &merr), best = -1;
+        int nr = topo_routes_x(root, &r, defaults, &rwhy, NULL, &merr, 0), best = -1;
         if (merr && !rwhy) {
             rwhy = ROUTES_MARKS;
         }
@@ -9278,11 +9303,13 @@ enum { /* FR_ACT_* */
  * no VRF), mark 0, uid 0, TOS 0, no protocol, no ports, no tunnel. So an iif other than lo, an
  * oif, an l3mdev rule, a mark not 0 under its mask, a tunnel id, a uid range past 0, a TOS or DSCP
  * not 0 (under its mask), a protocol, or a port range never match. unknown: suppress_ifgroup, or an
- * attribute past those NIQL knows; inverted: "not", which matches what its selectors do not. */
+ * attribute past those NIQL knows; inverted: "not", which matches what its selectors do not.
+ * sport (rc8.34.10): a source-port selector, a range (FRA_SPORT_RANGE) or a port under a mask
+ * (FRA_SPORT_MASK), which the egress route's screen reads (niqlr_sys_sport_ruled). */
 typedef struct rule4 {
     uint32_t prio, table, src, dst;
     int sp;
-    uint8_t src_len, dst_len, action, never, unknown, inverted;
+    uint8_t src_len, dst_len, action, never, unknown, inverted, sport;
 } rule4;
 
 typedef struct rule4_list {
@@ -9414,6 +9441,7 @@ rule4_msg(const struct nlmsghdr *h, void *ctx) {
                 ranged[d] = 1;
                 memcpy(&pstart[d], q, 2);
             }
+            x.sport |= !d; /* the kernel dumps a port selector only where the rule has one */
             break;
         }
         case RULE4_A_SPORT_MASK:
@@ -9423,6 +9451,7 @@ rule4_msg(const struct nlmsghdr *h, void *ctx) {
                 pmasked[d] = 1;
                 memcpy(&pmask[d], q, 2);
             }
+            x.sport |= !d;
             break;
         }
         case RULE4_A_DSCP:
@@ -9481,6 +9510,28 @@ rule4_dump(rule4_list *list) {
     sa = g_rule_dump_arg;
 #endif
     return rtnl4_dump(RTNL_GETRULE, RTNL_NEWRULE, rule4_msg, list, stand_in, sa);
+}
+
+/* rc8.34.10 (#21362 CodeRabbit 6431548744): whether an IPv4 policy rule selects by source port,
+ * in any table, with any action, "not" too. A TCP connection takes its source port at connect,
+ * after niql_remote_egress_route's lookup, which carries none, and the kernel routes it again
+ * with that port, so such a rule can send it by another table. 0 none; 1 one; -errno where the
+ * rules could not be read (rule4_dump's). A kernel without IPv4 policy routing has no rules, so
+ * none selects by source port: without CONFIG_FIB_RULES no handler takes RTM_GETRULE
+ * (rtnetlink answers -EOPNOTSUPP), and with it but without CONFIG_IP_MULTIPLE_TABLES IPv4 has
+ * no rules (the dump ends -EAFNOSUPPORT): 0. */
+int
+niqlr_sys_sport_ruled(void) {
+    rule4_list list = {NULL, 0, 0};
+    int r = rule4_dump(&list);
+    if (r == -EOPNOTSUPP || r == -EAFNOSUPPORT) {
+        r = 0;
+    }
+    for (int k = 0; !r && k < list.n; ++k) {
+        r = list.r[k].sport;
+    }
+    free(list.r);
+    return r;
 }
 
 /* ---------------------------------------------- gate d's walk of the rules (rc8.34.7)
@@ -10443,6 +10494,12 @@ niqlr_sys_route_any(uint32_t dst, int oif, uint32_t from, uint32_t *src, int *ou
         *out_oif = 0;
     }
     return 1;
+}
+
+/* No policy rules here, so none selects by source port. */
+int
+niqlr_sys_sport_ruled(void) {
+    return 0;
 }
 
 /* Nor an exact-match one: no route of its own is proven (tier 3 is Linux only, as the topology). */

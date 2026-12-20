@@ -1999,6 +1999,14 @@ niql_remote_egress_route_from(const char *peer_ipv4,
         const int e = errno;
         return e > 0 ? -e : -ENXIO; /* the device left since the kernel answered */
     }
+    /* rc8.34.10 (#21362 CodeRabbit 6431548744): the connection takes its source port at connect,
+     * after this lookup, which carries none. Where a policy rule selects by source port, its
+     * route can leave through another device than this answer's, so the answer screens
+     * nothing: -EOPNOTSUPP, or the rule dump's -errno. */
+    const int sport = niqlr_sys_sport_ruled();
+    if (sport != 0) {
+        return sport < 0 ? sport : -EOPNOTSUPP;
+    }
     struct in_addr a = {.s_addr = s};
     if (!inet_ntop(AF_INET, &a, out->src, sizeof out->src)) {
         const int e = errno;

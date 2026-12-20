@@ -375,6 +375,14 @@ niqlr_sys_route_tcp(uint32_t dst,
  * niqlr_sys_route_tcp. */
 NIQL_HIDDEN int
 niqlr_sys_route_any(uint32_t dst, int oif, uint32_t from, uint32_t *src, int *out_oif);
+/* rc8.34.10 (#21362 CodeRabbit 6431548744): whether an IPv4 policy rule selects by source port
+ * (ip rule sport: a range, or a port under a mask), which a TCP connection takes only at
+ * connect, after niql_remote_egress_route's lookup: 0 none; 1 one; -errno where the rules could
+ * not be read (the kernel's RTM_GETRULE dump, or the test's stand-in, niql_test_set_rule_dump).
+ * 0 where the kernel has no IPv4 policy routing (the dump's -EOPNOTSUPP or -EAFNOSUPPORT), and 0
+ * off Linux. */
+NIQL_HIDDEN int
+niqlr_sys_sport_ruled(void);
 /* rc8.34.5 (fabric ports, piece 3): whether dst is reached from src out of netdev oif by a route of
  * this host's own: the kernel's exact-match lookup (RTM_F_FIB_MATCH) through oif, a unicast route
  * that is not a default one. 0; -ENETUNREACH none; or -errno (it could not be asked: -ENOTSUP off

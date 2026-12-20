@@ -185,7 +185,11 @@ route leaves through, which need not hold the source address; on such a kernel i
 attributes, and returns 1. `niql_remote_egress_route_from` (ABI 2.7) asks for the route of a socket bound to a source
 address: the lookup carries that source, so the kernel's source rules (`ip rule from`, a VRF's) answer as they do for
 the connection, and the kernel refuses a source that is not this host's (Linux: `-ENETUNREACH`, as for a route it
-lacks). `niql_remote_netdev_rules` judges a network device by name as `niql_remote_path_rules`
+lacks). A connection takes its source port only at connect, after either lookup, so where an IPv4 policy rule
+selects by source port (`ip rule ... sport`), both return `-EOPNOTSUPP` (rc8.34.10): the connection's route can
+leave through another device. They return the rule dump's `-errno` where the rules cannot be read; a kernel
+without IPv4 policy routing has no rules, so there they answer.
+`niql_remote_netdev_rules` judges a network device by name as `niql_remote_path_rules`
 judges the device it finds for an address, so a caller screens the output device too, even one that holds no
 address. IPv4 only. With a sys_root (tests), the host's addresses come from `<sys_root>/niql-ifaddrs`.
 
