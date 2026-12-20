@@ -31,6 +31,7 @@ from tensorrt_llm._torch.modules.linear import (
     W4A16NVFP4LinearMethod,
     quant_config_has_nvfp4_activation_quantization,
 )
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 from tensorrt_llm.quantization.utils.fp4_utils import nvfp4_scaling_vector_size
@@ -814,7 +815,10 @@ def test_causal_lm_head_uses_global_w4a16_nvfp4_config(
 
 
 @pytest.mark.no_xdist
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() < 89,
+    reason="Requires CUDA SM89+ for Triton fp8e4nv support",
+)
 def test_triton_dequant_nvfp4_int64_offsets() -> None:
     """Guard against int32 stride-product overflow when output numel exceeds 2^31-1."""
     free_bytes, _ = torch.cuda.mem_get_info()
@@ -828,9 +832,10 @@ def test_triton_dequant_nvfp4_int64_offsets() -> None:
 
     device = "cuda"
 
-    # 3D MoE active dequant: E=129, N=4096, K=4096 -> expert 128 offset = 2^31
+    # 3D MoE active dequant (expert offset): E=129, N=4096, K=4096 -> expert 128 offset = 2^31
     num_experts, n_dim, k_dim = 129, 4096, 4096
     packed = torch.full((num_experts, n_dim, k_dim // 2), 0x22, dtype=torch.uint8, device=device)
+    packed[num_experts - 1].fill_(0x44)  # E2M1: 2.0 (distinct from expert 0's 1.0)
     scale = (
         torch.ones((num_experts, n_dim, k_dim // 16), dtype=torch.float32, device=device)
         .to(torch.float8_e4m3fn)
@@ -847,14 +852,15 @@ def test_triton_dequant_nvfp4_int64_offsets() -> None:
     )
     torch.testing.assert_close(
         out_3d[num_experts - 1],
-        torch.full((n_dim, k_dim), 2.0, dtype=torch.bfloat16, device=device),
+        torch.full((n_dim, k_dim), 4.0, dtype=torch.bfloat16, device=device),
     )
     del packed, scale, out_3d
     torch.cuda.empty_cache()
 
-    # 2D Linear dequant: N=262145, K=8192 -> row 262144 offset = 2^31
+    # 2D Linear dequant (row offset): N=262145, K=8192 -> row 262144 offset = 2^31
     n_2d, k_2d = 262145, 8192
     packed_2d = torch.full((n_2d, k_2d // 2), 0x22, dtype=torch.uint8, device=device)
+    packed_2d[-1].fill_(0x44)  # E2M1: 2.0 -> 2.0 * 1.5 = 3.0
     scale_2d = (
         torch.ones((n_2d, k_2d // 16), dtype=torch.float32, device=device)
         .to(torch.float8_e4m3fn)
@@ -867,5 +873,22 @@ def test_triton_dequant_nvfp4_int64_offsets() -> None:
         out_2d[0], torch.full((k_2d,), 1.5, dtype=torch.bfloat16, device=device)
     )
     torch.testing.assert_close(
-        out_2d[-1], torch.full((k_2d,), 1.5, dtype=torch.bfloat16, device=device)
+        out_2d[-1], torch.full((k_2d,), 3.0, dtype=torch.bfloat16, device=device)
+    )
+    del out_2d
+
+    # 3D MoE active dequant (row offset n_offs): reuse inputs as 1-expert 3D views
+    # with a distinct last-row sentinel to rule out stale-buffer reuse.
+    packed_2d[-1].fill_(0x55)  # E2M1: 3.0 -> 3.0 * 1.5 = 4.5
+    out_3d_rows = dequant_nvfp4_active_triton(
+        packed_2d.unsqueeze(0),
+        scale_2d.unsqueeze(0),
+        scale2_2d,
+        torch.ones(1, dtype=torch.uint8, device=device),
+    )
+    torch.testing.assert_close(
+        out_3d_rows[0, 0], torch.full((k_2d,), 1.5, dtype=torch.bfloat16, device=device)
+    )
+    torch.testing.assert_close(
+        out_3d_rows[0, -1], torch.full((k_2d,), 4.5, dtype=torch.bfloat16, device=device)
     )
