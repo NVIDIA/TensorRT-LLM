@@ -25,6 +25,7 @@ from tensorrt_llm.contracts.engine.v1.bindings import (
     request_pb2,
 )
 from tensorrt_llm.disaggregated_params import (
+    MULTIMODAL_HANDOFF_FIELDS,
     SIGNED_HANDOFF_OPAQUE_MAGIC,
     DisaggregatedParams,
     DisaggScheduleStyle,
@@ -69,8 +70,7 @@ _STYLE_NAMES = {s.name.lower(): p for p, s in PROTO_SCHEDULE_STYLE_TO_NATIVE.ite
 _UNSUPPORTED_FIELDS: tuple[str, ...] = (
     "multimodal_embedding_handles",
     "multimodal_hashes",
-    "mrope_position_ids_handle",
-    "mrope_position_deltas_handle",
+    *MULTIMODAL_HANDOFF_FIELDS,
     "multimodal_input_layout",
     "prompt_embeds",
 )

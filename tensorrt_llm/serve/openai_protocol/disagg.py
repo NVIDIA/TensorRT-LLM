@@ -21,8 +21,10 @@ from typing import List, Optional, Union
 
 import torch
 
+from tensorrt_llm.disaggregated_params import MULTIMODAL_HANDOFF_FIELDS
 from tensorrt_llm.llmapi import ConversationParams as LlmConversationParams
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
+from tensorrt_llm.llmapi import DisaggScheduleStyle
 from tensorrt_llm.serve.openai_protocol.chat import (ChatCompletionRequest,
                                                      ChatCompletionResponse)
 from tensorrt_llm.serve.openai_protocol.common import (ConversationParams,
@@ -157,6 +159,14 @@ def to_disaggregated_params(
     ctx_usage = tllm_disagg_params.ctx_usage
     if ctx_usage is not None and not isinstance(ctx_usage, UsageInfo):
         ctx_usage = UsageInfo.model_validate(ctx_usage)
+    handoff = {}
+    if (tllm_disagg_params.request_type == "context_only"
+            and tllm_disagg_params.schedule_style
+            != DisaggScheduleStyle.GENERATION_FIRST):
+        handoff = {
+            name: getattr(tllm_disagg_params, name)
+            for name in MULTIMODAL_HANDOFF_FIELDS
+        }
     return DisaggregatedParams(
         request_type=tllm_disagg_params.request_type,
         first_gen_tokens=tllm_disagg_params.first_gen_tokens,
@@ -176,6 +186,7 @@ def to_disaggregated_params(
         remote_tail_start=tllm_disagg_params.remote_tail_start,
         multimodal_positions=tllm_disagg_params.multimodal_positions,
         multimodal_lengths=tllm_disagg_params.multimodal_lengths,
+        **handoff,
     )
 
 
@@ -184,6 +195,11 @@ def to_llm_disaggregated_params(
     if disaggregated_params is None:
         return None
     ctx_usage = disaggregated_params.ctx_usage
+    handoff = {}
+    # Match the case normalization in LlmDisaggregatedParams.
+    if disaggregated_params.request_type.lower() == "generation_only":
+        handoff = disaggregated_params.model_dump(
+            include=set(MULTIMODAL_HANDOFF_FIELDS))
     return LlmDisaggregatedParams(
         request_type=disaggregated_params.request_type,
         first_gen_tokens=disaggregated_params.first_gen_tokens,
@@ -206,6 +222,7 @@ def to_llm_disaggregated_params(
         orig_elapsed_s=disaggregated_params.orig_elapsed_s,
         context_cancellation_token=disaggregated_params.
         context_cancellation_token,
+        **handoff,
     )
 
 

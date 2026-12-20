@@ -25,7 +25,7 @@ import numpy as np
 from tensorrt_llm.bindings import executor as tllme
 
 if TYPE_CHECKING:
-    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
+    from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalInputLayout
     from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 
 
@@ -35,6 +35,22 @@ class DisaggScheduleStyle(IntEnum):
 
 
 SIGNED_HANDOFF_OPAQUE_MAGIC = b"\x00TRTLLM_SH1\x00"
+
+MULTIMODAL_HANDOFF_FIELDS = (
+    "multimodal_input",
+    "multimodal_prompt_length",
+    "mrope_position_ids_handle",
+    "mrope_position_deltas_handle",
+)
+
+
+def is_text_only_handoff(params: object) -> bool:
+    """The context worker sent empty spans to mark a text-only prompt."""
+    return (
+        getattr(params, "multimodal_positions", None) == []
+        and getattr(params, "multimodal_lengths", None) == []
+        and getattr(params, "multimodal_input", None) is None
+    )
 
 
 @dataclass(slots=True, kw_only=True)
@@ -64,6 +80,9 @@ class DisaggregatedParams:
         multimodal_hashes (List[List[int]]): The multimodal hashes of each multimodal item in the request.
         multimodal_positions (List[int]): Prompt-token offset of each multimodal item.
         multimodal_lengths (List[int]): Prompt-token count of each multimodal item.
+        multimodal_input (MultimodalInput): The context worker's KV cache identity, including
+         hashes, positions, lengths, UUIDs and runs. It supplies the item spans when omitted.
+        multimodal_prompt_length (int): Token count of the expanded prompt for this identity.
         multimodal_input_layout (MultimodalInputLayout): Exact encoder-side
          prompt and multimodal layout to preserve during E/P handoff.
         prompt_embeds (PromptEmbeds): Identity (no rows) of the context request's
@@ -92,6 +111,8 @@ class DisaggregatedParams:
     multimodal_positions: Optional[List[int]] = None
     multimodal_lengths: Optional[List[int]] = None
     orig_elapsed_s: Optional[float] = None
+    multimodal_input: Optional["MultimodalInput"] = None
+    multimodal_prompt_length: int | None = None
 
     # E-P Disaggregated Params
     multimodal_embedding_handles: Optional[List[Dict[str, Any]]] = (
@@ -145,6 +166,17 @@ class DisaggregatedParams:
 
     def __post_init__(self):
         """Restore serialized layout and validate request and multimodal metadata."""
+        if self.multimodal_input is not None:
+            from tensorrt_llm.inputs.multimodal import MultimodalInput
+
+            if isinstance(self.multimodal_input, dict):
+                self.multimodal_input = MultimodalInput(**self.multimodal_input)
+            elif not isinstance(self.multimodal_input, MultimodalInput):
+                raise TypeError("multimodal_input must be MultimodalInput")
+            identity = self.multimodal_input
+            if self.multimodal_positions is None and self.multimodal_lengths is None:
+                self.multimodal_positions = identity.multimodal_positions
+                self.multimodal_lengths = identity.multimodal_lengths
         if self.multimodal_input_layout is not None:
             # Defer the import because inputs and executor import these parameters.
             from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
