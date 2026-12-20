@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import KVLayout
-from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction.dense_kv import (
+from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction.dense_kv_kernels import (
     build_dense_kv_copy,
 )
 

@@ -71,6 +71,11 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     ):
         with pytest.raises(ValueError):
             moves.prepare_inputs(item, compute_stream, ranges)
+    for cache in (item[0].target_cache, item[0].draft_cache):
+        cache.history_length = 7
+        with pytest.raises(ValueError, match="committed history"):
+            moves.prepare_inputs(item, compute_stream, [range(1, 5)])
+        cache.history_length = 0
     manager.index_mapper.gather_k_block_offsets.assert_not_called()
     with (
         mock.patch.object(dense_kv, "copy_base_page_rows_to_device") as copy_rows,
@@ -114,32 +119,22 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
 
 @pytest.mark.cpu_only
 def test_speculative_modes_are_an_explicit_per_method_allowlist():
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import TokenEvictionManager
     from tensorrt_llm._torch.pyexecutor._util import validate_kv_cache_compression_compatibility
     from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode as Mode
-    from tensorrt_llm.llmapi.llm_args import KvCacheCompressionConfig
 
-    class DFlashOnly(KvCacheCompressionConfig):
-        @property
-        def supported_speculative_modes(self):
-            return (Mode.DFLASH,)
-
-    config = DFlashOnly(algorithm="test_dflash")
+    assert TokenEvictionManager.supported_speculative_modes == ()
     kv = SimpleNamespace(enable_block_reuse=False)
-    for mode in Mode:
-        spec = SimpleNamespace(spec_dec_mode=mode)
-        if mode == Mode.DFLASH:
-            validate_kv_cache_compression_compatibility(config, kv, spec)
-        else:
-            with pytest.raises(ValueError, match="speculative decoding"):
-                validate_kv_cache_compression_compatibility(config, kv, spec)
-
-    tri = _make_tri_config(eviction_mode="union")
-    assert set(tri.supported_speculative_modes) == {
-        Mode.MTP,
-        Mode.MTP_EAGLE_ONE_MODEL,
-        Mode.EAGLE3_ONE_MODEL,
-    }
-    assert not _make_tri_config(eviction_mode="per_head").supported_speculative_modes
+    for policy in ("union", "per_head", "per_layer_perhead"):
+        method = _make_triattention(eviction_mode=policy)
+        with mock.patch("tensorrt_llm._torch.pyexecutor._util.is_sm_100f", return_value=True):
+            for mode in Mode:
+                spec = SimpleNamespace(spec_dec_mode=mode)
+                if mode in method.supported_speculative_modes:
+                    validate_kv_cache_compression_compatibility(method.config, kv, spec)
+                else:
+                    with pytest.raises(ValueError, match="speculative decoding"):
+                        validate_kv_cache_compression_compatibility(method.config, kv, spec)
 
 
 @pytest.mark.cpu_only
@@ -302,7 +297,7 @@ def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second)
     requests = [_make_request(i, py_prompt_len=2) for i in range(2)]
     target_caches = [
         SimpleNamespace(
-            capacity=10, history_length=10, is_active=True, resize=mock.Mock(return_value=True)
+            capacity=10, history_length=2, is_active=True, resize=mock.Mock(return_value=True)
         )
         for _ in requests
     ]

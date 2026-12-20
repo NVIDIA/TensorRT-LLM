@@ -198,39 +198,40 @@ def bind_kv_cache_managers(self, kv_cache_manager, draft_kv_cache_manager=None):
     super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
 ```
 
-The defaults are empty. Binding checks the target and any independent draft
-cache, rejects unknown names and undeclared features, and checks that peers
-serve the same requests. A declaration admits a configuration. The method
+These internal declarations default to empty or disabled. Binding checks
+both caches, rejects unknown names and undeclared capabilities, and verifies
+that ranks exchanging data serve the same requests. A declaration admits a configuration. The method
 still needs to validate the combination and test its actual implementation.
 
 | Declaration or configuration | Required behavior and test |
 |---|---|
-| `dense_kv` | Verify the local K/V pools, page layout, auxiliary buffers and sliding windows. Compare the moved bytes with a reference across page boundaries. |
+| `dense_kv` | Verify the backend writes HND pages, then check local pools, auxiliary buffers and sliding windows. Compare the moved bytes with a reference across page boundaries. |
 | `mla`, `sparse_mla` | Supply compatible scoring and movement for shared latent rows. Move associated index data and scales with the same positions. TriAttention currently declines both. |
 | `tp`, `attention_dp` | Distinguish supported topologies from data dependencies. Test request order, empty ranks and a single-rank allocation failure. Attention DP ranks with different requests must act locally. |
 | `pp`, `cp` | Map the owning PP rank's global layers to local cache rows. For CP, translate global token positions to shards. Test uneven partitions. The dense copy currently declines CP. |
 | `supports_disaggregated_serving` | Preserve source pages until the P/D transfer completes. Test cancellation and a generation request before and after import. Transfer additional algorithm state explicitly if required. |
 | `supports_independent_draft_kv_cache` | An independent draft cache has its own page table and reserved tail. Test both caches across accepted and rejected draft tokens. |
-| `supported_speculative_modes` | The compression config lists the resolved `SpeculativeDecodingMode` members the algorithm supports. Test accepted and rejected modes with overlap on and off. |
+| `supported_speculative_modes` | The eviction manager lists the resolved `SpeculativeDecodingMode` members the algorithm supports. Test accepted and rejected modes with overlap on and off. |
 
-Speculative decoding and independent draft storage are separate. A method can
-use a drafter without a second KV manager. Override only the mode list in the
-method's config. An empty tuple rejects all speculative modes. For example,
-a method verified only with DFlash can return `(Mode.DFLASH,)`, where `Mode`
-is TensorRT-LLM's existing `SpeculativeDecodingMode`. TriAttention currently
-lists MTP, MTP-EAGLE and EAGLE3 in `union` mode. Its other policies return `()`.
+The internal tuple describes support and does not enable modes in the engine.
+Use the existing `SpeculativeDecodingMode` members. TriAttention lists MTP,
+MTP-EAGLE and EAGLE3 for `union`, and leaves the tuple empty for other
+policies. Test these declarations against the existing admission checks.
 
 #### Execute a round
 
 1. Implement `should_evict(request, source_length)` using the confirmed physical
    length. Call `collect_eviction_requests` at a safe hook with any next-step
-   reservations. Ranks sharing inputs or scores must call even with no candidates.
+   reservations. Ranks sharing scores must call even with no candidates.
 2. Declare `"input"` for peer input shards and `"scoring"` for peer scores.
    Use `stage_group` only at points all participating ranks reach. The prefill
    chunk callback is local. The policy arranges the exchange and reduction.
+   TriAttention scores TP union requests one at a time in the agreed order.
 3. For dense movement, bind the policy's contiguous int32 position rows on
    the cache device once. Supply one `range(start, stop)` per request to
-   `prepare_inputs`. The prefix before `start` stays untouched. The first
+   `prepare_inputs`. Full-attention layers preserve the prefix before `start`.
+   Sliding layers write the most recent window at `[stop - window, stop)`.
+   Only write private, mutable slots and retain the committed history. The first
    `stop - start` entries of each decision row must be increasing absolute
    source positions in `[start, source_length)`. The remaining columns are
    padding. Test this property outside the hot path to avoid a device readback.

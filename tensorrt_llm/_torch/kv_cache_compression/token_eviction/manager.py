@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
     from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from ...pyexecutor.llm_request import LlmRequest
+    from ...speculative.interface import SpeculativeDecodingMode
 
 
 class EvictionRequest(NamedTuple):
@@ -75,6 +76,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
     supported_parallelism: tuple[Parallelism, ...] = ()
     supports_disaggregated_serving = False
     supports_independent_draft_kv_cache = False
+    supported_speculative_modes: tuple[SpeculativeDecodingMode, ...] = ()
     cross_rank_stages: tuple[EvictionStage, ...] = ()
 
     def bind_kv_cache_managers(
@@ -133,11 +135,10 @@ class TokenEvictionManager(KVCacheCompressionManager):
         requests: Iterable[LlmRequest],
         *,
         reserved_ids: Collection[int] = (),
-        num_selected_tokens: int = 0,
     ) -> list[EvictionRequest]:
-        """Align requests before the first cross-rank stage, including empty ranks."""
+        """Resolve live requests and align peer scoring, including empty ranks."""
         manager, draft = self.kv_cache_manager, self.draft_kv_cache_manager
-        group = Distributed.get(manager.mapping) if self.cross_rank_stages else None
+        group = self.stage_group("scoring")
         candidates = []
         try:
             for request in requests:
@@ -193,13 +194,12 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 group.tp_allgather_int64([-1], prefer_cpu=True)
             raise
         if group is not None:
-            self._check_shared_requests(group, candidates, num_selected_tokens)
+            self._check_shared_requests(group, candidates)
         return candidates
 
-    def _check_shared_requests(
-        self, group: Distributed, candidates: list[EvictionRequest], num_selected_tokens: int
-    ) -> None:
-        """All participating stages share the same request order."""
+    @staticmethod
+    def _check_shared_requests(group: Distributed, candidates: list[EvictionRequest]) -> None:
+        """Local filtering must leave the same score rows on every participating rank."""
         count = len(candidates)
         if (group.tp_allgather_int64([count], prefer_cpu=True) != count).any():
             raise RuntimeError("TP ranks disagree on eviction request count")
@@ -207,15 +207,8 @@ class TokenEvictionManager(KVCacheCompressionManager):
             return
         # Keep all 64 bits of unsigned request IDs on the signed transport.
         rows = [
-            (
-                r.py_request_id,
-                r.py_prompt_len,
-                r.py_num_compressed_tokens,
-                n,
-                tail,
-                num_selected_tokens,
-            )
-            for r, _, _, n, tail, _ in candidates
+            (r.py_request_id, r.py_prompt_len, r.py_num_compressed_tokens, length)
+            for r, _, _, length, _, _ in candidates
         ]
         plan = np.asarray(rows, dtype=np.uint64).view(np.int64).ravel()
         if (group.tp_allgather_int64(plan, prefer_cpu=True) != plan).any():

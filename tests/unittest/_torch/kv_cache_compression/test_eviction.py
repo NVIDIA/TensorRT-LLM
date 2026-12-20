@@ -246,20 +246,16 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
     }
     method.kv_cache_manager.kv_cache_map = caches
     method._single_request_scores = torch.empty(4)
-    peer = np.array([(index, 2, 0, 10, 0, 4) for index in (7, 8)], dtype=np.int64).reshape(-1)
+    peer = np.array([(index, 2, 0, 10) for index in (7, 8)], dtype=np.int64).reshape(-1)
 
     with (
         mock.patch.object(Distributed, "get") as group,
-        mock.patch.object(
-            torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=42)
-        ),
-        mock.patch.object(get_memory_buffers(), "get_buffer", return_value=torch.empty(8)),
+        mock.patch.object(get_memory_buffers(), "get_buffer") as allocate,
         mocked_eviction_gpu(method) as stage,
     ):
 
-        def run(batch, *, peer_ready=1):
-            # Count and readiness are both one-element messages. Match by collective order.
-            replies = iter(([2], peer, [peer_ready]))
+        def run(batch):
+            replies = iter(([2], peer))
 
             def gather(values, *, prefer_cpu):
                 assert prefer_cpu
@@ -274,30 +270,24 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
                 run(batch)
         stage.assert_not_called()
         caches[8].is_active = True
+        group.return_value.tp_allgather_int64.reset_mock()
         run(requests)
-        assert stage.call_count == 1
+        assert [call.args[0][0].request for call in stage.call_args_list] == requests
+        assert group.return_value.tp_allgather_int64.call_count == 2
+        allocate.assert_not_called()
         caches[8].history_length = 11
         with pytest.raises(RuntimeError, match="finalized history"):
             run(requests)
         group.return_value.tp_allgather_int64.assert_called_with([-1], prefer_cpu=True)
-        assert stage.call_count == 1
-        caches[8].history_length = 2
-        for request in requests:
-            request.py_num_compressed_tokens = 0
-        method.cross_rank_stages = ("input", "scoring")
-        with pytest.raises(RuntimeError, match="TP peer failed"):
-            run(requests, peer_ready=-1)
-        stage.assert_called_once()
-        run(requests, peer_ready=0)
-        assert [len(call.args[0]) for call in stage.call_args_list] == [2, 1, 1]
-        group.assert_called_with(mapping)
+        assert stage.call_count == 2
 
-        # An input-only exchange still needs every rank, even one with an empty batch.
+        # Declaring an input dependency must not launch a score collective.
         method.cross_rank_stages = ("input",)
         assert method.stage_group("input") is group.return_value
-        assert method.stage_group("scoring") is None
-        with pytest.raises(RuntimeError, match="request count"):
-            run([])
+        group.reset_mock()
+        requests[0].py_num_compressed_tokens = 0
+        run(requests[:1])
+        group.assert_not_called()
         assert stage.call_count == 3
 
 

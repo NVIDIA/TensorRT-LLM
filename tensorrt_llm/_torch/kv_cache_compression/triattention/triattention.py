@@ -37,6 +37,7 @@ from tensorrt_llm.logger import logger
 from ...distributed import allgather
 from ...memory_buffer_utils import get_memory_buffers
 from ...modules.top_k import TopK, TopKImplementation
+from ...speculative.interface import SpeculativeDecodingMode
 from ..buffers import use_buffers
 from ..token_eviction.compaction import (
     DenseKVCompaction,
@@ -99,6 +100,12 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self.budget = config.budget
         self.beta = config.beta
         self.eviction_mode = config.eviction_mode
+        if self.eviction_mode == "union":
+            self.supported_speculative_modes = (
+                SpeculativeDecodingMode.MTP,
+                SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL,
+                SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
+            )
         if self.eviction_mode == "union" and not config.normalize_scores:
             logger.warning("TriAttention union mode enables score normalization")
         self.normalize_scores = self.eviction_mode == "union" or config.normalize_scores
@@ -262,14 +269,12 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self, requests: Iterable["LlmRequest"], *, reserved_ids: Collection[int] = ()
     ) -> None:
         """Keep the prompt and the selected decode tokens, then return unused pages."""
-        candidates = self.collect_eviction_requests(
-            requests, reserved_ids=reserved_ids, num_selected_tokens=self.budget
-        )
+        candidates = self.collect_eviction_requests(requests, reserved_ids=reserved_ids)
         if not candidates:
             return
         count = len(candidates)
         scores = self._batch_score_buffer(count)
-        # On OOM, commit each request before the next one can fail.
+        # Commit each serial move before starting the next request.
         batches = ([item] for item in candidates) if count > 1 and scores is None else (candidates,)
         compaction = self.compaction
         for batch in batches:
@@ -285,46 +290,29 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             update_cache_lengths(batch, kept)
 
     def _batch_score_buffer(self, count: int) -> torch.Tensor | None:
-        """Use batch scores only when every rank sharing decisions can allocate them."""
-        if count == 1:
+        """TP union uses the resident row so peers issue the same sequence of collectives."""
+        if count == 1 or "scoring" in self.cross_rank_stages:
             return None
         if count > self._request_capacity:
             raise ValueError("TriAttention request count exceeds batch capacity")
         scores = self._single_request_scores
-        group = self.stage_group("scoring")
         try:
             # Keep the compiled single-request buffer intact and reuse extra rows on this stream.
             with torch.cuda.device_of(scores):
                 stream = torch.cuda.current_stream()
-                buffer = get_memory_buffers().get_buffer(
+                return get_memory_buffers().get_buffer(
                     [scores.numel() * count],
                     scores.dtype,
                     buffer_name=f"kvcc_batch_scores_{stream.cuda_stream}",
                     reserve_buffer=False,
                 )
         except torch.OutOfMemoryError:
-            buffer = None
-        except Exception:
-            if group is not None:
-                group.tp_allgather_int64([-1], prefer_cpu=True)
-            raise
-
-        # Every peer must issue the same number of score collectives, even on a local OOM.
-        if group is not None:
-            ready = group.tp_allgather_int64([int(buffer is not None)], prefer_cpu=True)
-            if (ready < 0).any():
-                raise RuntimeError("A TP peer failed to allocate the TriAttention score buffer")
-            if not ready.all():
-                buffer = None
-        if buffer is not None:
-            return buffer
-
-        logger.warning_once(
-            f"Use serial eviction for {count} requests after allocation failure "
-            f"(required bytes: {scores.nbytes * count})",
-            key="triattention_batch_scores_oom",
-        )
-        return None
+            logger.warning_once(
+                f"Use serial eviction for {count} requests after allocation failure "
+                f"(required bytes: {scores.nbytes * count})",
+                key="triattention_batch_scores_oom",
+            )
+            return None
 
     def select_tokens(
         self, batch: Sequence[EvictionRequest], *, score_buffer: torch.Tensor | None = None

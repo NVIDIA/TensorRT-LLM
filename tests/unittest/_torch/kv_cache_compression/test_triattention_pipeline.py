@@ -75,7 +75,6 @@ def _factory_model_engine(pretrained_config: object) -> SimpleNamespace:
         model=SimpleNamespace(
             model_config=SimpleNamespace(
                 pretrained_config=pretrained_config,
-                attn_backend="TRTLLM",
                 quant_config=None,
             )
         ),
@@ -101,14 +100,6 @@ class TestConfigAndFactory:
                 kv_cache_config=SimpleNamespace(enable_block_reuse=True),
             )
             mgr.bind_kv_cache_managers(fake_v2)
-            engine = _factory_model_engine(pretrained_config)
-            engine.model.model_config.attn_backend = "VANILLA"
-            with pytest.raises(ValueError, match="HND"):
-                create_kv_cache_compression_manager(
-                    cfg,
-                    model_engine=engine,
-                    kv_cache_config=SimpleNamespace(enable_block_reuse=True),
-                )
         assert isinstance(mgr, TriAttentionCompressionManager)
         assert mgr.budget == 32
         assert mgr.beta == 16

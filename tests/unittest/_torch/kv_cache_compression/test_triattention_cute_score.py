@@ -398,7 +398,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
                 i: SimpleNamespace(
                     is_active=True,
                     capacity=int(lengths[i]),
-                    history_length=int(lengths[i]),
+                    history_length=int(prompts[i]),
                     resize=mock.Mock(return_value=True),
                 )
                 for i in range(2)
