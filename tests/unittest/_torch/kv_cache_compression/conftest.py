@@ -165,7 +165,7 @@ def make_test_pretrained_config():
     return AutoConfig.from_pretrained(make_test_model_dir())
 
 
-def make_triattention(**overrides):
+def make_triattention(*, mapping=None, **overrides):
     """Construct a manager while isolating GPU-owned persistent state."""
     from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
         TriAttentionCompressionManager,
@@ -176,7 +176,10 @@ def make_triattention(**overrides):
             make_tri_config(**overrides),
             pretrained_config=make_test_pretrained_config(),
         )
-        manager.bind_kv_cache_managers(make_fake_v2())
+        cache = make_fake_v2()
+        if mapping is not None:
+            cache.mapping = mapping
+        manager.bind_kv_cache_managers(cache)
         return manager
 
 

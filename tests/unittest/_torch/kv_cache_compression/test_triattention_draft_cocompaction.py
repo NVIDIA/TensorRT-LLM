@@ -296,7 +296,6 @@ def test_batch_scores_reuse_allocator_and_report_oom():
 
     manager = _make_triattention()
     manager._request_capacity = 2
-    manager._shared_score_mapping = None
     manager._single_request_scores = torch.empty(16, dtype=torch.float32)
     score_buffer = torch.empty(32, dtype=torch.float32)
     with (

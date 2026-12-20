@@ -114,6 +114,12 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         )
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
         self._request_capacity = kv_cache_manager.max_batch_size
+        mapping = kv_cache_manager.mapping
+        self.requires_cross_rank_scores = (
+            self.eviction_mode == "union"
+            and mapping.tp_size > 1
+            and mapping.tp_group_shares_requests
+        )
         self._initialize_triattention()
 
     def _load_calibration(self) -> None:
@@ -252,8 +258,8 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
         scores = self._single_request_scores
         group = (
-            Distributed.get(self._shared_score_mapping)
-            if self._shared_score_mapping is not None
+            Distributed.get(self.kv_cache_manager.mapping)
+            if self.requires_cross_rank_scores
             else None
         )
         try:
@@ -297,9 +303,9 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         """Score locally, combine shared scores and select the retained positions."""
         request_count = len(batch)
         self._score_tokens(request_count, score_buffer)
-        if self._shared_score_mapping is not None:
+        if self.requires_cross_rank_scores:
             scores = self._selection_scores_rows
-            gathered = allgather(scores[:request_count], self._shared_score_mapping, dim=0)
+            gathered = allgather(scores[:request_count], self.kv_cache_manager.mapping, dim=0)
             fold_union_ranks(gathered, scores, request_count=request_count)
         self._select_topk_tokens(request_count)
 
@@ -397,9 +403,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         q_real, q_imag, mlr_coef, self._freq_scale_sq = (
             tensor.to(device=device, dtype=torch.float32).contiguous()
             for tensor in (q_real, q_imag, mlr_coef, self._freq_scale_sq)
-        )
-        self._shared_score_mapping = (
-            mapping if (self.eviction_mode == "union" and tp_size > 1) else None
         )
         num_q_heads = int(q_real.shape[1])
         num_freqs = int(q_real.shape[2])

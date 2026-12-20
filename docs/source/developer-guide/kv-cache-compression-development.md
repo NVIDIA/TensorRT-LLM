@@ -170,6 +170,22 @@ compression manager and invokes the corresponding hooks. Developers only need
 to subclass `KVCacheCompressionManager` and implement the hooks their method
 uses; the framework handles registration and callback wiring.
 
+### Cross-rank data dependencies
+
+A token eviction policy declares what it needs from other ranks serving the
+same requests. Both flags default to `False`. Resolve them when binding the
+cache managers if the answer depends on the parallel layout.
+
+- `requires_cross_rank_inputs` describes a need for input shards owned by
+  peers. The policy arranges their exchange at a rank-symmetric point.
+- `requires_cross_rank_scores` enables the TP request-order checks before
+  scoring. The policy chooses how to combine the scores.
+
+TriAttention uses local inputs. Only `union` with multiple TP ranks sharing
+requests needs peer scores. Attention DP ranks serving different requests
+keep their scores local. Neither flag initiates an input transfer or adds a
+collective to the prefill chunk callback.
+
 ## Storage-bound methods
 
 Cold-page compression is a storage-bound method that encodes KV Pages into a

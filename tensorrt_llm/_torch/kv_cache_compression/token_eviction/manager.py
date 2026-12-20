@@ -29,7 +29,6 @@ from ..buffers import use_buffers
 from .compaction import TokenCompaction
 
 if TYPE_CHECKING:
-    from tensorrt_llm.mapping import Mapping
     from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
 
     from ...pyexecutor.llm_request import LlmRequest
@@ -49,7 +48,9 @@ class TokenEvictionManager(KVCacheCompressionManager):
     """A policy chooses when to evict and which positions to keep. The runtime moves KV."""
 
     compaction: TokenCompaction
-    _shared_score_mapping: Mapping | None = None
+    # Declare data needed from other ranks for the same requests in this deployment.
+    requires_cross_rank_inputs: bool = False
+    requires_cross_rank_scores: bool = False
 
     def evict(self, requests: Iterable[LlmRequest], *, reserved_ids: Collection[int] = ()) -> None:
         """Call after KV writes. Protect any next-step reservations in reserved_ids."""
@@ -77,8 +78,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
         self, requests: Iterable[LlmRequest], reserved_ids: Collection[int]
     ) -> list[EvictionRequest]:
         manager, draft = self.kv_cache_manager, self.draft_kv_cache_manager
-        mapping = self._shared_score_mapping
-        group = Distributed.get(mapping) if mapping is not None else None
+        group = Distributed.get(manager.mapping) if self.requires_cross_rank_scores else None
         candidates = []
         try:
             for request in requests:

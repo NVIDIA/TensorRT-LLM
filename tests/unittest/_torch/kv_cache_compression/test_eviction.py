@@ -18,6 +18,7 @@ from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
 from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import TokenEvictionManager
 from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm.mapping import Mapping
 
 from .conftest import (
     make_fake_v2,
@@ -158,8 +159,31 @@ def test_compaction_rejects_layers_without_paired_kv(shape):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "mode, tp_size, attention_dp, needs_scores",
+    [
+        ("union", 1, False, False),
+        ("union", 2, True, False),
+        ("union", 2, False, True),
+        ("per_head", 2, False, False),
+        ("per_layer_perhead", 2, False, False),
+    ],
+)
+def test_triattention_cross_rank_data(mode, tp_size, attention_dp, needs_scores):
+    mapping = Mapping(world_size=tp_size, rank=0, tp_size=tp_size, enable_attention_dp=attention_dp)
+    policy = make_triattention(mapping=mapping, eviction_mode=mode)
+    assert not policy.requires_cross_rank_inputs
+    assert policy.requires_cross_rank_scores is needs_scores
+    if not needs_scores:
+        with mock.patch.object(Distributed, "get") as group:
+            policy.evict([])
+            group.assert_not_called()
+
+
+@pytest.mark.cpu_only
 def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
-    method = make_triattention(budget=4, beta=4, eviction_mode="union")
+    mapping = Mapping(world_size=2, rank=0, tp_size=2)
+    method = make_triattention(budget=4, beta=4, eviction_mode="union", mapping=mapping)
     requests = [make_request(index, py_prompt_len=2) for index in (7, 8)]
     caches = {
         request.py_request_id: SimpleNamespace(
@@ -168,7 +192,6 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
         for request in requests
     }
     method.kv_cache_manager.kv_cache_map = caches
-    method._shared_score_mapping = object()
     method._single_request_scores = torch.empty(4)
     peer = np.array([(index, 2, 0, 10, 0, 4) for index in (7, 8)], dtype=np.int64).reshape(-1)
 
@@ -213,10 +236,13 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
         stage.assert_called_once()
         run(requests, peer_ready=0)
         assert [len(call.args[0]) for call in stage.call_args_list] == [2, 1, 1]
-        for request in requests:
-            request.py_num_compressed_tokens = 0
+        group.assert_called_with(mapping)
+
+        # Receiving peer inputs does not require the score collective.
+        requests[0].py_num_compressed_tokens = 0
+        method.requires_cross_rank_inputs = True
+        method.requires_cross_rank_scores = False
         group.reset_mock()
-        method._shared_score_mapping = None
         run(requests[:1])
         group.assert_not_called()
         assert stage.call_count == 4
