@@ -96,7 +96,7 @@ def _get_local_host_id() -> str:
     different host keys, leaving multi-container deployments on the inter-host path.
     """
     host_id = os.environ.get("NCCL_HOSTID")
-    if host_id:
+    if host_id is not None:
         return host_id
     hostname, boot_id = peer_host_info()
     return hostname + boot_id

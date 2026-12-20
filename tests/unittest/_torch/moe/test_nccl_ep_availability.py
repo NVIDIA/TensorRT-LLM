@@ -697,6 +697,9 @@ def test_get_local_host_id(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NCCL_HOSTID", "custom-host")
     assert ep_utils._get_local_host_id() == "custom-host"
 
+    monkeypatch.setenv("NCCL_HOSTID", "")
+    assert ep_utils._get_local_host_id() == ""
+
 
 @pytest.mark.parametrize(
     ("peers", "remote_reasons", "fail_uuids", "expected_reason", "expected_queries"),
