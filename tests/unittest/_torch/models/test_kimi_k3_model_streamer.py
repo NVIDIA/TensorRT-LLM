@@ -41,6 +41,9 @@ def _multimodal_wrapper(
     from tensorrt_llm._torch.models.modeling_kimi_k3_vl import KimiK3ForConditionalGeneration
 
     class Wrapper:
+        llm: Any
+        mm_encoder: torch.nn.Module | None
+        model_config: SimpleNamespace
         _LANG_PREFIX = KimiK3ForConditionalGeneration._LANG_PREFIX
         _ensure_mm_encoder = KimiK3ForConditionalGeneration._ensure_mm_encoder
         load_weights = KimiK3ForConditionalGeneration.load_weights
