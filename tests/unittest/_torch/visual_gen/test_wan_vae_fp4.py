@@ -169,3 +169,46 @@ def test_nvfp4_wan_conv_reuses_cubin_across_runtime_shapes() -> None:
     finally:
         _fp4_compile_cache.clear()
         _fp4_compile_cache.update(saved_cache)
+
+
+@pytest.mark.no_xdist
+def test_fused_nvfp4_quant_int64_offsets() -> None:
+    """Verify 64-bit row offsets when M * C exceeds signed int32 max."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    major, minor = torch.cuda.get_device_capability()
+    if major * 10 + minor < 89:
+        pytest.skip("Fused NVFP4 Triton quant kernels require SM89+ (tl.float8e4nv)")
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 8 * (1024**3):
+        pytest.skip("Requires at least 8 GiB free GPU memory")
+
+    rows, channels = 4_194_305, 512  # row 4,194,304 starts at 4,194,304 * 512 = 2^31 > INT32_MAX
+    x = torch.zeros((rows, channels), device="cuda", dtype=torch.bfloat16)
+    g = torch.Generator(device="cuda").manual_seed(0)
+    row_first = torch.randn((1, channels), generator=g, device="cuda", dtype=torch.bfloat16) * 1.5
+    row_last = (
+        torch.randn((1, channels), generator=g, device="cuda", dtype=torch.bfloat16) * 3.0 + 0.5
+    )
+    x[0] = row_first[0]
+    x[-1] = row_last[0]
+    gs = torch.tensor([448.0 * 6.0 / 4.0], device="cuda", dtype=torch.float32)
+
+    ref_first_xq, ref_first_sf = silu_nvfp4_quant(row_first, gs)
+    ref_last_xq, ref_last_sf = silu_nvfp4_quant(row_last, gs)
+    xq, sf = silu_nvfp4_quant(x, gs)
+    assert torch.equal(xq[0], ref_first_xq[0])
+    assert torch.equal(xq[-1], ref_last_xq[0])
+    assert torch.equal(sf[0], ref_first_sf[0])
+    assert torch.equal(sf[-1], ref_last_sf[0])
+    del xq, sf
+
+    gamma = torch.randn((channels,), generator=g, device="cuda", dtype=torch.bfloat16)
+    scale = channels**0.5
+    ref_first_xq, ref_first_sf = rmsnorm_silu_nvfp4_quant(row_first, gs, gamma, scale)
+    ref_last_xq, ref_last_sf = rmsnorm_silu_nvfp4_quant(row_last, gs, gamma, scale)
+    xq, sf = rmsnorm_silu_nvfp4_quant(x, gs, gamma, scale)
+    assert torch.equal(xq[0], ref_first_xq[0])
+    assert torch.equal(xq[-1], ref_last_xq[0])
+    assert torch.equal(sf[0], ref_first_sf[0])
+    assert torch.equal(sf[-1], ref_last_sf[0])
