@@ -3,6 +3,7 @@
 import importlib
 import importlib.util
 import pickle
+import re
 import sys
 import time
 import warnings
@@ -13,6 +14,7 @@ from pathlib import Path
 from queue import Queue
 from threading import Event, Lock, RLock
 from types import MethodType, ModuleType, SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -48,7 +50,7 @@ from tensorrt_llm.executor.utils import (ErrorResponse, RequestError,
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
-from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import LogprobParams, SamplingParams
 
@@ -1402,6 +1404,51 @@ def test_generation_first_rejects_generation_logits(request_type: str,
 
 
 @pytest.mark.cpu_only
+# One-model drafting admits only logprobs=0 in the simple format.
+@pytest.mark.parametrize("logprobs", [None, 0])
+@pytest.mark.parametrize("mtp", [True, False])
+@pytest.mark.parametrize("schedule_style",
+                         ["GENERATION_FIRST", "CONTEXT_FIRST"])
+def test_generation_first_logprobs_refused_with_one_model_drafting(
+        logprobs: int | None, mtp: bool, schedule_style: str) -> None:
+    # A generation_first request never receives the first token's score, so
+    # with one-model drafting asking for logprobs is refused before enqueue.
+    # context_first hands the score over.
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    captured = []
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 20
+    worker.llm_args = SimpleNamespace(speculative_config=MTPDecodingConfig(
+        max_draft_len=1) if mtp else None)
+    worker.engine = SimpleNamespace(
+        is_generation_model=True,
+        kv_cache_transceiver=object(),
+        enqueue_request=lambda request: captured.append(request) or 42)
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=2,
+                       logprobs=logprobs,
+                       logprobs_simple_format=logprobs is not None),
+        disaggregated_params=DisaggregatedParams(
+            request_type="generation_only",
+            first_gen_tokens=[4],
+            ctx_request_id=5,
+            disagg_request_id=5,
+            schedule_style=getattr(base_worker.DisaggScheduleStyle,
+                                   schedule_style)),
+    ).set_id(11)
+    if logprobs is not None and mtp and schedule_style == "GENERATION_FIRST":
+        with pytest.raises(RequestError, match="generation_first"):
+            worker._enqueue_request(request)
+        assert not captured
+    else:
+        assert worker._enqueue_request(request) == 42
+
+
+@pytest.mark.cpu_only
 def test_generation_only_request_keeps_only_prompt_embeds_identity() -> None:
     # A generation_first generation-only request carries the rows; the worker
     # enqueues only their identity.
@@ -1499,7 +1546,9 @@ def _prompt_embeds_worker(torch_dtype: str,
     [
         ("no_rows", "carries no rows"),
         ("no_backend", "requires the PyTorch backend"),
-        ("speculative_decoding", "with speculative decoding"),
+        ("speculative_decoding",
+         r"with speculative decoding \(the engine is not set up\)"),
+        ("speculative_decoding_admitted", None),
         ("attention_dp", "with attention data parallelism"),
         ("context_parallel", "with context parallelism"),
         ("model_refusal", "by SimpleNamespace: it reads token ids"),
@@ -1527,8 +1576,12 @@ def test_prompt_embeds_admission(case: str, match: str | None) -> None:
     rows, prompt_len = torch.ones(2, 4), 2
     if case == "no_backend":
         worker.llm_args = None
-    elif case == "speculative_decoding":
+    elif case.startswith("speculative_decoding"):
+        # Refused until setup_engine records the engine's verdict (None admits).
         worker.llm_args.speculative_config = object()
+        worker._speculative_prompt_embeds_reason = (
+            None if case.endswith("admitted") else
+            BaseWorker._speculative_prompt_embeds_reason)
     elif case == "attention_dp":
         worker.llm_args.parallel_config.enable_attention_dp = True
     elif case == "context_parallel":
@@ -1562,6 +1615,130 @@ def test_prompt_embeds_admission(case: str, match: str | None) -> None:
     else:
         with pytest.raises(RequestRejectedError, match=match):
             BaseWorker._check_prompt_embeds(worker, request)
+
+
+def _speculative_prompt_embeds_engine(
+        draft_model: Any, target_manager_cls: type,
+        draft_manager_cls: type | None) -> SimpleNamespace:
+    """An engine with ``draft_model`` as its drafter.
+
+    Managers are left unconstructed: only their class declarations are read.
+    """
+    model = SimpleNamespace(spec_worker=object(), draft_model=draft_model)
+    return SimpleNamespace(
+        model_engine=SimpleNamespace(model=model),
+        kv_cache_manager=object.__new__(target_manager_cls),
+        draft_kv_cache_manager=(None if draft_manager_cls is None else
+                                object.__new__(draft_manager_cls)))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("case, match", [
+    ("mtp_eagle", None),
+    ("separate_v2_draft_manager", None),
+    ("ngram", "decoding mode NGRAM"),
+    ("vanilla_mtp", "decoding mode MTP;"),
+    ("dynamic_tree", "dynamic tree"),
+    ("suffix_automaton", "suffix automaton"),
+    ("relaxed_acceptance", "relaxed acceptance"),
+    ("shared_target_kv", "over the target KV cache"),
+    ("pipeline_parallel", "pipeline parallelism"),
+    ("drafter_without_rows", "MTP drafter that does not read"),
+    ("draft_manager_keys_ids", "draft KV cache manager \\(KVCacheManager\\)"),
+    ("v1_target_and_draft", None),
+    ("mtp_inside_the_model", "MTP drafter that does not read"),
+])
+def test_speculative_prompt_embeds_allowlist(case: str,
+                                             match: str | None) -> None:
+    # Only one-model MTP-Eagle with a row-reading drafter admits
+    # prompt_embeds; each other mode is named in the reason.
+    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+    from tensorrt_llm.executor.base_worker import \
+        _speculative_prompt_embeds_unsupported_reason
+    from tensorrt_llm.llmapi.llm_args import (MTPDecodingConfig,
+                                              NGramDecodingConfig,
+                                              SAEnhancerConfig)
+
+    config = {
+        "ngram":
+        lambda: NGramDecodingConfig(max_draft_len=3),
+        "vanilla_mtp":
+        lambda: MTPDecodingConfig(max_draft_len=3, use_mtp_vanilla=True),
+        "dynamic_tree":
+        lambda: MTPDecodingConfig(
+            max_draft_len=3, use_dynamic_tree=True, dynamic_tree_max_topK=2),
+        "suffix_automaton":
+        lambda: MTPDecodingConfig(max_draft_len=3, sa_config=SAEnhancerConfig()
+                                  ),
+        "relaxed_acceptance":
+        lambda: MTPDecodingConfig(max_draft_len=3,
+                                  use_relaxed_acceptance_for_thinking=True),
+    }.get(case, lambda: MTPDecodingConfig(max_draft_len=3))()
+    if case == "shared_target_kv":
+        config._use_shared_kv_cache = True
+    llm_args = SimpleNamespace(
+        speculative_config=config,
+        parallel_config=SimpleNamespace(
+            pp_size=2 if case == "pipeline_parallel" else 1))
+    draft_model = {
+        "mtp_inside_the_model": None,
+        "drafter_without_rows": SimpleNamespace(takes_prompt_embeds_rows=False),
+    }.get(case, SimpleNamespace(takes_prompt_embeds_rows=True))
+    engine = _speculative_prompt_embeds_engine(
+        draft_model,
+        KVCacheManager if case == "v1_target_and_draft" else KVCacheManagerV2, {
+            "separate_v2_draft_manager": KVCacheManagerV2,
+            "draft_manager_keys_ids": KVCacheManager,
+            "v1_target_and_draft": KVCacheManager,
+        }.get(case))
+    reason = _speculative_prompt_embeds_unsupported_reason(llm_args, engine)
+    if match is None:
+        assert reason is None
+    else:
+        assert re.search(match, reason), reason
+
+
+@pytest.mark.cpu_only
+def test_setup_engine_records_speculative_prompt_embeds_reason(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # The verdict is computed once from the built engine, and admission reads
+    # it. A model that runs MTP inside its own forward (no draft model) starts.
+    import tensorrt_llm._torch.pyexecutor.model_loader as model_loader
+    import tensorrt_llm._torch.pyexecutor.py_executor_creator as creator
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+
+    engine = SimpleNamespace(
+        max_seq_len=None,
+        model_engine=SimpleNamespace(
+            model=SimpleNamespace(spec_worker=object(), draft_model=None)),
+        kv_cache_manager=None,
+        draft_kv_cache_manager=None)
+    monkeypatch.setattr(BaseWorker, "_configure_device", lambda self: None)
+    monkeypatch.setattr(model_loader, "construct_checkpoint_loader",
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr(creator, "create_py_executor", lambda **kwargs: engine)
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._backend = "pytorch"
+    worker._hf_model_dir = None
+    worker._tokenizer = None
+    worker._resource_governor_queue = None
+    worker._lora_config = None
+    worker.llm_args = SimpleNamespace(
+        speculative_config=MTPDecodingConfig(max_draft_len=3),
+        parallel_config=SimpleNamespace(to_mapping=lambda: None, pp_size=1),
+        checkpoint_loader=None,
+        checkpoint_format=None,
+        mx_config=None,
+        checkpoint_io_policy=None,
+        load_format=None,
+        is_partial_model_loading=False,
+        max_seq_len=None,
+    )
+    BaseWorker.setup_engine(worker)
+    assert worker.engine is engine
+    assert worker._speculative_prompt_embeds_reason == (
+        "an MTP drafter that does not read prompt-embedding rows")
 
 
 @pytest.mark.cpu_only

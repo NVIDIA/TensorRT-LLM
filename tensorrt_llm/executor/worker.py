@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import gc
+import multiprocessing
 import os
 import pickle  # nosec B403
 import socket
@@ -630,6 +631,19 @@ def _maybe_disable_worker_gc() -> None:
             torch._dynamo.config.run_gc_after_compile = False
 
 
+def _postproc_pool_context() -> Optional[multiprocessing.context.BaseContext]:
+    """Return the multiprocessing context of the postprocess worker pool.
+
+    A postprocess worker must be a forked copy of this process. With another
+    start method, each worker is a new interpreter that imports the package
+    again in the environment of an MPI rank. On a platform that has no
+    ``fork`` start method, return ``None``, which selects the default context.
+    """
+    if "fork" in multiprocessing.get_all_start_methods():
+        return multiprocessing.get_context("fork")
+    return None
+
+
 @print_traceback_on_error
 def worker_main(
     worker_queues: WorkerCommIpcAddrs,
@@ -991,7 +1005,8 @@ def worker_main(
         # postprocess worker that finalizes them aborts on CUDA.
         gc.collect()
         postproc_worker_pool = ProcessPoolExecutor(
-            max_workers=postproc_worker_config.num_postprocess_workers)
+            max_workers=postproc_worker_config.num_postprocess_workers,
+            mp_context=_postproc_pool_context())
         for i in range(postproc_worker_config.num_postprocess_workers):
             fut = postproc_worker_pool.submit(
                 postproc_worker_main,
