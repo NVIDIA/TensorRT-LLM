@@ -348,6 +348,11 @@ class RemoteCacheTierConfig:
     expected_donors: int = 0  # 0: unknown
     pool_ratio: list[float] = ...  # empty: the hot level's split
     transfer: RemoteTransferConfig = ...
+    num_io_threads: int = 0
+    keep_copy_after_restore: bool = False
+    write_through: bool = False
+    protected_copy_fraction: float = 1.0
+    staging_buffer_bytes: int = 0
     @property
     def tier(self) -> CacheTier: ...
     def validate(self) -> None: ...
