@@ -1,8 +1,8 @@
 {
   "_meta": {
     "generated_by": "scripts/legacy_utils.py lint-update-violations",
-    "total_files": 215,
-    "total_violations": 1844
+    "total_files": 203,
+    "total_violations": 1775
   },
   ".github/scripts/label_community_user.py": {
     "D212": 1
@@ -484,49 +484,6 @@
   "tensorrt_llm/runtime/__init__.py": {
     "E402": 1
   },
-  "tensorrt_llm/scaffolding/contrib/DeepConf/deep_conf_controller.py": {
-    "E712": 1
-  },
-  "tensorrt_llm/scaffolding/contrib/DeepConf/deep_conf_utils.py": {
-    "F821": 1
-  },
-  "tensorrt_llm/scaffolding/contrib/Dynasor/dynasor_controller.py": {
-    "D205": 1,
-    "D212": 2
-  },
-  "tensorrt_llm/scaffolding/contrib/Dynasor/evaluator.py": {
-    "D212": 22,
-    "D301": 2,
-    "D415": 1,
-    "E722": 13
-  },
-  "tensorrt_llm/scaffolding/contrib/TreeInference/tree_controllers.py": {
-    "D205": 1,
-    "D403": 2,
-    "D415": 2
-  },
-  "tensorrt_llm/scaffolding/contrib/mcp/mcp_task.py": {
-    "F821": 2
-  },
-  "tensorrt_llm/scaffolding/contrib/mcp/mcp_utils.py": {
-    "D415": 1
-  },
-  "tensorrt_llm/scaffolding/controller.py": {
-    "D205": 1,
-    "D212": 1,
-    "D301": 1
-  },
-  "tensorrt_llm/scaffolding/math_utils.py": {
-    "D202": 1,
-    "D301": 1,
-    "D415": 1
-  },
-  "tensorrt_llm/scaffolding/result.py": {
-    "F821": 1
-  },
-  "tensorrt_llm/scaffolding/task.py": {
-    "F821": 1
-  },
   "tensorrt_llm/serve/disagg_auto_scaling.py": {
     "D205": 2,
     "D212": 2
@@ -935,9 +892,6 @@
   },
   "tests/unittest/profile_utils.py": {
     "D415": 1
-  },
-  "tests/unittest/scaffolding/test_scaffolding.py": {
-    "F811": 10
   },
   "tests/unittest/tools/test_prepare_dataset.py": {
     "D205": 2,

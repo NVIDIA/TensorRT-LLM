@@ -268,7 +268,6 @@ l0_cpu:
   - unittest/others --ignore=unittest/others/test_cache_transceiver_precheck_config.py
   - unittest/quantization/test_mode.py
   - unittest/quantization/test_nvfp4_plus_format.py
-  - unittest/scaffolding
   - unittest/scripts
   - unittest/serve --ignore=unittest/serve/api/visual_gen
   # Keep VisualGen serve tests separate for VisualGen-only CBTS selection.
