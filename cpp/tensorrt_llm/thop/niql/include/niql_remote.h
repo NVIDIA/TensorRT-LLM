@@ -603,9 +603,11 @@ niql_remote_reason_name(int32_t reason);
  * residual risk: a storage network NIQL sees no use of (nothing mounted) whose peers are routed
  * alike; a job or operator list overrides. rc8.34: a card whose port state, or whose device's
  * ports, cannot be read is kept but never chosen (NIQL_REMOTE_X_SCAN, unchecked); it fails the
- * caller's choice only where it could have been that choice. Nothing is chosen by host name or by a
- * device or netdev name pattern. opts.devices, an operator's ordered list, replaces the evidence
- * and the tiers, but not the never rules.
+ * caller's choice only where it could have been that choice. rc8.34.8: so is a RoCE card whose
+ * usable GID's netdev's master link (its VRF) cannot be read, other than for its absence; rc8.34.7
+ * read that as no VRF, and its address as one the main table holds. Nothing is chosen by host name
+ * or by a device or netdev name pattern. opts.devices, an operator's ordered list, replaces the
+ * evidence and the tiers, but not the never rules.
  *
  * A second rule, NIQL_REMOTE_RULE_STORAGE, chosen per call (opts.rule), replaces the
  * evidence by the storage use found on each card, so that a plain RoCE port with no storage use
@@ -1478,7 +1480,11 @@ typedef struct niql_pair_pin {
     int32_t prefix_len; /* the address's prefix length on its netdev, -1 unknown */
     int32_t route_first; /* 1: the main table's first route for that subnet (lowest metric, then
                             the first listed, as the kernel takes it) leaves by the card's netdev;
-                            0: another netdev's (route_dev); -1 no such route, or unknown */
+                            0: another netdev's (route_dev); -1 no such route, or unknown.
+                            rc8.34.8: a route with a TOS is none of it (the filters' lookups carry
+                            TOS 0), and a throw route first is -1 (its lookups go on past the main
+                            table): NIQL reads both from the kernel's route dump, as
+                            /proc/net/route shows neither */
     int32_t rp_filter; /* the netdev's effective reverse-path filter (the larger of conf/all and
                           its own): 0 off, 1 strict, 2 loose; -1 unknown */
     int32_t arp_ok; /* gate d. 1 holds: each other local port that can hear the card's ARP
@@ -1496,8 +1502,13 @@ typedef struct niql_pair_pin {
                        reaches (one with no route for an asker passes it on, as the kernel does)
                        must send the askers away from the port, so a per-rail rule ("from <card>
                        table N") is judged by its table, and the main table only where the walk
-                       reaches it; a rule NIQL does not model (inverted, goto, suppress_ifgroup)
-                       that can match, a rule or route dump that fails, or a port in a VRF
+                       reaches it. rc8.34.8: a route with a TOS is none of the filters' (their
+                       lookups carry TOS 0), and a throw route passes the askers it wins on to
+                       the next rule, as the kernel does, the main table's too (its TOS and
+                       route types read from the kernel's route dump, which /proc/net/route does
+                       not show). A rule NIQL does not model (inverted,
+                       goto, suppress_ifgroup) that can match, a rule or route dump that fails,
+                       or a port in a VRF
                        (whose lookup is its VRF's table) leaves that proof unknown, -1 (rc8.34.6:
                        the main table alone). A bond's or a bridge's port is judged by its
                        master, which takes its frames and answers in its place (rc8.34's

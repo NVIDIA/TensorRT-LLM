@@ -285,7 +285,8 @@ niqlr_sys_addr_master(const char *root,
  * port, or the bond one is in; rc8.34.7, and the netdevs the port's GID table names for addr, a
  * VLAN's among them): 1 with the holder in ifname and its VRF in master; 0 the holder is
  * in no VRF; -ENOENT the card holds no such address (or port < 1); -ENOTUNIQ the card's holders
- * are in two VRFs (or one in none); else -errno unknown (both names ""); -ENOTSUP off Linux. */
+ * are in two VRFs (or one in none); -E2BIG more than 64 netdevs hold addr and one of the card's is
+ * not among those listed (rc8.34.8); else -errno unknown (both names ""); -ENOTSUP off Linux. */
 NIQL_HIDDEN int
 niqlr_sys_card_vrf(const char *root,
                    const char *dev,

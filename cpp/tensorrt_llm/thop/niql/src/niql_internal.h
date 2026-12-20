@@ -417,6 +417,11 @@ niql_test_set_read_fail(const char *path_has, int err);
  * one, until disarmed; 0 disarms) (tests, Linux). */
 NIQL_API void
 niql_test_set_read_fail_n(const char *path_has, int err, int n);
+/* rc8.34.8: the file reads whose path contains path_has (read_all_err's and niqlr_sys_read's),
+ * counted on this thread: with a text, the count starts over (0); with NULL, the count so far
+ * (tests, Linux; 0 elsewhere). */
+NIQL_API int
+niql_test_read_count(const char *path_has);
 /* rc8.34's re-review (entry 98): the opens of the next n listings whose path contains path_has
  * fail with errno err (-1: every one, until disarmed; 0 disarms) (tests, Linux). */
 NIQL_API void

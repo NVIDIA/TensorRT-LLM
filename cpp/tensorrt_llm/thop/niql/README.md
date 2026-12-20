@@ -146,9 +146,11 @@ then takes no port as allowed, so none is chosen, and an inclusion list admits o
 operator's device list replaces the evidence, but not these rules. Its entries name a device, or one port as
 `mlx5_0:2`. The choice is the GPU's switch card (tier 1), else
 the first fabric card on its NUMA node by name; with no card, the reason is the nearest miss. A port whose state, or a
-device whose ports, cannot be read stays as a card that is never chosen ("scan"); it fails a caller's choice, with
-"scan", only where it could have been that choice: a better tier, or the same tier earlier in the order above (as if it
-could be read), a pairing it would have taken from the choice when that pairing is the choice's only evidence, and for
+device whose ports, cannot be read stays as a card that is never chosen ("scan"), and so does a RoCE port one of whose
+GIDs' netdevs has a master link that cannot be read (its VRF unknown; before rc8.34.8, read as none); it fails a
+caller's choice, with "scan", only where it could have been that choice: a better tier, or the same tier earlier in
+the order above (as if it could be read), a pairing it would have taken from the choice when that pairing is the
+choice's only evidence, and for
 an endpoint's description, a card its affinity tie-break could have taken, or a readable card there whose only evidence
 is a pairing such a card would take. Other callers keep their cards; under the storage rule, such a card, or a readable
 one whose network devices could not all be listed, where storage use may be its, leaves the storage check incomplete,
@@ -343,7 +345,10 @@ That bind filters what the socket receives too, so both ends of a pair pin or ne
     not answer under `arp_ignore` 1, 2 or 8, or, when the subnet's first route leaves by another port, under
     `arp_filter` or a strict reverse-path filter; a port with no IPv4 address then refuses under any nonzero
     reverse-path filter. That route is the one the policy rules (`ip rule`) give the card's address: a per-rail
-    rule (`from <card> table N`) is judged by its table (rc8.34.7; before, the main table alone). A bond's or a
+    rule (`from <card> table N`) is judged by its table (rc8.34.7; before, the main table alone). A route with a TOS
+    is none of those lookups' (they carry TOS 0), and a throw route passes the addresses it wins on to the next
+    rule, as in the kernel, the main table's too: NIQL reads its TOS and route types from the kernel's route dump,
+    as `/proc/net/route` shows neither (rc8.34.8; before, both decided their table's addresses). A bond's or a
     bridge's port is judged by its master, which takes its frames and answers in its place. Where a port whose L2
     cannot be read may answer, a port's answer hangs on addresses past the 256 that NIQL lists (on a host with
     more), a rule NIQL does not model can match, or the port that would refuse is in a VRF (its lookup is its
@@ -368,7 +373,9 @@ That bind filters what the socket receives too, so both ends of a pair pin or ne
   its caller screened) binds in the VRF where that card holds the address, a VLAN's RoCE address included (the port's
   GID table names its netdev; rc8.34.7); where that card's lookup fails (its netdevs, a GID,
   a master or the address list cannot be read), the bind fails with a warning (rc8.34.7; before, the holders decided,
-  and one in no VRF took the main table). Without such a card, holders in two VRFs
+  and one in no VRF took the main table). So does an address that more than 64 netdevs hold, where one of the card's
+  netdevs is not among those NIQL lists (rc8.34.8; before, the VRF of one listed). Without such a card, holders in
+  two VRFs
   fail the bind (`-ENOTUNIQ`, with a warning) rather than take either; rc8.34 to rc8.34.4 took the first holder by
   name's. Where a holder's VRF cannot be read (its master link or sysfs directory, the kernel's answer for a kind, or the
   address list), the socket binds plainly only where `ip_nonlocal_bind` reads 0 and that bind succeeds, and inside

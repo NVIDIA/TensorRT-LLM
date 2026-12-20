@@ -231,6 +231,20 @@ niql_test_set_read_fail(const char *path_has, int err) {
     niql_test_set_read_fail_n(path_has, err, 1);
 }
 
+/* rc8.34.8 (#21362 CodeRabbit 6426481599 N1): the file reads (file_open's) whose path contains a
+ * given text, counted on this thread since it was set (niql_test_read_count). */
+static _Thread_local char g_rc_path[256]; /* "" not counting */
+static _Thread_local int g_rc_count;
+
+NIQL_API int
+niql_test_read_count(const char *path_has) {
+    if (path_has) {
+        snprintf(g_rc_path, sizeof g_rc_path, "%s", path_has);
+        g_rc_count = 0;
+    }
+    return g_rc_count;
+}
+
 /* rc8.34's re-review (entries 99, 103 and 104): niql_test_set_link_fail fails the next n realpath
  * or readlink calls (sys_realpath, sys_readlink: a PCI path, a netdev's master link; -1: every one,
  * until disarmed) whose path contains a given text, with a given errno. */
@@ -1029,7 +1043,8 @@ card_gid_netdevs(const char *root,
 /* niqlr_sys_card_vrf's one candidate c, a netdev of the card: where it holds addr (held, n), its
  * VRF joins the answer (found -1 none yet; ifname and master the first's); a second answer that
  * differs is -ENOTUNIQ (names cleared); a VRF that cannot be read, or a name too long, sets
- * unknown. 0 or -ENOTUNIQ. */
+ * unknown; one that is not among the holders listed sets missed (rc8.34.8: past a cut list, it may
+ * hold addr). 0 or -ENOTUNIQ. */
 static int
 card_vrf_take(const char *root,
               const char *c,
@@ -1037,15 +1052,20 @@ card_vrf_take(const char *root,
               int n,
               int *found,
               int *unknown,
+              int *missed,
               char *ifname,
               size_t ifcap,
               char *master,
               size_t mcap) {
+    if (!c) {
+        return 0;
+    }
     int holds = 0;
-    for (int h = 0; c && h < n && !holds; ++h) {
+    for (int h = 0; h < n && !holds; ++h) {
         holds = !strcmp(held[h], c);
     }
     if (!holds) {
+        *missed = 1;
         return 0;
     }
     char vrf[IFNAMSIZ];
@@ -1077,7 +1097,8 @@ card_vrf_take(const char *root,
  * names for addr (card_gid_netdevs: a VLAN's), as the topology's card reads them (topo_gids). 1
  * with that holder in ifname and its VRF in master; 0 it is in no VRF (the main local table has
  * the address); -ENOENT the card holds no such address (or no port is named); -ENOTUNIQ two of its
- * holders are in different VRFs, or one in none; else -errno unknown. */
+ * holders are in different VRFs, or one in none; -E2BIG more than 64 netdevs hold addr and one of
+ * the card's is not among those listed (rc8.34.8); else -errno unknown. */
 int
 niqlr_sys_card_vrf(const char *root,
                    const char *dev,
@@ -1104,7 +1125,7 @@ niqlr_sys_card_vrf(const char *root,
     if (nn < 0) {
         return nn;
     }
-    int found = -1, unknown = 0; /* found: holder_vrf's answer for the card's holder */
+    int found = -1, unknown = 0, missed = 0; /* found: holder_vrf's answer for the card's holder */
     for (int k = 0; k < nn; ++k) {
         char up[IFNAMSIZ];
         const int pn = niqlr_sys_port_netdev(root, names[k], port, up, sizeof up);
@@ -1117,8 +1138,17 @@ niqlr_sys_card_vrf(const char *root,
         }
         const char *cand[2] = {names[k], up[0] ? up : NULL};
         for (int c = 0; c < 2; ++c) {
-            if (card_vrf_take(
-                    root, cand[c], held, n, &found, &unknown, ifname, ifcap, master, mcap) < 0) {
+            if (card_vrf_take(root,
+                              cand[c],
+                              held,
+                              n,
+                              &found,
+                              &unknown,
+                              &missed,
+                              ifname,
+                              ifcap,
+                              master,
+                              mcap) < 0) {
                 return -ENOTUNIQ;
             }
         }
@@ -1130,14 +1160,19 @@ niqlr_sys_card_vrf(const char *root,
         unknown = unknown ? unknown : ng;
     }
     for (int g = 0; g < ng; ++g) {
-        if (card_vrf_take(root, gnd[g], held, n, &found, &unknown, ifname, ifcap, master, mcap) <
+        if (card_vrf_take(
+                root, gnd[g], held, n, &found, &unknown, &missed, ifname, ifcap, master, mcap) <
             0) {
             return -ENOTUNIQ;
         }
     }
-    if (unknown) {
+    /* rc8.34.8 (#21362 CodeRabbit 6426481599 O1): a holder list cut at 64 that lacks one of the
+     * card's netdevs leaves that netdev unread: it may hold addr past the cut, in another VRF (its
+     * VLAN, the 65th), so the answer is unknown (-E2BIG) before any VRF read from those listed.
+     * rc8.34.5 to rc8.34.7 gave that VRF. Where every candidate is listed, the answer is whole. */
+    if (unknown || (cut && missed)) {
         ifname[0] = master[0] = 0;
-        return unknown;
+        return unknown ? unknown : -E2BIG;
     }
     return found >= 0 ? found : cut ? -E2BIG : -ENOENT;
 }
@@ -1455,8 +1490,10 @@ typedef struct topo_nds {
     /* rc8.34's re-review (entries 93 and 98, main's call (b)): which of its own facts ran out of
      * memory (OWN_*), not its port's state or ports listing; 0 none. rc8.34.2: OWN_GIDS too where
      * its GIDs could not be read for another cause, scan then that cause (scan_keep). Entry 105:
-     * such a card's port state was read, scan_active (1 ACTIVE) */
-    int scan_own, scan_active;
+     * such a card's port state was read, scan_active (1 ACTIVE). rc8.34.8: scan_def, the own fact
+     * whose read failed for a definite cause (OWN_GIDS, or OWN_VRF: a GID's netdev's master link),
+     * scan's; 0 none (memory alone); scan_oom, those of scan_own that ran out of memory */
+    int scan_own, scan_active, scan_def, scan_oom;
     /* rc8.34's re-review (entries 64's reason and 76), the storage scan's list: name k came from
      * the plain route query standing in for nexthop object plain_id[k], which could not be read
      * (plain_err[k], its -errno; 0: not so, the route's own next hops) */
@@ -1574,14 +1611,19 @@ vrf_master(const char *root, const char *netdev, char *master, size_t mcap) {
  * one an endpoint uses always among them (past the last slot, it takes that slot). rc8.34's
  * re-review (entries 93 and 98): *oom (NULL: not wanted) gets OWN_GIDS where a GID, its netdev or
  * its type ran out of memory, and OWN_VRF where a netdev's master or the master's kind did
- * (vrf_master, as describe's address reads it, entry 103). */
+ * (vrf_master, as describe's address reads it, entry 103). rc8.34.8 (#21362, the RoCE side of B's
+ * unread-VRF fix): *verr (NULL: not wanted) gets the first -errno for which a usable GID's netdev's
+ * master link could not be read, other than its absence (none) and ENOMEM (*oom): that GID's VRF is
+ * unknown, never none (scan_keep). rc8.33 to rc8.34.7 read it as no master, so the card read as one
+ * in no VRF, and a caller screened the main table's route for an address a VRF may hold. */
 static void
 topo_gids(const char *root,
           niql_remote_card *c,
           const uint8_t *want,
           topo_nds *nds,
           int *err,
-          int *oom) {
+          int *oom,
+          int *verr) {
     char path[512], b[128];
     niql_remote_gid pick[3]; /* the first on a netdev: of local_ip, IPv4, IPv6 */
     int have[3] = {0, 0, 0};
@@ -1652,9 +1694,11 @@ topo_gids(const char *root,
             memcpy(x.netdev, nd, ndlen + 1); /* netdev names are < 16 bytes (IFNAMSIZ) */
         }
         if (x.netdev[0]) {
-            /* any other failure: no master, as rc8.33 read it */
-            if (vrf_master(root, x.netdev, x.master, sizeof x.master) == -ENOMEM && oom) {
+            const int vr = vrf_master(root, x.netdev, x.master, sizeof x.master);
+            if (vr == -ENOMEM && oom) {
                 *oom |= OWN_VRF;
+            } else if (vr < 0 && vr != -ENOMEM && verr && !*verr) {
+                *verr = vr; /* rc8.34.8: unknown, not none (rc8.33 to rc8.34.7: no master) */
             }
             if (x.master[0]) {
                 c->flags |= NIQL_REMOTE_CF_L3MASTER;
@@ -1758,6 +1802,9 @@ list_pos_any(const char *list, const char *name) {
 static int
 file_open(const char *full) {
 #if NIQL_TEST_HOOKS
+    if (g_rc_path[0] && strstr(full, g_rc_path)) {
+        ++g_rc_count;
+    }
     if (armed_fail(full, g_rf_path, &g_rf_left, g_rf_err)) {
         return -1;
     }
@@ -1876,6 +1923,13 @@ why_join(scan_why *w, const scan_why *v) {
     }
 }
 
+/* rtnetlink's route types (RTN_*, linux/rtnetlink.h) that the route readers tell apart */
+#define RTNL_BROADCAST 3
+#define RTNL_MULTICAST 5
+#define RTNL_BLACKHOLE 6 /* RTN_BLACKHOLE, then RTN_UNREACHABLE and RTN_PROHIBIT */
+#define RTNL_PROHIBIT 8
+#define RTNL_THROW 9 /* RTN_THROW */
+
 typedef struct topo_route {
     char ifname[32];
     uint32_t dest, mask; /* as /proc/net/route prints them: network order in memory */
@@ -1885,7 +1939,15 @@ typedef struct topo_route {
      * destination, mask and metric (one appended, which the kernel takes only after the first) is
      * a route of its own */
     int group;
+    /* rc8.34.8 (#21362 CodeRabbit 6426481599 O3 and O4, the main table too): what the
+     * kernel's route dump says of the route behind the line, which /proc/net/route leaves out,
+     * read only for gates c and d (topo_routes_x's marks): tos, its TOS (0: every TOS), and kind,
+     * TOPO_RT_THROW or TOPO_RT_BLACKHOLE (/proc prints both as a route by "*"), else 0 */
+    uint8_t tos, kind;
 } topo_route;
+
+#define TOPO_RT_THROW 1
+#define TOPO_RT_BLACKHOLE 2
 
 /* The main table's text is read whole up to ROUTES_MAX bytes: its header and 8191 routes, in the
  * kernel's 128-byte lines. read_all is asked for one byte more, so a table of exactly ROUTES_MAX
@@ -1902,10 +1964,20 @@ typedef struct topo_route {
  * them, its metric, and its next hops' devices. */
 typedef void (
     *route4_fn)(void *arg, uint32_t dest, uint32_t mask, int metric, const uint32_t *ifx, int nh);
+/* rc8.34.8: each main-table route of the dump, in its order, for gates c and d's marks: its
+ * destination and mask as /proc/net/route prints them, its metric, its first next hop's device (0:
+ * none, a route /proc prints by "*"), its TOS and its type (RTN_*). */
+typedef void (*route4_mark_fn)(void *arg,
+                               uint32_t dest,
+                               uint32_t mask,
+                               int metric,
+                               uint32_t ifx0,
+                               uint8_t tos,
+                               uint8_t type);
 static int
 route4_dump_wanted(const char *root);
 static int
-route4_dump(route4_fn fn, void *arg);
+route4_dump(route4_fn fn, route4_mark_fn mark, void *arg);
 
 /* rc8.34.4 (F1): topo_routes' list, grown by a multipath route's other next hops, each an entry
  * with the route's destination, mask and metric, in the group of the /proc/net/route line that
@@ -1918,6 +1990,11 @@ typedef struct route4_more {
     int n, cap;
     topo_nds *defaults;
     int next_group, err;
+    /* rc8.34.8: the marks (route4_more_mark): /proc's lines, the first nproc of r; claimed, one
+     * byte each, set once a dump route has matched the line; merr, the marks' first failure */
+    int nproc;
+    uint8_t *claimed;
+    int merr;
 } route4_more;
 
 static void
@@ -1987,6 +2064,61 @@ route4_more_add(void *arg, uint32_t dest, uint32_t mask, int metric, const uint3
     }
 }
 
+/* rc8.34.8 (#21362 CodeRabbit 6426481599 O3 and O4, the main table too): gates c and d's
+ * marks, from the dump topo_routes reads anyway. The kernel lists a table's routes in one order,
+ * in /proc/net/route and in its dump alike, so the dump's k-th main-table route of a destination
+ * and mask printed /proc's k-th line of them: it claims that line, which must show its metric and,
+ * for a route by no device, "*" (else the table changed between the two reads: -EAGAIN). A route
+ * with a TOS, a throw route and a blackhole route mark their line, and the next hops F1 added to
+ * its group, with their TOS and kind; such a route by a device must name the line's (else
+ * -EAGAIN). merr keeps the first failure. */
+static void
+route4_more_mark(void *arg,
+                 uint32_t dest,
+                 uint32_t mask,
+                 int metric,
+                 uint32_t ifx0,
+                 uint8_t tos,
+                 uint8_t type) {
+    route4_more *m = arg;
+    if (m->merr || !m->claimed) {
+        return;
+    }
+    int at = -1;
+    for (int k = 0; k < m->nproc && at < 0; ++k) {
+        if (!m->claimed[k] && m->r[k].dest == dest && m->r[k].mask == mask) {
+            at = k;
+        }
+    }
+    if (at < 0 || m->r[at].metric != metric || !ifx0 != !strcmp(m->r[at].ifname, "*")) {
+        m->merr = -EAGAIN;
+        return;
+    }
+    m->claimed[at] = 1;
+    const uint8_t kind = type == RTNL_THROW ? TOPO_RT_THROW :
+        type == RTNL_BLACKHOLE              ? TOPO_RT_BLACKHOLE :
+                                              0;
+    if (!tos && !kind) {
+        return;
+    }
+    if (ifx0) {
+        char name[IFNAMSIZ];
+        const int nr = niqlr_sys_netdev_by_index(m->root, (long)ifx0, name, sizeof name);
+        if (nr < 0 || strcmp(name, m->r[at].ifname)) {
+            m->merr = nr < 0 ? nr : -EAGAIN;
+            return;
+        }
+    }
+    for (int k = 0; k < m->n; ++k) {
+        if (k == at || (k >= m->nproc && m->r[k].group == m->r[at].group)) {
+            m->r[k].tos = tos;
+            m->r[k].kind = kind;
+        }
+    }
+}
+
+#define ROUTES_MARKS "the route table's TOS and types could not all be read"
+
 /* The main table's IPv4 routes (/proc/net/route) into *out, one entry per line of its text (free
  * it), and the netdevs of its default routes. The count, or -ENOMEM. *why: NULL when the whole
  * table was read, else why not: ROUTES_LONG (the table goes on past ROUTES_MAX: the routes after
@@ -1997,11 +2129,21 @@ route4_more_add(void *arg, uint32_t dest, uint32_t mask, int metric, const uint3
  * destination, mask and metric, and a default route's to the defaults; a dump that cannot be read
  * whole leaves *why ROUTES_HOPS (what a scan did not mark is unchecked, never clean). A route of
  * one next hop keeps /proc's entry alone. A test tree reads /proc alone unless the dump's
- * stand-in is set (niql_test_set_rtnl_dump). */
+ * stand-in is set (niql_test_set_rtnl_dump). rc8.34.8: merr (NULL: not wanted) asks for gates c
+ * and d's marks (route4_more_mark): each route's TOS and kind on its line; one that could not be
+ * read leaves *merr its -errno (0: all read, or no dump to read them from). */
 static int
-topo_routes(const char *root, topo_route **out, topo_nds *defaults, const char **why, scan_why *w) {
+topo_routes_x(const char *root,
+              topo_route **out,
+              topo_nds *defaults,
+              const char **why,
+              scan_why *w,
+              int *merr) {
     *out = NULL;
     *why = NULL;
+    if (merr) {
+        *merr = 0;
+    }
     int err = 0;
     char *text = read_all_err(root, "/proc/net/route", ROUTES_MAX + 1, &err);
     if (!text) {
@@ -2067,8 +2209,15 @@ topo_routes(const char *root, topo_route **out, topo_nds *defaults, const char *
     }
     free(text);
     if (route4_dump_wanted(root)) { /* rc8.34.4 (F1): every next hop */
-        route4_more m = {root, r, n, (int)lines, defaults, (int)lines, 0};
-        const int dr = route4_dump(route4_more_add, &m);
+        route4_more m = {root, r, n, (int)lines, defaults, (int)lines, 0, n, NULL, 0};
+        if (merr && !(m.claimed = calloc(n ? (size_t)n : 1, 1))) {
+            m.merr = -ENOMEM;
+        }
+        const int dr = route4_dump(route4_more_add, m.claimed ? route4_more_mark : NULL, &m);
+        free(m.claimed);
+        if (merr) {
+            *merr = m.merr;
+        }
         r = m.r;
         n = m.n;
         const int err = dr < 0 ? dr : m.err;
@@ -2083,6 +2232,12 @@ topo_routes(const char *root, topo_route **out, topo_nds *defaults, const char *
     }
     *out = r;
     return n;
+}
+
+/* topo_routes_x without the marks: every caller but gates c and d (niqlr_sys_pin_facts). */
+static int
+topo_routes(const char *root, topo_route **out, topo_nds *defaults, const char **why, scan_why *w) {
+    return topo_routes_x(root, out, defaults, why, w, NULL);
 }
 
 /* The netdevs of IPv6 default routes (/proc/net/ipv6_route), other than lo and rejects, into
@@ -4154,21 +4309,24 @@ pin_holders(const char *root, uint32_t a, const char *netdev, int *own, uint32_t
 }
 
 /* rc8.34.5 (CodeRabbit 6405530601 O2): the card subnet's routes, for gate d's filters: r (nr
- * entries, topo_routes'), the subnet net and mask, and group, its first route's (-1: none). */
+ * entries, topo_routes'), the subnet net and mask, and group, its first route's (-1: none);
+ * rc8.34.8, pass: that first route is a throw route (its askers go on past the main table). */
 typedef struct pin_routes {
     const topo_route *r;
     int nr, group;
     uint32_t net, mask;
+    int pass;
 } pin_routes;
 
 /* 1 when a route inside the card's subnet leaves by dev: one of the next hops of the subnet's first
  * route, or any narrower route's. The kernel reaches an asker there by it, so dev's arp_filter or
- * strict rp_filter, which route from the card's address to the asker, let dev answer that asker. */
+ * strict rp_filter, which route from the card's address to the asker, let dev answer that asker.
+ * rc8.34.8: not a route with a TOS, which those TOS-0 lookups never take. */
 static int
 pin_route_via(const pin_routes *pr, const char *dev) {
     for (int k = 0; pr && k < pr->nr; ++k) {
         const topo_route *t = &pr->r[k];
-        if ((t->dest & pr->mask) != pr->net || (t->mask & pr->mask) != pr->mask ||
+        if (t->tos || (t->dest & pr->mask) != pr->net || (t->mask & pr->mask) != pr->mask ||
             strcmp(t->ifname, dev)) {
             continue;
         }
@@ -4344,16 +4502,27 @@ niqlr_sys_pin_facts(const char *root, const char *netdev, const char *ipv4, niql
     if (f->prefix_len > 0) {
         const uint32_t net = a & mask;
         /* The subnet's route as the kernel takes it: the lowest metric, then the first listed. A
-         * table not read whole may hold a first route past what was read: unknown (rc8.30). */
+         * table not read whole may hold a first route past what was read: unknown (rc8.30).
+         * rc8.34.8 (#21362 CodeRabbit 6426481599 O3 and O4, the main table too): read with
+         * the dump's marks (topo_routes_x), so the main table follows the walk's rule for every
+         * table: a route with a TOS is none of the filters' lookups (they carry TOS 0), and a throw
+         * route first passes the askers on past the main table (pass), so route_first is unknown
+         * there; marks that could not be read leave the table unread. rc8.34.7 took a TOS route or
+         * a throw route (printed by "*") as an ordinary one. */
         const char *rwhy = NULL;
-        int nr = topo_routes(root, &r, defaults, &rwhy, NULL), best = -1;
+        int merr = 0;
+        int nr = topo_routes_x(root, &r, defaults, &rwhy, NULL, &merr), best = -1;
+        if (merr && !rwhy) {
+            rwhy = ROUTES_MARKS;
+        }
         for (int k = 0; !rwhy && k < nr; ++k) {
-            if (r[k].dest == net && r[k].mask == mask &&
+            if (!r[k].tos && r[k].dest == net && r[k].mask == mask &&
                 (best < 0 || r[k].metric < r[best].metric)) {
                 best = k;
             }
         }
-        if (best >= 0) {
+        const int pass = best >= 0 && r[best].kind == TOPO_RT_THROW;
+        if (best >= 0 && !pass) {
             f->route_first = !strcmp(r[best].ifname, netdev);
             if (!f->route_first) {
                 snprintf(f->route_dev, sizeof f->route_dev, "%s", r[best].ifname);
@@ -4378,7 +4547,7 @@ niqlr_sys_pin_facts(const char *root, const char *netdev, const char *ipv4, niql
         const char *first = f->route_first == 1 ? netdev :
             f->route_first == 0                 ? f->route_dev :
                                                   NULL;
-        const pin_routes pr = {r, rwhy ? 0 : nr, best >= 0 ? r[best].group : -1, net, mask};
+        const pin_routes pr = {r, rwhy ? 0 : nr, best >= 0 ? r[best].group : -1, net, mask, pass};
         /* rc8.34.7: the policy rules' walk for the filters' lookups (NULL: the main table alone) */
         int wunk = 0;
         pin_walk *w = pin_walk_new(root, a, net, mask, len, r, rwhy ? 0 : nr, &wunk);
@@ -5154,11 +5323,22 @@ stor_gds(const char *root, stor_host *h) {
                     j.p++;
                 }
             }
-        } else if (j.p >= j.end || strncmp(j.p, "null", 4)) {
+        } else {
             /* a list that is not a list; rc8.34.7 (#21362 CodeRabbit 6422212074): or no value at
              * all, a file that ends after the key's colon (a cut write, a NUL there), which read as
-             * no list: every card clean */
-            j.bad = 1;
+             * no list: every card clean. rc8.34.8 (#21362 CodeRabbit 6426481599 O2): null only as a
+             * whole token that its object goes on after (a comma or the closing brace next), so
+             * "nullx", or a file that ends after null, is unparsable too (rc8.34.7 took any text
+             * starting with null for no list) */
+            int none = j.p + 4 <= j.end && !memcmp(j.p, "null", 4);
+            if (none) {
+                j.p += 4;
+                jv_ws(&j);
+                none = !j.bad && j.p < j.end && (*j.p == ',' || *j.p == '}');
+            }
+            if (!none) {
+                j.bad = 1;
+            }
         }
     }
     if (j.bad) {
@@ -6418,12 +6598,18 @@ own_text(int own, char *buf, size_t cap) {
  * also a card whose GIDs could not be read for another cause (gerr, neither absent nor EINVAL: a
  * GID's or its netdev's read), which could not be read with that cause, the definite one (entry 91:
  * a definite cause beats ENOMEM). rc8.34.1 judged it a readable card on the netdevs it did read, so
- * a VLAN known only through a GID that could not be read never met the rules. */
+ * a VLAN known only through a GID that could not be read never met the rules. rc8.34.8 (#21362, the
+ * RoCE side of B's unread-VRF fix): so is a card a usable GID's netdev's master link could not be
+ * read for (verr, topo_gids'), with that cause: its VRF, as for ENOMEM (OWN_VRF), judged in its
+ * favour; the GIDs' cause first where both failed. scan_def names the fact. */
 static void
-scan_keep(niql_remote_card *c, topo_nds *nd, int own, int gerr) {
-    const int definite = gerr && gerr != -ENOMEM;
-    nd->scan = definite ? gerr : -ENOMEM;
-    nd->scan_own = own | (definite ? OWN_GIDS : 0);
+scan_keep(niql_remote_card *c, topo_nds *nd, int own, int gerr, int verr) {
+    const int def = gerr && gerr != -ENOMEM ? OWN_GIDS : verr ? OWN_VRF : 0;
+    const int definite = def == OWN_GIDS ? gerr : def ? verr : 0;
+    nd->scan = definite ? definite : -ENOMEM;
+    nd->scan_def = def;
+    nd->scan_oom = own;
+    nd->scan_own = own | def | (verr ? OWN_VRF : 0);
     nd->scan_active = c->active; /* entry 105: read, so never judged ACTIVE in its favour */
     nd->scan_unread = gerr != 0 || (own & OWN_NDS);
     /* a GID it would use: its own; GIDs not read whole, or a link layer unknown (judged InfiniBand,
@@ -6434,21 +6620,26 @@ scan_keep(niql_remote_card *c, topo_nds *nd, int own, int gerr) {
     c->active = 0;
     c->gid_index = -1;
     c->rate_gbps = -1;
-    char what[64];
-    if (definite && (own & ~OWN_GIDS)) { /* its other own facts ran out of memory */
-        own_text(own & ~OWN_GIDS, what, sizeof what);
+    char what[64], dw[16] = "";
+    if (def) {
+        own_text(def, dw, sizeof dw); /* GIDs, or VRF */
+    }
+    if (definite && (own & ~def)) { /* its other own facts ran out of memory */
+        own_text(own & ~def, what, sizeof what);
         stor_fmt(c->reason,
                  sizeof c->reason,
-                 "scan: port %d's GIDs could not be read (%s), nor its %s (ENOMEM)",
+                 "scan: port %d's %s could not be read (%s), nor its %s (ENOMEM)",
                  c->port,
-                 niqlr_errno_name(gerr),
+                 dw,
+                 niqlr_errno_name(definite),
                  what);
     } else if (definite) {
         stor_fmt(c->reason,
                  sizeof c->reason,
-                 "scan: port %d's GIDs could not be read (%s)",
+                 "scan: port %d's %s could not be read (%s)",
                  c->port,
-                 niqlr_errno_name(gerr));
+                 dw,
+                 niqlr_errno_name(definite));
     } else {
         own_text(own, what, sizeof what);
         stor_fmt(c->reason,
@@ -6506,7 +6697,7 @@ scan_card(const char *root,
          * so its GID is InfiniBand's, GID 0 when the port has one; the RoCE rule could find none
          * and call the card unaddressed, its GPU then getting another card unsaid */
         c->link_layer = link ? link : 1;
-        topo_gids(root, c, want, nd, &gerr, NULL);
+        topo_gids(root, c, want, nd, &gerr, NULL, NULL);
         c->link_layer = link;
         nd->scan_gid = gerr ? 0 : c->gid_index; /* a GID it would use; unread GIDs: maybe */
         nd->scan_unread = gerr != 0;
@@ -6961,19 +7152,20 @@ topo_run(const char *root,
                 niqlr_sys_read(root, path, b, sizeof b) >= 0 && isdigit((unsigned char)b[0]) ?
                 atoi(b) :
                 -1;
-            int oom = pci_oom, gerr = 0;
+            int oom = pci_oom, gerr = 0, verr = 0;
             c->numa = card_numa(root, names[i], &oom);
             c->gpu = -1;
-            topo_gids(root, c, wantp, &cnds[t->ncards], &gerr, &oom);
+            topo_gids(root, c, wantp, &cnds[t->ncards], &gerr, &oom, &verr);
             oom |= card_function_netdevs(root, c, &cnds[t->ncards]) == -ENOMEM ? OWN_NDS : 0;
-            if (oom || gerr) {
+            if (oom || gerr || verr) {
                 /* rc8.34's re-review (entries 93, 98 and 101, main's call (b)): a card whose own
                  * facts ran out of memory is a card that could not be read (ENOMEM), judged as one
                  * whose state could not be (entry 59's rule) on what it read and, for what it
                  * lacks, in its favour; never a card judged on facts it lacks, which could give
                  * another card unsaid, as rc8.33 judged it. rc8.34.2: so is one whose GIDs could
-                 * not be read for another cause (gerr), with that cause */
-                scan_keep(c, &cnds[t->ncards], oom, gerr);
+                 * not be read for another cause (gerr), with that cause; rc8.34.8, one whose GID's
+                 * VRF could not be (verr) */
+                scan_keep(c, &cnds[t->ncards], oom, gerr, verr);
             }
             t->ncards++;
         }
@@ -7414,12 +7606,13 @@ topo_run(const char *root,
         t->why = NIQL_REMOTE_X_SCAN;
         if (S->port) {
             char what[64] = "state", more[96] = "";
-            const int own = cnds[scan_win].scan_own, err = cnds[scan_win].scan;
-            if (own && err != -ENOMEM) { /* rc8.34.2: its GIDs' cause (scan_keep) */
-                snprintf(what, sizeof what, "GIDs");
-                if (own & ~OWN_GIDS) {
+            const int own = cnds[scan_win].scan_own, err = cnds[scan_win].scan,
+                      def = cnds[scan_win].scan_def, oomb = cnds[scan_win].scan_oom & ~def;
+            if (def) { /* rc8.34.2: its GIDs' cause (scan_keep); rc8.34.8: or its VRF's */
+                own_text(def, what, sizeof what);
+                if (oomb) {
                     char oom[64];
-                    own_text(own & ~OWN_GIDS, oom, sizeof oom);
+                    own_text(oomb, oom, sizeof oom);
                     snprintf(more, sizeof more, ", nor its %s (ENOMEM)", oom);
                 }
             } else if (own) { /* rc8.34's re-review (entry 98): which own facts */
@@ -7695,32 +7888,106 @@ path_named_fn(void *arg, const char *name, uint32_t addr) {
     h->have |= !strcmp(name, h->name);
 }
 
-/* Under the storage rule: what the cards that list the path's netdev carry, the marks that name the
- * netdev itself, and the guard for its own addresses. why: the reason the caller left the path
- * unchecked for (path_judge's), NULL none. */
-static void
-path_storage(const char *root, const char *dev, const char *why, niql_remote_path *out) {
-    niql_remote_topo *t = niql__calloc(1, sizeof *t);
-    stor_host *h = NULL;
-    topo_nds *cnds = NULL;
-    int r = -ENOMEM;
-    if (t) {
-        t->size = sizeof *t;
-        r = topo_run(root,
-                     -1,
-                     NULL,
-                     NULL,
-                     NULL,
-                     "",
-                     NIQL_REMOTE_RULE_STORAGE,
-                     t,
-                     &h,
-                     &cnds,
-                     NULL,
-                     NULL,
-                     NULL);
+/* rc8.34.8 (#21362 CodeRabbit 6426481599 N1): the host's facts one path check judges each holder
+ * by, read once for the check (niqlr_sys_path_check, niqlr_sys_netdev_check): the main table
+ * (routes, rwhy), the default routes (defaults, w6), the netdevs that reach a mounted file system's
+ * server (storage) and that LNet's networks name (lnet), with their lists' marks (lists); and
+ * under the storage rule, the storage topology (scan_*), run at its first use (path_storage_scan).
+ * rc8.34.7 read the mount table and LNet once per holder judged, and under the storage rule ran
+ * the topology once per holder too. Each holder keeps its own verdict and reason. */
+typedef struct path_facts {
+    const char *root;
+    const topo_route *routes;
+    int nroutes;
+    const char *rwhy, *w6;
+    const topo_nds *defaults;
+    topo_nds *storage, *lnet;
+    topo_whys lists;
+    int scanned, scan_r;
+    niql_remote_topo *scan_t;
+    stor_host *scan_h;
+    topo_nds *scan_cnds;
+} path_facts;
+
+/* pf's facts for one check: 0, or -ENOMEM (pf then holds nothing to close). */
+static int
+path_facts_open(path_facts *pf,
+                const char *root,
+                const topo_route *routes,
+                int nroutes,
+                const char *rwhy,
+                const char *w6,
+                const topo_nds *defaults) {
+    memset(pf, 0, sizeof *pf);
+    pf->root = root;
+    pf->routes = routes;
+    pf->nroutes = nroutes;
+    pf->rwhy = rwhy;
+    pf->w6 = w6;
+    pf->defaults = defaults;
+    pf->storage = calloc(1, sizeof *pf->storage);
+    pf->lnet = calloc(1, sizeof *pf->lnet);
+    if (!pf->storage || !pf->lnet) {
+        free(pf->storage);
+        free(pf->lnet);
+        pf->storage = pf->lnet = NULL;
+        return -ENOMEM;
     }
-    if (r != 0 || !h || !cnds) {
+    const char *swhy = topo_storage(root, routes, nroutes, rwhy, NULL, pf->storage, NULL);
+    const char *lwhy = topo_lnet(root, pf->lnet, NULL);
+    pf->lists = topo_lists(swhy, rwhy, w6, defaults, lwhy, pf->lnet);
+    return 0;
+}
+
+static void
+path_facts_close(path_facts *pf) {
+    free(pf->storage);
+    free(pf->lnet);
+    free(pf->scan_t);
+    free(pf->scan_h);
+    free(pf->scan_cnds);
+    memset(pf, 0, sizeof *pf);
+}
+
+/* The storage topology of pf's check, run at the first call: 0, or why it could not run (-errno).
+ */
+static int
+path_storage_scan(path_facts *pf) {
+    if (!pf->scanned) {
+        pf->scanned = 1;
+        pf->scan_r = -ENOMEM;
+        pf->scan_t = niql__calloc(1, sizeof *pf->scan_t);
+        if (pf->scan_t) {
+            pf->scan_t->size = sizeof *pf->scan_t;
+            pf->scan_r = topo_run(pf->root,
+                                  -1,
+                                  NULL,
+                                  NULL,
+                                  NULL,
+                                  "",
+                                  NIQL_REMOTE_RULE_STORAGE,
+                                  pf->scan_t,
+                                  &pf->scan_h,
+                                  &pf->scan_cnds,
+                                  NULL,
+                                  NULL,
+                                  NULL);
+        }
+        if (!pf->scan_r && (!pf->scan_h || !pf->scan_cnds)) {
+            pf->scan_r = -ENOMEM;
+        }
+    }
+    return pf->scan_r;
+}
+
+/* Under the storage rule: what the cards that list the path's netdev carry, the marks that name the
+ * netdev itself, and the guard for its own addresses, from the check's storage topology
+ * (path_storage_scan). why: the reason the caller left the path unchecked for (path_judge's), NULL
+ * none. */
+static void
+path_storage(path_facts *pf, const char *dev, const char *why, niql_remote_path *out) {
+    const int r = path_storage_scan(pf);
+    if (r != 0) {
         /* The scan could not run: the path is unchecked (every caller treats it as unscreened),
          * never clean. */
         out->flags |= NIQL_REMOTE_CF_UNCHECKED;
@@ -7728,12 +7995,12 @@ path_storage(const char *root, const char *dev, const char *why, niql_remote_pat
                  sizeof out->reason,
                  "%sstorage-unchecked (the storage scan: %s)",
                  out->flags & NIQL_REMOTE_CF_DEFAULT_ROUTE ? "default-route; " : "",
-                 niqlr_errno_name(r ? r : -ENOMEM));
-        free(t);
-        free(h);
-        free(cnds);
+                 niqlr_errno_name(r));
         return;
     }
+    niql_remote_topo *t = pf->scan_t;
+    stor_host *h = pf->scan_h;
+    topo_nds *cnds = pf->scan_cnds;
     const uint32_t take = CF_STORE | NIQL_REMOTE_CF_STORAGE_NET | NIQL_REMOTE_CF_UNCHECKED |
         NIQL_REMOTE_CF_NOT_RULED_OUT | NIQL_REMOTE_CF_DEFAULT_ROUTE;
     const niql_remote_card *mine = NULL;
@@ -7772,9 +8039,6 @@ path_storage(const char *root, const char *dev, const char *why, niql_remote_pat
                  out->flags & NIQL_REMOTE_CF_DEFAULT_ROUTE ? "default-route; " : "",
                  partial ? "a card's netdevs do not all fit" :
                            "a card that could not be read may hold it");
-        free(t);
-        free(h);
-        free(cnds);
         return;
     }
     /* A check that could not run concerns every netdev, as it does every card: unchecked, never
@@ -7866,9 +8130,6 @@ path_storage(const char *root, const char *dev, const char *why, niql_remote_pat
         }
 #undef P
     }
-    free(t);
-    free(h);
-    free(cnds);
 }
 
 /* The evidence rule's path reason into r (cap bytes): the never rules that hold, in order:
@@ -7915,45 +8176,32 @@ path_why(uint32_t f) {
 }
 
 /* The never rules netdev dev (len bytes, shorter than out->netdev) meets, read as
- * niql_remote_topology reads them for a card's netdevs: a default route on it (defaults), the main
- * table (routes) reaching a mounted file system's server through it, LNet's networks naming it,
- * and unchecked when the storage scan did not run whole and did not mark it (topo_storage's
- * reasons: more servers than it holds, a mount table past STORAGE_MOUNTINFO_MAX or unreadable, the
- * servers reached through more netdevs than its list holds, or a main table not read whole, rwhy),
- * or when the default routes' or LNet's list dropped a name (lists_unchecked: each list judged by
- * its own mark); under the storage rule its storage checks too (path_storage). Into out: netdev,
- * flags, why and reason. niqlr_sys_path_check judges the device it finds for an address with it,
- * and niqlr_sys_netdev_check a device by name, so the two agree. vwhy (rc8.34.5; NULL or "" none):
- * the address's holders span two VRFs (path_vrfs), so the path is unchecked for that, first. 0 or
- * -ENOMEM. */
-static int
-path_judge(const char *root,
-           const topo_route *routes,
-           int nroutes,
-           const char *rwhy,
-           const char *w6,
-           const topo_nds *defaults,
+ * niql_remote_topology reads them for a card's netdevs, from the check's facts (pf): a default
+ * route on it (defaults), the main table (routes) reaching a mounted file system's server through
+ * it, LNet's networks naming it, and unchecked when the storage scan did not run whole and did not
+ * mark it (topo_storage's reasons: more servers than it holds, a mount table past
+ * STORAGE_MOUNTINFO_MAX or unreadable, the servers reached through more netdevs than its list
+ * holds, or a main table not read whole, rwhy), or when the default routes' or LNet's list dropped
+ * a name (lists_unchecked: each list judged by its own mark); under the storage rule its storage
+ * checks too (path_storage). Into out: netdev, flags, why and reason. niqlr_sys_path_check judges
+ * the device it finds for an address with it, and niqlr_sys_netdev_check a device by name, so the
+ * two agree. vwhy (rc8.34.5; NULL or "" none): the address's holders span two VRFs (path_vrfs), so
+ * the path is unchecked for that, first. */
+static void
+path_judge(path_facts *pf,
            const char *dev,
            size_t len,
            uint32_t rule,
            const char *vwhy,
            niql_remote_path *out) {
-    topo_nds *storage = calloc(1, sizeof *storage), *lnet = calloc(1, sizeof *lnet);
-    if (!storage || !lnet) {
-        free(storage);
-        free(lnet);
-        return -ENOMEM;
-    }
-    const char *swhy = topo_storage(root, routes, nroutes, rwhy, NULL, storage, NULL);
-    const char *lwhy = topo_lnet(root, lnet, NULL);
-    const topo_whys lists = topo_lists(swhy, rwhy, w6, defaults, lwhy, lnet);
-    out->flags = (nds_has(defaults, dev, len) ? NIQL_REMOTE_CF_DEFAULT_ROUTE : 0) |
+    const topo_nds *storage = pf->storage;
+    out->flags = (nds_has(pf->defaults, dev, len) ? NIQL_REMOTE_CF_DEFAULT_ROUTE : 0) |
         (nds_has(storage, dev, len) ? NIQL_REMOTE_CF_STORAGE : 0) |
-        (nds_has(lnet, dev, len) ? NIQL_REMOTE_CF_LNET : 0);
+        (nds_has(pf->lnet, dev, len) ? NIQL_REMOTE_CF_LNET : 0);
     /* An incomplete storage scan, or a never rule's list that is not whole: a path that list didn't
      * mark may reach a server, or leave by a netdev, it dropped (rc8.32: each list by its own mark)
      */
-    const char *uwhy = lists_unchecked(out->flags, &lists);
+    const char *uwhy = lists_unchecked(out->flags, &pf->lists);
     uwhy = vwhy && vwhy[0] ? vwhy : uwhy; /* rc8.34.5: two VRFs first, the screen's own doubt */
     if (uwhy) {
         out->flags |= NIQL_REMOTE_CF_UNCHECKED;
@@ -7961,7 +8209,7 @@ path_judge(const char *root,
     memcpy(out->netdev, dev, len);
     out->netdev[len] = 0;
     if (rule == NIQL_REMOTE_RULE_STORAGE) {
-        path_storage(root, out->netdev, uwhy, out);
+        path_storage(pf, out->netdev, uwhy, out);
     } else {
         /* rc8.34's re-review (entries 64's reason and 76): a storage mark from the plain route
          * query, which stood in for a nexthop object that could not be read, names the object and
@@ -7983,9 +8231,6 @@ path_judge(const char *root,
         path_words(out->reason, sizeof out->reason, out->flags, sw, uwhy);
     }
     out->why = path_why(out->flags);
-    free(storage);
-    free(lnet);
-    return 0;
 }
 
 /* rc8.34.7 (#21362 CodeRabbit 6422212074): the path of an address with more than one holder. out
@@ -8008,22 +8253,13 @@ path_clause(niql_remote_path *out, const char *dev, const char *reason) {
 }
 
 static int
-path_every(const char *root,
-           uint32_t ip,
-           const topo_route *routes,
-           int nroutes,
-           const char *rwhy,
-           const char *w6,
-           const topo_nds *defaults,
-           uint32_t rule,
-           const char *vwhy,
-           niql_remote_path *out) {
+path_every(path_facts *pf, uint32_t ip, uint32_t rule, const char *vwhy, niql_remote_path *out) {
     char names[64][IFNAMSIZ], first[sizeof out->netdev];
     uint8_t a[16] = {0};
     memcpy(a, &ip, 4);
     memcpy(first, out->netdev, sizeof first);
     int cut = 0;
-    const int n = addr_holders(root, 4, a, names, 64, &cut);
+    const int n = addr_holders(pf->root, 4, a, names, 64, &cut);
     if (n < 0 || cut) {
         out->flags |= NIQL_REMOTE_CF_UNCHECKED;
         const size_t l = strlen(out->reason);
@@ -8044,12 +8280,7 @@ path_every(const char *root,
         memset(t, 0, sizeof *t);
         t->size = out->size;
         t->rule = out->rule;
-        const int r = path_judge(
-            root, routes, nroutes, rwhy, w6, defaults, names[k], strlen(names[k]), rule, vwhy, t);
-        if (r < 0) {
-            free(t);
-            return r;
-        }
+        path_judge(pf, names[k], strlen(names[k]), rule, vwhy, t);
         if ((t->flags & PATH_NEVER) && !(out->flags & PATH_NEVER)) {
             /* the first holder by name to meet a never rule names the path */
             const uint32_t was = out->flags;
@@ -8112,10 +8343,16 @@ niqlr_sys_path_check(const char *root, uint32_t ip, uint32_t rule, niql_remote_p
         r = -ENOSPC;
         goto out;
     }
-    r = path_judge(root, routes, nroutes, rwhy, w6, defaults, dev, len, rule, vwhy, out);
-    if (!r && ph.more) {
-        r = path_every(root, ip, routes, nroutes, rwhy, w6, defaults, rule, vwhy, out);
+    path_facts pf;
+    r = path_facts_open(&pf, root, routes, nroutes, rwhy, w6, defaults);
+    if (r < 0) {
+        goto out;
     }
+    path_judge(&pf, dev, len, rule, vwhy, out);
+    if (ph.more) {
+        r = path_every(&pf, ip, rule, vwhy, out);
+    }
+    path_facts_close(&pf);
 out:
     free(routes);
     free(defaults);
@@ -8164,7 +8401,12 @@ niqlr_sys_netdev_check(const char *root, const char *name, uint32_t rule, niql_r
             stat(path, &st) == 0 && S_ISDIR(st.st_mode);
     }
     if (have) {
-        r = path_judge(root, routes, nroutes, rwhy, w6, defaults, name, len, rule, NULL, out);
+        path_facts pf;
+        r = path_facts_open(&pf, root, routes, nroutes, rwhy, w6, defaults);
+        if (!r) {
+            path_judge(&pf, name, len, rule, NULL, out);
+            path_facts_close(&pf);
+        }
     }
 out:
     free(routes);
@@ -8665,11 +8907,12 @@ route4_dump_wanted(const char *root) {
 
 /* rc8.34.7: an RTM_NEWROUTE's fields, as the dump's readers take them: its table, destination
  * (dst, len), metric (prio), type, nexthop object (nhid) and next hops' devices (ifx, nh; over:
- * more than ROUTE6_HOPS). 1 an IPv4 route, 0 another family, -EPROTO an answer that cannot be
- * read. route4_msg's reading before rc8.34.7, unchanged. */
+ * more than ROUTE6_HOPS); rc8.34.8, its TOS (rtm_tos: the DSCP bits a lookup's TOS must match,
+ * 0 any). 1 an IPv4 route, 0 another family, -EPROTO an answer that cannot be read. route4_msg's
+ * reading before rc8.34.7, unchanged. */
 typedef struct route4_rt {
     uint32_t table, dst, prio, nhid, ifx[ROUTE6_HOPS];
-    uint8_t len, type;
+    uint8_t len, type, tos;
     int nh, over;
 } route4_rt;
 
@@ -8690,6 +8933,7 @@ route4_parse(const struct nlmsghdr *h, route4_rt *rt) {
     rt->dst = rt->prio = rt->nhid = 0;
     rt->len = rm.dst_len;
     rt->type = rm.type;
+    rt->tos = rm.tos;
     rt->nh = rt->over = 0;
     const uint8_t *p = (const uint8_t *)NLMSG_DATA(h) + NLMSG_ALIGN(sizeof(rtnl_rtmsg));
     size_t rest = h->nlmsg_len - NLMSG_LENGTH(NLMSG_ALIGN(sizeof(rtnl_rtmsg)));
@@ -8730,22 +8974,34 @@ route4_parse(const struct nlmsghdr *h, route4_rt *rt) {
 }
 
 /* One RTM_NEWROUTE of the dump: a unicast route of the main table whose next hops are more than
- * one, or a nexthop object's, to fn (a single next hop is /proc's own line). 0, or -errno: -EPROTO
- * an answer that cannot be read, -E2BIG more next hops than ROUTE6_HOPS, or a nexthop object's
- * lookup's error (an object that names no device, a blackhole, has no netdev to add). */
+ * one, or a nexthop object's, to fn (a single next hop is /proc's own line); rc8.34.8, with mark
+ * (NULL: none), every route of the main table that /proc/net/route prints (all types but broadcast
+ * and multicast), after fn. 0, or -errno: -EPROTO an answer that cannot be read, -E2BIG more next
+ * hops than ROUTE6_HOPS, or a nexthop object's lookup's error (an object that names no device, a
+ * blackhole, has no netdev to add). */
 static int
-route4_msg(const struct nlmsghdr *h, route4_fn fn, void *arg) {
+route4_msg(const struct nlmsghdr *h, route4_fn fn, route4_mark_fn mark, void *arg) {
     route4_rt rt;
     const int pr = route4_parse(h, &rt);
     if (pr <= 0) {
         return pr;
     }
-    if (rt.table != RTNL_TABLE_MAIN || rt.type != RTNL_UNICAST) {
+    if (rt.table != RTNL_TABLE_MAIN) {
+        return 0;
+    }
+    const uint32_t mask = rt.len ? htonl(0xffffffffu << (32 - rt.len)) : 0;
+    if (rt.type != RTNL_UNICAST) {
+        if (mark && rt.type != RTNL_BROADCAST && rt.type != RTNL_MULTICAST) {
+            mark(arg, rt.dst & mask, mask, (int)rt.prio, rt.nh ? rt.ifx[0] : 0, rt.tos, rt.type);
+        }
         return 0;
     }
     if (rt.nhid && !rt.nh && !rt.over) {
         const int nr = route6_nexthop(rt.nhid, 0, rt.ifx, &rt.nh, &rt.over);
         if (nr == -ENODEV) {
+            if (mark) { /* a nexthop object by no device: /proc prints the route by "*" */
+                mark(arg, rt.dst & mask, mask, (int)rt.prio, 0, rt.tos, rt.type);
+            }
             return 0;
         }
         if (nr < 0) {
@@ -8756,8 +9012,10 @@ route4_msg(const struct nlmsghdr *h, route4_fn fn, void *arg) {
         return -E2BIG;
     }
     if (rt.nh > 1 || rt.nhid) {
-        const uint32_t mask = rt.len ? htonl(0xffffffffu << (32 - rt.len)) : 0;
         fn(arg, rt.dst & mask, mask, (int)rt.prio, rt.ifx, rt.nh);
+    }
+    if (mark) {
+        mark(arg, rt.dst & mask, mask, (int)rt.prio, rt.nh ? rt.ifx[0] : 0, rt.tos, rt.type);
     }
     return 0;
 }
@@ -8768,13 +9026,14 @@ typedef int (*rtnl4_msg_fn)(const struct nlmsghdr *h, void *ctx);
 
 typedef struct route4_cb {
     route4_fn fn;
+    route4_mark_fn mark;
     void *arg;
 } route4_cb;
 
 static int
 route4_msg_cb(const struct nlmsghdr *h, void *ctx) {
     const route4_cb *c = ctx;
-    return route4_msg(h, c->fn, c->arg);
+    return route4_msg(h, c->fn, c->mark, c->arg);
 }
 
 /* One datagram of the dump (n bytes at b), its messages of type want to msg. 0 (more to come), 1
@@ -8891,12 +9150,13 @@ rtnl4_dump(uint16_t ask,
 }
 
 /* The main table's IPv4 routes as the kernel holds them (RTM_GETROUTE's dump), each of more than
- * one next hop or on a nexthop object to fn (route4_msg). 0 when the dump was read whole, else
- * -errno (rtnl4_dump's). The test's stand-in (niql_test_set_rtnl_dump) answers in the kernel's
- * place when it is set, the whole dump in one reply. */
+ * one next hop or on a nexthop object to fn (route4_msg), and rc8.34.8 each that /proc prints to
+ * mark (NULL: none). 0 when the dump was read whole, else -errno (rtnl4_dump's). The test's
+ * stand-in (niql_test_set_rtnl_dump) answers in the kernel's place when it is set, the whole dump
+ * in one reply. */
 static int
-route4_dump(route4_fn fn, void *arg) {
-    route4_cb c = {fn, arg};
+route4_dump(route4_fn fn, route4_mark_fn mark, void *arg) {
+    route4_cb c = {fn, mark, arg};
     int (*stand_in)(const void *, size_t, void *, size_t, void *) = NULL;
     void *sa = NULL;
 #if NIQL_TEST_HOOKS
@@ -9172,9 +9432,6 @@ rule4_dump(rule4_list *list) {
  * card's askers away from the port. */
 #define PIN_TABLES 16 /* tables past it in one walk: unknown */
 #define PIN_ROUTES 1024 /* their routes meeting the subnet past it: unknown */
-#define RTNL_BLACKHOLE 6 /* RTN_BLACKHOLE, then RTN_UNREACHABLE and RTN_PROHIBIT */
-#define RTNL_PROHIBIT 8
-#define RTNL_THROW 9 /* RTN_THROW */
 
 struct pin_walk {
     int unknown; /* the rules or a table could not be read or judged: gate d's filters prove nothing
@@ -9220,7 +9477,11 @@ pin_walk_has(const pin_walk *w, uint32_t table) {
 }
 
 /* One RTM_NEWROUTE of the route dump: a route of a table the walk may reach that meets the subnet
- * (one inside it, or one that covers it), its nexthop object read (route6_nexthop), kept in w. */
+ * (one inside it, or one that covers it), its nexthop object read (route6_nexthop), kept in w.
+ * rc8.34.8 (#21362 CodeRabbit 6426481599 O3): not one with a nonzero TOS. The filters' lookups
+ * carry TOS 0, and the kernel takes a route with a TOS only for a lookup with that TOS, so such a
+ * route never answers them; rc8.34.7 kept it, and a TOS-only route covering the subnet decided
+ * every asker in its table though the kernel goes on past it. */
 static int
 pin_rt_msg(const struct nlmsghdr *h, void *ctx) {
     pin_walk *w = ctx;
@@ -9229,7 +9490,7 @@ pin_rt_msg(const struct nlmsghdr *h, void *ctx) {
     if (pr <= 0) {
         return pr;
     }
-    if (rt.table == RTNL_TABLE_MAIN || !pin_walk_has(w, rt.table) ||
+    if (rt.table == RTNL_TABLE_MAIN || !pin_walk_has(w, rt.table) || rt.tos ||
         (rt.type != RTNL_UNICAST && rt.type != RTNL_THROW &&
          (rt.type < RTNL_BLACKHOLE || rt.type > RTNL_PROHIBIT))) {
         return 0; /* the main table is topo_routes'; local and broadcast routes hold no asker */
@@ -9260,26 +9521,83 @@ pin_rt_msg(const struct nlmsghdr *h, void *ctx) {
     return 0;
 }
 
-/* Whether table t (its routes in w) decides every asker in the subnet: a route that covers it, not
- * suppressed (prefix longer than sp), not a throw route. The main table: topo_routes' (mr, nmr). */
+/* The route table t's lookups take for the askers its narrower routes leave: its longest route
+ * covering the subnet, the lowest metric among those (the kernel's longest-prefix match, as for
+ * the main table's first route); an index into w->r, or -1 none. Throw routes count: one that wins
+ * passes its askers on to the next rule. */
+static int
+pin_tbest(const pin_walk *w, uint32_t t) {
+    int best = -1;
+    for (int k = 0; k < w->nr; ++k) {
+        const route4_rt *x = &w->r[k];
+        if (x->table != t || x->len > w->len) {
+            continue;
+        }
+        if (best < 0 || x->len > w->r[best].len ||
+            (x->len == w->r[best].len && x->prio < w->r[best].prio)) {
+            best = k;
+        }
+    }
+    return best;
+}
+
+/* Whether table t (its routes in w) decides every asker in the subnet: the route that covers it
+ * (pin_tbest) is no throw route and not suppressed (its prefix longer than sp), and no route inside
+ * the subnet passes some asker on, a throw route or a suppressed one. The main table: topo_routes'
+ * (mr, nmr). rc8.34.8 (#21362 CodeRabbit 6426481599 O4): rc8.34.7 took any covering route that
+ * was no throw route, so a longer throw route, inside the subnet or covering it, did not stop the
+ * walk ending there, though the kernel goes on to the next rule for the askers it holds. */
 static int
 pin_covers(const pin_walk *w, uint32_t t, int sp, const topo_route *mr, int nmr) {
     if (t == RTNL_TABLE_MAIN) {
+        /* rc8.34.8 (O3 and O4, the main table too): the same rule, from topo_routes' marks: TOS
+         * routes left out; the covering route the lookups take, the longest (lowest metric, then
+         * first listed, as the kernel's list), a throw route or a suppressed one; or a throw route
+         * or a suppressed one inside the subnet: not every asker decided. rc8.34.7: any covering
+         * route.
+         */
+        int best = -1, bl = -1;
         for (int k = 0; k < nmr; ++k) {
             const int l = __builtin_popcount(ntohl(mr[k].mask));
-            if (l <= w->len && l > sp && (w->net & mr[k].mask) == mr[k].dest) {
-                return 1;
+            if (mr[k].tos || l > w->len || (w->net & mr[k].mask) != mr[k].dest) {
+                continue;
+            }
+            if (best < 0 || l > bl || (l == bl && mr[k].metric < mr[best].metric)) {
+                best = k;
+                bl = l;
             }
         }
+        if (best < 0 || bl <= sp || mr[best].kind == TOPO_RT_THROW) {
+            return 0;
+        }
+        for (int k = 0; k < nmr; ++k) {
+            const int l = __builtin_popcount(ntohl(mr[k].mask));
+            if (!mr[k].tos && l > w->len && (mr[k].dest & w->mask) == w->net &&
+                (mr[k].kind == TOPO_RT_THROW || l <= sp)) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    const int best = pin_tbest(w, t);
+    if (best < 0 || (int)w->r[best].len <= sp) {
         return 0;
     }
     for (int k = 0; k < w->nr; ++k) {
         const route4_rt *x = &w->r[k];
-        if (x->table == t && x->type != RTNL_THROW && x->len <= w->len && (int)x->len > sp) {
-            return 1;
+        if (x->table != t || x->type != RTNL_THROW) {
+            continue;
+        }
+        if (x->len > w->len || (x->len == w->r[best].len && x->prio == w->r[best].prio)) {
+            return 0; /* inside the subnet, or the covering route itself: some askers go on */
         }
     }
-    return 0;
+    for (int k = 0; k < w->nr; ++k) {
+        if (w->r[k].table == t && w->r[k].len > w->len && (int)w->r[k].len <= sp) {
+            return 0; /* a narrower route the rule suppresses: its askers go on */
+        }
+    }
+    return 1;
 }
 
 /* The tables the lookups reach (w->table, w->sp; w->main for the main table, which topo_routes
@@ -9365,20 +9683,16 @@ pin_walk_rules(pin_walk *w, uint32_t a, const topo_route *mr, int nmr) {
 }
 
 /* 1 where table t (sp: its rule's suppress_prefixlength) can send some asker in the subnet by the
- * netdev of index dev: its longest route covering the subnet (lowest metric among them) or a
- * narrower route inside it, a next hop of either by dev. */
+ * netdev of index dev: the route covering the subnet that its lookups take (pin_tbest, not
+ * suppressed) or a narrower route inside it, a next hop of either by dev. rc8.34.8: a throw route
+ * that wins the covering match sends none by dev (its askers go on to the next rule, judged
+ * there), though a unicast route of its length and metric still counts; rc8.34.7 took the longest
+ * covering route that was no throw route in its place, a shorter one the throw route hides. */
 static int
 pin_tvia(const pin_walk *w, uint32_t t, int sp, long dev) {
-    int best = -1;
-    for (int k = 0; k < w->nr; ++k) {
-        const route4_rt *x = &w->r[k];
-        if (x->table != t || x->type == RTNL_THROW || (int)x->len <= sp || x->len > w->len) {
-            continue;
-        }
-        if (best < 0 || x->len > w->r[best].len ||
-            (x->len == w->r[best].len && x->prio < w->r[best].prio)) {
-            best = k;
-        }
+    int best = pin_tbest(w, t);
+    if (best >= 0 && (int)w->r[best].len <= sp) {
+        best = -1;
     }
     for (int k = 0; k < w->nr; ++k) {
         const route4_rt *x = &w->r[k];
@@ -9435,7 +9749,9 @@ pin_walk_free(pin_walk *w) {
  * table the lookups reach sends the card's askers away from a and o, 0 one can send some by them,
  * -1 unknown (the walk, or a netdev's index, could not be read). The main table as before
  * rc8.34.7: its first route for the subnet (first) leaves by neither, nor does a narrower route or
- * another next hop of the first (pin_route_via). w NULL (unknown 0): the main table alone. */
+ * another next hop of the first (pin_route_via). w NULL (unknown 0): the main table alone.
+ * rc8.34.8: a throw route first (pr->pass) sends none of its askers by a port: they go on to the
+ * walk's later tables, so with a walk only the narrower routes count (without one, unknown: 0). */
 static int
 pin_routes_away(const pin_walk *w,
                 int unknown,
@@ -9444,8 +9760,8 @@ pin_routes_away(const pin_walk *w,
                 const char *first,
                 const char *a,
                 const char *o) {
-    const int main_away =
-        first && strcmp(first, a) && !pin_route_via(pr, a) && !pin_route_via(pr, o);
+    const int main_away = (first ? strcmp(first, a) != 0 : w && pr && pr->pass) &&
+        !pin_route_via(pr, a) && !pin_route_via(pr, o);
     if (unknown || (w && w->unknown)) {
         return -1;
     }
@@ -10117,6 +10433,12 @@ niql_test_set_read_fail(const char *path_has, int err) {
 void
 niql_test_set_read_fail_n(const char *path_has, int err, int n) {
     (void)path_has, (void)err, (void)n;
+}
+
+int
+niql_test_read_count(const char *path_has) {
+    (void)path_has;
+    return 0;
 }
 
 void
