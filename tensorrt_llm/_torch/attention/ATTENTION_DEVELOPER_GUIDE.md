@@ -544,8 +544,9 @@ The main differences across backends:
 
 Each `TrtllmAttention` owns a `FmhaManager` that constructs the layer's FMHA
 libraries, performs phase-aware selection, and caches request-dependent
-selections. Existing callers can omit `fmha_libs` to keep using the ordered
-`DEFAULT_FMHA_LIBS` in `fmha/registry.py`.
+selections. When `fmha_libs` is omitted or `None`, the DeepSeek-V4 sparse MLA
+and MiniMax-M3/M3.1 MSA adapters supply their own ordered lists. The base
+`TrtllmAttention` uses `DEFAULT_FMHA_LIBS` in `fmha/registry.py`.
 
 For a shared library that callers can opt into, decorate the class with
 `@fmha_lib("name")` and import its module in `fmha/__init__.py`. This makes the
@@ -576,7 +577,7 @@ migration. The legacy hook will be removed after those targets move to
 Pass `fmha_libs` to `create_attention()` or `TrtllmAttention` to supply the
 layer's complete ordered base list. Its entries are names registered with
 `@fmha_lib("name")` or FMHA classes that accept the owning attention in their
-constructor. `None` selects the defaults, while `[]` selects an empty base
+constructor. `None` selects the layer's defaults, while `[]` selects an empty base
 list. The resolver places legacy `prepended_fmha_lib_classes` before the
 resolved base candidates and keeps the first occurrence of each class.
 For dense FP4 MLA, an explicit list must include a library that can serve the
@@ -659,6 +660,9 @@ feature and kernel checks still apply.
 
 ##### 3.2.2.1 Selection order (`TLLM_FMHA_LIBS`)
 
+`TLLM_FMHA_LIBS` remains supported and will be deprecated in a future release.
+Model authors can select and order libraries with the per-layer `fmha_libs` argument.
+
 `TLLM_FMHA_LIBS` accepts an exact list of registered names in selection order
 or a list of `+name` and `-name` entries. An exact list replaces the base
 candidates, including any anonymous classes supplied through `fmha_libs`.
@@ -676,6 +680,17 @@ the six native libraries in their default relative order in both
 `fmha_libs` and `TLLM_FMHA_LIBS`. Each operation on the alias applies to all
 six members.
 
+An exact list can exclude libraries that a model supplies by class.
+
+- MiniMax-M3 and M3.1 MSA require both prefill and decode classes. Neither
+  class can be named in an exact list, so the layer fails to initialize.
+  Unset `TLLM_FMHA_LIBS` to use the model's candidates. The former names
+  `msa_prefill` and `msa_decode` are no longer registered.
+- On GLM-5.2 NVFP4 (SM103, TP8), an exact list excludes `SparseMlaDecodeFmha`
+  even when the target enables `sparse_mla_decode`. The target still selects
+  its attention output schedule from the dispatch plan. Unset `TLLM_FMHA_LIBS`
+  to keep the target's preferred kernel and schedule together.
+
 The default candidate list places dense PrimTS ahead of CuTe DSL MLA. Its
 default performance policy considers only supported MLA generation on SM107.
 On SM100 and SM103, MLA decode requires an explicit `TLLM_FMHA_LIBS` opt-in
@@ -684,11 +699,18 @@ cold cache. Use `TLLM_FMHA_LIBS=+prims_ts` to prioritize it and consider other
 supported requests, or `TLLM_FMHA_LIBS=-prims_ts` to remove it.
 Generic block-sparse PrimTS remains enabled
 by default because a dense fallback cannot preserve its routing semantics.
-The PrimTS sparse MLA library (`prims_ts_sparse_mla`) is also enabled by default.
-It serves DeepSeek-V4 generation on SM100, ahead of the TRTLLM-Gen libraries,
-unless `TLLM_FMHA_LIBS=-prims_ts_sparse_mla` removes it. With sparse KV cache
-offload, it reads the compress-ratio-4 layers' compressed rows from the sparse
-cache arena (§3.2.5).
+
+Select GQA decode libraries through the layer's `fmha_libs` argument.
+The layer also needs a `GqaDecodeSetup`. `Attention` builds it with
+`use_gqa_decode_fmha=True` for TRTLLM layers without Helix CP. Qwen3-Next and
+Qwen3.5 use `QWEN3_NEXT_FMHA_LIBS` for their TRTLLM layers. The list places
+PrimTS ahead of the GQA candidates.
+
+DeepSeek-V4 includes the PrimTS sparse MLA library (`prims_ts_sparse_mla`) in
+its own FMHA candidate list. It serves generation on SM100, ahead of the
+TRTLLM-Gen libraries.
+With sparse KV cache offload, it reads the compress-ratio-4 layers' compressed
+rows from the sparse cache arena (§3.2.5).
 
 ##### 3.2.2.2 Library contract
 
@@ -858,10 +880,9 @@ The FMHA package is split by role:
   including PrimTS, have already declined the request when default selection
   reaches CuTe DSL MLA. Every other page size keeps the default routing.
 - `fmha/prims_ts_sparse_mla.py` runs DeepSeek-V4 generation on the vendored
-  PrimTS two-source sparse MLA kernel (SM100 only; SM103 stays on TRTLLM-Gen);
-  it is in the default library set and `TLLM_FMHA_LIBS=-prims_ts_sparse_mla`
-  removes it. For compress-ratio-4 layers under KV-cache offload, its extra
-  source is the layer's sparse cache arena (§3.2.5).
+  PrimTS two-source sparse MLA kernel on SM100. SM103 uses TRTLLM-Gen.
+  For compress-ratio-4 layers under KV-cache offload, the kernel's extra source
+  is the layer's sparse cache arena (§3.2.5).
 - `fmha/prims_ts_dsa_sparse_mla.py` runs DSA generation on the vendored PrimTS
   D576 sparse MLA kernel (SM100/SM103, and SM107 with the Rubin helpers of the
   CuTe DSL), which reads the NVFP4 KV records of the
@@ -899,9 +920,12 @@ The FMHA package is split by role:
   [vendored-source lifecycle](../../../3rdparty/vendor-sources.md). Land
   upstream-worthy changes in FlashInfer and update the vendor lock; keep only
   TRT-LLM-specific adaptations in the persistent patch.
-- `fmha/msa_prefill.py` integrates the packaged SM100/SM103 block-sparse GQA
-  implementation for the context phase, and `fmha/msa_decode.py` runs the
-  MiniMax-M3 decode kernels for the generation phase.
+- `fmha/msa_prefill.py` integrates the packaged block-sparse GQA kernel for
+  MiniMax-M3 context, and `fmha/msa_decode.py` runs the generation kernels.
+  The stock MiniMax-M3 adapter supplies `MINIMAX_M3_V1_FMHA_LIBS` at construction.
+  The Modeling V2 M3.1 family adapter supplies `MINIMAX_M3_V2_FMHA_LIBS`.
+  Both lists enumerate the full candidate order. MSA classes are anonymous,
+  and shared libraries use their registered names.
 - `fmha/flashinfer_sparse_mla.py` implements the FlashInfer SM120/SM121 sparse
   MLA FMHA library.
 - `fmha/gqa_decode.py` serves the layers built with a `GqaDecodeSetup`:
