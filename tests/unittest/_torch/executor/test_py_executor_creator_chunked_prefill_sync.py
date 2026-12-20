@@ -46,7 +46,7 @@ from tensorrt_llm.llmapi.engine_client.executor import (
 )
 from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
-from tensorrt_llm.llmapi.llm import _SYNC_RETRY_BACKOFF_S, LLM
+from tensorrt_llm.llmapi.llm import _SYNC_RETRY_BACKOFF_S, _SYNC_RETRY_MAX_BACKOFF_S, LLM
 from tensorrt_llm.mapping import CpType
 from tensorrt_llm.sampling_params import SamplingParams
 
@@ -398,7 +398,7 @@ class _FrontendLLM:
         )
         self._executor = executor
         self._effective_llm_args_synced = False
-        self._effective_llm_args_sync_failures = 0
+        self._effective_llm_args_retry_delay = 0.0
         self._effective_llm_args_next_sync_at = 0.0
         self._requested_enable_chunked_prefill = enable_chunked_prefill
         self._chunked_prefill_disabled_by_gate = False
@@ -658,6 +658,79 @@ def test_sync_is_noop_without_executor() -> None:
 
     assert frontend._sync_effective_llm_args() is False
     assert frontend.args.enable_chunked_prefill is True
+
+
+def test_lazy_sync_backoff_caps_without_overflow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Many failed lookups keep the delay capped and later recover."""
+    now = [0.0]
+    monkeypatch.setattr("tensorrt_llm.llmapi.llm.time.monotonic", lambda: now[0])
+    calls: List[int] = []
+    recovered = [False]
+
+    def _get_engine_config() -> dict:
+        calls.append(1)
+        if recovered[0]:
+            return {"enable_chunked_prefill": False, "enable_block_reuse": False}
+        raise RPCError("worker unavailable")
+
+    frontend = _FrontendLLM(
+        enable_chunked_prefill=True,
+        enable_block_reuse=False,
+        executor=SimpleNamespace(get_engine_config=_get_engine_config),
+    )
+
+    # Far more failures than an exponent of 1024 would need.
+    for _ in range(1200):
+        _check(frontend, 200)
+        now[0] += _SYNC_RETRY_MAX_BACKOFF_S
+
+    assert frontend._effective_llm_args_retry_delay == _SYNC_RETRY_MAX_BACKOFF_S
+    assert len(calls) == 1200
+
+    # The worker recovers. The next retry applies the effective flag.
+    recovered[0] = True
+    with pytest.raises(RequestRejectedError):
+        _check(frontend, 200)
+    assert frontend.args.enable_chunked_prefill is False
+    assert frontend._effective_llm_args_synced is True
+
+
+def test_sync_writes_derived_flags_before_chunked_flag() -> None:
+    """A concurrent reader never sees chunked off with stale derived flags."""
+    observed: List[Any] = []
+
+    class _OrderCheckingArgs(SimpleNamespace):
+        @property
+        def enable_chunked_prefill(self) -> bool:
+            return self._chunked
+
+        @enable_chunked_prefill.setter
+        def enable_chunked_prefill(self, value: bool) -> None:
+            frontend = self._frontend
+            observed.append(
+                (frontend._chunked_prefill_disabled_by_gate, frontend._effective_enable_block_reuse)
+            )
+            self._chunked = value
+
+    frontend = _FrontendLLM(
+        enable_chunked_prefill=True,
+        enable_block_reuse=True,
+        executor=SimpleNamespace(
+            get_engine_config=lambda: {
+                "enable_chunked_prefill": False,
+                "enable_block_reuse": True,
+            }
+        ),
+    )
+    args = _OrderCheckingArgs()
+    args._frontend = frontend
+    args._chunked = True
+    frontend.args = args
+
+    assert frontend._sync_effective_llm_args() is True
+
+    # At the moment the chunked flag is written, the derived flags are final.
+    assert observed == [(True, True)]
 
 
 def test_lazy_sync_backs_off_and_recovers(monkeypatch: pytest.MonkeyPatch) -> None:

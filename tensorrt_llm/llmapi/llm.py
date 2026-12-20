@@ -798,8 +798,9 @@ class BaseLLM:
             self._effective_llm_args_synced: bool = False
             # Retries back off so a worker that cannot answer does not add one
             # synchronous lookup to every request, and a recovered worker can
-            # still be retried later.
-            self._effective_llm_args_sync_failures: int = 0
+            # still be retried later. The delay is stored already bounded, so
+            # doubling it can never overflow.
+            self._effective_llm_args_retry_delay: float = 0.0
             self._effective_llm_args_next_sync_at: float = 0.0
             # Capture the requested value before the worker can mutate its
             # copy. The frontend copy still holds the requested value here.
@@ -2264,13 +2265,16 @@ class BaseLLM:
             self._requested_enable_chunked_prefill = bool(
                 getattr(self.args, "enable_chunked_prefill", False))
         effective_chunked_prefill = bool(value)
+        # Write the derived flags before the chunked flag. A concurrent caller
+        # that reads the chunked flag first then sees consistent flags, so it
+        # cannot reject a prompt that the reuse exception would forward.
+        reuse_value = config.get("enable_block_reuse")
+        if reuse_value is not None:
+            self._effective_enable_block_reuse = bool(reuse_value)
         self._chunked_prefill_disabled_by_gate = bool(
             self._requested_enable_chunked_prefill
             and not effective_chunked_prefill)
         self.args.enable_chunked_prefill = effective_chunked_prefill
-        reuse_value = config.get("enable_block_reuse")
-        if reuse_value is not None:
-            self._effective_enable_block_reuse = bool(reuse_value)
         return True
 
     def _check_arguments(self, prompt_len: int, sampling_params: SamplingParams,
@@ -2280,6 +2284,10 @@ class BaseLLM:
             # validates each request against the engine's capabilities.
             return
 
+        # Read the chunked flag before the derived flags. A concurrent sync
+        # writes the derived flags first, so a False value here implies that
+        # the derived flags are already up to date.
+        chunked_prefill_enabled = self.args.enable_chunked_prefill
         if (not getattr(self, "_effective_llm_args_synced", False)
                 and time.monotonic() >= getattr(
                     self, "_effective_llm_args_next_sync_at", 0.0)):
@@ -2287,12 +2295,16 @@ class BaseLLM:
             if sync is not None:
                 if sync():
                     self._effective_llm_args_synced = True
+                    chunked_prefill_enabled = self.args.enable_chunked_prefill
                 else:
-                    failures = getattr(
-                        self, "_effective_llm_args_sync_failures", 0) + 1
-                    self._effective_llm_args_sync_failures = failures
-                    delay = min(_SYNC_RETRY_BACKOFF_S * 2**(failures - 1),
+                    previous_delay = getattr(self,
+                                             "_effective_llm_args_retry_delay",
+                                             0.0)
+                    # Double an already bounded delay instead of exponentiating
+                    # a growing counter, which would overflow after many fails.
+                    delay = min(max(previous_delay * 2, _SYNC_RETRY_BACKOFF_S),
                                 _SYNC_RETRY_MAX_BACKOFF_S)
+                    self._effective_llm_args_retry_delay = delay
                     self._effective_llm_args_next_sync_at = (time.monotonic() +
                                                              delay)
 
@@ -2305,7 +2317,7 @@ class BaseLLM:
         gate_disabled_chunked_prefill = bool(
             getattr(self, "_chunked_prefill_disabled_by_gate", False)
             and getattr(self, "_effective_enable_block_reuse", None) is True)
-        if (not self.args.enable_chunked_prefill and not is_gen_only
+        if (not chunked_prefill_enabled and not is_gen_only
                 and not gate_disabled_chunked_prefill):
             max_num_tokens = self.args.max_num_tokens
             parallel = self.args.parallel_config
