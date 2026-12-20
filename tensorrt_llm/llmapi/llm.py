@@ -328,15 +328,24 @@ def _read_config_eos_token_id(
 
 
 def _place_prompt_embeds(
-        prompt_embeds: PromptEmbeds, original_ids: List[int],
+        prompt_embeds: PromptEmbeds, original_ids: Sequence[int],
         expanded_ids: List[int],
         multimodal_params: Optional[MultimodalParams]) -> PromptEmbeds:
     """Move the positions from ``original_ids`` onto ``expanded_ids``.
 
-    ``expanded_ids`` follow multimodal placeholder expansion; positions on
-    multimodal rows are refused.
+    ``original_ids`` are a copy of the submitted ids, taken before input
+    processing, which may edit the list in place. ``expanded_ids`` follow
+    multimodal placeholder expansion; positions on multimodal rows are
+    refused, and without media the ids must be unchanged.
     """
     if multimodal_params is None:
+        if tuple(expanded_ids) != tuple(original_ids):
+            # Positions index the submitted ids; a processor that truncates
+            # them would shift every row.
+            raise ValueError(
+                "prompt_embeds positions index prompt_token_ids, which "
+                "input processing changed (for example with "
+                "truncate_prompt_tokens); pass the final ids instead.")
         return prompt_embeds
     multimodal_input = multimodal_params.multimodal_input
     spans = ((multimodal_item_spans(multimodal_input),
@@ -463,6 +472,9 @@ class BaseLLM:
                                      "with TLLM_ENGINE_ENDPOINT.")
                 if kwargs.get("post_processor_hook"):
                     raise ValueError("post_processor_hook is not supported "
+                                     "with TLLM_ENGINE_ENDPOINT.")
+                if kwargs.get("gen_prompt_tail_tokens") is not None:
+                    raise ValueError("gen_prompt_tail_tokens is not supported "
                                      "with TLLM_ENGINE_ENDPOINT.")
             if self._is_remote_engine_frontend and kwargs.get(
                     "gpus_per_node") is None:
@@ -728,6 +740,9 @@ class BaseLLM:
     @property
     @set_api_status("beta")
     def disaggregated_params(self) -> dict:
+        if self._is_remote_engine_frontend:
+            return self._executor.get_disaggregated_params(
+            ) if self._executor else {}
         if self._disaggregated_params is None:
             self._disaggregated_params = self._executor.get_disaggregated_params(
             ) if self._executor else {}
@@ -1081,12 +1096,17 @@ class BaseLLM:
             is_gen_only = disaggregated_params is not None and disaggregated_params.request_type == "generation_only"
 
             if is_ctx_only:
-                sampling_params.max_tokens = 1
+                if not (self._is_remote_engine_frontend or getattr(
+                        self._executor, "is_external_grpc_engine", False)):
+                    sampling_params.max_tokens = 1
                 self._configure_bart_decoder_prefix(sampling_params)
 
             prompt_embeds = None
+            submitted_ids: Tuple[int, ...] = ()
             if _carries_prompt_embeds(inputs):
                 inputs, prompt_embeds = self._split_prompt_embeds(inputs)
+                # Rows index these ids; a processor may edit the list in place.
+                submitted_ids = tuple(inputs["prompt_token_ids"])
 
             if isinstance(inputs, PreprocessedInputs):
                 prompt_token_ids = inputs.prompt_token_ids
@@ -1119,8 +1139,8 @@ class BaseLLM:
                  )
                 if prompt_embeds is not None:
                     prompt_embeds = _place_prompt_embeds(
-                        prompt_embeds, inputs["prompt_token_ids"],
-                        prompt_token_ids, multimodal_params)
+                        prompt_embeds, submitted_ids, prompt_token_ids,
+                        multimodal_params)
             if is_gen_only and disaggregated_params.prompt_embeds is not None:
                 # The context result carries the identity; resent rows must match
                 # it, and the worker gets only the identity.
@@ -1553,8 +1573,11 @@ class BaseLLM:
         try:
             sampling_params = self._prepare_sampling_params(sampling_params)
             prompt_embeds = None
+            submitted_ids: Tuple[int, ...] = ()
             if _carries_prompt_embeds(inputs):
                 inputs, prompt_embeds = self._split_prompt_embeds(inputs)
+                # Rows index these ids; a processor may edit the list in place.
+                submitted_ids = tuple(inputs["prompt_token_ids"])
             (prompt_token_ids, _prompt, multimodal_params,
              encoder_input_token_ids) = self._preprocess(
                  inputs,
@@ -1563,7 +1586,7 @@ class BaseLLM:
              )
             if prompt_embeds is not None:
                 prompt_embeds = _place_prompt_embeds(prompt_embeds,
-                                                     inputs["prompt_token_ids"],
+                                                     submitted_ids,
                                                      prompt_token_ids,
                                                      multimodal_params)
         except BaseException:

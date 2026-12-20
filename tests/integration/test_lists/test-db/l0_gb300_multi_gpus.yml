@@ -176,7 +176,7 @@ l0_gb300_multi_gpus:
   # Adaptive EPLB: expert copies between four local ranks over MNNVL memory (torchrun).
   - unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_transport_peer.py
   # Pre-merge runs it on DGX B200 only.
-  - unittest/_torch/moe/test_deepseek_v41_shared_moe.py
+  - unittest/_torch/moe/models/deepseek_v41/test_parallel_moe.py::test_deepseek_v41_shared_moe
   - unittest/_torch/modeling/test_modeling_llama.py
   # Muse Spark Open's fused expert finalize + TP4 all-reduce over CUDA IPC; each
   # test spawns its four ranks with MPIPoolExecutor.
@@ -243,7 +243,7 @@ l0_gb300_multi_gpus:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Pro::test_gsm8k_full_accuracy[dp4] TIMEOUT (240)
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4ProDSpark::test_gsm8k_megamoe_deepgemm[dp4] TIMEOUT (240)
   # DeepSeek-V4.1 on SM103: dynamic expert parallelism at attention TP against the static expert split.
-  - unittest/_torch/moe/test_moe_ep_dynamic.py
+  - unittest/_torch/moe/features/test_moe_ep_dynamic.py
   # DeepSeek-V4.1 on SM103: MegaMoE serving path, online expert placement, attention-DP
   # graph passes and breakable prefill graphs against eager prefill.
   - unittest/_torch/moe/models/deepseek_v41/test_megamoe_layer.py
