@@ -879,6 +879,10 @@ public:
         int64_t const N = weight.size(0);
         int64_t const K = act.size(1);
         TORCH_CHECK(weight.size(1) == K, "FP8 rowwise GEMM+allreduce K dimensions must match");
+        // ProblemArgs takes int extents.
+        TORCH_CHECK(M <= std::numeric_limits<int>::max() && N <= std::numeric_limits<int>::max()
+                && K <= std::numeric_limits<int>::max(),
+            "FP8 rowwise GEMM+allreduce extents must fit in int; got M=", M, ", N=", N, ", K=", K);
         // TMA needs 16-byte aligned operands and rows; the all-reduce moves 8-element vectors of each output row.
         TORCH_CHECK(K % 16 == 0, "FP8 rowwise GEMM+allreduce needs K % 16 == 0; got K=", K);
         TORCH_CHECK(N % 8 == 0, "FP8 rowwise GEMM+allreduce needs N % 8 == 0; got N=", N);
