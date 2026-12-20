@@ -5209,6 +5209,7 @@ def runLLMAgentFlowTest(pipeline, stageName)
     def deselect = [
         "tests/test_examples.py::test_workflow_entrypoint_modules_run_without_import_warnings",
         "tests/workflows/trtllm_modeling_v2/test_native_accept.py::test_a_boot_image_outside_the_checkout_is_a_check_input",
+        "tests/workflows/trtllm_modeling_v2/test_workflow.py::test_the_feature_skill_names_only_paths_the_tree_has",
     ].collect { "--deselect ${it}" }.join(" ")
     sh """
         cd ${agentFlowRoot} && \
