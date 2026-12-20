@@ -272,6 +272,19 @@ class QsaPagedSparseGqa(OpWrapper):
             ),
         ),
         Cell(
+            why="tep4 kv_fp8 MTP7 gated verify 128 x 8 rows = 1024: 6 q / 1 kv head over an e4m3 "
+            "pool, 2-way split-K on 128-token tiles + gated merge, [128, 516] table, rows to "
+            "position 16383",
+            spec=_default(
+                _spread(128, 8, 16376),
+                _TP4_MTP_FP8,
+                _SPLIT_K,
+                splits=2,
+                rows_per_request=8,
+                **_TP4_ROW,
+            ),
+        ),
+        Cell(
             why="tep4 kv_fp8 8192-row context step with the prefill pair: 6 q / 1 kv head over "
             "an e4m3 pool on the prefill kernel, q off the 17-head fused row",
             spec=_default(
@@ -353,7 +366,8 @@ class QsaPagedSparseGqa(OpWrapper):
     launch follows `rows`: 64-way split-K up to 4 rows, 32-way below 32,
     8-way to 256, 4-way to 512, then one split and no merge (the 1024-row
     MTP7 verify step, where the output gate cannot ride a merge and
-    `fuses_output_gate` is False); with the prefill pair, the prefill kernel
+    `fuses_output_gate` is False) or, over an e4m3 pool, two splits of
+    128-token tiles; with the prefill pair, the prefill kernel
     past 512 rows. A dep4 rank holds tp1's 24 / 2 heads, 32 requests, and
     under kv_fp8 an e4m3 pool, read on the split-K kernel. Its cells drive
     the engine's trunk layout (a page advances 24 role pages; layer 11's
@@ -370,8 +384,9 @@ class QsaPagedSparseGqa(OpWrapper):
     width compiles its own kernels. Cells assert their split count, so every
     6/1 launch branch with a merge carries the gate: 64-way split with PDL at
     1 and 3 rows, 32-way at 16, 8-way at 128 (decode), 4-way at 512 (MTP3
-    verify, 128 x 4 rows to position 16383). dep4's decode runs it at 24/2
-    over a bf16 pool (8-way, 32 rows).
+    verify, 128 x 4 rows to position 16383), 2-way at 1024 over an e4m3 pool
+    (MTP7 verify, 128 x 8 rows). dep4's decode runs it at 24/2 over a bf16
+    pool (8-way, 32 rows).
     The 1-row and 128-row cells are captured in a CUDA graph (the split-K
     partials come from the graph's pool); a replay over q, the gate, the
     selection and K/V refilled in place takes the eager call's launches (PDL
@@ -396,7 +411,7 @@ class QsaPagedSparseGqa(OpWrapper):
 
     Not certified: head geometries other than 24/2 and 6/1 x 256;
     `tokens_per_block` other than 32; more than 8192 rows; capture of the
-    one-split launch (the 1024-row MTP7 verify, which allocates only its
+    1024-row MTP7 verifies (the bf16 one-split launch allocates only its
     output), of the 512-row MTP3 verify and of the prefill kernel; dep4's
     gated decode below 16 rows (its 64- and 32-way splits at 24/2); an fp8
     pool on the prefill kernel with q off the 55-head row (the dep4 fp8

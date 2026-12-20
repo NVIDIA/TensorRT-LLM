@@ -64,9 +64,11 @@ _KV_STORE_ROWS = 16
 _KV_STORE_ROWS_MIN = 2048
 
 
-def splitk_launch_config(rows: int, num_kv_heads: int, selected_width: int) -> tuple[int, int, int]:
-    """(BLOCK_N, splits, warps) by `rows * num_kv_heads`: the shared launcher's five buckets,
-    kept as they are so every launch reduces in the shared kernel's order."""
+def splitk_launch_config(
+    rows: int, num_kv_heads: int, selected_width: int, cache_dtype: torch.dtype
+) -> tuple[int, int, int]:
+    """(BLOCK_N, splits, warps) by `rows * num_kv_heads` and, past 512, the pool dtype: the shared
+    launcher's buckets, kept as they are so every launch reduces in the shared kernel's order."""
     base_programs = rows * num_kv_heads
     if base_programs <= 4:
         block_n, target_splits, num_warps = 16, 64, 4
@@ -76,6 +78,8 @@ def splitk_launch_config(rows: int, num_kv_heads: int, selected_width: int) -> t
         block_n, target_splits, num_warps = 64, 8, 2
     elif base_programs <= 512:
         block_n, target_splits, num_warps = 64, 4, 2
+    elif cache_dtype == torch.float8_e4m3fn:
+        block_n, target_splits, num_warps = 128, 2, 4
     else:
         block_n, target_splits, num_warps = 64, 1, 2
     num_tiles = triton.cdiv(selected_width, block_n)
@@ -750,7 +754,8 @@ def _qsa_splitk_stable_kernel(
         scores *= softmax_scale * _LOG2_E
         scores = tl.where(valid[None, :], scores, -float("inf"))
         next_max = tl.maximum(running_max, tl.max(scores, axis=1))
-        correction = tl.math.exp2(running_max - next_max)
+        # Until the split meets a valid token both maxima are -inf, and their difference is NaN.
+        correction = tl.where(next_max == -float("inf"), 1.0, tl.math.exp2(running_max - next_max))
         probabilities = tl.where(
             valid[None, :],
             tl.math.exp2(scores - next_max[:, None]),
@@ -899,7 +904,9 @@ def can_fuse_splitk_output_gate(
             return False
     else:
         return False
-    _, num_splits, _ = splitk_launch_config(rows, k_cache.shape[1], selected_tokens.shape[1])
+    _, num_splits, _ = splitk_launch_config(
+        rows, k_cache.shape[1], selected_tokens.shape[1], k_cache.dtype
+    )
     return num_splits > 1
 
 
@@ -984,6 +991,8 @@ def _qsa_paged_sparse_gqa(
 
     base_programs = rows * num_kv_heads
     if query_positions is not None and base_programs > 512:
+        if output_gate is not None:
+            raise ValueError("QSA causal-prefix launch cannot fuse an output gate")
         final_topk = selected_tokens.shape[1]
         token_topk = final_topk - compress_ratio + 1
         if token_topk <= 0 or token_topk % compress_ratio:
@@ -1005,7 +1014,7 @@ def _qsa_paged_sparse_gqa(
         return output
 
     block_n, num_splits, num_warps = splitk_launch_config(
-        rows, num_kv_heads, selected_tokens.shape[1]
+        rows, num_kv_heads, selected_tokens.shape[1], k_cache.dtype
     )
     use_pdl = num_splits > 1 and _pdl_enabled(rows)
     # Row-major partials in the 64-split bucket (`splitk_launch_config`: rows x KV heads <= 4).
@@ -1321,11 +1330,15 @@ def _merge_constexprs(num_q_heads, head_dim, num_splits, use_pdl, row_major, out
 _BUCKET_ROWS = (1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 128, 129, 256, 257, 512, 513)
 
 
-def decode_bucket_variants(num_kv_heads: int, selected_width: int) -> list[tuple]:
+def decode_bucket_variants(
+    num_kv_heads: int, selected_width: int, cache_dtype: torch.dtype
+) -> list[tuple]:
     """`(block_n, num_splits, num_warps, use_pdl, row_major)` of every split-K launch, any rows."""
     seen = []
     for rows in _BUCKET_ROWS:
-        block_n, num_splits, num_warps = splitk_launch_config(rows, num_kv_heads, selected_width)
+        block_n, num_splits, num_warps = splitk_launch_config(
+            rows, num_kv_heads, selected_width, cache_dtype
+        )
         variant = (
             block_n,
             num_splits,
@@ -1382,7 +1395,7 @@ def _warm_decode_buckets(
     rows = q.shape[0]
     num_q_heads, head_dim = q.shape[1], q.shape[2]
     scratch = torch.empty(16, dtype=torch.float32, device=q.device)
-    variants = decode_bucket_variants(k_cache.shape[1], selected_tokens.shape[1])
+    variants = decode_bucket_variants(k_cache.shape[1], selected_tokens.shape[1], k_cache.dtype)
     splitk, merge = [], []
     for block_n, num_splits, num_warps, use_pdl, row_major in variants:
         partials = (output, output) if num_splits == 1 else (scratch, scratch)
