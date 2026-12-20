@@ -125,7 +125,9 @@ def _rank_sum(partial: torch.Tensor) -> torch.Tensor:
 def _exact_cast(total: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     expected = total.to(dtype)
     # The data must keep the result exact; otherwise rounding order would matter.
-    assert torch.equal(expected.double(), total)
+    assert torch.equal(expected.double(), total), (
+        f"{dtype} reference not exact at shape {tuple(total.shape)}"
+    )
     return expected
 
 
@@ -264,6 +266,11 @@ def _run_exact(rank: int, sweep_tactics: bool) -> None:
     )
     num_configs = runner.get_num_configs()
     assert num_configs > 1
+    if sweep_tactics:
+        # _run_workspace_exhaustion's slot count assumes the four SM90 configs.
+        assert num_configs == 4, (
+            f"the two-rank slot budget assumes 4 SM90 configs; got {num_configs}"
+        )
 
     # Every width runs the default tactic. With sweep_tactics, one width per dtype also runs
     # every tactic. N=320 spans three 128-row tiles in the transposed kernel, the last one
@@ -509,6 +516,23 @@ def _run_prepared(rank: int) -> None:
             msg=_case(f"dtype={torch.bfloat16} n={n} k={k} m={m} tactic=-1 prepared"),
         )
 
+    # An empty GEMM still checks its binding: the lookup runs before the M == 0 return. Neither
+    # call takes a slot.
+    act, weight, act_scale, weight_scale = operands[0]
+    empty = runner(act[:0], weight, act_scale[:0], weight_scale)
+    assert empty.shape == (0, n) and empty.dtype == torch.bfloat16
+    for bad_tactic, bad_token, bad_n in ((0, token, n), (-1, token + 1, n), (-1, token, 64)):
+        with pytest.raises(RuntimeError, match="prepared binding does not match"):
+            raw.run_prepared(
+                act[:0],
+                weight[:bad_n],
+                act_scale[:0],
+                weight_scale[:bad_n],
+                None,
+                bad_tactic,
+                bad_token,
+            )
+
     # A compiled forward traces the op with the token fixed at setup: no graph break.
     act, weight, act_scale, weight_scale = operands[1]
 
@@ -637,17 +661,14 @@ def _run_prepared_linear(rank: int, world_size: int, n: int, k: int) -> None:
     ) as ordinary_call:
         # The smaller call must reuse fusion after the real capacity fallback.
         for value in (oversized, small):
+            case = f"capacity fallback, m={value.shape[0]}"
             output = linear(value)
-            assert output.shape == (value.shape[0], n)
+            assert output.shape == (value.shape[0], n), case
             torch.testing.assert_close(
-                output,
-                torch.full_like(output, 32),
-                rtol=0,
-                atol=0,
-                msg=_case(f"capacity fallback, m={value.shape[0]}"),
+                output, torch.full_like(output, 32), rtol=0, atol=0, msg=_case(case)
             )
-            assert ordinary_call.call_count == 1
-            assert linear.use_fused_gemm_allreduce
+            assert ordinary_call.call_count == 1, f"{case}: apply calls {ordinary_call.call_count}"
+            assert linear.use_fused_gemm_allreduce, case
 
     # Every rank runs a call with fewer than FUSED_MIN_ROWS rows unfused (the rowwise GEMM,
     # then the all-reduce) and keeps the binding, so the next call at the bound runs fused.
@@ -676,7 +697,7 @@ def _run_prepared_linear(rank: int, world_size: int, n: int, k: int) -> None:
         torch.testing.assert_close(
             output, reference, rtol=0, atol=0, msg=_case(f"row gate, m={rows}")
         )
-        assert linear.use_fused_gemm_allreduce
+        assert linear.use_fused_gemm_allreduce, f"row gate, m={rows}"
 
 
 def _run_subgroup_bias(rank: int, world_size: int) -> None:
@@ -724,10 +745,11 @@ def _run_workspace_exhaustion(rank: int, cleanup: ExitStack) -> None:
     with pytest.raises(RuntimeError, match="INT_MAX"):
         raw.prepare_gemm(2**32 + 64, rank, -1)
     # The earlier phases hold 15 of the device's 16 slots. The exact sweep holds 10
-    # unprepared bindings (4 tactics x 2 swept widths, plus the default tactic on the other
-    # 2). The ordering check's side stream holds 1. Prepared bindings hold 4: the VisualGen
-    # Linear, the default and tactic-0 bindings of width 320, and the prepared Linear.
-    # Widths that no other check uses take the rest, until every rank agrees none is left.
+    # unprepared bindings (the 4 SM90 configs, checked in _run_exact, x 2 swept widths, plus
+    # the default tactic on the other 2). The ordering check's side stream holds 1. Prepared
+    # bindings hold 4: the VisualGen Linear, the default and tactic-0 bindings of width 320, and
+    # the prepared Linear. Widths that no other check uses take the rest, until every rank
+    # agrees none is left.
     free = 0
     for width in range(2048, 2048 + 8 * 16, 8):
         if raw.prepare_gemm(width, rank, -1) < 0:

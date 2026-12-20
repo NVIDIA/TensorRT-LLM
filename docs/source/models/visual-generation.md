@@ -423,7 +423,7 @@ A projection is eligible when all of these conditions are true:
 - The TP size is 2 to 8. Token-sharded TP (`tp_layout: token_sharded`) and layers with a custom shard layout do not use the fusion.
 - The output width is a multiple of 64. The input width of each rank is a multiple of 128, or of 16 for `FP8_PER_CHANNEL_PER_TOKEN`.
 
-The pipeline binds each eligible projection to NVLS buffers when it loads the model. Projections with the same output width, output dtype and weight format share a binding. Each GPU holds a maximum of 16 bindings. Each binding reserves an output buffer of `TRTLLM_GEMM_ALLREDUCE_WORKSPACE_SIZE` bytes. The default and minimum size is 128 MiB.
+The pipeline binds each eligible projection to NVLS buffers when it loads the model. Projections with the same output width, output dtype and weight format share a binding. Each GPU holds a maximum of 16 bindings. Each binding reserves an output buffer of `TRTLLM_GEMM_ALLREDUCE_WORKSPACE_SIZE` bytes. The default and minimum size is 128 MiB. At a TP size of 2, each binding also reserves a staging buffer of about the same size.
 
 Projections that are not eligible run the regular GEMM and then an all-reduce. This fallback also applies in these cases:
 

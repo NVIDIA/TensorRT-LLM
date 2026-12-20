@@ -111,8 +111,7 @@ public:
         void const* A_scale = nullptr;
         void const* B_scale = nullptr;
         void const* bias = nullptr; //!< One value per output column, added once by group rank 0 before the reduction.
-                                    //!< Only the SM90 dense FP8 kernel reads it. No other kernel reads A_scale and
-                                    //!< B_scale as per-row vectors.
+                                    //!< Only the SM90 dense FP8 kernel reads it.
         float alpha = 1.f;
         float beta = 0.f;
         float const* alpha_ptr = nullptr;
