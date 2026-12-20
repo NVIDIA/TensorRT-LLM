@@ -27,6 +27,7 @@ import torch
 
 from tensorrt_llm._errors import RuntimeInitError
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.moe.fused_moe.deep_ep_utils import DeepEPBootstrapError
 from tensorrt_llm.logger import logger
 
 from ..moe_comm_timeout_guard import get_moe_comm_timeout_budgets
@@ -311,6 +312,8 @@ class CommunicationFactory:
                 )
                 logger.info("Selected communication strategy: DeepEP")
                 return strategy
+            except DeepEPBootstrapError:
+                raise
             except Exception as e:
                 logger.info(f"DeepEP not available: {e}")
 
@@ -336,6 +339,8 @@ class CommunicationFactory:
                 )
                 logger.info("Selected communication strategy: DeepEPLowLatency")
                 return strategy
+            except DeepEPBootstrapError:
+                raise
             except Exception as e:
                 logger.info(f"DeepEPLowLatency not available: {e}")
 

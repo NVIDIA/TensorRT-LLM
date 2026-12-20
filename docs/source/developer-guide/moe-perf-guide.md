@@ -124,6 +124,8 @@ Default selection (`AUTO`)
 
 NCCL EP requires NCCL Device API support and, across multiple load/store-accessible (LSA) teams (NVLink load/store domains), GPU-Initiated Networking (GIN). Unsupported capabilities skip NCCL EP and log the reason at INFO as `NCCL EP disabled: ...`. A communicator initialization or capability-query error aborts AUTO selection; set `TRTLLM_FORCE_COMM_METHOD` to another method to skip NCCL EP. Capability selection assumes uniform NCCL configuration and platform capabilities across EP ranks.
 
+DeepEP candidates reject unsupported hardware and configurations during preflight, allowing selection to continue. A failure inside DeepEP collective initialization stops startup; it cannot safely fall back while peers may still be initializing.
+
 To override the default, set `TRTLLM_FORCE_COMM_METHOD` on every rank:
 
 ```bash

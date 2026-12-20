@@ -35,6 +35,7 @@ from tensorrt_llm._torch.moe.fused_moe.activation import (
     SwigluBiasActivation,
     activation_constant_names,
 )
+from tensorrt_llm._torch.moe.fused_moe.communication.deep_ep import DeepEP
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
     MoEDeployment,
     MoEProblem,
@@ -63,21 +64,8 @@ _MNNVL_COMM_METHODS = ("NVLINK_ONE_SIDED", "NVLINK_TWO_SIDED")
 
 
 def _is_deepep_feasible(num_ranks: int) -> bool:
-    """Return True if DeepEP supports the given EP rank count on this node topology.
-
-    Intranode: num_ranks in {2, 4, 8} and num_ranks == local_mpi_size().
-    Internode: exactly 8 ranks per node, with 2/4/8/16 RDMA nodes.
-    Mirrors the feasibility check in communication/deep_ep.py::DeepEP._is_deepep_feasible.
-    """
-    _INTRANODE_RANKS = {2, 4, 8}
-    _REQUIRED_LOCAL_SIZE = 8
-    _INTERNODE_RDMA_NODES = {2, 4, 8, 16}
-    mpi_size = local_mpi_size()
-    if num_ranks == mpi_size and num_ranks in _INTRANODE_RANKS:
-        return True
-    if mpi_size != _REQUIRED_LOCAL_SIZE:
-        return False
-    return (num_ranks // mpi_size) in _INTERNODE_RDMA_NODES
+    """Use the product's MPI topology gate for microbenchmark candidates."""
+    return DeepEP._is_deepep_feasible(num_ranks)
 
 
 def _is_mnnvl_comm_feasible(num_ranks: int) -> bool:
