@@ -282,7 +282,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 self.select_tokens(batch, score_buffer=scores)
                 compaction.compact(len(batch))
             kept = [destination.stop for destination in destinations]
-            update_cache_lengths(batch, kept, draft_tail_length=compaction.draft_tail_length)
+            update_cache_lengths(batch, kept)
 
     def _batch_score_buffer(self, count: int) -> torch.Tensor | None:
         """Use batch scores only when every rank sharing decisions can allocate them."""

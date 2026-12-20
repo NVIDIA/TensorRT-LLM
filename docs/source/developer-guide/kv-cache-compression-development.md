@@ -236,7 +236,9 @@ lists MTP, MTP-EAGLE and EAGLE3 in `union` mode. Its other policies return `()`.
    padding. Test this property outside the hot path to avoid a device readback.
 4. Complete selection and compaction on the ordered stream. Pass the same
    `stop` values to `update_cache_lengths` after the stream handoff. They
-   exclude the target and draft reservations.
+   exclude the target and draft reservations. Use the reservations recorded on
+   each `EvictionRequest` for both movement and resizing. Capacity headroom is
+   an allocation bound and can exceed a step's actual draft width.
 
 For example, `range(4, 7)` and `range(4, 6)` keep three and two selected
 positions in one batch. See

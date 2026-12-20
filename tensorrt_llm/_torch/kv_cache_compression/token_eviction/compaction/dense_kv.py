@@ -164,11 +164,11 @@ class DenseKVCompaction:
         if kept_positions.numel() >= 2**31:
             raise ValueError("Selected position rows exceed the int32 range")
         self.position_capacity = kept_positions.shape[1]
-        self.draft_tail_length = (
-            draft._generation_kv_capacity_headroom if draft is not None else None
-        )
         capacity = target.max_batch_size
-        max_tail = max(target._generation_kv_capacity_headroom, self.draft_tail_length or 0)
+        max_tail = max(
+            target._generation_kv_capacity_headroom,
+            draft._generation_kv_capacity_headroom if draft is not None else 0,
+        )
         if capacity * (max(self.position_capacity, self.swa_window or 0) + max_tail) >= 2**31:
             raise ValueError("KV compaction offsets exceed the int32 range")
         # One upload. Cumulative offsets need a final boundary after the last request.
@@ -258,7 +258,7 @@ class DenseKVCompaction:
         swa_offsets = host[_MetadataRow.SWA_OFFSETS]
         draft_offsets = host[_MetadataRow.DRAFT_OFFSETS]
         ids = []
-        selected_total = tail_total = 0
+        selected_total = tail_total = draft_tail_total = 0
         for i, (item, destination) in enumerate(zip(batch, destinations, strict=True)):
             start, end = destination.start, destination.stop
             count = end - start
@@ -279,8 +279,9 @@ class DenseKVCompaction:
                     raise ValueError("Retained length must cover the sliding window")
                 swa_offsets[i + 1] = (i + 1) * self.swa_window + tail_total
                 host[_MetadataRow.SWA_DESTINATION, i] = end - self.swa_window
-            if self.draft_tail_length is not None:
-                draft_offsets[i + 1] = selected_total + (i + 1) * self.draft_tail_length
+            if item.draft_cache is not None:
+                draft_tail_total += item.draft_tail_length
+                draft_offsets[i + 1] = selected_total + draft_tail_total
         n = len(batch)
         # Native copy launches cover the full capacity. Padded requests have zero moves.
         if n < len(self.source_lengths):

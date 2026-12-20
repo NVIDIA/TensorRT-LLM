@@ -89,6 +89,7 @@ def make_fake_v2(enable_block_reuse=False, *, is_draft=False):
     fake_v2._sparse_kv_offload = None
     fake_v2.mixed_precision_high_layers = {}
     fake_v2._use_per_layer_page_tables = False
+    fake_v2._inflight_draft_lens = {}
     fake_v2._buffer_roles = set()
     fake_v2.max_beam_width = 1
     fake_v2.max_batch_size = 8
@@ -218,8 +219,6 @@ def mocked_eviction_gpu(manager):
 
     moves = DenseKVCompaction.__new__(DenseKVCompaction)
     moves.last_use = None
-    draft = manager.draft_kv_cache_manager
-    moves.draft_tail_length = None if draft is None else draft._generation_kv_capacity_headroom
     moves.prepare_inputs = mock.Mock()
     moves.compact = mock.Mock()
     with (

@@ -27,8 +27,6 @@ if TYPE_CHECKING:
 def update_cache_lengths(
     batch: Sequence[EvictionRequest],
     retained_lengths: Sequence[int],
-    *,
-    draft_tail_length: int | None = None,
 ) -> None:
     """Account for every successful move before a resize can fail."""
     if len(retained_lengths) != len(batch):
@@ -40,9 +38,9 @@ def update_cache_lengths(
         request.py_num_compressed_tokens += item.source_length - kept
         targets.append(item.target_cache)
         target_sizes.append(kept + item.target_tail_length)
-        if draft_tail_length is not None:
+        if item.draft_cache is not None:
             drafts.append(item.draft_cache)
-            draft_sizes.append(kept + draft_tail_length)
+            draft_sizes.append(kept + item.draft_tail_length)
 
     # One native call per manager. Never replay a partially failed resize.
     for name, caches, sizes in (

@@ -42,6 +42,7 @@ class EvictionRequest(NamedTuple):
     draft_cache: _KVCache | None
     source_length: int
     target_tail_length: int
+    draft_tail_length: int = 0
 
     @property
     def logical_length(self) -> int:
@@ -156,20 +157,36 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 draft_cache = draft.kv_cache_map[rid] if draft is not None else None
                 if draft_cache is not None and not draft_cache.is_active:
                     continue
-                reserved = (
-                    manager._generation_kv_capacity_headroom
-                    if rid in reserved_ids
-                    else manager.num_extra_kv_tokens
-                )
+                reserved = manager.num_extra_kv_tokens
+                if rid in reserved_ids:
+                    # KVCM has retired the completed step. The next allocation can be narrower
+                    # than the configured maximum, even when speculation is enabled.
+                    pending = manager._inflight_draft_lens.get(rid)
+                    reserved = (
+                        reserved + 1 + pending[0]
+                        if pending
+                        else manager._generation_kv_capacity_headroom
+                    )
                 length = int(target_cache.capacity) - reserved
                 if length < target_cache.history_length:
                     raise RuntimeError(
                         f"Request {rid} KV length {length} is below finalized history {target_cache.history_length}"
                     )
-                if self.should_evict(request, length):
-                    candidates.append(
-                        EvictionRequest(request, target_cache, draft_cache, length, reserved)
+                if not self.should_evict(request, length):
+                    continue
+                draft_tail = 0
+                if draft_cache is not None:
+                    # Both caches retain the same confirmed positions, but reserve independently.
+                    draft_tail = int(draft_cache.capacity) - length
+                    if not 0 <= draft_tail <= draft._generation_kv_capacity_headroom:
+                        raise RuntimeError(
+                            f"Invalid draft KV reservation {draft_tail} for request {rid}"
+                        )
+                candidates.append(
+                    EvictionRequest(
+                        request, target_cache, draft_cache, length, reserved, draft_tail
                     )
+                )
         except Exception:
             # Peers still need a matching count collective when local validation fails.
             if group is not None:
@@ -198,7 +215,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 tail,
                 num_selected_tokens,
             )
-            for r, _, _, n, tail in candidates
+            for r, _, _, n, tail, _ in candidates
         ]
         plan = np.asarray(rows, dtype=np.uint64).view(np.int64).ravel()
         if (group.tp_allgather_int64(plan, prefer_cpu=True) != plan).any():

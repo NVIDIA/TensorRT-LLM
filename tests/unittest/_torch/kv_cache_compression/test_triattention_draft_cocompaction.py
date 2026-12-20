@@ -32,7 +32,7 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     host[:, 1:] = -1  # Stale values from a larger batch.
     tri = _make_triattention(budget=4, beta=4)
     tri.compaction = moves = DenseKVCompaction.__new__(DenseKVCompaction)
-    moves.position_capacity, moves.swa_window, moves.draft_tail_length = 4, 2, 1
+    moves.position_capacity, moves.swa_window = 4, 2
     moves.host_copy_done = mock.Mock()
     moves.last_use = event
     moves.source_lengths = host[row.SOURCE_LENGTH, :-1]
@@ -54,6 +54,7 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
                 kv_offset=cache.kv_offset,
             )
         )
+    draft_manager.kv_cache_map[7].capacity = 9
     compute_stream = mock.Mock()
 
     # Reject malformed ranges before the first page copy, even with an active draft.
@@ -208,7 +209,7 @@ def test_compressed_count_is_monotone_and_tracks_confirmed_length():
         for _ in range(6):
             uncompressed += 2
             confirmed += 2
-            cache.capacity = confirmed
+            draft_cache.capacity = cache.capacity = confirmed
 
             manager.on_generation_step_end(batch)
 
@@ -230,7 +231,7 @@ def test_compressed_count_is_monotone_and_tracks_confirmed_length():
     # Each round the draft cache shrinks with the target, and the one
     # executor call runs on the compression manager, which carries both cache
     # managers while handing completion back through the target manager.
-    assert draft_cache.resize.call_args_list == [mock.call(7, None)] * eviction_rounds
+    assert draft_cache.resize.call_args_list == [mock.call(6, None)] * eviction_rounds
     assert len(stage.call_args_list) == eviction_rounds
     assert manager.kv_cache_manager is target
     assert manager.draft_kv_cache_manager is draft_manager
@@ -306,7 +307,8 @@ def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second)
         for _ in requests
     ]
     draft_caches = [
-        SimpleNamespace(is_active=True, resize=mock.Mock(return_value=True)) for _ in requests
+        SimpleNamespace(is_active=True, capacity=11, resize=mock.Mock(return_value=True))
+        for _ in requests
     ]
     manager.kv_cache_manager.kv_cache_map = dict(enumerate(target_caches))
     manager.draft_kv_cache_manager = _make_fake_v2(is_draft=True)
@@ -401,8 +403,8 @@ def test_resize_many_preserves_request_order_and_accounts_before_failure(failed)
     drafts = [SimpleNamespace(manager=draft) for _ in range(2)]
     requests = [_make_request(7, py_prompt_len=2), _make_request(3, py_prompt_len=2)]
     batch = [
-        EvictionRequest(requests[0], targets[0], drafts[0], 10, 1),
-        EvictionRequest(requests[1], targets[1], drafts[1], 12, 0),
+        EvictionRequest(requests[0], targets[0], drafts[0], 10, 1, 2),
+        EvictionRequest(requests[1], targets[1], drafts[1], 12, 0, 1),
     ]
 
     def resize_targets(*args):
@@ -413,11 +415,35 @@ def test_resize_many_preserves_request_order_and_accounts_before_failure(failed)
     draft.resize_many.return_value = [True, failed != "draft"]
     if failed:
         with pytest.raises(RuntimeError, match=f"{failed} KV for request 3"):
-            update_cache_lengths(batch, [6, 9], draft_tail_length=2)
+            update_cache_lengths(batch, [6, 9])
     else:
-        update_cache_lengths(batch, [6, 9], draft_tail_length=2)
+        update_cache_lengths(batch, [6, 9])
     target.resize_many.assert_called_once_with(targets, [7, 9], [None, None])
     if failed == "target":
         draft.resize_many.assert_not_called()
     else:
-        draft.resize_many.assert_called_once_with(drafts, [8, 11], [None, None])
+        draft.resize_many.assert_called_once_with(drafts, [8, 10], [None, None])
+
+
+@pytest.mark.cpu_only
+def test_overlap_uses_actual_draft_width_per_request():
+    manager = _make_triattention(budget=4, beta=4)
+    target = manager.kv_cache_manager
+    draft = manager.draft_kv_cache_manager = _make_fake_v2(is_draft=True)
+    target.num_extra_kv_tokens = 2
+    target._generation_kv_capacity_headroom = draft._generation_kv_capacity_headroom = 6
+    target._inflight_draft_lens = {7: [1], 8: [3]}
+    requests = [_make_request(rid, py_prompt_len=2) for rid in (7, 8)]
+    for rid, tail in ((7, 4), (8, 6)):
+        target.kv_cache_map[rid] = SimpleNamespace(
+            is_active=True, capacity=10 + tail, history_length=2
+        )
+        draft.kv_cache_map[rid] = SimpleNamespace(is_active=True, capacity=16)
+    batch = manager.collect_eviction_requests(requests, reserved_ids={7, 8})
+    assert [(r.source_length, r.target_tail_length, r.draft_tail_length) for r in batch] == [
+        (10, 4, 6),
+        (10, 6, 6),
+    ]
+    draft.kv_cache_map[7].capacity = 9
+    with pytest.raises(RuntimeError, match="Invalid draft KV reservation"):
+        manager.collect_eviction_requests(requests, reserved_ids={7, 8})

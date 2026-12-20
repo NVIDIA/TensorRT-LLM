@@ -405,7 +405,9 @@ class TestEvictionLifecycle:
         cache.capacity = confirmed + tail
         mgr.on_generation_step_begin(SimpleNamespace(generation_requests=[request]))
         draft_manager = _make_fake_v2(is_draft=True)
-        draft_cache = SimpleNamespace(is_active=True, resize=mock.Mock(return_value=True))
+        draft_cache = SimpleNamespace(
+            is_active=True, capacity=confirmed + 1, resize=mock.Mock(return_value=True)
+        )
         draft_manager.kv_cache_map = {7: draft_cache}
         draft_manager._stream = mock.Mock()
         mgr.draft_kv_cache_manager = draft_manager
