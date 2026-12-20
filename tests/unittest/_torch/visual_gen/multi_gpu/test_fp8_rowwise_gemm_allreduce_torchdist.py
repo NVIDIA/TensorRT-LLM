@@ -38,6 +38,8 @@ _WORKER_ENV = {
 }
 
 DTYPES = (torch.bfloat16, torch.float16)
+# Linear runs rowwise calls with fewer rows (the default tile's token extent) unfused.
+FUSED_MIN_ROWS = 128
 
 
 def _rowwise_config() -> QuantConfig:
@@ -431,7 +433,10 @@ def _run_visual_gen_linear(rank: int, world_size: int, cleanup: ExitStack) -> No
     linear.bias.data.copy_(
         torch.randint(-8, 9, (out_features,), generator=shared, device="cuda") / 8
     )
-    input = _linear_input(10, local_in, 41 + rank, torch.float16).reshape(2, 5, local_in)
+    # The fused path needs FUSED_MIN_ROWS rows, counted over the leading dimensions.
+    input = _linear_input(FUSED_MIN_ROWS, local_in, 41 + rank, torch.float16).reshape(
+        2, FUSED_MIN_ROWS // 2, local_in
+    )
 
     assert not hasattr(linear, "_torch_dist_fp8_rowwise_gemm_allreduce_runner")
     linear.prepare_fused_gemm_allreduce(input.device)
@@ -467,7 +472,7 @@ def _run_visual_gen_linear(rank: int, world_size: int, cleanup: ExitStack) -> No
             linear.bias,
         )
         output = graph_runner.replay(key, (scaled,), {})
-        assert output.shape == (2, 5, out_features)
+        assert output.shape == (*input.shape[:-1], out_features)
         torch.testing.assert_close(output.reshape(-1, out_features), expected, rtol=0, atol=0)
 
 
@@ -499,7 +504,7 @@ def _run_prepared_linear(rank: int, world_size: int, n: int, k: int) -> None:
     assert token is not None
 
     # The op finds the group by name and accepts the token bound by the Linear's runner.
-    small = torch.full((3, k), 0.875, device="cuda", dtype=torch.bfloat16)
+    small = torch.full((FUSED_MIN_ROWS, k), 0.875, device="cuda", dtype=torch.bfloat16)
     act, act_scale = linear.quant_method._quantize_input(small)
     output = torch.ops.trtllm.fp8_rowwise_gemm_allreduce(
         act,
@@ -522,8 +527,8 @@ def _run_prepared_linear(rank: int, world_size: int, n: int, k: int) -> None:
     # ones from a producer, or unit ones for bare FP8 rows (never the static input scale).
     linear.input_scale.data.fill_(2.0)
     linear.inv_input_scale.data.fill_(0.5)
-    data = torch.ones(3, k, device="cuda").to(torch.float8_e4m3fn)
-    per_token_scale = torch.exp2(-torch.arange(1.0, 4.0, device="cuda") - rank)
+    data = torch.ones(FUSED_MIN_ROWS, k, device="cuda").to(torch.float8_e4m3fn)
+    per_token_scale = torch.exp2(-(torch.arange(FUSED_MIN_ROWS, device="cuda") % 3) - 1.0 - rank)
     with patch.object(
         linear.quant_method, "apply", wraps=linear.quant_method.apply
     ) as ordinary_call:
@@ -551,7 +556,7 @@ def _run_prepared_linear(rank: int, world_size: int, n: int, k: int) -> None:
     def fused(x):
         return method.apply_linear_allreduce(linear, x, linear.bias, rank, tp_group)
 
-    expected = torch.full((3, n), 32.0).to(small)
+    expected = torch.full((FUSED_MIN_ROWS, n), 32.0).to(small)
     with patch.object(FP8RowwiseLinearMethod, "use_tunable_quantize", True):
         torch.testing.assert_close(fused(small), expected, rtol=0, atol=0)
         # The token is read per call, not baked in at trace time.
@@ -574,6 +579,33 @@ def _run_prepared_linear(rank: int, world_size: int, n: int, k: int) -> None:
             torch.testing.assert_close(output, torch.full_like(output, 32), rtol=0, atol=0)
             assert ordinary_call.call_count == 1
             assert linear.use_fused_gemm_allreduce
+
+    # Every rank runs a call with fewer than FUSED_MIN_ROWS rows unfused (the rowwise GEMM,
+    # then the all-reduce) and keeps the binding, so the next call at the bound runs fused.
+    for rows, runs_fused in ((FUSED_MIN_ROWS // 2, False), (FUSED_MIN_ROWS, True)):
+        value = _linear_input(rows, k, 71 + rank, torch.bfloat16)
+        act, act_scale = method._quantize_input(value)
+        reference = _reduced(
+            _partial(act, linear.weight, act_scale, linear.weight_scale),
+            torch.bfloat16,
+            linear.bias,
+        )
+        with (
+            patch.object(method, "apply", wraps=method.apply) as unfused_call,
+            patch.object(
+                method, "apply_linear_allreduce", wraps=method.apply_linear_allreduce
+            ) as fused_call,
+        ):
+            output = linear(value)
+        calls = torch.tensor([unfused_call.call_count, fused_call.call_count], device="cuda")
+        gathered = [torch.empty_like(calls) for _ in range(world_size)]
+        dist.all_gather(gathered, calls)
+        expected_calls = [0, 1] if runs_fused else [1, 0]
+        assert all(rank_calls.tolist() == expected_calls for rank_calls in gathered), (
+            f"rows={rows}: (apply, fused) calls per rank {[c.tolist() for c in gathered]}"
+        )
+        torch.testing.assert_close(output, reference, rtol=0, atol=0)
+        assert linear.use_fused_gemm_allreduce
 
 
 def _run_subgroup_bias(rank: int, world_size: int) -> None:
@@ -788,11 +820,12 @@ def _workspace_limit_worker(rank: int, world_size: int) -> None:
         # Preparation agrees on the exhaustion and keeps the Linear unfused.
         linear = _ones_linear(VisualGenMapping(world_size=2, rank=rank, tp_size=2), 144, 64)
         assert linear.use_fused_gemm_allreduce
-        input = torch.full((1, 144), 0.875, device="cuda", dtype=torch.bfloat16)
+        # At the row bound, so only the failed preparation keeps these calls unfused.
+        input = torch.full((FUSED_MIN_ROWS, 144), 0.875, device="cuda", dtype=torch.bfloat16)
         linear.prepare_fused_gemm_allreduce(input.device)
         assert not linear.use_fused_gemm_allreduce
         torch.testing.assert_close(
-            linear(input), torch.full((1, 64), 32.0).to(input), rtol=0, atol=0
+            linear(input), torch.full((FUSED_MIN_ROWS, 64), 32.0).to(input), rtol=0, atol=0
         )
         from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
             CUDAGraphRunner,
@@ -805,7 +838,7 @@ def _workspace_limit_worker(rank: int, world_size: int) -> None:
         graph_runner.capture(key, linear, (input,), {})
         torch.testing.assert_close(
             graph_runner.replay(key, (input,), {}),
-            torch.full((1, 64), 32.0).to(input),
+            torch.full((FUSED_MIN_ROWS, 64), 32.0).to(input),
             rtol=0,
             atol=0,
         )

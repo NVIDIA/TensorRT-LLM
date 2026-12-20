@@ -4691,6 +4691,12 @@ def get_quant_method(quant_config: Optional[QuantConfig] = None):
     raise ValueError(f'unsupported quant mode: {quant_config.quant_mode}')
 
 
+# The token extent of the default tile, which every fused FP8 rowwise
+# GEMM+allreduce call uses. Calls with fewer rows run the unfused path. The
+# value follows the tile; it is not tuned.
+_FP8_ROWWISE_GEMM_ALLREDUCE_MIN_ROWS = 128
+
+
 class Linear(nn.Module):
 
     # Rows from which an E4M3 input runs the resident-weight FP8 GEMM (0: never); the model sets it on projections
@@ -5258,6 +5264,23 @@ class Linear(nn.Module):
             self, input, bias, self.tp_rank, self.mapping.tp_group)
         return output
 
+    def _fused_gemm_allreduce_applies(self, rows: int) -> bool:
+        """Whether an eligible call with ``rows`` rows runs the fused path.
+
+        Every rank must take the same path, so the rule may read only values
+        that all ranks share, such as the rows, the output width and the TP
+        size, and never the local input width, which can differ across ranks.
+        A call that falls back runs the unfused path and keeps the prepared
+        binding.
+        """
+        # Ranks agree on the workspace size during setup.
+        workspace_size = self._fused_gemm_allreduce_workspace_size
+        if workspace_size > 0 and (rows * self.weight.shape[0] *
+                                   self.dtype.itemsize > workspace_size):
+            return False
+        return not (isinstance(self.quant_method, FP8RowwiseLinearMethod)
+                    and rows < _FP8_ROWWISE_GEMM_ALLREDUCE_MIN_ROWS)
+
     def _maybe_fuse_bias_into_allreduce(
         self,
         bias: Optional[torch.Tensor],
@@ -5326,20 +5349,15 @@ class Linear(nn.Module):
                                         and lora_params is None)
             if use_fused_gemm_allreduce and all_reduce_params is not None:
                 use_fused_gemm_allreduce = all_reduce_params.enable_allreduce and all_reduce_params.fusion_op == AllReduceFusionOp.NONE
-            if (use_fused_gemm_allreduce
-                    and self._fused_gemm_allreduce_workspace_size > 0):
+            if use_fused_gemm_allreduce:
                 if isinstance(input, Fp4QuantizedTensor):
                     input_tensor = input.fp4_tensor
                 elif isinstance(input, tuple):
                     input_tensor = input[0]
                 else:
                     input_tensor = input
-                output_bytes = (math.prod(input_tensor.shape[:-1]) *
-                                self.weight.shape[0] * self.dtype.itemsize)
-                # Capacity is agreed during setup. An oversized input falls
-                # back for this call without discarding the prepared binding.
-                use_fused_gemm_allreduce = (
-                    output_bytes <= self._fused_gemm_allreduce_workspace_size)
+                use_fused_gemm_allreduce = self._fused_gemm_allreduce_applies(
+                    math.prod(input_tensor.shape[:-1]))
 
             bias = None if (self.tp_rank > 0) else self.bias
             fused_norm = None
