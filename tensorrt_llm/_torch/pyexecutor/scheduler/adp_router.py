@@ -1731,7 +1731,8 @@ class ConversationAwareADPRouter(ADPRouter):
             scheduling_params = getattr(req_item.request, "py_scheduling_params", None)
             if scheduling_params is None:
                 return True
-            return scheduling_params.attention_dp_relax
+            val = scheduling_params.attention_dp_relax
+            return True if val is None else val
 
         sorted_requests = sorted(unplanned, key=get_relax_value)
 

@@ -1890,6 +1890,26 @@ def _make_conv_request_item(
     return item
 
 
+class TestConversationAwareADPRouterRelax:
+    def test_unset_attention_dp_relax_sorts_as_relaxed(self):
+        """An unset attention_dp_relax counts as relaxed, as in the other routers, so a
+        batch mixing it with a request without scheduling params still sorts."""
+        router = ConversationAwareADPRouter(dist=_mock_dist(tp_size=2))
+        states = [
+            RankState(rank=0, num_active_requests=0, num_active_tokens=0),
+            RankState(rank=1, num_active_requests=0, num_active_tokens=0),
+        ]
+        no_params = _make_request_item(1)
+        no_params.request.py_scheduling_params = None
+        unset_relax = _make_request_item(2, attention_dp_relax=None)
+
+        result, _ = router.route_requests(
+            states, [no_params, unset_relax], max_num_active_requests=4
+        )
+
+        assert sorted(item.id for items in result.values() for item in items) == [1, 2]
+
+
 class TestConversationAwareADPRouterConversationId:
     """_conversation_id is the rank-affinity key: the sub-agent parent-affinity id
     (from scheduling_params, set at the disagg edge from SUBAGENT_AFFINITY_HEADER)
