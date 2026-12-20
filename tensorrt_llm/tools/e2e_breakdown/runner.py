@@ -43,7 +43,9 @@ less than in serving.
 Under one-engine speculative decoding, the random draft tokens match none of the tokens of the
 target. Thus the decode cases need a pinned acceptance of their steps
 (``TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS``), as perf-sanity pins it. Without it, the tool
-does not run them. The tool checks that the requests of each replayed step accepted a pinned
+does not run them. The engine forces the acceptance only of the drafts that the drafter made in
+the step before. Thus the tool marks the draft tokens of each decode request as such drafts, as
+in a served step. The tool checks that the requests of each replayed step accepted a pinned
 count, and it reports the tokens for each step.
 """
 
@@ -1241,6 +1243,9 @@ class BreakdownRunner:
         for request, row in zip(batch.generation_requests, ids.tolist()):
             request.get_last_tokens = lambda beam=0, token=row[0]: token
             request.py_draft_tokens = row[1 : 1 + len(request.py_draft_tokens or [])]
+            # A served decode step verifies the drafts that the drafter made in the step before.
+            # The engine forces the acceptance only of a request with such drafts.
+            request.py_real_draft_len = self.draft_len
             fed += [row[0], *request.py_draft_tokens]
         self._fill_caches(case)
         return batch, torch.tensor(fed, dtype=torch.int32)
