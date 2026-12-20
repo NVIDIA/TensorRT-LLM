@@ -413,7 +413,9 @@ def test_forward_scope_releases_trunk_and_mtp(monkeypatch: pytest.MonkeyPatch) -
         attention=lambda *args, **kwargs: torch.zeros((2, 4)),
     )
     core._route = dec_mod.ShortcutDecoder._route.__get__(core, dec_mod.ShortcutDecoder)
-    core._call_experts = dec_mod.ShortcutDecoder._call_experts.__get__(core, dec_mod.ShortcutDecoder)
+    core._call_experts = dec_mod.ShortcutDecoder._call_experts.__get__(
+        core, dec_mod.ShortcutDecoder
+    )
     core._norm_rounded_q = dec_mod.ShortcutDecoder._norm_rounded_q.__get__(
         core, dec_mod.ShortcutDecoder
     )
@@ -431,13 +433,9 @@ def test_forward_scope_releases_trunk_and_mtp(monkeypatch: pytest.MonkeyPatch) -
             "shared_down": torch.zeros((4, 4)),
             "experts_up": torch.zeros((4, 4, 4)),
             "experts_down": torch.zeros((4, 4, 4)),
-            "expert_op": lambda latent,
-            slot_ids,
-            weights,
-            up,
-            down,
-            ep_rank,
-            clamp: torch.zeros_like(latent),
+            "expert_op": lambda latent, slot_ids, weights, up, down, ep_rank, clamp: (
+                torch.zeros_like(latent)
+            ),
         }
 
     p_trunk = make_moe_p(eplb_trunk)

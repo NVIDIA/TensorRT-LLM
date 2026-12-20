@@ -121,6 +121,10 @@ def test_mtp_forward_slices_padded_tokens_and_clears_bcg_state(
             inputs_embeds: torch.Tensor | None,
             lora_params: Any,
         ) -> torch.Tensor:
+            assert self._bcg_state is not None
+            assert self._bcg_state.md is attn_metadata
+            assert self._bcg_state.live == attn_metadata.num_tokens
+            assert self._bcg_state.step == {"n_rows": attn_metadata.num_tokens}
             if self._fail:
                 raise RuntimeError("injected body failure")
             return torch.arange(attn_metadata.padded_num_tokens * 4, dtype=torch.float32).reshape(
@@ -1180,6 +1184,83 @@ def test_mixed_nvfp4_kv_mtp_breakable_graph_matches_eager_within_bf16_tolerance(
             num_contexts=1,
             verify_width=2,
         )
+    finally:
+        stream.synchronize()
+        graph.reset()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.served_names()}",
+)
+def test_moe_graph_padding_persistent_mask_updates_across_replays() -> None:
+    """Verify in-place moe_graph_padding updates reach expert dispatch across CUDA graph replays."""
+    holder = _build_tiny_decoder(seed=37)
+    core = holder.model
+    eager_layer = dict(core._layers[0])
+    layer = dict(core._layers[0])
+    real_expert_op = eager_layer["expert_op"]
+
+    bucket = 8
+    hidden = core.hidden
+    latent = core.latent
+    gen = torch.Generator(device="cuda").manual_seed(41)
+    static_routed = (torch.randn((bucket, hidden), device="cuda", generator=gen) * 0.5).to(
+        torch.bfloat16
+    )
+    static_shared = (torch.randn((bucket, hidden), device="cuda", generator=gen) * 0.5).to(
+        torch.bfloat16
+    )
+    pad_mask = torch.zeros((bucket,), dtype=torch.bool, device="cuda")
+    pad_mask[5:] = True
+    captured_ids = torch.empty((bucket, core.topk), dtype=torch.int32, device="cuda")
+    captured_mixed = torch.empty((bucket, latent), dtype=torch.float32, device="cuda")
+
+    def _spy_expert_op(
+        lat: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        up: Any,
+        down: Any,
+        ep_rank: int,
+        clamp: float,
+    ) -> torch.Tensor:
+        captured_ids.copy_(ids)
+        mixed = real_expert_op(lat, ids, weights, up, down, ep_rank, clamp)
+        captured_mixed.copy_(mixed.float())
+        return mixed
+
+    layer["expert_op"] = _spy_expert_op
+    stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.inference_mode(), torch.cuda.stream(stream):
+        with model_extra_attrs({"moe_graph_padding": pad_mask}):
+            for _ in range(2):
+                core.moe(layer, static_routed, static_shared, None, lambda t: t)
+            with torch.cuda.graph(graph, stream=stream):
+                captured_out = core.moe(layer, static_routed, static_shared, None, lambda t: t)
+    torch.cuda.current_stream().wait_stream(stream)
+    try:
+        for live in (3, 6, 0):
+            pad_mask.fill_(True)
+            if live > 0:
+                pad_mask[:live].fill_(False)
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.inference_mode(), torch.cuda.stream(stream):
+                graph.replay()
+            torch.cuda.current_stream().wait_stream(stream)
+
+            if live > 0:
+                assert bool((captured_ids[:live] >= 0).all())
+                with torch.inference_mode():
+                    eager_out = core.moe(
+                        eager_layer, static_routed[:live], static_shared[:live], None, lambda t: t
+                    )
+                torch.testing.assert_close(captured_out[:live], eager_out, rtol=2e-2, atol=2e-2)
+            if live < bucket:
+                assert bool((captured_ids[live:] == -1).all())
+                assert bool((captured_mixed[live:] == 0).all())
     finally:
         stream.synchronize()
         graph.reset()
