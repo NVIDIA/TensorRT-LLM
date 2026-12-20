@@ -26,7 +26,7 @@ from tensorrt_llm.serve.parsers.tool.ergo_parser import ErgoToolParser
 from tensorrt_llm.serve.serving_extensions import ServingExtension, register_serving_extension
 
 
-@register_serving_extension(model_types=("ergo",), reasoning_parsers=("ergo",))
+@register_serving_extension(model_types=("ergo",))
 class ErgoServingExtension(ServingExtension):
     """Keep a named tool call out of Ergo's reasoning block.
 
