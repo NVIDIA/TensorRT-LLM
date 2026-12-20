@@ -3045,7 +3045,7 @@ def test_queue_cleanup_error_does_not_skip_peers_normal_collective(monkeypatch) 
 def test_one_rank_opt_out_disables_group_before_socket_or_communicator_dup(monkeypatch) -> None:
     from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import prepare_idle_notification
 
-    executor, comm, _ = _fake_mpi_world(monkeypatch, 0, [["0", "1"]])
+    executor, comm, _ = _fake_mpi_world(monkeypatch, 0, [["0", "auto"]])
     monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION", "0")
 
     assert prepare_idle_notification(executor) is None
@@ -3057,8 +3057,8 @@ def test_one_rank_opt_out_disables_group_before_socket_or_communicator_dup(monke
     [
         "unset",
         "auto",
-        "alias",
-        "mixed_alias",
+        "one",
+        "mixed_one",
         "opt_out",
         "peer_opt_out",
         "non_mpi",
@@ -3082,13 +3082,13 @@ def test_auto_selection_uses_capabilities_without_force(monkeypatch, scenario) -
 
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
-    selection = "1" if scenario == "alias" else "auto"
+    selection = "1" if scenario == "one" else "auto"
     if scenario == "opt_out":
         selection = "0"
     elif scenario == "invalid_selection":
         selection = "invalid"
     selections = [selection, selection]
-    if scenario == "mixed_alias":
+    if scenario == "mixed_one":
         selections = ["auto", "1"]
     elif scenario == "peer_opt_out":
         selections = ["auto", "0"]
@@ -3151,8 +3151,9 @@ def test_auto_selection_uses_capabilities_without_force(monkeypatch, scenario) -
         monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", '{"worker":"127.0.0.1"}')
     elif scenario == "map":
         monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", '{"worker":"192.0.2.1"}')
-    if scenario == "invalid_selection":
-        with pytest.raises(ValueError, match="selection must be"):
+    if scenario in ("invalid_selection", "one", "mixed_one"):
+        # "1" is not a value: notification selects itself, and 0 is the one opt-out.
+        with pytest.raises(ValueError, match="selection must be auto or 0"):
             runtime.prepare_idle_notification(executor)
         comm.Dup.assert_not_called()
         return
@@ -3160,8 +3161,6 @@ def test_auto_selection_uses_capabilities_without_force(monkeypatch, scenario) -
     expected = scenario in (
         "unset",
         "auto",
-        "alias",
-        "mixed_alias",
         "map",
         "card_without_ipv4",
         "bad_map",

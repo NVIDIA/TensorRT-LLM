@@ -38,12 +38,11 @@ Set these variables before creating the executor, and propagate them to every
 participating MPI rank through the launcher's normal environment mechanism:
 
 ``TLLM_MPI_IDLE_NOTIFICATION``
-    Unset or ``auto`` selects notification automatically when prerequisites
-    are met. ``0`` on any participating MPI rank opts the entire group out.
-    ``1`` is retained as an alias for ``auto``, not a force-on mode. Missing
-    capabilities/configuration keep the original wait even with ``1``.
-    Other values are rejected collectively. This is not a live toggle for an
-    already running executor.
+    Unset or ``auto`` selects notification automatically when every rank
+    meets the prerequisites, and otherwise keeps the original wait. ``0`` on
+    any participating MPI rank opts the entire group out. Other values are
+    rejected collectively. This is not a live toggle for an already running
+    executor.
 
 ``TLLM_MPI_IDLE_NOTIFICATION_REMOTE``
     How followers on other nodes wait; the leader sends each notice from its

@@ -348,7 +348,7 @@ _REMOTE_TRANSPORTS = {
 _REMOTE_ORDER = ("rdma", "tcp")
 # Each switch's allowed values, and the name its error message gives it.
 _SWITCHES = {
-    "TLLM_MPI_IDLE_NOTIFICATION": ("selection", ("auto", "0", "1")),
+    "TLLM_MPI_IDLE_NOTIFICATION": ("selection", ("auto", "0")),
     "TLLM_MPI_IDLE_NOTIFICATION_REMOTE": ("remote transport", tuple(_REMOTE_TRANSPORTS)),
     "TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP": ("front-end socket notices", ("0", "1")),
 }
@@ -2942,8 +2942,7 @@ def prepare_idle_notification(executor: PyExecutor) -> IdleNotificationRuntime |
     comm = mpi_comm()
     selections = comm.allgather(selected)
     _check_switch("TLLM_MPI_IDLE_NOTIFICATION", selections, " on every rank")
-    # A local opt-out applies to the entire group. "1" is a compatibility
-    # alias for auto, never an instruction to bypass missing prerequisites.
+    # A local opt-out applies to the entire group.
     if "0" in selections:
         return None
     remotes = comm.allgather(remote)
