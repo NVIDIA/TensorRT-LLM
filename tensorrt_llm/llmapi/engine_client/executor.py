@@ -530,6 +530,7 @@ class GenerationExecutor(ABC):
         """Return resolved runtime metadata from the runtime.
 
         Implementations also carry the effective chunked prefill flag.
+        Implementations also carry the effective block reuse flag.
         """
         return {}
 

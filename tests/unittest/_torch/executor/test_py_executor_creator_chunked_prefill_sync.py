@@ -18,15 +18,19 @@ The MLA gate in ``create_py_executor`` disables chunked prefill on
 unsupported SM versions. The gate must also clear the user-facing flag
 on ``llm_args``. The worker reports the effective flag in
 ``get_engine_config``. ``BaseLLM`` copies the flag to the frontend
-before prompt validation. Block reuse changes the validation rule.
-The scheduler subtracts the reusable prefix from the prompt length.
+before prompt validation. Block reuse changes the validation rule
+only for the gate transition. The scheduler subtracts the reusable
+prefix from the prompt length.
 """
 
+import ast
+from pathlib import Path
 from types import MethodType, SimpleNamespace
 from typing import Any, List, Optional
 
 import pytest
 
+from tensorrt_llm._torch.pyexecutor import py_executor_creator
 from tensorrt_llm._torch.pyexecutor.py_executor_creator import (
     _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS,
     _MLA_KV_CACHE_REUSE_SUPPORTED_SM_VERSIONS,
@@ -77,6 +81,41 @@ def test_mla_gate_preserves_chunked_prefill_on_supported_sm(sm_version: int) -> 
     assert model_engine.attn_runtime_features.chunked_prefill is True
 
 
+def test_sm107_supports_chunked_prefill_explicitly() -> None:
+    """SM107 supports chunked prefill. The test pins SM107 by number."""
+    assert 107 in _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS
+    llm_args = SimpleNamespace(enable_chunked_prefill=True)
+    model_engine = _make_model_engine(chunked_prefill=True)
+
+    effective = _disable_mla_chunked_prefill_on_unsupported_sm(llm_args, model_engine, True, 107)
+
+    assert effective is True
+    assert llm_args.enable_chunked_prefill is True
+    assert model_engine.attn_runtime_features.chunked_prefill is True
+
+
+def test_creator_calls_mla_helper_and_uses_its_return_value() -> None:
+    """``_create_py_executor`` calls the helper and keeps its return value."""
+    source = Path(py_executor_creator.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    create_fn = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_create_py_executor"
+    )
+    helper_assignments = [
+        node
+        for node in ast.walk(create_fn)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "enable_chunked_context" for t in node.targets)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "_disable_mla_chunked_prefill_on_unsupported_sm"
+    ]
+
+    assert len(helper_assignments) == 1
+
+
 def test_sm121_supports_cache_reuse_but_not_chunked_prefill() -> None:
     """SM121 supports block reuse. SM121 does not support chunked prefill."""
     assert 121 in _MLA_KV_CACHE_REUSE_SUPPORTED_SM_VERSIONS
@@ -123,13 +162,19 @@ def _make_worker(
 def test_worker_reports_effective_chunked_prefill_without_engine(
     enable_chunked_prefill: bool,
 ) -> None:
-    """The worker reports the args flag before engine creation completes."""
+    """The worker reports the args flags before engine creation completes."""
     worker = _make_worker(
-        SimpleNamespace(enable_chunked_prefill=enable_chunked_prefill),
+        SimpleNamespace(
+            enable_chunked_prefill=enable_chunked_prefill,
+            kv_cache_config=SimpleNamespace(enable_block_reuse=True),
+        ),
         engine=SimpleNamespace(model_engine=None),
     )
 
-    assert worker.get_engine_config() == {"enable_chunked_prefill": enable_chunked_prefill}
+    assert worker.get_engine_config() == {
+        "enable_chunked_prefill": enable_chunked_prefill,
+        "enable_block_reuse": True,
+    }
 
 
 def test_worker_reports_effective_chunked_prefill_with_engine() -> None:
@@ -144,11 +189,18 @@ def test_worker_reports_effective_chunked_prefill_with_engine() -> None:
     engine = SimpleNamespace(
         model_engine=SimpleNamespace(model=SimpleNamespace(model_config=model_config))
     )
-    worker = _make_worker(SimpleNamespace(enable_chunked_prefill=False), engine=engine)
+    worker = _make_worker(
+        SimpleNamespace(
+            enable_chunked_prefill=False,
+            kv_cache_config=SimpleNamespace(enable_block_reuse=True),
+        ),
+        engine=engine,
+    )
 
     config = worker.get_engine_config()
 
     assert config["enable_chunked_prefill"] is False
+    assert config["enable_block_reuse"] is True
     assert config["dtype"] is None
     assert config["kv_cache_dtype"] is None
     assert config["quantization"] is None
@@ -158,7 +210,10 @@ def test_worker_reports_none_chunked_prefill_without_llm_args() -> None:
     """The worker reports ``None`` when no ``llm_args`` object exists."""
     worker = _make_worker(None, engine=SimpleNamespace(model_engine=None))
 
-    assert worker.get_engine_config() == {"enable_chunked_prefill": None}
+    assert worker.get_engine_config() == {
+        "enable_chunked_prefill": None,
+        "enable_block_reuse": None,
+    }
 
 
 def _make_rpc_client(config: Any) -> SimpleNamespace:
@@ -270,6 +325,9 @@ class _FrontendLLM:
         )
         self._executor = executor
         self._effective_llm_args_synced = False
+        self._requested_enable_chunked_prefill = enable_chunked_prefill
+        self._chunked_prefill_disabled_by_gate = False
+        self._effective_enable_block_reuse = None
 
 
 def _check(frontend: _FrontendLLM, prompt_len: int, *, is_gen_only: bool = False) -> None:
@@ -284,16 +342,63 @@ def test_check_arguments_rejects_oversize_prompt() -> None:
         _check(frontend, 200)
 
 
-def test_check_arguments_allows_oversize_prompt_with_block_reuse() -> None:
-    """Block reuse on allows an oversize cache-hit prompt.
+def test_check_arguments_rejects_oversize_when_chunked_requested_off() -> None:
+    """Requested chunked off keeps validation active despite block reuse.
 
-    SM121 with MLA is the motivating case. Block reuse is on for SM121.
-    Chunked prefill is off for SM121. The scheduler subtracts the
-    reusable prefix. The frontend must not reject the prompt.
+    Block reuse defaults to on. Chunked prefill defaults to off. The
+    default configuration must keep the clean frontend rejection. An
+    oversize cache-miss prompt cannot run without chunking.
     """
     frontend = _FrontendLLM(enable_chunked_prefill=False, enable_block_reuse=True)
 
+    with pytest.raises(RequestRejectedError, match="should not exceed"):
+        _check(frontend, 200)
+
+
+def test_gate_transition_allows_oversize_prompt_with_effective_reuse() -> None:
+    """The gate transition allows an oversize cache-hit prompt.
+
+    SM121 with MLA is the motivating case. The user requested chunked
+    prefill. The MLA gate disabled it. Effective block reuse stays on.
+    The scheduler subtracts the reusable prefix from the prompt length.
+    """
+    frontend = _FrontendLLM(
+        enable_chunked_prefill=True,
+        enable_block_reuse=True,
+        executor=SimpleNamespace(
+            get_engine_config=lambda: {
+                "enable_chunked_prefill": False,
+                "enable_block_reuse": True,
+            }
+        ),
+    )
+
     _check(frontend, 200)
+
+    assert frontend.args.enable_chunked_prefill is False
+    assert frontend._chunked_prefill_disabled_by_gate is True
+
+
+def test_gate_transition_rejects_oversize_when_effective_reuse_off() -> None:
+    """The gate transition does not bypass validation without effective reuse.
+
+    The args request block reuse. The effective config reports reuse off.
+    A runtime reuse gate can cause this state. Validation stays active.
+    """
+    frontend = _FrontendLLM(
+        enable_chunked_prefill=True,
+        enable_block_reuse=True,
+        executor=SimpleNamespace(
+            get_engine_config=lambda: {
+                "enable_chunked_prefill": False,
+                "enable_block_reuse": False,
+            }
+        ),
+    )
+
+    with pytest.raises(RequestRejectedError, match="should not exceed"):
+        _check(frontend, 200)
+    assert frontend._chunked_prefill_disabled_by_gate is True
 
 
 def test_check_arguments_allows_oversize_prompt_with_chunked_prefill() -> None:
@@ -333,7 +438,7 @@ def test_sync_applies_effective_chunked_prefill_once() -> None:
 
     def _get_engine_config() -> dict:
         calls.append(1)
-        return {"enable_chunked_prefill": False}
+        return {"enable_chunked_prefill": False, "enable_block_reuse": False}
 
     frontend = _FrontendLLM(
         enable_chunked_prefill=True,
@@ -352,26 +457,118 @@ def test_sync_applies_effective_chunked_prefill_once() -> None:
 
 def test_sync_failure_keeps_args_and_validation_behavior() -> None:
     """An RPC failure in the sync leaves the frontend args unchanged."""
+    calls: List[int] = []
 
     def _get_engine_config() -> dict:
+        calls.append(1)
         raise RPCError("worker unavailable")
 
     frontend = _FrontendLLM(
         enable_chunked_prefill=True, executor=SimpleNamespace(get_engine_config=_get_engine_config)
     )
 
-    frontend._sync_effective_llm_args()
+    assert frontend._sync_effective_llm_args() is False
+    assert frontend.args.enable_chunked_prefill is True
 
+    # Validation retries the sync. The stale flag still skips the limit.
+    _check(frontend, 200)
+    assert len(calls) == 2
+    assert frontend._effective_llm_args_synced is False
+
+
+def test_sync_retries_after_transient_failure_and_then_applies() -> None:
+    """A transient first failure does not block a later successful sync."""
+    calls: List[int] = []
+
+    def _get_engine_config() -> dict:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RPCError("worker unavailable")
+        return {"enable_chunked_prefill": False, "enable_block_reuse": False}
+
+    frontend = _FrontendLLM(
+        enable_chunked_prefill=True,
+        enable_block_reuse=False,
+        executor=SimpleNamespace(get_engine_config=_get_engine_config),
+    )
+
+    # First attempt fails. The stale requested flag skips the limit.
+    _check(frontend, 200)
+    assert frontend._effective_llm_args_synced is False
+
+    # Second attempt succeeds. Validation now uses the effective flag.
+    with pytest.raises(RequestRejectedError):
+        _check(frontend, 200)
+    assert frontend.args.enable_chunked_prefill is False
+    assert len(calls) == 2
+
+    # A third check does not consult the executor again.
+    with pytest.raises(RequestRejectedError):
+        _check(frontend, 200)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        None,
+        "not-a-dict",
+        {"dtype": None},
+        {"enable_chunked_prefill": None},
+    ],
+)
+def test_sync_rejects_unusable_configs(config: Any) -> None:
+    """Empty, missing, and malformed configs never count as a sync."""
+    frontend = _FrontendLLM(
+        enable_chunked_prefill=True,
+        executor=SimpleNamespace(get_engine_config=lambda: config),
+    )
+
+    assert frontend._sync_effective_llm_args() is False
+    assert frontend.args.enable_chunked_prefill is True
+    assert frontend._chunked_prefill_disabled_by_gate is False
+    assert frontend._effective_llm_args_synced is False
+
+
+def test_sync_swallows_unexpected_executor_exception() -> None:
+    """An unexpected executor exception never breaks sync or validation."""
+
+    def _get_engine_config() -> dict:
+        raise RuntimeError("transport exploded")
+
+    frontend = _FrontendLLM(
+        enable_chunked_prefill=True, executor=SimpleNamespace(get_engine_config=_get_engine_config)
+    )
+
+    assert frontend._sync_effective_llm_args() is False
     assert frontend.args.enable_chunked_prefill is True
     _check(frontend, 200)
+
+
+def test_sync_returns_true_on_successful_sync() -> None:
+    """A valid effective config counts as a successful sync."""
+    frontend = _FrontendLLM(
+        enable_chunked_prefill=True,
+        executor=SimpleNamespace(
+            get_engine_config=lambda: {
+                "enable_chunked_prefill": True,
+                "enable_block_reuse": True,
+            }
+        ),
+    )
+
+    assert frontend._sync_effective_llm_args() is True
+    assert frontend.args.enable_chunked_prefill is True
+    assert frontend._chunked_prefill_disabled_by_gate is False
+    assert frontend._effective_enable_block_reuse is True
 
 
 def test_sync_is_noop_without_executor_config_method() -> None:
     """The sync does nothing when the executor has no config method."""
     frontend = _FrontendLLM(enable_chunked_prefill=True, executor=SimpleNamespace())
 
-    frontend._sync_effective_llm_args()
-
+    assert frontend._sync_effective_llm_args() is False
     assert frontend.args.enable_chunked_prefill is True
 
 
@@ -379,8 +576,7 @@ def test_sync_is_noop_without_executor() -> None:
     """The sync does nothing when no executor exists."""
     frontend = _FrontendLLM(enable_chunked_prefill=True, executor=None)
 
-    frontend._sync_effective_llm_args()
-
+    assert frontend._sync_effective_llm_args() is False
     assert frontend.args.enable_chunked_prefill is True
 
 

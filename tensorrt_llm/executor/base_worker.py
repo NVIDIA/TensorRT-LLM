@@ -1798,16 +1798,23 @@ class BaseWorker(GenerationExecutor):
         """Return resolved runtime metadata from the worker.
 
         The result carries dtype metadata. The result also carries the
-        effective chunked prefill flag from the worker ``llm_args``.
+        effective chunked prefill and block reuse flags from the worker
+        ``llm_args``.
         """
         llm_args = getattr(self, "llm_args", None)
         enable_chunked_prefill = getattr(llm_args, "enable_chunked_prefill",
                                          None)
+        kv_cache_config = getattr(llm_args, "kv_cache_config", None)
+        enable_block_reuse = getattr(kv_cache_config, "enable_block_reuse",
+                                     None)
         model_engine = getattr(self.engine, "model_engine", None)
         model_config = getattr(getattr(model_engine, "model", None),
                                "model_config", None)
         if model_config is None:
-            return {"enable_chunked_prefill": enable_chunked_prefill}
+            return {
+                "enable_chunked_prefill": enable_chunked_prefill,
+                "enable_block_reuse": enable_block_reuse,
+            }
 
         from .._utils import torch_dtype_to_str
         dtype = model_config.torch_dtype
@@ -1822,6 +1829,7 @@ class BaseWorker(GenerationExecutor):
             "kv_cache_dtype": None if kv_algo is None else str(kv_algo),
             "quantization": None if quant_algo is None else str(quant_algo),
             "enable_chunked_prefill": enable_chunked_prefill,
+            "enable_block_reuse": enable_block_reuse,
         }
 
     def start_engine_profile(self,
