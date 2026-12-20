@@ -46,7 +46,7 @@ from tensorrt_llm.llmapi.engine_client.executor import (
 )
 from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
-from tensorrt_llm.llmapi.llm import _MAX_SYNC_ATTEMPTS, LLM
+from tensorrt_llm.llmapi.llm import _SYNC_RETRY_BACKOFF_S, LLM
 from tensorrt_llm.mapping import CpType
 from tensorrt_llm.sampling_params import SamplingParams
 
@@ -292,9 +292,13 @@ def test_ipc_proxy_returns_empty_config_without_rpc_client() -> None:
 
 
 def _make_ray_executor(
-    monkeypatch: pytest.MonkeyPatch, get_result: Any, refs: Optional[list] = None
+    monkeypatch: pytest.MonkeyPatch,
+    get_result: Any,
+    refs: Optional[list] = None,
+    recorded: Optional[dict] = None,
 ):
     """Create a RayExecutor shell with bounded metadata lookup stubs."""
+    recorded = {} if recorded is None else recorded
     pytest.importorskip("ray")
     import ray as ray_module
 
@@ -313,6 +317,7 @@ def _make_ray_executor(
     )
 
     def _get(object_refs, timeout=None):
+        recorded["timeout"] = timeout
         if isinstance(get_result, BaseException):
             raise get_result
         return get_result
@@ -348,9 +353,13 @@ def test_ray_executor_returns_empty_config_on_timeout(monkeypatch: pytest.Monkey
     monkeypatch.setattr(
         ray_module.exceptions, "GetTimeoutError", _FakeGetTimeoutError, raising=False
     )
-    executor, _ = _make_ray_executor(monkeypatch, get_result=_FakeGetTimeoutError("timed out"))
+    recorded: dict = {}
+    executor, _ = _make_ray_executor(
+        monkeypatch, get_result=_FakeGetTimeoutError("timed out"), recorded=recorded
+    )
 
     assert executor.get_engine_config() == {}
+    assert recorded.get("timeout") == ENGINE_CONFIG_RPC_TIMEOUT_S
 
 
 def test_generation_executor_default_engine_config_is_empty() -> None:
@@ -389,6 +398,8 @@ class _FrontendLLM:
         )
         self._executor = executor
         self._effective_llm_args_synced = False
+        self._effective_llm_args_sync_failures = 0
+        self._effective_llm_args_next_sync_at = 0.0
         self._requested_enable_chunked_prefill = enable_chunked_prefill
         self._chunked_prefill_disabled_by_gate = False
         self._effective_enable_block_reuse = None
@@ -540,8 +551,12 @@ def test_sync_failure_keeps_args_and_validation_behavior() -> None:
     assert frontend._effective_llm_args_synced is False
 
 
-def test_sync_retries_after_transient_failure_and_then_applies() -> None:
+def test_sync_retries_after_transient_failure_and_then_applies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A transient first failure does not block a later successful sync."""
+    now = [500.0]
+    monkeypatch.setattr("tensorrt_llm.llmapi.llm.time.monotonic", lambda: now[0])
     calls: List[int] = []
 
     def _get_engine_config() -> dict:
@@ -560,7 +575,8 @@ def test_sync_retries_after_transient_failure_and_then_applies() -> None:
     _check(frontend, 200)
     assert frontend._effective_llm_args_synced is False
 
-    # Second attempt succeeds. Validation now uses the effective flag.
+    # The retry after the backoff succeeds. Validation uses the effective flag.
+    now[0] += _SYNC_RETRY_BACKOFF_S
     with pytest.raises(RequestRejectedError):
         _check(frontend, 200)
     assert frontend.args.enable_chunked_prefill is False
@@ -644,23 +660,48 @@ def test_sync_is_noop_without_executor() -> None:
     assert frontend.args.enable_chunked_prefill is True
 
 
-def test_lazy_sync_retries_are_bounded() -> None:
-    """A worker that keeps failing is not looked up on every request."""
+def test_lazy_sync_backs_off_and_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed lookup backs off, and a later retry after recovery applies."""
+    now = [1000.0]
+    monkeypatch.setattr("tensorrt_llm.llmapi.llm.time.monotonic", lambda: now[0])
     calls: List[int] = []
+    responses: List[Any] = [
+        RPCError("worker unavailable"),
+        {
+            "enable_chunked_prefill": False,
+            "enable_block_reuse": False,
+        },
+    ]
 
     def _get_engine_config() -> dict:
         calls.append(1)
-        raise RPCError("worker unavailable")
+        response = responses[min(len(calls) - 1, len(responses) - 1)]
+        if isinstance(response, Exception):
+            raise response
+        return response
 
     frontend = _FrontendLLM(
-        enable_chunked_prefill=True, executor=SimpleNamespace(get_engine_config=_get_engine_config)
+        enable_chunked_prefill=True,
+        enable_block_reuse=False,
+        executor=SimpleNamespace(get_engine_config=_get_engine_config),
     )
 
-    for _ in range(5):
-        _check(frontend, 200)
+    # First request attempts the lookup and fails.
+    _check(frontend, 200)
+    assert len(calls) == 1
 
-    assert len(calls) == _MAX_SYNC_ATTEMPTS
-    assert frontend._effective_llm_args_synced is False
+    # Requests during the backoff window make no lookup.
+    for _ in range(3):
+        _check(frontend, 200)
+    assert len(calls) == 1
+
+    # After the backoff, the retry succeeds and the guard is restored.
+    now[0] += _SYNC_RETRY_BACKOFF_S
+    with pytest.raises(RequestRejectedError):
+        _check(frontend, 200)
+    assert len(calls) == 2
+    assert frontend.args.enable_chunked_prefill is False
+    assert frontend._effective_llm_args_synced is True
 
 
 class _FakeExecutor:

@@ -368,8 +368,11 @@ def _contains_whisper_suppress_tokens_logits_processor(processor: Any) -> bool:
 
 
 # Bounds the lazy retries of the effective-args sync after a failed lookup.
-# The constructor already tries once, and each retry is a synchronous RPC.
-_MAX_SYNC_ATTEMPTS = 2
+# The constructor already tries once, and each retry is a synchronous RPC, so
+# retries back off exponentially. The backoff bounds the per-request cost and
+# still lets the sync recover after a transient worker failure.
+_SYNC_RETRY_BACKOFF_S = 30.0
+_SYNC_RETRY_MAX_BACKOFF_S = 300.0
 
 
 def _append_logits_processor(sampling_params: SamplingParams,
@@ -793,9 +796,11 @@ class BaseLLM:
         try:
             self._executor: Optional[GenerationExecutor] = None
             self._effective_llm_args_synced: bool = False
-            # Retries are bounded so a worker that cannot answer does not add
-            # one synchronous lookup to every request.
-            self._effective_llm_args_sync_attempts: int = 0
+            # Retries back off so a worker that cannot answer does not add one
+            # synchronous lookup to every request, and a recovered worker can
+            # still be retried later.
+            self._effective_llm_args_sync_failures: int = 0
+            self._effective_llm_args_next_sync_at: float = 0.0
             # Capture the requested value before the worker can mutate its
             # copy. The frontend copy still holds the requested value here.
             self._requested_enable_chunked_prefill: bool = bool(
@@ -2275,13 +2280,21 @@ class BaseLLM:
             # validates each request against the engine's capabilities.
             return
 
-        if not getattr(self, "_effective_llm_args_synced", False):
+        if (not getattr(self, "_effective_llm_args_synced", False)
+                and time.monotonic() >= getattr(
+                    self, "_effective_llm_args_next_sync_at", 0.0)):
             sync = getattr(self, "_sync_effective_llm_args", None)
-            attempts = getattr(self, "_effective_llm_args_sync_attempts", 0)
-            if sync is not None and attempts < _MAX_SYNC_ATTEMPTS:
-                self._effective_llm_args_sync_attempts = attempts + 1
+            if sync is not None:
                 if sync():
                     self._effective_llm_args_synced = True
+                else:
+                    failures = getattr(
+                        self, "_effective_llm_args_sync_failures", 0) + 1
+                    self._effective_llm_args_sync_failures = failures
+                    delay = min(_SYNC_RETRY_BACKOFF_S * 2**(failures - 1),
+                                _SYNC_RETRY_MAX_BACKOFF_S)
+                    self._effective_llm_args_next_sync_at = (time.monotonic() +
+                                                             delay)
 
         # Check prompt length against max_num_tokens to filter illegal requests.
         # Skip check for gen-only requests. Skip the check only for the
