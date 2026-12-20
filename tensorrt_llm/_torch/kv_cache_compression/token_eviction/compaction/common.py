@@ -22,6 +22,7 @@ orders all copies before resizing, and keeps logical token positions unchanged.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from enum import IntEnum, auto
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -120,6 +121,22 @@ class _PageTable(NamedTuple):
     kv_offset: torch.Tensor
 
 
+class _MetadataRow(IntEnum):
+    """Shared row order for the host and device compaction metadata."""
+
+    LOGICAL_LENGTH = 0
+    SOURCE_LENGTH = auto()
+    PROMPT_LENGTH = auto()
+    DENSE_OFFSETS = auto()
+    SWA_OFFSETS = auto()
+    DRAFT_OFFSETS = auto()
+    SWA_DESTINATION = auto()  # Optional, keep last.
+
+
+_LENGTHS = slice(_MetadataRow.LOGICAL_LENGTH, _MetadataRow.DENSE_OFFSETS)
+_MOVE_OFFSETS = slice(_MetadataRow.DENSE_OFFSETS, _MetadataRow.SWA_DESTINATION)
+
+
 class TokenCompaction:
     """Share one set of retained positions between the target and optional draft cache."""
 
@@ -155,16 +172,19 @@ class TokenCompaction:
             capacity * rows_per_request, keep_count, dtype=torch.int32, device=device
         )
 
-        # One upload for three lengths, three cumulative offsets and optional SWA destinations.
-        shape = (6 + int(self.swa_window is not None), capacity + 1)
+        # One upload. Cumulative offsets need a final boundary after the last request.
+        row_count = len(_MetadataRow) - int(self.swa_window is None)
+        shape = (row_count, capacity + 1)
         host = dict(dtype=torch.int32, device="cpu", pin_memory=prefer_pinned())
         self.metadata_host = torch.zeros(shape, **host)
         self.metadata_host_np = self.metadata_host.numpy()
         self.metadata_device = rows = torch.zeros(shape, dtype=torch.int32, device=device)
-        self.logical_lengths = rows[0, :capacity]
-        self.source_lengths = rows[1, :capacity]
-        self.prompt_lengths = rows[2, :capacity]
-        self.swa_destination_starts = rows[6, :capacity] if self.swa_window is not None else None
+        self.logical_lengths = rows[_MetadataRow.LOGICAL_LENGTH, :capacity]
+        self.source_lengths = rows[_MetadataRow.SOURCE_LENGTH, :capacity]
+        self.prompt_lengths = rows[_MetadataRow.PROMPT_LENGTH, :capacity]
+        self.swa_destination_starts = (
+            rows[_MetadataRow.SWA_DESTINATION, :capacity] if self.swa_window is not None else None
+        )
 
         self.page_tables = []
         self._copies = []
@@ -197,6 +217,9 @@ class TokenCompaction:
             )
             if cache is target:
                 self.block_offsets = offsets
+            dense_offset_row = (
+                _MetadataRow.DENSE_OFFSETS if cache is target else _MetadataRow.DRAFT_OFFSETS
+            )
             self._copies.append(
                 build_dense_kv_copy(
                     cache_layout,
@@ -204,9 +227,9 @@ class TokenCompaction:
                     kept_positions=self.kept_positions,
                     source_lengths=self.source_lengths,
                     dense_destination_starts=self.prompt_lengths,
-                    dense_move_offsets=rows[3] if cache is target else rows[5],
+                    dense_move_offsets=rows[dense_offset_row],
                     protected_tail_capacity=cache._generation_kv_capacity_headroom,
-                    swa_move_offsets=rows[4] if cache is target else None,
+                    swa_move_offsets=rows[_MetadataRow.SWA_OFFSETS] if cache is target else None,
                     swa_destination_starts=self.swa_destination_starts if cache is target else None,
                 )
             )
@@ -221,7 +244,12 @@ class TokenCompaction:
         self.host_copy_done.synchronize()
         # NumPy writes directly into the reusable CPU tensor. No device indexing here.
         host = self.metadata_host_np
-        logical, sources, prompts, dense_offsets, swa_offsets, draft_offsets = host[:6]
+        logical = host[_MetadataRow.LOGICAL_LENGTH]
+        sources = host[_MetadataRow.SOURCE_LENGTH]
+        prompts = host[_MetadataRow.PROMPT_LENGTH]
+        dense_offsets = host[_MetadataRow.DENSE_OFFSETS]
+        swa_offsets = host[_MetadataRow.SWA_OFFSETS]
+        draft_offsets = host[_MetadataRow.DRAFT_OFFSETS]
         ids = []
         tail_tokens = 0
         for i, item in enumerate(batch):
@@ -229,21 +257,24 @@ class TokenCompaction:
             ids.append(request.py_request_id)
             logical[i] = item.source_length + int(request.py_num_compressed_tokens)
             sources[i] = item.source_length
-            prompts[i] = request.py_prompt_len
+            prompt = request.py_prompt_len
+            prompts[i] = prompt
             tail_tokens += item.target_tail_length
             dense_offsets[i + 1] = (i + 1) * self.keep_count + tail_tokens
             if self.swa_window is not None:
                 swa_offsets[i + 1] = (i + 1) * self.swa_window + tail_tokens
-                host[6, i] = int(request.py_prompt_len) + self.keep_count - self.swa_window
+                host[_MetadataRow.SWA_DESTINATION, i] = (
+                    int(prompt) + self.keep_count - self.swa_window
+                )
             if self.draft_tail_length is not None:
                 draft_offsets[i + 1] = (i + 1) * (self.keep_count + self.draft_tail_length)
         n = len(batch)
         # Native copy launches cover the full capacity. Padded requests have zero moves.
         if n < len(self.source_lengths):
-            host[:3, n:] = 0
-            host[3:6, n + 1 :] = host[3:6, n : n + 1]
+            host[_LENGTHS, n:] = 0
+            host[_MOVE_OFFSETS, n + 1 :] = host[_MOVE_OFFSETS, n : n + 1]
             if self.swa_window is not None:
-                host[6, n:] = 0
+                host[_MetadataRow.SWA_DESTINATION, n:] = 0
 
         try:
             for table in self.page_tables:

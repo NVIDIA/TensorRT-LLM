@@ -27,13 +27,15 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     )
 
     event = mock.Mock(device=torch.device("cpu"))
-    host = torch.zeros(6, 9, dtype=torch.int32)
+    row = common._MetadataRow
+    host = torch.zeros(len(row), 9, dtype=torch.int32)
+    host[:, 1:] = -1  # Stale values from a larger batch.
     tri = _make_triattention(budget=4, beta=4)
     tri.compaction = moves = TokenCompaction.__new__(TokenCompaction)
-    moves.keep_count, moves.swa_window, moves.draft_tail_length = 4, None, 1
+    moves.keep_count, moves.swa_window, moves.draft_tail_length = 4, 2, 1
     moves.host_copy_done = mock.Mock()
     moves.last_use = event
-    moves.source_lengths = host[1, :8]
+    moves.source_lengths = host[row.SOURCE_LENGTH, :-1]
     moves.metadata_host, moves.metadata_host_np = host, host.numpy()
     moves.metadata_device = metadata_device = mock.Mock()
     manager = tri.kv_cache_manager
@@ -67,8 +69,16 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
         ) as current_stream,
     ):
         with pytest.raises(RuntimeError, match="Metadata upload failed"):
-            tri.evict([_make_request(7)])
+            tri.evict([_make_request(7, py_prompt_len=1, py_num_compressed_tokens=2)])
 
+    # Every padded request has zero lengths and an empty move interval.
+    assert host[row.LOGICAL_LENGTH].tolist() == [10] + [0] * 8
+    assert host[row.SOURCE_LENGTH].tolist() == [8] + [0] * 8
+    assert host[row.PROMPT_LENGTH].tolist() == [1] + [0] * 8
+    assert host[row.SWA_DESTINATION].tolist() == [3] + [0] * 8
+    assert host[row.DENSE_OFFSETS].tolist() == [0] + [4] * 8
+    assert host[row.SWA_OFFSETS].tolist() == [0] + [2] * 8
+    assert host[row.DRAFT_OFFSETS].tolist() == [0] + [5] * 8
     for cache in (manager, draft_manager):
         cache.index_mapper.gather_k_block_offsets.assert_called_once_with(
             cache.host_kv_cache_block_offsets, host, [7], host.shape[-1]
