@@ -160,11 +160,12 @@ def build_llm_args(
     spec_config = serving.speculative_config
     tokens_per_decode_step = 1 if spec_config is None else spec_config.tokens_per_gen_step
     one_engine = spec_config is not None and spec_config.spec_dec_mode.use_one_engine()
-    # The ranks run with this process's environment and the configuration's overrides on top.
+    # The configuration's overrides take precedence over the environment of this process.
+    environment = {**os.environ, **(serving.env_overrides or {})}
     check_pinned_acceptance(
         cases,
         one_engine_spec_decode=one_engine,
-        forced=forced_acceptance({**os.environ, **(serving.env_overrides or {})}),
+        forced=forced_acceptance(environment),
     )
     # One-engine speculative decoding captures a decode graph per sampling variant, unless the
     # graphs are planned before the variant is known (confidence scheduling).
@@ -180,6 +181,14 @@ def build_llm_args(
             greedy_graphs_only=greedy_graphs_only,
         )
     )
+    # Each rank reads the pinned acceptance from its environment, which ``_rank_environment`` sets
+    # from these overrides. Thus the external MPI processes of ``trtllm-llmapi-launch``, which do
+    # not have the environment of this process, also run the acceptance that the check passed.
+    if FORCE_ACCEPTED_TOKENS_ENV in environment:
+        args.env_overrides = {
+            **(args.env_overrides or {}),
+            FORCE_ACCEPTED_TOKENS_ENV: environment[FORCE_ACCEPTED_TOKENS_ENV],
+        }
     mapping = args.parallel_config.to_mapping()
     if mapping.pp_size > 1 or mapping.cp_size > 1:
         raise NotImplementedError(
@@ -1197,11 +1206,9 @@ class BreakdownRunner:
         # With SWA scratch reuse, the manager cannot add the draft tokens to a materialized
         # history. The requests then declare their history, as the decoder's CUDA graph warmup
         # does, and a sliding-window pool keeps only the window of each request.
-        if (
-            "materialize_history"
-            in inspect.signature(self.kv_cache_manager.add_dummy_requests).parameters
-            and not self.kv_cache_manager.enable_swa_scratch_reuse
-        ):
+        add_parameters = inspect.signature(self.kv_cache_manager.add_dummy_requests).parameters
+        scratch_reuse = getattr(self.kv_cache_manager, "enable_swa_scratch_reuse", False)
+        if "materialize_history" in add_parameters and not scratch_reuse:
             add_kwargs["materialize_history"] = True
         # The history is cached; the request's one input token comes on top of it.
         requests = self.kv_cache_manager.add_dummy_requests(
