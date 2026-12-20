@@ -666,6 +666,14 @@ def test_split_encode_refuses_an_added_token_that_spans_a_cut(
     assert cache.hits > 0 and cache.split_encodes == 0
 
 
+def test_split_encode_probe_cuts_before_every_bos_token() -> None:
+    tokenizers = pytest.importorskip("tokenizers")
+    # "eot" matches as a single word at the end of a piece, but not before "BOS>".
+    tokenizer, cache = _fast_tokenizer(bos_token="BOS>"), _cache(min_chars=64)
+    tokenizer.add_tokens([tokenizers.AddedToken("eot", single_word=True, normalized=False)])
+    assert not cache.enable_split_encode(tokenizer)
+
+
 @pytest.mark.parametrize(
     "set_state",
     [

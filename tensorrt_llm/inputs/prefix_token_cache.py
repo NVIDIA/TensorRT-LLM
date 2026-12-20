@@ -226,8 +226,10 @@ class _SplitEncoder:
         if reason is not None:
             logger.warning(f"Prefix token cache: split encode disabled: {reason}")
             return None
+        # Every added token sits right before a cut, after a space.
         added = "".join(
-            t.content for t in tokenizer.backend_tokenizer.get_added_tokens_decoder().values()
+            f" {t.content}{token}"
+            for t in tokenizer.backend_tokenizer.get_added_tokens_decoder().values()
         )
         probe = (
             f"{token}sys\n  a\tb  {token}{token}x{token[:-1]}y\r\n thé café 東京 😀 12345 "
@@ -241,9 +243,12 @@ class _SplitEncoder:
             backend.no_padding()
             backend.encode_special_tokens = False
             encoder = cls(backend, token, max_pieces)
-            # The reference call runs on a copy: a tokenizer's own call can change
-            # its state, for example when the probe holds one of its added tokens.
-            matched = encoder.matches_full_encode(copy.deepcopy(tokenizer), probe)
+            # The probe is cut before every BOS token. The reference call runs on a
+            # copy: a tokenizer's own call can change its state, for example when the
+            # probe holds one of its added tokens.
+            matched = cls(backend, token, max_pieces=len(probe)).matches_full_encode(
+                copy.deepcopy(tokenizer), probe
+            )
         except Exception as e:  # tokenizers raises a bare Exception for a backend it cannot copy
             logger.warning(
                 "Prefix token cache: split encode disabled: could not copy or probe the "
