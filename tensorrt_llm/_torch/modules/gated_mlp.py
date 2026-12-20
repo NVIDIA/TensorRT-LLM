@@ -18,7 +18,7 @@ from ..peft.lora.layer import LoraLayer, LoraModuleType
 from ..utils import Fp4QuantizedTensor
 from .linear import (Linear, TensorParallelMode, WeightMode,
                      WeightsLoadingConfig, is_static_nvfp4_input_eligible)
-from .swiglu import swiglu, swiglu_2in
+from .swiglu import swiglu, swiglu_2in, swiglu_flashinfer_eager
 
 
 class GatedMLP(nn.Module):
@@ -224,6 +224,9 @@ class GatedMLP(nn.Module):
                                   swiglu_limit=self.swiglu_limit,
                                   swiglu_alpha=self.swiglu_alpha,
                                   swiglu_beta=self.swiglu_beta)
+            elif (self.swiglu_limit is None and self.swiglu_alpha is None
+                  and self.swiglu_beta is None):
+                return swiglu_flashinfer_eager(x)
             else:
                 return swiglu(x,
                               swiglu_limit=self.swiglu_limit,

@@ -1,8 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 from typing import Optional
 
 import torch
 import triton  # type: ignore[import]
 import triton.language as tl  # type: ignore[import]
+from torch.utils._python_dispatch import is_in_torch_dispatch_mode
+
+from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
+
+if IS_FLASHINFER_AVAILABLE:
+    from flashinfer.activation import silu_and_mul as _flashinfer_silu_and_mul
+else:
+    _flashinfer_silu_and_mul = None
 
 
 @triton.jit
@@ -117,6 +128,47 @@ def swiglu(x,
                                          swiglu_limit=swiglu_limit,
                                          swiglu_alpha=swiglu_alpha,
                                          swiglu_beta=swiglu_beta)
+
+
+def _flashinfer_can_run_eager(x: torch.Tensor) -> bool:
+    """Whether swiglu_flashinfer_eager may hand x to FlashInfer's silu_and_mul.
+
+    The call must be eager: not traced by torch.compile, not captured into a
+    CUDA graph and not under a TorchDispatchMode (such as FakeTensorMode), which
+    sees the torch op swiglu runs but not a direct call into FlashInfer. The
+    FlashInfer kernel reads x as packed rows from its base pointer and ignores
+    strides, so x must be contiguous. The guard also limits FlashInfer to bf16
+    and fp16 inputs with d a multiple of 8 and a 16-byte aligned base, where the
+    kernel moves every half-row in full 16-byte vectors, and to at least one
+    row, since the kernel cannot launch on an empty grid.
+    """
+    return (not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+            and not is_in_torch_dispatch_mode()
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and x.shape[-1] % 16 == 0 and x.numel() > 0 and x.is_contiguous()
+            and x.data_ptr() % 16 == 0)
+
+
+def swiglu_flashinfer_eager(x: torch.Tensor) -> torch.Tensor:
+    """silu(gate) * up for x = [gate | up] along the last dimension.
+
+    Computes ``swiglu(x)``. Eager calls whose input passes
+    _flashinfer_can_run_eager run FlashInfer's silu_and_mul. Calls traced by
+    torch.compile, captured into a CUDA graph or made under a TorchDispatchMode,
+    other inputs, and every call when FlashInfer is not installed run
+    ``swiglu(x)``.
+
+    Args:
+        x: CUDA tensor of shape [num_tokens, 2 * d], gate in the first half of
+            the last dimension and up in the second.
+
+    Returns:
+        A new tensor of shape [num_tokens, d] in the dtype of x.
+    """
+    if _flashinfer_silu_and_mul is not None and _flashinfer_can_run_eager(x):
+        return _flashinfer_silu_and_mul(x, enable_pdl=get_env_enable_pdl())
+    return swiglu(x)
 
 
 def swiglu_2in(gate,
