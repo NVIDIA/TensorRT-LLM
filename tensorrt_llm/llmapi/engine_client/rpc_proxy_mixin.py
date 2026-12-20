@@ -24,7 +24,13 @@ from ..._utils import nvtx_range_debug
 from ...executor.request import GenerationRequest
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import get_unique_ipc_addr
-from ...executor.utils import ErrorResponse, RequestRejectedError, is_llm_response
+from ...executor.utils import (
+    AdmissionResponse,
+    EngineDeadError,
+    ErrorResponse,
+    RequestRejectedError,
+    is_llm_response,
+)
 from ...logger import logger
 from ..tracer import global_tracer
 from ..utils import _SyncQueue
@@ -44,12 +50,15 @@ class RpcExecutorMixin:
     The inheriting class should call init_rpc_executor() to set up RPC client.
     """
 
+    _fatal_error: Optional[BaseException]
+
     def init_rpc_executor(self):
         self.rpc_addr = get_unique_ipc_addr()
         self.hmac_key = os.urandom(32)
         self.rpc_client = RPCClient(self.rpc_addr, hmac_key=self.hmac_key)
 
         self._results = {}
+        self._admission_lock = threading.Lock()
         self._shutdown_event = threading.Event()
         self.main_loop_task_obj = None
         self.main_loop = None
@@ -115,7 +124,10 @@ class RpcExecutorMixin:
             disaggregated_params=request.disaggregated_params,
             logprob_params=logprob_params,
         )
-        self._results[request.id] = result
+        with self._admission_lock:
+            if self._fatal_error is not None:
+                raise EngineDeadError(self._fatal_error)
+            self._results[request.id] = result
 
         # submit is a fire-and-forget operation, don't need to wait for response
         try:
@@ -125,9 +137,18 @@ class RpcExecutorMixin:
             # The request never reached the worker: drop the registration so
             # the id does not linger in _results.
             self._results.pop(request.id, None)
+            if self._fatal_error is not None:
+                raise EngineDeadError(self._fatal_error) from self._fatal_error
             raise
 
         return result
+
+    def _send_standby_abort(self, client_id: int) -> None:
+        """Queue cancellation without waiting for a worker reply on either event loop."""
+        try:
+            self.rpc_client.abort_request(client_id).remote_future(need_response=False)
+        except RuntimeError as error:
+            logger.warning("Failed to schedule standby cancellation: %s", error)
 
     def handle_responses(self, responses: list[GenerationResult]) -> bool:
         async_queues = []
@@ -139,12 +160,17 @@ class RpcExecutorMixin:
                 nonlocal event_loop
                 nonlocal async_queues
 
-                if client_id not in self._results:
+                result = self._results.get(client_id)
+                if result is None:
                     logger.warning(f"Received response for unknown client_id: {client_id}")
                     release_undelivered_response(r)
                     continue
 
-                queue = self._results[client_id].queue
+                if isinstance(r, AdmissionResponse) and result.aborted():
+                    # The worker publishes its client-to-request mapping before this ack.
+                    self._send_standby_abort(client_id)
+                    continue
+                queue = result.queue
                 if isinstance(queue, _SyncQueue):
                     queue.put_nowait(r)
                     async_queues.append(queue)

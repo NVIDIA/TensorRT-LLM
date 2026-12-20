@@ -37,6 +37,7 @@ from tensorrt_llm.executor.request import (
     GenerationRequest,
     PostprocArgs,
     PostprocParams,
+    StandbyStreamEnd,
 )
 from tensorrt_llm.executor.rpc.rpc_common import get_unique_ipc_addr
 from tensorrt_llm.executor.utils import (
@@ -2278,6 +2279,7 @@ def test_non_streaming_formatter_waits_for_thinking_budget_terminal_step(
     monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", "strict")
     key = os.urandom(32)
     proxy = _proxy("strict", key)
+    proxy._standby_enabled = True
     proxy._configure_frontend_postproc(PostprocWorkerConfig(1))
     calls = []
 
@@ -2308,9 +2310,12 @@ def test_non_streaming_formatter_waits_for_thinking_budget_terminal_step(
         _dispatch(proxy, request.id, "", final=True, reason=FinishReason.CANCELLED)
         (continuation,) = worker_decode_raw_frame(_request_frames(proxy).frames[-1], key)
         assert continuation.id != request.id
+        assert continuation._standby_stream_id == initial._standby_stream_id == request.id
         _dispatch(proxy, continuation.id, "c", final=True)
         assert result.result(timeout=2).outputs[0]._postprocess_result == [97, 30, 31, 99]
         assert calls == [True]
+        (end,) = worker_decode_raw_frame(_request_frames(proxy).frames[-1], key)
+        assert end == StandbyStreamEnd(request.id)
         assert not proxy._results and not proxy._thinking_requests
     finally:
         proxy.shutdown()

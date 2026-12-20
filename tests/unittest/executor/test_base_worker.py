@@ -1168,7 +1168,10 @@ def test_rpc_submit_rejects_prompt_adapters_before_dispatch(
             prompt_token_ids=[10, 11],
             sampling_params=SamplingParams(max_tokens=1))
     peer_result = object()
-    proxy = MagicMock(_results={8: peer_result}, _handle_background_error=None)
+    proxy = MagicMock(_results={8: peer_result},
+                      _admission_lock=Lock(),
+                      _fatal_error=None,
+                      _handle_background_error=None)
     proxy._get_next_client_id.return_value = 7
     proxy._get_logprob_params.return_value = None
 

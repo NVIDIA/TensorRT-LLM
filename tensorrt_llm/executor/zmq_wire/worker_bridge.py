@@ -49,6 +49,7 @@ from tensorrt_llm.contracts.engine.v1 import wire_codec as wc
 from tensorrt_llm.logger import logger
 
 from ..ipc import RawServeEngineFrame
+from ..utils import AdmissionResponse, get_frontend_id
 from .codec import (
     DENSE_BIAS_SIZE_SUB_TAG,
     DecodedRequest,
@@ -80,6 +81,11 @@ from .transport import (
 
 _PROFILE_SUB_TAG_START = 1
 _PROFILE_SUB_TAG_STOP = 2
+ADMISSION_SUB_TAG = 3
+STANDBY_STREAM_SUB_TAG = 4
+STANDBY_STREAM_END_SUB_TAG = 5
+# Carry the logical ID and the original ClientMessage sub-tag in one signed frame.
+STANDBY_STREAM_HEADER = struct.Struct("<QI")
 
 STATS_PATH_ENV = "TLLM_ENGINE_PROTO_STATS_PATH"
 
@@ -1360,6 +1366,19 @@ def decode_profile_ack_payload(
     return str(kind), error
 
 
+def send_admission_frame(
+    queue_obj: object, batch: list[AdmissionResponse], *, strict: bool
+) -> bool:
+    """Send accepted stream IDs on the authenticated worker result lane."""
+    payload = struct.pack(f"<{len(batch)}Q", *(ack.client_id for ack in batch))
+    return (
+        send_raw_proto(
+            queue_obj, ChannelTag.CONTROL_RESPONSE, ADMISSION_SUB_TAG, payload, strict=strict
+        )
+        > 0
+    )
+
+
 def send_profile_ack_frame(
     queue_obj: object,
     kind: str,
@@ -1417,12 +1436,23 @@ def worker_decode_raw_frame(
     StopProfileRequest / None (shutdown sentinel). Pass ``verify_hmac=False`` only when the
     receiving ``ZeroMqQueue`` already authenticated the frame.
     """
-    from tensorrt_llm.executor.request import CancellingRequest
+    from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest, StandbyStreamEnd
 
     tag, sub_tag, payload = unpack_raw_frame(raw_bytes, hmac_key, verify_hmac=verify_hmac)
+    stream_id = None
     if tag == ChannelTag.CONTROL_REQUEST:
         _bump_stat("control_frames_recv")
-        return [decode_profile_control_payload(sub_tag, payload)]
+        if sub_tag == STANDBY_STREAM_END_SUB_TAG:
+            if len(payload) != 8:
+                raise FrameFormatError("Invalid standby stream end")
+            return [StandbyStreamEnd(struct.unpack("<Q", payload)[0])]
+        if sub_tag != STANDBY_STREAM_SUB_TAG:
+            return [decode_profile_control_payload(sub_tag, payload)]
+        if len(payload) <= STANDBY_STREAM_HEADER.size:
+            raise FrameFormatError("Missing standby stream request")
+        stream_id, sub_tag = STANDBY_STREAM_HEADER.unpack_from(payload)
+        payload = payload[STANDBY_STREAM_HEADER.size :]
+        tag = ChannelTag.CLIENT_MESSAGE
     _bump_stat("proto_frames_recv")
     if tag == ChannelTag.SHUTDOWN_SENTINEL:
         return [None]
@@ -1435,6 +1465,10 @@ def worker_decode_raw_frame(
     except DecodeError as exc:
         raise FrameFormatError(f"Malformed serve_engine ClientMessage protobuf: {exc}") from exc
     kind = cmsg.WhichOneof("payload")
+    if stream_id is not None:
+        requests = cmsg.submit_batch.requests
+        if len(requests) != 1 or get_frontend_id(requests[0].handle) != get_frontend_id(stream_id):
+            raise FrameFormatError("Expected one standby stream request from the same frontend")
     if kind == "submit_batch":
         requests = cmsg.submit_batch.requests
         dense_size = None
@@ -1442,10 +1476,13 @@ def worker_decode_raw_frame(
             if len(requests) != 1:
                 raise StrictProtoWireError("Dense embedding_bias size requires a single request")
             dense_size = sub_tag & (DENSE_BIAS_SIZE_SUB_TAG - 1)
-        return [
+        decoded = [
             _decode_and_reconstruct_or_error(req, worker, dense_bias_size=dense_size)
             for req in requests
         ]
+        if stream_id is not None and isinstance(decoded[0], GenerationRequest):
+            decoded[0]._standby_stream_id = stream_id
+        return decoded
     if kind == "cancel_batch":
         cb = decode_cancel_batch(cmsg.cancel_batch)
         handles: list[int] = []

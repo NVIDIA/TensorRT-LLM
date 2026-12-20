@@ -260,6 +260,11 @@ class ProcessPoolExecutorSession(MpiSession):
         self.mpi_pool.shutdown(wait=True)
 
 
+class AdmissionResponse(NamedTuple):
+    """The worker accepted this stream and can now cancel it by client ID."""
+    client_id: int
+
+
 class ErrorResponse(NamedTuple):
     client_id: int
     # A RequestError subclass carries structured error fields (for example an
@@ -350,7 +355,8 @@ def get_metrics_dict(
 # full mode gathers the other ranks' reports over its own communicator.
 _MULTI_RANK_ALLOWED_METHODS: frozenset[str] = frozenset({
     "get_memory_report", "get_memory_status", "sleep", "wakeup",
-    "checkpoint_profile", "checkpoint_step", "checkpoint_fail_closed"
+    "checkpoint_profile", "checkpoint_step", "checkpoint_fail_closed",
+    "standby_control"
 })
 
 

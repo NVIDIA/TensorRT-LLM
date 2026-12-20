@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import atexit
 import copy
 import json
@@ -57,10 +58,12 @@ from ..executor._load_balance_env import (LAUNCH_QUEUES_ENV,
                                           configure_moe_launch_queues)
 from ..executor.mpi_session import MpiPoolSession, external_mpi_comm_available
 from ..executor.request import DEFAULT_REQUEST_PRIORITY, PostprocParams
+from ..executor.standby import standby_role
 from ..executor.startup_checks import (check_architecture_registered,
                                        check_quantization_compute_capability,
                                        check_visible_gpus)
-from ..executor.utils import (RequestRejectedError, create_mpi_comm_session,
+from ..executor.utils import (EngineDeadError, ErrorResponse, RequestError,
+                              RequestRejectedError, create_mpi_comm_session,
                               get_spawn_proxy_process_env)
 from ..inputs import (GenerationInputs, PromptInputs, TokensPrompt,
                       create_input_processor, create_input_processor_with_hash,
@@ -136,6 +139,15 @@ def _release_unsubmitted_exports(
                 f"Failed to release an unsubmitted request export: {error}")
 
 
+def _has_ctx_info_endpoint(params: object) -> bool:
+    if not isinstance(params, dict):
+        return False
+    endpoint = params.get("ctx_info_endpoint")
+    if isinstance(endpoint, list):
+        endpoint = endpoint[0] if endpoint else None
+    return isinstance(endpoint, str) and bool(endpoint.strip())
+
+
 class RequestOutput(DetokenizedGenerationResultBase, GenerationResult):
     """The output data of a completion request to the LLM.
 
@@ -151,6 +163,26 @@ class RequestOutput(DetokenizedGenerationResultBase, GenerationResult):
     """
 
     _prompt: Optional[str]
+
+    async def _await_admission(self) -> None:
+        """Check the first worker reply without taking any generation output."""
+        from ..executor.standby import (ADMISSION_FAILED, ADMISSION_TIMEOUT,
+                                        ADMISSION_WAIT_SECONDS)
+
+        if self._admitted:
+            return
+        assert self.aqueue is not None
+        try:
+            reply = await asyncio.wait_for(self.aqueue.peek(),
+                                           ADMISSION_WAIT_SECONDS)
+        except asyncio.TimeoutError as error:
+            raise RequestError(ADMISSION_TIMEOUT) from error
+        if isinstance(reply, EngineDeadError):
+            raise RequestError(ADMISSION_FAILED)
+        if isinstance(reply, ErrorResponse):
+            if isinstance(reply.error_msg, RequestError):
+                raise reply.error_msg
+            raise RequestError(reply.error_msg)
 
     def __init__(self) -> None:
         raise RuntimeError(
@@ -898,9 +930,19 @@ class BaseLLM:
             return self._executor.get_disaggregated_params(
             ) if self._executor else {}
         if self._disaggregated_params is None:
-            self._disaggregated_params = self._executor.get_disaggregated_params(
+            params = self._executor.get_disaggregated_params(
             ) if self._executor else {}
+            # A failed metadata RPC returns an empty result. Let a later lookup retry it.
+            if (not self._managed_standby_configured() or getattr(
+                    self.args, "cache_transceiver_config", None) is None
+                    or _has_ctx_info_endpoint(params)):
+                self._disaggregated_params = params
+            return params
         return self._disaggregated_params
+
+    def _managed_standby_configured(self) -> bool:
+        return standby_role(getattr(self.args, "env_overrides",
+                                    None)) is not None
 
     @property
     @set_api_status("beta")
@@ -2665,14 +2707,12 @@ class _TorchLLM(BaseLLM):
         if self._encode_only:
             raise RuntimeError(
                 "_collective_rpc() is not available when encode_only=True.")
-        if hasattr(self._executor, 'collective_rpc'):
-            return self._executor.collective_rpc(method, args, kwargs,
-                                                 non_block, unique_reply_rank,
-                                                 target_ranks)
-        else:
+        if not hasattr(self._executor, "collective_rpc"):
             raise ValueError(
                 f"Executor type {type(self._executor)} does not support collective RPC."
             )
+        return self._executor.collective_rpc(method, args, kwargs, non_block,
+                                             unique_reply_rank, target_ranks)
 
     def _check_runtime_memory_enabled(self) -> None:
         if self.args.sleep_config is None:
@@ -2747,6 +2787,40 @@ class _TorchLLM(BaseLLM):
         return [
             report for reply in replies if reply for report in reply if report
         ]
+
+    def _standby_control(self, action: str, payload: dict) -> dict:
+        """Read or change this live MPI instance's managed placement state."""
+        from tensorrt_llm.executor.standby import (STANDBY_ACTIONS,
+                                                   STANDBY_COMMAND_RECEIVED_AT,
+                                                   StandbyConflictError,
+                                                   StandbyDisabledError,
+                                                   standby_command_deadline)
+
+        if action not in STANDBY_ACTIONS and action != "status":
+            raise ValueError("Unknown standby action.")
+        if getattr(self.args, "orchestrator_type", None) == "ray":
+            raise StandbyDisabledError(
+                "Standby controls require an MPI worker group.")
+
+        received_at = STANDBY_COMMAND_RECEIVED_AT.get()
+        deadline = standby_command_deadline(
+            action, payload,
+            time.monotonic() if received_at is None else received_at)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Standby deadline expired before dispatch.")
+        reply, = self._collective_rpc("standby_control",
+                                      args=(action, payload),
+                                      kwargs={"deadline": deadline})
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Standby deadline expired awaiting the worker.")
+        errors = {
+            "conflict": StandbyConflictError,
+            "disabled": StandbyDisabledError,
+            "invalid": ValueError
+        }
+        if "_error" in reply:
+            raise errors[reply["_error"]](reply["message"])
+        return reply
 
     @set_api_status("prototype")
     def get_memory_status(self) -> RuntimeMemoryStatus:

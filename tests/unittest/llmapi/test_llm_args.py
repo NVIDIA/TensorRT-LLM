@@ -4216,6 +4216,50 @@ def test_SleepConfig_restore_modes_normalized_from_dict():
 
 
 @pytest.mark.cpu_only
+def test_SleepConfig_disk_requires_directory_and_excludes_native_kv(
+        tmp_path: Path) -> None:
+    mode = {"model_weights": "DISK"}
+    cfg = SleepConfig(restore_modes=mode, disk_backup_dir=str(tmp_path))
+    assert cfg.restore_modes[
+        ExecutorMemoryType.MODEL_WEIGHTS_MAIN] == RestoreMode.DISK
+    with pytest.raises(ValueError, match="requires disk_backup_dir"):
+        SleepConfig(restore_modes=mode)
+    with pytest.raises(ValueError, match="absolute path"):
+        SleepConfig(restore_modes=mode, disk_backup_dir="relative")
+    with pytest.raises(ValueError, match="KV_CACHE"):
+        SleepConfig(restore_modes={"kv_cache": "DISK"},
+                    disk_backup_dir=str(tmp_path))
+
+    disk_default_kv_none = defaultdict(
+        lambda: RestoreMode.DISK,
+        {ExecutorMemoryType.KV_CACHE: RestoreMode.NONE},
+    )
+    with pytest.raises(ValueError, match="requires disk_backup_dir"):
+        SleepConfig(restore_modes=disk_default_kv_none)
+    with pytest.raises(ValueError, match="KV_CACHE"):
+        SleepConfig(restore_modes=defaultdict(lambda: RestoreMode.DISK),
+                    disk_backup_dir=str(tmp_path))
+    cfg_default = SleepConfig(restore_modes=disk_default_kv_none,
+                              disk_backup_dir=str(tmp_path))
+    args = TorchLlmArgs(model="/tmp/dummy_model", sleep_config=cfg_default)
+    apply_model_defaults_to_llm_args(args, {"sleep_config": {}})
+    assert args.sleep_config.restore_modes[
+        ExecutorMemoryType.MODEL_WEIGHTS_MAIN] == RestoreMode.DISK
+    apply_model_defaults_to_llm_args(
+        args, {"sleep_config": {
+            "restore_modes": {
+                "sampler": "MEMSET"
+            }
+        }})
+    assert args.sleep_config.restore_modes[
+        ExecutorMemoryType.SAMPLER] == RestoreMode.MEMSET
+    assert args.sleep_config.restore_modes[
+        ExecutorMemoryType.EXTRA_RESOURCES] == RestoreMode.DISK
+    assert cfg_default.restore_modes[
+        ExecutorMemoryType.KV_CACHE] == RestoreMode.NONE
+
+
+@pytest.mark.cpu_only
 def test_SleepConfig_restore_modes_normalized_from_defaultdict():
     sleep_config = SleepConfig(restore_modes=defaultdict(
         lambda: RestoreMode.CPU, {

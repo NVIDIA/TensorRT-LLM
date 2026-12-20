@@ -246,6 +246,15 @@ class _FetchLedger:
                 blocks[kept:] = False
                 delivered.resume_bounds_memo = None
 
+    def _has_records(self) -> bool:
+        """Whether a fetch still refers to a request's cache."""
+        return bool(
+            self._latest_fetches
+            or self._deliveries
+            or self._kept_prefixes
+            or self._mixed_tail_caches
+        )
+
     def _drop_records(self, request_id: int) -> None:
         """Drop the request's four records, at its free."""
         for records in (

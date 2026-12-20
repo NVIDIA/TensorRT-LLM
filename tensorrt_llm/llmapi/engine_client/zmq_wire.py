@@ -32,10 +32,16 @@ from tensorrt_llm.executor.logprobs import Logprob, LogProbsResult
 from tensorrt_llm.executor.request import (
     CancellingRequest,
     GenerationRequest,
+    StandbyStreamEnd,
     StartProfileRequest,
     StopProfileRequest,
 )
-from tensorrt_llm.executor.utils import ErrorResponse, RequestRejectedError, ResponseWrapper
+from tensorrt_llm.executor.utils import (
+    AdmissionResponse,
+    ErrorResponse,
+    RequestRejectedError,
+    ResponseWrapper,
+)
 from tensorrt_llm.executor.zmq_wire.codec import (
     DENSE_BIAS_SIZE_SUB_TAG,
     ZmqFinishReason,
@@ -71,6 +77,10 @@ from tensorrt_llm.executor.zmq_wire.transport import (
     unpack_raw_frame,
 )
 from tensorrt_llm.executor.zmq_wire.worker_bridge import (
+    ADMISSION_SUB_TAG,
+    STANDBY_STREAM_END_SUB_TAG,
+    STANDBY_STREAM_HEADER,
+    STANDBY_STREAM_SUB_TAG,
     _bump_stat,
     encode_profile_control_payload,
     send_raw_proto,
@@ -841,12 +851,21 @@ def proxy_send_request(
                 # mixed batch can use pickle even for this protobuf submission.
                 assert original_request is not None
                 original_request._wire_generated_only = True
+                tag = ChannelTag.CLIENT_MESSAGE
+                payload = cmsg
+                if request._standby_stream_id is not None:
+                    tag = ChannelTag.CONTROL_REQUEST
+                    payload = (
+                        STANDBY_STREAM_HEADER.pack(request._standby_stream_id, sub_tag)
+                        + cmsg.SerializeToString()
+                    )
+                    sub_tag = STANDBY_STREAM_SUB_TAG
                 send_started = True
                 sent = send_raw_proto(
                     request_queue,
-                    ChannelTag.CLIENT_MESSAGE,
+                    tag,
                     sub_tag,
-                    cmsg,
+                    payload,
                     strict=strict,
                     request_sender=request_sender,
                     on_drop=_cleanup_on_drop
@@ -868,6 +887,17 @@ def proxy_send_request(
                     _release_exports(include_local=False)
                 return _dropped_or_fallback()
             return True
+        if isinstance(request, StandbyStreamEnd):
+            return bool(
+                send_raw_proto(
+                    request_queue,
+                    ChannelTag.CONTROL_REQUEST,
+                    STANDBY_STREAM_END_SUB_TAG,
+                    struct.pack("<Q", request.id),
+                    strict=strict,
+                    request_sender=request_sender,
+                )
+            )
         if isinstance(request, CancellingRequest):
             cmsg = encode_cancel_batch(
                 [int(request.id)],
@@ -1206,16 +1236,30 @@ def proxy_decode_raw_frame(
     session_key: object = None,
     verify_hmac: bool = True,
     failed_handles_out: list[tuple[int, Exception]] | None = None,
+    admissions_out: list[AdmissionResponse] | None = None,
 ) -> Sequence[ZmqStepResponse | ErrorResponse | ResponseWrapper] | None:
     """Decode one verified raw serve_engine.v1 ServerMessage ZMQ frame on the proxy.
 
-    Returns a sequence of ZmqStepResponse / ErrorResponse / ResponseWrapper, or None on
-    SHUTDOWN_SENTINEL. Pass ``verify_hmac=False`` only when the receiving ``ZeroMqQueue``
+    Return generation responses, or None on SHUTDOWN_SENTINEL. Admission control
+    frames require an explicit admissions_out sink and return no generation rows.
+    Pass ``verify_hmac=False`` only when the receiving ``ZeroMqQueue``
     already authenticated the frame. When ``failed_handles_out`` is supplied, per-row decode
     or post-processing failures are appended as ``(handle, exc)`` pairs instead of failing the
     entire frame.
     """
     tag, _sub_tag, payload = unpack_raw_frame(raw_bytes, hmac_key, verify_hmac=verify_hmac)
+    if (
+        admissions_out is not None
+        and tag == ChannelTag.CONTROL_RESPONSE
+        and _sub_tag == ADMISSION_SUB_TAG
+    ):
+        _bump_stat("control_frames_recv")
+        if not payload or len(payload) % 8:
+            raise FrameFormatError("Invalid admission acknowledgement length")
+        admissions_out.extend(
+            AdmissionResponse(cid) for (cid,) in struct.iter_unpack("<Q", payload)
+        )
+        return []
     _bump_stat("proto_frames_recv")
     if tag == ChannelTag.SHUTDOWN_SENTINEL:
         return None

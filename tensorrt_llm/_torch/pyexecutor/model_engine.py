@@ -75,6 +75,7 @@ from .engine.runners.common import (
     resolve_mrope_position_deltas_cache,
 )
 from .engine.runners.decoder import DecoderRunner, DecoderRunnerConfig
+from .engine.runners.decoder.config import SpecMetadataScope
 from .engine.runners.encoder import EncoderConfig
 from .engine.runners.encoder_decoder import EncoderDecoderRunner, EncoderDecoderRunnerConfig
 from .engine.runners.interface import ModelRunner, ScheduledInputs, ScheduledModelRunner
@@ -148,8 +149,10 @@ class ModelEngine:
         checkpoint_loader: BaseCheckpointLoader | None = None,
         model_weights_memory_tag: str | None = None,
         model_weights_restore_mode=None,
+        spec_metadata_scope: SpecMetadataScope | None = None,
         startup_timer: _StartupTimer | None = None,
     ):
+        self._spec_metadata_scope = spec_metadata_scope
         # cleanup() also runs on an engine whose construction failed part-way.
         self._cleanup_done = False
         self.model_loader: ModelLoader | None = None
@@ -640,6 +643,7 @@ class ModelEngine:
                 and self.model.samples_from_vocab_shards
             ),
             spec_decode_fast_paths=self.spec_decode_fast_paths,
+            spec_metadata_scope=self._spec_metadata_scope,
             spec_samples_sharded_temperature=self.spec_samples_sharded_temperature,
             guided_decoding_enabled=self.llm_args.guided_decoding_backend is not None,
             watermark_config=self.llm_args.watermark_config,

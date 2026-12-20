@@ -18,7 +18,7 @@ import weakref
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from queue import Queue
-from threading import Event, RLock
+from threading import Event, Lock, RLock
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -44,6 +44,8 @@ def test_proxy_registers_result_before_immediate_response(send_fails: bool) -> N
     """
     proxy = object.__new__(GenerationExecutorRpcProxy)
     proxy._results = {}
+    proxy._admission_lock = Lock()
+    proxy._fatal_error = None
     proxy.rpc_client = MagicMock()
     proxy._get_next_client_id = MagicMock(return_value=17)
     proxy._get_logprob_params = MagicMock(return_value=None)
@@ -200,7 +202,7 @@ def test_fetch_responses_dispatches_engine_responses_and_submission_errors(
     worker = _RpcWorkerStub(engine_responses)
     original_responses = list(engine_responses)
     submission_error = ErrorResponse(client_id=1, error_msg="submit failed", request_id=2)
-    worker._await_response_helper.temp_error_responses.put(submission_error)
+    worker._await_response_helper.submission_responses.put(submission_error)
 
     responses = worker.fetch_responses(timeout=0.25)
 
@@ -210,7 +212,7 @@ def test_fetch_responses_dispatches_engine_responses_and_submission_errors(
     assert responses == expected
     assert responses[-1] is submission_error
     assert engine_responses == original_responses
-    assert worker._await_response_helper.temp_error_responses.empty()
+    assert worker._await_response_helper.submission_responses.empty()
 
 
 def test_fetch_responses_fails_pending_and_late_requests_after_loop_crash() -> None:
@@ -298,7 +300,7 @@ def test_submit_rejection_raises_without_response_stream(
 
     with pytest.raises(RequestError, match="Failed to load LoRA adapter"):
         worker.submit(_request(3))
-    assert worker._await_response_helper.temp_error_responses.empty()
+    assert worker._await_response_helper.submission_responses.empty()
 
 
 def test_postproc_failure_fails_pending_requests_on_its_shard(
@@ -436,7 +438,7 @@ def _transport_worker(transport: str) -> GenerationExecutorWorker:
         worker.postproc_queues = None
         worker.frontend_result_queues = None
         worker.init_rpc_worker(0, "ipc://unused", b"test")
-        worker._await_response_helper = SimpleNamespace(temp_error_responses=Queue())
+        worker._await_response_helper = SimpleNamespace(submission_responses=Queue())
     elif transport == "ipc-stats-rpc":
         worker.rpc_server = object()
     return worker
@@ -463,9 +465,10 @@ def test_submit_rejection_preserves_transport_error_route(
             assert caught.value is error
     submit.assert_called_once_with(request)
     if transport == "rpc":
-        errors = worker._await_response_helper.temp_error_responses
+        errors = worker._await_response_helper.submission_responses
         if stream_rejection:
             sent = errors.get_nowait()
+            assert isinstance(sent, ErrorResponse)
             assert (sent.client_id, sent.request_id) == (17, 17)
             # A client rejection logs at debug only; any other request error
             # keeps its error line.
@@ -738,7 +741,7 @@ def test_successful_submit_does_not_emit_error(rpc_enabled: bool) -> None:
         assert worker.submit(request) is expected_result
     submit.assert_called_once_with(request)
     if rpc_enabled:
-        assert worker._await_response_helper.temp_error_responses.empty()
+        assert worker._await_response_helper.submission_responses.empty()
         assert worker._response_queue.empty()
     else:
         assert worker._response_queue is None
@@ -818,7 +821,7 @@ def test_worker_main_logs_a_rejected_submit_at_debug(
     class _Worker:
         def __init__(self, **kwargs: object) -> None:
             self.engine = SimpleNamespace()
-            self._await_response_helper = SimpleNamespace(temp_error_responses=errors)
+            self._await_response_helper = SimpleNamespace(submission_responses=errors)
 
         def __enter__(self) -> "_Worker":
             return self

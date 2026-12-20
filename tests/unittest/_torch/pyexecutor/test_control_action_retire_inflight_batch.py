@@ -147,7 +147,9 @@ class _ControlExecutor:
 
     _handle_control_request = PyExecutor._handle_control_request
     _control_drain_ready = PyExecutor._control_drain_ready
+    _pending_drain_work = PyExecutor._pending_drain_work
     _has_pending_connector_transfers = PyExecutor._has_pending_connector_transfers
+    _has_pending_connector_sends = PyExecutor._has_pending_connector_sends
     _has_pending_context_retirement = PyExecutor._has_pending_context_retirement
     _pop_sleep_wakeup_abort = PyExecutor._pop_sleep_wakeup_abort
     _dist_size = staticmethod(PyExecutor._dist_size)
@@ -168,7 +170,7 @@ class _ControlExecutor:
         self.hang_detector = _NoHangDetector()
         self._active_control_id = None
         self.dwdp_manager = None
-        self.disagg = SimpleNamespace(has_retiring_gen_receives=False)
+        self.disagg = SimpleNamespace(has_local_retiring_gen_receives=False)
 
     def _num_inflight_kv_transfers(self):
         return self._transfers

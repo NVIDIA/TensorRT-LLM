@@ -17,7 +17,7 @@ import asyncio
 import time
 from queue import Empty, Queue
 from threading import Event
-from typing import AsyncGenerator, Optional
+from typing import TYPE_CHECKING, AsyncGenerator, Optional
 
 from .._utils import nvtx_range_debug
 from ..llmapi.utils import logger_debug
@@ -25,6 +25,9 @@ from ..logger import logger
 from .request import GenerationRequest
 from .rpc import RPCServer
 from .utils import ErrorResponse, RequestError, RequestRejectedError
+
+if TYPE_CHECKING:
+    from .base_worker import AwaitResponseHelper
 
 
 class RpcWorkerMixin:
@@ -44,6 +47,7 @@ class RpcWorkerMixin:
     NUM_WORKERS = 6
     # IPC workers can reuse stats RPC without initializing a response stream.
     _response_queue: Optional[Queue] = None
+    _await_response_helper: "AwaitResponseHelper"
 
     def init_rpc_worker(self, rank: int, rpc_addr: Optional[str], hmac_key: bytes):
         if rpc_addr is None:
@@ -256,7 +260,7 @@ class RpcWorkerMixin:
                 else:
                     logger.error(f"Failed to submit request {request.id}: {e}")
                     error = str(e)
-                self._await_response_helper.temp_error_responses.put(
+                self._await_response_helper.submission_responses.put(
                     ErrorResponse(request.id, error, request.id)
                 )
                 return None

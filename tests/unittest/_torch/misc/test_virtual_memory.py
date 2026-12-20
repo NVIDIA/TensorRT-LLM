@@ -3,6 +3,7 @@
 
 import contextlib
 import gc
+from pathlib import Path
 
 import pytest
 import torch
@@ -78,6 +79,90 @@ def test_basic(process_gpu_memory_info_available):
     memory_usage_end = get_current_process_gpu_memory()
     if process_gpu_memory_info_available:
         assert memory_usage_begin == memory_usage_end
+
+
+@pytest.mark.parametrize("mode", [
+    virtual_memory.RestoreMode.DISK, virtual_memory.RestoreMode.NONE,
+    virtual_memory.RestoreMode.MEMSET
+])
+def test_disk_backup_two_cycles(tmp_path: Path,
+                                mode: virtual_memory.RestoreMode) -> None:
+    tag = "model_weights"
+    disk = mode == virtual_memory.RestoreMode.DISK
+    if disk:
+        import errno
+        import fcntl
+        import os
+        import tempfile
+
+        with tempfile.TemporaryFile(dir=tmp_path) as probe:
+            try:
+                fcntl.fcntl(probe, fcntl.F_SETFL, os.O_DIRECT)
+                os.posix_fallocate(probe.fileno(), 0, 65536)
+            except OSError as error:
+                if error.errno not in (errno.EINVAL, errno.EOPNOTSUPP,
+                                       errno.ENOSYS):
+                    raise
+                pytest.skip(
+                    "Set TMPDIR to a filesystem supporting direct I/O and fallocate"
+                )
+    directory = tmp_path if disk else tmp_path / "missing"
+    with virtual_memory.scope(tag, mode,
+                              disk_backup_dir=str(directory)) as pool:
+        with virtual_memory.preserve_contents():
+            tensor = torch.full((65537, ), 17, dtype=torch.uint8, device="cuda")
+    address = tensor.data_ptr()
+    for value in (17, 29):
+        tensor.fill_(value)
+        torch.cuda.synchronize()
+        virtual_memory.release_with_tag(tag)
+        usage = virtual_memory.backup_bytes([tag])
+        if disk:
+            assert usage["disk_backup_bytes"] >= tensor.numel()
+            assert usage["host_backup_bytes"] == 0
+        else:
+            assert usage["disk_backup_bytes"] == 0
+            assert usage["host_backup_bytes"] >= tensor.numel()
+        virtual_memory.materialize_with_tag(tag)
+        assert tensor.data_ptr() == address
+        assert torch.all(tensor == value).item()
+    del tensor, pool
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_rejection_buffers_wake_zeroed_without_backup() -> None:
+    from tensorrt_llm._torch.pyexecutor.py_executor_creator import \
+        _spec_metadata_scope
+    from tensorrt_llm._torch.speculative.interface import SpecMetadata
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SleepConfig
+
+    tag = ExecutorMemoryType.SPEC_RESOURCES
+    sleep = SleepConfig(restore_modes={tag: "CPU"})
+    pools = {}
+    metadata = SpecMetadata(max_num_requests=2,
+                            num_seq_slots=4,
+                            max_draft_len=2,
+                            max_total_draft_tokens=2,
+                            use_rejection_sampling=True,
+                            vocab_size=7,
+                            draft_vocab_size=3)
+    with _spec_metadata_scope(sleep, pools, "scratch"):
+        metadata.prepare_rejection_sampling_buffers()
+    buffers = (metadata.draft_probs, metadata.batch_slot_ids,
+               metadata.full_draft_probs)
+    addresses = [tensor.data_ptr() for tensor in buffers]
+    for tensor in buffers:
+        tensor.fill_(7)
+    torch.cuda.synchronize()
+    virtual_memory.release_with_tag(tag.value)
+    usage = virtual_memory.backup_bytes([tag.value])
+    virtual_memory.materialize_with_tag(tag.value)
+    assert usage == {"host_backup_bytes": 0, "disk_backup_bytes": 0}
+    metadata.prepare_rejection_sampling_buffers()
+    for tensor, address in zip((metadata.draft_probs, metadata.batch_slot_ids,
+                                metadata.full_draft_probs), addresses):
+        assert tensor.data_ptr() == address
+        assert torch.count_nonzero(tensor).item() == 0
 
 
 def test_nested_scope(process_gpu_memory_info_available):

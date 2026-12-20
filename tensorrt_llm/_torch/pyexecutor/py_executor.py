@@ -12,14 +12,15 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from enum import IntEnum
 from queue import Queue
-from typing import (TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List,
-                    Literal, NoReturn, Optional, Sequence, Set, Tuple, Union,
-                    cast, overload)
+from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator,
+                    List, Literal, NoReturn, Optional, Sequence, Set, Tuple,
+                    Union, cast, overload)
 
 import numpy as np
 import torch
@@ -139,6 +140,8 @@ from .engine.multimodal import (_validate_multimodal_input,
                                 validate_mrope_positions)
 from .error_classification import ErrorBudget
 from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
+                                     STANDBY_DRAIN_REQUEST_ID,
+                                     STANDBY_TRANSPORT_REQUEST_ID,
                                      ExecutorRequestQueue,
                                      RequestAdmissionState, RequestQueueItem)
 from .gpu_keepalive import GpuKeepalive
@@ -153,6 +156,8 @@ from .iteration_stats import IterationStatsRecord
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            MixedMambaHybridCacheManager)
+from .kv_cache.memory_lifecycle import (MemoryParticipant, MemoryPhase,
+                                        MemoryRegionLifecycle)
 from .kv_cache_load import KvLoadTracker, aggregate_load
 from .kv_cache_stats import (ConversationActivityStats,
                              append_kv_cache_iteration_stats)
@@ -207,6 +212,7 @@ if TYPE_CHECKING:
 
     from tensorrt_llm.bindings import MpiProgressThread
 
+    from ...executor.standby import StandbyInstance
     from ..moe.fused_moe.communication.base import CheckpointableCommunication
     from ..moe.fused_moe.moe_load_balancer import BaseMoeLoadBalancer
     from .checkpoint import NativeCheckpoint
@@ -553,6 +559,7 @@ class _SleepWakeupAction(StrEnum):
     WAKEUP = "wakeup"
     PREPARE = "prepare"
     MATERIALIZE = "materialize"
+    PRECOMMIT = "precommit"
     COMMIT = "commit"
     ABORT = "abort"
     SHUTDOWN = "shutdown"
@@ -605,6 +612,19 @@ class _GpuMemUsageSampler:
         return self._used_bytes
 
 
+def _sleep_wakeup_profile(executor: "PyExecutor",
+                          tags: list[ExecutorMemoryType]) -> tuple[bool, bool]:
+    """Return the local standby and disk participation for PREPARE."""
+    from tensorrt_llm._torch.virtual_memory import RestoreMode
+
+    queue = getattr(executor, "executor_request_queue", None)
+    enrolled = getattr(queue, "standby", None) is not None
+    config = getattr(getattr(executor, "llm_args", None), "sleep_config", None)
+    disk = getattr(config, "disk_backup_dir", None) is not None and any(
+        config.restore_modes[tag] == RestoreMode.DISK for tag in tags)
+    return enrolled, disk
+
+
 def _sleep_wakeup_ack_filter(source, expected_op_id, expected_phase):
 
     def accept(ack: dict) -> bool:
@@ -625,32 +645,46 @@ def _sleep_wakeup_ack_filter(source, expected_op_id, expected_phase):
     return accept
 
 
-def _wait_for_wakeup_commits(comm, ranks, op_id, phase, deadline: float,
-                             rebuilding_peers: set[int]):
-    """Poll every peer for failure; only native V2 KV reconstruction has no deadline."""
+def _wait_for_memory_acks(
+    comm: Any,
+    ranks: list[int],
+    op_id: str,
+    phase: _SleepWakeupAction,
+    deadline: float,
+    rebuilding_peers: set[int],
+    *,
+    strict_deadline: bool = False,
+    operation: str = "wake",
+) -> list[dict]:
+    """Poll every peer for failure while enforcing the managed command deadline."""
     pending = {
         rank: _sleep_wakeup_ack_filter(rank, op_id, phase)
         for rank in ranks
     }
-    replies = []
+    replies = {}
     while pending:
         for rank, accept in tuple(pending.items()):
             ready, ack = try_recv(comm, rank, _SleepWakeupTag.ACK, accept)
             if not ready:
                 continue
+            if strict_deadline and time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting for {operation} {phase} ACK from ranks {[rank]}"
+                )
             if ack.get("status") != "ok":
                 raise RuntimeError(
-                    ack.get("error") or f"rank {rank} failed wake {phase}")
-            replies.append(ack)
+                    ack.get("error")
+                    or f"rank {rank} failed {operation} {phase}")
+            replies[rank] = ack
             del pending[rank]
         if pending:
             timed_peers = pending.keys() - rebuilding_peers
             if timed_peers and time.monotonic() >= deadline:
                 raise TimeoutError(
-                    f"Timed out waiting for wake {phase} ACK from ranks {sorted(timed_peers)}"
+                    f"Timed out waiting for {operation} {phase} ACK from ranks {sorted(timed_peers)}"
                 )
             time.sleep(_SLEEP_WAKEUP_ACK_POLL_INTERVAL_S)
-    return replies
+    return [replies[rank] for rank in ranks]
 
 
 def _recv_sleep_wakeup_ack_until(comm,
@@ -1050,6 +1084,8 @@ _ACTIVE_TORCH_MEM_FRACTIONS: dict[int, weakref.WeakKeyDictionary["PyExecutor",
 
 
 class PyExecutor:
+    _standby_lifecycle: MemoryRegionLifecycle | None = None
+    _managed_sleep_op_id: str | None = None
     # Requests generate tokens, rather than finish after one forward.
     is_generation_model = True
     # True while the overlap loop runs with the execution stream current
@@ -2927,8 +2963,8 @@ class PyExecutor:
             # most common trigger for this kill -- still strands them.
             crashed = not self._event_loop_completed
             if (crashed
-                    and getattr(self, "enable_attention_dp", False) and getattr(
-                        self, "kv_connector_manager", None) is not None):
+                    and getattr(self, "kv_connector_manager", None) is not None
+                    and (self.enable_attention_dp or self.dist.world_size > 1)):
                 # A callback can fail outside the synchronized start/poll gates.
                 # Mark retention before cleanup wakes shutdown callers.
                 self._kv_connector_failed = True
@@ -4087,6 +4123,7 @@ class PyExecutor:
         if self.kv_cache_transceiver is not None:
             # Backends that defer deregistration release it after the pools.
             self.kv_cache_transceiver.shutdown()
+        self._standby_lifecycle = None
         # Retry a later failure without repeating request publication, graph
         # release, or resource-manager shutdown.
         self._kv_cache_managers_preserved = bool(
@@ -4316,6 +4353,10 @@ class PyExecutor:
                 "outside the weights memory tag, so the sleep would not release "
                 "them. Exclude the weights tags or drop "
                 "moe_config.load_balancer.")
+        for resource in self._mnnvl_checkpoint_resources(tags):
+            validate = getattr(resource, "validate_sleep_config", None)
+            if validate is not None:
+                validate()
         if ExecutorMemoryType.KV_CACHE not in tags:
             return
         mode = self.llm_args.sleep_config.restore_modes[
@@ -4430,7 +4471,9 @@ class PyExecutor:
         self._notify_graph_runners_of_memory_change(new_tags)
         if ExecutorMemoryType.KV_CACHE in new_tags and self._kv_memory_resources(
         ):
-            self._release_sleep_internal_caches()
+            auxiliary = self._memory_participants("auxiliary", tags)
+            for participant in auxiliary:
+                participant.release()
             mode = self.llm_args.sleep_config.restore_modes[
                 ExecutorMemoryType.KV_CACHE]
             released = []
@@ -4447,7 +4490,8 @@ class PyExecutor:
             except MemoryReleaseAbortedError as error:
                 for manager in reversed(released):
                     manager.materialize_memory()
-                self._restore_sleep_internal_caches()
+                for participant in reversed(auxiliary):
+                    participant.restore(None)
                 # Both discard and preserve can change prefix contents while releasing.
                 if released:
                     error.reuse_state_changed = True
@@ -4468,7 +4512,10 @@ class PyExecutor:
             if cgr is not None and hasattr(cgr, "on_engine_memory_change"):
                 cgr.on_engine_memory_change()
 
-    def materialize_memory(self, tags: tuple[str, ...]) -> None:
+    def materialize_memory(self,
+                           tags: tuple[str, ...],
+                           *,
+                           deadline: float | None = None) -> None:
         """Restore native KV pools after tagged auxiliary buffers are available.
 
         Use the same exclusive control-thread handoff as release_memory().
@@ -4491,7 +4538,8 @@ class PyExecutor:
         # A partial KV wake must wait until every tagged dependency is usable.
         if not remaining_tags and (self._sleep_guard_managers
                                    or self._sleep_padding_dummies):
-            self._restore_sleep_internal_caches()
+            for participant in self._memory_participants("auxiliary", None):
+                participant.restore(deadline)
         self._sleeping_memory_tags.difference_update(tags)
 
     def complete_sleep_transition(self) -> None:
@@ -4695,11 +4743,31 @@ class PyExecutor:
 
     @property
     def should_stop_processing(self) -> bool:
-        return self.is_shutdown and len(self.active_requests) == 0 and \
-            len(self.waiting_queue) == 0 and not self._has_pending_connector_transfers() and \
-            not self._has_pending_native_sends() and \
-            not self.disagg.has_retiring_gen_receives and \
-            not self._has_pending_context_retirement()
+        if not self.is_shutdown:
+            return False
+        # ADP shutdown has no separate drain vote, so peers need the same snapshot.
+        busy = self._pending_drain_work(self.disagg.has_retiring_gen_receives,
+                                        self._has_pending_connector_transfers,
+                                        self._has_pending_context_retirement,
+                                        self._has_pending_native_sends,
+                                        self._has_pending_connector_sends) > 0
+        return not self._connector_ranks_busy(busy)
+
+    def _pending_drain_work(self, retiring_gen_receives: bool, *probes:
+                            Callable[[], int]) -> int:
+        """Control and standby votes need local retirement even when packed sync
+        skipped the fleet update on an error-free iteration.
+        """
+        return (len(self.active_requests) + len(self.waiting_queue) +
+                int(retiring_gen_receives) + sum(probe() for probe in probes))
+
+    def _connector_ranks_busy(self, busy: bool) -> bool:
+        # TP is the full connector group (PP and CP are unsupported). ADP
+        # already shares pending work through the routing exchange.
+        if (getattr(self, "kv_connector_manager", None) is not None
+                and not self.enable_attention_dp and self.dist.tp_size > 1):
+            return bool(self.dist.tp_allreduce(int(busy), op=ReduceOp.MAX))
+        return busy
 
     def _has_pending_context_retirement(self) -> bool:
         """Keep qualified source retirement live after the logical result leaves.
@@ -4722,10 +4790,17 @@ class PyExecutor:
             # Fleet-wide snapshot from the routing allgather; a rank-local
             # decision here can strand peers in request broadcast or shutdown.
             return self._kv_connector_has_pending
-        transfers = getattr(self, "async_transfer_manager", None)
         return (connector.has_pending_loads()
-                or (transfers is not None
-                    and transfers.has_any_inflight_requests()))
+                or bool(connector.get_pending_transfer_requests()))
+
+    def _has_pending_connector_sends(self) -> bool:
+        # A local save may outlive load completion. ADP uses the routing
+        # snapshot instead of sampling the local transfer manager.
+        if (getattr(self, "kv_connector_manager", None) is None
+                or self.enable_attention_dp):
+            return False
+        transfers = getattr(self, "async_transfer_manager", None)
+        return transfers is not None and transfers.has_any_inflight_requests()
 
     def _has_pending_native_sends(self) -> bool:
         # Native-only idle polling currently requires a single-rank worker.
@@ -6447,6 +6522,9 @@ class PyExecutor:
         CUASSERT(cudart.cudaSetDevice(self.device_id))
         set_thread_local_mpi_comm(self._sleep_wakeup_comm)
         materialized_op_id = None
+        approved_commit = None
+        wake_deadline = None
+        wake_deadline_op_id = None
         try:
             while True:
                 msg = self._sleep_wakeup_comm.recv(source=0,
@@ -6470,6 +6548,7 @@ class PyExecutor:
                 action = msg.get("action", "<unknown>")
                 op_id = msg.get("op_id")
                 error_msg = None
+                backup = None
                 abort_acknowledged = False
                 release_control_request = True
                 has_mnnvl_resources = False
@@ -6487,6 +6566,7 @@ class PyExecutor:
                     # in-flight CUDA kernels from the executor are still running
                     # on this rank when the VMM mapping is changed below.
                     if action == _SleepWakeupAction.ABORT:
+                        release_control_request = False
                         # ABORT is sent after rank-0 fails to broadcast an
                         # ACTION to every peer.  If the matching control
                         # request is already parked, release it below.  If the
@@ -6497,8 +6577,9 @@ class PyExecutor:
                         error_msg = (
                             "rank 0 aborted sleep/wakeup before local "
                             f"execution: {msg.get('reason', 'unknown error')}")
-                        release_control_request = False
                         if op_id is not None:
+                            if op_id == approved_commit:
+                                approved_commit = None
                             self._record_sleep_wakeup_abort(op_id,
                                                             error_msg,
                                                             release_active=True)
@@ -6506,10 +6587,53 @@ class PyExecutor:
                         logger.warning(f"Sleep/wakeup listener: {error_msg}")
                     elif action in (_SleepWakeupAction.PREPARE,
                                     _SleepWakeupAction.MATERIALIZE,
+                                    _SleepWakeupAction.PRECOMMIT,
                                     _SleepWakeupAction.COMMIT,
                                     _SleepWakeupAction.SLEEP,
                                     _SleepWakeupAction.WAKEUP):
-                        self.control_request_barrier.wait()
+                        preparing = action == _SleepWakeupAction.PREPARE
+                        precommit = action == _SleepWakeupAction.PRECOMMIT
+                        collective_commit = action == _SleepWakeupAction.COMMIT and msg.get(
+                            "collective_commit")
+                        if precommit or collective_commit:
+                            release_control_request = False
+                        if collective_commit:
+                            if op_id is None or op_id != approved_commit:
+                                raise RuntimeError(
+                                    "MNNVL COMMIT requires local precommit approval"
+                                )
+                            approved_commit = None
+                        phase_deadline = wake_deadline if op_id == wake_deadline_op_id else None
+                        remaining = msg.get("wake_remaining")
+                        if remaining is not None:
+                            # Rank clocks need not be synchronized. Project the
+                            # received budget locally without extending an
+                            # earlier projection for this operation.
+                            projected = time.monotonic() + remaining
+                            phase_deadline = (projected if phase_deadline
+                                              is None else min(
+                                                  phase_deadline, projected))
+                        barrier_timeout = None
+                        if preparing:
+                            release_control_request = False
+                            barrier_timeout = msg.get(
+                                "barrier_timeout", _SLEEP_WAKEUP_ACK_TIMEOUT_S)
+                        if (not collective_commit and phase_deadline is not None
+                                and
+                            (precommit
+                             or target_action == _SleepWakeupAction.WAKEUP)):
+                            release_control_request = False
+                            remaining = phase_deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise TimeoutError(
+                                    "Standby wake deadline expired")
+                            barrier_timeout = (remaining if barrier_timeout
+                                               is None else min(
+                                                   remaining, barrier_timeout))
+                        if not collective_commit and not self.control_request_barrier.wait(
+                                timeout=barrier_timeout):
+                            raise TimeoutError(
+                                "Follower scheduler drain timed out")
                         active_control_id = getattr(self, "_active_control_id",
                                                     None)
                         if op_id is not None and active_control_id != op_id:
@@ -6520,12 +6644,31 @@ class PyExecutor:
                             logger.warning(
                                 f"Sleep/wakeup listener: {error_msg}")
                         else:
-                            if action == _SleepWakeupAction.PREPARE:
-                                # Even failed synchronization leaves PREPARE
-                                # parked until rank 0 sends the matching ABORT.
+                            if action == _SleepWakeupAction.MATERIALIZE:
                                 release_control_request = False
-                            torch.cuda.synchronize()
+                            wake_deadline, wake_deadline_op_id = phase_deadline, op_id
+                            if not collective_commit:
+                                if wake_deadline is not None and time.monotonic(
+                                ) >= wake_deadline:
+                                    raise TimeoutError(
+                                        "Standby wake deadline expired")
+                                torch.cuda.synchronize()
                             if action == _SleepWakeupAction.PREPARE:
+                                enrolled, disk = _sleep_wakeup_profile(
+                                    self, tags)
+                                managed = msg.get("managed", False)
+                                if msg.get("standby", False) != enrolled or (
+                                        managed and not enrolled):
+                                    raise RuntimeError(
+                                        "Ranks disagree on standby enrollment")
+                                if managed and op_id is None:
+                                    raise RuntimeError(
+                                        "Managed PREPARE requires an operation ID"
+                                    )
+                                self._managed_sleep_op_id = op_id if managed else None
+                                if msg.get("disk_backed", False) != disk:
+                                    raise RuntimeError(
+                                        "Ranks disagree on disk backing")
                                 if target_action == _SleepWakeupAction.SLEEP:
                                     self.validate_sleep_tags(tags)
                                     self.validate_sleep_config(tags)
@@ -6540,6 +6683,19 @@ class PyExecutor:
                                     and bool(
                                         getattr(self, "_kv_memory_resources",
                                                 lambda: ())()))
+                            elif precommit:
+                                if (op_id is None or
+                                    (target_action == _SleepWakeupAction.WAKEUP
+                                     and op_id != materialized_op_id)):
+                                    raise RuntimeError(
+                                        "MNNVL precommit requires completed local materialization"
+                                    )
+                                if wake_deadline is not None and time.monotonic(
+                                ) >= wake_deadline:
+                                    raise TimeoutError(
+                                        "Standby deadline expired before MNNVL COMMIT approval"
+                                    )
+                                approved_commit = op_id
                             elif target_action == _SleepWakeupAction.SLEEP:
                                 self._run_mnnvl_checkpoint_resources(
                                     target_action, tags)
@@ -6548,23 +6704,45 @@ class PyExecutor:
                                 torch.cuda.synchronize()
                                 gc.collect()
                                 torch.cuda.empty_cache()
+                                if msg.get("collect_backup"):
+                                    from tensorrt_llm._torch.virtual_memory import \
+                                        backup_bytes
+                                    backup = backup_bytes(
+                                        [tag.value for tag in tags])
+                                if collective_commit:
+                                    if wake_deadline is not None and time.monotonic(
+                                    ) >= wake_deadline:
+                                        raise TimeoutError(
+                                            "Standby sleep deadline expired during MNNVL COMMIT"
+                                        )
+                                    release_control_request = True
                             elif target_action == _SleepWakeupAction.WAKEUP:
-                                if action == _SleepWakeupAction.MATERIALIZE:
-                                    release_control_request = False
+                                release_control_request = False
                                 if msg.get("materialized", False):
                                     if op_id is None or op_id != materialized_op_id:
                                         raise RuntimeError(
                                             "MNNVL wake lacks local materialization"
                                         )
                                 else:
-                                    materialize_with_tag(*tags, resource=self)
+                                    materialize_with_tag(*tags,
+                                                         resource=self,
+                                                         deadline=wake_deadline)
                                     torch.cuda.synchronize()
+                                if not collective_commit and wake_deadline is not None and time.monotonic(
+                                ) >= wake_deadline:
+                                    raise TimeoutError(
+                                        "Standby wake deadline expired")
                                 if action == _SleepWakeupAction.MATERIALIZE:
                                     materialized_op_id = op_id
                                 else:
                                     materialized_op_id = None
                                     self._run_mnnvl_checkpoint_resources(
                                         target_action, tags)
+                                    if wake_deadline is not None and time.monotonic(
+                                    ) >= wake_deadline:
+                                        raise TimeoutError(
+                                            "Standby wake deadline expired")
+                                    release_control_request = True
                             else:
                                 error_msg = (
                                     f"unknown target action '{target_action}'")
@@ -6618,6 +6796,8 @@ class PyExecutor:
                     }
                     if abort_acknowledged:
                         ack["reason"] = error_msg
+                    if backup is not None:
+                        ack["backup"] = backup
                     if rebuilding_v2_kv:
                         ack["rebuilding_v2_kv"] = True
                     self._sleep_wakeup_comm.send(
@@ -6634,36 +6814,58 @@ class PyExecutor:
         finally:
             set_thread_local_mpi_comm(None)
 
+    def _registered_memory_region(self) -> MemoryRegionLifecycle | None:
+        manager = getattr(self, "kv_cache_manager", None)
+        return getattr(manager, "memory_lifecycle", None)
+
+    def _memory_participants(
+            self, phase: MemoryPhase,
+            tags: Sequence[str] | None) -> list[MemoryParticipant]:
+        queue = getattr(self, "executor_request_queue", None)
+        control = getattr(queue, "standby", None)
+        # Rank zero owns the command. Peers use its PREPARE only while the
+        # corresponding scheduler request is active.
+        managed = (getattr(getattr(control, "thread", None), "authorized",
+                           False) is True or
+                   (self._managed_sleep_op_id is not None
+                    and self._managed_sleep_op_id == self._active_control_id))
+        if managed and self._standby_lifecycle is not None:
+            return self._standby_lifecycle.select(phase, tags)
+
+        registry = self._registered_memory_region() if managed else None
+        if registry is None:
+            registry = MemoryRegionLifecycle()
+        owner = weakref.proxy(self)
+
+        def auxiliary() -> Iterator[MemoryParticipant]:
+            yield MemoryParticipant(
+                owner, "internal_caches", ExecutorMemoryType.KV_CACHE,
+                owner._release_sleep_internal_caches,
+                lambda _: owner._restore_sleep_internal_caches())
+
+        registry.register_provider("auxiliary", "internal_caches", auxiliary)
+        if managed or phase == "collective":
+            for engine_tag, name in (
+                (ExecutorMemoryType.MODEL_ENGINE_MAIN, "model_engine"),
+                (ExecutorMemoryType.MODEL_ENGINE_DRAFT, "draft_model_engine"),
+            ):
+                if not managed and tags is not None and engine_tag not in tags:
+                    continue
+                model = getattr(getattr(self, name, None), "model", None)
+                if model is not None:
+                    registry.register_model(engine_tag, model, managed=managed)
+        if managed:
+            self._standby_lifecycle = registry
+        return registry.select(phase, tags)
+
     def _mnnvl_checkpoint_resources(
         self,
         tags: list[ExecutorMemoryType],
     ) -> list["CheckpointableCommunication"]:
-        """Return unique native MNNVL MoE resources selected by engine tags."""
-        from tensorrt_llm._torch.moe.fused_moe.communication.base import \
-            CheckpointableCommunication
-
-        selected_engines = []
-        if ExecutorMemoryType.MODEL_ENGINE_MAIN in tags:
-            selected_engines.append(self.model_engine)
-        if ExecutorMemoryType.MODEL_ENGINE_DRAFT in tags and self.draft_model_engine is not None:
-            selected_engines.append(self.draft_model_engine)
-
-        resources: list[CheckpointableCommunication] = []
-        seen = set()
-        for engine in selected_engines:
-            model = getattr(engine, "model", None)
-            if model is None:
-                continue
-            for module in model.modules():
-                resource = getattr(module, "comm", None)
-                if not isinstance(resource, CheckpointableCommunication):
-                    continue
-                key = resource.checkpoint_resource_key()
-                if key in seen:
-                    continue
-                seen.add(key)
-                resources.append(resource)
-        return resources
+        return [
+            entry.owner
+            for entry in self._memory_participants("collective", tags)
+        ]
 
     def _has_mnnvl_checkpoint_resources(
         self,
@@ -6677,14 +6879,14 @@ class PyExecutor:
         tags: list[ExecutorMemoryType],
     ) -> None:
         """Execute process-local native MNNVL hooks while the engine is parked."""
-        resources = self._mnnvl_checkpoint_resources(tags)
+        resources = self._memory_participants("collective", tags)
         if action == _SleepWakeupAction.SLEEP:
             for resource in resources:
-                resource.checkpoint_prepare()
+                resource.release()
             return
         if action == _SleepWakeupAction.WAKEUP:
             for resource in resources:
-                resource.checkpoint_restore()
+                resource.restore(None)
             return
         raise ValueError(f"unknown MNNVL checkpoint action '{action}'")
 
@@ -9407,9 +9609,7 @@ class PyExecutor:
             return 0
         return len(manager.requests_in_transfer())
 
-    def _control_drain_ready(self,
-                             transfers_in_flight: int,
-                             connector_pending: bool = False) -> bool:
+    def _control_drain_ready(self, transfers_in_flight: int) -> bool:
         """Rank-local part of the drain=True gate (see _handle_control_request).
 
         Legacy transceiver transfers use _CONTROL_DRAIN_TRANSFER_TIMEOUT_S once
@@ -9417,14 +9617,14 @@ class PyExecutor:
         retirement policy; this control timeout cannot bypass it. Pending KV
         connector loads and transfers also block the control action.
         """
-        # Protected transfers remain active work after logical completion.
-        queues_busy = (len(self.active_requests) > 0
-                       or len(self.waiting_queue) > 0
-                       or self.disagg.has_retiring_gen_receives
-                       or self._has_pending_context_retirement())
-        if not (queues_busy or connector_pending or transfers_in_flight > 0):
-            return True
-        if transfers_in_flight > 0 and not connector_pending and not queues_busy:
+        if self._pending_drain_work(self.disagg.has_local_retiring_gen_receives,
+                                    self._has_pending_connector_transfers,
+                                    self._has_pending_context_retirement,
+                                    self._has_pending_connector_sends):
+            # Only legacy transfers may outlive the deadline.
+            self._control_drain_transfer_deadline = None
+            return False
+        if transfers_in_flight > 0:
             deadline = getattr(self, "_control_drain_transfer_deadline", None)
             if deadline is None:
                 deadline = time.monotonic() + _CONTROL_DRAIN_TRANSFER_TIMEOUT_S
@@ -9441,11 +9641,7 @@ class PyExecutor:
                     transfers_in_flight,
                     _CONTROL_DRAIN_TRANSFER_TIMEOUT_S,
                 )
-            return True
-        # Queues (or a connector) are still draining; restart the transfer
-        # deadline so it only measures time spent waiting on transfers alone.
-        self._control_drain_transfer_deadline = None
-        return False
+        return True
 
     def _handle_control_request(self):
         """Fire the next pending control action at the next step boundary.
@@ -9484,11 +9680,9 @@ class PyExecutor:
         # and proceed. A KV connector's pending loads and transfers are still
         # waited for without a bound. Protected ownership instead follows its
         # retirement/fail-close policy and cannot be bypassed by this timeout.
-        connector_pending = self._has_pending_connector_transfers()
         transfers_in_flight = self._num_inflight_kv_transfers()
         if pending.control_requires_drain:
-            drained = self._control_drain_ready(transfers_in_flight,
-                                                connector_pending)
+            drained = self._control_drain_ready(transfers_in_flight)
             if (self.enable_attention_dp and self.dist.world_size != 1
                     or self._dist_size(self.dist, "tp_size") > 1):
                 # Attention-DP ranks drain independently (per-rank queues). A
@@ -10102,9 +10296,12 @@ class PyExecutor:
                         control_id,
                         "Scheduler drain timed out.",
                         release_active=True)
+                if (control_id is not None and not owner and self.dist.rank == 0
+                        and self.dist.world_size > 1):
+                    self._abort_scheduler_sleep_wakeup(control_id)
                 if owner:
                     self.executor_request_queue.fail_checkpoint()
-                else:
+                elif control_id is None:
                     self.executor_request_queue.fail_sleep_wakeup_transition()
                 raise TimeoutError(
                     "Timed out draining the scheduler for control.")
@@ -10115,6 +10312,47 @@ class PyExecutor:
                 self.control_action_done.set()
         finally:
             self._control_action_lock.release()
+
+    def _abort_scheduler_sleep_wakeup(self, control_id: str) -> None:
+        """Reconcile the distributed sentinel before releasing control ownership."""
+        comm = self._sleep_wakeup_comm
+        try:
+            if comm is None:
+                raise RuntimeError("Missing sleep/wakeup communicator")
+            deadline = time.monotonic() + _SLEEP_WAKEUP_ACK_TIMEOUT_S
+            sends = {
+                rank:
+                comm.isend(
+                    {
+                        "action": _SleepWakeupAction.ABORT,
+                        "op_id": control_id,
+                        "tags": [],
+                        "reason": "Scheduler drain timed out.",
+                    },
+                    dest=rank,
+                    tag=_SleepWakeupTag.ACTION)
+                for rank in range(1, self.dist.world_size)
+            }
+            for rank, send in sends.items():
+                ack = _recv_sleep_wakeup_ack_until(
+                    comm,
+                    rank,
+                    deadline,
+                    expected_op_id=control_id,
+                    expected_phase=_SleepWakeupAction.ABORT)
+                if (ack.get("status") != "ok" or ack.get("op_id") != control_id
+                        or ack.get("phase") != _SleepWakeupAction.ABORT
+                        or time.monotonic() >= deadline):
+                    raise RuntimeError(
+                        f"Rank {rank} did not acknowledge scheduler abort before the deadline"
+                    )
+                # The matching ACK proves that the follower received the send.
+                send.wait()
+        except Exception as exc:
+            self.fail_sleep_wakeup_transition()
+            propagate_hard_kill(diagnostics=False, communicator=comm)
+            raise RuntimeError(
+                "Could not reconcile the distributed scheduler abort") from exc
 
     def _wait_for_model_engine_input_copy(self):
         self.model_engine.wait_for_input_copy()
@@ -11389,10 +11627,16 @@ class PyExecutor:
             self.canceled_req_ids and self.kv_cache_transceiver is not None
             and self.disagg.requires_gen_cancellation_consensus)
         idle = (not control_pending and total_num_live_requests == 0
-                and len(waiting_queue) == 0 and not pending_cancel_holds_vote
-                and not self.is_shutdown
-                and not self._has_pending_connector_transfers()
-                and not pending_retirement)
+                and len(waiting_queue) == 0 and not self.is_shutdown)
+        if idle:
+            # Enter the vote from replicated queue state, before testing
+            # rank-local work. Busy iterations need no extra collective.
+            busy = bool(pending_cancel_holds_vote or pending_retirement
+                        or self._has_pending_connector_transfers())
+            if connector is not None:
+                busy = self._connector_ranks_busy(
+                    busy or self._has_pending_connector_sends())
+            idle = not busy
         # Only trust the hint on the busy path; `idle`, `control_pending` and
         # the hint are identical on all ranks, so every rank takes the same
         # branch. A connector delivers prefix-load completions through this
@@ -12461,6 +12705,145 @@ class PyExecutor:
             for req_id in handled_ids:
                 self._response_channel.release(req_id)
 
+    def configure_standby(self, role: str) -> None:
+        """Bind the public gate to the final queue after warmup and KV sizing."""
+        from tensorrt_llm.executor.standby import StandbyInstance
+
+        if self.llm_args.sleep_config is None or self.llm_args.orchestrator_type == "ray":
+            raise ValueError(
+                "Standby requires an MPI executor with sleep_config.")
+        self.executor_request_queue.standby = StandbyInstance(
+            self.executor_request_queue, role)
+        self._standby_transport_votes: dict[str, Future[bool]] = {}
+        if self.kv_cache_transceiver is not None:
+            self.executor_request_queue.standby.transport_probe = self._standby_transport_ready
+        self._standby_drain_condition = threading.Condition()
+        self._standby_drain_response: tuple[str | None,
+                                            int | None] = (None, None)
+
+    def _standby_transport_ready(self, deadline: float) -> bool:
+        """Schedule a world vote in the same order as other scheduler collectives."""
+        query_id = uuid.uuid4().hex
+        vote: Future[bool] = Future()
+        queue = self.executor_request_queue
+        with queue.enqueue_lock:
+            if not queue.active or self.execution_error is not None:
+                return False
+            self._standby_transport_votes[query_id] = vote
+            queue.request_queue.put(
+                RequestQueueItem(id=STANDBY_TRANSPORT_REQUEST_ID,
+                                 control_id=query_id))
+        try:
+            return vote.result(timeout=max(0.0, deadline - time.monotonic()))
+        except TimeoutError:
+            return False
+        finally:
+            with queue.enqueue_lock:
+                self._standby_transport_votes.pop(query_id, None)
+
+    def _vote_standby_transport(self, query_id: str) -> None:
+        ready = getattr(self.kv_cache_transceiver, "standby_transport_ready",
+                        True)
+        if self.dist.world_size > 1:
+            ready = all(self.dist.allgather(ready))
+        if self.dist.rank == 0:
+            with self.executor_request_queue.enqueue_lock:
+                vote = self._standby_transport_votes.get(query_id)
+                if vote is not None:
+                    vote.set_result(ready)
+
+    def wait_standby_drain(self, instance: "StandbyInstance",
+                           timeout: float) -> None:
+        """Query work after previously accepted requests have reached each scheduler."""
+        deadline = time.monotonic() + timeout
+        query_id = uuid.uuid4().hex
+        drain = getattr(instance.thread, "drain", None)
+
+        def check_running() -> None:
+            error = self.execution_error
+            if (error is not None or self.shutdown_event.is_set()
+                    or not self.executor_request_queue.active):
+                raise RuntimeError(
+                    "Executor stopped during standby drain.") from error
+
+        with self._standby_drain_condition:
+            while True:
+                with self.executor_request_queue.enqueue_lock:
+                    if drain is not None and drain.done():
+                        return
+                    check_running()
+                    # A continuation may be enqueued behind this vote and finish
+                    # its logical stream before the scheduler returns the count.
+                    streams = len(self.executor_request_queue.standby_streams)
+                    self._standby_drain_response = (None, None)
+                    self.executor_request_queue.request_queue.put(
+                        RequestQueueItem(id=STANDBY_DRAIN_REQUEST_ID,
+                                         control_id=query_id))
+                while self._standby_drain_response[0] != query_id:
+                    if drain is not None and drain.done():
+                        return
+                    check_running()
+                    delay = min(0.1, deadline - time.monotonic())
+                    if delay <= 0:
+                        raise TimeoutError(
+                            "Timed out obtaining the all-rank drain vote.")
+                    self._standby_drain_condition.wait(delay)
+                remaining = max(streams, self._standby_drain_response[1])
+                with self.executor_request_queue.enqueue_lock:
+                    if drain is not None and drain.done():
+                        return
+                    check_running()
+                    instance.remaining = remaining
+                if remaining == 0:
+                    return
+                delay = min(0.1, deadline - time.monotonic())
+                if delay <= 0:
+                    raise TimeoutError(
+                        f"Drain timed out with {remaining} requests or transfers."
+                    )
+                self._standby_drain_condition.wait(delay)
+
+    def _pending_standby_batches(self) -> int:
+        pending_batch = (not self._pp_ring_is_drained() if self.dist.pp_size > 1
+                         else self.previous_batch is not None)
+        handler = getattr(self, "_disagg_pp_termination_handler", None)
+        return int(pending_batch) + (len(handler._pending_termination)
+                                     if handler else 0)
+
+    def _pending_standby_transfers(self) -> int:
+        """Count shared saves once while retaining connector-only and remote work."""
+        connector = self.kv_connector_manager
+        if connector is None:
+            return self._num_inflight_kv_transfers()
+        manager = self.async_transfer_manager
+        transfers = manager.requests_in_transfer(
+        ) if manager is not None else {}
+        pending = connector.get_pending_transfer_requests()
+        count = len(transfers.keys()
+                    | {req.py_request_id
+                       for req in pending.values()})
+        if self.enable_attention_dp:
+            return max(count, int(self._kv_connector_has_pending))
+        return max(count, int(connector.has_pending_loads()))
+
+    def _vote_standby_drain(self, query_id: str, accepted_count: int) -> None:
+        remaining = accepted_count + self._pending_drain_work(
+            self.disagg.has_local_retiring_gen_receives,
+            self._pending_standby_transfers, self._pending_standby_batches)
+        # Context retirement is normally counted by the transfer manager.
+        # Check residual ownership only once the ordinary counts reach zero.
+        if not remaining:
+            region = self._registered_memory_region()
+            remaining = int(
+                self._has_pending_context_retirement()
+                or (region is not None and region.has_pending_sleep_work()))
+        if self.dist.world_size > 1:
+            remaining = max(self.dist.allgather(remaining))
+        if self.dist.rank == 0:
+            with self._standby_drain_condition:
+                self._standby_drain_response = (query_id, remaining)
+                self._standby_drain_condition.notify_all()
+
     def _handle_special_queue_items(
             self,
             new_requests: List[RequestQueueItem]) -> List[RequestQueueItem]:
@@ -12492,6 +12875,11 @@ class PyExecutor:
                                 self.canceled_req_ids.append(
                                     req.parent_request_id if req.
                                     is_child else req.py_request_id)
+            elif req_item.id == STANDBY_TRANSPORT_REQUEST_ID:
+                self._vote_standby_transport(req_item.control_id)
+            elif req_item.id == STANDBY_DRAIN_REQUEST_ID:
+                self._vote_standby_drain(req_item.control_id,
+                                         len(accepted_new_requests))
             elif req_item.is_control_request:
                 self.control_requests.append(req_item)
                 if self.dist.rank == 0:
@@ -15462,12 +15850,11 @@ class PyExecutor:
 
         if self._fatal_error is not None:
             self.executor_request_queue.enqueue_shutdown_request()
-            if multi_rank_adp and not fatal_is_collective_aligned:
-                # Only a novel rank-local fatal raises to force local teardown;
-                # a synchronized fatal has already published in lockstep and
-                # tears down every rank together via is_shutdown.
-                # _event_loop_wrapper arms the crash watchdog and then
-                # reports it if it is an out-of-memory error.
+            # A local shutdown can strand peers in the connector idle or
+            # shutdown vote. Only a synchronized fatal permits a drained exit.
+            tp_connector = connector is not None and self.dist.world_size > 1
+            if (multi_rank_adp
+                    or tp_connector) and not fatal_is_collective_aligned:
                 raise self._fatal_error
 
         # Started only now, after the error responses are out, and built on
@@ -16733,6 +17120,10 @@ class PyExecutor:
             survivors.append(request)
         self.active_requests[:] = remaining
         return survivors
+
+    def notify_submission(self) -> None:
+        """Wake the result publisher to dispatch queued submission acknowledgements."""
+        self._response_channel.notify_any()
 
     def _await_any_response(self,
                             timeout: Optional[float] = None

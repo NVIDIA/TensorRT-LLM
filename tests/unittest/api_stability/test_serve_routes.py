@@ -163,7 +163,11 @@ def test_control_route_groups(live_snapshots):
     assert "/update_weights" not in runtime, (
         "the runtime control group has no /update_weights; the RL control group owns it"
     )
+    standby_paths = {"/standby/status", "/standby/{action}"}
+    assert paths("llm_managed_standby") == runtime | standby_paths
+    assert not standby_paths & runtime
     control_paths = {"/release_memory", "/resume_memory", "/update_weights", "/memory_status"}
+    control_paths.update(standby_paths)
     for name in ("llm", "llm_context", "llm_generation", "mm_encoder", "embedding"):
         assert not control_paths & paths(name), (
             f"configuration '{name}' must register no memory-control route: those routes "
