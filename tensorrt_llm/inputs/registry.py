@@ -211,7 +211,7 @@ def enable_cache_split_encode(input_processor: object) -> bool:
     """Split-encode the texts the input processor's prefix token cache tokenizes.
 
     Returns False, with a warning, when the processor has no prefix token
-    cache or the cache's tokenizer cannot encode in pieces.
+    cache, or the cache's tokenizer cannot encode in pieces or be copied.
     """
     prefix_cache = prefix_token_cache_of(input_processor)
     if prefix_cache is None:

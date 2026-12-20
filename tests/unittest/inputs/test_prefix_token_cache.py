@@ -11,7 +11,7 @@ the seam-straddling case a char-level stub could never expose is exercised.
 from __future__ import annotations
 
 import threading
-from typing import Any
+from typing import Any, Callable
 from unittest.mock import patch
 
 import pytest
@@ -669,23 +669,60 @@ def test_split_encode_refuses_an_added_token_that_spans_a_cut(
 @pytest.mark.parametrize(
     "set_state",
     [
-        lambda backend: backend.enable_truncation(max_length=100000),
+        lambda backend: backend.enable_truncation(max_length=8),
         lambda backend: backend.enable_padding(length=4096),
         lambda backend: setattr(backend, "encode_special_tokens", True),
     ],
     ids=["truncation", "padding", "encode_special_tokens"],
 )
-def test_split_encode_uses_the_tokenizer_while_the_backend_has_state(set_state) -> None:
+def test_split_encode_ignores_state_left_on_the_shared_backend(
+    set_state: Callable[[Any], None],
+) -> None:
     tokenizer, cache = _fast_tokenizer(), _cache(min_chars=64)
+    set_state(tokenizer.backend_tokenizer)
     assert cache.enable_split_encode(tokenizer)
-    turns = _chat_turns(4)
-    cache.encode(tokenizer, turns[0])  # Verifies the split encoder.
-    for prompt in turns[1:]:
+    for prompt in _chat_turns(4):
         # Another caller left the state set; the tokenizer's own call resets it.
         set_state(tokenizer.backend_tokenizer)
         ids = cache.encode(tokenizer, prompt)
         assert ids == tokenizer(prompt, add_special_tokens=False)["input_ids"]
-    assert cache.split_fallbacks == len(turns) - 1 and cache.split_encodes == 0
+    assert cache._split_verified and cache.split_encodes > 0
+
+
+def test_split_encode_probe_leaves_the_shared_tokenizer_unchanged() -> None:
+    tokenizers = pytest.importorskip("tokenizers")
+    from transformers import PreTrainedTokenizerFast
+
+    class _InfillingTokenizer(PreTrainedTokenizerFast):
+        """Replaces its normalizer when a text holds one of its added tokens."""
+
+        def _encode_plus(self, text: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(text, str) and "<FILL_ME>" in text:
+                self._tokenizer.normalizer = tokenizers.normalizers.Prepend("_")
+            return super()._encode_plus(text, *args, **kwargs)
+
+    base = _fast_tokenizer()
+    tokenizer = _InfillingTokenizer(tokenizer_object=base.backend_tokenizer, bos_token="<s>")
+    tokenizer.add_tokens(["<FILL_ME>"])
+    before = tokenizer.backend_tokenizer.to_str()
+    _cache().enable_split_encode(tokenizer)
+    assert tokenizer.backend_tokenizer.to_str() == before
+
+
+def test_split_encode_is_off_for_a_backend_it_cannot_copy() -> None:
+    tokenizers = pytest.importorskip("tokenizers")
+
+    class _Words:
+        def pre_tokenize(self, pretok: Any) -> None:
+            pretok.split(lambda _i, s: s.split(" "))
+
+    tokenizer = _fast_tokenizer()
+    tokenizer.backend_tokenizer.pre_tokenizer = tokenizers.pre_tokenizers.PreTokenizer.custom(
+        _Words()
+    )
+    with patch.object(prefix_token_cache.logger, "warning") as warning:
+        assert not _cache().enable_split_encode(tokenizer)
+    assert "could not copy or probe" in warning.call_args.args[0]
 
 
 def test_split_encode_is_off_when_the_startup_probe_mismatches() -> None:

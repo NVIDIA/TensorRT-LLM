@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import bisect
 import contextlib
+import copy
 import os
 import threading
 from array import array
@@ -225,14 +226,31 @@ class _SplitEncoder:
         if reason is not None:
             logger.warning(f"Prefix token cache: split encode disabled: {reason}")
             return None
-        backend = tokenizer.backend_tokenizer
-        encoder = cls(backend, token, max_pieces)
-        added = "".join(t.content for t in backend.get_added_tokens_decoder().values())
+        added = "".join(
+            t.content for t in tokenizer.backend_tokenizer.get_added_tokens_decoder().values()
+        )
         probe = (
             f"{token}sys\n  a\tb  {token}{token}x{token[:-1]}y\r\n thé café 東京 😀 12345 "
             f"{added} {token}{token[1:]}  end {token}"
         )
-        if not encoder.matches_full_encode(tokenizer, probe):
+        try:
+            # The encoder's own backend: truncation, padding and special-token state
+            # that other callers leave on the shared tokenizer never reach its pieces.
+            backend = copy.deepcopy(tokenizer.backend_tokenizer)
+            backend.no_truncation()
+            backend.no_padding()
+            backend.encode_special_tokens = False
+            encoder = cls(backend, token, max_pieces)
+            # The reference call runs on a copy: a tokenizer's own call can change
+            # its state, for example when the probe holds one of its added tokens.
+            matched = encoder.matches_full_encode(copy.deepcopy(tokenizer), probe)
+        except Exception as e:  # tokenizers raises a bare Exception for a backend it cannot copy
+            logger.warning(
+                "Prefix token cache: split encode disabled: could not copy or probe the "
+                f"tokenizer ({e!r})"
+            )
+            return None
+        if not matched:
             logger.warning(
                 "Prefix token cache: split encode disabled: a probe string encodes "
                 "differently in pieces than whole"
@@ -249,10 +267,6 @@ class _SplitEncoder:
             return "the tokenizer has no BOS token"
         if getattr(tokenizer, "split_special_tokens", False):
             return "split_special_tokens is on"
-        if getattr(backend, "encode_special_tokens", False):
-            return "the backend encodes special tokens as text"
-        if backend.truncation is not None or backend.padding is not None:
-            return "the backend truncates or pads"
         added = list(backend.get_added_tokens_decoder().values())
         match = [t for t in added if t.content == token]
         if not match:
@@ -271,21 +285,6 @@ class _SplitEncoder:
             ):
                 return f"added token {content!r} can match across a cut"
         return None
-
-    def backend_state_is_set(self) -> bool:
-        """Whether the shared backend truncates, pads or encodes special tokens as text.
-
-        Another caller of the tokenizer can leave this state set, for example a
-        request with truncate_prompt_tokens. The tokenizer's own call resets it
-        before it encodes, but __call__ encodes on the backend directly, so
-        callers use the tokenizer's call while it is set.
-        """
-        backend = self._backend
-        return (
-            backend.truncation is not None
-            or backend.padding is not None
-            or bool(getattr(backend, "encode_special_tokens", False))
-        )
 
     def cuts(self, text: str) -> list[int]:
         """Character positions the text is cut at, starting with 0.
@@ -399,15 +398,13 @@ class PrefixTokenCache:
         self._split_claimed = False
         self._split_verified = False
         self.split_encodes = 0
-        # Texts the tokenizer's own call encoded because the backend had state set
-        # (see _SplitEncoder.backend_state_is_set).
-        self.split_fallbacks = 0
 
     def enable_split_encode(self, tokenizer: object) -> bool:
         """Tokenize the texts the cache tokenizes in pieces cut before the tokenizer's BOS token.
 
+        The cache encodes the pieces on its own copy of the tokenizer's backend.
         Returns False, with a warning, when the pieces would not encode to the
-        same ids as the whole text.
+        same ids as the whole text or the tokenizer cannot be copied.
         """
         self._split = _SplitEncoder.create(tokenizer)
         return self._split is not None
@@ -485,8 +482,7 @@ class PrefixTokenCache:
             f"{self.route_failures} route failures, "
             f"{len(self._entries)} entries, {self._total_chars} cached chars"
             + (
-                f", {self.split_encodes} split encodes ({self.split_fallbacks} on the "
-                f"tokenizer's call)"
+                f", {self.split_encodes} split encodes"
                 if self._split is not None
                 else ""
             )
@@ -572,10 +568,6 @@ class PrefixTokenCache:
                     "differently in pieces than whole"
                 )
             return ids, offsets
-        if split.backend_state_is_set():
-            with self._lock:
-                self.split_fallbacks += 1
-            return self._tokenize(tokenizer, text)
         with self._lock:
             self.split_encodes += 1
         return split(text)
