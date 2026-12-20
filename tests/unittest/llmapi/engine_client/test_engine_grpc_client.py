@@ -1966,16 +1966,25 @@ def test_grpc_proxy_edge_cases_and_contracts(
     assert captured_proxy_kwargs["verify_tokenizer_files"] is False
     assert captured_proxy_kwargs["want_iteration_stats"] is False
 
-    # enable_iter_perf_stats on the LLM args opens the session with iteration stats.
-    captured_proxy_kwargs.clear()
-    GenerationExecutor.create(
-        hf_model_dir=tmp_path,
-        model_world_size=8,
-        tokenizer=None,
-        llm_args=SimpleNamespace(tokenizer=None, enable_iter_perf_stats=True),
-        tokenizer_dir=tok_dir,
-    )
-    assert captured_proxy_kwargs["want_iteration_stats"] is True
+    # enable_iter_perf_stats on the LLM args opens the session with iteration stats,
+    # and TRTLLM_DISAGG_ROLE uses normalize_disagg_role (ctx0/gen0/coordinator).
+    for raw_env_role, expected_role in (
+        ("ctx0", "context"),
+        ("gen0", "generation"),
+        ("coordinator", None),
+    ):
+        captured_proxy_kwargs.clear()
+        monkeypatch.setenv("TRTLLM_DISAGG_ROLE", raw_env_role)
+        GenerationExecutor.create(
+            hf_model_dir=tmp_path,
+            model_world_size=8,
+            tokenizer=None,
+            llm_args=SimpleNamespace(tokenizer=None, enable_iter_perf_stats=True),
+            tokenizer_dir=tok_dir,
+        )
+        assert captured_proxy_kwargs["want_iteration_stats"] is True
+        assert captured_proxy_kwargs["server_role"] == expected_role
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
 
     # A malformed endpoint fails before any tokenizer download is attempted.
     download.assert_called_once()
@@ -2969,6 +2978,49 @@ def test_grpc_proxy_regressions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     with pytest.raises(RequestError, match="Failed to decode engine response"):
         res_sink.result(timeout=5.0)
 
+    # Phased sink error releases accepted context handoff and preserves phase-aware RetryScope.
+    sink_released: list[tuple[str, int]] = []
+    proxy_sink_ctx = _make_stub_proxy(endpoint="127.0.0.1:50051")
+    proxy_sink_ctx._on_release_handoff = lambda inst, rid: sink_released.append((inst, rid))
+    res_sink_ctx = _register(proxy_sink_ctx, 2, 22)
+
+    async def _run_phased_sink_error() -> None:
+        ch = grpc.aio.insecure_channel("127.0.0.1:50051")
+        try:
+            sc = SessionClient(
+                ch,
+                frame_sink=lambda _f, _r: (_ for _ in ()).throw(RuntimeError("ctx sink boom")),
+                on_sink_error=proxy_sink_ctx._on_session_sink_error,
+            )
+            stream = RequestStream(sc, 22, pb.common_pb2.PHASE_CONTEXT_ONLY)
+            stream.sent = True
+            stream.accepted = True
+            proxy_sink_ctx._handoff_tracker().register(
+                2, pb.common_pb2.PHASE_CONTEXT_ONLY, ("ctx-sink", 9902), can_release_gen_key=False
+            )
+            proxy_sink_ctx._handoff_tracker().attach_stream(2, stream)
+            sc._inflight[22] = stream
+            sc._invoke_frame_sink(
+                1,
+                [
+                    wire_codec.FrameRow(
+                        handle=22,
+                        seq=0,
+                        tokens=[],
+                        finish=pb.common_pb2.FINISH_REASON_CONTEXT_DONE,
+                        row_flags=wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_REQUEST_DONE,
+                    )
+                ],
+            )
+        finally:
+            await ch.close()
+
+    asyncio.run(_run_phased_sink_error())
+    assert sink_released == [("ctx-sink", 9902)]
+    with pytest.raises(EngineRequestError) as exc_sink_ctx:
+        res_sink_ctx.result(timeout=5.0)
+    assert exc_sink_ctx.value.retry_scope == pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
+
     # Generation guard blocks stale cancel / abort from pre-reconnect session handle.
     reconnected = _make_stub_proxy(endpoint="127.0.0.1:50051")
     cancelled: list[tuple[int, int]] = []
@@ -3262,6 +3314,7 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     assert "10.23.45.67" not in str(str_exc.value)
 
     from tensorrt_llm.executor.utils import ErrorResponse as _ErrorResponse
+    from tensorrt_llm.executor.zmq_wire.codec import ZmqStepResponse
     from tensorrt_llm.llmapi.engine_client._error_policy import (
         PUBLIC_DECODE_ERROR_MESSAGE as _PUB_DECODE,
     )
@@ -3277,6 +3330,39 @@ def test_grpc_proxy_structured_errors_engine_fatal_and_prompt_truncation(
     assert isinstance(typed_dec[0], _ErrorResponse)
     assert isinstance(typed_dec[0].error_msg, EngineRequestError)
     assert typed_dec[0].error_msg.engine_message == _PUB_DECODE
+    assert typed_dec[0].error_msg.retry_scope == pb.common_pb2.RETRY_SCOPE_NONE
+
+    typed_dec_ctx = proxy_str._typed_row_errors(
+        [_ErrorResponse(13, "Failed to decode response payload", 13)],
+        [],
+        decode_error_client_ids={13},
+        client_phases={13: int(pb.common_pb2.PHASE_CONTEXT_ONLY)},
+    )
+    assert isinstance(typed_dec_ctx[0], _ErrorResponse)
+    assert isinstance(typed_dec_ctx[0].error_msg, EngineRequestError)
+    assert typed_dec_ctx[0].error_msg.retry_scope == pb.common_pb2.RETRY_SCOPE_NEW_DISAGG_ID
+
+    typed_gen_row = proxy_str._typed_row_errors(
+        [_ErrorResponse(14, "kv transfer failed", 14)],
+        [
+            ZmqStepResponse(
+                client_id=14,
+                request_id=14,
+                result=None,
+                error_msg="kv transfer failed",
+                error_info={
+                    "code": int(pb.common_pb2.ERROR_CODE_KV_TRANSFER_FAILED),
+                    "retry_scope": int(pb.common_pb2.RETRY_SCOPE_NONE),
+                    "message": "kv transfer failed",
+                },
+                frame_seq=1,
+            )
+        ],
+        client_phases={14: int(pb.common_pb2.PHASE_GENERATION_ONLY)},
+    )
+    assert isinstance(typed_gen_row[0], _ErrorResponse)
+    assert isinstance(typed_gen_row[0].error_msg, EngineRequestError)
+    assert typed_gen_row[0].error_msg.retry_scope == pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
 
     typed_untyped = proxy_str._typed_row_errors(
         [_ErrorResponse(12, "leak 10.23.45.67:50051", 12)],
