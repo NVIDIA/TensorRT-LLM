@@ -397,6 +397,7 @@ def _collect_process_backend_workspaces(
     if isinstance(mp_claims, dict):
         _collect_nested_tensors(mp_claims, found, ATTENTION_WORKSPACE, device_index)
 
+
 def _prune_dead_owners_locked() -> None:
     """Drop dead weak references from ``_claimed_owners`` and reset the prune watermark."""
     global _claimed_owners_prune_at
