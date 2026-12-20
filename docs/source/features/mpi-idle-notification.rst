@@ -148,7 +148,11 @@ participating MPI rank through the launcher's normal environment mechanism:
     that fails costs the setup about its own time (a refusal at once, an
     unreachable follower its 2 s), not the 10 s bound. A follower they do not
     reach puts the group on ``ZeroMqQueue``, whose own hello must reach every
-    follower within 2 s, else every rank keeps the original wait. A follower
+    follower within 2 s, else every rank keeps the original wait. When the
+    hello arrives, the leader's connection must also be the only one open to
+    the follower's queue, so that the follower can tell its end apart (see
+    Lifecycle and limits); with another connection open, every rank keeps the
+    original wait too, and the log names that reason. A follower
     for which the rule chooses no card has no socket address, and so cannot
     fall back to TCP, unless
     ``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1`` allows the front end. The
@@ -322,7 +326,10 @@ a hello the leader puts on each remote follower's queue at setup; a follower
 that does not get it within the bound keeps every rank on the original wait.
 
 A ``ZeroMqQueue`` follower's socket stays bound while its queue is open, and
-ZeroMQ admits a new peer whenever the leader's connection is down. Each
+ZeroMQ admits a new peer whenever the leader's connection is down. Once the
+leader's connection has ended after setup, though, the follower ends its loop
+with an error (see Lifecycle and limits), so a peer admitted then cannot keep
+it waiting. Each
 notification queue therefore sets two limits before it binds or connects: a
 receive queue of one message, which holds the protocol's one outstanding
 notice, and a frame size of the largest hello or notice. ZeroMQ disconnects a
@@ -557,7 +564,8 @@ containment.
 
 A follower parked on an RDMA queue pair is not told when its leader fails: the
 queue pair reports nothing to a receiver whose peer has gone. A follower on
-TCP sees the leader's connection close and ends its loop with an error. Ending
+TCP or ``ZeroMqQueue`` sees the leader's connection close (for ``ZeroMqQueue``,
+see below) and ends its loop with an error. Ending
 the rest of the world is left, as for the original wait, to the executor's
 rank-crash kill (``TLLM_RANK_CRASH_HARD_KILL_GRACE``), which aborts the MPI
 world after an executor loop crashes, and otherwise to the launcher (for example
@@ -570,6 +578,25 @@ received the error. A same-node wake that fails after that notice went out
 does the same: a failed loop closes the remote channels without confirming it.
 Such a loop's teardown logs a close that fails, rather than raise it in place
 of the loop's error.
+
+ZeroMQ itself reconnects a lost connection in place of reporting it, so a
+notice written to a ``ZeroMqQueue`` connection that then breaks would be lost,
+with no error on either side, and the follower would wait for it forever. So a
+``ZeroMqQueue`` follower watches its queue's socket with pyzmq's monitor
+(``get_monitor_socket`` on the queue's ``socket``), which reports each
+connection the socket accepts and each one that ends, by its file descriptor.
+At the hello it records the leader's connection, the only one open then. Only
+that connection's end ends the follower's loop: at once if it is parked, else
+at its next wait, after any notice that came before that end. Another peer that
+connects and leaves does not end it. A parked follower waits in one poll on its
+queue and the monitor, without a timer, so nothing wakes while the group is
+idle; frames still pass only through the queue's own ``poll`` and ``get``, and
+their HMAC check. Both ends of each ``ZeroMqQueue`` connection keep TCP
+keepalive on, with the TCP channel's timing: a probe after 60 s of silence,
+then six 10 s apart. So a connection whose peer or path is gone ends within
+about two minutes. The cost is the TCP channel's: a drop of the leader's
+connection after setup ends the follower's loop, and so the world, even when no
+notice was in flight.
 
 A parked follower does not delay that containment: the launcher's kill ends it
 as it ends a follower in the original wait. In a two-node test under Slurm

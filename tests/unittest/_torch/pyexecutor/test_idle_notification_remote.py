@@ -21,7 +21,7 @@ from _torch.pyexecutor.idle_notification_test_utils import (  # noqa: F401
     _RANK,
     _attached_group,
     _card,
-    _check_queue_limits,
+    _check_queue_options,
     _described,
     _fake_mpi_world,
     _fake_zmq_queue,
@@ -423,7 +423,7 @@ class _ThreadQueue:
     ):
         import zmq
 
-        _check_queue_limits(socket_options)
+        _check_queue_options(socket_options)
         if is_server and _RANK.value in refuse_bind:
             raise zmq.ZMQError(errno.EADDRNOTAVAIL)
         if not is_server and address[0] in refuse_dial:
@@ -597,7 +597,7 @@ def test_one_remote_setup_failure_keeps_zeromq_queue_on_every_rank(monkeypatch, 
         """ZeroMqQueue between threads: a server's address names its box, by its rank."""
 
         def __init__(self, address, is_server, name, socket_options):
-            _check_queue_limits(socket_options)
+            _check_queue_options(socket_options)
             if is_server:
                 self.address = (f"tcp://fake:{_RANK.value}", b"key")
                 boxes[self.address[0]] = queue.Queue()
@@ -680,7 +680,7 @@ def test_a_failed_close_of_a_discarded_link_still_reaches_the_zeromq_fallback(mo
         """ZeroMqQueue between threads: a server's address names its box, by its rank."""
 
         def __init__(self, address, is_server, name, socket_options):
-            _check_queue_limits(socket_options)
+            _check_queue_options(socket_options)
             if is_server:
                 self.address = (f"tcp://fake:{_RANK.value}", b"key")
                 boxes[self.address[0]] = queue.Queue()
@@ -774,7 +774,7 @@ def test_remote_zmq_selection_keeps_zeromq_queue(monkeypatch) -> None:
     class Queue:
         def __init__(self, address, is_server, name, socket_options):
             assert not is_server and address == endpoint
-            _check_queue_limits(socket_options)
+            _check_queue_options(socket_options)
             self.socket = Mock()
 
         def put(self, notice) -> None:

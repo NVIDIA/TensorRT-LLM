@@ -22,7 +22,7 @@ import pytest
 from _torch.pyexecutor.idle_notification_test_utils import (  # noqa: F401
     _attached_group,
     _card,
-    _check_queue_limits,
+    _check_queue_options,
     _described,
     _fake_mpi_world,
     _fake_zmq_queue,
@@ -2016,7 +2016,7 @@ def test_worker_owns_transport_and_never_frees_communicator_on_failure(monkeypat
 
     class Queue:
         def __init__(self, **kwargs):
-            _check_queue_limits(kwargs["socket_options"])
+            _check_queue_options(kwargs["socket_options"])
             self.address = ("tcp://192.0.2.1:1234", b"test-only-authentication")
             self.socket = Mock()
             self.closed = False
@@ -2225,6 +2225,313 @@ def test_queue_limits_pass_the_largest_frames_and_refuse_one_byte_more(monkeypat
         wait_for(zmq.EVENT_DISCONNECTED)
         with pytest.raises(Empty):
             follower.get(timeout=0)
+
+
+def _close_zmq_at_once(end) -> None:
+    """Close a real ZeroMqQueue without its linger, as a failed loop closes its queues."""
+    import zmq
+
+    if end.socket is not None:
+        end.socket.setsockopt(zmq.LINGER, 0)
+    end.close()
+
+
+class _ZmqLeaderEnd:
+    """The leader's end of one real ZeroMqQueue follower, on a thread of its own, since a ZeroMQ
+    socket belongs to one thread. The follower's setup gather hands it the follower's address: the
+    thread opens a queue to it, as the runtime's leader does, runs ``before_hello`` with that
+    address, puts the hello, then runs each step the test queues with the queue, in order, until
+    None. A step that does not come within 30 s ends the thread. Each send is bounded too."""
+
+    def __init__(self, before_hello=None) -> None:
+        self.steps: queue.Queue = queue.Queue()
+        self.address = None
+        self.error: BaseException | None = None
+        self._before_hello = before_hello
+        self._thread: threading.Thread | None = None
+
+    def gather(self, value, root=0):
+        if isinstance(value, tuple):
+            self.address = value
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        return None
+
+    def _run(self) -> None:
+        import zmq
+
+        from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+        from tensorrt_llm.executor import ipc
+
+        leader = ipc.ZeroMqQueue(
+            address=self.address,
+            is_server=False,
+            name="idle-request-notification",
+            socket_options={**runtime._zmq_queue_limits(), zmq.SNDTIMEO: 5000},
+        )
+        try:
+            if self._before_hello is not None:
+                self._before_hello(self.address)
+            leader.put(runtime._ZMQ_HELLO)
+            while (step := self.steps.get(timeout=30)) is not None:
+                step(leader)
+        except BaseException as error:  # raised again by join()
+            self.error = error
+        finally:
+            _close_zmq_at_once(leader)
+
+    def join(self) -> None:
+        self.steps.put(None)
+        if self._thread is not None:
+            self._thread.join(timeout=30)
+            assert not self._thread.is_alive()
+        if self.error is not None:
+            raise self.error
+
+
+def _zmq_follower(leader: _ZmqLeaderEnd):
+    """The comm and executor of a real ZeroMqQueue follower, rank 1, of ``leader``'s end: the setup
+    gather hands the follower's address to it, and the vote agrees with the follower's outcome."""
+    comm = SimpleNamespace(
+        allgather=Mock(side_effect=lambda failure: [None, failure]),
+        gather=Mock(side_effect=leader.gather),
+        Free=Mock(),
+        Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=True))),
+    )
+    executor = SimpleNamespace(
+        dist=SimpleNamespace(rank=1),
+        request_broadcaster=SimpleNamespace(idle_notification=None),
+        _event_loop_completed=False,
+    )
+    return comm, executor
+
+
+def _zmq_port(address) -> tuple[str, int]:
+    """The host and port of a ZeroMqQueue's ``tcp://host:port`` address."""
+    host, port = address[0].removeprefix("tcp://").rsplit(":", 1)
+    return host, int(port)
+
+
+def _in_a_while(step, seconds=0.3):
+    """A leader step that runs ``step`` after a pause, so that the follower is parked by then."""
+
+    def run(leader) -> None:
+        time.sleep(seconds)
+        step(leader)
+
+    return run
+
+
+def test_a_parked_zeromq_follower_ends_its_loop_once_the_leaders_connection_ends(
+    monkeypatch,
+) -> None:
+    """ZeroMQ reconnects a lost connection without reporting it, so a notice written to a connection
+    that then breaks is lost, and nothing would end the wait of the follower parked for it. The
+    follower watches its leader's connection instead, as a TCP channel's follower sees its
+    connection close: here the leader's end closes while the follower waits for a notice, and the
+    wait ends with ConnectionError, so the rank-crash kill can end the world. If the follower still
+    waits after 10 s, a second connection brings it a notice, so the test fails instead of
+    hanging. Fail-before: the follower's wait was the queue's unbounded get, which no end of the
+    connection ended (bounded here at 10 s: queue.Empty)."""
+    import zmq
+
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.executor import ipc
+
+    get = ipc.ZeroMqQueue.get
+    monkeypatch.setattr(
+        ipc.ZeroMqQueue, "get", lambda q, timeout=None: get(q, 10.0 if timeout is None else timeout)
+    )
+    ended = threading.Event()
+    leader = _ZmqLeaderEnd()
+
+    def rescue(_closed) -> None:
+        if ended.wait(10):
+            return
+        late = ipc.ZeroMqQueue(
+            address=leader.address,
+            is_server=False,
+            name="idle-request-notification",
+            socket_options={**runtime._zmq_queue_limits(), zmq.SNDTIMEO: 5000},
+        )
+        try:
+            late.put((0, True, 1))
+            ended.wait(10)
+        finally:
+            _close_zmq_at_once(late)
+
+    comm, executor = _zmq_follower(leader)
+    with IdleNotificationRuntime(comm, "127.0.0.1").worker(executor):
+        notification = executor.request_broadcaster.idle_notification
+        assert notification is not None
+        leader.steps.put(_in_a_while(_close_zmq_at_once))
+        leader.steps.put(rescue)
+        try:
+            with pytest.raises(ConnectionError, match="leader's ZeroMqQueue connection ended"):
+                notification.count(1, [], Mock(return_value=-1), None)
+        finally:
+            ended.set()
+    leader.join()
+    assert comm.allgather.call_args.args[0] is None  # the follower took the hello
+
+
+def test_a_notice_wakes_a_parked_zeromq_follower() -> None:
+    """A parked follower waits in one poll on its queue and the queue's monitor, without a timer:
+    the leader's notice wakes it, and the queue's own get returns the notice. Fail-before: none;
+    the follower waited in the queue's get."""
+    leader = _ZmqLeaderEnd()
+    comm, executor = _zmq_follower(leader)
+    with IdleNotificationRuntime(comm, "127.0.0.1").worker(executor):
+        notification = executor.request_broadcaster.idle_notification
+        leader.steps.put(_in_a_while(lambda end: end.put((0, True, 2))))
+        assert notification.count(1, [], Mock(return_value=-1), None) == ([], 2)
+    leader.join()
+
+
+def test_a_frame_without_the_key_does_not_end_a_parked_zeromq_followers_wait(monkeypatch) -> None:
+    """A frame whose HMAC does not match wakes the parked follower's poll, and the queue's own poll
+    drops it, logs it and keeps the follower waiting; the leader's notice then wakes it. Fail-before:
+    none; the follower waited in the queue's get, which drops such a frame too."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.executor import ipc
+
+    warning = Mock()
+    monkeypatch.setattr(ipc.logger, "warning", warning)
+
+    def forge(end) -> None:
+        forged = bytearray(end._prepare_data(runtime._ZMQ_HELLO))
+        forged[-1] ^= 1
+        end.send_raw(bytes(forged))
+
+    leader = _ZmqLeaderEnd()
+    comm, executor = _zmq_follower(leader)
+    with IdleNotificationRuntime(comm, "127.0.0.1").worker(executor):
+        notification = executor.request_broadcaster.idle_notification
+        leader.steps.put(_in_a_while(forge))
+        leader.steps.put(_in_a_while(lambda end: end.put((0, True, 2))))
+        assert notification.count(1, [], Mock(return_value=-1), None) == ([], 2)
+    leader.join()
+    dropped = [c for c in warning.call_args_list if "Dropping unauthenticated" in c.args[0]]
+    assert len(dropped) == 1
+
+
+def test_another_peers_connection_does_not_end_a_parked_zeromq_followers_wait() -> None:
+    """A peer other than the leader may reach a follower's port while the leader holds the queue.
+    The bound PAIR refuses a ZeroMQ peer, whose connection may never report its end, and a raw TCP
+    connection reports its end under its own descriptor: neither is the leader's, so neither ends
+    the follower's wait, and the leader's notice then wakes it. Fail-before: none (the follower had
+    no watch); a watch that ended the loop at any connection's end fails here."""
+    import socket
+
+    import zmq
+
+    def strangers(_end) -> None:
+        with zmq.Context() as context:
+            stranger = context.socket(zmq.PAIR)
+            stranger.setsockopt(zmq.SNDTIMEO, 5000)
+            stranger.connect(leader.address[0])
+            stranger.send(b"not a frame of the queue's")
+            time.sleep(0.2)
+            stranger.close(linger=0)
+        socket.create_connection(_zmq_port(leader.address), timeout=5).close()
+
+    leader = _ZmqLeaderEnd()
+    comm, executor = _zmq_follower(leader)
+    with IdleNotificationRuntime(comm, "127.0.0.1").worker(executor):
+        notification = executor.request_broadcaster.idle_notification
+        leader.steps.put(_in_a_while(strangers))
+        leader.steps.put(_in_a_while(lambda end: end.put((0, True, 2))))
+        assert notification.count(1, [], Mock(return_value=-1), None) == ([], 2)
+    leader.join()
+
+
+def test_a_second_connection_at_the_hello_keeps_every_rank_on_the_existing_wait(
+    monkeypatch,
+) -> None:
+    """At the hello the leader's connection must be the only one open to the follower's queue: a
+    raw TCP connection from another peer reports its end too, so with a second one open the
+    follower could not tell the leader's end apart. Its setup then fails into the group's vote, and
+    every rank keeps the existing wait, with the reason in the log. Fail-before: the group took the
+    hello and went on to ZeroMqQueue."""
+    import socket
+
+    from tensorrt_llm.logger import logger
+
+    info = Mock()
+    monkeypatch.setattr(logger, "info", info)
+    held = []
+
+    def connect_first(address) -> None:
+        held.append(socket.create_connection(_zmq_port(address), timeout=5))
+        time.sleep(0.5)  # the queue accepts it before the leader's own connection
+
+    why = (
+        "remote follower 1 cannot tell its leader's ZeroMqQueue connection apart "
+        "(2 connections were open at its hello, not one)"
+    )
+    leader = _ZmqLeaderEnd(before_hello=connect_first)
+    comm, executor = _zmq_follower(leader)
+    try:
+        with IdleNotificationRuntime(comm, "127.0.0.1").worker(executor):
+            assert executor.request_broadcaster.idle_notification is None
+    finally:
+        for end in held:
+            end.close()
+    leader.join()
+    assert comm.allgather.call_args.args[0] == why
+    info.assert_any_call(f"MPI idle notification inactive (auto): {why}; keeping existing wait")
+
+
+def test_zeromq_notification_connections_keep_tcp_keepalive_on_both_ends() -> None:
+    """Both ends of a notification queue's connection keep TCP keepalive on with the timing of
+    NIQL's TCP endpoints (60 s of silence, then six probes 10 s apart), as the runtime's options
+    set it before each queue binds or connects, so a connection whose peer or path is gone ends
+    within about two minutes. Read from each end's TCP socket, by the descriptor its queue's monitor
+    reports. Fail-before: the options held only the limits."""
+    import os
+    import socket
+
+    import zmq
+    from zmq.utils.monitor import recv_monitor_message
+
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm.executor import ipc
+
+    if not hasattr(socket, "TCP_KEEPIDLE"):
+        pytest.skip("TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT are Linux's")
+    options = runtime._zmq_queue_options()
+    with ExitStack() as opened:
+
+        def queue_with_monitor(event, **kwargs):
+            end = ipc.ZeroMqQueue(
+                name="idle-request-notification", socket_options=options, **kwargs
+            )
+            opened.callback(_close_zmq_at_once, end)
+            monitor = end.socket.get_monitor_socket(event)
+
+            def stop() -> None:
+                end.socket.disable_monitor()
+                monitor.close(linger=0)
+
+            opened.callback(stop)
+            return end, monitor
+
+        follower, accepted = queue_with_monitor(
+            zmq.EVENT_ACCEPTED, address=("tcp://127.0.0.1:*", None), is_server=True
+        )
+        leader, connected = queue_with_monitor(
+            zmq.EVENT_CONNECTED, address=follower.address, is_server=False
+        )
+        leader.put(runtime._ZMQ_HELLO)
+        assert follower.get(timeout=5) == runtime._ZMQ_HELLO
+        for monitor in (accepted, connected):
+            assert monitor.poll(timeout=5000)
+            descriptor = recv_monitor_message(monitor)["value"]
+            with socket.socket(fileno=os.dup(descriptor)) as end:
+                assert end.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) == 1
+                assert end.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == 60
+                assert end.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL) == 10
+                assert end.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT) == 6
 
 
 @pytest.mark.parametrize("completed", [True, False])
@@ -3186,7 +3493,7 @@ def test_leader_sends_socket_notices_then_one_node_wake(monkeypatch) -> None:
     class Queue:
         def __init__(self, address, is_server, name, socket_options):
             assert not is_server and address == ("tcp://192.0.2.2:1234", b"key")
-            _check_queue_limits(socket_options)
+            _check_queue_options(socket_options)
             self.socket = Mock()
             operations.append("connect")
 

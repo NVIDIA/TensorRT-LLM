@@ -86,15 +86,35 @@ def _ordinary_executor() -> SimpleNamespace:
     )
 
 
-def _check_queue_limits(socket_options) -> None:
-    """A notification queue sets the runtime's ZeroMQ limits before it binds or connects."""
-    from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _zmq_queue_limits
+def _check_queue_options(socket_options) -> None:
+    """A notification queue sets the runtime's ZeroMQ options (its limits and TCP keepalive) before
+    it binds or connects."""
+    from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _zmq_queue_options
 
-    assert socket_options == _zmq_queue_limits()
+    assert socket_options == _zmq_queue_options()
+
+
+class _FakeQueueWatch:
+    """The runtime's leader watch (_LeaderWatch) for a fake ZeroMqQueue, which has no socket to
+    monitor: the leader's connection is the only one at the hello, and a receive is the queue's own
+    get. The real watch runs over real sockets (test_idle_notification.py's real-ZeroMQ tests)."""
+
+    def __init__(self, queue) -> None:
+        self._queue = queue
+
+    def pin(self) -> None:
+        return None
+
+    def receive(self):
+        return self._queue.get()
+
+    def close(self) -> None:
+        pass
 
 
 def _fake_zmq_queue(monkeypatch, fake) -> None:
-    """Put ``fake`` in ZeroMqQueue's place for this test's transport.
+    """Put ``fake`` in ZeroMqQueue's place for this test's transport, with _FakeQueueWatch in the
+    leader watch's.
 
     The queues' limits (_zmq_queue_limits) come from ZeroMqQueue's own encoding, which a fake does
     not have, so they are taken from the real class first and kept.
@@ -104,6 +124,7 @@ def _fake_zmq_queue(monkeypatch, fake) -> None:
 
     limits = runtime._zmq_queue_limits()
     monkeypatch.setattr(runtime, "_zmq_queue_limits", lambda: dict(limits))
+    monkeypatch.setattr(runtime, "_LeaderWatch", _FakeQueueWatch)
     monkeypatch.setattr(ipc, "ZeroMqQueue", fake)
 
 
@@ -118,7 +139,7 @@ class _HeldNoticeQueue:
         from tensorrt_llm._torch.pyexecutor.idle_notification_runtime import _ZMQ_HELLO
 
         assert not is_server
-        _check_queue_limits(socket_options)
+        _check_queue_options(socket_options)
 
         class Socket:
             def __init__(self) -> None:

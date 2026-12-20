@@ -23,8 +23,10 @@ from .cpu_wake import NodeWakeGroup, WakeTier, node_wake_supported
 from .idle_notification import IdleRequestNotification, Notice
 
 if TYPE_CHECKING:
+    import zmq
     from mpi4py import MPI
 
+    from tensorrt_llm.executor.ipc import ZeroMqQueue
     from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, MTPDecodingConfig
 
     from .py_executor import PyExecutor
@@ -441,6 +443,132 @@ def _zmq_queue_limits() -> dict[int, int]:
         for frame in (_ZMQ_HELLO, (2**64 - 1, True, NODE_NOTICE_MAX_COUNT))
     )
     return {zmq.RCVHWM: 1, zmq.MAXMSGSIZE: largest}
+
+
+# The notification queues' TCP keepalive: the timing of NIQL's own TCP endpoints (tcp_tune in
+# niql_remote.c). A connection whose peer or path is gone then fails within about two minutes of
+# silence (60 s idle, then six probes 10 s apart). The kernel sends the probes: no thread wakes.
+_ZMQ_KEEPALIVE_IDLE_S = 60
+_ZMQ_KEEPALIVE_INTVL_S = 10
+_ZMQ_KEEPALIVE_CNT = 6
+
+
+def _zmq_queue_options() -> dict[int, int]:
+    """The notification queues' ZeroMQ options, set before each queue binds or connects.
+
+    The limits (:func:`_zmq_queue_limits`), and TCP keepalive on both ends. ZeroMQ reconnects a
+    lost TCP connection without reporting it, and without keepalive a connection whose peer or path
+    is gone stays open while nothing is sent: a follower parked on it would wait forever. With
+    keepalive the kernel ends such a connection, and the follower's watch (:class:`_LeaderWatch`)
+    sees it end, as a TCP channel's follower sees its connection close.
+    """
+    import zmq
+
+    return {
+        **_zmq_queue_limits(),
+        zmq.TCP_KEEPALIVE: 1,
+        zmq.TCP_KEEPALIVE_IDLE: _ZMQ_KEEPALIVE_IDLE_S,
+        zmq.TCP_KEEPALIVE_INTVL: _ZMQ_KEEPALIVE_INTVL_S,
+        zmq.TCP_KEEPALIVE_CNT: _ZMQ_KEEPALIVE_CNT,
+    }
+
+
+class _LeaderWatch:
+    """A ZeroMqQueue follower's watch on its leader's connection.
+
+    ZeroMQ reconnects a lost TCP connection in place of reporting it, so a notice written to a
+    connection that then breaks is lost, and the parked follower would wait for it forever. A TCP
+    channel's follower instead sees its connection close and ends its loop with an error. This
+    watch gives a ZeroMqQueue follower the same end. It is pyzmq's monitor of the queue's socket
+    (``get_monitor_socket``), opened before the follower's address goes out, which reports each
+    connection the socket accepts and each one that ends, by its file descriptor.
+
+    - :meth:`pin` records the leader's connection once its hello has arrived: it must be the only
+      one open then. A raw TCP connection from another peer that closes later also reports its end,
+      so a watch that could not tell the leader's connection apart could not tell its end either.
+    - :meth:`receive` waits for the next frame in one untimed poll on the queue's socket and the
+      monitor, so nothing wakes while the group is idle. Frames pass only through the queue's own
+      ``poll`` and ``get``, so its HMAC check stays. Once the leader's connection has ended, it
+      raises ConnectionError, after any frame that arrived before that end.
+    - :meth:`close` stops the monitor, then closes it, before the queue closes: the queue's close
+      terminates its context, which waits for every socket in it, the monitor's too.
+
+    Another peer's connection does not end the loop: the bound PAIR refuses it while the leader
+    holds the queue, and its end is not the leader's.
+    """
+
+    def __init__(self, queue: ZeroMqQueue) -> None:
+        import zmq
+
+        self._queue = queue
+        self._monitor: zmq.Socket = queue.socket.get_monitor_socket(
+            zmq.EVENT_ACCEPTED | zmq.EVENT_DISCONNECTED
+        )
+        # The connections accepted and not yet ended, by file descriptor, oldest first.
+        self._open: list[int] = []
+        self._leader: int | None = None
+        self._lost = False
+        self._poller: zmq.Poller | None = None
+
+    def _read(self) -> None:
+        """Take each event the monitor holds, without waiting."""
+        import zmq
+        from zmq.utils.monitor import recv_monitor_message
+
+        while self._monitor.poll(0):
+            event = recv_monitor_message(self._monitor)
+            fd = event["value"]
+            if event["event"] == zmq.EVENT_ACCEPTED:
+                self._open.append(fd)
+            elif event["event"] == zmq.EVENT_DISCONNECTED:
+                # A descriptor is open once at a time, so the leader's end is the first end
+                # of its descriptor after the pin; the kernel may reuse it afterwards.
+                self._lost = self._lost or fd == self._leader
+                if fd in self._open:
+                    self._open.remove(fd)
+
+    def pin(self) -> str | None:
+        """Record the leader's connection, the only one open once its hello has arrived.
+
+        Returns:
+            None, or why the leader's connection cannot be told apart: how many were open.
+        """
+        self._read()
+        if len(self._open) != 1:
+            return f"{len(self._open)} connections were open at its hello, not one"
+        self._leader = self._open[0]
+        return None
+
+    def receive(self) -> object:
+        """The next frame that passes the queue's HMAC check, waiting without a bound.
+
+        Raises:
+            ConnectionError: The leader's connection ended, and no frame came before that end.
+        """
+        import zmq
+
+        if self._poller is None:
+            self._poller = zmq.Poller()
+            self._poller.register(self._queue.socket, zmq.POLLIN)
+            self._poller.register(self._monitor, zmq.POLLIN)
+        while True:
+            # The monitor first: a frame that came before the end is in the queue by the time
+            # the end is reported, so it is still taken.
+            self._read()
+            if self._queue.poll(0):
+                return self._queue.get(timeout=0)
+            if self._lost:
+                raise ConnectionError(
+                    "MPI idle notification: the leader's ZeroMqQueue connection ended"
+                )
+            self._poller.poll()
+
+    def close(self) -> None:
+        """Stop the monitor and close it, before the queue closes."""
+        try:
+            self._queue.socket.disable_monitor()
+        finally:
+            self._monitor.close(linger=0)
 
 
 def _error_name(error: OSError) -> str:
@@ -2247,6 +2375,8 @@ class IdleNotificationRuntime:
         # The leader's remote followers that ZeroMqQueue serves, in rank order.
         zmq_followers: list[int] = []
         receiver: ZeroMqQueue | None = None
+        # A ZeroMqQueue follower's watch on its leader's connection (_LeaderWatch).
+        watch: _LeaderWatch | None = None
         # Remote followers' own channels (RDMA queue pairs or TCP connections):
         # the leader's (rank, channel, key) per follower in rank order, or this
         # follower's (channel, key).
@@ -2327,12 +2457,13 @@ class IdleNotificationRuntime:
             if direct_in is not None:
                 channel, key = direct_in
                 return remote_wake.open_notice(key, channel.receive(), notification.epoch)
-            if receiver is None:
+            if watch is None:
                 raise RuntimeError("The leader has no follower notification receiver")
             # The follower's queue is bound, so ZeroMqQueue drops a frame that
             # fails its HMAC check and keeps waiting: a peer without the key
-            # cannot end this wait.
-            return receiver.get()
+            # cannot end this wait. The end of the leader's connection does,
+            # with an error (_LeaderWatch).
+            return cast(Notice, watch.receive())
 
         # An IdleNotificationUndelivered that ends the loop, which no cleanup error replaces.
         undelivered: IdleNotificationUndelivered | None = None
@@ -2424,10 +2555,11 @@ class IdleNotificationRuntime:
                 # TCP channel's hello proves its own (_link): each remote follower binds
                 # its queue, the leader dials each and puts a hello, and each follower
                 # must take it within _REMOTE_HELLO_S. A bind, dial or hello that fails
-                # anywhere keeps every rank on the existing wait.
+                # anywhere keeps every rank on the existing wait. So does a follower that
+                # cannot tell its leader's connection apart at the hello (_LeaderWatch.pin).
                 from queue import Empty
 
-                limits = _zmq_queue_limits()
+                options = _zmq_queue_options()
                 zmq_failure = None
                 if rank != 0 and not node_follower:
                     try:
@@ -2435,7 +2567,7 @@ class IdleNotificationRuntime:
                             address=(f"tcp://{self._address}:*", None),
                             is_server=True,
                             name="idle-request-notification",
-                            socket_options=limits,
+                            socket_options=options,
                         )
                     except zmq.ZMQError as error:
                         zmq_failure = (
@@ -2451,17 +2583,28 @@ class IdleNotificationRuntime:
                         )
                     else:
                         queues.append(receiver)
+                        try:
+                            # Before the address goes out, so that the watch sees the
+                            # leader's connection arrive.
+                            watch = _LeaderWatch(receiver)
+                        except zmq.ZMQError as error:
+                            zmq_failure = (
+                                f"remote follower {rank} cannot watch its ZeroMqQueue's "
+                                f"connections ({error})"
+                            )
                 # Authentication material is exchanged only through the existing
                 # MPI bootstrap, never through settings, diagnostics or logs.
                 endpoints = self._comm.gather(
-                    receiver.address if receiver is not None else None, root=0
+                    receiver.address if receiver is not None and watch is not None else None,
+                    root=0,
                 )
                 if rank == 0:
                     for follower, endpoint in enumerate(endpoints[1:], start=1):
                         if endpoint is not None and self._tier(follower) is WakeTier.NODE:
                             raise RuntimeError("Inconsistent idle notification wake tiers")
                         if endpoint is None:
-                            continue  # same-node, or its bind failed, which it reports
+                            # Same-node, or its queue or watch failed, which it reports.
+                            continue
                         why = _queue_port_refusal(endpoint[0], self._allow_frontend)
                         if why is not None:
                             # Into the vote below, before the leader opens a queue to it.
@@ -2475,7 +2618,7 @@ class IdleNotificationRuntime:
                                 address=endpoint,
                                 is_server=False,
                                 name="idle-request-notification",
-                                socket_options=limits,
+                                socket_options=options,
                             )
                         except zmq.ZMQError as error:
                             # Into the vote below, where the followers already wait.
@@ -2493,7 +2636,7 @@ class IdleNotificationRuntime:
                             zmq_failure = zmq_failure or (
                                 f"the leader cannot dial remote follower {follower} ({error})"
                             )
-                elif receiver is not None:
+                elif receiver is not None and watch is not None:
                     try:
                         # Raises queue.Empty at the bound also while frames that
                         # fail the HMAC check, which the queue drops, keep coming.
@@ -2506,6 +2649,13 @@ class IdleNotificationRuntime:
                             f"{_REMOTE_HELLO_S:g} s"
                             + ("" if hello is None else f" ({hello!r} came instead)")
                         )
+                    else:
+                        why = watch.pin()
+                        if why is not None:
+                            zmq_failure = (
+                                f"remote follower {rank} cannot tell its leader's ZeroMqQueue "
+                                f"connection apart ({why})"
+                            )
                 if followers is None or followers:
                     inactive = next((why for why in self._comm.allgather(zmq_failure) if why), None)
                     # ZeroMqQueue confirms no delivery: a completed loop's ranks meet before
@@ -2524,7 +2674,14 @@ class IdleNotificationRuntime:
                 executor._idle_notification_runtime = None
                 # A queue this setup opened closes now, without sending what is queued.
                 # Every rank has agreed on the existing wait, so a close that fails is
-                # only logged: the others still close, and this rank's loop starts.
+                # only logged: the others still close, and this rank's loop starts. The
+                # watch closes first: the queue's close waits for its monitor socket.
+                if watch is not None:
+                    try:
+                        watch.close()
+                    except zmq.ZMQError as error:
+                        logger.warning(f"MPI idle notification: a queue's watch ({error})")
+                    watch = None
                 for queue in queues:
                     try:
                         if queue.socket is not None:
@@ -2681,6 +2838,14 @@ class IdleNotificationRuntime:
                 try:
                     channel.close()
                 except OSError as error:
+                    if cleanup_error is None:
+                        cleanup_error = error
+            # A follower's watch closes before its queue, whose close waits for the
+            # monitor socket (_LeaderWatch.close).
+            if watch is not None:
+                try:
+                    watch.close()
+                except zmq.ZMQError as error:
                     if cleanup_error is None:
                         cleanup_error = error
             for queue in queues:
