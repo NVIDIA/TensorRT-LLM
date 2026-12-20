@@ -81,6 +81,12 @@ class SmallMNvfp4Moe(OpWrapper):
                 tokens=131, local_experts=4, hidden=256, inter=256, topk=2, ep_rank=0, num_slots=4
             ),
         ),
+        Cell(
+            why="129-token n_max=64 with 512-wide K tiles",
+            spec=dict(
+                tokens=129, local_experts=4, hidden=512, inter=512, topk=2, ep_rank=0, num_slots=4
+            ),
+        ),
     )
     note = (
         "Serves up to MAX_TOKENS=256 tokens with 128x4-swizzled weight scales. "

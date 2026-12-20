@@ -53,7 +53,7 @@ from cutlass.pipeline import (
     pipeline_init_wait,
 )
 
-from tensorrt_llm._torch.cute_dsl_utils import gmem_ptr
+from tensorrt_llm._torch.cute_dsl_utils import gmem_ptr, sm_reserve
 from tensorrt_llm._torch.kernels.blackwell.moe_decode_front import _bit, _popc, _red_or_shared
 from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import (
     _cp_async_4,
@@ -1246,19 +1246,23 @@ def activation_table(clamp: float, device: torch.device) -> tuple[torch.Tensor, 
     Below ``first_bit``, ``clamped_relu2(h, clamp) == bf16(h * h)``.
     At or above ``first_bit + last_idx``, values saturate to ``table[last_idx]``.
     """
-    key = (float(clamp), device)
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        raise ValueError(f"activation_table requires a CUDA device, got {device}")
+    dev = torch.device("cuda", torch.cuda.current_device() if dev.index is None else dev.index)
+    key = (float(clamp), dev)
     cached = _ACT_TABLES.get(key)
     if cached is not None:
         return cached
     with _ACT_TABLES_LOCK:
         cached = _ACT_TABLES.get(key)
         if cached is None:
-            with torch.cuda.device(device):
+            with torch.cuda.device(dev):
                 if torch.cuda.is_current_stream_capturing():
                     raise RuntimeError(
                         "build the small-M activation table before CUDA graph capture"
                     )
-                bits = torch.arange(1, 0x7F80, dtype=torch.int32, device=device)
+                bits = torch.arange(1, 0x7F80, dtype=torch.int32, device=dev)
                 h = bits.to(torch.int16).view(torch.bfloat16)
                 act = (
                     (float(clamp) * torch.tanh(h.float() / float(clamp)))
@@ -1274,7 +1278,7 @@ def activation_table(clamp: float, device: torch.device) -> tuple[torch.Tensor, 
                     last = first
                 cached = (act[first : last + 1].float().contiguous(), first + 1, last - first)
                 # Wait for the FP32 conversion on the calling stream before publishing to other streams.
-                torch.cuda.current_stream(device).synchronize()
+                torch.cuda.current_stream(dev).synchronize()
                 _ACT_TABLES[key] = cached
     return cached
 
@@ -1385,12 +1389,19 @@ def small_m_experts(
     ``down_inv_input_scale`` is the scalar ``[1]`` FC2 inverse input scale.
     Pass ``state`` from ``new_state`` to isolate concurrent launches, and ``spare_sms`` to reserve SMs.
     """
-    if spare_sms < 0:
-        raise ValueError(f"spare_sms must be non-negative, got {spare_sms}")
+    dev = x_q.device
+    sm_count = torch.cuda.get_device_properties(dev).multi_processor_count
+    reserved = sm_reserve()
+    if spare_sms < 0 or spare_sms + reserved >= sm_count:
+        raise ValueError(
+            f"spare_sms ({spare_sms}) + sm_reserve() ({reserved}) must be in [0, {sm_count}) on {dev}"
+        )
     e, inter, half_h = up_weight.shape
     hidden = 2 * half_h
     tokens, topk = ids.shape
-    dev = x_q.device
+    act, lo, last = table
+    if act.device != dev or not act.is_contiguous() or act.dtype != torch.float32:
+        raise ValueError(f"activation table tensor must be contiguous float32 on {dev}")
     for name, tensor, align in (
         ("up_weight", up_weight, 32),
         ("up_scales", up_scales, 16),
@@ -1439,7 +1450,6 @@ def small_m_experts(
                     state = new_state(dev)
                 else:
                     state = _STATES[state_key] = new_state(dev)
-        act, lo, last = table
         args = (
             gmem_ptr(up_weight, cutlass.Float4E2M1FN, 32),
             gmem_ptr(up_scales, cutlass.Float8E4M3FN, 16),

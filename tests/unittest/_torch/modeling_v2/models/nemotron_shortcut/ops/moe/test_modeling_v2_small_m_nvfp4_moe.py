@@ -357,25 +357,80 @@ def test_small_m_rejects_invalid_and_misaligned_inputs() -> None:
 
 
 def test_small_m_per_stream_state_isolation() -> None:
-    """Verify two non-default CUDA streams use independent default scheduling state."""
-    args_a = _make_problem(16, 4, 256, 256, 2, ep_rank=0, num_slots=4, seed=401)
-    args_b = _make_problem(16, 4, 256, 256, 2, ep_rank=0, num_slots=4, seed=402)
-    ref_a = small_m_nvfp4_moe.reference(*args_a, 256, 0, CLAMP)
-    ref_b = small_m_nvfp4_moe.reference(*args_b, 256, 0, CLAMP)
-    # Pre-compile engine and activation table before concurrent launches.
-    _ = small_m_nvfp4_moe(*args_a, 256, 0, CLAMP)
-    torch.cuda.synchronize()
+    """Verify two non-default CUDA streams overlap concurrently with independent default state."""
+    from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.moe.small_m_experts import (
+        activation_table,
+        small_m_experts,
+    )
 
-    stream_a = torch.cuda.Stream()
-    stream_b = torch.cuda.Stream()
+    args_a = _make_problem(64, 16, 512, 512, 4, ep_rank=0, num_slots=16, seed=401)
+    args_b = _make_problem(64, 16, 512, 512, 4, ep_rank=0, num_slots=16, seed=402)
+    ref_a = small_m_nvfp4_moe.reference(*args_a, 512, 0, CLAMP)
+    ref_b = small_m_nvfp4_moe.reference(*args_b, 512, 0, CLAMP)
+
+    def _prep(args):
+        x, ids, scores, up_q, up_s, up_inv, up_a, dn_q, dn_s, dn_inv, dn_a = args
+        x_q, x_sf = fp4_quantize(x.contiguous(), up_inv, 16, False, False)
+        out = torch.empty((x.shape[0], 512), dtype=torch.float32, device=x.device)
+        return (x_q, x_sf, ids, scores, up_q, up_s, up_a, dn_q, dn_s, dn_inv, dn_a, out)
+
+    from tensorrt_llm._torch.cute_dsl_utils import sm_reserve
+
+    dev = args_a[0].device
+    sm_count = torch.cuda.get_device_properties(dev).multi_processor_count
+    avail_sms = sm_count - sm_reserve()
+    # Cap each launch to at most half of available SMs so both persistent grids execute concurrently.
+    half_spare = avail_sms - max(1, avail_sms // 2)
+    table = activation_table(CLAMP, torch.device("cuda"))
+    assert table[0].device == dev
+    assert activation_table(CLAMP, dev)[0].data_ptr() == table[0].data_ptr()
+
+    prep_a = _prep(args_a)
+    prep_b = _prep(args_b)
+
+    # Also verify invalid table device and excessive combined SM reservation are rejected.
+    cpu_table = (table[0].cpu(), table[1], table[2])
+    with pytest.raises(ValueError, match="activation table"):
+        small_m_experts(*prep_a, cpu_table, ep_rank=0)
+    with pytest.raises(ValueError, match="spare_sms"):
+        small_m_experts(*prep_a, table, ep_rank=0, spare_sms=avail_sms)
+
+    stream_a = torch.cuda.Stream(device=dev)
+    stream_b = torch.cuda.Stream(device=dev)
+    gate_stream = torch.cuda.Stream(device=dev)
+
+    # Warm both streams so compilation and per-stream state allocation happen before overlap.
     with torch.cuda.stream(stream_a):
-        out_a = small_m_nvfp4_moe(*args_a, 256, 0, CLAMP)
+        small_m_experts(*prep_a, table, ep_rank=0, spare_sms=half_spare)
     with torch.cuda.stream(stream_b):
-        out_b = small_m_nvfp4_moe(*args_b, 256, 0, CLAMP)
-    stream_a.synchronize()
-    stream_b.synchronize()
-    torch.testing.assert_close(out_a, ref_a, rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(out_b, ref_b, rtol=2e-2, atol=2e-2)
+        small_m_experts(*prep_b, table, ep_rank=0, spare_sms=half_spare)
+    torch.cuda.synchronize(dev)
+
+    # Hold both streams behind a brief GPU gate op so Python enqueues all overlapping calls first.
+    gate_a = torch.randn((1024, 1024), dtype=torch.bfloat16, device=dev)
+    gate_b = torch.randn((1024, 1024), dtype=torch.bfloat16, device=dev)
+    start_ev = torch.cuda.Event()
+    done_a = torch.cuda.Event()
+    done_b = torch.cuda.Event()
+    with torch.cuda.stream(gate_stream):
+        _ = gate_a @ gate_b
+        start_ev.record(gate_stream)
+
+    stream_a.wait_event(start_ev)
+    stream_b.wait_event(start_ev)
+    for _ in range(4):
+        with torch.cuda.stream(stream_a):
+            small_m_experts(*prep_a, table, ep_rank=0, spare_sms=half_spare)
+        with torch.cuda.stream(stream_b):
+            small_m_experts(*prep_b, table, ep_rank=0, spare_sms=half_spare)
+    done_a.record(stream_a)
+    done_b.record(stream_b)
+    done_a.synchronize()
+    done_b.synchronize()
+
+    torch.testing.assert_close(prep_a[-1], ref_a, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(prep_b[-1], ref_b, rtol=2e-2, atol=2e-2)
 
 
 def test_small_m_high_topk_decode_segment_cap() -> None:
