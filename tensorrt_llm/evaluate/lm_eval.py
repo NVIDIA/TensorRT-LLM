@@ -16,9 +16,11 @@ import concurrent.futures
 import copy
 import json
 import os
+import random
 import sys
 from collections import defaultdict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from types import ModuleType
 from typing import (Any, Callable, Dict, Iterable, Iterator, List, Optional,
@@ -62,6 +64,8 @@ LM_EVAL_DEFAULT_IMAGE_PLACEHOLDER = "<image>"
 # Interval (in completed responses) for logging running metric estimates
 # during long evals; see _RunningScoreTracker. 0/unset disables the feature.
 PARTIAL_SCORES_ENV_VAR = "TLLM_EVAL_PARTIAL_SCORES_EVERY"
+_PARTIAL_SCORING_RNG: ContextVar[random.Random] = ContextVar(
+    "partial_scoring_rng")
 
 # Cap on concurrently in-flight requests during LmEvalWrapper.generate_until.
 # 0/unset disables windowing (submit everything up front — current behavior).
@@ -115,10 +119,10 @@ class _RunningScoreTracker:
 
     The running numbers are estimates: per-sample filtering happens outside
     the harness's batch path, and only per-sample-decomposable metrics (e.g.
-    exact_match) aggregate meaningfully as a mean. The final score reported
-    by lm-eval is unaffected — scoring here happens on copies. Any failure
-    (exotic task/filter/metric shapes) permanently disables the tracker for
-    the run and never fails the eval itself.
+    exact_match) aggregate meaningfully as a mean. MMMU Pro uses the
+    tracker's private generator for guesses. Other tasks and filters can
+    still consume global random state. A scoring failure disables the
+    tracker for the rest of the run. Evaluation continues.
 
     CAVEAT: the copy is shallow — ``probe.doc`` is shared with the live
     instance, and filters / ``process_results`` run on the live task object.
@@ -135,6 +139,8 @@ class _RunningScoreTracker:
         self.metric_sums = defaultdict(float)
         self.metric_counts = defaultdict(int)
         self.disabled = False
+        self._rng = random.Random()
+        self._rng.setstate(random.getstate())
 
     def _collect_tasks(self, task_dict: dict) -> None:
         for name, obj in task_dict.items():
@@ -161,8 +167,12 @@ class _RunningScoreTracker:
                 # per repeat/request), so process_results does results[0] to
                 # get the prediction.  Match that contract here — wrapping in
                 # a list gives the same calling convention.
-                metrics = task.process_results(
-                    probe.doc, [probe.filtered_resps[ensemble.name]])
+                responses = [probe.filtered_resps[ensemble.name]]
+                token = _PARTIAL_SCORING_RNG.set(self._rng)
+                try:
+                    metrics = task.process_results(probe.doc, responses)
+                finally:
+                    _PARTIAL_SCORING_RNG.reset(token)
                 for metric, value in metrics.items():
                     if isinstance(value, (int, float)):
                         key = f"{instance.task_name},{metric},{ensemble.name}"
