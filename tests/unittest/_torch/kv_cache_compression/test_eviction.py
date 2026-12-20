@@ -15,6 +15,7 @@ from tensorrt_llm._torch.kv_cache_compression.buffers import use_buffers
 from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
     DenseKVCompaction,
     build_dense_kv_layout,
+    build_mla_layout,
     update_cache_lengths,
 )
 from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import TokenEvictionManager
@@ -32,27 +33,24 @@ from .conftest import (
 
 
 class _FixedPositions(TokenEvictionManager):
+    supported_kv_layouts = ("dense_kv",)
     compaction: DenseKVCompaction
     positions: torch.Tensor
+    destinations: dict[int, range]
 
     def should_evict(self, request, source_length):
-        prefix = request.py_prompt_len if self.compaction.preserve_prompt else 0
-        return source_length > prefix + self.compaction.keep_count
+        return source_length > self.destinations[request.py_request_id].stop
 
     def evict(self, requests, *, reserved_ids=()):
         batch = self.collect_eviction_requests(requests, reserved_ids=reserved_ids)
         if not batch:
             return
         moves = self.compaction
+        destinations = [self.destinations[item.request.py_request_id] for item in batch]
         with use_buffers(moves.last_use, consumer=self.kv_cache_manager._stream) as stream:
-            moves.prepare_inputs(batch, stream)
-            moves.kept_positions[: len(batch)].copy_(self.positions)
+            moves.prepare_inputs(batch, stream, destinations)
             moves.compact(len(batch))
-        kept = [
-            moves.keep_count + (r.request.py_prompt_len if moves.preserve_prompt else 0)
-            for r in batch
-        ]
-        update_cache_lengths(batch, kept)
+        update_cache_lengths(batch, [dest.stop for dest in destinations])
 
     def on_request_init(self, request, **kwargs):
         self.evict([request])
@@ -61,7 +59,7 @@ class _FixedPositions(TokenEvictionManager):
         self.evict([request])
 
 
-def _fixed_policy(pools, pages, caches, *, window=None, extra_tokens=0, preserve_prompt=True):
+def _fixed_policy(pools, pages, caches, *, window=None, extra_tokens=0):
     cache = make_fake_v2()
     cache.pp_layers = cache.layer_offsets = list(range(len(pools)))
     cache.layer_to_pool_mapping_dict = dict.fromkeys(cache.pp_layers, 0)
@@ -77,9 +75,8 @@ def _fixed_policy(pools, pages, caches, *, window=None, extra_tokens=0, preserve
     policy = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
     policy.bind_kv_cache_managers(cache)
     layout = build_dense_kv_layout(cache)
-    policy.compaction = DenseKVCompaction(
-        cache, None, layout, keep_count=3, preserve_prompt=preserve_prompt
-    )
+    policy.positions = torch.empty(len(caches), 3, dtype=torch.int32, device=pools[0].device)
+    policy.compaction = DenseKVCompaction(cache, None, layout, kept_positions=policy.positions)
     policy.compaction.page_tables[0].host_rows[0, :, 0].copy_(
         torch.tensor(pages, dtype=torch.int32)
     )
@@ -95,12 +92,13 @@ def test_direct_positions_compact_two_rounds() -> None:
     request = make_request(7, py_prompt_len=4)
     batch = SimpleNamespace(generation_requests=[request], context_requests=[request])
     method = _fixed_policy([pool], [[0, 1, 0, 0]], {7: cache}, extra_tokens=1)
-    address = method.compaction.kept_positions.data_ptr()
+    method.destinations = {7: range(4, 7)}
+    address = method.positions.data_ptr()
     for iteration, positions in enumerate(([4, 30, 40], [4, 7, 8])):
         if iteration:
             cache.capacity = 10
         before = pool.permute(1, 2, 0, 3, 4).reshape(2, 2, -1, 64).clone()
-        method.positions = torch.tensor([positions], dtype=torch.int32, device=pool.device)
+        method.positions.copy_(torch.tensor([positions], dtype=torch.int32, device=pool.device))
         # This policy runs at init and finish. Generation alone must not trigger it.
         method.on_generation_step_end(batch)
         assert cache.resize.call_count == iteration
@@ -113,7 +111,7 @@ def test_direct_positions_compact_two_rounds() -> None:
             method.prepare_resources(batch)
         expected = before[:, :, [0, 1, 2, 3, *positions, cache.capacity - 1]]
         assert torch.equal(pool[0, :, :, :8], expected)
-        assert method.compaction.kept_positions.data_ptr() == address
+        assert method.positions.data_ptr() == address
         assert request.py_num_compressed_tokens == (34, 36)[iteration]
     assert cache.resize.call_args_list == [mock.call(8, None)] * 2
 
@@ -123,8 +121,9 @@ def test_direct_positions_can_evict_prompt_tokens() -> None:
     cache = SimpleNamespace(
         is_active=True, capacity=7, history_length=0, resize=mock.Mock(return_value=True)
     )
-    policy = _fixed_policy([pool], [[0, 0, 0, 0]], {7: cache}, preserve_prompt=False)
-    policy.positions = torch.tensor([[0, 3, 6]], dtype=torch.int32, device=pool.device)
+    policy = _fixed_policy([pool], [[0, 0, 0, 0]], {7: cache})
+    policy.destinations = {7: range(3)}
+    policy.positions.copy_(torch.tensor([[0, 3, 6]], dtype=torch.int32, device=pool.device))
     expected = pool[0, :, :, [0, 3, 6]].clone()
     request = make_request(7, py_prompt_len=7)
     policy.evict([request])
@@ -152,13 +151,14 @@ def test_direct_positions_batch_compacts_sliding_layers_without_scoring(window):
     gather.assert_called_once()
     assert gather.call_args.args[2] == [0, 1]
     for i, req in enumerate(requests):
-        assert req.py_num_compressed_tokens == 3
-        caches[i].resize.assert_called_once_with(8, None)
-        expected = [0, 1, 2, 3, 4 + i, 6 + i, 8 + i, 10]
-        assert torch.equal(dense[i, :, :, :8], before[i, :, :, expected])
+        end = 7 - i
+        assert req.py_num_compressed_tokens == 10 - end
+        caches[i].resize.assert_called_once_with(end + 1, None)
+        expected = [0, 1, 2, 3, 4, 6, 8, 10] if i == 0 else [0, 1, 2, 3, 5, 7, 10]
+        assert torch.equal(dense[i, :, :, : end + 1], before[i, :, :, expected])
         # Include the reserved token even when the window fills the entire retained suffix.
         assert torch.equal(
-            sliding[i, :, :, 7 - window : 8], window_before[i, :, :, 10 - window : 11]
+            sliding[i, :, :, end - window : end + 1], window_before[i, :, :, 10 - window : 11]
         )
 
 
@@ -172,10 +172,22 @@ def test_explicit_eviction_skips_missing_or_short_caches() -> None:
             2: SimpleNamespace(is_active=True, capacity=8, history_length=4),
         },
     )
-    method.compaction = mock.Mock(keep_count=3, preserve_prompt=True)
+    method.destinations = {2: range(4, 7)}
     assert not method.collect_eviction_requests(
         [make_request(i, py_prompt_len=4) for i in range(3)]
     )
+
+
+@pytest.mark.cpu_only
+def test_position_buffer_contract_before_launch():
+    cache = make_fake_v2()
+    cache.pp_layers = [0]
+    cache.layer_offsets = cache.layer_to_pool_mapping_dict = {0: 0}
+    cache.get_buffers = mock.Mock(return_value=torch.empty(1, 2, 1, 32, 64))
+    layout = build_dense_kv_layout(cache)
+    for positions in (torch.empty(8, 3), torch.empty(3, 8, dtype=torch.int32).T):
+        with pytest.raises(ValueError, match="contiguous int32"):
+            DenseKVCompaction(cache, None, layout, kept_positions=positions)
 
 
 @pytest.mark.cpu_only
@@ -326,5 +338,52 @@ def test_unsupported_layout_never_uses_paired_kv_copy(kind):
     if kind == "Sparse MLA":
         cache._buffer_roles = {(0, Role.INDEX_KEY)}
     method = make_triattention()
-    with pytest.raises(NotImplementedError, match=f"^{kind} compaction"):
+    with pytest.raises(NotImplementedError, match=kind.lower().replace(" ", "_")):
         method.bind_kv_cache_managers(cache)
+    assert not cache.kv_compression_manages_history
+    with pytest.raises(NotImplementedError, match=f"^{kind} compaction"):
+        build_mla_layout(cache)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("feature", ["tp", "attention_dp", "pp", "cp", "disagg", "draft"])
+def test_eviction_requires_explicit_deployment_support(feature):
+    manager = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
+    target = make_fake_v2()
+    draft = make_fake_v2(is_draft=True) if feature == "draft" else None
+    target.is_disagg = feature == "disagg"
+    target.mapping = Mapping(
+        world_size=1 if feature in ("disagg", "draft") else 2,
+        rank=0,
+        tp_size=2 if feature in ("tp", "attention_dp") else 1,
+        pp_size=2 if feature == "pp" else 1,
+        cp_size=2 if feature == "cp" else 1,
+        enable_attention_dp=feature == "attention_dp",
+    )
+    with pytest.raises(ValueError, match=feature):
+        manager.bind_kv_cache_managers(target, draft)
+    assert not target.kv_compression_manages_history
+    manager.supported_features = (feature,)
+    manager.bind_kv_cache_managers(target, draft)
+    assert target.kv_compression_manages_history
+
+
+@pytest.mark.cpu_only
+def test_eviction_checks_layout_and_stages_before_binding():
+    policy = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
+    target, draft = make_fake_v2(), make_fake_v2(is_draft=True)
+    policy.supported_features = ("draft",)
+    draft.kv_factor = 1
+    with pytest.raises(NotImplementedError, match="mla"):
+        policy.bind_kv_cache_managers(target, draft)
+    assert not target.kv_compression_manages_history
+    assert not draft.kv_compression_manages_history
+    policy.cross_rank_stages = ("input",)
+    with pytest.raises(ValueError, match="shared requests"):
+        policy.bind_kv_cache_managers(target)
+    assert policy.kv_cache_manager is None
+
+    # A misspelled stage must not silently select a local path.
+    with mock.patch.object(policy, "cross_rank_stages", ("scoirng",)):
+        with pytest.raises(ValueError, match="Unknown token eviction"):
+            policy.bind_kv_cache_managers(target)

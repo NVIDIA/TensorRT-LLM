@@ -172,28 +172,66 @@ uses; the framework handles registration and callback wiring.
 
 ### Token eviction
 
-`TokenEvictionManager` resolves live caches and protects next-step reservations.
-Implement `should_evict(request, source_length)` against the confirmed physical
-length. Call `collect_eviction_requests` at a safe hook on every participating
-rank, even when its request list is empty.
+Implement a `TokenEvictionManager` and register its config and factory as
+described in [Register Python admission and construction](#2-register-python-admission-and-construction).
+Override the lifecycle hooks above on the method itself. For example, a
+policy that only observes prefill chunks can implement `on_context_chunk_end`.
+The resource manager binds the callback only when the method overrides it.
 
-A policy owns the eviction decision and binds compatible scoring and movement
-code together. TriAttention currently selects a fixed number of decode tokens
-and preserves the prompt. Other policies can select positions directly.
-`DenseKVCompaction` moves fixed-width selections in paired K/V pages. A latent
-cache needs its own scoring and movement implementation. After a successful
-move, pass the retained length of each request, excluding in-flight tokens,
-to `update_cache_lengths`.
+#### Declare the deployment contract
 
-Declare `cross_rank_stages` when binding the cache managers. The default `()`
-keeps all stages local. `("input", "scoring")` declares both dependencies.
+Declare the cache formats and deployment features the implementation handles.
+Resolve `cross_rank_stages` for the actual mapping **before** calling
+`super().bind_kv_cache_managers(...)`. This example illustrates a method
+that shares scores for a common token selection in a TP group.
 
-- `stage_group("input")` identifies peers for a policy's input exchange.
-  Schedule the exchange where all ranks participate. The prefill chunk hook
-  runs only for local work.
-- `"scoring"` enables TP request alignment before scoring. The algorithm
-  chooses the reduction. TriAttention uses this only for `union` across
-  multiple TP ranks serving the same requests.
+```python
+supported_kv_layouts = ("dense_kv",)
+supported_features = ("tp", "attention_dp")
+
+def bind_kv_cache_managers(self, kv_cache_manager, draft_kv_cache_manager=None):
+    mapping = kv_cache_manager.mapping
+    share = mapping.tp_size > 1 and mapping.tp_group_shares_requests
+    self.cross_rank_stages = ("scoring",) if share else ()
+    super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
+```
+
+The defaults are empty. Binding checks the target and any independent draft
+cache, rejects unknown names and undeclared features, and checks that peers
+serve the same requests. A declaration admits a configuration. The method
+still needs to validate the combination and test its actual implementation.
+
+| Declaration or configuration | Required behavior and test |
+|---|---|
+| `dense_kv` | Verify the local K/V pools, page layout, auxiliary buffers and sliding windows. Compare the moved bytes with a reference across page boundaries. |
+| `mla`, `sparse_mla` | Supply compatible scoring and movement for shared latent rows. Move associated index data and scales with the same positions. TriAttention currently declines both. |
+| `tp`, `attention_dp` | Distinguish supported topologies from data dependencies. Test request order, empty ranks and a single-rank allocation failure. Attention DP ranks with different requests must act locally. |
+| `pp`, `cp` | Map the owning PP rank's global layers to local cache rows. For CP, translate global token positions to shards. Test uneven partitions. The dense copy currently declines CP. |
+| `disagg` | Preserve source pages until the P/D transfer completes. Test cancellation and a generation request before and after import. Transfer additional algorithm state explicitly if required. |
+| `draft` | An independent draft cache has its own page table and reserved tail. Test both caches across accepted and rejected draft tokens. |
+| MTP or EAGLE3 | Declare `supports_speculative_decoding()` in the config and check the allowed mode in `validate_kv_cache_compression_compatibility()`. TriAttention requires one-model MTP or EAGLE3 and `union`. Test with overlap on and off. |
+
+#### Execute a round
+
+1. Implement `should_evict(request, source_length)` using the confirmed physical
+   length. Call `collect_eviction_requests` at a safe hook with any next-step
+   reservations. Ranks sharing scores must call even with no candidates.
+2. Declare `"input"` for peer input shards and `"scoring"` for peer scores.
+   Use `stage_group` only at points all participating ranks reach. The prefill
+   chunk callback is local. The policy arranges the exchange and reduction.
+3. For dense movement, bind the policy's contiguous int32 position rows on
+   the cache device once. Supply one `range(start, stop)` per request to
+   `prepare_inputs`. The prefix before `start` stays untouched. The first
+   `stop - start` entries of each decision row must be increasing absolute
+   source positions in `[start, source_length)`. The remaining columns are
+   padding. Test this property outside the hot path to avoid a device readback.
+4. Complete selection and compaction on the ordered stream. Pass the same
+   `stop` values to `update_cache_lengths` after the stream handoff. They
+   exclude the target and draft reservations.
+
+For example, `range(4, 7)` and `range(4, 6)` keep three and two selected
+positions in one batch. See
+`tests/unittest/_torch/kv_cache_compression/test_eviction.py` for an implementation without scoring.
 
 ## Storage-bound methods
 

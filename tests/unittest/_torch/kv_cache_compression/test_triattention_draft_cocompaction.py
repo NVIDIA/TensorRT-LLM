@@ -32,8 +32,7 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     host[:, 1:] = -1  # Stale values from a larger batch.
     tri = _make_triattention(budget=4, beta=4)
     tri.compaction = moves = DenseKVCompaction.__new__(DenseKVCompaction)
-    moves.keep_count, moves.swa_window, moves.draft_tail_length = 4, 2, 1
-    moves.preserve_prompt = True
+    moves.position_capacity, moves.swa_window, moves.draft_tail_length = 4, 2, 1
     moves.host_copy_done = mock.Mock()
     moves.last_use = event
     moves.source_lengths = host[row.SOURCE_LENGTH, :-1]
@@ -57,6 +56,21 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
         )
     compute_stream = mock.Mock()
 
+    # Reject malformed ranges before the first page copy, even with an active draft.
+    item = tri.collect_eviction_requests(
+        [_make_request(7, py_prompt_len=1, py_num_compressed_tokens=2)]
+    )
+    for ranges in (
+        [],
+        [range(-1, 2)],
+        [range(1, 7)],
+        [range(6, 9)],
+        [range(0, 1)],
+        [range(0, 3, 2)],
+    ):
+        with pytest.raises(ValueError):
+            moves.prepare_inputs(item, compute_stream, ranges)
+    manager.index_mapper.gather_k_block_offsets.assert_not_called()
     with (
         mock.patch.object(dense_kv, "copy_base_page_rows_to_device") as copy_rows,
         mock.patch.object(dense_kv, "copy_batch_block_offsets_to_device") as expand,
@@ -76,6 +90,7 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     assert host[row.LOGICAL_LENGTH].tolist() == [10] + [0] * 8
     assert host[row.SOURCE_LENGTH].tolist() == [8] + [0] * 8
     assert host[row.PREFIX_LENGTH].tolist() == [1] + [0] * 8
+    assert host[row.SELECTED_COUNT].tolist() == [4] + [0] * 8
     assert host[row.SWA_DESTINATION].tolist() == [3] + [0] * 8
     assert host[row.DENSE_OFFSETS].tolist() == [0] + [4] * 8
     assert host[row.SWA_OFFSETS].tolist() == [0] + [2] * 8
@@ -268,7 +283,8 @@ def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second)
     manager.draft_kv_cache_manager.kv_cache_map = dict(enumerate(draft_caches))
     completed = []
 
-    def execute(items, stream):
+    def execute(items, stream, destinations):
+        assert destinations == [range(2, 6)]
         request = items[0].request
         assert len(items) == 1
         if request.py_request_id == 1:

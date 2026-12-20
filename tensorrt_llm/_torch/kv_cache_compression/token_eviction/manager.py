@@ -17,8 +17,9 @@
 
 from __future__ import annotations
 
+from abc import abstractmethod
 from collections.abc import Collection, Iterable
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
 
 import numpy as np
 
@@ -29,6 +30,7 @@ from ...pyexecutor.resource_manager import KVCacheCompressionManager
 if TYPE_CHECKING:
     from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
 
+    from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from ...pyexecutor.llm_request import LlmRequest
 
 
@@ -41,14 +43,76 @@ class EvictionRequest(NamedTuple):
     source_length: int
     target_tail_length: int
 
+    @property
+    def logical_length(self) -> int:
+        """Sequence length before compression, excluding in-flight reservations."""
+        return self.source_length + int(self.request.py_num_compressed_tokens)
+
 
 EvictionStage = Literal["input", "scoring"]
+EvictionFeature = Literal["tp", "attention_dp", "pp", "cp", "disagg", "draft"]
+KVLayoutKind = Literal["dense_kv", "mla", "sparse_mla"]
+
+
+def kv_layout_kind(manager: KVCacheManagerV2) -> KVLayoutKind:
+    """Identify the primary cache format. The copy implementation checks each local layer."""
+    from ...pyexecutor.kv_cache.kv_cache_manager_v2 import Role
+
+    if manager.kv_factor == 2:
+        return "dense_kv"
+    if manager.kv_factor != 1:
+        raise ValueError(f"Unknown KV cache factor {manager.kv_factor}")
+    indexed = any(
+        manager.has_buffer(manager.layer_offsets[i], Role.INDEX_KEY) for i in manager.pp_layers
+    )
+    return "sparse_mla" if indexed else "mla"
 
 
 class TokenEvictionManager(KVCacheCompressionManager):
     """Coordinate requests and rank participation for token eviction."""
 
+    supported_kv_layouts: tuple[KVLayoutKind, ...] = ()
+    supported_features: tuple[EvictionFeature, ...] = ()
     cross_rank_stages: tuple[EvictionStage, ...] = ()
+
+    def bind_kv_cache_managers(
+        self,
+        kv_cache_manager: KVCacheManagerV2,
+        draft_kv_cache_manager: KVCacheManagerV2 | None = None,
+    ) -> None:
+        """Check the policy's deployment contract before allocating or changing cache history."""
+        mapping = kv_cache_manager.mapping
+        enabled = {
+            "tp": mapping.tp_size > 1 and mapping.tp_group_shares_requests,
+            "attention_dp": mapping.enable_attention_dp,
+            "pp": mapping.pp_size > 1,
+            "cp": mapping.cp_size > 1 or mapping.helix_repurposed_cp_size > 1,
+            "disagg": kv_cache_manager.is_disagg,
+            "draft": draft_kv_cache_manager is not None,
+        }
+        unknown = set(self.supported_features).difference(enabled)
+        unknown.update(set(self.cross_rank_stages).difference(get_args(EvictionStage)))
+        unknown.update(set(self.supported_kv_layouts).difference(get_args(KVLayoutKind)))
+        if unknown:
+            raise ValueError(f"Unknown token eviction declarations: {sorted(unknown)}")
+        missing = {name for name, active in enabled.items() if active} - set(
+            self.supported_features
+        )
+        if missing:
+            raise ValueError(
+                f"{type(self).__name__} does not declare support for {', '.join(sorted(missing))}"
+            )
+        if self.cross_rank_stages and not enabled["tp"]:
+            raise ValueError("Cross-rank stages require multiple TP ranks with shared requests")
+        for role, cache in (("target", kv_cache_manager), ("draft", draft_kv_cache_manager)):
+            if cache is None:
+                continue
+            layout = kv_layout_kind(cache)
+            if layout not in self.supported_kv_layouts:
+                raise NotImplementedError(
+                    f"{type(self).__name__} does not support {role} layout {layout}"
+                )
+        super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
 
     def stage_group(self, stage: EvictionStage) -> Distributed | None:
         """Only ranks serving the same requests can share token data."""
@@ -59,6 +123,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
             raise ValueError(f"Cross-rank {stage} requires shared requests")
         return Distributed.get(mapping) if mapping.tp_size > 1 else None
 
+    @abstractmethod
     def should_evict(self, request: LlmRequest, source_length: int) -> bool:
         """Decide using the confirmed cache length, excluding in-flight reservations."""
         raise NotImplementedError

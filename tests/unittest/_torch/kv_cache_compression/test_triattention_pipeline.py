@@ -491,7 +491,6 @@ class TestFixedScoreMetadata:
 class TestKernelMaskedSwa:
     def test_attention_layers_use_local_config_and_validate_window(self):
         from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
-            DenseKVCompaction,
             build_dense_kv_layout,
         )
 
@@ -518,5 +517,8 @@ class TestKernelMaskedSwa:
         cache.max_attention_window_vec[0] = 64
         with pytest.raises(ValueError, match="retention"):
             build_dense_kv_layout(cache, model_config=config.get_text_config())
+        cache.max_attention_window_vec[0] = 130
+        method = _make_triattention(budget=127)
+        method.pretrained_config = config
         with pytest.raises(ValueError, match="budget=127"):
-            DenseKVCompaction(cache, None, layout, keep_count=127, preserve_prompt=True)
+            method.bind_kv_cache_managers(cache)

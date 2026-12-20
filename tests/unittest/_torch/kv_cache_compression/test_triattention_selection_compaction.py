@@ -59,7 +59,6 @@ def _make_selection_buffers(
         prefix_lengths=torch.zeros(max_requests, dtype=torch.int32, device=device)
     )
     tri._allocate_score_buffers(tp_size=1, num_freqs=1)
-    tri.compaction.kept_positions = torch.empty_like(tri._provisional_rows)
     return tri
 
 
@@ -168,9 +167,9 @@ def test_per_head_selection_matches_torch_oracle_on_selector_stream(
         scores = scores_cpu.to(device)
         keep_shape = (request_count, tri._selection_rows_per_request, keep_count)
         _select_per_head(tri, scores, normalize_scores=normalize_scores)
-        first = tri.compaction.kept_positions.view(keep_shape).cpu()
+        first = tri._kept_positions.view(keep_shape).cpu()
         _select_per_head(tri, scores, normalize_scores=normalize_scores)
-        second = tri.compaction.kept_positions.view(keep_shape).cpu()
+        second = tri._kept_positions.view(keep_shape).cpu()
     stream.synchronize()
 
     assert torch.equal(first, expected)
@@ -208,7 +207,7 @@ def test_union_eager_cuda_resolves_heavy_ties_and_ragged_lengths(keep_count, wid
     )
     tri._selection_scores_rows.copy_(scores.amax(dim=1))
     tri._select_topk_tokens(request_count)
-    actual = tri.compaction.kept_positions.cpu()
+    actual = tri._kept_positions.cpu()
 
     combined = scores.amax(dim=1).cpu()
     for request, decode_length in enumerate(decode_lengths):
@@ -386,7 +385,7 @@ def test_per_layer_score_selection_and_compaction_preserve_dense_layer_order():
         resize=lambda size, _: size == keep_count,
     )
     tri.evict([_make_request(7)])
-    assert torch.equal(tri.compaction.kept_positions.view_as(expected_keep), expected_keep)
+    assert torch.equal(tri._kept_positions.view_as(expected_keep), expected_keep)
     torch.cuda.synchronize(device)
 
     for before_pool, after_pool, table, layer in zip(
@@ -539,14 +538,18 @@ def test_union_two_rounds_preserve_bytes_tail_and_v2_page_reuse(monkeypatch, pag
         request = _make_request(request_id, py_prompt_len=prompt_len)
         item = EvictionRequest(request, cache, None, seq_len, protected_tail)
         with NoTorchOps():
-            tri.compaction.prepare_inputs([item], torch.cuda.current_stream(device))
+            tri.compaction.prepare_inputs(
+                [item],
+                torch.cuda.current_stream(device),
+                [range(prompt_len, prompt_len + keep_count)],
+            )
 
         def evict_once() -> tuple[torch.Tensor, torch.Tensor]:
             before = snapshot(seq_len + protected_tail)
             tri.evict(
                 [_make_request(request_id, py_prompt_len=prompt_len)], reserved_ids={request_id}
             )
-            selected = tri.compaction.kept_positions[0].clone().to(torch.long)
+            selected = tri._kept_positions[0].clone().to(torch.long)
             torch.cuda.synchronize(device)
             after = snapshot(compacted_capacity)
             source = torch.cat(

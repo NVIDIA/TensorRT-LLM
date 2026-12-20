@@ -41,7 +41,6 @@ from ..buffers import use_buffers
 from ..token_eviction.compaction import (
     DenseKVCompaction,
     build_dense_kv_layout,
-    build_mla_layout,
     update_cache_lengths,
 )
 from ..token_eviction.manager import EvictionRequest, TokenEvictionManager
@@ -76,6 +75,8 @@ _MEAN_PHASE_MAX_OFFSET = 1 << 16
 class TriAttentionCompressionManager(TokenEvictionManager):
     """KV-cache compression manager for periodic TriAttention eviction."""
 
+    supported_kv_layouts = ("dense_kv",)
+    supported_features = ("tp", "attention_dp", "pp", "disagg", "draft")
     _prepared_generation_batch: Optional["ScheduledRequests"] = None
 
     # ---- construction ----
@@ -117,8 +118,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             triton.cdiv(required_selection_width, _SELECTION_WIDTH_ALIGNMENT)
             * _SELECTION_WIDTH_ALIGNMENT
         )
-        super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
-        self._request_capacity = kv_cache_manager.max_batch_size
         mapping = kv_cache_manager.mapping
         share_scores = (
             self.eviction_mode == "union"
@@ -126,11 +125,9 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             and mapping.tp_group_shares_requests
         )
         self.cross_rank_stages = ("scoring",) if share_scores else ()
-        # Bind scoring and movement for the same cache representation.
-        if kv_cache_manager.kv_factor == 1:
-            build_mla_layout(kv_cache_manager)
-        else:
-            self._initialize_dense_kv()
+        super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
+        self._request_capacity = kv_cache_manager.max_batch_size
+        self._initialize_dense_kv()
 
     def _load_calibration(self) -> None:
         raw = torch.load(self.calibration_path, map_location="cpu", weights_only=True)
@@ -274,11 +271,15 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         batches = ([item] for item in candidates) if count > 1 and scores is None else (candidates,)
         compaction = self.compaction
         for batch in batches:
+            destinations = [
+                range(item.request.py_prompt_len, item.request.py_prompt_len + self.budget)
+                for item in batch
+            ]
             with use_buffers(compaction.last_use, consumer=self.kv_cache_manager._stream) as stream:
-                compaction.prepare_inputs(batch, stream)
+                compaction.prepare_inputs(batch, stream, destinations)
                 self.select_tokens(batch, score_buffer=scores)
                 compaction.compact(len(batch))
-            kept = [int(item.request.py_prompt_len) + self.budget for item in batch]
+            kept = [destination.stop for destination in destinations]
             update_cache_lengths(batch, kept, draft_tail_length=compaction.draft_tail_length)
 
     def _batch_score_buffer(self, count: int) -> torch.Tensor | None:
@@ -356,7 +357,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             lengths,
             self.compaction.prefix_lengths,
             indices,
-            self.compaction.kept_positions,
+            self._kept_positions,
             request_count=request_count,
         )
 
@@ -401,6 +402,10 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         layout = build_dense_kv_layout(
             self.kv_cache_manager, model_config=self.pretrained_config.get_text_config()
         )
+        if layout.swa_window is not None and self.budget < layout.swa_window:
+            raise ValueError(
+                f"TriAttention budget={self.budget} must cover the sliding window {layout.swa_window}"
+            )
         anchor_pool = layout.layer_pools[layout.dense_layers[0]]
         self._device = device = anchor_pool.device
         _, _, num_kv_heads, tokens_per_block, _ = anchor_pool.shape
@@ -421,6 +426,10 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         mapping = self.kv_cache_manager.mapping
         tp_size = int(mapping.tp_size) if mapping.tp_group_shares_requests else 1
         if tp_size > 1:
+            if q_real.shape[1] % tp_size:
+                raise ValueError(
+                    "TriAttention calibration heads must divide evenly across TP ranks"
+                )
             local_q_heads = int(q_real.shape[1]) // tp_size
             heads = slice(mapping.tp_rank * local_q_heads, (mapping.tp_rank + 1) * local_q_heads)
             q_real, q_imag, mlr_coef = q_real[:, heads], q_imag[:, heads], mlr_coef[:, heads]
@@ -443,9 +452,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             self.kv_cache_manager,
             self.draft_kv_cache_manager,
             layout,
-            keep_count=self.budget,
-            preserve_prompt=True,
-            rows_per_request=self._selection_rows_per_request,
+            kept_positions=self._kept_positions,
         )
         self._build_score_runtime(score_token_capacity=self._selection_width_capacity + 128)
         self._warmup_eviction()
@@ -488,6 +495,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._selection_scores_rows = torch.empty(rows, width, dtype=torch.float32, device=device)
         self._selection_row_lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
         self._provisional_rows = torch.zeros((rows, self.budget), dtype=torch.int32, device=device)
+        self._kept_positions = torch.empty_like(self._provisional_rows)
         if union:
             self._decode_lengths_device = self._selection_row_lengths
             return

@@ -72,12 +72,19 @@ def make_fake_v2(enable_block_reuse=False, *, is_draft=False):
     fake_v2.is_estimating_kv_cache = False
     fake_v2.enable_block_reuse = enable_block_reuse
     fake_v2.is_draft = is_draft
+    fake_v2.is_disagg = False
     fake_v2.kv_compression_manages_history = False
     fake_v2.kv_factor = 2
     fake_v2.layer_specs = None
     fake_v2._appended_draft_layer_specs = {}
     fake_v2.mapping = SimpleNamespace(
-        tp_size=1, tp_rank=0, tp_group_shares_requests=True, cp_size=1, helix_repurposed_cp_size=1
+        tp_size=1,
+        tp_rank=0,
+        tp_group_shares_requests=True,
+        cp_size=1,
+        helix_repurposed_cp_size=1,
+        pp_size=1,
+        enable_attention_dp=False,
     )
     fake_v2._sparse_kv_offload = None
     fake_v2.mixed_precision_high_layers = {}
@@ -349,9 +356,7 @@ def make_cute_buffers(
         target,
         None,
         layout,
-        keep_count=keep_count,
-        rows_per_request=manager._selection_rows_per_request,
-        preserve_prompt=True,
+        kept_positions=manager._kept_positions,
     )
     manager._build_score_runtime(score_token_capacity=seq_len, resident_requests=max_requests)
     return manager

@@ -38,6 +38,7 @@ def _compact(layout, pages, tails, *, kept_positions, source_lengths, prompt_len
         layout,
         block_offsets=_encode_block_offsets(pages),
         kept_positions=kept_positions.reshape(-1, keep_count),
+        selected_counts=torch.full_like(source_lengths, keep_count),
         source_lengths=source_lengths,
         dense_destination_starts=prompt_lengths,
         dense_move_offsets=dense_offsets,
