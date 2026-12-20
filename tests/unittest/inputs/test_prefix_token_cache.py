@@ -623,7 +623,7 @@ def test_split_encode_is_identical_to_full_tokenization() -> None:
     for prompt in _chat_turns():
         full = tokenizer(prompt, add_special_tokens=False)["input_ids"]
         assert cache.encode(tokenizer, prompt) == full
-    assert cache._split is not None and cache._split_verified
+    assert cache._split_encoder is not None and cache._split_verified
     assert cache.split_encodes > 0 and cache.hits > 0
     _assert_checkpoints_are_valid(
         cache, lambda text: tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
@@ -635,8 +635,8 @@ def test_split_encode_offsets_match_full_tokenization() -> None:
     assert cache.enable_split_encode(tokenizer)
     text = _chat_turns(40)[-1]
     full = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
-    ids, offsets = cache._split(text)
-    assert len(cache._split.cuts(text)) > 1
+    ids, offsets = cache._split_encoder(text)
+    assert len(cache._split_encoder.cuts(text)) > 1
     assert ids == full["input_ids"]
     assert list(offsets) == [tuple(o) for o in full["offset_mapping"]]
     assert offsets[-1] == tuple(full["offset_mapping"][-1])
@@ -647,9 +647,19 @@ def test_split_encode_cuts_into_at_most_max_pieces() -> None:
     cache = _cache(min_chars=64)
     assert cache.enable_split_encode(_fast_tokenizer())
     text = _chat_turns(40)[-1]
-    cuts = cache._split.cuts(text)
+    cuts = cache._split_encoder.cuts(text)
     assert cuts[0] == 0 and 1 < len(cuts) <= prefix_token_cache.SPLIT_ENCODE_MAX_PIECES
     assert all(text.startswith("<s>", cut) for cut in cuts[1:])
+
+
+def test_split_encode_counts_only_texts_cut_into_pieces() -> None:
+    tokenizer, cache = _fast_tokenizer(), _cache(min_chars=64)
+    assert cache.enable_split_encode(tokenizer)
+    text = "<s>system\n" + "the cat sat on the mat. " * 20
+    for prompt in (text, text + "user one", text + "user two"):
+        assert cache.encode(tokenizer, prompt) == tokenizer(prompt, add_special_tokens=False)["input_ids"]
+    assert cache._split_verified and cache.split_encodes == 0
+    assert "0 texts cut into pieces (no text was cut)" in cache.summary()
 
 
 def test_split_encode_needs_a_bos_added_token() -> None:
@@ -753,7 +763,7 @@ def test_split_encode_is_off_when_the_startup_probe_mismatches() -> None:
     tokenizer, cache = _fast_tokenizer(), _cache(min_chars=64)
     with patch.object(prefix_token_cache._SplitEncoder, "matches", return_value=False):
         assert not cache.enable_split_encode(tokenizer)
-    assert cache._split is None
+    assert cache._split_encoder is None
     for prompt in _chat_turns(4):
         assert (
             cache.encode(tokenizer, prompt)
@@ -770,7 +780,7 @@ def test_split_encode_is_off_when_the_first_prompt_mismatches() -> None:
         for prompt in turns:
             ids = cache.encode(tokenizer, prompt)
             assert ids == tokenizer(prompt, add_special_tokens=False)["input_ids"]
-    assert cache._split is None and not cache._split_verified
+    assert cache._split_encoder is None and not cache._split_verified
     assert cache.hits > 0 and cache.split_encodes == 0
 
 
@@ -800,7 +810,7 @@ def test_processor_split_encode_option(monkeypatch: pytest.MonkeyPatch, split_en
     params = SamplingParams(add_special_tokens=False)
     for prompt in _chat_turns(4):
         processor({"prompt": prompt}, params)
-    assert (cache._split is not None) == split_encode
+    assert (cache._split_encoder is not None) == split_encode
     assert (cache.split_encodes > 0) == split_encode
 
 

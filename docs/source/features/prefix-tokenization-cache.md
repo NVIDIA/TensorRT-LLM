@@ -92,6 +92,7 @@ fails loudly rather than silently disabling a feature you turned on.
 - The router of a disaggregated server uses the same cache for its routing
   token ids when its `context_servers` / `generation_servers` section sets
   `enable_tokenization_cache`. The candidate scan runs outside the cache lock.
+  The router's cache does not apply `tokenization_cache_split_encode`.
 - An unexpected exception inside the cache disables it, with a warning, and the
   request is tokenized normally. A cache problem never fails a request.
 - The cache logs its configuration at startup and, every 1000 cache-eligible
@@ -100,6 +101,53 @@ fails loudly rather than silently disabling a feature you turned on.
   prompts were routed to another frontend and how many were tokenized locally
   because routing failed (see below), and its occupancy, so a cache that is
   enabled but never hitting is visible in the server log.
+
+## Split encode
+
+`tokenization_cache_split_encode: true` (prototype, off by default) makes the
+cache tokenize the text it encodes in pieces. It needs
+`enable_tokenization_cache`; without the cache, the LLM logs a warning and
+ignores the option.
+
+```yaml
+enable_tokenization_cache: true
+tokenization_cache_split_encode: true
+```
+
+- The cache cuts the text before occurrences of the tokenizer's BOS token.
+  Every piece but the last holds at least one eighth of the text, so a text
+  has at most 8 pieces.
+- The fast tokenizer's backend encodes the pieces in parallel in one call. The
+  ids and offsets equal those of the whole text.
+- It helps only when prompts contain the BOS token many times, for example a
+  chat template that writes BOS before every message. Many templates write BOS
+  once or not at all. Their prompts stay one piece, and the option has no
+  effect.
+- It lowers the latency of one long text that the cache cannot splice. On an
+  agentic multi-turn load with long prompts, the frontend input-processor stage
+  took 26.2 ms instead of 40.8 ms. End-to-end throughput and TTFT moved by less
+  than the run-to-run variation.
+- The cache encodes the pieces on its own copy of the tokenizer's backend.
+  Truncation, padding or special-token state that other callers leave on the
+  shared tokenizer does not reach the pieces.
+- Only the LLM's input processor applies the option. The router of a
+  disaggregated server and `trtllm-render` tokenize whole texts.
+
+The cache logs a warning and tokenizes whole texts when any of these holds:
+
+- the tokenizer has no fast backend, or no BOS token;
+- the BOS token is not an added token, is normalized, strips its left side or
+  matches single words only;
+- `split_special_tokens` is on;
+- another added token can match across a cut, or starts with the BOS token and
+  strips its left side or matches single words only;
+- the tokenizer cannot be copied;
+- a probe string, cut before every BOS token, encodes differently in pieces
+  than whole;
+- the first prompt encodes differently in pieces than whole.
+
+With the option on, the periodic `INFO` line also reports how many texts the
+cache cut into two or more pieces. It says "no text was cut" when none were.
 
 ## Multiple serving frontends
 

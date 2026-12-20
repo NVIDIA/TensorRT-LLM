@@ -49,6 +49,7 @@ from typing import (
     ClassVar,
     Iterator,
     Mapping,
+    TYPE_CHECKING,
     NamedTuple,
     Protocol,
     Sequence,
@@ -56,6 +57,9 @@ from typing import (
 )
 
 from ..logger import logger
+
+if TYPE_CHECKING:
+    from tokenizers import Tokenizer
 
 __all__ = [
     "OffsetTokenizer",
@@ -200,6 +204,10 @@ class _ChunkOffsets(Sequence):
     def __len__(self) -> int:
         return self._len
 
+    @property
+    def num_pieces(self) -> int:
+        return len(self._encodings)
+
     @overload
     def __getitem__(self, index: int) -> tuple[int, int]: ...
 
@@ -222,19 +230,21 @@ class _ChunkOffsets(Sequence):
 class _SplitEncoder:
     """Tokenize text as independent pieces cut before occurrences of one added token.
 
-    A fast tokenizer extracts its non-normalized added tokens from the raw text
-    first and encodes the text between them independently, so no merge crosses
-    an added token. Cutting the text right before such a token therefore gives
-    the same ids as encoding it whole, provided no other added token can match
-    across a cut and the token neither strips the whitespace before it nor
-    matches single words only. Occurrences are found left to right without
-    overlap, as the tokenizer matches them. The text is cut at enough of them to
-    make at most max_pieces pieces of similar length, since small pieces cost
-    more per character and concurrent requests share one thread pool. One
-    backend encode_batch call encodes the pieces in parallel without the GIL.
+    A fast tokenizer first extracts its non-normalized added tokens from the raw
+    text. It then encodes the text between them independently, so no merge
+    crosses an added token. A cut right before such a token therefore keeps the
+    ids of the whole text. This holds when no other added token can match across
+    a cut. The token itself must not strip the whitespace before it or match
+    single words only. The encoder finds occurrences left to right without
+    overlap, as the tokenizer matches them. Every piece but the last holds at
+    least 1/max_pieces of the text, because small pieces cost more per
+    character. One backend encode_batch call encodes the pieces in parallel
+    without the GIL.
     """
 
-    def __init__(self, backend, token: str, max_pieces: int = SPLIT_ENCODE_MAX_PIECES) -> None:
+    def __init__(
+        self, backend: Tokenizer, token: str, max_pieces: int = SPLIT_ENCODE_MAX_PIECES
+    ) -> None:
         self._backend = backend
         self.token = token
         self.max_pieces = max_pieces
@@ -425,9 +435,10 @@ class PrefixTokenCache:
         self._route: Callable[[str, str], list[int] | None] | None = None
         # Set by enable_split_encode. Used only after it matches the tokenizer's
         # own call on a first text.
-        self._split: _SplitEncoder | None = None
+        self._split_encoder: _SplitEncoder | None = None
         self._split_claimed = False
         self._split_verified = False
+        # Texts the split encoder cut into two or more pieces.
         self.split_encodes = 0
 
     def enable_split_encode(self, tokenizer: object) -> bool:
@@ -437,8 +448,8 @@ class PrefixTokenCache:
         Returns False, with a warning, when the pieces would not encode to the
         same ids as the whole text or the tokenizer cannot be copied.
         """
-        self._split = _SplitEncoder.create(tokenizer)
-        return self._split is not None
+        self._split_encoder = _SplitEncoder.create(tokenizer)
+        return self._split_encoder is not None
 
     def set_route(self, route: Callable[[str, str], list[int] | None] | None) -> None:
         """Hand prompts tagged with a routing key to ``route``, or stop if None.
@@ -513,8 +524,9 @@ class PrefixTokenCache:
             f"{self.route_failures} route failures, "
             f"{len(self._entries)} entries, {self._total_chars} cached chars"
             + (
-                f", {self.split_encodes} split encodes"
-                if self._split is not None
+                f", {self.split_encodes} texts cut into pieces"
+                + (" (no text was cut)" if self.split_encodes == 0 else "")
+                if self._split_encoder is not None
                 else ""
             )
         )
@@ -575,7 +587,7 @@ class PrefixTokenCache:
         self, tokenizer: OffsetTokenizer, text: str
     ) -> tuple[list[int], Sequence[tuple[int, int]]]:
         """:meth:`_tokenize`, or the split encoder once it has matched it on a first text."""
-        split = self._split
+        split = self._split_encoder
         if split is None:
             return self._tokenize(tokenizer, text)
         if not self._split_verified:
@@ -589,19 +601,22 @@ class PrefixTokenCache:
             if split.matches(text, ids, offsets):
                 self._split_verified = True
                 logger.info(
-                    f"Prefix token cache: split encode on, cutting before {split.token!r} "
-                    f"into at most {split.max_pieces} pieces"
+                    f"Prefix token cache: split encode on. It cuts texts before {split.token!r} "
+                    f"into at most {split.max_pieces} pieces, which helps only when prompts "
+                    "repeat that token."
                 )
             else:
-                self._split = None
+                self._split_encoder = None
                 logger.warning(
                     "Prefix token cache: split encode disabled: the first prompt encodes "
                     "differently in pieces than whole"
                 )
             return ids, offsets
-        with self._lock:
-            self.split_encodes += 1
-        return split(text)
+        ids, offsets = split(text)
+        if offsets.num_pieces > 1:
+            with self._lock:
+                self.split_encodes += 1
+        return ids, offsets
 
     @staticmethod
     def _tokenize(

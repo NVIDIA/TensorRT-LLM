@@ -9839,11 +9839,12 @@ class TorchLlmArgs(BaseLlmArgs):
     tokenization_cache_split_encode: bool = Field(
         default=False,
         description=
-        "With enable_tokenization_cache, the text the cache tokenizes is cut before occurrences of the "
-        "tokenizer's BOS token into at most 8 pieces of similar length, which the fast tokenizer encodes "
-        "in parallel in one call that releases the GIL. Used only when the tokenizer encodes the pieces "
-        "to the same ids as the whole text: a probe string is checked at startup and the first prompt "
-        "against the tokenizer's own call, and the cache tokenizes whole texts otherwise.",
+        "With enable_tokenization_cache, the cache cuts the text that it tokenizes before occurrences of the "
+        "tokenizer's BOS token. The fast tokenizer encodes the pieces in parallel in one call. This helps only "
+        "when a prompt contains the BOS token many times. Each piece but the last holds at least one eighth of "
+        "the text. At startup, the cache checks a probe string against the tokenizer's own call. It checks the "
+        "first prompt the same way. If either check fails, the cache tokenizes whole texts. Only the LLM's input "
+        "processor applies this option; the disaggregated router and trtllm-render do not.",
         status="prototype")
 
     prompt_token_cache_config: Optional[PromptTokenCacheConfig] = Field(
