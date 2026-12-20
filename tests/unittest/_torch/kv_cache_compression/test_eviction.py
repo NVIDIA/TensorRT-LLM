@@ -175,14 +175,6 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
     method._single_request_scores = torch.empty(4)
     peer = np.array([(index, 2, 0, 10, 0, 4) for index in (7, 8)], dtype=np.int64).reshape(-1)
 
-    peer_ready = 1
-
-    def gather(values, *, prefer_cpu):
-        assert prefer_cpu
-        if len(values) == 1:
-            return np.asarray([values, [2 if values[0] != 1 else peer_ready]])
-        return np.stack([values, peer])
-
     with (
         mock.patch.object(Distributed, "get") as group,
         mock.patch.object(
@@ -191,35 +183,44 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
         mock.patch.object(get_memory_buffers(), "get_buffer", return_value=torch.empty(8)),
         mocked_eviction_gpu(method) as stage,
     ):
-        group.return_value.tp_allgather_int64.side_effect = gather
+
+        def run(batch, *, peer_ready=1):
+            # Count and readiness are both one-element messages. Match by collective order.
+            replies = iter(([2], peer, [peer_ready]))
+
+            def gather(values, *, prefer_cpu):
+                assert prefer_cpu
+                return np.stack((values, next(replies)))
+
+            group.return_value.tp_allgather_int64.side_effect = gather
+            method.on_generation_step_end(SimpleNamespace(generation_requests=batch))
+
         for batch, active in (([], True), (requests[::-1], True), (requests, False)):
             caches[8].is_active = active
             with pytest.raises(RuntimeError, match="TP ranks disagree"):
-                method.on_generation_step_end(SimpleNamespace(generation_requests=batch))
+                run(batch)
         stage.assert_not_called()
         caches[8].is_active = True
-        method.on_generation_step_end(SimpleNamespace(generation_requests=requests))
+        run(requests)
         assert stage.call_count == 1
         caches[8].history_length = 11
         with pytest.raises(RuntimeError, match="finalized history"):
-            method.on_generation_step_end(SimpleNamespace(generation_requests=requests))
+            run(requests)
         group.return_value.tp_allgather_int64.assert_called_with([-1], prefer_cpu=True)
         assert stage.call_count == 1
         caches[8].history_length = 2
         for request in requests:
             request.py_num_compressed_tokens = 0
-        peer_ready = -1
         with pytest.raises(RuntimeError, match="TP peer failed"):
-            method.on_generation_step_end(SimpleNamespace(generation_requests=requests))
+            run(requests, peer_ready=-1)
         stage.assert_called_once()
-        peer_ready = 0
-        method.on_generation_step_end(SimpleNamespace(generation_requests=requests))
+        run(requests, peer_ready=0)
         assert [len(call.args[0]) for call in stage.call_args_list] == [2, 1, 1]
         for request in requests:
             request.py_num_compressed_tokens = 0
         group.reset_mock()
         method._shared_score_mapping = None
-        method.on_generation_step_end(SimpleNamespace(generation_requests=requests[:1]))
+        run(requests[:1])
         group.assert_not_called()
         assert stage.call_count == 4
 
