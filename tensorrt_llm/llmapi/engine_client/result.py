@@ -838,7 +838,9 @@ class GenerationResultBase:
                     self._disaggregated_params or DisaggregatedParams(),
                     ctx_usage=ctx_usage,
                 )
-            if context_phase_params is not None:
+            if isinstance(context_phase_params, DisaggregatedParams):
+                self._disaggregated_params = context_phase_params
+            elif context_phase_params is not None:
                 existing_disagg_params = self.disaggregated_params
                 remote_tail_start = getattr(response_result,
                                             "remote_tail_start", None)
@@ -900,7 +902,8 @@ class GenerationResultBase:
             # For context_only responses, carry the first gen token's
             # logprobs and generation logits so the generation_only side
             # can prepend them.
-            if (context_phase_params is not None
+            if (context_phase_params is not None and
+                    not isinstance(context_phase_params, DisaggregatedParams)
                     and self._disaggregated_params is not None
                     and self._disaggregated_params.remote_tail_start is None):
                 first_gen_lp = getattr(response_result, "first_gen_log_probs",
