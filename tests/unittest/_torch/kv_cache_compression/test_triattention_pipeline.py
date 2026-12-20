@@ -146,7 +146,7 @@ class TestConfigAndFactory:
             )
             assert isinstance(method, TriAttentionCompressionManager)
             method.bind_kv_cache_managers(cache)
-            initialize.assert_called_once_with()
+            initialize.assert_called_once()
             assert cache.kv_compression_manages_history
 
     @pytest.mark.cpu_only
@@ -202,7 +202,7 @@ class TestConfigAndFactory:
         assert cfg.changes_physical_kv_length
         assert cfg.supports_block_reuse()
         assert not cfg.supports_speculative_decoding()
-        initialize.assert_called_once_with()
+        initialize.assert_called_once()
 
         # The selector limit applies to both single-request and batch execution.
         # Reject unsupported budgets before calibration I/O, while accepting the boundary.
@@ -759,6 +759,23 @@ class TestKernelMaskedSwa:
             mtp_layer_types=["sliding_attention"],
             mtp_sliding_windows=[4],
         )
+        from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+
+        engine = _factory_model_engine(config)
+        engine.spec_config = SimpleNamespace(
+            spec_dec_mode=SpeculativeDecodingMode.MTP, num_nextn_predict_layers=1
+        )
+        with (
+            mock.patch("tensorrt_llm._torch.pyexecutor._util.is_sm_100f", return_value=True),
+            mock.patch.object(TriAttentionCompressionManager, "_load_calibration") as load,
+            pytest.raises(ValueError, match="non-rotary EXAONE"),
+        ):
+            create_kv_cache_compression_manager(
+                _make_tri_config(),
+                model_engine=engine,
+                kv_cache_config=SimpleNamespace(enable_block_reuse=False),
+            )
+        load.assert_not_called()
         method = TriAttentionCompressionManager(
             _make_tri_config(budget=4096), pretrained_config=config
         )

@@ -5310,11 +5310,12 @@ def test_node_budget_counts_codec_arenas_without_stage_through_host():
 @pytest.mark.parametrize(
     "connector", [MooncakeStoreConnectorScheduler, MooncakeStoreConnectorWorker]
 )
-def test_token_eviction_rejected_before_opening_store(connector):
+def test_token_eviction_rejected_before_opening_store(connector, monkeypatch):
     args = make_llm_args()
     args.kv_cache_compression_config = TriAttentionKvCacheCompressionConfig(
         calibration_path="unused.pt"
     )
+    monkeypatch.setattr(worker_module, "_open_store", lambda *_: pytest.fail("Store opened"))
     with pytest.raises(NotImplementedError, match="mooncake-store.*physical KV length"):
         connector(args)
 

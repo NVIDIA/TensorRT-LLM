@@ -3100,9 +3100,8 @@ class KVCacheCompressionManager(BaseResourceManager):
         *,
         pretrained_config: Optional["PretrainedConfig"] = None,
     ) -> None:
-        if type(
-                self
-        ).on_context_chunk_end is not KVCacheCompressionManager.on_context_chunk_end:
+        hook = type(self).on_context_chunk_end
+        if hook is not KVCacheCompressionManager.on_context_chunk_end:
             self._missing_context_ids = set()
         self.config = config
         self.pretrained_config = pretrained_config
@@ -3123,6 +3122,10 @@ class KVCacheCompressionManager(BaseResourceManager):
                 draft_kv_cache_manager, KVCacheManagerV2):
             raise TypeError(
                 "draft KV-cache compression requires KVCacheManagerV2")
+        if self._missing_context_ids is not None and not self.cross_rank_stages:
+            mapping = kv_cache_manager.mapping
+            if mapping.tp_size > 1 and mapping.tp_group_shares_requests:
+                self.cross_rank_stages = ("input", )
         self.kv_cache_manager = kv_cache_manager
         self.draft_kv_cache_manager = draft_kv_cache_manager
         kv_cache_manager.kv_compression_manages_history = (
@@ -3238,6 +3241,18 @@ class KVCacheCompressionManager(BaseResourceManager):
         caches here: the executor has yet to reconcile this forward's KV.
         """
 
+    def _missing_context_inputs(self) -> Set[int]:
+        """Combine already allocated ID sets only for the current decision."""
+        missing = self._missing_context_ids
+        assert missing is not None
+        mapping = self.kv_cache_manager.mapping
+        if not mapping.tp_group_shares_requests or mapping.tp_size == 1:
+            return missing
+        group = Distributed.get(mapping)
+        # All ranks participate with their local set, even when it is empty.
+        peers = group.tp_allgather(missing, small_payload=True)
+        return set().union(*peers) if any(peers) else missing
+
     def on_context_step_end(self, requests: List["LlmRequest"],
                             **kwargs) -> None:
         """Fired once per iteration with the requests whose prefill finished
@@ -3316,9 +3331,16 @@ class KVCacheCompressionManager(BaseResourceManager):
         managers so PyExecutor passes ``attn_metadata`` /
         ``kv_cache_dtype_byte_size`` through transparently.
         """
-        if scheduled_batch.context_requests_last_chunk:
-            self.on_context_step_end(
-                scheduled_batch.context_requests_last_chunk)
+        completed = scheduled_batch.context_requests_last_chunk
+        if (self._missing_context_ids is not None
+                and type(self).on_context_step_end
+                is not KVCacheCompressionManager.on_context_step_end):
+            if missing := self._missing_context_inputs():
+                completed = [
+                    r for r in completed if r.py_request_id not in missing
+                ]
+        if completed:
+            self.on_context_step_end(completed)
         self.on_generation_step_end(scheduled_batch)
 
     def free_resources(self, request: "LlmRequest") -> None:

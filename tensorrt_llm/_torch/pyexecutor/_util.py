@@ -108,6 +108,7 @@ from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
 from .kv_cache.kv_cache_manager_v2 import (DRAFT_KV_OPT_IN_KWARGS,
                                            KVCacheLayerOwner, KVCacheLayerSpec,
                                            KVCacheManagerV2, Role,
+                                           _raise_on_every_rank,
                                            _resolve_v2_max_attention_window_vec)
 from .kv_cache.mamba_cache_manager import (CppMambaHybridCacheManager,
                                            MambaHybridCacheManagerV2,
@@ -5930,9 +5931,18 @@ def create_kv_cache_compression_manager(
             model_engine.mapping,
             is_disagg=is_disagg,
             has_independent_draft_kv_cache=has_independent_draft_kv_cache)
+        pretrained = model_engine.model.model_config.pretrained_config
+        spec = model_engine.spec_config
+        if (spec is not None and not has_independent_draft_kv_cache
+                and spec.spec_dec_mode.is_mtp_one_model()
+                and getattr(pretrained.get_text_config(), "model_type", None)
+                == "exaone_moe" and get_num_spec_layers(spec)):
+            raise ValueError(
+                "TriAttention cannot score non-rotary EXAONE keys with appended MTP layers."
+            )
         return TriAttentionCompressionManager(
             config,
-            pretrained_config=model_engine.model.model_config.pretrained_config,
+            pretrained_config=pretrained,
             model=model_engine.model,
             mapping=model_engine.mapping,
         )
@@ -6293,10 +6303,16 @@ def create_py_executor_resources(
     compression_manager = resources.get(
         ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
     if compression_manager is not None:
-        compression_manager.bind_kv_cache_managers(
-            resources[ResourceManagerType.KV_CACHE_MANAGER],
-            resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER),
-        )
+        # A rank-local layout error must reach all ranks before the warmup barrier.
+        bind_error = None
+        try:
+            compression_manager.bind_kv_cache_managers(
+                resources[ResourceManagerType.KV_CACHE_MANAGER],
+                resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER),
+            )
+        except Exception as error:
+            bind_error = error
+        _raise_on_every_rank(bind_error, mapping, "KV compression binding")
     resource_manager = ResourceManager(resources)
 
     # KV cache manager runs last (others may depend on it), except the

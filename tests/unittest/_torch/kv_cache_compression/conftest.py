@@ -116,9 +116,10 @@ def make_fake_v2(enable_block_reuse=False, *, is_draft=False):
         uses_device_expansion=False,
         uses_device_staging=False,
     )
-    fake_v2.pp_layers = []
-    fake_v2.layer_offsets = {}
-    fake_v2.layer_to_pool_mapping_dict = {}
+    fake_v2.pp_layers = [0]
+    fake_v2.layer_offsets = {0: 0}
+    fake_v2.layer_to_pool_mapping_dict = {0: 0}
+    fake_v2.get_buffers = mock.Mock(return_value=torch.empty(1, 2, 1, 32, 64))
     return fake_v2
 
 

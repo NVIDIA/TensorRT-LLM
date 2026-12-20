@@ -164,8 +164,9 @@ before the previous iteration's resource update. Keep the callback local
 and read-only with respect to KV pages. Ranks without prefill work skip it.
 The existing `on_context_step_end` still receives only completed prompts.
 Return the IDs of requests with missing observations from `on_context_chunk_end`.
-The eviction manager skips those requests until release or replay. Ranks sharing
-scores agree on missing inputs in the same exchange that checks request order.
+The observer retains local misses until release or replay. Ranks sharing
+requests exchange these IDs before final-context compression and before
+evaluating eviction predicates. Peer-only misses apply to the current decision.
 A callback must not raise for missing data. Unexpected errors propagate after
 the forward stream handoff.
 
@@ -226,7 +227,8 @@ The internal tuple describes support and does not enable modes in the engine.
 Use the existing `SpeculativeDecodingMode` members. TriAttention lists MTP,
 MTP-EAGLE and EAGLE3 for `union`, and leaves the tuple empty for other
 modes. The target's selection also moves any appended draft layers. Draft
-layers do not need calibration or contribute to target scores.
+layers do not need calibration or contribute to target scores. Appended MTP
+layers on EXAONE are unsupported because its full-attention keys skip RoPE.
 
 The dense mover requires one beam and compatible HND strides for each
 writer. TriAttention supports pipeline parallelism for `per_layer_perhead`.
@@ -272,8 +274,10 @@ The failure path adds no collective to successful steps.
 4. Complete selection and compaction on the ordered stream. Pass the same
    destination ranges to `update_cache_lengths` after the stream handoff. They
    exclude the target and draft reservations. Use the reservations recorded on
-   each `EvictionRequest` for both movement and resizing. Capacity headroom is
-   an allocation bound and can exceed a step's actual draft width.
+   each `EvictionRequest` for both movement and resizing. A skipped forward
+   may retain its allocation. With attention DP, TriAttention retries deferred
+   eviction at the next generation start once transfers finish and only the
+   new step owns a reservation, before publishing its page table.
 
 For example, `range(4, 7)` and `range(4, 6)` keep three and two selected
 positions in one batch. See

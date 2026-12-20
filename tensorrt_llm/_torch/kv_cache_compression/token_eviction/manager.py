@@ -35,7 +35,6 @@ if TYPE_CHECKING:
     from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from ...pyexecutor.llm_request import LlmRequest
     from ...speculative.interface import SpeculativeDecodingMode
-    from .compaction.dense_kv import KVWriterLayouts
 
 
 class EvictionRequest(NamedTuple):
@@ -109,10 +108,10 @@ class TokenEvictionManager(KVCacheCompressionManager):
     """Coordinate requests and rank participation for token eviction."""
 
     capabilities = EvictionCapabilities()
-    _kv_writer_layouts: KVWriterLayouts | None = None
     supported_speculative_modes: tuple[SpeculativeDecodingMode, ...] = ()
     # Target and draft slots that KVCM could not reclaim while a request was suspended.
     _unreclaimed_slots: dict[int, tuple[int, int]] | None = None
+    _deferred_evictions: set[int] | None = None
 
     def bind_kv_cache_managers(
         self,
@@ -126,14 +125,6 @@ class TokenEvictionManager(KVCacheCompressionManager):
             is_disagg=kv_cache_manager.is_disagg,
             has_independent_draft_kv_cache=draft_kv_cache_manager is not None,
         )
-        if (
-            self._missing_context_ids is not None
-            and not self.cross_rank_stages
-            and mapping.tp_size > 1
-            and mapping.tp_group_shares_requests
-        ):
-            # Even a local scorer must agree on which observations are complete.
-            self.cross_rank_stages = ("input",)
         if self.cross_rank_stages:
             unknown = set(self.cross_rank_stages).difference(get_args(CompressionStage))
             if unknown:
@@ -146,18 +137,20 @@ class TokenEvictionManager(KVCacheCompressionManager):
             layout = kv_layout_kind(cache)
             if layout not in self.capabilities.kv_layouts:
                 raise NotImplementedError(f"Unsupported {role} KV layout: {layout}")
-            if layout == "dense_kv":
-                # The request page snapshot gathers only beam zero.
-                if cache.max_beam_width > 1:
-                    raise ValueError(f"Dense {role} KV compaction requires max_beam_width=1")
-                if self._kv_writer_layouts is not None:
-                    self._kv_writer_layouts.validate(cache, role)
+            # The request page snapshot gathers only beam zero.
+            if layout == "dense_kv" and cache.max_beam_width > 1:
+                raise ValueError(f"Dense {role} KV compaction requires max_beam_width=1")
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
         self._unreclaimed_slots = {} if kv_cache_manager.max_total_draft_tokens else None
 
     def on_request_finish(self, request: LlmRequest, **kwargs) -> None:
+        self._clear_eviction_state(request.py_request_id)
+
+    def _clear_eviction_state(self, rid: int) -> None:
+        if self._deferred_evictions:
+            self._deferred_evictions.discard(rid)
         if self._unreclaimed_slots:
-            self._unreclaimed_slots.pop(request.py_request_id, None)
+            self._unreclaimed_slots.pop(rid, None)
 
     def stage_group(self, stage: CompressionStage) -> Distributed | None:
         """Only ranks serving the same requests can share token data."""
@@ -184,8 +177,12 @@ class TokenEvictionManager(KVCacheCompressionManager):
         unreclaimed = self._unreclaimed_slots
         missing = self._missing_context_ids
         group = self.stage_group("scoring")
-        if group is None and missing is not None:
-            group = self.stage_group("input")
+        if missing is not None:
+            group = group or self.stage_group("input")
+            missing = self._missing_context_inputs()
+        retained = manager._retained_generation_allocations
+        draft_retained = draft._retained_generation_allocations if draft is not None else None
+        deferred = self._deferred_evictions
         candidates = []
         try:
             for request in requests:
@@ -198,17 +195,18 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 ):
                     continue
                 rid = request.py_request_id
-                if group is None and missing and rid in missing:
+                if (missing and rid in missing) or (deferred and rid in deferred):
                     continue
                 # A skipped forward keeps its pages for retry, even with zero draft tokens.
-                if rid in manager._retained_generation_allocations or (
-                    draft is not None and rid in draft._retained_generation_allocations
-                ):
+                if rid in retained or (draft_retained and rid in draft_retained):
+                    if deferred is not None:
+                        deferred.add(rid)
                     continue
                 target_cache = manager.kv_cache_map.get(rid)
                 if target_cache is None:
                     continue
                 draft_cache = draft.kv_cache_map[rid] if draft is not None else None
+                reserved = manager.num_extra_kv_tokens
                 if not target_cache.is_active or (
                     draft_cache is not None and not draft_cache.is_active
                 ):
@@ -218,9 +216,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
                         confirmed = (
                             request.max_beam_num_tokens - 1 - request.py_num_compressed_tokens
                         )
-                        target_extra = (
-                            target_cache.capacity - confirmed - manager.num_extra_kv_tokens
-                        )
+                        target_extra = target_cache.capacity - confirmed - reserved
                         draft_extra = (
                             draft_cache.capacity - confirmed - draft.num_extra_kv_tokens
                             if draft_cache is not None
@@ -230,7 +226,6 @@ class TokenEvictionManager(KVCacheCompressionManager):
                             raise RuntimeError(f"Suspended KV cache too short for request {rid}")
                         unreclaimed[rid] = (target_extra, draft_extra)
                     continue
-                reserved = manager.num_extra_kv_tokens
                 if rid in reserved_ids:
                     # KVCM has retired the completed step. The next allocation can be narrower
                     # than the configured maximum, even when speculation is enabled.
@@ -268,9 +263,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 (r.py_request_id, r.py_prompt_len, r.py_num_compressed_tokens, length)
                 for r, _, _, length, _, _ in candidates
             ]
-            if missing is not None:
-                rows = [(*row, row[0] in missing) for row in rows]
-            plan = np.asarray(rows, dtype=np.uint64).view(np.int64) if rows else None
+            plan = np.asarray(rows, dtype=np.uint64).view(np.int64).ravel() if rows else None
         except Exception:
             if group is not None:
                 group.tp_allgather_int64([-1], prefer_cpu=True)
@@ -279,18 +272,6 @@ class TokenEvictionManager(KVCacheCompressionManager):
         count = len(candidates)
         if (group.tp_allgather_int64([count], prefer_cpu=True) != count).any():
             raise RuntimeError("TP ranks disagree on eviction request count")
-        if plan is None:
-            return candidates
-        peers = group.tp_allgather_int64(plan.ravel(), prefer_cpu=True).reshape(-1, *plan.shape)
-        identity = slice(None, -1 if missing is not None else None)
-        if (peers[:, :, identity] != plan[:, identity]).any():
+        if plan is not None and (group.tp_allgather_int64(plan, prefer_cpu=True) != plan).any():
             raise RuntimeError("TP ranks disagree on eviction requests or lengths")
-        if missing is not None:
-            # Every rank skips the same rows. One missing chunk invalidates the whole input.
-            missing.update(
-                item.request.py_request_id
-                for item, absent in zip(candidates, peers[:, :, -1].any(axis=0), strict=True)
-                if absent
-            )
-            return [item for item in candidates if item.request.py_request_id not in missing]
         return candidates

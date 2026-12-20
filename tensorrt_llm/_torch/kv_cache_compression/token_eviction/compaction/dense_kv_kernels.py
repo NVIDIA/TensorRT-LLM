@@ -44,7 +44,6 @@ def _pack_move_sources_kernel(
     DENSE_TOTAL: tl.constexpr,
     NUM_WINDOWS: tl.constexpr,
     WINDOWS: tl.constexpr,
-    WINDOW_STRIDES: tl.constexpr,
     OFFSET_STRIDE: tl.constexpr,
     BLOCK: tl.constexpr = 256,
 ):
@@ -68,17 +67,16 @@ def _pack_move_sources_kernel(
             output_row = decision_row.to(tl.int64) + copy
             dense_dst = output_row * DENSE_TOTAL + dense_begin + move
             tl.store(dense_move_indices + dense_dst, dense_source, mask=move < dense_count)
-            # One set of consecutive positions per window size, shared by all its layers.
-            for group in tl.static_range(NUM_WINDOWS):
-                start = swa_move_offsets + group * OFFSET_STRIDE + request
-                begin = tl.load(start)
-                count = tl.load(start + 1) - begin
-                dst = output_row * WINDOW_STRIDES[group] + begin + move
-                tl.store(
-                    swa_move_indices[group] + dst,
-                    valid_len - WINDOWS[group] + move,
-                    mask=(move < count) & (output_row < NUM_KV_HEADS),
-                )
+        # All heads in a sliding layer use the same consecutive positions.
+        for group in tl.static_range(NUM_WINDOWS):
+            start = swa_move_offsets + group * OFFSET_STRIDE + request
+            begin = tl.load(start)
+            count = tl.load(start + 1) - begin
+            tl.store(
+                swa_move_indices[group] + begin + move,
+                valid_len - WINDOWS[group] + move,
+                mask=(decision_row == 0) & (move < count),
+            )
 
 
 def build_dense_kv_copy(
@@ -136,7 +134,7 @@ def build_dense_kv_copy(
         if swa_destination_starts is None or swa_move_offsets is None:
             raise ValueError("Sliding layers need destination starts and move offsets")
         indices = torch.empty(
-            (num_kv_heads, (window + protected_tail_capacity) * max_requests),
+            (1, (window + protected_tail_capacity) * max_requests),
             dtype=torch.int32,
             device=device,
         )
@@ -162,7 +160,6 @@ def build_dense_kv_copy(
         DENSE_TOTAL=int(dense_move_indices.shape[-1]),
         NUM_WINDOWS=len(windows),
         WINDOWS=windows,
-        WINDOW_STRIDES=tuple(indices.shape[1] for indices in swa_move_indices),
         OFFSET_STRIDE=max_requests + 1,
     )
     launches = []

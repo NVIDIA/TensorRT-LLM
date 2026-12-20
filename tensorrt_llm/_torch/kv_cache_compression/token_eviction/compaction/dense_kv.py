@@ -39,65 +39,6 @@ if TYPE_CHECKING:
     from ..manager import EvictionRequest
 
 
-class KVWriterLayouts:
-    """Keep the selected target and draft layouts without retaining the model."""
-
-    def __init__(self, model: torch.nn.Module) -> None:
-        from ....attention.backends import AttentionBackend, VanillaAttentionMetadata
-        from ....attention.backends.utils import get_attention_backend
-
-        def writer_layout(owner: object) -> str | None:
-            writer = getattr(owner, "attn", None)
-            if not isinstance(writer, AttentionBackend):
-                backend = getattr(owner, "attn_backend", None)
-                if not backend:
-                    return None
-                writer = get_attention_backend(backend)
-            # Vanilla overrides the inherited HND default in metadata.__post_init__.
-            if issubclass(writer.Metadata, VanillaAttentionMetadata):
-                return "NHD"
-            return writer.Metadata.kv_layout
-
-        def layouts(config: object) -> tuple[str | None, dict[int, str]]:
-            by_layer = {}
-            for ref in getattr(config, "extra_attrs", {}).get("attn_layers", {}).values():
-                layer = ref()
-                layout = writer_layout(layer)
-                if layout is not None:
-                    by_layer[layer.layer_idx] = layout
-            return writer_layout(config), by_layer
-
-        self.target = layouts(getattr(model, "model_config", None))
-        draft = getattr(model, "draft_config", None)
-        self.draft = layouts(draft) if draft is not None else self.target
-
-    def validate(self, cache: KVCacheManagerV2, role: str) -> None:
-        """Compare each writer's actual head and token strides with the native HND copy."""
-        draft_layers = set(cache.draft_layer_ids) if self.draft is not self.target else set()
-        heads = None
-        for local, layer in enumerate(cache.pp_layers):
-            if cache.is_local_recurrent_layer(local):
-                continue
-            default, by_layer = (
-                self.draft if role == "draft" or layer in draft_layers else self.target
-            )
-            layout = by_layer.get(layer, default)
-            pool = cache.get_buffers(layer, kv_layout=layout or "HND")
-            if pool is None or pool.ndim != 5 or pool.shape[1] != 2:
-                raise ValueError(f"Expected paired {role} K/V pages at layer {layer}")
-            # A single local head has the same address in both orders.
-            if layout == "NHD":
-                pool = pool.transpose(2, 3)
-            if not pool.is_contiguous() or (layout is None and pool.shape[2] > 1):
-                raise ValueError(
-                    f"Dense {role} KV compaction requires HND storage at layer {layer}, "
-                    f"got {layout or 'unknown'} writer layout"
-                )
-            if heads is not None and heads != pool.shape[2]:
-                raise ValueError(f"Dense {role} KV layers require the same number of KV heads")
-            heads = pool.shape[2]
-
-
 @dataclass(frozen=True)
 class KVLayout:
     """Local cache pools and layer indices shared by scoring and compaction."""
@@ -114,14 +55,13 @@ def build_dense_kv_layout(
     *,
     model_config: object | None = None,
     attention_windows: Mapping[int, int | None] | None = None,
+    writers: Mapping[int, str | None] | None = None,
 ) -> KVLayout:
     """Map the global model configuration to local cache pools and attention layers."""
-    # Recurrent state has its own slots. It has no per-token K/V rows to score or move.
-    layers = tuple(
-        int(layer)
-        for local, layer in enumerate(manager.pp_layers)
-        if not manager.is_local_recurrent_layer(local)
-    )
+    if manager.kv_factor != 2:
+        from ..manager import kv_layout_kind
+
+        raise NotImplementedError(f"Unsupported KV layout: {kv_layout_kind(manager)}")
     # TODO: Map global positions to local rows before moving context-sharded caches.
     if manager.mapping.cp_size > 1 or manager.mapping.helix_repurposed_cp_size > 1:
         raise ValueError("Dense KV compaction requires a complete, unsharded token sequence")
@@ -130,35 +70,42 @@ def build_dense_kv_layout(
         raise ValueError("Dense KV compaction cannot move a host-backed sparse cache")
     if manager.mixed_precision_high_layers:
         raise ValueError("Dense KV compaction requires a single active cache representation")
-    for i in layers:
-        if manager.get_layer_kv_factor(i) != 2:
-            raise ValueError(f"Dense KV compaction requires paired K/V pages at layer {i}")
-        if manager.has_buffer(manager.layer_offsets[i], Role.INDEX_KEY):
-            raise ValueError("Dense KV compaction cannot leave a separate index behind")
-
-    pools = tuple(manager.get_buffers(i, kv_layout="HND") for i in layers)
-    if not pools or any(pool is None or pool.ndim != 5 or pool.shape[1] != 2 for pool in pools):
-        raise ValueError("Dense KV compaction requires paired K/V pages in HND layout")
-    pool_ids = tuple(
-        int(manager.layer_to_pool_mapping_dict[manager.layer_offsets[i]]) for i in layers
-    )
-
-    # A pool-wide snapshot cannot encode different page scales within that pool.
-    if manager._use_per_layer_page_tables:
-        for layer, pool_id in zip(layers, pool_ids, strict=True):
-            if manager.get_layer_page_index_scale(layer) != manager._index_scale_ints[pool_id]:
-                raise ValueError(
-                    f"Dense KV compaction needs a per-layer page table for layer {layer}"
-                )
-
-    # The model defines which tokens attention uses. The cache may retain extra history.
+    role = "draft" if manager.is_draft else "target"
     windows = manager.max_attention_window_vec
     if windows and len(windows) != len(manager.pp_layers):
         raise ValueError("KV retention windows must match the local layers")
-    dense = []
+    pools, pool_ids, layers, dense = [], [], [], []
     sliding: dict[int, list[int]] = {}
-    for local, layer in enumerate(layers):
-        retained = windows[manager.layer_offsets[layer]] if windows else None
+    for local, layer in enumerate(manager.pp_layers):
+        if manager.is_local_recurrent_layer(local):
+            continue
+        if manager.get_layer_kv_factor(layer) != 2:
+            raise ValueError(f"Dense KV compaction requires paired K/V pages at layer {layer}")
+        if manager.has_buffer(local, Role.INDEX_KEY):
+            raise ValueError("Dense KV compaction cannot leave a separate index behind")
+
+        # Validate and reuse the writer's actual view. NHD can be head-major with one KV head.
+        order = writers[layer] if writers is not None else "HND"
+        pool = manager.get_buffers(layer, kv_layout=order or "HND")
+        if pool is None or pool.ndim != 5 or pool.shape[1] != 2:
+            raise ValueError(f"Expected paired K/V pages for {role} layer {layer}")
+        if order == "NHD":
+            pool = pool.transpose(2, 3)
+        if not pool.is_contiguous() or (order is None and pool.shape[2] > 1):
+            raise ValueError(
+                f"Dense {role} KV needs HND storage at layer {layer}, got {order or 'unknown'}"
+            )
+        if pools and pool.shape[2] != pools[0].shape[2]:
+            raise ValueError(f"Dense {role} KV layers require the same number of KV heads")
+
+        pool_id = int(manager.layer_to_pool_mapping_dict[local])
+        if (
+            manager._use_per_layer_page_tables
+            and manager.get_layer_page_index_scale(layer) != manager._index_scale_ints[pool_id]
+        ):
+            raise ValueError(f"Dense KV compaction needs a per-layer page table for layer {layer}")
+
+        retained = windows[local] if windows else None
         if attention_windows is not None and layer in attention_windows:
             logical = attention_windows[layer]
         elif model_config is not None:
@@ -168,15 +115,22 @@ def build_dense_kv_layout(
         if retained is not None and (logical is None or retained < logical):
             raise ValueError(f"KV retention does not cover the attention window of layer {layer}")
         if logical is None:
-            dense.append(local)
+            dense.append(len(pools))
         elif logical > 0:
-            sliding.setdefault(logical, []).append(local)
+            sliding.setdefault(logical, []).append(len(pools))
         else:
             raise ValueError(f"Invalid attention window {logical} for layer {layer}")
+        pools.append(pool)
+        pool_ids.append(pool_id)
+        layers.append(int(layer))
     if not dense:
         raise ValueError("Dense KV compaction needs at least one full-attention layer")
     return KVLayout(
-        pools, pool_ids, tuple(dense), {w: tuple(ids) for w, ids in sliding.items()}, layers
+        tuple(pools),
+        tuple(pool_ids),
+        tuple(dense),
+        {w: tuple(ids) for w, ids in sliding.items()},
+        tuple(layers),
     )
 
 
@@ -218,6 +172,7 @@ class DenseKVCompaction:
         layout: KVLayout,
         *,
         kept_positions: torch.Tensor,
+        draft_layout: KVLayout | None = None,
         max_requests_per_round: int | None = None,
     ) -> None:
         self.layout = layout
@@ -263,7 +218,9 @@ class DenseKVCompaction:
         for cache in (target, draft):
             if cache is None:
                 continue
-            cache_layout = layout if cache is target else build_dense_kv_layout(cache)
+            cache_layout = (
+                layout if cache is target else draft_layout or build_dense_kv_layout(cache)
+            )
             if cache is draft and cache_layout.sliding_layers:
                 raise ValueError("Dense draft compaction requires full-attention layers")
             # Completion reservations can reduce max_seq_len after KVCM sized the live table.

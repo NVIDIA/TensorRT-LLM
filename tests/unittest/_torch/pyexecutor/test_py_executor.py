@@ -416,6 +416,33 @@ def test_context_chunk_end_skips_unobserved_work(case):
         executor._handle_errors.assert_not_called()
 
 
+def test_failed_observer_releases_forward_outputs_without_cyclic_gc():
+    import weakref
+
+    class Output(dict):
+        pass
+
+    refs = []
+
+    def forward(*args, **kwargs):
+        output = Output()
+        refs.append(weakref.ref(output))
+        return output
+
+    def failed(requests):
+        raise ValueError("failed observation")
+
+    executor = _forward_step_executor(Mock(route_capture=None, forward=forward))
+    executor._on_context_chunk_end = failed
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [
+        types.SimpleNamespace(is_dummy=False, context_chunk_size=2)
+    ]
+    assert _run_forward_step(executor, batch) is None
+    executor._kv_connector_wait_for_save.assert_called_once()
+    assert refs[0]() is None
+
+
 @pytest.mark.parametrize("failure", ["forward", "no_outputs", "observer"])
 def test_forward_cannot_skip_cross_rank_resource_updates(failure):
     engine = Mock(route_capture=None)

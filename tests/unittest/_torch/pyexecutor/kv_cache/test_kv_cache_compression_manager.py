@@ -109,6 +109,7 @@ def _v2_manager(*, is_draft: bool):
     manager.enable_block_reuse = False
     manager.kv_compression_manages_history = False
     manager.is_draft = is_draft
+    manager.mapping = SimpleNamespace(tp_size=1, tp_group_shares_requests=True)
     return manager
 
 
@@ -476,7 +477,8 @@ class TestKvCacheCreatorLifecycle:
         assert ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER not in resources
 
 
-def test_executor_binds_iteration_manager_after_extra_resource_registration() -> None:
+@pytest.mark.parametrize("failure", [None, "local", "peer"])
+def test_executor_binds_iteration_manager_after_extra_resource_registration(failure) -> None:
     class _StopAfterBind(Exception):
         pass
 
@@ -495,15 +497,22 @@ def test_executor_binds_iteration_manager_after_extra_resource_registration() ->
     )
     model_engine = SimpleNamespace(spec_config=None)
 
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+
+    if failure == "local":
+        compression_manager.bind_kv_cache_managers.side_effect = ValueError("writer layout")
+    expected = {"local": ValueError, "peer": RuntimeError, None: _StopAfterBind}
     with (
+        patch.object(Distributed, "get") as group,
         patch.object(util_mod, "set_low_latency_dispatch"),
         patch.object(util_mod, "ResourceManager", side_effect=_StopAfterBind),
-        pytest.raises(_StopAfterBind),
+        pytest.raises(expected[failure]) as raised,
     ):
+        group.return_value.allreduce.return_value = int(failure is not None)
         util_mod.create_py_executor_instance(
             dist=None,
             resources=resources,
-            mapping=SimpleNamespace(),
+            mapping=SimpleNamespace(world_size=2),
             llm_args=llm_args,
             ctx_chunk_config=None,
             model_engine=model_engine,
@@ -513,6 +522,9 @@ def test_executor_binds_iteration_manager_after_extra_resource_registration() ->
             max_num_sequences=1,
         )
 
+    if failure:
+        assert ("writer layout" if failure == "local" else "another rank") in str(raised.value)
+    group.return_value.allreduce.assert_called_once()
     compression_manager.bind_kv_cache_managers.assert_called_once_with(
         target_manager, draft_manager
     )

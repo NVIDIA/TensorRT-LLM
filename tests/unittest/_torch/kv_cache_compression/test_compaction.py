@@ -161,10 +161,10 @@ def test_eager_compaction_rebases_masked_swa_window_and_tail(per_layer):
     device = torch.device("cuda", torch.cuda.current_device())
     dense_pages = torch.tensor([[2, 0, 1], [5, 3, 4]], dtype=torch.int32, device=device)
     swa_pages = torch.tensor([[1, 2, 0], [4, 5, 3]], dtype=torch.int32, device=device)
-    initial = _make_ramp_pools(4, num_kv_heads=1, device=device)
+    initial = _make_ramp_pools(4, num_kv_heads=2, device=device)
     pools = [pool.clone() for pool in initial]
     keep = torch.tensor([[16, 32, 40, 56], [16, 24, 40, 48]], dtype=torch.int32, device=device)
-    positions = torch.stack((keep, keep + 1), dim=1) if per_layer else keep[:, None]
+    positions = torch.stack((keep, keep, keep + 1, keep + 1), dim=1) if per_layer else keep[:, None]
     lengths, tails = [64, 56], [2, 1]
     _compact(
         KVLayout(
@@ -185,7 +185,7 @@ def test_eager_compaction_rebases_masked_swa_window_and_tail(per_layer):
                 source = torch.arange(length - window, end, device=device)
             else:
                 pages, start = dense_pages[i], 2
-                selected = positions[i, layer if per_layer else 0]
+                selected = positions[i, 2 * layer if per_layer else 0]
                 source = torch.cat((selected, torch.arange(length, end, device=device)))
             before = _logical_view(initial[layer], pages.long())
             after = _logical_view(pools[layer], pages.long())

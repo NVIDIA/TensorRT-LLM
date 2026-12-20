@@ -324,6 +324,8 @@ def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second)
             torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=42)
         ),
         mock.patch.object(Buffers, "_allocate_raw", side_effect=torch.OutOfMemoryError),
+        mock.patch.object(Buffers, "_evict_unreserved", return_value=0),
+        mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
     ):
         stage.side_effect = execute
         batch = SimpleNamespace(generation_requests=requests)
@@ -348,31 +350,34 @@ def test_batch_scores_reuse_allocator_and_report_oom():
     manager._single_request_scores = torch.empty(16, dtype=torch.float32)
     score_buffer = torch.empty(32, dtype=torch.float32)
     with (
-        mock.patch.object(torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")),
         mock.patch.object(
             Buffers,
             "_allocate_raw",
             side_effect=[
+                torch.OutOfMemoryError,
                 score_buffer,
-                score_buffer,
+                torch.OutOfMemoryError,
+                torch.OutOfMemoryError,
                 torch.OutOfMemoryError,
                 RuntimeError("unexpected allocation error"),
             ],
         ) as allocate,
+        mock.patch.object(Buffers, "_evict_unreserved", return_value=128) as reclaim,
+        mock.patch.object(
+            torch.cuda, "is_current_stream_capturing", side_effect=[False, False, True]
+        ),
         mock.patch.object(logger, "warning_once") as warning,
     ):
         assert manager._batch_score_buffer(2).data_ptr() == score_buffer.data_ptr()
-        assert manager._batch_score_buffer(2).data_ptr() == score_buffer.data_ptr()
+        reclaim.assert_called_once_with(device_index=manager._single_request_scores.get_device())
         assert manager._batch_score_buffer(2) is None
-        assert allocate.call_count == 3
-        allocate.assert_called_with(128)
-        warning.assert_called_once()
-        assert "2 requests" in warning.call_args.args[0]
+        assert allocate.call_count == 4
+        assert manager._batch_score_buffer(2) is None
+        assert reclaim.call_count == 2
+        assert allocate.call_count == 5
         assert "required bytes: 128" in warning.call_args.args[0]
         with pytest.raises(RuntimeError, match="unexpected allocation error"):
             manager._batch_score_buffer(2)
-    assert allocate.call_count == 4
-    warning.assert_called_once()
 
 
 @pytest.mark.cpu_only

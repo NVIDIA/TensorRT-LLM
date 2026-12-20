@@ -405,7 +405,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             tri.pretrained_config = SimpleNamespace(
                 get_text_config=lambda: SimpleNamespace(to_dict=lambda: {})
             )
-            tri._initialize_dense_kv()
+            tri._initialize_dense_kv(layout)
             # Initialization launches the fallback kernels with no KV reads or
             # moves: the entire nonzero pool must remain unchanged.
             for pool, original in zip(layout.layer_pools, original_pools):
@@ -430,6 +430,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
                     torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")
                 ),
                 mock.patch.object(triattention.Buffers, "_allocate_raw", allocate),
+                mock.patch.object(triattention.Buffers, "_evict_unreserved", return_value=0),
                 mock.patch.object(
                     tri.compaction, "prepare_inputs", wraps=tri.compaction.prepare_inputs
                 ) as execute,

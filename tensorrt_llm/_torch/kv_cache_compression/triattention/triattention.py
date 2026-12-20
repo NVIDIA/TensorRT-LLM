@@ -23,6 +23,7 @@ KV pools must be read with ``kv_layout="HND"``. Calibration comes from the
 official tool (github.com/WeianMao/triattention) and is converted at load.
 """
 
+from collections import defaultdict
 from collections.abc import Collection, Iterable, Sequence
 from typing import TYPE_CHECKING, Optional
 
@@ -35,7 +36,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm.logger import logger
 
 from ...distributed import allgather
-from ...memory_buffer_utils import Buffers
+from ...memory_buffer_utils import Buffers, get_memory_buffers
 from ...model_config import _get_kv_cache_layer_specs
 from ...modules.top_k import TopK, TopKImplementation
 from ...pyexecutor.config_utils import get_layer_attention_window
@@ -47,7 +48,6 @@ from ..token_eviction.compaction import (
     build_dense_kv_layout,
     update_cache_lengths,
 )
-from ..token_eviction.compaction.dense_kv import KVWriterLayouts
 from ..token_eviction.manager import EvictionCapabilities, EvictionRequest, TokenEvictionManager
 from .triattention_cute_score_fused import PADDED_HEAD_COLUMNS, build_score_pipeline
 from .triattention_kernels import (
@@ -81,8 +81,8 @@ _MEAN_PHASE_MAX_POSITION = 1 << 24
 _MEAN_PHASE_MAX_OFFSET = 1 << 16
 
 
-def _attention_windows(model, text_config) -> dict[int, int | None]:
-    """Read the decoder's effective windows once. A registered None means full attention."""
+def _attention_metadata(model, text_config):
+    """Read effective attention windows and per-layer KV writer order at construction."""
     windows = {}
     if getattr(text_config, "model_type", None) == "exaone_moe":
         from ...models.modeling_exaone_moe import get_exaone_attention_window
@@ -94,22 +94,44 @@ def _attention_windows(model, text_config) -> dict[int, int | None]:
             i: get_exaone_attention_window(text_config, i, i >= n) for i in range(n + draft_layers)
         }
 
-    config = getattr(model, "model_config", None)
-    for ref in getattr(config, "extra_attrs", {}).get("attn_layers", {}).values():
-        layer = ref()
-        if hasattr(layer, "attention_window_size"):
-            windows[layer.layer_idx] = layer.attention_window_size
-        elif hasattr(layer, "sliding_window"):
-            windows[layer.layer_idx] = layer.sliding_window
+    from ...attention.backends import AttentionBackend, VanillaAttentionMetadata
+    from ...attention.backends.utils import get_attention_backend
 
+    def writer_order(owner):
+        backend = getattr(owner, "attn", None)
+        if not isinstance(backend, AttentionBackend):
+            name = getattr(owner, "attn_backend", None)
+            if not name:
+                return None
+            backend = get_attention_backend(name)
+        # Vanilla changes the inherited layout in its metadata initializer.
+        metadata = backend.Metadata
+        return "NHD" if issubclass(metadata, VanillaAttentionMetadata) else metadata.kv_layout
+
+    def read(config, layer_windows):
+        default = writer_order(config) if model is not None else "HND"
+        orders = defaultdict(lambda: default)
+        for ref in getattr(config, "extra_attrs", {}).get("attn_layers", {}).values():
+            layer = ref()
+            if layer is None:
+                continue
+            orders[layer.layer_idx] = writer_order(layer) or default
+            if hasattr(layer, "attention_window_size"):
+                layer_windows[layer.layer_idx] = layer.attention_window_size
+            elif hasattr(layer, "sliding_window"):
+                layer_windows[layer.layer_idx] = layer.sliding_window
+        return orders
+
+    target = read(getattr(model, "model_config", None), windows)
+    draft_config = getattr(model, "draft_config", None)
+    draft = read(draft_config, {}) if draft_config is not None else target
     # Modeling V2 GPT-OSS supplies its layer mask directly to the prefill and decode targets.
     decoder = getattr(model, "model", None)
     sliding = getattr(decoder, "sliding", None)
     if isinstance(sliding, (list, tuple)) and hasattr(decoder, "window"):
-        windows.update(
-            {i: decoder.window if enabled else None for i, enabled in enumerate(sliding)}
-        )
-    return windows
+        for i, enabled in enumerate(sliding):
+            windows[i] = decoder.window if enabled else None
+    return windows, target, draft
 
 
 class TriAttentionCompressionManager(TokenEvictionManager):
@@ -151,20 +173,27 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 f"got {config.budget}"
             )
         text_config = pretrained_config.get_text_config()
-        self._attention_windows = _attention_windows(model, text_config)
-        self._kv_writer_layouts = KVWriterLayouts(model) if model is not None else None
+        self._attention_windows, self._target_writers, self._draft_writers = _attention_metadata(
+            model, text_config
+        )
         # The model describes global KV heads. Cache pools already contain the TP-local heads.
         specs = _get_kv_cache_layer_specs(getattr(model, "model_config", None))
+        heads = getattr(
+            text_config, "num_key_value_heads", getattr(text_config, "num_attention_heads", None)
+        )
         if specs:
-            self._global_kv_heads = tuple(spec.num_kv_heads for spec in specs)
+            heads = [spec.num_kv_heads for spec in specs]
             for layer, spec in enumerate(specs):
                 self._attention_windows.setdefault(layer, spec.attention_window)
-        else:
-            self._global_kv_heads = getattr(
-                text_config,
-                "num_key_value_heads",
-                getattr(text_config, "num_attention_heads", None),
-            )
+        if isinstance(heads, (tuple, list)):
+            scored = []
+            for i, count in enumerate(heads):
+                if i not in self._attention_windows:
+                    self._attention_windows[i] = get_layer_attention_window(text_config, i)
+                if count and self._attention_windows[i] is None:
+                    scored.append(count)
+            heads = min(scored, default=None)
+        self._global_kv_heads = heads
         self._prepared_generation_batch: Optional["ScheduledRequests"] = None
         self.budget = config.budget
         self.beta = config.beta
@@ -175,7 +204,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         if self.eviction_mode == "union" and not config.normalize_scores:
             logger.warning("TriAttention union mode enables score normalization")
         self.normalize_scores = self.eviction_mode == "union" or config.normalize_scores
-        # Prompt always pinned; budget counts decode tokens only.
         self.calibration_path = config.calibration_path
         self._load_calibration()
 
@@ -186,28 +214,10 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 f"TriAttention {self.eviction_mode} requires cross-layer scores and does not "
                 "support pipeline parallelism. Use per_layer_perhead for PP."
             )
-        if (
-            self.eviction_mode == "union"
-            or mapping.tp_size == 1
-            or not mapping.tp_group_shares_requests
-        ):
+        shared_tp = mapping.tp_size > 1 and mapping.tp_group_shares_requests
+        if not shared_tp or self.eviction_mode == "union":
             return
         heads = self._global_kv_heads
-        if isinstance(heads, (tuple, list)):
-            # Sliding layers retain their window independently of the per-head selection.
-            text_config = self.pretrained_config.get_text_config()
-            scored = []
-            for layer, count in enumerate(heads):
-                if not count:
-                    continue
-                window = (
-                    self._attention_windows[layer]
-                    if layer in self._attention_windows
-                    else get_layer_attention_window(text_config, layer)
-                )
-                if window is None:
-                    scored.append(count)
-            heads = min(scored, default=None)
         if heads is None or mapping.tp_size > heads:
             raise ValueError(
                 f"TriAttention {self.eviction_mode} cannot score replicated KV heads. "
@@ -223,9 +233,8 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         """Finalize state whose geometry is owned by the constructed KVCMs."""
         mapping = kv_cache_manager.mapping
         self._validate_parallelism(mapping)
-        if self.eviction_mode != "union" and (
-            draft_kv_cache_manager is not None or kv_cache_manager.draft_layer_ids
-        ):
+        draft_layers = kv_cache_manager.draft_layer_ids
+        if self.eviction_mode != "union" and (draft_kv_cache_manager is not None or draft_layers):
             raise ValueError("TriAttention requires eviction_mode='union' to compact draft KV")
         if draft_kv_cache_manager is not None and (
             any(self._attention_windows.get(i) for i in draft_kv_cache_manager.pp_layers)
@@ -233,22 +242,35 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         ):
             raise ValueError("Dense draft compaction requires full-attention layers")
         max_draft_tokens = int(kv_cache_manager.max_total_draft_tokens)
-        # Crossing a cadence can overshoot by D accepted draft tokens; one
-        # suspended due round may resume with another 1 + D confirmed tokens.
-        required_selection_width = self.budget + self.beta + 2 * max_draft_tokens + 1
-        self._selection_width_capacity = (
-            triton.cdiv(required_selection_width, _SELECTION_WIDTH_ALIGNMENT)
-            * _SELECTION_WIDTH_ALIGNMENT
+        # Cover acceptance at the threshold and one resumed step.
+        width = self.budget + self.beta + 2 * max_draft_tokens + 1
+        alignment = _SELECTION_WIDTH_ALIGNMENT
+        self._selection_width_capacity = triton.cdiv(width, alignment) * alignment
+        shared_tp = mapping.tp_size > 1 and mapping.tp_group_shares_requests
+        self.cross_rank_stages = ("scoring",) if shared_tp and self.eviction_mode == "union" else ()
+        for layer in draft_layers:
+            self._attention_windows.setdefault(layer, None)
+            self._target_writers[layer] = self._draft_writers[layer]
+        layout = build_dense_kv_layout(
+            kv_cache_manager,
+            model_config=self.pretrained_config.get_text_config(),
+            attention_windows=self._attention_windows,
+            writers=self._target_writers,
         )
-        share_scores = (
-            self.eviction_mode == "union"
-            and mapping.tp_size > 1
-            and mapping.tp_group_shares_requests
+        longest_window = max(layout.sliding_layers, default=0)
+        if self.budget < longest_window:
+            raise ValueError(f"budget={self.budget} must cover sliding window {longest_window}")
+        draft_layout = (
+            build_dense_kv_layout(draft_kv_cache_manager, writers=self._draft_writers)
+            if draft_kv_cache_manager is not None
+            else None
         )
-        self.cross_rank_stages = ("scoring",) if share_scores else ()
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
+        connector = kv_cache_manager.kv_connector_manager
+        if connector and not connector.capacity_only and not mapping.tp_group_shares_requests:
+            self._deferred_evictions = set()
         self._request_capacity = kv_cache_manager.max_batch_size
-        self._initialize_dense_kv()
+        self._initialize_dense_kv(layout, draft_layout)
 
     def _load_calibration(self) -> None:
         raw = torch.load(self.calibration_path, map_location="cpu", weights_only=True)
@@ -334,8 +356,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     def on_request_init(self, request: "LlmRequest", **kwargs) -> None:
         """Validate phase positions without allocating request-dependent storage."""
-        if self._unreclaimed_slots:
-            self._unreclaimed_slots.pop(request.py_request_id, None)
+        self._clear_eviction_state(request.py_request_id)
         max_position = int(request.py_prompt_len) + min(
             int(request.py_max_new_tokens),
             max(int(self.kv_cache_manager.max_seq_len) - int(request.py_prompt_len), 0),
@@ -347,6 +368,25 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     def on_generation_step_begin(self, scheduled_batch: "ScheduledRequests", **kwargs) -> None:
         self._prepared_generation_batch = scheduled_batch
+        # A control action can retire the previous step while the connector holds
+        # the next allocation. Catch up before publishing the retry's page table.
+        deferred = self._deferred_evictions
+        if not deferred:
+            return
+        cache = self.kv_cache_manager
+        ready = {
+            req.py_request_id: req
+            for req in scheduled_batch.generation_requests
+            if req.py_request_id in deferred
+            and len(cache._inflight_draft_lens.get(req.py_request_id, ())) == 1
+            and not cache.kv_connector_manager.has_pending_transfers(req.request_id)
+        }
+        if ready:
+            deferred.difference_update(ready)
+            stream = torch.cuda.current_stream(cache._stream.device)
+            if stream != cache._stream:
+                stream.wait_stream(cache._stream)
+            self.evict(ready.values(), reserved_ids=ready)
 
     def on_generation_step_end(self, scheduled_batch: "ScheduledRequests", **kwargs) -> None:
         # Overlap can reserve the next batch before the previous batch commits.
@@ -422,18 +462,22 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         if count > self._request_capacity:
             raise ValueError("TriAttention request count exceeds batch capacity")
         scores = self._single_request_scores
-        try:
-            # The caller stream owns this allocation for one round. A named buffer
-            # would keep the largest batch alive through subsequent prefills.
-            with torch.cuda.device_of(scores):
-                return Buffers._allocate_raw(scores.nbytes * count).view(scores.dtype)
-        except torch.OutOfMemoryError:
-            logger.warning_once(
-                f"Use serial eviction for {count} requests after allocation failure "
-                f"(required bytes: {scores.nbytes * count})",
-                key="triattention_batch_scores_oom",
-            )
-            return None
+        # Keep the allocation round-local. Reclaim only on the first OOM, outside capture.
+        with torch.cuda.device_of(scores):
+            for attempt in range(2):
+                try:
+                    return Buffers._allocate_raw(scores.nbytes * count).view(scores.dtype)
+                except torch.OutOfMemoryError:
+                    if attempt or torch.cuda.is_current_stream_capturing():
+                        break
+                    if not get_memory_buffers()._evict_unreserved(device_index=scores.get_device()):
+                        break
+        logger.warning_once(
+            f"Use serial eviction for {count} requests after allocation failure "
+            f"(required bytes: {scores.nbytes * count})",
+            key="triattention_batch_scores_oom",
+        )
+        return None
 
     def select_tokens(
         self, batch: Sequence[EvictionRequest], *, score_buffer: torch.Tensor | None = None
@@ -508,22 +552,9 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     # ---- persistent state + score runtime ----
 
-    def _initialize_dense_kv(self) -> None:
-        """Bind the local calibration and compile the score pipeline."""
-        draft_layers = set(self.kv_cache_manager.draft_layer_ids)
-        # Appended draft layers do not repeat the decoder's window pattern.
-        for layer in draft_layers:
-            self._attention_windows.setdefault(layer, None)
-        layout = build_dense_kv_layout(
-            self.kv_cache_manager,
-            model_config=self.pretrained_config.get_text_config(),
-            attention_windows=self._attention_windows,
-        )
-        longest_window = max(layout.sliding_layers, default=0)
-        if self.budget < longest_window:
-            raise ValueError(
-                f"TriAttention budget={self.budget} must cover the sliding window {longest_window}"
-            )
+    def _initialize_dense_kv(self, layout: KVLayout, draft_layout: KVLayout | None = None) -> None:
+        """Compile scoring against the same views that will be used for movement."""
+        draft_layers = self.kv_cache_manager.draft_layer_ids
         # Only full-attention target layers need calibration. The mover keeps the full layout.
         score_layout = layout
         if draft_layers or layout.sliding_layers:
@@ -547,47 +578,41 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 f"TriAttention calibration has {self._calibration_q_real.shape[0]} layers, "
                 f"but this PP rank references global layer {max(global_layers)}"
             )
-        layer_ids = torch.as_tensor(
-            global_layers,
-            device=self._calibration_q_real.device,
-            dtype=torch.long,
-        )
-        q_real = self._calibration_q_real.index_select(0, layer_ids)
-        q_imag = self._calibration_q_imag.index_select(0, layer_ids)
-        mlr_coef = self._calibration_mlr_coef.index_select(0, layer_ids)
+        layer_ids = torch.as_tensor(global_layers, device=self._calibration_q_real.device)
         mapping = self.kv_cache_manager.mapping
         tp_size = int(mapping.tp_size) if mapping.tp_group_shares_requests else 1
-        if tp_size > 1:
-            if q_real.shape[1] % tp_size:
-                raise ValueError(
-                    "TriAttention calibration heads must divide evenly across TP ranks"
-                )
-            local_q_heads = int(q_real.shape[1]) // tp_size
-            heads = slice(mapping.tp_rank * local_q_heads, (mapping.tp_rank + 1) * local_q_heads)
-            q_real, q_imag, mlr_coef = q_real[:, heads], q_imag[:, heads], mlr_coef[:, heads]
-        q_real, q_imag, mlr_coef, self._freq_scale_sq = (
-            tensor.to(device=device, dtype=torch.float32).contiguous()
-            for tensor in (q_real, q_imag, mlr_coef, self._freq_scale_sq)
+        _, heads, num_freqs = self._calibration_q_real.shape
+        if heads % tp_size:
+            raise ValueError("TriAttention calibration heads must divide evenly across TP ranks")
+        num_q_heads = heads // tp_size
+        start = mapping.tp_rank * num_q_heads if tp_size > 1 else 0
+        # A calibration row is indexed by global layer and global query head.
+        self._score_q_real, self._score_q_imag, self._score_mlr_coef = (
+            tensor.index_select(0, layer_ids)[:, start : start + num_q_heads]
+            .to(device=device, dtype=torch.float32)
+            .contiguous()
+            for tensor in (
+                self._calibration_q_real,
+                self._calibration_q_imag,
+                self._calibration_mlr_coef,
+            )
         )
-        num_q_heads = int(q_real.shape[1])
-        num_freqs = int(q_real.shape[2])
-        self._score_q_real = q_real
-        self._score_q_imag = q_imag
-        self._score_mlr_coef = mlr_coef
-
-        self._phase_omega = self._omega.to(device=device, dtype=torch.float32).contiguous()
+        self._freq_scale_sq, self._phase_omega = (
+            x.to(device=device, dtype=torch.float32).contiguous()
+            for x in (self._freq_scale_sq, self._omega)
+        )
         self._num_layers = len(score_layout.dense_layers)
         self._num_q_heads = num_q_heads
         self._num_kv_heads = int(num_kv_heads)
         self._allocate_score_buffers(tp_size=tp_size, num_freqs=num_freqs)
+        round_size = 1 if "scoring" in self.cross_rank_stages else self._request_capacity
         self.compaction = DenseKVCompaction(
             self.kv_cache_manager,
             self.draft_kv_cache_manager,
             layout,
             kept_positions=self._kept_positions,
-            max_requests_per_round=1
-            if "scoring" in self.cross_rank_stages
-            else self._request_capacity,
+            draft_layout=draft_layout,
+            max_requests_per_round=round_size,
         )
         self._build_score_runtime(
             score_token_capacity=self._selection_width_capacity + 128, score_layout=score_layout

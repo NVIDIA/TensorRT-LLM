@@ -14784,8 +14784,9 @@ class PyExecutor:
                     self.kv_cache_manager.finish_inforward_snapshots(
                         scheduled_requests)
 
-                observer_error = None
-                # Overlap can run the next chunk before update_resources sees this one.
+            # Observe before overlap can advance to the next chunk. A failed
+            # observer must still hand off the successful forward on the caller stream.
+            try:
                 if (num_ctx_tokens and self._on_context_chunk_end is not None
                         and not self.is_warmup and outputs is not None):
                     chunks = [
@@ -14793,27 +14794,20 @@ class PyExecutor:
                         if not req.is_dummy and req.context_chunk_size > 0
                     ]
                     if chunks:
-                        try:
+                        with CudaStreamScope(self.execution_stream):
                             self._on_context_chunk_end(chunks)
-                        except Exception as error:
-                            # Finish the successful forward's stream handoff before propagating.
-                            observer_error = error
-
-            # Ensure the default stream waits for execution_stream to complete
-            # before downstream operations use the outputs.
-            if not self._loop_on_execution_stream:
-                self._stream_ordering_events[1].record(self.execution_stream)
-                current_cuda_stream().wait_event(
-                    self._stream_ordering_events[1])
-
-            if self._is_kv_manager_v2:
-                self.kv_cache_manager.update_forward_resources(
-                    scheduled_requests,
-                    wait_for_input_copy=self._wait_for_model_engine_input_copy)
-
-            self._kv_connector_wait_for_save()
-            if observer_error is not None:
-                raise observer_error
+            finally:
+                if not self._loop_on_execution_stream:
+                    self._stream_ordering_events[1].record(
+                        self.execution_stream)
+                    current_cuda_stream().wait_event(
+                        self._stream_ordering_events[1])
+                if self._is_kv_manager_v2:
+                    self.kv_cache_manager.update_forward_resources(
+                        scheduled_requests,
+                        wait_for_input_copy=self.
+                        _wait_for_model_engine_input_copy)
+                self._kv_connector_wait_for_save()
             if route_capture is not None:
                 route_capture.finish_forward()  # R3: disarm between forwards
 
