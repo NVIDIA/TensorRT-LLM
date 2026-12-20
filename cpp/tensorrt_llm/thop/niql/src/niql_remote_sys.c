@@ -1937,7 +1937,9 @@ typedef struct topo_route {
     /* rc8.34.4 (F1): the route it is a next hop of: its own /proc/net/route line's index, which a
      * multipath route's other next hops (route4_more) share; a second route of the same
      * destination, mask and metric (one appended, which the kernel takes only after the first) is
-     * a route of its own */
+     * a route of its own. rc8.34.9 (#21362 CodeRabbit 6427864113): with the marks, even where it
+     * shares the first's first device; without them (its TOS unread), routes that /proc prints
+     * alike share the first one's group, as before (route4_more_hops) */
     int group;
     /* rc8.34.8 (#21362 CodeRabbit 6426481599 O3 and O4, the main table too): what the
      * kernel's route dump says of the route behind the line, which /proc/net/route leaves out,
@@ -1960,78 +1962,96 @@ typedef struct topo_route {
  * multipath route (/proc/net/route prints its first only), could not be read whole. */
 #define ROUTES_HOPS "the route table's next hops could not all be read"
 
-/* A route of the kernel's dump (route4_dump): its destination and mask as /proc/net/route prints
- * them, its metric, and its next hops' devices. */
-typedef void (
-    *route4_fn)(void *arg, uint32_t dest, uint32_t mask, int metric, const uint32_t *ifx, int nh);
-/* rc8.34.8: each main-table route of the dump, in its order, for gates c and d's marks: its
- * destination and mask as /proc/net/route prints them, its metric, its first next hop's device (0:
- * none, a route /proc prints by "*"), its TOS and its type (RTN_*). */
-typedef void (*route4_mark_fn)(void *arg,
-                               uint32_t dest,
-                               uint32_t mask,
-                               int metric,
-                               uint32_t ifx0,
-                               uint8_t tos,
-                               uint8_t type);
+/* A main-table route of the kernel's dump (route4_dump), each that /proc/net/route prints (all
+ * types but broadcast and multicast), in the dump's order: its destination and mask as /proc
+ * prints them, its metric, its next hops' devices (nh 0: none, a route /proc prints by "*", unless
+ * lo), more where /proc leaves some out (more than one, or a nexthop object's), lo for a route on
+ * a blackhole nexthop object whose device the dump does not name (the loopback, which /proc prints
+ * by name), its TOS and its type (RTN_*). rc8.34.9 (#21362 CodeRabbit 6427864113): one function
+ * for the next hops and the marks, so each route's line is claimed once for both; rc8.34.8 read
+ * them by two. */
+typedef void (*route4_fn)(void *arg,
+                          uint32_t dest,
+                          uint32_t mask,
+                          int metric,
+                          const uint32_t *ifx,
+                          int nh,
+                          int more,
+                          int lo,
+                          uint8_t tos,
+                          uint8_t type);
 static int
 route4_dump_wanted(const char *root);
 static int
-route4_dump(route4_fn fn, route4_mark_fn mark, void *arg);
+route4_dump(route4_fn fn, void *arg);
 
 /* rc8.34.4 (F1): topo_routes' list, grown by a multipath route's other next hops, each an entry
  * with the route's destination, mask and metric, in the group of the /proc/net/route line that
- * printed the route (the one of its first next hop), or a group of its own past them (next_group)
- * when /proc printed none; and a default route's, its defaults. err: the first failure, a next hop
- * whose netdev is unknown or no memory (-errno). */
+ * printed the route, or a group of its own past them (next_group) when /proc printed none; and a
+ * default route's, its defaults. err: the first failure, a next hop whose netdev is unknown, a
+ * line that does not show its route (the table changed between the two reads) or no memory
+ * (-errno). rc8.34.9 (#21362 CodeRabbit 6427864113): the line that printed a route is the one it
+ * claims (route4_more_route), not the first of its key with its first device. */
 typedef struct route4_more {
     const char *root;
     topo_route *r;
     int n, cap;
     topo_nds *defaults;
     int next_group, err;
-    /* rc8.34.8: the marks (route4_more_mark): /proc's lines, the first nproc of r; claimed, one
-     * byte each, set once a dump route has matched the line; merr, the marks' first failure */
+    /* rc8.34.8: /proc's lines, the first nproc of r; claimed, one byte each, set once a dump route
+     * has claimed the line (rc8.34.9: every route, for its next hops as for the marks), and low,
+     * the first line not claimed yet (the dump's order is /proc's, so the next route's line is low
+     * itself unless the table changed); marks, whether gates c and d's marks are wanted, and
+     * merr, their first failure */
     int nproc;
     uint8_t *claimed;
-    int merr;
+    int low, merr, marks;
 } route4_more;
 
-static void
-route4_more_add(void *arg, uint32_t dest, uint32_t mask, int metric, const uint32_t *ifx, int nh) {
-    route4_more *m = arg;
+/* rc8.34.4 (F1): a route's next hops that /proc/net/route leaves out (route4_more_route), each an
+ * entry in the group of line at, the one the route claimed; at -1, no line of its key left (the
+ * table was cut, or grew since /proc was read): a group of its own. 0, or m->err's -errno. */
+static int
+route4_more_hops(route4_more *m,
+                 uint32_t dest,
+                 uint32_t mask,
+                 int metric,
+                 const uint32_t *ifx,
+                 int nh,
+                 int at) {
     int group = -1;
-    for (int h = 0; h < nh && !m->err; ++h) {
+    for (int h = 0; h < nh; ++h) {
         char name[IFNAMSIZ];
         const int nr = niqlr_sys_netdev_by_index(m->root, (long)ifx[h], name, sizeof name);
         if (nr < 0) {
-            m->err = nr;
-            return;
+            return m->err = nr;
         }
         const size_t len = strlen(name);
-        if (h == 0) { /* the route /proc printed: the line of its first next hop */
-            int other = 0;
-            for (int k = 0; k < m->n && group < 0; ++k) {
-                if (m->r[k].dest == dest && m->r[k].mask == mask && m->r[k].metric == metric) {
-                    if (!strcmp(m->r[k].ifname, name)) {
-                        group = m->r[k].group;
-                    } else {
-                        other = 1;
-                    }
+        if (h == 0 && at < 0) {
+            group = m->next_group++;
+        } else if (h == 0) { /* the route /proc printed: the line it claimed */
+            if (m->r[at].metric != metric || strcmp(m->r[at].ifname, name)) {
+                /* rc8.34.5 (CodeRabbit 6405530601 O1): /proc printed this route with another
+                 * first hop: the table changed between the two reads (a route replaced by
+                 * others), and its stale line would win route_best's tie while the new hops read
+                 * clean. Not one table: what the scan did not mark is unchecked. rc8.34.9: the
+                 * line it claimed, which must show its metric too (rc8.34.5 searched its key's
+                 * lines of its metric for one with its first hop). */
+                return m->err = -EAGAIN;
+            }
+            group = m->r[at].group;
+            /* rc8.34.9 (#21362 CodeRabbit 6427864113): with the marks (gates c and d), each route
+             * keeps its own group, so a TOS route's mark stays on its own next hops; rc8.34.8 gave
+             * a later route's next hops the first alike line's group, where that line's TOS mark
+             * or group hid them from gate d. Without the marks a route's TOS is unread, and the
+             * readers take the first of the routes /proc prints alike (one with a TOS, or one
+             * appended): the next hops of all of them join its group, as before. */
+            for (int k = 0; k < at && !m->marks; ++k) {
+                if (m->r[k].dest == dest && m->r[k].mask == mask && m->r[k].metric == metric &&
+                    !strcmp(m->r[k].ifname, name)) {
+                    group = m->r[k].group;
+                    break;
                 }
-            }
-            if (group < 0 && other) {
-                /* rc8.34.5 (CodeRabbit 6405530601 O1): /proc printed this route, but with another
-                 * first hop and none with this one: the table changed between the two reads (a
-                 * route replaced by others), and its stale line would win route_best's tie while
-                 * the new hops read clean. Not one table: what the scan did not mark is unchecked.
-                 * Two routes of one destination, mask and metric (one appended) each find their
-                 * own line, as before. */
-                m->err = -EAGAIN;
-                return;
-            }
-            if (group < 0) {
-                group = m->next_group++;
             }
         }
         if (dest == 0 && mask == 0) {
@@ -2048,8 +2068,7 @@ route4_more_add(void *arg, uint32_t dest, uint32_t mask, int metric, const uint3
             const int cap = m->cap ? 2 * m->cap : 16;
             topo_route *g = realloc(m->r, (size_t)cap * sizeof *g);
             if (!g) {
-                m->err = -ENOMEM;
-                return;
+                return m->err = -ENOMEM;
             }
             m->r = g;
             m->cap = cap;
@@ -2062,46 +2081,42 @@ route4_more_add(void *arg, uint32_t dest, uint32_t mask, int metric, const uint3
         t->metric = metric;
         t->group = group;
     }
+    return 0;
 }
 
 /* rc8.34.8 (#21362 CodeRabbit 6426481599 O3 and O4, the main table too): gates c and d's
- * marks, from the dump topo_routes reads anyway. The kernel lists a table's routes in one order,
- * in /proc/net/route and in its dump alike, so the dump's k-th main-table route of a destination
- * and mask printed /proc's k-th line of them: it claims that line, which must show its metric and,
- * for a route by no device, "*" (else the table changed between the two reads: -EAGAIN). A route
- * with a TOS, a throw route and a blackhole route mark their line, and the next hops F1 added to
- * its group, with their TOS and kind; such a route by a device must name the line's (else
- * -EAGAIN). merr keeps the first failure. */
+ * marks, from the dump topo_routes reads anyway, for a route that claimed line at (-1: none left;
+ * route4_more_route). The line must show its metric and, for a route by no device, "*" (else the
+ * table changed between the two reads: -EAGAIN). A route with a TOS, a throw route and a blackhole
+ * route mark their line, and the next hops route4_more_hops added to its group, with their TOS and
+ * kind; such a route by a device must name the line's (else -EAGAIN; for one of more next hops,
+ * route4_more_hops checked it). merr keeps the first failure. rc8.34.9 (R2): a route on a
+ * blackhole nexthop object whose device the dump does not name (lo) is one by a device, the
+ * loopback, whose name the line shows; rc8.34.8 took it as one by none, so under
+ * nexthop_compat_mode 0 its line ("lo") failed the check and gates c and d read no route. */
 static void
-route4_more_mark(void *arg,
-                 uint32_t dest,
-                 uint32_t mask,
+route4_more_mark(route4_more *m,
+                 int at,
                  int metric,
-                 uint32_t ifx0,
+                 const uint32_t *ifx,
+                 int nh,
+                 int more,
+                 int lo,
                  uint8_t tos,
                  uint8_t type) {
-    route4_more *m = arg;
-    if (m->merr || !m->claimed) {
-        return;
-    }
-    int at = -1;
-    for (int k = 0; k < m->nproc && at < 0; ++k) {
-        if (!m->claimed[k] && m->r[k].dest == dest && m->r[k].mask == mask) {
-            at = k;
-        }
-    }
-    if (at < 0 || m->r[at].metric != metric || !ifx0 != !strcmp(m->r[at].ifname, "*")) {
+    const uint32_t ifx0 = nh ? ifx[0] : 0;
+    const int dev = ifx0 || lo;
+    if (at < 0 || m->r[at].metric != metric || !dev != !strcmp(m->r[at].ifname, "*")) {
         m->merr = -EAGAIN;
         return;
     }
-    m->claimed[at] = 1;
     const uint8_t kind = type == RTNL_THROW ? TOPO_RT_THROW :
         type == RTNL_BLACKHOLE              ? TOPO_RT_BLACKHOLE :
                                               0;
     if (!tos && !kind) {
         return;
     }
-    if (ifx0) {
+    if (ifx0 && !more) {
         char name[IFNAMSIZ];
         const int nr = niqlr_sys_netdev_by_index(m->root, (long)ifx0, name, sizeof name);
         if (nr < 0 || strcmp(name, m->r[at].ifname)) {
@@ -2114,6 +2129,47 @@ route4_more_mark(void *arg,
             m->r[k].tos = tos;
             m->r[k].kind = kind;
         }
+    }
+}
+
+/* rc8.34.9 (#21362 CodeRabbit 6427864113): one route of the dump (route4_fn). The kernel lists a
+ * table's routes in one order, in /proc/net/route and in its dump alike, so the dump's k-th
+ * main-table route of a destination and mask printed /proc's k-th line of them: the route claims
+ * that line, the first of its key not claimed yet, once, and its next hops (route4_more_hops) and
+ * its marks (route4_more_mark) both take it. rc8.34.8 claimed lines for the marks alone, after the
+ * next hops had found theirs by key and first device. */
+static void
+route4_more_route(void *arg,
+                  uint32_t dest,
+                  uint32_t mask,
+                  int metric,
+                  const uint32_t *ifx,
+                  int nh,
+                  int more,
+                  int lo,
+                  uint8_t tos,
+                  uint8_t type) {
+    route4_more *m = arg;
+    if (m->err) {
+        return;
+    }
+    while (m->low < m->nproc && m->claimed[m->low]) {
+        m->low++;
+    }
+    int at = -1;
+    for (int k = m->low; k < m->nproc && at < 0; ++k) {
+        if (!m->claimed[k] && m->r[k].dest == dest && m->r[k].mask == mask) {
+            at = k;
+        }
+    }
+    if (at >= 0) {
+        m->claimed[at] = 1;
+    }
+    if (more && route4_more_hops(m, dest, mask, metric, ifx, nh, at) < 0) {
+        return;
+    }
+    if (m->marks && !m->merr) {
+        route4_more_mark(m, at, metric, ifx, nh, more, lo, tos, type);
     }
 }
 
@@ -2131,7 +2187,8 @@ route4_more_mark(void *arg,
  * one next hop keeps /proc's entry alone. A test tree reads /proc alone unless the dump's
  * stand-in is set (niql_test_set_rtnl_dump). rc8.34.8: merr (NULL: not wanted) asks for gates c
  * and d's marks (route4_more_mark): each route's TOS and kind on its line; one that could not be
- * read leaves *merr its -errno (0: all read, or no dump to read them from). */
+ * read leaves *merr its -errno (0: all read, or no dump to read them from). rc8.34.9: each route
+ * of the dump claims its line once, for its next hops and its marks alike (route4_more_route). */
 static int
 topo_routes_x(const char *root,
               topo_route **out,
@@ -2209,11 +2266,20 @@ topo_routes_x(const char *root,
     }
     free(text);
     if (route4_dump_wanted(root)) { /* rc8.34.4 (F1): every next hop */
-        route4_more m = {root, r, n, (int)lines, defaults, (int)lines, 0, n, NULL, 0};
-        if (merr && !(m.claimed = calloc(n ? (size_t)n : 1, 1))) {
+        route4_more m = {.root = root,
+                         .r = r,
+                         .n = n,
+                         .cap = (int)lines,
+                         .defaults = defaults,
+                         .next_group = (int)lines,
+                         .nproc = n,
+                         .marks = merr != NULL};
+        int dr = -ENOMEM; /* rc8.34.9: the claims (n bytes) serve the next hops too */
+        if ((m.claimed = calloc(n ? (size_t)n : 1, 1))) {
+            dr = route4_dump(route4_more_route, &m);
+        } else {
             m.merr = -ENOMEM;
         }
-        const int dr = route4_dump(route4_more_add, m.claimed ? route4_more_mark : NULL, &m);
         free(m.claimed);
         if (merr) {
             *merr = m.merr;
@@ -8973,50 +9039,46 @@ route4_parse(const struct nlmsghdr *h, route4_rt *rt) {
     return 1;
 }
 
-/* One RTM_NEWROUTE of the dump: a unicast route of the main table whose next hops are more than
- * one, or a nexthop object's, to fn (a single next hop is /proc's own line); rc8.34.8, with mark
- * (NULL: none), every route of the main table that /proc/net/route prints (all types but broadcast
- * and multicast), after fn. 0, or -errno: -EPROTO an answer that cannot be read, -E2BIG more next
- * hops than ROUTE6_HOPS, or a nexthop object's lookup's error (an object that names no device, a
- * blackhole, has no netdev to add). */
+/* One RTM_NEWROUTE of the dump: each route of the main table that /proc/net/route prints (all
+ * types but broadcast and multicast) to fn, once, with its next hops (a nexthop object's asked for)
+ * and more where they are more than one or a nexthop object's (a single next hop is /proc's own
+ * line). rc8.34.9: rc8.34.4 to rc8.34.8 gave fn those with more alone, and rc8.34.8 every route to
+ * a second function, mark. 0, or -errno: -EPROTO an answer that cannot be read, -E2BIG more next
+ * hops than ROUTE6_HOPS, or a nexthop object's lookup's error. rc8.34.9 (R2): a route on a
+ * blackhole nexthop object whose device the dump does not name (nexthop_compat_mode 0 leaves a
+ * nexthop object's devices out) is one by the loopback, which the kernel gives such an object and
+ * /proc prints by name: lo. The kernel's dump types such a route a blackhole (fib_dump_info); one
+ * typed unicast whose object names no device (route6_nexthop's -ENODEV) is read the same way.
+ * rc8.34.8 read both as routes by no device, which /proc would print by "*". */
 static int
-route4_msg(const struct nlmsghdr *h, route4_fn fn, route4_mark_fn mark, void *arg) {
+route4_msg(const struct nlmsghdr *h, route4_fn fn, void *arg) {
     route4_rt rt;
     const int pr = route4_parse(h, &rt);
     if (pr <= 0) {
         return pr;
     }
-    if (rt.table != RTNL_TABLE_MAIN) {
+    if (rt.table != RTNL_TABLE_MAIN || rt.type == RTNL_BROADCAST || rt.type == RTNL_MULTICAST) {
         return 0;
     }
     const uint32_t mask = rt.len ? htonl(0xffffffffu << (32 - rt.len)) : 0;
-    if (rt.type != RTNL_UNICAST) {
-        if (mark && rt.type != RTNL_BROADCAST && rt.type != RTNL_MULTICAST) {
-            mark(arg, rt.dst & mask, mask, (int)rt.prio, rt.nh ? rt.ifx[0] : 0, rt.tos, rt.type);
-        }
-        return 0;
-    }
-    if (rt.nhid && !rt.nh && !rt.over) {
+    if (rt.type == RTNL_UNICAST && rt.nhid && !rt.nh && !rt.over) {
         const int nr = route6_nexthop(rt.nhid, 0, rt.ifx, &rt.nh, &rt.over);
-        if (nr == -ENODEV) {
-            if (mark) { /* a nexthop object by no device: /proc prints the route by "*" */
-                mark(arg, rt.dst & mask, mask, (int)rt.prio, 0, rt.tos, rt.type);
-            }
-            return 0;
-        }
-        if (nr < 0) {
+        if (nr == -ENODEV) { /* an object that names no device: a blackhole's */
+            rt.type = RTNL_BLACKHOLE;
+            rt.nh = 0;
+        } else if (nr < 0) {
             return nr;
         }
     }
-    if (rt.over) {
-        return -E2BIG;
+    int more = 0;
+    if (rt.type == RTNL_UNICAST) {
+        if (rt.over) {
+            return -E2BIG;
+        }
+        more = rt.nh > 1 || rt.nhid;
     }
-    if (rt.nh > 1 || rt.nhid) {
-        fn(arg, rt.dst & mask, mask, (int)rt.prio, rt.ifx, rt.nh);
-    }
-    if (mark) {
-        mark(arg, rt.dst & mask, mask, (int)rt.prio, rt.nh ? rt.ifx[0] : 0, rt.tos, rt.type);
-    }
+    const int lo = rt.type == RTNL_BLACKHOLE && rt.nhid && !rt.nh;
+    fn(arg, rt.dst & mask, mask, (int)rt.prio, rt.ifx, rt.nh, more, lo, rt.tos, rt.type);
     return 0;
 }
 
@@ -9026,14 +9088,13 @@ typedef int (*rtnl4_msg_fn)(const struct nlmsghdr *h, void *ctx);
 
 typedef struct route4_cb {
     route4_fn fn;
-    route4_mark_fn mark;
     void *arg;
 } route4_cb;
 
 static int
 route4_msg_cb(const struct nlmsghdr *h, void *ctx) {
     const route4_cb *c = ctx;
-    return route4_msg(h, c->fn, c->mark, c->arg);
+    return route4_msg(h, c->fn, c->arg);
 }
 
 /* One datagram of the dump (n bytes at b), its messages of type want to msg. 0 (more to come), 1
@@ -9149,14 +9210,13 @@ rtnl4_dump(uint16_t ask,
     return r < 0 ? r : 0;
 }
 
-/* The main table's IPv4 routes as the kernel holds them (RTM_GETROUTE's dump), each of more than
- * one next hop or on a nexthop object to fn (route4_msg), and rc8.34.8 each that /proc prints to
- * mark (NULL: none). 0 when the dump was read whole, else -errno (rtnl4_dump's). The test's
- * stand-in (niql_test_set_rtnl_dump) answers in the kernel's place when it is set, the whole dump
- * in one reply. */
+/* The main table's IPv4 routes as the kernel holds them (RTM_GETROUTE's dump), each that
+ * /proc/net/route prints to fn (route4_msg; rc8.34.9, one call each). 0 when the dump was read
+ * whole, else -errno (rtnl4_dump's). The test's stand-in (niql_test_set_rtnl_dump) answers in the
+ * kernel's place when it is set, the whole dump in one reply. */
 static int
-route4_dump(route4_fn fn, route4_mark_fn mark, void *arg) {
-    route4_cb c = {fn, mark, arg};
+route4_dump(route4_fn fn, void *arg) {
+    route4_cb c = {fn, arg};
     int (*stand_in)(const void *, size_t, void *, size_t, void *) = NULL;
     void *sa = NULL;
 #if NIQL_TEST_HOOKS
