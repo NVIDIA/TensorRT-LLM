@@ -1335,7 +1335,10 @@ class DecoderInputPreparer:
                 sampling_populated=rng_rows is not None,
             )
             return PreparedInputs(
-                inputs, static_inputs_staged=static_inputs_staged, pre_replay_staged=glue
+                inputs,
+                runtime_draft_len=runtime_draft_len,
+                static_inputs_staged=static_inputs_staged,
+                pre_replay_staged=glue,
             )
 
         step = record.step_inputs
@@ -1393,7 +1396,10 @@ class DecoderInputPreparer:
         )
         self._dspark_prev_covers_batch = not admit and (dynamic is None or not dynamic.num_new)
         return PreparedInputs(
-            inputs, static_inputs_staged=static_inputs_staged, pre_replay_staged=glue
+            inputs,
+            runtime_draft_len=runtime_draft_len,
+            static_inputs_staged=static_inputs_staged,
+            pre_replay_staged=glue,
         )
 
     def _build_unchanged_mtp_inputs(
@@ -1567,23 +1573,18 @@ class DecoderInputPreparer:
             is_dummy,
         )
         if steady_mode is not None:
-            return self._finish_prepared(
-                self._apply_steady_mtp_fast_prepare(
-                    steady_mtp,
-                    scheduled_requests,
-                    kv_cache_manager,
-                    attn_metadata,
-                    spec_metadata,
-                    new_tensors_device,
-                    resource_manager,
-                    runtime_draft_len,
-                    gather_context_logits,
-                    admit=steady_mode == "admit",
-                    dynamic=steady_mode if isinstance(steady_mode, DynamicBatch) else None,
-                ),
+            return self._apply_steady_mtp_fast_prepare(
+                steady_mtp,
                 scheduled_requests,
                 kv_cache_manager,
+                attn_metadata,
+                spec_metadata,
+                new_tensors_device,
+                resource_manager,
                 runtime_draft_len,
+                gather_context_logits,
+                admit=steady_mode == "admit",
+                dynamic=steady_mode if isinstance(steady_mode, DynamicBatch) else None,
             )
         if stores_ready is not None:
             # A full pass gathers from the stores, which the sampler's side stream updates.
@@ -1744,7 +1745,7 @@ class DecoderInputPreparer:
                 )
 
         return self._finish_prepared(
-            PreparedInputs(inputs),
+            PreparedInputs(inputs, runtime_draft_len=runtime_draft_len),
             scheduled_requests,
             kv_cache_manager,
             runtime_draft_len,
@@ -1773,6 +1774,8 @@ class DecoderInputPreparer:
             or any(encoder_replay_tokens(req) for req in scheduled_requests.context_requests)
         ):
             prepared.kwargs["context_requests"] = scheduled_requests.context_requests
+        if prepared.runtime_draft_len == runtime_draft_len:
+            return prepared
         return replace(prepared, runtime_draft_len=runtime_draft_len)
 
     def _register_suffix_automaton_requests(
