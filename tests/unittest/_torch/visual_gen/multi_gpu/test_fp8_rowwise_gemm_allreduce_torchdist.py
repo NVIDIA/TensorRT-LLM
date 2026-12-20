@@ -387,6 +387,21 @@ def _run_linear_gates(rank: int, world_size: int) -> None:
     # FP8 rows need only 16-byte alignment, not the 128 of the other TorchDist runners.
     assert rowwise_linear(144).use_fused_gemm_allreduce
     assert not rowwise_linear(136).use_fused_gemm_allreduce
+    # Uneven shards: 289 features split 145/144 over two ranks. Only rank 1's width is
+    # 16-byte aligned, so neither rank may fuse; ranks must pick the same collective.
+    if world_size == 2:
+        uneven = Linear(
+            289,
+            64,
+            bias=False,
+            dtype=torch.bfloat16,
+            mapping=mapping,
+            tensor_parallel_mode=TensorParallelMode.ROW,
+            quant_config=_rowwise_config(),
+            allreduce_strategy=AllReduceStrategy.NCCL,
+        )
+        assert uneven.in_features == (145 if rank == 0 else 144)
+        assert not uneven.use_fused_gemm_allreduce
     # A plain LLM Mapping does not carry the TorchDist GEMM+allreduce capability.
     plain_mapping = Mapping(world_size=world_size, rank=rank, tp_size=world_size)
     assert not rowwise_linear(144, plain_mapping).use_fused_gemm_allreduce
