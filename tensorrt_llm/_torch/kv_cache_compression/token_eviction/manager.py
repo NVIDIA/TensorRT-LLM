@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import Collection, Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
 
 import numpy as np
@@ -28,6 +29,7 @@ from ...pyexecutor.llm_request import LlmRequestState
 from ...pyexecutor.resource_manager import KVCacheCompressionManager
 
 if TYPE_CHECKING:
+    from tensorrt_llm.mapping import Mapping
     from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
 
     from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -55,6 +57,40 @@ Parallelism = Literal["tp", "attention_dp", "pp", "cp"]
 KVLayoutKind = Literal["dense_kv", "mla", "sparse_mla"]
 
 
+@dataclass(frozen=True)
+class EvictionCapabilities:
+    """Declare supported deployments before the policy or its caches exist."""
+
+    kv_layouts: tuple[KVLayoutKind, ...] = ()
+    parallelism: tuple[Parallelism, ...] = ()
+    supports_disaggregated_serving: bool = False
+    supports_independent_draft_kv_cache: bool = False
+
+    def __post_init__(self) -> None:
+        unknown = set(self.parallelism).difference(get_args(Parallelism))
+        unknown.update(set(self.kv_layouts).difference(get_args(KVLayoutKind)))
+        if unknown:
+            raise ValueError(f"Unknown token eviction declarations: {sorted(unknown)}")
+
+    def validate(
+        self, mapping: Mapping, *, is_disagg: bool, has_independent_draft_kv_cache: bool
+    ) -> None:
+        """Check the deployment selected by the executor before allocating caches."""
+        active = {
+            "tp": mapping.tp_size > 1 and mapping.tp_group_shares_requests,
+            "attention_dp": mapping.enable_attention_dp,
+            "pp": mapping.pp_size > 1,
+            "cp": mapping.cp_size > 1 or mapping.helix_repurposed_cp_size > 1,
+        }
+        for mode, enabled in active.items():
+            if enabled and mode not in self.parallelism:
+                raise ValueError(f"Token eviction does not support {mode}")
+        if is_disagg and not self.supports_disaggregated_serving:
+            raise ValueError("Token eviction does not support disaggregated serving")
+        if has_independent_draft_kv_cache and not self.supports_independent_draft_kv_cache:
+            raise ValueError("Token eviction does not support an independent draft KV cache")
+
+
 def kv_layout_kind(manager: KVCacheManagerV2) -> KVLayoutKind:
     """Identify the primary cache format. The copy implementation checks each local layer."""
     from ...pyexecutor.kv_cache.kv_cache_manager_v2 import Role
@@ -72,10 +108,7 @@ def kv_layout_kind(manager: KVCacheManagerV2) -> KVLayoutKind:
 class TokenEvictionManager(KVCacheCompressionManager):
     """Coordinate requests and rank participation for token eviction."""
 
-    supported_kv_layouts: tuple[KVLayoutKind, ...] = ()
-    supported_parallelism: tuple[Parallelism, ...] = ()
-    supports_disaggregated_serving = False
-    supports_independent_draft_kv_cache = False
+    capabilities = EvictionCapabilities()
     supported_speculative_modes: tuple[SpeculativeDecodingMode, ...] = ()
     cross_rank_stages: tuple[EvictionStage, ...] = ()
 
@@ -84,35 +117,24 @@ class TokenEvictionManager(KVCacheCompressionManager):
         kv_cache_manager: KVCacheManagerV2,
         draft_kv_cache_manager: KVCacheManagerV2 | None = None,
     ) -> None:
-        """Check the policy's deployment contract before allocating or changing cache history."""
+        """Check the actual caches before changing their history ownership."""
         mapping = kv_cache_manager.mapping
-        parallelism = {
-            "tp": mapping.tp_size > 1 and mapping.tp_group_shares_requests,
-            "attention_dp": mapping.enable_attention_dp,
-            "pp": mapping.pp_size > 1,
-            "cp": mapping.cp_size > 1 or mapping.helix_repurposed_cp_size > 1,
-        }
-        unknown = set(self.supported_parallelism).difference(parallelism)
-        unknown.update(set(self.cross_rank_stages).difference(get_args(EvictionStage)))
-        unknown.update(set(self.supported_kv_layouts).difference(get_args(KVLayoutKind)))
-        if unknown:
-            raise ValueError(f"Unknown token eviction declarations: {sorted(unknown)}")
-        for mode, active in parallelism.items():
-            if active and mode not in self.supported_parallelism:
-                raise ValueError(f"{type(self).__name__} does not support {mode}")
-        if kv_cache_manager.is_disagg and not self.supports_disaggregated_serving:
-            raise ValueError(f"{type(self).__name__} does not support disaggregated serving")
-        if draft_kv_cache_manager is not None and not self.supports_independent_draft_kv_cache:
-            raise ValueError(
-                f"{type(self).__name__} does not support an independent draft KV cache"
-            )
-        if self.cross_rank_stages and not parallelism["tp"]:
-            raise ValueError("Cross-rank stages require multiple TP ranks with shared requests")
+        self.capabilities.validate(
+            mapping,
+            is_disagg=kv_cache_manager.is_disagg,
+            has_independent_draft_kv_cache=draft_kv_cache_manager is not None,
+        )
+        if self.cross_rank_stages:
+            unknown = set(self.cross_rank_stages).difference(get_args(EvictionStage))
+            if unknown:
+                raise ValueError(f"Unknown token eviction stages: {sorted(unknown)}")
+            if mapping.tp_size <= 1 or not mapping.tp_group_shares_requests:
+                raise ValueError("Cross-rank stages require multiple TP ranks with shared requests")
         for role, cache in (("target", kv_cache_manager), ("draft", draft_kv_cache_manager)):
             if cache is None:
                 continue
             layout = kv_layout_kind(cache)
-            if layout not in self.supported_kv_layouts:
+            if layout not in self.capabilities.kv_layouts:
                 raise NotImplementedError(f"Unsupported {role} KV layout: {layout}")
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
 

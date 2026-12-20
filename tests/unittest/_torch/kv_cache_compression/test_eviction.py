@@ -3,6 +3,7 @@
 
 """Check the decision boundary, independent of the score implementation."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
@@ -18,7 +19,10 @@ from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
     build_mla_layout,
     update_cache_lengths,
 )
-from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import TokenEvictionManager
+from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import (
+    EvictionCapabilities,
+    TokenEvictionManager,
+)
 from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm.mapping import Mapping
@@ -33,7 +37,7 @@ from .conftest import (
 
 
 class _FixedPositions(TokenEvictionManager):
-    supported_kv_layouts = ("dense_kv",)
+    capabilities = EvictionCapabilities(kv_layouts=("dense_kv",))
     compaction: DenseKVCompaction
     positions: torch.Tensor
     destinations: dict[int, range]
@@ -354,7 +358,7 @@ def test_parallelism_must_be_declared(mode):
     with pytest.raises(ValueError, match=mode):
         policy.bind_kv_cache_managers(target)
     assert not target.kv_compression_manages_history
-    policy.supported_parallelism = (mode,)
+    policy.capabilities = replace(policy.capabilities, parallelism=(mode,))
     policy.bind_kv_cache_managers(target)
     assert target.kv_compression_manages_history
 
@@ -364,15 +368,14 @@ def test_disaggregation_and_draft_cache_are_independent():
     policy = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
     target, draft = make_fake_v2(), make_fake_v2(is_draft=True)
     target.is_disagg = True
-    policy.supports_independent_draft_kv_cache = True
+    policy.capabilities = replace(policy.capabilities, supports_independent_draft_kv_cache=True)
     with pytest.raises(ValueError, match="disaggregated serving"):
         policy.bind_kv_cache_managers(target, draft)
-    policy.supports_disaggregated_serving = True
-    policy.supports_independent_draft_kv_cache = False
+    policy.capabilities = replace(_FixedPositions.capabilities, supports_disaggregated_serving=True)
     with pytest.raises(ValueError, match="independent draft"):
         policy.bind_kv_cache_managers(target, draft)
     assert not target.kv_compression_manages_history
-    policy.supports_independent_draft_kv_cache = True
+    policy.capabilities = replace(policy.capabilities, supports_independent_draft_kv_cache=True)
     policy.bind_kv_cache_managers(target, draft)
     assert target.kv_compression_manages_history and draft.kv_compression_manages_history
 
@@ -381,7 +384,7 @@ def test_disaggregation_and_draft_cache_are_independent():
 def test_eviction_checks_layout_and_stages_before_binding():
     policy = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
     target, draft = make_fake_v2(), make_fake_v2(is_draft=True)
-    policy.supports_independent_draft_kv_cache = True
+    policy.capabilities = replace(policy.capabilities, supports_independent_draft_kv_cache=True)
     draft.kv_factor = 1
     with pytest.raises(NotImplementedError, match="mla"):
         policy.bind_kv_cache_managers(target, draft)

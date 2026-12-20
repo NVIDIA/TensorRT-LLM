@@ -180,16 +180,21 @@ The resource manager binds the callback only when the method overrides it.
 
 #### Declare the deployment contract
 
-Declare the cache formats and deployment features the implementation handles.
-Resolve `cross_rank_stages` for the actual mapping **before** calling
-`super().bind_kv_cache_managers(...)`. This example illustrates a method
-that shares scores for a common token selection in a TP group.
+Declare the supported deployments on the manager class. The factory calls
+`capabilities.validate(...)` with the existing KVCC compatibility checks,
+before the constructor loads calibration data or KVCM allocates pages.
+Use the executor's decision about a separate draft cache. The speculative
+decoding mode alone does not determine who owns draft pages.
+
+Resolve `cross_rank_stages` from the actual mapping before calling the base
+binding method. This example shares scores across TP ranks that serve the
+same requests.
 
 ```python
-supported_kv_layouts = ("dense_kv",)
-supported_parallelism = ("tp", "attention_dp")
-supports_disaggregated_serving = False
-supports_independent_draft_kv_cache = False
+capabilities = EvictionCapabilities(
+    kv_layouts=("dense_kv",),
+    parallelism=("tp", "attention_dp"),
+)
 
 def bind_kv_cache_managers(self, kv_cache_manager, draft_kv_cache_manager=None):
     mapping = kv_cache_manager.mapping
@@ -198,10 +203,9 @@ def bind_kv_cache_managers(self, kv_cache_manager, draft_kv_cache_manager=None):
     super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
 ```
 
-These internal declarations default to empty or disabled. Binding checks
-both caches, rejects unknown names and undeclared capabilities, and verifies
-that ranks exchanging data serve the same requests. A declaration admits a configuration. The method
-still needs to validate the combination and test its actual implementation.
+Capabilities default to empty or disabled. Binding uses the same validator
+for the actual managers and checks both cache layouts and rank participation
+before the method takes ownership of cache history.
 
 | Declaration or configuration | Required behavior and test |
 |---|---|

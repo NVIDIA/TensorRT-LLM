@@ -425,6 +425,7 @@ class TestKvCacheCreatorLifecycle:
         creator._llm_args = SimpleNamespace(kv_cache_compression_config=config)
         creator._model_engine = _factory_model_engine(pretrained_config=pretrained_config)
         creator._is_encoder_decoder = MagicMock(return_value=False)
+        creator._is_disagg = False
         creator._should_create_separate_draft_kv_cache = MagicMock(return_value=False)
         target_manager = object()
         creator._create_kv_cache_manager = MagicMock(return_value=target_manager)
@@ -441,6 +442,8 @@ class TestKvCacheCreatorLifecycle:
             config,
             model_engine=creator._model_engine,
             kv_cache_config=creator._kv_cache_config,
+            is_disagg=False,
+            has_independent_draft_kv_cache=False,
         )
         assert resources[ResourceManagerType.KV_CACHE_MANAGER] is target_manager
         assert resources[ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER] is expected_manager
@@ -523,6 +526,7 @@ def test_build_routes_compression_manager_by_capabilities(
     creator._is_kv_cache_manager_v2 = True
     creator._fp8_ctx_mla_kv_len_cap = None
     creator._is_encoder_decoder = MagicMock(return_value=False)
+    creator._is_disagg = True
     creator._should_create_separate_draft_kv_cache = MagicMock(return_value=True)
     creator._needs_gpu_kv_cache_budget_split = MagicMock(return_value=False)
 
@@ -559,6 +563,8 @@ def test_build_routes_compression_manager_by_capabilities(
         compression_config,
         model_engine=creator._model_engine,
         kv_cache_config=target_config,
+        is_disagg=True,
+        has_independent_draft_kv_cache=True,
     )
     assert (
         creator._create_kv_cache_manager.call_args.kwargs["cold_page_codec_provider"]

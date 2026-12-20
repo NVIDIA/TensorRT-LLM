@@ -4859,7 +4859,7 @@ class KvCacheCreator:
         return kv_cache_config.model_copy(update=dropped)
 
     def _create_kv_cache_compression_manager(
-            self, kv_cache_config: KvCacheConfig
+        self, kv_cache_config: KvCacheConfig, has_separate_one_model_draft: bool
     ) -> Optional[KVCacheCompressionManager]:
         """Build the configured KV-cache compression manager.
 
@@ -4872,7 +4872,9 @@ class KvCacheCreator:
             return create_kv_cache_compression_manager(
                 config,
                 model_engine=self._model_engine,
-                kv_cache_config=kv_cache_config)
+                kv_cache_config=kv_cache_config,
+                is_disagg=self._is_disagg,
+                has_independent_draft_kv_cache=has_separate_one_model_draft)
         if not self._cold_page_codec_provider_built:
             self._cold_page_codec_provider = create_kv_cache_compression_manager(
                 config,
@@ -4952,7 +4954,7 @@ class KvCacheCreator:
             self._warn_if_admitted_concurrency_outruns_graph_capture()
 
         compression_manager = self._create_kv_cache_compression_manager(
-            self_kv_cache_config)
+            self_kv_cache_config, has_separate_one_model_draft)
         cold_page_codec_provider = (
             compression_manager if compression_manager is not None
             and compression_manager.provides_cold_page_codec else None)
@@ -5847,6 +5849,8 @@ def create_kv_cache_compression_manager(
     *,
     model_engine: ModelEngine,
     kv_cache_config: KvCacheConfig,
+    is_disagg: bool = False,
+    has_independent_draft_kv_cache: bool = False,
 ) -> Optional[KVCacheCompressionManager]:
     """Validate, select, and construct the configured manager before KVCM."""
     if config is None:
@@ -5916,6 +5920,10 @@ def create_kv_cache_compression_manager(
         from ..kv_cache_compression.triattention.triattention import \
             TriAttentionCompressionManager
 
+        TriAttentionCompressionManager.capabilities.validate(
+            model_engine.mapping,
+            is_disagg=is_disagg,
+            has_independent_draft_kv_cache=has_independent_draft_kv_cache)
         return TriAttentionCompressionManager(
             config,
             pretrained_config=model_engine.model.model_config.pretrained_config,

@@ -39,6 +39,7 @@ from tensorrt_llm._torch.pyexecutor._util import (
     create_kv_cache_compression_manager,
     validate_kv_cache_compression_compatibility,
 )
+from tensorrt_llm.mapping import Mapping
 
 from .conftest import make_fake_v2 as _make_fake_v2
 from .conftest import make_request as _make_request
@@ -70,7 +71,7 @@ def _make_hf_config(**values):
 
 def _factory_model_engine(pretrained_config: object) -> SimpleNamespace:
     return SimpleNamespace(
-        mapping=SimpleNamespace(has_cp_helix=lambda: False),
+        mapping=Mapping(),
         spec_config=None,
         model=SimpleNamespace(
             model_config=SimpleNamespace(
@@ -82,6 +83,22 @@ def _factory_model_engine(pretrained_config: object) -> SimpleNamespace:
 
 
 class TestConfigAndFactory:
+    @pytest.mark.cpu_only
+    def test_factory_rejects_cp_before_creating_triattention(self):
+        engine = _factory_model_engine(pretrained_config=None)
+        engine.mapping = Mapping(world_size=2, rank=0, cp_size=2)
+        with (
+            mock.patch("tensorrt_llm._torch.pyexecutor._util.is_sm_100f", return_value=True),
+            mock.patch.object(TriAttentionCompressionManager, "__init__") as init,
+            pytest.raises(ValueError, match="does not support cp"),
+        ):
+            create_kv_cache_compression_manager(
+                _make_tri_config(),
+                model_engine=engine,
+                kv_cache_config=SimpleNamespace(enable_block_reuse=False),
+            )
+        init.assert_not_called()
+
     def test_factory_allows_block_reuse_and_propagates_config_fields(self) -> None:
         # The factory contract is independent of GPU-owned persistent buffers.
         fake_v2 = _make_fake_v2(enable_block_reuse=True)

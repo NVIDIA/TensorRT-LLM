@@ -44,7 +44,7 @@ from ..token_eviction.compaction import (
     build_dense_kv_layout,
     update_cache_lengths,
 )
-from ..token_eviction.manager import EvictionRequest, TokenEvictionManager
+from ..token_eviction.manager import EvictionCapabilities, EvictionRequest, TokenEvictionManager
 from .triattention_cute_score_fused import PADDED_HEAD_COLUMNS, build_score_pipeline
 from .triattention_kernels import (
     compute_mean_phase,
@@ -76,13 +76,12 @@ _MEAN_PHASE_MAX_OFFSET = 1 << 16
 class TriAttentionCompressionManager(TokenEvictionManager):
     """KV-cache compression manager for periodic TriAttention eviction."""
 
-    supported_kv_layouts = ("dense_kv",)
-    supported_parallelism = ("tp", "attention_dp", "pp")
-    supports_disaggregated_serving = True
-    supports_independent_draft_kv_cache = True
-    _prepared_generation_batch: Optional["ScheduledRequests"] = None
-
-    # ---- construction ----
+    capabilities = EvictionCapabilities(
+        kv_layouts=("dense_kv",),
+        parallelism=("tp", "attention_dp", "pp"),
+        supports_disaggregated_serving=True,
+        supports_independent_draft_kv_cache=True,
+    )
 
     def __init__(
         self,
@@ -97,6 +96,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 f"TriAttention budget must be at most 16384 for the Blackwell TopK selector; "
                 f"got {config.budget}"
             )
+        self._prepared_generation_batch: Optional["ScheduledRequests"] = None
         self.budget = config.budget
         self.beta = config.beta
         self.eviction_mode = config.eviction_mode
