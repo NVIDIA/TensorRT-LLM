@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-#include "tensorrt_llm/common/optionalGilRelease.h"
 #include "tensorrt_llm/runtime/workerPool.h"
+#include "tensorrt_llm/common/optionalGilRelease.h"
 
 #include <atomic>
 #include <chrono>
@@ -79,49 +79,59 @@ TEST(WorkerPool, voidReturn)
     EXPECT_EQ(returnVal3, 10003);
 }
 
-TEST(WorkerPool, destroysTaskBeforeFutureBecomesReady)
-{
-    WorkerPool pool(1);
-
-    auto makeDestroyTracker = [](std::atomic<bool>& destroyed)
-    {
-        return std::shared_ptr<void>(nullptr,
-            [&destroyed](void*)
-            {
-                std::this_thread::yield();
-                destroyed.store(true, std::memory_order_release);
-            });
-    };
-
-    std::atomic<bool> voidDestroyed{false};
-    auto voidFuture = pool.enqueue([guard = makeDestroyTracker(voidDestroyed)]() {});
-    voidFuture.get();
-    EXPECT_TRUE(voidDestroyed.load(std::memory_order_acquire));
-
-    std::atomic<bool> valueDestroyed{false};
-    auto valueFuture
-        = pool.enqueue([guard = makeDestroyTracker(valueDestroyed)]() { return std::make_unique<int>(42); });
-    auto valueResult = valueFuture.get();
-    ASSERT_NE(valueResult, nullptr);
-    EXPECT_EQ(*valueResult, 42);
-    EXPECT_TRUE(valueDestroyed.load(std::memory_order_acquire));
-
-    int target = 7;
-    std::atomic<bool> refDestroyed{false};
-    auto refFuture = pool.enqueue([guard = makeDestroyTracker(refDestroyed), &target]() -> int& { return target; });
-    int& refResult = refFuture.get();
-    EXPECT_EQ(&refResult, &target);
-    EXPECT_TRUE(refDestroyed.load(std::memory_order_acquire));
-
-    std::atomic<bool> throwDestroyed{false};
-    auto throwFuture = pool.enqueue([guard = makeDestroyTracker(throwDestroyed)]()
-        { throw std::runtime_error("intentional test failure"); });
-    EXPECT_THROW(throwFuture.get(), std::runtime_error);
-    EXPECT_TRUE(throwDestroyed.load(std::memory_order_acquire));
-}
-
 namespace
 {
+struct TaskDestructionGate
+{
+    std::promise<void> started;
+    std::future<void> startedFuture{started.get_future()};
+    std::promise<void> proceed;
+    std::future<void> proceedFuture{proceed.get_future()};
+    std::atomic<bool> released{false};
+    std::atomic<bool> destroyed{false};
+
+    void release()
+    {
+        if (!released.exchange(true, std::memory_order_acq_rel))
+        {
+            proceed.set_value();
+        }
+    }
+};
+
+struct ScopedGateRelease
+{
+    std::shared_ptr<TaskDestructionGate> gate;
+
+    ~ScopedGateRelease()
+    {
+        if (gate != nullptr)
+        {
+            gate->release();
+        }
+    }
+};
+
+std::shared_ptr<void> makeGatedDestroyGuard(std::shared_ptr<TaskDestructionGate> gate)
+{
+    return std::shared_ptr<void>(nullptr,
+        [gate = std::move(gate)](void*)
+        {
+            gate->started.set_value();
+            gate->proceedFuture.wait_for(std::chrono::seconds(5));
+            gate->destroyed.store(true, std::memory_order_release);
+        });
+}
+
+template <typename T>
+void verifyDestroyedBeforeReady(std::future<T>& future, std::shared_ptr<TaskDestructionGate> const& gate)
+{
+    ASSERT_EQ(gate->startedFuture.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_EQ(future.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    gate->release();
+    ASSERT_EQ(future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+}
+
 struct MockGilState
 {
     std::mutex mutex;
@@ -201,6 +211,52 @@ private:
     MockGilState& mState;
 };
 } // namespace
+
+TEST(WorkerPool, destroysTaskBeforeFutureBecomesReady)
+{
+    int target = 7;
+    WorkerPool pool(1);
+
+    {
+        auto gate = std::make_shared<TaskDestructionGate>();
+        ScopedGateRelease const releaseGuard{gate};
+        auto future = pool.enqueue([guard = makeGatedDestroyGuard(gate)]() {});
+        ASSERT_NO_FATAL_FAILURE(verifyDestroyedBeforeReady(future, gate));
+        future.get();
+        EXPECT_TRUE(gate->destroyed.load(std::memory_order_acquire));
+    }
+
+    {
+        auto gate = std::make_shared<TaskDestructionGate>();
+        ScopedGateRelease const releaseGuard{gate};
+        auto future = pool.enqueue([guard = makeGatedDestroyGuard(gate)]() { return std::make_unique<int>(42); });
+        ASSERT_NO_FATAL_FAILURE(verifyDestroyedBeforeReady(future, gate));
+        auto valueResult = future.get();
+        ASSERT_NE(valueResult, nullptr);
+        EXPECT_EQ(*valueResult, 42);
+        EXPECT_TRUE(gate->destroyed.load(std::memory_order_acquire));
+    }
+
+    {
+        auto gate = std::make_shared<TaskDestructionGate>();
+        ScopedGateRelease const releaseGuard{gate};
+        auto future = pool.enqueue([guard = makeGatedDestroyGuard(gate), &target]() -> int& { return target; });
+        ASSERT_NO_FATAL_FAILURE(verifyDestroyedBeforeReady(future, gate));
+        int& refResult = future.get();
+        EXPECT_EQ(&refResult, &target);
+        EXPECT_TRUE(gate->destroyed.load(std::memory_order_acquire));
+    }
+
+    {
+        auto gate = std::make_shared<TaskDestructionGate>();
+        ScopedGateRelease const releaseGuard{gate};
+        auto future = pool.enqueue(
+            [guard = makeGatedDestroyGuard(gate)]() { throw std::runtime_error("intentional test failure"); });
+        ASSERT_NO_FATAL_FAILURE(verifyDestroyedBeforeReady(future, gate));
+        EXPECT_THROW(future.get(), std::runtime_error);
+        EXPECT_TRUE(gate->destroyed.load(std::memory_order_acquire));
+    }
+}
 
 TEST(WorkerPool, destructorReleasesGilBeforeJoiningWorkers)
 {
