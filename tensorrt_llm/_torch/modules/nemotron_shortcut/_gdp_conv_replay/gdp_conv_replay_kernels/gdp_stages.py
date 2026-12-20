@@ -2137,12 +2137,19 @@ class GdpStages:
                 for half in cutlass.range_constexpr(2):
                     i0 = 4 * group + 2 * half
                     i1 = i0 + 1
-                    prod0, prod1 = cute.arch.mul_packed_f32x2(
-                        (sDecay[i0 // 3, (target, query)], sDecay[i1 // 3, (target, query)]),
-                        (tTR_rAcc[i0], tTR_rAcc[i1]),
-                    )
-                    values[i0] = prod0
-                    values[i1] = prod1
+                    if cutlass.const_expr(i1 < source_rows):
+                        prod0, prod1 = cute.arch.mul_packed_f32x2(
+                            (sDecay[i0 // 3, (target, query)], sDecay[i1 // 3, (target, query)]),
+                            (tTR_rAcc[i0], tTR_rAcc[i1]),
+                        )
+                        values[i0] = prod0
+                        values[i1] = prod1
+                    elif cutlass.const_expr(i0 < source_rows):
+                        values[i0] = sDecay[i0 // 3, (target, query)] * tTR_rAcc[i0]
+                        values[i1] = Float32(0.0)
+                    else:
+                        values[i0] = Float32(0.0)
+                        values[i1] = Float32(0.0)
         # 12 cvt.rn.f16x2.f32 (element 2j in the low half) and 3 128-bit shared stores into sPanel[row, 0:24].
         packed = cute.make_rmem_tensor((12,), Uint32)
         for pair in cutlass.range_constexpr(12):

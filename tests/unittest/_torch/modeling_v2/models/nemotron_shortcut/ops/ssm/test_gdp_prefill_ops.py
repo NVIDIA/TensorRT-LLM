@@ -545,6 +545,98 @@ def test_gdp_gated_rmsnorm_padded_gate_dispatch():
             assert _supports_cute_gated_rmsnorm(x, z_3d, w, 1e-6, out=out_3d) is True
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="Requires sm_100 or sm_103 GPU",
+)
+def test_gdp_gated_rmsnorm_extreme_gate_no_underflow():
+    """Verify scaled silu_gate avoids FTZ underflow on x=2^120, z=-88 in bundled and wrapper ops."""
+    from tensorrt_llm._torch.modules.nemotron_shortcut._gdp_conv_replay.gdp_conv_replay_kernels import (
+        gdp_gated_rmsnorm as bundled_gated_rmsnorm,
+    )
+
+    dev = torch.device("cuda")
+    x = torch.full((1, 1, 64), float(2**120), dtype=torch.bfloat16, device=dev)
+    z = torch.full((1, 64), -88.0, dtype=torch.bfloat16, device=dev)
+    w = torch.ones((64,), dtype=torch.bfloat16, device=dev)
+    expected = torch.full((1, 64), -1.0, dtype=torch.bfloat16, device=dev)
+
+    got_bundled = bundled_gated_rmsnorm(x, z, w, 1e-6).view(1, 64)
+    got_wrapper = gdp_gated_rmsnorm(x, z, w, 1e-6).view(1, 64)
+    torch.testing.assert_close(got_bundled, expected, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(got_wrapper, expected, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="Requires sm_100 or sm_103 GPU",
+)
+def test_gdp_replay_t2_fp32_row_inverse_bounds():
+    """Verify T=2 FP32 checkpoint row-inverse (3*T <= 16, 16-col drain) stays in bounds and accurate."""
+    from tensorrt_llm._torch.modules.nemotron_shortcut._gdp_conv_replay.gdp_conv_replay_kernels import (
+        gdp as bundled_gdp,
+    )
+    from tensorrt_llm._torch.modules.nemotron_shortcut._gdp_conv_replay.gdp_conv_replay_kernels import (
+        hist_slots,
+    )
+
+    dev = torch.device("cuda")
+    torch.manual_seed(17)
+    batch, tokens, heads, m, dv, dk = 1, 2, 2, 3, 64, 128
+    ring_s = hist_slots(tokens, "canonical")
+    q = F.normalize(torch.randn((batch, tokens, heads, dk), device=dev), dim=-1).half() * (dk**-0.5)
+    v = (torch.randn((batch, tokens, heads, m, dv), device=dev) * 0.25).half()
+    k_raw = F.normalize(torch.randn((batch, tokens, heads, m, dk), device=dev), dim=-1).half()
+    log_alpha = -torch.rand((batch, tokens, heads), dtype=torch.float32, device=dev) * 0.5
+    beta = torch.sigmoid(torch.randn((batch, tokens, heads, m), dtype=torch.float32, device=dev))
+    state = torch.randn((1, heads, dv, dk), dtype=torch.float32, device=dev) * 0.2
+    ref_state = state[0].clone()
+    k_ring = torch.zeros((1, heads, ring_s, m, dk), dtype=torch.float16, device=dev)
+    k_ring[0, :, :tokens].copy_(k_raw[0].permute(1, 0, 2, 3))
+    u_ring = torch.zeros((1, heads, ring_s, m, dv), dtype=torch.float16, device=dev)
+    g_ring = torch.zeros((1, heads, ring_s), dtype=torch.float32, device=dev)
+    state_indices = torch.zeros((batch,), dtype=torch.int32, device=dev)
+    hist_len = torch.zeros((batch,), dtype=torch.int32, device=dev)
+    ring_start = torch.zeros((batch,), dtype=torch.int32, device=dev)
+    valid_len = torch.tensor([tokens], dtype=torch.int32, device=dev)
+    seed = torch.tensor([0], dtype=torch.int64, device=dev)
+    diagnostic_u = torch.zeros((batch, tokens, heads, m, dv), dtype=torch.float32, device=dev)
+    out = torch.full((batch, tokens, heads, dv), float("nan"), dtype=torch.bfloat16, device=dev)
+
+    bundled_gdp.run_gdp(
+        q,
+        v,
+        log_alpha,
+        beta,
+        state,
+        state_indices,
+        out,
+        diagnostic_u,
+        k_ring,
+        u_ring,
+        g_ring,
+        hist_len,
+        ring_start,
+        valid_len,
+        seed,
+        flush_min=9,
+        column_inverse=False,
+    )
+
+    ref_out = torch.empty((tokens, heads, dv), dtype=torch.bfloat16, device=dev)
+    for t in range(tokens):
+        ref_state = ref_state * torch.exp(log_alpha[0, t])[:, None, None]
+        for sub in range(m):
+            key = k_raw[0, t, :, sub].float()
+            val = v[0, t, :, sub].float()
+            upd = (val - (ref_state * key[:, None]).sum(-1)) * beta[0, t, :, sub][:, None]
+            ref_state = ref_state + upd[:, :, None] * key[:, None]
+        ref_out[t] = (ref_state * q[0, t].float()[:, None]).sum(-1).to(torch.bfloat16)
+
+    assert not torch.isnan(out).any()
+    torch.testing.assert_close(out[0], ref_out, atol=5e-2, rtol=5e-2)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("cell", gdp_ordered_prefill.CELLS, ids=lambda c: c.why)
 def test_gdp_ordered_prefill_cells(cell):

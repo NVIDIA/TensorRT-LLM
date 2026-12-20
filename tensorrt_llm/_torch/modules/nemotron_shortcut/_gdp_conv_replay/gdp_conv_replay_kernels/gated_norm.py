@@ -10,12 +10,12 @@ be a strided view into the in_proj output) and weight w (BF16 [64 H]):
 which is vLLM / FLA RMSNormGated with group_size = 64 and norm_before_gate=False.
 
 Numerics contract. Every placement (the epilogue forms and the standalone kernel) computes the same FP32 operations, so
-they write the same bytes: the gate factor silu(z) = z rcp.approx(1 + exp(-z)) with the fast exp (`silu_gate`),
-y = x silu(z), the pair sums fma(y_2i, y_2i, y_2i+1 y_2i+1), the butterfly 16, 8, 4, 2, 1 over the 32 pair sums (any
-lane layout reproduces it: `normalize`, `normalize_lanes`, `normalize_row`), inv = rsqrt.approx(sum / 64 + eps) (fast
-math, `inv_rms_of`), out = (y inv) w rounded once. This is not vLLM's Triton RMSNormGated operation order (sigmoid by
-reciprocal, div.full mean and 1 / sqrt); the two differ by at most 1 BF16 ulp on few elements, with the same error
-against FP64.
+they write the same bytes: the gate factor silu(z) = (0.25 z) rcp.approx(fma(exp(-z), 0.25, 0.25)) with the fast exp
+(`silu_gate`), y = x silu(z), the pair sums fma(y_2i, y_2i, y_2i+1 y_2i+1), the butterfly 16, 8, 4, 2, 1 over the 32
+pair sums (any lane layout reproduces it: `normalize`, `normalize_lanes`, `normalize_row`), inv = rsqrt.approx(
+sum / 64 + eps) (fast math, `inv_rms_of`), out = (y inv) w rounded once. This is not vLLM's Triton RMSNormGated
+operation order (sigmoid by reciprocal, div.full mean and 1 / sqrt); the two differ by at most 1 BF16 ulp on few
+elements, with the same error against FP64.
 
 Placements. "epilogue_lanes" (GdpStages._solve_output, the last epilogue slab, which holds every query target): every
 math warp has stored its 16 values x 16 targets of the slab (BF16-rounded for queries) into its 512-B epilogue scratch
@@ -72,13 +72,16 @@ def _fma_rn(a: Float32, b: Float32, c: Float32, *, loc=None, ip=None) -> Float32
 
 @cute.jit
 def silu_gate(z):
-    """The gate factor silu(z) = z / (1 + exp(-z)) as z rcp.approx.ftz(1 + exp(-z)) with the fast exp (every
-    placement). Over all 65,536 BF16 z the FP32 factor equals div.full's (the earlier form) except at z = -88.5, -88.0,
-    -87.5, where 1 + exp(-z) >= 2^126 and the reciprocal flushes to 0: the factor is -0 instead of about -5e-37 (the
-    normalized output is below 1e-33 in magnitude either way). Below about -88.7 both forms give -0 (the fast exp
-    overflows)."""
-    return z * rcp_approx(
-        Float32(1.0) + cute.math.exp(-z, fastmath=True)  # pyrefly: ignore[missing-attribute]
+    """The gate factor silu(z) = z / (1 + exp(-z)) as (0.25 * z) * rcp.approx.ftz(fma(exp(-z), 0.25, 0.25)) with the
+    fast exp (every placement). Scaling by 0.25 keeps the denominator below 2^126 for every finite exp(-z), avoiding
+    reciprocal FTZ underflow at z = -88.5, -88.0, -87.5 while matching unscaled rcp.approx bit-for-bit on all other
+    BF16 z."""
+    return (z * Float32(0.25)) * rcp_approx(
+        _fma_rn(
+            cute.math.exp(-z, fastmath=True),  # pyrefly: ignore[missing-attribute]
+            Float32(0.25),
+            Float32(0.25),
+        )
     )
 
 

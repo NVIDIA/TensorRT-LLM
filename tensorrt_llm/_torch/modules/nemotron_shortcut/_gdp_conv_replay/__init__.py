@@ -12,6 +12,10 @@ LOCAL_CHANGES = (
     "Add NVIDIA SPDX headers and ruff formatting across all vendored modules.",
     "Add pyrefly TYPE_CHECKING attribute annotations and targeted pyrefly ignore comments.",
     "Set class-name profiler prefixes via set_name_prefix on the six CuTe DSL kernel classes.",
+    "Pending upstream (FlashInfer #10771 follow-up): bound the row-inverse loop in gdp_stages.py "
+    "by source_rows to avoid out-of-bounds tTR_rAcc reads when 3 * T <= 16.",
+    "Pending upstream (FlashInfer #10771 follow-up): scale silu_gate in gated_norm.py by 0.25 "
+    "before rcp_approx to avoid FTZ underflow at extreme z near -88.",
 )
 
 __all__ = [
