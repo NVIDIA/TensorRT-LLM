@@ -26,6 +26,9 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107_
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops import (  # noqa: E501
     m3_fullctx_decode as fullctx,
 )
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_nvfp4__sm_107__tp2.ops import (  # noqa: E501
+    m3_tokmap_guard as tokmap_guard,
+)
 from tensorrt_llm.bindings.internal import thop
 
 if not torch.cuda.is_available():
@@ -40,6 +43,22 @@ FP8_TOL = 6e-2
 # Persistent like the FMHA manager's workspace and the spec-decoding metadata of a real step: the in-tree preprocess
 # kernels must not see these move between calls.
 _PERSISTENT = {}
+
+
+@pytest.fixture(name="tokmap_rows")
+def _tokmap_rows(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    # The model installs this guard before decoding. The preprocess reads the token map
+    # for a single speculative request but only builds it for multiple requests.
+    monkeypatch.setattr(
+        thop, "trtllm_gen_generation_preprocess", thop.trtllm_gen_generation_preprocess
+    )
+    for name in ("_original", "_max_rows", "_on_taken", "_on_missed"):
+        monkeypatch.setattr(tokmap_guard, name, getattr(tokmap_guard, name))
+    monkeypatch.setattr(tokmap_guard, "_maps", dict(tokmap_guard._maps))
+    monkeypatch.setattr(tokmap_guard, "_offsets", dict(tokmap_guard._offsets))
+    rows: list[int] = []
+    tokmap_guard.install(torch.device("cuda"), modeling.DECODE_MAX_TOKENS, rows.append)
+    return rows
 
 
 def _persistent(name: str, make):
@@ -197,7 +216,7 @@ def _run(lib, qlen: int, kv_lens, seed: int, spec: bool = True):
 
 
 @pytest.mark.parametrize("qlen,nreq", sorted(modeling.FULLCTX_DECODE_RECIPES))
-def test_the_drafter_pass_at_tile_edges(qlen, nreq) -> None:
+def test_the_drafter_pass_at_tile_edges(qlen: int, nreq: int, tokmap_rows: list[int]) -> None:
     from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
     recipe = modeling.FULLCTX_DECODE_RECIPES[(qlen, nreq)]
@@ -216,7 +235,10 @@ def test_the_drafter_pass_at_tile_edges(qlen, nreq) -> None:
         # spec-decoding form.
         spec = qlen > 1 and i % 2 == 1
         for own in reducers:
+            tokmap_rows.clear()
             got, ref = _run(_library(qlen, nreq, own), qlen, kv_lens, sum(kv_lens), spec=spec)
+            if spec and nreq == 1:
+                assert tokmap_rows == [qlen], "The drafter needs a token map for each query row."
             if not bool(torch.isfinite(got).all()) or not torch.allclose(
                 got, ref, rtol=FP8_TOL, atol=FP8_TOL
             ):
