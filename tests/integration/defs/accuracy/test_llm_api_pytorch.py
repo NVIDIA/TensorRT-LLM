@@ -2220,8 +2220,9 @@ def _make_deepseekv4_eplb_config(model_path, layer_updates_per_iter, ep_size=8):
 
 
 DEEPSEEKV4_TEST_MAX_BATCH_SIZE = 128
-# DeepSeek-V4-Pro (~806 GB) fits on 4 GPUs only with 288 GB-class memory.
-DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB = 250000
+# Four-GPU capacity is checked in MiB, not decimal MB.
+# GB300 CUDA mem_get_info total observed at 276.62 GiB (~283259 MiB).
+DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MIB = 280000
 
 
 @skip_pre_blackwell
@@ -2396,8 +2397,8 @@ DEEPSEEKV4_PARALLELISM = pytest.mark.parametrize("tp_size,attention_dp", [
 def _skip_unless_deepseekv4_4gpu_memory(tp_size, min_device_memory_for_4gpus):
     """Skip the 4-GPU case on GPUs too small for the checkpoint.
 
-    ``min_device_memory_for_4gpus`` (MB): e.g. DeepSeek-V4-Pro needs 288
-    GB-class GPUs. The rank count is DEEPSEEKV4_PARALLELISM's marker.
+    ``min_device_memory_for_4gpus`` is in MiB. The rank count is
+    DEEPSEEKV4_PARALLELISM's marker.
     """
     if tp_size == 4:
         # Query the GPUs directly: get_device_memory() falls back to host memory
@@ -2406,12 +2407,12 @@ def _skip_unless_deepseekv4_4gpu_memory(tp_size, min_device_memory_for_4gpus):
         if local_gpus == 0:
             pytest.skip("Cannot determine GPU memory for the 4-GPU DeepSeek-V4 "
                         "configuration")
-        gpu_memory_mb = min(
+        gpu_memory_mib = min(
             torch.cuda.get_device_properties(i).total_memory // (1024 * 1024)
             for i in range(local_gpus))
-        if gpu_memory_mb < min_device_memory_for_4gpus:
+        if gpu_memory_mib < min_device_memory_for_4gpus:
             pytest.skip(
-                f"4 GPUs need at least {min_device_memory_for_4gpus} MB "
+                f"4 GPUs need at least {min_device_memory_for_4gpus} MiB "
                 "each for this DeepSeek-V4 checkpoint")
 
 
@@ -2858,7 +2859,7 @@ class TestDeepSeekV4Pro(LlmapiAccuracyTestHarness):
     def test_gsm8k_full_accuracy(self, tp_size, attention_dp):
         _skip_unless_deepseekv4_4gpu_memory(
             tp_size,
-            min_device_memory_for_4gpus=DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
+            min_device_memory_for_4gpus=DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MIB)
         with LLM(self.MODEL_PATH,
                  autotuner_nvmmh_config=AutoTunerNvMMHConfig(),
                  **_deepseekv4_pro_agg_llm_kwargs(
@@ -2874,7 +2875,7 @@ class TestDeepSeekV4Pro(LlmapiAccuracyTestHarness):
                 task.evaluate(
                     llm, extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
 
-    @pytest.mark.skip_less_device_memory(DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
+    @pytest.mark.skip_less_device_memory(DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MIB)
     @pytest.mark.skip_less_mpi_world_size(4)
     def test_gsm8k_dep4_megamoe_cutedsl_mtp(self):
         # The body runs on MegaMoE CuTe DSL. The MTP block's experts are MXFP4,
@@ -2889,7 +2890,7 @@ class TestDeepSeekV4Pro(LlmapiAccuracyTestHarness):
 
     # Adaptive EPLB prices its installs with the MoE backend's decode time
     # model, calibrated on the GPUs during the CUDA graph warmup.
-    @pytest.mark.skip_less_device_memory(DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
+    @pytest.mark.skip_less_device_memory(DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MIB)
     @pytest.mark.skip_less_mpi_world_size(4)
     def test_gsm8k_dep4_megamoe_cutedsl_mtp_adaptive_eplb(self):
         # The same run with adaptive EPLB on the body. The MTP layer takes
@@ -2950,7 +2951,7 @@ class TestDeepSeekV4ProDSpark(LlmapiAccuracyTestHarness):
     def test_gsm8k_megamoe_deepgemm(self, tp_size, attention_dp):
         _skip_unless_deepseekv4_4gpu_memory(
             tp_size,
-            min_device_memory_for_4gpus=DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
+            min_device_memory_for_4gpus=DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MIB)
         kv_cache_config = KvCacheConfig(enable_block_reuse=False,
                                         free_gpu_memory_fraction=0.5)
         # A target tactic does not reach the drafter; pin it to the same
@@ -3005,7 +3006,7 @@ class TestDeepSeekV4ProDSpark(LlmapiAccuracyTestHarness):
         """
         _skip_unless_deepseekv4_4gpu_memory(
             tp_size,
-            min_device_memory_for_4gpus=DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
+            min_device_memory_for_4gpus=DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MIB)
         kv_cache_config = KvCacheConfig(enable_block_reuse=False,
                                         free_gpu_memory_fraction=0.5)
         schedule = {32: 5, 96: 3}
@@ -3044,7 +3045,7 @@ class TestDeepSeekV4ProDSpark(LlmapiAccuracyTestHarness):
             print(f"[AL] draft_len_schedule[dp{tp_size}] "
                   f"acceptance_length = {acceptance_length:.3f}")
 
-    @pytest.mark.skip_less_device_memory(DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
+    @pytest.mark.skip_less_device_memory(DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MIB)
     @pytest.mark.skip_less_mpi_world_size(4)
     def test_gsm8k_dep4_megamoe_cutedsl(self):
         # MegaMoE CuTe DSL is the backend that serves the NVFP4 export. A
@@ -3062,7 +3063,7 @@ class TestDeepSeekV4ProDSpark(LlmapiAccuracyTestHarness):
 
     # Adaptive EPLB prices its installs with the MoE backend's decode time
     # model, calibrated on the GPUs during the CUDA graph warmup.
-    @pytest.mark.skip_less_device_memory(DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MB)
+    @pytest.mark.skip_less_device_memory(DEEPSEEKV4_PRO_4GPU_MIN_MEMORY_MIB)
     @pytest.mark.skip_less_mpi_world_size(4)
     def test_gsm8k_dep4_megamoe_cutedsl_adaptive_eplb(self, tmp_path: Path):
         # The same run (nvMMH included) with adaptive EPLB enabled while the
@@ -3083,6 +3084,33 @@ class TestDeepSeekV4ProDSpark(LlmapiAccuracyTestHarness):
             load_balancer=MoeAdaptiveLoadBalancerConfig(
                 num_slots=num_experts + 4 * 4,
                 calibration_cache_dir=str(tmp_path)))
+
+
+@pytest.mark.parametrize("tp_size,device_memory_mib,should_skip", [
+    pytest.param(4, 254000, True, id="dp4-insufficient-memory"),
+    pytest.param(4, 283000, False, id="dp4-sufficient-memory"),
+    pytest.param(8, 254000, False, id="dp8-smaller-memory"),
+])
+def test_deepseekv4_pro_dspark_memory_eligibility(mocker: MockerFixture,
+                                                  tp_size: int,
+                                                  device_memory_mib: int,
+                                                  should_skip: bool) -> None:
+
+    class CheckpointLoadReached(Exception):
+        pass
+
+    mocker.patch.object(torch.cuda, "device_count", return_value=tp_size)
+    mocker.patch.object(
+        torch.cuda,
+        "get_device_properties",
+        return_value=mocker.Mock(total_memory=device_memory_mib * 1024**2))
+    mocker.patch(f"{__name__}.LLM", side_effect=CheckpointLoadReached)
+    accuracy_test = TestDeepSeekV4ProDSpark()
+    with pytest.raises(
+        (pytest.skip.Exception, CheckpointLoadReached)) as caught:
+        accuracy_test.test_gsm8k_megamoe_deepgemm(tp_size=tp_size,
+                                                  attention_dp=True)
+    assert isinstance(caught.value, pytest.skip.Exception) is should_skip
 
 
 @pytest.mark.timeout(14400)
@@ -4419,6 +4447,15 @@ class TestQwen4_35B_A3B(LlmapiAccuracyTestHarness):
 
     MODEL_NAME = "Qwen/Qwen4-35B-A3B"
     MODEL_PATH = f"{llm_models_root()}/Qwen4-35B-A3B-FP8"
+    GSM8K_MAX_OUTPUT_LEN = 512
+    GSM8K_EVALUATOR_KWARGS = dict(
+        apply_chat_template=True,
+        fewshot_as_multiturn=True,
+        system_prompt=("Use at most three short reasoning sentences, then "
+                       "end with `#### NUMBER`. Do not restate the problem."),
+        chat_template_kwargs=dict(enable_thinking=True,
+                                  reasoning_effort="xhigh"),
+    )
 
     @skip_pre_hopper
     @pytest.mark.skip_less_device_memory(80000)
@@ -4442,14 +4479,31 @@ class TestQwen4_35B_A3B(LlmapiAccuracyTestHarness):
                  enable_iter_perf_stats=True) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
             task = GSM8K(self.MODEL_NAME)
-            task.evaluate(llm)
+            task.evaluate(llm,
+                          extra_evaluator_kwargs=self.GSM8K_EVALUATOR_KWARGS,
+                          sampling_params=SamplingParams(
+                              max_tokens=self.GSM8K_MAX_OUTPUT_LEN))
             assert_acceptance_length_for_llm("TestQwen4_35B_A3B::test_fp8_mtp3",
                                              llm)
             assert_guided_decoding_regex(llm)
             reuse_prompt = llm.tokenizer.encode(
                 "The capital of France is Paris. " * 40 +
                 "Question: What is the capital of France? Answer:")
-            assert_kv_cache_reuse_for_llm(llm, reuse_prompt)
+            reuse_params = SamplingParams(max_tokens=8,
+                                          temperature=0,
+                                          return_perf_metrics=True)
+            cold = llm.generate([reuse_prompt],
+                                sampling_params=reuse_params,
+                                use_tqdm=False)[0].outputs[0]
+            warm = llm.generate([reuse_prompt],
+                                sampling_params=reuse_params,
+                                use_tqdm=False)[0].outputs[0]
+            assert cold.request_perf_metrics is not None
+            assert warm.request_perf_metrics is not None
+            assert cold.request_perf_metrics.kv_cache_metrics.num_reused_blocks == 0
+            assert warm.request_perf_metrics.kv_cache_metrics.num_reused_blocks > 0
+            assert "Paris" in cold.text and "Paris" in warm.text, (
+                f"cold={cold.text!r}, warm={warm.text!r}")
 
 
 @skip_pre_blackwell

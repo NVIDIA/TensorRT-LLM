@@ -19,12 +19,9 @@ import time
 
 import pytest
 
-from tensorrt_llm.llmapi.reasoning_parser import (
-    MODEL_TYPE_TO_REASONING_PARSER,
-    ErgoReasoningParser,
-    ReasoningParserFactory,
-    resolve_auto_reasoning_parser,
-)
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory, resolve_auto_reasoning_parser
+from tensorrt_llm.llmapi.reasoning.ergo import ErgoReasoningParser
+from tensorrt_llm.llmapi.reasoning.registry import MODEL_TYPE_TO_REASONING_PARSER
 
 pytestmark = pytest.mark.cpu_only
 

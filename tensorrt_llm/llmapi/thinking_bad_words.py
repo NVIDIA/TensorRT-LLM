@@ -55,7 +55,7 @@ def add_thinking_bad_words(
     """
     if reasoning_parser is None:
         return
-    from .reasoning_parser import ReasoningParserFactory
+    from .reasoning import ReasoningParserFactory
 
     words = ReasoningParserFactory.thinking_bad_words(reasoning_parser)
     if not words or not applies_bad_words_on_device(speculative_config):

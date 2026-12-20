@@ -33,7 +33,7 @@ from ..memory.monitor import providers as monitor_providers
 from ..moe.fused_moe.moe_comm_timeout_guard import set_moe_comm_warmup
 from .engine.model_setup import build_encoder_runner, build_mm_encoder_runner
 from .engine.runners.encoder import resolve_scheduled_encoder_args
-from .engine.runners.interface import ScheduledInputs, ScheduledModelRunner
+from .engine.runners.interface import ScheduledInputs
 from .error_classification import ErrorBudget
 from .executor_request_queue import ExecutorRequestQueue, RequestQueueItem
 from .hang_detector import (
@@ -59,6 +59,8 @@ if TYPE_CHECKING:
 
     from ..distributed import Distributed
     from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
+    from .engine.runners.encoder import EncoderRunner
+    from .engine.runners.mm_encoder import MultimodalEncoderRunner
     from .llm_request import ExecutorRequest
     from .model_loader import ModelLoader
 
@@ -196,7 +198,7 @@ class ScheduledEncoderExecutor:
 
     def __init__(
         self,
-        runner: ScheduledModelRunner,
+        runner: EncoderRunner | MultimodalEncoderRunner,
         *,
         completion: PoolingCompletion | MultimodalEmbeddingCompletion,
         model_loader: ModelLoader,
@@ -400,10 +402,8 @@ class ScheduledEncoderExecutor:
         Returns:
             The request id the executor answers under.
         """
-        request_id = self._request_queue.enqueue_request(request)
-        if result_wait_queue is not None:
-            self._response_channel.register([request_id], result_wait_queue)
-        return request_id
+        waiter = None if result_wait_queue is None else (self._response_channel, result_wait_queue)
+        return self._request_queue.enqueue_request(request, waiter=waiter)
 
     @overload
     def await_responses(

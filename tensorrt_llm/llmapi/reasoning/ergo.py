@@ -17,15 +17,11 @@
 import re
 from typing import Any, Optional
 
-from tensorrt_llm.llmapi.reasoning_parser import (
-    BaseReasoningParser,
-    ReasoningParserResult,
-    _trailing_partial_marker,
-    register_reasoning_parser,
-)
+from .base import BaseReasoningParser, ReasoningParserResult, _trailing_partial_marker
+from .registry import register_reasoning_parser
 
 
-@register_reasoning_parser("ergo")
+@register_reasoning_parser("ergo", model_types=("ergo",))
 class ErgoReasoningParser(BaseReasoningParser):
     """Reasoning parser for an Ergo assistant turn.
 
@@ -111,6 +107,21 @@ class ErgoReasoningParser(BaseReasoningParser):
         kwargs = chat_template_kwargs or {}
         self._starts_in_reasoning = kwargs.get("enable_thinking") is not False
         self._reset()
+
+    def structured_output_format(
+        self, content: dict[str, Any], chat_template_kwargs: Optional[dict[str, Any]]
+    ) -> Optional[dict[str, Any]]:
+        """Start the constraint where the content starts.
+
+        The generation prompt ends with `<ctrl1>`, so the output starts inside
+        the reasoning block and the constraint follows the `<ctrl2>` that
+        closes it. With `enable_thinking=False` the prompt ends with
+        `<ctrl1><ctrl2>`, the output is content from its first token, and the
+        raw grammar applies from there.
+        """
+        if (chat_template_kwargs or {}).get("enable_thinking") is False:
+            return None
+        return self._reasoning_sequence(content, prefilled=True)
 
     def _reset(self) -> None:
         self._state = "reasoning" if self._starts_in_reasoning else "content"

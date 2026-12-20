@@ -12,9 +12,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Serving extension for Ergo: how a constrained reply sits beside the reasoning block."""
+"""Serving extension for Ergo: how a named tool call sits beside the reasoning block."""
 
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 from tensorrt_llm.sampling_params import GuidedDecodingParams
 from tensorrt_llm.serve.openai_protocol import (
@@ -22,16 +22,17 @@ from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     ResponseFormat,
 )
+from tensorrt_llm.serve.parsers.tool.ergo_parser import ErgoToolParser
 from tensorrt_llm.serve.serving_extensions import ServingExtension, register_serving_extension
-from tensorrt_llm.serve.tool_parser.ergo_parser import ErgoToolParser
 
 
 @register_serving_extension(model_types=("ergo",), reasoning_parsers=("ergo",))
 class ErgoServingExtension(ServingExtension):
-    """Keep a constrained reply out of Ergo's reasoning block.
+    """Keep a named tool call out of Ergo's reasoning block.
 
     A named tool call is rendered with the block closed and constrained to one
-    whole call, and a structured-output constraint starts after the block.
+    whole call. The `ergo` reasoning parser places a structured-output
+    constraint (`ErgoReasoningParser.structured_output_format`).
     """
 
     def apply_chat_extensions(self, request: ChatCompletionRequest) -> None:
@@ -95,24 +96,3 @@ class ErgoServingExtension(ServingExtension):
         return GuidedDecodingParams(
             structural_tag=structural_tag.model_dump_json(by_alias=True, exclude_none=True)
         )
-
-    def structured_output_format(
-        self, content: Dict[str, Any], chat_template_kwargs: Optional[Dict[str, Any]]
-    ) -> Optional[Dict[str, Any]]:
-        """Start the constraint where the content starts.
-
-        The generation prompt ends with `<ctrl1>`, so the output starts inside
-        the reasoning block and the constraint follows the `<ctrl2>` that
-        closes it. With `enable_thinking=False` the prompt ends with
-        `<ctrl1><ctrl2>`, the output is content from its first token, and the
-        raw grammar applies from there.
-        """
-        if (chat_template_kwargs or {}).get("enable_thinking") is False:
-            return None
-        return {
-            "type": "sequence",
-            "elements": [
-                {"type": "tag", "begin": "", "content": {"type": "any_text"}, "end": "<ctrl2>"},
-                content,
-            ],
-        }

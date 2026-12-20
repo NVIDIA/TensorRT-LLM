@@ -19,10 +19,10 @@ import time
 
 import pytest
 
-from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam, FunctionDefinition
-from tensorrt_llm.serve.tool_parser.ergo_parser import ErgoToolParser
-from tensorrt_llm.serve.tool_parser.tool_parser_factory import (
+from tensorrt_llm.serve.parsers.tool.ergo_parser import ErgoToolParser
+from tensorrt_llm.serve.parsers.tool.tool_parser_factory import (
     MODEL_TYPE_TO_TOOL_PARSER,
     ToolParserFactory,
     resolve_auto_tool_parser,

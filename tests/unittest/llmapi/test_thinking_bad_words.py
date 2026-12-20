@@ -18,7 +18,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tensorrt_llm.llmapi.reasoning_parser import ErgoReasoningParser, ReasoningParserFactory
+from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
+from tensorrt_llm.llmapi.reasoning.ergo import ErgoReasoningParser
 from tensorrt_llm.llmapi.thinking_bad_words import (
     add_thinking_bad_words,
     applies_bad_words_on_device,

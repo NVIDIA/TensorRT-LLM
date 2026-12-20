@@ -17,16 +17,16 @@ __extra_import_path__ = ["../../../.."]
 from _validating import certifying, validating  # noqa: E402,F401
 
 from tensorrt_llm._torch.kernels.blackwell.engram.lookup import packed_row_bytes
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.ops.engram.engram_packed import (  # noqa: E501
-    engram_lookup_packed,
-    engram_packed_projection,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_mxfp8_linear import (  # noqa: E501
     mxfp8_swizzled_scales,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_lookup import (
     e2m1_to_e4m3_bytes,
     engram_lookup,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.engram.engram_packed import (
+    engram_lookup_packed,
+    engram_packed_projection,
 )
 
 pytestmark = pytest.mark.skipif(
