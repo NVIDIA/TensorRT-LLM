@@ -465,6 +465,8 @@ class DecoderRunner(ScheduledModelRunner):
             mm_item_scheduler=mm_item_scheduler,
             host_uploader=self._host_uploader,
             dspark_context_worker=getattr(draft_model, "is_dspark_context_worker", False) is True,
+            drafter_takes_prompt_embeds=getattr(draft_model, "takes_prompt_embeds_rows", False)
+            is True,
         )
 
     def _cuda_graphs_kwargs(self) -> dict[str, Any]:

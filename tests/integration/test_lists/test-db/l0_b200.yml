@@ -98,7 +98,6 @@ l0_b200:
   - unittest/_torch/attention/sparse/msa/test_minimax_m3_sparse_attn_decode.py TIMEOUT (45)
   - unittest/_torch/attention/sparse/msa/test_msa_proxy_split.py
   - unittest/_torch/attention/sparse/test_cute_dsl_gvr_topk_decode.py TIMEOUT (120)
-  - unittest/_torch/debugger
   - unittest/_torch/peft/test_fp8_lora_grouped_gemm_regressions.py
   - unittest/_torch/kv_cache_compression
   - unittest/_torch/pyexecutor/connectors/mooncake_store/test_mooncake_store_codec_gpu.py
@@ -115,7 +114,6 @@ l0_b200:
   - unittest/_torch/modules/test_mhc.py
   - unittest/_torch/modules/test_mega_mhc_pipeline.py::test_mega_mhc_pipeline_changed_input_graph[bf16-shifted-many-task-waves]
   - unittest/_torch/modules/test_engram.py
-  - unittest/_torch/modules/test_multi_stream_utils.py
   - unittest/_torch/modules/test_megamoe_shared_mlp_scales.py
   - unittest/_torch/modules/test_logits_cast.py
   # Qwen3.5 decode MoE: NVFP4 and BF16 draft engines, CuTe FC2 (decode / route fronts below).
@@ -138,7 +136,7 @@ l0_b200:
   - unittest/_torch/speculative/test_dspark_fused_accept.py
   - unittest/_torch/speculative/test_dspark_compact_argmax.py
   - unittest/_torch/speculative/test_dspark_stage0_table.py
-  - unittest/_torch/moe/test_dspark_draft_moe_tables.py
+  - unittest/_torch/moe/models/deepseek_v41/test_dspark_draft_moe_tables.py
   - unittest/_torch/speculative/test_spec_store_scatter.py
   # Fused DS-V4 routing and activation quantization for the TRTLLM and MegaMoE backends.
   - unittest/_torch/moe/features/test_moe_warmup_placement.py::test_count_routing_early_exit_mask_and_cuda_graph
@@ -212,7 +210,6 @@ l0_b200:
   - unittest/_torch/modules/test_fp4_num_tokens_slice.py
   - unittest/_torch/modules/test_awq_quantization.py
   - unittest/_torch/modules/test_mxfp8_linear.py
-  - unittest/_torch/modules/test_group_rmn_norm.py
   - unittest/_torch/modules/test_swiglu_2in.py
   - unittest/_torch/modules/test_gated_mlp_split.py
   - unittest/_torch/modules/test_low_m_gemm.py
@@ -222,7 +219,6 @@ l0_b200:
   - unittest/_torch/modules/test_gate_add_rmsnorm_fp8.py
   - unittest/_torch/moe/test_moe_decode_front.py
   - unittest/_torch/modules/test_embedding_lookup.py
-  - unittest/_torch/moe/test_draft_experts_nvfp4.py
   - unittest/_torch/modules/mamba
   # DWDP expert prefetch on real streams and copies; the peer-GPU gather
   # cases skip below 2 GPUs.
@@ -234,12 +230,14 @@ l0_b200:
   # PagePool occupancy on the real VMM path, read by the memory monitor.
   - unittest/_torch/modules/dwdp/test_page_pool_statistics.py
   # ------------- MoE components tests ---------------
+  - unittest/_torch/moe/features/test_draft_experts_nvfp4.py
   - unittest/_torch/moe/impls/trtllm_cutedsl_grouped_gemm/test_single_gpu.py
   - unittest/_torch/moe/impls/trtllm_trtllm_gen_fused_moe/test_single_gpu.py
   - unittest/_torch/modules/test_mxfp8_linear_partial_loading.py
-  # Pre-merge runs the SM-agnostic MoE checks on one GPU type each: the load balancer and
-  # the fused DeepGEMM helpers here; test_moe_routing.py, the test_cutlass_moe_* checks and
-  # test_kimi_k3_mlp.py on H100 (l0_h100), and post-merge here.
+  # Pre-merge runs each SM-agnostic MoE check on one GPU type.
+  # B200 runs the load balancer and fused DeepGEMM helper tests.
+  # H100 runs test_moe_routing.py, test_cutlass_moe_* and the Kimi K3 MLP tests.
+  # B200 also runs these H100 checks post-merge.
   - unittest/_torch/moe/features/test_moe_load_balancer.py
   - unittest/_torch/moe/features/test_comm_timeout_guard.py
   - unittest/_torch/moe/impls/test_deepgemm_cuda_grouped_gemm.py
@@ -249,7 +247,7 @@ l0_b200:
   - unittest/_torch/moe/test_moe_impl.py::test_cutlass_nvfp4_misaligned_input_raises
   - unittest/_torch/moe/test_moe_impl.py::test_cutlass_nvfp4_per_expert_fc1_act_scale
   - unittest/_torch/moe/test_moe_impl.py::test_trtllm_gen_mxfp4_fp8_input_quantization
-  - unittest/_torch/moe/test_kimi_k3_moe_gate.py::test_fused_route_quant_matches_unfused_chain
+  - unittest/_torch/moe/models/kimi_k3/general/test_moe_gate.py::test_fused_route_quant_matches_unfused_chain
   - unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_single_gpu.py
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_cutedsl_tuning_mode_forces_top_maxt_bucket
   - unittest/_torch/moe/test_moe_impl.py::test_megamoe_cutedsl_helper_bearing_tactics_match_the_helper_free_launch
@@ -416,7 +414,6 @@ l0_b200:
   - unittest/_torch/visual_gen/test_wan_fp8.py
   - unittest/_torch/visual_gen/test_block_causal_attention.py
   - unittest/_torch/visual_gen/test_paged_rollout_kv_cache.py
-  - unittest/_torch/visual_gen/test_session_result.py
   - unittest/_torch/visual_gen/test_attention_integration.py
   - unittest/_torch/visual_gen/test_wino_vae.py
   - unittest/_torch/visual_gen/test_wino_vae_kernels.py
@@ -694,8 +691,10 @@ l0_b200:
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "deepgemm.cuda.mega_moe."
   - unittest/_torch/moe/kernels/parallel
   - unittest/_torch/moe/test_trtllm_gen_nvfp4_core.py
-  - unittest/_torch/moe/test_kimi_k3_situ_moe.py
-  - unittest/_torch/moe/test_kimi_k3_mlp.py
+  - unittest/_torch/moe/models/kimi_k3/test_kimi_k3_situ_moe.py
+  - unittest/_torch/moe/models/kimi_k3/general/test_shared_expert.py
+  - unittest/_torch/modules/test_gated_mlp.py::TestGatedMLPSiTU
+  - unittest/_torch/modeling/test_kimi_linear_modeling.py::test_kimi_k3_dense_layer_uses_gated_mlp
   - unittest/_torch/moe/test_moe_routing.py
   - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py
   - unittest/_torch/moe/test_moe_impl.py::test_cutlass_moe_routing_round_trip
