@@ -50,9 +50,8 @@ from .scheduler import (
     drop_decoder_context_requests_waiting_for_encoder_output,
 )
 
-# Prefetch hold (scheduler_config.context_prefetch_hold): request ids remembered as seen,
-# engaged passes between two log lines.
-_PREFETCH_HOLD_SEEN_CAP = 65536
+# Prefetch candidate selection (scheduler_config.context_prefetch_hold): engaged passes between
+# two log lines.
 _PREFETCH_HOLD_LOG_EVERY = 200
 
 # ---- Out-of-pages context retry gate ----
@@ -1591,12 +1590,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         demoted_ids: set[int] = set()
         if self._ctx_demote_uncached_tokens:
             pending_ctx, demoted_ids = self._defer_long_context(pending_ctx)
-            if self._prefetch_hold and self._prefix_wait_planner is None:
-                pending_ctx = self._hold_first_seen(
-                    pending_ctx,
-                    demoted_ids,
-                    has_generation=bool(scheduled_gen),
-                )
 
         def preempt_for_pages(req: LlmRequest) -> bool:
             """Free pages for `req` by giving up one started request.
@@ -2129,24 +2122,15 @@ class KVCacheV2Scheduler(RequestScheduler):
         """Whether *req* has begun its prefill, so that parking it would hold its pages."""
         return req.context_current_position > 0 or self._holds_context_cache(req)
 
-    # ---- Prefetch hold (scheduler_config.context_prefetch_hold) ----
+    # ---- Prefetch candidate selection (scheduler_config.context_prefetch_hold) ----
 
     def _init_context_prefetch_hold(self, enabled: bool) -> None:
-        """GPU-tier prefetches (kv_cache_config.context_prefetch_blocks) bring a first chunk's
-        reusable prefix onto the GPU off the executor thread, under a forward, while leaving its
-        pages droppable, but only for a request that waits a pass. A request the pass has just
-        fetched goes ahead of the demoted long prefills and restores its prefix inline, on the
-        executor thread with the GPU idle, while the long prefill takes what is left of the token
-        budget. With the hold, the requests a pass sees for the first time go behind that pass's
-        demoted requests, once (`_hold_first_seen`); where the budget is gone they wait one pass
-        and the host helper prefetches them under the forward that starts. The scheduler also
-        picks what the helper prefetches: the waiting first chunks the next pass is expected to
-        admit (`_pick_prefetch_candidates`), not every waiting one in arrival order, which would
-        waste prefetch budget on demoted long prefills."""
-        self._prefetch_hold_seen: set[int] = set()
-        self._prefetch_hold_now: frozenset[int] = frozenset()
-        self._prefetch_hold_iter = -1
-        self._prefetch_hold_armed = False
+        """GPU-tier prefetches (kv_cache_config.context_prefetch_blocks) bring a waiting first
+        chunk's reusable prefix onto the GPU off the executor thread, under a forward, while
+        leaving its pages droppable. With candidate selection enabled, the scheduler picks what
+        the host helper prefetches: the waiting first chunks the next pass is expected to admit
+        (`_pick_prefetch_candidates`), rather than every waiting request in arrival order, which
+        would waste prefetch budget on demoted long prefills."""
         self._prefetch_hold_counters: Counter = Counter()
         if not enabled:
             return
@@ -2158,7 +2142,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._prefetch_hold = True
             logger.info(
                 "KVCacheV2Scheduler: selecting context prefetch candidates when GPU prefetch "
-                "is available. First chunks can yield once unless prefix waiting is enabled."
+                "is available."
             )
             return
         logger.warning(f"scheduler_config.context_prefetch_hold is ignored: it needs {why}")
@@ -2170,121 +2154,6 @@ class KVCacheV2Scheduler(RequestScheduler):
             if isinstance(blocks, int):
                 return blocks
         return int(req.prompt_len) // self.tokens_per_block
-
-    def _prefetch_hold_eligible(self, req: LlmRequest) -> bool:
-        """Whether a first-seen request may wait one pass for a GPU-tier prefetch."""
-        return not (
-            req.py_request_id in self._prefetch_hold_seen
-            or req.state_value != self._context_init_state_value
-            or not req.is_first_context_chunk
-            or req.is_dummy_request
-            or req.multimodal_hashes is not None
-            or self._holds_context_cache(req)
-            or self._prefetch_blocks_for(req) <= 0
-            or self.kv_cache_manager.has_context_prefetch(req.py_request_id)
-        )
-
-    def _hold_first_seen(
-        self,
-        pending_ctx: RequestList,
-        demoted_ids: set[int],
-        *,
-        has_generation: bool = False,
-    ) -> RequestList:
-        """This pass's context order with the requests it sees for the first time behind its
-        demoted ones.
-
-        A pure reorder of one pass. `_defer_long_context` left the demoted requests at the
-        tail; the first-seen requests at the end of the part before them (the newest arrivals)
-        move behind them. Among the others the order stays the arrival order, so a pass
-        without a demoted request is unchanged, and nothing is skipped: budget left after the
-        demoted requests admits a held one in the same pass. At most the helper's remaining
-        prefetch block room is held, newest first. No hold in the first pass with prefetches on
-        (it only records what it sees), or in a pass in which a demoted request spends its last
-        demoted pass: from the next pass that request takes every budget until its prefill ends,
-        and a held request would wait for all of it."""
-        manager = self.kv_cache_manager
-        if not manager.context_prefetch_block_limit:
-            self._prefetch_hold_armed = False
-            self._prefetch_hold_now = frozenset()
-            return pending_ctx
-        held_now = self._prefetch_hold_now
-        if self._prefetch_hold_iter == self._sched_iter:
-            # The remote-tail retry of this pass: the same split, counted once.
-            if not held_now:
-                return pending_ctx
-            return [r for r in pending_ctx if r.py_request_id not in held_now] + [
-                r for r in pending_ctx if r.py_request_id in held_now
-            ]
-        self._prefetch_hold_iter = self._sched_iter
-        self._prefetch_hold_now = frozenset()
-        counters = self._prefetch_hold_counters
-        counters["passes"] += 1
-        if counters["passes"] % _PREFETCH_HOLD_LOG_EVERY == 0:
-            logger.info(
-                "KVCacheV2Scheduler: context prefetch hold "
-                + " ".join(f"{name}={value}" for name, value in sorted(counters.items()))
-            )
-        armed, self._prefetch_hold_armed = self._prefetch_hold_armed, True
-        end = len(pending_ctx)
-        while end > 0 and pending_ctx[end - 1].py_request_id in demoted_ids:
-            end -= 1
-        start = end
-        has_encoder = any(req.state_value == self._encoder_init_state_value for req in pending_ctx)
-        if armed and end < len(pending_ctx) and not has_generation and not has_encoder:
-            while start > 0 and self._prefetch_hold_eligible(pending_ctx[start - 1]):
-                start -= 1
-        seen = self._prefetch_hold_seen
-        if len(seen) > _PREFETCH_HOLD_SEEN_CAP:
-            seen.clear()
-        seen.update(req.py_request_id for req in pending_ctx)
-        if start == end:
-            return pending_ctx
-        room = manager.context_prefetch_block_room()
-        if room <= 0:
-            counters["off_room"] += 1
-            return pending_ctx
-        max_iters = self._ctx_demote_max_iters
-        if max_iters > 0 and any(
-            self._ctx_demote_skips.get(req.py_request_id, 0) + 1 >= max_iters
-            for req in pending_ctx[end:]
-        ):
-            counters["off_aging"] += 1
-            return pending_ctx
-        # A prefill that becomes short this pass can reclaim arrival order
-        # next pass and delay the held request a second time.
-        if self.max_num_tokens is not None and any(
-            self.max_num_tokens
-            < self._prefetch_estimate(req)
-            <= self.max_num_tokens + self._ctx_demote_uncached_tokens
-            for req in pending_ctx[end:]
-        ):
-            return pending_ctx
-        used_blocks = 0
-        fit_start = end
-        while fit_start > start:
-            req_blocks = self._prefetch_blocks_for(pending_ctx[fit_start - 1])
-            if used_blocks + req_blocks > room:
-                break
-            used_blocks += req_blocks
-            fit_start -= 1
-        if fit_start > start:
-            counters["not_held_room"] += fit_start - start
-        if fit_start == end:
-            counters["off_room"] += 1
-            return pending_ctx
-        hold = pending_ctx[fit_start:end]
-        # Do not put a long prefill ahead of a request that already needs
-        # multiple chunks even with a fresh budget.
-        limit = self._context_chunk_limit()
-        estimates = [self._prefetch_estimate(req) for req in hold]
-        if (limit is not None and max(estimates) > limit) or (
-            self.max_num_tokens is not None and sum(estimates) > self.max_num_tokens
-        ):
-            return pending_ctx
-        self._prefetch_hold_now = frozenset(req.py_request_id for req in hold)
-        counters["held"] += len(hold)
-        return pending_ctx[:fit_start] + pending_ctx[end:] + hold
 
     def _prefetch_estimate(self, req: LlmRequest) -> int:
         """Charge the full remainder unless admission can discount a known prefix."""
@@ -2327,7 +2196,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         scheduled = {req.py_request_id for req in scheduled_ctx}
         waits = prefix_waits or {}
         waited_for = {owner for owner in waits.values() if owner is not None}
+        blocked_by_wait = False
         for reqs in (pending_ctx, starved_ctx):
+            if blocked_by_wait or seats <= 0 or room <= 0 or (left is not None and left <= 0):
+                break
             for req in reqs:
                 if seats <= 0 or room <= 0 or (left is not None and left <= 0):
                     break
@@ -2335,9 +2207,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                     continue
                 rid = req.py_request_id
                 if rid in waits or rid in waited_for:
-                    self._prefetch_hold_counters["picked"] += len(picked)
-                    self.context_prefetch_candidates = picked
-                    return
+                    blocked_by_wait = True
+                    break
                 if rid in demoted_ids:
                     continue
                 if rid in scheduled or not req.is_first_context_chunk:
@@ -2361,7 +2232,14 @@ class KVCacheV2Scheduler(RequestScheduler):
                         room -= req_blocks
                 if left is not None:
                     left -= self._prefetch_estimate(req)
-        self._prefetch_hold_counters["picked"] += len(picked)
+        counters = self._prefetch_hold_counters
+        counters["passes"] += 1
+        counters["picked"] += len(picked)
+        if counters["passes"] % _PREFETCH_HOLD_LOG_EVERY == 0:
+            logger.info(
+                "KVCacheV2Scheduler: context prefetch candidates "
+                + " ".join(f"{name}={value}" for name, value in sorted(counters.items()))
+            )
         self.context_prefetch_candidates = picked
 
     # ---- Demotion probe from conversation records (scheduler_config.context_demote_no_walk) ----
@@ -3457,16 +3335,6 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # Held whole for one pass: it keeps its prepared KV and its place in the queue,
                 # as on an exhausted budget.
                 return ScheduleAction.SKIP, 0, False
-        if (
-            self._prefetch_hold_now
-            and chunk_size < context_remaining
-            and req.py_request_id in self._prefetch_hold_now
-        ):
-            # Another request consumed part of this pass, or reuse fell below
-            # the estimate. Release the first-chunk claim rather than pinning a
-            # partial prefill in the pass it yielded. A full chunk still has to
-            # pass KV allocation.
-            return ScheduleAction.SKIP, 0, False
         budget_chunk_size = chunk_size
         # Decoder queries are a subset of these physical Encoder rows, including
         # recovery rows, so they fit the same iteration's input-token budget.

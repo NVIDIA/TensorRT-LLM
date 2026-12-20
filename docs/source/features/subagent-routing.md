@@ -87,10 +87,10 @@ On a context server, set `kv_cache_config.context_prefetch_blocks` to bound the
 number of unclaimed blocks the host helper can prefetch to the GPU. This needs
 V2 block reuse, a lower cache tier, the overlap scheduler and independent ranks
 without pipeline parallelism. Compiled forwards (`torch.compile`) disable prefetch
-and the hold. With FCFS and chunked long-prefill demotion,
-`scheduler_config.context_prefetch_hold: true` lets a newly arrived request yield
-once to demoted prefills while the helper fetches its prefix. With prefix waiting
-enabled, the scheduler selects candidates without reordering arrivals for prefetch.
+and candidate selection. With FCFS and chunked long-prefill demotion,
+`scheduler_config.context_prefetch_hold: true` limits background GPU-tier
+prefetches to waiting first chunks that the next pass is expected to admit,
+without reordering arrivals.
 
 Use `/v1/chat/completions` for both instance and ADP-rank affinity. The
 `/v1/completions` endpoint supports instance affinity only.

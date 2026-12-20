@@ -8409,9 +8409,8 @@ class TestDisaggGenInitDeferredClose:
 
 
 class TestContextPrefetchHold:
-    """scheduler_config.context_prefetch_hold: a first context chunk goes behind the demoted long
-    prefills of the pass that first sees it, once, and the scheduler picks what the host helper
-    prefetches onto the GPU."""
+    """scheduler_config.context_prefetch_hold: select the waiting first context chunks that the
+    next pass is expected to admit for GPU-tier prefetch, without reordering arrivals."""
 
     def _make(self, hold=True, room=32, prefetched=(), max_num_tokens=1024, **demote):
         mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=True)
@@ -8437,13 +8436,6 @@ class TestContextPrefetchHold:
         req.multimodal_hashes = None
         return req
 
-    def _arm(self, sched, long_req):
-        """The first pass with prefetches on only records what it sees."""
-        assert ids(sched.schedule_request([long_req], set()).context_requests) == [
-            long_req.request_id
-        ]
-        assert sched._prefetch_hold_counters["held"] == 0
-
     @pytest.mark.parametrize(
         "options",
         [
@@ -8461,28 +8453,26 @@ class TestContextPrefetchHold:
         expected = [0] if "context_demote_uncached_tokens" in options else [1, 0]
         assert ids(out.context_requests) == expected
 
-    def test_a_new_request_waits_one_pass_behind_a_demoted_prefill(self):
-        sched, _ = self._make()
-        long_req, new = self._req(0, 10_000), self._req(1, 200)
-        self._arm(sched, long_req)
-        out = sched.schedule_request([long_req, new], set())
-        # The demoted prefill takes the whole budget; the new request is picked for prefetch.
-        assert ids(out.context_requests) == [0]
-        assert ids(sched.context_prefetch_candidates) == [1]
-        assert sched._prefetch_hold_counters["held"] == 1
-        # Seen once: from the next pass on it keeps its arrival order.
-        out = sched.schedule_request([long_req, new], set())
-        assert ids(out.context_requests) == [1, 0]
-        assert sched._prefetch_hold_counters["held"] == 1
+    def test_new_request_keeps_arrival_order_and_picks_waiting_candidates(self):
+        sched, _ = self._make(max_num_tokens=1024)
+        long_req, first, waiting = self._req(0, 10_000), self._req(1, 1024), self._req(2, 200)
+        # First pass keeps arrival order ahead of the demoted prefill and picks the waiting short
+        # request that the next pass is expected to admit.
+        out = sched.schedule_request([long_req, first, waiting], set())
+        assert ids(out.context_requests) == [1]
+        assert ids(sched.context_prefetch_candidates) == [2]
+        assert sched._prefetch_hold_counters["passes"] == 1
+        assert sched._prefetch_hold_counters["picked"] == 1
 
-    def test_hold_does_not_strand_two_prefills_in_eight_pages(self):
+    @pytest.mark.parametrize("estimated_reuse", [256, 320])
+    def test_hold_does_not_strand_two_prefills_in_eight_pages(self, estimated_reuse):
         # The second request needs 192 tokens after reuse (> 128-token pass budget).
-        # The hold must not put the unstarted 448-token prefill ahead of it.
+        # Its probe may have seen one more block (estimated_reuse=320), making it appear
+        # to fit a fresh 128-token pass; keeping arrival order lets both requests finish.
         sched, mgr = self._make(
             max_num_tokens=128, context_demote_uncached_tokens=192, enable_recompute_pause=False
         )
-        self._arm(sched, self._req(9, 64))
-        active = [self._req(0, 448), self._req(1, 448, estimate=192)]
+        active = [self._req(0, 448), self._req(1, 448, estimate=448 - estimated_reuse)]
         for req in active:
             req.is_last_context_chunk = False
         held = {}
@@ -8527,117 +8517,22 @@ class TestContextPrefetchHold:
                 break
         assert not active
 
-    def test_held_request_with_longer_prepared_remainder_is_not_starved(self):
-        sched, mgr = self._make(max_num_tokens=128, context_demote_uncached_tokens=192)
-        long_req = self._req(0, 512)
-        self._arm(sched, long_req)
-        # Advance long_req mid-prefill with 384 tokens left (> 128 + 192) so the hold applies.
-        long_req.context_current_position = 128
-        long_req.context_remaining_length = 384
-        long_req.is_first_context_chunk = False
-        long_req.is_last_context_chunk = False
-
-        # The 128-token estimate fits one pass, but 256 reused tokens leave 192 (two chunks).
-        held = self._req(1, 448, estimate=128)
-        held.is_last_context_chunk = False
-
-        def prepare(req, reuse_limit=None):
-            if req.py_request_id == 1 and req.py_request_id not in mgr.kv_cache_map:
-                mgr.kv_cache_map[1] = Mock(is_active=True)
-                req.context_current_position = req.prepopulated_prompt_len = 256
-                req.context_remaining_length = req.prompt_len - 256
-            return True
-
-        mgr.prepare_context.side_effect = prepare
-        mgr.free_resources.side_effect = lambda req: mgr.kv_cache_map.pop(req.py_request_id, None)
-
-        # Pass 1 (hold pass): held yields once to the started demoted prefill.
-        out = sched.schedule_request([long_req, held], set())
-        assert ids(out.context_requests) == [0]
-        assert sched._prefetch_hold_counters["held"] == 1
-        long_req.context_current_position += long_req.context_chunk_size
-        long_req.context_remaining_length -= long_req.context_chunk_size
-
-        # Pass 2: long_req stays mid-prefill (256 tokens left), and the scheduler
-        # admits held in arrival order despite needing multiple chunks.
-        assert long_req.context_remaining_length == 256
-        out = sched.schedule_request([long_req, held], set())
-        assert ids(out.context_requests) == [1]
-        assert held.context_chunk_size == 128
-
-    def test_held_request_skips_partial_leftover_in_hold_pass(self):
-        sched, mgr = self._make(context_demote_uncached_tokens=512)
-        # long_req (896 > 512, <= 1024) leaves 128 tokens (< 200) in the hold pass.
-        long_req, new = self._req(0, 896), self._req(1, 200)
-        self._arm(sched, long_req)
-
-        def prepare(req, reuse_limit=None):
-            mgr.kv_cache_map[req.py_request_id] = Mock(is_active=True)
-            return True
-
-        mgr.prepare_context.side_effect = prepare
-        mgr.free_resources.side_effect = lambda req: mgr.kv_cache_map.pop(req.py_request_id, None)
-
-        out = sched.schedule_request([long_req, new], set())
-        assert ids(out.context_requests) == [0]
-        assert 1 not in mgr.kv_cache_map
-        assert ids(sched.context_prefetch_candidates) == [1]
-        out = sched.schedule_request([new], set())
-        assert ids(out.context_requests) == [1]
-
-    def test_no_hold_when_a_prefill_will_regain_arrival_order(self):
-        sched, _ = self._make()
-        long_req = self._req(0, 2048)
-        self._arm(sched, long_req)
-        out = sched.schedule_request([long_req, self._req(1, 200)], set())
-        assert ids(out.context_requests) == [1, 0]
-        assert sched._prefetch_hold_counters["held"] == 0
-
-    def test_budget_left_admits_the_held_request_in_the_same_pass(self):
-        sched, _ = self._make(context_demote_uncached_tokens=512)
-        long_req, new = self._req(0, 640), self._req(1, 200)
-        self._arm(sched, long_req)
-        out = sched.schedule_request([long_req, new], set())
-        assert ids(out.context_requests) == [0, 1]
-        assert sched.context_prefetch_candidates == []
-
-    def test_a_pass_without_a_demoted_request_is_unchanged(self):
-        sched, _ = self._make()
-        short, new = self._req(0, 200), self._req(1, 200)
-        self._arm(sched, short)
-        out = sched.schedule_request([short, new], set())
-        assert ids(out.context_requests) == [0, 1]
-        assert sched._prefetch_hold_counters["held"] == 0
-
-    def test_at_most_the_helper_block_room_is_held_newest_first(self):
-        # Each 200-token request uses 200 // 64 = 3 blocks; room=4 fits only the newest one.
-        sched, _ = self._make(room=4)
+    def test_candidates_respect_helper_block_room(self):
+        # Each 200-token request uses 200 // 64 = 3 blocks; room=4 fits only the first waiting one.
+        sched, _ = self._make(room=4, max_num_tokens=1024)
         long_req = self._req(0, 10_000)
-        self._arm(sched, long_req)
-        older, newer = self._req(1, 200), self._req(2, 200)
-        out = sched.schedule_request([long_req, older, newer], set())
-        assert ids(out.context_requests) == [1, 0]
-        assert sched._prefetch_hold_counters["not_held_room"] == 1
+        running = self._req(1, 1024)
+        older, newer = self._req(2, 200), self._req(3, 200)
+        out = sched.schedule_request([long_req, running, older, newer], set())
+        assert ids(out.context_requests) == [1]
         assert ids(sched.context_prefetch_candidates) == [2]
 
-    def test_no_hold_without_room(self):
-        sched, _ = self._make()
-        long_req, new = self._req(0, 10_000), self._req(1, 200)
-        self._arm(sched, long_req)
-        self.room[0] = 0
-        out = sched.schedule_request([long_req, new], set())
-        assert ids(out.context_requests) == [1, 0]
-        assert sched._prefetch_hold_counters["off_room"] == 1
+    def test_no_candidates_without_room(self):
+        sched, _ = self._make(room=0, max_num_tokens=1024)
+        long_req, running, waiting = self._req(0, 10_000), self._req(1, 1024), self._req(2, 200)
+        out = sched.schedule_request([long_req, running, waiting], set())
+        assert ids(out.context_requests) == [1]
         assert sched.context_prefetch_candidates == []
-
-    def test_no_hold_in_a_demoted_request_s_last_demoted_pass(self):
-        sched, _ = self._make(context_demote_max_iters=3)
-        long_req = self._req(0, 10_000)
-        self._arm(sched, long_req)
-        sched._ctx_demote_skips = {0: 2}
-        out = sched.schedule_request([long_req, self._req(1, 200)], set())
-        assert ids(out.context_requests) == [1, 0]
-        assert sched._prefetch_hold_counters["off_aging"] == 1
 
     def test_candidates_are_what_the_next_pass_admits(self):
         """Demoted and prefix-waiting requests are not picked; one already prefetched takes
@@ -8679,6 +8574,20 @@ class TestContextPrefetchHold:
         owner.is_first_context_chunk = False
         sched._pick_prefetch_candidates([owner, other], [], [], set(), {})
         assert sched.context_prefetch_candidates == []
+
+    def test_picker_logs_counters_periodically(self, monkeypatch):
+        from tensorrt_llm._torch.pyexecutor.scheduler import scheduler_v2 as mod
+
+        sched, _ = self._make()
+        monkeypatch.setattr(mod, "_PREFETCH_HOLD_LOG_EVERY", 2)
+        req = self._req(0, 200)
+        with patch.object(mod.logger, "info") as info:
+            sched._pick_prefetch_candidates([req], [], [], set(), {})
+            info.assert_not_called()
+            sched._pick_prefetch_candidates([req], [], [], set(), {})
+            info.assert_called_once()
+        assert "passes=2" in info.call_args.args[0]
+        assert "picked=2" in info.call_args.args[0]
 
     def test_without_prefetch_on_the_manager_the_executor_order_stays(self):
         sched, mgr = self._make()
