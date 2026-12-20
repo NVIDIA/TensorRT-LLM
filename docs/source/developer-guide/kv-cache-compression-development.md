@@ -187,7 +187,9 @@ that shares scores for a common token selection in a TP group.
 
 ```python
 supported_kv_layouts = ("dense_kv",)
-supported_features = ("tp", "attention_dp")
+supported_parallelism = ("tp", "attention_dp")
+supports_disaggregated_serving = False
+supports_independent_draft_kv_cache = False
 
 def bind_kv_cache_managers(self, kv_cache_manager, draft_kv_cache_manager=None):
     mapping = kv_cache_manager.mapping
@@ -207,15 +209,22 @@ still needs to validate the combination and test its actual implementation.
 | `mla`, `sparse_mla` | Supply compatible scoring and movement for shared latent rows. Move associated index data and scales with the same positions. TriAttention currently declines both. |
 | `tp`, `attention_dp` | Distinguish supported topologies from data dependencies. Test request order, empty ranks and a single-rank allocation failure. Attention DP ranks with different requests must act locally. |
 | `pp`, `cp` | Map the owning PP rank's global layers to local cache rows. For CP, translate global token positions to shards. Test uneven partitions. The dense copy currently declines CP. |
-| `disagg` | Preserve source pages until the P/D transfer completes. Test cancellation and a generation request before and after import. Transfer additional algorithm state explicitly if required. |
-| `draft` | An independent draft cache has its own page table and reserved tail. Test both caches across accepted and rejected draft tokens. |
-| MTP or EAGLE3 | Declare `supports_speculative_decoding()` in the config and check the allowed mode in `validate_kv_cache_compression_compatibility()`. TriAttention requires one-model MTP or EAGLE3 and `union`. Test with overlap on and off. |
+| `supports_disaggregated_serving` | Preserve source pages until the P/D transfer completes. Test cancellation and a generation request before and after import. Transfer additional algorithm state explicitly if required. |
+| `supports_independent_draft_kv_cache` | An independent draft cache has its own page table and reserved tail. Test both caches across accepted and rejected draft tokens. |
+| `supported_speculative_modes` | The compression config lists the resolved `SpeculativeDecodingMode` members the algorithm supports. Test accepted and rejected modes with overlap on and off. |
+
+Speculative decoding and independent draft storage are separate. A method can
+use a drafter without a second KV manager. Override only the mode list in the
+method's config. An empty tuple rejects all speculative modes. For example,
+a method verified only with DFlash can return `(Mode.DFLASH,)`, where `Mode`
+is TensorRT-LLM's existing `SpeculativeDecodingMode`. TriAttention currently
+lists MTP, MTP-EAGLE and EAGLE3 in `union` mode. Its other policies return `()`.
 
 #### Execute a round
 
 1. Implement `should_evict(request, source_length)` using the confirmed physical
    length. Call `collect_eviction_requests` at a safe hook with any next-step
-   reservations. Ranks sharing scores must call even with no candidates.
+   reservations. Ranks sharing inputs or scores must call even with no candidates.
 2. Declare `"input"` for peer input shards and `"scoring"` for peer scores.
    Use `stage_group` only at points all participating ranks reach. The prefill
    chunk callback is local. The policy arranges the exchange and reduction.

@@ -112,6 +112,36 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
 
 
 @pytest.mark.cpu_only
+def test_speculative_modes_are_an_explicit_per_method_allowlist():
+    from tensorrt_llm._torch.pyexecutor._util import validate_kv_cache_compression_compatibility
+    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode as Mode
+    from tensorrt_llm.llmapi.llm_args import KvCacheCompressionConfig
+
+    class DFlashOnly(KvCacheCompressionConfig):
+        @property
+        def supported_speculative_modes(self):
+            return (Mode.DFLASH,)
+
+    config = DFlashOnly(algorithm="test_dflash")
+    kv = SimpleNamespace(enable_block_reuse=False)
+    for mode in Mode:
+        spec = SimpleNamespace(spec_dec_mode=mode)
+        if mode == Mode.DFLASH:
+            validate_kv_cache_compression_compatibility(config, kv, spec)
+        else:
+            with pytest.raises(ValueError, match="speculative decoding"):
+                validate_kv_cache_compression_compatibility(config, kv, spec)
+
+    tri = _make_tri_config(eviction_mode="union")
+    assert set(tri.supported_speculative_modes) == {
+        Mode.MTP,
+        Mode.MTP_EAGLE_ONE_MODEL,
+        Mode.EAGLE3_ONE_MODEL,
+    }
+    assert not _make_tri_config(eviction_mode="per_head").supported_speculative_modes
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "gate,match",
     [

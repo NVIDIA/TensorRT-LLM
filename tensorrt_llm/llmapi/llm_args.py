@@ -106,6 +106,8 @@ if TYPE_CHECKING:
         QSASparseMetadataParams, QSASparseParams)
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.moe.fused_moe.moe_resolution import MoEImplRequest
+    from tensorrt_llm._torch.speculative.interface import \
+        SpeculativeDecodingMode
     from tensorrt_llm._torch.virtual_memory import \
         RestoreMode as _VirtualMemoryRestoreMode
 else:
@@ -6665,8 +6667,16 @@ class KvCacheCompressionConfig(StrictBaseModel):
     def supports_block_reuse(self) -> bool:
         return False
 
+    speculative_decoding_hint: ClassVar[str] = ""
+
+    @property
+    def supported_speculative_modes(
+            self) -> Tuple["SpeculativeDecodingMode", ...]:
+        """Only list verified modes. The executor checks the resolved mode."""
+        return ()
+
     def supports_speculative_decoding(self) -> bool:
-        return False
+        return bool(self.supported_speculative_modes)
 
 
 _TURBOQUANT_BITS = (2, 2.5, 3, 3.5, 4)
@@ -6802,9 +6812,15 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         """Block reuse is unchanged because token identity is preserved."""
         return True
 
-    def supports_speculative_decoding(self) -> bool:
-        """Target and draft KVCMs encode their own cold pages independently."""
-        return True
+    speculative_decoding_hint: ClassVar[
+        str] = "use one-model MTP-EAGLE or EAGLE3"
+
+    @property
+    def supported_speculative_modes(
+            self) -> Tuple["SpeculativeDecodingMode", ...]:
+        from tensorrt_llm._torch.speculative.interface import \
+            SpeculativeDecodingMode as Mode
+        return (Mode.MTP_EAGLE_ONE_MODEL, Mode.EAGLE3_ONE_MODEL)
 
 
 class TriAttentionKvCacheCompressionConfig(KvCacheCompressionConfig):
@@ -6854,8 +6870,17 @@ class TriAttentionKvCacheCompressionConfig(KvCacheCompressionConfig):
     def supports_block_reuse(self) -> bool:
         return True
 
-    def supports_speculative_decoding(self) -> bool:
-        return self.eviction_mode == "union"
+    speculative_decoding_hint: ClassVar[
+        str] = "TriAttention requires eviction_mode='union', use one-model MTP or EAGLE3"
+
+    @property
+    def supported_speculative_modes(
+            self) -> Tuple["SpeculativeDecodingMode", ...]:
+        from tensorrt_llm._torch.speculative.interface import \
+            SpeculativeDecodingMode as Mode
+        if self.eviction_mode != "union":
+            return ()
+        return (Mode.MTP, Mode.MTP_EAGLE_ONE_MODEL, Mode.EAGLE3_ONE_MODEL)
 
 
 KvCacheCompressionConfigType: TypeAlias = Annotated[

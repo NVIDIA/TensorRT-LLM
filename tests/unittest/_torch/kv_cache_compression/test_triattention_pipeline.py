@@ -75,6 +75,7 @@ def _factory_model_engine(pretrained_config: object) -> SimpleNamespace:
         model=SimpleNamespace(
             model_config=SimpleNamespace(
                 pretrained_config=pretrained_config,
+                attn_backend="TRTLLM",
                 quant_config=None,
             )
         ),
@@ -100,6 +101,14 @@ class TestConfigAndFactory:
                 kv_cache_config=SimpleNamespace(enable_block_reuse=True),
             )
             mgr.bind_kv_cache_managers(fake_v2)
+            engine = _factory_model_engine(pretrained_config)
+            engine.model.model_config.attn_backend = "VANILLA"
+            with pytest.raises(ValueError, match="HND"):
+                create_kv_cache_compression_manager(
+                    cfg,
+                    model_engine=engine,
+                    kv_cache_config=SimpleNamespace(enable_block_reuse=True),
+                )
         assert isinstance(mgr, TriAttentionCompressionManager)
         assert mgr.budget == 32
         assert mgr.beta == 16
@@ -514,6 +523,12 @@ class TestKernelMaskedSwa:
         assert layout.swa_window == 128
         cache.max_attention_window_vec = [130, None, 130, None]
         assert build_dense_kv_layout(cache, model_config=config.get_text_config()).swa_window == 128
+        cache._use_per_layer_page_tables = True
+        cache._index_scale_ints = [2] * 4
+        cache.get_layer_page_index_scale = lambda layer: 4 if layer == 1 else 2
+        with pytest.raises(ValueError, match="per-layer page table for layer 1"):
+            build_dense_kv_layout(cache, model_config=config.get_text_config())
+        cache.get_layer_page_index_scale = lambda layer: 2
         cache.max_attention_window_vec[0] = 64
         with pytest.raises(ValueError, match="retention"):
             build_dense_kv_layout(cache, model_config=config.get_text_config())

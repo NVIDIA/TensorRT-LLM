@@ -76,7 +76,9 @@ class TriAttentionCompressionManager(TokenEvictionManager):
     """KV-cache compression manager for periodic TriAttention eviction."""
 
     supported_kv_layouts = ("dense_kv",)
-    supported_features = ("tp", "attention_dp", "pp", "disagg", "draft")
+    supported_parallelism = ("tp", "attention_dp", "pp")
+    supports_disaggregated_serving = True
+    supports_independent_draft_kv_cache = True
     _prepared_generation_batch: Optional["ScheduledRequests"] = None
 
     # ---- construction ----

@@ -88,6 +88,7 @@ def make_fake_v2(enable_block_reuse=False, *, is_draft=False):
     )
     fake_v2._sparse_kv_offload = None
     fake_v2.mixed_precision_high_layers = {}
+    fake_v2._use_per_layer_page_tables = False
     fake_v2._buffer_roles = set()
     fake_v2.max_beam_width = 1
     fake_v2.max_batch_size = 8

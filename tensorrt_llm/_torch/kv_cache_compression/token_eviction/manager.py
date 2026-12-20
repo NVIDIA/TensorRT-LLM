@@ -49,7 +49,7 @@ class EvictionRequest(NamedTuple):
 
 
 EvictionStage = Literal["input", "scoring"]
-EvictionFeature = Literal["tp", "attention_dp", "pp", "cp", "disagg", "draft"]
+Parallelism = Literal["tp", "attention_dp", "pp", "cp"]
 KVLayoutKind = Literal["dense_kv", "mla", "sparse_mla"]
 
 
@@ -71,7 +71,9 @@ class TokenEvictionManager(KVCacheCompressionManager):
     """Coordinate requests and rank participation for token eviction."""
 
     supported_kv_layouts: tuple[KVLayoutKind, ...] = ()
-    supported_features: tuple[EvictionFeature, ...] = ()
+    supported_parallelism: tuple[Parallelism, ...] = ()
+    supports_disaggregated_serving = False
+    supports_independent_draft_kv_cache = False
     cross_rank_stages: tuple[EvictionStage, ...] = ()
 
     def bind_kv_cache_managers(
@@ -81,23 +83,27 @@ class TokenEvictionManager(KVCacheCompressionManager):
     ) -> None:
         """Check the policy's deployment contract before allocating or changing cache history."""
         mapping = kv_cache_manager.mapping
-        enabled = {
+        parallelism = {
             "tp": mapping.tp_size > 1 and mapping.tp_group_shares_requests,
             "attention_dp": mapping.enable_attention_dp,
             "pp": mapping.pp_size > 1,
             "cp": mapping.cp_size > 1 or mapping.helix_repurposed_cp_size > 1,
-            "disagg": kv_cache_manager.is_disagg,
-            "draft": draft_kv_cache_manager is not None,
         }
-        unknown = set(self.supported_features).difference(enabled)
+        unknown = set(self.supported_parallelism).difference(parallelism)
         unknown.update(set(self.cross_rank_stages).difference(get_args(EvictionStage)))
         unknown.update(set(self.supported_kv_layouts).difference(get_args(KVLayoutKind)))
         if unknown:
             raise ValueError(f"Unknown token eviction declarations: {sorted(unknown)}")
-        for feature, active in enabled.items():
-            if active and feature not in self.supported_features:
-                raise ValueError(f"{type(self).__name__} does not support {feature}")
-        if self.cross_rank_stages and not enabled["tp"]:
+        for mode, active in parallelism.items():
+            if active and mode not in self.supported_parallelism:
+                raise ValueError(f"{type(self).__name__} does not support {mode}")
+        if kv_cache_manager.is_disagg and not self.supports_disaggregated_serving:
+            raise ValueError(f"{type(self).__name__} does not support disaggregated serving")
+        if draft_kv_cache_manager is not None and not self.supports_independent_draft_kv_cache:
+            raise ValueError(
+                f"{type(self).__name__} does not support an independent draft KV cache"
+            )
+        if self.cross_rank_stages and not parallelism["tp"]:
             raise ValueError("Cross-rank stages require multiple TP ranks with shared requests")
         for role, cache in (("target", kv_cache_manager), ("draft", draft_kv_cache_manager)):
             if cache is None:
@@ -128,9 +134,9 @@ class TokenEvictionManager(KVCacheCompressionManager):
         reserved_ids: Collection[int] = (),
         num_selected_tokens: int = 0,
     ) -> list[EvictionRequest]:
-        """Exclude in-flight writes and align shared score batches, including empty ranks."""
+        """Align requests before the first cross-rank stage, including empty ranks."""
         manager, draft = self.kv_cache_manager, self.draft_kv_cache_manager
-        group = self.stage_group("scoring")
+        group = Distributed.get(manager.mapping) if self.cross_rank_stages else None
         candidates = []
         try:
             for request in requests:
@@ -176,7 +182,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
     def _check_shared_requests(
         self, group: Distributed, candidates: list[EvictionRequest], num_selected_tokens: int
     ) -> None:
-        """Agree on the request order before any rank enters a score collective."""
+        """All participating stages share the same request order."""
         count = len(candidates)
         if (group.tp_allgather_int64([count], prefer_cpu=True) != count).any():
             raise RuntimeError("TP ranks disagree on eviction request count")

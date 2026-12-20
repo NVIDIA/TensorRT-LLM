@@ -5793,26 +5793,15 @@ def validate_kv_cache_compression_compatibility(
             f"KV-cache compression algorithm {config.algorithm!r} does not "
             "support KV-cache block reuse. Set "
             "KvCacheConfig.enable_block_reuse=False.")
-    if spec_config is None:
-        return
-    if not config.supports_speculative_decoding():
-        guidance = ("; TriAttention requires eviction_mode='union'"
-                    if config.algorithm == "triattention" else "")
-        raise ValueError(
-            f"KV-cache compression algorithm {config.algorithm!r} does not "
-            "support speculative decoding with its current configuration"
-            f"{guidance}")
-    mode = spec_config.spec_dec_mode
-    if config.algorithm == "quantization_for_cold_page":
-        supported = mode.is_mtp_eagle_one_model() or mode.is_eagle3_one_model()
-        guidance = "one-model MTP-EAGLE or EAGLE3"
-    else:
-        supported = mode.is_mtp_one_model() or mode.is_eagle3_one_model()
-        guidance = "one-model MTP or EAGLE3"
-    if not supported:
-        raise ValueError(
-            f"KV-cache compression does not support speculative decoding "
-            f"mode {mode.name}; use {guidance}")
+    if spec_config is not None:
+        mode = spec_config.spec_dec_mode
+        supported = config.supported_speculative_modes
+        if mode not in supported:
+            hint = config.speculative_decoding_hint or "Supported modes: " + (
+                ", ".join(m.name for m in supported) or "none")
+            raise ValueError(
+                f"KV-cache compression algorithm {config.algorithm!r} does not support "
+                f"speculative decoding mode {mode.name}. {hint}")
 
 
 def _validate_fractional_turboquant_kv_layout(bits: float,
@@ -5912,6 +5901,9 @@ def create_kv_cache_compression_manager(
     if config.algorithm == "triattention":
         validate_kv_cache_compression_compatibility(config, kv_cache_config,
                                                     model_engine.spec_config)
+        if model_engine.model.model_config.attn_backend == "VANILLA":
+            raise ValueError(
+                "TriAttention requires HND pages, but VANILLA stores NHD")
         # TriAttention imports CuTe/CUTLASS; keep normal executor startup lazy.
         from ..kv_cache_compression.triattention.triattention import \
             TriAttentionCompressionManager

@@ -292,14 +292,13 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
         assert [len(call.args[0]) for call in stage.call_args_list] == [2, 1, 1]
         group.assert_called_with(mapping)
 
-        # Receiving peer inputs does not require the score collective.
-        requests[0].py_num_compressed_tokens = 0
+        # An input-only exchange still needs every rank, even one with an empty batch.
         method.cross_rank_stages = ("input",)
         assert method.stage_group("input") is group.return_value
-        group.reset_mock()
-        run(requests[:1])
-        group.assert_not_called()
-        assert stage.call_count == 4
+        assert method.stage_group("scoring") is None
+        with pytest.raises(RuntimeError, match="request count"):
+            run([])
+        assert stage.call_count == 3
 
 
 @pytest.mark.cpu_only
@@ -350,33 +349,49 @@ def test_unsupported_layout_never_uses_paired_kv_copy(kind):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("feature", ["tp", "attention_dp", "pp", "cp", "disagg", "draft"])
-def test_eviction_requires_explicit_deployment_support(feature):
-    manager = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
+@pytest.mark.parametrize("mode", ["tp", "attention_dp", "pp", "cp"])
+def test_parallelism_must_be_declared(mode):
+    policy = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
     target = make_fake_v2()
-    draft = make_fake_v2(is_draft=True) if feature == "draft" else None
-    target.is_disagg = feature == "disagg"
     target.mapping = Mapping(
-        world_size=1 if feature in ("disagg", "draft") else 2,
+        world_size=2,
         rank=0,
-        tp_size=2 if feature in ("tp", "attention_dp") else 1,
-        pp_size=2 if feature == "pp" else 1,
-        cp_size=2 if feature == "cp" else 1,
-        enable_attention_dp=feature == "attention_dp",
+        tp_size=2 if mode in ("tp", "attention_dp") else 1,
+        pp_size=2 if mode == "pp" else 1,
+        cp_size=2 if mode == "cp" else 1,
+        enable_attention_dp=mode == "attention_dp",
     )
-    with pytest.raises(ValueError, match=feature):
-        manager.bind_kv_cache_managers(target, draft)
+    with pytest.raises(ValueError, match=mode):
+        policy.bind_kv_cache_managers(target)
     assert not target.kv_compression_manages_history
-    manager.supported_features = (feature,)
-    manager.bind_kv_cache_managers(target, draft)
+    policy.supported_parallelism = (mode,)
+    policy.bind_kv_cache_managers(target)
     assert target.kv_compression_manages_history
+
+
+@pytest.mark.cpu_only
+def test_disaggregation_and_draft_cache_are_independent():
+    policy = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
+    target, draft = make_fake_v2(), make_fake_v2(is_draft=True)
+    target.is_disagg = True
+    policy.supports_independent_draft_kv_cache = True
+    with pytest.raises(ValueError, match="disaggregated serving"):
+        policy.bind_kv_cache_managers(target, draft)
+    policy.supports_disaggregated_serving = True
+    policy.supports_independent_draft_kv_cache = False
+    with pytest.raises(ValueError, match="independent draft"):
+        policy.bind_kv_cache_managers(target, draft)
+    assert not target.kv_compression_manages_history
+    policy.supports_independent_draft_kv_cache = True
+    policy.bind_kv_cache_managers(target, draft)
+    assert target.kv_compression_manages_history and draft.kv_compression_manages_history
 
 
 @pytest.mark.cpu_only
 def test_eviction_checks_layout_and_stages_before_binding():
     policy = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
     target, draft = make_fake_v2(), make_fake_v2(is_draft=True)
-    policy.supported_features = ("draft",)
+    policy.supports_independent_draft_kv_cache = True
     draft.kv_factor = 1
     with pytest.raises(NotImplementedError, match="mla"):
         policy.bind_kv_cache_managers(target, draft)

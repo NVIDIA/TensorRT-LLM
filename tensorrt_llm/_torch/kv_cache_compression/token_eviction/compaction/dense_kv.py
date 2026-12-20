@@ -75,6 +75,14 @@ def build_dense_kv_layout(
         int(manager.layer_to_pool_mapping_dict[manager.layer_offsets[i]]) for i in layers
     )
 
+    # A pool-wide snapshot cannot encode different page scales within that pool.
+    if manager._use_per_layer_page_tables:
+        for layer, pool_id in zip(layers, pool_ids, strict=True):
+            if manager.get_layer_page_index_scale(layer) != manager._index_scale_ints[pool_id]:
+                raise ValueError(
+                    f"Dense KV compaction needs a per-layer page table for layer {layer}"
+                )
+
     # The model defines which tokens attention uses. The cache may retain extra history.
     windows = manager.max_attention_window_vec
     if windows and len(windows) != len(layers):
