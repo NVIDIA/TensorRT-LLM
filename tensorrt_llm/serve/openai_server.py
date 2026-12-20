@@ -2156,7 +2156,8 @@ class OpenAIServer:
 
     async def data_transceiver_state(self) -> JSONResponse:
         """Return the serialized DataTransceiverState as base64-encoded JSON."""
-        state = self.generator.get_data_transceiver_state()
+        getter = getattr(self.generator, "get_data_transceiver_state", None)
+        state = await asyncio.to_thread(getter) if callable(getter) else None
         if not state:
             return JSONResponse(
                 status_code=404,
