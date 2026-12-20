@@ -367,6 +367,11 @@ def _contains_whisper_suppress_tokens_logits_processor(processor: Any) -> bool:
     return False
 
 
+# Bounds the lazy retries of the effective-args sync after a failed lookup.
+# The constructor already tries once, and each retry is a synchronous RPC.
+_MAX_SYNC_ATTEMPTS = 2
+
+
 def _append_logits_processor(sampling_params: SamplingParams,
                              processor: LogitsProcessor) -> None:
     """Attach a logits processor without clobbering user-provided ones."""
@@ -788,6 +793,9 @@ class BaseLLM:
         try:
             self._executor: Optional[GenerationExecutor] = None
             self._effective_llm_args_synced: bool = False
+            # Retries are bounded so a worker that cannot answer does not add
+            # one synchronous lookup to every request.
+            self._effective_llm_args_sync_attempts: int = 0
             # Capture the requested value before the worker can mutate its
             # copy. The frontend copy still holds the requested value here.
             self._requested_enable_chunked_prefill: bool = bool(
@@ -807,7 +815,8 @@ class BaseLLM:
             self._generation_config_explicit_values: dict[str, Any] = {}
 
             self._build_model()
-            self._sync_effective_llm_args()
+            if self._sync_effective_llm_args():
+                self._effective_llm_args_synced = True
 
         except Exception:
             # _owns_mpi_session is assigned before this try block, so it is
@@ -2268,8 +2277,11 @@ class BaseLLM:
 
         if not getattr(self, "_effective_llm_args_synced", False):
             sync = getattr(self, "_sync_effective_llm_args", None)
-            if sync is not None and sync():
-                self._effective_llm_args_synced = True
+            attempts = getattr(self, "_effective_llm_args_sync_attempts", 0)
+            if sync is not None and attempts < _MAX_SYNC_ATTEMPTS:
+                self._effective_llm_args_sync_attempts = attempts + 1
+                if sync():
+                    self._effective_llm_args_synced = True
 
         # Check prompt length against max_num_tokens to filter illegal requests.
         # Skip check for gen-only requests. Skip the check only for the

@@ -27,7 +27,7 @@ from ...executor.utils import (PostprocWorkerConfig,
                                get_spawn_proxy_process_env)
 from ...logger import logger
 from ..utils import logger_debug, print_colored
-from .executor import GenerationExecutor
+from .executor import ENGINE_CONFIG_RPC_TIMEOUT_S, GenerationExecutor
 from .result import IterationResult
 from .rpc_proxy_mixin import RpcExecutorMixin
 
@@ -170,7 +170,8 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
     def get_engine_config(self) -> dict:
         """Get rank-0 resolved engine config metadata via RPC."""
         try:
-            config = self.rpc_client.get_engine_config().remote()
+            config = self.rpc_client.get_engine_config().remote(
+                timeout=ENGINE_CONFIG_RPC_TIMEOUT_S)
             return config if isinstance(config, dict) else {}
         except RPCError as e:
             logger.debug(f"Error fetching engine config via RPC: {e}")

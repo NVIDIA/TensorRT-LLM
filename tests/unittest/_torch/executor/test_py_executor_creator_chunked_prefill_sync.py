@@ -24,6 +24,7 @@ prefix from the prompt length.
 """
 
 import ast
+import threading
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 from typing import Any, List, Optional
@@ -39,10 +40,13 @@ from tensorrt_llm._torch.pyexecutor.py_executor_creator import (
 from tensorrt_llm.executor.base_worker import BaseWorker
 from tensorrt_llm.executor.rpc.rpc_common import RPCError
 from tensorrt_llm.executor.utils import RequestRejectedError
-from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+from tensorrt_llm.llmapi.engine_client.executor import (
+    ENGINE_CONFIG_RPC_TIMEOUT_S,
+    GenerationExecutor,
+)
 from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
-from tensorrt_llm.llmapi.llm import LLM
+from tensorrt_llm.llmapi.llm import _MAX_SYNC_ATTEMPTS, LLM
 from tensorrt_llm.mapping import CpType
 from tensorrt_llm.sampling_params import SamplingParams
 
@@ -221,14 +225,19 @@ def test_worker_reports_none_chunked_prefill_without_llm_args() -> None:
     }
 
 
-def _make_rpc_client(config: Any) -> SimpleNamespace:
-    return SimpleNamespace(get_engine_config=lambda: SimpleNamespace(remote=lambda: config))
+def _make_rpc_client(config: Any, recorded: Optional[dict] = None) -> SimpleNamespace:
+    def _remote(**kwargs: Any) -> Any:
+        if recorded is not None:
+            recorded.update(kwargs)
+        return config
+
+    return SimpleNamespace(get_engine_config=lambda: SimpleNamespace(remote=_remote))
 
 
 def _make_failing_rpc_client() -> SimpleNamespace:
     """Create an RPC client that raises ``RPCError`` on every call."""
 
-    def _raise() -> None:
+    def _raise(**kwargs: Any) -> None:
         raise RPCError("worker unavailable")
 
     return SimpleNamespace(get_engine_config=lambda: SimpleNamespace(remote=_raise))
@@ -247,6 +256,16 @@ def test_proxy_propagates_engine_config(proxy_cls: type) -> None:
     proxy = _make_proxy(proxy_cls, _make_rpc_client(config))
 
     assert proxy.get_engine_config() == config
+
+
+@pytest.mark.parametrize("proxy_cls", [GenerationExecutorProxy, GenerationExecutorRpcProxy])
+def test_proxy_engine_config_lookup_is_bounded(proxy_cls: type) -> None:
+    """Both proxies bound the metadata RPC with an explicit timeout."""
+    recorded: dict = {}
+    proxy = _make_proxy(proxy_cls, _make_rpc_client({"dtype": None}, recorded))
+
+    assert proxy.get_engine_config() == {"dtype": None}
+    assert recorded.get("timeout") == ENGINE_CONFIG_RPC_TIMEOUT_S
 
 
 @pytest.mark.parametrize("proxy_cls", [GenerationExecutorProxy, GenerationExecutorRpcProxy])
@@ -272,24 +291,64 @@ def test_ipc_proxy_returns_empty_config_without_rpc_client() -> None:
     assert proxy.get_engine_config() == {}
 
 
-def test_ray_executor_propagates_engine_config_from_rank_zero() -> None:
-    """The Ray executor returns the rank-0 engine config."""
+def _make_ray_executor(
+    monkeypatch: pytest.MonkeyPatch, get_result: Any, refs: Optional[list] = None
+):
+    """Create a RayExecutor shell with bounded metadata lookup stubs."""
     pytest.importorskip("ray")
+    import ray as ray_module
+
     from tensorrt_llm.llmapi.engine_client.ray_executor import RayExecutor
 
     executor = object.__new__(RayExecutor)
-    executor.collective_rpc = lambda method, target_ranks=0: [{"enable_chunked_prefill": False}]
+    executor._memory_control_lock = threading.Lock()
+    executor._memory_operation_active = None
+    executor._memory_control_failed = False
+    executor._memory_parked_tags = set()
+    monkeypatch.setattr(
+        executor,
+        "_collective_rpc_refs",
+        lambda method, *args, **kwargs: (refs if refs is not None else ["ref"]),
+        raising=False,
+    )
+
+    def _get(object_refs, timeout=None):
+        if isinstance(get_result, BaseException):
+            raise get_result
+        return get_result
+
+    monkeypatch.setattr(ray_module, "get", _get)
+    return executor, ray_module
+
+
+def test_ray_executor_propagates_engine_config_from_rank_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Ray executor returns the rank-0 engine config."""
+    executor, _ = _make_ray_executor(monkeypatch, get_result=[{"enable_chunked_prefill": False}])
 
     assert executor.get_engine_config() == {"enable_chunked_prefill": False}
 
 
-def test_ray_executor_returns_empty_config_on_bad_response() -> None:
+def test_ray_executor_returns_empty_config_on_bad_response(monkeypatch: pytest.MonkeyPatch) -> None:
     """The Ray executor returns an empty dict for a bad collective response."""
-    pytest.importorskip("ray")
-    from tensorrt_llm.llmapi.engine_client.ray_executor import RayExecutor
+    executor, _ = _make_ray_executor(monkeypatch, get_result=[])
 
-    executor = object.__new__(RayExecutor)
-    executor.collective_rpc = lambda method, target_ranks=0: []
+    assert executor.get_engine_config() == {}
+
+
+def test_ray_executor_returns_empty_config_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Ray executor returns an empty dict when the lookup times out."""
+    pytest.importorskip("ray")
+    import ray as ray_module
+
+    class _FakeGetTimeoutError(Exception):
+        pass
+
+    monkeypatch.setattr(
+        ray_module.exceptions, "GetTimeoutError", _FakeGetTimeoutError, raising=False
+    )
+    executor, _ = _make_ray_executor(monkeypatch, get_result=_FakeGetTimeoutError("timed out"))
 
     assert executor.get_engine_config() == {}
 
@@ -583,6 +642,74 @@ def test_sync_is_noop_without_executor() -> None:
 
     assert frontend._sync_effective_llm_args() is False
     assert frontend.args.enable_chunked_prefill is True
+
+
+def test_lazy_sync_retries_are_bounded() -> None:
+    """A worker that keeps failing is not looked up on every request."""
+    calls: List[int] = []
+
+    def _get_engine_config() -> dict:
+        calls.append(1)
+        raise RPCError("worker unavailable")
+
+    frontend = _FrontendLLM(
+        enable_chunked_prefill=True, executor=SimpleNamespace(get_engine_config=_get_engine_config)
+    )
+
+    for _ in range(5):
+        _check(frontend, 200)
+
+    assert len(calls) == _MAX_SYNC_ATTEMPTS
+    assert frontend._effective_llm_args_synced is False
+
+
+class _FakeExecutor:
+    """Executor stub for the constructor test."""
+
+    def __init__(self, config: Optional[dict]) -> None:
+        self._config = config
+        self.calls = 0
+
+    def get_engine_config(self) -> Optional[dict]:
+        self.calls += 1
+        return self._config
+
+    def shutdown(self) -> None:
+        return None
+
+
+def test_constructor_syncs_effective_args_before_first_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real constructor applies the effective value before a request.
+
+    Model loading and executor creation are stubbed. The requested value
+    is True and the effective value is False.
+    """
+    executor = _FakeExecutor(
+        {
+            "enable_chunked_prefill": False,
+            "enable_block_reuse": True,
+        }
+    )
+    monkeypatch.setattr(LLM, "_build_model", lambda self: setattr(self, "_executor", executor))
+
+    llm = LLM(
+        model="dummy-model",
+        backend="pytorch",
+        gpus_per_node=1,
+        enable_chunked_prefill=True,
+        skip_tokenizer_init=True,
+    )
+
+    assert llm.args.enable_chunked_prefill is False
+    assert llm._effective_llm_args_synced is True
+    assert llm._chunked_prefill_disabled_by_gate is True
+    assert executor.calls == 1
+
+    llm._check_arguments(8, SamplingParams(max_tokens=4), is_gen_only=False)
+
+    assert executor.calls == 1
 
 
 def test_remote_frontend_skips_sync_and_prompt_limit() -> None:

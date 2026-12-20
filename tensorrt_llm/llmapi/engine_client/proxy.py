@@ -74,7 +74,7 @@ from ..thinking_budget import ThinkingBudgetLogitsProcessor
 from ..tracer import enable_llm_tracer, get_tracer, global_tracer
 from ..utils import (AsyncQueue, ManagedThread, _SyncQueue, enable_llm_debug,
                      logger_debug, print_colored)
-from .executor import GenerationExecutor
+from .executor import ENGINE_CONFIG_RPC_TIMEOUT_S, GenerationExecutor
 from .postproc_worker import PostprocWorker
 from .prompt_tail import PromptTailPolicy
 from .result import GenerationResult, IterationResult
@@ -2658,7 +2658,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         if self.rpc_client is None:
             return {}
         try:
-            config = self.rpc_client.get_engine_config().remote()
+            config = self.rpc_client.get_engine_config().remote(
+                timeout=ENGINE_CONFIG_RPC_TIMEOUT_S)
             return config if isinstance(config, dict) else {}
         except RPCError as e:
             logger.debug(f"Error fetching engine config via RPC: {e}")

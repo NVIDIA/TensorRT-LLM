@@ -45,7 +45,7 @@ from ...executor.request import GenerationRequest
 from ...executor.utils import (EngineDeadError, PostprocWorkerConfig,
                                RequestRejectedError)
 from ..utils import logger_debug
-from .executor import GenerationExecutor
+from .executor import ENGINE_CONFIG_RPC_TIMEOUT_S, GenerationExecutor
 from .result import GenerationResult
 from .rpc_proxy_mixin import RpcExecutorMixin
 
@@ -686,7 +686,14 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
 
     def get_engine_config(self) -> dict:
         """Get resolved engine config metadata from rank 0."""
-        config = self.collective_rpc("get_engine_config", target_ranks=0)
+        with self._memory_control(require_running=False):
+            refs = self._collective_rpc_refs("get_engine_config",
+                                             target_ranks=0)
+        try:
+            config = ray.get(refs, timeout=ENGINE_CONFIG_RPC_TIMEOUT_S)
+        except ray.exceptions.GetTimeoutError:
+            logger.debug("Timed out fetching engine config from rank 0")
+            return {}
         return config[0] if config and isinstance(config[0], dict) else {}
 
     def submit(self, request: "GenerationRequest") -> "GenerationResult":
