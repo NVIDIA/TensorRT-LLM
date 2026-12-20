@@ -1220,6 +1220,83 @@ def test_the_leader_describes_the_port_of_its_card_on_the_followers_rail(
     assert note is None and (own.port, own.address, own.netdev) == (1, "10.66.1.11", "eth_p1")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="NIQL reads a host tree's links on Linux only")
+def test_a_roce_card_whose_vrf_niql_could_not_read_has_no_socket_address(
+    monkeypatch, tmp_path
+) -> None:
+    """NIQL for real, on the two-port RoCE host with port 1's network device eth_p1 in the VRF vrf9.
+    NIQL takes a RoCE card's VRF from its GID's network device's master link. When that link cannot
+    be read (EIO, from NIQL's test hook), NIQL could not read the card. It has no GID then, so it
+    gives no socket address and holds none. Neighbours: with no master link, the address is in no
+    VRF; with the link read, it is in vrf9. NIQL's hook stands in for the kernel's answer that vrf9
+    is a VRF. Fail-before: NIQL read a failed link as no master, so port 1 gave 10.66.1.11 outside
+    vrf9, and the caller screened only the main table's route."""
+    import ctypes
+    import functools
+    import struct
+    from pathlib import Path
+
+    _helper_or_skip(_remote_wake.pair_library, "NIQL's pair verdict in the helper")
+    hooks = ctypes.CDLL(
+        os.environ.get(_remote_wake._LIBRARY_ENV) or _remote_wake._TH_COMMON_LIBRARY
+    )
+    if not all(hasattr(hooks, f"niql_test_set_{name}") for name in ("link_fail", "rtnl_link")):
+        pytest.skip("needs NIQL's test hooks in the helper (a NIQL_TEST_HOOKS=1 build)")
+    # Only the tree's cards count, not a job list of the host running the test.
+    for name in ("NCCL_IB_HCA", "NCCL_CONF_FILE", "UCX_NET_DEVICES", "NIXL_UCX_NET_DEVICES"):
+        monkeypatch.delenv(name, raising=False)
+    root = _two_port_roce_host(tmp_path)
+    (Path(root) / "sys/class/net/vrf9").mkdir()
+    master = Path(root) / "sys/class/net/eth_p1/master"
+    monkeypatch.setattr(
+        _remote_wake, "describe", functools.partial(_remote_wake.describe, sys_root=root)
+    )
+
+    def link_kind(request, length, reply, capacity, arg):
+        # RTM_GETLINK by IFLA_IFNAME, after the netlink header and struct ifinfomsg; the answer,
+        # RTM_NEWLINK, gives vrf9 an IFLA_LINKINFO (nested) whose IFLA_INFO_KIND is "vrf".
+        data = ctypes.string_at(request, length)
+        at, name = 32, b""
+        while at + 4 <= length and not name:
+            size, kind = struct.unpack_from("=HH", data, at)
+            name = data[at + 4 : at + size].rstrip(b"\0") if kind == 3 else b""
+            at += max(4, (size + 3) & ~3)
+        info = struct.pack("=HHHH", 12, 18 | 0x8000, 8, 1) + b"vrf\0" if name == b"vrf9" else b""
+        seq = struct.unpack_from("=I", data, 8)[0]
+        answer = struct.pack("=IHHII", 32 + len(info), 16, 0, seq, 0) + bytes(16) + info
+        ctypes.memmove(reply, answer, len(answer))
+        return len(answer)
+
+    c_int, c_ptr, c_size = ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t
+    kind_hook = ctypes.CFUNCTYPE(c_int, c_ptr, c_size, c_ptr, c_size, c_ptr)(link_kind)
+
+    def port_1():
+        topology = _remote_wake.topology("0000:03:00.0", sys_root=root)
+        card = next(card for card in topology.cards if card.port == 1)
+        return (
+            card,
+            _remote_wake.card_socket(card),
+            _remote_wake.card_holding(topology, "10.66.1.11"),
+        )
+
+    hooks.niql_test_set_rtnl_link(kind_hook, None)
+    try:
+        master.symlink_to("../vrf9")
+        hooks.niql_test_set_link_fail(b"net/eth_p1/master", errno.EIO, -1)
+        try:
+            card, socket, holder = port_1()
+        finally:
+            hooks.niql_test_set_link_fail(None, 0, 0)
+        assert (card.why, card.address, socket, holder) == ("scan", None, (None, ""), None)
+        card, socket, holder = port_1()
+        assert (socket, holder) == (("10.66.1.11", "vrf9"), (card, "vrf9"))
+        master.unlink()
+        card, socket, holder = port_1()
+        assert (socket, holder) == (("10.66.1.11", ""), (card, ""))
+    finally:
+        hooks.niql_test_set_rtnl_link(None, None)
+
+
 def test_an_end_refuses_a_descriptor_of_another_port(monkeypatch) -> None:
     """NIQL describes the port the end names; a descriptor of another port of the device, which
     is a card of its own, is refused, as is one with another address."""
