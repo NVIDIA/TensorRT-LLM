@@ -47,8 +47,8 @@ def _fp8_1x128_quantize_kernel(
     K_BLOCK: tl.constexpr,
     SCALE_UE8M0: tl.constexpr,
 ):
-    k_block_idx = tl.program_id(0)
-    m_block_idx = tl.program_id(1)
+    k_block_idx = tl.program_id(0).to(tl.int64)
+    m_block_idx = tl.program_id(1).to(tl.int64)
 
     offs_m = m_block_idx * M_BLOCK + tl.arange(0, M_BLOCK)
     offs_k = k_block_idx * K_BLOCK + tl.arange(0, K_BLOCK)
@@ -71,7 +71,7 @@ def _fp8_1x128_quantize_kernel(
     scale_ptrs = (
         output_scale_ptr
         + k_block_idx * stride_output_scale_0
-        + (m_block_idx * M_BLOCK + tl.arange(0, M_BLOCK)) * stride_output_scale_1
+        + offs_m * stride_output_scale_1
     )
     tl.store(scale_ptrs, scale, mask=(offs_m < m))
 
