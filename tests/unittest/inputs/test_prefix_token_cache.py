@@ -657,7 +657,10 @@ def test_split_encode_counts_only_texts_cut_into_pieces() -> None:
     assert cache.enable_split_encode(tokenizer)
     text = "<s>system\n" + "the cat sat on the mat. " * 20
     for prompt in (text, text + "user one", text + "user two"):
-        assert cache.encode(tokenizer, prompt) == tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        assert (
+            cache.encode(tokenizer, prompt)
+            == tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        )
     assert cache._split_verified and cache.split_encodes == 0
     assert "0 texts cut into pieces (no text was cut)" in cache.summary()
 

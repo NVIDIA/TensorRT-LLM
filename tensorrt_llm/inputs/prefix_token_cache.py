@@ -45,11 +45,11 @@ from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import (
+    TYPE_CHECKING,
     Callable,
     ClassVar,
     Iterator,
     Mapping,
-    TYPE_CHECKING,
     NamedTuple,
     Protocol,
     Sequence,
