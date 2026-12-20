@@ -184,7 +184,11 @@ instead of the trtllm-gen context FMHA, which serves every other tile. Staging
 is unchanged; the kernel reads FP8 Q, or quantizes BF16 Q with the staging scale
 on load to the bytes the context FP8 quantizer writes, and follows the trtllm-gen
 FP8 softmax (P rounded to E4M3 after scaling by 448, FP32 row sums, sink in the
-denominator).
+denominator). On SM103 with a compiled `sm_103a` image (`isSm103EngineSupported()`), SWA-128
+(`maxKeys <= 128`) FP8-Q context tiles with grouped FP8 output dispatch to the
+exact-softmax 2-epilogue-WG `csa2Sm103Swa2EpiKernel`; without the `sm_103a`
+image, or for larger / BF16-output context tiles, they keep the legacy
+overlapped-rescale / TMA-store kernel.
 
 Generation steps of at most 16 query rows per rank can instead attend the selected
 rows straight from the persistent caches (`direct_decode.py`): one CuTe DSL launch
@@ -229,17 +233,38 @@ BF16 (inverse RoPE and MXFP8 quantization as
 On SM103, a generation tile of a compression-ratio-2 layer with at least 1024
 query rows per rank (`_GEN_FMHA_MIN_ROWS`), 64 query heads, E4M3 staging and at
 most 640 staged rows per query (128 SWA rows plus up to 512 main rows) is staged
-instead and attended by the `gen_fmha` core (`gen_fmha.py`, the CuTe DSL kernel
-in `attention/kernels/blackwell/sparse_mla/`). Its independent-query staging
-allocates both pools as one bank (`CSA2TrtllmMetadata.gen_fmha_bank`) and
-publishes each query's indices as rows of that bank; the core, launched with PDL
-after the staging, reads the same FP8 query, BMM scales, sink and staged E4M3
-rows as the native generation kernel but uses its own softmax (lazy rescale,
-E4M3 P). With eight local o_a groups it writes the grouped MXFP8 o_a input
-instead of BF16, as the fused decode does. The module asks `gen_fmha_serves`
-before projecting and the backend decides per tile in `gen_fmha_applies`, from
-what a captured graph fixes; ratio-1 and SWA-only layers and smaller tiles keep
-the paths above.
+instead and attended by the `gen_fmha` core (`gen_fmha.py`). Its
+independent-query staging allocates both pools as one bank
+(`CSA2TrtllmMetadata.gen_fmha_bank`) and publishes each query's indices as rows
+of that bank; the core, optionally launched with PDL (`TRTLLM_ENABLE_PDL`)
+after staging, reads the same FP8 query, BMM scales, sink and staged E4M3 rows
+as the native generation kernel. When the precompiled SM103 (`sm_103a`) CUDA op
+`torch.ops.trtllm.csa2_sparse_gen_fmha`
+(`cpp/tensorrt_llm/kernels/csa2SparseContext`) is compiled into the binary and
+running on an SM103 GPU, `gen_fmha.py` dispatches to it directly. The C++ op
+validates operands with `TORCH_CHECK` so invalid inputs fail closed instead of
+falling back. `gen_fmha.py` routes to CuTe only when the `sm_103a` image is
+absent or MXFP8 uses 16B-only `out_fp8` or 4B-only `rope_table`. It runs exact FP32 online softmax (`ex2.approx.ftz.f32`, E4M3
+P scaled by 448, no lazy rescaling or `f16x2` approximation) and writes
+canonical `+0.0` bytes for empty (`lens <= 0`) direct-op decode rows. In
+production one-bank staging, row 0 is the first SWA row and staging keeps all
+live-prefix indices in bounds (partial-tile padding repeats the block's first
+live key so an unselected `bank[0]` cannot inject NaN); direct callers relying
+on invalid-index clamping to row 0 keep row 0 zeroed, and out-of-range RoPE
+positions clamp to row 0. Short grouped-FP8 context tiles (`maxKeys <= 128`)
+also require the compiled `sm_103a` image to select the SM103 two-epilogue-WG
+kernel. On the CuTe fallback path, `gen_fmha.py` validates all shared, BF16,
+and MXFP8 operands, including aliasing and non-empty `rope_table`. It then
+calls the CuTe DSL kernel (`attention/kernels/blackwell/sparse_mla/`). BF16
+fallback calls require a packed contiguous BF16 output. Calls with
+`output_mxfp8` enabled invoke CuTe with `epi="rope_mxfp8"` directly on the
+grouped MXFP8 buffers. When `module.py` enables `output_mxfp8` (eight local `o_a`
+groups, contiguous `int32` positions, a compatible `_o_a_mxfp8_scale`,
+non-small batch size, and non-NeoX RoPE), the core writes the grouped MXFP8
+`o_a` input directly; otherwise it writes BF16 (trading ~8–13% layer latency
+on SM103 vs. CuTe lazy rescaling for exact FP32 online softmax and zero JIT). The module asks `gen_fmha_serves` before projecting and the backend
+decides per tile in `gen_fmha_applies`, from what a captured graph fixes;
+ratio-1 and SWA-only layers and smaller tiles keep the paths above.
 
 Decode work of the indexer that does not depend on the layer's own projections runs on
 CSA2 side streams: a Full layer of a forward without context tokens projects its index
@@ -348,6 +373,12 @@ Normalization uses the shared `RMSNorm` module; index head weights are FP32,
 except that candidate consumers project BF16 weights, the dtype their sparse
 MQA logits read.
 
+On a full GB300 with attention TP1, the MXFP8 O-B AutoTuner can select
+Stream-K at 16 or 32 rows. Modeling V1 also uses Stream-K at eligible 64-row
+split mHC boundaries. FP32 fragment reduction can change BF16 rounding.
+`FORCE_DETERMINISTIC=1` disables these Stream-K paths.
+The separate 1536-row two-wave O-B tactic preserves K order.
+
 BF16 projection execution is the default. Optional
 `projection_quantization="mxfp8"` uses native MXFP8 linear/grouped output
 operations on SM100/SM103, with checkpoint scale validation and support for
@@ -450,6 +481,10 @@ Native CUDA and CuTe DSL paths on SM103 also accelerate decode,
 context staging, and bounded replay while retaining the upstream CuTe DSL /
 DeepGEMM / PyTorch paths as fallbacks:
 FP32 BlockSelect with optional candidate publication (`csa2_block_select_sm103`),
+FP32 bucketed fused decode Top-K (`csa2_cand_bucketed_topk_sm103`,
+1,024–4,096 columns with 64-row pages) and MXFP4 paged sparse MQA
+(`csa2_fp4_paged_sparse_mqa_logits_sm103`, 1,024–4,096 rows,
+2,048 candidate blocks, and 148 or 152 SMs) in the built-in CSA2 indexer,
 block-mapped Top-K (`csa2_sparse_topk_blocks_sm103`, width 16384 -> 512),
 single-CTA mapped radix Top-K (`csa2_mapped_radix_topk_sm103`, width <= 16384 -> 512),
 1-wave multi-CTA/SM ReindexSelect (`csa2_reindex_select_sm103` for batches above
@@ -459,6 +494,9 @@ stay on the CuTe DSL cluster kernel), fused Pre-MQA metadata + DeepGEMM schedule
 dynamic-scale dequantization (`csa2_stage_compact_dedup_sm103`,
 `csa2_stage_dequant_sm103`), work-balanced multi-request paged MQA full
 logits (`full_logits.py`, up to 4 requests x 8 rows, width >= 512),
+native FP4 paged MQA split rows from 256 rows for two and three queries
+(only pairs can publish, when the table spans all candidate blocks) and FP32 scheduling
+tactics for two, three, four and six queries,
 the SM103 TP8 8-head direct decode (`csa2_h8_sparse_decode`) and low-M MXFP8
 projection kernels (`csa2_rms_norm_mxfp8_1280`, `csa2_invrope_mxfp8_4096`),
 prefill prefix-key gather (`csa2_prefix_gather_sm103`, 256-bit transfers
@@ -478,10 +516,16 @@ It also disables index RoPE packing, mHC input reuse, O-B scheduling and the SM1
 Fallbacks include CuTe DSL, DeepGEMM, native FMHA with FP8 staging for 17–64 rows, and Triton RMSNorm and InvRoPE MXFP8.
 Some fallback reductions can differ by up to one BF16 ULP.
 Restart workers after changing the setting to refresh graph nodes and workspace reservations.
+The FP4 schedules preserve the FP32 reduction order. Each 32-head row doubles
+the first 24 ReLU values and halves their weights, including on the static path.
 
 The same switch also disables incremental page-table updates across batch sizes,
 packed uploads of changed rows, and the attention-DP unchanged-page check.
 The cache manager reads this switch when it creates the page tables.
+
+The Modeling V2 DeepSeek-V4.1 indexer keeps its existing scoring and selection.
+The built-in bucketed Top-K also checks the logits width during graph capture,
+where the width comes from the configured context limit divided by the ratio.
 
 ## Cache lifecycle and speculation
 
@@ -806,6 +850,9 @@ expressions. A steady generation step keeps the previous geometry and re-reads
 the page tables when a request joins, rows are remapped, or a request's page
 storage may have changed. It validates the write pages for joining and changed
 requests before those tables are used.
+
+CSA2 uses `decode_page_changes` by default to check the advance and page boundaries in one CPU pass.
+A discontinuity requires full preparation. NumPy performs the same check when the binding is unavailable or declines the inputs.
 
 `set_source_batch()` permits encoder source lengths to differ from decoder
 query lengths. Compressor output capacity follows source rows; incomplete

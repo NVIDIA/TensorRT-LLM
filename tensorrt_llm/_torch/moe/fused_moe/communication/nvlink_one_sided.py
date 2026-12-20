@@ -1246,8 +1246,10 @@ class NVLinkOneSided(Communication):
         )
 
     def get_eplb_gathered_statistics(self) -> Optional[torch.Tensor]:
-        """
-        Return gathered EPLB statistics from the last dispatch, if available.
+        """Return gathered EPLB statistics from the last dispatch, if available.
+
+        Each source rank writes its own row. If the active rank mask excludes
+        a source, its row can still contain counts from an earlier dispatch.
         """
         assert self.enable_eplb, "EPLB is not enabled"
         return self._dispatch_state.get("eplb_gathered_stats")

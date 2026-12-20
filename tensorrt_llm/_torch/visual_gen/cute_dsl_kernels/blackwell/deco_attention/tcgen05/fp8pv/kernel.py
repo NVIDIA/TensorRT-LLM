@@ -57,9 +57,10 @@ from ... import target
 from ...common.dsl import Tcgen05Fence, tcgen05_fence
 from ...common.mem import load_invariant
 from ...common.state import State
-from ...constants import HEAD_DIM, p_prescale_log2
+from ...constants import HEAD_DIM, Lens, p_prescale_log2
 from .. import qk
 from ..ptx import ld_global_nc_f32
+from ..valid_len import valid_len
 from . import tuning
 from .epilogue import EpilogueRole
 from .load import LoadRole
@@ -104,7 +105,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         cluster_m: int = 1,
         split: bool = False,
         pdl: bool = True,
-        lens: bool = False,
+        lens: Lens | None = None,
         *,
         rescale_threshold: float,
         qk_dtype: str = "nvfp4",
@@ -114,9 +115,9 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         # T of the skip correction and the P pre-scale that goes with it (softmax.py)
         self.rescale_threshold = rescale_threshold
         self.p_prescale_log2 = p_prescale_log2(rescale_threshold)
-        # lens: the launch takes per-sample valid prefix lengths: a batch element of n valid tokens attends its first
-        # n keys, and its query rows from n on are zero in O. The roles run the live units (sched.py) over the KV
-        # tiles that hold a valid key; the idle warp stores the rows of the other units
+        # lens: the valid lengths the launch takes (constants.Lens of True), or None: a batch element of n valid keys
+        # attends its first n keys, and its query rows that are not valid are zero in O. The roles run the live units
+        # (sched.py) over the KV tiles that hold a valid key; the idle warp stores the rows of the other units
         self.lens = lens
         # split: only the tail units after n_full, each split along KV into n_parts pieces merged in the epilogue
         self.split = split
@@ -201,8 +202,9 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         self.pv_n = HEAD_DIM + 16
 
         self.num_regs_softmax = 192
-        self.num_regs_epilogue = 72
-        self.num_regs_other = 56
+        # the split epilogue (publish and merge of the KV pieces) takes 16 registers of the other warps
+        self.num_regs_epilogue = 88 if split else 72
+        self.num_regs_other = 40 if split else 56
         self.buffer_align_bytes = 1024
 
         # pipeline depths
@@ -273,7 +275,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         split_o_addr: Int64,
         split_ml_addr: Int64,
         split_flag_addr: Int64,
-        lens_addr: Int64,
+        lens,
         stream: cuda.CUstream,
     ):
         dv = self.head_dim_v
@@ -495,7 +497,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             v_smem_layout_staged,
             o_smem_layout_staged,
             self.tile_sched_params,
-            (split_o_addr, split_ml_addr, split_flag_addr, lens_addr, Int64(o_ptr.toint()))
+            (split_o_addr, split_ml_addr, split_flag_addr, lens, Int64(o_ptr.toint()))
             if self.lens
             else (split_o_addr, split_ml_addr, split_flag_addr),
             vs_args,
@@ -650,7 +652,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         return self.shared_storage(st.storage.base)
 
     def _tile_scheduler(self, tile_sched_params, lens=None):
-        """Return the tile scheduler of this CTA; lens: None, or (address of the lengths, padded sequence length)."""
+        """Return the tile scheduler of this CTA; lens: None, or (the addresses of the lengths, padded length of k)."""
         if cutlass.const_expr(self.split):
             # the work items of the split launch come after the n_full whole units of the main launch
             return SplitTileScheduler(
@@ -699,7 +701,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
         split_scratch = split_args[:3]
-        lens_addr, o_addr = split_args[3:] if self.lens else (None, None)
+        lens, o_addr = split_args[3:] if self.lens else (None, None)
         if cutlass.const_expr(not self.split):
             # nothing in the dependent KV-split launch reads this launch's output: release it right away
             cute.arch.griddepcontrol_launch_dependents()
@@ -771,7 +773,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         ).layout
 
         if cutlass.const_expr(self.lens):
-            tile_sched = self._tile_scheduler(tile_sched_params, (lens_addr, mK_kdl.shape[0]))
+            tile_sched = self._tile_scheduler(tile_sched_params, (lens, mK_kdl.shape[0]))
         else:
             tile_sched = self._tile_scheduler(tile_sched_params)
         work_tile = tile_sched.get_current_work()
@@ -836,7 +838,9 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             tile_sched=tile_sched,
             work_tile=work_tile,
             seqlen_k=seqlen_k,
+            seqlen_q=mQ_qdl.shape[0],
             n_kv_tiles=n_kv_tiles,
+            lens=lens,
         )
 
         # The four role warps form one warpgroup, which hands its registers to the softmax warpgroups with one
@@ -845,8 +849,16 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         if warp_idx >= self.mma_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_other)
         if warp_idx == self.idle_warp_id:
+            # with seq lengths, q has the padded length of k
             if cutlass.const_expr(self.lens):
-                self.zero_rows(tile_sched_params, lens_addr, o_addr, seqlen_k, tidx)
+                self.zero_rows(
+                    tile_sched_params,
+                    lens,
+                    o_addr,
+                    seqlen_k if self.lens.seq else mQ_qdl.shape[0],
+                    seqlen_k,
+                    tidx,
+                )
         if warp_idx == self.load_warp_id:
             self._run_load_warp(st)
         if warp_idx == self.mma_warp_id:
@@ -864,23 +876,44 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             cute.arch.setmaxregister_increase(self.num_regs_softmax)
             self._run_softmax(st)
         if warp_idx >= self.epilogue_warp_ids[0] and warp_idx < self.mma_warp_id:
-            # The epilogue warpgroup: both O tiles of every work tile, then the release of tensor memory. Its loop
-            # is in this branch: it carries the warpgroup's pipeline participants and the scheduler's position.
+            # The epilogue warpgroup: both O tiles of every work tile, then the release of tensor memory.
             cute.arch.setmaxregister_decrease(self.num_regs_epilogue)
-            epi = self._epilogue_operands(st)
-            epi_pipes = pipes.epilogue
-            epi_sched, epi_work = self._role_work("epilogue", tile_sched, work_tile)
-            while epi_work.is_valid_tile:
-                epi_pipes = self._epilogue_work_tile(st, epi, epi_pipes, epi_work)
-                epi_sched.advance_to_next_work()
-                epi_work = epi_sched.get_current_work()
-            tmem.relinquish_alloc_permit()
-            self.tmem_dealloc_barrier.arrive_and_wait()
-            tmem.free(epi.tmem_ptr)
+            self._run_epilogue(st)
         if cutlass.const_expr(self.cluster_shape_mn[0] > 1):
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
         return
+
+    @cute.jit
+    def _run_epilogue(self, st):
+        """Run the epilogue warpgroup's loop over its work tiles, then release tensor memory."""
+        pipes, tmem = st.pipes, st.tmem
+        epi_sched, epi_work = self._role_work("epilogue", st.tile_sched, st.work_tile)
+        if cutlass.const_expr(self.split):
+            # The split epilogue keeps no participant state and no tensor memory address across work tiles: it
+            # derives the participants from the scheduler's count of work items done (each advances the anchor
+            # consumers by 1 and the O consumer and staging producer by 2) and reads the address in each tile.
+            while epi_work.is_valid_tile:
+                n_done = epi_sched.tiles_done()
+                tile_pipes = tuple(
+                    self._participant_after(p, n_done * per_tile)
+                    for p, per_tile in zip(pipes.epilogue, (1, 1, 2, 2))
+                )
+                self._epilogue_work_tile(st, self._epilogue_operands(st), tile_pipes, epi_work)
+                epi_sched.advance_to_next_work()
+                epi_work = epi_sched.get_current_work()
+            tmem_ptr = st.tmem.retrieve_ptr(self.qk_acc_dtype)
+        else:
+            epi = self._epilogue_operands(st)
+            epi_pipes = pipes.epilogue
+            while epi_work.is_valid_tile:
+                epi_pipes = self._epilogue_work_tile(st, epi, epi_pipes, epi_work)
+                epi_sched.advance_to_next_work()
+                epi_work = epi_sched.get_current_work()
+            tmem_ptr = epi.tmem_ptr
+        tmem.relinquish_alloc_permit()
+        self.tmem_dealloc_barrier.arrive_and_wait()
+        tmem.free(tmem_ptr)
 
     @cute.jit
     def _run_load_warp(self, st):
@@ -1017,10 +1050,20 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             vs_row=vs_row,
         )
 
+    @staticmethod
+    def _participant_after(participant, n):
+        """Return a copy of the pipeline participant `participant` (at its initial state) advanced by n stages."""
+        participant = participant.clone()
+        participant.advance(n)
+        return participant
+
     def _epilogue_operands(self, st):
         """Return what the epilogue warpgroup reads for every work tile."""
-        score_scale = ld_global_nc_f32(st.score_scale_addr)
-        scale_output = load_invariant(Float32, st.v_scale_addr)
+        # the split epilogue reads both scales in each merge
+        score_scale = scale_output = None
+        if cutlass.const_expr(not self.split):
+            score_scale = ld_global_nc_f32(st.score_scale_addr)
+            scale_output = load_invariant(Float32, st.v_scale_addr)
         tmem_ptr = st.tmem.retrieve_ptr(self.qk_acc_dtype)
         tOtO0 = cute.make_tensor(tmem_ptr + self.tmem_o0_offset, st.o_tmem_layout)
         tOtO1 = cute.make_tensor(tmem_ptr + self.tmem_o1_offset, st.o_tmem_layout)
@@ -1033,6 +1076,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         return State(
             score_scale=score_scale,
             scale_output=scale_output,
+            v_scale_addr=st.v_scale_addr,
             tmem_ptr=tmem_ptr,
             tOtO0=tOtO0,
             tOtO1=tOtO1,
@@ -1044,11 +1088,14 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
     def _epilogue_work_tile(self, st, epi, epi_pipes, work_tile):
         """Run the epilogue of both O tiles of a work tile (epilogue.py); return epi_pipes as they are after it."""
         s0_epi_consumer, s1_epi_consumer, mma_epi_consumer, epi_store_producer = epi_pipes
-        # with lengths: the rows of the work tile's 256 below the length of its batch element; the epilogue stores
-        # the rows after them as zeros
+        # with lengths: the rows of the work tile's 256 below the valid queries of its batch element; the epilogue
+        # stores the rows after them as zeros
         live_rows = None
         if cutlass.const_expr(self.lens):
-            live_rows = self.valid_keys(work_tile) - work_tile.tile_idx[0] * self.cta_tiler[0]
+            n_q = self.valid_keys(work_tile)
+            if cutlass.const_expr(not self.lens.seq):
+                n_q = valid_len(st.lens.q, work_tile.tile_idx[2][1], st.seqlen_q)
+            live_rows = n_q - work_tile.tile_idx[0] * self.cta_tiler[0]
         if cutlass.const_expr(self.split):
             # both O tiles in one pass: publish first, then merge (the two merges run on different SMs)
             s0_epi_consumer, s1_epi_consumer, mma_epi_consumer, epi_store_producer = (
@@ -1061,10 +1108,10 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
                         mma_epi_consumer,
                         epi_store_producer,
                     ),
-                    epi.scale_output,
+                    epi.v_scale_addr,
                     tuple(work_tile.tile_idx[i] for i in (PART, NPARTS, SLOT_BASE)),
                     st.split_args,
-                    epi.score_scale,
+                    st.score_scale_addr,
                     live_rows,
                 )
             )
@@ -1074,7 +1121,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
                 st.pv_thr_mma,
                 (epi.tOtO0, st.sO[None, None, 0]),
                 (s0_epi_consumer, mma_epi_consumer, epi_store_producer),
-                epi.scale_output,
+                epi.v_scale_addr,
                 0,
                 live_rows,
             )
@@ -1082,7 +1129,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
                 st.pv_thr_mma,
                 (epi.tOtO1, st.sO[None, None, 1 if self.epi_stage > 1 else 0]),
                 (s1_epi_consumer, mma_epi_consumer, epi_store_producer),
-                epi.scale_output,
+                epi.v_scale_addr,
                 1,
                 live_rows,
             )
