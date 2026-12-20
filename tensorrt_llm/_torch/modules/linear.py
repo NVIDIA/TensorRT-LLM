@@ -5090,23 +5090,6 @@ class Linear(nn.Module):
         if self._weights_created:
             return
 
-        # Mixed-precision loading may replace quant_config after __init__.
-        # Keep fusion for either the existing activation-quantized MPI path or
-        # the unquantized TorchDist path. Weight-only methods support neither.
-        has_nvfp4_activation_quantization = quant_config_has_nvfp4_activation_quantization(
-            self.quant_config)
-        is_unquantized = self.quant_config is None or self.quant_config.quant_algo is None
-        is_fp8_block_scaled = (self.quant_config is not None
-                               and self.quant_config.quant_algo
-                               == QuantAlgo.FP8_BLOCK_SCALES)
-        is_fp8_rowwise = (self.quant_config is not None and
-                          self.quant_config.layer_quant_mode.has_fp8_rowwise())
-        has_torch_dist_rendezvous = self._gemm_allreduce_process_group is not None
-        if not has_nvfp4_activation_quantization and not (
-            (is_unquantized or is_fp8_block_scaled or is_fp8_rowwise)
-                and has_torch_dist_rendezvous):
-            self.use_fused_gemm_allreduce = False
-
         self.rebuild_tensor_metadata = {}
 
         self.quant_method = self.get_quant_method(self.quant_config)

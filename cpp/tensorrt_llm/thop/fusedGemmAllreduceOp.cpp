@@ -788,8 +788,8 @@ private:
     std::vector<GemmAllReduceImplInterface::LaunchConfig> mConfigs;
 };
 
-// FP8 GEMM with per-token activation scales and per-channel weight scales, fused with the all-reduce of its output:
-// out = AllReduce(act_scale[m] * weight_scale[n] * (act @ weight^T) + bias[n]), where only rank 0 adds the bias.
+//! FP8 GEMM with per-token activation scales and per-channel weight scales, fused with the all-reduce of its output:
+//! out = AllReduce(act_scale[m] * weight_scale[n] * (act @ weight^T) + bias[n]). Only group rank 0 adds the bias.
 class Fp8RowwiseGemmAllreduceRunner : public torch::CustomClassHolder
 {
 public:

@@ -413,6 +413,24 @@ pipeline_config:
   enable_fp8_block_fusions: true
 ```
 
+### Fused GEMM + All-Reduce (SM90)
+
+With tensor parallelism, `TRTLLM_GEMM_ALLREDUCE_FUSION_ENABLED=1` runs eligible row-parallel projections as one GEMM kernel that also all-reduces the output. The kernel needs SM90 GPUs with NVLink SHARP (NVLS) multicast support. The variable defaults to `0`. Set the same value on every rank.
+
+A projection is eligible when all of these conditions are true:
+
+- The output dtype is BF16 or FP16. The weights are unquantized, `FP8_BLOCK_SCALES` (BF16 output only) or `FP8_PER_CHANNEL_PER_TOKEN`.
+- The TP size is 2 to 8. Token-sharded TP (`tp_layout: token_sharded`) and layers with a custom shard layout do not use the fusion.
+- The output width is a multiple of 64. The input width of each rank is a multiple of 128, or of 16 for `FP8_PER_CHANNEL_PER_TOKEN`.
+
+The pipeline binds each eligible projection to NVLS buffers when it loads the model. Projections with the same output width, output dtype and weight format share a binding. Each GPU holds a maximum of 16 bindings. Each binding reserves an output buffer of `TRTLLM_GEMM_ALLREDUCE_WORKSPACE_SIZE` bytes. The default and minimum size is 128 MiB.
+
+Projections that are not eligible run the regular GEMM and then an all-reduce. This fallback also applies in these cases:
+
+- At load, no binding is free, the memory is not sufficient or NVLS is not supported.
+- The output of a call is larger than the output buffer.
+- An `FP8_PER_CHANNEL_PER_TOKEN` call has fewer than 128 rows (tokens).
+
 ### Quantized Attention
 
 In addition to linear-layer quantization, VisualGen exposes multiple backend-specific **quantized-attention** recipes that operate inside the attention kernel. They are configured through `AttentionConfig.quant_attention_config` and can be enabled independently with any linear layer configuration.  See [VisualGen Quantized Attention](../features/visualgen-quantized-attention.md) for the full recipe table, the V scale-granularity trade-off, and the block-scaled MXFP8 / NVFP4 recipes.

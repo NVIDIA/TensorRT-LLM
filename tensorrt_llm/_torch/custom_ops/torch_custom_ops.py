@@ -3698,13 +3698,14 @@ class Fp8BlockScaleGemmAllreduceRunner:
 class Fp8RowwiseGemmAllreduceRunner:
     """ProcessGroup-bound FP8 rowwise GEMM + all-reduce runner (SM90).
 
-    Computes ``AllReduce(act_scale[m] * weight_scale[n] * act @ weight.T +
-    bias[n])`` in one kernel, where only rank 0 adds ``bias``. Uses the
-    collective ordering and workspace lifetime contract documented by
-    :class:`GemmAllreduceRunner`: prepare() is collective and must run before
-    inference or capture, all ranks issue calls in matching order with the
-    same row count and tactic, a prepared binding fixes its tactic, and the 16
-    bindings per device are shared by every GEMM + all-reduce runner.
+    One kernel computes ``AllReduce(act_scale[m] * weight_scale[n] *
+    act @ weight.T + bias[n])``. Only group rank 0 adds ``bias``.
+
+    The collective ordering and workspace lifetime rules of
+    :class:`GemmAllreduceRunner` apply. Call prepare() on all ranks together
+    before inference or capture. All ranks must issue calls in the same order,
+    with the same row count and tactic. A prepared binding fixes its tactic.
+    All GEMM + all-reduce runners share the 16 bindings of each device.
     """
 
     runner_dict = dict()
@@ -3712,6 +3713,15 @@ class Fp8RowwiseGemmAllreduceRunner:
     def __init__(self, output_dtype: torch.dtype,
                  process_group: torch.distributed.ProcessGroup,
                  device: torch.device) -> None:
+        """Bind the runner to a process group and a device.
+
+        Args:
+            output_dtype: ``torch.bfloat16`` or ``torch.float16``.
+            process_group: Group of two to eight ranks to reduce over. It needs
+                a CPU collective backend, such as Gloo, next to NCCL for CUDA.
+            device: CUDA device of the operands. A device without an index
+                resolves to the current CUDA device.
+        """
         device = torch.device(device)
         if device.index is None:
             device = torch.device(device.type, torch.cuda.current_device())
@@ -3730,7 +3740,7 @@ class Fp8RowwiseGemmAllreduceRunner:
 
         Args:
             columns: Positive shared output width N, matching all ranks and
-                subsequent calls.
+                subsequent calls. N must be a multiple of 8.
             tactic: Launch-configuration index; negative values select this
                 runner's default, the configuration with the largest tile
                 along the rows of ``act``. The effective configuration must
@@ -3752,6 +3762,29 @@ class Fp8RowwiseGemmAllreduceRunner:
                  bias: Optional[torch.Tensor] = None,
                  tactic: int = -1,
                  prepared_token: int = -1) -> torch.Tensor:
+        """Run the fused GEMM + all-reduce on the current stream.
+
+        All tensors must be on one CUDA device. Every rank must pass the same
+        M, N and ``tactic``.
+
+        Args:
+            act: ``torch.float8_e4m3fn`` activations of shape [M, K],
+                contiguous and 16-byte aligned. K must be a multiple of 16.
+            weight: ``torch.float8_e4m3fn`` weights of shape [N, K], contiguous
+                and 16-byte aligned. N must be a multiple of 8.
+            act_scale: float32 per-token scales with M elements.
+            weight_scale: float32 per-channel scales with N elements.
+            bias: Optional bias with N elements in the output dtype. Only
+                group rank 0 adds it.
+            tactic: Launch-configuration index. A negative value selects the
+                runner's default, as in prepare().
+            prepared_token: Token of a prepared binding. A negative value uses
+                the binding of this runner's prepare(). Without one, the call
+                takes the checked unprepared path.
+
+        Returns:
+            The reduced output of shape [M, N] in the output dtype.
+        """
         if prepared_token < 0 and self._prepared_token is not None:
             prepared_token = self._prepared_token
         if prepared_token >= 0:
@@ -3776,11 +3809,32 @@ def fp8_rowwise_gemm_allreduce(
 ) -> torch.Tensor:
     """All-reduce of a row-parallel FP8 rowwise GEMM over ``group_name``.
 
-    See :class:`Fp8RowwiseGemmAllreduceRunner`. Every rank must pass the same
-    row count and ``tactic``. ``prepared_token`` is a token that
-    :meth:`Fp8RowwiseGemmAllreduceRunner.prepare` bound for this group, width
-    and tactic; -1 runs the checked unprepared path. Taking the group by name
-    lets a compiled forward trace this op without a graph break.
+    See :class:`Fp8RowwiseGemmAllreduceRunner` for the collective rules. Every
+    rank must pass the same M, N and ``tactic``. Taking the group by name lets
+    a compiled forward trace this op without a graph break. The op runs any M
+    that fits the workspace. ``Linear`` sends FP8 rowwise calls with fewer than
+    128 rows to the unfused path instead.
+
+    Args:
+        act: ``torch.float8_e4m3fn`` activations of shape [M, K], contiguous
+            and 16-byte aligned. K must be a multiple of 16.
+        weight: ``torch.float8_e4m3fn`` weights of shape [N, K], contiguous and
+            16-byte aligned. N must be a multiple of 8.
+        act_scale: float32 per-token scales with M elements.
+        weight_scale: float32 per-channel scales with N elements.
+        output_dtype: ``torch.bfloat16`` or ``torch.float16``.
+        group_name: Name of the process group to reduce over. The group must
+            meet the requirements of :class:`Fp8RowwiseGemmAllreduceRunner`.
+        bias: Optional bias with N elements in ``output_dtype``. Only group
+            rank 0 adds it.
+        tactic: Launch-configuration index. A negative value selects the
+            runner's default.
+        prepared_token: Token that :meth:`Fp8RowwiseGemmAllreduceRunner.prepare`
+            bound for this group, width and tactic. A negative value runs the
+            checked unprepared path.
+
+    Returns:
+        The reduced output of shape [M, N] in ``output_dtype``.
     """
     # Key on the group object: c10d reuses names after a group is destroyed.
     process_group = torch.distributed.distributed_c10d._resolve_process_group(

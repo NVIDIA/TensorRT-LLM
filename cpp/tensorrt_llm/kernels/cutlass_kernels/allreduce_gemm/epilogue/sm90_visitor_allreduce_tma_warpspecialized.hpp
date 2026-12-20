@@ -397,9 +397,9 @@ struct FusionCallbacks<epilogue::Sm90TmaWarpSpecialized<StagesC, StagesD, Fragme
     using Impl::Impl;
 };
 
-// D = AllReduce(beta * C + (alpha * row_scale[n] * (col_scale[m] * acc) + bias[m]))
-// Scale and bias vectors are optional: a null col/row scale reads as 1 and a null bias as 0, so with all three null
-// this matches Sm90LinCombAuxAllReduce. The order of the scale products matches the FP8 rowwise GEMM epilogue.
+//! D = AllReduce(beta * C + (alpha * row_scale[n] * (col_scale[m] * acc) + bias[m]))
+//! Scale and bias vectors are optional: a null col/row scale reads as 1, and a null bias reads as 0. With all three
+//! null, this matches Sm90LinCombAuxAllReduce. The order of the scale products matches the FP8 rowwise GEMM epilogue.
 template <bool IsOneShot_, class SystemBarrier_, class GmemLayoutTagAux_, class ElementAux_, class ElementCompute_,
     class ElementBias_ = ElementAux_, class ElementSource_ = ElementAux_, class ElementScalar_ = ElementCompute_,
     FloatRoundStyle RoundStyle_ = FloatRoundStyle::round_to_nearest>
@@ -463,9 +463,9 @@ struct FusionCallbacks<epilogue::Sm90TmaWarpSpecialized<StagesC, StagesD, Fragme
         ElementScalar beta = ElementScalar(0);
         ElementScalar const* alpha_ptr = nullptr;
         ElementScalar const* beta_ptr = nullptr;
-        ElementScalar const* col_scale_ptr = nullptr; // one value per row of D
-        ElementScalar const* row_scale_ptr = nullptr; // one value per column of D
-        ElementBias const* bias_ptr = nullptr;        // one value per row of D
+        ElementScalar const* col_scale_ptr = nullptr; //!< One value per row of D.
+        ElementScalar const* row_scale_ptr = nullptr; //!< One value per column of D.
+        ElementBias const* bias_ptr = nullptr;        //!< One value per row of D.
         ElementD* multicast_ptr_aux = nullptr;
         ElementD* ptr_aux = nullptr;
         StrideD dAux = {};

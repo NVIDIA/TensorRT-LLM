@@ -13,7 +13,9 @@ checks are split across workers that each run on fresh ranks and stay within tha
 """
 
 import os
+from collections.abc import Callable
 from contextlib import ExitStack
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -47,8 +49,15 @@ def _rowwise_config() -> QuantConfig:
 
 
 def _gemm_allreduce(
-    act, weight, act_scale, weight_scale, dtype, bias=None, tactic=-1, prepared_token=-1
-):
+    act: torch.Tensor,
+    weight: torch.Tensor,
+    act_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    dtype: torch.dtype,
+    bias: torch.Tensor | None = None,
+    tactic: int = -1,
+    prepared_token: int = -1,
+) -> torch.Tensor:
     return torch.ops.trtllm.fp8_rowwise_gemm_allreduce(
         act,
         weight,
@@ -62,7 +71,9 @@ def _gemm_allreduce(
     )
 
 
-def _exact_operands(m: int, n: int, k: int, seed: int):
+def _exact_operands(
+    m: int, n: int, k: int, seed: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """FP8 operands and power-of-two scales for which every sum is exact.
 
     Each activation row holds at most four +-1 entries and the weights are +-1, so a
@@ -93,12 +104,16 @@ def _exact_bias(n: int, dtype: torch.dtype) -> torch.Tensor:
     return (torch.randint(-8, 9, (n,), generator=gen, device="cuda") / 4).to(dtype)
 
 
-def _partial(act, weight, act_scale, weight_scale) -> torch.Tensor:
+def _partial(
+    act: torch.Tensor, weight: torch.Tensor, act_scale: torch.Tensor, weight_scale: torch.Tensor
+) -> torch.Tensor:
     product = act.double() @ weight.double().t()
     return product * act_scale.double().reshape(-1, 1) * weight_scale.double()
 
 
-def _reduced(partial: torch.Tensor, dtype: torch.dtype, bias=None) -> torch.Tensor:
+def _reduced(
+    partial: torch.Tensor, dtype: torch.dtype, bias: torch.Tensor | None = None
+) -> torch.Tensor:
     """The rank sum of FP64 partials plus the bias, added once, in ``dtype``."""
     # Copy: the in-place all-reduce must not overwrite the caller's FP64 partial.
     total = partial.to(torch.float64, copy=True)
@@ -130,7 +145,7 @@ def _assert_reduced(actual: torch.Tensor, expected: torch.Tensor) -> None:
     torch.testing.assert_close(actual, expected, rtol=eps, atol=atol)
 
 
-def _quantize_rowwise_weight(weight: torch.Tensor):
+def _quantize_rowwise_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     scale = weight.float().abs().amax(dim=1).clamp(min=1e-12) / torch.finfo(torch.float8_e4m3fn).max
     return (weight.float() / scale[:, None]).to(torch.float8_e4m3fn), scale
 
@@ -152,7 +167,7 @@ def _linear_input(rows: int, k: int, seed: int, dtype: torch.dtype) -> torch.Ten
     return values.to(dtype)
 
 
-def _ones_linear(mapping, local_in: int, out_features: int) -> Linear:
+def _ones_linear(mapping: VisualGenMapping, local_in: int, out_features: int) -> Linear:
     """A BF16 rowwise Linear with unit weights, weight scale 1/8 and bias 0.5.
 
     For input 0.875 every entry quantizes to 448 with scale 2**-9, so a rank with a
@@ -359,7 +374,7 @@ def _run_compile(rank: int) -> None:
 
     # A compiled forward sees only the op and the group's name: no graph break.
     @torch.compile(fullgraph=True, backend="eager")
-    def fused(act, act_scale):
+    def fused(act: torch.Tensor, act_scale: torch.Tensor) -> torch.Tensor:
         return torch.ops.trtllm.fp8_rowwise_gemm_allreduce(
             act, weight, act_scale, weight_scale, torch.bfloat16, group_name
         )
@@ -371,7 +386,9 @@ def _run_compile(rank: int) -> None:
 def _run_linear_gates(rank: int, world_size: int) -> None:
     mapping = VisualGenMapping(world_size=world_size, rank=rank, tp_size=world_size)
 
-    def rowwise_linear(local_in: int, linear_mapping=mapping) -> Linear:
+    def rowwise_linear(
+        local_in: int, linear_mapping: VisualGenMapping | Mapping = mapping
+    ) -> Linear:
         return Linear(
             local_in * world_size,
             64,
@@ -455,7 +472,7 @@ def _run_visual_gen_linear(rank: int, world_size: int, cleanup: ExitStack) -> No
     fused_forward = linear.apply_linear_allreduce
     capturing = []
 
-    def record_fused_call(*args, **kwargs):
+    def record_fused_call(*args: Any, **kwargs: Any) -> torch.Tensor:
         capturing.append(torch.cuda.is_current_stream_capturing())
         return fused_forward(*args, **kwargs)
 
@@ -553,7 +570,7 @@ def _run_prepared_linear(rank: int, world_size: int, n: int, k: int) -> None:
     tp_group = linear.mapping.tp_group
 
     @torch.compile(fullgraph=True, backend="eager")
-    def fused(x):
+    def fused(x: torch.Tensor) -> torch.Tensor:
         return method.apply_linear_allreduce(linear, x, linear.bias, rank, tp_group)
 
     expected = torch.full((FUSED_MIN_ROWS, n), 32.0).to(small)
@@ -660,8 +677,9 @@ def _prepared_worker(rank: int, world_size: int) -> None:
         assert runner.device.index == rank
         assert runner.prepare(n)
         token = runner._prepared_token
-        # The default is the largest tile along the tokens, whatever M is. SM90 registers
-        # its tiles in ascending order, so that is the last configuration.
+        # The default is the largest tile along the tokens, whatever M is. The runner lists its
+        # configs in the key order of its std::map registry, which sorts the SM90 tiles by shape,
+        # so that tile has the last index.
         assert raw.prepare_gemm(n, rank, num_configs - 1) == token
         assert raw.prepare_gemm(n, rank, 0) != token
 
@@ -747,7 +765,7 @@ def _prepared_worker(rank: int, world_size: int) -> None:
 
         # A compiled forward traces the op with the token fixed at setup.
         @torch.compile(fullgraph=True, backend="eager")
-        def fused(act, act_scale):
+        def fused(act: torch.Tensor, act_scale: torch.Tensor) -> torch.Tensor:
             return torch.ops.trtllm.fp8_rowwise_gemm_allreduce(
                 act, weight, act_scale, weight_scale, torch.bfloat16, group_name, None, -1, token
             )
@@ -849,7 +867,7 @@ def _workspace_limit_worker(rank: int, world_size: int) -> None:
         cleanup.close()
 
 
-def _run_on_fresh_ranks(world_size: int, worker) -> None:
+def _run_on_fresh_ranks(world_size: int, worker: Callable[[int, int], None]) -> None:
     # Workspace bindings outlive the pool's reset between tests, so every worker gets fresh
     # ranks with their own slots. Spawned imports inherit these flags; collection and other
     # tests do not.

@@ -114,8 +114,8 @@ public:
     ////////////////
     // Epilogue
     ////////////////
-    // FP8 operands also take optional scale vectors (A_scale per row of A, B_scale per row of B) and a bias per row of
-    // the kernel's D, which is an output column of the caller's problem: SM90 configs run transposed.
+    //! FP8 kernels also take optional scale vectors (A_scale per row of A, B_scale per row of B) and a bias per row
+    //! of D. SM90 configs run transposed, so each row of D is an output column of the caller's problem.
     static constexpr bool kScaledEpilogue
         = cute::is_same_v<ElementA, cutlass::float_e4m3_t> && cute::is_same_v<ElementB, cutlass::float_e4m3_t>;
     static_assert(!kScaledEpilogue || cute::is_same_v<LayoutD, cutlass::layout::ColumnMajor>,
@@ -336,10 +336,10 @@ private:
         fusion_args.num_ranks = static_cast<int>(problem.ranks.size());
         if constexpr (kScaledEpilogue)
         {
-            fusion_args.col_scale_ptr = reinterpret_cast<float const*>(problem.A_scale);
-            fusion_args.row_scale_ptr = reinterpret_cast<float const*>(problem.B_scale);
+            fusion_args.col_scale_ptr = static_cast<float const*>(problem.A_scale);
+            fusion_args.row_scale_ptr = static_cast<float const*>(problem.B_scale);
             // The reduction sums every rank's tile, so only one rank adds the bias.
-            fusion_args.bias_ptr = problem.rank == 0 ? reinterpret_cast<ElementD const*>(problem.bias) : nullptr;
+            fusion_args.bias_ptr = problem.rank == 0 ? static_cast<ElementD const*>(problem.bias) : nullptr;
         }
 
         return typename Gemm::Arguments{cutlass::gemm::GemmUniversalMode::kGemm, {M, N, K},
