@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU-only tests for a remote follower's socket: its address (the card verdict, the address map, the front
-end) and NIQL's never rules for its path."""
+"""CPU-only tests for a remote follower's socket: its address (the card verdict) and NIQL's never rules
+for its path."""
 
 import errno
 import json
@@ -17,7 +17,6 @@ import pytest
 # _socket_paths_allowed and _own_retained_lists are autouse fixtures: importing them applies them here.
 from _torch.pyexecutor.idle_notification_test_utils import (  # noqa: F401
     _RANK,
-    _WAKE_DEFAULTS,
     _card,
     _described,
     _endpoint,
@@ -49,8 +48,8 @@ _REFUSED_EGRESS = _remote_wake.refused_egress
 
 # ---------------------------------------------------------------------------
 # Socket addresses: a remote follower's TCP address comes from the card verdict that gives it its
-# RDMA card, each rank its own GPU's card; the address map is an override, and the front end is used
-# only by the operator's opt-in. The hosts are fakes of NIQL's topology, with no helper or sysfs.
+# RDMA card, each rank its own GPU's card, and never from the front end. The hosts are fakes of
+# NIQL's topology, with no helper or sysfs.
 
 _GPU_NODE0 = "0000:01:00.0"
 _GPU_NODE1 = "0000:81:00.0"
@@ -183,18 +182,14 @@ def _on_host(monkeypatch, shape: str, gpu: str = _GPU_NODE0) -> None:
     monkeypatch.setattr(runtime.socket, "gethostname", Mock(return_value="worker.example"))
 
 
-def _follower_world(monkeypatch, remote="auto", frontend="0"):
-    """A two-rank world in which this process is remote follower 1; the leader runs on "leader"."""
+def _follower_world(monkeypatch):
+    """A two-rank world in which this process is remote follower 1."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
-    wakes = [
-        (frontend, "leader"),
-        (*_WAKE_DEFAULTS, "worker"),
-    ]
     executor, comm, _ = _fake_mpi_world(
         monkeypatch,
         1,
-        [["auto", "auto"], [remote, remote], wakes],
+        [["auto", "auto"]],
         lambda failure: [(None, False), failure],
     )
     tiers = [runtime.WakeTier.REMOTE] * 2
@@ -236,29 +231,11 @@ def test_a_cards_socket_address_is_its_roce_gids_or_niqls_for_its_port(monkeypat
     assert remote_wake.card_address(_card("mlx5_5", link="roce", address="fd00::5")) is None
 
 
-def test_the_card_holding_an_address_is_found_by_gid_or_niqls_description(monkeypatch) -> None:
-    """An address-map entry names the card that holds it: a RoCE card by its GID, any other by the
-    address NIQL describes its port with. Port 2 holds its own address and not port 1's, although
-    both ports' interfaces are in its list. Fail-before (every card described as port 1): port 2
-    held port 1's address and not its own."""
-    from tensorrt_llm._torch.pyexecutor import remote_wake
-
-    _described(monkeypatch, {("mlx5_0", 1): "172.16.2.5", ("mlx5_0", 2): "172.16.1.5"})
-    port2 = _card("mlx5_0", port=2, netdevs=("ib0", "ib1"))
-    roce = _card("mlx5_4", link="roce", address="10.40.1.2", netdevs=("eth4",))
-    found = _topology(port2, roce)
-    assert remote_wake.card_holding(found, "10.40.1.2") == (roce, "")
-    assert remote_wake.card_holding(found, "172.16.1.5") == (port2, "")
-    # Port 1's address: port 2 does not hold it, and port 1 is not in this view.
-    assert remote_wake.card_holding(found, "172.16.2.5") is None
-    assert remote_wake.card_holding(found, "203.0.113.9") is None
-
-
 def test_a_port_description_that_cannot_be_read_leaves_no_socket_address(monkeypatch) -> None:
     """NIQL's description of a card's port can fail: a helper without the pair verdict, or EMFILE
-    or ENFILE while NIQL reads the host. That card then has no socket address and holds none, and
-    the setup goes on to the group's vote; an OSError that left card_address or card_holding would
-    fail that rank's startup while the others waited in the vote."""
+    or ENFILE while NIQL reads the host. That card then has no socket address, and the setup goes
+    on to the group's vote; an OSError that left card_address would fail that rank's startup while
+    the others waited in the vote."""
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
     def no_description(*args, **kwargs):
@@ -267,16 +244,15 @@ def test_a_port_description_that_cannot_be_read_leaves_no_socket_address(monkeyp
     monkeypatch.setattr(remote_wake, "describe", no_description)
     ib = _card("mlx5_0", netdevs=("ib0",))
     assert remote_wake.card_address(ib) is None
-    assert remote_wake.card_holding(_topology(ib), "172.16.1.5") is None
 
 
 def test_a_cards_socket_address_comes_with_the_vrf_that_holds_it(monkeypatch) -> None:
     """The VRF that holds a card's socket address comes from the lookup that gives the address: a
     RoCE card's from its GID, and any other card's from NIQL's description of its port, the VRF of
     its network device (an InfiniBand card's IPoIB interface), which its GID, no IP address, does
-    not name. An address outside a VRF has none, and a card with no address none either. The card
-    that holds an address comes with that VRF too. Fail-before: the address came alone, and the
-    callers took the VRF from the GID, which on InfiniBand names none."""
+    not name. An address outside a VRF has none, and a card with no address none either.
+    Fail-before: the address came alone, and the callers took the VRF from the GID, which on
+    InfiniBand names none."""
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
     _described(
@@ -290,15 +266,12 @@ def test_a_cards_socket_address_comes_with_the_vrf_that_holds_it(monkeypatch) ->
     assert remote_wake.card_socket(ib0) == ("172.16.1.5", "vrf_ib_r1")
     assert remote_wake.card_socket(ib1) == ("172.16.2.5", "")
     assert remote_wake.card_socket(_card("mlx5_2", netdevs=("ib2",))) == (None, "")
-    found = _topology(ib1, ib0, roce)
-    assert remote_wake.card_holding(found, "172.16.1.5") == (ib0, "vrf_ib_r1")
-    assert remote_wake.card_holding(found, "10.40.1.2") == (roce, "vrf_r1")
 
 
 def test_a_card_whose_vrf_niql_could_not_read_has_no_socket_address(monkeypatch) -> None:
     """NIQL keeps an address whose VRF it could not read, with no VRF, and skips its bind probe
-    (bind_ok -1). That VRF is unknown, not none, so the card gives and holds no socket address;
-    a reread gives the address in its VRF. A VRF read as none keeps the address, also where the
+    (bind_ok -1). That VRF is unknown, not none, so the card gives no socket address; a reread
+    gives the address in its VRF. A VRF read as none keeps the address, also where the
     kernel refused the bind probe. Fail-before: the unread VRF read as none."""
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
@@ -317,18 +290,13 @@ def test_a_card_whose_vrf_niql_could_not_read_has_no_socket_address(monkeypatch)
     unread.add("mlx5_0")
     assert remote_wake.card_socket(ib0) == (None, "")
     assert remote_wake.card_socket(ib0) == ("172.16.1.5", "vrf_ib_r1")
-    unread.add("mlx5_0")
-    assert remote_wake.card_holding(_topology(ib1, ib0), "172.16.1.5") is None
-    assert remote_wake.card_holding(_topology(ib1, ib0), "172.16.1.5") == (ib0, "vrf_ib_r1")
     assert remote_wake.card_socket(ib1) == ("172.16.2.5", "")
 
 
 def test_each_port_of_a_two_port_function_has_its_own_socket_address(monkeypatch) -> None:
     """One InfiniBand function with two ports lists both ports' IPoIB interfaces for each: ib1 is
     port 1's and ib0 port 2's. The rank's card is port 1, so its socket address is ib1's, as NIQL
-    describes port 1. A map entry with ib0's address names port 2, which the rule does not admit
-    for the rank: refused, and port 1's address serves. Fail-before (every card described as port
-    1): port 2 had no address of its own, so the entry was on no card."""
+    describes port 1, and not ib0's, port 2's, which the rule does not admit for the rank."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
     executor, comm = _follower_world(monkeypatch)
@@ -341,17 +309,16 @@ def test_each_port_of_a_two_port_function_has_its_own_socket_address(monkeypatch
         Mock(return_value=_topology(port1, port2, choice="mlx5_0")),
     )
     _described(monkeypatch, {("mlx5_0", 1): "172.16.2.5", ("mlx5_0", 2): "172.16.1.5"})
-    monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", json.dumps({"worker": "172.16.1.5"}))
     log = _log_levels(monkeypatch)
     result = runtime.prepare_idle_notification(executor)
     assert isinstance(result, IdleNotificationRuntime)
-    assert (result._address, result._card[0]) == ("172.16.2.5", "mlx5_0")
+    assert (result._address, result._card[:2]) == ("172.16.2.5", ("mlx5_0", "ib"))
+    assert result._card[3] == 1
     assert _address_lines(log) == [
         (
-            "info",
+            "debug",
             "MPI idle notification: rank 1's socket address is 172.16.2.5, from its card mlx5_0 "
-            "(tier 2); its address-map entry 172.16.1.5 is refused (on mlx5_0, not this rank's "
-            "card: not-fabric)",
+            "(tier 2)",
         )
     ]
 
@@ -432,8 +399,8 @@ def test_the_probe_prints_each_gpus_view_or_only_why_it_cannot(monkeypatch, fail
 
 @pytest.mark.parametrize("shape", ["ib", "ib-vrf", "roce-vrf"])
 def test_two_ranks_on_one_host_take_their_own_cards_addresses(monkeypatch, shape) -> None:
-    """With no address map, each rank's socket address is its own GPU's card's: ranks whose GPUs
-    sit on the two sockets of one host get their own cards' addresses, as for RDMA. The VRF that
+    """Each rank's socket address is its own GPU's card's: ranks whose GPUs sit on the two
+    sockets of one host get their own cards' addresses, as for RDMA. The VRF that
     holds the address comes with it: its RoCE GID's, or ("ib-vrf") its IPoIB interface's, which
     NIQL's description of the card's port gives, since an InfiniBand GID names none. Fail-before
     ("ib-vrf"): the VRF came from the GID, so a follower whose address only a VRF holds counted as
@@ -462,9 +429,7 @@ def test_two_ranks_on_one_host_take_their_own_cards_addresses(monkeypatch, shape
         result = runtime.prepare_idle_notification(executor)
         assert isinstance(result, IdleNotificationRuntime)
         assert (result._address, result._card, result._gpu_pci) == (address, card, gpu)
-        assert cast(Any, runtime.remote_wake).topology_calls == [
-            (gpu, {"local_ip": None, "devices": None})
-        ]
+        assert cast(Any, runtime.remote_wake).topology_calls == [(gpu, {})]
         # Its own card, and nothing fell back: DEBUG.
         assert _address_lines(log) == [
             (
@@ -480,220 +445,29 @@ def test_two_ranks_on_one_host_take_their_own_cards_addresses(monkeypatch, shape
 
 
 @pytest.mark.parametrize(
-    "entry, address, source, refused",
-    [
-        # On the rank's own card: the operator's choice.
-        ("172.16.1.5", "172.16.1.5", "its address-map entry, on its card mlx5_0 (tier 2)", None),
-        # On another fabric card on the GPU's socket, which the rule admits but did not choose.
-        ("172.16.2.5", "172.16.2.5", "its address-map entry, on its card mlx5_1 (tier 2)", None),
-        # On the other socket's card, as a per-host map gives a rank on node 1: refused.
-        (
-            "172.16.12.5",
-            "172.16.1.5",
-            "its card mlx5_0 (tier 2)",
-            "its address-map entry 172.16.12.5 is refused (on mlx5_11, not this rank's card: "
-            "other-socket)",
-        ),
-        # The front end, also when an RDMA function holds it: refused.
-        (
-            "198.51.100.5",
-            "172.16.1.5",
-            "its card mlx5_0 (tier 2)",
-            "its address-map entry 198.51.100.5 is refused (on mlx5_3, not this rank's card: "
-            "default-route)",
-        ),
-        # ibp3s0's second address (after 172.16.1.5, which the interfaces' read gives): a card's
-        # IPoIB address is its interface's first, the one NIQL describes the card with. Refused.
-        (
-            "172.16.1.6",
-            "172.16.1.5",
-            "its card mlx5_0 (tier 2)",
-            "its address-map entry 172.16.1.6 is refused (not a card's GID or its IPoIB "
-            "interface's first address)",
-        ),
-        # On no card at all, loopback included: refused.
-        (
-            "203.0.113.9",
-            "172.16.1.5",
-            "its card mlx5_0 (tier 2)",
-            "its address-map entry 203.0.113.9 is refused (not a card's GID or its IPoIB "
-            "interface's first address)",
-        ),
-        (
-            "127.0.0.1",
-            "172.16.1.5",
-            "its card mlx5_0 (tier 2)",
-            "its address-map entry 127.0.0.1 is refused (not a card's GID or its IPoIB "
-            "interface's first address)",
-        ),
-        # Not an address: refused, and the card's address serves.
-        (
-            3221225994,
-            "172.16.1.5",
-            "its card mlx5_0 (tier 2)",
-            "its address-map entry is unusable (The address map's entry is not a string)",
-        ),
-    ],
-)
-def test_an_address_map_entry_wins_only_on_a_card_the_rule_admits_for_the_rank(
-    monkeypatch, entry, address, source, refused
-) -> None:
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-
-    executor, comm = _follower_world(monkeypatch)
-    _on_host(monkeypatch, "ib")
-    monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", json.dumps({"worker": entry}))
-    log = _log_levels(monkeypatch)
-    result = runtime.prepare_idle_notification(executor)
-    assert isinstance(result, IdleNotificationRuntime)
-    assert result._address == address
-    # NIQL's GID preference follows a well-formed entry.
-    options = cast(Any, runtime.remote_wake).topology_calls[0][1]
-    assert options["local_ip"] == (entry if isinstance(entry, str) else None)
-    # A refused entry is a fallback, logged at INFO with its reason; an honoured one at DEBUG.
-    assert _address_lines(log) == [
-        (
-            "info" if refused else "debug",
-            f"MPI idle notification: rank 1's socket address is {address}, from {source}"
-            + (f"; {refused}" if refused else ""),
-        )
-    ]
-
-
-def test_a_malformed_address_map_is_refused_and_the_cards_address_serves(monkeypatch) -> None:
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-
-    executor, comm = _follower_world(monkeypatch)
-    _on_host(monkeypatch, "ib")
-    monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", "not JSON")
-    log = _log_levels(monkeypatch)
-    result = runtime.prepare_idle_notification(executor)
-    assert result._address == "172.16.1.5"
-    [(level, line)] = _address_lines(log)
-    assert level == "info"
-    assert line.startswith(
-        "MPI idle notification: rank 1's socket address is 172.16.1.5, from its card mlx5_0 "
-        "(tier 2); its address-map entry is unusable ("
-    )
-
-
-@pytest.mark.parametrize("gpu, card", [(_GPU_NODE0, "roce_vf0_r1"), (_GPU_NODE1, "roce_vf0_r3")])
-def test_a_per_host_rail_map_is_an_override_only_on_its_own_socket(monkeypatch, gpu, card) -> None:
-    """A map whose host entry is the card of the host's first GPU (one address per host, as a
-    bench's rail map gives): a rank on that socket keeps it, a rank on the other socket refuses it
-    and takes its own card's address, so no rank's socket crosses sockets."""
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-
-    executor, comm = _follower_world(monkeypatch)
-    _on_host(monkeypatch, "roce-vrf", gpu)
-    monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", '{"worker": "10.40.1.2"}')
-    log = _log_levels(monkeypatch)
-    result = runtime.prepare_idle_notification(executor)
-    vrf = card.replace("roce_vf0_", "vrf_")
-    address = {"roce_vf0_r1": "10.40.1.2", "roce_vf0_r3": "10.40.3.2"}[card]
-    assert (result._address, result._card) == (address, (card, "roce", vrf, 1))
-    bound = f"; its card is in VRF {vrf}"
-    assert _address_lines(log) == [
-        (
-            "debug",
-            "MPI idle notification: rank 1's socket address is 10.40.1.2, from its address-map "
-            f"entry, on its card roce_vf0_r1 (tier 2){bound}",
-        )
-        if card == "roce_vf0_r1"
-        else (
-            "info",
-            "MPI idle notification: rank 1's socket address is 10.40.3.2, from its card "
-            f"roce_vf0_r3 (tier 2){bound}; its address-map entry 10.40.1.2 is refused (on "
-            "roce_vf0_r1, not this rank's card: other-socket)",
-        )
-    ]
-
-
-@pytest.mark.parametrize(
     "shape, why", [("plain-roce", "not-fabric"), ("front-end-only", "default-route")]
 )
-@pytest.mark.parametrize("remote", ["auto", "tcp"])
-def test_no_card_means_no_socket_address_and_never_the_front_end(
-    monkeypatch, shape, why, remote
-) -> None:
-    """No fabric card for the GPU: no RDMA, and no socket address either. The follower does not
-    look for a route to the leader's host, so the group keeps the existing wait."""
+def test_no_card_means_no_socket_address_and_never_the_front_end(monkeypatch, shape, why) -> None:
+    """No fabric card for the GPU, as on a host whose only path is the front end: no RDMA, and no
+    socket address either. The follower never looks for a route to the leader's host, so the group
+    keeps the existing wait."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm.logger import logger
 
-    executor, comm = _follower_world(monkeypatch, remote)
+    executor, comm = _follower_world(monkeypatch)
     _on_host(monkeypatch, shape)
     monkeypatch.setattr(
         runtime.socket, "gethostbyname", Mock(side_effect=AssertionError("resolved"))
     )
-    monkeypatch.setattr(runtime, "_route_source", Mock(side_effect=AssertionError("routed")))
     info = Mock()
     monkeypatch.setattr(logger, "info", info)
     assert runtime.prepare_idle_notification(executor) is None
-    note = (
-        f"no fabric card for its GPU ({why}); "
-        "TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1 allows the front end"
-    )
+    note = f"no fabric card for its GPU ({why})"
     assert comm.allgather.call_args_list[-1].args[0] == (note, False)
     assert info.call_args_list[-1].args[0] == (
         f"MPI idle notification inactive (auto): rank 1: {note}; keeping existing wait"
     )
     comm.Dup.assert_not_called()
-
-
-@pytest.mark.parametrize("case", ["no_card", "card", "lnet"])
-def test_the_front_end_opt_in_routes_only_a_follower_without_a_card(monkeypatch, case) -> None:
-    """With TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1 (the leader's value), a follower without a
-    card takes the address its host routes to the leader's host from; a follower with a card keeps
-    its card's; and a front end that LNet's networks name stays refused."""
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-
-    executor, comm = _follower_world(monkeypatch, frontend="1")
-    _on_host(monkeypatch, "ib" if case == "card" else "plain-roce")
-    resolve = Mock(return_value="198.51.100.1")
-    monkeypatch.setattr(runtime.socket, "gethostbyname", resolve)
-    monkeypatch.setattr(runtime, "_route_source", Mock(return_value="198.51.100.7"))
-    screens = []
-
-    def refused_path(address, allow_frontend=False, sys_root=None):
-        screens.append((address, allow_frontend))
-        return "lnet on front0.160" if case == "lnet" and address == "198.51.100.7" else None
-
-    monkeypatch.setattr(runtime.remote_wake, "refused_path", refused_path)
-    log = _log_levels(monkeypatch)
-    result = runtime.prepare_idle_notification(executor)
-    route = "its route to the leader's host leader (198.51.100.1)"
-    if case == "card":
-        assert (result._address, result._card) == ("172.16.1.5", ("mlx5_0", "ib", "", 1))
-        resolve.assert_not_called()
-        assert screens == [("172.16.1.5", False)]
-        # Its card, even with the opt-in set: nothing fell back, so DEBUG.
-        assert [level for level, _ in _address_lines(log)] == ["debug"]
-    elif case == "no_card":
-        assert (result._address, result._card, result._allow_frontend) == (
-            "198.51.100.7",
-            None,
-            True,
-        )
-        resolve.assert_called_once_with("leader")
-        runtime._route_source.assert_called_once_with("198.51.100.1")
-        assert screens == [("198.51.100.7", True)]
-        # The front end instead of a card: off its tier, so INFO with the reason.
-        assert _address_lines(log) == [
-            (
-                "info",
-                f"MPI idle notification: rank 1's socket address is 198.51.100.7, from {route}, "
-                "under TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1; no fabric card for its GPU "
-                "(not-fabric)",
-            )
-        ]
-    else:
-        assert result is None
-        assert comm.allgather.call_args_list[-1].args[0] == (
-            f"no fabric card for its GPU (not-fabric); {route} leaves from 198.51.100.7, which is "
-            "on a never path: lnet on front0.160",
-            False,
-        )
 
 
 def test_a_follower_whose_card_has_no_ipv4_address_keeps_rdma_alone(monkeypatch) -> None:
@@ -708,10 +482,7 @@ def test_a_follower_whose_card_has_no_ipv4_address_keeps_rdma_alone(monkeypatch)
     info = Mock()
     monkeypatch.setattr(logger, "info", info)
     result = runtime.prepare_idle_notification(executor)
-    note = (
-        "its card mlx5_0 has no IPv4 address; "
-        "TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1 allows the front end"
-    )
+    note = "its card mlx5_0 has no IPv4 address"
     assert (result._address, result._address_note, result._card) == (None, note, None)
     assert result._addressless == {1}
     assert (
@@ -798,9 +569,9 @@ def test_the_leader_connects_to_each_tcp_follower_from_its_own_card_on_its_rail(
         routes = [{}, {}]
     # Each follower's route is screened before its listener exists, then with the port it took.
     assert [(call.args, call.kwargs) for call in egress.call_args_list] == [
-        (("127.0.0.1", source, False), route) for source, route in zip(sources, routes)
+        (("127.0.0.1", source), route) for source, route in zip(sources, routes)
     ] + [
-        (("127.0.0.1", source, False), {**route, "port": 40000 + rank})
+        (("127.0.0.1", source), {**route, "port": 40000 + rank})
         for rank, source, route in zip((1, 2), sources, routes)
     ]
 
@@ -1013,44 +784,37 @@ def test_an_ipv6_default_route_is_a_default_route(niql_path_rules, tmp_path) -> 
 
 
 @pytest.mark.parametrize(
-    "shape, netdev, frontend, refused",
+    "shape, netdev, refused",
     [
-        ("ib-rails", "front0", False, "default-route, storage on front0"),
-        ("ib-rails", "front0", True, None),
-        ("ib-rails", "front0.160", True, "lnet on front0.160"),
-        ("ib-rails", "stor1", True, "storage, lnet on stor1"),
-        ("ib-rails", "ib0", False, None),
-        ("roce-vrf", "front0", False, "default-route, storage on front0"),
-        ("roce-vrf", "rail1v0", False, None),
-        ("front-end-only", "front0", False, "default-route, storage on front0"),
-        ("front-end-only", "front0", True, None),
-        ("storage-nic", "stor0", True, "storage on stor0"),
+        ("ib-rails", "front0", "default-route, storage on front0"),
+        ("ib-rails", "front0.160", "lnet on front0.160"),
+        ("ib-rails", "stor1", "storage, lnet on stor1"),
+        ("ib-rails", "ib0", None),
+        ("roce-vrf", "front0", "default-route, storage on front0"),
+        ("roce-vrf", "rail1v0", None),
+        ("front-end-only", "front0", "default-route, storage on front0"),
+        ("storage-nic", "stor0", "storage on stor0"),
     ],
 )
-def test_socket_addresses_keep_off_never_paths_unless_the_front_end_is_allowed(
-    niql_path_rules, tmp_path, shape, netdev, frontend, refused
+def test_socket_addresses_keep_off_never_paths(
+    niql_path_rules, tmp_path, shape, netdev, refused
 ) -> None:
     root, addresses = _host(tmp_path, shape)
-    assert _REFUSED_PATH(addresses[netdev], frontend, root) == refused
+    assert _REFUSED_PATH(addresses[netdev], root) == refused
 
 
 @pytest.mark.parametrize(
-    "flags, rules, refused, frontend_refused",
+    "flags, rules, refused",
     [
-        (0x0, (), None, None),
-        (0x10, ("default-route",), "default-route on dev0", None),
-        # A storage check that could not run: never admitted, even as the front end.
-        (0x10000, ("unchecked",), "unchecked on dev0", "unchecked on dev0"),
-        (
-            0x10010,
-            ("default-route", "unchecked"),
-            "default-route, unchecked on dev0",
-            "default-route, unchecked on dev0",
-        ),
+        (0x0, (), None),
+        (0x10, ("default-route",), "default-route on dev0"),
+        # A storage check that could not run: never admitted.
+        (0x10000, ("unchecked",), "unchecked on dev0"),
+        (0x10010, ("default-route", "unchecked"), "default-route, unchecked on dev0"),
     ],
 )
 def test_a_path_whose_storage_check_could_not_run_is_refused(
-    monkeypatch, flags, rules, refused, frontend_refused
+    monkeypatch, flags, rules, refused
 ) -> None:
     def path_rules(root, address, netdev, size, out):
         netdev.value = b"dev0"
@@ -1061,7 +825,6 @@ def test_a_path_whose_storage_check_could_not_run_is_refused(
     monkeypatch.setattr(_remote_wake, "remote_library", lambda: helper)
     assert _remote_wake.path_rules("10.9.0.5") == ("dev0", rules)
     assert _REFUSED_PATH("10.9.0.5") == refused
-    assert _REFUSED_PATH("10.9.0.5", allow_frontend=True) == frontend_refused
 
 
 def test_paths_a_storage_scan_could_not_hold_are_refused(niql_path_rules, tmp_path) -> None:
@@ -1075,16 +838,16 @@ def test_paths_a_storage_scan_could_not_hold_are_refused(niql_path_rules, tmp_pa
                 f"addr=10.50.{i // 200}.{i % 200 + 1}\n"
             )
     assert _remote_wake.path_rules(addresses["ib0"], root) == ("ib0", ("unchecked",))
-    assert _REFUSED_PATH(addresses["ib0"], True, root) == "unchecked on ib0"
-    # The servers' path itself was found: the front end, which the switch still admits.
-    assert _REFUSED_PATH(addresses["front0"], True, root) is None
+    assert _REFUSED_PATH(addresses["ib0"], root) == "unchecked on ib0"
+    # The servers' path itself was found: the front end, refused by its rules, not unchecked.
+    assert _REFUSED_PATH(addresses["front0"], root) == "default-route, storage on front0"
 
 
 def test_an_address_no_device_holds_or_routes_is_refused(niql_path_rules, tmp_path) -> None:
     root = tmp_path / "empty"
     root.mkdir()
     (root / "niql-ifaddrs").write_text("")
-    assert _REFUSED_PATH("192.0.2.9", True, str(root)) == "no network device holds or routes it"
+    assert _REFUSED_PATH("192.0.2.9", str(root)) == "no network device holds or routes it"
 
 
 def test_the_leaders_connection_leaves_from_the_kernels_source_or_its_vrf(
@@ -1098,17 +861,16 @@ def test_the_leaders_connection_leaves_from_the_kernels_source_or_its_vrf(
     root, addresses = _host(tmp_path, "ib-rails")
     # The kernel's source towards a peer on the IPoIB rail is ib0's; towards one only the default
     # route reaches, the front end's.
-    assert _REFUSED_EGRESS("172.16.1.9", None, False, root, source("ib0")) is None
-    assert _REFUSED_EGRESS("10.70.0.5", None, False, root, source("front0")) == (
+    assert _REFUSED_EGRESS("172.16.1.9", None, root, source("ib0")) is None
+    assert _REFUSED_EGRESS("10.70.0.5", None, root, source("front0")) == (
         "default-route, storage on front0"
     )
-    assert _REFUSED_EGRESS("10.70.0.5", None, True, root, source("front0")) is None
     # A connection bound inside its VRF leaves from its rail VF's address, whatever the kernel
     # would pick for an unbound one.
     root, addresses = _host(tmp_path, "roce-vrf")
     front_end = source("front0")
-    assert _REFUSED_EGRESS("10.40.4.1", "10.40.3.222", False, root, front_end) is None
-    assert _REFUSED_EGRESS("10.40.4.1", None, False, root, front_end) == (
+    assert _REFUSED_EGRESS("10.40.4.1", "10.40.3.222", root, front_end) is None
+    assert _REFUSED_EGRESS("10.40.4.1", None, root, front_end) == (
         "default-route, storage on front0"
     )
 
@@ -1124,7 +886,7 @@ def test_the_leaders_connection_leaves_from_the_kernels_source_or_its_vrf(
 
         return route
 
-    bound = ("10.40.4.1", "10.40.3.222", False, root)
+    bound = ("10.40.4.1", "10.40.3.222", root)
     assert _REFUSED_EGRESS(*bound, vrf_route("rail1v0"), oif="plane1") is None
     assert _REFUSED_EGRESS(*bound, vrf_route("stor1"), oif="plane1") == "storage, lnet on stor1"
     # A rule for the bound source, ahead of the VRF's own, sends the connection out the storage
@@ -1259,25 +1021,22 @@ def test_a_kernel_without_the_tcp_route_query_logs_the_udp_answer_once(monkeypat
 
 
 @pytest.mark.parametrize(
-    "device, frontend, refused",
+    "device, refused",
     [
-        ("ib0", False, None),
-        ("stor1", False, "storage, lnet on stor1"),
-        ("front0", False, "default-route on front0"),
-        ("front0", True, None),
-        ("stor1", True, "storage, lnet on stor1"),
+        ("ib0", None),
+        ("stor1", "storage, lnet on stor1"),
+        ("front0", "default-route on front0"),
     ],
 )
 def test_an_unpinned_route_is_judged_by_the_device_it_leaves_through(
-    monkeypatch, device, frontend, refused
+    monkeypatch, device, refused
 ) -> None:
     """A route's source address can sit on an allowed card while the route leaves through another
     device, such as a storage port: a rule or a route's preferred source names that address, or a
     VRF's table routes a connection bound inside it through another of its devices. The screen
     judges the device the route leaves through by the same rules, and refuses the route, naming
-    that device; the front-end switch admits a front end there as it does for a source address.
-    Fail-before ("stor1", "front0" without the switch): the screen judged the source's device
-    alone and admitted the route; then it still did so for a connection bound inside its VRF."""
+    that device. Fail-before ("stor1", "front0"): the screen judged the source's device alone and
+    admitted the route; then it still did so for a connection bound inside its VRF."""
     flags = {"ib0": 0x0, "stor1": 0x60, "front0": 0x10}
     lib = _EgressLib(source=b"172.16.1.5", device=device.encode())
 
@@ -1291,14 +1050,14 @@ def test_an_unpinned_route_is_judged_by_the_device_it_leaves_through(
 
     lib.path_rules, lib.netdev_rules = path_rules, netdev_rules
     monkeypatch.setattr(_remote_wake, "remote_library", lambda: lib)
-    assert _REFUSED_EGRESS("10.70.0.5", None, frontend) == refused
+    assert _REFUSED_EGRESS("10.70.0.5") == refused
     # Bound inside its VRF, the connection takes the VRF's route from the address it binds, asked
     # through the VRF device with that source.
-    assert _REFUSED_EGRESS("10.70.0.5", "172.16.1.5", frontend, oif="vrf_r1") == refused
+    assert _REFUSED_EGRESS("10.70.0.5", "172.16.1.5", oif="vrf_r1") == refused
     assert lib.queries[-1] == (b"10.70.0.5", 0, b"vrf_r1", b"172.16.1.5")
     # A bound source without its VRF is judged by its own device alone: no route is asked for.
     asked = len(lib.queries)
-    assert _REFUSED_EGRESS("10.70.0.5", "172.16.1.5", frontend) is None
+    assert _REFUSED_EGRESS("10.70.0.5", "172.16.1.5") is None
     assert len(lib.queries) == asked
 
 
@@ -1322,7 +1081,7 @@ def test_a_route_device_whose_name_is_not_utf8_is_judged_by_its_own_bytes(monkey
 
     lib.path_rules, lib.netdev_rules = path_rules, netdev_rules
     monkeypatch.setattr(_remote_wake, "remote_library", lambda: lib)
-    assert _REFUSED_EGRESS("10.70.0.5", None, False) == f"storage, lnet on {os.fsdecode(odd)}"
+    assert _REFUSED_EGRESS("10.70.0.5") == f"storage, lnet on {os.fsdecode(odd)}"
     assert judged == [odd]
 
 
@@ -1340,22 +1099,20 @@ def test_a_route_through_a_never_device_is_refused_by_that_devices_name(
     niql_path_rules, tmp_path
 ) -> None:
     """Over NIQL's own rules on a host shape: a route whose source is ib0's address but which
-    leaves through the storage port, or LNet's VLAN even with the front end allowed, is refused,
-    naming that device; a device this host does not have cannot be judged, and is refused too."""
+    leaves through the storage port, the front end or LNet's VLAN is refused, naming that
+    device; a device this host does not have cannot be judged, and is refused too."""
     root, addresses = _host(tmp_path, "ib-rails")
 
     def route(device):
         return lambda peer, **query: (addresses["ib0"], device)
 
-    assert _REFUSED_EGRESS("172.16.1.9", None, False, root, route("ib0")) is None
-    assert _REFUSED_EGRESS("10.30.0.9", None, False, root, route("stor1")) == (
-        "storage, lnet on stor1"
+    assert _REFUSED_EGRESS("172.16.1.9", None, root, route("ib0")) is None
+    assert _REFUSED_EGRESS("10.30.0.9", None, root, route("stor1")) == "storage, lnet on stor1"
+    assert _REFUSED_EGRESS("10.70.0.5", None, root, route("front0")) == (
+        "default-route, storage on front0"
     )
-    assert _REFUSED_EGRESS("10.70.0.5", None, True, root, route("front0")) is None
-    assert _REFUSED_EGRESS("10.70.0.5", None, True, root, route("front0.160")) == (
-        "lnet on front0.160"
-    )
-    assert _REFUSED_EGRESS("10.70.0.5", None, False, root, route("eth9")).startswith(
+    assert _REFUSED_EGRESS("10.70.0.5", None, root, route("front0.160")) == "lnet on front0.160"
+    assert _REFUSED_EGRESS("10.70.0.5", None, root, route("eth9")).startswith(
         "the route's device eth9 is not screened (niql_remote_netdev_rules: "
     )
 
@@ -1387,7 +1144,7 @@ def test_a_failed_route_query_refuses_the_connection(monkeypatch, code, oif, ref
 
 def test_what_niql_cannot_judge_is_refused(niql_path_rules, tmp_path, monkeypatch) -> None:
     root, addresses = _host(tmp_path, "ib-rails")
-    assert _REFUSED_PATH("fe80::1", True, root) == "not IPv4, so not screened"
+    assert _REFUSED_PATH("fe80::1", root) == "not IPv4, so not screened"
 
 
 @pytest.mark.parametrize("code", [errno.ENETUNREACH, errno.EHOSTUNREACH])
@@ -1410,166 +1167,17 @@ def test_a_helper_that_cannot_load_refuses_every_socket(tmp_path, monkeypatch) -
 
     monkeypatch.setattr(_remote_wake, "_load", unloadable)
     root, addresses = _host(tmp_path, "ib-rails")
-    refused = _REFUSED_PATH(addresses["ib0"], True, root)
+    refused = _REFUSED_PATH(addresses["ib0"], root)
     assert refused.startswith("not screened (") and "niql_remote_path_rules" in refused
     assert (
-        _REFUSED_EGRESS(
-            "172.16.1.9", None, True, root, lambda peer, **route: (addresses["ib0"], "ib0")
-        )
+        _REFUSED_EGRESS("172.16.1.9", None, root, lambda peer, **route: (addresses["ib0"], "ib0"))
         == refused
     )
 
 
-@pytest.mark.parametrize(
-    "shape, front_end, card, address",
-    [
-        ("ib-rails", "198.51.100.5", "mlx5_0", "172.16.1.5"),
-        ("roce-vrf", "198.51.100.41", "mlx5_8", "10.40.3.222"),
-    ],
-)
-@pytest.mark.parametrize("remote", ["auto", "tcp"])
-def test_a_front_end_map_entry_is_refused_and_tcp_takes_the_fabric_cards_address(
-    niql_path_rules, monkeypatch, tmp_path, shape, front_end, card, address, remote
-) -> None:
-    """A follower on InfiniBand or RoCE rails whose map entry is the front end.
-
-    The entry is refused: the card that holds it is the front end's, which the
-    rule never admits. The follower's socket address is its fabric card's (its
-    IPoIB address, or its rail function's), which NIQL's never rules pass on
-    this host, so TCP has a fabric address too, also where every remote
-    follower needs its socket (``TLLM_MPI_IDLE_NOTIFICATION_REMOTE=tcp``).
-    """
-    import functools
-    from unittest.mock import MagicMock
-
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-
-    root, addresses = _host(tmp_path, shape)
-    executor, comm, _ = _fake_mpi_world(
-        monkeypatch,
-        1,
-        [["auto", "auto"], [remote, remote]],
-        lambda failure: [(None, False), failure],
-    )
-    tiers = [runtime.WakeTier.REMOTE] * 2
-    monkeypatch.setattr(runtime, "_select_wake_tiers", Mock(return_value=(tiers, None)))
-    monkeypatch.setattr(runtime.socket, "gethostname", Mock(return_value="worker.example"))
-    monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", json.dumps({"worker": front_end}))
-    monkeypatch.setattr(
-        runtime.remote_wake,
-        "refused_path",
-        functools.partial(_REFUSED_PATH, sys_root=root),
-    )
-    monkeypatch.setattr(runtime.remote_wake, "gpu_pci_address", Mock(return_value="0002:81:00.0"))
-    if shape == "ib-rails":
-        fabric = _card(card, tier=2, netdevs=("ib0",))
-    else:
-        fabric = _card(card, link="roce", tier=2, address=address, netdevs=("rail1v0",))
-    front = _card("mlx5_3", netdevs=("front0",), **dict(_FRONT_END, address=front_end))
-    monkeypatch.setattr(
-        runtime.remote_wake, "topology", Mock(return_value=_topology(fabric, front, choice=card))
-    )
-    # NIQL describes the InfiniBand rail's port with its IPoIB interface's address.
-    _described(monkeypatch, {(fabric.device, fabric.port): addresses.get("ib0", "")})
-    sockets = MagicMock()
-    monkeypatch.setattr(runtime.socket, "socket", sockets)
-    log = _log_levels(monkeypatch)
-    result = runtime.prepare_idle_notification(executor)
-    assert isinstance(result, IdleNotificationRuntime)
-    assert (result._address, result._card[0]) == (address, card)
-    # Nothing is bound here (NIQL's TCP endpoint binds the card's address at setup), and a refused
-    # entry never is.
-    sockets.return_value.__enter__.return_value.bind.assert_not_called()
-    assert _address_lines(log) == [
-        (
-            "info",
-            f"MPI idle notification: rank 1's socket address is {address}, from its card {card} "
-            f"(tier 2); its address-map entry {front_end} is refused (on mlx5_3, not this rank's "
-            "card: default-route)",
-        )
-    ]
-
-
-@pytest.mark.parametrize("frontend", ["0", "1"])
-def test_a_front_end_only_host_needs_the_operators_opt_in(
-    niql_path_rules, monkeypatch, tmp_path, frontend
-) -> None:
-    """No fabric card, and one front end that also reaches the NFS and CIFS servers.
-
-    A map entry that names the front end is refused, as without the opt-in.
-    With it, the follower takes its route to the leader's host, which NIQL's
-    never rules allow only because the opt-in allows the front end.
-    """
-    import functools
-
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-
-    root, addresses = _host(tmp_path, "front-end-only")
-    # The leader's value counts: this follower leaves the switch unset.
-    wakes = [
-        (frontend, "leader"),
-        (*_WAKE_DEFAULTS, "worker"),
-    ]
-    executor, comm, _ = _fake_mpi_world(
-        monkeypatch,
-        1,
-        [["auto", "auto"], ["auto", "auto"], wakes],
-        lambda failure: [(None, False), failure],
-    )
-    tiers = [runtime.WakeTier.REMOTE] * 2
-    monkeypatch.setattr(runtime, "_select_wake_tiers", Mock(return_value=(tiers, None)))
-    monkeypatch.setattr(runtime.socket, "gethostname", Mock(return_value="worker.example"))
-    monkeypatch.setenv(
-        "TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", json.dumps({"worker": "198.51.100.103"})
-    )
-    monkeypatch.setattr(
-        runtime.remote_wake,
-        "refused_path",
-        functools.partial(_REFUSED_PATH, sys_root=root),
-    )
-    monkeypatch.setattr(runtime.remote_wake, "gpu_pci_address", Mock(return_value="0002:81:00.0"))
-    # The host's one RDMA function is the front end's.
-    front = _card("mlx5_0", netdevs=("front0",), **dict(_FRONT_END, address="198.51.100.103"))
-    monkeypatch.setattr(
-        runtime.remote_wake, "topology", Mock(return_value=_topology(front, why="default-route"))
-    )
-    _described(monkeypatch, {})
-    monkeypatch.setattr(runtime.socket, "socket", Mock(side_effect=AssertionError("a socket")))
-    monkeypatch.setattr(runtime.socket, "gethostbyname", Mock(return_value="198.51.100.1"))
-    monkeypatch.setattr(runtime, "_route_source", Mock(return_value="198.51.100.103"))
-    log = _log_levels(monkeypatch)
-    result = runtime.prepare_idle_notification(executor)
-    refused = (
-        "its address-map entry 198.51.100.103 is refused (on mlx5_0, not this rank's card: "
-        "default-route); no fabric card for its GPU (default-route)"
-    )
-    if frontend == "1":
-        assert isinstance(result, IdleNotificationRuntime)
-        assert (result._address, result._allow_frontend, result._card) == (
-            "198.51.100.103",
-            True,
-            None,
-        )
-        assert _address_lines(log) == [
-            (
-                "info",
-                "MPI idle notification: rank 1's socket address is 198.51.100.103, from its route "
-                "to the leader's host leader (198.51.100.1), under "
-                f"TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1; {refused}",
-            )
-        ]
-    else:
-        assert result is None
-        runtime._route_source.assert_not_called()
-        assert log.info.call_args_list[-1].args[0] == (
-            f"MPI idle notification inactive (auto): rank 1: {refused}; "
-            "TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1 allows the front end; keeping existing wait"
-        )
-
-
 def test_one_rdma_follower_and_one_tcp_follower_share_a_group(monkeypatch) -> None:
-    """Follower 1's map entry was refused, so it has no socket address and receives over RDMA;
-    follower 2 has no fabric card and reads its TCP channel on an allowed address."""
+    """Follower 1's card address is on a never path, so it has no socket address and receives over
+    RDMA; follower 2 has no fabric card and reads its TCP channel on an allowed address."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
     fabric = _FakeNiql(reasons={2: "not-fabric"})
@@ -1610,8 +1218,8 @@ def test_one_rdma_follower_and_one_tcp_follower_share_a_group(monkeypatch) -> No
     # The leader checked its connection to follower 2's address, then the port its listener took,
     # before it dialed.
     assert [(call.args, call.kwargs) for call in egress.call_args_list] == [
-        (("127.0.0.1", None, False), {}),
-        (("127.0.0.1", None, False), {"port": 40002}),
+        (("127.0.0.1", None), {}),
+        (("127.0.0.1", None), {"port": 40002}),
     ]
     assert all(channel.closed for channel in fabric.channels)
 
@@ -1658,25 +1266,6 @@ def test_a_refused_leader_path_keeps_the_existing_wait_not_zeromq_queue(monkeypa
         ]
         * 3
     )
-
-
-def test_the_front_end_switch_is_checked_on_every_rank_and_without_mpi(monkeypatch) -> None:
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-
-    executor, comm, _ = _fake_mpi_world(
-        monkeypatch,
-        0,
-        [["auto", "auto"], ["auto", "auto"], [_WAKE_DEFAULTS, ("yes",)]],
-    )
-    with pytest.raises(ValueError, match="front-end socket notices must be 0 or 1 on every rank"):
-        runtime.prepare_idle_notification(executor)
-    comm.Dup.assert_not_called()
-    executor, comm, _ = _fake_mpi_world(monkeypatch, 0, [])
-    executor.dist = object()
-    monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP", "on")
-    with pytest.raises(ValueError, match="front-end socket notices must be 0 or 1"):
-        runtime.prepare_idle_notification(executor)
-    comm.allgather.assert_not_called()
 
 
 def test_rdma_binding_structures_match_the_helper() -> None:

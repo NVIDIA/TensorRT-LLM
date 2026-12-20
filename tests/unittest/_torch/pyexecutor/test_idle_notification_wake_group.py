@@ -16,7 +16,6 @@ import pytest
 # _socket_paths_allowed and _own_retained_lists are autouse fixtures: importing them applies them here.
 from _torch.pyexecutor.idle_notification_test_utils import (  # noqa: F401
     _RANK,
-    _WAKE_DEFAULTS,
     _card,
     _fake_mpi_world,
     _FakeNiql,
@@ -492,49 +491,29 @@ def test_loop_send_makes_no_group(monkeypatch) -> None:
     assert all(seen == [([], 1), ([], 2)] for seen in results[1:])
 
 
-def test_every_rank_takes_the_leaders_wake_switches(monkeypatch) -> None:
-    from unittest.mock import MagicMock
-
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-
-    executor, comm, _ = _fake_mpi_world(
-        monkeypatch,
-        1,
-        [["auto", "auto"], ["auto", "auto"], [("1",), _WAKE_DEFAULTS]],
-        lambda value: [(None, False), value],
-    )
-    monkeypatch.setattr(runtime.socket, "gethostname", Mock(return_value="worker.example"))
-    monkeypatch.setattr(runtime.socket, "socket", MagicMock())
-    tiers = [runtime.WakeTier.REMOTE] * 2
-    monkeypatch.setattr(runtime, "_select_wake_tiers", Mock(return_value=(tiers, None)))
-    # The follower's fabric card holds its socket address.
-    card = _card("mlx5_0", link="roce", tier=2, address="192.0.2.1", netdevs=("eth0",))
-    monkeypatch.setattr(runtime.remote_wake, "gpu_pci_address", Mock(return_value="0002:81:00.0"))
-    monkeypatch.setattr(
-        runtime.remote_wake, "topology", Mock(return_value=_topology(card, choice="mlx5_0"))
-    )
-    result = runtime.prepare_idle_notification(executor)
-    assert isinstance(result, IdleNotificationRuntime)
-    assert result._address == "192.0.2.1"
-    # This follower offers its own (unset) value, with its short host name, and takes the
-    # leader's: the front end allowed. The send and the measure take no switch.
-    assert comm.allgather.call_args_list[2].args[0] == (*_WAKE_DEFAULTS, "worker")
-    assert result._allow_frontend is True
-    assert (result._send, result._measure) == ("auto", True)
-
-
 def test_removed_switches_are_not_read(monkeypatch) -> None:
-    """The release dropped the fan-out, send and measure switches: whatever the environment holds,
-    no rank gathers or checks them, the tiers come from the node, and the group takes the wake
-    group's send and the measure."""
+    """Earlier releases dropped the fan-out, send and measure switches, and this one the remote
+    transport, address map, RDMA devices and front-end TCP switches: whatever the environment
+    holds, no rank gathers or checks them, the tiers come from the node, the follower's socket
+    address is its card's, and the group takes RDMA then TCP, the wake group's send and the
+    measure. Fail-before: the setup read the four and gathered the transport and the front end."""
     from unittest.mock import MagicMock
 
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
     executor, comm, _ = _fake_mpi_world(
-        monkeypatch, 1, [["auto", "auto"], ["auto", "auto"]], lambda value: [(None, False), value]
+        monkeypatch, 1, [["auto", "auto"]], lambda value: [(None, False), value]
     )
-    for name, value in (("_FANOUT", "socket"), ("_SEND", "loop"), ("_MEASURE", "on")):
+    removed = (
+        ("_FANOUT", "socket"),
+        ("_SEND", "loop"),
+        ("_MEASURE", "on"),
+        ("_REMOTE", "zmq"),
+        ("_ADDRESSES", "not JSON"),
+        ("_RDMA_DEVICES", "mlx5_9"),
+        ("_FRONTEND_TCP", "on"),
+    )
+    for name, value in removed:
         monkeypatch.setenv(f"TLLM_MPI_IDLE_NOTIFICATION{name}", value)
     monkeypatch.setattr(runtime.socket, "gethostname", Mock(return_value="worker.example"))
     monkeypatch.setattr(runtime.socket, "socket", MagicMock())
@@ -542,20 +521,17 @@ def test_removed_switches_are_not_read(monkeypatch) -> None:
     monkeypatch.setattr(runtime, "_select_wake_tiers", select)
     card = _card("mlx5_0", link="roce", tier=2, address="192.0.2.1", netdevs=("eth0",))
     monkeypatch.setattr(runtime.remote_wake, "gpu_pci_address", Mock(return_value="0002:81:00.0"))
-    monkeypatch.setattr(
-        runtime.remote_wake, "topology", Mock(return_value=_topology(card, choice="mlx5_0"))
-    )
+    topology = Mock(return_value=_topology(card, choice="mlx5_0"))
+    monkeypatch.setattr(runtime.remote_wake, "topology", topology)
     result = runtime.prepare_idle_notification(executor)
     assert isinstance(result, IdleNotificationRuntime)
-    assert (result._send, result._measure) == ("auto", True)
+    assert (result._send, result._measure, result._remote) == ("auto", True, ("rdma", "tcp"))
     select.assert_called_once_with(comm, 1, eligible=True)
-    # The wake allgather sends this rank's wake switches and its short host name, and nothing more.
-    wake = comm.allgather.call_args_list[2].args[0]
-    assert wake == (*_WAKE_DEFAULTS, "worker"), wake
-    assert all(
-        not str(call.args[0]).startswith(("socket", "loop", "on"))
-        for call in comm.allgather.call_args_list
-    )
+    # NIQL's rule alone gives the follower its card, whose address is its socket address.
+    topology.assert_called_once_with("0002:81:00.0")
+    assert (result._address, result._card) == ("192.0.2.1", ("mlx5_0", "roce", "", 1))
+    # The setup gathers the selection and each rank's outcome, and nothing more.
+    assert [call.args[0] for call in comm.allgather.call_args_list] == ["auto", (None, False)]
 
 
 def test_a_measured_pairs_line_has_both_medians_the_choice_and_why() -> None:
@@ -605,28 +581,6 @@ def test_each_pair_keeps_a_verdict_only_when_both_its_ends_hold_it() -> None:
     assert [agreed[rank].choice for rank in (1, 2, 3, 4)] == ["tcp", "rdma", None, None]
     assert agreed[3].status == agreed[4].status == -errno.ETIMEDOUT
     assert world.kinds == [["allgather"]] * 5
-
-
-@pytest.mark.parametrize(
-    "index, value, message",
-    [
-        (0, "2", "front-end socket notices must be 0 or 1"),
-        (0, "on", "front-end socket notices must be 0 or 1"),
-    ],
-)
-def test_wake_switches_are_checked_on_every_rank(monkeypatch, index, value, message) -> None:
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-
-    wake = list(_WAKE_DEFAULTS)
-    wake[index] = value
-    executor, comm, _ = _fake_mpi_world(
-        monkeypatch,
-        0,
-        [["auto", "auto"], ["auto", "auto"], [_WAKE_DEFAULTS, tuple(wake)]],
-    )
-    with pytest.raises(ValueError, match=f"{message} on every rank"):
-        runtime.prepare_idle_notification(executor)
-    comm.Dup.assert_not_called()
 
 
 def _group_library_or_skip():

@@ -54,9 +54,8 @@ address the leader's connection to it leaves from, and the one that
 connection's route leaves through must meet none of NIQL's never rules
 (``niql_remote_path_rules`` and ``niql_remote_netdev_rules``: a default route,
 a mounted network file system's server reached through it, or a name in
-LNet's networks), as an RDMA card must not. An address NIQL cannot judge, IPv6 included, is refused. An
-operator may allow the front end, a device that carries a default route and is
-not LNet's (``refused_path``'s ``allow_frontend``).
+LNet's networks), as an RDMA card must not. An address NIQL cannot judge,
+IPv6 included, is refused.
 """
 
 import ctypes
@@ -281,25 +280,18 @@ def _unscreened(error: OSError) -> str:
     return f"not screened ({error.strerror or error})"
 
 
-def _refusal(netdev: str, rules: tuple[str, ...], allow_frontend: bool) -> str | None:
+def _refusal(netdev: str, rules: tuple[str, ...]) -> str | None:
     if not rules:
-        return None
-    if allow_frontend and "default-route" in rules and not {"lnet", UNCHECKED} & set(rules):
         return None
     return f"{', '.join(rules)} on {netdev}"
 
 
-def refused_path(
-    address: str, allow_frontend: bool = False, sys_root: str | None = None
-) -> str | None:
+def refused_path(address: str, sys_root: str | None = None) -> str | None:
     """Why a socket's notices may not use this host's ``address``, or ``None`` if they may.
 
     The device that holds the address (:func:`path_rules`) must meet none of
-    NIQL's never rules. With ``allow_frontend``, a device that carries a
-    default route and is not LNet's (the front end, which may also reach file
-    servers) is allowed; a storage-only or LNet device never is. An address
-    NIQL cannot judge is refused, and so is a path whose storage check could
-    not run (``UNCHECKED``), even with ``allow_frontend``.
+    NIQL's never rules. An address NIQL cannot judge is refused, and so is a
+    path whose storage check could not run (``UNCHECKED``).
 
     Returns:
         The rules the device meets and its name, e.g. ``"default-route,
@@ -309,13 +301,12 @@ def refused_path(
         netdev, rules = path_rules(address, sys_root)
     except OSError as error:
         return _unscreened(error)
-    return _refusal(netdev, rules, allow_frontend)
+    return _refusal(netdev, rules)
 
 
 def refused_egress(
     peer: str,
     local: str | None = None,
-    allow_frontend: bool = False,
     sys_root: str | None = None,
     egress: Callable[..., str] | None = None,
     *,
@@ -363,14 +354,14 @@ def refused_egress(
         netdev, rules = path_rules(source, sys_root)
     except OSError as error:
         return _unscreened(error)
-    refused = _refusal(netdev, rules, allow_frontend)
+    refused = _refusal(netdev, rules)
     if refused is not None or not device or device == netdev:
         return refused
     try:
         rules = netdev_rules(device, sys_root)
     except OSError as error:
         return f"the route's device {device} is not screened ({error.strerror or error})"
-    return _refusal(device, rules, allow_frontend)
+    return _refusal(device, rules)
 
 
 def new_key() -> bytes:
@@ -859,7 +850,6 @@ def topology(
     *,
     numa: int = -1,
     local_ip: str | None = None,
-    devices: str | None = None,
     sys_root: str | None = None,
     job_devices: str | None = None,
 ) -> Topology:
@@ -870,10 +860,8 @@ def topology(
             ``None`` if unknown (then only its NUMA node counts).
         numa: The caller's NUMA node; ``-1`` takes the calling thread's or
             the GPU's.
-        local_ip: An IPv4 address to prefer, such as an address-map entry:
+        local_ip: An IPv4 address to prefer, such as the rank's socket address:
             every RoCE card that has its GID uses that GID.
-        devices: Comma-separated device names that replace the rule (never a
-            card a never rule excludes).
         sys_root: A root for the ``/sys`` and ``/proc`` reads (tests).
         job_devices: The job's device list in ``NCCL_IB_HCA``'s syntax;
             ``""`` none. ``None`` reads it where NCCL does: ``NCCL_IB_HCA``
@@ -897,7 +885,6 @@ def topology(
         numa=numa,
         gpu_pci=None if gpu_pci is None else gpu_pci.encode(),
         local_ip=None if local_ip is None else local_ip.encode(),
-        devices=None if devices is None else os.fsencode(devices),
         sys_root=None if sys_root is None else os.fsencode(sys_root),
         job_devices=None if job_devices is None else os.fsencode(job_devices),
     )
@@ -988,26 +975,6 @@ def card_address(card: Card) -> str | None:
         card: A card from :func:`topology`.
     """
     return card_socket(card)[0]
-
-
-def card_holding(found: Topology, address: str) -> tuple[Card, str] | None:
-    """The card of ``found`` (a :func:`topology`) that holds the IPv4 ``address``, and its VRF there.
-
-    A card holds the address its sockets use (:func:`card_socket`, whose
-    lookup gives the VRF too). A RoCE card holds it when it has the address's
-    GID: a topology read with ``local_ip=address`` gives every such card that
-    address. Any other card holds the address NIQL describes its port with:
-    two ports of one function are two cards, each with its own address.
-
-    Returns:
-        ``(card, vrf)``, ``vrf`` being ``""`` outside a VRF, or ``None`` when no
-        card holds the address.
-    """
-    for card in found.cards:
-        held, vrf = card_socket(card)
-        if held == address:
-            return card, vrf
-    return None
 
 
 def gpu_pci_address(device: int) -> str | None:
@@ -1510,7 +1477,6 @@ class RdmaDomain(_Domain):
             card. With no fabric card for this rank, a receiver gets
             ``RdmaUnavailable`` with reason ``not-fabric``.
         gpu_pci: The rank's GPU, for ``fabric``.
-        devices: For ``fabric``, comma-separated device names that replace the rule.
         verbs_lib: The libibverbs to load; ``None`` loads ``libibverbs.so.1``.
         sys_root: A root for the sysfs and procfs reads; ``None`` reads the
             host's.
@@ -1531,7 +1497,6 @@ class RdmaDomain(_Domain):
         port: int | None = None,
         fabric: bool = False,
         gpu_pci: str | None = None,
-        devices: str | None = None,
         verbs_lib: str | None = None,
         sys_root: str | None = None,
     ) -> None:
@@ -1562,7 +1527,6 @@ class RdmaDomain(_Domain):
             verbs_lib=None if verbs_lib is None else os.fsencode(verbs_lib),
             sys_root=None if sys_root is None else os.fsencode(sys_root),
             gpu_pci=None if gpu_pci is None or not fabric else gpu_pci.encode(),
-            devices=None if devices is None or not fabric else os.fsencode(devices),
         )
         result = self._lib.domain_open(ctypes.byref(options), ctypes.byref(self._handle))
         if result == -errno.ENOTSUP:
@@ -2129,7 +2093,7 @@ def probe(argv: list[str] | None = None) -> int:
     """Print which RDMA card each GPU of this host would receive on, read-only.
 
     ``python3 -m tensorrt_llm._torch.pyexecutor.remote_wake --probe [--gpu BDF]
-    [--local-ip IP] [--devices A,B] [--job-devices LIST] [--sys-root DIR]``:
+    [--job-devices LIST] [--sys-root DIR]``:
     for each GPU (or only ``--gpu``), the same line a remote follower logs at
     setup (its choice and why, then every card with its tier or reason, PCIe
     distance, address, VRF, evidence and never rules, and netdevs), then one
@@ -2146,20 +2110,13 @@ def probe(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="remote_wake --probe", description=probe.__doc__)
     parser.add_argument("--probe", action="store_true", required=True)
     parser.add_argument("--gpu", help="one GPU's PCI address (default: every GPU)")
-    parser.add_argument("--local-ip", help="an address to prefer, whose GID a RoCE card uses")
-    parser.add_argument("--devices", help="device names that replace the rule, in order")
     parser.add_argument(
         "--job-devices",
         help="the job's device list in NCCL_IB_HCA's syntax (default: the environment's; '': none)",
     )
     parser.add_argument("--sys-root", help="a fake /sys and /proc root (tests)")
     args = parser.parse_args(argv)
-    options = dict(
-        local_ip=args.local_ip,
-        devices=args.devices,
-        sys_root=args.sys_root,
-        job_devices=args.job_devices,
-    )
+    options = dict(sys_root=args.sys_root, job_devices=args.job_devices)
     # Every read comes first, so a failed one prints only its diagnostic: no line of a GPU and no
     # JSON line.
     try:

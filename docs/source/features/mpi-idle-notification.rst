@@ -23,7 +23,7 @@ differs from the leader's waits on its own channel instead, as a follower on
 another node does. MPI rank zero logs the implementation in use. Followers on
 other nodes each wait on an
 authenticated channel of their own, so a notice wakes one thread on the
-follower: by default an RDMA queue pair whose completions interrupt a CPU the
+follower: an RDMA queue pair whose completions interrupt a CPU the
 follower may run on, where its thread sleeps, or else a TCP connection, also
 through NIQL, in whose receive the thread waits.
 
@@ -44,228 +44,6 @@ participating MPI rank through the launcher's normal environment mechanism:
     rejected collectively. This is not a live toggle for an already running
     executor.
 
-``TLLM_MPI_IDLE_NOTIFICATION_REMOTE``
-    How followers on other nodes wait; the leader sends each notice from its
-    own thread, and each follower's waiting thread waits on its own channel,
-    where ``ZeroMqQueue`` first wakes an I/O thread on each side.
-
-    * ``rdma``: an RDMA reliable-connected queue pair per follower (NIQL's
-      ``niql_remote``, built into ``libth_common.so``). The follower's receive
-      completions use the completion vector whose interrupt targets a CPU in
-      its thread's affinity, and the thread sleeps on that vector's channel
-      pinned to that CPU, regaining its affinity when it wakes. The NIC's
-      interrupt then wakes it where it sleeps. A thread whose affinity no
-      longer holds that CPU when it waits (pinned to another CPU after its
-      channel opened) sleeps where it is instead, and the interrupt wakes it
-      there.
-    * ``tcp``: a TCP connection per follower through the same ``niql_remote``,
-      on the IPv4 address of the card the rule gives the follower (see
-      below); the follower's thread waits in NIQL's receive.
-    * ``zmq``: ``ZeroMqQueue``.
-
-    Unset or ``auto`` tries ``rdma``, then ``tcp``. Each rank's value can only
-    narrow that choice, and ``zmq`` on any rank keeps ``ZeroMqQueue`` for every
-    remote follower. Each remote follower takes a transport that it and the
-    leader can set up: RDMA is tried first, then TCP, and where both are safe
-    the measure below keeps the faster. RDMA and TCP followers can mix in one
-    group; a follower that can set up neither puts the whole group on
-    ``ZeroMqQueue``, the last resort, which needs every remote follower's
-    socket address, bound outside a VRF (``ZeroMqQueue`` binds and connects
-    by the main routing table), and a leader's path to it that setup does not
-    refuse (see ``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP``): a refused path
-    is not a failed transport, and ``ZeroMqQueue`` does not take it either.
-    Without both for each, the group keeps the original wait across nodes,
-    and every rank logs why. MPI rank zero logs how many followers use each transport
-    and the cards the leader sends from, then every follower's transport and
-    why: an RDMA follower's card and tier, and for another transport why each
-    earlier one failed for it. These group lines are at INFO, and so is any
-    rank's line that says why something fell back; each rank's card line and
-    socket address, and the leader's path to each follower, are at DEBUG.
-    Other values are rejected collectively.
-
-    RDMA needs, on a remote follower: libibverbs at runtime (it is loaded
-    with ``dlopen``; in a container, its devices mapped in), ``RLIMIT_MEMLOCK``
-    of at least 256 KiB, a fabric card, and a completion vector of that card
-    whose interrupt targets one of the follower's allowed CPUs.
-
-    A fabric card is an active RDMA port with fabric evidence: InfiniBand, a
-    RoCE network device in a VRF, a card the job's device list names, or a
-    GPU's nearest card behind a shared PCIe switch. The job's list is read
-    where NCCL reads it: ``NCCL_IB_HCA`` from the environment, else from
-    ``NCCL_CONF_FILE`` (or ``~/.nccl.conf``) and then ``/etc/nccl.conf``;
-    else ``UCX_NET_DEVICES``, then ``NIXL_UCX_NET_DEVICES``, a UCX list only
-    when it names an RDMA device here. NCCL's syntax applies, with ``^`` and
-    ``=``. A list that includes no RDMA device on this host is ignored, with
-    one warning, and the next source decides (NCCL itself would not use RDMA
-    with it); a list of exclusions always applies.
-    A card is never used when one of its network devices carries a default
-    route, reaches the server of a mounted network file system, or is named
-    in LNet's networks: that is the front end or storage, whatever a list
-    says. A job's list only narrows the choice. A follower receives on its
-    own GPU's card behind a shared PCIe switch, else on the first fabric card
-    by name on its GPU's socket (NUMA node), else not on RDMA. A RoCE port
-    needs a v2 GID on a network device with an address; that GID is the
-    follower's address, so no map is needed. Nothing is chosen by host name.
-    A RoCE port with none of this evidence is not used for RDMA, and the
-    follower's line reads ``not-fabric: no fabric evidence found``; to use
-    such ports for RDMA, list them in the job's device list, as NCCL and UCX
-    jobs usually do already. The never rules still apply to listed ports. On
-    a host with no device list and no fabric evidence on any card, NIQL may
-    choose a RoCE port by elimination (its tier 3): an active RoCE v2 port
-    with an IPv4 GID on the GPU's socket, with no storage use and no never
-    rule, when every such port of the host has the same link rate, MTU and
-    prefix length. RDMA never uses such a card; TCP does (below).
-    The rule reads ``/sys`` and ``/proc`` only. Each rank logs its cards at
-    setup, at DEBUG: for each, its tier or why it is not used (the rule that excluded
-    it, and "listed by the job but excluded" when a list names such a card),
-    its PCIe distance to the rank's GPU, its address and VRF, and the choice.
-
-    The leader sends to each follower from its own card on that follower's
-    rail: its card of the same name and link layer (an adapter of one name is
-    cabled to the same rail on every host), else a fabric card of the same link
-    layer in the same VRF. It never sends from another card, nor from one the
-    never rules or a device list exclude, nor from one with more network
-    device names than NIQL can check against the never rules. A leader that
-    cannot read its cards sends RDMA from none of them, since it cannot check
-    them; its remote followers then fall back as without RDMA. After the queue
-    pairs connect, the leader sends each follower an authenticated hello and
-    waits for its delivery; a follower whose path does not deliver uses TCP,
-    and the others keep RDMA. Where RDMA and TCP are both safe for a pair, a
-    measure at setup decides between them (see "The leader's send and the
-    measure" below).
-
-    TCP uses the same card. A remote follower's socket address is the IPv4
-    address of the card the rule gives its own GPU: the address of its RoCE
-    GID, or of its InfiniBand card's IPoIB interface. So each rank has its own
-    address, and two ranks on one host whose GPUs sit on different sockets
-    listen on their own sockets' cards. A card chosen by elimination serves
-    TCP too, without the evidence RDMA needs: the leader's connection and
-    hello at setup check each follower, with at most 2 s for each connection,
-    10 s for the setup and 2 s for the hello. The leader connects to every
-    follower before any follower takes its connection, and the setup's next
-    collective tells every rank which connections failed, so a connection
-    that fails costs the setup about its own time (a refusal at once, an
-    unreachable follower its 2 s), not the 10 s bound. A follower they do not
-    reach puts the group on ``ZeroMqQueue``, whose own hello must reach every
-    follower within 2 s, else every rank keeps the original wait. When the
-    hello arrives, the leader's connection must also be the only one that the
-    follower's queue has accepted, and still open, so that the follower can tell
-    its end apart (see Lifecycle and limits); with another connection accepted,
-    or one ended, every rank keeps the original wait too, and the log names
-    that reason. A follower
-    for which the rule chooses no card has no socket address, and so cannot
-    fall back to TCP, unless
-    ``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1`` allows the front end. The
-    leader connects to each TCP follower from its own card on that follower's
-    rail, matched as for RDMA: bound to that card's IPv4 address where only its
-    VRF holds the address or the pair pins (below), else from the source
-    address the main routing table picks. Each
-    follower logs its socket address and where it came from: its card, its
-    entry in ``TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES``, or the front-end
-    opt-in. The line is at DEBUG, or at INFO with each reason when something
-    fell back: a map entry that was unusable or refused, or no card.
-
-    A TCP connection bound only to its card's address leaves by whatever port
-    the main routing table's first route for the peer names, and on a host
-    whose two ports share one subnet (two planes of a rail) that can be the
-    other port. So each end of a pair describes its card, and both ends take
-    NIQL's verdict for the pair from the two descriptions. Every end asks for
-    the pin, and a pair pins only when both ends ask, the kernel
-    lets an unprivileged socket bind to the card's network device, the two
-    card addresses share one subnet, each address sits on its card's device
-    alone, the reverse-path filter keeps what arrives there (loose or off, or
-    the card's route first), and no other local port may answer ARP for the
-    card's address. A pinned pair opens both ends' TCP endpoints bound to
-    their cards' devices; a card in a VRF is pinned by its VRF already, when
-    its address bound there. NIQL keeps a plain listener beside the pinned
-    one, and unless the pair is dialed strict (below), if the pinned connection
-    fails at setup it connects the plain one. Both ends tell NIQL when the pair
-    pins, so a pair with a VRF at one end only is bound by its VRF at that end
-    and pinned to its card's device at the other. Each end logs the pair's
-    outcome, as NIQL reports it, with NIQL's verdict: at DEBUG when pinned, at
-    INFO when it stays unpinned for a reason.
-
-``TLLM_MPI_IDLE_NOTIFICATION_RDMA_DEVICES``
-    Optional. Comma-separated RDMA device names, in order of preference, that
-    replace the fabric-card rule on that rank, for an operator who knows the
-    fabric (as ``NCCL_IB_HCA`` names it for NCCL). The never rules still
-    apply: a listed card that carries a default route, reaches a file system's
-    server or is LNet's is logged as "listed but excluded" and not used. With
-    no listed card left, that follower has no RDMA. Without a socket address
-    it may still use (the front end's, with
-    ``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1``), the group keeps the
-    original wait; with one, it uses TCP where
-    ``TLLM_MPI_IDLE_NOTIFICATION_REMOTE`` allows TCP, else ``ZeroMqQueue``. A
-    malformed value keeps the original wait.
-
-    To see which card each GPU of a node would use, without starting a server,
-    run ``python3 -m tensorrt_llm._torch.pyexecutor.remote_wake --probe`` on the
-    node, with ``--devices "$TLLM_MPI_IDLE_NOTIFICATION_RDMA_DEVICES"`` where
-    this variable is set: the probe does not read it, and without the list it
-    shows the fabric-card rule's choice. It prints each GPU's line and one JSON
-    record, and reads ``/sys`` and ``/proc`` only.
-
-``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP``
-    Unset or ``0``: setup refuses a notice path that the checks below find to
-    be a front-end, management or storage path. A TCP follower's address is
-    its fabric card's (see
-    ``TLLM_MPI_IDLE_NOTIFICATION_REMOTE``), and it is still refused when the
-    network device that holds it meets one of the rules that keep RDMA off a
-    card: it carries a default route, the server of a mounted network file
-    system is reached through it, or LNet's networks name it. The leader
-    likewise does not connect to a follower when its connection would leave
-    from such a device: the one that holds the address the connection leaves
-    from, which is the leader's own card's address when it binds inside that
-    card's VRF, else the source address the kernel's route lookup gives for
-    a TCP connection to the follower (policy routing included, a rule that
-    selects by protocol too). Such a route can leave through another device
-    than the one that holds its source address (a rule or a route's
-    preferred source can name another device's address, and a VRF's table
-    can route a connection bound inside it through another of the VRF's
-    devices, so the leader looks that route up through the VRF, from the
-    address the connection binds, which a rule that selects by source
-    matches too): that device
-    is judged by the same rules, and a refusal of either device refuses the
-    connection. That first lookup carries no destination port,
-    since the follower's socket has none yet, so a refusal there is not final
-    (the leader logs it, and the follower still opens its listener): before it
-    dials, the leader looks up the route again with the port the follower's
-    listener took, so a rule that selects by port applies too, and that lookup
-    decides. A kernel before Linux
-    4.17 cannot look up a route by protocol and port; NIQL then answers as
-    for a UDP socket connected to the follower, and the first such answer is
-    logged. A plain connection after a pinned one fails at setup binds no source
-    address outside a VRF, so it takes that route; inside a VRF it binds its
-    address there, the source its screen judged. Where that route leaves from
-    such a device but NIQL's verdict pins the pair, the leader judges the
-    pinned route instead (the kernel's route from the address the pinned
-    connection binds, its card's, through the pin's device or, where the
-    leader's VRF pins its end, through the VRF) and
-    serves the pair only while it stays pinned. So it does where only the
-    route by the plain listener's port leaves from such a device, and the
-    route by the pinned listener's port does not. It dials such a pair strict,
-    so it never takes the plain path: if the pinned connection fails at
-    setup, the connect fails and the pair gets no socket notices. The remote
-    tier applies the same rules
-    to a TCP channel's path as to an RDMA card (``niql_remote_path_rules``). An address
-    they cannot judge is refused: an IPv6 address, or one that no local device
-    holds and no route reaches. For an address that no local device holds, the
-    rules take the device of the main routing table's longest matching route;
-    policy rules and VRF tables are not read there.
-    A follower without a fabric card, or whose card has no IPv4 address these
-    rules accept, has no socket address. One with a fabric card still receives
-    over RDMA where RDMA is allowed; otherwise, or when its RDMA path fails,
-    the group keeps the original wait across nodes, and every rank logs why.
-    ``1`` allows the front end, for
-    hosts whose only path to the leader is the front end: such a follower then
-    takes the address its host's routing table sends from to the leader's host
-    (as the follower's host resolves the leader's host name), whose device may
-    carry a default route and reach file servers, but must not be LNet's. A
-    device that only reaches storage, or that LNet's networks name, stays
-    refused. A follower whose card has an IPv4 address these rules accept keeps
-    that address. Every rank takes the leader's value; other values are
-    rejected collectively.
-
 ``TLLM_NODE_WAKE_LIBRARY`` and ``TLLM_REMOTE_WAKE_LIBRARY``
     For tests: the path of a library that exports the native node-wake helper,
     or NIQL's ``niql_remote`` functions, built separately. Unset uses
@@ -274,56 +52,200 @@ participating MPI rank through the launcher's normal environment mechanism:
     it calls when it loads the library, and a library that lacks one does not
     load.
 
-``TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES``
-    Optional, and not needed: each remote follower's socket address is its
-    fabric card's (see ``TLLM_MPI_IDLE_NOTIFICATION_REMOTE``). The map is an
-    operator's override, a JSON object mapping short hostnames to locally
-    assigned, peer-reachable IPv4 addresses; keys use the hostname before its
-    first dot. A host's entry is one address for every rank on that host, and
-    each rank uses it only when a card that the fabric-card rule admits for
-    that rank's own GPU holds it: the card the rule chooses, or another fabric
-    card on the GPU's socket. A RoCE card holds the addresses of its GIDs; an
-    InfiniBand card holds its IPoIB interface's first IPv4 address, the one
-    NIQL describes the card with, and not the interface's other addresses.
-    The entry must also pass the same rules as any socket
-    address (not loopback, unspecified or multicast; not on a front-end,
-    management or storage path). Otherwise the rank refuses
-    the entry, says why on its socket-address line, and uses its card's
-    address; a malformed map is refused the same way. So an entry on one
-    socket's card serves the ranks whose GPUs sit on that socket, and the
-    other ranks use their own cards. On a RoCE card that has a GID for the
-    rank's socket address, that GID is used. Only a remote follower without
-    RDMA needs a socket address: a follower whose GPU has a fabric card
-    receives over RDMA without one, so a missing or unusable address only
-    rules out TCP and ``ZeroMqQueue`` for it.
+Nothing else is configured: each follower on another node finds its own card
+and address (see Notification channels below). A group with a follower on a
+host that has no fabric card keeps the original wait.
 
-For example, an operator who wants specific addresses can create a launcher
-configuration file using the following **placeholder schema**, replacing all
-placeholders with the current deployment information rather than copying
-addresses from another machine:
-
-.. code-block:: json
-
-    {
-      "<short-hostname-1>": "<locally-assigned-peer-reachable-IPv4-1>",
-      "<short-hostname-2>": "<locally-assigned-peer-reachable-IPv4-2>"
-    }
-
-Then configure the existing MPI launch environment:
+To opt out on the next executor creation:
 
 .. code-block:: bash
 
-    export TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES="$(cat /path/to/interface-map.json)"
-    # TLLM_MPI_IDLE_NOTIFICATION may remain unset (the default is auto).
-    # Launch with the interface map propagated to every MPI rank.
+    export TLLM_MPI_IDLE_NOTIFICATION=0
 
-Do not put credentials or authentication keys in this map. The existing
-``ZeroMqQueue`` creates authentication material and exchanges endpoints through
-MPI bootstrap. It selects an available port; no fixed port is required in the
-map. Successful local binding alone does not establish cross-host reachability
-or firewall admission: the setup's connection does. For ``ZeroMqQueue`` that is
-a hello the leader puts on each remote follower's queue at setup; a follower
-that does not get it within the bound keeps every rank on the original wait.
+Notification channels
+---------------------
+
+Followers on other nodes wait in one of three ways. The leader sends each
+notice from its own thread, and each follower's waiting thread waits on its own
+channel, where ``ZeroMqQueue`` first wakes an I/O thread on each side:
+
+* ``rdma``: an RDMA reliable-connected queue pair per follower (NIQL's
+  ``niql_remote``, built into ``libth_common.so``). The follower's receive
+  completions use the completion vector whose interrupt targets a CPU in its
+  thread's affinity, and the thread sleeps on that vector's channel pinned to
+  that CPU, regaining its affinity when it wakes. The NIC's interrupt then
+  wakes it where it sleeps. A thread whose affinity no longer holds that CPU
+  when it waits (pinned to another CPU after its channel opened) sleeps where
+  it is instead, and the interrupt wakes it there.
+* ``tcp``: a TCP connection per follower through the same ``niql_remote``, on
+  the IPv4 address of the card the rule gives the follower (see below); the
+  follower's thread waits in NIQL's receive.
+* ``zmq``: ``ZeroMqQueue``.
+
+Each remote follower takes a transport that it and the leader can set up: RDMA
+is tried first, then TCP, and where both are safe the measure below keeps the
+faster. RDMA and TCP followers can mix in one group; a follower that can set up
+neither puts the whole group on ``ZeroMqQueue``, the last resort, which needs
+every remote follower's socket address, bound outside a VRF (``ZeroMqQueue``
+binds and connects by the main routing table), and a leader's path to it that
+setup does not refuse (see the path rules below): a refused path is not a
+failed transport, and ``ZeroMqQueue`` does not take it either. Without both for
+each, the group keeps the original wait across nodes, and every rank logs why.
+MPI rank zero logs how many followers use each transport and the cards the
+leader sends from, then every follower's transport and why: an RDMA follower's
+card and tier, and for another transport why each earlier one failed for it.
+These group lines are at INFO, and so is any rank's line that says why
+something fell back; each rank's card line and socket address, and the leader's
+path to each follower, are at DEBUG.
+
+RDMA needs, on a remote follower: libibverbs at runtime (it is loaded with
+``dlopen``; in a container, its devices mapped in), ``RLIMIT_MEMLOCK`` of at
+least 256 KiB, a fabric card, and a completion vector of that card whose
+interrupt targets one of the follower's allowed CPUs.
+
+A fabric card is an active RDMA port with fabric evidence: InfiniBand, a RoCE
+network device in a VRF, a card the job's device list names, or a GPU's nearest
+card behind a shared PCIe switch. The job's list is read where NCCL reads it:
+``NCCL_IB_HCA`` from the environment, else from ``NCCL_CONF_FILE`` (or
+``~/.nccl.conf``) and then ``/etc/nccl.conf``; else ``UCX_NET_DEVICES``, then
+``NIXL_UCX_NET_DEVICES``, a UCX list only when it names an RDMA device here.
+NCCL's syntax applies, with ``^`` and ``=``. A list that includes no RDMA
+device on this host is ignored, with one warning, and the next source decides
+(NCCL itself would not use RDMA with it); a list of exclusions always applies.
+A card is never used when one of its network devices carries a default route,
+reaches the server of a mounted network file system, or is named in LNet's
+networks: that is the front end or storage, whatever a list says. A job's list
+only narrows the choice. A follower receives on its own GPU's card behind a
+shared PCIe switch, else on the first fabric card by name on its GPU's socket
+(NUMA node), else not on RDMA. A RoCE port needs a v2 GID on a network device
+with an address; that GID is the follower's address. Nothing is chosen by host
+name. A RoCE port with none of this evidence is not used for RDMA, and the
+follower's line reads ``not-fabric: no fabric evidence found``; to use such
+ports for RDMA, list them in the job's device list, as NCCL and UCX jobs
+usually do already. The never rules still apply to listed ports. On a host with
+no device list and no fabric evidence on any card, NIQL may choose a RoCE port
+by elimination (its tier 3): an active RoCE v2 port with an IPv4 GID on the
+GPU's socket, with no storage use and no never rule, when every such port of
+the host has the same link rate, MTU and prefix length. RDMA never uses such a
+card; TCP does (below). The rule reads ``/sys`` and ``/proc`` only. Each rank
+logs its cards at setup, at DEBUG: for each, its tier or why it is not used
+(the rule that excluded it, and "listed by the job but excluded" when a list
+names such a card), its PCIe distance to the rank's GPU, its address and VRF,
+and the choice.
+
+The leader sends to each follower from its own card on that follower's rail:
+its card of the same name and link layer (an adapter of one name is cabled to
+the same rail on every host), else a fabric card of the same link layer in the
+same VRF. It never sends from another card, nor from one the never rules or a
+device list exclude, nor from one with more network device names than NIQL can
+check against the never rules. A leader that cannot read its cards sends RDMA
+from none of them, since it cannot check them; its remote followers then fall
+back as without RDMA. After the queue pairs connect, the leader sends each
+follower an authenticated hello and waits for its delivery; a follower whose
+path does not deliver uses TCP, and the others keep RDMA. Where RDMA and TCP
+are both safe for a pair, a measure at setup decides between them (see "The
+leader's send and the measure" below).
+
+TCP uses the same card. A remote follower's socket address is the IPv4 address
+of the card the rule gives its own GPU: the address of its RoCE GID, or of its
+InfiniBand card's IPoIB interface. So each rank has its own address, and two
+ranks on one host whose GPUs sit on different sockets listen on their own
+sockets' cards. A card chosen by elimination serves TCP too, without the
+evidence RDMA needs: the leader's connection and hello at setup check each
+follower, with at most 2 s for each connection, 10 s for the setup and 2 s for
+the hello. The leader connects to every follower before any follower takes its
+connection, and the setup's next collective tells every rank which connections
+failed, so a connection that fails costs the setup about its own time (a
+refusal at once, an unreachable follower its 2 s), not the 10 s bound. A
+follower they do not reach puts the group on ``ZeroMqQueue``, whose own hello
+must reach every follower within 2 s, else every rank keeps the original wait.
+When the hello arrives, the leader's connection must also be the only one that
+the follower's queue has accepted, and still open, so that the follower can
+tell its end apart (see Lifecycle and limits); with another connection
+accepted, or one ended, every rank keeps the original wait too, and the log
+names that reason. A follower for which the rule chooses no card has no socket
+address, and so cannot fall back to TCP. The leader connects to each TCP
+follower from its own card on that follower's rail, matched as for RDMA: bound
+to that card's IPv4 address where only its VRF holds the address or the pair
+pins (below), else from the source address the main routing table picks. Each
+follower logs its socket address and its card at DEBUG.
+
+A TCP connection bound only to its card's address leaves by whatever port the
+main routing table's first route for the peer names, and on a host whose two
+ports share one subnet (two planes of a rail) that can be the other port. So
+each end of a pair describes its card, and both ends take NIQL's verdict for
+the pair from the two descriptions. Every end asks for the pin, and a pair pins
+only when both ends ask, the kernel lets an unprivileged socket bind to the
+card's network device, the two card addresses share one subnet, each address
+sits on its card's device alone, the reverse-path filter keeps what arrives
+there (loose or off, or the card's route first), and no other local port may
+answer ARP for the card's address. A pinned pair opens both ends' TCP endpoints
+bound to their cards' devices; a card in a VRF is pinned by its VRF already,
+when its address bound there. NIQL keeps a plain listener beside the pinned
+one, and unless the pair is dialed strict (below), if the pinned connection
+fails at setup it connects the plain one. Both ends tell NIQL when the pair
+pins, so a pair with a VRF at one end only is bound by its VRF at that end and
+pinned to its card's device at the other. Each end logs the pair's outcome, as
+NIQL reports it, with NIQL's verdict: at DEBUG when pinned, at INFO when it
+stays unpinned for a reason.
+
+To see which card each GPU of a node would use, without starting a server, run
+``python3 -m tensorrt_llm._torch.pyexecutor.remote_wake --probe`` on the node.
+It prints each GPU's line and one JSON record, and reads ``/sys`` and ``/proc``
+only.
+
+Setup refuses a notice path that the checks below find to be a front-end,
+management or storage path. A TCP follower's address is its fabric card's, and
+it is still refused when the network device that holds it meets one of the
+rules that keep RDMA off a card: it carries a default route, the server of a
+mounted network file system is reached through it, or LNet's networks name it.
+The leader likewise does not connect to a follower when its connection would
+leave from such a device: the one that holds the address the connection leaves
+from, which is the leader's own card's address when it binds inside that card's
+VRF, else the source address the kernel's route lookup gives for a TCP
+connection to the follower (policy routing included, a rule that selects by
+protocol too). Such a route can leave through another device than the one that
+holds its source address (a rule or a route's preferred source can name another
+device's address, and a VRF's table can route a connection bound inside it
+through another of the VRF's devices, so the leader looks that route up through
+the VRF, from the address the connection binds, which a rule that selects by
+source matches too): that device is judged by the same rules, and a refusal of
+either device refuses the connection. That first lookup carries no destination
+port, since the follower's socket has none yet, so a refusal there is not final
+(the leader logs it, and the follower still opens its listener): before it
+dials, the leader looks up the route again with the port the follower's
+listener took, so a rule that selects by port applies too, and that lookup
+decides. A kernel before Linux 4.17 cannot look up a route by protocol and
+port; NIQL then answers as for a UDP socket connected to the follower, and the
+first such answer is logged. A plain connection after a pinned one fails at
+setup binds no source address outside a VRF, so it takes that route; inside a
+VRF it binds its address there, the source its screen judged. Where that route
+leaves from such a device but NIQL's verdict pins the pair, the leader judges
+the pinned route instead (the kernel's route from the address the pinned
+connection binds, its card's, through the pin's device or, where the leader's
+VRF pins its end, through the VRF) and serves the pair only while it stays
+pinned. So it does where only the route by the plain listener's port leaves
+from such a device, and the route by the pinned listener's port does not. It
+dials such a pair strict, so it never takes the plain path: if the pinned
+connection fails at setup, the connect fails and the pair gets no socket
+notices. The remote tier applies the same rules to a TCP channel's path as to
+an RDMA card (``niql_remote_path_rules``). An address they cannot judge is
+refused: an IPv6 address, or one that no local device holds and no route
+reaches. For an address that no local device holds, the rules take the device
+of the main routing table's longest matching route; policy rules and VRF tables
+are not read there. A follower without a fabric card, or whose card has no IPv4
+address these rules accept, has no socket address, and never falls back to the
+front end. One with a fabric card still receives over RDMA; otherwise, or when
+its RDMA path fails, the group keeps the original wait across nodes, and every
+rank logs why. So a group with a follower on a host that has no fabric card
+keeps the original wait.
+
+The existing ``ZeroMqQueue`` creates authentication material and exchanges
+endpoints through MPI bootstrap, on a port it selects. Successful local binding
+alone does not establish cross-host reachability or firewall admission: the
+setup's connection does. For ``ZeroMqQueue`` that is a hello the leader puts on
+each remote follower's queue at setup; a follower that does not get it within
+the bound keeps every rank on the original wait.
 
 A ``ZeroMqQueue`` follower's socket stays bound while its queue is open, and
 ZeroMQ admits a new peer whenever the leader's connection is down. Once the
@@ -347,9 +269,9 @@ to the peers. NIQL binds a socket whose address only VRF ports hold inside that
 VRF before it binds the address, even where ``net.ipv4.ip_nonlocal_bind=1``
 would let a plain bind succeed. A follower's TCP channel therefore listens
 inside the VRF of the interface that carries its address, and the leader
-connects to it from its own card on that rail, inside that card's VRF. No map
-entry is needed for either. Each end names that card to NIQL (its device and
-port), so NIQL binds in the VRF where that card holds the address, also where
+connects to it from its own card on that rail, inside that card's VRF. Each end
+names that card to NIQL (its device and port), so NIQL binds in the VRF where
+that card holds the address, also where
 another VRF holds the same address; an address in two VRFs that no card names
 is not bound. Where NIQL cannot read that VRF, it binds plainly
 only if ``ip_nonlocal_bind`` reads 0, and otherwise fails closed. A card
@@ -382,13 +304,6 @@ expected size and the matching nonce. The leader removes the name once its
 node's followers have attached. Ranks that cannot attach, for example because
 they do not share ``/dev/shm`` with the leader, wait on their own channels
 instead, as followers on other nodes do.
-
-To opt out on the next executor creation:
-
-.. code-block:: bash
-
-    export TLLM_MPI_IDLE_NOTIFICATION=0
-    unset TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES
 
 The leader's send and the measure
 ---------------------------------

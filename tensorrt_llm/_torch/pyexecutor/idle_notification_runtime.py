@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import errno
 import ipaddress
-import json
 import os
 import socket
 import threading
@@ -335,27 +334,14 @@ def _node_notice_decode(value: int, epoch: int) -> tuple[int, bool, int | None]:
     return epoch, bool(bits & 1), None if code == 0 else code - 1
 
 
-# The transports remote followers may use, by TLLM_MPI_IDLE_NOTIFICATION_REMOTE
-# value, most preferred first. Each rank's value restricts the group's choice;
-# none forces a transport. A transport that any rank cannot set up leaves the
-# next one, and ZeroMqQueue ("zmq", the empty tuple) is always the last resort.
-_REMOTE_TRANSPORTS = {
-    "auto": ("rdma", "tcp"),
-    "rdma": ("rdma",),
-    "tcp": ("tcp",),
-    "zmq": (),
-}
+# The transports remote followers may use, most preferred first. Each follower
+# takes the first that it and the leader can set up, and ZeroMqQueue is the
+# group's last resort.
 _REMOTE_ORDER = ("rdma", "tcp")
 # Each switch's allowed values, and the name its error message gives it.
 _SWITCHES = {
     "TLLM_MPI_IDLE_NOTIFICATION": ("selection", ("auto", "0")),
-    "TLLM_MPI_IDLE_NOTIFICATION_REMOTE": ("remote transport", tuple(_REMOTE_TRANSPORTS)),
-    "TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP": ("front-end socket notices", ("0", "1")),
 }
-# The leader's switches, read on every rank, and their defaults. Every rank
-# takes the leader's values: the group allows the front end for socket notices
-# or does not.
-_WAKE_SWITCHES = (("TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP", "0"),)
 # The counts the leader seals each remote follower's notice for before it
 # blocks in its idle fetch (the wake group's send): requests
 # arrive one or a few at a time after an idle wait.
@@ -616,11 +602,6 @@ def _setup_failure(error: OSError, topology: remote_wake.Topology | None = None)
     return _error_name(error)
 
 
-def _remote_candidates(values: Sequence[str]) -> tuple[str, ...]:
-    """The transports that every rank's ``TLLM_MPI_IDLE_NOTIFICATION_REMOTE`` value allows, in order."""
-    return tuple(t for t in _REMOTE_ORDER if all(t in _REMOTE_TRANSPORTS[v] for v in values))
-
-
 def _check_switch(name: str, values: Sequence[str], where: str = "") -> None:
     """Raise ``ValueError`` unless every one of ``values`` is allowed for the switch ``name``."""
     what, allowed = _SWITCHES[name]
@@ -653,22 +634,6 @@ def _meet(comm: MPI.Comm, until: float) -> MPI.Request | None:
             return request
         time.sleep(_REMOTE_MEET_POLL_S)
     return None
-
-
-def _address_map_entry() -> ipaddress.IPv4Address:
-    """This host's entry in ``TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES``, keyed by its short host name.
-
-    Raises:
-        KeyError: There is no map, or it has no entry for this host.
-        TypeError: The map is not an object, or the entry is not a string.
-        ValueError: The map is not JSON, or the entry is not an IPv4 address.
-    """
-    address = json.loads(os.environ["TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES"])[
-        socket.gethostname().split(".")[0]
-    ]
-    if not isinstance(address, str):
-        raise TypeError("The address map's entry is not a string")
-    return ipaddress.IPv4Address(address)
 
 
 def _merge_failures(
@@ -770,10 +735,9 @@ def _leader_rail_card(
     follower's VRF and of its port, else one in its VRF, else the one of its
     port, else the first. Else one of the same link layer in the same VRF.
     Only a card that is up with an address, that is a fabric card here (on
-    either socket), one an operator's list names or one NIQL chose by
-    elimination (tier 3, which serves TCP only), and that no never rule and no
-    device list (the operator's or the job's) excludes. ``None``: no card
-    here reaches that rail.
+    either socket) or one NIQL chose by elimination (tier 3, which serves TCP
+    only), and that no never rule and not the job's device list excludes.
+    ``None``: no card here reaches that rail.
     """
     usable = [
         card
@@ -826,35 +790,6 @@ def _no_rail_card(device: str, link: str | None, vrf: str | None) -> str:
     )
 
 
-def _route_source(peer: str) -> str:
-    """The local IPv4 address the main routing table sends to ``peer`` from (nothing is sent).
-
-    Raises:
-        OSError: There is no route to ``peer``.
-    """
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-        probe.connect((peer, 9))
-        return probe.getsockname()[0]
-
-
-def _rdma_devices() -> str | None:
-    """``TLLM_MPI_IDLE_NOTIFICATION_RDMA_DEVICES``: device names that replace the fabric rule.
-
-    Comma-separated, in order of preference, such as ``mlx5_0,mlx5_1``. Unset
-    or empty: NIQL's rule (:func:`remote_wake.topology`).
-
-    Raises:
-        ValueError: A name is empty or holds a space.
-    """
-    value = os.environ.get("TLLM_MPI_IDLE_NOTIFICATION_RDMA_DEVICES", "").strip()
-    if not value:
-        return None
-    names = value.split(",")
-    if any(not name or any(c.isspace() for c in name) for name in names):
-        raise ValueError(f"TLLM_MPI_IDLE_NOTIFICATION_RDMA_DEVICES must name devices: {value!r}")
-    return ",".join(names)
-
-
 def _card_line(rank: int, topology: remote_wake.Topology) -> str:
     """One rank's RDMA card line: its host, socket, GPU, every card and the choice and why."""
     return (
@@ -879,8 +814,7 @@ def _remote_followers_line(
     the leader sends from. Then every follower's transport and why: an RDMA
     follower's card and tier; for another transport, why each earlier one
     failed for it. ``uses`` is empty when the whole group fell back to
-    ZeroMQ, because the setting chose it or because a follower had no other
-    path.
+    ZeroMQ: a follower had no other path, or ``candidates`` holds none.
     """
     head = []
     for name in candidates:
@@ -900,7 +834,7 @@ def _remote_followers_line(
     if not uses:
         stuck = [f for f in followers if candidates and len(reasons.get(f, ())) == len(candidates)]
         if not candidates:
-            why = "TLLM_MPI_IDLE_NOTIFICATION_REMOTE=zmq"
+            why = "no other transport"
         else:
             paths = " or ".join(candidates)
             why = (
@@ -967,18 +901,17 @@ def _leader_socket_source(
     return address, vrf or None, (card.device, card.port), None
 
 
-def _checked_address(address: str, allow_frontend: bool) -> str | None:
+def _checked_address(address: str) -> str | None:
     """Why a socket address is not one the TCP channel may use, or ``None`` if it is.
 
     It must not be loopback, unspecified or multicast, and its network device
     must meet none of NIQL's never rules (``remote_wake.refused_path``: no
-    default route, no file system server behind it, not LNet's), unless
-    ``allow_frontend`` allows the front end.
+    default route, no file system server behind it, not LNet's).
     """
     ip = ipaddress.IPv4Address(address)
     if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
         return "not peer-reachable: loopback, unspecified or multicast"
-    refused = remote_wake.refused_path(address, allow_frontend)
+    refused = remote_wake.refused_path(address)
     if refused is not None:
         return f"on a never path: {refused}"
     return None
@@ -1096,7 +1029,6 @@ def _port_refusal(
     device: str | None,
     pin_source: str | None,
     strict: bool,
-    allow_frontend: bool,
 ) -> tuple[str | None, str | None, str | None]:
     """Why the leader may not dial a follower's listeners, judged by the ports they listen on.
 
@@ -1129,20 +1061,18 @@ def _port_refusal(
     if strict:
         if not pinned:
             return None, None, None
-        why = remote_wake.refused_egress(
-            address, pin_source, allow_frontend, oif=device, port=pinned
-        )
+        why = remote_wake.refused_egress(address, pin_source, oif=device, port=pinned)
     elif not plain:
         return f"{_LEADER_PATH} (its listener's port is unknown)", None, None
     else:
         if vrf:
-            why = remote_wake.refused_egress(address, source, allow_frontend, oif=vrf, port=plain)
+            why = remote_wake.refused_egress(address, source, oif=vrf, port=plain)
         else:
-            why = remote_wake.refused_egress(address, source, allow_frontend, port=plain)
+            why = remote_wake.refused_egress(address, source, port=plain)
         if device is not None and pinned:
             # From the card's address, through the pin's device or inside the VRF that pins it.
             pin_why = remote_wake.refused_egress(
-                address, pin_source, allow_frontend, oif=device or vrf, port=pinned
+                address, pin_source, oif=device or vrf, port=pinned
             )
             if why is None:
                 unpinned = None if pin_why is None else f"the pinned listener's route: {pin_why}"
@@ -1153,7 +1083,7 @@ def _port_refusal(
     return refused, None, None
 
 
-def _queue_port_refusal(endpoint: str, allow_frontend: bool) -> str | None:
+def _queue_port_refusal(endpoint: str) -> str | None:
     """Why the leader may not dial a follower's ZeroMqQueue, judged by the port it took, or None.
 
     The fallback's early screen runs before the follower binds its queue, so its
@@ -1168,7 +1098,7 @@ def _queue_port_refusal(endpoint: str, allow_frontend: bool) -> str | None:
         host = port = None
     if not host or not port:
         return f"{_LEADER_PATH} (its queue's port is unknown)"
-    why = remote_wake.refused_egress(host, None, allow_frontend, port=port)
+    why = remote_wake.refused_egress(host, None, port=port)
     return None if why is None else f"{_LEADER_PATH} by the port it listens on ({why})"
 
 
@@ -1254,10 +1184,10 @@ class _SocketAddress(NamedTuple):
     """A remote follower's socket address (:func:`_follower_address`).
 
     ``address`` is ``None`` when it has none, and ``note`` says why. ``card``
-    holds the address (``None`` for the front-end opt-in's), and ``vrf`` is
-    the VRF that holds the address on that card (``remote_wake.card_socket``:
-    its RoCE GID's, or its IPoIB interface's, which an InfiniBand GID does not
-    name), which its TCP channel binds in when only the VRF holds the address.
+    holds the address, and ``vrf`` is the VRF that holds the address on that
+    card (``remote_wake.card_socket``: its RoCE GID's, or its IPoIB
+    interface's, which an InfiniBand GID does not name), which its TCP
+    channel binds in when only the VRF holds the address.
     ``choice`` is the card NIQL's rule gives the rank for RDMA, whatever its
     socket address.
     """
@@ -1269,13 +1199,7 @@ class _SocketAddress(NamedTuple):
     choice: remote_wake.Card | None
 
 
-def _follower_address(
-    rank: int,
-    leader_host: str | None,
-    gpu_pci: str | None,
-    rdma_devices: str | None,
-    allow_frontend: bool = False,
-) -> _SocketAddress:
+def _follower_address(rank: int, gpu_pci: str | None) -> _SocketAddress:
     """A remote follower's socket address, by the card verdict that gives it its RDMA card.
 
     NIQL's rule for the rank's GPU (``remote_wake.topology``) admits the cards
@@ -1283,114 +1207,39 @@ def _follower_address(
     has fabric evidence, it may choose a RoCE port by elimination (tier 3):
     RDMA takes no such card, but its address serves TCP, where the leader's
     connection and hello at setup check each follower. The rank's address is
-    then the first of these that :func:`_checked_address` passes:
+    its card's IPv4 address (``remote_wake.card_socket``: its RoCE GID's, or
+    the one NIQL describes its port with, its IPoIB interface's), when
+    :func:`_checked_address` passes it.
 
-    1. Its entry in ``TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES``, an optional
-       operator's override: only if a card the rule admits for this rank
-       holds it (the chosen card, or another fabric card on its GPU's socket).
-       Otherwise the entry is refused, and the rank's line says why.
-    2. Its card's IPv4 address (``remote_wake.card_socket``): its RoCE GID's,
-       or the one NIQL describes its port with (its IPoIB interface's).
-    3. Only with ``allow_frontend`` (``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1``),
-       the address its host routes to the leader's host from, which may be
-       the front end, never where the front end is LNet's.
-
-    Without a card and that opt-in, the rank has no socket address: it never
-    falls back to the front end. Ranks on one host whose GPUs sit on different
-    sockets get their own cards' addresses. The rank logs its address and its
-    source at DEBUG, or at INFO with each reason when something fell back: an
-    unusable or refused map entry, or no card (the front-end opt-in). A local
-    check is no proof that the leader reaches the address; the setup's
+    Without a card, the rank has no socket address: it never falls back to the
+    front end. Ranks on one host whose GPUs sit on different sockets get their
+    own cards' addresses. The rank logs its address and its card at DEBUG. A
+    local check is no proof that the leader reaches the address; the setup's
     connection is.
     """
     from tensorrt_llm.logger import logger
 
-    misses: list[str] = []
-    entry = None
     try:
-        entry = str(_address_map_entry())
-    except KeyError:
-        pass
-    except (TypeError, ValueError) as error:
-        misses.append(f"its address-map entry is unusable ({error})")
-    try:
-        found = remote_wake.topology(gpu_pci, local_ip=entry, devices=rdma_devices)
+        found = remote_wake.topology(gpu_pci)
     except OSError as error:
-        found = None
-        no_card = f"no card verdict ({error})"
-    else:
-        no_card = f"no fabric card for its GPU ({found.why})"
-    choice = None if found is None else found.choice
-
-    def chosen(
-        address: str, source: str, card: remote_wake.Card | None, vrf: str | None
-    ) -> _SocketAddress:
-        # INFO only when the line carries a reason something fell back; otherwise DEBUG.
-        (logger.info if misses else logger.debug)(
-            f"MPI idle notification: rank {rank}'s socket address is {address}, from {source}"
-            + (f"; its card is in VRF {vrf}" if vrf else "")
-            + "".join(f"; {miss}" for miss in misses)
-        )
-        return _SocketAddress(address, None, card, vrf, choice)
-
-    if entry is not None:
-        held = None if found is None else remote_wake.card_holding(found, entry)
-        card, vrf = (None, "") if held is None else held
-        if found is None:
-            why = "no card verdict"
-        elif card is None:
-            why = "not a card's GID or its IPoIB interface's first address"
-        elif not card.tier:
-            why = f"on {card.device}, not this rank's card: {card.why}"
-        else:
-            why = _checked_address(entry, False)
-        if why is None:
-            return chosen(
-                entry,
-                f"its address-map entry, on its card {card.device} (tier {card.tier})",
-                card,
-                vrf or None,
-            )
-        misses.append(f"its address-map entry {entry} is refused ({why})")
+        return _SocketAddress(None, f"no card verdict ({error})", None, None, None)
+    choice = found.choice
     if choice is None:
-        misses.append(no_card)
+        return _SocketAddress(None, f"no fabric card for its GPU ({found.why})", None, None, None)
+    address, vrf = remote_wake.card_socket(choice)
+    if address is None:
+        why = f"its card {choice.device} has no IPv4 address"
     else:
-        address, vrf = remote_wake.card_socket(choice)
-        if address is None:
-            misses.append(f"its card {choice.device} has no IPv4 address")
-        else:
-            why = _checked_address(address, False)
-            if why is None:
-                return chosen(
-                    address,
-                    f"its card {choice.device} (tier {choice.tier})",
-                    choice,
-                    vrf or None,
-                )
-            misses.append(f"its card {choice.device}'s address {address} is {why}")
-    if allow_frontend:
-        try:
-            if leader_host is None:
-                raise ValueError("the leader's host is unknown")
-            leader_ip = socket.gethostbyname(leader_host)
-            address = _route_source(leader_ip)
-        except (ValueError, OSError) as error:
-            misses.append(f"no route to the leader's host ({error})")
-        else:
-            route = f"its route to the leader's host {leader_host} ({leader_ip})"
-            why = _checked_address(address, True)
-            if why is None:
-                # The main table's route: not in a VRF.
-                return chosen(
-                    address,
-                    f"{route}, under TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1",
-                    None,
-                    None,
-                )
-            misses.append(f"{route} leaves from {address}, which is {why}")
-    else:
-        misses.append("TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1 allows the front end")
-    return _SocketAddress(None, "; ".join(misses), None, None, choice)
+        why = _checked_address(address)
+        if why is None:
+            logger.debug(
+                f"MPI idle notification: rank {rank}'s socket address is {address}, from its "
+                f"card {choice.device} (tier {choice.tier})"
+                + (f"; its card is in VRF {vrf}" if vrf else "")
+            )
+            return _SocketAddress(address, None, choice, vrf or None, choice)
+        why = f"its card {choice.device}'s address {address} is {why}"
+    return _SocketAddress(None, why, None, None, choice)
 
 
 class _NodeSplitUnavailable(RuntimeError):
@@ -1500,12 +1349,10 @@ class IdleNotificationRuntime:
         comm: The private communicator; its collectives set up the transports.
             It stays referenced for the process's life (``_RETAINED_COMMS``).
         address: This rank's peer-reachable IPv4 address: a remote follower's
-            socket address (:func:`_follower_address`: its card's, an
-            address-map entry on a card admitted for it, or with the
-            front-end opt-in the address its host routes to the leader's
-            host from); the leader's own map entry, if any. On a RoCE card
-            that has its GID, that GID is used. ``None`` on a remote follower
-            that has none it may use: it then needs RDMA.
+            socket address (:func:`_follower_address`, its card's). On a RoCE
+            card that has its GID, that GID is used. ``None`` on the leader,
+            and on a remote follower that has none it may use: it then needs
+            RDMA.
         tiers: Every rank's wake tier; ``None`` treats every follower as remote.
         node_group: Rank 0's node wake group, on its node's ranks.
         remote: The transports remote followers may use, most preferred
@@ -1519,19 +1366,15 @@ class IdleNotificationRuntime:
             ``"auto"``; ``"loop"`` lets a test take the second path directly.
         gpu_pci: This rank's GPU (``remote_wake.gpu_pci_address``), which picks
             a remote follower's RDMA card; ``None`` if unknown.
-        rdma_devices: Device names that replace the fabric rule
-            (``TLLM_MPI_IDLE_NOTIFICATION_RDMA_DEVICES``).
         address_note: Why a remote follower has no socket address, for its
             TCP setup's failure and the logs.
         addressless: The remote followers that have no socket address
             ``ZeroMqQueue`` can use (none, or one that only a VRF holds), the
             same on every rank: ``ZeroMqQueue`` cannot carry the group then.
-        allow_frontend: Whether the leader's TCP connections may leave from
-            the front end (``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1``).
         card: The card that holds a remote follower's socket address, as
             ``(device, link layer, VRF, port)``: the leader connects to it
-            from its own card on that rail. ``None`` when no card holds it (the
-            front-end opt-in's address): the main routing table decides.
+            from its own card on that rail. ``None`` when no card holds it:
+            the main routing table decides.
         measure: Whether a follower that both RDMA and TCP can serve safely
             gets both, timed against each other at setup, and keeps the
             faster. ``prepare_idle_notification`` turns it on; off keeps the
@@ -1547,10 +1390,8 @@ class IdleNotificationRuntime:
         remote: Sequence[str] = (),
         send: str = "auto",
         gpu_pci: str | None = None,
-        rdma_devices: str | None = None,
         address_note: str | None = None,
         addressless: Iterable[int] = (),
-        allow_frontend: bool = False,
         card: tuple[str, str, str, int] | None = None,
         measure: bool = False,
     ) -> None:
@@ -1560,10 +1401,8 @@ class IdleNotificationRuntime:
         self._address = address
         self._address_note = address_note
         self._addressless = frozenset(addressless)
-        self._allow_frontend = allow_frontend
         self._card = card
         self._gpu_pci = gpu_pci
-        self._rdma_devices = rdma_devices
         self._tiers = tiers
         self._node_group = node_group
         self._send = send
@@ -1600,9 +1439,7 @@ class IdleNotificationRuntime:
     def _topology(self) -> remote_wake.Topology | None:
         """This rank's RDMA cards (``remote_wake.topology``), or ``None`` if they cannot be read."""
         try:
-            return remote_wake.topology(
-                self._gpu_pci, local_ip=self._address, devices=self._rdma_devices
-            )
+            return remote_wake.topology(self._gpu_pci, local_ip=self._address)
         except OSError:
             return None
 
@@ -1769,7 +1606,6 @@ class IdleNotificationRuntime:
                                 receiver=True,
                                 fabric=True,
                                 gpu_pci=self._gpu_pci,
-                                devices=self._rdma_devices,
                             )
                         )
                         channel = remote_wake.Channel(domains[0], receive=True)
@@ -1966,11 +1802,9 @@ class IdleNotificationRuntime:
                 if bound is not None:
                     # Bound inside the VRF, the connection takes the VRF's route, whose device
                     # the screen judges too.
-                    refused = remote_wake.refused_egress(
-                        address, bound, self._allow_frontend, oif=vrf
-                    )
+                    refused = remote_wake.refused_egress(address, bound, oif=vrf)
                 else:
-                    refused = remote_wake.refused_egress(address, None, self._allow_frontend)
+                    refused = remote_wake.refused_egress(address, None)
                 source = choice = None
                 note = f"the follower: {why or 'no descriptor'}"
                 if data is not None:
@@ -1983,8 +1817,7 @@ class IdleNotificationRuntime:
                 if (
                     refused is not None
                     and device
-                    and remote_wake.refused_egress(address, local, self._allow_frontend, oif=device)
-                    is None
+                    and remote_wake.refused_egress(address, local, oif=device) is None
                 ):
                     # The main table's route leaves from a never device. A pair that NIQL pins
                     # leaves through its card's device instead, from its card's address: where
@@ -2055,7 +1888,7 @@ class IdleNotificationRuntime:
                     try:
                         # The domain names the card that holds its address (its descriptor's
                         # dev:port), so NIQL binds in that card's VRF; an address with no card
-                        # (the front end's) names none.
+                        # names none.
                         device, port = (
                             (None, None) if self._card is None else (self._card[0], self._card[3])
                         )
@@ -2100,7 +1933,6 @@ class IdleNotificationRuntime:
                         pin,
                         local,
                         strict,
-                        self._allow_frontend,
                     )
                     if refusal is not None:
                         led[follower] = refusal
@@ -2555,9 +2387,7 @@ class IdleNotificationRuntime:
                         refused = None
                         if rank == 0:
                             for follower in followers:
-                                why = remote_wake.refused_egress(
-                                    addresses[follower], None, self._allow_frontend
-                                )
+                                why = remote_wake.refused_egress(addresses[follower], None)
                                 if why is not None:
                                     refused = (
                                         f"remote follower {follower} has no socket path for "
@@ -2620,7 +2450,7 @@ class IdleNotificationRuntime:
                         if endpoint is None:
                             # Same-node, or its queue or watch failed, which it reports.
                             continue
-                        why = _queue_port_refusal(endpoint[0], self._allow_frontend)
+                        why = _queue_port_refusal(endpoint[0])
                         if why is not None:
                             # Into the vote below, before the leader opens a queue to it.
                             zmq_failure = zmq_failure or (
@@ -2912,29 +2742,22 @@ def prepare_idle_notification(executor: PyExecutor) -> IdleNotificationRuntime |
     Followers on rank 0's node wake through shared memory unless the group
     selects sockets. Each remote follower waits on RDMA on its fabric card
     (``remote_wake.topology``: never a storage, front-end or management card),
-    else on its own TCP channel, unless a rank's ``TLLM_MPI_IDLE_NOTIFICATION_REMOTE``
-    narrows the group's choice; where both serve a follower safely, a measure
+    else on its own TCP channel; where both serve a follower safely, a measure
     at setup picks the faster. A remote follower's socket address comes from
     the same card verdict (:func:`_follower_address`): its card's IPv4
-    address, or its entry in the optional address map when a card admitted
-    for its GPU holds it; the setup proves each path before it is used. Only
-    a follower without RDMA needs one: a follower whose GPU has a fabric card
-    keeps notification without a usable address. Without a card, a follower
-    has no socket address unless ``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1``
-    allows the front end, and a socket address is never on a front-end,
-    management or storage path otherwise. When the group cannot keep
+    address; the setup proves each path before it is used. Only a follower
+    without RDMA needs one: a follower whose GPU has a fabric card keeps
+    notification without a usable address. Without a card, a follower has no
+    socket address, and a socket address is never on a front-end, management
+    or storage path. So a group with a remote follower on a host with no
+    fabric card keeps the existing wait. When the group cannot keep
     notification, every rank logs why.
     """
     from ..distributed import MPIDist
 
     selected = os.environ.get("TLLM_MPI_IDLE_NOTIFICATION", "auto")
-    remote = os.environ.get("TLLM_MPI_IDLE_NOTIFICATION_REMOTE", "auto")
-    wake = tuple(os.environ.get(name, default) for name, default in _WAKE_SWITCHES)
     if not isinstance(executor.dist, MPIDist):
         _check_switch("TLLM_MPI_IDLE_NOTIFICATION", [selected])
-        _check_switch("TLLM_MPI_IDLE_NOTIFICATION_REMOTE", [remote])
-        for (name, _), value in zip(_WAKE_SWITCHES, wake):
-            _check_switch(name, [value])
         return None
     from tensorrt_llm._utils import mpi_comm
     from tensorrt_llm.logger import logger
@@ -2945,17 +2768,6 @@ def prepare_idle_notification(executor: PyExecutor) -> IdleNotificationRuntime |
     # A local opt-out applies to the entire group.
     if "0" in selections:
         return None
-    remotes = comm.allgather(remote)
-    _check_switch("TLLM_MPI_IDLE_NOTIFICATION_REMOTE", remotes, " on every rank")
-    # Every rank checks every value, then takes the leader's. The same
-    # allgather carries each rank's host name: with the front-end opt-in, a
-    # remote follower without a card routes to the leader's host.
-    wakes = comm.allgather(wake + (socket.gethostname().split(".")[0],))
-    for index, (name, _) in enumerate(_WAKE_SWITCHES):
-        _check_switch(name, [values[index] for values in wakes], " on every rank")
-    (frontend,) = wakes[0][: len(_WAKE_SWITCHES)]
-    allow_frontend = frontend == "1"
-    leader_host = wakes[0][len(_WAKE_SWITCHES)] if len(wakes[0]) > len(_WAKE_SWITCHES) else None
     from mpi4py import MPI
 
     failure = None
@@ -2998,29 +2810,20 @@ def prepare_idle_notification(executor: PyExecutor) -> IdleNotificationRuntime |
         tiers, node_group = [WakeTier.REMOTE] * comm.Get_size(), None
         failure = failure or str(error)
     socket_follower = member != 0 and tiers[member] is WakeTier.REMOTE
-    rdma_devices = None
-    if failure is None:
-        try:
-            rdma_devices = _rdma_devices()
-        except ValueError as error:
-            failure = str(error)
-    candidates = _remote_candidates(remotes)
     gpu_pci = None
-    if socket_follower or (executor.dist.rank == 0 and candidates):
+    if socket_follower or executor.dist.rank == 0:
         gpu_pci = remote_wake.gpu_pci_address(getattr(executor, "device_id", None))
     address_note = None
     card = None
     no_zmq = False
     if failure is None and socket_follower:
-        found = _follower_address(
-            executor.dist.rank, leader_host, gpu_pci, rdma_devices, allow_frontend
-        )
+        found = _follower_address(executor.dist.rank, gpu_pci)
         address, address_note = found.address, found.note
         if found.card is not None:
             card = (found.card.device, found.card.link, found.card.vrf, found.card.port)
         if address is None:
             # Only a follower without RDMA needs a socket address.
-            if "rdma" in candidates and found.choice is not None:
+            if found.choice is not None:
                 logger.info(
                     f"MPI idle notification: rank {executor.dist.rank} has no socket address "
                     f"({address_note}); it needs RDMA on its fabric card"
@@ -3030,14 +2833,6 @@ def prepare_idle_notification(executor: PyExecutor) -> IdleNotificationRuntime |
                 failure = address_note
         # ZeroMqQueue binds and connects by the main table, never inside a VRF.
         no_zmq = no_zmq or found.vrf is not None
-    if failure is None and executor.dist.rank == 0 and candidates:
-        # The leader's own map entry, if any, is the GID its RoCE cards prefer.
-        # It is never required: the leader connects to each TCP follower
-        # from its own card on that follower's rail.
-        try:
-            address = str(_address_map_entry())
-        except (KeyError, TypeError, ValueError):
-            address = None
     # Each rank's setup failure (None if none), and whether it is a follower
     # without a socket address that ZeroMqQueue can use (it keeps notification
     # on RDMA alone, or only a VRF holds its address): not a failure, but every
@@ -3064,12 +2859,10 @@ def prepare_idle_notification(executor: PyExecutor) -> IdleNotificationRuntime |
         address,
         tiers,
         node_group,
-        remote=candidates,
+        remote=_REMOTE_ORDER,
         gpu_pci=gpu_pci,
-        rdma_devices=rdma_devices,
         address_note=address_note,
         addressless=(r for r, (_, no_socket) in enumerate(outcomes) if no_socket),
-        allow_frontend=allow_frontend,
         card=card,
         measure=True,
     )

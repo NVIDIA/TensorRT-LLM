@@ -3062,11 +3062,8 @@ def test_one_rank_opt_out_disables_group_before_socket_or_communicator_dup(monke
         "opt_out",
         "peer_opt_out",
         "non_mpi",
-        "map",
         "no_card",
         "card_without_ipv4",
-        "bad_map",
-        "loopback",
         "thread_capability",
         "world_mismatch",
         "progress_mode",
@@ -3092,12 +3089,12 @@ def test_auto_selection_uses_capabilities_without_force(monkeypatch, scenario) -
         selections = ["auto", "1"]
     elif scenario == "peer_opt_out":
         selections = ["auto", "0"]
-    # Rank 1 is a remote follower: its socket address is its fabric card's,
-    # and the address map is only an override; rank 0 never needs one.
+    # Rank 1 is a remote follower: its socket address is its fabric card's; rank 0 never needs
+    # one.
     executor, comm, mpi = _fake_mpi_world(
         monkeypatch,
         1,
-        [selections, ["auto", "auto"]],
+        [selections],
         lambda value: [
             ("peer unavailable" if scenario == "peer_unavailable" else None, False),
             value,
@@ -3145,12 +3142,6 @@ def test_auto_selection_uses_capabilities_without_force(monkeypatch, scenario) -
     _described(monkeypatch, {})
     if scenario != "unset":
         monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION", selection)
-    if scenario == "bad_map":
-        monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", "not JSON")
-    elif scenario == "loopback":
-        monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", '{"worker":"127.0.0.1"}')
-    elif scenario == "map":
-        monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", '{"worker":"192.0.2.1"}')
     if scenario in ("invalid_selection", "one", "mixed_one"):
         # "1" is not a value: notification selects itself, and 0 is the one opt-out.
         with pytest.raises(ValueError, match="selection must be auto or 0"):
@@ -3158,18 +3149,10 @@ def test_auto_selection_uses_capabilities_without_force(monkeypatch, scenario) -
         comm.Dup.assert_not_called()
         return
     result = runtime.prepare_idle_notification(executor)
-    expected = scenario in (
-        "unset",
-        "auto",
-        "map",
-        "card_without_ipv4",
-        "bad_map",
-        "loopback",
-        "vrf",
-    )
+    expected = scenario in ("unset", "auto", "card_without_ipv4", "vrf")
     assert isinstance(result, IdleNotificationRuntime) is expected
     assert comm.Dup.call_count == int(expected)
-    if scenario in ("unset", "auto", "map", "bad_map", "loopback", "vrf"):
+    if scenario in ("unset", "auto", "vrf"):
         assert result._address == "192.0.2.1"
     if scenario == "card_without_ipv4":
         # No socket address: the follower keeps notification on RDMA alone.
@@ -3212,7 +3195,7 @@ def test_a_communicator_smaller_than_the_executors_world_reaches_the_vote(monkey
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
     executor, comm, _ = _fake_mpi_world(
-        monkeypatch, 1, [["auto", "auto"], ["auto", "auto"]], lambda value: [(None, False), value]
+        monkeypatch, 1, [["auto", "auto"]], lambda value: [(None, False), value]
     )
     comm.Get_size.return_value = 1
     comm.Get_rank.return_value = 0
@@ -3486,7 +3469,7 @@ def test_a_runtime_that_cannot_split_by_node_keeps_the_existing_wait(monkeypatch
         pass
 
     executor, comm, mpi = _fake_mpi_world(
-        monkeypatch, rank, [["auto", "auto"]] * 2, lambda value: [value, value]
+        monkeypatch, rank, [["auto", "auto"]], lambda value: [value, value]
     )
     mpi.COMM_TYPE_SHARED, mpi.Exception = 1, MPIError
     comm.Split_type = Mock(side_effect=MPIError("MPI_ERR_OTHER"))
@@ -3517,7 +3500,7 @@ def test_a_node_split_refused_on_some_ranks_only_raises_after_the_bound(monkeypa
     class MPIError(Exception):
         pass
 
-    executor, comm, mpi = _fake_mpi_world(monkeypatch, 1, [["auto", "auto"]] * 2)
+    executor, comm, mpi = _fake_mpi_world(monkeypatch, 1, [["auto", "auto"]])
     mpi.COMM_TYPE_SHARED, mpi.Exception = 1, MPIError
     comm.Split_type = Mock(side_effect=MPIError("MPI_ERR_OTHER"))
     unmet = SimpleNamespace(Test=Mock(return_value=False))  # the others never arrive
@@ -3531,8 +3514,8 @@ def test_a_node_split_refused_on_some_ranks_only_raises_after_the_bound(monkeypa
     with pytest.raises(runtime._NodeSplitUnavailable, match="MPI_ERR_OTHER"):
         runtime.prepare_idle_notification(executor)
     assert time.monotonic() - start >= 0.05
-    # The selection, the remote transport and the switches; not the setup's vote.
-    assert comm.allgather.call_count == 3
+    # The selection; not the setup's vote.
+    assert comm.allgather.call_count == 1
     assert runtime._UNMET_MEETINGS == [unmet]
     comm.Dup.assert_not_called()
     error.assert_called_once_with(
@@ -3548,7 +3531,7 @@ def test_same_node_follower_needs_no_interface_map(monkeypatch, peer_failure) ->
     executor, comm, _ = _fake_mpi_world(
         monkeypatch,
         1,
-        [["auto", "auto"]] * 2,
+        [["auto", "auto"]],
         lambda value: [("peer unavailable" if peer_failure else None, False), value],
     )
     operations = []
@@ -3582,7 +3565,7 @@ def test_a_leader_whose_node_group_close_fails_after_the_vote_keeps_the_existing
     from tensorrt_llm.logger import logger
 
     executor, comm, _ = _fake_mpi_world(
-        monkeypatch, 0, [["auto", "auto"]] * 2, lambda value: [value, ("peer unavailable", False)]
+        monkeypatch, 0, [["auto", "auto"]], lambda value: [value, ("peer unavailable", False)]
     )
     group = _FakeNodeGroup([])
     group.close = Mock(side_effect=OSError(errno.EINVAL, "Invalid argument"))
@@ -3610,7 +3593,7 @@ def test_leader_counts_followers_by_tier_without_naming_a_transport(monkeypatch,
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm.logger import logger
 
-    executor, comm, _ = _fake_mpi_world(monkeypatch, 0, [["auto", "auto"]] * 2)
+    executor, comm, _ = _fake_mpi_world(monkeypatch, 0, [["auto", "auto"]])
     group = None
     if same_node:
         group = _FakeNodeGroup([])

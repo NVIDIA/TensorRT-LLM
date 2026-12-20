@@ -322,8 +322,8 @@ def test_zeromq_queue_screens_the_leaders_route_before_any_queue_opens(monkeypat
     monkeypatch.setattr(logger, "info", info)
     screened = []
 
-    def egress(peer, local=None, allow_frontend=False, *args, **kwargs):
-        screened.append((peer, local, allow_frontend))
+    def egress(peer, local=None, *args, **kwargs):
+        screened.append((peer, local))
         return "default-route on front0" if peer == "127.0.0.3" else None
 
     monkeypatch.setattr(runtime.remote_wake, "refused_egress", egress)
@@ -334,14 +334,14 @@ def test_zeromq_queue_screens_the_leaders_route_before_any_queue_opens(monkeypat
     def run(rank):
         _RANK.value = rank
         executor = _remote_executor(rank)
-        # ZeroMqQueue alone (TLLM_MPI_IDLE_NOTIFICATION_REMOTE=zmq): no TCP setup screens first.
+        # ZeroMqQueue alone (no other transport given): no TCP setup screens first.
         worker = IdleNotificationRuntime(world.comm(rank), addresses[rank], tiers, None, remote=())
         with worker.worker(executor):
             installed = executor.request_broadcaster.idle_notification
         return worker.remote_transport, installed, executor._idle_notification_runtime
 
     assert _run_ranks(3, run) == [(None, None, None)] * 3
-    assert screened == [("127.0.0.2", None, False), ("127.0.0.3", None, False)]
+    assert screened == [("127.0.0.2", None), ("127.0.0.3", None)]
     line = (
         "MPI idle notification inactive (auto): remote follower 2 has no socket path for "
         "ZeroMqQueue (the leader's path to it is a never path: default-route on front0); "
@@ -370,7 +370,7 @@ def test_zeromq_queue_screens_the_leaders_dial_by_the_port_the_queue_took(monkey
     monkeypatch.setattr(logger, "info", info)
     screened = []
 
-    def egress(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+    def egress(peer, local=None, *, port=0, oif=None):
         screened.append((peer, port))
         # Follower 2's queue took port 2 (_ThreadQueue's), which a rule sends out a storage port.
         return "storage on stor0" if port == 2 else None
@@ -731,34 +731,6 @@ def test_a_failed_close_of_a_discarded_link_still_reaches_the_zeromq_fallback(mo
     assert [
         call.args[0] for call in warning.call_args_list if "a link's close" in call.args[0]
     ] == ["MPI idle notification: a link's close ([Errno 5] the socket's close failed)"]
-
-
-@pytest.mark.parametrize(
-    "values,expected",
-    [
-        (["auto", "auto"], ("rdma", "tcp")),
-        (["auto", "rdma"], ("rdma",)),
-        (["auto", "tcp"], ("tcp",)),
-        (["rdma", "tcp"], ()),
-        (["tcp", "zmq"], ()),
-        (["zmq", "zmq"], ()),
-    ],
-)
-def test_each_rank_can_only_narrow_the_remote_transports(values, expected) -> None:
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-
-    assert runtime._remote_candidates(values) == expected
-
-
-@pytest.mark.parametrize("value", ["", "rdma0", "socket", "0"])
-def test_invalid_remote_transport_is_rejected_on_every_rank(monkeypatch, value) -> None:
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-
-    executor, comm, _ = _fake_mpi_world(monkeypatch, 0, [["auto", "auto"], ["auto", value]])
-
-    with pytest.raises(ValueError, match="remote transport must be"):
-        runtime.prepare_idle_notification(executor)
-    comm.Dup.assert_not_called()
 
 
 def test_remote_zmq_selection_keeps_zeromq_queue(monkeypatch) -> None:
@@ -2113,9 +2085,7 @@ def test_rdma_followers_receive_on_their_fabric_card_and_the_summary_counts_tier
     results, message = _run_rdma_world(monkeypatch, fabric, 3)
     assert [transport for transport, _, _ in results] == ["rdma"] * 3
     receivers = [domain for domain in fabric.domains if domain.receiver]
-    assert [domain.options for domain in receivers] == [
-        {"fabric": True, "gpu_pci": None, "devices": None}
-    ] * 2
+    assert [domain.options for domain in receivers] == [{"fabric": True, "gpu_pci": None}] * 2
     assert message == (
         "MPI idle notification remote followers: rdma 2 (tier 1: 1; tier 2: 1; the leader sends "
         "from mlx5_0 (2)); rank 1: rdma on mlx5_0 (tier 1); rank 2: rdma on mlx5_0 (tier 2)"
@@ -2141,13 +2111,13 @@ def test_rank_zeros_line_names_every_followers_transport_and_why() -> None:
         "mlx5_6 (1)), tcp 1; rank 1: rdma on mlx5_0 (tier 1); rank 2: rdma on mlx5_6 (tier 2); "
         "rank 3: tcp (rdma: not-fabric); rank 4: rdma on mlx5_1"
     )
-    # TCP only by the setting.
+    # TCP only, as the transports given allow.
     assert line([1], ("tcp",), {1: "tcp"}, {}, {}, {}, {}) == prefix + (
         "tcp 1; rank 1: tcp (rdma not selected)"
     )
-    # ZeroMQ by the setting, and because two followers have no other path.
+    # ZeroMQ when no other transport is given, and because two followers have no other path.
     assert line([1, 2], (), {}, {}, {}, {}, {}) == prefix + (
-        "zmq 2 (TLLM_MPI_IDLE_NOTIFICATION_REMOTE=zmq); rank 1: zmq; rank 2: zmq"
+        "zmq 2 (no other transport); rank 1: zmq; rank 2: zmq"
     )
     reasons = {2: ["rdma: down", "tcp: listen: EADDRNOTAVAIL"], 3: ["rdma: x", "tcp: y"]}
     assert line([1, 2, 3], ("rdma", "tcp"), {}, reasons, {}, {}, {}) == prefix + (
@@ -2242,14 +2212,13 @@ def test_only_a_follower_without_rdma_needs_a_socket_address(monkeypatch, fabric
     executor, comm, _ = _fake_mpi_world(
         monkeypatch,
         1,
-        [["auto", "auto"], ["auto", "auto"]],
+        [["auto", "auto"]],
         lambda failure: [(None, False), failure],
     )
     tiers = [runtime.WakeTier.REMOTE] * 2
     monkeypatch.setattr(runtime, "_select_wake_tiers", Mock(return_value=(tiers, None)))
     monkeypatch.setattr(runtime.socket, "gethostname", Mock(return_value="worker.example"))
-    # A loopback entry is no address it may use, and the InfiniBand card has no IPoIB address.
-    monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", '{"worker": "127.0.0.1"}')
+    # The InfiniBand card has no IPoIB address.
     monkeypatch.setattr(runtime.remote_wake, "gpu_pci_address", Mock(return_value="0002:81:00.0"))
     _described(monkeypatch, {})
     card = _card("mlx5_0", tier=2 if fabric else 0, why="ok" if fabric else "other-socket")
@@ -2259,17 +2228,12 @@ def test_only_a_follower_without_rdma_needs_a_socket_address(monkeypatch, fabric
     info = Mock()
     monkeypatch.setattr(logger, "info", info)
     note = (
-        "its address-map entry 127.0.0.1 is refused (not a card's GID or its IPoIB interface's "
-        "first address); "
-        + (
-            "its card mlx5_0 has no IPv4 address"
-            if fabric
-            else "no fabric card for its GPU (other-socket)"
-        )
-        + "; TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1 allows the front end"
+        "its card mlx5_0 has no IPv4 address"
+        if fabric
+        else "no fabric card for its GPU (other-socket)"
     )
     result = runtime.prepare_idle_notification(executor)
-    topology.assert_called_once_with("0002:81:00.0", local_ip="127.0.0.1", devices=None)
+    topology.assert_called_once_with("0002:81:00.0")
     lines = [call.args[0] for call in info.call_args_list]
     if fabric:
         # On its fabric card it keeps notification, without a socket.
@@ -2289,25 +2253,6 @@ def test_only_a_follower_without_rdma_needs_a_socket_address(monkeypatch, fabric
         comm.Dup.assert_not_called()
 
 
-@pytest.mark.parametrize("value", ["mlx5_0, mlx5_1", "mlx5_0,,mlx5_1"])
-def test_a_malformed_rdma_device_list_keeps_the_existing_wait(monkeypatch, value) -> None:
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-
-    executor, comm, _ = _fake_mpi_world(
-        monkeypatch,
-        1,
-        [["auto", "auto"], ["auto", "auto"]],
-        lambda failure: [(None, False), failure],
-    )
-    monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_RDMA_DEVICES", value)
-    tiers = [runtime.WakeTier.REMOTE] * 2
-    monkeypatch.setattr(runtime, "_select_wake_tiers", Mock(return_value=(tiers, None)))
-    assert runtime.prepare_idle_notification(executor) is None
-    failure, _ = comm.allgather.call_args_list[-1].args[0]
-    assert failure.startswith("TLLM_MPI_IDLE_NOTIFICATION_RDMA_DEVICES must name devices")
-    comm.Dup.assert_not_called()
-
-
 def test_a_setup_failure_with_an_empty_message_keeps_every_rank_on_the_existing_wait(
     monkeypatch,
 ) -> None:
@@ -2320,37 +2265,14 @@ def test_a_setup_failure_with_an_empty_message_keeps_every_rank_on_the_existing_
     executor, comm, _ = _fake_mpi_world(
         monkeypatch,
         1,
-        [["auto", "auto"], ["auto", "auto"]],
+        [["auto", "auto"]],
         lambda mine: [(None, False) if isinstance(mine, tuple) else None, mine],
     )
     tiers = [runtime.WakeTier.REMOTE] * 2
     monkeypatch.setattr(runtime, "_select_wake_tiers", Mock(return_value=(tiers, None)))
-    monkeypatch.setattr(runtime, "_rdma_devices", Mock(side_effect=ValueError()))
+    # No socket address, and no RDMA card, with an empty reason.
+    empty = runtime._SocketAddress(None, "", None, None, None)
+    monkeypatch.setattr(runtime, "_follower_address", Mock(return_value=empty))
     assert runtime.prepare_idle_notification(executor) is None
     comm.Dup.assert_not_called()
     assert comm.allgather.call_args_list[-1].args[0] == ("", False)
-
-
-def test_the_leader_takes_its_own_map_entry_for_rdma_and_tcp(monkeypatch) -> None:
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-
-    tiers = [runtime.WakeTier.REMOTE] * 2
-    monkeypatch.setattr(runtime, "_select_wake_tiers", Mock(return_value=(tiers, None)))
-
-    def leader(host: str, remote: str):
-        executor, _, _ = _fake_mpi_world(monkeypatch, 0, [["auto", "auto"], [remote, remote]])
-        monkeypatch.setattr(runtime.socket, "gethostname", lambda: host)
-        monkeypatch.setenv(
-            "TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", '{"leader": "192.0.2.10", "other": 3221225994}'
-        )
-        monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_REMOTE", remote)
-        result = runtime.prepare_idle_notification(executor)
-        return result._address, result._remote
-
-    # RDMA takes its device by it; TCP the VRF it dials from, if only a VRF
-    # holds it. ZeroMqQueue's leader only connects, by the main table.
-    assert leader("leader.example", "auto") == ("192.0.2.10", ("rdma", "tcp"))
-    assert leader("leader.example", "tcp") == ("192.0.2.10", ("tcp",))
-    assert leader("leader.example", "zmq") == (None, ())
-    # An entry that is not a string is no address: the leader then takes the first RoCE v2 GID.
-    assert leader("other.example", "auto")[0] is None

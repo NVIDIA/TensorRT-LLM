@@ -218,19 +218,13 @@ class _FakeMPIDist(SimpleNamespace):
     """Passes ``prepare_idle_notification``'s ``isinstance(executor.dist, MPIDist)`` check."""
 
 
-# Every rank's wake switches when unset: front-end sockets.
-_WAKE_DEFAULTS = ("0",)
-
-
 def _fake_mpi_world(monkeypatch, rank: int, answers, rest=None):
-    """Patch a two-rank MPI world in which this process is ``rank``, with every switch unset.
+    """Patch a two-rank MPI world in which this process is ``rank``, with the selection unset.
 
     Args:
         monkeypatch: The test's ``monkeypatch``.
         rank: This process's rank.
-        answers: The first allgathers' results, in order: the selection, the
-            remote transport, and the leader's switches (each rank's front-end
-            socket notices). Without the last, every rank has the defaults.
+        answers: The first allgathers' results, in order: the selection.
         rest: The result of each later allgather (each rank's setup failure and
             whether it has no socket address) from the value passed; ``None``
             answers ``[(None, False), (None, False)]``.
@@ -242,9 +236,6 @@ def _fake_mpi_world(monkeypatch, rank: int, answers, rest=None):
     from tensorrt_llm import _utils
     from tensorrt_llm._torch import distributed
 
-    answers = list(answers)
-    if len(answers) == 2:
-        answers.append([_WAKE_DEFAULTS, _WAKE_DEFAULTS])
     answers = iter(answers)
 
     def allgather(value):
@@ -263,8 +254,7 @@ def _fake_mpi_world(monkeypatch, rank: int, answers, rest=None):
     monkeypatch.setattr(distributed, "MPIDist", _FakeMPIDist, raising=False)
     monkeypatch.setattr(_utils, "mpi_comm", lambda: comm, raising=False)
     monkeypatch.setitem(sys.modules, "mpi4py", SimpleNamespace(MPI=mpi))
-    for name in ("", "_REMOTE", "_ADDRESSES", "_RDMA_DEVICES", "_FRONTEND_TCP"):
-        monkeypatch.delenv(f"TLLM_MPI_IDLE_NOTIFICATION{name}", raising=False)
+    monkeypatch.delenv("TLLM_MPI_IDLE_NOTIFICATION", raising=False)
     executor = _ordinary_executor()
     executor.dist = _FakeMPIDist(rank=rank, world_size=2, tp_size=2, cp_size=1, pp_size=1)
     return executor, comm, mpi

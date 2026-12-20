@@ -251,9 +251,7 @@ def test_a_pinned_pair_takes_one_verdict_and_opens_both_ends_on_their_cards(monk
     unpin the pair. Fail-before (that route): the pinned listener was screened with no source, so
     from the front end, and the pair was dialed unpinned."""
     egress = Mock(
-        side_effect=lambda peer, local=None, allow_frontend=False, *, port=0, oif=None: (
-            _from_the_front_end(local, oif)
-        )
+        side_effect=lambda peer, local=None, *, port=0, oif=None: (_from_the_front_end(local, oif))
     )
     run = _run_pin_pair(monkeypatch, _pin_choice(**_PINNED), egress=egress)
     assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
@@ -316,7 +314,7 @@ def test_a_pin_that_fails_at_setup_leaves_the_pair_unpinned_and_says_why(
     )
 
 
-def _plain_route_refused(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+def _plain_route_refused(peer, local=None, *, port=0, oif=None):
     """The leader's screen where the main table's route to a follower leaves by the front end's
     default route, while the route through ``ib_p1r1`` (the pinned card's device) does not from
     the card's address, which the pinned socket binds. That route names the front end's address
@@ -354,9 +352,9 @@ def test_a_pinned_pair_whose_plain_route_is_refused_is_served_only_pinned(
     # The early screens, then the pinned listener's own port through the pin's device: the pinned
     # route's from the card's address.
     assert [(call.args, call.kwargs) for call in screen.call_args_list] == [
-        (("127.0.0.1", None, False), {}),
-        (("127.0.0.1", "127.0.0.1", False), {"oif": "ib_p1r1"}),
-        (("127.0.0.1", "127.0.0.1", False), {"oif": "ib_p1r1", "port": 50001}),
+        (("127.0.0.1", None), {}),
+        (("127.0.0.1", "127.0.0.1"), {"oif": "ib_p1r1"}),
+        (("127.0.0.1", "127.0.0.1"), {"oif": "ib_p1r1", "port": 50001}),
     ]
     # Both ends asked for the pin, the leader with its card's address.
     assert run.binds == [(1, "ib_p1r1", "127.0.0.1"), (0, "ib_p1r1", "127.0.0.1")]
@@ -390,7 +388,7 @@ _UNPINNED = dict(pin=0, why="off", end="the source", note="unpinned")
     [
         (
             _UNPINNED,
-            lambda peer, local=None, allow_frontend=False, *, port=0, oif=None: (
+            lambda peer, local=None, *, port=0, oif=None: (
                 "storage on ib_p1r1" if port == 40001 else None
             ),
             (),
@@ -398,7 +396,7 @@ _UNPINNED = dict(pin=0, why="off", end="the source", note="unpinned")
         ),
         (
             _PINNED,
-            lambda peer, local=None, allow_frontend=False, *, port=0, oif=None: (
+            lambda peer, local=None, *, port=0, oif=None: (
                 "default-route on front0"
                 if oif is None
                 else ("storage on ib_p1r1" if port == 50001 else None)
@@ -408,7 +406,7 @@ _UNPINNED = dict(pin=0, why="off", end="the source", note="unpinned")
         ),
         (
             _UNPINNED,
-            lambda peer, local=None, allow_frontend=False, *, port=0, oif=None: None,
+            lambda peer, local=None, *, port=0, oif=None: None,
             (1,),
             "(its listener's port is unknown)",
         ),
@@ -455,7 +453,7 @@ def test_a_refused_plain_route_still_refuses_a_pair_the_pin_does_not_clear(
     leader would dial is refused too, so the leader opens no channel and the group keeps the
     existing wait."""
 
-    def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+    def screen(peer, local=None, *, port=0, oif=None):
         return pinned_route if oif else "default-route on front0"
 
     run = _run_pin_pair(monkeypatch, choice, egress=Mock(side_effect=screen))
@@ -493,11 +491,11 @@ def _port_screens(vrf):
     pin's device."""
     if not vrf:
         return [
-            (("127.0.0.1", None, False), {}),
-            (("127.0.0.1", None, False), {"port": 40001}),
-            (("127.0.0.1", "127.0.0.1", False), {"oif": "ib_p1r1", "port": 50001}),
+            (("127.0.0.1", None), {}),
+            (("127.0.0.1", None), {"port": 40001}),
+            (("127.0.0.1", "127.0.0.1"), {"oif": "ib_p1r1", "port": 50001}),
         ]
-    bound = ("127.0.0.1", "127.0.0.1", False)
+    bound = ("127.0.0.1", "127.0.0.1")
     return [
         (bound, {"oif": vrf}),
         (bound, {"oif": vrf, "port": 40001}),
@@ -519,7 +517,7 @@ def test_a_pinned_listener_refused_by_its_port_is_dialed_unpinned(monkeypatch, l
     pinned listener was never screened, and the leader's channel stayed pinned; with a device
     pin, the pinned listener was screened with no source, so from the front end."""
 
-    def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+    def screen(peer, local=None, *, port=0, oif=None):
         if oif is not None and port == 50001:
             return "storage on ib_p2r1"
         return _from_the_front_end(local, oif)
@@ -559,7 +557,7 @@ def test_a_plain_listener_refused_by_its_port_is_dialed_pinned_only(
     pinned listener was never screened, and with a device pin, whose pinned listener was screened
     with no source, so from the front end)."""
 
-    def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+    def screen(peer, local=None, *, port=0, oif=None):
         return "storage on ib_p2r1" if port == 40001 else _from_the_front_end(local, oif)
 
     egress = Mock(side_effect=screen)
@@ -602,7 +600,7 @@ def test_a_route_refused_without_a_port_is_judged_by_its_listeners_ports(monkeyp
     verdict = {"unpinned": _UNPINNED, "vrf": _LEADER_VRF_PINNED}.get(case, _PINNED)
     refused_ports = (0, 40001) if case == "pinned_only" else (0,)
 
-    def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+    def screen(peer, local=None, *, port=0, oif=None):
         return "default-route on front0" if port in refused_ports else None
 
     egress = Mock(side_effect=screen)
@@ -616,7 +614,7 @@ def test_a_route_refused_without_a_port_is_judged_by_its_listeners_ports(monkeyp
     if case == "unpinned":
         screens = screens[:2]
     elif case != "vrf":
-        screens.insert(1, (("127.0.0.1", "127.0.0.1", False), {"oif": "ib_p1r1"}))
+        screens.insert(1, (("127.0.0.1", "127.0.0.1"), {"oif": "ib_p1r1"}))
     assert [(call.args, call.kwargs) for call in egress.call_args_list] == screens
     if case == "unpinned":
         assert run.binds == [(1, None, "127.0.0.1"), (0, None, None)]
@@ -789,7 +787,7 @@ def test_a_leader_whose_ipoib_address_only_a_vrf_holds_screens_that_vrfs_route(
     Fail-before: the leader took the VRF from the GID, so it screened the main table's route,
     from no source, and connected over vrf_r1's refused route."""
 
-    def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+    def screen(peer, local=None, *, port=0, oif=None):
         return "default-route on front0" if refused and oif == "vrf_r1" else None
 
     egress = Mock(side_effect=screen)
@@ -827,7 +825,7 @@ def test_a_leader_whose_card_vrf_niql_could_not_read_dials_no_unscreened_route(m
     the group keeps the existing wait. Fail-before: the leader screened the main table's routes,
     then dialed inside vrf_r1 by a route it never screened."""
 
-    def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+    def screen(peer, local=None, *, port=0, oif=None):
         # A lookup from the card's address with no device judges only that address's device.
         return "default-route on front0" if oif == "vrf_r1" or local is None else None
 
@@ -847,7 +845,7 @@ def test_a_leader_whose_card_vrf_niql_could_not_read_dials_no_unscreened_route(m
     assert run.binds == []
     # Only ZeroMqQueue's screen of the main table's route.
     assert [(call.args, call.kwargs) for call in egress.call_args_list] == [
-        (("127.0.0.1", None, False), {})
+        (("127.0.0.1", None), {})
     ]
     assert run.results == [(None, None), (None, None)]
     line = (
@@ -907,7 +905,7 @@ def test_a_dial_from_a_vrf_card_enters_the_screened_vrf_before_binding_its_addre
 
     monkeypatch.setattr(remote_wake, "describe", describe)
 
-    def screen(peer, local=None, allow_frontend=False, *, port=0, oif=None):
+    def screen(peer, local=None, *, port=0, oif=None):
         return None if oif == "vrf_r1" else "default-route on front0"
 
     egress = Mock(side_effect=screen)
@@ -986,7 +984,7 @@ def test_a_dial_from_a_vrf_card_enters_the_screened_vrf_before_binding_its_addre
         # The early screen, then the plain listener's by the port it took (NIQL closes the
         # listener once it admits the dial): inside vrf_r1, from the card's address, and never the
         # main table's route, which the screen refuses.
-        bound = ("127.0.0.1", "127.0.0.1", False)
+        bound = ("127.0.0.1", "127.0.0.1")
         calls = [(call.args, call.kwargs) for call in egress.call_args_list]
         assert calls == [(bound, {"oif": "vrf_r1"}), (bound, {"oif": "vrf_r1", "port": ANY})], calls
         assert calls[1][1]["port"] > 0
@@ -1227,7 +1225,7 @@ def test_a_roce_card_whose_vrf_niql_could_not_read_has_no_socket_address(
     """NIQL for real, on the two-port RoCE host with port 1's network device eth_p1 in the VRF vrf9.
     NIQL takes a RoCE card's VRF from its GID's network device's master link. When that link cannot
     be read (EIO, from NIQL's test hook), NIQL could not read the card. It has no GID then, so it
-    gives no socket address and holds none. Neighbours: with no master link, the address is in no
+    gives no socket address. Neighbours: with no master link, the address is in no
     VRF; with the link read, it is in vrf9. NIQL's hook stands in for the kernel's answer that vrf9
     is a VRF. Fail-before: NIQL read a failed link as no master, so port 1 gave 10.66.1.11 outside
     vrf9, and the caller screened only the main table's route."""
@@ -1273,26 +1271,22 @@ def test_a_roce_card_whose_vrf_niql_could_not_read_has_no_socket_address(
     def port_1():
         topology = _remote_wake.topology("0000:03:00.0", sys_root=root)
         card = next(card for card in topology.cards if card.port == 1)
-        return (
-            card,
-            _remote_wake.card_socket(card),
-            _remote_wake.card_holding(topology, "10.66.1.11"),
-        )
+        return card, _remote_wake.card_socket(card)
 
     hooks.niql_test_set_rtnl_link(kind_hook, None)
     try:
         master.symlink_to("../vrf9")
         hooks.niql_test_set_link_fail(b"net/eth_p1/master", errno.EIO, -1)
         try:
-            card, socket, holder = port_1()
+            card, socket = port_1()
         finally:
             hooks.niql_test_set_link_fail(None, 0, 0)
-        assert (card.why, card.address, socket, holder) == ("scan", None, (None, ""), None)
-        card, socket, holder = port_1()
-        assert (socket, holder) == (("10.66.1.11", "vrf9"), (card, "vrf9"))
+        assert (card.why, card.address, socket) == ("scan", None, (None, ""))
+        card, socket = port_1()
+        assert socket == ("10.66.1.11", "vrf9")
         master.unlink()
-        card, socket, holder = port_1()
-        assert (socket, holder) == (("10.66.1.11", ""), (card, ""))
+        card, socket = port_1()
+        assert socket == ("10.66.1.11", "")
     finally:
         hooks.niql_test_set_rtnl_link(None, None)
 
@@ -1347,9 +1341,9 @@ def test_an_end_without_a_matching_descriptor_keeps_the_pair_unpinned(monkeypatc
 
 
 def test_an_end_describes_its_card_with_its_socket_address(monkeypatch) -> None:
-    """A RoCE card holds two IPv4 GIDs, and the follower's socket address is the second, which its
-    address-map entry chose. NIQL describes the card with the address it is asked for, or else
-    with its first GID, so each end asks for its channel's address: the descriptor then matches
+    """A RoCE card holds two IPv4 GIDs, and the follower's socket address is the second. NIQL
+    describes the card with the address it is asked for, or else with its first GID, so each end
+    asks for its channel's address: the descriptor then matches
     and the pair pins. Fail-before: the follower's descriptor carried the first GID, so the pair
     had no verdict and stayed unpinned."""
 
