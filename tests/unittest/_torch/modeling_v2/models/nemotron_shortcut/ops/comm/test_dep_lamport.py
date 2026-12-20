@@ -920,6 +920,13 @@ def _run_mpi_worker() -> None:
     hq = dep_lmhead_allgather_fp8(hx, fp8_s, lm)
     all_hx = comm.allgather(hx.cpu())
 
+    # Non-power-of-two scale (12.6875 / 7.0) locks GPU reciprocal-multiply rounding against reference.
+    hx_mid = hx.clone()
+    hx_mid[0, 0] = 12.6875
+    scale_7 = torch.tensor([7.0], dtype=torch.float32, device=device)
+    hq_mid = dep_lmhead_allgather_fp8(hx_mid, scale_7, lm)
+    all_hx_mid = comm.allgather(hx_mid.cpu())
+
     # Odd-storage-offset BF16 A2A transpose check.
     bf16_base = torch.randn((world * 2 * 64 + 2,), dtype=torch.bfloat16, device=device)
     bf16_odd = bf16_base[1 : 1 + world * 2 * 64].view(world * 2, 64)
@@ -972,6 +979,7 @@ def _run_mpi_worker() -> None:
     ref_hq = dep_lmhead_allgather_fp8.reference(all_hx, fp8_s.cpu())
     _assert_fp8_equal(hq, ref_hq)
     assert torch.isnan(hq.cpu()[rank * 2 + 1, 3].float())
+    _assert_fp8_equal(hq_mid, dep_lmhead_allgather_fp8.reference(all_hx_mid, scale_7.cpu()))
     ref_bf16_odd = dep_lmhead_alltoall_transpose.reference(all_bf16_odd, rank)
     assert torch.equal(full_bf16_odd.cpu().view(torch.int16), ref_bf16_odd.view(torch.int16))
     ref_full = dep_lmhead_alltoall_transpose.reference(all_logits, rank)
@@ -1014,6 +1022,30 @@ def _run_mpi_worker() -> None:
     torch.testing.assert_close(odd_full.cpu(), ref_odd_full, atol=0.0, rtol=0.0)
     assert torch.equal(odd_toks.cpu(), dep_lmhead_argmax_exchange.reference(all_odd_logits, rank))
     lm_odd.close(mapping)
+
+    # Odd BF16 vocab_shard=3 is rejected when include_transpose=True, but succeeds greedy-only.
+    lm_odd_bf16_tr = k_lam.build_dep_lmhead_lamport(
+        mapping, 128, 3, 2, 4, device, include_transpose=True
+    )
+    assert all(comm.allgather(lm_odd_bf16_tr is None))
+    lm_odd_bf16 = k_lam.build_dep_lmhead_lamport(
+        mapping, 128, 3, 2, 4, device, include_transpose=False
+    )
+    assert all(comm.allgather(lm_odd_bf16 is not None))
+    assert lm_odd_bf16 is not None and lm_odd_bf16.a2a is None
+    odd_bf16_hx = torch.randn((2, 128), dtype=torch.bfloat16, device=device)
+    odd_bf16_hq = dep_lmhead_allgather_fp8(odd_bf16_hx, fp8_s, lm_odd_bf16)
+    all_odd_bf16_hx = comm.allgather(odd_bf16_hx.cpu())
+    odd_bf16_logits = torch.randn((world * 2, 3), dtype=torch.bfloat16, device=device)
+    odd_bf16_toks = dep_lmhead_argmax_exchange(odd_bf16_logits, lm_odd_bf16)
+    all_odd_bf16_logits = comm.allgather(odd_bf16_logits.cpu())
+    torch.cuda.synchronize()
+    comm.Barrier()
+    _assert_fp8_equal(odd_bf16_hq, dep_lmhead_allgather_fp8.reference(all_odd_bf16_hx, fp8_s.cpu()))
+    assert torch.equal(
+        odd_bf16_toks.cpu(), dep_lmhead_argmax_exchange.reference(all_odd_bf16_logits, rank)
+    )
+    lm_odd_bf16.close(mapping)
 
     # 9. Cross-rank geometry mismatch, non-default current device, and fault-injection consensus.
     bad_rows = 4 if rank == 0 else 8

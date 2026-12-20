@@ -366,7 +366,10 @@ class _Ring:
 
 
 def _close_rings(rings: tuple[_Ring | None, ...], mapping: Mapping | None = None) -> None:
-    """Synchronize, coordinate across ranks when `mapping` is given, and release peer buffers."""
+    """Synchronize, bracket ring drops with rank barriers when `mapping` is given, and release peer buffers.
+
+    Two-phase remote-IPC-unmap before local-export-free ordering belongs in shared `PeerBuffers`.
+    """
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     dist = None
@@ -3073,7 +3076,7 @@ def build_dep_lmhead_lamport(
         and hidden % 4 == 0
         and vocab_shard > 0
         and elem_bytes in (2, 4)
-        and (vocab_shard * elem_bytes) % 4 == 0
+        and (not include_transpose or (vocab_shard * elem_bytes) % 4 == 0)
         and max_rows > 0
     )
     geom = (world, hidden, vocab_shard, elem_bytes, max_rows, bool(include_transpose), local_valid)
@@ -3085,7 +3088,11 @@ def build_dep_lmhead_lamport(
         alloc_ok = False
         try:
             max_ag_words = world * max_rows * (hidden // 4)
-            max_a2a_words = (world - 1) * max_rows * ((vocab_shard * elem_bytes) // 4)
+            max_a2a_words = (
+                (world - 1) * max_rows * ((vocab_shard * elem_bytes) // 4)
+                if include_transpose
+                else 0
+            )
             max_arg_words = _lmhead_argmax_max_words(world, max_rows)
             ag = _build_ring(mapping, max_ag_words, device)
             if ag is not None and include_transpose:
