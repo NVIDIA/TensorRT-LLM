@@ -214,6 +214,9 @@ class K31Dep16AdaptiveBackend(AdaptiveEplbBackendModule):
         if launched is not None:
             self._decode_tactic_source = "a launch"
             return launched
+        if bucket.resolved_tactic is not None:
+            self._decode_tactic_source = "workspace sizing"
+            return bucket.resolved_tactic
         self._decode_tactic_source = "the default tables, no launch yet"
         return op._default_megamoe_tactic_for_problem(
             sm_version=get_sm_version(),

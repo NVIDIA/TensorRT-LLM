@@ -5,19 +5,29 @@
 from __future__ import annotations
 
 import os
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from threading import Lock
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch._subclasses.fake_tensor import FakeTensor
 
 import tensorrt_llm
 import tensorrt_llm.bindings
+from tensorrt_llm._startup_errors import OomKind, out_of_memory_kind
 from tensorrt_llm._torch.attention.backends.interface import MLAParams, PositionalEmbeddingParams
 from tensorrt_llm._torch.attention.rotary_embedding import RotaryEmbedding
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+if IS_CUTLASS_DSL_AVAILABLE:
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
+        cute_dsl_fp4_paged_mqa_logits,
+        cute_dsl_fp8_paged_mqa_logits,
+    )
 from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.modules.layer_norm import LayerNorm
 from tensorrt_llm._torch.modules.linear import Linear
@@ -26,7 +36,7 @@ from tensorrt_llm._torch.modules.multi_stream_utils import (
     maybe_execute_in_parallel,
 )
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
-from tensorrt_llm._torch.utils import Fp4QuantizedTensor, maybe_compile
+from tensorrt_llm._torch.utils import Fp4QuantizedTensor, is_torch_compiling, maybe_compile
 from tensorrt_llm._utils import (
     get_sm_version,
     is_sm_100f,
@@ -90,20 +100,44 @@ _INDEXER_MQA_LOGITS_ELEM_BUDGET = get_indexer_mqa_logits_elem_budget()
 _INDEXER_PACKED_LOGITS_ELEM_BUDGET = int(
     os.environ.get("TLLM_INDEXER_PACKED_LOGITS_ELEM_BUDGET", 1 << 28)
 )
-# Per-device allocator pool of the eager compressed MQA logits; see _mqa_logits_pool.
+# Per-device allocator pool of the eager compressed MQA logits; see _run_mqa_logits.
+# Kept for the life of the process (except on explicit device OOM eviction): PyTorch's
+# CUDA ``MemPool`` destructor runs ``cudaFree`` with the GIL held, which can deadlock
+# with another in-process executor replaying a CUDA graph that runs Python host functions
+# on the same GPU.
 _MQA_LOGITS_POOLS: dict[int, torch.cuda.MemPool] = {}
+_MQA_LOGITS_POOLS_LOCK = Lock()
 
 
-def _mqa_logits_pool(device: torch.device, max_seqlen_k: int):
-    """Allocator context of eager prefill MQA logits. Compressed logits (``max_seqlen_k > 0``, CSA2's
-    packed groups) change width with every group, so their own pool reuses one range where the
-    shared pool would map fresh multi-GiB ranges until a growth flushes the whole cache."""
+def _run_mqa_logits(
+    device: torch.device, max_seqlen_k: int, run: Callable[[], torch.Tensor]
+) -> torch.Tensor:
+    """Reuse a pool for varying compressed-logit widths, with one retry on device OOM."""
     if max_seqlen_k <= 0 or torch.cuda.is_current_stream_capturing():
-        return nullcontext()
-    pool = _MQA_LOGITS_POOLS.get(device.index)
-    if pool is None:
-        pool = _MQA_LOGITS_POOLS[device.index] = torch.cuda.MemPool()
-    return torch.cuda.use_mem_pool(pool, device=device)
+        return run()
+    device_index = torch.cuda.current_device() if device.index is None else device.index
+    with _MQA_LOGITS_POOLS_LOCK:
+        pool = _MQA_LOGITS_POOLS.get(device_index)
+        if pool is None:
+            pool = _MQA_LOGITS_POOLS[device_index] = torch.cuda.MemPool()
+            from tensorrt_llm._torch.memory.monitor import pools as monitor_pools
+
+            monitor_pools.register_pool(pool.id, "dsa_mqa_logits")
+    try:
+        with torch.cuda.use_mem_pool(pool, device=device):
+            return run()
+    except RuntimeError as exc:
+        if out_of_memory_kind(exc) is not OomKind.DEVICE:
+            raise
+    with _MQA_LOGITS_POOLS_LOCK:
+        if _MQA_LOGITS_POOLS.get(device_index) is pool:
+            del _MQA_LOGITS_POOLS[device_index]
+    del pool
+    logger.warning_once(
+        "Indexer logits pool ran out of device memory. Retrying with the default allocator.",
+        key=("indexer_logits_pool_oom", device_index),
+    )
+    return run()
 
 
 if TYPE_CHECKING:
@@ -338,7 +372,7 @@ def transform_local_topk_and_prepare_pool_view(
     """
     assert topk_indices.dtype == torch.int32
 
-    attn_metadata._ensure_pool_view_cached()
+    attn_metadata._ensure_pool_view_cached(local_layer_idx=layer_idx)
     page_index_scale, layer_offset = (
         attn_metadata.kv_cache_manager.get_primary_pool_page_index_params(layer_idx)
     )
@@ -369,6 +403,7 @@ def transform_local_topk_and_prepare_pool_view_grouped(
     layer_ids: torch.Tensor,
     page_index_scale: int,
     is_generation: bool = False,
+    local_layer_idx: Optional[int] = None,
 ) -> torch.Tensor:
     """Grouped (cross-layer fan-out) variant of the local-topk → global-index
     remap (``TRTLLM_DISABLE_DSA_GROUP_REMAP``).
@@ -387,7 +422,7 @@ def transform_local_topk_and_prepare_pool_view_grouped(
     """
     assert topk_indices.dtype == torch.int32
 
-    attn_metadata._ensure_pool_view_cached()
+    attn_metadata._ensure_pool_view_cached(local_layer_idx=local_layer_idx)
 
     if is_generation:
         block_table = attn_metadata._cached_block_table_gen
@@ -706,6 +741,15 @@ class IndexerPrefillChunkMetadata:
     kv_prefix_len: Optional[int] = None
     # Device prefixes for the fused throwaway Top-K, built on first use and reused per layer.
     throwaway_plans: PlanCache = field(default_factory=dict)
+
+
+def _omit_fp4_emission_buffers(tensor: torch.Tensor) -> bool:
+    """Return whether compiled/fake tracing must omit undeclared FP4 emission buffers."""
+    return (
+        torch.compiler.is_compiling()
+        or is_torch_compiling()
+        or (isinstance(tensor, torch.Tensor) and (tensor.is_meta or isinstance(tensor, FakeTensor)))
+    )
 
 
 def _split_prefill_queries(
@@ -1310,12 +1354,36 @@ class Indexer(nn.Module):
         metadata.host_slot_mapping_fp8[:total_new_kv_tokens] = fp8_flat_indices
         metadata.host_slot_mapping_scale[:total_new_kv_tokens] = scale_flat_indices
 
-        metadata.slot_mapping_fp8[:total_new_kv_tokens].copy_(
-            metadata.host_slot_mapping_fp8[:total_new_kv_tokens], non_blocking=True
-        )
-        metadata.slot_mapping_scale[:total_new_kv_tokens].copy_(
-            metadata.host_slot_mapping_scale[:total_new_kv_tokens], non_blocking=True
-        )
+        # Under Helix a metadata subclass may rewrite generation rows on the
+        # host first via ``helix_host_gen_slot_rows``; overlapping ranges are
+        # coalesced so each row is uploaded once with its final value. Non-Helix
+        # steps stay on the direct two-copy fast path.
+        gen_rows = None
+        if metadata.enable_helix and metadata.num_generations > 0:
+            host_gen_slot_rows = getattr(metadata, "helix_host_gen_slot_rows", None)
+            if callable(host_gen_slot_rows):
+                gen_rows = host_gen_slot_rows(indexer_params)
+        if gen_rows is None:
+            metadata.slot_mapping_fp8[:total_new_kv_tokens].copy_(
+                metadata.host_slot_mapping_fp8[:total_new_kv_tokens], non_blocking=True
+            )
+            metadata.slot_mapping_scale[:total_new_kv_tokens].copy_(
+                metadata.host_slot_mapping_scale[:total_new_kv_tokens], non_blocking=True
+            )
+        else:
+            row_cap = metadata.host_slot_mapping_fp8.shape[0]
+            g_start, g_stop, g_step = gen_rows.indices(row_cap)
+            if g_step == 1 and g_start <= total_new_kv_tokens:
+                uploads = (slice(0, max(total_new_kv_tokens, g_stop)),)
+            else:
+                uploads = (slice(0, total_new_kv_tokens), slice(g_start, g_stop, g_step))
+            for rows in uploads:
+                metadata.slot_mapping_fp8[rows].copy_(
+                    metadata.host_slot_mapping_fp8[rows], non_blocking=True
+                )
+                metadata.slot_mapping_scale[rows].copy_(
+                    metadata.host_slot_mapping_scale[rows], non_blocking=True
+                )
 
     @staticmethod
     def recompute_context_kv_gather_mappings(
@@ -1942,8 +2010,10 @@ class Indexer(nn.Module):
                 q_fp8 = F.pad(q_fp8, (0, 0, 0, padded_heads - heads))
                 q_scale_2d = F.pad(q_scale_2d, (0, padded_heads - heads))
                 weights = F.pad(weights, (0, padded_heads - heads))
-            with _mqa_logits_pool(q_fp8.device, max_seqlen_k):
-                return fp8_fp4_mqa_logits(
+            return _run_mqa_logits(
+                q_fp8.device,
+                max_seqlen_k,
+                lambda: fp8_fp4_mqa_logits(
                     (q_fp8, q_scale_2d),
                     (k_fp4_bytes, k_scale_int32),
                     weights,
@@ -1952,9 +2022,12 @@ class Indexer(nn.Module):
                     clean_logits=clean_logits,
                     max_seqlen_k=max_seqlen_k,
                     schedule_meta=schedule_meta if padded_heads == heads else None,
-                )
-        with _mqa_logits_pool(q_fp8.device, max_seqlen_k):
-            return fp8_mqa_logits(
+                ),
+            )
+        return _run_mqa_logits(
+            q_fp8.device,
+            max_seqlen_k,
+            lambda: fp8_mqa_logits(
                 q_fp8,
                 (k_fp8, k_scale.reshape(-1)),
                 weights,
@@ -1962,7 +2035,8 @@ class Indexer(nn.Module):
                 cu_seqlen_ke,
                 clean_logits=clean_logits,
                 max_seqlen_k=max_seqlen_k,
-            )
+            ),
+        )
 
     def _call_paged_mqa_logits(
         self,
@@ -2372,6 +2446,7 @@ class Indexer(nn.Module):
                     # ext tiers are single-CTA/sort-path only; row reordering
                     # routes the Top-K through order_row, which excludes them
                     and metadata.kv_lens_row_reorder is None
+                    and not _omit_fp4_emission_buffers(q_decode)
                 ):
                     gvr_emit_kwargs = self.top_k.prepare_gvr_emission(
                         num_generations,
@@ -2404,7 +2479,7 @@ class Indexer(nn.Module):
                     elif dsl_kernel_split:
                         dsl_schedule_meta = metadata.scheduler_metadata_buffer_expanded
 
-                    logits_decode = torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+                    logits_decode = cute_dsl_fp4_paged_mqa_logits(
                         dsl_q,
                         decode_q_scale,
                         k_cache,
@@ -2436,7 +2511,7 @@ class Indexer(nn.Module):
                         fp8_schedule_meta = metadata.scheduler_metadata_buffer_expanded
                     elif dsl_kernel_split:
                         fp8_schedule_meta = metadata.scheduler_metadata_buffer_expanded
-                    logits_decode = torch.ops.trtllm.cute_dsl_fp8_paged_mqa_logits(
+                    logits_decode = cute_dsl_fp8_paged_mqa_logits(
                         dsl_q,
                         k_cache,
                         weights_decode,

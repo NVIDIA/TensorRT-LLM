@@ -190,6 +190,57 @@ def _collect_process_backend_workspaces(
             if isinstance(val, torch.Tensor):
                 _append_storage_span(found, val, ATTENTION_WORKSPACE, device_index=device_index)
 
+    csa2_mod = sys.modules.get("tensorrt_llm._torch.attention.backends.sparse.csa2.module")
+    oa_workspaces = (
+        getattr(csa2_mod, "_O_A_INPUT_WORKSPACES", None) if csa2_mod is not None else None
+    )
+    if isinstance(oa_workspaces, dict):
+        for pair in list(oa_workspaces.values()):
+            if isinstance(pair, tuple):
+                for val in pair:
+                    if isinstance(val, torch.Tensor):
+                        _append_storage_span(
+                            found, val, ATTENTION_WORKSPACE, device_index=device_index
+                        )
+
+    fa4_mod = sys.modules.get("tensorrt_llm._torch.attention.backends.fmha.flash_attn4_generation")
+    fa4_workspaces = getattr(fa4_mod, "_split_workspaces", None) if fa4_mod is not None else None
+    if fa4_workspaces is not None:
+        for mgr_cache in list(fa4_workspaces.values()):
+            if not isinstance(mgr_cache, dict):
+                continue
+            for entry in list(mgr_cache.values()):
+                backing = entry[0] if isinstance(entry, tuple) and entry else None
+                if isinstance(backing, tuple):
+                    for val in backing:
+                        if isinstance(val, torch.Tensor):
+                            _append_storage_span(
+                                found, val, ATTENTION_WORKSPACE, device_index=device_index
+                            )
+
+    qsa_mod = sys.modules.get("tensorrt_llm._torch.attention.backends.sparse.qsa.prims_ts_core")
+    qsa_core = getattr(qsa_mod, "_CORE", None) if qsa_mod is not None else None
+    if qsa_core is not None:
+        ws = getattr(qsa_core, "_workspace", None)
+        if isinstance(ws, torch.Tensor):
+            _append_storage_span(found, ws, ATTENTION_WORKSPACE, device_index=device_index)
+        unmanaged = getattr(qsa_core, "_unmanaged_graph_resources", None)
+        if isinstance(unmanaged, dict):
+            for entry in list(unmanaged.values()):
+                if (
+                    isinstance(entry, tuple)
+                    and len(entry) >= 2
+                    and isinstance(entry[1], torch.Tensor)
+                ):
+                    _append_storage_span(
+                        found, entry[1], ATTENTION_WORKSPACE, device_index=device_index
+                    )
+        qo_indptr = getattr(qsa_core, "_qo_indptr", None)
+        if isinstance(qo_indptr, dict):
+            for val in list(qo_indptr.values()):
+                if isinstance(val, torch.Tensor):
+                    _append_storage_span(found, val, ATTENTION_WORKSPACE, device_index=device_index)
+
 
 def _prune_dead_owners_locked() -> None:
     """Drop dead weak references from ``_claimed_owners`` and reset the prune watermark."""

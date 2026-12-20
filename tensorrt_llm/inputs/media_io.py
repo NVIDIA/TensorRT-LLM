@@ -13,6 +13,7 @@ import socket
 import tempfile
 import threading
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Executor, ProcessPoolExecutor
 from contextlib import contextmanager
@@ -49,6 +50,11 @@ from packaging.version import Version
 from PIL import Image
 
 from tensorrt_llm.inputs.multimodal_data import AudioData, MediaModality, VideoData
+from tensorrt_llm.inputs.video import (
+    uniform_video_frame_indices,
+    validate_video_frame_indices,
+    video_frame_budget,
+)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.metrics.perf_utils import (
     _record_input_processing,
@@ -75,6 +81,7 @@ class _DecodedMemoryReservation(Protocol):
 
 
 _DecodedMemoryReserver = Callable[[int, int], _DecodedMemoryReservation]
+VideoFrameSelector = Callable[[int, float, int], list[int]]
 
 
 def _decoded_video_bytes(video: Any) -> int:
@@ -537,13 +544,14 @@ def extract_audio_from_video(
     concatenation_reservation: Optional[_DecodedMemoryReservation] = None
 
     def append_frame(frame) -> None:
+        retained_bytes = None
         if decoded_memory_reserver is not None:
             channels = 1 if mono else len(frame.layout.channels)
             retained_bytes = frame.samples * channels * np.dtype(np.float32).itemsize
             reservation = decoded_memory_reserver(retained_bytes, retained_bytes)
             reservations.append((reservation, retained_bytes))
         chunk = _audio_frame_to_array(frame, mono)
-        if decoded_memory_reserver is not None and (
+        if retained_bytes is not None and (
             chunk.dtype != np.float32 or chunk.nbytes != retained_bytes
         ):
             raise ValueError("Decoded audio chunk does not match its float32 reservation")
@@ -1221,6 +1229,22 @@ def _cv2_seek_and_grab(
         return False
 
 
+def _select_video_frame_indices(
+    frame_count: int,
+    source_fps: float,
+    num_frames: int,
+    fps: float,
+    select_video_frames: Optional[VideoFrameSelector],
+) -> list[int]:
+    frame_budget = video_frame_budget(frame_count, source_fps, num_frames, fps)
+    if select_video_frames is None:
+        return uniform_video_frame_indices(frame_count, frame_budget)
+
+    indices = select_video_frames(frame_count, source_fps, frame_budget)
+    validate_video_frame_indices(indices, frame_count, frame_budget)
+    return indices
+
+
 def _load_video_by_cv2(
     video: Union[str, bytes],
     num_frames: int = 10,
@@ -1233,6 +1257,7 @@ def _load_video_by_cv2(
     max_decoded_frame_bytes: Optional[int] = None,
     decoded_memory_reserver: Optional[_DecodedMemoryReserver] = None,
     enable_fast_seek: bool = False,
+    select_video_frames: Optional[VideoFrameSelector] = None,
 ) -> VideoData:
     """Decode a video and return the sampled frames and source metadata.
 
@@ -1305,21 +1330,21 @@ def _load_video_by_cv2(
     vidcap = open_capture()
     decoded_memory_reservation: Optional[_DecodedMemoryReservation] = None
     try:
-        frame_count = int(vidcap.get(cv2.CAP_PROP_FRAME_COUNT))
+        frame_count = vidcap.get(cv2.CAP_PROP_FRAME_COUNT)
         original_fps = vidcap.get(cv2.CAP_PROP_FPS)
-
-        if frame_count <= 0 or original_fps <= 0:
-            raise ValueError("Video has no frames or invalid FPS.")
-
+        if not 1 <= frame_count <= np.iinfo(np.int32).max:
+            raise ValueError(f"Invalid video frame count: {frame_count}")
+        frame_count = int(frame_count)
+        # Retain clocks representable as distinct frames on a microsecond timeline.
+        if not 0 < original_fps <= 1_000_000:
+            raise ValueError(f"Invalid video FPS: {original_fps}")
         duration = frame_count / original_fps
-        num_frames_to_sample = frame_count
-        if num_frames > 0:
-            num_frames_to_sample = min(num_frames, frame_count)
-        if fps > 0:
-            num_frames_to_sample = min(num_frames_to_sample, math.floor(duration * fps))
-        num_frames_to_sample = max(1, num_frames_to_sample)  # at least one sample
-
-        indices = np.linspace(0, frame_count - 1, num_frames_to_sample, dtype=int).tolist()
+        if not 0 < duration <= np.iinfo(np.int32).max:
+            raise ValueError(f"Video duration exceeds the signed 32-bit seconds range: {duration}")
+        indices = _select_video_frame_indices(
+            frame_count, original_fps, num_frames, fps, select_video_frames
+        )
+        num_frames_to_sample = len(indices)
 
         # Defer allocating the stacked buffer until the first frame is actually
         # decoded: container metadata (CAP_PROP_FRAME_WIDTH/HEIGHT) can be 0
@@ -1327,7 +1352,7 @@ def _load_video_by_cv2(
         stacked_rgb: Optional[np.ndarray] = None
         H = W = None
 
-        target_set = set(indices)
+        target_counts = Counter(indices)
         max_idx = indices[-1]
         bgr_scratch: Optional[np.ndarray] = None
         valid_indices: list[int] = []
@@ -1402,7 +1427,7 @@ def _load_video_by_cv2(
                         seek_plan = None
                 except cv2.error:
                     seek_plan = None
-            if frame_idx in target_set:
+            if frame_idx in target_counts:
                 # Reuse a single BGR buffer across retrieves; cv2 replaces its
                 # contents in place when the argument is shape-compatible.
                 ok, bgr_scratch = vidcap.retrieve(bgr_scratch)
@@ -1444,12 +1469,14 @@ def _load_video_by_cv2(
                             )
                         stacked_rgb = np.empty((num_frames_to_sample, H, W, 3), dtype=np.uint8)
                     if (fh, fw) == (H, W):
-                        cv2.cvtColor(
-                            bgr_scratch,
-                            cv2.COLOR_BGR2RGB,
-                            dst=stacked_rgb[len(valid_indices)],
-                        )
-                        valid_indices.append(frame_idx)
+                        # Retrieve each selected source frame once, preserving repeated indices.
+                        for _ in range(target_counts[frame_idx]):
+                            cv2.cvtColor(
+                                bgr_scratch,
+                                cv2.COLOR_BGR2RGB,
+                                dst=stacked_rgb[len(valid_indices)],
+                            )
+                            valid_indices.append(frame_idx)
                     elif not skip_warned:
                         logger.warning(
                             f"Skipping frame {frame_idx} and subsequent size-drifted frames: "
@@ -1497,6 +1524,7 @@ def _load_video_by_cv2(
             "total_num_frames": frame_count,
             "fps": original_fps,
             "duration": duration,
+            "video_backend": "opencv",
             "frames_indices": valid_indices,
         }
     except BaseException:
@@ -2234,6 +2262,7 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
         max_decoded_frame_bytes: Optional[int] = None,
         decoded_memory_reserver: Optional[_DecodedMemoryReserver] = None,
         enable_fast_seek: bool = False,
+        select_video_frames: Optional[VideoFrameSelector] = None,
     ) -> None:
         if format not in _SUPPORTED_VIDEO_FORMATS:
             raise ValueError(f"format must be one of {_SUPPORTED_VIDEO_FORMATS}, got {format!r}")
@@ -2250,6 +2279,7 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
         self._max_decoded_frame_bytes = max_decoded_frame_bytes
         self._decoded_memory_reserver = decoded_memory_reserver
         self._enable_fast_seek = enable_fast_seek
+        self._select_video_frames = select_video_frames
 
     @classmethod
     def merge_kwargs(
@@ -2292,6 +2322,7 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
                 max_decoded_frame_bytes=self._max_decoded_frame_bytes,
                 decoded_memory_reserver=self._decoded_memory_reserver,
                 enable_fast_seek=self._enable_fast_seek,
+                select_video_frames=self._select_video_frames,
             )
         with tempfile.NamedTemporaryFile(suffix=".mp4", dir=_VIDEO_TEMPFILE_DIR) as tmp:
             tmp.write(data)
@@ -2307,6 +2338,7 @@ class VideoMediaIO(BaseMediaIO[VideoData]):
                 max_decoded_frame_bytes=self._max_decoded_frame_bytes,
                 decoded_memory_reserver=self._decoded_memory_reserver,
                 enable_fast_seek=self._enable_fast_seek,
+                select_video_frames=self._select_video_frames,
             )
 
     def load_base64(self, media_type: str, data: str) -> VideoData:
