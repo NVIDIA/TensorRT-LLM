@@ -51,7 +51,8 @@ sbatch() { echo submit >> ../calls; echo "Submitted batch job 42"; }
 scancel() { echo cancel >> ../calls; }
 scontrol() { return 1; }
 tail() { :; }
-sleep() { :; }
+sleep() { echo "$1" >> sleeps; }
+timeout() { shift 3; "$@"; }
 sacct() {
     [[ "$2" == 42 ]] || exit 2
     case "$3" in
@@ -122,3 +123,83 @@ def test_invalid_record_blocks_resubmission(tmp_path: Path, job_id: str) -> None
     )
     assert result.returncode != 0
     assert not (tmp_path / "calls").exists()
+
+
+def test_tracker_resets_the_miss_count(tmp_path: Path) -> None:
+    states = ["UNKNOWN", "UNKNOWN", "RUNNING", "UNKNOWN", "UNKNOWN", "COMPLETED"]
+    (tmp_path / "states").write_text("\n".join(states) + "\n", encoding="utf-8")
+    commands = r"""
+sacct() {
+    case "$3" in
+        --format=State)
+            head -1 states
+            sed '1d' states > rest && mv rest states ;;
+        --format=ExitCode) echo 0:0 ;;
+        --format=NodeList) echo node1 ;;
+    esac
+}
+"""
+    subprocess.run(
+        ["bash", "-c", _STUBS + commands + _script("scriptTrack")],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert (tmp_path / "slurm_job_result.txt").read_text().strip() == "COMPLETED|0"
+    assert (tmp_path / "sleeps").read_text().splitlines().count("60") == 4
+
+
+def _dispatch() -> str:
+    source = _PIPELINE.read_text(encoding="utf-8")
+    loop = source[source.index("unresolved=0") : source.index("# Once the job has ended")]
+    finish = source[source.index(r'if [ "\$rc" -ne 0 ] && [ "\$unresolved" = 1 ]; then') :].split(
+        '"""', 1
+    )[0]
+    return (
+        (loop + finish)
+        .replace("\\$", "$")
+        .replace("${trackHosts.join(' ')}", "first second")
+        .replace("${slurmJobId}", "42")
+        .replace("${trackCmd}", 'bash tracker "$trackHost"')
+        .replace("${unresolvedMarker}", "unresolved")
+    )
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_tracking_moves_once_per_unavailable_frontend(tmp_path: Path, recover: bool) -> None:
+    tracker = r"""
+echo "$1" >> visits
+host=$1
+sacct() {
+    case "$3" in
+        --format=State)
+            echo "$host" >> queries
+            if [[ $host == second && $RECOVER == yes ]]; then
+                echo COMPLETED
+            else
+                echo UNKNOWN
+            fi ;;
+        --format=ExitCode) echo 0:0 ;;
+        --format=NodeList) echo node1 ;;
+    esac
+}
+"""
+    (tmp_path / "tracker").write_text(_STUBS + tracker + _script("scriptTrack"), encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "-c", _STUBS + _dispatch()],
+        cwd=tmp_path,
+        env={**os.environ, "RECOVER": "yes" if recover else "no"},
+        capture_output=True,
+        timeout=10,
+    )
+    assert (tmp_path / "visits").read_text().splitlines() == ["first", "second"]
+    assert (tmp_path / "queries").read_text().splitlines() == ["first"] * 3 + ["second"] * (
+        1 if recover else 3
+    )
+    assert (tmp_path / "sleeps").read_text().splitlines() == (
+        ["60", "60", "10"] if recover else ["60"] * 4
+    )
+    assert result.returncode == (0 if recover else 75)
+    assert (tmp_path / "unresolved").exists() == (not recover)
+    assert (tmp_path / "slurm_job_result.txt").exists() == recover
