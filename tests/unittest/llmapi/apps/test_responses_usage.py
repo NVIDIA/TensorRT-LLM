@@ -567,7 +567,7 @@ _RECORDING = "usage-facts-model"
 
 
 @pytest.fixture
-def asked(monkeypatch):
+def asked():
     """Rendering facts the serving extension of ``_RECORDING`` is asked about, in order."""
     from tensorrt_llm.serve import serving_extensions
 
@@ -579,8 +579,8 @@ def asked(monkeypatch):
             return 3
 
     serving_extensions.load_builtin_extensions()
-    monkeypatch.setitem(serving_extensions._BY_MODEL_TYPE, _RECORDING, RecordingExtension())
-    return recorded
+    with serving_extensions.SERVING_EXTENSIONS.isolated({_RECORDING: RecordingExtension()}):
+        yield recorded
 
 
 @pytest.mark.parametrize(

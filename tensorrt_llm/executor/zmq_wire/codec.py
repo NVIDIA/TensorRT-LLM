@@ -820,7 +820,9 @@ def _extract_logit_bias(sp: object) -> list[pb.request_pb2.LogitBias]:
             raise ValueError("embedding_bias must be 1D, got nested sequence")
     for tid, bias in enumerate(vals):
         fval = float(bias)
-        if not math.isfinite(fval) or abs(fval) > float.fromhex("0x1.fffffep+127"):
+        # Rejected as PyExecutor admission rejects it: a value that float32 rounds to inf. A
+        # slightly larger value than float32 max rounds to it, as the sparse form does on the wire.
+        if not math.isfinite(fval) or abs(fval) >= 2.0**128 - 2.0**103:
             raise ValueError("embedding_bias values must be finite float32 numbers")
         if fval != 0.0:
             entries.append(pb.request_pb2.LogitBias(token_id=tid, bias=fval))
