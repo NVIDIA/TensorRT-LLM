@@ -46,7 +46,7 @@ def test_the_feature_skill_names_only_paths_the_tree_has():
     )
     named = set()
     for found in re.findall(r"`((?:_torch|tensorrt_llm|tests|cpp|examples)/[^`\s]+)`", text):
-        path = found.split("::")[0].rstrip(".,;:)")
+        path = found.split("::", 1)[0].split("#", 1)[0].rstrip(".,;:)")
         path = "tensorrt_llm/" + path if path.startswith("_torch/") else path
         if not any(ch in path for ch in "*<{["):
             named.add(path)
