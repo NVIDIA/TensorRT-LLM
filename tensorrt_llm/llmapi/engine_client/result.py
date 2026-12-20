@@ -1521,7 +1521,7 @@ class GenerationResult(GenerationResultBase):
         self._postproc_terminal_published: Optional[threading.Event] = None
 
         params = getattr(generation_request, "multimodal_params", None)
-        mm_input = params.multimodal_input if params is not None else None
+        mm_input = getattr(params, "multimodal_input", None)
         self._multimodal_hashes = [
             list(digest) for digest in mm_input.multimodal_hashes
         ] if mm_input else None
