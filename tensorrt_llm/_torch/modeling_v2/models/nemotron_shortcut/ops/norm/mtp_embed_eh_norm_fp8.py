@@ -33,6 +33,10 @@ class MtpEmbedEhNormFp8(OpWrapper):
             why="contiguous multi-row batch with power-of-two width (H=512, FP8 output)",
             spec=dict(rows=129, vocab=128, h=512, strided=False),
         ),
+        Cell(
+            why="narrow non-multiple-of-64 width with minimum padding (H=7, H_PAD=16, FP8 output)",
+            spec=dict(rows=5, vocab=32, h=7, strided=False),
+        ),
     )
 
     def __call__(
