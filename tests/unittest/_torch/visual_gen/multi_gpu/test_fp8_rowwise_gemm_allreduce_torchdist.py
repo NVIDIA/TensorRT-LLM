@@ -241,12 +241,16 @@ def _run_exact(rank: int) -> None:
         runner.run_gemm(act, weight, act_scale, weight_scale, None, rank % 2)
 
     # Every width runs the default tactic; one width per dtype also runs every tactic.
-    # N=192 leaves a partial 128-row tile in the transposed kernel.
-    for dtype, swept_n in ((torch.bfloat16, 192), (torch.float16, 1024)):
-        for n, k in ((192, 144), (1024, 1280)):
+    # N=320 spans three 128-row tiles in the transposed kernel, the last one partial, and
+    # the 2x1x1 cluster adds a row of padding tiles to the odd count. With tactic 0 (the
+    # 128x16 tile), M=2048 wraps the persistent grid, so some warp groups end on a padding
+    # tile after a valid one. This exercises the end-of-kernel sync on the last valid tile;
+    # no test can force the peer stall that the sync guards against.
+    for dtype, swept_n in ((torch.bfloat16, 320), (torch.float16, 1024)):
+        for n, k in ((320, 144), (1024, 1280)):
             tactics = (-1, *range(num_configs)) if n == swept_n else (-1,)
             bias = _exact_bias(n, dtype)
-            for m in (1, 17, 501):
+            for m in (1, 17, 501, 2048):
                 act, weight, act_scale, weight_scale = _exact_operands(m, n, k, 100 * m + n + rank)
                 partial = _partial(act, weight, act_scale, weight_scale)
                 expected = _reduced(partial, dtype)
@@ -264,8 +268,8 @@ def _run_exact(rank: int) -> None:
                     torch.testing.assert_close(output, expected_with_bias, rtol=0, atol=0)
 
     # Other ranks pass a different bias: only rank 0's is added.
-    act, weight, act_scale, weight_scale = _exact_operands(17, 192, 144, 29 + rank)
-    bias = _exact_bias(192, torch.bfloat16)
+    act, weight, act_scale, weight_scale = _exact_operands(17, 320, 144, 29 + rank)
+    bias = _exact_bias(320, torch.bfloat16)
     expected = _reduced(_partial(act, weight, act_scale, weight_scale), torch.bfloat16, bias)
     output = _gemm_allreduce(act, weight, act_scale, weight_scale, torch.bfloat16, bias + rank)
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
@@ -645,6 +649,24 @@ def _prepared_worker(rank: int, world_size: int) -> None:
         torch.cuda.synchronize()
         for index, output in enumerate(outputs):
             torch.testing.assert_close(output, expected[index % len(operands)], rtol=0, atol=0)
+
+        # Back-to-back calls on one binding, queued on one stream with no host sync between
+        # them. M changes from call to call and every call has new operands, but each call
+        # reuses the stage tiles and tile flags of the previous one. N=320 with tactic 0 (the
+        # 128x16 tile) leaves cluster padding tiles, and M=2048 makes some warp groups end on
+        # one. These calls exercise the end-of-kernel sync; no test can force the peer stall
+        # that the sync guards against.
+        padded_n = 320
+        padded_token = raw.prepare_gemm(padded_n, rank, 0)
+        assert padded_token >= 0
+        queued = [
+            _exact_operands(m, padded_n, k, 60 * index + rank)
+            for index, m in enumerate((2048, 1, 501, 2048, 17, 2048))
+        ]
+        queued_expected = [_reduced(_partial(*values), torch.bfloat16) for values in queued]
+        queued_outputs = [raw.run_prepared(*values, None, 0, padded_token) for values in queued]
+        for output, reference in zip(queued_outputs, queued_expected):
+            torch.testing.assert_close(output, reference, rtol=0, atol=0)
 
         act, weight, act_scale, weight_scale = operands[0]
         # An empty GEMM still checks its binding.

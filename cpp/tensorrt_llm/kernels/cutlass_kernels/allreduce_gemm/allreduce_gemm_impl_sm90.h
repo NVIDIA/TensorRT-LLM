@@ -138,9 +138,12 @@ public:
     static constexpr int CollectiveThreads
         = cute::is_base_of_v<cutlass::gemm::KernelTmaWarpSpecializedCooperative, MainLoopScheduleType> ? 256 : 128;
 
+    //! At two ranks, FP8 kernels wait until the peer has read every stage tile before exiting. The next call on the
+    //! same workspace reuses those tiles and their flags.
     using CollectiveAllReduce
         = cutlass::communication::collective::CollectiveAllReduceMulticastWarpSpecialized<ElementD, CollectiveThreads,
-            4 /* Unroll */, TileShape_MNK, StrideD, TileBarrierType, LayoutD, OneShot>;
+            4 /* Unroll */, TileShape_MNK, StrideD, TileBarrierType, LayoutD, OneShot,
+            kScaledEpilogue /* SyncTwoRankTileReuse */>;
 
     ////////////////
     // Mainloop
