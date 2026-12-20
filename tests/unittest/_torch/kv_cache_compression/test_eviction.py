@@ -145,7 +145,11 @@ def test_direct_positions_batch_compacts_sliding_layers_without_scoring(window):
         for i in (0, 1)
     }
     policy = _fixed_policy([dense, sliding], [[0, 0, 0, 0], [1, 0, 0, 0]], caches, window=window)
-    policy.positions = torch.tensor([[4, 6, 8], [5, 7, 9]], dtype=torch.int32, device="cuda")
+    policy.destinations = {0: range(4, 7), 1: range(4, 6)}
+    # The second request must skip the padded column and append its reserved token.
+    policy.positions.copy_(
+        torch.tensor([[4, 6, 8], [5, 7, -1]], dtype=torch.int32, device=dense.device)
+    )
     policy.evict(requests, reserved_ids={0, 1})
     gather = policy.kv_cache_manager.index_mapper.gather_k_block_offsets
     gather.assert_called_once()
@@ -156,7 +160,7 @@ def test_direct_positions_batch_compacts_sliding_layers_without_scoring(window):
         caches[i].resize.assert_called_once_with(end + 1, None)
         expected = [0, 1, 2, 3, 4, 6, 8, 10] if i == 0 else [0, 1, 2, 3, 5, 7, 10]
         assert torch.equal(dense[i, :, :, : end + 1], before[i, :, :, expected])
-        # Include the reserved token even when the window fills the entire retained suffix.
+        # The sliding window ends at the retained length of this request, before its tail.
         assert torch.equal(
             sliding[i, :, :, end - window : end + 1], window_before[i, :, :, 10 - window : 11]
         )

@@ -149,10 +149,10 @@ class DenseKVCompaction:
             kept_positions.ndim != 2
             or not kept_positions.numel()
             or kept_positions.device != device
-            or kept_positions.dtype != torch.int32
-            or not kept_positions.is_contiguous()
         ):
-            raise ValueError("Expected contiguous int32 position rows on the KV device")
+            raise ValueError("Expected non-empty position rows on the KV device")
+        if kept_positions.dtype != torch.int32 or not kept_positions.is_contiguous():
+            raise ValueError("Expected contiguous int32 position rows")
         if kept_positions.numel() >= 2**31:
             raise ValueError("Selected position rows exceed the int32 range")
         self.position_capacity = kept_positions.shape[1]
@@ -210,7 +210,7 @@ class DenseKVCompaction:
             )
             if cache is target:
                 self.block_offsets = offsets
-            dense_offset_row = (
+            offset_row = (
                 _MetadataRow.DENSE_OFFSETS if cache is target else _MetadataRow.DRAFT_OFFSETS
             )
             self._copies.append(
@@ -221,7 +221,7 @@ class DenseKVCompaction:
                     selected_counts=rows[_MetadataRow.SELECTED_COUNT, :capacity],
                     source_lengths=self.source_lengths,
                     dense_destination_starts=self.prefix_lengths,
-                    dense_move_offsets=rows[dense_offset_row],
+                    dense_move_offsets=rows[offset_row],
                     protected_tail_capacity=cache._generation_kv_capacity_headroom,
                     swa_move_offsets=rows[_MetadataRow.SWA_OFFSETS] if cache is target else None,
                     swa_destination_starts=self.swa_destination_starts if cache is target else None,
@@ -237,13 +237,10 @@ class DenseKVCompaction:
         destinations: Sequence[range],
     ) -> None:
         """Stage one [prefix, retained length) interval per request, excluding reservations."""
-        if len(batch) != len(destinations):
-            raise ValueError("Each request needs one destination range")
         if len(batch) > len(self.source_lengths):
             raise ValueError("Request count exceeds compaction capacity")
         # CUDA stream waits cannot stop the CPU from overwriting a pinned row.
         self.host_copy_done.synchronize()
-        # NumPy writes directly into the reusable CPU tensor. No device indexing here.
         host = self.metadata_host_np
         logical = host[_MetadataRow.LOGICAL_LENGTH]
         sources = host[_MetadataRow.SOURCE_LENGTH]
@@ -257,15 +254,12 @@ class DenseKVCompaction:
         for i, (item, destination) in enumerate(zip(batch, destinations, strict=True)):
             start, end = destination.start, destination.stop
             count = end - start
-            if (
-                destination.step != 1
-                or not 0 <= start <= end <= item.source_length
-                or count > self.position_capacity
-            ):
+            if destination.step != 1 or not 0 <= start <= end <= item.source_length:
                 raise ValueError(
-                    f"Invalid KV destination {destination} for request {item.request.py_request_id} "
-                    f"with source length {item.source_length} and capacity {self.position_capacity}"
+                    f"Invalid KV destination {destination} for source length {item.source_length}"
                 )
+            if count > self.position_capacity:
+                raise ValueError(f"Selection of {count} exceeds row width {self.position_capacity}")
             ids.append(item.request.py_request_id)
             logical[i] = item.logical_length
             sources[i], prefixes[i], counts[i] = item.source_length, start, count
@@ -340,14 +334,13 @@ def _pack_move_sources_kernel(
     DECISION_ROWS: tl.constexpr,
     MOVE_CAPACITY: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
-    PER_LAYER: tl.constexpr,
     DENSE_TOTAL: tl.constexpr,
     SWA_TOTAL: tl.constexpr,
     SWA_WINDOW: tl.constexpr,
     BLOCK: tl.constexpr = 256,
 ):
     """Pack retained positions or the latest window, then append the protected tail in order."""
-    BROADCAST: tl.constexpr = DECISION_ROWS == 1
+    COPIES: tl.constexpr = NUM_KV_HEADS if DECISION_ROWS == 1 else 1
     HAS_SWA: tl.constexpr = SWA_TOTAL > 0
     request = tl.program_id(0)
     decision_row = tl.program_id(1)
@@ -364,43 +357,20 @@ def _pack_move_sources_kernel(
         swa_count = swa_end - swa_begin
     for move_start in tl.static_range(0, MOVE_CAPACITY, BLOCK):
         move = move_start + tl.arange(0, BLOCK)
-        kept = tl.load(
-            kept_row + move,
-            mask=move < selected,
-            other=0,
-        )
+        kept = tl.load(kept_row + move, mask=move < selected, other=0)
         dense_source = tl.where(move < selected, kept, valid_len + move - selected)
-        if BROADCAST:
-            # The one decision row per request feeds every KV head's packed row.
-            for head in tl.static_range(0, NUM_KV_HEADS):
+        # A shared selection feeds all heads. Other selections already have one row per head.
+        for copy in tl.static_range(COPIES):
+            output_row = decision_row.to(tl.int64) + copy
+            dense_dst = output_row * DENSE_TOTAL + dense_begin + move
+            tl.store(dense_move_indices + dense_dst, dense_source, mask=move < dense_count)
+            if HAS_SWA:
+                # Sliding layers share the first dense layer's rows across layers.
+                swa_dst = output_row * SWA_TOTAL + swa_begin + move
                 tl.store(
-                    dense_move_indices + head * DENSE_TOTAL + dense_begin.to(tl.int64) + move,
-                    dense_source,
-                    mask=move < dense_count,
-                )
-        else:
-            dense_output = decision_row.to(tl.int64) * DENSE_TOTAL + dense_begin.to(tl.int64) + move
-            tl.store(dense_move_indices + dense_output, dense_source, mask=move < dense_count)
-        if HAS_SWA:
-            swa_source = valid_len - SWA_WINDOW + move
-            if BROADCAST:
-                for head in tl.static_range(0, NUM_KV_HEADS):
-                    tl.store(
-                        swa_move_indices + head * SWA_TOTAL + swa_begin.to(tl.int64) + move,
-                        swa_source,
-                        mask=move < swa_count,
-                    )
-            else:
-                swa_mask = move < swa_count
-                if PER_LAYER:
-                    # SWA has one shared row per head; the first layer's decision rows write it.
-                    swa_mask = swa_mask & (decision_row < NUM_KV_HEADS)
-                head = decision_row % NUM_KV_HEADS
-                swa_output = head.to(tl.int64) * SWA_TOTAL + swa_begin.to(tl.int64) + move
-                tl.store(
-                    swa_move_indices + swa_output,
-                    swa_source,
-                    mask=swa_mask,
+                    swa_move_indices + swa_dst,
+                    valid_len - SWA_WINDOW + move,
+                    mask=(move < swa_count) & (output_row < NUM_KV_HEADS),
                 )
 
 
@@ -427,15 +397,10 @@ def build_dense_kv_copy(
     decision_rows = int(kept_positions.shape[0]) // max_requests
     # Pool shape [pages, K/V, heads, tokens, dim].
     num_kv_heads = int(first_pool.shape[2])
-    if (
-        selected_counts.shape != (max_requests,)
-        or selected_counts.dtype != torch.int32
-        or selected_counts.device != device
-        or not selected_counts.is_contiguous()
-    ):
-        raise ValueError(
-            "Expected one contiguous int32 selection count per request on the KV device"
-        )
+    if selected_counts.shape != (max_requests,) or selected_counts.dtype != torch.int32:
+        raise ValueError("Expected one int32 selection count per request")
+    if selected_counts.device != device or not selected_counts.is_contiguous():
+        raise ValueError("Selection counts must be contiguous on the KV device")
     if decision_rows * max_requests != int(kept_positions.shape[0]):
         raise ValueError("kept_positions rows must be a multiple of max_requests")
     if decision_rows not in (1, num_kv_heads, len(dense_layers) * num_kv_heads):
@@ -466,10 +431,6 @@ def build_dense_kv_copy(
             (layout.swa_layers, swa_move_indices, swa_move_offsets, swa_destination_starts)
         )
 
-    # Widest per-request move count any staged offsets may express.
-    move_capacity = position_capacity + protected_tail_capacity
-    if layout.swa_layers:
-        move_capacity = max(move_capacity, swa_window + protected_tail_capacity)
     pack_args = (
         kept_positions,
         source_lengths,
@@ -482,9 +443,8 @@ def build_dense_kv_copy(
     pack_constants = dict(
         POSITION_CAPACITY=position_capacity,
         DECISION_ROWS=decision_rows,
-        MOVE_CAPACITY=move_capacity,
+        MOVE_CAPACITY=max(position_capacity, swa_window) + protected_tail_capacity,
         NUM_KV_HEADS=num_kv_heads,
-        PER_LAYER=per_layer_sources,
         DENSE_TOTAL=int(dense_move_indices.shape[-1]),
         SWA_TOTAL=int(swa_move_indices.shape[-1]) if swa_move_indices is not None else 0,
         SWA_WINDOW=swa_window,

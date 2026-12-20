@@ -45,7 +45,6 @@ class EvictionRequest(NamedTuple):
 
     @property
     def logical_length(self) -> int:
-        """Sequence length before compression, excluding in-flight reservations."""
         return self.source_length + int(self.request.py_num_compressed_tokens)
 
 
@@ -95,13 +94,9 @@ class TokenEvictionManager(KVCacheCompressionManager):
         unknown.update(set(self.supported_kv_layouts).difference(get_args(KVLayoutKind)))
         if unknown:
             raise ValueError(f"Unknown token eviction declarations: {sorted(unknown)}")
-        missing = {name for name, active in enabled.items() if active} - set(
-            self.supported_features
-        )
-        if missing:
-            raise ValueError(
-                f"{type(self).__name__} does not declare support for {', '.join(sorted(missing))}"
-            )
+        for feature, active in enabled.items():
+            if active and feature not in self.supported_features:
+                raise ValueError(f"{type(self).__name__} does not support {feature}")
         if self.cross_rank_stages and not enabled["tp"]:
             raise ValueError("Cross-rank stages require multiple TP ranks with shared requests")
         for role, cache in (("target", kv_cache_manager), ("draft", draft_kv_cache_manager)):
@@ -109,9 +104,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 continue
             layout = kv_layout_kind(cache)
             if layout not in self.supported_kv_layouts:
-                raise NotImplementedError(
-                    f"{type(self).__name__} does not support {role} layout {layout}"
-                )
+                raise NotImplementedError(f"Unsupported {role} KV layout: {layout}")
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
 
     def stage_group(self, stage: EvictionStage) -> Distributed | None:
@@ -135,20 +128,14 @@ class TokenEvictionManager(KVCacheCompressionManager):
         reserved_ids: Collection[int] = (),
         num_selected_tokens: int = 0,
     ) -> list[EvictionRequest]:
-        """Resolve live caches and check the shared score batch, including empty ranks.
-
-        reserved_ids protects the next step's in-flight writes. Policies with fixed-width
-        selection also compare that width before any rank allocates or moves KV.
-        """
+        """Exclude in-flight writes and align shared score batches, including empty ranks."""
         manager, draft = self.kv_cache_manager, self.draft_kv_cache_manager
         group = self.stage_group("scoring")
         candidates = []
         try:
             for request in requests:
-                if request.is_dummy:
-                    continue
-                # Context workers can already be sending these pages. Decode must finish import first.
-                if getattr(request, "is_context_only_request", False):
+                # Decode must own the pages before eviction.
+                if request.is_dummy or getattr(request, "is_context_only_request", False):
                     continue
                 if getattr(request, "is_generation_only_request", False) and request.state not in (
                     LlmRequestState.GENERATION_IN_PROGRESS,
