@@ -33,6 +33,28 @@ def is_modelopt_quant_config(raw: Any) -> bool:
     return (raw.get("producer") or {}).get("name") == "modelopt"
 
 
+#: `hf_quant_config.json` formats other than ModelOpt's that a model implementation reads itself,
+#: by `quant_method`. A model with such a format adds it here.
+FOREIGN_HF_QUANT_METHODS = frozenset({"inkling2"})
+
+
+def is_foreign_hf_quant_config(raw: Any) -> bool:
+    """Whether an `hf_quant_config.json` payload is a known format other than ModelOpt's.
+
+    Some checkpoints use `hf_quant_config.json` for precision metadata of their own
+    (Inkling 2 declares `quant_method: inkling2` and lists per-tensor precisions),
+    which only their model implementation can read. Such a file is authoritative: neither
+    it nor an inline ModelOpt `quantization_config` in `config.json` configures
+    module-wide quantization. Only the formats in `FOREIGN_HF_QUANT_METHODS` qualify; any
+    other payload, ModelOpt's or an unknown one, keeps the ModelOpt parser and its errors.
+    """
+    return (
+        isinstance(raw, dict)
+        and "quantization" not in raw
+        and raw.get("quant_method") in FOREIGN_HF_QUANT_METHODS
+    )
+
+
 # Modelopt 1.x supports the same KV-cache algos as 0.x (FP8/NVFP4/INT8),
 # but encodes ``kv_cache_scheme`` in two different shapes depending on the
 # algo:
@@ -45,6 +67,69 @@ _KV_SCHEME_DICT_MAP = {
     ("int", 8): "INT8",
 }
 _KV_SCHEME_STRING_ALGOS = {"FP8", "NVFP4", "INT8"}
+
+# ModelOpt ships algo spellings that predate the ``QuantAlgo`` enum names.
+# Lookup is case-insensitive: the same alias appears lowercase as a top-level
+# ``quant_algo`` (modelopt 0.x) and uppercase inside ``quantized_layers``
+# (modelopt >= 0.45, e.g. ``nvidia/Kimi-K3-NVFP4``).
+_QUANT_ALGO_ALIASES = {
+    # Per-block FP8, weight-only. Same on-disk layout as the DeepSeek block
+    # recipe (E4M3 weights + one FP32 scale per 128x128 block), so it maps onto
+    # FP8_BLOCK_SCALES; ``FP8BlockScalesLinearMethod.load_weights_vanilla``
+    # squeezes ModelOpt's two extra singleton scale dimensions.
+    "fp8_pb_wo": "FP8_BLOCK_SCALES",
+}
+
+
+def canonicalize_quant_algo(value: Any) -> Any:
+    """Map a ModelOpt ``quant_algo`` spelling onto its ``QuantAlgo`` name.
+
+    Case-insensitive. Unknown values pass through untouched so that ``QuantAlgo``
+    keeps ownership of rejecting genuinely invalid names.
+    """
+    if not isinstance(value, str):
+        return value
+    return _QUANT_ALGO_ALIASES.get(value.lower(), value)
+
+
+def reject_checkpoint_nvfp4_plus(quant_algo: Any, source: str) -> None:
+    """Raise if a checkpoint's quantization config names ``NVFP4_PLUS``.
+
+    NVFP4_PLUS serves MXFP4 checkpoints and is chosen with
+    ``OVERRIDE_QUANT_ALGO=NVFP4_PLUS``. No checkpoint stores it, and its loader
+    would read any scales such a checkpoint carried as E8M0.
+    """
+    if isinstance(quant_algo, str) and quant_algo.upper() == "NVFP4_PLUS":
+        raise ValueError(
+            f"{source} names quant_algo NVFP4_PLUS, which is not a checkpoint "
+            "format; serve an MXFP4 checkpoint with OVERRIDE_QUANT_ALGO=NVFP4_PLUS."
+        )
+
+
+def _canonicalize_algos(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Canonicalize ``quant_algo`` at the top level and inside ``quantized_layers``.
+
+    MIXED_PRECISION checkpoints carry the real algo names per layer, so the
+    top-level key alone is not enough. Nested dicts are rebuilt rather than
+    mutated in place: ``result`` is only a shallow copy of the caller's config.
+    """
+    if "quant_algo" in result:
+        result["quant_algo"] = canonicalize_quant_algo(result["quant_algo"])
+        reject_checkpoint_nvfp4_plus(result["quant_algo"], "The checkpoint quantization config")
+    layers = result.get("quantized_layers")
+    if isinstance(layers, dict):
+        result["quantized_layers"] = {
+            name: (
+                {**cfg, "quant_algo": canonicalize_quant_algo(cfg["quant_algo"])}
+                if isinstance(cfg, dict) and "quant_algo" in cfg
+                else cfg
+            )
+            for name, cfg in layers.items()
+        }
+        for name, cfg in result["quantized_layers"].items():
+            if isinstance(cfg, dict):
+                reject_checkpoint_nvfp4_plus(cfg.get("quant_algo"), f"Quantized layer {name}")
+    return result
 
 
 def _kv_cache_scheme_to_algo(scheme: Any) -> Optional[str]:
@@ -97,10 +182,7 @@ def read_modelopt_quant_config(raw: Dict[str, Any]) -> Dict[str, Any]:
             f"Not a modelopt quant config (producer={raw.get('producer')!r}, "
             f"quant_method={raw.get('quant_method')!r})"
         )
-    # Canonicalize the fp8_pb_wo legacy alias.
-    if result.get("quant_algo") == "fp8_pb_wo":
-        result["quant_algo"] = "FP8_BLOCK_SCALES"
-    return result
+    return _canonicalize_algos(result)
 
 
 def warn_if_inline_diverges(

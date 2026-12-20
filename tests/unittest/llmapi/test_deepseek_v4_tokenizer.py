@@ -13,9 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pytest
+
 from tensorrt_llm.inputs.utils import apply_chat_template
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 from tensorrt_llm.tokenizer.deepseek_v4 import DeepseekV4Tokenizer
+
+pytestmark = pytest.mark.cpu_only
 
 
 class _DummyTokenizer:
@@ -284,6 +288,82 @@ def test_deepseek_v4_chat_template_renders_developer_tools_and_latest_reminder()
     assert "<｜User｜><tool_result>[0]</tool_result><｜Assistant｜><think>" in prompt
 
 
+def test_deepseek_v4_chat_template_ends_on_handoff_after_trailing_reminder():
+    """A trailing reminder must not swallow the generation prompt.
+
+    Clients append transient system messages (task nags, background-task
+    notifications) after the last user turn; those are re-roled to
+    `latest_reminder`. The reminder itself never emits a turn boundary, so
+    without deferring the handoff the prompt ends inside the reminder text with
+    `<think>` already open, and the model continues the document rather than
+    answering.
+    """
+    tokenizer = DeepseekV4Tokenizer(_DummyTokenizer())
+
+    prompt = tokenizer.apply_chat_template(
+        [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": "reminder"},
+        ],
+        tokenize=False,
+        enable_thinking=True,
+    )
+
+    assert prompt == (
+        "<｜begin▁of▁sentence｜>sys<｜User｜>hi<｜latest_reminder｜>reminder<｜Assistant｜><think>"
+    )
+    assert prompt.count("<｜Assistant｜>") == 1
+
+
+def test_deepseek_v4_chat_template_defers_handoff_past_every_trailing_reminder():
+    tokenizer = DeepseekV4Tokenizer(_DummyTokenizer())
+
+    prompt = tokenizer.apply_chat_template(
+        [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": "one"},
+            {"role": "system", "content": "two"},
+        ],
+        tokenize=False,
+        enable_thinking=True,
+    )
+
+    assert prompt.endswith("<｜Assistant｜><think>")
+    assert prompt.count("<｜Assistant｜>") == 1
+    assert "<｜latest_reminder｜>one<｜latest_reminder｜>two" in prompt
+
+
+def test_deepseek_v4_chat_template_keeps_handoff_before_mid_conversation_reminder():
+    """A reminder with a turn after it keeps the existing layout.
+
+    Here the handoff belongs to the assistant message that follows, and the
+    reminder is injected inside that assistant's thinking block.
+    """
+    tokenizer = DeepseekV4Tokenizer(_DummyTokenizer())
+
+    prompt = tokenizer.apply_chat_template(
+        [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": "reminder"},
+            {"role": "assistant", "content": "answer", "reasoning": "why"},
+            {"role": "user", "content": "again"},
+        ],
+        tokenize=False,
+        enable_thinking=True,
+    )
+
+    # apply_chat_template drops historical reasoning by default, which also
+    # closes the completed turn with </think> rather than opening one.
+    assert (
+        "<｜User｜>hi<｜Assistant｜></think><｜latest_reminder｜>reminder"
+        "answer<｜end▁of▁sentence｜>"
+    ) in prompt
+    assert prompt.endswith("<｜User｜>again<｜Assistant｜><think>")
+
+
 def test_deepseek_v4_chat_template_renders_action_task_token():
     tokenizer = DeepseekV4Tokenizer(_DummyTokenizer())
 
@@ -447,3 +527,64 @@ def test_deepseek_v4_server_chat_template_path_forwards_tools():
 
     assert "<｜DSML｜tool_calls>" in prompt
     assert '"name": "search"' in prompt
+
+
+def test_deepseek_v4_server_chat_template_path_leaves_pending_media_alone():
+    """An image chat request reaches the renderer as the OpenAI server parsed it.
+
+    That is the text (with the model's image placeholder already inserted) plus a "media" list
+    of pending loads, which are coroutines and cannot be deep-copied. The renderer must neither
+    copy nor consume them; the server awaits them after rendering.
+    """
+
+    async def pending_image_load():
+        return None
+
+    pending = pending_image_load()
+    message = {
+        "role": "user",
+        "content": "<｜deepseek_image｜>\n\nWhat is shown?",
+        "media": [{"modality": "image", "data": pending, "is_embedding": False}],
+        "content_parts": [{"type": "image", "media_index": 0}, "What is shown?"],
+    }
+    try:
+        prompt = apply_chat_template(
+            model_type="deepseek_v41",
+            tokenizer=DeepseekV4Tokenizer(_DummyTokenizer()),
+            processor=None,
+            conversation=[message],
+            add_generation_prompt=True,
+            mm_placeholder_counts=[{"<｜deepseek_image｜>": 1}],
+            chat_template_kwargs={"thinking": False},
+        )
+        assert prompt == (
+            "<｜begin▁of▁sentence｜><｜User｜><｜deepseek_image｜>\n\nWhat is shown?"
+            "<｜Assistant｜></think>"
+        )
+        assert message["media"][0]["data"] is pending
+    finally:
+        pending.close()
+
+
+def test_deepseek_v4_tools_argument_joins_the_leading_system_message():
+    """Tools render on the leading system or developer message, after its content."""
+    tokenizer = DeepseekV4Tokenizer(_DummyTokenizer())
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "search",
+                "description": "Search",
+                "parameters": {"type": "object"},
+            },
+        }
+    ]
+
+    for role in ("system", "developer"):
+        conversation = [{"role": role, "content": "Be brief."}, {"role": "user", "content": "hi"}]
+
+        prompt = tokenizer.apply_chat_template(conversation, tools=tools, tokenize=False)
+
+        assert prompt.count("## Tools") == 1
+        assert prompt.index("Be brief.") < prompt.index("## Tools")
+        assert "tools" not in conversation[0]

@@ -15,8 +15,11 @@ from tensorrt_llm._torch.models.checkpoints.base_weight_loader import \
     BaseWeightLoader
 from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import \
     BaseWeightMapper
+from tensorrt_llm._torch.models.checkpoints.checkpoint_catalog import \
+    CheckpointCatalog
 from tensorrt_llm._torch.models.modeling_utils import \
     CHECKPOINT_LOADER_FORMAT_DEFAULT_MAPPING
+from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -52,7 +55,7 @@ class BaseCheckpointLoader(ABC):
 
     @property
     @abstractmethod
-    def checkpoint_format(self) -> str:
+    def checkpoint_format(self) -> CheckpointFormat | str:
         ...
 
     def load_config(self, checkpoint_dir: str, **kwargs) -> ModelConfig:
@@ -69,34 +72,17 @@ class BaseCheckpointLoader(ABC):
                                                **kwargs)
 
     def is_weights_preloaded(self) -> bool:
-        """Whether the last load wrote weights directly into the model."""
+        """Whether the last load populated the target model directly."""
         return False
 
-    def is_post_transform_weights_preloaded(self) -> bool:
-        """Whether the last direct preload delivered post-transform weights.
-
-        This is narrower than :meth:`is_weights_preloaded`: a loader may write
-        bytes directly into the model while those bytes still use the raw
-        checkpoint layout. Return True only when the source identity was
-        verified and the incoming bytes can safely skip module transform hooks.
-        """
-        return False
-
-    def post_load_apply(self,
-                        model: nn.Module,
-                        *,
-                        weights_preloaded: bool = False) -> None:
-        """Apply format-specific state after weights have been loaded."""
-
-    def post_load_publish(self,
-                          model: nn.Module,
-                          *,
-                          checkpoint_dir: str,
-                          weights_preloaded: bool = False) -> None:
-        """Publish format-specific loaded weights after the load path."""
+    def build_checkpoint_catalog(self, checkpoint_dir: str,
+                                 **kwargs) -> CheckpointCatalog | None:
+        """Return source metadata for shadow planning when available."""
+        return None
 
     @classmethod
-    def get(cls, checkpoint_format: str, **kwargs) -> "BaseCheckpointLoader":
+    def get(cls, checkpoint_format: CheckpointFormat | str,
+            **kwargs) -> "BaseCheckpointLoader":
         try:
             return CHECKPOINT_LOADER_FORMAT_DEFAULT_MAPPING[checkpoint_format](
                 **kwargs)
@@ -124,3 +110,21 @@ class BaseCheckpointLoader(ABC):
             weight_mapper.init_model_and_config(model, config)
             self.weight_mapper = weight_mapper
             return weight_mapper
+
+    def get_initialized_draft_weight_mapper(
+        self, model: nn.Module, target_weight_mapper: BaseWeightMapper | None
+    ) -> BaseWeightMapper | None:
+        """Return the weight mapper for the separate draft checkpoint of ``model``.
+
+        Each draft config initializes its own architecture mapper so
+        replacement MTP weights use the draft's quantization and MoE backend.
+        """
+        if model.draft_config is None:
+            # Drafters without a separate config reuse the target mapper.
+            return target_weight_mapper
+        draft_model_arch = model.draft_config.pretrained_config.architectures[0]
+        draft_weight_mapper = AutoCheckpointMapper.get(self.checkpoint_format,
+                                                       draft_model_arch)
+        draft_weight_mapper.init_model_and_config(model.draft_model,
+                                                  model.draft_config)
+        return draft_weight_mapper

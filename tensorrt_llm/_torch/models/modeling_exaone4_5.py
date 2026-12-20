@@ -9,7 +9,7 @@ from transformers import AutoConfig, AutoTokenizer, PretrainedConfig, PreTrained
 from transformers.models.auto import CONFIG_MAPPING
 
 from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import BaseWeightMapper
-from tensorrt_llm._torch.models.modeling_multimodal_utils import _is_mm_disagg
+from tensorrt_llm.logger import logger
 
 from ...inputs import (
     ContentFormat,
@@ -20,14 +20,14 @@ from ...inputs import (
     register_input_processor,
 )
 from ...sampling_params import SamplingParams
-from ..attention_backend import AttentionMetadata
+from ..attention.backends import AttentionMetadata
 from .checkpoints.hf.exaone4_5_weight_mapper import Exaone4_5HfWeightMapper
 from .modeling_auto import AutoModelForCausalLM
-from .modeling_multimodal_utils import (
-    find_input_mm_embeds,
-    fuse_input_embeds,
-    get_multimodal_embeddings,
+from .modeling_multimodal_mixin import (
+    _get_per_modality_tower_embeddings,
+    make_multimodal_encoder_model_config,
 )
+from .modeling_multimodal_utils import find_input_mm_embeds, fuse_input_embeds
 from .modeling_qwen2vl import (
     Qwen2_5_VisionModel,
     Qwen2VisionModelBase,
@@ -35,6 +35,31 @@ from .modeling_qwen2vl import (
     Qwen2VLModelBase,
 )
 from .modeling_utils import ModelConfig, register_auto_model, register_vision_encoder
+
+
+def _normalize_exaone4_5_mtp_layer_types(text_config: dict) -> None:
+    """Remove MTP-only entries from the base decoder layer layout."""
+    layer_types = text_config.get("layer_types")
+    num_hidden_layers = text_config.get("num_hidden_layers")
+    num_mtp_layers = text_config.get("_num_mtp_layers")
+    num_nextn_predict_layers = text_config.get("num_nextn_predict_layers")
+
+    if not (
+        isinstance(layer_types, list)
+        and isinstance(num_hidden_layers, int)
+        and isinstance(num_mtp_layers, int)
+        and num_mtp_layers > 0
+        and num_mtp_layers == num_nextn_predict_layers
+        and len(layer_types) == num_hidden_layers + num_mtp_layers
+    ):
+        return
+
+    logger.warning(
+        f"EXAONE 4.5 config includes {num_mtp_layers} trailing MTP layer type(s); "
+        f"excluding them from the {num_hidden_layers}-layer base decoder layout."
+    )
+    text_config["layer_types"] = layer_types[:num_hidden_layers]
+
 
 # transformers >= 5.8 ships native Exaone4.5 configs with the same
 # sub-config-instantiation logic we'd otherwise re-implement here. Prefer
@@ -66,6 +91,7 @@ except ImportError:
         ):
             if isinstance(text_config, dict):
                 text_config = copy.deepcopy(text_config)
+                _normalize_exaone4_5_mtp_layer_types(text_config)
                 model_type = text_config.get("model_type", "exaone4")
                 # BC: EXAONE 4.5 first released with the text model type
                 # as `exaone4_5_text`, later renamed to `exaone4`.
@@ -165,6 +191,8 @@ class Exaone4_5_VisionModel(Qwen2VisionModelBase):
     ),
 )
 class Exaone4_5_ForConditionalGeneration(Qwen2VLModelBase):
+    supported_encoder_attention_backends = Qwen2VLModelBase.supported_encoder_attention_backends
+
     def __init__(
         self,
         model_config: ModelConfig[PretrainedConfig],
@@ -194,12 +222,12 @@ class Exaone4_5_ForConditionalGeneration(Qwen2VLModelBase):
         if model_config.attn_backend != "TRTLLM":
             raise ValueError("Exaone4.5 only supports TRTLLM backend")
 
-        llm_model_config = copy.deepcopy(model_config)
+        llm_model_config = model_config.deepcopy_with_shared_extra_attrs()
         llm_model_config.pretrained_config = llm_model_config.pretrained_config.text_config
         self.llm = AutoModelForCausalLM.from_config(llm_model_config)
 
-        if not _is_mm_disagg():
-            mm_encoder_config = copy.deepcopy(model_config)
+        if not model_config.disable_mm_encoder:
+            mm_encoder_config = make_multimodal_encoder_model_config(model_config)
             self.mm_encoder = Exaone4_5_VisionModel(mm_encoder_config, Qwen2_5_VisionModel)
         else:
             self.mm_encoder = None
@@ -214,6 +242,9 @@ class Exaone4_5_ForConditionalGeneration(Qwen2VLModelBase):
             "video.pixel_values_videos",
             "multimodal_embedding",
         ]
+
+    # Its forward does not apply prompt_embeds after multimodal fusion.
+    supports_prompt_embeds = False
 
     @torch.inference_mode()
     def forward(
@@ -231,15 +262,15 @@ class Exaone4_5_ForConditionalGeneration(Qwen2VLModelBase):
         mm_multimodal_params = self._get_requests_with_mm_data(multimodal_params)
 
         if len(mm_multimodal_params) > 0:
-            if not _is_mm_disagg():
-                mm_embeds = get_multimodal_embeddings(
-                    encoder_forward_fn=self.mm_encoder.forward,
+            if not self.model_config.disable_mm_encoder:
+                mm_embeds = _get_per_modality_tower_embeddings(
+                    self,
+                    encoder_forward_fn=self._run_multimodal_encoder,
                     multimodal_params=mm_multimodal_params,
                 )
             else:
                 raise NotImplementedError(
-                    "Exaone4.5-VL does not support disaggregated inference yet. "
-                    "Unset TLLM_MULTIMODAL_DISAGGREGATED or set it to '0'."
+                    "Exaone4.5-VL cannot encode media with disable_mm_encoder=True."
                 )
             mm_embeds = find_input_mm_embeds(mm_embeds, mm_multimodal_params)
 
@@ -262,6 +293,6 @@ class Exaone4_5_ForConditionalGeneration(Qwen2VLModelBase):
     def load_weights(self, weights, weight_mapper: BaseWeightMapper):
         assert isinstance(weight_mapper, Exaone4_5HfWeightMapper)
         weights = weight_mapper.preprocess_weights(weights)
-        if not _is_mm_disagg():
+        if not self.model_config.disable_mm_encoder:
             self.mm_encoder.load_weights(weights)
         self.llm.load_weights(weights, weight_mapper)

@@ -1,18 +1,34 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 from __future__ import annotations
 
 from typing import Dict, List, Optional
 
 import torch
 from torch.nn.parameter import Parameter
-from triton_kernels.matmul_ogs import FlexCtx, PrecisionConfig, matmul_ogs
+from triton_kernels.matmul import FlexCtx, PrecisionConfig, matmul
 from triton_kernels.numerics import InFlexData
+from triton_kernels.numerics_details.mxfp import MXFP_BLOCK_SIZE
 
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer
 from tensorrt_llm.mapping import Mapping
 
 from ...models.modeling_utils import QuantConfig
-from .fused_moe.fused_moe_triton import (swizzle_weight_and_scale,
-                                         update_weight_stride)
+from ..moe.fused_moe.fused_moe_triton import (swizzle_weight_and_scale,
+                                              update_weight_stride)
 from .linear import (Linear, LinearMethodBase, TensorParallelMode,
                      WeightsLoadingConfig, copy_weight, load_weight_shard,
                      load_weights_fused_gate_up_helper,
@@ -44,13 +60,10 @@ class TritonUnquantizedLinearMethod(LinearMethodBase):
 
     def apply(self, module: Linear, input: torch.Tensor,
               bias: Optional[torch.Tensor]):
-        output = matmul_ogs(
-            input,
-            module.weight,
-            module.bias,
-            None,  # Routing data is not used here
-            gather_indx=None,
-            precision_config=None)
+        output = matmul(input,
+                        module.weight,
+                        module.bias,
+                        precision_config=None)
         return output
 
     def load_weights_vanilla(self, module: Linear, weights: List[Dict]):
@@ -62,8 +75,8 @@ class TritonUnquantizedLinearMethod(LinearMethodBase):
         q_weight, k_weight, v_weight = load_weights_fused_qkv_helper(
             module, weights, **self.param_transform)
         fused_weight = torch.cat(
-            (q_weight, k_weight, v_weight), axis=-1
-        )  #Each of them has shape (1, in_features, out_features_part)
+            (q_weight, k_weight, v_weight),
+            dim=-1)  #Each of them has shape (1, in_features, out_features_part)
         copy_weight(module.weight, fused_weight)
         module.weight.data = update_weight_stride(module.weight.data)
 
@@ -72,8 +85,8 @@ class TritonUnquantizedLinearMethod(LinearMethodBase):
         gate_weight, up_weight = load_weights_fused_gate_up_helper(
             module, weights, **self.param_transform)
         fused_weight = torch.cat(
-            (gate_weight, up_weight), axis=-1
-        )  #Each of them has shape (1, in_features, out_features_part)
+            (gate_weight, up_weight),
+            dim=-1)  #Each of them has shape (1, in_features, out_features_part)
         copy_weight(module.weight, fused_weight)
         module.weight.data = update_weight_stride(module.weight.data)
 
@@ -130,13 +143,7 @@ class TritonFP8QDQLinearMethod(LinearMethodBase):
         pc = PrecisionConfig(flex_ctx=flex_ctx,
                              allow_tf32=False,
                              out_dtype=module.dtype)
-        output = matmul_ogs(
-            qinput,
-            module.weight,
-            module.bias,
-            None,  # Routing data is not used here
-            gather_indx=None,
-            precision_config=pc)
+        output = matmul(qinput, module.weight, module.bias, precision_config=pc)
         return output
 
     def load_weight_scales(self, weights: List[Dict]):
@@ -266,21 +273,15 @@ class TritonMXFP4LinearMethod(LinearMethodBase):
                 assert module.input_scale is not None
                 input_scale = module.input_scale
 
-        if self.activation_dtype == torch.float8_e4m3fn:
             flex_ctx = FlexCtx(lhs_data=InFlexData(scale=input_scale), )
         else:
             flex_ctx = FlexCtx()
-        pc = PrecisionConfig(weight_scale=module.weight_scale,
+        pc = PrecisionConfig(b_mx_scale=module.weight_scale,
+                             b_microblock_size=MXFP_BLOCK_SIZE.value,
                              flex_ctx=flex_ctx,
                              allow_tf32=False,
                              out_dtype=module.dtype)
-        output = matmul_ogs(
-            input,
-            module.weight,
-            module.bias,
-            None,  # Routing data is not used here
-            gather_indx=None,
-            precision_config=pc)
+        output = matmul(input, module.weight, module.bias, precision_config=pc)
         return output
 
     def load_weights_common(self, module: Linear, weights_list: List[Dict]):
@@ -319,7 +320,8 @@ class TritonMXFP4LinearMethod(LinearMethodBase):
             0)  # (1, in_features//32, out_features)
         fused_weight, fused_scale = swizzle_weight_and_scale(
             fused_weight, fused_scale)
-        assert module.weight_scale.dtype == fused_scale.dtype
+        # Tensor.dtype is a Triton type; compare the underlying torch dtype.
+        assert module.weight_scale.dtype == fused_scale.storage.data.dtype
         # We need to use Triton tensor wrapper instead of Torch tensor to maintain the correct swizzling layout
         module._parameters.pop('weight', None)
         module._parameters.pop('weight_scale', None)

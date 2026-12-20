@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Copyright 2025, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -27,7 +29,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY, GenerationRequest
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.sampling_params import SamplingParams
+
+pytestmark = pytest.mark.cpu_only
+
 
 # ---------------------------------------------------------------------------
 # GenerationRequest
@@ -81,7 +87,7 @@ class TestGenerationExecutorPriorityPropagation:
 
     def _make_executor(self):
         """Return a concrete subclass of GenerationExecutor with a spy submit."""
-        from tensorrt_llm.executor.executor import GenerationExecutor
+        from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 
         class _FakeExecutor(GenerationExecutor):
             def __init__(self):
@@ -165,15 +171,11 @@ class TestBaseWorkerPriorityDefault:
         )
         req.set_id(42)
 
-        # Build a minimal mock worker.
-        # max_seq_len=None causes _deduce_max_tokens to return max_tokens early
-        # (via the "cannot be deduced" path), avoiding arithmetic on MagicMocks.
         worker = MagicMock()
+        worker.mapping = Mapping()
         worker.llm_args = MagicMock()
         worker.llm_args.max_beam_width = 1
         worker.llm_args.return_perf_metrics = False
-        worker._executor_config = None
-        worker._is_pytorch_backend = False
         worker.max_seq_len = None
         worker.engine = MagicMock()
         worker.engine.enqueue_request = MagicMock(return_value=42)

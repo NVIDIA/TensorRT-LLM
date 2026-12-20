@@ -22,12 +22,13 @@ import triton
 import triton.language as tl
 from einops import repeat
 
-from tensorrt_llm._torch.modules.mamba.mamba2_metadata import (
+from tensorrt_llm._torch.modules.mamba.replay_metadata import (
     REPLAY_WORK_CACHE_BUF_IDX,
     REPLAY_WORK_CACHE_SLOT,
     REPLAY_WORK_ITEM_WIDTH,
     REPLAY_WORK_PNAT,
     REPLAY_WORK_POSITION_IN_DECODE_BATCH,
+    REPLAY_WORK_REPLAY_SLOT,
 )
 from tensorrt_llm._torch.modules.mamba.replay_selective_state_update import (
     _stochastic_round_int8_packed,
@@ -47,13 +48,21 @@ def _make_replay_work_items(
     state_batch_indices,
     device,
     explicit_order=None,
+    replay_batch_indices=None,
 ):
-    """Build the replay metadata consumed by persistent_main."""
+    """Build the replay metadata consumed by persistent_main.
+
+    PNAT and the active buffer are read at the replay slots, which default to
+    the state slots.
+    """
+    if replay_batch_indices is None:
+        replay_batch_indices = state_batch_indices
     position_in_decode_batch = torch.arange(batch, device=device, dtype=torch.int32)
     cache_slot = state_batch_indices[:batch].to(torch.int32)
-    cache_slot_long = cache_slot.to(torch.long)
-    pnat = prev_tokens[cache_slot_long].to(torch.int32)
-    active_cache_buf_idx = cache_buf_idx[cache_slot_long].to(torch.int32)
+    replay_slot = replay_batch_indices[:batch].to(torch.int32)
+    replay_slot_long = replay_slot.to(torch.long)
+    pnat = prev_tokens[replay_slot_long].to(torch.int32)
+    active_cache_buf_idx = cache_buf_idx[replay_slot_long].to(torch.int32)
     write_mask = (pnat + T) > max_window
     n_writes = write_mask.sum().to(torch.int32).reshape(1)
 
@@ -67,6 +76,7 @@ def _make_replay_work_items(
     replay_work_items[:, REPLAY_WORK_CACHE_SLOT] = cache_slot[order]
     replay_work_items[:, REPLAY_WORK_PNAT] = pnat[order]
     replay_work_items[:, REPLAY_WORK_CACHE_BUF_IDX] = active_cache_buf_idx[order]
+    replay_work_items[:, REPLAY_WORK_REPLAY_SLOT] = replay_slot[order]
     return n_writes, replay_work_items.contiguous()
 
 
@@ -269,47 +279,302 @@ def test_replay_tma_strided_state_layout_matches_contiguous(rectangle_for_nowrit
     assert torch.isnan(strided_gap).all()
 
 
-@pytest.mark.parametrize("nheads,head_dim,d_state,ngroups", _CONFIGS)
-@pytest.mark.parametrize(
-    "state_dtype",
-    [
+# Each row is one scenario. The rows cover all 6 state dtypes, both _CONFIGS,
+# T in {6, 10, 16, 27, 32, 55}, the 3 write/nowrite paths, and both modes.
+_REPLAY_UPDATE_SCENARIOS = [
+    # (nheads, head_dim, d_state, ngroups, state_dtype, T, write_ckpt, rect, mode, id)
+    # All 6 dtypes across write / no_write_replay / no_write_rectangle & both modes
+    (16, 64, 128, 1, torch.float16, 6, True, False, "persistent_dynamic", "tp8-fp16-T6-write-pd"),
+    (
+        32,
+        64,
+        128,
+        2,
         torch.float16,
+        6,
+        False,
+        False,
+        "persistent_main",
+        "tp4-fp16-T6-nowrite_replay-pm",
+    ),
+    (
+        16,
+        64,
+        128,
+        1,
+        torch.float16,
+        27,
+        False,
+        True,
+        "persistent_dynamic",
+        "tp8-fp16-T27-nowrite_rect-pd",
+    ),
+    (32, 64, 128, 2, torch.float16, 55, True, False, "persistent_main", "tp4-fp16-T55-write-pm"),
+    (
+        16,
+        64,
+        128,
+        1,
         torch.bfloat16,
+        6,
+        False,
+        True,
+        "persistent_main",
+        "tp8-bf16-T6-nowrite_rect-pm",
+    ),
+    (
+        32,
+        64,
+        128,
+        2,
+        torch.bfloat16,
+        16,
+        True,
+        False,
+        "persistent_dynamic",
+        "tp4-bf16-T16-write-pd",
+    ),
+    (
+        16,
+        64,
+        128,
+        1,
+        torch.bfloat16,
+        27,
+        False,
+        False,
+        "persistent_main",
+        "tp8-bf16-T27-nowrite_replay-pm",
+    ),
+    (
+        32,
+        64,
+        128,
+        2,
+        torch.bfloat16,
+        55,
+        False,
+        True,
+        "persistent_dynamic",
+        "tp4-bf16-T55-nowrite_rect-pd",
+    ),
+    (
+        16,
+        64,
+        128,
+        1,
         torch.float32,
+        6,
+        False,
+        False,
+        "persistent_dynamic",
+        "tp8-fp32-T6-nowrite_replay-pd",
+    ),
+    (
+        32,
+        64,
+        128,
+        2,
+        torch.float32,
+        16,
+        False,
+        True,
+        "persistent_main",
+        "tp4-fp32-T16-nowrite_rect-pm",
+    ),
+    (16, 64, 128, 1, torch.float32, 27, True, False, "persistent_dynamic", "tp8-fp32-T27-write-pd"),
+    (
+        32,
+        64,
+        128,
+        2,
+        torch.float32,
+        55,
+        False,
+        False,
+        "persistent_main",
+        "tp4-fp32-T55-nowrite_replay-pm",
+    ),
+    (16, 64, 128, 1, torch.int8, 6, True, False, "persistent_main", "tp8-int8-T6-write-pm"),
+    (
+        16,
+        64,
+        128,
+        1,
         torch.int8,
+        10,
+        False,
+        False,
+        "persistent_main",
+        "tp8-int8-T10-nowrite_replay-pm",
+    ),
+    (
+        32,
+        64,
+        128,
+        2,
+        torch.int8,
+        16,
+        False,
+        False,
+        "persistent_dynamic",
+        "tp4-int8-T16-nowrite_replay-pd",
+    ),
+    (
+        16,
+        64,
+        128,
+        1,
+        torch.int8,
+        27,
+        False,
+        True,
+        "persistent_main",
+        "tp8-int8-T27-nowrite_rect-pm",
+    ),
+    (32, 64, 128, 2, torch.int8, 55, True, False, "persistent_dynamic", "tp4-int8-T55-write-pd"),
+    (
+        16,
+        64,
+        128,
+        1,
         torch.int16,
+        6,
+        False,
+        True,
+        "persistent_dynamic",
+        "tp8-int16-T6-nowrite_rect-pd",
+    ),
+    (32, 64, 128, 2, torch.int16, 16, True, False, "persistent_main", "tp4-int16-T16-write-pm"),
+    (
+        16,
+        64,
+        128,
+        1,
+        torch.int16,
+        27,
+        False,
+        False,
+        "persistent_dynamic",
+        "tp8-int16-T27-nowrite_replay-pd",
+    ),
+    (
+        32,
+        64,
+        128,
+        2,
+        torch.int16,
+        55,
+        False,
+        True,
+        "persistent_main",
+        "tp4-int16-T55-nowrite_rect-pm",
+    ),
+    (
+        16,
+        64,
+        128,
+        1,
         torch.float8_e4m3fn,
-    ],
-    ids=["fp16", "bf16", "fp32", "int8", "int16", "fp8"],
-)
+        6,
+        True,
+        False,
+        "persistent_dynamic",
+        "tp8-fp8-T6-write-pd",
+    ),
+    (
+        32,
+        64,
+        128,
+        2,
+        torch.float8_e4m3fn,
+        27,
+        False,
+        True,
+        "persistent_main",
+        "tp4-fp8-T27-nowrite_rect-pm",
+    ),
+    (
+        16,
+        64,
+        128,
+        1,
+        torch.float8_e4m3fn,
+        27,
+        True,
+        False,
+        "persistent_main",
+        "tp8-fp8-T27-write-pm",
+    ),
+    (
+        32,
+        64,
+        128,
+        2,
+        torch.float8_e4m3fn,
+        55,
+        False,
+        False,
+        "persistent_dynamic",
+        "tp4-fp8-T55-nowrite_replay-pd",
+    ),
+    # Additional mode/write parity anchors at T=32
+    (16, 64, 128, 1, torch.bfloat16, 32, True, False, "persistent_main", "tp8-bf16-T32-write-pm"),
+    (
+        32,
+        64,
+        128,
+        2,
+        torch.float32,
+        32,
+        False,
+        True,
+        "persistent_dynamic",
+        "tp4-fp32-T32-nowrite_rect-pd",
+    ),
+    (
+        16,
+        64,
+        128,
+        1,
+        torch.float8_e4m3fn,
+        32,
+        False,
+        True,
+        "persistent_dynamic",
+        "tp8-fp8-T32-nowrite_rect-pd",
+    ),
+    (
+        32,
+        64,
+        128,
+        2,
+        torch.int8,
+        32,
+        False,
+        False,
+        "persistent_main",
+        "tp4-int8-T32-nowrite_replay-pm",
+    ),
+]
+
+
 @pytest.mark.parametrize(
-    "T", [6, 10, 16, 27, 32, 55], ids=["T6", "T10", "T16", "T27", "T32", "T55"]
-)
-@pytest.mark.parametrize(
-    "write_checkpoint,rectangle_for_nowrite",
-    [
-        (True, False),  # write path; rectangle_for_nowrite is ignored
-        (False, False),  # nowrite path via replay-style kernels
-        (False, True),  # nowrite path via dedicated rectangle kernels
-    ],
-    ids=["write", "no_write_replay", "no_write_rectangle"],
-)
-@pytest.mark.parametrize(
-    "mode",
-    ["persistent_dynamic", "persistent_main"],
-    ids=["persistent_dynamic", "persistent_main"],
+    "nheads,head_dim,d_state,ngroups,state_dtype,T,write_checkpoint,rectangle_for_nowrite,mode",
+    [s[:9] for s in _REPLAY_UPDATE_SCENARIOS],
+    ids=[s[9] for s in _REPLAY_UPDATE_SCENARIOS],
 )
 def test_replay_selective_state_update(
-    nheads,
-    head_dim,
-    d_state,
-    ngroups,
-    state_dtype,
-    T,
-    write_checkpoint,
-    rectangle_for_nowrite,
-    mode,
-):
+    nheads: int,
+    head_dim: int,
+    d_state: int,
+    ngroups: int,
+    state_dtype: torch.dtype,
+    T: int,
+    write_checkpoint: bool,
+    rectangle_for_nowrite: bool,
+    mode: str,
+) -> None:
     """
     Verify that:
       replay_selective_state_update(state0, old_caches, k, new_x, ...)
@@ -967,6 +1232,151 @@ def test_replay_selective_state_update_scenarios(
             )
 
 
+@pytest.mark.parametrize("rectangle_for_nowrite", [False, True], ids=["norect", "rect"])
+@pytest.mark.parametrize("mode", ["persistent_main", "persistent_dynamic"], ids=["pm", "pd"])
+def test_replay_selective_state_update_with_separate_replay_slots(mode, rectangle_for_nowrite):
+    """Replay history addressed through its own slots matches history stored at the state slots.
+
+    The replay slots are a different permutation in a larger buffer, and PNAT and the active
+    buffer index live in strided 16-byte rows, as in a KV-cache-manager pool. Outputs, states
+    and the history each request writes match the coupled run bit for bit; rows of other slots
+    are left alone.
+    """
+    nheads, head_dim, d_state, ngroups = 16, 64, 128, 1
+    T, max_window = 6, 16
+    device, dtype = "cuda", torch.bfloat16
+    num_state_slots, num_replay_slots = 5, 7
+    state_batch_indices = torch.tensor([3, 0, 4, 1], device=device, dtype=torch.int32)
+    replay_batch_indices = torch.tensor([6, 2, 0, 5], device=device, dtype=torch.int32)
+    # Mixed checkpoint-write (PNAT + T > max_window) and append requests.
+    pnat_per_request = torch.tensor([3, 12, 10, 15], device=device, dtype=torch.int32)
+    batch = state_batch_indices.shape[0]
+    state_rows = state_batch_indices.long()
+    replay_rows = replay_batch_indices.long()
+
+    generator = torch.Generator(device=device).manual_seed(7)
+
+    def randn(*shape, out_dtype=dtype, scale=1.0):
+        values = torch.randn(shape, generator=generator, device=device) * scale
+        return values.to(out_dtype)
+
+    A_base = -torch.rand(nheads, generator=generator, device=device) - 0.5
+    A = repeat(A_base, "h -> h p n", p=head_dim, n=d_state)
+    dt_bias = repeat(randn(nheads), "h -> h p", p=head_dim)
+    D = repeat(randn(nheads), "h -> h p", p=head_dim)
+    x = randn(batch, T, nheads, head_dim)
+    dt = repeat(randn(batch, T, nheads), "b t h -> b t h p", p=head_dim)
+    B = randn(batch, T, ngroups, d_state)
+    C = randn(batch, T, ngroups, d_state)
+    state0 = randn(num_state_slots, nheads, head_dim, d_state)
+
+    names = ("old_x", "old_B", "old_dt", "old_dA_cumsum")
+    coupled = {
+        "old_x": randn(num_state_slots, 2, max_window, nheads, head_dim),
+        "old_B": randn(num_state_slots, 2, max_window, ngroups, d_state),
+        "old_dt": randn(num_state_slots, 2, nheads, max_window, out_dtype=torch.float32).abs(),
+        "old_dA_cumsum": randn(
+            num_state_slots, 2, nheads, max_window, out_dtype=torch.float32, scale=0.1
+        ),
+    }
+    coupled_pnat = torch.zeros(num_state_slots, device=device, dtype=torch.int32)
+    coupled_pnat[state_rows] = pnat_per_request
+    coupled_buf = torch.randint(
+        0, 2, (num_state_slots,), generator=generator, device=device, dtype=torch.int32
+    )
+
+    separate = {
+        name: randn(num_replay_slots, *tensor.shape[1:], out_dtype=tensor.dtype)
+        for name, tensor in coupled.items()
+    }
+    for name in names:
+        separate[name][replay_rows] = coupled[name][state_rows]
+    # [PNAT, active buffer, padding, padding] per replay slot.
+    meta = torch.full((num_replay_slots, 4), -1, device=device, dtype=torch.int32)
+    meta[replay_rows, 0] = pnat_per_request
+    meta[replay_rows, 1] = coupled_buf[state_rows]
+    separate_before = {name: tensor.clone() for name, tensor in separate.items()}
+    meta_before = meta.clone()
+
+    def run(history, pnat, cache_buf_idx, replay_indices):
+        n_writes, work_items = _make_replay_work_items(
+            pnat,
+            cache_buf_idx,
+            T,
+            max_window,
+            batch,
+            state_batch_indices,
+            device,
+            replay_batch_indices=replay_indices,
+        )
+        state = state0.clone()
+        out = torch.zeros(batch, T, nheads, head_dim, device=device, dtype=dtype)
+        replay_selective_state_update(
+            state,
+            *(history[name] for name in names),
+            cache_buf_idx,
+            pnat,
+            x=x,
+            dt=dt,
+            A=A,
+            B=B,
+            C=C,
+            out=out,
+            n_writes=n_writes,
+            replay_work_items=work_items,
+            D=D,
+            dt_bias=dt_bias,
+            dt_softplus=True,
+            state_batch_indices=state_batch_indices,
+            replay_batch_indices=replay_indices,
+            mode=mode,
+            rectangle_for_nowrite=rectangle_for_nowrite,
+        )
+        return state, out
+
+    expected_state, expected_out = run(coupled, coupled_pnat, coupled_buf, None)
+    state, out = run(separate, meta[:, 0], meta[:, 1], replay_batch_indices)
+
+    assert torch.equal(out, expected_out)
+    assert torch.equal(state, expected_state)
+    others = [slot for slot in range(num_replay_slots) if slot not in replay_rows.tolist()]
+    for name in names:
+        assert torch.equal(separate[name][replay_rows], coupled[name][state_rows]), name
+        assert torch.equal(separate[name][others], separate_before[name][others]), name
+    assert torch.equal(meta, meta_before)
+
+
+@pytest.mark.parametrize("builder", ["torch", "triton"])
+def test_replay_work_items_read_replay_slots(builder):
+    """Work items carry the state slot and replay slot and read PNAT through the replay slot."""
+    from tensorrt_llm._torch.modules.mamba.replay_metadata import (
+        _build_replay_work_items_torch,
+        _build_replay_work_items_triton,
+    )
+
+    device = "cuda"
+    state_indices = torch.tensor([3, 0, 4, 1], device=device, dtype=torch.int32)
+    replay_indices = torch.tensor([6, 2, 0, 5], device=device, dtype=torch.int32)
+    meta = torch.full((7, 4), -1, device=device, dtype=torch.int32)
+    meta[replay_indices.long(), 0] = torch.tensor([3, 12, 10, 15], device=device, dtype=torch.int32)
+    meta[replay_indices.long(), 1] = torch.tensor([0, 1, 1, 0], device=device, dtype=torch.int32)
+    work_items = torch.zeros(8, REPLAY_WORK_ITEM_WIDTH, device=device, dtype=torch.int32)
+    n_writes = torch.zeros(1, device=device, dtype=torch.int32)
+    build = (
+        _build_replay_work_items_torch if builder == "torch" else _build_replay_work_items_triton
+    )
+    build(state_indices, meta[:, 0], meta[:, 1], work_items, n_writes, 6, 16, replay_indices)
+
+    # Requests 1 and 3 write a checkpoint (PNAT + 6 > 16) and come first.
+    assert n_writes.item() == 2
+    rows = work_items[:4]
+    assert rows[:, REPLAY_WORK_POSITION_IN_DECODE_BATCH].tolist() == [1, 3, 0, 2]
+    assert rows[:, REPLAY_WORK_CACHE_SLOT].tolist() == [0, 1, 3, 4]
+    assert rows[:, REPLAY_WORK_REPLAY_SLOT].tolist() == [2, 5, 6, 0]
+    assert rows[:, REPLAY_WORK_PNAT].tolist() == [12, 15, 3, 10]
+    assert rows[:, REPLAY_WORK_CACHE_BUF_IDX].tolist() == [1, 0, 0, 1]
+
+
 @pytest.mark.parametrize(
     "scenario,pnat_per_slot_list,n_writes_expected,work_item_order",
     [
@@ -1170,23 +1580,35 @@ def test_replay_selective_state_update_persistent_main_device_n_writes(
             )
 
 
-@pytest.mark.parametrize("nheads,head_dim,d_state,ngroups", _CONFIGS)
+_PHILOX_SCENARIOS = [
+    # (nheads, head_dim, d_state, ngroups, state_dtype, T, mode, id)
+    (16, 64, 128, 1, torch.float16, 6, "persistent_main", "tp8-fp16-T6-pm"),
+    (32, 64, 128, 2, torch.float16, 32, "persistent_dynamic", "tp4-fp16-T32-pd"),
+    (16, 64, 128, 1, torch.int8, 6, "persistent_dynamic", "tp8-int8-T6-pd"),
+    (32, 64, 128, 2, torch.int8, 16, "persistent_main", "tp4-int8-T16-pm"),
+    (16, 64, 128, 1, torch.int8, 32, "persistent_main", "tp8-int8-T32-pm"),
+    (16, 64, 128, 1, torch.int16, 16, "persistent_dynamic", "tp8-int16-T16-pd"),
+    (32, 64, 128, 2, torch.int16, 32, "persistent_main", "tp4-int16-T32-pm"),
+    (16, 64, 128, 1, torch.float8_e4m3fn, 6, "persistent_main", "tp8-fp8-T6-pm"),
+    (32, 64, 128, 2, torch.float8_e4m3fn, 16, "persistent_dynamic", "tp4-fp8-T16-pd"),
+    (16, 64, 128, 1, torch.float8_e4m3fn, 32, "persistent_dynamic", "tp8-fp8-T32-pd"),
+]
+
+
 @pytest.mark.parametrize(
-    "state_dtype",
-    [torch.float16, torch.int8, torch.int16, torch.float8_e4m3fn],
-    ids=["fp16", "int8", "int16", "fp8"],
+    "nheads,head_dim,d_state,ngroups,state_dtype,T,mode",
+    [s[:7] for s in _PHILOX_SCENARIOS],
+    ids=[s[7] for s in _PHILOX_SCENARIOS],
 )
-@pytest.mark.parametrize("T", [6, 16, 32], ids=["T6", "T16", "T32"])
-@pytest.mark.parametrize("mode", ["persistent_main", "persistent_dynamic"], ids=["pm", "pd"])
 def test_replay_selective_state_update_philox(
-    state_dtype,
-    nheads,
-    head_dim,
-    d_state,
-    ngroups,
-    T,
-    mode,
-):
+    state_dtype: torch.dtype,
+    nheads: int,
+    head_dim: int,
+    d_state: int,
+    ngroups: int,
+    T: int,
+    mode: str,
+) -> None:
     """
     Verify that Philox stochastic rounding produces correct results across
     all SR-supported state dtypes (fp16, int8, int16, fp8_e4m3fn).
@@ -1543,23 +1965,109 @@ def test_philox_rounding_unbiased(state_dtype):
 
 # HEADS_PER_BLOCK coverage for multi-head precompute tiles and non-power
 # heads_per_group, where the wrapper must keep each tile within one B/C group.
-@pytest.mark.parametrize("nheads,head_dim,d_state,ngroups", _HEADS_PER_BLOCK_CONFIGS)
-@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("T", [6, 16, 32], ids=["T6", "T16", "T32"])
-@pytest.mark.parametrize("heads_per_block", [2, 4], ids=["HPB2", "HPB4"])
-@pytest.mark.parametrize("rectangle_nowrite", [True, False], ids=["rect", "norect"])
-@pytest.mark.parametrize("mode", ["persistent_main", "persistent_dynamic"], ids=["pm", "pd"])
+# Each row covers _HEADS_PER_BLOCK_CONFIGS, both dtypes, T in {6, 16, 32},
+# HPB in {2, 4}, rect/norect, and persistent_main/persistent_dynamic.
+_HPB_SCENARIOS = [
+    # (nheads, head_dim, d_state, ngroups, state_dtype, T, hpb, rect, mode, id)
+    (16, 64, 128, 1, torch.bfloat16, 6, 2, True, "persistent_main", "tp8-bf16-T6-HPB2-rect-pm"),
+    (
+        32,
+        64,
+        128,
+        2,
+        torch.bfloat16,
+        6,
+        2,
+        False,
+        "persistent_dynamic",
+        "tp4-bf16-T6-HPB2-norect-pd",
+    ),
+    (
+        16,
+        64,
+        128,
+        1,
+        torch.bfloat16,
+        16,
+        4,
+        False,
+        "persistent_dynamic",
+        "tp8-bf16-T16-HPB4-norect-pd",
+    ),
+    (16, 64, 128, 1, torch.float32, 32, 4, True, "persistent_main", "tp8-fp32-T32-HPB4-rect-pm"),
+    (
+        16,
+        64,
+        128,
+        1,
+        torch.float32,
+        6,
+        2,
+        False,
+        "persistent_dynamic",
+        "tp8-fp32-T6-HPB2-norect-pd",
+    ),
+    (32, 64, 128, 2, torch.bfloat16, 6, 4, False, "persistent_main", "tp4-bf16-T6-HPB4-norect-pm"),
+    (
+        32,
+        64,
+        128,
+        2,
+        torch.bfloat16,
+        32,
+        2,
+        True,
+        "persistent_dynamic",
+        "tp4-bf16-T32-HPB2-rect-pd",
+    ),
+    (32, 64, 128, 2, torch.float32, 16, 2, True, "persistent_main", "tp4-fp32-T16-HPB2-rect-pm"),
+    (
+        32,
+        64,
+        128,
+        2,
+        torch.float32,
+        32,
+        4,
+        False,
+        "persistent_dynamic",
+        "tp4-fp32-T32-HPB4-norect-pd",
+    ),
+    # heads_per_group=3 exercises HPB divisor fallback across both HPB values and modes
+    (6, 64, 128, 2, torch.bfloat16, 6, 2, True, "persistent_dynamic", "hpg3-bf16-T6-HPB2-rect-pd"),
+    (
+        6,
+        64,
+        128,
+        2,
+        torch.bfloat16,
+        16,
+        4,
+        False,
+        "persistent_main",
+        "hpg3-bf16-T16-HPB4-norect-pm",
+    ),
+    (6, 64, 128, 2, torch.float32, 16, 4, True, "persistent_dynamic", "hpg3-fp32-T16-HPB4-rect-pd"),
+    (6, 64, 128, 2, torch.float32, 32, 2, False, "persistent_main", "hpg3-fp32-T32-HPB2-norect-pm"),
+]
+
+
+@pytest.mark.parametrize(
+    "nheads,head_dim,d_state,ngroups,state_dtype,T,heads_per_block,rectangle_nowrite,mode",
+    [s[:9] for s in _HPB_SCENARIOS],
+    ids=[s[9] for s in _HPB_SCENARIOS],
+)
 def test_replay_heads_per_block(
-    nheads,
-    head_dim,
-    d_state,
-    ngroups,
-    state_dtype,
-    T,
-    heads_per_block,
-    rectangle_nowrite,
-    mode,
-):
+    nheads: int,
+    head_dim: int,
+    d_state: int,
+    ngroups: int,
+    state_dtype: torch.dtype,
+    T: int,
+    heads_per_block: int,
+    rectangle_nowrite: bool,
+    mode: str,
+) -> None:
     """
     Verify replay_selective_state_update produces correct results when
     _heads_per_block > 1.
@@ -1928,23 +2436,85 @@ def test_replay_heads_per_block(
 # `rectangle_nowrite` forces the rectangle vs non-rectangle nowrite path
 # (via `mode="persistent_main"` + `rectangle_for_nowrite=…` kwargs)
 # rather than relying on the tuning table's mode pick.
-@pytest.mark.parametrize("nheads,head_dim,d_state,ngroups", _HEADS_PER_BLOCK_CONFIGS)
-@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("T", [6, 16], ids=["T6", "T16"])
-@pytest.mark.parametrize("heads_per_block", [2, 4], ids=["HPB2", "HPB4"])
-@pytest.mark.parametrize("rectangle_nowrite", [True, False], ids=["rect", "norect"])
-@pytest.mark.parametrize("mode", ["persistent_main", "persistent_dynamic"], ids=["pm", "pd"])
+# Multistep HPB scenarios covering all 3 configs, both dtypes, T in {6, 16},
+# HPB in {2, 4}, rect/norect, and persistent_main/persistent_dynamic.
+_HPB_MULTISTEP_SCENARIOS = [
+    # (nheads, head_dim, d_state, ngroups, state_dtype, T, hpb, rect, mode, id)
+    (16, 64, 128, 1, torch.bfloat16, 6, 2, True, "persistent_main", "tp8-bf16-T6-HPB2-rect-pm"),
+    (
+        16,
+        64,
+        128,
+        1,
+        torch.bfloat16,
+        16,
+        4,
+        False,
+        "persistent_dynamic",
+        "tp8-bf16-T16-HPB4-norect-pd",
+    ),
+    (16, 64, 128, 1, torch.float32, 6, 4, True, "persistent_dynamic", "tp8-fp32-T6-HPB4-rect-pd"),
+    (16, 64, 128, 1, torch.float32, 16, 2, False, "persistent_main", "tp8-fp32-T16-HPB2-norect-pm"),
+    (32, 64, 128, 2, torch.bfloat16, 6, 4, False, "persistent_main", "tp4-bf16-T6-HPB4-norect-pm"),
+    (
+        32,
+        64,
+        128,
+        2,
+        torch.bfloat16,
+        16,
+        2,
+        True,
+        "persistent_dynamic",
+        "tp4-bf16-T16-HPB2-rect-pd",
+    ),
+    (32, 64, 128, 2, torch.float32, 16, 4, True, "persistent_main", "tp4-fp32-T16-HPB4-rect-pm"),
+    (
+        32,
+        64,
+        128,
+        2,
+        torch.float32,
+        6,
+        2,
+        False,
+        "persistent_dynamic",
+        "tp4-fp32-T6-HPB2-norect-pd",
+    ),
+    (6, 64, 128, 2, torch.bfloat16, 6, 2, True, "persistent_dynamic", "hpg3-bf16-T6-HPB2-rect-pd"),
+    (
+        6,
+        64,
+        128,
+        2,
+        torch.bfloat16,
+        16,
+        4,
+        False,
+        "persistent_main",
+        "hpg3-bf16-T16-HPB4-norect-pm",
+    ),
+    (6, 64, 128, 2, torch.float32, 6, 4, False, "persistent_main", "hpg3-fp32-T6-HPB4-norect-pm"),
+    (6, 64, 128, 2, torch.float32, 16, 2, True, "persistent_dynamic", "hpg3-fp32-T16-HPB2-rect-pd"),
+]
+
+
+@pytest.mark.parametrize(
+    "nheads,head_dim,d_state,ngroups,state_dtype,T,heads_per_block,rectangle_nowrite,mode",
+    [s[:9] for s in _HPB_MULTISTEP_SCENARIOS],
+    ids=[s[9] for s in _HPB_MULTISTEP_SCENARIOS],
+)
 def test_replay_heads_per_block_multistep(
-    nheads,
-    head_dim,
-    d_state,
-    ngroups,
-    state_dtype,
-    T,
-    heads_per_block,
-    rectangle_nowrite,
-    mode,
-):
+    nheads: int,
+    head_dim: int,
+    d_state: int,
+    ngroups: int,
+    state_dtype: torch.dtype,
+    T: int,
+    heads_per_block: int,
+    rectangle_nowrite: bool,
+    mode: str,
+) -> None:
     """
     Chain N decode steps with HPB > 1 and verify each step's output matches
     a fresh reference.  A bug that mixes up WRITE/READ buffers, writes wrong

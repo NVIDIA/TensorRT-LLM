@@ -26,6 +26,7 @@ Run with:
     pytest tests/unittest/_torch/visual_gen/multi_gpu/test_ring_attention.py -v
 """
 
+import functools
 import math
 import os
 
@@ -36,32 +37,22 @@ from typing import Callable, Optional, Tuple
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
 
-try:
-    import sys
-    from pathlib import Path
+from tensorrt_llm._torch.attention.backends.interface import PredefinedAttentionMask
+from tensorrt_llm._torch.visual_gen.attention.backends import RingAttention, UlyssesAttention
+from tensorrt_llm._torch.visual_gen.attention.backends.cudnn import CuDNNAttention
+from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import FlashAttn4Attention
+from tensorrt_llm._torch.visual_gen.attention.backends.flash_attn4 import (
+    _flash_attn_fwd as _fa4_fwd,
+)
+from tensorrt_llm._torch.visual_gen.attention.backends.interface import AttentionTensorLayout
 
-    from tensorrt_llm._torch.attention_backend.interface import PredefinedAttentionMask
-    from tensorrt_llm._torch.visual_gen.attention_backend import RingAttention, UlyssesAttention
-    from tensorrt_llm._torch.visual_gen.attention_backend.flash_attn4 import FlashAttn4Attention
-    from tensorrt_llm._torch.visual_gen.attention_backend.flash_attn4 import (
-        _flash_attn_fwd as _fa4_fwd,
-    )
-    from tensorrt_llm._torch.visual_gen.attention_backend.interface import AttentionTensorLayout
+from ._worker_pool import run_distributed
 
-    # Spawn distributed workers via a helper that retries with a fresh master
-    # port when the c10d rendezvous TCPStore loses the bind race (EADDRINUSE).
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from _visual_gen_dist_utils import spawn_with_retry
-
-    MODULES_AVAILABLE = True
-except ImportError:
-    MODULES_AVAILABLE = False
-    _fa4_fwd = None
+__extra_import_path__ = [".."]
 
 _flash_attn4_available = _fa4_fwd is not None
 
@@ -122,46 +113,11 @@ class _LSEVanillaAttention(nn.Module):
 # =============================================================================
 
 
-def _init_worker(rank: int, world_size: int, backend: str, port: int):
-    os.environ["MASTER_ADDR"] = "localhost"
-    os.environ["MASTER_PORT"] = str(port)
-    if backend == "nccl" and torch.cuda.is_available():
-        torch.cuda.set_device(rank % torch.cuda.device_count())
-        dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
-    else:
-        dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
-
-
-def _cleanup():
-    if dist.is_initialized():
-        dist.destroy_process_group()
-
-
-def _distributed_worker(rank, world_size, backend, test_fn, port):
-    try:
-        _init_worker(rank, world_size, backend, port)
-        test_fn(rank, world_size)
-    except Exception as e:
-        print(f"Rank {rank} failed: {e}")
-        raise
-    finally:
-        _cleanup()
-
-
 def run_test_in_distributed(world_size: int, test_fn: Callable, use_cuda: bool = True):
-    if not MODULES_AVAILABLE:
-        pytest.skip("Required modules not available")
     if use_cuda and torch.cuda.device_count() < world_size:
         pytest.skip(f"Test requires {world_size} GPUs, only {torch.cuda.device_count()} available")
-
-    backend = "nccl" if use_cuda else "gloo"
-    spawn_with_retry(
-        lambda port: mp.spawn(
-            _distributed_worker,
-            args=(world_size, backend, test_fn, port),
-            nprocs=world_size,
-            join=True,
-        )
+    run_distributed(
+        world_size, test_fn, dist_backend="nccl" if use_cuda else "gloo", preload=("tensorrt_llm",)
     )
 
 
@@ -495,6 +451,55 @@ class TestRingAttention:
         run_test_in_distributed(world_size=4, test_fn=_logic_ring_invalid_mask, use_cuda=True)
 
 
+def _logic_ring_cudnn_vs_standard(rank, world_size):
+    """Ring with the BF16 cuDNN inner backend matches SDPA.
+
+    Ring merges blocks by cuDNN's LSE read as [B, H, S]; peaked logits make each block's
+    output differ, so a mis-laid-out LSE gives a visibly wrong merge.
+    """
+    batch, num_heads, head_dim = 2, 8, 128
+    seq_per_rank = 128
+    seq_full = seq_per_rank * world_size
+    device = torch.device(f"cuda:{rank}")
+    ring_pg, _ = _cp_ulysses_mesh_groups(world_size, 1)
+    attn = RingAttention(CuDNNAttention(num_heads=num_heads, head_dim=head_dim), ring_pg)
+
+    g = torch.Generator(device=device).manual_seed(42)
+
+    def randn(scale=1.0):
+        """Seeded [B, S, H, D] BF16 tensor, equal on every rank."""
+        shape = (batch, seq_full, num_heads, head_dim)
+        return (torch.randn(shape, device=device, generator=g) * scale).bfloat16()
+
+    q_full, k_full, v_full = randn(3.0), randn(), randn()
+    lo, hi = _seq_shard_bounds(rank, world_size, seq_full)
+    ring_out = attn(
+        q_full[:, lo:hi].contiguous(),
+        k_full[:, lo:hi].contiguous(),
+        v_full[:, lo:hi].contiguous(),
+        batch_size=batch,
+    )
+    ref = F.scaled_dot_product_attention(
+        q_full.transpose(1, 2).float(),
+        k_full.transpose(1, 2).float(),
+        v_full.transpose(1, 2).float(),
+    ).transpose(1, 2)
+    torch.testing.assert_close(
+        ring_out.float(),
+        ref[:, lo:hi],
+        rtol=2e-2,
+        atol=2e-2,
+        msg=f"Rank {rank}: Ring cuDNN differs from SDPA reference",
+    )
+
+
+class TestRingAttentionCuDNN:
+    """Ring with the BF16 cuDNN inner backend."""
+
+    def test_ring_cudnn_vs_standard(self):
+        run_test_in_distributed(world_size=4, test_fn=_logic_ring_cudnn_vs_standard, use_cuda=True)
+
+
 class TestRingAttentionFlashAttn4:
     """Ring with FA4 inner (production-style)."""
 
@@ -526,6 +531,145 @@ class TestRingUlyssesAttentionFlashAttn4:
 class TestRingAttentionInitGuards:
     def test_inner_without_lse_raises(self):
         run_test_in_distributed(world_size=4, test_fn=_logic_ring_init_guard_no_lse, use_cuda=False)
+
+
+def _logic_attention_ignore_steps(
+    rank: int, world_size: int, *, parallelism: str, backend: str = "CUTEDSL"
+) -> None:
+    """L2: compare sharded attention output with same-input full-sequence FP32 SDPA.
+
+    BF16 steps are transparent apart from BF16 rounding and partial-softmax merges;
+    the NVFP4 step is lossy. Unequal K/V shard means exercise LSE merge weights.
+    """
+    from test_common.visual_gen_quantization import (
+        assert_quantization_routes,
+        observe_quantization_paths,
+    )
+
+    from tensorrt_llm._torch.visual_gen.attention.backends.utils import create_attention
+    from tensorrt_llm.visual_gen.args import (
+        AttentionConfig,
+        QuantAttentionConfig,
+        SageQuantAttentionConfig,
+    )
+
+    device = torch.device(f"cuda:{rank}")
+    torch.manual_seed(42)
+    heads, head_dim = 4, 128
+    shard_length = 128
+    full_values = [
+        torch.randn(
+            1, shard_length * world_size, heads, head_dim, dtype=torch.bfloat16, device=device
+        )
+        * 0.3
+        for _ in range(3)
+    ]
+    full_values[0].add_(0.25)
+    for shard in range(world_size):
+        start, end = shard * shard_length, (shard + 1) * shard_length
+        sign = -1 if shard == 0 else 1
+        full_values[1][:, start:end].add_(sign * 0.25)
+        full_values[2][:, start:end].add_(sign * 0.5)
+    start, end = rank * shard_length, (rank + 1) * shard_length
+    values = [value[:, start:end].contiguous() for value in full_values]
+    expected = F.scaled_dot_product_attention(
+        *(value.transpose(1, 2).float() for value in full_values)
+    ).transpose(1, 2)[:, start:end]
+    from tensorrt_llm._torch.visual_gen.attention.attention import Attention
+
+    holder = torch.nn.Module()
+    attention = Attention.__new__(Attention)
+    torch.nn.Module.__init__(attention)
+    holder.attention = attention
+    state = {}
+    attention._attention_metadata_state = state
+    attention._quantization_excluded = False
+    wrapper = UlyssesAttention if parallelism == "ulysses" else RingAttention
+    recipe = (
+        SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=16)
+        if backend == "TRTLLM"
+        else QuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8")
+    )
+    for ignored in (False, True):
+        selected = create_attention(
+            backend=backend,
+            layer_idx=0,
+            head_dim=head_dim,
+            dtype=torch.bfloat16,
+            num_heads=heads // world_size if parallelism == "ulysses" else heads,
+            attention_metadata_state={},
+            attention_config=AttentionConfig(
+                backend=backend,
+                quant_attention_config=None if ignored else recipe,
+            ),
+        )
+        setattr(
+            attention,
+            "_bf16_attn" if ignored else "_attn",
+            wrapper(selected, process_group=dist.group.WORLD),
+        )
+    with observe_quantization_paths(holder) as trace:
+        for step in range(3):
+            trace.step = step
+            state["attention_quant_ignored"] = step in (0, 2)
+            selected = holder.attention.attn
+            if backend == "TRTLLM":
+                from unittest.mock import patch
+
+                with patch.object(
+                    selected, "_forward_fused", wraps=selected._forward_fused
+                ) as fused:
+                    selected(*values)
+                    assert fused.call_count == int(step in (0, 2))
+                continue
+            actual = selected(*values).float()
+            difference = actual - expected
+            reference_norm = expected.norm().item()
+            assert reference_norm > 0
+            relative_l2 = difference.norm().item() / reference_norm
+            cosine = F.cosine_similarity(actual.flatten(), expected.flatten(), dim=0).item()
+            max_abs = difference.abs().max().item()
+            mean_shift = difference.mean(dim=(0, 1)).abs().max().item()
+            quantized = step == 1
+            metrics = (
+                f"{parallelism}, rank={rank}, step={step}, quantized={quantized}: "
+                f"relative_l2={relative_l2:.6g}, cosine={cosine:.6g}, "
+                f"max_abs={max_abs:.6g}, channel_mean_shift={mean_shift:.6g}"
+            )
+            print(metrics, flush=True)
+            assert relative_l2 <= (0.05 if quantized else 0.01), metrics
+            assert cosine >= (0.999 if quantized else 0.9999), metrics
+            torch.testing.assert_close(
+                actual,
+                expected,
+                rtol=0.08 if quantized else 0.01,
+                atol=0.02 if quantized else 0.002,
+                msg=metrics,
+            )
+    assert_quantization_routes(
+        trace,
+        {
+            (step, "attention", "attention"): "bf16" if step in (0, 2) else "quantized"
+            for step in range(3)
+        },
+    )
+
+
+@pytest.mark.parametrize("wrapper", ["ulysses", "ring"])
+def test_attention_ignore_steps_with_sequence_parallel(wrapper: str) -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Quantized CuTe DSL attention requires Blackwell")
+    run_test_in_distributed(
+        2, functools.partial(_logic_attention_ignore_steps, parallelism=wrapper)
+    )
+
+
+def test_attention_ignore_steps_preserves_trtllm_fused_qkv() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("Representative SAGE kernels require Blackwell")
+    run_test_in_distributed(
+        2, functools.partial(_logic_attention_ignore_steps, parallelism="ulysses", backend="TRTLLM")
+    )
 
 
 if __name__ == "__main__":

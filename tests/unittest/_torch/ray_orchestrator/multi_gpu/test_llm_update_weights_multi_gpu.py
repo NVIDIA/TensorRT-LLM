@@ -1,34 +1,39 @@
-import base64
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
 import gc
-import importlib.util
-import multiprocessing
-import pickle
+import os
 import re
-import subprocess
-import sys
-import traceback
-from typing import Callable, List, Optional, Tuple
+import weakref
+from typing import Any, Callable, Iterator
 
 import pytest
 import torch
 from _torch.ray_orchestrator.single_gpu.test_llm_update_weights import (
     RefHFModelWithIPCHandles,
     compare_logits,
-    run_generate,
 )
-from torch.multiprocessing.reductions import reduce_tensor
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+from transformers import (
+    AutoConfig,
+    AutoTokenizer,
+    PretrainedConfig,
+    Qwen3_5MoeForConditionalGeneration,
+)
 from utils.llm_data import llm_models_root
 from utils.torch_ref import RefHFModel
-from utils.util import skip_pre_blackwell, skip_pre_hopper
+from utils.util import skip_pre_blackwell
 
 from tensorrt_llm import LLM
-from tensorrt_llm._torch.auto_deploy.custom_ops.quantization.torch_quant import (
-    _dequantize_nvfp4,
-    _quantize_nvfp4,
-)
+from tensorrt_llm._torch.modules.mxfp8_utils import dequant_mxfp8_weight, quant_bf16_to_mxfp8
 from tensorrt_llm._torch.utils import get_device_uuid
-from tensorrt_llm.llmapi import KvCacheConfig, MoeConfig, SamplingParams
+from tensorrt_llm.llmapi import (
+    KvCacheConfig,
+    MambaStateConfig,
+    MoeConfig,
+    SamplingParams,
+    TorchCompileConfig,
+)
+from tensorrt_llm.llmapi.rlhf_utils import WorkerExtension
 
 # Ray-backed LLM teardown only fires from RayExecutor.shutdown(), which runs
 # after pytest-threadleak's per-test snapshot — see the matching docstring in
@@ -38,7 +43,7 @@ pytestmark = pytest.mark.threadleak(enabled=False)
 
 
 @pytest.fixture(autouse=True)
-def release_shared_cuda_memory():
+def release_shared_cuda_memory() -> Iterator[None]:
     """Reclaim producer-side CUDA IPC memory between parametrize IDs."""
     yield
     # Break reference cycles so the test-local hf_model actually dies now.
@@ -50,179 +55,271 @@ def release_shared_cuda_memory():
     torch.cuda.empty_cache()
 
 
-@pytest.mark.part0
-@skip_pre_blackwell
-@pytest.mark.parametrize(
-    "model_dir, fp8_model_dir",
-    [
-        ("Qwen3/Qwen3-8B", "Qwen3/Qwen3-8B-FP8"),
-        ("Qwen3/Qwen3-30B-A3B", "Qwen3/Qwen3-30B-A3B-FP8"),
-    ],
+class PiecewiseReplayProbeExtension(WorkerExtension):
+    """A ``WorkerExtension`` that counts the replays of the piecewise CUDA graphs captured when the
+    probe is installed. Graphs captured later, and the decode CUDA graphs, are not counted."""
+
+    engine: Any  # set by the Ray worker that hosts the extension
+    _original_replay: Callable | None = None
+
+    def install_piecewise_replay_probe(self) -> None:
+        assert self._original_replay is None, "the replay probe is already installed"
+        backend = self.engine.model_engine._torch_compile_backend
+        # Weak keys: a graph a refit drops must not lend its identity to a new one.
+        counts: weakref.WeakKeyDictionary[torch.cuda.CUDAGraph, int] = weakref.WeakKeyDictionary(
+            {
+                entry.cuda_graph: 0
+                for runner in backend._piecewise_runners
+                for entry in runner.entries.values()
+                if entry.cuda_graph is not None
+            }
+        )
+        assert counts, "no piecewise graph has been captured"
+        replay = torch.cuda.CUDAGraph.replay
+
+        def counting_replay(graph: torch.cuda.CUDAGraph, *args: Any, **kwargs: Any) -> None:
+            if graph in counts:
+                counts[graph] += 1
+            return replay(graph, *args, **kwargs)
+
+        torch.cuda.CUDAGraph.replay = counting_replay
+        self._original_replay = replay
+        self._replay_counts = counts
+
+    def reset_piecewise_replays(self) -> None:
+        for graph in list(self._replay_counts):
+            self._replay_counts[graph] = 0
+
+    def piecewise_replays(self) -> int:
+        """The replays counted so far; the probe is removed."""
+        assert self._original_replay is not None, "the replay probe is not installed"
+        torch.cuda.CUDAGraph.replay = self._original_replay
+        self._original_replay = None
+        return sum(self._replay_counts.values())
+
+
+_PIECEWISE_REPLAY_PROBE_EXTENSION = (
+    "_torch.ray_orchestrator.multi_gpu.test_llm_update_weights_multi_gpu."
+    "PiecewiseReplayProbeExtension"
 )
-def test_llm_update_weights_fp8(model_dir, fp8_model_dir):
-    model_dir = str(llm_models_root() / model_dir)
-    fp8_model_dir = str(llm_models_root() / fp8_model_dir)
-    additional_kwargs = {}
-    if "Qwen3/Qwen3-30B-A3B" in model_dir:
-        additional_kwargs["moe_config"] = {
-            "backend": "DEEPGEMM",
-        }
-        # moe_intermediate_size is 768, and FP8 block scaling needs each
-        # MoE TP shard to stay a multiple of the 128 block size, so MoE TP
-        # is capped at 2 (768 / 2 = 384) and EP covers the rest of tp=4.
-        additional_kwargs["moe_tensor_parallel_size"] = 2
-        additional_kwargs["moe_expert_parallel_size"] = 2
-    num_hidden_layers = 1
-    hf_model = RefHFModelWithIPCHandles(fp8_model_dir, num_hidden_layers=num_hidden_layers)
-    tokenizer = AutoTokenizer.from_pretrained(fp8_model_dir)
-    kv_cache_config = KvCacheConfig(enable_block_reuse=True, free_gpu_memory_fraction=0.1)
+
+
+def _run_multi_gpu_update_weights(
+    *,
+    model_dir: str,
+    hf_model: RefHFModelWithIPCHandles,
+    device_ids: list[int],
+    llm_kwargs: dict,
+    sampling_params: SamplingParams,
+    weight_group: Callable[[str], str],
+    prompts_texts: list[str],
+    generate_fn: Callable[
+        [LLM, RefHFModelWithIPCHandles, list[list[int]], SamplingParams],
+        tuple[list[torch.Tensor], list[torch.Tensor]],
+    ],
+    threshold: float,
+) -> None:
+    """Refit an engine started with dummy weights in one bucket per ``weight_group``, and compare
+    it with the reference.
+
+    The prompts must span a whole KV block. They are sent twice before the refit, to prove that the
+    engine reuses them, and a lone request after it must find nothing to reuse. Every rank must
+    replay a piecewise CUDA graph while serving the requests that are compared.
+    """
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    prompts = [tokenizer.encode(prompt) for prompt in prompts_texts]
+    del tokenizer
+
     with LLM(
         model=model_dir,
-        ray_worker_extension_cls="tensorrt_llm.llmapi.rlhf_utils.WorkerExtension",
-        tensor_parallel_size=4,
+        ray_worker_extension_cls=_PIECEWISE_REPLAY_PROBE_EXTENSION,
+        tensor_parallel_size=len(device_ids),
         load_format="dummy",
         pipeline_parallel_size=1,
-        kv_cache_config=kv_cache_config,
-        model_kwargs={
-            "num_hidden_layers": num_hidden_layers,
-            "quantization_config": {
-                "activation_scheme": "dynamic",
-                "fmt": "e4m3",
-                "quant_method": "fp8",
-                "weight_block_size": [128, 128],
-            },
-        },
-        **additional_kwargs,
+        **llm_kwargs,
     ) as llm:
-        # Generate texts from the prompts.
-        prompts_texts = [
-            "Hello, my name is",
-            "The president of the United States is",
-            "The capital of France is",
-            "The future of AI is",
-        ]
-        prompts = [tokenizer.encode(prompt) for prompt in prompts_texts]
-        del tokenizer
-        sampling_params = SamplingParams(
-            temperature=0, return_generation_logits=True, max_tokens=1024
+        llm.generate(prompts, sampling_params)
+        reused = [out.cached_tokens for out in llm.generate(prompts, sampling_params)]
+        assert all(reused), f"the warm-up prompts are not reused: {reused}"
+        llm._collective_rpc("install_piecewise_replay_probe")
+
+        groups = sorted(
+            {weight_group(name) for name, _ in hf_model.all_weights[hf_model.device_id]}
         )
-
-        ipc_handles = hf_model.get_weight_ipc_handles_serialized([0, 1, 2, 3])
-
-        llm._collective_rpc("update_weights", (ipc_handles,))
-        # Finalize the update weights
-        llm._collective_rpc("update_weights", (None,))
-
-        llm_logits, ref_logits = run_generate(llm, hf_model, prompts, sampling_params)
-        compare_logits(llm_logits, ref_logits)
-
-    del hf_model
-
-
-@pytest.mark.part1
-@skip_pre_blackwell
-@pytest.mark.parametrize(
-    "model_dir, fp8_model_dir",
-    [
-        ("Qwen3/Qwen3-8B", "Qwen3/Qwen3-8B-FP8"),
-        ("Qwen3/Qwen3-30B-A3B", "Qwen3/Qwen3-30B-A3B-FP8"),
-    ],
-)
-def test_llm_partial_update_weights_fp8(model_dir, fp8_model_dir):
-    model_dir = str(llm_models_root() / model_dir)
-    fp8_model_dir = str(llm_models_root() / fp8_model_dir)
-    additional_kwargs = {}
-    if "Qwen3/Qwen3-30B-A3B" in model_dir:
-        additional_kwargs["moe_config"] = {
-            "backend": "DEEPGEMM",
-        }
-        # moe_intermediate_size is 768, and FP8 block scaling needs each
-        # MoE TP shard to stay a multiple of the 128 block size, so MoE TP
-        # is capped at 2 (768 / 2 = 384) and EP covers the rest of tp=4.
-        additional_kwargs["moe_tensor_parallel_size"] = 2
-        additional_kwargs["moe_expert_parallel_size"] = 2
-    num_hidden_layers = 1
-    hf_model = RefHFModelWithIPCHandles(fp8_model_dir, num_hidden_layers=num_hidden_layers)
-    tokenizer = AutoTokenizer.from_pretrained(fp8_model_dir)
-    kv_cache_config = KvCacheConfig(enable_block_reuse=True, free_gpu_memory_fraction=0.1)
-    with LLM(
-        model=model_dir,
-        ray_worker_extension_cls="tensorrt_llm.llmapi.rlhf_utils.WorkerExtension",
-        tensor_parallel_size=4,
-        load_format="dummy",
-        pipeline_parallel_size=1,
-        kv_cache_config=kv_cache_config,
-        model_kwargs={
-            "num_hidden_layers": num_hidden_layers,
-            "quantization_config": {
-                "activation_scheme": "dynamic",
-                "fmt": "e4m3",
-                "quant_method": "fp8",
-                "weight_block_size": [128, 128],
-            },
-        },
-        **additional_kwargs,
-    ) as llm:
-        # Generate texts from the prompts.
-        prompts_texts = [
-            "Hello, my name is",
-            "The president of the United States is",
-            "The capital of France is",
-            "The future of AI is",
-        ]
-        prompts = [tokenizer.encode(prompt) for prompt in prompts_texts]
-        del tokenizer
-
-        sampling_params = SamplingParams(
-            temperature=0, return_generation_logits=True, max_tokens=1024
-        )
-
-        def common_filter(filter_name: str) -> Callable[[str], bool]:
-            def filter_fn(name: str) -> bool:
-                return name.endswith(filter_name)
-
-            return filter_fn
-
-        # Generate filter_list from model weight keys by removing layer prefix
-        # e.g., "model.layers.41.input_layernorm.weight" -> "input_layernorm.weight"
-        layer_prefix_pattern = re.compile(r"^model\.layers\.\d+\.")
-        filter_set = set()
-        for name, _ in hf_model.all_weights[hf_model.device_id]:
-            suffix = layer_prefix_pattern.sub("", name)
-            filter_set.add(suffix)
-        filter_list = list(filter_set)
-
-        for filter_name in filter_list:
-            weight_filter = common_filter(filter_name=filter_name)
+        for group in groups:
             ipc_handles = hf_model.get_weight_ipc_handles_serialized(
-                [0, 1, 2, 3], weight_filter=weight_filter
+                device_ids, weight_filter=lambda name, group=group: (weight_group(name) == group)
             )
             llm._collective_rpc("update_weights", (ipc_handles,))
-        # Finalize the update weights
         llm._collective_rpc("update_weights", (None,))
 
-        llm_logits, ref_logits = run_generate(llm, hf_model, prompts, sampling_params)
-        compare_logits(llm_logits, ref_logits)
+        # One request: prompts that share a prefix reuse each other's fresh blocks.
+        (out,) = llm.generate(prompts[:1], sampling_params)
+        assert out.cached_tokens == 0, f"a refit left {out.cached_tokens} cached tokens reusable"
+        # The lone request cached the shared prefix; the compared prefill should run in full.
+        llm._collective_rpc("reset_prefix_cache")
 
-    del hf_model
+        llm._collective_rpc("reset_piecewise_replays")
+        llm_logits, ref_logits = generate_fn(llm, hf_model, prompts, sampling_params)
+        compare_logits(llm_logits, ref_logits, threshold=threshold)
+        replays = llm._collective_rpc("piecewise_replays")
+        assert all(n > 0 for n in replays), (
+            f"no piecewise graph replayed after the refit: {replays}"
+        )
 
 
-class RefNVFP4ModelWithIPCHandles(RefHFModel):
-    """Reference model that loads bf16 weights from HuggingFace, quantizes
-    them to NVFP4 format, and keeps a round-tripped bf16 model for reference
-    inference.
+_QWEN35_35B_REDUCED_LAYERS = 4
+_QWEN35_35B_LAYER_TYPES = [
+    "linear_attention",
+    "linear_attention",
+    "linear_attention",
+    "full_attention",
+]
 
-    Since HuggingFace cannot run NVFP4 inference natively, this class:
-    1. Loads the bf16 model from HF
-    2. Quantizes each linear weight to NVFP4 using _quantize_nvfp4
-    3. Dequantizes back to bf16 and replaces model parameters (round-trip),
-       so the HF model can serve as a reference for logits comparison
-    4. Provides IPC handles with NVFP4 weight keys (weight, weight_scale, weight_scale_2)
+
+def _qwen35_35b_bf16_model_dir() -> str:
+    """Resolve the real BF16 checkpoint, with a local override for bring-up."""
+    model_dir = os.environ.get("QWEN35_35B_BF16_MODEL_DIR")
+    if model_dir:
+        return model_dir
+    return str(llm_models_root() / "Qwen3.5-35B-A3B")
+
+
+def _qwen35_35b_test_config(model_dir: str) -> PretrainedConfig:
+    """Keep the exact 35B width while reducing depth for refit-test memory."""
+    config = AutoConfig.from_pretrained(model_dir)
+    text_config = config.text_config
+
+    text_config.num_hidden_layers = _QWEN35_35B_REDUCED_LAYERS
+    text_config.layer_types = _QWEN35_35B_LAYER_TYPES
+
+    # MTP refit is independent of the rollout-model refit under test.
+    if hasattr(text_config, "mtp_num_hidden_layers"):
+        text_config.mtp_num_hidden_layers = 0
+
+    # Transformers eagerly evaluates this fallback even when
+    # moe_intermediate_size is present.
+    if not hasattr(text_config, "intermediate_size"):
+        text_config.intermediate_size = text_config.moe_intermediate_size
+
+    # Text-only generation still constructs the VLM wrapper.
+    config.vision_config.depth = 1
+    return config
+
+
+def _qwen35_35b_model_kwargs() -> dict:
+    """Apply the same depth, MTP, and vision reductions to TRT-LLM."""
+    return {
+        "text_config": {
+            "num_hidden_layers": _QWEN35_35B_REDUCED_LAYERS,
+            "layer_types": _QWEN35_35B_LAYER_TYPES,
+            "mtp_num_hidden_layers": 0,
+        },
+        "vision_config": {"depth": 1},
+    }
+
+
+def _qwen35_35b_weight_group(name: str) -> str:
+    """Group repeated layers/experts while separating projection families.
+
+    This produces a practical number of update RPCs and deliberately places
+    QKV, Z, B, A, gate-up, and down projections in separate invocations. It
+    therefore exercises mapper state across incremental calls rather than
+    relying on checkpoint or dictionary order to keep fusion groups together.
+    """
+    name = re.sub(r"(\.layers\.)\d+\.", r"\1*.", name)
+    name = re.sub(r"(\.blocks\.)\d+\.", r"\1*.", name)
+    name = re.sub(r"(\.experts\.)\d+\.", r"\1*.", name)
+    return name
+
+
+def _run_generate_qwen35_35b(
+    llm: LLM,
+    hf_model: RefHFModel,
+    prompts: list[list[int]],
+    sampling_params: SamplingParams,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Compare short generations without allocating 2K-token 248K-vocab logits."""
+    llm_responses = []
+    llm_logits = []
+    for output in llm.generate(prompts, sampling_params):
+        llm_logits.append(output.outputs[0].generation_logits)
+        llm_responses.append(output.outputs[0].token_ids)
+
+    prompt_max_len = max(len(prompt) for prompt in prompts)
+    response_max_len = max(len(response) for response in llm_responses)
+    input_ids, attention_mask, position_ids = RefHFModel.pad_data(
+        prompts,
+        llm_responses,
+        prompt_max_len=prompt_max_len,
+        response_max_len=response_max_len,
+    )
+    ref_logits = hf_model.generate_batch_with_padding(
+        input_ids,
+        attention_mask,
+        position_ids,
+        llm_responses,
+        prompt_max_len=prompt_max_len,
+        micro_batch_size=1,
+        return_logits=True,
+    )
+    return llm_logits, ref_logits
+
+
+class RefQwen35MXFP8ModelWithIPCHandles(RefHFModelWithIPCHandles):
+    """Production-width Qwen3.5 MoE reference whose routed experts are quantized to MXFP8 in place.
+
+    The checkpoint is a Qwen3_5MoeForConditionalGeneration: its vocab_size and
+    num_hidden_layers live under `text_config`, so the generic
+    AutoModelForCausalLM path fails with "no attribute 'vocab_size'". The
+    source-device IPC entries alias the HF parameters instead of cloning them:
+    update_weights only reads these allocations, which saves one complete model
+    copy on cuda:0 while the reference model stays available for the logits
+    comparison.
+
+    Routed MoE experts only, matching the production contract
+    (FP8_BLOCK_QUANT_KWARGS.modules_to_not_convert in NeMo-RL): attention,
+    shared experts, routers, GDN, embeddings, lm_head and the vision tower
+    stay BF16. `_qwen35_mxfp8_model_kwargs` passes the matching
+    `ignored_layers`, since a module the engine quantizes but the reference
+    does not would be fed BF16 bytes as if they were e4m3.
+
+    Deliberately not "quantize everything": a fused QKV Linear under MXFP8
+    hits a separate, unrelated limitation. With an attention output gate the
+    fused 'q' slot spans 2*q_size rows while the checkpoint's q_proj scale
+    has q_size, so the scale cannot be sliced to match the weight ("scale
+    has 128 rows but the shard spans 256"). No NeMo-RL recipe quantizes
+    attention, so that path is out of scope here; MXFP8LinearMethod now
+    asserts the mismatch instead of failing deep inside a tensor copy.
     """
 
-    NVFP4_BLOCK_SIZE = 16
+    MXFP8_BLOCK_SIZE = 32
 
-    # Patterns for determining which parameters to quantize
+    def __init__(
+        self,
+        model_dir: str,
+        device_id: int = 0,
+        device_ids: list[int] | None = None,
+    ) -> None:
+        self.device_id = device_id
+        config = _qwen35_35b_test_config(model_dir)
+        self.model = (
+            Qwen3_5MoeForConditionalGeneration.from_pretrained(
+                model_dir,
+                config=config,
+                torch_dtype=torch.bfloat16,
+                attn_implementation="eager",
+                low_cpu_mem_usage=True,
+            )
+            .eval()
+            .to(f"cuda:{device_id}")
+        )
+        self.all_weights = {}
+        self.device_uuid = [get_device_uuid(i) for i in range(torch.cuda.device_count())]
+        self._replicate_weights_to_devices(
+            list(range(torch.cuda.device_count())) if device_ids is None else device_ids
+        )
+
     EXCLUDE_PATTERNS = [
         "embed_tokens",
         "lm_head",
@@ -230,563 +327,213 @@ class RefNVFP4ModelWithIPCHandles(RefHFModel):
         "norm",
         "ln_",
         "embeddings",
-        "mlp.gate.weight",  # MoE router
+        "mlp.gate.weight",  # MoE router stays BF16
+        "visual",
+        "vision",
     ]
+    # Routed experts only. "mlp.experts." is what separates them from the
+    # shared expert, whose projections carry the same leaf names.
     INCLUDE_PATTERNS = [
-        "q_proj",
-        "k_proj",
-        "v_proj",
-        "o_proj",
-        "gate_proj",
-        "up_proj",
-        "down_proj",
-        "fc1",
-        "fc2",
-        "mlp",
+        "mlp.experts.",
     ]
 
-    # Fusion groups: projections that TRT-LLM fuses together must share weight_scale_2.
-    FUSION_GROUPS = (
-        ("q_proj", "k_proj", "v_proj"),
-        ("gate_proj", "up_proj"),
-    )
-    _PROJ_TO_GROUP = {proj: group for group in FUSION_GROUPS for proj in group}
-
-    def __init__(self, model_dir: str, device_id: int = 0, num_hidden_layers: Optional[int] = None):
-        self.device_id = device_id
-        config = AutoConfig.from_pretrained(model_dir)
-        if num_hidden_layers is not None:
-            config.num_hidden_layers = num_hidden_layers
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_dir, config=config, torch_dtype=torch.bfloat16, attn_implementation="eager"
-        ).to(f"cuda:{device_id}")
-        self.all_weights = {}
-        self._dequantized_weights = {}
-        self.device_uuid = [get_device_uuid(i) for i in range(torch.cuda.device_count())]
-        self._quantize_and_replicate_weights()
-
-    @staticmethod
-    def _unfuse_moe_expert_params(
-        all_params: List[tuple],
-    ) -> Tuple[List[tuple], dict]:
-        """Unfuse HF transformers >=5.x fused MoE expert parameters.
-
-        HF stores MoE experts as fused 3D ``nn.Parameter``s whose names do
-        not end in ``.weight`` (so they would silently bypass
-        ``_should_quantize``):
-
-            ...mlp.experts.gate_up_proj  -> [num_experts, 2*intermediate, hidden]
-            ...mlp.experts.down_proj     -> [num_experts, hidden, intermediate]
-
-        Split them into per-expert names that match the TRT-LLM weight
-        loader convention so quantization and IPC weight upload route them
-        correctly:
-
-            ...mlp.experts.{i}.gate_proj.weight
-            ...mlp.experts.{i}.up_proj.weight
-            ...mlp.experts.{i}.down_proj.weight
-
-        Also returns a ``refuse_map`` that records, per unfused-param name,
-        the originating fused-param name plus how to slice it back. This
-        lets the dequantize-and-copy-back step write per-expert dequantized
-        weights into the HF model's fused parameter tensors, keeping the HF
-        reference and the TRT-LLM weights numerically aligned.
-        """
-        unfused: List[tuple] = []
-        # name -> (fused_param_name, expert_index, "gate" | "up" | "down")
-        refuse_map: dict = {}
-        for name, p in all_params:
-            if name.endswith(".experts.gate_up_proj") and p.dim() == 3:
-                prefix = name[: -len("gate_up_proj")]
-                num_experts = p.shape[0]
-                half = p.shape[1] // 2
-                for i in range(num_experts):
-                    g_name = f"{prefix}{i}.gate_proj.weight"
-                    u_name = f"{prefix}{i}.up_proj.weight"
-                    unfused.append((g_name, p[i, :half, :].clone()))
-                    unfused.append((u_name, p[i, half:, :].clone()))
-                    refuse_map[g_name] = (name, i, "gate")
-                    refuse_map[u_name] = (name, i, "up")
-            elif name.endswith(".experts.down_proj") and p.dim() == 3:
-                prefix = name[: -len("down_proj")]
-                num_experts = p.shape[0]
-                for i in range(num_experts):
-                    d_name = f"{prefix}{i}.down_proj.weight"
-                    unfused.append((d_name, p[i].clone()))
-                    refuse_map[d_name] = (name, i, "down")
-            else:
-                unfused.append((name, p))
-        return unfused, refuse_map
-
-    def _quantize_and_replicate_weights(self):
-        """Quantize linear weights to NVFP4 and replicate across devices.
-
-        Projections in the same fusion group (qkv, gate_up) share a unified
-        weight_scale_2 computed from their joint amax, matching the behavior
-        of verl's TRTLLMNVFP4QuantizerHelper.
-        """
-        # First pass: collect all params, buffer fusion groups
-        all_params = [
-            (name, param.detach().clone()) for name, param in self.model.named_parameters()
-        ]
-        # transformers >=5.x ships fused 3D MoE expert parameters; split them
-        # back into per-expert ``.weight`` entries so the quantize loop and
-        # the TRT-LLM weight loader can match them.
-        all_params, moe_refuse_map = self._unfuse_moe_expert_params(all_params)
-
-        # Buffer: {(layer_prefix, group): {proj_type: (name, tensor)}}
-        fusion_buffer: dict[tuple, dict] = {}
-        model_weights = []
-
-        for name, p in all_params:
-            if not self._should_quantize(name):
-                model_weights.append((name, p))
-                continue
-
-            proj_type, group = self._get_proj_info(name)
-            if proj_type is not None:
-                layer_prefix = name[: name.index(proj_type)].rstrip(".")
-                buf_key = (layer_prefix, group)
-                fusion_buffer.setdefault(buf_key, {})[proj_type] = (name, p)
-
-                # Flush when all members of the group are collected
-                if all(proj in fusion_buffer[buf_key] for proj in group):
-                    projs = fusion_buffer.pop(buf_key)
-                    model_weights.extend(self._quantize_fusion_group(group, projs))
-            else:
-                model_weights.extend(self._quantize_single_weight(name, p))
-
-        assert not fusion_buffer, f"Incomplete fusion groups: {list(fusion_buffer.keys())}"
-
-        # Only populate the owning device. Extra replicas are materialized
-        # lazily by ``get_weight_ipc_handles_serialized`` so that GPUs never
-        # asked for via IPC don't hold NVFP4 quantized tensors that persist
-        # across parametrize IDs.
-        self.all_weights[self.device_id] = model_weights
-
-        with torch.no_grad():
-            param_dict = dict(self.model.named_parameters())
-            for name, dequant_weight in self._dequantized_weights.items():
-                if name in param_dict:
-                    param_dict[name].copy_(dequant_weight)
-                elif name in moe_refuse_map:
-                    # Per-expert dequantized weight that came from an
-                    # unfused 3D MoE param: write back into the fused
-                    # tensor's expert slice.
-                    fused_name, expert_idx, kind = moe_refuse_map[name]
-                    fused = param_dict[fused_name]
-                    if kind == "gate":
-                        half = fused.shape[1] // 2
-                        fused[expert_idx, :half, :].copy_(dequant_weight)
-                    elif kind == "up":
-                        half = fused.shape[1] // 2
-                        fused[expert_idx, half:, :].copy_(dequant_weight)
-                    else:  # "down"
-                        fused[expert_idx].copy_(dequant_weight)
-        del self._dequantized_weights
-
     @classmethod
-    def _should_quantize(cls, name: str) -> bool:
-        """Determine whether to quantize a parameter to NVFP4."""
-        if not name.endswith(".weight"):
-            return False
+    def _should_quantize(cls, name: str, param: torch.Tensor) -> bool:
         name_lower = name.lower()
-        for pattern in cls.EXCLUDE_PATTERNS:
-            if pattern in name_lower:
-                return False
-        for pattern in cls.INCLUDE_PATTERNS:
-            if pattern in name_lower:
-                return True
-        return False
+        if any(pattern in name_lower for pattern in cls.EXCLUDE_PATTERNS):
+            return False
+        if not any(pattern in name_lower for pattern in cls.INCLUDE_PATTERNS):
+            return False
+        # 1x32 blocks run along K; anything whose last dim is not a multiple of
+        # the block size (or that is not at least 2D) cannot be MXFP8.
+        return param.dim() >= 2 and param.shape[-1] % cls.MXFP8_BLOCK_SIZE == 0
 
     @classmethod
-    def _get_proj_info(cls, name: str):
-        """Return (proj_type, fusion_group) if param belongs to a fusion group."""
-        for proj, group in cls._PROJ_TO_GROUP.items():
-            if proj in name:
-                return proj, group
-        return None, None
+    def _quantize_2d(cls, w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """MXFP8-quantize a [..., K] tensor; blocks run along the last dim."""
+        flat = w.reshape(-1, w.shape[-1]).to(torch.bfloat16)
+        q, s = quant_bf16_to_mxfp8(flat, cls.MXFP8_BLOCK_SIZE)
+        return (q.reshape(w.shape), s.reshape(*w.shape[:-1], w.shape[-1] // cls.MXFP8_BLOCK_SIZE))
 
-    def _quantize_single_weight(self, name: str, weight: torch.Tensor) -> List[tuple]:
-        """Quantize a single (non-fused) weight to NVFP4."""
-        return list(self._do_quantize(name, weight))
-
-    def _quantize_fusion_group(self, group: tuple, projs: dict) -> List[tuple]:
-        """Quantize a fusion group with unified weight_scale_2."""
-        # Compute joint amax across all members
-        all_amaxes = [v.float().abs().amax() for _, v in projs.values()]
-        unified_scale_2 = torch.stack(all_amaxes).amax() / (6.0 * 448.0)
-
-        results = []
-        for proj_type in group:
-            if proj_type in projs:
-                name, weight = projs[proj_type]
-                results.extend(self._do_quantize(name, weight, unified_scale_2))
-        return results
-
-    def _do_quantize(
+    def _emit_expert_projection(
         self,
-        name: str,
-        weight: torch.Tensor,
-        weight_scale_2: Optional[torch.Tensor] = None,
-    ) -> List[tuple]:
-        """Core NVFP4 quantization. Returns [(name, packed), (name_scale, bs), (name_scale_2, s2)]."""
-        weight_float = weight.float()
-        if weight_scale_2 is None:
-            weight_scale_2 = weight_float.abs().amax().float() / (6.0 * 448.0)
+        out: list[tuple[str, torch.Tensor]],
+        prefix: str,
+        expert_id: int,
+        leaf: str,
+        tensor: torch.Tensor,
+    ) -> torch.Tensor:
+        """Emit one per-expert projection in NeMo-RL refit naming.
 
-        packed_weight, block_scale = _quantize_nvfp4(
-            weight_float, self.NVFP4_BLOCK_SIZE, weight_scale_2
-        )
-        packed_uint8 = packed_weight.to(torch.uint8)
-        block_scale_fp8 = block_scale.to(torch.float8_e4m3fn)
+        Returns the dequantized tensor so the caller can restore it into the
+        reference model.
+        """
+        q, s = self._quantize_2d(tensor)
+        name = f"{prefix}.{expert_id}.{leaf}.weight"
+        out.append((name, q))
+        out.append((name.removesuffix(".weight") + ".weight_scale_inv", s))
+        return dequant_mxfp8_weight(q, s, self.MXFP8_BLOCK_SIZE).to(torch.bfloat16)
 
-        self._dequantized_weights[name] = _dequantize_nvfp4(
-            packed_uint8,
-            block_scale_fp8,
-            weight_scale_2,
-            weight_float.shape,
-            torch.bfloat16,
-        )
+    def _replicate_weights_to_devices(self, device_ids: list[int]) -> None:
+        """Mirror what NeMo-RL sends at refit time.
 
-        return [
-            (name, packed_uint8),
-            (name + "_scale", block_scale_fp8),
-            (name + "_scale_2", weight_scale_2),
-        ]
+        nemo_rl's fp8._convert_fused_expert_weight expands the stacked expert
+        tensors into per-expert gate_proj/up_proj/down_proj names and quantizes
+        each one, so TRT-LLM never sees a fused expert tensor from a refit.
+        This test guards that contract, not the raw-checkpoint layout: loading a
+        Qwen3.5 BF16 checkpoint directly puts the MoE in FUSED_GATE_UP_PROJ
+        mode, a path no NeMo-RL recipe takes.
 
-    def get_weight_ipc_handles_serialized(
-        self,
-        device_ids: Optional[List[int]] = None,
-        weight_filter: Optional[Callable[[str], bool]] = None,
-    ):
-        ret = {}
-        device_list = list(range(torch.cuda.device_count())) if device_ids is None else device_ids
-
-        for device in device_list:
-            if device not in self.all_weights:
-                src = self.all_weights[self.device_id]
-                self.all_weights[device] = [(n, p.to(f"cuda:{device}")) for n, p in src]
-
-            all_handles = []
-            for item in self.all_weights[device]:
-                name, p = item
-                if weight_filter is not None and not weight_filter(name):
+        Layout, read from the checkpoint rather than assumed: gate_up_proj is
+        [E, 2I, H] and down_proj is [E, H, I] -- i.e. [E, out, in], so the
+        contraction dim is already last and no transpose is needed. MXFP8
+        blocks run along that dim. This matches what
+        fp8._convert_fused_expert_weight slices (`tensor[start:end,
+        :intermediate_size, :]`).
+        """
+        source_weights = []
+        quantized = 0
+        with torch.no_grad():
+            for name, parameter in self.model.named_parameters():
+                lowered = name.lower()
+                is_expert = (
+                    ".mlp.experts." in lowered
+                    and parameter.dim() == 3
+                    and not any(p in lowered for p in self.EXCLUDE_PATTERNS)
+                )
+                if not is_expert:
+                    source_weights.append((name, parameter.detach()))
                     continue
-                handle = reduce_tensor(p)
-                all_handles.append((name, handle))
 
-            serialized = base64.b64encode(pickle.dumps(all_handles)).decode("utf-8")
-            ret[self.device_uuid[device]] = serialized
+                prefix, leaf = name.rsplit(".", 1)
+                stacked = parameter.detach()
+                rebuilt = []
+                for expert_id in range(stacked.shape[0]):
+                    per_expert = stacked[expert_id]
+                    if leaf == "gate_up_proj":
+                        half = per_expert.shape[0] // 2
+                        gate = self._emit_expert_projection(
+                            source_weights, prefix, expert_id, "gate_proj", per_expert[:half]
+                        )
+                        up = self._emit_expert_projection(
+                            source_weights, prefix, expert_id, "up_proj", per_expert[half:]
+                        )
+                        rebuilt.append(torch.cat((gate, up), dim=0))
+                    else:
+                        rebuilt.append(
+                            self._emit_expert_projection(
+                                source_weights, prefix, expert_id, "down_proj", per_expert
+                            )
+                        )
+                # Put the dequantized values back so the reference logits carry
+                # the same MXFP8 rounding as the engine's.
+                parameter.copy_(torch.stack(rebuilt, dim=0).to(parameter.dtype))
+                quantized += 1
+        assert quantized > 0, "no stacked expert tensor matched the filter"
 
-        return ret
-
-
-@pytest.mark.part2
-@skip_pre_blackwell
-@pytest.mark.parametrize(
-    "model_dir",
-    [
-        "Qwen3/Qwen3-30B-A3B",
-        "Qwen3/Qwen3-8B",
-    ],
-)
-@pytest.mark.parametrize(
-    "kv_cache_dtype",
-    [
-        "auto",
-        "fp8",
-    ],
-)
-def test_llm_update_weights_nvfp4(model_dir, kv_cache_dtype):
-    model_dir = str(llm_models_root() / model_dir)
-    num_hidden_layers = 1
-    hf_model = RefNVFP4ModelWithIPCHandles(model_dir, num_hidden_layers=num_hidden_layers)
-    tokenizer = AutoTokenizer.from_pretrained(model_dir)
-    kv_cache_config = KvCacheConfig(
-        enable_block_reuse=True, free_gpu_memory_fraction=0.1, dtype=kv_cache_dtype
-    )
-    with LLM(
-        model=model_dir,
-        ray_worker_extension_cls="tensorrt_llm.llmapi.rlhf_utils.WorkerExtension",
-        tensor_parallel_size=4,
-        load_format="dummy",
-        pipeline_parallel_size=1,
-        kv_cache_config=kv_cache_config,
-        force_dynamic_quantization=True,
-        model_kwargs={
-            "num_hidden_layers": num_hidden_layers,
-            "quantization_config": {
-                "quant_method": "nvfp4",
-                "group_size": 16,
-            },
-        },
-    ) as llm:
-        prompts_texts = [
-            "Hello, my name is",
-            "The president of the United States is",
-            "The capital of France is",
-            "The future of AI is",
-        ]
-        prompts = [tokenizer.encode(prompt) for prompt in prompts_texts]
-        del tokenizer
-        sampling_params = SamplingParams(
-            temperature=0, return_generation_logits=True, max_tokens=1024
-        )
-
-        ipc_handles = hf_model.get_weight_ipc_handles_serialized([0, 1, 2, 3])
-        llm._collective_rpc("update_weights", (ipc_handles,))
-        llm._collective_rpc("update_weights", (None,))
-
-        llm_logits, ref_logits = run_generate(llm, hf_model, prompts, sampling_params)
-        # Use a looser threshold because NVFP4 logits are compared against a BF16 reference.
-        compare_logits(llm_logits, ref_logits, threshold=0.8)
-
-    del hf_model
-
-
-@pytest.mark.part3
-@skip_pre_blackwell
-@pytest.mark.parametrize(
-    "model_dir",
-    [
-        "Qwen3/Qwen3-30B-A3B",
-        "Qwen3/Qwen3-8B",
-    ],
-)
-@pytest.mark.parametrize(
-    "kv_cache_dtype",
-    [
-        "auto",
-        "fp8",
-    ],
-)
-def test_llm_partial_update_weights_nvfp4(model_dir, kv_cache_dtype):
-    model_dir = str(llm_models_root() / model_dir)
-    num_hidden_layers = 1
-    hf_model = RefNVFP4ModelWithIPCHandles(model_dir, num_hidden_layers=num_hidden_layers)
-    tokenizer = AutoTokenizer.from_pretrained(model_dir)
-    kv_cache_config = KvCacheConfig(
-        enable_block_reuse=True, free_gpu_memory_fraction=0.1, dtype=kv_cache_dtype
-    )
-    with LLM(
-        model=model_dir,
-        ray_worker_extension_cls="tensorrt_llm.llmapi.rlhf_utils.WorkerExtension",
-        tensor_parallel_size=4,
-        load_format="dummy",
-        pipeline_parallel_size=1,
-        kv_cache_config=kv_cache_config,
-        force_dynamic_quantization=True,
-        model_kwargs={
-            "num_hidden_layers": num_hidden_layers,
-            "quantization_config": {
-                "quant_method": "nvfp4",
-                "group_size": 16,
-            },
-        },
-    ) as llm:
-        prompts_texts = [
-            "Hello, my name is",
-            "The president of the United States is",
-            "The capital of France is",
-            "The future of AI is",
-        ]
-        prompts = [tokenizer.encode(prompt) for prompt in prompts_texts]
-        del tokenizer
-
-        sampling_params = SamplingParams(
-            temperature=0, return_generation_logits=True, max_tokens=1024
-        )
-
-        def common_filter(filter_name: str) -> Callable[[str], bool]:
-            def filter_fn(name: str) -> bool:
-                return name.endswith(filter_name)
-
-            return filter_fn
-
-        # Generate filter_list from model weight keys by removing layer prefix
-        layer_prefix_pattern = re.compile(r"^model\.layers\.\d+\.")
-        filter_set = set()
-        for name, _ in hf_model.all_weights[hf_model.device_id]:
-            suffix = layer_prefix_pattern.sub("", name)
-            filter_set.add(suffix)
-        filter_list = list(filter_set)
-
-        for filter_name in filter_list:
-            weight_filter = common_filter(filter_name=filter_name)
-            ipc_handles = hf_model.get_weight_ipc_handles_serialized(
-                [0, 1, 2, 3], weight_filter=weight_filter
-            )
-            llm._collective_rpc("update_weights", (ipc_handles,))
-        llm._collective_rpc("update_weights", (None,))
-
-        llm_logits, ref_logits = run_generate(llm, hf_model, prompts, sampling_params)
-        # Use a looser threshold because NVFP4 logits are compared against a BF16 reference.
-        compare_logits(llm_logits, ref_logits, threshold=0.8)
-
-    del hf_model
-
-
-@pytest.fixture
-def mamba_deps():
-    """Install mamba-ssm and causal-conv1d for the duration of the test, then
-    restore the full pip environment. Uses a pip-freeze diff so transitive
-    dependencies (e.g. quack-kernels pinning nvidia-cutlass-dsl==4.6.0.dev0,
-    which breaks tensorrt-llm's pin of 4.5.0) are also reverted."""
-
-    def _freeze():
-        out = subprocess.check_output(
-            [sys.executable, "-m", "pip", "freeze", "--disable-pip-version-check"],
-            text=True,
-        )
-        result = {}
-        for line in out.splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or " @ " in line:
+        self.all_weights[self.device_id] = source_weights
+        for device_id in device_ids:
+            if device_id == self.device_id:
                 continue
-            if "==" in line:
-                name, ver = line.split("==", 1)
-                result[name.lower()] = ver
-        return result
-
-    pkgs = ["mamba-ssm", "causal-conv1d"]
-    mod_names = {"mamba-ssm": "mamba_ssm", "causal-conv1d": "causal_conv1d"}
-    need_install = [p for p in pkgs if importlib.util.find_spec(mod_names[p]) is None]
-
-    before = _freeze() if need_install else None
-    try:
-        if need_install:
-            # --no-deps: avoid pulling in optional kernel deps (quack-kernels,
-            # tilelang) that upgrade nvidia-cutlass-dsl and break tensorrt-llm.
-            # The container already provides torch/einops/etc.
-            subprocess.check_call(
-                [
-                    sys.executable,
-                    "-m",
-                    "pip",
-                    "install",
-                    "--no-build-isolation",
-                    "--no-deps",
-                    *need_install,
-                ]
-            )
-            importlib.invalidate_caches()
-        yield
-    finally:
-        if before is None:
-            return
-        after = _freeze()
-        new_pkgs = [p for p in after if p not in before]
-        changed = [(p, before[p]) for p in after if p in before and after[p] != before[p]]
-        if new_pkgs:
-            subprocess.check_call([sys.executable, "-m", "pip", "uninstall", "-y", *new_pkgs])
-        if changed:
-            subprocess.check_call(
-                [sys.executable, "-m", "pip", "install", *[f"{p}=={v}" for p, v in changed]]
-            )
+            self.all_weights[device_id] = [
+                (n, t.to(f"cuda:{device_id}")) for n, t in source_weights
+            ]
 
 
-def _nemotron_h_body():
-    """Body of test_llm_update_weights_nemotron_h. Executed in a fresh
-    subprocess via spawn so HF transformers re-imports cleanly and the
-    mamba-ssm / causal-conv1d fast path (installed by the mamba_deps
-    fixture) is picked up. Running this in-process would let the parent
-    pytest's already-resolved negative caches force the naive Python
-    selective_scan path, which OOMs on Nemotron-H and produces unmatched logits."""
-    model_dir = str(llm_models_root() / "NVIDIA-Nemotron-3-Nano-30B-A3B-BF16")
-    num_hidden_layers = 7
-    hf_model = RefHFModelWithIPCHandles(model_dir, num_hidden_layers=num_hidden_layers)
-    tokenizer = AutoTokenizer.from_pretrained(model_dir)
-    # Nemotron-H's Mamba state dominates the cache budget; 0.25 of free memory
-    # leaves enough room for HF (resident on cuda:0 + replicas on cuda:1..3)
-    # plus the TRT-LLM model shard. BF16 model -> CUTLASS MoE backend.
-    # mamba_ssm_cache_dtype="float32" matches the official Nemotron-Nano
-    # accuracy test (TestNemotronV3Nano::test_auto_dtype) — BF16 SSM cache
-    # loses precision in long-decode selective_state_update.
-    kv_cache_config = KvCacheConfig(
-        enable_block_reuse=True, free_gpu_memory_fraction=0.25, mamba_ssm_cache_dtype="float32"
+def _qwen35_mxfp8_model_kwargs() -> dict:
+    """Qwen3.5 test-shape kwargs plus the MXFP8 quantization config.
+
+    model_config.py maps quant_method="mxfp8" to QuantAlgo.MXFP8 and asserts
+    the block size is exactly [1, 32].
+    """
+    kwargs = _qwen35_35b_model_kwargs()
+    kwargs["quantization_config"] = {
+        "quant_method": "mxfp8",
+        "weight_block_size": [1, 32],
+        # Must mirror RefQwen35MXFP8ModelWithIPCHandles' filter exactly: a
+        # module the engine quantizes but the reference does not would be fed
+        # BF16 bytes as if they were e4m3, and vice versa.
+        #
+        # linear_attn is not merely a convention here -- the GDN mixer's
+        # in_proj_ba projects to N=16, and the MXFP8 GEMM requires N % 32 == 0
+        # ("RuntimeError: N (16) must be divisible by 32"), so those layers
+        # cannot be MXFP8 at all. The production recipe keeps them BF16 for the
+        # same reason (see modules_to_not_convert in the 397B fp8 recipe).
+        # Mirror of the reference filter: everything except routed experts,
+        # the same scope as NeMo-RL's FP8_BLOCK_QUANT_KWARGS.
+        "ignored_layers": [
+            "*self_attn*",
+            "*linear_attn*",
+            "*mlp.gate",
+            "*mlp.shared_expert*",
+            "*visual*",
+            "*vision*",
+            "*embed_tokens*",
+            "lm_head",
+        ],
+    }
+    return kwargs
+
+
+# About 90 tokens, i.e. two full KV blocks of 32.
+_LONG_PREFIX = "The quick brown fox jumps over the lazy dog. " * 8
+
+
+def _run_qwen35_mxfp8_update(
+    tp_size: int = 4,
+) -> None:
+    """MXFP8 refit of the Qwen3.5 MoE test shape against a BF16 reference."""
+    model_dir = _qwen35_35b_bf16_model_dir()
+    if not os.path.isdir(model_dir):
+        pytest.skip(f"Model directory {model_dir} does not exist")
+
+    device_ids = list(range(tp_size))
+    hf_model = RefQwen35MXFP8ModelWithIPCHandles(model_dir, device_ids=device_ids)
+    _run_multi_gpu_update_weights(
+        model_dir=model_dir,
+        hf_model=hf_model,
+        device_ids=device_ids,
+        llm_kwargs={
+            "max_batch_size": 2,
+            "max_seq_len": 256,
+            "max_num_tokens": 256,
+            "kv_cache_config": KvCacheConfig(
+                enable_block_reuse=True,
+                free_gpu_memory_fraction=0.05,
+                mamba_ssm_cache_dtype="bfloat16",
+                # A recurrent-state snapshot at every KV block, which a request needs to reuse a
+                # prefix of a hybrid model.
+                mamba_state_config=MambaStateConfig(periodic_snapshot_interval=32),
+            ),
+            "model_kwargs": _qwen35_mxfp8_model_kwargs(),
+            "moe_config": MoeConfig(tactic="cutlass"),
+            "torch_compile_config": TorchCompileConfig(enable_piecewise_cuda_graph=True),
+            "disable_mm_encoder": True,
+        },
+        sampling_params=SamplingParams(temperature=0, return_generation_logits=True, max_tokens=8),
+        weight_group=_qwen35_35b_weight_group,
+        # A shared prefix several KV blocks long: prefix reuse works on whole blocks only.
+        prompts_texts=[
+            _LONG_PREFIX + "Hello, my name is",
+            _LONG_PREFIX + "The future of AI is",
+        ],
+        generate_fn=_run_generate_qwen35_35b,
+        # The engine also quantizes activations to MXFP8; the BF16 reference does not.
+        threshold=0.85,
     )
-    moe_config = MoeConfig(backend="CUTLASS")
-    with LLM(
-        model=model_dir,
-        ray_worker_extension_cls="tensorrt_llm.llmapi.rlhf_utils.WorkerExtension",
-        tensor_parallel_size=4,
-        load_format="dummy",
-        pipeline_parallel_size=1,
-        kv_cache_config=kv_cache_config,
-        moe_config=moe_config,
-        max_batch_size=4,
-        model_kwargs={"num_hidden_layers": num_hidden_layers},
-    ) as llm:
-        prompts_texts = [
-            "Hello, my name is",
-            "The president of the United States is",
-            "The capital of France is",
-            "The future of AI is",
-        ]
-        prompts = [tokenizer.encode(p) for p in prompts_texts]
-        del tokenizer
-        sampling_params = SamplingParams(
-            temperature=0, return_generation_logits=True, max_tokens=32
-        )
-
-        # Warm the KV-cache prefix reuse store with the *dummy* weights before
-        # update_weights. If update_weights' finalize path fails to invalidate
-        # the prefix cache, the second generation would reuse cached KV blocks
-        # produced by random weights and the logits comparison would fail —
-        # a stricter check of enable_block_reuse=True correctness than just
-        # running once after update_weights.
-        llm.generate(prompts, sampling_params)
-
-        # Group weights by trailing suffix (e.g. "input_layernorm.weight",
-        # "mixer.A_log"); send one filtered batch per suffix.
-        layer_prefix_pattern = re.compile(r"^model\.layers\.\d+\.")
-        filter_set = set()
-        for name, _ in hf_model.all_weights[hf_model.device_id]:
-            filter_set.add(layer_prefix_pattern.sub("", name))
-        filter_list = sorted(filter_set)
-
-        def common_filter(filter_name: str) -> Callable[[str], bool]:
-            def filter_fn(name: str) -> bool:
-                return name.endswith(filter_name)
-
-            return filter_fn
-
-        for fname in filter_list:
-            ipc_handles = hf_model.get_weight_ipc_handles_serialized(
-                weight_filter=common_filter(fname)
-            )
-            llm._collective_rpc("update_weights", (ipc_handles,))
-        # Finalize once to trigger post_load_weights on all modules.
-        llm._collective_rpc("update_weights", (None,))
-
-        llm_logits, ref_logits = run_generate(llm, hf_model, prompts, sampling_params)
-        compare_logits(llm_logits, ref_logits)
-
-    del hf_model
 
 
-def _nemotron_h_subprocess_entry(result_queue):
-    try:
-        _nemotron_h_body()
-        result_queue.put(None)
-    except BaseException:
-        result_queue.put(traceback.format_exc())
+@pytest.mark.gpu4
+@pytest.mark.high_cuda_memory
+@skip_pre_blackwell
+def test_llm_update_weights_qwen35_35b_mxfp8_pcg() -> None:
+    """Incremental MXFP8 refit of the production-width 35B model.
 
-
-@pytest.mark.part4
-@skip_pre_hopper
-def test_llm_update_weights_nemotron_h(mamba_deps):
-    """Runs _nemotron_h_body in a spawned subprocess so HF transformers
-    sees the mamba-ssm / causal-conv1d fast path installed by the
-    mamba_deps fixture. See _nemotron_h_body docstring for why."""
-    ctx = multiprocessing.get_context("spawn")
-    queue = ctx.Queue()
-    proc = ctx.Process(target=_nemotron_h_subprocess_entry, args=(queue,))
-    proc.start()
-    proc.join()
-    err = queue.get() if not queue.empty() else None
-    if proc.exitcode != 0:
-        pytest.fail(f"Subprocess exited with code {proc.exitcode}\n{err or ''}")
-    if err is not None:
-        pytest.fail(err)
+    The routed experts are quantized to MXFP8 and the rest stays BF16. The incremental refit splits
+    the GDN and MoE fusion groups across RPCs. The engine runs with torch.compile and piecewise CUDA
+    graphs, so the prefill graphs captured with the dummy weights are replayed after the refit; the
+    test checks on every rank that they are.
+    Prefix-cache reuse is on: the warm-up generate runs on dummy weights, and no request after the
+    refit may reuse the KV blocks it cached.
+    """
+    _run_qwen35_mxfp8_update()

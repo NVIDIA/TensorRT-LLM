@@ -17,13 +17,16 @@
 import glob
 import os
 import sys
+from contextlib import nullcontext
+from pathlib import Path
 from typing import Callable
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from defs.examples.visual_gen.test_visual_gen import (
+from defs.examples.visual_gen.visual_gen_test_utils import (
     WAN22_LPIPS_FRAME_RATE,
     WAN22_LPIPS_GUIDANCE_SCALE,
     WAN22_LPIPS_HEIGHT,
@@ -40,6 +43,7 @@ from defs.examples.visual_gen.test_visual_gen import (
     _run_wan_lpips_pipeline,
     _save_lpips_video_mp4,
 )
+from test_common.llm_data import get_checkpoint
 
 
 def _parallel_config(**kwargs):
@@ -52,24 +56,94 @@ def _parallel_config(**kwargs):
     return ParallelConfig(**kwargs)
 
 
-# Keep it as 0.25 as the worst case scenario at NVL72 scale
-WAN_MULTI_GPU_LPIPS_THRESHOLD = 0.25
+# Primary gate: within-build parallelism check. The invariant these tests
+# protect is "parallelism does not change the output", so every variant is
+# scored against a fully-eager single-GPU reference generated in this test
+# session at the current build (wan22_within_build_reference fixture). Both
+# sides of that comparison shift together under benign whole-build numerics
+# changes -- e.g. PR #17693 moved GELU onto the cuBLASLt fp32 accumulator and
+# shifted the entire bf16 rounding trajectory, stepping the frozen-golden
+# score of [attn2d_2x2] 0.2243 -> 0.2795 (nvbug 6655990) with no quality
+# change -- so this gate fails only when parallelism itself changes the
+# output relative to the same build's single-GPU run.
+#
+# Calibration (4xB200, nvbug 6655990 repro workspace; rc24 image +- the
+# #17693 mlp.py hunks, torch 2.12.0a0+...nv26.05) showed the within-build
+# scores are bimodal, so each variant carries its class threshold:
+#   * EXACT class -- CFG splitting, Ulysses head repartition, and the attn2d
+#     head-dim split reproduce the single-GPU output bit-exactly (LPIPS
+#     0.000000 measured for ulysses4, cfg2_ulysses2 and
+#     cfg2_ulysses2_attn2d_2x1; GEMM rows and attention heads are
+#     reduction-order invariant under these decompositions). 0.05 keeps
+#     margin for codec jitter while any real defect lands at 0.2+.
+#   * REDUCTION-REORDERING class -- TP-split GEMMs (allreduce) and the
+#     attn2d sequence-KV split change floating-point reduction order; the
+#     one-ULP seed amplifies over the denoising steps to a saturation band
+#     (measured: tp2-family 0.2098, attn2d_2x2-family 0.2597, tp3 0.2618;
+#     stable composition -- cfg/ulysses/attn2d-head add exactly 0 on top).
+#     0.30 gives ~0.04 headroom over the measured worst case; genuinely
+#     broken output (wrong seed control run) measures far above it.
+WAN_MULTI_GPU_EXACT_WITHIN_BUILD_LPIPS_THRESHOLD = 0.05
+WAN_MULTI_GPU_REORDERED_WITHIN_BUILD_LPIPS_THRESHOLD = 0.30
+# Backstop gate: loose catastrophic-quality bound vs the frozen golden. The
+# frozen golden drifts away from the current trajectory whenever bf16
+# numerics legitimately change (even the single-GPU fully-eager run -- the
+# golden's own configuration -- measures 0.2223 against it on the current
+# trajectory), so this bound intentionally has large headroom and exists
+# only to catch outputs that are far from everything.
+WAN_MULTI_GPU_GOLDEN_BACKSTOP_LPIPS_THRESHOLD = 0.32
 WAN22_MULTI_GPU_LPIPS_ATTENTION_BACKEND = "FA4"
 WAN22_MULTI_GPU_LPIPS_GOLDEN_VIDEO = "wan22_t2v_fa4_fully_eager_lpips_golden_video.mp4"
+# (variant name, parallel kwargs, within-build LPIPS bound) -- pick the bound
+# per the class rationale above when adding a variant.
 WAN22_LPIPS_MULTI_GPU_VARIANTS = [
-    ("ulysses4", {"ulysses_size": 4}),
-    ("cfg2_ulysses2", {"cfg_size": 2, "ulysses_size": 2}),
-    ("attn2d_2x2", {"attn2d_size": (2, 2)}),
-    ("cfg2_ulysses2_attn2d_2x1", {"cfg_size": 2, "ulysses_size": 2, "attn2d_size": (2, 1)}),
-    ("attn2d_2x2_ulysses2", {"attn2d_size": (2, 2), "ulysses_size": 2}),
+    ("ulysses4", {"ulysses_size": 4}, WAN_MULTI_GPU_EXACT_WITHIN_BUILD_LPIPS_THRESHOLD),
+    (
+        "cfg2_ulysses2",
+        {"cfg_size": 2, "ulysses_size": 2},
+        WAN_MULTI_GPU_EXACT_WITHIN_BUILD_LPIPS_THRESHOLD,
+    ),
+    (
+        "attn2d_2x2",
+        {"attn2d_size": (2, 2)},
+        WAN_MULTI_GPU_REORDERED_WITHIN_BUILD_LPIPS_THRESHOLD,
+    ),
+    (
+        "cfg2_ulysses2_attn2d_2x1",
+        {"cfg_size": 2, "ulysses_size": 2, "attn2d_size": (2, 1)},
+        WAN_MULTI_GPU_EXACT_WITHIN_BUILD_LPIPS_THRESHOLD,
+    ),
+    (
+        "attn2d_2x2_ulysses2",
+        {"attn2d_size": (2, 2), "ulysses_size": 2},
+        WAN_MULTI_GPU_REORDERED_WITHIN_BUILD_LPIPS_THRESHOLD,
+    ),
 ]
 
 WAN22_LPIPS_TP_VARIANTS = [
-    ("tp2", {"tp_size": 2}),
-    ("tp3", {"tp_size": 3}),
-    ("cfg2_tp2", {"cfg_size": 2, "tp_size": 2}),
-    ("tp2_ulysses2", {"tp_size": 2, "ulysses_size": 2}),
-    ("tp2_attn2d_2x1", {"tp_size": 2, "attn2d_size": (2, 1)}),
+    ("tp2", {"tp_size": 2}, WAN_MULTI_GPU_REORDERED_WITHIN_BUILD_LPIPS_THRESHOLD),
+    ("tp3", {"tp_size": 3}, WAN_MULTI_GPU_REORDERED_WITHIN_BUILD_LPIPS_THRESHOLD),
+    (
+        "cfg2_tp2",
+        {"cfg_size": 2, "tp_size": 2},
+        WAN_MULTI_GPU_REORDERED_WITHIN_BUILD_LPIPS_THRESHOLD,
+    ),
+    (
+        "tp2_ulysses2",
+        {"tp_size": 2, "ulysses_size": 2},
+        WAN_MULTI_GPU_REORDERED_WITHIN_BUILD_LPIPS_THRESHOLD,
+    ),
+    (
+        "tp2_attn2d_2x1",
+        {"tp_size": 2, "attn2d_size": (2, 1)},
+        WAN_MULTI_GPU_REORDERED_WITHIN_BUILD_LPIPS_THRESHOLD,
+    ),
+    # Token-sharded TP: bitwise equal to all-reduce TP at TP2; the worker asserts it engaged.
+    (
+        "cfg2_tp2_ts",
+        {"cfg_size": 2, "tp_size": 2, "tp_layout": "token_sharded"},
+        WAN_MULTI_GPU_REORDERED_WITHIN_BUILD_LPIPS_THRESHOLD,
+    ),
 ]
 
 
@@ -85,7 +159,7 @@ def _cleanup_mpi_env():
 
 
 def init_distributed_worker(rank: int, world_size: int, backend: str = "nccl", port: int = 29500):
-    os.environ["MASTER_ADDR"] = "localhost"
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     os.environ["RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
@@ -141,11 +215,9 @@ def _distributed_worker(rank, world_size, backend, test_fn, port, kwargs, tllm_s
 
 
 def run_test_in_distributed(world_size: int, test_fn: Callable, use_cuda: bool = True, **kwargs):
-    try:
-        import tensorrt_llm.bindings as tllm_bindings
-        from tensorrt_llm._utils import get_free_port
-    except ImportError:
-        pytest.skip("Required modules not available")
+    import tensorrt_llm.bindings as tllm_bindings
+    from tensorrt_llm._utils import get_free_port
+
     if use_cuda and torch.cuda.device_count() < world_size:
         pytest.skip(f"Test requires {world_size} GPUs, only {torch.cuda.device_count()} available")
     backend = "nccl" if use_cuda else "gloo"
@@ -175,24 +247,128 @@ def _skip_if_insufficient_gpus_for_parallel(parallel):
         )
 
 
+def _wan22_reference_media_worker(rank, kwargs, tllm_site):
+    # mp.spawn target: generate the fully-eager single-GPU reference in a child
+    # process so the pytest parent stays CUDA-free for the distributed spawns.
+    # Applies the same installed-wheel sys.path fix as _distributed_worker; no
+    # torch.distributed init — this is the plain single-GPU pipeline path.
+    tllm_site = _validated_tllm_site(tllm_site)
+    sys.path[:] = [path for path in sys.path if os.path.realpath(path) != tllm_site]
+    sys.path.insert(0, tllm_site)
+    torch.cuda.set_device(0)
+    video = _run_wan_lpips_pipeline(
+        kwargs["model_path"],
+        WAN22_LPIPS_PROMPT,
+        WAN22_LPIPS_NEGATIVE_PROMPT,
+        WAN22_LPIPS_HEIGHT,
+        WAN22_LPIPS_WIDTH,
+        WAN22_LPIPS_NUM_FRAMES,
+        WAN22_LPIPS_NUM_INFERENCE_STEPS,
+        WAN22_LPIPS_GUIDANCE_SCALE,
+        WAN22_LPIPS_SEED,
+        attention_backend=kwargs["attention_backend"],
+        parallel=None,
+        fully_eager=True,
+    )
+    assert video is not None, "Single-GPU within-build reference run produced no video"
+    _save_lpips_video_mp4(video, kwargs["reference_path"], frame_rate=WAN22_LPIPS_FRAME_RATE)
+
+
+def _wan22_within_build_reference(
+    tmp_path_factory: pytest.TempPathFactory, attention_backend: str
+) -> Path:
+    """Generate a fully-eager single-GPU Wan2.2 reference at the current build.
+
+    Scoring a matching-backend variant against this reference
+    (instead of only the frozen golden) isolates the parallelism invariant
+    from whole-build numerics drift: both sides of the comparison shift
+    together when bf16 numerics legitimately change (nvbug 6655990).
+    """
+    if torch.cuda.device_count() < 1:
+        pytest.skip("Within-build reference generation requires a GPU")
+
+    import tensorrt_llm.bindings as tllm_bindings
+
+    model_path = get_checkpoint("Wan2.2-T2V-A14B-Diffusers")
+    tllm_site = _validated_tllm_site(
+        os.path.dirname(os.path.dirname(os.path.abspath(tllm_bindings.__file__)))
+    )
+    reference_path = (
+        tmp_path_factory.mktemp("wan22_within_build_ref")
+        / f"wan22_t2v_{attention_backend.lower()}_fully_eager_within_build_reference.mp4"
+    )
+    mp.spawn(
+        _wan22_reference_media_worker,
+        args=(
+            {
+                "model_path": model_path,
+                "reference_path": str(reference_path),
+                "attention_backend": attention_backend,
+            },
+            tllm_site,
+        ),
+        nprocs=1,
+        join=True,
+    )
+    assert reference_path.is_file(), f"Reference generation did not produce {reference_path}"
+    return reference_path
+
+
+@pytest.fixture(scope="session")
+def wan22_within_build_reference(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Share one FA4 reference across the existing multi-GPU and TP tests."""
+    return _wan22_within_build_reference(tmp_path_factory, WAN22_MULTI_GPU_LPIPS_ATTENTION_BACKEND)
+
+
+@pytest.fixture(scope="session")
+def wan22_vanilla_within_build_reference(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Path:
+    """Use the same Vanilla backend as the head-group CE quality test."""
+    if torch.cuda.device_count() < 4:
+        pytest.skip("Head-group CE quality comparison requires four GPUs")
+    return _wan22_within_build_reference(tmp_path_factory, "VANILLA")
+
+
 def _wan22_lpips_distributed_worker(rank: int, world_size: int, **kwargs) -> None:
     parallel = kwargs["parallel"]
     _parallel_config(**parallel).validate_world_size(world_size)
 
-    generated_video = _run_wan_lpips_pipeline(
-        kwargs["model_path"],
-        kwargs["prompt"],
-        kwargs["negative_prompt"],
-        kwargs["height"],
-        kwargs["width"],
-        kwargs["num_frames"],
-        kwargs["num_inference_steps"],
-        kwargs["guidance_scale"],
-        kwargs["seed"],
-        attention_backend=WAN22_MULTI_GPU_LPIPS_ATTENTION_BACKEND,
-        parallel=parallel,
-        fully_eager=True,
-    )
+    # The CE quality arm must actually complete an exchange on every worker.
+    # This helper loads with skip_warmup=True, so finish() here runs during generation.
+    use_ce = parallel.get("ulysses_head_plan") is not None
+    ce_completed = False
+    if use_ce:
+        from tensorrt_llm._torch.visual_gen.ulysses_ce_context import HeadChunkedUlysses
+
+        original_finish = HeadChunkedUlysses.finish
+
+        def record_finish(exchange: HeadChunkedUlysses, *, capturing: bool) -> None:
+            nonlocal ce_completed
+            original_finish(exchange, capturing=capturing)
+            ce_completed = True
+
+        finish_patch = patch.object(HeadChunkedUlysses, "finish", record_finish)
+    else:
+        finish_patch = nullcontext()
+
+    with finish_patch:
+        generated_video = _run_wan_lpips_pipeline(
+            kwargs["model_path"],
+            kwargs["prompt"],
+            kwargs["negative_prompt"],
+            kwargs["height"],
+            kwargs["width"],
+            kwargs["num_frames"],
+            kwargs["num_inference_steps"],
+            kwargs["guidance_scale"],
+            kwargs["seed"],
+            attention_backend=kwargs["attention_backend"],
+            parallel=parallel,
+            fully_eager=True,
+        )
+    if use_ce:
+        assert ce_completed, f"Rank {rank} did not complete a Ulysses CE exchange"
 
     if rank == 0:
         assert generated_video is not None, (
@@ -208,14 +384,24 @@ def _wan22_lpips_distributed_worker(rank: int, world_size: int, **kwargs) -> Non
         dist.barrier()
 
 
-def _run_wan22_t2v_lpips_case(tmp_path, variant_name, parallel):
+def _run_wan22_t2v_lpips_case(
+    tmp_path: Path,
+    variant_name: str,
+    parallel: dict[str, int | str],
+    within_build_reference: Path | None = None,
+    within_build_threshold: float | None = None,
+    *,
+    attention_backend: str = WAN22_MULTI_GPU_LPIPS_ATTENTION_BACKEND,
+    golden_video: str = WAN22_MULTI_GPU_LPIPS_GOLDEN_VIDEO,
+    golden_threshold: float = WAN_MULTI_GPU_GOLDEN_BACKSTOP_LPIPS_THRESHOLD,
+) -> None:
     _skip_if_insufficient_gpus_for_parallel(parallel)
     parallel_cfg = _parallel_config(**parallel)
     generated_path = tmp_path / f"wan22_t2v_generated_{variant_name}.mp4"
     golden_path = _golden_media_path(
         tmp_path,
-        WAN22_MULTI_GPU_LPIPS_GOLDEN_VIDEO,
-        "Wan 2.2 FA4 fully-eager LPIPS golden video",
+        golden_video,
+        f"Wan 2.2 {attention_backend} fully-eager LPIPS golden video",
     )
 
     run_test_in_distributed(
@@ -233,10 +419,11 @@ def _run_wan22_t2v_lpips_case(tmp_path, variant_name, parallel):
         seed=WAN22_LPIPS_SEED,
         frame_rate=WAN22_LPIPS_FRAME_RATE,
         parallel=parallel,
+        attention_backend=attention_backend,
     )
 
     assert generated_path.is_file(), f"Distributed run did not produce {generated_path}"
-    score = _run_lpips_eval(
+    golden_score = _run_lpips_eval(
         tmp_path,
         f"wan22_t2v_{variant_name}",
         "video",
@@ -244,24 +431,95 @@ def _run_wan22_t2v_lpips_case(tmp_path, variant_name, parallel):
         golden_path,
         generated_path,
     )
-    _assert_lpips_below_threshold(score, WAN_MULTI_GPU_LPIPS_THRESHOLD)
+    if within_build_reference is not None:
+        assert within_build_threshold is not None
+        # Compute both scores before asserting so a failure shows both gates.
+        within_build_score = _run_lpips_eval(
+            tmp_path,
+            f"wan22_t2v_{variant_name}_within_build",
+            "video",
+            WAN22_LPIPS_PROMPT,
+            within_build_reference,
+            generated_path,
+        )
+        _assert_lpips_below_threshold(
+            within_build_score,
+            within_build_threshold,
+            label=f"{variant_name} vs within-build single-GPU reference (parallelism gate)",
+        )
+    _assert_lpips_below_threshold(
+        golden_score,
+        golden_threshold,
+        label=f"{variant_name} vs frozen golden",
+    )
 
 
 @pytest.mark.parametrize(
-    "variant_name,parallel",
+    "variant_name,parallel,within_build_threshold",
     WAN22_LPIPS_MULTI_GPU_VARIANTS,
-    ids=[name for name, _ in WAN22_LPIPS_MULTI_GPU_VARIANTS],
+    ids=[variant[0] for variant in WAN22_LPIPS_MULTI_GPU_VARIANTS],
 )
 def test_wan22_t2v_lpips_against_golden_multi_gpu(
-    _visual_gen_deps, tmp_path, variant_name, parallel
+    _visual_gen_deps,
+    tmp_path,
+    variant_name,
+    parallel,
+    within_build_threshold,
+    wan22_within_build_reference,
 ):
-    _run_wan22_t2v_lpips_case(tmp_path, variant_name, parallel)
+    # Test name kept (test-db lists and waives.txt reference it); the primary
+    # gate is now the within-build parallelism check, with the frozen golden
+    # retained as a loose catastrophic backstop.
+    _run_wan22_t2v_lpips_case(
+        tmp_path,
+        variant_name,
+        parallel,
+        wan22_within_build_reference,
+        within_build_threshold,
+    )
 
 
 @pytest.mark.parametrize(
-    "variant_name,parallel",
+    "variant_name,parallel,within_build_threshold",
     WAN22_LPIPS_TP_VARIANTS,
-    ids=[name for name, _ in WAN22_LPIPS_TP_VARIANTS],
+    ids=[variant[0] for variant in WAN22_LPIPS_TP_VARIANTS],
 )
-def test_wan22_t2v_lpips_against_golden_tp(_visual_gen_deps, tmp_path, variant_name, parallel):
-    _run_wan22_t2v_lpips_case(tmp_path, variant_name, parallel)
+def test_wan22_t2v_lpips_against_golden_tp(
+    _visual_gen_deps,
+    tmp_path,
+    variant_name,
+    parallel,
+    within_build_threshold,
+    wan22_within_build_reference,
+):
+    _run_wan22_t2v_lpips_case(
+        tmp_path,
+        variant_name,
+        parallel,
+        wan22_within_build_reference,
+        within_build_threshold,
+    )
+
+
+@pytest.mark.skip_less_device(4)
+@pytest.mark.skipif(
+    torch.cuda.device_count() >= 4
+    and any(torch.cuda.get_device_capability(rank) not in ((10, 0), (10, 3)) for rank in range(4)),
+    reason="Head-group CE quality comparison requires four SM100 or SM103 GPUs",
+)
+def test_wan22_t2v_ce_lpips_against_golden(
+    _visual_gen_deps: object,
+    tmp_path: Path,
+    wan22_vanilla_within_build_reference: Path,
+) -> None:
+    _run_wan22_t2v_lpips_case(
+        tmp_path,
+        "ulysses4_ce_5_5",
+        {"ulysses_size": 4, "ulysses_head_plan": "5,5"},
+        wan22_vanilla_within_build_reference,
+        WAN_MULTI_GPU_EXACT_WITHIN_BUILD_LPIPS_THRESHOLD,
+        attention_backend="VANILLA",
+        golden_video="wan22_t2v_lpips_golden_video.mp4",
+        # Match the existing single-GPU Wan2.2 check against this frozen golden.
+        golden_threshold=0.25,
+    )

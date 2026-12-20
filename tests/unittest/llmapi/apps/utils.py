@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,7 +22,7 @@ import pytest
 import requests
 import yaml
 
-from ..test_llm import get_model_path
+from ..model_paths import get_model_path
 from .openai_server import RemoteOpenAIServer
 
 
@@ -47,15 +47,26 @@ async def logit_bias_effect_helper(client: Any,
     try:
         from transformers import AutoTokenizer
         tokenizer = AutoTokenizer.from_pretrained(get_model_path(model_name))
-        paris_token_id = get_token_id(tokenizer, 'Paris')
+        # Byte-level BPE tokenizers (e.g. Qwen3) encode a word differently
+        # depending on whether it's preceded by a space: 'Paris' and ' Paris'
+        # are distinct tokens. The model generates the space-prefixed variant
+        # after "is", so both must be biased or the bias has no effect on
+        # what's actually generated.
+        paris_token_ids = {
+            get_token_id(tokenizer, 'Paris'),
+            get_token_id(tokenizer, ' Paris'),
+        }
     except ImportError as exc:
         pytest.skip(f'transformers not available: {exc}')
     except Exception as exc:
-        paris_token_id = 3681
-        print(f'[WARNING] Using fallback token id 3681 for "Paris": {exc}')
+        # Fallback ids for Qwen3's tokenizer: 'Paris' -> 59604, ' Paris' -> 12095.
+        paris_token_ids = {59604, 12095}
+        print(
+            f'[WARNING] Using fallback token ids {paris_token_ids} for "Paris": {exc}'
+        )
 
     # Test with strong positive bias for 'Paris'
-    logit_bias = {str(paris_token_id): 80}
+    logit_bias = {str(token_id): 80 for token_id in paris_token_ids}
 
     if api_type == 'completions':
         response = await client.completions.create(
@@ -83,32 +94,47 @@ async def logit_bias_effect_helper(client: Any,
 
     assert 'Paris' in output, f"Expected 'Paris' in output with positive logit bias, got: {output}"
 
-    # Test with strong negative bias for 'Paris'
-    logit_bias = {str(paris_token_id): -80}
+    for include_colliding_keys in [False, True]:
+        # Test with strong negative bias for 'Paris'
+        if include_colliding_keys:
+            logit_bias = {
+                # NB: Space-padded token id precedes actual token id in sort-order, but should
+                #     win here, because it is last in dictionary order.
+                **{
+                    str(token_id): 80
+                    for token_id in paris_token_ids
+                },
+                **{
+                    " " + str(token_id): -80
+                    for token_id in paris_token_ids
+                },
+            }
+        else:
+            logit_bias = {str(token_id): -80 for token_id in paris_token_ids}
 
-    if api_type == 'completions':
-        response = await client.completions.create(
-            model=model_name,
-            prompt='The capital of France is',
-            max_tokens=5,
-            logit_bias=logit_bias,
-            temperature=0.0,
-        )
-        output = response.choices[0].text
-    elif api_type == 'chat':
-        response = await client.chat.completions.create(
-            model=model_name,
-            messages=[{
-                "role": "user",
-                "content": "The capital of France is"
-            }],
-            max_tokens=5,
-            logit_bias=logit_bias,
-            temperature=0.0,
-        )
-        output = response.choices[0].message.content
+        if api_type == 'completions':
+            response = await client.completions.create(
+                model=model_name,
+                prompt='The capital of France is',
+                max_tokens=5,
+                logit_bias=logit_bias,
+                temperature=0.0,
+            )
+            output = response.choices[0].text
+        elif api_type == 'chat':
+            response = await client.chat.completions.create(
+                model=model_name,
+                messages=[{
+                    "role": "user",
+                    "content": "The capital of France is"
+                }],
+                max_tokens=5,
+                logit_bias=logit_bias,
+                temperature=0.0,
+            )
+            output = response.choices[0].message.content
 
-    assert 'Paris' not in output, f"Did not expect 'Paris' in output with negative logit bias, got: {output}"
+        assert 'Paris' not in output, f"Did not expect 'Paris' in output with negative logit bias, got: {output}"
 
 
 async def invalid_logit_bias_helper(client: Any,
@@ -153,8 +179,7 @@ def make_server_with_custom_sampler_fixture(api_type: str) -> Callable:
     @pytest.fixture(scope='function')
     def server_with_custom_sampler(model_name: str, request: Any, backend: str,
                                    tmp_path: Path) -> RemoteOpenAIServer:
-        '''Fixture to launch a server (pytorch backend only) with a custom sampler configuration.'''
-        sampler_type = getattr(request, 'param', {}).get('sampler_type', "auto")
+        '''Fixture to launch a server (pytorch backend only) for sampling tests.'''
         if backend != 'pytorch':
             pytest.skip(
                 f"Server with custom sampler is only supported for pytorch backend, skipping for {backend}"
@@ -162,15 +187,15 @@ def make_server_with_custom_sampler_fixture(api_type: str) -> Callable:
         model_path = get_model_path(model_name)
         args = ['--backend', backend]
         temp_file_path = tmp_path / f'test_sampler_config_{request.node.name}.yaml'
-        extra_llm_api_options_dict = {
-            'enable_chunked_prefill': True,
-            'sampler_type': sampler_type
-        }
+        extra_llm_api_options_dict = {'enable_chunked_prefill': True}
         with temp_file_path.open('w') as f:
             yaml.dump(extra_llm_api_options_dict, f)
         args.extend(['--extra_llm_api_options', str(temp_file_path)])
         args.extend(['--num_postprocess_workers',
                      str(0)])  # disable postprocess workers to avoid OOM
+        # Smaller batch size reduces chance of OOM
+        args.extend(["--max_batch_size", "128"])
+        args.extend(["--max_num_tokens", "1024"])
 
         with RemoteOpenAIServer(model_path, args) as remote_server:
             yield remote_server

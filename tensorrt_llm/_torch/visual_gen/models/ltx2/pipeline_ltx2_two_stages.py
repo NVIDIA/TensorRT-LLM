@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025–2026 Lightricks Ltd.
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
-# SPDX-License-Identifier: LicenseRef-LTX-2
+# SPDX-License-Identifier: Apache-2.0
 
 import json
 import math
@@ -12,13 +12,18 @@ from typing import Any, Callable, Dict, List, Optional, Union
 import safetensors.torch
 import torch
 import torch.distributed as dist
+from diffusers.utils.torch_utils import randn_tensor
 
 from tensorrt_llm._torch.modules.linear import Linear, UnquantizedLinearMethod
-from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunnerConfig
+from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunnerConfig, SharedGraphPool
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline_registry import register_pipeline
-from tensorrt_llm._torch.visual_gen.quantization.ops import quantize_fp8_blockwise, quantize_nvfp4
-from tensorrt_llm._torch.visual_gen.utils import postprocess_video_tensor
+from tensorrt_llm._torch.visual_gen.quantization.ops import (
+    quantize_fp8_blockwise,
+    quantize_fp8_rowwise,
+    quantize_nvfp4,
+)
+from tensorrt_llm._torch.visual_gen.utils import make_noise_generator, postprocess_video_tensor
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.utils.fp8_utils import (
@@ -56,10 +61,11 @@ class _TwoStagePhaseTimer(CudaPhaseTimer):
     """CudaPhaseTimer + the two-stage extras: the stage-2 refinement loop and
     the decode section.
 
-    Inherited marks keep their contract (``denoise`` = the whole stage-1
-    forward; stage 2 folds into ``post_denoise`` on ``PipelineOutput``).
+    ``mark_post_start`` is placed at the decode boundary, so ``denoise``
+    spans stage 1 plus the stage-2 upsample / LoRA bind / refinement loop
+    and ``post_denoise`` is the decode only (matching single-stage models).
     The extra event pair brackets the stage-2 refinement step loop only
-    (upsample / LoRA bind / text-cache prep stay outside).
+    (upsample / LoRA bind / text-cache prep stay outside), for logging.
 
     Event deltas are GPU-stream distances: they include GPU work plus any
     CPU time exposed to the stream, and stay correct under CUDA graphs and
@@ -413,13 +419,18 @@ def _dequantize_fp8_weight(
 ) -> torch.Tensor:
     """Dequantize FP8 E4M3 weight back to BF16.
 
-    Handles per-tensor scales (scalar), standard float32 block-scale grids,
-    and the packed int32 layout.
+    Handles per-tensor scales (scalar), per-output-row (rowwise) float32
+    scales, standard float32 block-scale grids, and the packed int32
+    layout.
     """
     bf16 = fp8_weight.to(torch.bfloat16)
 
     if weight_scale.numel() == 1:
         return bf16 * weight_scale.float().item()
+
+    if weight_scale.dim() == 1:
+        # Rowwise (per-output-channel) scale: one value per output row.
+        return bf16 * weight_scale.float().to(bf16.device).unsqueeze(1)
 
     out_features, in_features = fp8_weight.shape
 
@@ -443,11 +454,14 @@ def _requantize_fp8_weight(
     repack: bool = False,
     block_size: int = 128,
     per_tensor: bool = False,
+    rowwise: bool = False,
 ) -> tuple:
     """Quantize BF16 weight to FP8 E4M3.
 
     When *per_tensor* is True, a single scalar scale is computed from the
-    tensor-wide absmax.  Otherwise 128x128 block scales are used.
+    tensor-wide absmax. When *rowwise* is True, one scale per output row
+    (per-output-channel) is computed. Otherwise 128x128 block scales are
+    used.
 
     When *repack* is True (block-scale only) the returned weight/scale pair
     is post-processed through ``resmooth_to_fp8_e8m0`` +
@@ -462,6 +476,9 @@ def _requantize_fp8_weight(
         scale = amax / fp8_max
         qw = (bf16_weight.float() / scale).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
         return qw, scale.to(bf16_weight.device)
+
+    if rowwise:
+        return quantize_fp8_rowwise(bf16_weight)
 
     qw, scale = quantize_fp8_blockwise(bf16_weight, block_size)
 
@@ -559,6 +576,7 @@ def _apply_lora_deltas(
                     is_packed = not is_per_tensor and _is_fp8_scale_packed(
                         ws_param.data, out_f, in_f
                     )
+                    is_rowwise = not is_per_tensor and not is_packed and ws_param.data.dim() == 1
 
                     saved_state[param_name] = param.data.clone()
                     saved_state[scale_key] = ws_param.data.clone()
@@ -574,6 +592,7 @@ def _apply_lora_deltas(
                         bf16,
                         repack=is_packed,
                         per_tensor=is_per_tensor,
+                        rowwise=is_rowwise,
                     )
                     new_scale = _scale_like(new_scale, ws_param.data)
                     param.data.copy_(qw)
@@ -824,6 +843,7 @@ class _PersistentLoRAWeightCache:
                     is_packed = not is_per_tensor and _is_fp8_scale_packed(
                         ws_param.data, out_f, in_f
                     )
+                    is_rowwise = not is_per_tensor and not is_packed and ws_param.data.dim() == 1
 
                     bf16 = _dequantize_fp8_weight(
                         param.data,
@@ -835,6 +855,7 @@ class _PersistentLoRAWeightCache:
                         bf16,
                         repack=is_packed,
                         per_tensor=is_per_tensor,
+                        rowwise=is_rowwise,
                     )
                     new_scale = _scale_like(new_scale, ws_param.data)
 
@@ -969,8 +990,9 @@ class _LTX2TwoStageCUDAGraphRunner(_LTX2CUDAGraphRunner):
         config: CUDAGraphRunnerConfig,
         lora_state_getter: Callable[[], str],
         topology_getter: Callable[[], str],
+        shared_pool: Optional[SharedGraphPool] = None,
     ) -> None:
-        super().__init__(config)
+        super().__init__(config, shared_pool)
         self._lora_state_getter = lora_state_getter
         self._topology_getter = topology_getter
 
@@ -1085,7 +1107,12 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
             CUDAGraphRunnerConfig(use_cuda_graph=True),
             self._current_lora_cuda_graph_state,
             lambda: self.transformer.active_topology,
+            self._get_or_create_cuda_graph_shared_pool(),
         )
+        # Same registration the single-stage pipeline does: without it the
+        # dense-prefix and sparse phases of skip-softmax / Sol-Attn share one
+        # captured graph and the wrong kernel is replayed.
+        self.transformer.register_cuda_graph_extra_key_fns(runner)
         compile_note = " (with torch.compile)" if self.pipeline_config.torch_compile.enable else ""
         logger.info(
             "CUDA graph runner: wrapping LTX-2 two-stage transformer.forward "
@@ -1199,11 +1226,14 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
                 f"Distilled LoRA ready: {len(self._distilled_lora_deltas)} parameter deltas"
             )
             try:
-                self._distilled_lora_weight_cache = _PersistentLoRAWeightCache.build(
-                    self.transformer,
-                    self._distilled_lora_deltas,
-                )
+                entries = []
+                for _, model in self.transformer_quant_models("transformer"):
+                    cache = _PersistentLoRAWeightCache.build(model, self._distilled_lora_deltas)
+                    entries.extend(cache._entries)
+                self._distilled_lora_weight_cache = _PersistentLoRAWeightCache(entries)
             except torch.cuda.OutOfMemoryError as exc:
+                if self._transformer_quant_dispatchers:
+                    raise
                 logger.warning(
                     "Persistent LTX-2 LoRA weights disabled after CUDA OOM "
                     f"during cache build: {exc}"
@@ -1223,8 +1253,14 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
     # Inference entry point
     # ------------------------------------------------------------------
 
+    def _validate_quant_ignore_steps(self, num_steps: int) -> None:
+        if not getattr(self, "_quant_ignore_step_offset", 0):
+            num_steps += len(STAGE_2_DISTILLED_SIGMA_VALUES) - 1
+        super()._validate_quant_ignore_steps(num_steps)
+
     def infer(self, req):
         extra = req.params.extra_params or {}
+        refs = req.params.image_reference
         return self.forward(
             prompt=req.prompt,
             negative_prompt=req.params.negative_prompt,
@@ -1238,7 +1274,7 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
             output_type=extra["output_type"],
             guidance_rescale=extra["guidance_rescale"],
             max_sequence_length=req.params.max_sequence_length,
-            image=req.params.image,
+            image=refs[0].content if refs else None,
             image_cond_strength=extra["image_cond_strength"],
             stg_scale=extra["stg_scale"],
             stg_blocks=extra["stg_blocks"],
@@ -1356,8 +1392,6 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
         audio_latents = out.audio  # (B, C, F_aud, M) or None
         assert video_latents is not None, "stage-1 latents missing on this rank"
 
-        timer.mark_post_start()
-
         # ================================================================
         # Stage 2: spatial upsample + refinement denoise — all ranks, collectively
         # ================================================================
@@ -1373,6 +1407,7 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
         # built at load time. Stage 2 only rebinds pointers and FP4 quant_method
         # state, so no per-request clone, merge, or unmerge math is needed.
         self._assert_cuda_graph_safe_lora_bindings()
+        transformers = [model for _, model in self.transformer_quant_models("transformer")]
         lora_cache = self._distilled_lora_weight_cache
         using_persistent_lora = lora_cache is not None
         saved_lora_state: Dict[str, Any] = {}
@@ -1407,7 +1442,8 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
                 # attention stacks (the key reads active_topology). It precedes
                 # prepare_text_cache (topology-dependent) inside
                 # _refinement_denoise and is restored in the finally below.
-                self.transformer.set_ulysses_topology(is_stage2=True)
+                for model in transformers:
+                    model.set_ulysses_topology(is_stage2=True)
                 if self.rank == 0:
                     vgm = self.pipeline_config.visual_gen_mapping
                     logger.info(
@@ -1415,23 +1451,25 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
                         f"uly{vgm.ulysses_size} to uly {self.transformer._sharder_s2.size} "
                         "(there is no cfg in stage 2)"
                     )
-            video_latents, audio_latents = self._refinement_denoise(
-                video_latents=video_latents,
-                audio_latents=audio_latents,
-                prompt=prompt,
-                height=height,
-                width=width,
-                num_frames=num_frames,
-                frame_rate=frame_rate,
-                seed=seed,
-                max_sequence_length=max_sequence_length,
-                image=image,
-                image_cond_strength=image_cond_strength,
-                timer=timer,
-            )
+            with self.transformer_quant_stage(ignore_steps_offset=len(self.scheduler.timesteps)):
+                video_latents, audio_latents = self._refinement_denoise(
+                    video_latents=video_latents,
+                    audio_latents=audio_latents,
+                    prompt=prompt,
+                    height=height,
+                    width=width,
+                    num_frames=num_frames,
+                    frame_rate=frame_rate,
+                    seed=seed,
+                    max_sequence_length=max_sequence_length,
+                    image=image,
+                    image_cond_strength=image_cond_strength,
+                    timer=timer,
+                )
         finally:
             if self.transformer._has_stage2:
-                self.transformer.set_ulysses_topology(is_stage2=False)
+                for model in transformers:
+                    model.set_ulysses_topology(is_stage2=False)
             if using_persistent_lora:
                 lora_cache.bind_original()
                 self._lora_cuda_graph_state = "original"
@@ -1465,6 +1503,9 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
                 logger.info("Un-merged distilled LoRA after stage 2")
             else:
                 self._lora_cuda_graph_state = "original"
+
+        # Denoise (stage 1 + stage 2) complete; decode is the post phase.
+        timer.mark_post_start()
 
         # ================================================================
         # Decode
@@ -1598,7 +1639,7 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
             (video_latents, audio_latents) in 5-D un-patchified form.
         """
         logger.info("Stage 2: refinement denoising...")
-        generator = torch.Generator(device=self.device).manual_seed(seed)
+        generator = make_noise_generator(seed, self.device)
 
         # --- Text conditioning: reuse Stage 1 encoder output ---
         # Gemma3 + Connector outputs depend only on prompt text, not on
@@ -1626,7 +1667,8 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
             sample_rate=getattr(self, "audio_sampling_rate", 16000),
             hop_length=getattr(self, "audio_hop_length", 160),
         )
-        self.transformer.configure_audio_ulysses(audio_shape.frames)
+        for _, model in self.transformer_quant_models("transformer"):
+            model.configure_audio_ulysses(audio_shape.frames)
 
         # --- Video: patchify, positions ---
         v_latents = self.video_patchifier.patchify(video_latents)
@@ -1661,7 +1703,12 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
             )
             clean_latent = self.video_patchifier.patchify(full_clean)
 
-            noise_5d = torch.randn_like(video_latents)
+            noise_5d = randn_tensor(
+                video_latents.shape,
+                generator=generator,
+                device=video_latents.device,
+                dtype=video_latents.dtype,
+            )
             mask_5d = torch.ones(
                 1,
                 1,
@@ -1697,16 +1744,21 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
         #   z_t = noise * sigma + clean * (1 - sigma)
         # This matches the reference GaussianNoiser, NOT additive noise.
         sigma_0 = sigmas[0]
-        v_noise = torch.randn_like(v_latents, generator=generator)
+        v_noise = randn_tensor(
+            v_latents.shape, generator=generator, device=v_latents.device, dtype=v_latents.dtype
+        )
         v_working = v_noise * sigma_0 + v_latents * (1.0 - sigma_0)
 
         a_working = a_latents
         if a_working is not None:
-            a_noise = torch.randn_like(a_working, generator=generator)
+            a_noise = randn_tensor(
+                a_working.shape, generator=generator, device=a_working.device, dtype=a_working.dtype
+            )
             a_working = a_noise * sigma_0 + a_working * (1.0 - sigma_0)
 
         # --- Pre-compute static preproc (context, PE, KV) for Stage 2 ---
-        _s2_static = self.transformer.prepare_text_cache(
+        _s2_static = self.prepare_transformer_inputs(
+            "prepare_text_cache",
             video_context=video_embeds,
             video_context_mask=connector_mask,
             video_positions=video_positions,
@@ -1722,7 +1774,11 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
             timer.mark_stage2_start()
 
         # --- Euler denoising loop (no guidance) ---
-        for i in range(len(sigmas) - 1):
+        # Stage 2 runs its own loop rather than BasePipeline.denoise(), so it
+        # drives the profiler windows itself. Without this a numeric range
+        # would capture stage 1 only and the trace would silently omit half
+        # the denoising.
+        for i, _ in self._profile_denoise_steps(range(len(sigmas) - 1)):
             with nvtx_range(f"refinement_step {i}"):
                 sigma = sigmas[i]
                 sigma_next = sigmas[i + 1]
@@ -1755,8 +1811,9 @@ class LTX2TwoStagesPipeline(LTX2Pipeline):
                 vel_v, vel_a = self.transformer(
                     video=video_mod,
                     audio=audio_mod,
-                    text_cache=_s2_static,
+                    text_cache=self.resolve_transformer_inputs(_s2_static),
                     step_index=i,
+                    timestep=timestep,
                 )
 
                 # Video: velocity → x0 → post-process → Euler step

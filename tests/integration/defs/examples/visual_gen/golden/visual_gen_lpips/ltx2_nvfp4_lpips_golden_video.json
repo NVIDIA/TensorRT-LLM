@@ -1,0 +1,29 @@
+{
+  "video": "ltx2_nvfp4_lpips_golden_video.mp4",
+  "model": "LTX-2 BF16 two-stage",
+  "source": "TensorRT-LLM VisualGen",
+  "prompt": "A woman with long brown hair and light skin smiles at the camera while standing in a sunlit park, her hair gently blowing in the breeze as she tilts her head slightly to the side.",
+  "negative_prompt": "worst quality, inconsistent motion, blurry, jittery, distorted",
+  "height": 512,
+  "width": 768,
+  "num_frames": 49,
+  "num_inference_steps": 8,
+  "guidance_scale": 4.0,
+  "frame_rate": 24.0,
+  "seed": 42,
+  "feature_config": {
+    "quantization": "NVFP4",
+    "cuda_graph": false
+  },
+  "torch_compile": false,
+  "deterministic_algorithms": true,
+  "lpips_net": "alex",
+  "lpips_threshold": 0.15,
+  "diffusers_version": "0.40.0",
+  "torch_version": "2.14.0a0+b2c75dd062.nv26.9.68203377",
+  "tensorrt_llm_version": "1.4.0rc5",
+  "tensorrt_llm_commit": "243fed7f5974658d31a27c5c3b56e0f6c5ba0987",
+  "container_image": "artifactory.nvidia.com/sw-tensorrt-llm-docker-local/tensorrt-llm@sha256:ef926f9d8dbec0945e0fe91269ab82ab0d1c056f3559a5675a6374c9ce7bce87",
+  "sha256": "69178151930c0d1b425b620d4d2147f7c0344e95a6424337814d9b4197163dc2",
+  "environment": "Local NVIDIA B200, SM100, single GPU, driver 615.71.10; native VisualGen feature accuracy testcase."
+}

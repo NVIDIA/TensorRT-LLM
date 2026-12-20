@@ -20,7 +20,7 @@ import os
 import openai
 import pytest
 
-from ..test_llm import get_model_path
+from ..model_paths import get_model_path
 from .openai_server import RemoteOpenAIServer
 
 pytestmark = pytest.mark.threadleak(enabled=False)
@@ -35,7 +35,7 @@ _HOOKS = {
 
 @pytest.fixture(scope="module")
 def model_name():
-    return "llama-models-v2/TinyLlama-1.1B-Chat-v1.0"
+    return "Qwen3/Qwen3-0.6B"
 
 
 @pytest.fixture(scope="module", params=[0, 2], ids=["disable_processpool", "enable_processpool"])
@@ -126,10 +126,10 @@ def test_completions_detokenize_false_does_not_bypass_hook(
         assert choice.finish_reason == "stop"
         # The withheld content must not leak through the token-id channel that
         # detokenize=false returns.
-        assert not choice.token_ids
+        assert not choice.model_dump()["token_ids"]
     elif hook == "suppress":
         # detokenize=false returns token_ids; suppress must withhold them too.
-        assert not choice.token_ids
+        assert not choice.model_dump()["token_ids"]
 
 
 @pytest.mark.asyncio(loop_scope="module")

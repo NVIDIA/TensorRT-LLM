@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import numpy as np
+import pytest
 
 from tensorrt_llm._torch.disaggregation.base.region import (
     MemRegionGroup,
@@ -26,6 +27,8 @@ from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import (
 )
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.spec import AttentionInfo
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo
+
+pytestmark = pytest.mark.cpu_only
 
 
 def make_rankinfo(
@@ -57,7 +60,6 @@ def make_rankinfo(
         device_id=0,
         layer_num_per_pp=[1],
         sender_endpoints=[],
-        server_endpoint="",
         self_endpoint="",
         transfer_engine_info=b"",
         attention=AttentionInfo(
@@ -89,6 +91,8 @@ def test_spec_region_and_spec_region_pair():
     assert isinstance(spec_dst, SpecRegion)
     pair = SpecRegionPair(src=spec_src, dst=spec_dst)
     assert isinstance(pair, SpecRegionPair)
+    assert isinstance(pair.src.memory, MemRegionGroup)
+    assert isinstance(pair.dst.memory, MemRegionGroup)
     np.testing.assert_array_equal(pair.src.memory.ptrs, [101, 202])
     np.testing.assert_array_equal(pair.dst.memory.ptrs, [303, 404])
     assert pair.src.spec == "spec_src"
@@ -104,6 +108,8 @@ def test_intact_mapper_identity_degenerate():
     mapper = IntactMapper([0, 16], [0, 16], 16, 16)
     result = mapper.map(src_spec, dst_spec)
     assert isinstance(result, SpecRegionPair)
+    assert isinstance(result.src.memory, MemRegionGroup)
+    assert isinstance(result.dst.memory, MemRegionGroup)
     np.testing.assert_array_equal(result.src.memory.ptrs, [100, 200])
     np.testing.assert_array_equal(result.dst.memory.ptrs, [300, 400])
     assert result.src.memory.bytes_per_region == 32
@@ -169,6 +175,8 @@ def test_head_mismatch_mapper():
         dst_layer_offsets=[peer_layer_off],
         self_ri=self_ri,
         peer_ri=peer_ri,
+        self_kv_heads=self_ri.attention.kv_heads_per_rank,
+        peer_kv_heads=peer_ri.attention.kv_heads_per_rank,
         self_bytes_per_layer=self_bytes_per_layer,
         peer_bytes_per_layer=peer_bytes_per_layer,
         self_buffers_per_layer=buffers_per_layer,
@@ -176,6 +184,8 @@ def test_head_mismatch_mapper():
     )
     result = mapper.map(src_spec, dst_spec)
     assert isinstance(result, SpecRegionPair)
+    assert isinstance(result.src.memory, MemRegionGroup)
+    assert isinstance(result.dst.memory, MemRegionGroup)
     assert isinstance(result.src.memory.ptrs, np.ndarray)
     assert isinstance(result.dst.memory.ptrs, np.ndarray)
     # Source head offset for self rank 1 slicing into the peer's 4-head layout:

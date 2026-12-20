@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2024-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -28,7 +28,9 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <string>
 
@@ -69,12 +71,33 @@ TEST_F(UtilsTest, LoadNpy)
     EXPECT_EQ(loadedTensor->getShape().d[1], 12);
 }
 
+TEST_F(UtilsTest, LoadNpyRejectsExcessiveRank)
+{
+    auto const filename = fs::temp_directory_path() / "trtllm-excessive-rank.npy";
+    std::string const header = "{'descr': '<f4', 'fortran_order': False, 'shape': (1,1,1,1,1,1,1,1,1), }";
+    {
+        std::ofstream file(filename, std::ios::binary);
+        file.write("\x93NUMPY", 6);
+        file.put(1);
+        file.put(0);
+        auto const headerLength = static_cast<uint16_t>(header.size());
+        file.write(reinterpret_cast<char const*>(&headerLength), sizeof(headerLength));
+        file.write(header.data(), header.size());
+        file.close();
+        ASSERT_TRUE(file.good());
+    }
+    EXPECT_THAT([&]() { (void) utils::loadNpy(*mManager, filename.string(), MemoryType::kCPU); },
+        testing::Throws<std::runtime_error>(
+            testing::Property(&std::runtime_error::what, testing::HasSubstr("Too many dimensions in npy file"))));
+    fs::remove(filename);
+}
+
 TEST_F(UtilsTest, LoadStoreNpy)
 {
-    auto dims = ITensor::makeShape({2, 3, 4});
+    auto const dims = ITensor::makeShape({2, 1, 2, 1, 2, 1, 2, 1});
     auto constexpr dataType = tensorrt_llm::DataType::kFLOAT;
     ITensor::SharedPtr tensor{BufferManager::cpu(dims, dataType)};
-    auto tensorRange = BufferRange<float>(*tensor);
+    auto tensorRange = tensor->getBufferRange<float>();
     std::iota(tensorRange.begin(), tensorRange.end(), 0);
 
     std::string filename{"tensor.npy"};
@@ -82,12 +105,14 @@ TEST_F(UtilsTest, LoadStoreNpy)
     auto loadedTensor = utils::loadNpy(*mManager, filename, MemoryType::kCPU);
 
     ASSERT_EQ(loadedTensor->getSize(), tensor->getSize());
-    EXPECT_EQ(loadedTensor->getShape().nbDims, tensor->getShape().nbDims);
-    EXPECT_EQ(loadedTensor->getShape().d[0], tensor->getShape().d[0]);
-    EXPECT_EQ(loadedTensor->getShape().d[1], tensor->getShape().d[1]);
-    EXPECT_EQ(loadedTensor->getShape().d[2], tensor->getShape().d[2]);
+    auto const loadedShape = loadedTensor->getShape();
+    ASSERT_EQ(loadedShape.nbDims, tensorrt_llm::Dims::MAX_DIMS);
+    for (int i = 0; i < loadedShape.nbDims; ++i)
+    {
+        EXPECT_EQ(loadedShape.d[i], dims.d[i]);
+    }
 
-    auto loadedTensorRange = BufferRange<float>(*loadedTensor);
+    auto loadedTensorRange = loadedTensor->getBufferRange<float>();
     for (size_t i = 0; i < tensor->getSize(); ++i)
     {
         EXPECT_EQ(loadedTensorRange[i], tensorRange[i]);
@@ -99,7 +124,7 @@ TEST_F(UtilsTest, LoadStoreNpyGPU)
     auto dims = ITensor::makeShape({2, 3, 4});
     auto constexpr dataType = tensorrt_llm::DataType::kFLOAT;
     ITensor::SharedPtr tensor{BufferManager::cpu(dims, dataType)};
-    auto tensorRange = BufferRange<float>(*tensor);
+    auto tensorRange = tensor->getBufferRange<float>();
     std::iota(tensorRange.begin(), tensorRange.end(), 0);
 
     auto deviceTensor = mManager->copyFrom(*tensor, MemoryType::kGPU);
@@ -116,7 +141,7 @@ TEST_F(UtilsTest, LoadStoreNpyGPU)
 
     auto hostTensor = mManager->copyFrom(*loadedTensor, MemoryType::kCPU);
 
-    auto loadedTensorRange = BufferRange<float>(*hostTensor);
+    auto loadedTensorRange = hostTensor->getBufferRange<float>();
     for (size_t i = 0; i < tensor->getSize(); ++i)
     {
         EXPECT_EQ(loadedTensorRange[i], tensorRange[i]);

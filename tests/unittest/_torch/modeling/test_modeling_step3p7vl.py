@@ -49,8 +49,14 @@ text decoder differs.
 import json
 import os
 import unittest
+from unittest.mock import MagicMock
 
+import pytest
 import torch
+from _torch.modeling.test_modeling_multimodal import (
+    check_multimodal_constructor_admission,
+    tiny_text_config,
+)
 from parameterized import parameterized
 from PIL import Image
 from transformers import PretrainedConfig
@@ -87,11 +93,7 @@ def _load_config(checkpoint_dir: str) -> dict:
 # in bf16. The CPU component tests construct their modules directly in float32.
 _GPU_DTYPE = torch.bfloat16
 
-# Mirror the engine's encoder runtime sizes (``get_encoder_runtime_sizes`` ->
-# ``encoder_max_batch_size`` / ``encoder_max_num_tokens``, defaulting to
-# ``max_batch_size`` / ``max_num_tokens``). Two distinct axes: requests =
-# image/sequence count budget, tokens = total patch budget.
-_ENCODER_TEST_MAX_NUM_REQUESTS = 2048
+# Mirror the engine's ``encoder_max_num_tokens`` runtime budget.
 _ENCODER_TEST_MAX_NUM_TOKENS = 8192
 
 
@@ -168,7 +170,7 @@ def _vision_attention_model_config(vision_config: PretrainedConfig) -> ModelConf
 
 def _vision_attn_metadata(seq_lens):
     """Context-only (no KV cache) attention metadata for a flat varlen stream."""
-    from tensorrt_llm._torch.attention_backend.utils import get_attention_backend
+    from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
 
     md = get_attention_backend("TRTLLM").Metadata(
         # Non-fan-out: one attention sequence per image, so the request count is
@@ -187,7 +189,7 @@ def _vision_attn_metadata(seq_lens):
 
 
 def _setup_encoder_attn_metadata(module, max_num_tokens: int = _ENCODER_TEST_MAX_NUM_TOKENS):
-    """Mirror the engine's ``_set_up_multimodal_encoder_attn_metadata`` walk.
+    """Mirror the engine's ``setup_mm_encoder_attn_metadata`` walk.
 
     The encoder builds its ``AttentionMetadata`` via the engine-driven
     ``MultimodalEncoderMixin.setup_attn_metadata`` after model load; standalone
@@ -198,9 +200,7 @@ def _setup_encoder_attn_metadata(module, max_num_tokens: int = _ENCODER_TEST_MAX
 
     for m in module.modules():
         if isinstance(m, MultimodalEncoderMixin):
-            m.setup_attn_metadata(
-                max_num_requests=_ENCODER_TEST_MAX_NUM_REQUESTS, max_num_tokens=max_num_tokens
-            )
+            m.setup_attn_metadata(max_num_tokens=max_num_tokens)
     return module
 
 
@@ -698,6 +698,24 @@ class TestStep3p7VisionTower(unittest.TestCase):
         )
 
 
+@pytest.mark.cpu_only
+def test_multimodal_constructor_admission(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.models import modeling_step3p7vl
+
+    monkeypatch.setattr(modeling_step3p7vl, "Step3p7ForCausalLM", MagicMock())
+    # The loader builds the vision tower and then moves it to CUDA.
+    monkeypatch.setattr(modeling_step3p7vl.Step3p7VisionTower, "to", lambda tower, device: tower)
+    config = PretrainedConfig(
+        text_config=PretrainedConfig(**tiny_text_config()),
+        vision_config=_make_tiny_vision_config(
+            width=16, heads=1, layers=0, patch_size=2, image_size=4
+        ),
+    )
+    check_multimodal_constructor_admission(
+        "Step3p7ForConditionalGeneration", config, deferred_encoder=True
+    )
+
+
 class TestStep3p7VLRegistration(unittest.TestCase):
     """Verify the Step3p7 multimodal architecture and its encoder are registered."""
 
@@ -725,7 +743,7 @@ class TestStep3p7VLRegistration(unittest.TestCase):
 
         # ``register_input_processor`` stamps the model_type onto the processor
         # class; the placeholder is the OOV-rewritten ``<im_patch>`` token.
-        self.assertEqual(Step3p7VLInputProcessor._registered_model_type, "step3p7")
+        self.assertEqual(vars(Step3p7VLInputProcessor)["_registered_model_type"], "step3p7")
 
 
 class TestStep3p7VLCheckpoint(unittest.TestCase):

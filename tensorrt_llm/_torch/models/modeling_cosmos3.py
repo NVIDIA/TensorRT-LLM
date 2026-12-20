@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
-from typing import Dict, Tuple
+from typing import Any, Dict, Tuple
 
 import safetensors.torch
 import torch
@@ -15,6 +15,7 @@ from ...inputs import (
     register_input_processor,
     support_multimodal_disaggregated,
 )
+from ...inputs.video import VideoFrameSampler
 from ..model_config import ModelConfig
 from .checkpoints.base_weight_mapper import BaseWeightMapper
 from .checkpoints.hf.cosmos3_weight_mapper import Cosmos3HfWeightMapper
@@ -56,17 +57,29 @@ PLACEHOLDER_METADATA = MultimodalPlaceholderMetadata(
 )
 
 
+class Cosmos3InputProcessor(Qwen3VLInputProcessorBase):
+    # Keep the frames of an already sampled clip unless the request asks for sampling.
+    video_frame_sampler = VideoFrameSampler(default_enabled=False)
+
+    def get_preferred_media_io_kwargs(self) -> Dict[str, Dict[str, Any]]:
+        # Cosmos3 benchmark requests contain already-sampled videos. Preserve their
+        # frames instead of applying the shared ten-frame loader default again.
+        return {"video": {"num_frames": -1, "fps": -1}}
+
+
 @support_multimodal_disaggregated
 @register_vision_encoder(Qwen3VisionModelBase, vlm_base_model=Qwen3VisionModel)
 @register_auto_model("Cosmos3ForConditionalGeneration")
 @register_input_processor(
-    Qwen3VLInputProcessorBase, model_type="cosmos3", placeholder_metadata=PLACEHOLDER_METADATA
+    Cosmos3InputProcessor, model_type="cosmos3", placeholder_metadata=PLACEHOLDER_METADATA
 )
 # cosmos3_omni is the backward-compat alias for cosmos3, remove it when checkpoints migrate to cosmos3
 @register_input_processor(
-    Qwen3VLInputProcessorBase, model_type="cosmos3_omni", placeholder_metadata=PLACEHOLDER_METADATA
+    Cosmos3InputProcessor, model_type="cosmos3_omni", placeholder_metadata=PLACEHOLDER_METADATA
 )
 class Cosmos3Model(Qwen3VLModel):
+    supported_encoder_attention_backends = Qwen3VLModel.supported_encoder_attention_backends
+
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs):
         omni_config = model_config.pretrained_config
         if omni_config is None:

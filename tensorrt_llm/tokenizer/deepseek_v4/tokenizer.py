@@ -159,7 +159,9 @@ def _find_last_user_index(messages: list[dict[str, Any]]) -> int:
 def _merge_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     merged: list[dict[str, Any]] = []
     for message in messages:
-        message = copy.deepcopy(message)
+        # A message parsed by the OpenAI server carries its pending media loads (coroutines,
+        # which cannot be deep-copied) under "media"; the renderer never reads them.
+        message = copy.deepcopy({key: value for key, value in message.items() if key != "media"})
         role = message.get("role")
 
         if role == "tool":
@@ -275,6 +277,20 @@ def _render_user_content(message: dict[str, Any]) -> str:
     return "\n\n".join(parts)
 
 
+def _only_reminders_follow(index: int, messages: list[dict[str, Any]]) -> bool:
+    """True when every message after `index` is a ``latest_reminder``.
+
+    A reminder carries its own token but never emits a turn boundary, so when
+    reminders are all that remains there is no assistant message for the
+    preceding user turn to hand the floor to. Deferring the handoff past them
+    keeps the prompt ending on it; emitting it early leaves the prompt ending
+    inside the reminder text with the assistant turn already open, and the
+    model continues the document instead of answering.
+    """
+    rest = messages[index + 1 :]
+    return bool(rest) and all(m.get("role") == "latest_reminder" for m in rest)
+
+
 def _render_message(
     index: int,
     messages: list[dict[str, Any]],
@@ -367,14 +383,53 @@ def _render_message(
             prompt += ASSISTANT_TOKEN
             prompt += THINKING_START_TOKEN if thinking_mode == "thinking" else THINKING_END_TOKEN
         prompt += VALID_TASKS[task]
-    elif role in ("user", "developer") and (next_role == "assistant" or add_generation_prompt):
+    elif role in ("user", "developer") and (
+        next_role == "assistant"
+        or (add_generation_prompt and not _only_reminders_follow(index, messages))
+    ):
         prompt += ASSISTANT_TOKEN
         if thinking_mode == "thinking" and (not drop_thinking or index >= last_user_index):
             prompt += THINKING_START_TOKEN
         else:
             prompt += THINKING_END_TOKEN
+    elif role == "latest_reminder" and next_role is None and add_generation_prompt:
+        # Deferred from the user turn above so the prompt ends on the boundary
+        # rather than inside the reminder text.
+        prompt += ASSISTANT_TOKEN
+        prompt += THINKING_START_TOKEN if thinking_mode == "thinking" else THINKING_END_TOKEN
 
     return prompt
+
+
+def _map_trailing_system_to_reminder(
+    messages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Re-role non-leading ``system`` messages as ``latest_reminder``.
+
+    DeepSeek-V4 encodes the system prompt *positionally*: the opening bare-text
+    span before the first ``<｜User｜>`` is the system slot, so ``_render_message``
+    emits system content with no role token at all. That is correct at the front
+    and degenerate anywhere else -- a mid-conversation system message renders as
+    unmarked text floating between two turns.
+
+    The format already has the right slot for out-of-band mid-conversation
+    content: ``latest_reminder``, which carries its own token. Clients that append
+    transient system messages (task reminders, background-task notifications) map
+    onto exactly that, so route them there instead of emitting bare text.
+    """
+    mapped: list[dict[str, Any]] = []
+    in_leading_system_run = True
+    for message in messages:
+        role = message.get("role")
+        if role == "system" and not in_leading_system_run:
+            reminder = dict(message)
+            reminder["role"] = "latest_reminder"
+            mapped.append(reminder)
+            continue
+        if role != "system":
+            in_leading_system_run = False
+        mapped.append(message)
+    return mapped
 
 
 def _encode_messages(
@@ -386,6 +441,7 @@ def _encode_messages(
 ) -> str:
     messages = _merge_tool_messages(messages)
     messages = _sort_tool_results_by_call_order(messages)
+    messages = _map_trailing_system_to_reminder(messages)
 
     effective_drop_thinking = drop_thinking
     if any(message.get("tools") for message in messages):
@@ -419,6 +475,8 @@ class DeepseekV4Tokenizer(TransformersTokenizer):
         revision: str | None = None,
         **kwargs,
     ) -> "DeepseekV4Tokenizer":
+        import tensorrt_llm._torch.configs  # noqa: F401
+
         tokenizer = AutoTokenizer.from_pretrained(
             path_or_repo_id,
             *args,
@@ -439,7 +497,13 @@ class DeepseekV4Tokenizer(TransformersTokenizer):
         conversation = kwargs.get("conversation", messages)
         messages = list(conversation)
         if tools:
-            messages.insert(0, {"role": "system", "tools": tools})
+            # The checkpoint's encoder renders tools from the system or developer
+            # message that leads the conversation, after its content.
+            first_role = messages[0].get("role") if messages else None
+            if first_role in ("system", "developer") and not messages[0].get("tools"):
+                messages[0] = {**messages[0], "tools": tools}
+            else:
+                messages.insert(0, {"role": "system", "tools": tools})
 
         rendered = _encode_messages(
             messages=messages,

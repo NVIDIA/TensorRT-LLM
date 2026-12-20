@@ -1,7 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Utility functions for visual generation pipelines."""
 
 from __future__ import annotations
 
+import os
 from typing import List, Optional, Tuple
 
 import torch
@@ -9,6 +24,29 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+
+
+def make_noise_generator(seed: int, device: torch.device | str) -> torch.Generator:
+    """Create the RNG used to sample a pipeline's initial noise.
+
+    Defaults to an **on-device** generator (``device``), matching mainstream
+    diffusion serving (vLLM-omni and SGLang-Diffusion default the noise generator
+    to the compute device) and TRT-LLM's own LLM sampling path, so a fixed seed
+    reproduces the same latent as before on a given GPU.
+
+    Set ``TLLM_VISUALGEN_CPU_RNG=1`` to force a **CPU** generator instead: the
+    caller samples on CPU and copies to the device (``diffusers.randn_tensor`` does
+    this automatically), so a fixed seed yields an identical latent across GPU
+    archs -- an on-device ``torch.randn`` keys its Philox stream to an
+    SM-count-dependent thread grid, so e.g. sm_100 and sm_107 draw different noise
+    for the same seed. Useful for cross-hardware validation or bit-reproducible
+    serving, at the cost of one small host draw plus an H2D copy.
+
+    If a per-request device choice is ever needed, promote this to a
+    ``generator_device`` request/config field (as vLLM-omni / SGLang-Diffusion do).
+    """
+    gen_device = "cpu" if os.environ.get("TLLM_VISUALGEN_CPU_RNG") == "1" else device
+    return torch.Generator(device=gen_device).manual_seed(seed)
 
 
 @torch.compile
@@ -43,6 +81,65 @@ def as_tuple(x):
     return x if isinstance(x, tuple) else (x, x)
 
 
+def classify_worker_error(exc: BaseException) -> str | None:
+    """Failure class for the response channel: "client", "capacity", or None.
+
+    Keyed off built-in exception types rather than a VisualGen-specific
+    hierarchy: ``ValueError`` means the request's content was unusable
+    (400), ``MemoryError`` means a valid request did not fit (503), and
+    anything else is an unclassified runtime failure (500). Detail travels
+    in the message. ``torch.cuda.OutOfMemoryError`` is spelled out because
+    it derives from ``RuntimeError``, not ``MemoryError``.
+    """
+    if isinstance(exc, (MemoryError, torch.cuda.OutOfMemoryError)):
+        return "capacity"
+    if isinstance(exc, ValueError):
+        return "client"
+    return None
+
+
+def synchronize_media_prepare_status(exc: Exception | None) -> None:
+    """All-rank convergence point between media prepare and model collectives.
+
+    Every rank decodes/prepares its media independently; a rank that failed
+    while others proceed into the transformer's collectives would hang the
+    job. All ranks call this with their local outcome; if any failed, the
+    lowest failing rank's error class + message is broadcast, the failing
+    rank(s) re-raise their own exception, and every healthy rank raises a
+    reconstructed equivalent in lockstep. Runs on CPU tensors so
+    the hybrid (``cpu:gloo``) process group carries it even when the failure
+    was CUDA/NVDEC initialization. Converges *caught* failures only — a fatal
+    process or context death is beyond its reach.
+    """
+    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
+        if exc is not None:
+            raise exc
+        return
+
+    healthy_sentinel = 2**31 - 1
+    rank = dist.get_rank()
+    flag = torch.tensor([rank if exc is not None else healthy_sentinel], dtype=torch.int64)
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+    failing_rank = int(flag.item())
+    if failing_rank == healthy_sentinel:
+        return
+
+    payload = [None]
+    if rank == failing_rank:
+        payload = [(classify_worker_error(exc), str(exc))]
+    dist.broadcast_object_list(payload, src=failing_rank)
+
+    if exc is not None:
+        raise exc
+    kind, message = payload[0]
+    message = f"[rank {failing_rank}] {message}"
+    if kind == "client":
+        raise ValueError(message)
+    if kind == "capacity":
+        raise MemoryError(message)
+    raise RuntimeError(message)
+
+
 class SequenceSharder:
     """Block-shard / all-gather a tensor along its sequence dimension.
 
@@ -64,6 +161,9 @@ class SequenceSharder:
     leak in (the sole exception is :meth:`shard_rope`, which infers the
     seq axis from a ``seq_len`` argument).
     """
+
+    # True on TokenShardedSequenceSharder (parallel/token_sharded_tp.py).
+    token_sharded_tp = False
 
     def __init__(
         self,
@@ -203,6 +303,14 @@ class SequenceSharder:
         # A dim>=1 block slice is non-contiguous when a leading dim is >1 (e.g.
         # batched CFG B=2); fused DiT kernels need a dense buffer. No-op at B==1.
         return tensor[tuple(idx)].contiguous()
+
+    def shard_per_sample(self, table: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        """Return the per-sample ``[B, ...]`` table for the local tokens.
+
+        Unchanged here: every rank holds all ``B`` samples (token-sharded TP slices it to the
+        rank's sample groups).
+        """
+        return table
 
     def shard_rope(
         self,

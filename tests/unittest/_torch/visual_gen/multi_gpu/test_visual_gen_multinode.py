@@ -6,6 +6,7 @@
 All tests run without GPU — CUDA/dist operations are mocked out.
 """
 
+import os
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -14,6 +15,9 @@ import pytest
 from tensorrt_llm._torch.visual_gen.executor import run_diffusion_worker
 from tensorrt_llm.visual_gen.args import VisualGenArgs
 from tensorrt_llm.visual_gen.visual_gen import DiffusionRemoteClient, _detect_external_launch
+
+pytestmark = pytest.mark.cpu_only
+
 
 # =============================================================================
 # _detect_external_launch()
@@ -130,6 +134,7 @@ class TestRunDiffusionWorkerDeviceAssignment:
             patch("torch.cuda.set_device", mock_set_device),
             patch("torch.distributed.init_process_group"),
             patch("torch.distributed.destroy_process_group"),
+            patch("tensorrt_llm._torch.visual_gen.executor.check_cuda_architecture_supported"),
             patch.object(DiffusionExecutor, "__new__", return_value=mock_exec),
             patch.object(DiffusionExecutor, "__init__", return_value=None),
         ):
@@ -226,25 +231,82 @@ class TestSingleNodeSpawnLocalRank:
             patch(
                 "tensorrt_llm._torch.visual_gen.executor._detect_external_launch", return_value=None
             ),
-            patch("tensorrt_llm._torch.visual_gen.executor.mp.get_context", return_value=mock_ctx),
-            patch("tensorrt_llm._torch.visual_gen.executor.threading.Thread") as mock_thread_cls,
-            patch(
-                "tensorrt_llm._torch.visual_gen.executor.threading.Event", side_effect=pre_set_event
-            ),
+            patch("tensorrt_llm._torch.visual_gen.executor.dist.TCPStore"),
+            patch("tensorrt_llm._torch.visual_gen.executor._get_mp_context", return_value=mock_ctx),
+            patch("tensorrt_llm._torch.visual_gen.executor._Thread") as mock_thread_cls,
+            patch("tensorrt_llm._torch.visual_gen.executor._Event", side_effect=pre_set_event),
             patch.object(DiffusionRemoteClient, "_wait_ready"),
         ):
             mock_thread_cls.return_value = MagicMock()  # thread.start() is a no-op
-            DiffusionRemoteClient(args=args)
+            client = DiffusionRemoteClient(args=args)
+        try:
+            assert len(captured_kwargs) == n_workers, (
+                f"Expected {n_workers} spawned processes, got {len(captured_kwargs)}"
+            )
+            for i, kwargs in enumerate(captured_kwargs):
+                assert "local_rank" in kwargs, (
+                    f"Worker {i}: 'local_rank' missing from spawn kwargs. "
+                    "Workers would inherit LOCAL_RANK from the parent process env."
+                )
+                assert kwargs["local_rank"] == i, (
+                    f"Worker {i}: expected local_rank={i}, got {kwargs['local_rank']}. "
+                    f"With LOCAL_RANK=0 in env, all workers would get device_id=0."
+                )
+                assert kwargs["report_addr"] == client.report_addr_connect
+                assert kwargs["report_hmac_key"] == client.report_hmac_key
+        finally:
+            client._close_memory_report_gatherer()
 
-        assert len(captured_kwargs) == n_workers, (
-            f"Expected {n_workers} spawned processes, got {len(captured_kwargs)}"
+
+# =============================================================================
+# DiffusionRemoteClient — external launch selects the serial MP4 feed
+# =============================================================================
+
+
+class TestExternalLaunchVideoPipe:
+    """Rank 0 of an external launch runs its worker as a thread of the process that encodes.
+
+    DiffusionRemoteClient selects ``TRTLLM_VIDEO_ENCODING_PIPE=serial`` for that process and
+    keeps a value the operator exported.
+    """
+
+    @pytest.mark.parametrize("exported", [False, True], ids=["unset", "exported"])
+    def test_serial_feed_unless_exported(
+        self, monkeypatch: pytest.MonkeyPatch, exported: bool
+    ) -> None:
+        pipe_env = "TRTLLM_VIDEO_ENCODING_PIPE"
+        # setenv records the variable, so teardown also undoes what the client writes; delenv
+        # of an unset variable records nothing.
+        monkeypatch.setenv(pipe_env, "chunked")
+        if not exported:
+            monkeypatch.delenv(pipe_env)
+
+        args = VisualGenArgs(
+            model="/tmp/model",
+            parallel_config={"cfg_size": 2, "ulysses_size": 2},
         )
-        for i, kwargs in enumerate(captured_kwargs):
-            assert "local_rank" in kwargs, (
-                f"Worker {i}: 'local_rank' missing from spawn kwargs. "
-                "Workers would inherit LOCAL_RANK from the parent process env."
-            )
-            assert kwargs["local_rank"] == i, (
-                f"Worker {i}: expected local_rank={i}, got {kwargs['local_rank']}. "
-                f"With LOCAL_RANK=0 in env, all workers would get device_id=0."
-            )
+
+        # Pre-set all threading.Event instances so event_loop_ready.wait() returns immediately.
+        original_event = threading.Event
+
+        def pre_set_event() -> threading.Event:
+            e = original_event()
+            e.set()
+            return e
+
+        with (
+            patch(
+                "tensorrt_llm._torch.visual_gen.executor._detect_external_launch",
+                return_value=(0, 0, 4, "127.0.0.1", 29500),
+            ),
+            patch("tensorrt_llm._torch.visual_gen.executor._Thread") as mock_thread_cls,
+            patch("tensorrt_llm._torch.visual_gen.executor._Event", side_effect=pre_set_event),
+            patch("tensorrt_llm._torch.visual_gen.executor._register_atexit"),
+            patch.object(DiffusionRemoteClient, "_wait_ready"),
+        ):
+            mock_thread_cls.return_value = MagicMock()  # thread.start() is a no-op
+            client = DiffusionRemoteClient(args=args)
+        try:
+            assert os.environ[pipe_env] == ("chunked" if exported else "serial")
+        finally:
+            client._close_memory_report_gatherer()

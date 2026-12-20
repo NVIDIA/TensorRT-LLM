@@ -26,25 +26,29 @@ Every op is ``@_compiler_disable``d to keep one clean Dynamo graph break per op
 instead of a per-call break from tracing flashinfer's lazy JIT bootstrap.
 """
 
-from typing import Any, Callable, Optional, TypeVar, Union, cast
+import threading
+from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar, Union, cast
 
 import torch
 
 from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE, get_env_enable_pdl
+from tensorrt_llm.logger import logger
 
-from .vanilla import GREEDY_TEMPERATURE_THRESHOLD
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 
 _OpT = TypeVar("_OpT", bound=Callable[..., Any])
 
 
 def _compiler_disable(fn: _OpT) -> _OpT:
     """``torch.compiler.disable``, typed: the torch stub is untyped and would
-    fail mypy strict (untyped-decorator) if applied directly."""
+    fail strict static analysis if applied directly."""
     return cast(_OpT, torch.compiler.disable(fn))
 
 
 if IS_FLASHINFER_AVAILABLE:
     import flashinfer.sampling
+    import flashinfer.topk
 else:
 
     class _FlashInferUnavailable:
@@ -60,6 +64,94 @@ else:
     flashinfer = _FlashInferUnavailable()  # type: ignore[assignment]
 
 SeedOrTensor = Union[int, torch.Tensor]
+
+# Optional replacements of three FlashInfer sampling calls, installed by a model
+# at load time. Each returns its result, or None to keep the stock call for that
+# input; None (the default) leaves every op below unchanged.
+#
+# ``flashinfer.sampling.top_p_renorm_probs`` with per-row ``top_p`` tensors:
+_TOP_P_RENORM_OVERRIDE: Optional[Callable[[torch.Tensor, torch.Tensor], Optional[torch.Tensor]]] = (
+    None
+)
+# ``flashinfer.sampling.softmax(logits, temperature)``:
+_SOFTMAX_OVERRIDE: Optional[
+    Callable[[torch.Tensor, Optional[torch.Tensor]], Optional[torch.Tensor]]
+] = None
+# ``flashinfer.sampling.sampling_from_probs(probs, deterministic=True)`` with
+# ``seed`` / ``offset`` tensors, returning the int32 tokens:
+_SAMPLING_FROM_PROBS_OVERRIDE: Optional[
+    Callable[[torch.Tensor, torch.Tensor, torch.Tensor], Optional[torch.Tensor]]
+] = None
+
+
+# MV2-EXCEPTION(op): set_top_p_renorm_override / set_softmax_override / set_sampling_from_probs_override - the M3.1
+# targets install their top-p renorm, softmax and sampling-from-probs ops for the FlashInfer sampling leaves the
+# speculative workers call; those worker sampling methods are static helpers of the shared SpecWorkerBase with no model-
+# owned override point. None keeps FlashInfer.
+def set_top_p_renorm_override(
+    fn: Optional[Callable[[torch.Tensor, torch.Tensor], Optional[torch.Tensor]]],
+) -> None:
+    """Install (or, with None, remove) the top-p renorm override used by
+    ``top_p_renorm_probs_op`` and ``compute_probs_from_logits_op``."""
+    global _TOP_P_RENORM_OVERRIDE
+    _TOP_P_RENORM_OVERRIDE = fn
+
+
+def set_softmax_override(
+    fn: Optional[Callable[[torch.Tensor, Optional[torch.Tensor]], Optional[torch.Tensor]]],
+) -> None:
+    """Install (or, with None, remove) the softmax override used by
+    ``softmax_op`` and ``compute_probs_from_logits_op``."""
+    global _SOFTMAX_OVERRIDE
+    _SOFTMAX_OVERRIDE = fn
+
+
+def set_sampling_from_probs_override(
+    fn: Optional[Callable[[torch.Tensor, torch.Tensor, torch.Tensor], Optional[torch.Tensor]]],
+) -> None:
+    """Install (or, with None, remove) the override ``sampling_from_probs_op``
+    consults when it is called with ``seed`` / ``offset`` tensors, no generator
+    and no NaN check."""
+    global _SAMPLING_FROM_PROBS_OVERRIDE
+    _SAMPLING_FROM_PROBS_OVERRIDE = fn
+
+
+def _softmax(logits: torch.Tensor, temperature: Optional[torch.Tensor]) -> torch.Tensor:
+    if _SOFTMAX_OVERRIDE is not None:
+        overridden = _SOFTMAX_OVERRIDE(logits, temperature)
+        if overridden is not None:
+            return overridden
+    return flashinfer.sampling.softmax(logits, temperature, enable_pdl=get_env_enable_pdl())
+
+
+def _top_p_renorm_probs(probs: torch.Tensor, top_p: torch.Tensor) -> torch.Tensor:
+    if _TOP_P_RENORM_OVERRIDE is not None:
+        overridden = _TOP_P_RENORM_OVERRIDE(probs, top_p)
+        if overridden is not None:
+            return overridden
+    return flashinfer.sampling.top_p_renorm_probs(probs, top_p)
+
+
+@_compiler_disable
+def radix_topk_op(
+    values: torch.Tensor,
+    k: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sorted top-k via flashinfer's radix-select kernel.
+
+    Drop-in for ``torch.topk(values, k, dim=-1, sorted=True)`` on 2D inputs:
+    returns ``(values, indices)`` with values descending and int64 indices;
+    like torch.topk, the index order among equal values is unspecified.
+    O(n) radix select — much faster than torch.topk on large rows, but with a
+    fixed per-call cost that torch.topk undercuts on small rows (see
+    ``beam_search._beam_topk`` for the size-dispatching entry point).
+
+    ``deterministic=True``: the default collect pass races, which makes the
+    order among equal values vary run to run. This op sits on the default beam
+    path, where reproducible tie order matters for triage.
+    """
+    topk_values, topk_indices = flashinfer.top_k(values, k, sorted=True, deterministic=True)
+    return topk_values, topk_indices
 
 
 @_compiler_disable
@@ -93,6 +185,41 @@ def top_k_top_p_sampling_from_logits_op(
 
 
 @_compiler_disable
+def top_k_top_p_sampling_from_probs_op(
+    probs: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    *,
+    generator: Optional[torch.Generator] = None,
+    seed: Optional[SeedOrTensor] = None,
+    offset: Optional[SeedOrTensor] = None,
+    check_nan: bool = False,
+) -> torch.Tensor:
+    """Fused top-k + top-p filtering and sampling from a probability distribution.
+
+    ``filter_apply_order="top_k_first"`` matches the renorm pipeline (top-k, then
+    top-p over the renormalized survivors). Sampling straight from probs skips
+    the filtered full-vocab tensor that separate renorm + sample would
+    materialize, so this is the cheapest way to terminate a renorm chain --
+    at the cost that no filter may run after it.
+    Randomness: pass ``generator`` (eager) or ``seed``/``offset`` (CUDA graph);
+    see module docstring for the full contract.
+    """
+    tokens: torch.Tensor = flashinfer.sampling.top_k_top_p_sampling_from_probs(
+        probs,
+        top_k=top_k,
+        top_p=top_p,
+        filter_apply_order="top_k_first",
+        deterministic=True,
+        check_nan=check_nan,
+        generator=generator,
+        seed=seed,
+        offset=offset,
+    )
+    return tokens
+
+
+@_compiler_disable
 def sampling_from_probs_op(
     probs: torch.Tensor,
     *,
@@ -106,6 +233,16 @@ def sampling_from_probs_op(
     Randomness: pass ``generator`` (eager) or ``seed``/``offset`` (CUDA graph);
     see module docstring for the full contract.
     """
+    if (
+        _SAMPLING_FROM_PROBS_OVERRIDE is not None
+        and generator is None
+        and not check_nan
+        and isinstance(seed, torch.Tensor)
+        and isinstance(offset, torch.Tensor)
+    ):
+        overridden = _SAMPLING_FROM_PROBS_OVERRIDE(probs, seed, offset)
+        if overridden is not None:
+            return overridden
     tokens: torch.Tensor = flashinfer.sampling.sampling_from_probs(
         probs,
         deterministic=True,
@@ -171,7 +308,7 @@ def top_p_sampling_from_probs_op(
     return tokens
 
 
-# The three ops below wrap the mask -> softmax -> renorm pipeline stages 1:1.
+# The four ops below wrap the mask -> softmax -> renorm pipeline stages 1:1.
 # The wrappers exist so callers stay importable without flashinfer installed
 # (the flashinfer import above is guarded); softmax_op additionally centralizes
 # the PDL env decision.
@@ -182,9 +319,7 @@ def softmax_op(
     logits: torch.Tensor,
     temperature: Optional[torch.Tensor],
 ) -> torch.Tensor:
-    probs: torch.Tensor = flashinfer.sampling.softmax(
-        logits, temperature, enable_pdl=get_env_enable_pdl()
-    )
+    probs: torch.Tensor = _softmax(logits, temperature)
     return probs
 
 
@@ -198,11 +333,20 @@ def top_k_mask_logits_op(
 
 
 @_compiler_disable
+def top_k_renorm_probs_op(
+    probs: torch.Tensor,
+    top_k: torch.Tensor,
+) -> torch.Tensor:
+    renormed: torch.Tensor = flashinfer.sampling.top_k_renorm_probs(probs, top_k)
+    return renormed
+
+
+@_compiler_disable
 def top_p_renorm_probs_op(
     probs: torch.Tensor,
     top_p: torch.Tensor,
 ) -> torch.Tensor:
-    renormed: torch.Tensor = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
+    renormed: torch.Tensor = _top_p_renorm_probs(probs, top_p)
     return renormed
 
 
@@ -221,11 +365,9 @@ def compute_probs_from_logits_op(
     """
     if top_k is not None:
         logits = flashinfer.sampling.top_k_mask_logits(logits, top_k)
-    probs: torch.Tensor = flashinfer.sampling.softmax(
-        logits, temperatures, enable_pdl=get_env_enable_pdl()
-    )
+    probs: torch.Tensor = _softmax(logits, temperatures)
     if top_p is not None:
-        probs = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
+        probs = _top_p_renorm_probs(probs, top_p)
     return probs
 
 
@@ -260,7 +402,8 @@ def compute_probs_from_logits(
     """Compute filtered+normalized probs via flashinfer (hard dependency).
 
     ``temperatures``, ``top_k``, ``top_p`` are per-request tensors matching the
-    spec-decoding call site in interface.py.
+    spec-decoding call site in interface.py. A ``None`` top_k / top_p skips that
+    filter's kernel.
     """
     if top_k is not None:
         top_k = sanitize_top_k(top_k, logits.shape[-1])
@@ -268,38 +411,135 @@ def compute_probs_from_logits(
     return compute_probs_from_logits_op(logits, temperatures, top_k, top_p)
 
 
+def resolve_advanced_sampling_filters(
+    advanced_sampling_mode: "AdvancedSamplingMode",
+    top_k: Optional[torch.Tensor],
+    top_p: Optional[torch.Tensor],
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Resolve advanced_sampling_mode to effective (top_k, top_p) tensors.
+
+    A filter the mode disables (via ``skips_top_k`` / ``skips_top_p``), or one already
+    None, becomes None so the downstream op skips that kernel; kept filters pass through
+    unchanged (the op sanitizes top_k internally).
+    """
+    eff_top_k = None if advanced_sampling_mode.skips_top_k or top_k is None else top_k
+    eff_top_p = None if advanced_sampling_mode.skips_top_p or top_p is None else top_p
+    return eff_top_k, eff_top_p
+
+
 @torch.compile(options={"max-autotune": True})
-def sampling_batch_spec_dec_one_model(
+def sample_from_logits_op(
     logits: torch.Tensor,
     temperatures: torch.Tensor,
-    top_k: torch.Tensor,
-    top_p: torch.Tensor,
+    top_k: Optional[torch.Tensor] = None,
+    top_p: Optional[torch.Tensor] = None,
     seed: Optional[torch.Tensor] = None,
     offset: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """CUDA-graph compatible sampling; supports mixed sampling params. Returns sampled tokens."""
-    top_k = sanitize_top_k(top_k, logits.shape[-1])
-    # Greedy rows (temperature <= threshold) reduce to top_k=1 sampling: their
-    # divisor is clamped to 1.0 below (order-preserving for those rows), so
-    # flashinfer deterministically returns the max-probability token, i.e. the
-    # argmax of the original logits. All ops remain branch-free (no
-    # data-dependent control flow), so this stays CUDA-graph safe.
-    is_greedy = temperatures <= GREEDY_TEMPERATURE_THRESHOLD
-    top_k = torch.where(is_greedy, torch.ones_like(top_k), top_k)
-    top_p = torch.where(is_greedy, torch.ones_like(top_p), top_p)
-    # Dividing by a greedy row's temperature (0 / <= threshold) would blow the
-    # logits up to inf/nan; clamp those rows to 1.0 to keep the division safe.
-    safe_temp = torch.where(is_greedy, torch.ones_like(temperatures), temperatures)
-    logits = logits.div_(safe_temp.unsqueeze(dim=1))
-    return top_k_top_p_sampling_from_logits_op(logits, top_k, top_p, seed=seed, offset=offset)
+    """CUDA-graph compatible one-model sampler; returns sampled tokens.
+
+    ``top_k`` / ``top_p`` are None when the caller's advanced_sampling_mode disables that
+    filter.
+    """
+    if top_k is not None:
+        top_k = sanitize_top_k(top_k, logits.shape[-1])
+        logits = top_k_mask_logits_op(logits, top_k)
+    probs = softmax_op(logits, temperatures)
+    if top_p is not None:
+        return top_p_sampling_from_probs_op(probs, top_p, seed=seed, offset=offset)
+    return sampling_from_probs_op(probs, seed=seed, offset=offset)
+
+
+@_compiler_disable
+def warmup_sampling_module() -> None:
+    """Build flashinfer's sampling kernels now instead of on first use.
+
+    flashinfer ships these kernels as source, so the first sampling call runs
+    nvcc inline (~90s with a cold cache). Doing that inside the executor loop
+    stalls the rank past the hang detector's threshold. Cheap no-op once built.
+
+    Best-effort, like the neighbouring pre-JIT warmups: this runs ahead of every
+    guard in ``warmup()``, so a broken JIT toolchain must not abort startup for
+    deployments that never sample non-greedily. Ones that do will raise at the
+    real call site instead.
+    """
+    if not IS_FLASHINFER_AVAILABLE:
+        return
+    try:
+        flashinfer.sampling.get_sampling_module()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            "flashinfer sampling module prewarm failed; it will be built "
+            f"lazily on first use. {type(e).__name__}: {e}"
+        )
+
+
+_topk_module_ready: Optional[bool] = None
+
+
+def topk_module_ready() -> bool:
+    """Whether flashinfer's top-k kernels load without a JIT build.
+
+    Decided once per process: beam search keeps a single top-k kernel for its
+    lifetime because the two kernels order equal values differently.
+    """
+    global _topk_module_ready
+    if _topk_module_ready is None:
+        ready = False
+        if IS_FLASHINFER_AVAILABLE:
+            try:
+                from flashinfer.jit.topk import gen_topk_module
+
+                ready = bool(gen_topk_module().is_compiled)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"flashinfer topk module probe failed. {type(e).__name__}: {e}")
+        _topk_module_ready = ready
+    return _topk_module_ready
+
+
+def _build_topk_module() -> None:
+    try:
+        flashinfer.topk.get_topk_module()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"flashinfer topk module background build failed. {type(e).__name__}: {e}")
+
+
+@_compiler_disable
+def warmup_topk_module() -> None:
+    """Load flashinfer's top-k kernels if built, else build them off the startup path.
+
+    Since flashinfer 0.7.2 the topk module also compiles CUB's batched top-k,
+    ~10 minutes from a cold cache: too long for the hang detector when built
+    lazily on the first beam step, and too long for launcher ready timeouts
+    when built synchronously here. A cold cache therefore builds on a daemon
+    thread while this process's beam search stays on torch.topk
+    (``topk_module_ready``); the next start picks up the cached kernels.
+    Best-effort like ``warmup_sampling_module``.
+    """
+    if not IS_FLASHINFER_AVAILABLE:
+        return
+    if topk_module_ready():
+        try:
+            flashinfer.topk.get_topk_module()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(
+                "flashinfer topk module prewarm failed; it will be built "
+                f"lazily on first use. {type(e).__name__}: {e}"
+            )
+        return
+    logger.info(
+        "flashinfer topk module is not built; beam search uses torch.topk in this "
+        "process while the kernels build in the background."
+    )
+    threading.Thread(target=_build_topk_module, name="flashinfer-topk-build", daemon=True).start()
 
 
 @torch.compile(options={"max-autotune": True})
 def sampling_batch_spec_dec_one_model_for_rejection(
     logits: torch.Tensor,
     temperatures: torch.Tensor,
-    top_k: torch.Tensor,
-    top_p: torch.Tensor,
+    top_k: Optional[torch.Tensor],
+    top_p: Optional[torch.Tensor],
     seed: Optional[torch.Tensor] = None,
     offset: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:

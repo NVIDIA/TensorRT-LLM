@@ -108,11 +108,17 @@ def launch_multimodal_encoder_pd_llm(
     """Launch separate encoder and combined prefill/decode llmapi instances."""
     with contextlib.ExitStack() as stack:
         stack.enter_context(mock.patch.dict(os.environ, {"TLLM_MULTIMODAL_DISAGGREGATED": "1"}))
+        # Teardown order matters (nvbugs/6327718): enter LLMs first and the
+        # pool last so unwinding drains the pool before either proxy shuts
+        # down. Otherwise proxy.shutdown() closes ZMQ sockets while pool
+        # threads are still in socket.send() on them, which aborts in libzmq
+        # and surfaces as "Test terminated unexpectedly". Each object is
+        # entered as soon as it exists so a later constructor raising cannot
+        # leak an earlier one.
+        encoder = stack.enter_context(MultimodalEncoder(model=model_name, **encoder_llm_config))
+        pd_llm = stack.enter_context(LLM(model=model_name, **pd_llm_config))
         thread_pool = stack.enter_context(MyThreadPoolExecutor(max_workers=max_workers))
-        encoder = MultimodalEncoder(model=model_name, **encoder_llm_config)
-        pd_llm = LLM(model=model_name, **pd_llm_config)
-        with encoder, pd_llm:
-            yield _MultimodalEncoderPDAdapter(encoder, pd_llm, thread_pool)
+        yield _MultimodalEncoderPDAdapter(encoder, pd_llm, thread_pool)
 
 
 @dataclass(frozen=True)
@@ -188,10 +194,9 @@ class EPDVariant:
             expected_quant_algo=None,
             max_workers=16,
             attn_backend="VANILLA",
-            # Qwen3-VL VideoMME prompts can exceed 1024 tokens after visual
-            # expansion; avoid splitting a single context across vanilla
-            # SDPA chunks in the E/P handoff path.
-            max_num_tokens=2048,
+            # Eight video frames at 720p expand to over 3500 tokens. Keep
+            # those contexts in one vanilla SDPA chunk across the E/P handoff.
+            max_num_tokens=4096,
         )
 
     @classmethod
@@ -207,6 +212,9 @@ class EPDVariant:
             ),
             max_batch_size=64,
             expected_quant_algo=QuantAlgo.FP8,
+            # Default 128 workers trips a native-library abort in the CPU-side
+            # multimodal preprocessing path on H100 (nvbugs/6478692).
+            max_workers=16,
         )
 
     @classmethod
@@ -222,6 +230,10 @@ class EPDVariant:
             ),
             max_batch_size=128,
             expected_quant_algo=QuantAlgo.MIXED_PRECISION,
+            # Mirrors the cap nano_omni_fp8 already carries (nvbugs/6327718):
+            # bounding concurrency keeps fewer requests in flight when
+            # teardown begins.
+            max_workers=16,
         )
 
 

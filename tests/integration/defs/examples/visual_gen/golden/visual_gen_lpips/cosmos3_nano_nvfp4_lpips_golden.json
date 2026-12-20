@@ -1,0 +1,28 @@
+{
+  "image": "cosmos3_nano_nvfp4_lpips_golden.png",
+  "model": "Cosmos3-Nano",
+  "source": "TensorRT-LLM VisualGen (self-golden)",
+  "prompt": "A serene mountain landscape with snow-capped peaks and a flowing river",
+  "height": 720,
+  "width": 1280,
+  "num_frames": 1,
+  "num_inference_steps": 35,
+  "guidance_scale": 6.0,
+  "frame_rate": 24.0,
+  "seed": 42,
+  "feature_config": {
+    "quantization": "NVFP4",
+    "cuda_graph": false
+  },
+  "torch_compile": false,
+  "deterministic_algorithms": true,
+  "lpips_net": "alex",
+  "lpips_threshold": 0.2,
+  "diffusers_version": "0.40.0",
+  "torch_version": "2.14.0a0+b2c75dd062.nv26.9.68203377",
+  "tensorrt_llm_version": "1.4.0rc5",
+  "tensorrt_llm_commit": "243fed7f5974658d31a27c5c3b56e0f6c5ba0987",
+  "container_image": "artifactory.nvidia.com/sw-tensorrt-llm-docker-local/tensorrt-llm@sha256:ef926f9d8dbec0945e0fe91269ab82ab0d1c056f3559a5675a6374c9ce7bce87",
+  "sha256": "ccd49dc1356ac6b33db38ca31720a5d60417c2d4296b0f119f823c7645244b68",
+  "environment": "Local NVIDIA B200, SM100, single GPU, driver 615.71.10; native VisualGen feature accuracy testcase."
+}

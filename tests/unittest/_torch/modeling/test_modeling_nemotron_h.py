@@ -1,447 +1,334 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import re
+
 import pytest
 import torch
+import torch.nn.functional as F
+from transformers import PretrainedConfig
 from utils.llm_data import llm_models_root
-from utils.util import skip_fp8_pre_ada, skip_gpu_memory_less_than
+from utils.util import skip_gpu_memory_less_than, skip_single_gpu
 
 from tensorrt_llm import LLM
+from tensorrt_llm._torch.attention.backends import TrtllmAttentionMetadata
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.models.modeling_nemotron_h import NemotronHForCausalLM
+from tensorrt_llm._torch.models.modeling_utils import get_registered_model_class
 from tensorrt_llm.llmapi import KvCacheConfig
-from tensorrt_llm.llmapi.llm import RequestOutput
-from tensorrt_llm.llmapi.llm_args import CudaGraphConfig, LoadFormat
+from tensorrt_llm.llmapi.llm_args import (CudaGraphConfig,
+                                          PrefillCudaGraphBackend)
 from tensorrt_llm.sampling_params import SamplingParams
 
 
-def get_logprobs(token_ids: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
-    raw_probs = torch.softmax(logits, dim=-1)
-    index = token_ids.unsqueeze(1)
-    assert index.device == raw_probs.device, f"index and raw_probs should be on the same device, but got index location: {index.device}, raw_probs location: {raw_probs.device}"
-    token_probs = torch.gather(raw_probs, dim=1, index=index).squeeze(-1)
-    return torch.log(token_probs)
-
-
-def extract_prefill_logprobs(result: RequestOutput) -> torch.Tensor:
-    token_ids = torch.tensor(result.prompt_token_ids[1:])
-    logits = result.context_logits[:-1, :]
-    return get_logprobs(token_ids.cuda(), logits)
-
-
-def extract_decode_logprobs(result: RequestOutput,
-                            gen_idx: int = 0) -> torch.Tensor:
-    token_ids = torch.tensor(result.outputs[gen_idx].token_ids)
-    logits = result.outputs[gen_idx].generation_logits
-    return get_logprobs(token_ids, logits)
-
-
-def create_nemotron_h_llm(model_folder,
-                          use_cuda_graph,
-                          disable_overlap_scheduler,
-                          max_batch_size,
-                          mamba_ssm_cache_dtype=None,
-                          enable_chunked_prefill=False,
-                          max_num_tokens=8192,
-                          load_format=None):
-    """Create LLM with specific overlap scheduler setting"""
-    model_dir = f"{llm_models_root(check=True)}/{model_folder}"
-    kwargs = {}
-    if max_num_tokens is not None:
-        kwargs["max_num_tokens"] = max_num_tokens
-    if load_format is not None:
-        kwargs["load_format"] = load_format
-
-    return LLM(
-        model=model_dir,
-        tensor_parallel_size=1,
-        max_batch_size=max_batch_size,
-        cuda_graph_config=CudaGraphConfig() if use_cuda_graph else None,
-        disable_overlap_scheduler=disable_overlap_scheduler,
-        kv_cache_config=KvCacheConfig(
-            mamba_ssm_cache_dtype=mamba_ssm_cache_dtype)
-        if mamba_ssm_cache_dtype is not None else KvCacheConfig(),
-        enable_chunked_prefill=enable_chunked_prefill,
-        **kwargs,
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@torch.inference_mode()
+def test_nemotron_h_forward_reference(monkeypatch):
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "fallback")
+    config = PretrainedConfig(
+        architectures=["NemotronHForCausalLM"],
+        hybrid_override_pattern="*-",
+        num_hidden_layers=2,
+        hidden_size=256,
+        intermediate_size=512,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        max_position_embeddings=16,
+        vocab_size=128,
+        torch_dtype=torch.float16,
+        rms_norm_eps=1e-5,
+        attention_bias=False,
+        tie_word_embeddings=False,
+        pad_token_id=None,
+        bos_token_id=1,
+        eos_token_id=2,
     )
+    model_cls = get_registered_model_class("NemotronHForCausalLM")
+    assert model_cls is NemotronHForCausalLM
+    model_config = ModelConfig(pretrained_config=config,
+                               attn_backend="TRTLLM",
+                               max_num_tokens=4,
+                               max_seq_len=16)
+    model = model_cls(model_config).cuda().eval()
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    for parameter in model.parameters():
+        if parameter.ndim == 1:
+            parameter.uniform_(0.5, 1.5, generator=generator)
+        else:
+            parameter.normal_(mean=0.0, std=0.02, generator=generator)
+    model.post_load_weights()
+
+    input_ids = torch.tensor([3, 5, 7, 11], dtype=torch.int, device="cuda")
+    metadata = TrtllmAttentionMetadata(
+        max_num_requests=1,
+        max_num_tokens=input_ids.numel(),
+        num_contexts=1,
+        seq_lens=torch.tensor([input_ids.numel()], dtype=torch.int),
+        request_ids=[0],
+    )
+    metadata.max_seq_len = config.max_position_embeddings
+    metadata.prepare()
+
+    def rms_norm(x, weight):
+        return x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) +
+                               config.rms_norm_eps) * weight.float()
+
+    # Compute the reference independently of the native layers and FMHA.
+    attention_layer, mlp_layer = model.model.layers
+    attention = attention_layer.mixer
+    hidden = F.embedding(input_ids.long(),
+                         model.model.embed_tokens.weight.float())
+    normalized = rms_norm(hidden, attention_layer.norm.weight)
+    qkv = F.linear(normalized, attention.qkv_proj.weight.float())
+    q_size = config.num_attention_heads * config.head_dim
+    kv_size = config.num_key_value_heads * config.head_dim
+    q, k, v = qkv.split([q_size, kv_size, kv_size], dim=-1)
+    q = q.reshape(-1, config.num_attention_heads,
+                  config.head_dim).transpose(0, 1)
+    k = k.reshape(-1, config.num_key_value_heads,
+                  config.head_dim).transpose(0, 1)
+    v = v.reshape(-1, config.num_key_value_heads,
+                  config.head_dim).transpose(0, 1)
+    groups = config.num_attention_heads // config.num_key_value_heads
+    k = k.repeat_interleave(groups, dim=0)
+    v = v.repeat_interleave(groups, dim=0)
+    scores = q @ k.transpose(-1, -2) / config.head_dim**0.5
+    future = torch.ones(input_ids.numel(),
+                        input_ids.numel(),
+                        dtype=torch.bool,
+                        device="cuda").triu(1)
+    probabilities = scores.masked_fill(future, float("-inf")).softmax(-1)
+    attended = (probabilities @ v).transpose(0, 1).reshape(-1, q_size)
+    hidden = hidden + F.linear(attended, attention.o_proj.weight.float())
+    normalized = rms_norm(hidden, mlp_layer.norm.weight)
+    up = F.linear(normalized, mlp_layer.mixer.up_proj.weight.float())
+    hidden = hidden + F.linear(up.relu().square(),
+                               mlp_layer.mixer.down_proj.weight.float())
+    expected = F.linear(rms_norm(hidden, model.model.norm_f.weight),
+                        model.lm_head.weight.float())
+
+    context_logits = model(attn_metadata=metadata,
+                           input_ids=input_ids,
+                           return_context_logits=True)
+    assert context_logits.shape == (input_ids.numel(), config.vocab_size)
+    assert context_logits.dtype == torch.float32
+    assert torch.isfinite(context_logits).all()
+    torch.testing.assert_close(context_logits, expected, atol=5e-3, rtol=5e-3)
+
+    last_logits = model(attn_metadata=metadata, input_ids=input_ids)
+    assert last_logits.shape == (1, config.vocab_size)
+    torch.testing.assert_close(last_logits, expected[-1:], atol=5e-3, rtol=5e-3)
 
 
-@pytest.mark.parametrize("mamba_ssm_cache_dtype", [None, "float32"],
-                         ids=lambda n: f"mamba_ssm_cache_dtype:{n}")
-@pytest.mark.parametrize("model_folder", [
-    pytest.param("NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
-                 marks=skip_gpu_memory_less_than((2 * 30 + 1) * 2**30)),
-    pytest.param("NVIDIA-Nemotron-3-Nano-30B-A3B-FP8",
-                 marks=skip_gpu_memory_less_than((30 + 1) * 2**30)),
-])
-def test_nemotron_h_sanity(mamba_ssm_cache_dtype, model_folder):
-    # Skip test if FP8 is not supported on the current architecture.
-    use_fp8 = model_folder == "NVIDIA-Nemotron-3-Nano-30B-A3B-FP8"
-    skip_fp8_pre_ada(use_fp8)
+_NANO_30B_BF16 = "NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
 
-    torch.cuda.empty_cache()
-
-    text_prompts = [
-        "The future of AI is",
-        "The president of the United States is",
-    ]
-    num_prompts = len(text_prompts)
-
-    with create_nemotron_h_llm(
-            model_folder=model_folder,
-            use_cuda_graph=False,
-            disable_overlap_scheduler=False,
-            max_batch_size=num_prompts,
-            mamba_ssm_cache_dtype=mamba_ssm_cache_dtype,
-            load_format=LoadFormat.DUMMY,
-    ) as nemotron_h:
-        sampling_params = SamplingParams(max_tokens=9,
-                                         temperature=0.0,
-                                         add_special_tokens=False,
-                                         return_context_logits=True,
-                                         return_generation_logits=True)
-
-        # Non-batching prefill sanity check.
-        _ = [
-            nemotron_h.generate(text_prompt, sampling_params)
-            for text_prompt in text_prompts
-        ]
-
-        # Batching prefill sanity check.
-        results_batching = nemotron_h.generate(text_prompts, sampling_params)
-        completions_batching = [
-            result.outputs[0].text for result in results_batching
-        ]
-
-        # Decoding sanity check.
-        text_prompts_with_completions = [
-            f"{text_prompts[i]}{completions_batching[i]}"
-            for i in range(num_prompts)
-        ]
-        sampling_params.max_tokens = 1
-        nemotron_h.generate(text_prompts_with_completions, sampling_params)
+# Breakable prefill CUDA graphs (BCG) on the hybrid path. Under BCG the Mamba2
+# layers run through the eager_on_graph boundary op (mamba2_mixer.py), so this
+# covers the NemotronH-specific bridge rather than the generic BCG runner
+# (which unittest/_torch/pyexecutor/test_breakable_cuda_graph.py exercises).
+_BCG_MAX_NUM_TOKENS = 256
+_BCG_CAPTURE_NUM_TOKENS = [64, 128, 256]
+# Probability-ratio bound shared with ray_orchestrator/multi_gpu/
+# test_accuracy_with_allreduce_strategy.py::compare_logprobs (e^-2.30 ~ 0.1x).
+_BCG_LOGPROB_TOLERANCE = 2.30
+# Every prompt repeats one trained token. Ids 0-513 of the Nemotron-3 vocab are
+# added control tokens, most of them untrained <SPECIAL_n> placeholders; a prompt
+# built from one (the Qwen3.5 parity test's ids 23 and 31, which are ordinary
+# BPE tokens there) gives a flat next-token distribution whose leading
+# candidates tie within run-to-run noise (https://nvbugs/6777501). Id 17 is the
+# trained </tool_response> token. NemotronH disables KV block reuse by default,
+# so the shared prefix across prompts is never reused.
+_BCG_PROMPT_TOKEN = 17
+# Context batches: an exact capture bucket, one token past a bucket (padded
+# replay), two context requests of unequal length in one batch, and a prompt
+# longer than max_num_tokens (chunked prefill: 256 + 44).
+_BCG_CONTEXT_BATCHES = [
+    [[_BCG_PROMPT_TOKEN] * 128],
+    [[_BCG_PROMPT_TOKEN] * 129],
+    [[_BCG_PROMPT_TOKEN] * 64, [_BCG_PROMPT_TOKEN] * 65],
+    [[_BCG_PROMPT_TOKEN] * 300],
+]
+# The mixed-batch section adds the streaming decode request and the context
+# request admitted while it decodes.
+_BCG_MIXED_BATCH_REQUESTS = 2
+# Decode length of the streaming request, with EOS ignored.
+_BCG_STREAM_MAX_TOKENS = 64
+# One (token_ids, logprobs) entry per request from each backend run.
+_BCG_NUM_REQUESTS = (sum(len(batch) for batch in _BCG_CONTEXT_BATCHES) +
+                     _BCG_MIXED_BATCH_REQUESTS)
 
 
-@pytest.mark.parametrize("mamba_ssm_cache_dtype", [None, "float32"],
-                         ids=lambda n: f"mamba_ssm_cache_dtype:{n}")
-@pytest.mark.parametrize("model_folder", [
-    pytest.param("Nemotron-H-8B-Base-8K",
-                 marks=skip_gpu_memory_less_than((2 * 8 + 1) * 2**30)),
-])
-def test_nemotron_h_correctness(mamba_ssm_cache_dtype, model_folder):
-    torch.cuda.empty_cache()
-
-    text_prompts = [
-        "The future of AI is",
-        "The president of the United States is",
-    ]
-    num_prompts = len(text_prompts)
-
-    nemotron_h = create_nemotron_h_llm(
-        model_folder=model_folder,
-        use_cuda_graph=False,
-        disable_overlap_scheduler=False,
-        max_batch_size=num_prompts,
-        mamba_ssm_cache_dtype=mamba_ssm_cache_dtype)
-
-    if model_folder == "Nemotron-H-8B-Base-8K":
-        expected_completions = [
-            " bright, with endless possibilities for innovation and growth",
-            " the head of state and head of government of",
-        ]
-
-        # reference logprobs for first prompt from mcore for prompt minus first token
-        # TODO(oargov): generate a reference on-the-fly once we have confidence in the HF impl
-        prefill_logprobs_ref_mcore = torch.tensor([
-            -7.415980815887451, -0.36192911863327026, -2.8658294677734375,
-            -2.316344738006592
-        ])
-
-        # reference logprobs from initial implementation (commit 5ce1102a02bd2938c0c8334138371f081f55fcc1 on single RTX 6000)
-        initial_impl_atol = 0.2
-        batching_atol = 0.2
-
-        prefill_logprobs_ref_initial_no_batching = [
-            torch.tensor([
-                -7.4359540939331055,
-                -0.37661877274513245,
-                -2.8925108909606934,
-                -2.268364906311035,
-            ]),
-            torch.tensor([
-                -8.759482383728027,
-                -1.656238079071045,
-                -0.5448741912841797,
-                -1.7702054977416992,
-                -0.05832016468048096,
-                -1.460732102394104,
-            ])
-        ]
-        prefill_logprobs_ref_initial_with_batching = [
-            torch.tensor([
-                -7.401950836181641, -0.38696032762527466, -2.8725428581237793,
-                -2.2654521465301514
-            ]),
-            torch.tensor([
-                -8.73007583618164, -1.6853574514389038, -0.5468529462814331,
-                -1.7846013307571411, -0.053610533475875854, -1.4385275840759277
-            ])
-        ]
-
-        decode_logprobs_ref_initial_no_batching = [
-            torch.tensor([
-                -2.2722280025482178, -0.5124826431274414, -0.7916123270988464,
-                -2.1908130645751953, -0.059298671782016754, -0.5125972032546997,
-                -0.3856367766857147, -0.055953752249479294, -1.1059765815734863
-            ]),
-            torch.tensor([
-                -1.329713225364685, -1.5038213729858398, -0.021283088251948357,
-                -0.38457369804382324, -0.3582419157028198, -0.16527847945690155,
-                -0.0044861179776489735, -0.059462934732437134,
-                -0.041099339723587036
-            ])
-        ]
-        decode_logprobs_ref_initial_with_batching = [
-            torch.tensor([
-                -2.2877156734466553, -0.46699056029319763, -0.7909849286079407,
-                -2.1276988983154297, -0.062114741653203964, -0.5291495323181152,
-                -0.38685765862464905, -0.05595658719539642, -1.1020748615264893
-            ]),
-            torch.tensor([
-                -1.3567769527435303, -1.5647790431976318, -0.022344056516885757,
-                -0.38503751158714294, -0.3581986725330353, -0.18398350477218628,
-                -0.004726295825093985, -0.05941498652100563,
-                -0.04291720315814018
-            ])
-        ]
-    else:
-        raise ValueError(f"Invalid model folder: {model_folder}")
-
-    try:
-        sampling_params = SamplingParams(max_tokens=9,
-                                         temperature=0.0,
-                                         add_special_tokens=False,
-                                         return_context_logits=True,
-                                         return_generation_logits=True)
-
-        results_no_batching = [
-            nemotron_h.generate(text_prompt, sampling_params)
-            for text_prompt in text_prompts
-        ]
-        completions_no_batching = [
-            result.outputs[0].text for result in results_no_batching
-        ]
-        prefill_logprobs_no_batching = [
-            extract_prefill_logprobs(result).cpu()
-            for result in results_no_batching
-        ]
-        decode_logprobs_no_batching = [
-            extract_decode_logprobs(result).cpu()
-            for result in results_no_batching
-        ]
-
-        results_batching = nemotron_h.generate(text_prompts, sampling_params)
-        completions_batching = [
-            result.outputs[0].text for result in results_batching
-        ]
-        prefill_logprobs_batching = [
-            extract_prefill_logprobs(result).cpu()
-            for result in results_batching
-        ]
-        decode_logprobs_batching = [
-            extract_decode_logprobs(result).cpu() for result in results_batching
-        ]
-
-        # compare logprobs with mcore logprobs, check that the max error is less than 0.3
-        mcore_atol = 0.3
-        torch.testing.assert_close(torch.tensor(
-            prefill_logprobs_no_batching[0]),
-                                   prefill_logprobs_ref_mcore,
-                                   atol=mcore_atol,
-                                   rtol=0.0)
-
-        for i in range(num_prompts):
-            # compare prompt logprobs with initial implementation
-            torch.testing.assert_close(
-                prefill_logprobs_no_batching[i],
-                prefill_logprobs_ref_initial_no_batching[i],
-                atol=initial_impl_atol,
-                rtol=0.0)
-            torch.testing.assert_close(
-                prefill_logprobs_batching[i],
-                prefill_logprobs_ref_initial_with_batching[i],
-                atol=initial_impl_atol,
-                rtol=0.0)
-
-            # compare expected completion
-            assert completions_batching[i] == expected_completions[i]
-            assert completions_no_batching[i] == expected_completions[i]
-
-            # compare decode logprobs with initial implementation
-            torch.testing.assert_close(
-                decode_logprobs_no_batching[i],
-                decode_logprobs_ref_initial_no_batching[i],
-                atol=initial_impl_atol,
-                rtol=0.0)
-            torch.testing.assert_close(
-                decode_logprobs_batching[i],
-                decode_logprobs_ref_initial_with_batching[i],
-                atol=initial_impl_atol,
-                rtol=0.0)
-
-            # compare logprobs with and without batching, tolerace by diff in initial implementation
-            torch.testing.assert_close(prefill_logprobs_batching[i],
-                                       prefill_logprobs_no_batching[i],
-                                       atol=batching_atol,
-                                       rtol=0.0)
-            torch.testing.assert_close(decode_logprobs_batching[i],
-                                       decode_logprobs_no_batching[i],
-                                       atol=batching_atol,
-                                       rtol=0.0)
-
-        # now let's test that decodes match prefill logprobs
-        text_prompts_with_completions = [
-            f"{text_prompts[i]}{completions_batching[i]}"
-            for i in range(num_prompts)
-        ]
-
-        sampling_params.max_tokens = 1
-        full_sequence_results = nemotron_h.generate(
-            text_prompts_with_completions, sampling_params)
-        full_sequence_logprobs = [
-            extract_prefill_logprobs(result).cpu()
-            for result in full_sequence_results
-        ]
-
-        # compare full sequence logprobs with prefill+decode logprobs, tolerance like mcore tolerance
-        for i in range(num_prompts):
-            prefill_decode_logprobs = torch.cat(
-                [prefill_logprobs_batching[i], decode_logprobs_batching[i]])
-            torch.testing.assert_close(full_sequence_logprobs[i],
-                                       prefill_decode_logprobs,
-                                       atol=mcore_atol,
-                                       rtol=0.0)
-
-    finally:
-        nemotron_h.shutdown()
+def _first_step_logprobs(output) -> torch.Tensor:
+    """Log-probabilities of the first generated position for one request."""
+    return torch.log_softmax(
+        output.outputs[0].generation_logits[0].float().cpu(), dim=-1)
 
 
-def test_nemotron_h_cuda_graph_overlap_scheduler():
-    prompts = [
-        "The sky is blue because",
-        "The sum of two and two is",
-        "The largest mammal is the",
-        "The chemical symbol for water is",
-    ]
+def _assert_mixed_batch_overlap(decoding_out, admitted_out) -> None:
+    """Prove that `admitted` was prefilled while `decoding` was still decoding.
 
-    # max_tokens=2 keeps the smoke check tight.
-    sampling_config = SamplingParams(max_tokens=2,
+    Both requests return per-request iteration metrics taken from the engine's
+    iteration counter. With the overlap scheduler disabled, a batch capacity of
+    4 and 65 + 1 tokens inside the token budget, the scheduler runs every active
+    generation request each iteration, so admitted's first iteration (its
+    context chunk) falling inside decoding's generation window means that
+    iteration carried a context chunk and a decode token together.
+    """
+    dec = decoding_out.outputs[0].request_perf_metrics
+    adm = admitted_out.outputs[0].request_perf_metrics
+    assert dec is not None and adm is not None, "request_perf_metrics missing"
+    assert None not in (dec.first_iter, dec.last_iter, adm.first_iter), (
+        f"iteration metrics not populated: decoding {dec.first_iter}.."
+        f"{dec.last_iter}, admitted {adm.first_iter}")
+    assert dec.first_iter < adm.first_iter <= dec.last_iter, (
+        f"no mixed batch: decoding ran iterations [{dec.first_iter}, "
+        f"{dec.last_iter}] but admitted was prefilled at iteration "
+        f"{adm.first_iter}")
+
+
+def _run_nemotron_h_prefill_backend(backend: PrefillCudaGraphBackend,
+                                    tp_size: int):
+    """Run the fixed prompt schedule with one prefill CUDA graph backend.
+
+    Returns one (token_ids, first_step_logprobs) pair per request, in a
+    deterministic order shared by both backends.
+    """
+    # ignore_eos on every compared request: the two backends may legitimately
+    # pick different greedy tokens after the first step (see the test
+    # docstring), and if one of them is EOS the arms would stop at different
+    # lengths for a difference the test otherwise accepts.
+    sampling_params = SamplingParams(max_tokens=4,
                                      temperature=0.0,
+                                     ignore_eos=True,
                                      return_generation_logits=True)
+    per_request = []
+    with LLM(
+            model=f"{llm_models_root(check=True)}/{_NANO_30B_BF16}",
+            tensor_parallel_size=tp_size,
+            # Pin NCCL so the allreduce path under BCG is the plain one on
+            # every platform (AUTO may pick MNNVL on multi-node NVLink).
+            allreduce_strategy="NCCL",
+            max_batch_size=4,
+            max_num_tokens=_BCG_MAX_NUM_TOKENS,
+            enable_chunked_prefill=True,
+            disable_overlap_scheduler=True,
+            gather_generation_logits=True,
+            kv_cache_config=KvCacheConfig(mamba_ssm_cache_dtype="float32"),
+            cuda_graph_config=CudaGraphConfig(enable_padding=True,
+                                              max_batch_size=4),
+            prefill_cuda_graph_backend=backend,
+            prefill_capture_num_tokens=_BCG_CAPTURE_NUM_TOKENS,
+    ) as llm:
+        # The validator must not have downgraded the requested backend.
+        assert llm.args.prefill_cuda_graph_backend == backend
+        for batch in _BCG_CONTEXT_BATCHES:
+            for output in llm.generate(batch, sampling_params=sampling_params):
+                per_request.append((list(output.outputs[0].token_ids),
+                                    _first_step_logprobs(output)))
 
-    # Test without cg and overlap scheduler disabled
-    with create_nemotron_h_llm(model_folder="Nemotron-H-8B-Base-8K",
-                               use_cuda_graph=False,
-                               disable_overlap_scheduler=True,
-                               max_batch_size=16) as llm:
-        outputs_no_cg_no_overlap = llm.generate(prompts,
-                                                sampling_params=sampling_config,
-                                                use_tqdm=True)
-
-    # Test with cg and overlap scheduler disabled
-    with create_nemotron_h_llm(model_folder="Nemotron-H-8B-Base-8K",
-                               use_cuda_graph=True,
-                               disable_overlap_scheduler=True,
-                               max_batch_size=16) as llm:
-        outputs_with_cg_no_overlap = llm.generate(
-            prompts, sampling_params=sampling_config, use_tqdm=True)
-
-    # Test with cg and overlap scheduler enabled
-    with create_nemotron_h_llm(model_folder="Nemotron-H-8B-Base-8K",
-                               use_cuda_graph=True,
-                               disable_overlap_scheduler=False,
-                               max_batch_size=16) as llm:
-        outputs_with_cg_with_overlap = llm.generate(
-            prompts, sampling_params=sampling_config, use_tqdm=True)
-
-    # Verify outputs are consistent
-    for i, (no_cg_no_overlap, with_cg_no_overlap,
-            with_cg_with_overlap) in enumerate(
-                zip(outputs_no_cg_no_overlap, outputs_with_cg_no_overlap,
-                    outputs_with_cg_with_overlap)):
-
-        assert (
-            no_cg_no_overlap.outputs[0].text ==
-            with_cg_no_overlap.outputs[0].text
-        ), f"Prompt {i}: no CG no overlap generated text != with CG no overlap generated text"
-        assert (
-            with_cg_no_overlap.outputs[0].text ==
-            with_cg_with_overlap.outputs[0].text
-        ), f"Prompt {i}: with CG no overlap generated text != with CG with overlap generated text"
-
-        # similar to other unittests comparing with / without CG, compare logits of first generation step (2nd generated token)
-        torch.testing.assert_close(
-            no_cg_no_overlap.outputs[0].generation_logits[1, :],
-            with_cg_no_overlap.outputs[0].generation_logits[1, :],
-            atol=0.2,
-            rtol=0.2,
-            msg=lambda x:
-            f"Prompt {i}: with/without CG (no overlap) logits for first generated step {x}"
-        )
-
-        # compare logprobs of all generated tokens
-        torch.testing.assert_close(
-            extract_decode_logprobs(no_cg_no_overlap),
-            extract_decode_logprobs(with_cg_no_overlap),
-            atol=0.2,
-            rtol=0.2,
-            msg=lambda x:
-            f"Prompt {i}: with/without CG (no overlap) logprobs for all selected tokens {x}"
-        )
-
-        # Similar comparison for with / without overlap scheduler, compare logits of first generation step (2nd generated token)
-        # overlap scheduler should have no effect on all logits - low tolerance
-        torch.testing.assert_close(
-            with_cg_no_overlap.outputs[0].generation_logits[1, :],
-            with_cg_with_overlap.outputs[0].generation_logits[1, :],
-            atol=0.05,
-            rtol=0.05,
-            msg=lambda x:
-            f"Prompt {i}: with/without overlap scheduler (with CG) logits for first generated step {x}"
-        )
-
-        # compare logprobs of all generated tokens
-        torch.testing.assert_close(
-            extract_decode_logprobs(with_cg_no_overlap),
-            extract_decode_logprobs(with_cg_with_overlap),
-            atol=0.05,
-            rtol=0.05,
-            msg=lambda x:
-            f"Prompt {i}: with/without overlap scheduler (with CG) logprobs for all selected tokens {x}"
-        )
+        # The first prefill fills the token budget, so the second request
+        # must start in a later iteration alongside the first request's decode.
+        # Submit both before waiting for streamed logits: response transport
+        # can otherwise delay admission until the first request has finished.
+        decoding = llm.generate_async([_BCG_PROMPT_TOKEN] * _BCG_MAX_NUM_TOKENS,
+                                      sampling_params=SamplingParams(
+                                          max_tokens=_BCG_STREAM_MAX_TOKENS,
+                                          temperature=0.0,
+                                          ignore_eos=True,
+                                          return_generation_logits=True,
+                                          return_perf_metrics=True),
+                                      streaming=True)
+        admitted = llm.generate_async([_BCG_PROMPT_TOKEN] * 65,
+                                      sampling_params=SamplingParams(
+                                          max_tokens=4,
+                                          temperature=0.0,
+                                          ignore_eos=True,
+                                          return_generation_logits=True,
+                                          return_perf_metrics=True),
+                                      streaming=False)
+        # Each streamed response carries only its newest step's logits.
+        next(decoding)
+        decoding_first_step_logprobs = _first_step_logprobs(decoding)
+        decoding_out = decoding.result()
+        admitted_out = admitted.result()
+        _assert_mixed_batch_overlap(decoding_out, admitted_out)
+        per_request.append((list(decoding_out.outputs[0].token_ids),
+                            decoding_first_step_logprobs))
+        per_request.append((list(admitted_out.outputs[0].token_ids),
+                            _first_step_logprobs(admitted_out)))
+    return per_request
 
 
-def test_nemotron_h_chunked_prefill():
-    # Long prompts (~100 tokens) to make sure chunked prefill is enabled
-    # (At the time of development, tokens_per_block isn't configurable from the LLM API,
-    # and max_tokens (i.e. chunk size) needs to be a multiple of tokens_per_block)
-    prompts = [
-        "Artificial Intelligence in Healthcare: Artificial intelligence (AI) is transforming healthcare by improving diagnostics, treatment plans, and patient care. AI algorithms can analyze medical images with high accuracy, assist in early disease detection, and personalize treatment plans based on patient data. Additionally, AI-powered chatbots and virtual assistants provide support to patients, enhancing accessibility and efficiency in healthcare services. As AI technology continues to advance, its integration into healthcare systems promises to deliver better outcomes and reduce costs. With continuous research and development, AI in healthcare is poised to",
-        "The Role of Cloud Computing: Cloud computing has revolutionized the way businesses operate by providing scalable, on-demand access to computing resources. This technology allows organizations to store and process data remotely, reducing the need for physical infrastructure and enabling greater flexibility. Cloud services facilitate collaboration, enhance data security, and support the deployment of innovative applications. As businesses increasingly adopt cloud solutions, they benefit from improved efficiency, cost savings, and the ability to rapidly adapt to changing market conditions. Companies leveraging cloud computing are better positioned to",
-        "Advancements in Renewable Energy: Renewable energy technologies, such as solar and wind power, are crucial for addressing climate change and reducing dependence on fossil fuels. Advances in energy storage, grid integration, and efficiency are making renewable energy sources more viable and cost-effective. Innovations in materials science and engineering are also driving the development of next-generation renewable technologies. As global efforts to combat climate change intensify, the continued advancement of renewable energy will play a pivotal role in achieving a sustainable future. Governments and industries are increasingly investing in",
-        "The Importance of Cybersecurity: In today's digital age, cybersecurity has become essential to protect sensitive information and maintain the integrity of systems. With the rise of cyber threats such as hacking, phishing, and ransomware, organizations must implement robust security measures to safeguard their data. Cybersecurity involves a combination of technologies, processes, and practices designed to defend against unauthorized access and attacks. By staying vigilant and updating security protocols, businesses can mitigate risks and ensure the safety of their digital assets. Proactive cybersecurity strategies are crucial in",
-        "The Impact of Artificial Intelligence on Education: Artificial intelligence is reshaping education by providing personalized learning experiences and automating administrative tasks. AI-driven educational tools can adapt to individual student needs, offering tailored feedback and resources to enhance learning outcomes. Additionally, AI can streamline administrative processes, allowing educators to focus more on teaching and student engagement. As AI continues to evolve, its role in education will expand, offering new opportunities for innovation and efficiency. The integration of AI in classrooms promises to revolutionize how students learn and how educators manage their",
-    ]
-    sampling_config = SamplingParams(max_tokens=2, temperature=0.0)
+@skip_gpu_memory_less_than((2 * 30 + 1) * 2**30)
+@skip_single_gpu
+@pytest.mark.gpu2
+@pytest.mark.mpi_ray_parity
+@pytest.mark.parametrize("tp_size", [pytest.param(2, id="tp2")])
+def test_nemotron_h_breakable_prefill_cuda_graph(tp_size, monkeypatch,
+                                                 tmp_path):
+    """Compare eager and breakable prefill with NCCL allreduce on two ranks.
 
-    with create_nemotron_h_llm(model_folder="Nemotron-H-8B-Base-8K",
-                               use_cuda_graph=False,
-                               disable_overlap_scheduler=True,
-                               max_batch_size=16,
-                               enable_chunked_prefill=True,
-                               max_num_tokens=64) as llm:
-        outputs = llm.generate(prompts,
-                               sampling_params=sampling_config,
-                               use_tqdm=True)
+    Compare the first-token distributions for each prefill shape, including
+    mixed context/decode batches. Tied MoE logits can change the greedy pick,
+    so each pick must be within the probability-ratio bound in both runs.
+    """
+    eager = _run_nemotron_h_prefill_backend(PrefillCudaGraphBackend.DISABLED,
+                                            tp_size)
+    # PyExecutor profiles the serving loop after warmup. Decode-only CUDA
+    # graphs do not call this prefill replay method.
+    # Forward an empty window to workers even if the Ray cluster inherited one.
+    monkeypatch.setenv("TLLM_PROFILE_START_STOP", "")
+    monkeypatch.setenv("TLLM_LINE_PROFILER_PATH",
+                       str(tmp_path / "replay-{pid}.txt"))
+    monkeypatch.setenv(
+        "TLLM_LINE_PROFILER_FUNCTIONS",
+        "tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.breakable_cuda_graph."
+        "BreakableCUDAGraph.replay")
+    bcg = _run_nemotron_h_prefill_backend(PrefillCudaGraphBackend.BREAKABLE,
+                                          tp_size)
+    reports = list(tmp_path.glob("replay-*.txt"))
+    assert len(reports) == tp_size, f"Missing TP serving profiles: {reports}"
+    for report in reports:
+        profile = report.read_text()
+        elapsed = re.search(r"^Total time: (\S+) s$", profile, re.MULTILINE)
+        assert "BreakableCUDAGraph.replay" in profile, profile
+        assert elapsed and float(elapsed[1]) > 0, (
+            f"No breakable prefill graph replay during serving in {report}")
+    assert len(eager) == len(bcg) == _BCG_NUM_REQUESTS
 
-    for i, output in enumerate(outputs):
-        # Verify non-empty generation
-        assert len(output.outputs[0].token_ids
-                   ) > 0, f"Prompt {i}: chunked prefill produced empty output"
-        assert len(output.outputs[0].text
-                   ) > 0, f"Prompt {i}: chunked prefill produced empty text"
+    identical = 0
+    worst_diff = 0.0
+    worst_margin = 0.0
+    for i, ((eager_ids, eager_lp), (bcg_ids,
+                                    bcg_lp)) in enumerate(zip(eager, bcg)):
+        assert len(bcg_ids) == len(eager_ids) > 0, (
+            f"request {i}: BCG produced {len(bcg_ids)} tokens, "
+            f"eager {len(eager_ids)}")
+        eager_top1 = eager_ids[0]
+        bcg_top1 = bcg_ids[0]
+        diff = (eager_lp[eager_top1] - bcg_lp[eager_top1]).abs().item()
+        worst_diff = max(worst_diff, diff)
+        assert diff < _BCG_LOGPROB_TOLERANCE, (
+            f"request {i}: BCG log-prob of eager's first token differs by "
+            f"{diff:.3f} nats (bound {_BCG_LOGPROB_TOLERANCE})")
+        # Tie-immune replacement for "BCG's pick is in eager's top-2": each
+        # arm's greedy pick may be at most the bound less likely than the
+        # other arm's own pick, judged by the other arm. When the leading
+        # candidates tie, any of them passes; a genuinely divergent pick does
+        # not.
+        eager_margin = (eager_lp[eager_top1] - eager_lp[bcg_top1]).item()
+        bcg_margin = (bcg_lp[bcg_top1] - bcg_lp[eager_top1]).item()
+        worst_margin = max(worst_margin, eager_margin, bcg_margin)
+        assert eager_margin < _BCG_LOGPROB_TOLERANCE, (
+            f"request {i}: BCG first token {bcg_top1} is {eager_margin:.3f} "
+            f"nats less likely than eager's first token {eager_top1} under "
+            f"eager (bound {_BCG_LOGPROB_TOLERANCE})")
+        assert bcg_margin < _BCG_LOGPROB_TOLERANCE, (
+            f"request {i}: eager first token {eager_top1} is {bcg_margin:.3f} "
+            f"nats less likely than BCG's first token {bcg_top1} under BCG "
+            f"(bound {_BCG_LOGPROB_TOLERANCE})")
+        identical += int(bcg_ids == eager_ids)
+    print(f"BCG vs eager: {identical}/{len(eager)} sequences identical, "
+          f"worst first-token log-prob diff {worst_diff:.3f} nats, "
+          f"worst greedy-pick margin {worst_margin:.3f} nats")

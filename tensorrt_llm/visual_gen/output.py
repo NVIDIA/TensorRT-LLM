@@ -11,11 +11,28 @@ on every successful output and is ``None`` on error outputs.
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import List, Optional, Union, get_args
 
 import torch
 
 from tensorrt_llm.llmapi.utils import set_api_status
+from tensorrt_llm.media.encoding import (
+    X264Preset,
+    X264Settings,
+    _resolve_batch_paths,
+    _video_container,
+    _writes_mp4,
+    _x264_preset,
+    _x264_settings,
+)
+
+
+def _check_x264(x264: X264Settings) -> None:
+    """Refuse libx264 settings that ffmpeg would reject."""
+    if x264.preset not in get_args(X264Preset):
+        raise ValueError(f"x264_preset={x264.preset!r} is not a libx264 preset")
+    if isinstance(x264.crf, bool) or not isinstance(x264.crf, int) or not 0 <= x264.crf <= 51:
+        raise ValueError(f"x264_crf={x264.crf!r} is not an integer from 0 to 51")
 
 
 def _infer_format_from_path(
@@ -67,9 +84,8 @@ class VisualGenMetrics:
     prep, conditioning). ``0.0`` if not measured."""
 
     denoise: float = 0.0
-    """GPU-stream time of the denoising loop. For LTX-2's two-stage
-    pipeline this covers only the first stage; the second stage rolls into
-    ``post_denoise``."""
+    """GPU-stream time of the denoising loop. LTX-2's two-stage pipeline
+    marks the boundary at its decode, so this spans both of its stages."""
 
     post_denoise: float = 0.0
     """GPU-stream time after the denoising loop (VAE decode, format
@@ -96,6 +112,7 @@ class VisualGenOutput:
     image: Optional[torch.Tensor] = None
     video: Optional[torch.Tensor] = None
     audio: Optional[torch.Tensor] = None
+    action: Optional[torch.Tensor] = None
     frame_rate: Optional[float] = None
     audio_sample_rate: Optional[int] = None
     error: Optional[str] = None
@@ -109,6 +126,8 @@ class VisualGenOutput:
         frame_rate: Optional[float] = None,
         audio_sample_rate: Optional[int] = None,
         quality: int = 95,
+        x264_preset: Optional[X264Preset] = None,
+        x264_crf: Optional[int] = None,
     ) -> Union[Path, List[Path]]:
         """Encode this output to disk.
 
@@ -121,13 +140,17 @@ class VisualGenOutput:
             format: Explicit format. Image encoders: ``"png"``, ``"jpg"``,
                 ``"webp"``. Video encoders: ``"mp4"``, ``"avi"``. Tensor
                 payloads: ``"safetensors"``, ``"pt"`` — these carry every
-                populated modality (image/video/audio) plus scalar
-                metadata (frame_rate, audio_sample_rate) in one file.
+                populated modality (image/video/audio/action) plus scalar
+                metadata in one file.
             frame_rate: Override the frame rate for video output. Defaults to
                 ``self.frame_rate`` when not provided.
             audio_sample_rate: Override the audio sample rate. Defaults to
                 ``self.audio_sample_rate`` when not provided.
             quality: Quality for lossy image formats (1-100).
+            x264_preset: libx264 preset of an MP4 written by this call. Defaults
+                to ``TRTLLM_VIDEO_ENCODING_X264_PRESET``, else ``medium``.
+            x264_crf: libx264 constant rate factor (0-51) of an MP4 written by
+                this call. Defaults to 23.
 
         Returns:
             :class:`pathlib.Path` when ``path`` is a single path, or a list
@@ -136,10 +159,14 @@ class VisualGenOutput:
         Raises:
             RuntimeError: When the output carries an upstream error.
             ValueError: When video output lacks a frame rate, when the
-                output carries no media tensor at all, or when the list
-                length does not match the batch size.
-            NotImplementedError: When the output is audio-only and a
-                non-tensor format is requested.
+                output carries no media tensor at all, when the list
+                length does not match the batch size, or when a save that
+                encodes a video (MP4 or AVI) is given an invalid ``x264_preset``
+                or ``x264_crf``. Image and tensor saves ignore both.
+                Also raised if a call sets ``format="mp4"`` and an x264 option
+                with a destination that would not produce an MP4.
+            NotImplementedError: When the output is audio-only or contains
+                action data and a non-tensor format is requested.
         """
         from tensorrt_llm.media.encoding import save_image, save_images, save_video, save_videos
         from tensorrt_llm.media.tensor_payload import is_tensor_format
@@ -152,7 +179,7 @@ class VisualGenOutput:
         is_batch = isinstance(path, list)
 
         # Tensor formats carry every populated modality in one payload,
-        # so the dispatch table for image/video/audio below does not
+        # so the dispatch table for image/video/audio/action below does not
         # apply. When ``format`` is omitted, infer it from the path
         # suffix so callers using the documented extension convention
         # (``out.safetensors``/``out.pt``) reach the tensor path.
@@ -164,6 +191,13 @@ class VisualGenOutput:
                 is_batch=is_batch,
                 frame_rate=frame_rate,
                 audio_sample_rate=audio_sample_rate,
+            )
+
+        if self.action is not None:
+            raise NotImplementedError(
+                "Saving action outputs requires a tensor payload format "
+                "('safetensors' or 'pt'); no video or image container can carry "
+                "an action trajectory."
             )
 
         if self.image is not None:
@@ -184,32 +218,69 @@ class VisualGenOutput:
                 )
             asr = audio_sample_rate if audio_sample_rate is not None else self.audio_sample_rate
             asr_value = asr if asr is not None else 24000
+            # Values given are checked on every save that encodes a video, before any
+            # file; they apply only to the MP4 files below.
+            if x264_preset is not None or x264_crf is not None:
+                given = X264Settings()
+                _check_x264(
+                    X264Settings(
+                        preset=given.preset if x264_preset is None else x264_preset,
+                        crf=given.crf if x264_crf is None else x264_crf,
+                    )
+                )
+            x264 = None
+            paths = [str(p) for p in path] if is_batch else [str(path)]
             if is_batch:
-                saved_list = save_videos(
+                batch_size = self.video.shape[0] if self.video.dim() == 5 else 1
+                paths = _resolve_batch_paths(paths, batch_size, f".{format}" if format else ".mp4")
+            if (
+                format is not None
+                and format.lower() == "mp4"
+                and (x264_preset is not None or x264_crf is not None)
+            ):
+                for candidate in paths:
+                    _, written_path = _video_container(candidate, format)
+                    if not written_path.lower().endswith(".mp4"):
+                        raise ValueError(
+                            f"format='mp4' with x264 settings requires an .mp4 destination, "
+                            f"got {written_path!r}."
+                        )
+            if _writes_mp4(paths, format):
+                x264 = X264Settings(
+                    preset=_x264_preset() if x264_preset is None else x264_preset,
+                    crf=X264Settings().crf if x264_crf is None else x264_crf,
+                )
+                _check_x264(x264)
+            token = _x264_settings.set(x264)
+            try:
+                if is_batch:
+                    saved_list = save_videos(
+                        self.video,
+                        [str(p) for p in path],
+                        audios=self.audio,
+                        frame_rate=fr,
+                        format=format,
+                        audio_sample_rate=asr_value,
+                    )
+                    return [Path(p) for p in saved_list]
+                saved = save_video(
                     self.video,
-                    [str(p) for p in path],
-                    audios=self.audio,
+                    path,
+                    audio=self.audio,
                     frame_rate=fr,
                     format=format,
                     audio_sample_rate=asr_value,
                 )
-                return [Path(p) for p in saved_list]
-            saved = save_video(
-                self.video,
-                path,
-                audio=self.audio,
-                frame_rate=fr,
-                format=format,
-                audio_sample_rate=asr_value,
-            )
-            return Path(saved)
+                return Path(saved)
+            finally:
+                _x264_settings.reset(token)
 
         if self.audio is not None:
             raise NotImplementedError("Saving audio-only outputs is not supported in this release.")
 
         raise ValueError(
             f"Cannot save output: request {self.request_id} carries no media "
-            "(image/video/audio are all None)."
+            "(image/video/audio/action are all None)."
         )
 
     def _save_tensor_payload(

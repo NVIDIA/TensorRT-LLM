@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2023, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,7 +19,10 @@
 #include "tensorrt_llm/common/config.h"
 #include "tensorrt_llm/common/cudaBf16Wrapper.h"
 #include "tensorrt_llm/common/cudaFp8Utils.h"
+#include "tensorrt_llm/common/envUtils.h"
+#include "tensorrt_llm/kernels/fp8PerTokenQuant/fp8_per_token_quant.cuh"
 #include "tensorrt_llm/thop/thUtils.h"
+#include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
 
 #if defined(TORCH_VERSION_MAJOR)                                                                                       \
@@ -230,7 +233,7 @@ inline uint8_t float_to_ue8m0(float value)
 }
 
 // Used in tests to quantize mxe4m3 tensors on host.
-std::tuple<Tensor, Tensor> quantize_mxe4m3_host(Tensor x_fp32, bool is_sf_swizzled_layout = true)
+std::tuple<Tensor, Tensor> quantize_mxe4m3_host(Tensor x_fp32, bool is_sf_swizzled_layout)
 {
     int32_t const sf_vec_size = 32;
     CHECK_CPU_INPUT(x_fp32, torch::kFloat32);
@@ -284,7 +287,7 @@ std::tuple<Tensor, Tensor> quantize_mxe4m3_host(Tensor x_fp32, bool is_sf_swizzl
 }
 
 // Used in tests to dequantize mxe4m3 tensors on host.
-Tensor dequantize_mxe4m3_host(Tensor value_e4m3, Tensor scale_ue8m08sf, bool is_sf_swizzled_layout = true)
+Tensor dequantize_mxe4m3_host(Tensor value_e4m3, Tensor scale_ue8m08sf, bool is_sf_swizzled_layout)
 {
     int32_t const sf_vec_size = 32;
     CHECK_CPU_INPUT(value_e4m3, at::ScalarType::Byte);
@@ -372,39 +375,104 @@ Tensor symmetric_dequantize_per_tensor(Tensor input, Tensor scales)
     return e4m3_dequantize_helper(input, scales, QuantizeMode::PER_TENSOR);
 }
 
+std::tuple<Tensor, Tensor> vectorized_per_token_fp8_quant(Tensor input)
+{
+    CHECK_CONTIGUOUS(input);
+    CHECK_TH_CUDA(input);
+    TORCH_CHECK(input.numel() != 0, "input should not be empty tensor");
+    TORCH_CHECK(input.dim() >= 2, "input dim should be >= 2");
+
+    auto const _st = input.scalar_type();
+    TORCH_CHECK(_st == torch::kFloat32 || _st == torch::kFloat16 || _st == torch::kBFloat16,
+        "vectorized_per_token_fp8_quant: input must be FP16, BF16, or FP32");
+
+    int64_t const numel = input.numel();
+    int64_t const hidden_size = input.size(-1);
+    int64_t const num_tokens = numel / hidden_size;
+    TORCH_CHECK(hidden_size <= INT_MAX, "hidden_size exceeds INT_MAX");
+    TORCH_CHECK(num_tokens <= INT_MAX, "num_tokens exceeds INT_MAX");
+
+    at::cuda::CUDAGuard device_guard{static_cast<signed char>(input.get_device())};
+
+    Tensor output
+        = torch::empty(input.sizes(), torch::dtype(torch::kFloat8_e4m3fn).device(torch::kCUDA).requires_grad(false));
+
+    std::vector<int64_t> scale_shape;
+    for (int i = 0; i < input.dim() - 1; ++i)
+        scale_shape.push_back(input.size(i));
+    scale_shape.push_back(1);
+    Tensor scales = torch::empty(scale_shape, torch::dtype(torch::kFloat32).device(torch::kCUDA).requires_grad(false));
+
+    auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
+
+    auto* out_ptr = get_ptr<void>(output);
+    auto* scale_ptr = get_ptr<float>(scales);
+
+    if (_st == torch::kBFloat16)
+        tensorrt_llm::kernels::invokeVectorizedPerTokenFP8Quant(
+            out_ptr, scale_ptr, get_ptr<__nv_bfloat16 const>(input), static_cast<int>(hidden_size), num_tokens, stream);
+    else if (_st == torch::kFloat16)
+        tensorrt_llm::kernels::invokeVectorizedPerTokenFP8Quant(
+            out_ptr, scale_ptr, get_ptr<half const>(input), static_cast<int>(hidden_size), num_tokens, stream);
+    else
+        tensorrt_llm::kernels::invokeVectorizedPerTokenFP8Quant(
+            out_ptr, scale_ptr, get_ptr<float const>(input), static_cast<int>(hidden_size), num_tokens, stream);
+
+    return {output, scales};
+}
+
+std::tuple<Tensor, Tensor> warp_per_token_fp8_quant(Tensor input, bool enablePdl)
+{
+    CHECK_CONTIGUOUS(input);
+    CHECK_TH_CUDA(input);
+    TORCH_CHECK(input.numel() != 0, "input should not be empty tensor");
+    TORCH_CHECK(input.dim() >= 2, "input dim should be >= 2");
+
+    auto const scalarType = input.scalar_type();
+    TORCH_CHECK(scalarType == torch::kFloat32 || scalarType == torch::kFloat16 || scalarType == torch::kBFloat16,
+        "warp_per_token_fp8_quant: input must be FP16, BF16, or FP32");
+
+    int64_t const hiddenSize = input.size(-1);
+    int64_t const numTokens = input.numel() / hiddenSize;
+    TORCH_CHECK(hiddenSize <= INT_MAX, "hidden_size exceeds INT_MAX");
+    TORCH_CHECK(numTokens <= INT_MAX, "num_tokens exceeds INT_MAX");
+
+    at::cuda::CUDAGuard deviceGuard{static_cast<signed char>(input.get_device())};
+    Tensor output
+        = torch::empty(input.sizes(), torch::dtype(torch::kFloat8_e4m3fn).device(torch::kCUDA).requires_grad(false));
+    std::vector<int64_t> scaleShape;
+    for (int i = 0; i < input.dim() - 1; ++i)
+    {
+        scaleShape.push_back(input.size(i));
+    }
+    scaleShape.push_back(1);
+    Tensor scales = torch::empty(scaleShape, torch::dtype(torch::kFloat32).device(torch::kCUDA).requires_grad(false));
+
+    auto stream = at::cuda::getCurrentCUDAStream(input.get_device());
+    auto* outputPtr = get_ptr<void>(output);
+    auto* scalePtr = get_ptr<float>(scales);
+    auto const* props = at::cuda::getCurrentDeviceProperties();
+    bool const usePdl = enablePdl && props->major >= 9 && getEnvEnablePDL();
+    auto launch = [&](auto const* inputPtr)
+    {
+        tensorrt_llm::kernels::invokeWarpPerTokenFP8Quant(
+            outputPtr, scalePtr, inputPtr, static_cast<int>(hiddenSize), numTokens, usePdl, stream);
+    };
+    if (scalarType == torch::kBFloat16)
+    {
+        launch(get_ptr<__nv_bfloat16 const>(input));
+    }
+    else if (scalarType == torch::kFloat16)
+    {
+        launch(get_ptr<half const>(input));
+    }
+    else
+    {
+        launch(get_ptr<float const>(input));
+    }
+    return {output, scales};
+}
+
 } // namespace torch_ext
 
 TRTLLM_NAMESPACE_END
-
-// Utility methods that may be useful for preprocessing weights in torch.
-TORCH_LIBRARY_FRAGMENT(tensorrt_llm, m)
-{
-    m.def("quantize_e4m3_weight(Tensor weight) -> (Tensor, Tensor)");
-    m.def("quantize_e4m3_activation(Tensor activation) -> (Tensor, Tensor)");
-    m.def("quantize_e4m3_per_tensor(Tensor input) -> (Tensor, Tensor)");
-    m.def("static_quantize_e4m3_weight(Tensor weight, Tensor scales) -> (Tensor, Tensor)");
-    m.def("static_quantize_e4m3_activation(Tensor activation, Tensor scales) -> (Tensor, Tensor)");
-    m.def("static_quantize_e4m3_per_tensor(Tensor input, Tensor scales) -> (Tensor, Tensor)");
-    m.def("dequantize_e4m3_weight(Tensor weight, Tensor scales) -> Tensor");
-    m.def("dequantize_e4m3_activation(Tensor activation, Tensor scales) -> Tensor");
-    m.def("dequantize_e4m3_per_tensor(Tensor input, Tensor scales) -> Tensor");
-}
-
-TORCH_LIBRARY_IMPL(tensorrt_llm, CUDA, m)
-{
-    m.impl("quantize_e4m3_weight", &tensorrt_llm::torch_ext::symmetric_quantize_weight);
-    m.impl("quantize_e4m3_activation", &tensorrt_llm::torch_ext::symmetric_quantize_activation);
-    m.impl("quantize_e4m3_per_tensor", &tensorrt_llm::torch_ext::symmetric_quantize_per_tensor);
-    m.impl("static_quantize_e4m3_weight", &tensorrt_llm::torch_ext::symmetric_static_quantize_weight);
-    m.impl("static_quantize_e4m3_activation", &tensorrt_llm::torch_ext::symmetric_static_quantize_activation);
-    m.impl("static_quantize_e4m3_per_tensor", &tensorrt_llm::torch_ext::symmetric_static_quantize_per_tensor);
-    m.impl("dequantize_e4m3_weight", &tensorrt_llm::torch_ext::symmetric_dequantize_weight);
-    m.impl("dequantize_e4m3_activation", &tensorrt_llm::torch_ext::symmetric_dequantize_activation);
-    m.impl("dequantize_e4m3_per_tensor", &tensorrt_llm::torch_ext::symmetric_dequantize_per_tensor);
-}
-
-static auto dequantize_mxe4m3_host = torch::RegisterOperators(
-    "tensorrt_llm::dequantize_mxe4m3_host", &tensorrt_llm::torch_ext::dequantize_mxe4m3_host);
-
-static auto quantize_mxe4m3_host
-    = torch::RegisterOperators("tensorrt_llm::quantize_mxe4m3_host", &tensorrt_llm::torch_ext::quantize_mxe4m3_host);

@@ -1,3 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION &
+# AFFILIATES. All rights reserved. SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may not
+# use this file except in compliance with the License. You may obtain a copy of
+# the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations under
+# the License.
+
 get_property(DEEP_EP_COMMIT GLOBAL PROPERTY DEEP_EP_COMMIT)
 set(NVSHMEM_URL_HASH
     SHA256=eb2c8fb3b7084c2db86bd9fd905387909f1dfd483e7b45f7b3c3d5fcf5374b5a)
@@ -32,8 +47,19 @@ foreach(CUDA_ARCH IN LISTS CMAKE_CUDA_ARCHITECTURES)
       list(APPEND DEEP_EP_CUDA_ARCHITECTURES
            "${CUDA_ARCH_MAJOR}${CUDA_ARCH_MINOR}a${CUDA_ARCH_POSTFIX}")
     else()
-      list(APPEND DEEP_EP_CUDA_ARCHITECTURES
-           "${CUDA_ARCH_MAJOR}${CUDA_ARCH_MINOR}${CUDA_ARCH_POSTFIX}")
+      # Preserve the architecture suffix (a/f) from the input, e.g. "107f-real"
+      # -> "f".
+      string(REGEX MATCH "^[1-9][0-9]*[0-9]([af])" ARCH_SUFFIX_MATCH
+                   ${CUDA_ARCH})
+      if(CMAKE_MATCH_1)
+        set(ARCH_SUFFIX ${CMAKE_MATCH_1})
+      else()
+        set(ARCH_SUFFIX "")
+      endif()
+      list(
+        APPEND DEEP_EP_CUDA_ARCHITECTURES
+        "${CUDA_ARCH_MAJOR}${CUDA_ARCH_MINOR}${ARCH_SUFFIX}${CUDA_ARCH_POSTFIX}"
+      )
     endif()
   endif()
 endforeach()
@@ -91,11 +117,14 @@ set(NVSHMEM_STAMP_FILE ${CMAKE_CURRENT_BINARY_DIR}/nvshmem_stamp.txt)
 file(SHA256 ${DEEP_EP_SOURCE_DIR}/third-party/nvshmem.patch NVSHMEM_PATCH_HASH)
 file(SHA256 ${CMAKE_CURRENT_SOURCE_DIR}/nvshmem_fast_build.patch
      NVSHMEM_PATCH_2_HASH)
+file(SHA256 ${CMAKE_CURRENT_SOURCE_DIR}/nvshmem_ibgda_device_enum.patch
+     NVSHMEM_PATCH_3_HASH)
 set(NVSHMEM_STAMP_CONTENT "${NVSHMEM_URL_HASH}")
 string(APPEND NVSHMEM_STAMP_CONTENT " PATCH_COMMAND v1")
 string(APPEND NVSHMEM_STAMP_CONTENT " ${NVSHMEM_PATCH_HASH}")
 string(APPEND NVSHMEM_STAMP_CONTENT " 103")
 string(APPEND NVSHMEM_STAMP_CONTENT " ${NVSHMEM_PATCH_2_HASH}")
+string(APPEND NVSHMEM_STAMP_CONTENT " ${NVSHMEM_PATCH_3_HASH}")
 set(OLD_NVSHMEM_STAMP_CONTENT "")
 if(EXISTS ${NVSHMEM_STAMP_FILE})
   file(READ ${NVSHMEM_STAMP_FILE} OLD_NVSHMEM_STAMP_CONTENT)
@@ -108,7 +137,8 @@ set_property(
   DIRECTORY APPEND
   PROPERTY CMAKE_CONFIGURE_DEPENDS
            ${DEEP_EP_SOURCE_DIR}/third-party/nvshmem.patch
-           ${CMAKE_CURRENT_SOURCE_DIR}/nvshmem_fast_build.patch)
+           ${CMAKE_CURRENT_SOURCE_DIR}/nvshmem_fast_build.patch
+           ${CMAKE_CURRENT_SOURCE_DIR}/nvshmem_ibgda_device_enum.patch)
 
 # Add NVSHMEM
 # ===========
@@ -145,6 +175,8 @@ ExternalProject_Add(
   COMMAND sed "s/_STANDARD 11/_STANDARD 17/" -i src/CMakeLists.txt
   COMMAND patch -p1 --forward --batch -i
           ${CMAKE_CURRENT_SOURCE_DIR}/nvshmem_fast_build.patch
+  COMMAND patch -p1 --forward --batch -i
+          ${CMAKE_CURRENT_SOURCE_DIR}/nvshmem_ibgda_device_enum.patch
   CMAKE_CACHE_ARGS
     -DCMAKE_C_COMPILER:STRING=${CMAKE_C_COMPILER}
     -DCMAKE_C_COMPILER_LAUNCHER:STRING=${CMAKE_C_COMPILER_LAUNCHER}
@@ -153,6 +185,7 @@ ExternalProject_Add(
     -DCMAKE_CUDA_ARCHITECTURES:STRING=${DEEP_EP_CUDA_ARCHITECTURES}
     -DCMAKE_CUDA_HOST_COMPILER:STRING=${CMAKE_CUDA_HOST_COMPILER}
     -DCMAKE_CUDA_COMPILER_LAUNCHER:STRING=${CMAKE_CUDA_COMPILER_LAUNCHER}
+    -DMLX5_lib:FILEPATH=${MLX5_lib}
     -DNVSHMEM_BUILD_EXAMPLES:BOOL=0
     -DNVSHMEM_BUILD_PACKAGES:BOOL=0
     -DNVSHMEM_BUILD_TESTS:BOOL=0
@@ -199,8 +232,8 @@ set_target_properties(
   deep_ep_cpp_tllm
   PROPERTIES CXX_STANDARD_REQUIRED ON
              CUDA_STANDARD_REQUIRED ON
-             CXX_STANDARD 17
-             CUDA_STANDARD 17
+             CXX_STANDARD 20
+             CUDA_STANDARD 20
              CUDA_SEPARABLE_COMPILATION ON
              CUDA_ARCHITECTURES "${DEEP_EP_CUDA_ARCHITECTURES}"
              LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/deep_ep_cpp_tllm.version

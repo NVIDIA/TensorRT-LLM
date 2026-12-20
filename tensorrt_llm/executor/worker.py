@@ -1,8 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import gc
 import os
+import pickle  # nosec B403
+import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import List, Optional
@@ -11,36 +29,56 @@ import zmq
 
 from tensorrt_llm.logger import logger
 
+from .._startup_errors import (StartupErrorInfo, classify_startup_error,
+                               wrap_worker_startup_error)
 from .._utils import mpi_comm, mpi_rank, print_all_stacks
-from ..bindings import executor as tllm
-from ..llmapi.llm_args import BaseLlmArgs
-from ..llmapi.mpi_session import set_mpi_session_cpp
+from ..llmapi.engine_client.postproc_worker import (PostprocWorker,
+                                                    postproc_worker_main)
+from ..llmapi.llm_args import BaseLlmArgs, TorchLlmArgs
 from ..llmapi.tokenizer import TokenizerBase
 from ..llmapi.tracer import VizTracer, set_global_tracer
 from ..llmapi.utils import ManagedThread, logger_debug, print_traceback_on_error
-from ..sampling_params import BatchedLogitsProcessor
-from .base_worker import BaseWorker, _init_hf_modules
-from .ipc import FusedIpcQueue, IpcQueue
-from .postproc_worker import (PostprocWorker, PostprocWorkerConfig,
-                              postproc_worker_main)
-from .request import CancellingRequest, GenerationRequest
+from ._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
+                                uses_collective_shutdown)
+from .base_worker import BaseWorker, _init_hf_modules, pack_final_responses
+from .ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
+from .mpi_session import set_mpi_session_cpp
+from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
+                      StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
-from .utils import (ErrorResponse, IntraProcessQueue, RequestError,
-                    WorkerCommIpcAddrs)
+from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
+                    RequestError, RequestRejectedError, WorkerCommIpcAddrs,
+                    _check_collective_rpc_guard)
 from .worker_process_monitor import capture_worker_process_identity
+from .zmq_wire.transport import StrictProtoWireError, get_zmq_wire_mode
 
 __all__ = [
     "GenerationExecutorWorker",
 ]
+
+# Home of the architecture registries, imported on demand: a worker that never
+# touches the PyTorch model zoo should not pay for it.
+_MODELING_UTILS_MODULE = "tensorrt_llm._torch.models.modeling_utils"
+
+# Probed (not imported) in shutdown() so a non-MegaMoE run does not pull in
+# the MoE stack just to release an empty cache. Must stay in sync with the
+# real module path -- a mismatch silently degrades the release to a no-op.
+_MEGA_MOE_DEEPGEMM_MODULE = (
+    "tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_deepgemm")
+_MEGA_MOE_CUTEDSL_MODULE = (
+    "tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op")
+_PY_EXECUTOR_MODULE = "tensorrt_llm._torch.pyexecutor.py_executor"
+
+# Serializes the lazy check-then-start of ManagedThread in start_thread().
+# Kept module-level because unit tests bind start_thread() onto lightweight
+# worker stubs without running GenerationExecutorWorker.__init__.
+_START_THREAD_LOCK = threading.Lock()
 
 
 class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
 
     def __init__(
         self,
-        engine: Path,
-        executor_config: Optional[tllm.ExecutorConfig] = None,
-        batched_logits_processor: Optional[BatchedLogitsProcessor] = None,
         postproc_worker_config: Optional[PostprocWorkerConfig] = None,
         is_llm_executor: Optional[bool] = None,
         hf_model_dir: Optional[Path] = None,
@@ -50,15 +88,13 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         hmac_key: bytes = b"",
     ) -> None:
         super().__init__(
-            engine=engine,
-            executor_config=executor_config,
-            batched_logits_processor=batched_logits_processor,
             postproc_worker_config=postproc_worker_config,
             is_llm_executor=is_llm_executor,
             hf_model_dir=hf_model_dir,
             tokenizer=tokenizer,
             llm_args=llm_args,
         )
+        self.rpc_server = None
 
         if (self.llm_args is not None
                 and getattr(self.llm_args, "enable_resource_governor", False)):
@@ -79,8 +115,48 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
             error_queue=self._error_queue,
             name="await_response_thread")
 
-    def start_thread(self, thread: ManagedThread):
-        if self.engine.can_enqueue_requests() and not thread.is_alive():
+    def collective_rpc(
+        self,
+        method: str,
+        args: tuple = (),
+        kwargs: Optional[dict] = None,
+        non_block: bool = False,
+        unique_reply_rank: Optional[int] = None,
+        target_ranks: int | list[int] | None = None,
+    ) -> list:
+        """Call a worker method directly and return its result in a list.
+
+        Only blocking calls without rank selection are supported. Runtime-memory
+        methods coordinate multi-rank execution internally; other methods require
+        a single-rank deployment, as with the MPI proxy dispatchers.
+        """
+        _check_collective_rpc_guard(self.llm_args.parallel_config.world_size,
+                                    unique_reply_rank,
+                                    target_ranks,
+                                    method=method)
+        if non_block:
+            raise NotImplementedError(
+                "GenerationExecutorWorker collective_rpc only supports blocking calls."
+            )
+        return [getattr(self, method)(*args, **(kwargs or {}))]
+
+    def start_thread(self, thread: ManagedThread) -> None:
+        if not (self.engine.can_enqueue_requests()
+                or self._is_checkpoint_leader()):
+            return
+        if thread.is_alive():
+            return
+        with _START_THREAD_LOCK:
+            if thread.is_alive():
+                return
+            if thread.ident is not None:
+                # Already exited: either stop() at shutdown (nothing to surface) or
+                # an engine event-loop crash, where restarting masks it into a peer
+                # MPI-collective hang. Wrap, since start() runs on every submit().
+                err = getattr(self.engine, "_event_loop_error", None)
+                if err is not None:
+                    raise RequestError(str(err)) from err
+                return
             thread.start()
 
     def await_response_task(self) -> bool:
@@ -95,38 +171,215 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
 
         if self.doing_shutdown:
             return
-        else:
-            self.doing_shutdown = True
+        if not uses_collective_shutdown(getattr(self, "llm_args", None)):
+            self._shutdown_rank_local()
+            return
+        self.doing_shutdown = True
+        shutdown_succeeded = False
+
+        try:
+            logger_debug(f'Worker {mpi_rank()} shutdown...\n', "yellow")
+
+            shutdown_error = None
+            # The server references this worker; a long-lived worker process would
+            # otherwise keep one server, its threads and sockets per LLM it hosted.
+            if self.rpc_server is not None:
+                try:
+                    self.rpc_server.shutdown()
+                    self.rpc_server = None
+                except BaseException as error:
+                    shutdown_error = error
+            # Reach the engine only through self.engine: a local reference or
+            # bound method would keep it alive through the gc.collect() below.
+            if self.engine is not None:
+                local_safe = bool(
+                    getattr(self, "_engine_shutdown_completed", False))
+                if not local_safe:
+                    try:
+                        thread = getattr(self, "await_response_thread", None)
+                        if thread is not None and thread.is_alive():
+                            thread.stop()
+                            thread.join()
+
+                        self.engine.shutdown()
+                        self._engine_shutdown_completed = True
+                        local_safe = True
+                    except BaseException as error:
+                        shutdown_error = error
+                try:
+                    if getattr(self.engine, "terminal_cleanup",
+                               None) is not None:
+                        if getattr(self.engine, "shutdown_all_ranks", False):
+                            self.engine.terminal_cleanup(local_safe=local_safe)
+                        elif local_safe:
+                            self.engine.terminal_cleanup()
+                except BaseException as error:
+                    if shutdown_error is None:
+                        shutdown_error = error
+
+                if (self.llm_args.backend == "pytorch"
+                        and hasattr(self, "checkpoint_loader")
+                        and self.checkpoint_loader is not None
+                        and shutdown_error is None):
+                    try:
+                        self.checkpoint_loader.cleanup()
+                    except BaseException as error:
+                        shutdown_error = error
+                    else:
+                        self.checkpoint_loader = None
+
+            # Keep every rank aligned before entering the next collective phase.
+            # A rank-local engine or checkpoint failure must prevent peers from
+            # advancing to symmetric-buffer release and process-group teardown.
+            shutdown_failures = mpi_comm().allgather(
+                None if shutdown_error is
+                None else f"{type(shutdown_error).__name__}: {shutdown_error}")
+            shutdown_failures = [
+                f"rank {rank}: {failure}"
+                for rank, failure in enumerate(shutdown_failures)
+                if failure is not None
+            ]
+            if shutdown_failures:
+                if shutdown_error is not None:
+                    raise shutdown_error
+                raise RuntimeError("Worker shutdown failed: " +
+                                   "; ".join(shutdown_failures))
+
+            # MegaMoE's NVLink symmetric-memory activation workspaces are
+            # rendezvoused over the EP group, so they must go before the
+            # destroy_process_group() below.
+            mega_moe = sys.modules.get(_MEGA_MOE_DEEPGEMM_MODULE)
+            symm_release_error = None
+            if mega_moe is not None:
+                try:
+                    mega_moe.release_symm_buffer_cache()
+                except BaseException as error:
+                    symm_release_error = error
+            cutedsl_megamoe = sys.modules.get(_MEGA_MOE_CUTEDSL_MODULE)
+            if (cutedsl_megamoe is not None
+                    and cutedsl_megamoe.IS_MEGAMOE_OP_AVAILABLE):
+                try:
+                    py_executor_mod = sys.modules.get(_PY_EXECUTOR_MODULE)
+                    if not (py_executor_mod is not None
+                            and py_executor_mod.has_live_py_executors()):
+                        cutedsl_megamoe.release_megamoe_caches()
+                except BaseException as error:
+                    if symm_release_error is None:
+                        symm_release_error = error
+            # No rank may destroy its process group while a peer still needs that
+            # group to retry symmetric-buffer destruction.
+            symm_release_failures = mpi_comm().allgather(
+                None if symm_release_error is None else
+                f"{type(symm_release_error).__name__}: {symm_release_error}")
+            symm_release_failures = [
+                f"rank {rank}: {failure}"
+                for rank, failure in enumerate(symm_release_failures)
+                if failure is not None
+            ]
+            if symm_release_failures:
+                if symm_release_error is not None:
+                    raise symm_release_error
+                raise RuntimeError("MegaMoE symm-buffer release failed: " +
+                                   "; ".join(symm_release_failures))
+
+            # Destroy torch distributed process groups so that NCCL communicators
+            # are torn down cleanly before MPI session shutdown and process exit.
+            # This is done here (not in PyExecutor.shutdown()) because the MPI
+            # worker owns the process group. In the Ray path the process group
+            # belongs to RayWorkerWrapper and must not be destroyed by the engine.
+            import torch.distributed
+            if torch.distributed.is_initialized():
+                torch.distributed.destroy_process_group()
+
+            # Every step a retry would repeat has succeeded, so drop the engine
+            # now: the gc.collect() below can free it only once nothing
+            # references it.
+            self.engine = None
+            self._engine_shutdown_completed = False
+
+            # Return this rank's GPU memory to the driver. Under an external MPI
+            # launch (mpirun/srun, e.g. CI), the worker process is long-lived and
+            # shared across successive LLM instances: a new GenerationExecutorWorker
+            # is built for each LLM, but the OS process -- and with it the CUDA
+            # context and PyTorch caching allocator -- persists.
+            gc.collect()
+            torch.cuda.empty_cache()
+
+            shutdown_succeeded = True
+            logger_debug(f"Worker {mpi_rank()} shutdown done.\n", "yellow")
+
+            # Raise background-thread errors only after the commit above, which
+            # every rank has reached, so a retry cannot re-enter collectives.
+            self._handle_background_error()
+        finally:
+            # A failed collective shutdown can be retried only explicitly.
+            self._collective_shutdown_failed = not shutdown_succeeded
+            if not shutdown_succeeded:
+                self.doing_shutdown = False
+
+    def _shutdown_rank_local(self):
+        """Best-effort teardown for configurations without collective EP resources."""
+        self.doing_shutdown = True
 
         logger_debug(f'Worker {mpi_rank()} shutdown...\n', "yellow")
 
+        # The server references this worker; a long-lived worker process would
+        # otherwise keep one server, its threads and sockets per LLM it hosted.
+        if self.rpc_server is not None:
+            self.rpc_server.shutdown()
+            self.rpc_server = None
+
         if self.engine is not None:
-            if self.engine.can_enqueue_requests():
-                if self.await_response_thread.is_alive():
-                    self.await_response_thread.stop()
-                    self.await_response_thread.join()
+            thread = getattr(self, "await_response_thread", None)
+            if thread is not None and thread.is_alive():
+                thread.stop()
+                thread.join()
 
             self.engine.shutdown()
+            # Call the hook without binding it to a local: a bound method
+            # would keep the engine reachable through the gc.collect() below,
+            # so its reference cycles, and the GPU memory they hold, would
+            # outlive this shutdown.
+            if getattr(self.engine, "local_cleanup", None) is not None:
+                self.engine.local_cleanup()
             self.engine = None
 
-            if self.llm_args is not None:
-                assert self._executor_config is None, "An empty executor_config is expected in shutdown when LLM arguments are defined."
-                if (self.llm_args.backend == "pytorch"
-                        and hasattr(self, "checkpoint_loader")
-                        and self.checkpoint_loader is not None):
-                    self.checkpoint_loader.cleanup()
-                    self.checkpoint_loader = None
-            else:
-                if hasattr(
-                        self._executor_config, "checkpoint_loader"
-                ) and self._executor_config.checkpoint_loader is not None:
-                    self._executor_config.checkpoint_loader.cleanup()
-                    self._executor_config.checkpoint_loader = None
+            if (self.llm_args.backend == "pytorch"
+                    and hasattr(self, "checkpoint_loader")
+                    and self.checkpoint_loader is not None):
+                self.checkpoint_loader.cleanup()
+                self.checkpoint_loader = None
+
+        # MegaMoE's NVLink symmetric-memory activation workspaces are
+        # rendezvoused over the EP group, so they must go before the
+        # destroy_process_group() below. Never let a failure here escape:
+        # doing_shutdown is already set, so a retry would no-op, and skipping
+        # the teardown below would leave NCCL communicators alive -- turning a
+        # MegaMoE-only failure into a worker teardown hang.
+        mega_moe = sys.modules.get(_MEGA_MOE_DEEPGEMM_MODULE)
+        if mega_moe is not None:
+            try:
+                mega_moe.release_symm_buffer_cache()
+            except Exception as e:
+                logger.error(
+                    f"Failed to release MegaMoE symm buffers on shutdown: {e}")
+        cutedsl_megamoe = sys.modules.get(_MEGA_MOE_CUTEDSL_MODULE)
+        if (cutedsl_megamoe is not None
+                and cutedsl_megamoe.IS_MEGAMOE_OP_AVAILABLE):
+            try:
+                py_executor_mod = sys.modules.get(_PY_EXECUTOR_MODULE)
+                if not (py_executor_mod is not None
+                        and py_executor_mod.has_live_py_executors()):
+                    cutedsl_megamoe.release_megamoe_caches()
+            except Exception as e:
+                logger.error(
+                    f"Failed to release CuteDSL MegaMoE caches on shutdown: {e}"
+                )
 
         # Destroy torch distributed process groups so that NCCL communicators
         # are torn down cleanly before MPI session shutdown and process exit.
         # This is done here (not in PyExecutor.shutdown()) because the MPI
-        # worker owns the process group.  In the Ray path the process group
+        # worker owns the process group. In the Ray path the process group
         # belongs to RayWorkerWrapper and must not be destroyed by the engine.
         import torch.distributed
         if torch.distributed.is_initialized():
@@ -134,15 +387,8 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
 
         # Return this rank's GPU memory to the driver. Under an external MPI
         # launch (mpirun/srun, e.g. CI), the worker process is long-lived and
-        # shared across successive LLM instances: a new GenerationExecutorWorker
-        # is built for each LLM, but the OS process -- and with it the CUDA
-        # context and PyTorch caching allocator -- persists. Setting
-        # `self.engine = None` above is not enough to free the GPU: reference
-        # cycles keep the model tensors alive until a later GC, and the allocator
-        # holds freed blocks as "reserved" instead of returning them. Without
-        # this, the previous model's ~weights-sized reservation carries into the
-        # next LLM built in this process and can OOM its load (e.g. back-to-back
-        # tests in one CI shard).
+        # shared across successive LLM instances, so the previous model's
+        # reservation would otherwise carry into the next LLM in this process.
         gc.collect()
         torch.cuda.empty_cache()
 
@@ -154,22 +400,160 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
     def block_subordinates(self):
         if self.rank != 0:
             from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-            if isinstance(self.engine, PyExecutor):
+            from tensorrt_llm._torch.pyexecutor.scheduled_encoder_executor import \
+                ScheduledEncoderExecutor
+            if isinstance(self.engine, (PyExecutor, ScheduledEncoderExecutor)):
                 self.engine.wait_shutdown()
+
+
+def _incoming_requests(
+    request_queue: IpcQueue,
+    worker: BaseWorker | None = None,
+    serve_engine_wire_mode: str = "off",
+) -> Iterator[object]:
+    """Yield the proxy's requests until its shutdown sentinel arrives.
+
+    With TRTLLM_PROXY_BATCH_REQUESTS=1 the proxy sends a burst of requests as
+    one list of pickled requests. ``request_queue.get()`` has already
+    authenticated that message, and with it every payload inside.
+
+    With TLLM_ENGINE_PROTO_MODE=auto|strict the proxy may also send
+    serve_engine.v1 frames, which ``request_queue.get()`` returns as
+    RawServeEngineFrame after checking their HMAC; in strict mode it sends
+    nothing else. A request in such a frame that cannot be rebuilt is yielded
+    as the ErrorResponse that fails only that request.
+    """
+    strict = serve_engine_wire_mode == "strict"
+    while (msg := request_queue.get()) is not None:
+        if isinstance(msg, RawServeEngineFrame):
+            from .zmq_wire.worker_bridge import worker_decode_raw_frame
+            for item in worker_decode_raw_frame(msg.data,
+                                                request_queue.hmac_key,
+                                                worker=worker,
+                                                strict=strict,
+                                                verify_hmac=False):
+                if item is None:
+                    return
+                yield item
+        elif strict:
+            from .zmq_wire.transport import StrictProtoWireError
+            raise StrictProtoWireError(
+                "Strict serve_engine ZMQ mode rejected a pickled request "
+                f"message ({type(msg).__name__})")
+        elif isinstance(msg, list):
+            for payload in msg:
+                yield pickle.loads(payload)  # nosec B301
+        else:
+            yield msg
+        # Hold no request while the next get() blocks.
+        msg = item = payload = None
+
+
+_AWAIT_RESPONSE_STOP_TIMEOUT_S = 60.0
+
+
+def _run_worker_pre_barrier_prelude(llm_args: Optional[BaseLlmArgs]) -> None:
+    """Replay env overrides, configure MoE launch queues, and sync MPI ranks."""
+    launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
+    if llm_args is not None and llm_args.env_overrides:
+        # MPI may have cached the parent's environment before this worker was
+        # spawned, so replay overrides before any rebalance state is inspected.
+        os.environ.update(llm_args.env_overrides)
+
+    # Configure per-layer dynamic EPLB before MPI or CUDA state is created.
+    if llm_args is not None and llm_args.backend == "pytorch":
+        queue_overrides = configure_moe_launch_queues(
+            getattr(llm_args, "moe_config", None),
+            llm_args.env_overrides,
+            initial_setting=launch_queues)
+        if queue_overrides is not llm_args.env_overrides:
+            llm_args.env_overrides = queue_overrides
+
+    def _print_stacks() -> None:
+        counter = 0
+        while True:
+            time.sleep(print_stacks_period)
+            counter += 1
+            logger.error(f"Printing stacks {counter} times")
+            print_all_stacks()
+
+    print_stacks_period = int(
+        os.getenv("TRTLLM_WORKER_PRINT_STACKS_PERIOD", "-1"))
+    if print_stacks_period > 0:
+        print_stacks_thread = threading.Thread(target=_print_stacks,
+                                               daemon=True)
+        print_stacks_thread.start()
+
+    mpi_comm().barrier()
+
+
+def _run_worker_post_barrier_prelude(
+    llm_args: Optional[BaseLlmArgs],
+    tracer_init_kwargs: Optional[dict[str, object]],
+    torch_external_model_modules: Optional[dict[str, str]],
+    *,
+    entry_name: str,
+) -> bool:
+    """Run post-barrier setup shared by ``worker_main`` and ``direct_worker_main``."""
+    if llm_args is not None and llm_args.trust_remote_code:
+        _init_hf_modules()
+
+    logger_debug(f"Worker {mpi_rank()} entering {entry_name}...\n", "green")
+
+    is_leader: bool = mpi_rank() == 0
+    if tracer_init_kwargs is not None and is_leader:
+        tracer = VizTracer(**tracer_init_kwargs)
+        tracer.register_exit()
+        tracer.start()
+        set_global_tracer(tracer)
+
+    # Architectures the driver registered from outside the built-in zoo, as
+    # module names. Declaring them leaves this process's zoo lazy: the one
+    # module behind an architecture is imported when that architecture is
+    # looked up, not because the driver happened to have imported it. An empty
+    # declaration is still worth making once the registries exist, so a worker
+    # reused by a driver without custom modules releases the previous driver's
+    # providers; before that there is nothing registered to release.
+    if torch_external_model_modules or _MODELING_UTILS_MODULE in sys.modules:
+        from tensorrt_llm._torch.models.modeling_utils import \
+            register_external_model_modules
+        register_external_model_modules(torch_external_model_modules or {})
+
+    return is_leader
+
+
+def _classify_and_log_startup_error(error: Exception) -> StartupErrorInfo:
+    """Classify a worker construction failure and log its summary and traceback."""
+    info = classify_startup_error(error, rank=mpi_rank())
+    stage = f" during {info.stage}" if info.stage else ""
+    logger.error(f"Failed to initialize executor on rank {mpi_rank()}"
+                 f"{stage}: {info.summary}")
+    logger.error(traceback.format_exc())
+    logger_debug(f"error: {traceback.format_exc()}", "red")
+    return info
+
+
+def _maybe_disable_worker_gc() -> None:
+    """Disable Python GC (and dynamo post-compile GC) when configured via env."""
+    if os.getenv("TRTLLM_WORKER_DISABLE_GC", "0") == "1":
+        gc.disable()
+        # With automatic GC off, dynamo's post-compile gc.collect(1) walks every
+        # object allocated since the previous compile (seconds per recompile).
+        if "TORCH_DYNAMO_RUN_GC_AFTER_COMPILE" not in os.environ:
+            import torch._dynamo.config
+            torch._dynamo.config.run_gc_after_compile = False
 
 
 @print_traceback_on_error
 def worker_main(
-    engine: Path,
     worker_queues: WorkerCommIpcAddrs,
     log_level: str,
-    executor_config: Optional[tllm.ExecutorConfig] = None,
-    batched_logits_processor: Optional[BatchedLogitsProcessor] = None,
     worker_cls: type = GenerationExecutorWorker,
     tracer_init_kwargs: Optional[dict] = None,
-    _torch_model_class_mapping: Optional[dict] = None,
+    _torch_external_model_modules: Optional[dict] = None,
     postproc_worker_config: Optional[PostprocWorkerConfig] = None,
     ready_signal: Optional[str] = None,
+    worker_process_identities_signal: Optional[bytes] = None,
     is_llm_executor: Optional[
         bool] = True,  # whether it's the main executor instance
     hf_model_dir: Optional[Path] = None,
@@ -177,7 +561,23 @@ def worker_main(
     llm_args: Optional[BaseLlmArgs] = None,
     rpc_addr: Optional[str] = None,
     hmac_key: bytes = b"",
+    control_addr: Optional[str] = None,
 ) -> None:
+
+    launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
+    if llm_args is not None and llm_args.env_overrides:
+        # MPI may have cached the parent's environment before this worker was
+        # spawned, so replay overrides before any rebalance state is inspected.
+        os.environ.update(llm_args.env_overrides)
+
+    # Configure per-layer dynamic EPLB before MPI or CUDA state is created.
+    if llm_args is not None and llm_args.backend == "pytorch":
+        queue_overrides = configure_moe_launch_queues(
+            getattr(llm_args, "moe_config", None),
+            llm_args.env_overrides,
+            initial_setting=launch_queues)
+        if queue_overrides is not llm_args.env_overrides:
+            llm_args.env_overrides = queue_overrides
 
     def _print_stacks():
         counter = 0
@@ -196,18 +596,12 @@ def worker_main(
 
     mpi_comm().barrier()
 
-    if llm_args is not None and llm_args.env_overrides:
-        # this is needed because MPI_Init seems to cache the env at import time.
-        # The cached env snapshot is used to spawn workers.
-        # Any env overrides to the main process after tensorrt_llm import
-        # may not get reflected in the spawned worker process, no matter how early,
-        # unless we update it explicitly here.
-        os.environ.update(llm_args.env_overrides)
-
-    if llm_args is not None and llm_args.trust_remote_code:
-        _init_hf_modules()
-
-    logger_debug(f"Worker {mpi_rank()} entering worker_main...\n", "green")
+    is_leader = _run_worker_post_barrier_prelude(
+        llm_args=llm_args,
+        tracer_init_kwargs=tracer_init_kwargs,
+        torch_external_model_modules=_torch_external_model_modules,
+        entry_name="worker_main",
+    )
 
     result_queue: Optional[IpcQueue] = None
     result_queues: Optional[List[IpcQueue]] = None
@@ -215,32 +609,72 @@ def worker_main(
 
     postproc_worker_config = postproc_worker_config or PostprocWorkerConfig()
 
-    is_leader: bool = mpi_rank() == 0
     # Multi-frontend serving: the worker binds the request ingress (PULL)
     # and pushes responses to per-frontend result lanes.
     multi_frontend_addrs = worker_queues.frontend_result_queue_addrs
     frontend_result_queues: Optional[List[FusedIpcQueue]] = None
-    if tracer_init_kwargs is not None and is_leader:
-        tracer = VizTracer(**tracer_init_kwargs)
-        tracer.register_exit()
-        tracer.start()
-        set_global_tracer(tracer)
-
-    if _torch_model_class_mapping is not None:
-        from tensorrt_llm._torch.models.modeling_auto import MODEL_CLASS_MAPPING
-        MODEL_CLASS_MAPPING.update(**_torch_model_class_mapping)
 
     set_mpi_session_cpp(mpi_comm())
 
+    serve_engine_wire_mode = get_zmq_wire_mode()
+    if (is_leader and serve_engine_wire_mode == "strict"
+            and postproc_worker_config.enabled):
+        raise StrictProtoWireError(
+            "Strict serve_engine ZMQ mode cannot run with postprocess workers "
+            "enabled (disable postproc_worker_config or use "
+            "TLLM_ENGINE_PROTO_MODE=auto/off).")
+    if is_leader and serve_engine_wire_mode != "off":
+        from .zmq_wire.worker_bridge import reset_worker_wire_state
+        reset_worker_wire_state()
+
+    # Synchronous ack channel back to the proxy for control requests
+    # (start_profile / stop_profile). Connected on first use rather
+    # than at startup: the proxy only binds its end when profiling is
+    # actually requested, and it passes the address on the request,
+    # so a deployment that never profiles never creates this socket.
+    profile_ack_queue = None
+
+    def send_profile_ack(
+        kind: str,
+        err: str | ValueError | None,
+        req: StartProfileRequest | StopProfileRequest,
+    ) -> None:
+        nonlocal profile_ack_queue
+        addr = getattr(req, "ack_addr", None)
+        if addr is None:
+            return
+        if profile_ack_queue is None:
+            profile_ack_queue = IpcQueue(
+                addr,
+                is_server=False,
+                name="worker_profile_ack_queue",
+                serve_engine_wire_enabled=(serve_engine_wire_mode != "off"),
+                serve_engine_wire_strict=(serve_engine_wire_mode == "strict"))
+        request_id = getattr(req, "request_id", None)
+        if serve_engine_wire_mode != "off":
+            from .zmq_wire.worker_bridge import send_profile_ack_frame
+            if send_profile_ack_frame(
+                    profile_ack_queue,
+                    kind,
+                    err,
+                    request_id=request_id,
+                    strict=(serve_engine_wire_mode == "strict")):
+                return
+        profile_ack_queue.put((kind, err, request_id))
+
+    worker_init_status_queue = request_queue = None
     if is_leader:
         # Only set the log level for the leader process, the other processes will
         # inherit the log level from "TLLM_LOG_LEVEL" environment variable
         logger.set_level(log_level)
-        request_queue = IpcQueue(worker_queues.request_queue_addr,
-                                 is_server=multi_frontend_addrs is not None,
-                                 socket_type=zmq.PULL if multi_frontend_addrs
-                                 is not None else zmq.PAIR,
-                                 name="worker_request_queue")
+        request_queue = IpcQueue(
+            worker_queues.request_queue_addr,
+            is_server=multi_frontend_addrs is not None,
+            socket_type=zmq.PULL
+            if multi_frontend_addrs is not None else zmq.PAIR,
+            name="worker_request_queue",
+            serve_engine_wire_enabled=serve_engine_wire_mode != "off",
+            serve_engine_wire_strict=serve_engine_wire_mode == "strict")
         worker_init_status_queue = IpcQueue(
             worker_queues.worker_init_status_queue_addr,
             is_server=False,
@@ -251,7 +685,6 @@ def worker_main(
             is_server=False,
             name="worker_resource_governor_queue"
         ) if worker_queues.resource_governor_queue_addr else None
-
         if postproc_worker_config.enabled:
             # IPC queues for sending inputs to the postprocess parallel
             # processes, each one is a PAIR zmq socket
@@ -279,8 +712,109 @@ def worker_main(
                                          fuse_message=False,
                                          name="worker_result_queue")
 
-    def notify_proxy_threads_to_quit():
+    worker: Optional[GenerationExecutorWorker] = None
+    notified_proxy_threads = False
+    response_shm_token: Optional[str] = None
+    worker_publisher_stopped = False
+    all_result_lanes_failed = False
+
+    def notify_proxy_threads_to_quit(raise_on_failure: bool = True) -> None:
+        nonlocal notified_proxy_threads, worker_publisher_stopped, all_result_lanes_failed
+        if notified_proxy_threads:
+            return
+        notified_proxy_threads = True
         # Signal the dispatcher thread in every frontend proxy to quit
+        if serve_engine_wire_mode != "off" and (
+                result_queue is not None or frontend_result_queues is not None):
+            # Stop the response thread before sending the shutdown sentinel or
+            # resetting wire state so no in-flight publish can race with frame_seq
+            # teardown or trail the sentinel on a result queue.
+            publisher_stopped = True
+            stop_err_detail: Optional[str] = None
+            if worker is not None:
+                resp_thread = getattr(worker, "await_response_thread", None)
+                if resp_thread is not None and resp_thread.is_alive():
+                    try:
+                        resp_thread.stop()
+                        resp_thread.join(timeout=_AWAIT_RESPONSE_STOP_TIMEOUT_S)
+                    except Exception as stop_err:
+                        stop_err_detail = str(stop_err)
+                        logger.warning(
+                            f"Failed to stop await_response_thread cleanly "
+                            f"before notifying proxy threads: {stop_err}")
+                    publisher_stopped = not resp_thread.is_alive()
+            worker_publisher_stopped = publisher_stopped
+            from .zmq_wire.worker_bridge import (dump_wire_stats_if_configured,
+                                                 reset_worker_wire_state,
+                                                 send_shutdown_sentinel)
+            if not publisher_stopped:
+                dump_wire_stats_if_configured()
+                msg = (
+                    "await_response_thread did not stop within the shutdown "
+                    "timeout; skipping serve_engine shutdown sentinel and wire "
+                    "state reset to avoid concurrent ZMQ socket access")
+                if stop_err_detail:
+                    msg = f"{msg} ({stop_err_detail})"
+                logger.error(msg)
+                if raise_on_failure:
+                    raise RuntimeError(msg)
+                return
+            strict = serve_engine_wire_mode == "strict"
+            failed_lanes: list[str] = []
+
+            # await_response_thread has exited and been joined above, forming
+            # the full memory barrier required by libzmq before migrating the
+            # result sockets back to the worker_main thread for sentinel send.
+            def _handoff_socket_owner(q_obj: object) -> None:
+                zmq_q = getattr(q_obj, "queue", q_obj)
+                transfer = getattr(zmq_q, "transfer_thread_ownership", None)
+                if callable(transfer):
+                    transfer()
+
+            try:
+                if result_queue is not None:
+                    try:
+                        _handoff_socket_owner(result_queue)
+                        if not send_shutdown_sentinel(result_queue,
+                                                      strict=strict):
+                            failed_lanes.append("result_queue")
+                    except Exception as send_err:
+                        failed_lanes.append(f"result_queue ({send_err})")
+                else:
+                    for frontend_id, q in enumerate(frontend_result_queues):
+                        try:
+                            _handoff_socket_owner(q)
+                            if not send_shutdown_sentinel(
+                                    q, sub_tag=frontend_id, strict=strict):
+                                failed_lanes.append(f"lane {frontend_id}")
+                        except Exception as send_err:
+                            failed_lanes.append(
+                                f"lane {frontend_id} ({send_err})")
+            finally:
+                dump_wire_stats_if_configured()
+                reset_worker_wire_state()
+            if failed_lanes:
+                msg = ("Failed to deliver serve_engine shutdown sentinel to "
+                       f"{', '.join(failed_lanes)}")
+                # In multi-frontend mode an already-exited or never-attached
+                # frontend leaves its PUSH lane without a peer. Warn on partial
+                # delivery so normal shutdown still completes for active
+                # frontends, and only fail when every lane (or the single
+                # result_queue) could not be notified.
+                is_partial_multilane = (frontend_result_queues is not None
+                                        and len(frontend_result_queues) > 0
+                                        and len(failed_lanes)
+                                        < len(frontend_result_queues))
+                all_result_lanes_failed = not is_partial_multilane
+                if is_partial_multilane:
+                    logger.warning(
+                        f"{msg} (some multi-frontend lanes were unreachable or "
+                        "already exited; remaining frontends were notified)")
+                else:
+                    logger.error(msg)
+                    if raise_on_failure:
+                        raise RuntimeError(msg)
+            return
         if result_queue is not None:
             result_queue.put(None)
         elif frontend_result_queues is not None:
@@ -302,6 +836,10 @@ def worker_main(
                               [worker_queues.result_queue_addr])
 
         assert result_queues is not None
+        # A reused worker process may still hold cyclic garbage from the LLM it
+        # hosted before, including CUDA objects. Collect it here: a forked
+        # postprocess worker that finalizes them aborts on CUDA.
+        gc.collect()
         postproc_worker_pool = ProcessPoolExecutor(
             max_workers=postproc_worker_config.num_postprocess_workers)
         for i in range(postproc_worker_config.num_postprocess_workers):
@@ -329,83 +867,297 @@ def worker_main(
     mpi_comm().barrier()
     worker_process_identities = mpi_comm().allgather(
         capture_worker_process_identity(mpi_rank()))
+
+    # Publish the process identities before backend construction begins. Model
+    # construction can load weights for several minutes, and an externally
+    # killed worker may not complete its MPI future. Registering the workers at
+    # this point lets the proxy observe such a death while it is still waiting
+    # for the READY signal.
+    if is_leader and worker_process_identities_signal is not None:
+        identities_msg = (worker_process_identities_signal, None,
+                          worker_process_identities)
+        if not worker_init_status_queue.notify_with_retry(identities_msg):
+            # The failed status queue cannot report its own failure. Let this
+            # escape through the MPI future so the proxy can observe it.
+            raise RuntimeError(
+                "Failed to deliver worker process identities to proxy")
+
     logger_debug(f"Worker {mpi_rank()} ready to setup backend...\n", "green")
 
     try:
-        worker: GenerationExecutorWorker = worker_cls(
-            engine,
-            executor_config,
-            batched_logits_processor,
-            postproc_worker_config=postproc_worker_config,
+        worker = worker_cls(postproc_worker_config=postproc_worker_config,
+                            is_llm_executor=is_llm_executor,
+                            hf_model_dir=hf_model_dir,
+                            tokenizer=tokenizer,
+                            llm_args=llm_args,
+                            rpc_addr=rpc_addr,
+                            hmac_key=hmac_key)
+    except Exception as e:
+        # Classify here: the cause chain and traceback are lost once the
+        # exception is pickled to the proxy.
+        info = _classify_and_log_startup_error(e)
+        if not is_leader:
+            # Only the leader has a status queue. The proxy sees a non-leader's
+            # failure through the rank's MPI future, or through the launcher,
+            # which forwards only the type and message of a raised exception.
+            raise wrap_worker_startup_error("Executor worker returned error",
+                                            info) from None
+        # Send error message with confirmation
+        error_msg = (e, traceback.format_exc(), info)
+        if not worker_init_status_queue.notify_with_retry(error_msg):
+            logger.error("Failed to deliver error message to proxy")
+        return
+
+    # The leader sends responses straight to the proxy unless it post-processes
+    # them, routes them to frontends, or encodes them as serve_engine.v1 frames,
+    # so the other ranks can pack the final responses of their prefill-only requests.
+    if (not postproc_worker_config.enabled and multi_frontend_addrs is None
+            and serve_engine_wire_mode == "off"):
+        worker.engine.peer_response_packer = pack_final_responses
+
+    _maybe_disable_worker_gc()
+
+    control_server = None
+    try:
+        with worker:
+            try:
+                worker.block_subordinates()
+
+                if is_leader:
+                    if postproc_worker_config.enabled:
+                        worker.set_postproc_queues(result_queues)
+                        if serve_engine_wire_mode == "strict":
+                            # Strict mode rejects postprocess workers when publishing.
+                            worker._await_response_helper.serve_engine_wire_mode = (
+                                "strict")
+                        elif serve_engine_wire_mode == "auto":
+                            # Postprocess workers read pickled batches over paired
+                            # IPC queues; keep the helper off the proto wire and
+                            # record one fallback instead of retrying on every step.
+                            from .zmq_wire.worker_bridge import _bump_stat
+                            _bump_stat("pickle_fallbacks")
+                    elif frontend_result_queues is not None:
+                        if serve_engine_wire_mode != "off":
+                            from .zmq_wire.worker_bridge import \
+                                init_worker_response_shm_token
+                            response_shm_token = init_worker_response_shm_token(
+                            )
+                        worker.set_frontend_result_queues(
+                            frontend_result_queues)
+                        # Only these ZeroMQ IPC result queues carry serve_engine.v1 frames.
+                        worker._await_response_helper.serve_engine_wire_mode = (
+                            serve_engine_wire_mode)
+                    else:
+                        if serve_engine_wire_mode != "off":
+                            from .zmq_wire.worker_bridge import \
+                                init_worker_response_shm_token
+                            response_shm_token = init_worker_response_shm_token(
+                            )
+                        worker.set_result_queue(result_queue)
+                        worker.proxy_holds_results = True
+                        # Only these ZeroMQ IPC result queues carry serve_engine.v1 frames.
+                        worker._await_response_helper.serve_engine_wire_mode = (
+                            serve_engine_wire_mode)
+
+                    if control_addr is not None and serve_engine_wire_mode != "off":
+                        from .zmq_wire.control import ZmqControlServer
+
+                        control_server = ZmqControlServer(
+                            worker, control_addr, hmac_key)
+                        control_server.start()
+
+                    # Send ready signal with confirmation
+                    if response_shm_token is not None:
+                        ready_msg = (ready_signal, None,
+                                     worker_process_identities,
+                                     response_shm_token)
+                    else:
+                        ready_msg = (ready_signal, None,
+                                     worker_process_identities)
+                    if not worker_init_status_queue.notify_with_retry(
+                            ready_msg):
+                        logger.warning(
+                            "Failed to deliver ready signal to proxy, continuing anyway"
+                        )
+                    if resource_governor_queue is not None:
+                        # Swap rank 0 to the proxy IPC queue after construction.
+                        # The resource-governor flag is already enabled on all
+                        # ranks.
+                        worker.engine.set_resource_governor_queue(
+                            resource_governor_queue)
+                    if (isinstance(llm_args, TorchLlmArgs)
+                            and llm_args.enable_client_io_during_gpu_wait):
+                        # Parse each received request while the executor waits on the GPU.
+                        request_queue.parse_gate = worker.engine.wait_for_intake_window
+
+                    for req in _incoming_requests(
+                            request_queue,
+                            worker=worker,
+                            serve_engine_wire_mode=serve_engine_wire_mode):
+                        if isinstance(req, CancellingRequest):
+                            worker.abort_request(req.id)
+                        elif isinstance(req, StartProfileRequest):
+                            ack_err: str | ValueError | None = None
+                            try:
+                                worker.start_profile(
+                                    output_dir=req.output_dir,
+                                    num_steps=req.num_steps,
+                                    start_step=req.start_step,
+                                    activities=req.activities,
+                                    with_stack=req.with_stack,
+                                    record_shapes=req.record_shapes,
+                                    profile_memory=req.profile_memory,
+                                    profile_prefix=req.profile_prefix,
+                                )
+                            except (RequestError, ValueError, TypeError,
+                                    RuntimeError, OSError) as e:
+                                logger.warning(f"start_profile rejected: {e}")
+                                ack_err = ValueError(str(e)) if isinstance(
+                                    e, ValueError) else str(e)
+                            send_profile_ack("start", ack_err, req)
+                        elif isinstance(req, StopProfileRequest):
+                            # Acknowledge only after the executor finishes flushing.
+                            ack_err = None
+                            try:
+                                worker.stop_profile()
+                            except (RequestError, ValueError, TypeError,
+                                    RuntimeError, OSError) as e:
+                                logger.warning(f"stop_profile rejected: {e}")
+                                ack_err = ValueError(str(e)) if isinstance(
+                                    e, ValueError) else str(e)
+                            send_profile_ack("stop", ack_err, req)
+                        elif isinstance(req, ErrorResponse):
+                            # A serve_engine.v1 request that could not be rebuilt:
+                            # only that client gets the error. Ensure the response
+                            # thread is running even if this is the very first request.
+                            worker.start()
+                            worker._await_response_helper.temp_error_responses.put(
+                                req)
+                        elif isinstance(req, GenerationRequest):
+                            try:
+                                worker.submit(req)
+                            except RequestError as e:
+                                rejected = isinstance(e, RequestRejectedError)
+                                if rejected:
+                                    # A client error; the server logs it.
+                                    logger.debug(
+                                        f"Request {req.id} rejected: {e}")
+                                else:
+                                    logger.error(f"submit request failed: {e}")
+                                    logger.error(traceback.format_exc())
+                                # A fresh rejection, as e's traceback would keep
+                                # req alive; no local outlives this block.
+                                worker._await_response_helper.temp_error_responses.put(
+                                    ErrorResponse(
+                                        req.id,
+                                        RequestRejectedError(str(e))
+                                        if rejected else e, req.id))
+                                # Nor does the loop hold it until the next request.
+                                del req
+                        else:
+                            raise ValueError(
+                                f"Unknown request type: {type(req)}")
+
+                    notify_proxy_threads_to_quit()
+
+            except GenerationExecutorWorker.WorkerExit as e:
+                # This will capture by the with-statement and exit normally.
+                raise e
+
+            except Exception as e:  # other critical errors
+                if is_leader:
+                    notify_proxy_threads_to_quit(raise_on_failure=False)
+                logger.error(traceback.format_exc())
+                # This will be captured by mpi4py and handled by future.done_callback
+                raise e
+            finally:
+                if control_server is not None:
+                    # Drain control RPCs while the worker context still owns the engine.
+                    control_server.close()
+    finally:
+        if is_leader and response_shm_token is not None:
+            resp_thread = getattr(worker, "await_response_thread", None)
+            publisher_stopped = worker_publisher_stopped or (
+                resp_thread is None or not resp_thread.is_alive())
+            if publisher_stopped:
+                # Sweep rank 0's response SHM token only when no proxy consumer
+                # can still be draining buffered frames (all result lanes failed
+                # or worker exited before notifying proxy threads). Under normal
+                # TLLM_SPAWN_PROXY_PROCESS=1 shutdown the proxy may still be
+                # reading tail frames before the sentinel arrives.
+                if all_result_lanes_failed or not notified_proxy_threads:
+                    from .zmq_wire.worker_bridge import \
+                        sweep_worker_response_shm
+                    sweep_worker_response_shm(response_shm_token)
+                if not notified_proxy_threads:
+                    from .zmq_wire.worker_bridge import reset_worker_wire_state
+                    reset_worker_wire_state()
+
+
+@print_traceback_on_error
+def direct_worker_main(
+    log_level: str,
+    leader_runner: Optional[Callable[[GenerationExecutorWorker], None]],
+    worker_cls: Callable[...,
+                         GenerationExecutorWorker] = GenerationExecutorWorker,
+    tracer_init_kwargs: Optional[dict[str, object]] = None,
+    _torch_external_model_modules: Optional[dict[str, str]] = None,
+    is_llm_executor: Optional[bool] = True,
+    hf_model_dir: Optional[Path] = None,
+    tokenizer: Optional[TokenizerBase] = None,
+    llm_args: Optional[BaseLlmArgs] = None,
+) -> None:
+    """Run an MPI worker rank in direct in-process mode without ZMQ IPC.
+
+    Rank 0 runs ``leader_runner(worker)`` in-process; subordinate ranks block
+    in ``worker.block_subordinates()`` until rank 0 shuts the worker down.
+
+    Args:
+        log_level: Logger level applied on rank 0.
+        leader_runner: Rank-0 callable invoked with the initialized worker
+            (required on rank 0; may be ``None`` on subordinate ranks).
+        worker_cls: Worker class or factory to instantiate.
+        tracer_init_kwargs: Optional VizTracer kwargs for rank 0.
+        _torch_external_model_modules: Optional external model architecture map.
+        is_llm_executor: Whether this worker is the main LLM executor.
+        hf_model_dir: Optional HuggingFace model directory.
+        tokenizer: Optional tokenizer passed to ``worker_cls``.
+        llm_args: Optional engine configuration passed to ``worker_cls``.
+    """
+    _run_worker_pre_barrier_prelude(llm_args)
+    is_leader: bool = mpi_rank() == 0
+    err = ("Direct worker mode requires a callable leader_runner on rank 0."
+           if is_leader and not callable(leader_runner) else None)
+    if errs := [e for e in mpi_comm().allgather(err) if e]:
+        raise ValueError(errs[0])
+
+    _run_worker_post_barrier_prelude(
+        llm_args=llm_args,
+        tracer_init_kwargs=tracer_init_kwargs,
+        torch_external_model_modules=_torch_external_model_modules,
+        entry_name="direct_worker_main",
+    )
+    set_mpi_session_cpp(mpi_comm())
+    if is_leader:
+        logger.set_level(log_level)
+
+    try:
+        worker = worker_cls(
+            postproc_worker_config=PostprocWorkerConfig(),
             is_llm_executor=is_llm_executor,
             hf_model_dir=hf_model_dir,
             tokenizer=tokenizer,
             llm_args=llm_args,
-            rpc_addr=rpc_addr,
-            hmac_key=hmac_key)
+            rpc_addr=None,
+            hmac_key=b"",
+        )
     except Exception as e:
-        logger.error(f"Failed to initialize executor on rank {mpi_rank()}: {e}")
-        logger.error(traceback.format_exc())
-        logger_debug(f"error: {traceback.format_exc()}", "red")
-        if is_leader:
-            # Send error message with confirmation
-            error_msg = (e, traceback.format_exc())
-            if not worker_init_status_queue.notify_with_retry(error_msg):
-                logger.error("Failed to deliver error message to proxy")
-        return
+        info = _classify_and_log_startup_error(e)
+        raise wrap_worker_startup_error("Executor worker returned error",
+                                        info) from None
 
-    # Optionally disable GC (default: not disabled)
-    if os.getenv("TRTLLM_WORKER_DISABLE_GC", "0") == "1":
-        gc.disable()
-
+    _maybe_disable_worker_gc()
     with worker:
-        try:
-            worker.block_subordinates()
-
-            if is_leader:
-                if postproc_worker_config.enabled:
-                    worker.set_postproc_queues(result_queues)
-                elif frontend_result_queues is not None:
-                    worker.set_frontend_result_queues(frontend_result_queues)
-                else:
-                    worker.set_result_queue(result_queue)
-
-                # Send ready signal with confirmation
-                ready_msg = (ready_signal, None, worker_process_identities)
-                if not worker_init_status_queue.notify_with_retry(ready_msg):
-                    logger.warning(
-                        "Failed to deliver ready signal to proxy, continuing anyway"
-                    )
-                if resource_governor_queue is not None:
-                    # Swap rank 0 to the proxy IPC queue after construction.
-                    # The resource-governor flag is already enabled on all
-                    # ranks.
-                    worker.engine.set_resource_governor_queue(
-                        resource_governor_queue)
-
-                while (req := request_queue.get()) is not None:
-                    if isinstance(req, CancellingRequest):
-                        worker.abort_request(req.id)
-                    elif isinstance(req, GenerationRequest):
-                        try:
-                            worker.submit(req)
-                        except RequestError as e:
-                            logger.error(f"submit request failed: {e}")
-                            logger.error(traceback.format_exc())
-                            worker._await_response_helper.temp_error_responses.put(
-                                ErrorResponse(req.id, e, req.id))
-                    else:
-                        raise ValueError(f"Unknown request type: {type(req)}")
-
-                notify_proxy_threads_to_quit()
-
-        except GenerationExecutorWorker.WorkerExit as e:
-            # This will capture by the with-statement and exit normally.
-            raise e
-
-        except Exception as e:  # other critical errors
-            if is_leader:
-                notify_proxy_threads_to_quit()
-            logger.error(traceback.format_exc())
-            # This will be captured by mpi4py and handled by future.done_callback
-            raise e
+        worker.block_subordinates()
+        if is_leader and leader_runner is not None:
+            leader_runner(worker)

@@ -13,7 +13,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from tensorrt_llm._torch.visual_gen.batching import BatchInfo
 from tensorrt_llm._torch.visual_gen.models.qwen_image import QwenImagePipeline
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _pipeline_with_captured_forward():
@@ -83,7 +86,7 @@ def test_infer_forwards_generation_params():
     assert captured["height"] == 768
     assert captured["width"] == 1024
     assert captured["num_inference_steps"] == 7
-    assert captured["true_cfg_scale"] == 3.25
+    assert captured["negative_prompt_cfg_scale"] == 3.25
     assert captured["seed"] == 123
     assert captured["max_sequence_length"] == 256
 
@@ -93,3 +96,11 @@ def test_infer_rejects_mismatched_negative_prompt_count():
     req = _req(["a", "b", "c"], negative_prompt=["n0", "n1"])
     with pytest.raises(ValueError, match="negative_prompt"):
         pipe.infer(req)
+
+
+def test_infer_preserves_request_batch_metadata():
+    pipe, captured = _pipeline_with_captured_forward()
+    req = _req(["a", "b"])
+    req.batch_info = BatchInfo((1, 2), (1, 1), (42, 17))
+    pipe.infer(req)
+    assert captured["_batch_info"] is req.batch_info
