@@ -1,0 +1,767 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for remote gRPC clock calibration, GetLoad, and FrontendPostprocPool."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import threading
+import time
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import grpc
+import pytest
+from google.protobuf.message import Message as ProtoMessage
+
+from tensorrt_llm._utils import AdjustedSteadyClock
+from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.contracts.engine.v1 import grpc_stubs, wire_codec
+from tensorrt_llm.executor.request import GenerationRequest, PostprocArgs, PostprocParams
+from tensorrt_llm.executor.utils import PostprocWorkerConfig
+from tensorrt_llm.llmapi.engine_client.grpc.clock_sync import MonotonicClockCalibrator
+from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
+from tensorrt_llm.llmapi.llm import RequestOutput
+from tensorrt_llm.llmapi.tokenizer import TokenizerBase
+from tensorrt_llm.sampling_params import SamplingParams
+from tensorrt_llm.serve.perf_metrics import (
+    CLOCK_SYNC_HEADER,
+    CROSS_HOST_ORDERING_INDETERMINABLE,
+    ENGINE_CLOCK_SYNC_HEADER,
+    adjusted_clock_from_headers,
+    assess_cross_host_ordering,
+    build_clock_sync_header,
+    build_metrics_headers,
+    build_metrics_record_from_headers,
+    build_request_metrics_record,
+    clock_sync_error_bound_from_headers,
+)
+
+pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
+
+_C = pb.common_pb2
+_ServicerCtx = grpc.aio.ServicerContext[object, object]
+
+
+class _MockTok(TokenizerBase):
+    name_or_path = "mock-clock-tok"
+    _VOCAB = {0: "", 1: "<bos>", 2: "<eos>", 10: "hello", 11: " world", 12: " STOP", 13: " tail"}
+
+    @property
+    def vocab_size(self) -> int:
+        return 64
+
+    @property
+    def eos_token_id(self) -> int:
+        return 2
+
+    @property
+    def bos_token_id(self) -> int:
+        return 1
+
+    @property
+    def pad_token_id(self) -> int:
+        return 0
+
+    @property
+    def tokenizer(self) -> _MockTok:
+        return self
+
+    def __len__(self) -> int:
+        return 64
+
+    def encode(self, text: str, add_special_tokens: bool = False, **_kwargs: object) -> list[int]:
+        del add_special_tokens
+        if not text:
+            return []
+        if "STOP" in text:
+            return [12]
+        return [10]
+
+    def decode(
+        self,
+        token_ids: int | list[int],
+        skip_special_tokens: bool = True,
+        **_kwargs: object,
+    ) -> str:
+        del skip_special_tokens
+        ids = [token_ids] if isinstance(token_ids, int) else list(token_ids)
+        return "".join(self._VOCAB.get(i, f"<{i}>") for i in ids)
+
+    def convert_ids_to_tokens(
+        self, ids: int | list[int], skip_special_tokens: bool = False
+    ) -> str | list[str]:
+        del skip_special_tokens
+        if isinstance(ids, int):
+            return self._VOCAB.get(ids, f"<{ids}>")
+        return [self._VOCAB.get(i, f"<{i}>") for i in ids]
+
+
+@dataclasses.dataclass
+class _MockEngineState:
+    caps: pb.capabilities_pb2.Capabilities
+    clock_shift_ns: int = 0
+    omit_host_clock: bool = False
+    tokens_to_emit: tuple[int, ...] = (10, 11)
+    stream_delay_s: float = 0.0
+    kv_blocks_used: int = 12
+    kv_blocks_total: int = 64
+    running_requests: int = 3
+    queued_requests: int = 1
+    want_iteration_stats_seen: list[bool] = dataclasses.field(default_factory=list)
+    cancel_reasons: list[int] = dataclasses.field(default_factory=list)
+
+
+class _MockEngineServer:
+    def __init__(self, state: _MockEngineState) -> None:
+        self.state = state
+        self.endpoint = ""
+        self._ready = threading.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop_evt: asyncio.Event | None = None
+        self._thread: threading.Thread | None = None
+        self._err: BaseException | None = None
+
+    def _engine_clock_ns(self) -> int:
+        if self.state.omit_host_clock:
+            return 0
+        return max(1, time.monotonic_ns() + self.state.clock_shift_ns)
+
+    def start(self) -> str:
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        assert self._ready.wait(timeout=10.0)
+        if self._err is not None:
+            raise self._err
+        return self.endpoint
+
+    def stop(self) -> None:
+        if self._loop is not None and self._stop_evt is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._stop_evt.set)
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+
+    def _run(self) -> None:
+        loop = asyncio.new_event_loop()
+        self._loop = loop
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(self._serve())
+        except BaseException as exc:  # pragma: no cover
+            self._err = exc
+            self._ready.set()
+        finally:
+            loop.close()
+
+    async def _serve(self) -> None:
+        st = self.state
+        srv_self = self
+        stop_evt = asyncio.Event()
+        self._stop_evt = stop_evt
+
+        class _Ctrl(grpc_stubs.ControlServiceServicer):
+            async def GetInfo(self, request: object, context: _ServicerCtx) -> ProtoMessage:
+                del request, context
+                return pb.control_pb2.GetInfoResponse(
+                    capabilities=st.caps,
+                    server=pb.control_pb2.ServerRuntimeInfo(
+                        version=_C.ProtocolVersion(
+                            major=pb.PROTOCOL_MAJOR, minor=pb.PROTOCOL_MINOR
+                        ),
+                        host_build="mock-w2-1.0",
+                        started_at_unix_ms=1700000000000,
+                        host_clock_ns=srv_self._engine_clock_ns(),
+                    ),
+                )
+
+            async def Health(self, request: object, context: _ServicerCtx) -> ProtoMessage:
+                del request, context
+                return pb.control_pb2.HealthResponse(state=pb.control_pb2.HEALTH_STATE_SERVING)
+
+            async def GetLoad(self, request: object, context: _ServicerCtx) -> ProtoMessage:
+                del request, context
+                return pb.control_pb2.LoadInfo(
+                    running_requests=st.running_requests,
+                    queued_requests=st.queued_requests,
+                    kv_blocks_used=st.kv_blocks_used,
+                    kv_blocks_total=st.kv_blocks_total,
+                )
+
+        class _Sess(grpc_stubs.SessionServiceServicer):
+            async def Stream(
+                self,
+                request_iterator: AsyncIterator[pb.session_pb2.ClientMessage],
+                context: _ServicerCtx,
+            ) -> AsyncIterator[pb.session_pb2.ServerMessage]:
+                del context
+                out_q: asyncio.Queue[pb.session_pb2.ServerMessage | None] = asyncio.Queue()
+
+                async def _reader() -> None:
+                    frame_seq = 1
+                    batch_seq = 0
+                    emit_tasks: list[asyncio.Task[None]] = []
+                    cancelled_handles: set[int] = set()
+
+                    async def _emit_request(handle: int, bseq: int) -> None:
+                        nonlocal frame_seq
+                        accept_ns = srv_self._engine_clock_ns()
+                        if accept_ns == 0:
+                            # Emit a synthetic raw engine timestamp when host_clock_ns is omitted.
+                            accept_ns = 9_000_000_000_000
+                        toks = list(st.tokens_to_emit)
+                        for idx, tok in enumerate(toks):
+                            if handle in cancelled_handles:
+                                return
+                            if st.stream_delay_s > 0:
+                                await asyncio.sleep(st.stream_delay_s)
+                            if handle in cancelled_handles:
+                                return
+                            is_first = idx == 0
+                            is_last = idx == len(toks) - 1
+                            flags = 0
+                            if is_first:
+                                flags |= wire_codec.ROW_FLAG_FIRST_ROW
+                            extra: pb.output_pb2.RowExtra | None = None
+                            if is_last:
+                                flags |= (
+                                    wire_codec.ROW_FLAG_SEQ_FINAL
+                                    | wire_codec.ROW_FLAG_REQUEST_DONE
+                                    | wire_codec.ROW_FLAG_HAS_EXTRA
+                                )
+                                extra = pb.output_pb2.RowExtra()
+                                timing = pb.output_pb2.RequestTiming(
+                                    host_accept_ns=accept_ns,
+                                    first_scheduled_us=2000,
+                                    first_token_us=5000,
+                                    last_token_us=9000,
+                                )
+                                extra.final_info.timing.CopyFrom(timing)
+                            row = wire_codec.FrameRow(
+                                handle=handle,
+                                seq=0,
+                                tokens=[tok],
+                                finish=(
+                                    _C.FINISH_REASON_END_ID
+                                    if is_last
+                                    else _C.FINISH_REASON_NOT_FINISHED
+                                ),
+                                row_flags=flags,
+                                extra=extra,
+                            )
+                            acks = [pb.common_pb2.SubmitAck(batch_seq=bseq)] if is_first else []
+                            seq_no = frame_seq
+                            frame_seq += 1
+                            frame = wire_codec.encode_frame([row], frame_seq=seq_no, acks=acks)
+                            await out_q.put(pb.session_pb2.ServerMessage(frame=frame))
+
+                    try:
+                        async for msg in request_iterator:
+                            kind = msg.WhichOneof("payload")
+                            if kind == "open":
+                                st.want_iteration_stats_seen.append(
+                                    bool(msg.open.want.want_iteration_stats)
+                                )
+                                await out_q.put(
+                                    pb.session_pb2.ServerMessage(
+                                        accepted=pb.session_pb2.SessionAccepted(
+                                            session_id=1,
+                                            version=_C.ProtocolVersion(
+                                                major=pb.PROTOCOL_MAJOR, minor=pb.PROTOCOL_MINOR
+                                            ),
+                                            capabilities=st.caps,
+                                            limits=pb.session_pb2.SessionLimits(
+                                                max_request_bytes=64 * 1024 * 1024,
+                                            ),
+                                            host_clock_ns=srv_self._engine_clock_ns(),
+                                        )
+                                    )
+                                )
+                            elif kind == "cancel_batch":
+                                for item in msg.cancel_batch.cancels:
+                                    cancelled_handles.add(int(item.handle))
+                                    st.cancel_reasons.append(int(item.reason))
+                            elif kind == "submit_batch":
+                                batch_seq += 1
+                                for req in msg.submit_batch.requests:
+                                    emit_tasks.append(
+                                        asyncio.create_task(
+                                            _emit_request(int(req.handle), batch_seq)
+                                        )
+                                    )
+                    finally:
+                        for task in emit_tasks:
+                            task.cancel()
+                        await out_q.put(None)
+
+                reader_task = asyncio.create_task(_reader())
+                try:
+                    while True:
+                        item = await out_q.get()
+                        if item is None:
+                            break
+                        yield item
+                finally:
+                    reader_task.cancel()
+
+        server = grpc.aio.server()
+        grpc_stubs.add_ControlServiceServicer_to_server(_Ctrl(), server)
+        grpc_stubs.add_SessionServiceServicer_to_server(_Sess(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+        self.endpoint = f"127.0.0.1:{port}"
+        self._ready.set()
+        await stop_evt.wait()
+        await server.stop(grace=0.5)
+
+
+@contextmanager
+def _running_engine(state: _MockEngineState) -> Iterator[_MockEngineServer]:
+    srv = _MockEngineServer(state)
+    srv.start()
+    try:
+        yield srv
+    finally:
+        srv.stop()
+
+
+def _base_caps(*, disagg_timeout_ms: int | None = None) -> pb.capabilities_pb2.Capabilities:
+    caps = pb.capabilities_pb2.Capabilities()
+    caps.model.max_batch_size = 16
+    caps.model.max_seq_len = 2048
+    caps.model.eos_token_ids.append(2)
+    caps.kv.tokens_per_block = 64
+    caps.metrics.perf = True
+    caps.sampling.temperature.kind = pb.capabilities_pb2.PARAM_DOMAIN_KIND_RANGE
+    caps.sampling.temperature.min_value = 0.0
+    caps.stop.max_sequences = 8
+    caps.stop.max_sequence_len = 8
+    if disagg_timeout_ms is not None:
+        caps.disagg.transfer_backend = "nvlink_fabric"
+        caps.disagg.instance_id = "ctx-0"
+        caps.disagg.phases.extend([_C.PHASE_AGGREGATED, _C.PHASE_CONTEXT_ONLY])
+        caps.disagg.schedule_styles.append(_C.SCHEDULE_STYLE_CONTEXT_FIRST)
+        caps.disagg.kv_transfer_timeout_ms = disagg_timeout_ms
+    return caps
+
+
+# ---------------------------------------------------------------------------
+# MonotonicClockCalibrator unit tests
+# ---------------------------------------------------------------------------
+
+
+def test_monotonic_clock_calibrator_min_rtt_local_reconnect_and_missing() -> None:
+    local_cal = MonotonicClockCalibrator(is_local=True)
+    snap_local = local_cal.snapshot()
+    assert snap_local.calibrated is True
+    assert snap_local.is_local is True
+    assert snap_local.offset_ns == 0
+    assert snap_local.error_bound_s == 0.0
+    assert local_cal.needs_recalibration() is False
+
+    cal = MonotonicClockCalibrator(is_local=False, drift_recalibrate_interval_s=10.0)
+    assert cal.snapshot().calibrated is False
+    assert cal.translate_engine_ns_to_frontend_s(5_000_000_000) is None
+    assert cal.record_sample(100, 120, 0) is None  # missing host_clock_ns
+    assert cal.record_sample(200, 100, 50) is None  # non-monotonic bracket
+
+    # First sample: RTT = 10ms, midpoint = 1_005ms, engine = 2_005ms => offset = -1_000ms
+    s1 = cal.record_sample(1_000_000_000, 1_010_000_000, 2_005_000_000, now_monotonic_s=100.0)
+    assert s1 is not None and s1.calibrated is True
+    assert s1.offset_ns == -1_000_000_000
+    assert s1.error_bound_ns == 5_000_000
+
+    # Worse RTT (20ms) keeps the tighter 10ms sample.
+    s2 = cal.record_sample(1_000_000_000, 1_020_000_000, 2_050_000_000, now_monotonic_s=101.0)
+    assert s2 is not None
+    assert s2.offset_ns == -1_000_000_000
+    assert s2.rtt_ns == 10_000_000
+    assert s2.sample_count == 2
+
+    # Tighter RTT (2ms) replaces offset and error bound.
+    s3 = cal.record_sample(1_000_000_000, 1_002_000_000, 2_001_000_000, now_monotonic_s=102.0)
+    assert s3 is not None
+    assert s3.offset_ns == -1_000_000_000
+    assert s3.error_bound_ns == 1_000_000
+
+    # Periodic recalibration triggers after drift interval.
+    assert cal.needs_recalibration(now_monotonic_s=105.0) is False
+    assert cal.needs_recalibration(now_monotonic_s=113.0) is True
+
+    # Reset on reconnect clears prior engine offset.
+    cal.reset_for_reconnect()
+    assert cal.snapshot().calibrated is False
+    assert cal.translate_engine_ns_to_frontend_s(2_000_000_000) is None
+
+
+# ---------------------------------------------------------------------------
+# Real mock gRPC engine tests (clock sync, timeout, GetLoad)
+# ---------------------------------------------------------------------------
+
+
+def test_grpc_proxy_translates_engine_clock_to_frontend_and_suppresses_uncalibrated() -> None:
+    # Engine monotonic clock is shifted +1,000s ahead of frontend clock.
+    shift_ns = 1_000 * 1_000_000_000
+    st = _MockEngineState(caps=_base_caps(disagg_timeout_ms=45000), clock_shift_ns=shift_ns)
+    tok = _MockTok()
+    with _running_engine(st) as srv:
+        proxy = GenerationExecutorGrpcProxy(
+            srv.endpoint,
+            tokenizer=tok,
+            is_llm_executor=True,
+            check_tokenizer_fingerprint=False,
+            start_health_watcher=False,
+        )
+        try:
+            cal = proxy.clock_calibration
+            assert cal.calibrated is True
+            assert cal.is_local is False
+            assert abs(cal.offset_s - (-1000.0)) < 1.0
+            assert cal.error_bound_s is not None and cal.error_bound_s >= 0.0
+
+            # engine_server_info exposes positive kv_transfer_timeout_ms.
+            assert proxy.engine_server_info()["kv_transfer_timeout_ms"] == 45000
+            # get_kv_cache_load bridges ControlService.GetLoad and stamps local wall clock.
+            now_ns_before = time.time_ns()
+            load = proxy.get_kv_cache_load()
+            now_ns_after = time.time_ns()
+            assert load["usedKvBlocks"] == 12
+            assert load["totalKvBlocks"] == 64
+            assert load["runningRequests"] == 3
+            assert now_ns_before <= int(load["timestampUnixNanos"]) <= now_ns_after
+
+            # Periodic drift recalibration (include_handshake=False) picks up shifted engine clock
+            # via fresh GetInfo rather than replaying stale SessionAccepted handshake timestamps.
+            st.clock_shift_ns = 2_000 * 1_000_000_000
+            proxy._run_coro_sync(proxy._calibrate_clock(reset_window=True, probes=2), timeout=5.0)
+            assert abs(proxy.clock_calibration.offset_s - (-2000.0)) < 1.0
+            st.clock_shift_ns = shift_ns
+            proxy._run_coro_sync(proxy._calibrate_clock(reset_window=True, probes=2), timeout=5.0)
+
+            t_before = time.monotonic()
+            req = GenerationRequest(
+                prompt_token_ids=[10],
+                sampling_params=SamplingParams(
+                    max_tokens=4, temperature=0.0, end_id=2, return_perf_metrics=True
+                ),
+                streaming=False,
+            )
+            res = proxy.submit(req)
+            out = RequestOutput._from_generation_result(res, "hello", tok)
+            out.result(timeout=10.0)
+            t_after = time.monotonic()
+            rpm = out.outputs[0].request_perf_metrics
+            assert rpm is not None
+            arrival_s = rpm.timing_metrics.arrival_time.total_seconds()
+            first_tok_s = rpm.timing_metrics.first_token_time.total_seconds()
+            # Arrival must be in frontend clock domain T_F (NOT shifted by +1000s).
+            assert t_before - 1.0 <= arrival_s <= t_after + 1.0
+            # Engine-internal relative delta (5000us) is preserved accurately.
+            assert abs((first_tok_s - arrival_s) - 0.005) < 1e-5
+            # Unreached KV transfer timestamps remain 0.0.
+            assert rpm.timing_metrics.kv_cache_transfer_start.total_seconds() == 0.0
+        finally:
+            proxy.shutdown()
+
+    # When engine omits host_clock_ns (0), proxy marks clock uncalibrated and must NOT
+    # pass raw uncalibrated T_E timestamps into RequestPerfMetrics.
+    st_uncal = _MockEngineState(caps=_base_caps(disagg_timeout_ms=0), omit_host_clock=True)
+    with _running_engine(st_uncal) as srv_uncal:
+        proxy_uncal = GenerationExecutorGrpcProxy(
+            srv_uncal.endpoint,
+            tokenizer=tok,
+            is_llm_executor=True,
+            check_tokenizer_fingerprint=False,
+            start_health_watcher=False,
+        )
+        try:
+            assert proxy_uncal.clock_calibration.calibrated is False
+            # Proto3 uint32 default 0 is reported explicitly for disagg engines.
+            assert proxy_uncal.engine_server_info()["kv_transfer_timeout_ms"] == 0
+            from tensorrt_llm._utils import get_steady_clock_now_in_seconds
+            from tensorrt_llm.metrics.enums import MetricNames
+
+            req = GenerationRequest(
+                prompt_token_ids=[10],
+                sampling_params=SamplingParams(
+                    max_tokens=4, temperature=0.0, end_id=2, return_perf_metrics=True
+                ),
+                streaming=False,
+                arrival_time=get_steady_clock_now_in_seconds(),
+            )
+            res = proxy_uncal.submit(req)
+            out = RequestOutput._from_generation_result(res, "hello", tok)
+            out.result(timeout=10.0)
+            rpm = out.outputs[0].request_perf_metrics
+            assert rpm is not None
+            assert rpm.timing_metrics.arrival_time.total_seconds() == 0.0
+            # Frontend T_F fallback still populates metrics_dict (E2E/TTFT) for Prometheus/OTLP.
+            assert res.metrics_dict.get(MetricNames.E2E, -1.0) >= 0.0
+            assert res.metrics_dict.get(MetricNames.TTFT, -1.0) >= 0.0
+        finally:
+            proxy_uncal.shutdown()
+
+
+def test_cross_host_two_hop_no_double_shift_and_indeterminable_ordering() -> None:
+    import datetime
+
+    # True orchestrator time T_O = 500.0s, frontend T_F = 300.0s (T_O - T_F = +200s),
+    # engine T_E already shifted to T_F by GrpcProxy: arrival_time = 300.004s.
+    adjusted_f_to_o = AdjustedSteadyClock(reference_offset=200.0)
+    timing = SimpleNamespace(
+        arrival_time=datetime.timedelta(seconds=300.004),
+        first_scheduled_time=datetime.timedelta(seconds=300.006),
+        first_token_time=datetime.timedelta(seconds=300.020),
+        last_token_time=datetime.timedelta(seconds=300.040),
+        kv_cache_transfer_start=datetime.timedelta(seconds=0.0),
+        kv_cache_transfer_end=datetime.timedelta(seconds=0.0),
+        kv_cache_size=0,
+    )
+    kv_metrics = SimpleNamespace(
+        num_total_allocated_blocks=4,
+        num_new_allocated_blocks=4,
+        num_reused_blocks=0,
+        num_missed_blocks=4,
+        kv_cache_hit_rate=0.0,
+    )
+    spec_metrics = SimpleNamespace(
+        acceptance_rate=0.0, total_accepted_draft_tokens=0, total_draft_tokens=0
+    )
+    fake_output = SimpleNamespace(
+        request_perf_metrics=SimpleNamespace(
+            timing_metrics=timing,
+            kv_cache_metrics=kv_metrics,
+            speculative_decoding=spec_metrics,
+            first_iter=1,
+            last_iter=2,
+        ),
+        disaggregated_params=None,
+    )
+    fake_result = SimpleNamespace(request_id="req-1", outputs=[fake_output])
+    # server_arrival_time & server_first_token_time are sampled from adjusted_f_to_o (in T_O).
+    raw_request = SimpleNamespace(
+        state=SimpleNamespace(
+            server_arrival_time=500.001,
+            server_first_token_time=500.025,
+            input_processing_metrics=None,
+        )
+    )
+
+    # Error bound 10ms spans the 3ms gap (500.001 -> 500.004) => ordering_indeterminable=True!
+    rec_wide = build_request_metrics_record(
+        fake_result,
+        raw_request,
+        adjusted_clock=adjusted_f_to_o,
+        engine_clock_calibration={
+            "calibrated": True,
+            "is_local": False,
+            "error_bound_ms": 10.0,
+        },
+    )
+    assert rec_wide is not None
+    phase_wide = rec_wide["phases"]["server"]
+    assert abs(phase_wide["timing_metrics"]["arrival_time"] - 500.004) < 1e-6
+    assert phase_wide["clock_sync"]["calibrated"] is True
+    assert phase_wide["clock_sync"]["ordering_indeterminable"] is True
+    assert "server_arrival_to_engine_arrival" in phase_wide["clock_sync"]["indeterminable_pairs"]
+
+    # Tight error bound 0.5ms does NOT span either gap (3ms and 5ms) => determinable!
+    rec_tight = build_request_metrics_record(
+        fake_result,
+        raw_request,
+        adjusted_clock=adjusted_f_to_o,
+        engine_clock_calibration={
+            "calibrated": True,
+            "is_local": False,
+            "error_bound_ms": 0.5,
+        },
+    )
+    assert rec_tight is not None
+    phase_tight = rec_tight["phases"]["server"]
+    assert phase_tight["clock_sync"]["ordering_indeterminable"] is False
+    assert phase_tight["clock_sync"]["indeterminable_pairs"] == []
+
+    # Propagate through HTTP headers to orchestrator: X-TRTLLM-Clock-Sync uses T_F' (= T_O),
+    # so adjusted_clock_from_headers computes ~0 residual offset (ZERO double-shift!).
+    headers = build_metrics_headers([rec_tight])
+    assert ENGINE_CLOCK_SYNC_HEADER in headers
+    headers[CLOCK_SYNC_HEADER] = build_clock_sync_header(500.001, 500.045)
+    response_clock = adjusted_clock_from_headers(headers, 500.000, 500.046)
+    http_err_s = clock_sync_error_bound_from_headers(headers, 500.000, 500.046)
+    assert http_err_s is not None and abs(http_err_s - 0.001) < 1e-6
+
+    orch_rec = build_metrics_record_from_headers(
+        headers,
+        "ctx",
+        request_id="req-1",
+        adjusted_clock=response_clock,
+        http_error_bound_s=http_err_s,
+    )
+    assert orch_rec is not None
+    ctx_phase = orch_rec["phases"]["ctx"]
+    # Arrival remains at 500.004s (not shifted twice to 700.004s!).
+    assert abs(ctx_phase["timing_metrics"]["arrival_time"] - 500.004) < 1e-4
+    # Combined bound = 0.5ms (engine) + 1.0ms (HTTP) = 1.5ms (< 3ms gap => determinable).
+    assert abs(ctx_phase["clock_sync"]["error_bound_ms"] - 1.5) < 1e-3
+    assert ctx_phase["clock_sync"]["ordering_indeterminable"] is False
+
+    # Uncalibrated or overlapping bound yields CROSS_HOST_ORDERING_INDETERMINABLE.
+    assert assess_cross_host_ordering(10.0, 10.001, 0.002) == CROSS_HOST_ORDERING_INDETERMINABLE
+    assert (
+        assess_cross_host_ordering(10.0, 20.0, 0.001, calibrated=False)
+        == CROSS_HOST_ORDERING_INDETERMINABLE
+    )
+    assert assess_cross_host_ordering(10.0, 10.010, 0.002) == "before"
+    assert assess_cross_host_ordering(10.010, 10.0, 0.002) == "after"
+
+
+# ---------------------------------------------------------------------------
+# GrpcProxy FrontendPostprocPool & launcher-only isolation
+# ---------------------------------------------------------------------------
+
+
+def test_grpc_proxy_frontend_postproc_pool_streaming_formatter_and_stop_string() -> None:
+    st = _MockEngineState(
+        caps=_base_caps(),
+        tokens_to_emit=(10, 11, 12, 13),
+        stream_delay_s=0.01,
+    )
+    tok = _MockTok()
+    with _running_engine(st) as srv:
+        proxy = GenerationExecutorGrpcProxy(
+            srv.endpoint,
+            tokenizer=tok,
+            is_llm_executor=True,
+            postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=2),
+            check_tokenizer_fingerprint=False,
+            start_health_watcher=False,
+        )
+        try:
+            assert proxy.enable_postprocess_parallel is True
+
+            # 1. Non-streaming with FrontendPostprocPool
+            req1 = GenerationRequest(
+                prompt_token_ids=[10],
+                sampling_params=SamplingParams(max_tokens=8, temperature=0.0, end_id=2),
+                streaming=False,
+            )
+            out1 = RequestOutput._from_generation_result(proxy.submit(req1), "hi", tok)
+            out1.result(timeout=10.0)
+            assert out1.finished is True
+            assert out1.outputs[0].text == "hello world STOP tail"
+
+            # 2. Streaming with custom PostprocParams formatter
+            def _fmt(record: object, _args: object) -> str:
+                outputs = getattr(record, "outputs")
+                return f"FMT:{outputs[0].text}"
+
+            req2 = GenerationRequest(
+                prompt_token_ids=[10],
+                sampling_params=SamplingParams(max_tokens=8, temperature=0.0, end_id=2),
+                streaming=True,
+                postproc_params=PostprocParams(
+                    post_processor=_fmt,
+                    postproc_args=PostprocArgs(),
+                ),
+            )
+            out2 = RequestOutput._from_generation_result(proxy.submit(req2), "hi", tok)
+            chunks: list[object] = []
+            for step in out2:
+                chunks.append(step.outputs[0]._postprocess_result)
+            assert chunks[-1] == "FMT:hello world STOP tail"
+
+            # 3. Stop-string abort propagates CANCEL_REASON_STOP_STRING to remote engine
+            sp3 = SamplingParams(max_tokens=8, temperature=0.0, end_id=2, stop=["STOP"])._setup(
+                tok, None, None
+            )
+            req3 = GenerationRequest(
+                prompt_token_ids=[10],
+                sampling_params=sp3,
+                streaming=True,
+            )
+            out3 = RequestOutput._from_generation_result(proxy.submit(req3), "hi", tok)
+            for _ in out3:
+                pass
+            assert out3.outputs[0].finish_reason == "stop"
+            assert "STOP" not in out3.outputs[0].text
+            deadline = time.monotonic() + 2.0
+            while int(_C.CANCEL_REASON_STOP_STRING) not in st.cancel_reasons and (
+                time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+            assert int(_C.CANCEL_REASON_STOP_STRING) in st.cancel_reasons
+        finally:
+            proxy.shutdown()
+
+
+def test_grpc_proxy_multi_frontend_ipc_dir_and_launcher_only_stats() -> None:
+    st = _MockEngineState(caps=_base_caps())
+    tok = _MockTok()
+    llm_args = SimpleNamespace(num_serve_frontends=4)
+    with _running_engine(st) as srv:
+        launcher = GenerationExecutorGrpcProxy(
+            srv.endpoint,
+            tokenizer=tok,
+            llm_args=llm_args,
+            want_iteration_stats=True,
+            frontend_id=0,
+            is_llm_executor=True,
+            check_tokenizer_fingerprint=False,
+            start_health_watcher=False,
+        )
+        ipc_dir = launcher._multi_frontend_ipc_dir
+        assert ipc_dir is not None and Path(ipc_dir).is_dir()
+
+        attached = GenerationExecutorGrpcProxy(
+            srv.endpoint,
+            tokenizer=tok,
+            llm_args=llm_args,
+            want_iteration_stats=True,
+            frontend_id=1,
+            is_llm_executor=True,
+            check_tokenizer_fingerprint=False,
+            start_health_watcher=False,
+        )
+        try:
+            assert attached._multi_frontend_ipc_dir is None
+            # Launcher requests iteration stats; attached frontend does not.
+            assert st.want_iteration_stats_seen == [True, False]
+        finally:
+            attached.shutdown()
+            launcher.shutdown()
+        assert not Path(ipc_dir).exists()
+
+
+def test_postproc_processor_prefers_explicit_tokenizer_and_perf_metrics_clamps_extreme_err() -> (
+    None
+):
+    from tensorrt_llm.llmapi.engine_client.postproc_worker import PostprocProcessor
+    from tensorrt_llm.serve.perf_metrics import (
+        build_engine_clock_sync_header,
+        parse_engine_clock_sync_header,
+    )
+
+    explicit_tok = _MockTok()
+    # Non-existent tokenizer_dir must NOT be loaded when an explicit tokenizer is supplied.
+    proc = PostprocProcessor(
+        "/nonexistent/path/must-not-be-loaded",
+        lambda inp, tok: SimpleNamespace(inp=inp, tok=tok),
+        tokenizer=explicit_tok,
+    )
+    assert proc._tokenizer is explicit_tok
+
+    # Extreme error bounds (> 1e12 ms) are rejected as uncalibrated rather than overflowing JSONL.
+    assert parse_engine_clock_sync_header("calibrated=1;err_ms=1e308") == (False, None)
+    assert build_engine_clock_sync_header({"calibrated": True, "error_bound_ms": 1e308}) == (
+        "calibrated=0"
+    )
+    rec = build_metrics_record_from_headers(
+        {ENGINE_CLOCK_SYNC_HEADER: "calibrated=1;err_ms=1e308"},
+        "ctx",
+        request_id="req-overflow",
+    )
+    assert rec is not None
+    assert rec["metrics_headers"][ENGINE_CLOCK_SYNC_HEADER] == "calibrated=0"
+    assert rec["phases"]["ctx"]["clock_sync"]["calibrated"] is False

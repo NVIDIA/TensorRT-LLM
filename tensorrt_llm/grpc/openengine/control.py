@@ -180,19 +180,39 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
             await context.abort(grpc.StatusCode.UNAVAILABLE, str(error))
             raise
 
+    def _live_kv_transfer_backend(self, facts: OpenEngineFacts) -> str:
+        if facts.remote is not None:
+            return facts.disagg_transfer_backend
+        return self._kv_transfer_backend
+
+    @staticmethod
+    def _resolve_engine_role(encoder_role: str, facts: OpenEngineFacts) -> server_pb2.EngineRole:
+        if encoder_role == "encode":
+            return server_pb2.ENGINE_ROLE_ENCODER
+        if facts.remote is not None and facts.disagg_supported:
+            supports_ctx = facts.supports_disagg_request_type("context_only")
+            supports_gen = facts.supports_disagg_request_type("generation_only")
+            supports_agg = facts.supports_disagg_request_type("context_and_generation")
+            if supports_ctx and not supports_gen and not supports_agg:
+                return server_pb2.ENGINE_ROLE_PREFILL
+            if supports_gen and not supports_ctx and not supports_agg:
+                return server_pb2.ENGINE_ROLE_DECODE
+        return server_pb2.ENGINE_ROLE_UNSPECIFIED
+
     async def GetServerInfo(
         self,
         request: server_pb2.GetServerInfoRequest,
         context: grpc.aio.ServicerContext,
     ) -> server_pb2.ServerInfo:
+        facts = await self._engine_facts(context)
+        kv_transfer_backend = self._live_kv_transfer_backend(facts)
         info = server_pb2.ServerInfo(
             engine_name=_ENGINE_NAME,
             engine_version=str(trtllm_version),
-            # P/D phases remain per request; an encoder has a dedicated native role.
-            engine_role=(
-                server_pb2.ENGINE_ROLE_ENCODER
-                if getattr(self._inference, "encoder_role", "") == "encode"
-                else server_pb2.ENGINE_ROLE_UNSPECIFIED
+            # P/D phases remain per request for dual-phase workers; single-phase
+            # remote disagg engines and encoders advertise their dedicated role.
+            engine_role=self._resolve_engine_role(
+                getattr(self._inference, "encoder_role", ""), facts
             ),
             instance_id=self._instance_id,
             supported_models=[self._model],
@@ -202,7 +222,6 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         )
 
         parallelism = server_pb2.ParallelismInfo()
-        facts = await self._engine_facts(context)
         for field, value in (
             ("tensor_parallel_size", facts.tp),
             ("pipeline_parallel_size", facts.pp),
@@ -214,11 +233,11 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
                 setattr(parallelism, field, size)
         info.parallelism.CopyFrom(parallelism)
 
-        if self._kv_transfer_backend:
+        if kv_transfer_backend:
             info.kv_connector.CopyFrom(
                 kv_pb2.KvConnectorInfo(
                     enabled=True,
-                    transfer_backend=self._kv_transfer_backend,
+                    transfer_backend=kv_transfer_backend,
                     supports_remote_prefill=True,
                     # KV moves via the context worker's opaque_state, not a
                     # separate decode-pull channel.
@@ -282,19 +301,24 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         info.extra.update(
             {
                 "trtllm_supports_subagent_affinity": bool(
-                    facts.remote is None
-                    and getattr(self._inference, "subagent_affinity_auth_key", None)
-                    and conversation_affinity_enabled(self._llm)
+                    getattr(self._inference, "subagent_affinity_auth_key", None)
+                    and (
+                        facts.supports_subagent_affinity
+                        if facts.remote is not None
+                        else conversation_affinity_enabled(self._llm)
+                    )
                 )
             }
         )
         if events_config(self._llm) is not None:
             info.extra.update({"trtllm_kv_event_hash_algo": "v2_sha256_64"})
+        elif facts.remote is not None and facts.supports_kv_events and facts.kv_hash_algo:
+            info.extra.update({"trtllm_kv_event_hash_algo": facts.kv_hash_algo})
         if self._capacity_reporting_enabled:
             snapshot = await self._get_kv_cache_load()
             if snapshot.get("ranks"):
                 info.capacity.total_kv_blocks = snapshot["totalKvBlocks"]
-            elif facts.dp_size is not None and facts.dp_size > 1:
+            elif facts.routable_dp_size is not None and facts.routable_dp_size > 1:
                 await context.abort(
                     grpc.StatusCode.UNAVAILABLE,
                     "Per-rank KV capacity is unavailable",
@@ -419,13 +443,18 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
         if isinstance(total_blocks, int) and total_blocks > 0:
             load.total_kv_blocks = total_blocks
         if request.include_per_rank:
+            try:
+                facts_for_load = resolve_engine_facts(self._llm)
+                logical_dp_size = facts_for_load.routable_dp_size or data_parallel_size(self._llm)
+            except RemoteCapabilitiesUnavailable:
+                logical_dp_size = data_parallel_size(self._llm)
             for rank in snapshot.get("ranks", []):
                 rank_load = load.ranks.add()
                 rank_load.data_parallel_rank = int(rank["rank"])
                 rank_used = rank.get("usedKvBlocks")
                 rank_total = rank.get("totalKvBlocks")
                 rank_running = rank.get("runningRequests")
-                if data_parallel_size(self._llm) == 1:
+                if logical_dp_size == 1:
                     rank_running = load.running_requests
                 if isinstance(rank_used, int) and rank_used >= 0:
                     rank_load.used_kv_blocks = rank_used
@@ -469,12 +498,17 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
             )
         )
 
-        if self._kv_transfer_backend:
+        try:
+            health_facts = resolve_engine_facts(self._llm)
+            live_backend = self._live_kv_transfer_backend(health_facts)
+        except RemoteCapabilitiesUnavailable:
+            live_backend = ""
+        if live_backend:
             checks.append(
                 lifecycle_pb2.HealthCheck(
                     name="kv_connector",
                     state=lifecycle_pb2.HEALTH_STATE_READY,
-                    message=self._kv_transfer_backend,
+                    message=live_backend,
                 )
             )
 
@@ -529,6 +563,23 @@ class OpenEngineControlServicer(openengine_pb2_grpc.ControlServicer):
                 message=(
                     "probe not applicable: model does not accept token-ID input; "
                     "inference liveness was not tested"
+                ),
+            )
+        try:
+            probe_facts = resolve_engine_facts(self._llm)
+        except RemoteCapabilitiesUnavailable:
+            probe_facts = None
+        if (
+            probe_facts is not None
+            and probe_facts.remote is not None
+            and not probe_facts.supports_disagg_request_type("context_and_generation")
+        ):
+            return lifecycle_pb2.HealthCheck(
+                name="inference_probe",
+                state=lifecycle_pb2.HEALTH_STATE_READY,
+                message=(
+                    "probe not applicable: single-phase disaggregated remote engine does not "
+                    "accept aggregated requests; inference liveness was not tested"
                 ),
             )
         handle = None

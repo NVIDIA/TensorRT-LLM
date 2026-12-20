@@ -14,8 +14,11 @@
 
 import asyncio
 import heapq
+import importlib
+import inspect
 import math
 import sys
+import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -510,6 +513,44 @@ class Router(ABC):
             # swallow the error, if the server becomes ready or is added later, it will be prepared again
             logger.warning(f"Error preparing server {server}: {e}")
 
+    async def refresh_server_infos(self,
+                                   servers: Optional[List[str]] = None) -> None:
+        """Refresh cached ``/server_info`` snapshots for already-prepared servers.
+
+        Used to pick up rotating ``GENERATION_FIRST`` rendezvous tickets or
+        updated ``kv_transfer_timeout_ms`` without removing healthy servers from
+        the routing pool. Failed refreshes retain the prior snapshot.
+        """
+        async with self._lock:
+            targets = (
+                list(self._prepared_ready_servers) if servers is None else
+                [s for s in servers if s in self._prepared_ready_servers])
+        if not targets:
+            return
+        timeout = (self._health_check_timeout
+                   if self._health_check_timeout is not None else 5.0)
+
+        async def _refresh_one(server: str) -> tuple[str, Optional[dict]]:
+            try:
+                refreshed = await self._fetch_server_info(server, timeout)
+            except RuntimeError as e:
+                logger.debug(
+                    f"Skipping /server_info refresh for server {server}: {e}")
+                return server, None
+            if not isinstance(refreshed, dict):
+                logger.warning(
+                    f"Ignoring non-dict /server_info response for server "
+                    f"{server}: {type(refreshed).__name__}")
+                return server, None
+            return server, refreshed
+
+        updates = await asyncio.gather(*(_refresh_one(s) for s in targets))
+        async with self._lock:
+            for server, refreshed in updates:
+                if (refreshed is not None
+                        and server in self._prepared_ready_servers):
+                    self._server_info[server] = refreshed
+
     async def prepare_servers(self, servers: Optional[List[str]] = None):
         targets = self._servers if servers is None else servers
         for server in targets:
@@ -691,6 +732,7 @@ class Router(ABC):
                         "empty server list for this role")
 
                 # Update server list
+                ticket_servers: List[str] = []
                 async with self._lock:
                     if final_servers != self._servers:
                         old_servers = self._servers.copy()
@@ -715,6 +757,19 @@ class Router(ABC):
                         logger.debug(
                             f"No change in {self._server_role} server list: {len(self._servers)} servers"
                         )
+                        # Snapshot servers advertising disaggregated_params (e.g.
+                        # expiring GENERATION_FIRST rendezvous tickets) and
+                        # refresh them outside self._lock so routing is never
+                        # stalled on HTTP I/O.
+                        ticket_servers = [
+                            s for s in self._servers
+                            if s in self._prepared_ready_servers
+                            and isinstance(self._server_info.get(s), dict)
+                            and bool(self._server_info[s].get(
+                                "disaggregated_params"))
+                        ]
+                if ticket_servers:
+                    await self.refresh_server_infos(ticket_servers)
                 self._last_successful_poll = time.monotonic()
             except asyncio.CancelledError:
                 raise
@@ -1057,6 +1112,14 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                          metadata_server,
                          use_tokens=False,
                          **kwargs)
+        if kv_transfer_timeout_ms is not None and (
+                isinstance(kv_transfer_timeout_ms, bool)
+                or not isinstance(kv_transfer_timeout_ms, (int, float))
+                or not math.isfinite(kv_transfer_timeout_ms)
+                or kv_transfer_timeout_ms <= 0):
+            raise ValueError(
+                "kv_transfer_timeout_ms must be a finite positive number or "
+                f"None, got {kv_transfer_timeout_ms!r}")
         self._configured_kv_timeout_ms = kv_transfer_timeout_ms
         self._pool = SeatPool(
             max_requests_per_server,
@@ -1096,9 +1159,20 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
         self._context_router = context_router
 
     def _refresh_kv_timeout(self) -> None:
-        """Use the smallest ``kv_transfer_timeout_ms`` in the context servers' ``/server_info``.
+        """Align the seat-wait bound with the 4-state ``kv_transfer_timeout_ms`` contract.
 
-        No bound when every context server that reports the key reports null (no timeout).
+        States reported by context servers in ``/server_info``:
+        1. Key absent (missing): server did not report a timeout (non-disagg or
+           legacy worker) -> fall back to ``_configured_kv_timeout_ms``.
+        2. ``null`` (``None``): server explicitly configured unbounded KV
+           transfer -> unbounded wait when no server reports a positive bound
+           or an unspecified ``0``.
+        3. ``0``: proto3 ``uint32`` default/unspecified value on remote gRPC
+           engines (cannot distinguish unset from unbounded) -> conservatively
+           treated as unspecified rather than unbounded; positive bounds still
+           win, otherwise fall back to ``_configured_kv_timeout_ms``.
+        4. Positive number (``> 0``): explicit upper bound in ms; smallest
+           positive bound across all reporting servers wins.
         """
         if self._context_router is None:
             return
@@ -1108,9 +1182,13 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
             if "kv_transfer_timeout_ms" in info
         ]
         bounds = [
-            value for value in reported if isinstance(value, (int, float))
-            and not isinstance(value, bool) and value > 0
+            value for value in reported
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value > 0
         ]
+        has_zero_unspecified = any(
+            isinstance(value, (int, float)) and not isinstance(value, bool)
+            and value == 0 for value in reported)
         if bounds:
             value = min(bounds)
         elif reported and all(value is None for value in reported):
@@ -1128,10 +1206,19 @@ class PooledLoadBalancingRouter(LoadBalancingRouter):
                 "seat without a bound")
         elif value is None:
             value = self._configured_kv_timeout_ms
-            logger.warning(
-                "PooledLoadBalancingRouter: no context server reports "
-                "kv_transfer_timeout_ms in /server_info; generation requests "
-                f"wait at most the configured {value} ms for a seat")
+            configured_desc = ("without a bound (configured None)"
+                               if value is None else
+                               f"at most the configured {value} ms")
+            if has_zero_unspecified:
+                logger.warning(
+                    "PooledLoadBalancingRouter: context server(s) reported "
+                    "kv_transfer_timeout_ms=0 (unspecified on proto3); "
+                    f"generation requests wait {configured_desc} for a seat")
+            else:
+                logger.warning(
+                    "PooledLoadBalancingRouter: no context server reports "
+                    "kv_transfer_timeout_ms in /server_info; generation "
+                    f"requests wait {configured_desc} for a seat")
         else:
             logger.info(f"PooledLoadBalancingRouter: generation requests wait "
                         f"at most {value} ms for a seat, the context servers' "
@@ -1942,10 +2029,19 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                  new_conversation_follow: str = "specific",
                  active_kv_ttl_s: float = 0.0,
                  active_kv_inflight_weight: float = 0.5,
-                 **kwargs):
-        super().__init__(server_role, servers, metadata_server_cfg,
-                         metadata_server, **kwargs)
-        self._init_load_balancing(servers)
+                 use_tokens: bool = False,
+                 max_batch_size: Optional[int] = None,
+                 max_num_tokens: Optional[int] = None,
+                 server_preparation_func: Optional[Callable[
+                     [str], Awaitable[None]]] = None,
+                 disagg_node_id: int = 0) -> None:
+        del max_batch_size, max_num_tokens
+        super().__init__(server_role,
+                         servers,
+                         metadata_server_cfg,
+                         metadata_server,
+                         server_preparation_func=server_preparation_func)
+        self._init_load_balancing(servers, use_tokens=use_tokens)
         self._init_block_hashing(
             tokens_per_block,
             use_harmony=use_harmony,
@@ -1997,7 +2093,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         # Follow every match and count load as the uncached-token backlog.
         self._follow_every_match = (new_conversation_min_match_blocks > 0
                                     and new_conversation_follow == "always")
-        self._disagg_node_id = kwargs.get("disagg_node_id", 0)
+        self._disagg_node_id = disagg_node_id
 
         # conversation_id -> strided block hashes of its first request (LRU),
         # indexed by a prefix tree separate from the implicit-session one.
@@ -3613,6 +3709,100 @@ class CoordinatorDelegatingRouter(Router):
         await self._local.close()
 
 
+_BUILTIN_ROUTER_NAMES = frozenset(
+    {"round_robin", "load_balancing", "kv_cache_aware", "conversation"})
+_CUSTOM_ROUTERS_LOCK = threading.RLock()
+_CUSTOM_ROUTERS: dict[str, type[Router]] = {}
+
+
+def _is_dunder_identifier(name: str) -> bool:
+    return len(name) >= 4 and name.startswith("__") and name.endswith("__")
+
+
+def _validate_custom_router_cls(router_cls: object, name: str) -> type[Router]:
+    if (not isinstance(router_cls, type) or not issubclass(router_cls, Router)
+            or router_cls is Router or inspect.isabstract(router_cls)):
+        raise ValueError(
+            f"Custom router {name!r} must be a concrete subclass of Router, "
+            f"got {router_cls!r}")
+    return router_cls
+
+
+def register_router(
+    name: str,
+    router_cls: Optional[type[Router]] = None,
+    *,
+    overwrite: bool = False,
+) -> Callable[[type[Router]], type[Router]] | type[Router]:
+    """Register a custom :class:`Router` subclass for :func:`create_router`.
+
+    Can be used directly (``register_router("my_router", MyRouter)``) or as a
+    class decorator (``@register_router("my_router")``). Built-in router names
+    are reserved and cannot be overwritten.
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Custom router name must be a non-empty string")
+    normalized = name.strip().lower()
+    if ":" in normalized:
+        raise ValueError(f"Custom router name {name!r} must not contain ':' "
+                         "(reserved for module:Class plugin specs)")
+    if normalized in _BUILTIN_ROUTER_NAMES:
+        raise ValueError(f"Cannot override built-in router type {normalized!r}")
+
+    def _register(cls: type[Router]) -> type[Router]:
+        validated = _validate_custom_router_cls(cls, name)
+        with _CUSTOM_ROUTERS_LOCK:
+            if normalized in _CUSTOM_ROUTERS and not overwrite:
+                raise ValueError(
+                    f"Custom router {normalized!r} is already registered; "
+                    "pass overwrite=True to replace it")
+            _CUSTOM_ROUTERS[normalized] = validated
+        return validated
+
+    if router_cls is not None:
+        return _register(router_cls)
+    return _register
+
+
+def unregister_router(name: str) -> None:
+    """Remove a previously registered custom router by name (no-op if absent)."""
+    if not isinstance(name, str) or not name.strip():
+        return
+    with _CUSTOM_ROUTERS_LOCK:
+        _CUSTOM_ROUTERS.pop(name.strip().lower(), None)
+
+
+def get_registered_routers() -> dict[str, type[Router]]:
+    """Return a shallow copy of the registered custom router classes."""
+    with _CUSTOM_ROUTERS_LOCK:
+        return dict(_CUSTOM_ROUTERS)
+
+
+def _load_router_plugin(spec: str) -> type[Router]:
+    """Load and validate an external ``module.path:ClassName`` router plugin."""
+    module_path, sep, class_name = spec.partition(":")
+    module_parts = module_path.split(".") if module_path else []
+    if (not sep or not module_parts or not class_name or ":" in class_name
+            or not all(part.isidentifier() and not _is_dunder_identifier(part)
+                       for part in module_parts)
+            or not class_name.isidentifier()
+            or _is_dunder_identifier(class_name)):
+        raise ValueError(
+            f"Invalid custom router plugin spec {spec!r}; expected "
+            "'package.module:ClassName'")
+    try:
+        module = importlib.import_module(module_path)
+    except Exception as exc:
+        raise ValueError(
+            f"Failed to import custom router module {module_path!r} "
+            f"for {spec!r}: {exc}") from exc
+    if not hasattr(module, class_name):
+        raise ValueError(
+            f"Custom router class {class_name!r} not found in module "
+            f"{module_path!r}")
+    return _validate_custom_router_cls(getattr(module, class_name), spec)
+
+
 def create_router(
     router_config: Optional[RouterConfig],
     servers: Optional[List[str]],
@@ -3621,38 +3811,53 @@ def create_router(
     server_preparation_func: Optional[Callable[[str], Awaitable[None]]] = None,
     disagg_node_id: int = 0,
 ) -> Router:
-    """Factory function to create different types of router instances.
+    """Factory function to create built-in or registered custom router instances.
 
     Args:
-        router_type (str): Type of router to create. Supported values:
-            - "round_robin": Creates a RoundRobinRouter (default)
-            - "load_balancing": Creates a LoadBalancingRouter, which balances requests or tokens across instances
-            - "kv_cache_aware": Creates a KvCacheAwareRouter, which balances requests across instances additionally based on KV cache hits
-        servers: List of server URLs
+        router_config: Router configuration specifying ``type`` (built-in name,
+            registered custom name via :func:`register_router`, or external
+            ``module.path:ClassName`` plugin spec) and ``args``.
+        servers: List of server URLs.
+        metadata_server_cfg: Optional metadata server configuration.
+        metadata_server: Optional initialized metadata server mapping.
+        server_preparation_func: Optional async preparation hook per server.
+        disagg_node_id: Disaggregated orchestrator node index.
 
     Returns:
-        Router: An instance of the requested router type
+        Router: An instance of the requested router type.
 
     Raises:
-        ValueError: If an unsupported router type is provided
+        ValueError: If an unsupported or invalid router type/configuration is provided.
     """
-    router_map = {
+    router_map: dict[str, type[Router]] = {
         "round_robin": RoundRobinRouter,
         "load_balancing": LoadBalancingRouter,
         "kv_cache_aware": KvCacheAwareRouter,
         "conversation": ConversationRouter,
     }
     router_type = router_config.type if router_config else "round_robin"
-    router_class = router_map.get(router_type.lower())
+    if not isinstance(router_type, str) or not router_type.strip():
+        raise ValueError(f"Unsupported router type: {router_type!r}")
+    router_type_stripped = router_type.strip()
+    router_key = router_type_stripped.lower()
+    with _CUSTOM_ROUTERS_LOCK:
+        router_class = router_map.get(router_key) or _CUSTOM_ROUTERS.get(
+            router_key)
+        custom_names = sorted(_CUSTOM_ROUTERS.keys())
+    if router_class is None and ":" in router_type_stripped:
+        router_class = _load_router_plugin(router_type_stripped)
 
     if router_class is None:
-        raise ValueError(f"Unsupported router type: {router_type}. "
-                         f"Supported types are: {list(router_map.keys())}")
+        supported = list(router_map.keys()) + custom_names
+        raise ValueError(
+            f"Unsupported router type: {router_type}. "
+            f"Supported types are: {supported} (or 'module.path:ClassName')")
     extra_args = dict(router_config.args) if router_config else {}
     if "args" in extra_args:
         raise ValueError("Place router options directly under router, "
                          "without a nested args mapping")
-    if router_class is not ConversationRouter:
+    if not (isinstance(router_class, type)
+            and issubclass(router_class, ConversationRouter)):
         for key in ("active_kv_ttl_s", "active_kv_inflight_weight"):
             if key in extra_args:
                 raise ValueError(f"{key} requires the conversation router, "

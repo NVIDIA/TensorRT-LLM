@@ -18,6 +18,7 @@ from google.protobuf.json_format import MessageToDict
 
 from tensorrt_llm.disaggregated_params import (
     MIN_GLOBAL_ID,
+    SIGNED_HANDOFF_OPAQUE_MAGIC,
     DisaggregatedParams,
     DisaggScheduleStyle,
 )
@@ -122,7 +123,78 @@ def _deserialize_first_gen_log_probs(positions: Sequence[Any]) -> list[Any]:
     return result
 
 
-def _validate_kv_session(session: Any, attrs: Mapping[str, Any]) -> None:
+_MAX_EXACT_FLOAT64_INT = 1 << 53
+_MAX_GLOBAL_DISAGG_ID = (1 << 63) - 1
+_MAX_UINT32 = (1 << 32) - 1
+
+
+def _parse_strict_int(
+    value: object,
+    field_name: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    """Parse an integer from a protobuf Struct number/int without truncating floats or bools."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be an integer, got bool")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, float) and value.is_integer():
+        parsed = int(value)
+    else:
+        raise ValueError(f"{field_name} must be an integer, got {value!r}")
+    if minimum is not None and parsed < minimum:
+        raise ValueError(f"{field_name} must be >= {minimum}, got {parsed}")
+    if maximum is not None and parsed > maximum:
+        raise ValueError(f"{field_name} must be <= {maximum}, got {parsed}")
+    return parsed
+
+
+def _parse_global_disagg_id(value: object, field_name: str) -> int:
+    """Parse a global disaggregated request id in ``[MIN_GLOBAL_ID, 2**63 - 1]``.
+
+    Accepts unsigned decimal strings (lossless for 63-bit IDs across protobuf Struct
+    doubles) or exact integers. Rejects float values above ``2**53`` because IEEE-754
+    float64 cannot represent them without silent low-bit truncation.
+    """
+    if isinstance(value, str):
+        if not value or not value.isascii() or not value.isdigit():
+            raise ValueError(
+                f"{field_name} string must be an unsigned decimal integer, got {value!r}"
+            )
+        parsed = int(value)
+    elif isinstance(value, float):
+        if not value.is_integer() or abs(value) > _MAX_EXACT_FLOAT64_INT:
+            raise ValueError(
+                f"{field_name} float exceeds exact 53-bit precision or is non-integer "
+                "(pass 64-bit IDs as a decimal string)"
+            )
+        parsed = int(value)
+    else:
+        parsed = _parse_strict_int(value, field_name)
+    if parsed < MIN_GLOBAL_ID or parsed > _MAX_GLOBAL_DISAGG_ID:
+        raise ValueError(
+            f"{field_name} must be in [{MIN_GLOBAL_ID}, {_MAX_GLOBAL_DISAGG_ID}], got {parsed}"
+        )
+    return parsed
+
+
+def _is_signed_handoff_opaque_attr(opaque_attr: object) -> bool:
+    if not isinstance(opaque_attr, str) or not opaque_attr:
+        return False
+    try:
+        raw = base64.b64decode(opaque_attr, validate=True)
+    except ValueError:
+        return False
+    return raw.startswith(SIGNED_HANDOFF_OPAQUE_MAGIC) and len(raw) > len(
+        SIGNED_HANDOFF_OPAQUE_MAGIC
+    )
+
+
+def _validate_kv_session(
+    session: Any, attrs: Mapping[str, Any], *, is_remote: bool = False
+) -> None:
     """Reject a session the generation worker cannot resolve.
 
     The engine consumes the handoff on its executor loop with no timeout and no
@@ -136,9 +208,12 @@ def _validate_kv_session(session: Any, attrs: Mapping[str, Any]) -> None:
     """
     endpoint = attrs.get("ctx_info_endpoint") or _endpoint_to_str(session.endpoints)
     if endpoint:
-        parts = _split_endpoint(str(endpoint))
-        if parts is None or not parts[1]:
-            raise ValueError(f"kv.session ctx_info_endpoint '{endpoint}' is not a usable address")
+        if not (is_remote and _is_signed_handoff_opaque_attr(attrs.get("opaque_state"))):
+            parts = _split_endpoint(str(endpoint))
+            if parts is None or not parts[1]:
+                raise ValueError(
+                    f"kv.session ctx_info_endpoint '{endpoint}' is not a usable address"
+                )
     elif not attrs.get("opaque_state"):
         # One or the other locates the context worker: an endpoint on builds that
         # fetch its info over ZMQ, opaque_state on builds that carry it inline.
@@ -149,6 +224,8 @@ def _validate_kv_session(session: Any, attrs: Mapping[str, Any]) -> None:
 
 def disaggregated_params_from_request(
     request: generation_pb2.GenerateRequest,
+    *,
+    is_remote: bool = False,
 ) -> Optional[DisaggregatedParams]:
     """Map an OpenEngine request to TensorRT-LLM disaggregated-serving params.
 
@@ -161,7 +238,7 @@ def disaggregated_params_from_request(
     if has_session:
         session = request.kv.session
         attrs = _struct_to_dict(session.attributes_struct)
-        _validate_kv_session(session, attrs)
+        _validate_kv_session(session, attrs, is_remote=is_remote)
         params = DisaggregatedParams(request_type="generation_only")
         if session.session_id:
             try:
@@ -207,6 +284,14 @@ def disaggregated_params_from_request(
         first_gen_log_probs = attrs.get("first_gen_log_probs")
         if first_gen_log_probs is not None:
             params.first_gen_log_probs = _deserialize_first_gen_log_probs(first_gen_log_probs)
+        remote_tail_start = attrs.get("remote_tail_start")
+        if remote_tail_start is not None:
+            params.remote_tail_start = _parse_strict_int(
+                remote_tail_start,
+                "kv.session.attributes_struct.remote_tail_start",
+                minimum=0,
+                maximum=_MAX_UINT32,
+            )
         return params
 
     extra = _struct_to_dict(request.extra) if request.HasField("extra") else {}
@@ -222,8 +307,19 @@ def disaggregated_params_from_request(
         raise ValueError(f"extra.{_REQUEST_TYPE_KEY} must be one of {sorted(_EXTRA_REQUEST_TYPES)}")
     params = DisaggregatedParams(request_type=request_type)
     if request_type == "context_only":
-        # Local context IDs can collide across independent prefill engines.
-        params.disagg_request_id = MIN_GLOBAL_ID + secrets.randbelow((1 << 63) - MIN_GLOBAL_ID)
+        raw_disagg_id = extra.get("disagg_request_id")
+        if raw_disagg_id is not None:
+            params.disagg_request_id = _parse_global_disagg_id(
+                raw_disagg_id, "extra.disagg_request_id"
+            )
+        else:
+            # Local context IDs can collide across independent prefill engines.
+            params.disagg_request_id = MIN_GLOBAL_ID + secrets.randbelow((1 << 63) - MIN_GLOBAL_ID)
+        raw_style = extra.get("schedule_style")
+        if raw_style is not None:
+            params.schedule_style = DisaggScheduleStyle(
+                _parse_strict_int(raw_style, "extra.schedule_style")
+            )
     return params
 
 
@@ -290,6 +386,9 @@ def prefill_ready_response(
     first_gen_log_probs = disaggregated_params.first_gen_log_probs
     if first_gen_log_probs is not None:
         attributes["first_gen_log_probs"] = _serialize_first_gen_log_probs(first_gen_log_probs)
+    remote_tail_start = getattr(disaggregated_params, "remote_tail_start", None)
+    if remote_tail_start is not None:
+        attributes["remote_tail_start"] = int(remote_tail_start)
     if attributes:
         struct = struct_pb2.Struct()
         struct.update(attributes)

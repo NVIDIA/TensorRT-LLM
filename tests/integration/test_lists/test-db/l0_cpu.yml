@@ -238,6 +238,7 @@ l0_cpu:
   - unittest/grpc/openengine/test_node.py
   - unittest/grpc/openengine/test_openengine.py
   - unittest/grpc/openengine/test_metrics.py
+  - unittest/grpc/openengine/test_remote_disagg.py
   - unittest/grpc/openengine/test_servicer.py
   - unittest/grpc/smg/test_smg_health.py
   # Forward hot reload: runtime, worker control, PD coordination, state owners and KV keep-cache (CPU only).

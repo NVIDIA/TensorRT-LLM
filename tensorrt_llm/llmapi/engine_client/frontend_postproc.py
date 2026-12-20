@@ -210,6 +210,8 @@ class _Shard:
         index: int,
         process: Callable[["_Shard", Response, GenerationResult], None],
         on_exit: Callable[["_Shard"], None],
+        *,
+        tokenizer: object | None = None,
     ) -> None:
         self.index = index
         self.dead = False
@@ -219,6 +221,7 @@ class _Shard:
             PostprocWorker.default_record_creator,
             config.post_processor_hook,
             allow_logits=True,
+            tokenizer=tokenizer,
         )
         self.queue: SimpleQueue[tuple[Response, GenerationResult] | _DiscardRecord | None] = (
             SimpleQueue()
@@ -247,13 +250,19 @@ class _Shard:
 class FrontendPostprocPool:
     """Run one FIFO postprocessing lane per client-id shard."""
 
-    def __init__(self, config: PostprocWorkerConfig) -> None:
+    def __init__(self, config: PostprocWorkerConfig, *, tokenizer: object | None = None) -> None:
         self._lock = Lock()
         self._closed = False
         self._finished: WeakKeyDictionary[GenerationResult, str] = WeakKeyDictionary()
         self._pending: dict[GenerationResult, Retire] = {}
         self._shards = [
-            _Shard(config, index, self._process, self._on_shard_exit)
+            _Shard(
+                config,
+                index,
+                self._process,
+                self._on_shard_exit,
+                tokenizer=tokenizer,
+            )
             for index in range(config.num_postprocess_workers)
         ]
         for shard in self._shards:
@@ -267,9 +276,17 @@ class FrontendPostprocPool:
             logger.debug(f"Event loop closed for postprocessed request {result.request_id}")
 
     @staticmethod
-    def _abort_result_best_effort(result: GenerationResult) -> None:
+    def _abort_result_best_effort(
+        result: GenerationResult,
+        *,
+        stop_string_matched: bool = False,
+    ) -> None:
         if result._aborted:
             return
+        if stop_string_matched:
+            str_stopped = result.__dict__.get("_str_stopped_outputs")
+            if isinstance(str_stopped, dict):
+                str_stopped[0] = True
         try:
             result.abort()
         except (OSError, StrictProtoWireError, zmq.ZMQError) as exc:
@@ -421,7 +438,7 @@ class FrontendPostprocPool:
     def fail(
         self,
         result: GenerationResult,
-        error: EngineDeadError,
+        error: EngineDeadError | ErrorResponse,
         retire: Retire,
         *,
         reason: str = "error",
@@ -519,6 +536,7 @@ class FrontendPostprocPool:
 
         retire: Retire | None = None
         end_reason = "shutdown"
+        stop_matched = isinstance(output, PostprocWorker.Output) and output.stop_string_matched
         if final:
             with self._lock:
                 retire = self._pending.pop(result, None)
@@ -528,7 +546,7 @@ class FrontendPostprocPool:
                     end_reason = self._finished.get(result, "shutdown")
             if retire is not None:
                 if abort:
-                    self._abort_result_best_effort(result)
+                    self._abort_result_best_effort(result, stop_string_matched=stop_matched)
                 if abort and result._aborted and isinstance(output, PostprocWorker.Output):
                     output = output._replace(abort_sent=True)
                 self._publish_terminal(result, output, retire)
@@ -536,7 +554,7 @@ class FrontendPostprocPool:
             with self._lock:
                 pending = result in self._pending
             if abort and pending:
-                self._abort_result_best_effort(result)
+                self._abort_result_best_effort(result, stop_string_matched=stop_matched)
             if abort and result._aborted and isinstance(output, PostprocWorker.Output):
                 output = output._replace(abort_sent=True)
             with self._lock:
