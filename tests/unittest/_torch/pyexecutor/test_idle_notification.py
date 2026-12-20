@@ -2312,14 +2312,124 @@ def _zmq_port(address) -> tuple[str, int]:
     return host, int(port)
 
 
-def _in_a_while(step, seconds=0.3):
-    """A leader step that runs ``step`` after a pause, so that the follower is parked by then."""
+class _ParkProbe:
+    """What a test sees of the real ZeroMqQueue follower that waits on its thread: each untimed
+    ``zmq.Poller.poll`` it enters (a park), whether it is parked now, and each monitor event it
+    reads. Each park is bounded at ``BOUND_S``, and a park that gets nothing in that time fails the
+    test, so a follower whose wake regressed fails instead of hanging. The queue's untimed get is
+    bounded the same way, for a follower that waits in it instead (the code before the watch). Polls
+    with a timeout, and polls on other threads, pass through."""
+
+    BOUND_S = 20.0
+
+    def __init__(self, monkeypatch) -> None:
+        import zmq
+        import zmq.utils.monitor as monitor
+
+        from tensorrt_llm.executor import ipc
+
+        self._cond = threading.Condition()
+        self._thread = threading.current_thread()
+        self.parks = 0
+        self.parked = False
+        # The monitor's events, (event, value), in the order the follower read them.
+        self.events: list[tuple[int, int]] = []
+        self.park_at_event: list[int] = []  # the park count when each event was read
+        poll = zmq.Poller.poll
+        recv = monitor.recv_monitor_message
+        get = ipc.ZeroMqQueue.get
+
+        def bounded_poll(poller, timeout=None, *args, **kwargs):
+            if timeout is not None or threading.current_thread() is not self._thread:
+                return poll(poller, timeout, *args, **kwargs)
+            with self._cond:
+                self.parks += 1
+                self.parked = True
+                self._cond.notify_all()
+            try:
+                ready = poll(poller, int(self.BOUND_S * 1000), *args, **kwargs)
+            finally:
+                with self._cond:
+                    self.parked = False
+                    self._cond.notify_all()
+            assert ready, f"the parked follower got nothing within {self.BOUND_S:g} s"
+            return ready
+
+        def recording_recv(socket, *args, **kwargs):
+            event = recv(socket, *args, **kwargs)
+            with self._cond:
+                self.events.append((event["event"], event["value"]))
+                self.park_at_event.append(self.parks)
+                self._cond.notify_all()
+            return event
+
+        monkeypatch.setattr(zmq.Poller, "poll", bounded_poll)
+        monkeypatch.setattr(monitor, "recv_monitor_message", recording_recv)
+        monkeypatch.setattr(
+            ipc.ZeroMqQueue,
+            "get",
+            lambda q, timeout=None: get(q, self.BOUND_S if timeout is None else timeout),
+        )
+
+    def read(self, event: int) -> int:
+        """How many of the monitor's ``event`` the follower has read."""
+        with self._cond:
+            return sum(1 for e, _ in self.events if e == event)
+
+    def wait(self, ready, what: str, timeout: float = 10.0) -> None:
+        """Wait until ``ready(self)`` holds, bounded at ``timeout``."""
+        with self._cond:
+            assert self._cond.wait_for(lambda: ready(self), timeout), f"the follower never {what}"
+
+    def wait_parked(self, parks: int) -> None:
+        """Wait until the follower is parked in its ``parks``-th park, or a later one."""
+        self.wait(lambda p: p.parks >= parks and p.parked, f"parked {parks} time(s)")
+
+    def wait_parked_after(self, event: int) -> None:
+        """Wait until the follower has read the monitor's ``event`` and parked again after it."""
+
+        def ready(p) -> bool:
+            at = [k for k, (e, _) in enumerate(p.events) if e == event]
+            return bool(at) and p.parked and p.parks > p.park_at_event[at[-1]]
+
+        self.wait(ready, f"parked again after reading monitor event {event}")
+
+
+def _once_parked(probe: _ParkProbe, step, parks: int = 1):
+    """A leader step that runs ``step`` once the follower is parked in its ``parks``-th park."""
 
     def run(leader) -> None:
-        time.sleep(seconds)
+        probe.wait_parked(parks)
         step(leader)
 
     return run
+
+
+def _hold_pin(monkeypatch, probe: _ParkProbe, accepted: int, ended: int = 0, entered=None) -> None:
+    """Hold the follower's pin until its monitor has reported ``accepted`` connections and ``ended``
+    ends (bounded at 10 s), then pin as the runtime does: libzmq reports a connection on its own
+    thread, so a pin that ran at once might not see it yet. ``entered`` is set as the pin starts."""
+    import zmq
+
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    pin = runtime._LeaderWatch.pin
+
+    def held(watch):
+        if entered is not None:
+            entered.set()
+        deadline = time.monotonic() + 10
+        while (
+            probe.read(zmq.EVENT_ACCEPTED) < accepted or probe.read(zmq.EVENT_DISCONNECTED) < ended
+        ):
+            left = deadline - time.monotonic()
+            assert left > 0 and watch._monitor.poll(int(left * 1000)), (
+                "the follower's monitor reported no more connections"
+            )
+            watch._read()
+        return pin(watch)
+
+    monkeypatch.setattr(runtime._LeaderWatch, "pin", held)
 
 
 def test_a_parked_zeromq_follower_ends_its_loop_once_the_leaders_connection_ends(
@@ -2328,70 +2438,45 @@ def test_a_parked_zeromq_follower_ends_its_loop_once_the_leaders_connection_ends
     """ZeroMQ reconnects a lost connection without reporting it, so a notice written to a connection
     that then breaks is lost, and nothing would end the wait of the follower parked for it. The
     follower watches its leader's connection instead, as a TCP channel's follower sees its
-    connection close: here the leader's end closes while the follower waits for a notice, and the
-    wait ends with ConnectionError, so the rank-crash kill can end the world. If the follower still
-    waits after 10 s, a second connection brings it a notice, so the test fails instead of
-    hanging. Fail-before: the follower's wait was the queue's unbounded get, which no end of the
-    connection ended (bounded here at 10 s: queue.Empty)."""
-    import zmq
-
-    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
-    from tensorrt_llm.executor import ipc
-
-    get = ipc.ZeroMqQueue.get
-    monkeypatch.setattr(
-        ipc.ZeroMqQueue, "get", lambda q, timeout=None: get(q, 10.0 if timeout is None else timeout)
-    )
-    ended = threading.Event()
+    connection close: here the leader's end closes once the follower is parked, and the wait ends
+    with ConnectionError, so the rank-crash kill can end the world. A watch that missed the end
+    would leave the bounded park empty, which fails the test. Fail-before: the follower's wait was
+    the queue's unbounded get, which no end of the connection ended (bounded here: queue.Empty)."""
+    probe = _ParkProbe(monkeypatch)
     leader = _ZmqLeaderEnd()
-
-    def rescue(_closed) -> None:
-        if ended.wait(10):
-            return
-        late = ipc.ZeroMqQueue(
-            address=leader.address,
-            is_server=False,
-            name="idle-request-notification",
-            socket_options={**runtime._zmq_queue_limits(), zmq.SNDTIMEO: 5000},
-        )
-        try:
-            late.put((0, True, 1))
-            ended.wait(10)
-        finally:
-            _close_zmq_at_once(late)
-
     comm, executor = _zmq_follower(leader)
-    with IdleNotificationRuntime(comm, "127.0.0.1").worker(executor):
-        notification = executor.request_broadcaster.idle_notification
-        assert notification is not None
-        leader.steps.put(_in_a_while(_close_zmq_at_once))
-        leader.steps.put(rescue)
-        try:
+    try:
+        with IdleNotificationRuntime(comm, "127.0.0.1").worker(executor):
+            notification = executor.request_broadcaster.idle_notification
+            assert notification is not None
+            leader.steps.put(_once_parked(probe, _close_zmq_at_once))
             with pytest.raises(ConnectionError, match="leader's ZeroMqQueue connection ended"):
                 notification.count(1, [], Mock(return_value=-1), None)
-        finally:
-            ended.set()
-    leader.join()
+    finally:
+        leader.join()
     assert comm.allgather.call_args.args[0] is None  # the follower took the hello
 
 
-def test_a_notice_wakes_a_parked_zeromq_follower() -> None:
+def test_a_notice_wakes_a_parked_zeromq_follower(monkeypatch) -> None:
     """A parked follower waits in one poll on its queue and the queue's monitor, without a timer:
-    the leader's notice wakes it, and the queue's own get returns the notice. Fail-before: none;
-    the follower waited in the queue's get."""
+    the leader's notice, sent once the follower is parked, wakes it, and the queue's own get returns
+    the notice. Fail-before: the follower waited in the queue's get, so it never parked here."""
+    probe = _ParkProbe(monkeypatch)
     leader = _ZmqLeaderEnd()
     comm, executor = _zmq_follower(leader)
-    with IdleNotificationRuntime(comm, "127.0.0.1").worker(executor):
-        notification = executor.request_broadcaster.idle_notification
-        leader.steps.put(_in_a_while(lambda end: end.put((0, True, 2))))
-        assert notification.count(1, [], Mock(return_value=-1), None) == ([], 2)
-    leader.join()
+    try:
+        with IdleNotificationRuntime(comm, "127.0.0.1").worker(executor):
+            notification = executor.request_broadcaster.idle_notification
+            leader.steps.put(_once_parked(probe, lambda end: end.put((0, True, 2))))
+            assert notification.count(1, [], Mock(return_value=-1), None) == ([], 2)
+    finally:
+        leader.join()
 
 
 def test_a_frame_without_the_key_does_not_end_a_parked_zeromq_followers_wait(monkeypatch) -> None:
     """A frame whose HMAC does not match wakes the parked follower's poll, and the queue's own poll
-    drops it, logs it and keeps the follower waiting; the leader's notice then wakes it. Fail-before:
-    none; the follower waited in the queue's get, which drops such a frame too."""
+    drops it, logs it and keeps the follower waiting: it parks again, and the leader's notice then
+    wakes it. Fail-before: the follower waited in the queue's get, so it never parked here."""
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm.executor import ipc
 
@@ -2403,24 +2488,28 @@ def test_a_frame_without_the_key_does_not_end_a_parked_zeromq_followers_wait(mon
         forged[-1] ^= 1
         end.send_raw(bytes(forged))
 
+    probe = _ParkProbe(monkeypatch)
     leader = _ZmqLeaderEnd()
     comm, executor = _zmq_follower(leader)
-    with IdleNotificationRuntime(comm, "127.0.0.1").worker(executor):
-        notification = executor.request_broadcaster.idle_notification
-        leader.steps.put(_in_a_while(forge))
-        leader.steps.put(_in_a_while(lambda end: end.put((0, True, 2))))
-        assert notification.count(1, [], Mock(return_value=-1), None) == ([], 2)
-    leader.join()
+    try:
+        with IdleNotificationRuntime(comm, "127.0.0.1").worker(executor):
+            notification = executor.request_broadcaster.idle_notification
+            leader.steps.put(_once_parked(probe, forge, parks=1))
+            leader.steps.put(_once_parked(probe, lambda end: end.put((0, True, 2)), parks=2))
+            assert notification.count(1, [], Mock(return_value=-1), None) == ([], 2)
+    finally:
+        leader.join()
     dropped = [c for c in warning.call_args_list if "Dropping unauthenticated" in c.args[0]]
     assert len(dropped) == 1
 
 
-def test_another_peers_connection_does_not_end_a_parked_zeromq_followers_wait() -> None:
+def test_another_peers_connection_does_not_end_a_parked_zeromq_followers_wait(monkeypatch) -> None:
     """A peer other than the leader may reach a follower's port while the leader holds the queue.
     The bound PAIR refuses a ZeroMQ peer, whose connection may never report its end, and a raw TCP
     connection reports its end under its own descriptor: neither is the leader's, so neither ends
-    the follower's wait, and the leader's notice then wakes it. Fail-before: none (the follower had
-    no watch); a watch that ended the loop at any connection's end fails here."""
+    the follower's wait. The leader's notice goes only once the follower has read that end and
+    parked again, and then wakes it. Fail-before: the follower waited in the queue's get, so it
+    never parked here; a watch that ended the loop at any connection's end fails too."""
     import socket
 
     import zmq
@@ -2431,18 +2520,30 @@ def test_another_peers_connection_does_not_end_a_parked_zeromq_followers_wait() 
             stranger.setsockopt(zmq.SNDTIMEO, 5000)
             stranger.connect(leader.address[0])
             stranger.send(b"not a frame of the queue's")
-            time.sleep(0.2)
+            # The leader's connection and the stranger's: the follower read both acceptances.
+            probe.wait(
+                lambda p: sum(1 for e, _ in p.events if e == zmq.EVENT_ACCEPTED) >= 2,
+                "read the ZeroMQ stranger's acceptance",
+            )
             stranger.close(linger=0)
         socket.create_connection(_zmq_port(leader.address), timeout=5).close()
 
+    probe = _ParkProbe(monkeypatch)
     leader = _ZmqLeaderEnd()
     comm, executor = _zmq_follower(leader)
-    with IdleNotificationRuntime(comm, "127.0.0.1").worker(executor):
-        notification = executor.request_broadcaster.idle_notification
-        leader.steps.put(_in_a_while(strangers))
-        leader.steps.put(_in_a_while(lambda end: end.put((0, True, 2))))
-        assert notification.count(1, [], Mock(return_value=-1), None) == ([], 2)
-    leader.join()
+    try:
+        with IdleNotificationRuntime(comm, "127.0.0.1").worker(executor):
+            notification = executor.request_broadcaster.idle_notification
+            leader.steps.put(_once_parked(probe, strangers))
+
+            def notice(end) -> None:
+                probe.wait_parked_after(zmq.EVENT_DISCONNECTED)
+                end.put((0, True, 2))
+
+            leader.steps.put(notice)
+            assert notification.count(1, [], Mock(return_value=-1), None) == ([], 2)
+    finally:
+        leader.join()
 
 
 def test_a_second_connection_at_the_hello_keeps_every_rank_on_the_existing_wait(
@@ -2451,19 +2552,21 @@ def test_a_second_connection_at_the_hello_keeps_every_rank_on_the_existing_wait(
     """At the hello the leader's connection must be the only one open to the follower's queue: a
     raw TCP connection from another peer reports its end too, so with a second one open the
     follower could not tell the leader's end apart. Its setup then fails into the group's vote, and
-    every rank keeps the existing wait, with the reason in the log. Fail-before: the group took the
-    hello and went on to ZeroMqQueue."""
+    every rank keeps the existing wait, with the reason in the log. The pin waits for the monitor to
+    report both connections, since libzmq reports each on its own thread. Fail-before: the group
+    took the hello and went on to ZeroMqQueue."""
     import socket
 
     from tensorrt_llm.logger import logger
 
     info = Mock()
     monkeypatch.setattr(logger, "info", info)
+    probe = _ParkProbe(monkeypatch)
+    _hold_pin(monkeypatch, probe, accepted=2)
     held = []
 
     def connect_first(address) -> None:
         held.append(socket.create_connection(_zmq_port(address), timeout=5))
-        time.sleep(0.5)  # the queue accepts it before the leader's own connection
 
     why = (
         "remote follower 1 cannot tell its leader's ZeroMqQueue connection apart "
@@ -2477,7 +2580,7 @@ def test_a_second_connection_at_the_hello_keeps_every_rank_on_the_existing_wait(
     finally:
         for end in held:
             end.close()
-    leader.join()
+        leader.join()
     assert comm.allgather.call_args.args[0] == why
     info.assert_any_call(f"MPI idle notification inactive (auto): {why}; keeping existing wait")
 
