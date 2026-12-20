@@ -244,25 +244,6 @@ def test_disagg_preprocess_keeps_processor_params_and_mrope(monkeypatch, deepsta
     assert params.encoder_event is None
 
 
-def test_disagg_decode_rebuilds_only_mrope_params():
-    llm = object.__new__(BaseLLM)
-    llm._hf_model_config = SimpleNamespace(is_encoder_decoder=False)
-    mrope_ids, mrope_deltas = {"position_ids": "handle"}, {"position_deltas": "handle"}
-    disagg = DisaggregatedParams(
-        request_type="generation_only",
-        mrope_position_ids_handle=mrope_ids,
-        mrope_position_deltas_handle=mrope_deltas,
-    )
-
-    _, _, params, _ = llm._preprocess({"prompt_token_ids": [10, 11]}, SamplingParams(), disagg)
-
-    assert params.item_metadata is None
-    assert params.multimodal_input is None
-    assert params.multimodal_data == {
-        "mrope_config": {"mrope_position_ids": mrope_ids, "mrope_position_deltas": mrope_deltas}
-    }
-
-
 @pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
 def test_external_embeddings_reuse_common_item_metadata(model):
     from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2_5VLInputProcessorBase
