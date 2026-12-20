@@ -124,7 +124,8 @@ void moeHierarchicalStatisticUpdate(
 {
     CHECK_INPUT(globalExpertTokenCount, torch::kInt32);
     CHECK_INPUT(enabled, torch::kInt32);
-    TORCH_CHECK(globalExpertTokenCount.dim() == 1, "globalExpertTokenCount must be a 1D tensor");
+    TORCH_CHECK(globalExpertTokenCount.dim() == 1 || globalExpertTokenCount.dim() == 2,
+        "globalExpertTokenCount must be a 1D or 2D tensor");
     TORCH_CHECK(enabled.dim() == 1, "enabled must be a 1D tensor");
     TORCH_CHECK(enabled.size(0) == 1, "enabled must have 1 element");
     TORCH_CHECK(singleLayerLoadBalancerPtr != 0, "singleLayerLoadBalancerPtr must be non-null");
@@ -135,10 +136,12 @@ void moeHierarchicalStatisticUpdate(
     tensorrt_llm::kernels::MoeLoadBalanceMetaInfo metaInfo = loadBalancer->getMetaInfo();
     auto statisticInfo = loadBalancer->getStatisticInfo();
 
-    TORCH_CHECK(globalExpertTokenCount.size(0) == metaInfo.expertCount,
-        "globalExpertTokenCount should have shape (%d,)", metaInfo.expertCount);
+    int const numRanks = globalExpertTokenCount.dim() == 2 ? static_cast<int>(globalExpertTokenCount.size(0)) : 1;
+    int const expertDim = globalExpertTokenCount.dim() == 2 ? 1 : 0;
+    TORCH_CHECK(globalExpertTokenCount.size(expertDim) == metaInfo.expertCount,
+        "globalExpertTokenCount should have last dim %d", metaInfo.expertCount);
     tensorrt_llm::kernels::moeHierarchicalStatisticUpdate(
-        metaInfo, *statisticInfo, globalExpertTokenCount.data_ptr<int>(), enabled.data_ptr<int>(), stream);
+        metaInfo, *statisticInfo, globalExpertTokenCount.data_ptr<int>(), enabled.data_ptr<int>(), stream, numRanks);
 }
 
 torch::Tensor moeLoadBalanceRouting(

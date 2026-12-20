@@ -28,11 +28,14 @@ struct MoeLoadBalanceSingleLayerSignal
     static constexpr unsigned long long kCPU = 1ULL;
     static constexpr unsigned long long kDevice = 1ULL;
     static constexpr unsigned long long kSkipStep = 1ULL << 1U;
+    static constexpr unsigned long long kSkipCpuStage = 1ULL << 62U;
     static constexpr unsigned long long kDisabled = 1ULL << 63U;
+    static constexpr unsigned long long kStepMask = kSkipCpuStage - 1ULL;
     // Bit 0 means the current owner of this layer, 0: gpu, 1: cpu, updated by cpu and gpu alternately
     // Bit 1 means whether skip statistic for current step, cpu set that at one iteration start,
     //  maybe with or without ownership, but since forward is not started, so no conflict.
-    // Bits 2-62 means the current step, updated by cpu after one iteration with cpu ownership
+    // Bits 2-61 means the current step, updated by cpu after one iteration with cpu ownership
+    // Bit 62 means whether GPU skips handing ownership back to CPU after this iteration (non-updating layer)
     // Bit 63 means if step update is disabled, 0: not disabled, 1: disabled, updated by cpu
     unsigned long long int volatile stepAndOwner;
 };

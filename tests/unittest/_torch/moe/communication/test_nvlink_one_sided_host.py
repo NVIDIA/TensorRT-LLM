@@ -117,6 +117,33 @@ def test_sentinel_workspace_layout(payload_format: str) -> None:
     assert field(layout, "SENTINEL_MAX_NUM_TOKENS_INDEX") == sentinel_tokens
     assert field(layout, "SENTINEL_HIDDEN_SIZE_INDEX") == hidden_size
 
+    # Layout with EPLB statistics reserves two aligned sets of per-rank expert counts inside
+    # the sentinel landing region without changing any base region offset.
+    eplb_num_experts = 256
+    base_eplb = NVLinkOneSided._make_workspace_layout(
+        ep_size, top_k, capacity, hidden_size, torch.bfloat16, eplb_num_experts, 0
+    )
+    layout_eplb = base_eplb.clone()
+    torch.ops.trtllm.moe_a2a_sentinel_extend_workspace_layout(
+        layout_eplb,
+        sentinel_tokens,
+        int(getattr(thop, f"MOE_A2A_SENTINEL_FORMAT_{payload_format}")),
+        hidden_size,
+    )
+    assert torch.equal(
+        layout_eplb[: int(thop.MOE_A2A_WORKSPACE_SIZE_INDEX)],
+        base_eplb[: int(thop.MOE_A2A_WORKSPACE_SIZE_INDEX)],
+    )
+    landing_no_eplb = field(layout, "SENTINEL_COMBINE_LANDING_OFFSET_INDEX") - field(
+        layout, "SENTINEL_LANDING_OFFSET_INDEX"
+    )
+    landing_eplb = field(layout_eplb, "SENTINEL_COMBINE_LANDING_OFFSET_INDEX") - field(
+        layout_eplb, "SENTINEL_LANDING_OFFSET_INDEX"
+    )
+    stats_row_bytes = ((eplb_num_experts + 3) // 4) * 16
+    stats_set_bytes = ((ep_size * stats_row_bytes + alignment - 1) // alignment) * alignment
+    assert landing_eplb - landing_no_eplb == 2 * stats_set_bytes
+
     # Only a layout fresh from moe_a2a_get_workspace_layout can be extended, once.
     with pytest.raises(RuntimeError, match="must be a layout from moe_a2a_get_workspace_layout"):
         torch.ops.trtllm.moe_a2a_sentinel_extend_workspace_layout(
@@ -255,7 +282,9 @@ def test_sentinel_step_selection(payload_format: str) -> None:
     assert carries(160, hidden, sf, weights, None)
     assert carries(160, hidden, sf, None, None)
     assert not carries(161, hidden, sf, weights, None)  # above the token limit
-    assert not carries(1, hidden, sf, weights, torch.zeros(4))  # EPLB statistics
+    assert carries(1, hidden, sf, weights, torch.zeros(4, dtype=torch.int32))  # EPLB statistics
+    assert not carries(1, hidden, sf, weights, torch.zeros(4))  # non-int32 EPLB statistics
+    assert not carries(1, hidden, sf, weights, torch.zeros((2, 4), dtype=torch.int32))  # 2D stats
     # Payloads of every other format do not match this one's rows.
     # (MXFP8 and FP8_BLOCK128 rows have the same bytes; a layer dispatches only its own format.)
     same_rows = {"MXFP8": "FP8_BLOCK128", "FP8_BLOCK128": "MXFP8"}.get(payload_format)

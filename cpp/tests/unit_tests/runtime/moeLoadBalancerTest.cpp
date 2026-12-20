@@ -856,7 +856,8 @@ protected:
             moeWaitSignalForGpuStageForTest(signal, &statisticEnabled);
 
             // Get current iteration ID from the signal
-            int64_t gpuIterId = signal->stepAndOwner >> 2;
+            int64_t gpuIterId
+                = (signal->stepAndOwner & tensorrt_llm::kernels::MoeLoadBalanceSingleLayerSignal::kStepMask) >> 2;
 
             // 2. Verify the obtained signal values
             EXPECT_EQ(gpuIterId, iterId) << "Layer " << layerId << " has wrong iterId: " << gpuIterId << " vs expected "
@@ -1130,4 +1131,42 @@ INSTANTIATE_TEST_SUITE_P(MoeLoadBalancerTests, MoeLoadBalancerTest,
                 {true, true},   // Iteration 19: Enable statistics and updates
                 {true, true},   // Iteration 20: Enable statistics and updates
                 {true, true}    // Iteration 21: Enable statistics and updates
+            }},
+
+        // Scenario 5: Four-layer model, lupi=1 wrapping across multiple full cycles
+        MoeLoadBalancerTestParam{16, // expertCount
+            2,                       // topK
+            0,                       // epRank
+            4,                       // epSize
+            4,                       // slotCountPerRank
+            4,                       // numLayers
+            1,                       // layerUpdatesPerIter
+            0,                       // warmUpIters
+            {
+                {true, true},
+                {true, true},
+                {true, true},
+                {true, true},
+                {true, true},
+                {true, true},
+                {true, true},
+                {true, true},
+                {true, true},
+                {true, true},
             }}));
+
+TEST(MoeLoadBalancerCopyThreadsTest, ScalesCapBySlotCountPerRank)
+{
+    // Wide EP (<= 16 slots/rank) caps at 8 threads on high-core-count hosts.
+    EXPECT_EQ(computeDefaultCopyThreadCount(/*cpuCountPerGpu=*/36, /*maxSlotCountPerRank=*/9), 8);
+    EXPECT_EQ(computeDefaultCopyThreadCount(/*cpuCountPerGpu=*/36, /*maxSlotCountPerRank=*/16), 8);
+    // Medium EP (17..24 slots/rank) caps at 12 threads.
+    EXPECT_EQ(computeDefaultCopyThreadCount(/*cpuCountPerGpu=*/36, /*maxSlotCountPerRank=*/18), 12);
+    EXPECT_EQ(computeDefaultCopyThreadCount(/*cpuCountPerGpu=*/36, /*maxSlotCountPerRank=*/24), 12);
+    // Narrow EP (> 24 slots/rank) keeps the 16-thread cap.
+    EXPECT_EQ(computeDefaultCopyThreadCount(/*cpuCountPerGpu=*/36, /*maxSlotCountPerRank=*/36), 16);
+    EXPECT_EQ(computeDefaultCopyThreadCount(/*cpuCountPerGpu=*/36, /*maxSlotCountPerRank=*/0), 16);
+    // Smaller hosts stay bounded by max(4, cpuCountPerGpu / 2).
+    EXPECT_EQ(computeDefaultCopyThreadCount(/*cpuCountPerGpu=*/16, /*maxSlotCountPerRank=*/36), 8);
+    EXPECT_EQ(computeDefaultCopyThreadCount(/*cpuCountPerGpu=*/4, /*maxSlotCountPerRank=*/9), 4);
+}

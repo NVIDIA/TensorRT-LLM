@@ -447,7 +447,7 @@ class NVLinkOneSided(Communication):
         one dispatch and one combine kernel in which every pushed 16-byte vector
         carries its own arrival, so neither direction waits for a completion
         flag or a system fence. Where every EP rank supports it, it takes every
-        step without EPLB statistics whose busiest rank sends at most
+        step (with or without EPLB statistics) whose busiest rank sends at most
         ``sentinel_max_tokens`` tokens and whose payloads are in the instance's
         ``sentinel_payload_format``; the fence transport takes the other
         steps. It needs SM100, SM103 or SM107, at most 64 EP ranks, BF16 expert
@@ -903,10 +903,10 @@ class NVLinkOneSided(Communication):
         same transport.
         """
         row = self._sentinel_row
-        if (
-            row is None
-            or runtime_max_tokens_per_rank > self.sentinel_max_tokens
-            or eplb_local_stats is not None
+        if row is None or runtime_max_tokens_per_rank > self.sentinel_max_tokens:
+            return False
+        if eplb_local_stats is not None and (
+            eplb_local_stats.dim() != 1 or eplb_local_stats.dtype != torch.int32
         ):
             return False
 

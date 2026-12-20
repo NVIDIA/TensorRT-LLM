@@ -670,6 +670,92 @@ __device__ __forceinline__ void receiveTokenSlot(DispatchParams const& p, int to
         reportAndTrap(p.roundState, p.epRank, "timed out waiting for a peer (dispatch)");
     }
 }
+
+// Push this rank's EPLB expert-count histogram to every alive peer's landing row (epRank) in the
+// current epoch's set (non-negative int32 counts never equal kDataSentinel = 0xFFFFFFFF); this
+// rank's own row goes straight into eplbGatheredStats.
+template <bool ENABLE_RANK_MASK>
+__device__ __forceinline__ void pushEplbStats(DispatchParams const& p, int64_t statsSetOffset)
+{
+    int const statsRowVectors = topkRowVectors(p.eplbStatsNumExperts);
+    int const totalItems = p.epSize * statsRowVectors;
+    int const gridStride = static_cast<int>(gridDim.x) * kNumThreads;
+    for (int item = static_cast<int>(blockIdx.x) * kNumThreads + static_cast<int>(threadIdx.x); item < totalItems;
+         item += gridStride)
+    {
+        int const peer = item / statsRowVectors;
+        int const vec = item % statsRowVectors;
+        int const base = 4 * vec;
+        uint32_t words[4];
+#pragma unroll
+        for (int w = 0; w < 4; ++w)
+        {
+            uint32_t const raw
+                = base + w < p.eplbStatsNumExperts ? static_cast<uint32_t>(p.eplbLocalStats[base + w]) : 0U;
+            words[w] = raw == kDataSentinel ? 0U : raw;
+        }
+        uint4 const v = make_uint4(words[0], words[1], words[2], words[3]);
+        if (peer == p.epRank)
+        {
+            storeTopkWords(reinterpret_cast<uint32_t*>(
+                               p.eplbGatheredStats + static_cast<int64_t>(p.epRank) * p.eplbStatsNumExperts),
+                p.eplbStatsNumExperts, vec, v);
+            continue;
+        }
+        if (!isRankAlive<ENABLE_RANK_MASK>(p.activeRankMask, peer))
+        {
+            continue;
+        }
+        int64_t const rowOffset = (static_cast<int64_t>(p.epRank) * p.eplbLandingRowVectors + vec) * 16;
+        storeVolatile(p.rankWorkspaces[peer] + p.landing.eplbStatsOffset + statsSetOffset + rowOffset, v);
+    }
+}
+
+// Poll every peer's EPLB stats row in the current epoch's set, copy out into eplbGatheredStats,
+// and re-arm the landing vector immediately (each (source, vec) item has a single reader).
+template <bool ENABLE_RANK_MASK>
+__device__ __forceinline__ void receiveEplbStats(DispatchParams const& p, int64_t statsSetOffset)
+{
+    int const statsRowVectors = topkRowVectors(p.eplbStatsNumExperts);
+    int const totalItems = p.epSize * statsRowVectors;
+    int const gridStride = static_cast<int>(gridDim.x) * kNumThreads;
+    uint8_t* const landing = p.rankWorkspaces[p.epRank] + p.landing.eplbStatsOffset + statsSetOffset;
+    long long const waitStart = clock64();
+    bool timedOut = false;
+    for (int item = static_cast<int>(blockIdx.x) * kNumThreads + static_cast<int>(threadIdx.x);
+         item < totalItems && !timedOut; item += gridStride)
+    {
+        int const source = item / statsRowVectors;
+        int const vec = item % statsRowVectors;
+        if (source == p.epRank)
+        {
+            continue;
+        }
+        uint32_t* const dstRow
+            = reinterpret_cast<uint32_t*>(p.eplbGatheredStats + static_cast<int64_t>(source) * p.eplbStatsNumExperts);
+        if (!isRankAlive<ENABLE_RANK_MASK>(p.activeRankMask, source))
+        {
+            storeTopkWords(dstRow, p.eplbStatsNumExperts, vec, make_uint4(0, 0, 0, 0));
+            continue;
+        }
+        uint8_t* const addr = landing + (static_cast<int64_t>(source) * p.eplbLandingRowVectors + vec) * 16;
+        uint4 vectors[1];
+        auto address = [&](int) { return addr; };
+        uint32_t const pending = pollUntilArrived(
+            1U, kDataSentinel, [] {}, address, vectors, waitStart, p.timeoutCycles);
+        if (pending != 0)
+        {
+            timedOut = true;
+            break;
+        }
+        storeTopkWords(dstRow, p.eplbStatsNumExperts, vec, vectors[0]);
+        storeVolatile(addr, splat(kDataSentinel));
+    }
+    if (timedOut)
+    {
+        reportAndTrap(p.roundState, p.epRank, "timed out waiting for a peer (dispatch eplb stats)");
+    }
+}
 #endif // MOE_A2A_SENTINEL_COMPILE
 
 // ============================================================================= dispatch kernel
@@ -732,9 +818,17 @@ __global__ void __launch_bounds__(kNumThreads, kDispatchBlocksPerSM)
         pushIdsAndWeights<ENABLE_RANK_MASK>(
             p, topK, idsRowVectors, targetMask, token, recvRow, idsSetOffset, sIdsRow, sWeightsRow);
     }
+    if (p.eplbStatsNumExperts > 0)
+    {
+        pushEplbStats<ENABLE_RANK_MASK>(p, sLandingSet * p.landing.eplbStatsSetBytes);
+    }
     allowNextKernel();
     receiveTokenSlot<PAYLOAD_KIND, ENABLE_RANK_MASK>(
         p, topK, idsRowVectors, token, chunk, vec, targetMask, idsSetOffset, sRecvSourceMask);
+    if (p.eplbStatsNumExperts > 0)
+    {
+        receiveEplbStats<ENABLE_RANK_MASK>(p, sLandingSet * p.landing.eplbStatsSetBytes);
+    }
 #else
     __trap(); // not built for this architecture (see MOE_A2A_SENTINEL_COMPILE)
 #endif

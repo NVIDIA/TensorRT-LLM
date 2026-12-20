@@ -99,6 +99,129 @@ TEST_F(MoeLoadBalanceSignalKernelTest, TestSignaling)
     hostThread.join();
 }
 
+// Verify kSkipCpuStage leaves GPU ownership untouched while updating enabled flag.
+TEST_F(MoeLoadBalanceSignalKernelTest, TestSkipCpuStage)
+{
+    int hostEnabled = -1;
+    moeSetSignalForGpuStageHost(mSignal, 42, /*enableStatistic=*/true, /*needCpuStage=*/false);
+    moeWaitSignalForGpuStageDevice(mSignal, mDeviceEnabled, mStream);
+    moeSetSignalForCpuStageDevice(mSignal, mStream);
+    ASSERT_EQ(cudaMemcpyAsync(&hostEnabled, mDeviceEnabled, sizeof(int), cudaMemcpyDeviceToHost, mStream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    EXPECT_EQ(hostEnabled, 1);
+    EXPECT_EQ(mSignal->stepAndOwner & MoeLoadBalanceSingleLayerSignal::kDevice, MoeLoadBalanceSingleLayerSignal::kGPU);
+    EXPECT_NE(mSignal->stepAndOwner & MoeLoadBalanceSingleLayerSignal::kSkipCpuStage, 0ULL);
+
+    moeSetSignalForGpuStageHost(mSignal, 43, /*enableStatistic=*/false, /*needCpuStage=*/false);
+    moeWaitSignalForGpuStageDevice(mSignal, mDeviceEnabled, mStream);
+    moeSetSignalForCpuStageDevice(mSignal, mStream);
+    ASSERT_EQ(cudaMemcpyAsync(&hostEnabled, mDeviceEnabled, sizeof(int), cudaMemcpyDeviceToHost, mStream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(mStream), cudaSuccess);
+    EXPECT_EQ(hostEnabled, 0);
+    EXPECT_EQ(mSignal->stepAndOwner & MoeLoadBalanceSingleLayerSignal::kDevice, MoeLoadBalanceSingleLayerSignal::kGPU);
+}
+
+// Verify single-block first-stage local histogram fusion and 2D gathered rank reduction in updateLoadFactor.
+TEST(MoeLoadBalanceHierarchicalStatisticTest, FusedLocalAndGatheredUpdate)
+{
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+
+    constexpr int kExpertCount = 16;
+    constexpr int kTopK = 4;
+    constexpr int kNumRanks = 4;
+    constexpr int kNumTokens = 32; // 32 * 4 = 128 <= 1024 -> fused single-block first stage
+    MoeLoadBalanceMetaInfo metaInfo{kExpertCount, kTopK, 0, kNumRanks, kExpertCount / kNumRanks};
+    MoeLoadBalanceStatisticInfo statInfo{};
+    statInfo.decayFactor = 0.5f;
+
+    int* dEnabled = nullptr;
+    int* dLocalIds = nullptr;
+    int* dLocalCounts = nullptr;
+    int* dGatheredCounts = nullptr;
+    ASSERT_EQ(cudaMalloc(&dEnabled, sizeof(int)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dLocalIds, kNumTokens * kTopK * sizeof(int)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dLocalCounts, kExpertCount * sizeof(int)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dGatheredCounts, kNumRanks * kExpertCount * sizeof(int)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&statInfo.expertLoadFactor, kExpertCount * sizeof(float)), cudaSuccess);
+
+    // Pre-fill local counts with non-zero garbage to verify fused first-stage overwrite (both enabled and disabled).
+    std::vector<int> hGarbage(kExpertCount, 999);
+    std::vector<int> hLocalIds(kNumTokens * kTopK);
+    std::vector<int> expectedLocal(kExpertCount, 0);
+    for (int i = 0; i < kNumTokens * kTopK; ++i)
+    {
+        hLocalIds[i] = i % kExpertCount;
+        expectedLocal[hLocalIds[i]]++;
+    }
+    ASSERT_EQ(
+        cudaMemcpy(dLocalIds, hLocalIds.data(), hLocalIds.size() * sizeof(int), cudaMemcpyHostToDevice), cudaSuccess);
+
+    // Disabled first stage must still zero localExpertTokenCount so sentinel transport never sees stale garbage.
+    int zeroFlag = 0;
+    ASSERT_EQ(cudaMemcpy(dEnabled, &zeroFlag, sizeof(int), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(dLocalCounts, hGarbage.data(), kExpertCount * sizeof(int), cudaMemcpyHostToDevice), cudaSuccess);
+    moeHierarchicalStatisticLocalDevice(metaInfo, kNumTokens, dLocalCounts, dEnabled, true, true, dLocalIds, stream);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    std::vector<int> hLocalOut(kExpertCount, -1);
+    ASSERT_EQ(
+        cudaMemcpy(hLocalOut.data(), dLocalCounts, kExpertCount * sizeof(int), cudaMemcpyDeviceToHost), cudaSuccess);
+    for (int e = 0; e < kExpertCount; ++e)
+    {
+        EXPECT_EQ(hLocalOut[e], 0);
+    }
+
+    // Enabled first stage fuses zeroing + counting into one kernel.
+    int oneFlag = 1;
+    ASSERT_EQ(cudaMemcpy(dEnabled, &oneFlag, sizeof(int), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(dLocalCounts, hGarbage.data(), kExpertCount * sizeof(int), cudaMemcpyHostToDevice), cudaSuccess);
+    moeHierarchicalStatisticLocalDevice(metaInfo, kNumTokens, dLocalCounts, dEnabled, true, true, dLocalIds, stream);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(hLocalOut.data(), dLocalCounts, kExpertCount * sizeof(int), cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(hLocalOut, expectedLocal);
+
+    // 2D gathered counts [kNumRanks, kExpertCount] reduced directly into expertLoadFactor.
+    std::vector<float> hInitLoad(kExpertCount, 4.0f);
+    std::vector<int> hGathered(kNumRanks * kExpertCount, 0);
+    std::vector<float> expectedLoad(kExpertCount, 0.0f);
+    for (int e = 0; e < kExpertCount; ++e)
+    {
+        int sum = 0;
+        for (int r = 0; r < kNumRanks; ++r)
+        {
+            int val = (r + 1) * (e + 1);
+            hGathered[r * kExpertCount + e] = val;
+            sum += val;
+        }
+        expectedLoad[e] = hInitLoad[e] * statInfo.decayFactor + static_cast<float>(sum);
+    }
+    ASSERT_EQ(
+        cudaMemcpy(statInfo.expertLoadFactor, hInitLoad.data(), kExpertCount * sizeof(float), cudaMemcpyHostToDevice),
+        cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(dGatheredCounts, hGathered.data(), hGathered.size() * sizeof(int), cudaMemcpyHostToDevice),
+        cudaSuccess);
+    moeHierarchicalStatisticUpdate(metaInfo, statInfo, dGatheredCounts, dEnabled, stream, kNumRanks);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+    std::vector<float> hLoadOut(kExpertCount, 0.0f);
+    ASSERT_EQ(
+        cudaMemcpy(hLoadOut.data(), statInfo.expertLoadFactor, kExpertCount * sizeof(float), cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    for (int e = 0; e < kExpertCount; ++e)
+    {
+        EXPECT_NEAR(hLoadOut[e], expectedLoad[e], 1e-5f);
+    }
+
+    ASSERT_EQ(cudaFree(statInfo.expertLoadFactor), cudaSuccess);
+    ASSERT_EQ(cudaFree(dGatheredCounts), cudaSuccess);
+    ASSERT_EQ(cudaFree(dLocalCounts), cudaSuccess);
+    ASSERT_EQ(cudaFree(dLocalIds), cudaSuccess);
+    ASSERT_EQ(cudaFree(dEnabled), cudaSuccess);
+    ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
 struct MoeLoadBalanceTestParam
 {
     int expertCount;

@@ -546,7 +546,7 @@ def _assert_results(case: Case, results: list[dict]) -> None:
             if result["outputs"][i]["dispatch"] is not None:
                 verify_dispatch(case, results, rank, i)
             # The sentinel transport takes every step it can carry; fence takes the rest.
-            sentinel = max(spec.tokens) <= sentinel_max_tokens and not case.eplb
+            sentinel = max(spec.tokens) <= sentinel_max_tokens
             expected_launches.extend((("dispatch", sentinel), ("combine", sentinel)))
             if case.eplb:
                 expected = torch.stack(
@@ -769,6 +769,27 @@ CASES = [
             eplb=True,
         ),
         id="eplb-statistics",
+    ),
+    # Exercise sentinel EPLB statistics across multiple rounds (alternating epochs, re-arming,
+    # zero-token ranks, and fence fallback past sentinel_max_tokens) under CUDA graph replay.
+    pytest.param(
+        Case(
+            model=MODELS["deepseek_r1_nvfp4"],
+            rounds=(
+                Round(tokens=(9, 0, 3, 1), routing=Routing.SPREAD, delay_rank=1),
+                Round(tokens=(0, 8, 2, 4), routing=Routing.HOTSPOT, delay_rank=2),
+                Round(tokens=(18, 4, 0, 2), routing=Routing.LOCAL, delay_rank=-1),
+                Round(tokens=(5, 5, 5, 5), routing=Routing.SPREAD, delay_rank=0),
+            ),
+            mode="auto",
+            payload_in_workspace=False,
+            fp8_combine=False,
+            graph=True,
+            pdl=True,
+            eplb=True,
+            sentinel_max_tokens=16,
+        ),
+        id="eplb-statistics-sentinel-graph",
     ),
     # Use 129 experts with the DeepSeek V3 payload shape, split across two ranks (65/64),
     # to exercise remainder-aware ownership in dispatch and the combine reference.
