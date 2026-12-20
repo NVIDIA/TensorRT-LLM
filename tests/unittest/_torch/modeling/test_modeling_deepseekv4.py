@@ -57,6 +57,7 @@ from tensorrt_llm._torch.models.modeling_deepseekv4 import (
 )
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.moe.fused_moe.moe_resolution import moe_impl_request
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.utils import AuxStreamType, model_extra_attrs
@@ -1467,6 +1468,11 @@ def test_deepseek_v4_sanity(
     )
     model_config.extra_attrs["kv_cache_dtype"] = kv_cache_dtype
     model = DeepseekV4ForCausalLM(model_config).to(device)
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for param in model.parameters():
+            if param.is_floating_point():
+                param.normal_(0.0, 0.02)
     assert not model.model.layers[0].fusion_config.POST_MOE_FUSION
     fmha_libs = model.model.layers[0].self_attn.mqa._fmha_manager.fmha_libs
     if kv_cache_dtype == "fp8_ds_mla":
@@ -1590,6 +1596,29 @@ def test_deepseek_v4_sanity(
 
         logits = model.forward(
             input_ids=input_ids, position_ids=position_ids, attn_metadata=attn_metadata
+        )
+        # Decode rows read history that was allocated but never written; check context rows only.
+        assert torch.isfinite(logits[:num_contexts]).all()
+        # Schedule unused placeholder ids that hash-route like the real ids, so only the
+        # supplied rows (the real ids' embeddings) can reproduce the ids path.
+        rows = torch.tensor([1, 5, 10], dtype=torch.int64, device=device)
+        unused = sorted(set(range(vocab_size)) - set(input_ids.tolist()))[: len(rows)]
+        placeholders = torch.tensor(unused, dtype=input_ids.dtype, device=device)
+        for gate in model.modules():
+            if isinstance(gate, DeepseekV4Gate) and gate.is_hashed:
+                gate.tid2eid[placeholders] = gate.tid2eid[input_ids[rows]]
+        scheduled_ids = input_ids.index_put((rows,), placeholders)
+        overlay = DecoderRunner._apply_prompt_embeds_overlay(
+            SimpleNamespace(_model=model),
+            {"input_ids": scheduled_ids},
+            rows,
+            model.model.embed_tokens(input_ids[rows]),
+        )
+        torch.testing.assert_close(
+            model.forward(position_ids=position_ids, attn_metadata=attn_metadata, **overlay)[
+                :num_contexts
+            ],
+            logits[:num_contexts],
         )
 
         for req in reqs[:num_contexts]:

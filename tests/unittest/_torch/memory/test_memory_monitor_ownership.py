@@ -618,8 +618,12 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     oa_data_addr = 0x6600_0000
     oa_scale_addr = 0x6800_0000
     fa4_split_addr = 0x6A00_0000
+    qsa_ws_addr = 0x6700_0000
+    qsa_unmanaged_addr = 0x6900_0000
+    qsa_indptr_addr = 0x6B00_0000
     from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_generation as fa4_gen_mod
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import module as csa2_mod
+    from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core as qsa_mod
 
     monkeypatch.setitem(fi_backend_mod._xqa_workspaces, 0, _fake_cuda(xqa_addr, nbytes=128 * MB))
     monkeypatch.setattr(
@@ -641,6 +645,12 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     fa4_gen_mod._split_workspaces[fa4_mgr] = {
         ("k",): ((_fake_cuda(fa4_split_addr, nbytes=size),), ("s",), ())
     }
+    fake_qsa_core = SimpleNamespace(
+        _workspace=_fake_cuda(qsa_ws_addr, nbytes=size),
+        _unmanaged_graph_resources={1: (object(), _fake_cuda(qsa_unmanaged_addr, nbytes=size))},
+        _qo_indptr={(0, 8): _fake_cuda(qsa_indptr_addr, nbytes=size)},
+    )
+    monkeypatch.setattr(qsa_mod, "_CORE", fake_qsa_core)
     csa2_md = _WeakObj(
         _csa2_query_tiles={
             ("k",): SimpleNamespace(workspace=_fake_cuda(csa2_tile_addr, nbytes=size))
@@ -655,6 +665,9 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     assert (oa_data_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (oa_scale_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (fa4_split_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (qsa_ws_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (qsa_unmanaged_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (qsa_indptr_addr, ATTENTION_WORKSPACE) in backend_claims
     # Stream-scoped release drops only the target stream's O-A workspace.
     csa2_mod.release_o_a_input_workspaces(device_index=0, stream_handle=11)
     assert list(csa2_mod._O_A_INPUT_WORKSPACES) == [(0, 22)]
