@@ -484,8 +484,11 @@ class _LeaderWatch:
     connection the socket accepts and each one that ends, by its file descriptor.
 
     - :meth:`pin` records the leader's connection once its hello has arrived: it must be the only
-      one open then. A raw TCP connection from another peer that closes later also reports its end,
-      so a watch that could not tell the leader's connection apart could not tell its end either.
+      one the socket has accepted, and still open. A raw TCP connection from another peer that
+      closes later also reports its end, so a watch that could not tell the leader's connection
+      apart could not tell its end either. A hello names no connection, so the watch refuses
+      whenever another connection came, or one ended, before the pin: had the leader's connection
+      ended after its hello, another peer's could be the only one open.
     - :meth:`receive` waits for the next frame in one untimed poll on the queue's socket and the
       monitor, so nothing wakes while the group is idle. Frames pass only through the queue's own
       ``poll`` and ``get``, so its HMAC check stays. Once the leader's connection has ended, it
@@ -506,6 +509,9 @@ class _LeaderWatch:
         )
         # The connections accepted and not yet ended, by file descriptor, oldest first.
         self._open: list[int] = []
+        # How many connections the socket accepted, and how many ended, so far.
+        self._accepted = 0
+        self._ended = 0
         self._leader: int | None = None
         self._lost = False
         self._poller: zmq.Poller | None = None
@@ -520,7 +526,9 @@ class _LeaderWatch:
             fd = event["value"]
             if event["event"] == zmq.EVENT_ACCEPTED:
                 self._open.append(fd)
+                self._accepted += 1
             elif event["event"] == zmq.EVENT_DISCONNECTED:
+                self._ended += 1
                 # A descriptor is open once at a time, so the leader's end is the first end
                 # of its descriptor after the pin; the kernel may reuse it afterwards.
                 self._lost = self._lost or fd == self._leader
@@ -528,14 +536,19 @@ class _LeaderWatch:
                     self._open.remove(fd)
 
     def pin(self) -> str | None:
-        """Record the leader's connection, the only one open once its hello has arrived.
+        """Record the leader's connection, once its hello has arrived: the only connection the socket
+        has accepted, and still open.
 
         Returns:
-            None, or why the leader's connection cannot be told apart: how many were open.
+            None, or why the leader's connection cannot be told apart: how many connections were
+            accepted, and how many ended, by then.
         """
         self._read()
-        if len(self._open) != 1:
-            return f"{len(self._open)} connections were open at its hello, not one"
+        if self._accepted != 1 or self._ended:
+            return (
+                f"{self._accepted} connections accepted and {self._ended} ended at its hello, "
+                "not 1 and 0"
+            )
         self._leader = self._open[0]
         return None
 

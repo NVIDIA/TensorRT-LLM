@@ -2549,9 +2549,9 @@ def test_another_peers_connection_does_not_end_a_parked_zeromq_followers_wait(mo
 def test_a_second_connection_at_the_hello_keeps_every_rank_on_the_existing_wait(
     monkeypatch,
 ) -> None:
-    """At the hello the leader's connection must be the only one open to the follower's queue: a
-    raw TCP connection from another peer reports its end too, so with a second one open the
-    follower could not tell the leader's end apart. Its setup then fails into the group's vote, and
+    """At the hello the leader's connection must be the only one the follower's queue has accepted,
+    and still open: a raw TCP connection from another peer reports its end too, so with a second one
+    the follower could not tell the leader's end apart. Its setup then fails into the group's vote, and
     every rank keeps the existing wait, with the reason in the log. The pin waits for the monitor to
     report both connections, since libzmq reports each on its own thread. Fail-before: the group
     took the hello and went on to ZeroMqQueue."""
@@ -2570,9 +2570,53 @@ def test_a_second_connection_at_the_hello_keeps_every_rank_on_the_existing_wait(
 
     why = (
         "remote follower 1 cannot tell its leader's ZeroMqQueue connection apart "
-        "(2 connections were open at its hello, not one)"
+        "(2 connections accepted and 0 ended at its hello, not 1 and 0)"
     )
     leader = _ZmqLeaderEnd(before_hello=connect_first)
+    comm, executor = _zmq_follower(leader)
+    try:
+        with IdleNotificationRuntime(comm, "127.0.0.1").worker(executor):
+            assert executor.request_broadcaster.idle_notification is None
+    finally:
+        for end in held:
+            end.close()
+        leader.join()
+    assert comm.allgather.call_args.args[0] == why
+    info.assert_any_call(f"MPI idle notification inactive (auto): {why}; keeping existing wait")
+
+
+def test_a_leaders_connection_that_ends_before_the_pin_keeps_every_rank_on_the_existing_wait(
+    monkeypatch,
+) -> None:
+    """A hello names no connection. Say the leader's connection ends after its hello, before the
+    follower's pin reads the monitor, and another peer connects in between: that peer's connection
+    is then the only one open, and a pin that took the only open connection would watch it, so the
+    leader's end would go unseen. So the pin also needs that no other connection came and none
+    ended: here the leader's end closes once the pin has started, a raw TCP peer connects, the pin
+    reads both, and every rank keeps the existing wait, with the reason in the log. Fail-before: the
+    pin took the raw peer's connection, and the group went on to ZeroMqQueue."""
+    import socket
+
+    from tensorrt_llm.logger import logger
+
+    info = Mock()
+    monkeypatch.setattr(logger, "info", info)
+    probe = _ParkProbe(monkeypatch)
+    entered = threading.Event()
+    _hold_pin(monkeypatch, probe, accepted=2, ended=1, entered=entered)
+    held = []
+
+    def end_then_stranger(end) -> None:
+        assert entered.wait(10), "the follower never started its pin"
+        _close_zmq_at_once(end)
+        held.append(socket.create_connection(_zmq_port(leader.address), timeout=5))
+
+    why = (
+        "remote follower 1 cannot tell its leader's ZeroMqQueue connection apart "
+        "(2 connections accepted and 1 ended at its hello, not 1 and 0)"
+    )
+    leader = _ZmqLeaderEnd()
+    leader.steps.put(end_then_stranger)
     comm, executor = _zmq_follower(leader)
     try:
         with IdleNotificationRuntime(comm, "127.0.0.1").worker(executor):

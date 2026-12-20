@@ -149,10 +149,11 @@ participating MPI rank through the launcher's normal environment mechanism:
     unreachable follower its 2 s), not the 10 s bound. A follower they do not
     reach puts the group on ``ZeroMqQueue``, whose own hello must reach every
     follower within 2 s, else every rank keeps the original wait. When the
-    hello arrives, the leader's connection must also be the only one open to
-    the follower's queue, so that the follower can tell its end apart (see
-    Lifecycle and limits); with another connection open, every rank keeps the
-    original wait too, and the log names that reason. A follower
+    hello arrives, the leader's connection must also be the only one that the
+    follower's queue has accepted, and still open, so that the follower can tell
+    its end apart (see Lifecycle and limits); with another connection accepted,
+    or one ended, every rank keeps the original wait too, and the log names
+    that reason. A follower
     for which the rule chooses no card has no socket address, and so cannot
     fall back to TCP, unless
     ``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1`` allows the front end. The
@@ -585,18 +586,20 @@ with no error on either side, and the follower would wait for it forever. So a
 ``ZeroMqQueue`` follower watches its queue's socket with pyzmq's monitor
 (``get_monitor_socket`` on the queue's ``socket``), which reports each
 connection the socket accepts and each one that ends, by its file descriptor.
-At the hello it records the leader's connection, the only one open then. Only
-that connection's end ends the follower's loop: at once if it is parked, else
-at its next wait, after any notice that came before that end. Another peer that
-connects and leaves does not end it. A parked follower waits in one poll on its
-queue and the monitor, without a timer, so nothing wakes while the group is
-idle; frames still pass only through the queue's own ``poll`` and ``get``, and
-their HMAC check. Both ends of each ``ZeroMqQueue`` connection keep TCP
-keepalive on, with the TCP channel's timing: a probe after 60 s of silence,
-then six 10 s apart. So a connection whose peer or path is gone ends within
-about two minutes. The cost is the TCP channel's: a drop of the leader's
-connection after setup ends the follower's loop, and so the world, even when no
-notice was in flight.
+At the hello it records the leader's connection, which must be the only one the
+socket has accepted by then, and still open: a hello names no connection, so
+had the leader's connection ended after its hello, another peer's could be the
+only one open. Only that connection's end ends the follower's loop: at once if
+it is parked, else at its next wait, after any notice that came before that
+end. Another peer that connects and leaves does not end it. A parked follower
+waits in one poll on its queue and the monitor, without a timer, so nothing
+wakes while the group is idle; frames still pass only through the queue's own
+``poll`` and ``get``, and their HMAC check. Both ends of each ``ZeroMqQueue``
+connection keep TCP keepalive on, with the TCP channel's timing: a probe after
+60 s of silence, then six 10 s apart. So a connection whose peer or path is
+gone ends within about two minutes. The cost is the TCP channel's: a drop of
+the leader's connection after setup ends the follower's loop, and so the world,
+even when no notice was in flight.
 
 A parked follower does not delay that containment: the launcher's kill ends it
 as it ends a follower in the original wait. In a two-node test under Slurm
