@@ -160,21 +160,22 @@ def test_compaction_rejects_layers_without_paired_kv(shape):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "mode, tp_size, attention_dp, needs_scores",
+    "mode, tp_size, attention_dp, expected_stages",
     [
-        ("union", 1, False, False),
-        ("union", 2, True, False),
-        ("union", 2, False, True),
-        ("per_head", 2, False, False),
-        ("per_layer_perhead", 2, False, False),
+        ("union", 1, False, ()),
+        ("union", 2, True, ()),
+        ("union", 2, False, ("scoring",)),
+        ("per_head", 2, False, ()),
+        ("per_layer_perhead", 2, False, ()),
     ],
 )
-def test_triattention_cross_rank_data(mode, tp_size, attention_dp, needs_scores):
+def test_triattention_cross_rank_stages(
+    mode: str, tp_size: int, attention_dp: bool, expected_stages: tuple[str, ...]
+) -> None:
     mapping = Mapping(world_size=tp_size, rank=0, tp_size=tp_size, enable_attention_dp=attention_dp)
     policy = make_triattention(mapping=mapping, eviction_mode=mode)
-    assert not policy.requires_cross_rank_inputs
-    assert policy.requires_cross_rank_scores is needs_scores
-    if not needs_scores:
+    assert policy.cross_rank_stages == expected_stages
+    if not expected_stages:
         with mock.patch.object(Distributed, "get") as group:
             policy.evict([])
             group.assert_not_called()
@@ -231,6 +232,7 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
         caches[8].history_length = 2
         for request in requests:
             request.py_num_compressed_tokens = 0
+        method.cross_rank_stages = ("input", "scoring")
         with pytest.raises(RuntimeError, match="TP peer failed"):
             run(requests, peer_ready=-1)
         stage.assert_called_once()
@@ -240,8 +242,7 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
 
         # Receiving peer inputs does not require the score collective.
         requests[0].py_num_compressed_tokens = 0
-        method.requires_cross_rank_inputs = True
-        method.requires_cross_rank_scores = False
+        method.cross_rank_stages = ("input",)
         group.reset_mock()
         run(requests[:1])
         group.assert_not_called()

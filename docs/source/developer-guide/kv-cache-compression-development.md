@@ -172,19 +172,18 @@ uses; the framework handles registration and callback wiring.
 
 ### Cross-rank data dependencies
 
-A token eviction policy declares what it needs from other ranks serving the
-same requests. Both flags default to `False`. Resolve them when binding the
-cache managers if the answer depends on the parallel layout.
+Set `cross_rank_stages` to the stages that need data from other ranks serving
+the same requests. The default `()` keeps all stages local. A policy that
+needs both input shards and scores declares `("input", "scoring")`.
 
-- `requires_cross_rank_inputs` describes a need for input shards owned by
-  peers. The policy arranges their exchange at a rank-symmetric point.
-- `requires_cross_rank_scores` enables the TP request-order checks before
-  scoring. The policy chooses how to combine the scores.
+- `"input"` declares a dependency on peer inputs. The policy schedules the
+  transfer when all peers participate. The prefill chunk hook stays local.
+- `"scoring"` enables TP request-order checks before scoring. The policy
+  chooses how to combine scores.
 
-TriAttention uses local inputs. Only `union` with multiple TP ranks sharing
-requests needs peer scores. Attention DP ranks serving different requests
-keep their scores local. Neither flag initiates an input transfer or adds a
-collective to the prefill chunk callback.
+TriAttention sets `("scoring",)` when binding the cache managers for `union`
+with multiple TP ranks sharing requests. It sets `()` for all other cases,
+including attention DP ranks serving different requests.
 
 ## Storage-bound methods
 

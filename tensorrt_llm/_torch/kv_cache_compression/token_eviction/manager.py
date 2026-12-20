@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Iterable, Sequence
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import numpy as np
 
@@ -48,9 +48,8 @@ class TokenEvictionManager(KVCacheCompressionManager):
     """A policy chooses when to evict and which positions to keep. The runtime moves KV."""
 
     compaction: TokenCompaction
-    # Declare data needed from other ranks for the same requests in this deployment.
-    requires_cross_rank_inputs: bool = False
-    requires_cross_rank_scores: bool = False
+    # Stages that need data from other ranks serving the same requests.
+    cross_rank_stages: tuple[Literal["input", "scoring"], ...] = ()
 
     def evict(self, requests: Iterable[LlmRequest], *, reserved_ids: Collection[int] = ()) -> None:
         """Call after KV writes. Protect any next-step reservations in reserved_ids."""
@@ -78,7 +77,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
         self, requests: Iterable[LlmRequest], reserved_ids: Collection[int]
     ) -> list[EvictionRequest]:
         manager, draft = self.kv_cache_manager, self.draft_kv_cache_manager
-        group = Distributed.get(manager.mapping) if self.requires_cross_rank_scores else None
+        group = Distributed.get(manager.mapping) if "scoring" in self.cross_rank_stages else None
         candidates = []
         try:
             for request in requests:

@@ -115,11 +115,12 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
         self._request_capacity = kv_cache_manager.max_batch_size
         mapping = kv_cache_manager.mapping
-        self.requires_cross_rank_scores = (
+        share_scores = (
             self.eviction_mode == "union"
             and mapping.tp_size > 1
             and mapping.tp_group_shares_requests
         )
+        self.cross_rank_stages = ("scoring",) if share_scores else ()
         self._initialize_triattention()
 
     def _load_calibration(self) -> None:
@@ -259,7 +260,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         scores = self._single_request_scores
         group = (
             Distributed.get(self.kv_cache_manager.mapping)
-            if self.requires_cross_rank_scores
+            if "scoring" in self.cross_rank_stages
             else None
         )
         try:
@@ -303,7 +304,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         """Score locally, combine shared scores and select the retained positions."""
         request_count = len(batch)
         self._score_tokens(request_count, score_buffer)
-        if self.requires_cross_rank_scores:
+        if "scoring" in self.cross_rank_stages:
             scores = self._selection_scores_rows
             gathered = allgather(scores[:request_count], self.kv_cache_manager.mapping, dim=0)
             fold_union_ranks(gathered, scores, request_count=request_count)
