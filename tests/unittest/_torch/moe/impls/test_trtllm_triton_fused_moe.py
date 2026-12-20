@@ -7,6 +7,7 @@ import pytest
 import torch
 from _torch.moe.quantize_utils import RefMLPFusedMoE
 from triton_kernels.tensor import FP4, convert_layout, wrap_torch_tensor
+from triton_kernels.tensor import Tensor as TritonTensor
 from triton_kernels.tensor_details.layout import HopperMXScaleLayout, HopperMXValueLayout
 from utils.util import check_accuracy, skip_no_hopper
 
@@ -21,7 +22,7 @@ from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 
-def _assert_tensors_identical(chunked, reference):
+def _assert_tensors_identical(chunked: TritonTensor, reference: TritonTensor) -> None:
     assert chunked.storage.data.shape == reference.storage.data.shape
     assert chunked.storage.data.stride() == reference.storage.data.stride()
     assert chunked.storage.data.dtype == reference.storage.data.dtype
@@ -36,7 +37,9 @@ def _assert_tensors_identical(chunked, reference):
 # 64-alignment padding inside HopperMXValueLayout.swizzle_data.
 @pytest.mark.parametrize("shape", [(8, 64, 128), (5, 128, 64), (3, 72, 96), (8, 40, 200)])
 @pytest.mark.parametrize("max_chunk_bytes", [1, 16 * 1024])
-def test_chunked_value_swizzle_matches_one_shot(shape, max_chunk_bytes):
+def test_chunked_value_swizzle_matches_one_shot(
+    shape: tuple[int, int, int], max_chunk_bytes: int
+) -> None:
     torch.manual_seed(1234)
     w = torch.randint(0, 256, shape, dtype=torch.uint8)
     # Match the (num_experts, K, N) stride layout used at the real call site.
@@ -51,7 +54,9 @@ def test_chunked_value_swizzle_matches_one_shot(shape, max_chunk_bytes):
 @pytest.mark.parametrize("shape", [(8, 4, 128), (5, 6, 64), (3, 5, 96)])
 @pytest.mark.parametrize("num_warps", [4, 8])
 @pytest.mark.parametrize("max_chunk_bytes", [1, 4 * 1024])
-def test_chunked_scale_swizzle_matches_one_shot(shape, num_warps, max_chunk_bytes):
+def test_chunked_scale_swizzle_matches_one_shot(
+    shape: tuple[int, int, int], num_warps: int, max_chunk_bytes: int
+) -> None:
     torch.manual_seed(1234)
     w_scale = torch.randint(0, 256, shape, dtype=torch.uint8)
 

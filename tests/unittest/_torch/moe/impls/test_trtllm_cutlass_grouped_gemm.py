@@ -22,6 +22,7 @@ from tensorrt_llm._torch.custom_ops import torch_custom_ops
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import MoERunner
 from tensorrt_llm._torch.moe.fused_moe.quantization import NVFP4CutlassFusedMoEMethod
 
+# CPU CI collects this file only if it contains the cpu_only marker.
 pytestmark = pytest.mark.cpu_only
 
 

@@ -4103,7 +4103,11 @@ def test_b12x_lora_rejection_is_build_independent(is_oss):
 
 
 class TestConfigurableMoE:
-    """Check backend configuration and activation validation before execution."""
+    """Check backend configuration and activation validation before execution.
+
+    The tests mock backend construction to avoid GPU weight allocation.
+    The activation check only constructs a SiTuActivation object.
+    """
 
     def _wrapper(self) -> ConfigurableMoE:
         wrapper = ConfigurableMoE.__new__(ConfigurableMoE)
@@ -4189,8 +4193,8 @@ class TestConfigurableMoE:
         return backend, backend_config
 
     def test_layerwise_quant_config_is_applied_before_weight_creation(self) -> None:
-        global_config = QuantConfig()
-        layer_config = QuantConfig()
+        global_config = QuantConfig(quant_algo=QuantAlgo.FP8)
+        layer_config = QuantConfig(quant_algo=QuantAlgo.NVFP4)
         model_config = ModelConfig(
             quant_config=global_config,
             quant_config_dict={"model.layers.0.mlp.experts": layer_config},
@@ -4200,7 +4204,11 @@ class TestConfigurableMoE:
 
         backend, _ = self._create_backend(wrapper, model_config)
 
+        def check_layer_config() -> None:
+            assert backend.quant_config is layer_config
+
         backend.create_weights.assert_not_called()
+        backend.create_weights.side_effect = check_layer_config
         wrapper.quant_config = layer_config
         wrapper.create_weights()
 

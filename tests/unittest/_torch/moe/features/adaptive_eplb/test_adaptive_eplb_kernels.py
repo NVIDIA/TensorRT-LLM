@@ -708,7 +708,9 @@ def test_a_mixed_batch_counts_the_generation_rows_of_every_chunk(chunks):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Compare the dispatch router with test_adaptive_eplb_router_reference.py bit for bit.
+# Exercise _OneRoundRouter._adaptive_counted_rows and _adaptive_pick.
+# Check slots against test_adaptive_eplb_router_reference.py.
+# Check counts against adaptive_eplb_reference.py.
 # Each warp handles one token row. Also check which kernels compile without adaptive routing.
 # ---------------------------------------------------------------------------------------------------------------------
 
