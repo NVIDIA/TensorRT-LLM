@@ -450,10 +450,9 @@ artifacts stay warm across launches. Set
 creating the LLM instance to disable this behavior.
 
 Workspaces outside these slots, such as FlashInfer's default
-`~/.cache/flashinfer`, are not reused. The first launch, and each additional
-slot that concurrent jobs claim, downloads and compiles FlashInfer artifacts
-again. On a host without network access, pre-populate an explicit
-`FLASHINFER_CUBIN_DIR` and set `FLASHINFER_NO_DOWNLOAD=1` as described below,
+`~/.cache/flashinfer`, are not reused. By default, each new slot downloads
+and compiles FlashInfer artifacts again. On a host without network access,
+pre-populate `FLASHINFER_CUBIN_DIR` and set `FLASHINFER_NO_DOWNLOAD=1`,
 or set `TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0` to keep using the shared
 workspace.
 
@@ -482,6 +481,27 @@ ranks; populate it before the multi-rank launch, either by installing the
 `flashinfer-cubin` package matching `flashinfer-python` or with a single-rank
 warm-up run, and set `FLASHINFER_NO_DOWNLOAD=1` so a missing artifact fails
 instead of being downloaded concurrently into the shared directory.
+
+#### Reusing compiled objects across slots
+
+Set `TRTLLM_FLASHINFER_CCACHE=1` before importing TensorRT-LLM, then warm up
+FlashInfer if needed. Reuse requires ccache 4.8 or later on an absolute `PATH`
+entry and a writable cache. Each slot still links its own library.
+
+Setting `CCACHE_DISABLE` or `FLASHINFER_NVCC_LAUNCHER` disables automatic reuse.
+TensorRT-LLM also skips reuse for debug builds, line info, unknown flags or
+nonempty `NVCC_PREPEND_FLAGS`, `NVCC_APPEND_FLAGS` or `NVCC_CCBIN`.
+
+The object cache is `$TRTLLM_CACHE_DIR/flashinfer_ccache` (default
+`~/.cache/tensorrt_llm/flashinfer_ccache`). Restrict write access to trusted
+users for the cache, its parent directories and any configured remote storage.
+
+For read-only access, use an explicit ccache launcher with `CCACHE_READONLY=1`
+and a writable `CCACHE_TEMPDIR`. Have a trusted writer warm each module with
+the same compiler, flags, namespace and backend.
+
+For a clean build, start a new process with `TRTLLM_FLASHINFER_CCACHE=0`,
+an empty `FLASHINFER_WORKSPACE_BASE` directory, no launcher and no prebuilt module.
 
 ## Tips and Troubleshooting
 

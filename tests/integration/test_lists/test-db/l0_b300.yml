@@ -81,7 +81,6 @@ l0_b300:
   - unittest/_torch/pyexecutor/kv_cache/test_mamba_cache_manager.py
   - unittest/_torch/pyexecutor/test_steady_glue.py
   - unittest/_torch/pyexecutor/connectors/mooncake_store/test_mooncake_store_real_pool.py
-  - unittest/_torch/disaggregation
   # ------------- modules (non-MoE) ---------------
   - unittest/_torch/modules/test_top_k.py
   - unittest/_torch/modules/test_mhc.py::test_sm103_mhc_coef_v2
