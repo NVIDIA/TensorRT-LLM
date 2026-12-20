@@ -1902,16 +1902,17 @@ class TestConversationAwareADPRouterRelax:
         no_params = _make_request_item(1)
         no_params.request.py_scheduling_params = None
         unset_relax = _make_request_item(2, attention_dp_relax=None)
+        strict = _make_request_item(3, target_dp_rank=0, attention_dp_relax=False)
         # admission_rank sees the requests in their sorted order; strict requests sort first.
         sorted_ids = []
         router.admission_rank = lambda req_item: sorted_ids.append(req_item.id)
 
         result, _ = router.route_requests(
-            states, [no_params, unset_relax], max_num_active_requests=4
+            states, [no_params, unset_relax, strict], max_num_active_requests=4
         )
 
-        assert sorted_ids == [1, 2]
-        assert sorted(item.id for items in result.values() for item in items) == [1, 2]
+        assert sorted_ids == [3, 1, 2]
+        assert sorted(item.id for items in result.values() for item in items) == [1, 2, 3]
 
 
 class TestConversationAwareADPRouterConversationId:
