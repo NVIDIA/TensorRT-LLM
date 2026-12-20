@@ -419,7 +419,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612190008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -434,7 +434,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612190008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -1085,7 +1085,8 @@ window.runMermaid = runMermaid;</script>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">zmq</span>
 
-<span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._bootstrap</span><span class="w"> </span><span class="kn">import</span> <span class="n">_UNIFIED_CACHE_ENV_VARS</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._bootstrap</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">_UNIFIED_CACHE_ENV_VARS</span><span class="p">,</span>
+                                     <span class="n">_clear_inherited_flashinfer_ccache</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.bindings.BuildInfo</span><span class="w"> </span><span class="kn">import</span> <span class="n">ENABLE_MULTI_DEVICE</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.logger</span><span class="w"> </span><span class="kn">import</span> <span class="n">logger</span>
 
@@ -1108,10 +1109,18 @@ window.runMermaid = runMermaid;</script>
 <span class="n">T</span> <span class="o">=</span> <span class="n">TypeVar</span><span class="p">(</span><span class="s2">"T"</span><span class="p">)</span>
 
 <span class="c1"># Environment that MpiPoolSession forwards from the parent to its workers.</span>
-<span class="n">_FORWARDED_ENV_PREFIXES</span> <span class="o">=</span> <span class="p">(</span><span class="s2">"TRTLLM"</span><span class="p">,</span> <span class="s2">"TLLM"</span><span class="p">)</span>
+<span class="n">_NVCC_ENV_NAMES</span> <span class="o">=</span> <span class="p">(</span>
+    <span class="s2">"FLASHINFER_NVCC_LAUNCHER"</span><span class="p">,</span>
+    <span class="s2">"FLASHINFER_EXTRA_CUDAFLAGS"</span><span class="p">,</span>
+    <span class="s2">"NVCC_PREPEND_FLAGS"</span><span class="p">,</span>
+    <span class="s2">"NVCC_APPEND_FLAGS"</span><span class="p">,</span>
+    <span class="s2">"NVCC_CCBIN"</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="n">_FORWARDED_ENV_PREFIXES</span> <span class="o">=</span> <span class="p">(</span><span class="s2">"TRTLLM"</span><span class="p">,</span> <span class="s2">"TLLM"</span><span class="p">,</span> <span class="s2">"CCACHE_"</span><span class="p">)</span>
 <span class="n">_FORWARDED_ENV_NAMES</span> <span class="o">=</span> <span class="p">(</span>
     <span class="o">*</span><span class="n">_UNIFIED_CACHE_ENV_VARS</span><span class="p">,</span>
     <span class="s2">"FLASHINFER_CUBIN_DIR"</span><span class="p">,</span>
+    <span class="o">*</span><span class="n">_NVCC_ENV_NAMES</span><span class="p">,</span>
     <span class="s2">"MASTER_ADDR"</span><span class="p">,</span>
     <span class="s2">"MASTER_PORT"</span><span class="p">,</span>
     <span class="c1"># MPI may use an environment snapshot from MPI_Init.</span>
@@ -1604,6 +1613,8 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">            mpi_info: MPI info for spawning the workers, as ``MPIPoolExecutor``</span>
 <span class="sd">                takes it (an ``MPI.Info`` or a mapping), e.g. to allow</span>
 <span class="sd">                oversubscription. ``None`` spawns with mpi4py's defaults.</span>
+<span class="sd">                Open MPI cache and NVCC environment hints override forwarded</span>
+<span class="sd">                parent settings. ``env_overrides`` takes precedence over both.</span>
 <span class="sd">        """</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">n_workers</span> <span class="o">=</span> <span class="n">n_workers</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_wait_shutdown</span> <span class="o">=</span> <span class="n">wait_shutdown</span>
@@ -1769,6 +1780,17 @@ window.runMermaid = runMermaid;</script>
             <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">value</span> <span class="ow">in</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="n">_is_forwarded_env</span><span class="p">(</span><span class="n">key</span><span class="p">)</span>
         <span class="p">}</span>
         <span class="n">workspace_managed</span> <span class="o">=</span> <span class="n">env</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">_FLASHINFER_WORKSPACE_MANAGED_ENV</span><span class="p">)</span> <span class="o">==</span> <span class="s2">"1"</span>
+        <span class="c1"># Apply explicit worker overrides after removing the parent's generated settings.</span>
+        <span class="n">_clear_inherited_flashinfer_ccache</span><span class="p">(</span><span class="n">env</span><span class="p">)</span>
+        <span class="c1"># Worker bootstrap clears these variables even when Open MPI supplied</span>
+        <span class="c1"># them explicitly. Restore only hints for the current spawn.</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_mpi_info</span><span class="p">:</span>
+            <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"env"</span><span class="p">,</span> <span class="s2">"PMIX_ENVAR"</span><span class="p">):</span>
+                <span class="k">for</span> <span class="n">entry</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_mpi_info</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">key</span><span class="p">,</span> <span class="s2">""</span><span class="p">)</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"</span><span class="se">\n</span><span class="s2">"</span><span class="p">):</span>
+                    <span class="n">name</span><span class="p">,</span> <span class="n">sep</span><span class="p">,</span> <span class="n">value</span> <span class="o">=</span> <span class="n">entry</span><span class="o">.</span><span class="n">partition</span><span class="p">(</span><span class="s2">"="</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">sep</span> <span class="ow">and</span> <span class="p">(</span><span class="n">name</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"CCACHE_"</span><span class="p">)</span>
+                                <span class="ow">or</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">_NVCC_ENV_NAMES</span><span class="p">):</span>
+                        <span class="n">env</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="n">value</span>
         <span class="n">env</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_env_overrides</span><span class="p">)</span>
         <span class="n">explicit_workspace_override</span> <span class="o">=</span> <span class="p">(</span><span class="n">_FLASHINFER_WORKSPACE_ENV</span>
                                        <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_env_overrides</span><span class="p">)</span>
@@ -2652,9 +2674,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 19, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a">bbd787a</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
   
 </div></div>
       

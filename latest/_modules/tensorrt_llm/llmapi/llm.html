@@ -419,7 +419,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612190008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -434,7 +434,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612190008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -1127,7 +1127,7 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..executor.startup_checks</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">check_architecture_registered</span><span class="p">,</span>
                                        <span class="n">check_quantization_compute_capability</span><span class="p">,</span>
                                        <span class="n">check_visible_gpus</span><span class="p">)</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">..executor.utils</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">RequestError</span><span class="p">,</span> <span class="n">create_mpi_comm_session</span><span class="p">,</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">..executor.utils</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">RequestRejectedError</span><span class="p">,</span> <span class="n">create_mpi_comm_session</span><span class="p">,</span>
                               <span class="n">get_spawn_proxy_process_env</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..inputs</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">GenerationInputs</span><span class="p">,</span> <span class="n">PromptInputs</span><span class="p">,</span> <span class="n">TokensPrompt</span><span class="p">,</span>
                       <span class="n">create_input_processor</span><span class="p">,</span> <span class="n">create_input_processor_with_hash</span><span class="p">,</span>
@@ -1555,15 +1555,24 @@ window.runMermaid = runMermaid;</script>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_place_prompt_embeds</span><span class="p">(</span>
-        <span class="n">prompt_embeds</span><span class="p">:</span> <span class="n">PromptEmbeds</span><span class="p">,</span> <span class="n">original_ids</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="nb">int</span><span class="p">],</span>
+        <span class="n">prompt_embeds</span><span class="p">:</span> <span class="n">PromptEmbeds</span><span class="p">,</span> <span class="n">original_ids</span><span class="p">:</span> <span class="n">Sequence</span><span class="p">[</span><span class="nb">int</span><span class="p">],</span>
         <span class="n">expanded_ids</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="nb">int</span><span class="p">],</span>
         <span class="n">multimodal_params</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">MultimodalParams</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">PromptEmbeds</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Move the positions from ``original_ids`` onto ``expanded_ids``.</span>
 
-<span class="sd">    ``expanded_ids`` follow multimodal placeholder expansion; positions on</span>
-<span class="sd">    multimodal rows are refused.</span>
+<span class="sd">    ``original_ids`` are a copy of the submitted ids, taken before input</span>
+<span class="sd">    processing, which may edit the list in place. ``expanded_ids`` follow</span>
+<span class="sd">    multimodal placeholder expansion; positions on multimodal rows are</span>
+<span class="sd">    refused, and without media the ids must be unchanged.</span>
 <span class="sd">    """</span>
     <span class="k">if</span> <span class="n">multimodal_params</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">expanded_ids</span><span class="p">)</span> <span class="o">!=</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">original_ids</span><span class="p">):</span>
+            <span class="c1"># Positions index the submitted ids; a processor that truncates</span>
+            <span class="c1"># them would shift every row.</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"prompt_embeds positions index prompt_token_ids, which "</span>
+                <span class="s2">"input processing changed (for example with "</span>
+                <span class="s2">"truncate_prompt_tokens); pass the final ids instead."</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">prompt_embeds</span>
     <span class="n">multimodal_input</span> <span class="o">=</span> <span class="n">multimodal_params</span><span class="o">.</span><span class="n">multimodal_input</span>
     <span class="n">spans</span> <span class="o">=</span> <span class="p">((</span><span class="n">multimodal_item_spans</span><span class="p">(</span><span class="n">multimodal_input</span><span class="p">),</span>
@@ -2312,8 +2321,11 @@ window.runMermaid = runMermaid;</script>
                 <span class="bp">self</span><span class="o">.</span><span class="n">_configure_bart_decoder_prefix</span><span class="p">(</span><span class="n">sampling_params</span><span class="p">)</span>
 
             <span class="n">prompt_embeds</span> <span class="o">=</span> <span class="kc">None</span>
+            <span class="n">submitted_ids</span><span class="p">:</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">()</span>
             <span class="k">if</span> <span class="n">_carries_prompt_embeds</span><span class="p">(</span><span class="n">inputs</span><span class="p">):</span>
                 <span class="n">inputs</span><span class="p">,</span> <span class="n">prompt_embeds</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_split_prompt_embeds</span><span class="p">(</span><span class="n">inputs</span><span class="p">)</span>
+                <span class="c1"># Rows index these ids; a processor may edit the list in place.</span>
+                <span class="n">submitted_ids</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">inputs</span><span class="p">[</span><span class="s2">"prompt_token_ids"</span><span class="p">])</span>
 
             <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">inputs</span><span class="p">,</span> <span class="n">PreprocessedInputs</span><span class="p">):</span>
                 <span class="n">prompt_token_ids</span> <span class="o">=</span> <span class="n">inputs</span><span class="o">.</span><span class="n">prompt_token_ids</span>
@@ -2346,8 +2358,8 @@ window.runMermaid = runMermaid;</script>
                  <span class="p">)</span>
                 <span class="k">if</span> <span class="n">prompt_embeds</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                     <span class="n">prompt_embeds</span> <span class="o">=</span> <span class="n">_place_prompt_embeds</span><span class="p">(</span>
-                        <span class="n">prompt_embeds</span><span class="p">,</span> <span class="n">inputs</span><span class="p">[</span><span class="s2">"prompt_token_ids"</span><span class="p">],</span>
-                        <span class="n">prompt_token_ids</span><span class="p">,</span> <span class="n">multimodal_params</span><span class="p">)</span>
+                        <span class="n">prompt_embeds</span><span class="p">,</span> <span class="n">submitted_ids</span><span class="p">,</span> <span class="n">prompt_token_ids</span><span class="p">,</span>
+                        <span class="n">multimodal_params</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">is_gen_only</span> <span class="ow">and</span> <span class="n">disaggregated_params</span><span class="o">.</span><span class="n">prompt_embeds</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="c1"># The context result carries the identity; resent rows must match</span>
                 <span class="c1"># it, and the worker gets only the identity.</span>
@@ -2780,8 +2792,11 @@ window.runMermaid = runMermaid;</script>
         <span class="k">try</span><span class="p">:</span>
             <span class="n">sampling_params</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_prepare_sampling_params</span><span class="p">(</span><span class="n">sampling_params</span><span class="p">)</span>
             <span class="n">prompt_embeds</span> <span class="o">=</span> <span class="kc">None</span>
+            <span class="n">submitted_ids</span><span class="p">:</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">()</span>
             <span class="k">if</span> <span class="n">_carries_prompt_embeds</span><span class="p">(</span><span class="n">inputs</span><span class="p">):</span>
                 <span class="n">inputs</span><span class="p">,</span> <span class="n">prompt_embeds</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_split_prompt_embeds</span><span class="p">(</span><span class="n">inputs</span><span class="p">)</span>
+                <span class="c1"># Rows index these ids; a processor may edit the list in place.</span>
+                <span class="n">submitted_ids</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">inputs</span><span class="p">[</span><span class="s2">"prompt_token_ids"</span><span class="p">])</span>
             <span class="p">(</span><span class="n">prompt_token_ids</span><span class="p">,</span> <span class="n">_prompt</span><span class="p">,</span> <span class="n">multimodal_params</span><span class="p">,</span>
              <span class="n">encoder_input_token_ids</span><span class="p">)</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_preprocess</span><span class="p">(</span>
                  <span class="n">inputs</span><span class="p">,</span>
@@ -2790,7 +2805,7 @@ window.runMermaid = runMermaid;</script>
              <span class="p">)</span>
             <span class="k">if</span> <span class="n">prompt_embeds</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
                 <span class="n">prompt_embeds</span> <span class="o">=</span> <span class="n">_place_prompt_embeds</span><span class="p">(</span><span class="n">prompt_embeds</span><span class="p">,</span>
-                                                     <span class="n">inputs</span><span class="p">[</span><span class="s2">"prompt_token_ids"</span><span class="p">],</span>
+                                                     <span class="n">submitted_ids</span><span class="p">,</span>
                                                      <span class="n">prompt_token_ids</span><span class="p">,</span>
                                                      <span class="n">multimodal_params</span><span class="p">)</span>
         <span class="k">except</span> <span class="ne">BaseException</span><span class="p">:</span>
@@ -3265,7 +3280,7 @@ window.runMermaid = runMermaid;</script>
             <span class="n">target_logprobs_unsupported</span><span class="o">=</span><span class="n">spec_sampler_base</span><span class="o">.</span>
             <span class="n">target_logprobs_unsupported_reason</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">speculative_config</span><span class="p">))</span>
         <span class="k">if</span> <span class="n">reason</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="n">RequestError</span><span class="p">(</span><span class="n">reason</span><span class="p">)</span>
+            <span class="k">raise</span> <span class="n">RequestRejectedError</span><span class="p">(</span><span class="n">reason</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_check_arguments</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">prompt_len</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">sampling_params</span><span class="p">:</span> <span class="n">SamplingParams</span><span class="p">,</span>
                          <span class="n">is_gen_only</span><span class="p">:</span> <span class="nb">bool</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
@@ -3284,7 +3299,7 @@ window.runMermaid = runMermaid;</script>
                     <span class="ow">and</span> <span class="n">parallel</span><span class="o">.</span><span class="n">cp_config</span><span class="o">.</span><span class="n">cp_type</span> <span class="o">==</span> <span class="n">CpType</span><span class="o">.</span><span class="n">ULYSSES</span><span class="p">):</span>
                 <span class="n">cp_size</span> <span class="o">=</span> <span class="mi">1</span>
             <span class="k">if</span> <span class="n">max_num_tokens</span> <span class="ow">and</span> <span class="n">prompt_len</span> <span class="o">&gt;</span> <span class="n">max_num_tokens</span> <span class="o">*</span> <span class="n">cp_size</span><span class="p">:</span>
-                <span class="k">raise</span> <span class="n">RequestError</span><span class="p">(</span>
+                <span class="k">raise</span> <span class="n">RequestRejectedError</span><span class="p">(</span>
                     <span class="sa">f</span><span class="s2">"The prompt length (</span><span class="si">{</span><span class="n">prompt_len</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="n">cp_size</span><span class="si">}</span><span class="s2">) should not exceed "</span>
                     <span class="sa">f</span><span class="s2">"max_num_tokens (</span><span class="si">{</span><span class="n">max_num_tokens</span><span class="si">}</span><span class="s2">)"</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_check_one_model_speculative_sampling</span><span class="p">(</span><span class="n">sampling_params</span><span class="p">)</span>
@@ -4180,9 +4195,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 19, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a">bbd787a</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
   
 </div></div>
       

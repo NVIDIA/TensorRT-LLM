@@ -8,4 +8,4 @@ KvHintsEnvelope
     :special-members: __init__
     :member-order: groupwise
     :inherited-members:
-    :exclude-members: model_construct,model_validate_strings,update_forward_refs,model_fields,parse_file,schema,json,model_fields_set,from_orm,model_json_schema,model_rebuild,parse_obj,model_validate,model_dump,model_validate_json,schema_json,validate,model_dump_json,construct,model_computed_fields,copy,model_post_init,model_extra,model_copy,dict,model_parametrized_name,parse_raw,Config,model_config
+    :exclude-members: from_orm,Config,dict,model_extra,model_copy,model_dump_json,model_post_init,parse_file,model_parametrized_name,copy,model_validate,model_config,parse_raw,model_validate_strings,model_dump,schema,model_rebuild,model_validate_json,model_computed_fields,model_construct,construct,json,model_fields,model_fields_set,model_json_schema,parse_obj,update_forward_refs,validate,schema_json

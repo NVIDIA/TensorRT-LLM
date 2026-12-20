@@ -419,7 +419,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612190008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -434,7 +434,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612190008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -8645,6 +8645,15 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"Seconds one batch of page transfers of a remote level may take before "</span>
         <span class="s2">"the level fails, e.g. on a donor that died. At most 1e6."</span><span class="p">)</span>
 
+    <span class="n">num_workers</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">PositiveInt</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">le</span><span class="o">=</span><span class="mi">64</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Optional worker thread count passed to the remote level's NIXL "</span>
+        <span class="s2">"transfer agent (`backend_params['num_workers']`). None keeps NIXL's "</span>
+        <span class="s2">"default (1)."</span><span class="p">)</span>
+
 
 <span class="k">class</span><span class="w"> </span><span class="nc">RemoteFabricTransportConfig</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""Remote cache transport over CUDA fabric memory.</span>
@@ -8746,6 +8755,71 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"publish while their own servers start, so this bounds the job's "</span>
         <span class="s2">"startup skew per wait, not in total. At most 1e6."</span><span class="p">)</span>
 
+    <span class="n">io_threads</span><span class="p">:</span> <span class="n">NonNegativeInt</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
+        <span class="n">le</span><span class="o">=</span><span class="mi">256</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Worker threads for asynchronous host-concluded (NIXL) remote cache "</span>
+        <span class="s2">"I/O (0 to 256). 0 keeps NIXL transfers synchronous on the caller "</span>
+        <span class="s2">"thread; values &gt; 0 run a per-manager background worker pool with "</span>
+        <span class="s2">"reads prioritized ahead of required writes and write-through. Only "</span>
+        <span class="s2">"supported with the `nixl` transport. Operates independently of "</span>
+        <span class="s2">"`write_through` and `keep_copy_after_restore`."</span><span class="p">)</span>
+
+    <span class="n">keep_copy_after_restore</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Keep a committed page's remote copy after restoring it, so its next "</span>
+        <span class="s2">"eviction back to the remote level reuses the slot without writing. "</span>
+        <span class="s2">"Keep False (exclusive mode) for capacity-constrained or peer-donated "</span>
+        <span class="s2">"RAM remote tiers comparable in size to local host memory: retained "</span>
+        <span class="s2">"copies duplicate pages still resident in upper tiers and displace "</span>
+        <span class="s2">"unique remote-only pages, reducing effective total capacity, prefix "</span>
+        <span class="s2">"reuse, and throughput. Intended for oversized remote tiers (much "</span>
+        <span class="s2">"larger than host memory) or write-bandwidth-limited backends."</span><span class="p">)</span>
+
+    <span class="n">write_through</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Copy pages evicted GPU -&gt; host to free remote slots in the "</span>
+        <span class="s2">"background, behind restores and required writes. Requires the `nixl` "</span>
+        <span class="s2">"transport and `io_threads &gt; 0`; logs a warning and disables itself "</span>
+        <span class="s2">"if there is no host cache tier right above this remote level. Keep "</span>
+        <span class="s2">"False (exclusive mode) for capacity-constrained or peer-donated RAM "</span>
+        <span class="s2">"remote tiers comparable in size to local host memory: duplicate "</span>
+        <span class="s2">"copies consume remote slots up to `protected_copy_fraction` and "</span>
+        <span class="s2">"reduce usable capacity and prefix reuse. Only enable when remote "</span>
+        <span class="s2">"capacity greatly exceeds host memory and write bandwidth limits "</span>
+        <span class="s2">"eviction; asynchronous NIXL I/O (`io_threads &gt; 0`) works with "</span>
+        <span class="s2">"`write_through=False`."</span><span class="p">)</span>
+
+    <span class="n">protected_copy_fraction</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mf">1.0</span><span class="p">,</span>
+        <span class="n">ge</span><span class="o">=</span><span class="mf">0.0</span><span class="p">,</span>
+        <span class="n">le</span><span class="o">=</span><span class="mf">1.0</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Share of this remote level's slots (0 to 1) that retained copies "</span>
+        <span class="s2">"(from `keep_copy_after_restore` or `write_through`) may hold ahead "</span>
+        <span class="s2">"of pages whose only copy is in the remote level. When full, copies "</span>
+        <span class="s2">"beyond this share are dropped before unique remote-only pages, and "</span>
+        <span class="s2">"write-through makes no copy beyond it. 1.0 protects copies ahead of "</span>
+        <span class="s2">"all unique remote-only pages (which can fill a RAM-sized remote tier "</span>
+        <span class="s2">"with duplicates of host memory); use lower values — or keep both "</span>
+        <span class="s2">"retention options False — when remote capacity, not write bandwidth, "</span>
+        <span class="s2">"limits reuse."</span><span class="p">)</span>
+
+    <span class="n">staging_buffer_size</span><span class="p">:</span> <span class="n">NonNegativeInt</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Pinned host staging buffer size in bytes for remote page transfers. "</span>
+        <span class="s2">"0 uses the default (64 MiB). Larger sizes let more asynchronous NIXL "</span>
+        <span class="s2">"batches stay in flight concurrently without stalling on staging "</span>
+        <span class="s2">"reclamation."</span><span class="p">)</span>
+
 
 <span class="k">class</span><span class="w"> </span><span class="nc">RemoteCacheConfig</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""KV cache manager v2 remote cache level in host memory that other ranks donate.</span>
@@ -8786,6 +8860,16 @@ window.runMermaid = runMermaid;</script>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">donor</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">level</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="s2">"remote_cache_config needs a `donor`, a `level`, or both"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">level</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">level</span><span class="o">.</span><span class="n">io_threads</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">transport</span><span class="o">.</span><span class="n">kind</span> <span class="o">!=</span> <span class="s2">"nixl"</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"remote_cache_config.level.io_threads &gt; 0 is only "</span>
+                    <span class="s2">"supported with the `nixl` transport"</span><span class="p">)</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">level</span><span class="o">.</span><span class="n">write_through</span> <span class="ow">and</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">transport</span><span class="o">.</span><span class="n">kind</span> <span class="o">!=</span> <span class="s2">"nixl"</span>
+                                             <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">level</span><span class="o">.</span><span class="n">io_threads</span> <span class="o">==</span> <span class="mi">0</span><span class="p">):</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"remote_cache_config.level.write_through requires the "</span>
+                    <span class="s2">"`nixl` transport with `io_threads &gt; 0`"</span><span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span>
 
 
@@ -10758,7 +10842,8 @@ window.runMermaid = runMermaid;</script>
 
     <span class="n">AUTO</span> <span class="o">=</span> <span class="s2">"auto"</span>
     <span class="n">NATIVE</span> <span class="o">=</span> <span class="s2">"native"</span>
-    <span class="n">RANK_STRIPED_READ_AHEAD</span> <span class="o">=</span> <span class="s2">"rank_striped_read_ahead"</span></div>
+    <span class="n">RANK_STRIPED_READ_AHEAD</span> <span class="o">=</span> <span class="s2">"rank_striped_read_ahead"</span>
+    <span class="n">MODEL_STREAMER</span> <span class="o">=</span> <span class="s2">"model_streamer"</span></div>
 
 
 
@@ -11592,9 +11677,15 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"'native' preserves the existing loader. "</span>
         <span class="s2">"'rank_striped_read_ahead' lets node-local ranks read disjoint "</span>
         <span class="s2">"SafeTensors extents while native mapping, materialization, and H2D "</span>
-        <span class="s2">"continue. Incompatible configurations select native I/O before "</span>
-        <span class="s2">"optimized reader or collective setup. Runtime-ineligible loads fall "</span>
-        <span class="s2">"back to native before model mutation."</span><span class="p">,</span>
+        <span class="s2">"continue. For 'auto' and 'rank_striped_read_ahead', incompatible "</span>
+        <span class="s2">"configurations select native I/O before optimized reader or "</span>
+        <span class="s2">"collective setup, and runtime-ineligible loads fall back to native "</span>
+        <span class="s2">"before model mutation. 'model_streamer' streams the SafeTensors "</span>
+        <span class="s2">"tensors that each node needs to GPU with Run:ai Model Streamer. It "</span>
+        <span class="s2">"requires a model that implements plan_model_streamer_load(), "</span>
+        <span class="s2">"load_format='AUTO', the built-in HF checkpoint loader, and "</span>
+        <span class="s2">"runai-model-streamer&gt;=0.18.0, which TensorRT-LLM does not install. It "</span>
+        <span class="s2">"never falls back: an unsupported configuration raises an error."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
     <span class="p">)</span>
 
@@ -12973,6 +13064,30 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span> <span class="bp">self</span></div>
 
 
+    <span class="c1"># NOTE: `validate_checkpoint_format()` must be placed before this function, as this</span>
+    <span class="c1"># function depends on the default checkpoint_format that it resolves.</span>
+    <span class="c1"># The order is enforced when Pydantic runs after-validators.</span>
+<div class="viewcode-block" id="TorchLlmArgs.validate_model_streamer_config">
+<a class="viewcode-back" href="../../../llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.validate_model_streamer_config">[docs]</a>
+    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">validate_model_streamer_config</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s1">'TorchLlmArgs'</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_io_policy</span> <span class="o">!=</span> <span class="n">CheckpointIOPolicy</span><span class="o">.</span><span class="n">MODEL_STREAMER</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">self</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">load_format</span> <span class="o">!=</span> <span class="n">LoadFormat</span><span class="o">.</span><span class="n">AUTO</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"checkpoint_io_policy='model_streamer' requires load_format='AUTO'"</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_loader</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_format</span> <span class="o">!=</span> <span class="n">CheckpointFormat</span><span class="o">.</span><span class="n">HF</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"checkpoint_io_policy='model_streamer' requires the built-in HF "</span>
+                <span class="s2">"checkpoint loader (checkpoint_format='HF')"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_partial_model_loading</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"checkpoint_io_policy='model_streamer' does not support partial model loading"</span>
+            <span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span></div>
+
+
 <div class="viewcode-block" id="TorchLlmArgs.validate_mx_config">
 <a class="viewcode-back" href="../../../llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.validate_mx_config">[docs]</a>
     <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
@@ -13567,9 +13682,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 19, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a">bbd787a</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
   
 </div></div>
       

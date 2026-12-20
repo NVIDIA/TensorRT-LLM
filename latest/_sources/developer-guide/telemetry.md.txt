@@ -32,7 +32,7 @@ unset or when the safety sanitizer rejects the runtime value.
 
 ### `TorchLlmArgs`
 
-441 captured fields.
+447 captured fields.
 
 | Captured key | Capture policy | Kind | Categorical domain |
 |--------------|----------------|------|--------------------|
@@ -73,7 +73,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `cache_transceiver_config.nixl_num_workers` | `int\|none` | `value` |  |
 | `cache_transceiver_config.nixl_progress_thread_delay_us` | `int\|none` | `value` |  |
 | `cache_transceiver_config.transceiver_runtime` | `literal\|none` | `categorical` | `CPP`, `PYTHON`, `auto` |
-| `checkpoint_io_policy` | `enum[CheckpointIOPolicy]` | `categorical` | `auto`, `native`, `rank_striped_read_ahead` |
+| `checkpoint_io_policy` | `enum[CheckpointIOPolicy]` | `categorical` | `auto`, `native`, `rank_striped_read_ahead`, `model_streamer` |
 | `context_parallel_size` | `int` | `value` |  |
 | `cp_config.cp_type` | `enum[CpType]` | `categorical` | `ULYSSES`, `RING`, `HELIX` |
 | `cp_config.fifo_version` | `int\|none` | `value` |  |
@@ -214,11 +214,17 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.remote_cache_config.level.donor_wait_timeout_s` | `float` | `value` |  |
 | `kv_cache_config.remote_cache_config.level.expected.claim_size` | `int` | `value` |  |
 | `kv_cache_config.remote_cache_config.level.expected.num_donors` | `int` | `value` |  |
+| `kv_cache_config.remote_cache_config.level.io_threads` | `int` | `value` |  |
+| `kv_cache_config.remote_cache_config.level.keep_copy_after_restore` | `bool` | `value` |  |
 | `kv_cache_config.remote_cache_config.level.pool_ratio` | `list[float]\|none` | `value` |  |
+| `kv_cache_config.remote_cache_config.level.protected_copy_fraction` | `float` | `value` |  |
 | `kv_cache_config.remote_cache_config.level.size` | `int` | `value` |  |
+| `kv_cache_config.remote_cache_config.level.staging_buffer_size` | `int` | `value` |  |
+| `kv_cache_config.remote_cache_config.level.write_through` | `bool` | `value` |  |
 | `kv_cache_config.remote_cache_config.transport.compact_host_memory` | `bool` | `value` |  |
 | `kv_cache_config.remote_cache_config.transport.donor_reserve_size` | `int` | `value` |  |
 | `kv_cache_config.remote_cache_config.transport.kind` | `literal` | `categorical` | `fabric`, `nixl` |
+| `kv_cache_config.remote_cache_config.transport.num_workers` | `int\|none` | `value` |  |
 | `kv_cache_config.remote_cache_config.transport.transfer_timeout_s` | `float` | `value` |  |
 | `kv_cache_config.sink_token_length` | `int\|none` | `value` |  |
 | `kv_cache_config.tokens_per_block` | `int` | `value` |  |

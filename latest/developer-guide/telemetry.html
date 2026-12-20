@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612190008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612190008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -716,9 +716,9 @@
 Sphinx docs build by rendering the committed telemetry manifest
 (<code class="docutils literal notranslate"><span class="pre">tensorrt_llm/usage/llm_args_golden_manifest.json</span></code>).</p>
 <p>Start with the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a/README.md">Telemetry Data Collection section in the root README</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882/README.md">Telemetry Data Collection section in the root README</a>
 for the user-facing collection and opt-out overview, and the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a/tensorrt_llm/usage/schemas/README.md">telemetry schema reference</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882/tensorrt_llm/usage/schemas/README.md">telemetry schema reference</a>
 for the wire schema.</p>
 <p><strong>No PII or free-form fields are captured.</strong> LLM API configuration capture is
 automatic for <code class="docutils literal notranslate"><span class="pre">bool</span></code>, <code class="docutils literal notranslate"><span class="pre">int</span></code>, finite <code class="docutils literal notranslate"><span class="pre">float</span></code>, <code class="docutils literal notranslate"><span class="pre">Literal</span></code>, <code class="docutils literal notranslate"><span class="pre">Enum</span></code>, supported unions,
@@ -738,7 +738,7 @@ requires the exact enum type <code class="docutils literal notranslate"><span cl
 unset or when the safety sanitizer rejects the runtime value.</p>
 <section id="torchllmargs">
 <h3><code class="docutils literal notranslate"><span class="pre">TorchLlmArgs</span></code><a class="headerlink" href="#torchllmargs" title="Link to this heading">#</a></h3>
-<p>441 captured fields.</p>
+<p>447 captured fields.</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Captured key</p></th>
@@ -936,7 +936,7 @@ unset or when the safety sanitizer rejects the runtime value.</p>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">checkpoint_io_policy</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">enum[CheckpointIOPolicy]</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">native</span></code>, <code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">native</span></code>, <code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code>, <code class="docutils literal notranslate"><span class="pre">model_streamer</span></code></p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">context_parallel_size</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
@@ -1638,30 +1638,60 @@ unset or when the safety sanitizer rejects the runtime value.</p>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.level.io_threads</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.level.keep_copy_after_restore</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
+<td><p></p></td>
+</tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.level.pool_ratio</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">list[float]|none</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.level.size</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.level.protected_copy_fraction</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">float</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.level.size</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.transport.compact_host_memory</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.level.staging_buffer_size</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.level.write_through</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.transport.donor_reserve_size</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.transport.compact_host_memory</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">bool</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.transport.donor_reserve_size</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">int</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.transport.kind</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.transport.kind</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">literal</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">categorical</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">fabric</span></code>, <code class="docutils literal notranslate"><span class="pre">nixl</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.transport.num_workers</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">int|none</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">value</span></code></p></td>
+<td><p></p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">kv_cache_config.remote_cache_config.transport.transfer_timeout_s</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">float</span></code></p></td>
@@ -3104,9 +3134,9 @@ unset or when the safety sanitizer rejects the runtime value.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 19, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a">bbd787a</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
   
 </div></div>
       

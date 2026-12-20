@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612190008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612190008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -753,7 +753,7 @@
 <span class="linenos">33</span>    <span class="n">main</span><span class="p">()</span>
 </pre></div>
 </div>
-<p>For more advanced usage including distributed inference, multimodal, and speculative decoding, please refer to this <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a/examples/llm-api/README.md">README</a>.</p>
+<p>For more advanced usage including distributed inference, multimodal, and speculative decoding, please refer to this <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882/examples/llm-api/README.md">README</a>.</p>
 </section>
 <section id="model-input">
 <h2>Model Input<a class="headerlink" href="#model-input" title="Link to this heading">#</a></h2>
@@ -977,10 +977,10 @@ The <code class="docutils literal notranslate"><span class="pre">py_executor.mod
 </thead>
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">checkpoint_preparation_seconds</span></code></p></td>
-<td><p>Time spent warming up, parsing and preparing checkpoint tensors for the model. Some checkpoint formats can populate model storage directly during this phase.</p></td>
+<td><p>Time spent warming up, parsing and preparing checkpoint tensors for the model. Checkpoint format <code class="docutils literal notranslate"><span class="pre">MX</span></code> can populate model storage directly during this phase.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">weight_population_seconds</span></code></p></td>
-<td><p>Time spent copying prepared checkpoint tensors into model parameters on GPUs. This metric can be absent for formats that populate weights directly during the above checkpoint preparation phase.</p></td>
+<td><p>Time spent copying prepared checkpoint tensors into model parameters on GPUs. It can be absent with checkpoint format <code class="docutils literal notranslate"><span class="pre">MX</span></code>, which populates the weights during the checkpoint preparation phase.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">checkpoint_finalization_seconds</span></code></p></td>
 <td><p>Time spent finalizing the checkpoint session after weight population. This includes loader-specific synchronization and cleanup.</p></td>
@@ -1003,6 +1003,7 @@ The <code class="docutils literal notranslate"><span class="pre">py_executor.mod
 </tbody>
 </table>
 </div>
+<p>For the prototype checkpoint I/O policy <code class="docutils literal notranslate"><span class="pre">model_streamer</span></code>, the weights are streamed from storage to GPU directly via <a class="reference external" href="https://github.com/dsx-ai-factory/model-streamer">Model Streamer</a>. We use <code class="docutils literal notranslate"><span class="pre">weight_population_seconds</span></code> to cover the total streaming time and set <code class="docutils literal notranslate"><span class="pre">checkpoint_preparation_seconds</span></code> and <code class="docutils literal notranslate"><span class="pre">checkpoint_finalization_seconds</span></code> to 0.</p>
 <p><code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> exposes the same rank-0 payload in the <code class="docutils literal notranslate"><span class="pre">startup_metrics</span></code> field of the
 <code class="docutils literal notranslate"><span class="pre">GET</span> <span class="pre">/server_info</span></code> response:</p>
 <div class="highlight-console notranslate"><div class="highlight"><pre><span></span><span class="go">curl http://localhost:8000/server_info</span>
@@ -1161,7 +1162,7 @@ configured values are forwarded to dynamically spawned MPI workers.</p>
 <code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code>, also defaults <code class="docutils literal notranslate"><span class="pre">TRTLLM_DG_JIT_DUMP_CUBIN</span></code> to <code class="docutils literal notranslate"><span class="pre">1</span></code> so its
 NVRTC-generated cubins are persisted. An explicitly configured dump setting
 still takes precedence. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a/examples/models/core/deepseek_v3/README.md">DeepGEMM environment variables</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882/examples/models/core/deepseek_v3/README.md">DeepGEMM environment variables</a>
 for details.</p>
 <p>Set <code class="docutils literal notranslate"><span class="pre">TLLM_JIT_SHARE_DIR</span></code> to a directory that every process of a launch can see
 (on a multi-node launch, a shared file system; use a fresh directory per
@@ -1306,10 +1307,9 @@ artifacts stay warm across launches. Set
 <code class="docutils literal notranslate"><span class="pre">TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0</span></code> before invoking the launcher or
 creating the LLM instance to disable this behavior.</p>
 <p>Workspaces outside these slots, such as FlashInfer’s default
-<code class="docutils literal notranslate"><span class="pre">~/.cache/flashinfer</span></code>, are not reused. The first launch, and each additional
-slot that concurrent jobs claim, downloads and compiles FlashInfer artifacts
-again. On a host without network access, pre-populate an explicit
-<code class="docutils literal notranslate"><span class="pre">FLASHINFER_CUBIN_DIR</span></code> and set <code class="docutils literal notranslate"><span class="pre">FLASHINFER_NO_DOWNLOAD=1</span></code> as described below,
+<code class="docutils literal notranslate"><span class="pre">~/.cache/flashinfer</span></code>, are not reused. By default, each new slot downloads
+and compiles FlashInfer artifacts again. On a host without network access,
+pre-populate <code class="docutils literal notranslate"><span class="pre">FLASHINFER_CUBIN_DIR</span></code> and set <code class="docutils literal notranslate"><span class="pre">FLASHINFER_NO_DOWNLOAD=1</span></code>,
 or set <code class="docutils literal notranslate"><span class="pre">TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0</span></code> to keep using the shared
 workspace.</p>
 <p>Downloaded TRTLLM-Gen FMHA kernel cubins are the exception: FlashInfer only
@@ -1334,6 +1334,23 @@ ranks; populate it before the multi-rank launch, either by installing the
 <code class="docutils literal notranslate"><span class="pre">flashinfer-cubin</span></code> package matching <code class="docutils literal notranslate"><span class="pre">flashinfer-python</span></code> or with a single-rank
 warm-up run, and set <code class="docutils literal notranslate"><span class="pre">FLASHINFER_NO_DOWNLOAD=1</span></code> so a missing artifact fails
 instead of being downloaded concurrently into the shared directory.</p>
+<section id="reusing-compiled-objects-across-slots">
+<h4>Reusing compiled objects across slots<a class="headerlink" href="#reusing-compiled-objects-across-slots" title="Link to this heading">#</a></h4>
+<p>Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_FLASHINFER_CCACHE=1</span></code> before importing TensorRT-LLM, then warm up
+FlashInfer if needed. Reuse requires ccache 4.8 or later on an absolute <code class="docutils literal notranslate"><span class="pre">PATH</span></code>
+entry and a writable cache. Each slot still links its own library.</p>
+<p>Setting <code class="docutils literal notranslate"><span class="pre">CCACHE_DISABLE</span></code> or <code class="docutils literal notranslate"><span class="pre">FLASHINFER_NVCC_LAUNCHER</span></code> disables automatic reuse.
+TensorRT-LLM also skips reuse for debug builds, line info, unknown flags or
+nonempty <code class="docutils literal notranslate"><span class="pre">NVCC_PREPEND_FLAGS</span></code>, <code class="docutils literal notranslate"><span class="pre">NVCC_APPEND_FLAGS</span></code> or <code class="docutils literal notranslate"><span class="pre">NVCC_CCBIN</span></code>.</p>
+<p>The object cache is <code class="docutils literal notranslate"><span class="pre">$TRTLLM_CACHE_DIR/flashinfer_ccache</span></code> (default
+<code class="docutils literal notranslate"><span class="pre">~/.cache/tensorrt_llm/flashinfer_ccache</span></code>). Restrict write access to trusted
+users for the cache, its parent directories and any configured remote storage.</p>
+<p>For read-only access, use an explicit ccache launcher with <code class="docutils literal notranslate"><span class="pre">CCACHE_READONLY=1</span></code>
+and a writable <code class="docutils literal notranslate"><span class="pre">CCACHE_TEMPDIR</span></code>. Have a trusted writer warm each module with
+the same compiler, flags, namespace and backend.</p>
+<p>For a clean build, start a new process with <code class="docutils literal notranslate"><span class="pre">TRTLLM_FLASHINFER_CCACHE=0</span></code>,
+an empty <code class="docutils literal notranslate"><span class="pre">FLASHINFER_WORKSPACE_BASE</span></code> directory, no launcher and no prebuilt module.</p>
+</section>
 </section>
 </section>
 <section id="tips-and-troubleshooting">
@@ -1487,7 +1504,10 @@ stop command uses the same acknowledged protocol and unacknowledged exit code.</
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#remote-mpi-shutdown-timeouts">Remote MPI shutdown timeouts</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#remote-mpi-batch-ordering">Remote MPI batch ordering</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#disaggregated-mpi-leader-failures">Disaggregated MPI leader failures</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flashinfer-jit-workspaces-for-mpi-workers">FlashInfer JIT workspaces for MPI workers</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flashinfer-jit-workspaces-for-mpi-workers">FlashInfer JIT workspaces for MPI workers</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#reusing-compiled-objects-across-slots">Reusing compiled objects across slots</a></li>
+</ul>
+</li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#tips-and-troubleshooting">Tips and Troubleshooting</a><ul class="nav section-nav flex-column">
@@ -1591,9 +1611,9 @@ stop command uses the same acknowledged protocol and unacknowledged exit code.</
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 19, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a">bbd787a</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
   
 </div></div>
       

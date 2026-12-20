@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612190008';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612190008" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -852,7 +852,7 @@ If checkpoint_format and checkpoint_loader are both provided, checkpoint_loader 
 <li><p><strong>checkpoint_format</strong> (<em>Union</em><em>[</em><a class="reference internal" href="CheckpointFormat.html#tensorrt_llm.llmapi.CheckpointFormat" title="tensorrt_llm.checkpoint_format.CheckpointFormat"><em>tensorrt_llm.checkpoint_format.CheckpointFormat</em></a><em>, </em><em>str</em><em>, </em><em>NoneType</em><em>]</em>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> The checkpoint loader format to use. Built-in formats use CheckpointFormat; custom registered formats accept strings. <cite>MX</cite> selects ModelExpress as an opportunistic P2P loading path and falls back to loading the provided Hugging Face checkpoint; it does not require converting that checkpoint to an MX-specific format. You may use a custom checkpoint format by subclassing <cite>BaseCheckpointLoader</cite> and registering it with <cite>register_checkpoint_loader</cite>.
 If neither checkpoint_format nor checkpoint_loader are provided, checkpoint_format will be set to HF and the default HfCheckpointLoader will be used.
 If checkpoint_format and checkpoint_loader are both provided, checkpoint_loader will be ignored. Defaults to None.</p></li>
-<li><p><strong>checkpoint_io_policy</strong> (<a class="reference internal" href="CheckpointIOPolicy.html#tensorrt_llm.llmapi.CheckpointIOPolicy" title="tensorrt_llm.llmapi.CheckpointIOPolicy"><em>CheckpointIOPolicy</em></a>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Controls checkpoint storage I/O independently of checkpoint format. ‘auto’ selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. ‘native’ preserves the existing loader. ‘rank_striped_read_ahead’ lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. Incompatible configurations select native I/O before optimized reader or collective setup. Runtime-ineligible loads fall back to native before model mutation. Defaults to auto.</p></li>
+<li><p><strong>checkpoint_io_policy</strong> (<a class="reference internal" href="CheckpointIOPolicy.html#tensorrt_llm.llmapi.CheckpointIOPolicy" title="tensorrt_llm.llmapi.CheckpointIOPolicy"><em>CheckpointIOPolicy</em></a>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Controls checkpoint storage I/O independently of checkpoint format. ‘auto’ selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. ‘native’ preserves the existing loader. ‘rank_striped_read_ahead’ lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. For ‘auto’ and ‘rank_striped_read_ahead’, incompatible configurations select native I/O before optimized reader or collective setup, and runtime-ineligible loads fall back to native before model mutation. ‘model_streamer’ streams the SafeTensors tensors that each node needs to GPU with Run:ai Model Streamer. It requires a model that implements plan_model_streamer_load(), load_format=’AUTO’, the built-in HF checkpoint loader, and runai-model-streamer&gt;=0.18.0, which TensorRT-LLM does not install. It never falls back: an unsupported configuration raises an error. Defaults to auto.</p></li>
 <li><p><strong>mx_config</strong> (<em>tensorrt_llm.llmapi.llm_args.ModelExpressConfig</em>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> ModelExpress (MX) P2P checkpoint loading config. Defaults to None.</p></li>
 <li><p><strong>gms_config</strong> (<em>tensorrt_llm.llmapi.llm_args.GmsConfig</em>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> GPU Memory Service (GMS) weight sharing config. Defaults to None.</p></li>
 <li><p><strong>kv_connector_config</strong> (<em>Optional</em><em>[</em><em>tensorrt_llm.llmapi.llm_args.KvCacheConnectorConfig</em><em>]</em>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> The config for KV cache connector. Defaults to None.</p></li>
@@ -1776,9 +1776,9 @@ generation executor.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 19, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/bbd787a">bbd787a</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
   
 </div></div>
       
