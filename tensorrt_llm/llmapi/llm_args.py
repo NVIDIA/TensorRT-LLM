@@ -6543,13 +6543,13 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
 
     context_prefetch_hold: bool = Field(
         default=False,
-        description=
-        ("On context servers, select waiting first context chunks that the "
-         "next pass is expected to admit as GPU-tier prefetch candidates "
-         "without reordering arrivals. Requires effective "
-         "context_prefetch_blocks > 0, V2, FCFS, chunked prefill and "
-         "TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0. "
-         "torch.compile disables prefetch and candidate selection."),
+        description=(
+            "On context servers, select waiting first context chunks that the "
+            "next pass is expected to admit as GPU-tier prefetch candidates "
+            "without reordering arrivals. Requires effective "
+            "context_prefetch_blocks > 0, V2, FCFS, chunked prefill and "
+            "TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0. "
+            "torch.compile disables prefetch and candidate selection."),
         status="prototype")
 
     context_demote_no_walk: bool = Field(
