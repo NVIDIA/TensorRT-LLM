@@ -472,6 +472,85 @@ def test_non_text_tool_result_rejected_instead_of_flattened():
         )
 
 
+@pytest.mark.parametrize(
+    "content,expected",
+    [
+        ([{"type": "tool_reference", "tool_name": "CronList"}], "Tool loaded: CronList"),
+        (
+            [
+                {"type": "text", "text": "Found 2 tools."},
+                {"type": "tool_reference", "tool_name": "CronList"},
+                {"type": "tool_reference", "tool_name": "CronCreate"},
+            ],
+            "Found 2 tools.\nTool loaded: CronList\nTool loaded: CronCreate",
+        ),
+    ],
+    ids=["claude_code_tool_search", "text_and_references"],
+)
+def test_tool_search_result_names_the_loaded_tools(content, expected):
+    """Tool search answers with tool_reference blocks naming deferred tools.
+
+    Claude Code sends them whenever the model calls its ToolSearch tool. Every
+    declared tool, deferred or not, is already in the prompt, so each reference
+    only tells the model which tool is now loaded.
+    """
+    chat = convert_anthropic_request(
+        make_request(
+            tools=[
+                {
+                    "name": "CronList",
+                    "description": "List scheduled cron jobs.",
+                    "input_schema": {"type": "object", "properties": {}},
+                    "defer_loading": True,
+                }
+            ],
+            messages=[
+                {"role": "user", "content": "List my cron jobs"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "ToolSearch",
+                            "input": {"query": "select:CronList"},
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": content}
+                    ],
+                },
+            ],
+        )
+    )
+
+    assert chat.messages[2] == {"role": "tool", "tool_call_id": "toolu_1", "content": expected}
+    assert [tool.function.name for tool in chat.tools] == ["CronList"]
+
+
+def test_tool_reference_without_a_tool_name_rejected():
+    with pytest.raises(AnthropicRequestError, match="tool_name"):
+        convert_anthropic_request(
+            make_request(
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "toolu_1",
+                                "content": [{"type": "tool_reference"}],
+                            }
+                        ],
+                    }
+                ]
+            )
+        )
+
+
 def test_tool_result_ordering_preserved():
     """Text before a tool_result must be flushed before the tool message."""
     chat = convert_anthropic_request(

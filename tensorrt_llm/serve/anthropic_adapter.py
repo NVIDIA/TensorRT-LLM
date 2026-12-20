@@ -62,6 +62,7 @@ from tensorrt_llm.serve.anthropic_protocol import (
     AnthropicThinkingBlock,
     AnthropicThinkingDelta,
     AnthropicToolUseBlock,
+    AnthropicUnknownBlock,
     AnthropicUsage,
     anthropic_sse,
 )
@@ -306,6 +307,19 @@ def _image_part(block: Any) -> Dict[str, Any]:
     raise AnthropicRequestError(f"image block with source type {source.type!r} has no url or data")
 
 
+def _tool_reference_text(block: AnthropicUnknownBlock) -> str:
+    """Render a tool_reference block from a tool search result as text.
+
+    Claude Code's ToolSearch tool returns these blocks. This server renders
+    every declared tool in the prompt, deferred tools too. So the text only
+    tells the model which tool is now loaded.
+    """
+    name = getattr(block, "tool_name", None)
+    if not isinstance(name, str) or not name:
+        raise AnthropicRequestError("tool_reference block requires a 'tool_name'")
+    return f"Tool loaded: {name}"
+
+
 def _tool_result_text(content: Any) -> str:
     """Flatten a tool_result content payload into plain text."""
     if content is None:
@@ -317,6 +331,8 @@ def _tool_result_text(content: Any) -> str:
         block_type = block.type
         if block_type == "text":
             parts.append(block.text)
+        elif block_type == "tool_reference":
+            parts.append(_tool_reference_text(block))
         else:
             raise AnthropicRequestError(
                 f"Content block type {block_type!r} inside tool_result is not supported"
