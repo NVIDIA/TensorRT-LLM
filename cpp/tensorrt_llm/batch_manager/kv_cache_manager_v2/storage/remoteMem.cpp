@@ -145,14 +145,20 @@ RemoteMemClient::RemoteMemClient(std::string name, RemoteMemOptions options, Own
 
 RemoteMemClient::~RemoteMemClient()
 {
-    if (mAbandoned)
+    if (mAbandoned.load(std::memory_order_acquire))
     {
         // A transfer that never quiesced may still reach the chunks and the backend: both outlive this client.
         static_cast<void>(mBackend.release());
-        TLLM_LOG_WARNING(
-            "KVCM2 remote level: %s keeps its %zu claim(s) in %s and its transport after transfers "
-            "that never quiesced",
-            mName.c_str(), mClaims.size(), mOptions.directory.c_str());
+        try
+        {
+            TLLM_LOG_WARNING(
+                "KVCM2 remote level: %s keeps its %zu claim(s) in %s and its transport after transfers "
+                "that never quiesced",
+                mName.c_str(), mClaims.size(), mOptions.directory.c_str());
+        }
+        catch (...)
+        {
+        }
         return;
     }
     // The claims go last, after the backend's teardown: another client may write into a chunk as soon as its claim
@@ -446,19 +452,93 @@ void RemoteMemClient::throwIfFailed() const
     }
 }
 
-void RemoteMemClient::fail(std::string const& message)
+void RemoteMemClient::recordFailure(std::string_view message, bool logImmediately) noexcept
 {
+    std::string toLog;
+    bool shouldLog = false;
+    try
     {
         std::lock_guard<std::mutex> lock(mMutex);
         if (!mFailed.load(std::memory_order_relaxed))
         {
-            mFailure = message;
             mFailed.store(true, std::memory_order_release);
-            TLLM_LOG_ERROR(
-                "%s; the remote level in %s takes no further transfers", message.c_str(), mOptions.directory.c_str());
+            mFailure.assign(message.data(), message.size());
+        }
+        if (logImmediately && !mFailureLogged)
+        {
+            mFailureLogged = true;
+            toLog = mFailure;
+            shouldLog = true;
         }
     }
-    throw RemoteMemError(message);
+    catch (...)
+    {
+        mFailed.store(true, std::memory_order_release);
+        if (logImmediately)
+        {
+            try
+            {
+                TLLM_LOG_ERROR(
+                    "KVCM2 remote level %s failed (error recording failure details)", mOptions.directory.c_str());
+            }
+            catch (...)
+            {
+            }
+        }
+        return;
+    }
+    if (shouldLog)
+    {
+        try
+        {
+            TLLM_LOG_ERROR(
+                "%s; the remote level in %s takes no further transfers", toLog.c_str(), mOptions.directory.c_str());
+        }
+        catch (...)
+        {
+        }
+    }
+}
+
+void RemoteMemClient::logPendingFailure() const noexcept
+{
+    if (!mFailed.load(std::memory_order_acquire))
+    {
+        return;
+    }
+    std::string toLog;
+    bool shouldLog = false;
+    try
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (mFailed.load(std::memory_order_relaxed) && !mFailureLogged)
+        {
+            mFailureLogged = true;
+            toLog = mFailure;
+            shouldLog = true;
+        }
+    }
+    catch (...)
+    {
+        return;
+    }
+    if (shouldLog)
+    {
+        try
+        {
+            TLLM_LOG_ERROR(
+                "%s; the remote level in %s takes no further transfers", toLog.c_str(), mOptions.directory.c_str());
+        }
+        catch (...)
+        {
+        }
+    }
+}
+
+void RemoteMemClient::fail(std::string_view message)
+{
+    recordFailure(message);
+    throw RemoteMemError(std::string(message));
 }
 
 bool RemoteMemClient::tryClaim(size_t minBytes, RemoteChunk& out)
@@ -607,14 +687,22 @@ RemoteChunk RemoteMemClient::acquireChunk(size_t minBytes)
 
 void RemoteMemClient::checkUsable() const
 {
+    logPendingFailure();
     std::lock_guard<std::mutex> lock(mMutex);
     throwIfFailed();
 }
 
 void RemoteMemClient::releaseChunk(RemoteChunk chunk) noexcept
 {
+    if (mAbandoned.load(std::memory_order_acquire))
+    {
+        return;
+    }
     std::lock_guard<std::mutex> lock(mMutex);
-    mFreeChunks.push_back(std::move(chunk));
+    if (!mAbandoned.load(std::memory_order_acquire))
+    {
+        mFreeChunks.push_back(std::move(chunk));
+    }
 }
 
 std::unique_ptr<RemoteTransferAttempt> RemoteMemClient::submit(
@@ -625,6 +713,14 @@ std::unique_ptr<RemoteTransferAttempt> RemoteMemClient::submit(
     return mBackend->submit(write, mDonors, ios, bytes, stream);
 }
 
+void RemoteMemClient::prepareHelperThread(common::Logger::ThreadInitConfig const& loggerConfig)
+{
+    if (mBackend != nullptr)
+    {
+        mBackend->prepareHelperThread(loggerConfig);
+    }
+}
+
 void RemoteMemClient::registerLocal(MemAddress base, size_t bytes)
 {
     std::lock_guard<std::mutex> lock(mMutex);
@@ -633,8 +729,12 @@ void RemoteMemClient::registerLocal(MemAddress base, size_t bytes)
 
 void RemoteMemClient::deregisterLocal(MemAddress base, size_t bytes) noexcept
 {
+    if (mAbandoned.load(std::memory_order_acquire))
+    {
+        return;
+    }
     std::lock_guard<std::mutex> lock(mMutex);
-    if (!mAbandoned)
+    if (!mAbandoned.load(std::memory_order_acquire))
     {
         mBackend->deregisterLocal(base, bytes);
     }
@@ -642,14 +742,52 @@ void RemoteMemClient::deregisterLocal(MemAddress base, size_t bytes) noexcept
 
 void RemoteMemClient::drain() noexcept
 {
+    if (mAbandoned.load(std::memory_order_acquire))
+    {
+        return;
+    }
     std::lock_guard<std::mutex> lock(mMutex);
-    mBackend->drain();
+    if (!mAbandoned.load(std::memory_order_acquire))
+    {
+        mBackend->drain();
+    }
 }
 
 void RemoteMemClient::abandon() noexcept
 {
-    std::lock_guard<std::mutex> lock(mMutex);
-    mAbandoned = true;
+    mAbandoned.store(true, std::memory_order_release);
+    mFailed.store(true, std::memory_order_release);
+}
+
+namespace
+{
+
+std::mutex& backendFactoryMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+RemoteTransferBackendFactory& backendFactoryForTesting()
+{
+    static RemoteTransferBackendFactory factory;
+    return factory;
+}
+
+} // namespace
+
+ScopedRemoteTransferBackendFactoryForTesting::ScopedRemoteTransferBackendFactoryForTesting(
+    RemoteTransferBackendFactory factory)
+{
+    std::lock_guard<std::mutex> lock(backendFactoryMutex());
+    mPrevious = std::move(backendFactoryForTesting());
+    backendFactoryForTesting() = std::move(factory);
+}
+
+ScopedRemoteTransferBackendFactoryForTesting::~ScopedRemoteTransferBackendFactoryForTesting() noexcept
+{
+    std::lock_guard<std::mutex> lock(backendFactoryMutex());
+    backendFactoryForTesting() = std::move(mPrevious);
 }
 
 SharedPtr<RemoteMemClient> makeRemoteMemClient(RemoteMemOptions options, RemoteTransferConfig const& transferConfig)
@@ -660,7 +798,12 @@ SharedPtr<RemoteMemClient> makeRemoteMemClient(RemoteMemOptions options, RemoteT
     std::string name = "kvcm2-remote-" + hostName() + "-" + std::to_string(::getpid()) + "-"
         + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-"
         + std::to_string(sClients.fetch_add(1));
-    auto backend = makeRemoteTransferBackend(transferConfig, name);
+    RemoteTransferBackendFactory factory;
+    {
+        std::lock_guard<std::mutex> lock(backendFactoryMutex());
+        factory = backendFactoryForTesting();
+    }
+    auto backend = factory ? factory(transferConfig, name) : makeRemoteTransferBackend(transferConfig, name);
     return makeShared<RemoteMemClient>(
         std::move(name), std::move(options), std::move(directory), transferConfig, std::move(backend));
 }

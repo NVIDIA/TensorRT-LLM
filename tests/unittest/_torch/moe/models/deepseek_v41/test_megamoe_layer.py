@@ -9,7 +9,7 @@ Against the reference: the routed experts' per-expert NVFP4 math, the fused shar
 one's error against FP32, the partials' ordered sum against the router GEMM, and the draft layer against FP32 math on
 the same quantization. Bit for bit: the other scheduler with separate staging and no evict-first hint, a repeat and
 an epoch-shifted pass, one CUDA graph of the whole schedule, and the one-round push dispatch (its EP16 gate lowered)
-against the metadata push.
+against the SM103 packed pull or the metadata push.
 """
 
 import pickle
@@ -113,9 +113,9 @@ def _summed(partials: RouterLogitPartials) -> torch.Tensor:
     return total
 
 
-def _biases(world_size: int) -> dict:
-    base = torch.randn(_NUM_EXPERTS, dtype=torch.float32) * 0.05
-    per_rank = _NUM_EXPERTS // world_size
+def _biases(world_size: int, num_experts: int) -> dict:
+    base = torch.randn(num_experts, dtype=torch.float32) * 0.05
+    per_rank = num_experts // world_size
     hot, no_rank2, trailing = base.clone(), base.clone(), base.clone()
     hot[[0, per_rank + 1]] += 10.0
     no_rank2[2 * per_rank : 3 * per_rank] = -1e4
@@ -308,12 +308,16 @@ def _check_draft_bank(mapping: Mapping, rank: int, world_size: int) -> None:
         _assert_on_all_ranks(None if torch.equal(slot, eager) else "draft graph differs")
 
 
-def _run(one_round: bool) -> list:
+def _run_prefix(one_round: bool) -> list:
+    # Fused route+quant requires a multiple of 32 experts. Test the warp limit on EP4.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(op, "_sm103_flash", lambda key: not one_round)
+        return _run(one_round, 128)
+
+
+def _run(one_round: bool, num_experts: int = _NUM_EXPERTS) -> list:
     """This rank's checks; returns the default path's mid outputs on the CPU for the one-round comparison."""
     from tensorrt_llm._torch.moe.kernels.blackwell.dsv4_route_quant import dsv4_route_nvfp4_quant
-    from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.communication.nvlink_domain import (
-        one_round_router,
-    )
     from tensorrt_llm._torch.moe.kernels.cutedsl_megamoe.kernel_src.blackwell.inference.mega import (  # noqa: E501
         block_scaled_swap_ab_mega_moe_kernel as kernel_module,
     )
@@ -321,17 +325,10 @@ def _run(one_round: bool) -> list:
         PhaseInterleavedFc12Scheduler,
     )
 
-    routers = []
     if one_round:
         # The one-round router engages from EP16 (the mid case's DEP32); lower its gate so EP4 takes it.
         kernel_module._ONE_ROUND_MIN_WORLD_SIZE = 1
-        init = one_round_router._OneRoundRouter.__init__
-
-        def counted_init(self, *args, **kwargs):
-            routers.append(1)
-            init(self, *args, **kwargs)
-
-        one_round_router._OneRoundRouter.__init__ = counted_init
+        kernel_module._ONE_ROUND_PULL_MIN_TOKENS = 257
     rank, world_size = mpi_rank(), mpi_world_size()
     torch.cuda.set_device(rank)
     mapping = Mapping(
@@ -347,7 +344,7 @@ def _run(one_round: bool) -> list:
         architectures=["DeepseekV41ForCausalLM"],
         hidden_size=_HIDDEN_SIZE,
         intermediate_size=_INTERMEDIATE_SIZE,
-        num_experts=_NUM_EXPERTS,
+        num_experts=num_experts,
         n_group=1,
         topk_group=1,
         routed_scaling_factor=_SCALING,
@@ -374,7 +371,7 @@ def _run(one_round: bool) -> list:
     with torch.device("cuda", rank), torch.inference_mode():
         torch.manual_seed(1701)
         quantizer = NVFP4QuantizeUtil(
-            num_experts=_NUM_EXPERTS,
+            num_experts=num_experts,
             dtype=torch.bfloat16,
             intermediate_size=_INTERMEDIATE_SIZE,
             hidden_size=_HIDDEN_SIZE,
@@ -388,12 +385,12 @@ def _run(one_round: bool) -> list:
             hidden_size=_HIDDEN_SIZE,
             quant_config=shared_quant_config,
         ).create_weights(use_e8m0_scale=True)
-        gate_weight = torch.randn(_NUM_EXPERTS, _HIDDEN_SIZE) / _HIDDEN_SIZE**0.5
-        biases = _biases(world_size)
+        gate_weight = torch.randn(num_experts, _HIDDEN_SIZE) / _HIDDEN_SIZE**0.5
+        biases = _biases(world_size, num_experts)
 
         def build(layer_idx: int, fuse: bool) -> DeepseekV4MoE:
             moe = DeepseekV4MoE(
-                num_experts=_NUM_EXPERTS,
+                num_experts=num_experts,
                 top_k=_TOP_K,
                 hidden_size=_HIDDEN_SIZE,
                 intermediate_size=_INTERMEDIATE_SIZE,
@@ -435,13 +432,14 @@ def _run(one_round: bool) -> list:
         layers = [build(i, True) for i in range(2)]
 
         torch.manual_seed(1702 + rank)
+        mid_only = one_round or num_experts != _NUM_EXPERTS
         calls = []
         for shape, patterns in _SHAPES.items():
             for pattern, counts in enumerate(patterns):
                 for variant in _VARIANTS if pattern == 0 else ("base",):
                     # Both passes draw every input, so the one-round pass gets the same mid inputs.
                     x = torch.randn((counts[rank], _HIDDEN_SIZE), dtype=torch.bfloat16)
-                    if one_round and shape != "mid":
+                    if mid_only and shape != "mid":
                         continue
                     label = f"{shape} {counts} {variant}"
                     calls.append((label, layers[len(calls) % 2], biases[variant], x, counts))
@@ -451,11 +449,32 @@ def _run(one_round: bool) -> list:
             moe.gate.e_score_correction_bias.copy_(bias)
             return moe(x, all_rank_num_tokens=counts)
 
-        if one_round:
-            # The output aliases the bucket's combine buffer, which later calls reuse.
-            outputs = [run(call).clone() for call in calls]
-            _assert_on_all_ranks(None if routers else "no one-round router was built")
-            return [out.cpu() for out in outputs]
+        staged, kernels = [], []
+        runner = op.Sm100MegaMoENvfp4Runner
+        resolve = runner._resolve_kernel_descriptor
+
+        def recording(self, *args, **kwargs):
+            resolved = resolve(self, *args, **kwargs)
+            k = resolved[0]
+            if 96 <= self.max_tokens_per_rank <= 256 and (one_round or get_sm_version() == 103):
+                ok = k.one_round_dispatch and k.one_round_pull != one_round
+                if not one_round:
+                    router = k.token_comm._router
+                    ok = (
+                        ok
+                        and router.mid_packed_sort
+                        and router.mid_fast_prefix == (num_experts // world_size <= 32)
+                    )
+                _assert_on_all_ranks(None if ok else f"wrong router for push={one_round}")
+            kernels.append(k)
+            return resolved
+
+        if mid_only:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(runner, "_resolve_kernel_descriptor", recording)
+                results = [run(call).cpu() for call in calls]
+                _assert_on_all_ranks(None if kernels else "no router launches")
+                return results
 
         separate = build(2, False)
         routing = layers[0].experts.routing_method
@@ -482,6 +501,98 @@ def _run(one_round: bool) -> list:
             separate.gate.e_score_correction_bias.copy_(bias)
             separate_out = separate(x, all_rank_num_tokens=counts).clone()
             routed = separate.compute_routed_output(x, None, None, counts, True).clone()
+            if tuned_defaults and label.startswith("hi"):
+                bits = routed.view(torch.int16)
+                # Limit distributed warmup to the live bucket.
+                from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+                from tensorrt_llm._torch.moe.fused_moe.mega_moe import mega_moe_cute_dsl
+
+                tuner = AutoTuner.get()
+                tuner.setup_distributed_state(mapping)
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(mega_moe_cute_dsl, "_MEGAMOE_PRIME_LADDER", False)
+
+                    def routed_bits(rows):
+                        result = separate.compute_routed_output(
+                            x[: rows[rank]], None, None, rows, True
+                        )
+                        return result.view(torch.int16)
+
+                    def check(rows=counts, expected=bits):
+                        same = torch.equal(routed_bits(rows), expected[: rows[rank]])
+                        _assert_on_all_ranks(None if same else "tuned return differs")
+
+                    failures = []
+
+                    def fail_allocation(*args, **kwargs):
+                        failures.append(rank)
+                        raise torch.cuda.OutOfMemoryError("injected profiling allocation failure")
+
+                    with pytest.MonkeyPatch.context() as fault, autotune():
+                        if rank == 0:
+                            fault.setattr(op.torch_symm_mem, "empty", fail_allocation)
+                        check()
+                    assert sum(mpi_allgather(len(failures))) == 1
+                    failures.clear()
+                    allocate = op._get_or_alloc_local_workspace
+
+                    def fail_dedup(kernel, *args, **kwargs):
+                        if rank == 0 and kernel.combine_dedup:
+                            fail_allocation()
+                        return allocate(kernel, *args, **kwargs)
+
+                    def winner():
+                        entries = [
+                            v[1]
+                            for k, v in tuner.profiling_cache.cache.items()
+                            if k[0].startswith(op.MEGAMOE_TUNING_OP_PREFIX)
+                        ]
+                        assert len(set(mpi_allgather(repr(entries)))) == 1 and len(entries) == 1
+                        return op._unpack_tactic(entries[0])
+
+                    with pytest.MonkeyPatch.context() as fault, autotune():
+                        fault.setattr(op, "_get_or_alloc_local_workspace", fail_dedup)
+                        fault.setattr(tuner, "warmup", 0)
+                        # A cold plain winner must survive a different bucket's allocation.
+                        cold = [512] * world_size
+                        other = [96] * world_size
+                        plain = routed_bits(cold).clone()
+                        mid = routed_bits(other).clone()
+                        check(cold, plain)
+                    assert sum(mpi_allgather(bool(failures))) == 1 and not winner()[11]
+                    # Compare with untuned launches at the same router GEMM shape.
+                    tuner.clear_cache()
+                    check(cold, plain)
+                    check(other, mid)
+
+                    def fail_plain(self, tactic, **kwargs):
+                        nonlocal captures
+                        if (
+                            rank == 0
+                            and torch.cuda.is_current_stream_capturing()
+                            and not op._unpack_tactic(tactic)[11]
+                        ):
+                            captures += 1
+                            if captures == fail_at:
+                                raise RuntimeError("injected graph capture failure")
+                        return resolve(self, tactic, **kwargs)
+
+                    for fail_at in (1, 3):  # First call of the short and full captures.
+                        tuner.clear_cache()
+                        captures = 0
+                        with pytest.MonkeyPatch.context() as fault, autotune():
+                            fault.setattr(runner, "_resolve_kernel_descriptor", fail_plain)
+                            check()
+                        assert sum(mpi_allgather(captures)) == fail_at and winner()[11]
+                    check()
+                    # Different live counts within this bucket must all hit dedup.
+                    short = [counts[0], counts[0] - 7, 0, counts[0] - 1]
+                    patch.setattr(runner, "_resolve_kernel_descriptor", recording)
+                    kernels.clear()
+                    check(short)
+                    _assert_on_all_ranks(
+                        None if kernels and kernels[-1].combine_dedup else "partial bucket missed"
+                    )
             fused_out = run(call).clone()
             partials = moe.gate(x, partials=True)
             if not isinstance(partials, RouterLogitPartials):
@@ -523,14 +634,6 @@ def _run(one_round: bool) -> list:
                     problems.append(f"route+quant of the partials differs at {rows} rows")
             return f"{label}: {problems}" if problems else None
 
-        staged, kernels = [], []
-        resolve = op.Sm100MegaMoENvfp4Runner._resolve_kernel_descriptor
-
-        def recording(self, *args, **kwargs):
-            resolved = resolve(self, *args, **kwargs)
-            kernels.append(resolved[0])
-            return resolved
-
         def launched():
             schedules = [
                 (isinstance(k.scheduler, PhaseInterleavedFc12Scheduler), k.shared_fc2_claims)
@@ -549,7 +652,7 @@ def _run(one_round: bool) -> list:
                 _assert_on_all_ranks(check_reference(call))
             with pytest.MonkeyPatch.context() as patch:
                 count_separate_staging(patch, staged)
-                patch.setattr(op.Sm100MegaMoENvfp4Runner, "_resolve_kernel_descriptor", recording)
+                patch.setattr(runner, "_resolve_kernel_descriptor", recording)
                 staged.clear()
                 launched()
                 default = run(call).clone()
@@ -814,7 +917,10 @@ def _run(one_round: bool) -> list:
     reason=f"Requires {_WORLD_SIZE} GPUs",
 )
 @pytest.mark.skipif(get_sm_version() not in (100, 103), reason="MegaMoE CuteDSL on SM100/SM103")
-def test_megamoe_e2e() -> None:
+@pytest.mark.parametrize("worker", [_run, _run_prefix])
+def test_megamoe_e2e(worker) -> None:
+    if worker is _run_prefix and get_sm_version() != 103:
+        pytest.skip("SM103 warp prefix")
     if mpi_world_size() > 1:
         pytest.skip("Spawns its own worker processes")
     outputs = {}
@@ -822,11 +928,11 @@ def test_megamoe_e2e() -> None:
         with MPIPoolExecutor(
             max_workers=_WORLD_SIZE, initializer=_init_worker, initargs=(sys.path,)
         ) as executor:
-            futures = [executor.submit(_run, one_round) for _ in range(_WORLD_SIZE)]
+            futures = [executor.submit(worker, one_round) for _ in range(_WORLD_SIZE)]
             outputs[one_round] = [future.result() for future in futures]
     for rank, (pushed, one_round) in enumerate(zip(outputs[False], outputs[True])):
         assert len(pushed) == len(one_round) > 0
         for i, (expected, got) in enumerate(zip(pushed, one_round)):
-            assert torch.equal(got, expected), (
-                f"rank {rank}, mid call {i}: one-round output differs"
+            assert torch.equal(got.view(torch.int16), expected.view(torch.int16)), (
+                f"rank {rank}, call {i}: router outputs differ"
             )

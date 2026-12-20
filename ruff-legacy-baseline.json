@@ -416,11 +416,22 @@
     "D410": 1,
     "D411": 1
   },
-  "tensorrt_llm/llmapi/reasoning_parser.py": {
-    "D205": 4,
-    "D209": 4,
+  "tensorrt_llm/llmapi/reasoning/base.py": {
+    "D205": 1,
+    "D209": 1
+  },
+  "tensorrt_llm/llmapi/reasoning/deepseek_r1.py": {
+    "D205": 1,
     "D212": 1,
     "D301": 1
+  },
+  "tensorrt_llm/llmapi/reasoning/kimi_k31.py": {
+    "D205": 1,
+    "D209": 1
+  },
+  "tensorrt_llm/llmapi/reasoning/nemotron_v3.py": {
+    "D205": 1,
+    "D209": 2
   },
   "tensorrt_llm/llmapi/tracer.py": {
     "D210": 3,
@@ -532,19 +543,19 @@
     "D212": 1,
     "D415": 1
   },
-  "tensorrt_llm/serve/tool_parser/base_tool_parser.py": {
+  "tensorrt_llm/serve/parsers/tool/base_tool_parser.py": {
     "D200": 1,
     "D205": 2,
     "D212": 6,
     "D301": 1
   },
-  "tensorrt_llm/serve/tool_parser/qwen3_tool_parser.py": {
+  "tensorrt_llm/serve/parsers/tool/qwen3_tool_parser.py": {
     "D200": 1,
     "D205": 1,
     "D212": 4,
     "D301": 1
   },
-  "tensorrt_llm/serve/tool_parser/utils.py": {
+  "tensorrt_llm/serve/parsers/tool/utils.py": {
     "D212": 1
   },
   "tensorrt_llm/tokenizer/tokenizer.py": {
