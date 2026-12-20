@@ -7815,6 +7815,16 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         4,
         1, true
     )
+    // E2E breakdowns of Mistral Large 4, DeepSeek-V4.1-Flash, and GLM-5.3-Flash NVFP4 (no server or clients):
+    // two cases per split, each case every 4 post-merge builds.
+    SBSASlurmTestConfigs += buildStageConfigs(
+        "GB300-4_GPUs-PyTorch-PerfSanity-E2EBreakdown-Post-Merge-{split}_of_4",
+        "auto:gb300-x4",
+        "l0_gb300_multi_gpus_perf_sanity_e2e_breakdown",
+        4,
+        4,
+        1, true
+    )
     fullSet += SBSASlurmTestConfigs.keySet()
     SBSASlurmTestConfigs = cbtsResizeSplits(SBSASlurmTestConfigs)
 

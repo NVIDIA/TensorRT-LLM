@@ -149,3 +149,36 @@ l0_gb300_multi_gpus_perf_sanity_glm53_agentx:
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_glm53_flash_nvfp4_agentx_grace_blackwell-glm53_flash_nvfp4_mv2_tp4_mtp3_con1_agentx] TIMEOUT (180)
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_glm53_flash_nvfp4_agentx_grace_blackwell-glm53_flash_nvfp4_mv2_tep4_mtp3_con16_agentx] TIMEOUT (180)
   - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_glm53_flash_nvfp4_agentx_grace_blackwell-glm53_flash_nvfp4_mv2_tep4_mtp3_con32_agentx] TIMEOUT (180)
+# E2E breakdowns of Mistral Large 4, DeepSeek-V4.1-Flash and GLM-5.3-Flash NVFP4 (no server or clients), one engine
+# per test.
+l0_gb300_multi_gpus_perf_sanity_e2e_breakdown:
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 4
+        lte: 4
+    wildcards:
+      gpu:
+      - '*gb300*'
+      linux_distribution_name: ubuntu*
+      cpu: aarch64
+    terms:
+      stage: post_merge
+      backend: pytorch
+  tests:
+  # mistral-large-4-nvfp4 E2E breakdown (dummy weights): TP4 aggregated server, 8k1k con16 and con1
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_mistral_large_4_nvfp4_e2e_breakdown_grace_blackwell-mistral_large_4_nvfp4_tp4_dspark3_breakdown] TIMEOUT (30)
+  # mistral-large-4-nvfp4 E2E breakdown: DEP4 context server, 8k1k con64 and con1024
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_mistral_large_4_nvfp4_e2e_breakdown_grace_blackwell-mistral_large_4_nvfp4_dep4_ctx_dspark3_breakdown] TIMEOUT (30)
+  # mistral-large-4-nvfp4 E2E breakdown: DEP4 generation server, 8k1k con64
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_mistral_large_4_nvfp4_e2e_breakdown_grace_blackwell-mistral_large_4_nvfp4_dep4_gen_dspark3_breakdown] TIMEOUT (30)
+  # mistral-large-4-nvfp4 E2E breakdown: DEP4 generation server, 8k1k con1024
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_mistral_large_4_nvfp4_e2e_breakdown_grace_blackwell-mistral_large_4_nvfp4_dep4_gen1024_dspark3_breakdown] TIMEOUT (30)
+  # deepseek-v4.1-flash-nvfp4 E2E breakdown (checkpoint weights): TEP4 aggregated server, 8k1k con8
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_deepseek_v41_flash_nvfp4_e2e_breakdown_grace_blackwell-v41_flash_nvfp4_tep4_dspark5_breakdown] TIMEOUT (30)
+  # deepseek-v4.1-flash-nvfp4 E2E breakdown: DEP4 aggregated server, 8k1k con256
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_deepseek_v41_flash_nvfp4_e2e_breakdown_grace_blackwell-v41_flash_nvfp4_dep4_dspark5_breakdown] TIMEOUT (30)
+  # glm-5.3-flash-nvfp4 E2E breakdown (checkpoint weights, whole forwards): TP4 server, AgentX con1
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_glm53_flash_nvfp4_e2e_breakdown_grace_blackwell-glm53_flash_nvfp4_tp4_mtp3_agentx_breakdown] TIMEOUT (30)
+  # glm-5.3-flash-nvfp4 E2E breakdown: TP4 + EP4 server, AgentX con16 and con32
+  - perf/test_perf_sanity.py::test_e2e[aggr_upload-gb300_glm53_flash_nvfp4_e2e_breakdown_grace_blackwell-glm53_flash_nvfp4_tep4_mtp3_agentx_breakdown] TIMEOUT (30)
