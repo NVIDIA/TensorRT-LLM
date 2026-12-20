@@ -155,6 +155,7 @@ class TestBaseABC:
         m = KVCacheCompressionManager(_compression_config())
         m.bind_kv_cache_managers(fake_kv_cache_manager)
         assert m.on_request_init(MagicMock()) is None
+        assert m.on_context_chunk_end([MagicMock()]) is None
         assert m.on_context_step_end([MagicMock()]) is None
         assert m.on_generation_step_begin(MagicMock()) is None
         assert m.on_generation_step_end(MagicMock()) is None

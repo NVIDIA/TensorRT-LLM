@@ -178,10 +178,10 @@ from .request_utils import (RequestBroadcaster,
                             drain_queued_items, get_from_waiting_queue,
                             get_num_child_requests, merge_requests,
                             queued_prompt_length)
-from .resource_manager import (BaseResourceManager, KVCacheManager,
-                               NoFreeSlotsError, ResourceManager,
-                               ResourceManagerType, is_context_only_kv_cache,
-                               request_context)
+from .resource_manager import (BaseResourceManager, KVCacheCompressionManager,
+                               KVCacheManager, NoFreeSlotsError,
+                               ResourceManager, ResourceManagerType,
+                               is_context_only_kv_cache, request_context)
 from .response_utils import prepare_response, publish_execution_metadata
 from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
 from .sampler import (NONFINITE_LOGITS_ERROR, AsyncWorkerMixin, Sampler,
@@ -1037,6 +1037,7 @@ class PyExecutor:
     # True while the overlap loop runs with the execution stream current
     # (_overlap_loop_stream_scope).
     _loop_on_execution_stream = False
+    _on_context_chunk_end: Optional[Callable[[List[LlmRequest]], None]] = None
     # Whether the model opted into running the overlap loop on the execution
     # stream (RuntimeHooks.loop_on_execution_stream); read once at construction.
     _execution_stream_loop_armed = False
@@ -1595,6 +1596,12 @@ class PyExecutor:
             ResourceManagerType.KV_CACHE_MANAGER)
         self.draft_kv_cache_manager = self.resource_manager.resource_managers.get(
             ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
+        compression = self.resource_manager.resource_managers.get(
+            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
+        if (isinstance(compression, KVCacheCompressionManager)
+                and type(compression).on_context_chunk_end
+                is not KVCacheCompressionManager.on_context_chunk_end):
+            self._on_context_chunk_end = compression.on_context_chunk_end
         self._is_kv_manager_v2 = isinstance(self.kv_cache_manager,
                                             KVCacheManagerV2)
         # A request its transferred first token ends never decodes, so its
@@ -3712,6 +3719,7 @@ class PyExecutor:
                 preserve_kv_cache_managers=preserve_kv_cache_managers):
             raise RuntimeError(
                 "Cannot release resources after an executor hang")
+        self._on_context_chunk_end = None
         self.resource_manager = None
         self.scheduler = None
         self.kv_cache_manager = None
@@ -14682,8 +14690,8 @@ class PyExecutor:
                                                   None), 'tokens_per_block', 0),
                                       shared_capacity=None if cap < 0 else cap)
 
-        num_ctx_tokens = _scheduled_context_tokens(
-            scheduled_requests.context_requests)
+        context_requests = scheduled_requests.context_requests
+        num_ctx_tokens = _scheduled_context_tokens(context_requests)
         adp_dummy_ctx_tokens, adp_dummy_gen_tokens = \
             self._compute_adp_dummy_tokens(scheduled_requests)
         self._iter_adp_dummy_ctx_tokens += adp_dummy_ctx_tokens
@@ -14767,6 +14775,16 @@ class PyExecutor:
                 if self._finish_inforward_snapshots:
                     self.kv_cache_manager.finish_inforward_snapshots(
                         scheduled_requests)
+
+                # Overlap can run the next chunk before update_resources sees this one.
+                if (num_ctx_tokens and self._on_context_chunk_end is not None
+                        and not self.is_warmup and outputs is not None):
+                    chunks = [
+                        req for req in context_requests
+                        if not req.is_dummy and req.context_chunk_size > 0
+                    ]
+                    if chunks:
+                        self._on_context_chunk_end(chunks)
 
             # Ensure the default stream waits for execution_stream to complete
             # before downstream operations use the outputs.

@@ -134,6 +134,7 @@ def _forward_step_executor(
         _stream_ordering_events=(Mock(), Mock()),
         _handle_errors=Mock(),
         _finish_inforward_snapshots=False,
+        _on_context_chunk_end=None,
         kv_cache_manager=Mock(),
     )
 
@@ -357,6 +358,54 @@ def test_forward_step_finishes_inforward_snapshots_before_the_stream_handoff():
     _run_forward_step(executor, batch)
 
     assert calls == [("finish", batch), "handoff"]
+
+
+def test_context_chunk_end_observes_each_forward_before_stream_handoff():
+    calls = []
+    engine = Mock(route_capture=None)
+    engine.forward.side_effect = lambda *a, **kw: calls.append("forward") or {}
+    executor = _forward_step_executor(engine)
+    executor._stream_ordering_events[1].record.side_effect = lambda stream: calls.append("handoff")
+
+    def record(requests):
+        calls.append([(r.context_current_position, r.context_chunk_size) for r in requests])
+
+    executor._on_context_chunk_end = record
+    batch = ScheduledRequests()
+    req = types.SimpleNamespace(is_dummy=False, context_current_position=0, context_chunk_size=4)
+    batch.context_requests_chunking = [req]
+    batch.context_requests_last_chunk = [
+        types.SimpleNamespace(is_dummy=True, context_chunk_size=1),
+        types.SimpleNamespace(is_dummy=False, context_current_position=0, context_chunk_size=2),
+    ]
+    batch.generation_requests = [types.SimpleNamespace(is_dummy=False)]
+    assert _run_forward_step(executor, batch) == {}
+    # The next chunk reuses the same request before the previous batch is reconciled.
+    req.context_current_position, req.context_chunk_size = 4, 3
+    batch.context_requests_chunking = []
+    batch.context_requests_last_chunk = [req]
+    assert _run_forward_step(executor, batch) == {}
+    assert calls == ["forward", [(0, 4), (0, 2)], "handoff", "forward", [(4, 3)], "handoff"]
+
+
+@pytest.mark.parametrize("case", ["decode", "dummy", "warmup", "failure", "no_outputs"])
+def test_context_chunk_end_skips_unobserved_work(case):
+    engine = Mock(route_capture=None)
+    engine.forward.return_value = None if case == "no_outputs" else {}
+    if case == "failure":
+        engine.forward.side_effect = RuntimeError("decoder failure")
+    executor = _forward_step_executor(engine)
+    executor.is_warmup = case == "warmup"
+    executor._on_context_chunk_end = Mock()
+    batch = ScheduledRequests()
+    if case == "decode":
+        batch.generation_requests = [types.SimpleNamespace(is_dummy=False)]
+    else:
+        batch.context_requests_last_chunk = [
+            types.SimpleNamespace(is_dummy=case == "dummy", context_chunk_size=3)
+        ]
+    _run_forward_step(executor, batch)
+    executor._on_context_chunk_end.assert_not_called()
 
 
 def test_forward_step_keeps_draft_len_when_forward_fails():

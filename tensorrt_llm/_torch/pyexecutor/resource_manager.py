@@ -3206,7 +3206,7 @@ class KVCacheCompressionManager(BaseResourceManager):
         return f"{self.config.algorithm}-{digest}"
 
     # ================================================================== #
-    # KV-cache lifecycle hooks (5, in temporal order).                   #
+    # KV-cache lifecycle hooks.                                          #
     # Subclasses override what they need; all default to no-op.          #
     # ================================================================== #
 
@@ -3215,6 +3215,15 @@ class KVCacheCompressionManager(BaseResourceManager):
 
         Override to allocate per-request accumulators (e.g. per-request
         scoring buffers).
+        """
+
+    def on_context_chunk_end(self, requests: List["LlmRequest"],
+                             **kwargs) -> None:
+        """Observe this forward's local prefill chunks, including final chunks.
+
+        Runs on the execution stream before request positions advance. Read
+        context_current_position and context_chunk_size now. Do not resize
+        caches here: the executor has yet to reconcile this forward's KV.
         """
 
     def on_context_step_end(self, requests: List["LlmRequest"],

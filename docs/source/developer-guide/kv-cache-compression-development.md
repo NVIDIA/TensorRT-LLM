@@ -126,6 +126,7 @@ request initialization
   -> prepare method state
 
 prefill / chunked prefill
+  -> observe each local chunk on the execution stream
   -> final context chunk completes
   -> optional context-final compression
 
@@ -138,7 +139,7 @@ request completes or aborts
   -> release method state
 ```
 
-`KVCacheCompressionManager` exposes five semantic hooks at these lifecycle
+`KVCacheCompressionManager` exposes six semantic hooks at these lifecycle
 points. Algorithms override only the hooks they need.
 
 ### Lifecycle hooks
@@ -146,13 +147,22 @@ points. Algorithms override only the hooks they need.
 | Hook | Exact trigger | Appropriate work |
 |---|---|---|
 | `on_request_init(request)` | Before a request's first prefill chunk | Initialize request-local compression state |
+| `on_context_chunk_end(requests)` | After each local prefill forward, including the last chunk | Accumulate per-request statistics from the current chunk |
 | `on_context_step_end(requests)` | After a request's final prefill chunk | Compress the completed context before generation, when needed |
 | `on_generation_step_begin(scheduled_batch)` | Before each scheduled forward iteration | Prepare an iteration-level compression action, when needed |
 | `on_generation_step_end(scheduled_batch)` | After each scheduled forward iteration and KV-cache update | Compress the updated KV state before the next iteration, when needed |
 | `on_request_finish(request)` | When a request completes or aborts | Release request-local compression state |
 
-All five hooks default to no-op. For example, an algorithm that can derive all
+All six hooks default to no-op. For example, an algorithm that can derive all
 round inputs at generation end does not need a generation-begin snapshot.
+
+`on_context_chunk_end` runs once per forward with real prefill work, on the
+execution stream before the executor advances request positions. Read the
+range `[context_current_position, context_current_position + context_chunk_size)`
+inside the callback. With overlap, the next forward can reuse the request
+before the previous iteration's resource update. Keep the callback local
+and read-only with respect to KV pages. Ranks without prefill work skip it.
+The existing `on_context_step_end` still receives only completed prompts.
 
 These lifecycle points reuse PyExecutor's existing request cycle. When
 iteration-driven compression is enabled, the framework registers the
