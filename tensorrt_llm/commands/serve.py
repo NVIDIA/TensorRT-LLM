@@ -565,6 +565,37 @@ _DENSE_DWDP_FOR_CONTEXT_ONLY = (
     "included.")
 
 
+def _effective_remote_disagg_env(
+        server_role: str | None,
+        llm_args: dict[str, object]) -> tuple[str | None, str | None, bool]:
+    """Return ``(role, role_source, benchmark_gen_only)`` for a remote frontend.
+
+    Matches the precedence of ``--server_role``, YAML ``env_overrides``, and
+    ``envs`` before ``LLM.__init__`` applies ``env_overrides``.
+    """
+    env_overrides = llm_args.get("env_overrides")
+    overrides = env_overrides if isinstance(env_overrides, dict) else {}
+    if server_role is not None:
+        role = _serving_role(server_role.strip())
+        role_source: str | None = "--server_role"
+    elif ("TRTLLM_DISAGG_ROLE" in overrides
+          and overrides["TRTLLM_DISAGG_ROLE"] is not None):
+        role = _serving_role(str(overrides["TRTLLM_DISAGG_ROLE"]).strip())
+        role_source = "env_overrides.TRTLLM_DISAGG_ROLE"
+    else:
+        raw_env = envs.TRTLLM_DISAGG_ROLE
+        role = _serving_role(None if raw_env is None else raw_env.strip())
+        role_source = "TRTLLM_DISAGG_ROLE"
+
+    if ("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY" in overrides
+            and overrides["TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"] is not None):
+        benchmark_gen_only = (str(
+            overrides["TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"]) == "1")
+    else:
+        benchmark_gen_only = bool(envs.TRTLLM_DISAGG_BENCHMARK_GEN_ONLY)
+    return role, role_source, benchmark_gen_only
+
+
 def _check_context_only_settings(llm_args: dict, *, warn: bool) -> None:
     """Refuse dense DWDP on a generation server; warn without the context role.
 
@@ -1809,9 +1840,6 @@ def serve(
             "--openengine-enable-load-metrics": openengine_enable_load_metrics,
             "--enable_sleep_mode": enable_sleep_mode,
             "--enable_checkpoint_mode": enable_checkpoint_mode,
-            "--metadata_server_config_file": metadata_server_config_file,
-            "--disagg_cluster_uri": disagg_cluster_uri,
-            "--server_role": server_role,
             "--visual_gen_args": visual_gen_args,
             "--enable_visual_gen": enable_visual_gen,
             "--media_io_kwargs": media_io_kwargs is not None,
@@ -1824,6 +1852,11 @@ def serve(
             raise click.UsageError(
                 f"TLLM_ENGINE_ENDPOINT cannot be combined with {', '.join(used)}"
             )
+        if server_role is not None and server_role.strip().upper() not in (
+                "CONTEXT", "GENERATION"):
+            raise click.UsageError(
+                "TLLM_ENGINE_ENDPOINT only supports --server_role CONTEXT or "
+                f"GENERATION, got {server_role!r}")
 
         if gpus_per_node is None:
             # No executor runs here, so the node needs no GPU.
@@ -2121,11 +2154,21 @@ def serve(
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support "
                     "kv_cache_config.kv_events_config.enable_kv_cache_events")
-            if (internal_disagg_auth_key is not None
-                    or llm_args.get("internal_request_auth_key") is not None):
+            effective_role, role_source, benchmark_gen_only = (
+                _effective_remote_disagg_env(server_role, llm_args))
+            if (not grpc and effective_role == "generation"
+                    and internal_disagg_auth_key is None
+                    and not benchmark_gen_only):
                 raise click.UsageError(
-                    "TLLM_ENGINE_ENDPOINT does not support internal_request_auth_key"
-                )
+                    f"TLLM_ENGINE_ENDPOINT with {role_source} GENERATION "
+                    "requires internal_request_auth_key")
+            if ((metadata_server_config_file is not None or disagg_cluster_uri
+                 is not None or llm_args.get("disagg_cluster") is not None)
+                    and server_role is None):
+                raise click.UsageError(
+                    "TLLM_ENGINE_ENDPOINT requires --server_role (CONTEXT or "
+                    "GENERATION) when disagg_cluster or "
+                    "metadata_server_config_file is provided")
             if llm_args.get("sleep_config") is not None:
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support sleep_config")
@@ -2175,10 +2218,6 @@ def serve(
             if "max_beam_width" in updated_llm_args:
                 updated_llm_args["max_beam_width"] = beam_width
             llm_args = updated_llm_args
-            if llm_args.get("disagg_cluster") is not None:
-                raise click.UsageError(
-                    "TLLM_ENGINE_ENDPOINT serves aggregated requests only; "
-                    "do not set disagg_cluster or --server_role")
         else:
             llm_args = _resolve_default_num_serve_frontends(
                 llm_args,

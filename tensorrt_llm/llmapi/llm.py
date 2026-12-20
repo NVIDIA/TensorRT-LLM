@@ -627,6 +627,9 @@ class BaseLLM:
                 if kwargs.get("post_processor_hook"):
                     raise ValueError("post_processor_hook is not supported "
                                      "with TLLM_ENGINE_ENDPOINT.")
+                if kwargs.get("gen_prompt_tail_tokens") is not None:
+                    raise ValueError("gen_prompt_tail_tokens is not supported "
+                                     "with TLLM_ENGINE_ENDPOINT.")
             if self._is_remote_engine_frontend and kwargs.get(
                     "gpus_per_node") is None:
                 # Always set it to the whole parallel world so validation never probes
@@ -891,6 +894,9 @@ class BaseLLM:
     @property
     @set_api_status("beta")
     def disaggregated_params(self) -> dict:
+        if self._is_remote_engine_frontend:
+            return self._executor.get_disaggregated_params(
+            ) if self._executor else {}
         if self._disaggregated_params is None:
             self._disaggregated_params = self._executor.get_disaggregated_params(
             ) if self._executor else {}
@@ -1244,7 +1250,9 @@ class BaseLLM:
             is_gen_only = disaggregated_params is not None and disaggregated_params.request_type == "generation_only"
 
             if is_ctx_only:
-                sampling_params.max_tokens = 1
+                if not (self._is_remote_engine_frontend or getattr(
+                        self._executor, "is_external_grpc_engine", False)):
+                    sampling_params.max_tokens = 1
                 self._configure_bart_decoder_prefix(sampling_params)
 
             prompt_embeds = None
