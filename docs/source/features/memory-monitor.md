@@ -316,10 +316,12 @@ pool, followed by consistency checks between independent readings.
   * *Model weights* follows the loaded model, including weights that were
     replaced or moved after loading.
   * *Runtime buffers* are named by the startup step that allocated them, or at
-    report time as `reusable memory buffers` (cached `Buffers` pools) and
+    report time as `reusable memory buffers` (cached `Buffers` pools),
+    `dsa_mqa_logits` (private DSA compressed MQA-logits `MemPool` segments), and
     `attention workspace` (attention-backend workspaces, including eager and
     CUDA-graph workspaces, locality-domain workspaces, FlashInfer XQA caches,
-    and CSA2 tile/family workspaces). Report-time claims supersede frozen
+    CSA2 tile/family workspaces, and QSA PrimTS workspace, graph references, and
+    route offsets). Report-time claims supersede frozen
     startup labels (and work in default `oom` mode as well as `full` mode) so
     reusable pools and workspaces grown or replaced after startup stay
     explicitly named; blocks physically inside a private CUDA graph pool remain
