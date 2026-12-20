@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -45,9 +45,6 @@ class EvictionRequest(NamedTuple):
     target_tail_length: int
 
 
-SelectionBatch = tuple[list[EvictionRequest], Callable[[Sequence[EvictionRequest]], None]]
-
-
 class TokenEvictionManager(KVCacheCompressionManager):
     """A policy chooses when to evict and which positions to keep. The runtime moves KV."""
 
@@ -57,16 +54,17 @@ class TokenEvictionManager(KVCacheCompressionManager):
     def evict(self, requests: Iterable[LlmRequest], *, reserved_ids: Collection[int] = ()) -> None:
         """Call after KV writes. Protect any next-step reservations in reserved_ids."""
         candidates = self._collect_candidates(requests, reserved_ids)
-        if not candidates:
-            return
+        if candidates:
+            self._evict_batch(candidates)
 
+    def _evict_batch(self, requests: Sequence[EvictionRequest], **selection_inputs) -> None:
+        """Select and move all requests together before returning pages to the cache."""
         compaction = self.compaction
-        for batch, select_tokens in self._batches(candidates):
-            with use_buffers(compaction.last_use, consumer=self.kv_cache_manager._stream) as stream:
-                compaction.prepare_inputs(batch, stream)
-                select_tokens(batch)
-                compaction.compact(len(batch))
-            compaction.update_cache_lengths(batch)
+        with use_buffers(compaction.last_use, consumer=self.kv_cache_manager._stream) as stream:
+            compaction.prepare_inputs(requests, stream)
+            self.select_tokens(requests, **selection_inputs)
+            compaction.compact(len(requests))
+        compaction.update_cache_lengths(requests)
 
     def should_evict(self, request: LlmRequest, num_decode_tokens: int) -> bool:
         return num_decode_tokens > self.compaction.keep_count
@@ -74,10 +72,6 @@ class TokenEvictionManager(KVCacheCompressionManager):
     def select_tokens(self, batch: Sequence[EvictionRequest]) -> None:
         """Write increasing absolute positions to compaction.kept_positions for each request."""
         raise NotImplementedError
-
-    def _batches(self, requests: list[EvictionRequest]) -> Iterator[SelectionBatch]:
-        """A policy can split the batch or bind resources to its selector before any KV moves."""
-        yield requests, self.select_tokens
 
     def _collect_candidates(
         self, requests: Iterable[LlmRequest], reserved_ids: Collection[int]
@@ -120,7 +114,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
                     candidates.append(
                         EvictionRequest(request, target_cache, draft_cache, length, reserved)
                     )
-        except (KeyError, RuntimeError, ValueError):
+        except Exception:
             # Peers still need a matching count collective when local validation fails.
             if group is not None:
                 group.tp_allgather_int64([-1], prefer_cpu=True)

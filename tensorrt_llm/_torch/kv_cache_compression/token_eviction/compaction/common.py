@@ -32,8 +32,8 @@ from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils impo
 )
 
 from ....pyexecutor.kv_cache.kv_cache_manager_v2 import Role, _check_page_table_is_gpu_addressable
-from ...buffers import reserve_rows
-from .standard_kv import build_standard_kv_copy
+from .dense_kv import build_dense_kv_copy
+from .mla import build_mla_layout
 
 if TYPE_CHECKING:
     from ....pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -61,13 +61,10 @@ def build_kv_layout(manager: KVCacheManagerV2, *, model_config: dict | None = No
         raise ValueError("Token compaction cannot move a host-backed sparse cache")
     if manager.mixed_precision_high_layers:
         raise ValueError("Token compaction requires a single active cache representation")
-    has_index = any(manager.has_buffer(manager.layer_offsets[i], Role.INDEX_KEY) for i in layers)
     if manager.kv_factor == 1:
-        # TODO: Copy latent rows for MLA and the associated index data for Sparse MLA.
-        kind = "Sparse MLA" if has_index else "MLA"
-        raise NotImplementedError(f"{kind} compaction is not implemented")
-    if has_index:
-        raise ValueError("Standard KV compaction cannot leave a separate index behind")
+        return build_mla_layout(manager)
+    if any(manager.has_buffer(manager.layer_offsets[i], Role.INDEX_KEY) for i in layers):
+        raise ValueError("Dense KV compaction cannot leave a separate index behind")
 
     pools = tuple(manager.get_buffers(i, kv_layout="HND") for i in layers)
     if (
@@ -75,7 +72,7 @@ def build_kv_layout(manager: KVCacheManagerV2, *, model_config: dict | None = No
         or not pools
         or any(pool is None or pool.ndim != 5 or pool.shape[1] != 2 for pool in pools)
     ):
-        raise ValueError("Standard KV compaction requires paired K/V pages in HND layout")
+        raise ValueError("Dense KV compaction requires paired K/V pages in HND layout")
     pool_ids = tuple(
         int(manager.layer_to_pool_mapping_dict[manager.layer_offsets[i]]) for i in layers
     )
@@ -141,15 +138,16 @@ class TokenCompaction:
         if capacity * (keep_count + max_tail) >= 2**31:
             raise ValueError("KV compaction offsets exceed the int32 range")
         device = layout.layer_pools[0].device
-        self.kept_positions = reserve_rows(
+        self.kept_positions = torch.empty(
             capacity * rows_per_request, keep_count, dtype=torch.int32, device=device
         )
 
         # One upload for three lengths, three cumulative offsets and optional SWA destinations.
         shape = (6 + int(self.swa_window is not None), capacity + 1)
-        self.metadata_host = reserve_rows(*shape, dtype=torch.int32, device="cpu", fill=0)
-        self.lengths_and_offsets = self.metadata_host.numpy()
-        self.metadata_device = rows = reserve_rows(*shape, dtype=torch.int32, device=device, fill=0)
+        host = dict(dtype=torch.int32, device="cpu", pin_memory=prefer_pinned())
+        self.metadata_host = torch.zeros(shape, **host)
+        self.metadata_host_np = self.metadata_host.numpy()
+        self.metadata_device = rows = torch.zeros(shape, dtype=torch.int32, device=device)
         self.logical_lengths = rows[0, :capacity]
         self.source_lengths = rows[1, :capacity]
         self.prompt_lengths = rows[2, :capacity]
@@ -157,25 +155,27 @@ class TokenCompaction:
 
         self.page_tables = []
         self._copies = []
-        self.page_copy_indices = torch.arange(
-            capacity, dtype=torch.int32, device="cpu", pin_memory=prefer_pinned()
-        )
+        self.page_copy_indices = []
         for cache in (target, draft):
             if cache is None:
                 continue
             cache_layout = layout if cache is target else build_kv_layout(cache)
             shape = (cache.num_pools, capacity, 2, cache.max_blocks_per_seq)
-            staging = reserve_rows(*shape, dtype=torch.int32, device="cpu")
+            staging = torch.empty(shape, **host)
             if not cache.uses_device_page_table:
+                if not self.page_copy_indices:
+                    # Native code reads the number of active rows from the index tensor's length.
+                    indices = torch.arange(capacity, **host)
+                    self.page_copy_indices = [indices[:n] for n in range(capacity + 1)]
                 _check_page_table_is_gpu_addressable(
-                    host_rows=staging, copy_idx=self.page_copy_indices
+                    host_rows=staging, copy_idx=self.page_copy_indices[-1]
                 )
-            offsets = reserve_rows(*shape, dtype=torch.int32, device=device)
+            offsets = torch.empty(shape, dtype=torch.int32, device=device)
             self.page_tables.append((cache, staging, offsets))
             if cache is target:
                 self.block_offsets = offsets
             self._copies.append(
-                build_standard_kv_copy(
+                build_dense_kv_copy(
                     cache_layout,
                     block_offsets=offsets,
                     kept_positions=self.kept_positions,
@@ -196,7 +196,8 @@ class TokenCompaction:
             raise ValueError("Request count exceeds compaction capacity")
         # CUDA stream waits cannot stop the CPU from overwriting a pinned row.
         self.host_copy_done.synchronize()
-        host = self.lengths_and_offsets
+        # NumPy writes directly into the reusable CPU tensor. No device indexing here.
+        host = self.metadata_host_np
         logical, sources, prompts, dense_offsets, swa_offsets, draft_offsets = host[:6]
         ids = []
         tail_tokens = 0
@@ -214,10 +215,12 @@ class TokenCompaction:
             if self.draft_tail_length is not None:
                 draft_offsets[i + 1] = (i + 1) * (self.keep_count + self.draft_tail_length)
         n = len(batch)
-        host[:3, n:] = 0
-        if self.swa_window is not None:
-            host[6, n:] = 0
-        host[3:6, n + 1 :] = host[3:6, n : n + 1]  # Repeated offsets leave padded rows empty.
+        # Native copy launches cover the full capacity. Padded requests have zero moves.
+        if n < len(self.source_lengths):
+            host[:3, n:] = 0
+            host[3:6, n + 1 :] = host[3:6, n : n + 1]
+            if self.swa_window is not None:
+                host[6, n:] = 0
 
         try:
             for cache, staging, offsets in self.page_tables:
@@ -233,7 +236,7 @@ class TokenCompaction:
                     copy_batch_block_offsets_to_device(
                         staging,
                         offsets,
-                        self.page_copy_indices[:n],
+                        self.page_copy_indices[n],
                         cache.index_scales,
                         cache.kv_offset,
                         stream.cuda_stream,
@@ -257,24 +260,34 @@ class TokenCompaction:
 
     def update_cache_lengths(self, batch: Sequence[EvictionRequest]) -> None:
         """Account for every successful move before a resize can fail."""
-        keep = self.keep_count
+        targets, target_sizes = [], []
+        drafts, draft_sizes = [], []
         for item in batch:
             request = item.request
-            request.py_num_compressed_tokens += (
-                item.source_length - int(request.py_prompt_len) - keep
-            )
+            kept = int(request.py_prompt_len) + self.keep_count
+            request.py_num_compressed_tokens += item.source_length - kept
+            targets.append(item.target_cache)
+            target_sizes.append(kept + item.target_tail_length)
+            if self.draft_tail_length is not None:
+                drafts.append(item.draft_cache)
+                draft_sizes.append(kept + self.draft_tail_length)
 
-        for item in batch:
-            size = int(item.request.py_prompt_len) + keep + item.target_tail_length
-            if not item.target_cache.resize(size, None):
+        # One native call per manager. Never replay a partially failed resize.
+        for name, caches, sizes in (
+            ("target", targets, target_sizes),
+            ("draft", drafts, draft_sizes),
+        ):
+            if not caches:
+                continue
+            owner = getattr(caches[0], "manager", None)
+            resize_many = getattr(owner, "resize_many", None)
+            if len(caches) > 1 and resize_many is not None:
+                results = resize_many(caches, sizes, [None] * len(caches))
+            else:
+                results = [cache.resize(size, None) for cache, size in zip(caches, sizes)]
+            if not all(results):
+                row = results.index(False)
+                rid = batch[row].request.py_request_id
                 raise RuntimeError(
-                    f"Failed to resize target KV for request {item.request.py_request_id} to {size} tokens"
+                    f"Failed to resize {name} KV for request {rid} to {sizes[row]} tokens"
                 )
-        if self.draft_tail_length is not None:
-            draft_tail = self.draft_tail_length
-            for item in batch:
-                size = int(item.request.py_prompt_len) + keep + draft_tail
-                if not item.draft_cache.resize(size, None):
-                    raise RuntimeError(
-                        f"Failed to resize draft KV for request {item.request.py_request_id} to {size} tokens"
-                    )

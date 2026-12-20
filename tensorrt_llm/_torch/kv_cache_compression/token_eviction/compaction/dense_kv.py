@@ -103,7 +103,7 @@ def _pack_move_sources_kernel(
                 )
 
 
-def build_standard_kv_copy(
+def build_dense_kv_copy(
     layout: KVLayout,
     *,
     block_offsets: torch.Tensor,

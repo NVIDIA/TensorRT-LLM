@@ -23,8 +23,7 @@ KV pools must be read with ``kv_layout="HND"``. Calibration comes from the
 official tool (github.com/WeianMao/triattention) and is converted at load.
 """
 
-from collections.abc import Iterator, Sequence
-from functools import partial
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -36,10 +35,11 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm.logger import logger
 
 from ...distributed import allgather
+from ...distributed.communicator import Distributed
+from ...memory_buffer_utils import get_memory_buffers
 from ...modules.top_k import TopK, TopKImplementation
-from ..buffers import batch_buffer, reserve_rows
 from ..token_eviction.compaction import TokenCompaction, build_kv_layout
-from ..token_eviction.manager import EvictionRequest, SelectionBatch, TokenEvictionManager
+from ..token_eviction.manager import EvictionRequest, TokenEvictionManager
 from .triattention_cute_score_fused import PADDED_HEAD_COLUMNS, build_score_pipeline
 from .triattention_kernels import (
     compute_mean_phase,
@@ -215,6 +215,8 @@ class TriAttentionCompressionManager(TokenEvictionManager):
     def on_generation_step_end(self, scheduled_batch: "ScheduledRequests", **kwargs) -> None:
         # Overlap can reserve the next batch before the previous batch commits.
         prepared = self._prepared_generation_batch
+        if prepared is scheduled_batch:
+            self._prepared_generation_batch = None
         reserved_ids = (
             {r.py_request_id for r in prepared.generation_requests}
             if prepared is not None and prepared is not scheduled_batch
@@ -240,29 +242,54 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             )
         return True
 
-    def _batches(self, requests: list[EvictionRequest]) -> Iterator[SelectionBatch]:
-        """Bind extra scores only for a local batch. TP peers must issue identical collectives."""
+    def _evict_batch(self, requests: Sequence[EvictionRequest]) -> None:
+        """Score all eligible requests together unless a rank runs out of memory."""
         count = len(requests)
         if count > self._request_capacity:
             raise ValueError("TriAttention request count exceeds batch capacity")
         if count == 1:
-            yield requests, self.select_tokens
-            return
-        if self._shared_score_mapping is None:
-            scores = self._single_request_scores
-            try:
-                buffer = batch_buffer(scores, count, name="batch_scores")
-            except torch.OutOfMemoryError:
-                logger.warning_once(
-                    f"Use serial eviction for {count} requests after allocation failure "
-                    f"(required bytes: {scores.nbytes * count})",
-                    key="triattention_batch_scores_oom",
+            return super()._evict_batch(requests)
+
+        scores = self._single_request_scores
+        group = (
+            Distributed.get(self._shared_score_mapping)
+            if self._shared_score_mapping is not None
+            else None
+        )
+        try:
+            # Keep the compiled single-request buffer intact and reuse extra rows on this stream.
+            with torch.cuda.device_of(scores):
+                stream = torch.cuda.current_stream()
+                buffer = get_memory_buffers().get_buffer(
+                    [scores.numel() * count],
+                    scores.dtype,
+                    buffer_name=f"kvcc_batch_scores_{stream.cuda_stream}",
+                    reserve_buffer=False,
                 )
-            else:
-                yield requests, partial(self.select_tokens, score_buffer=buffer)
-                return
+        except torch.OutOfMemoryError:
+            buffer = None
+        except Exception:
+            if group is not None:
+                group.tp_allgather_int64([-1], prefer_cpu=True)
+            raise
+
+        # Every peer must issue the same number of score collectives, even on a local OOM.
+        if group is not None:
+            ready = group.tp_allgather_int64([int(buffer is not None)], prefer_cpu=True)
+            if (ready < 0).any():
+                raise RuntimeError("A TP peer failed to allocate the TriAttention score buffer")
+            if not ready.all():
+                buffer = None
+        if buffer is not None:
+            return super()._evict_batch(requests, score_buffer=buffer)
+
+        logger.warning_once(
+            f"Use serial eviction for {count} requests after allocation failure "
+            f"(required bytes: {scores.nbytes * count})",
+            key="triattention_batch_scores_oom",
+        )
         for request in requests:
-            yield [request], self.select_tokens
+            super()._evict_batch([request])
 
     def select_tokens(
         self, batch: Sequence[EvictionRequest], *, score_buffer: torch.Tensor | None = None
@@ -418,7 +445,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     def _allocate_score_buffers(self, *, tp_size: int, num_freqs: int) -> None:
         n, device = self._request_capacity, self._device
-        self._mean_cos = reserve_rows(n, num_freqs, dtype=torch.float32, device=device)
+        self._mean_cos = torch.empty(n, num_freqs, dtype=torch.float32, device=device)
         self._mean_sin = torch.empty_like(self._mean_cos)
         union = self.eviction_mode == "union"
         layers = self._num_layers if self.eviction_mode == "per_layer_perhead" else 1
@@ -430,18 +457,14 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._selection_top_k = TopK(
             self.budget, decode_implementation=TopKImplementation.CUTE_DSL_RADIX
         )
-        self._selection_scores_rows = reserve_rows(rows, width, dtype=torch.float32, device=device)
-        self._selection_row_lengths = reserve_rows(
-            rows, dtype=torch.int32, device=device, fill=width
-        )
-        self._provisional_rows = reserve_rows(
-            rows, self.budget, dtype=torch.int32, device=device, fill=0
-        )
+        self._selection_scores_rows = torch.empty(rows, width, dtype=torch.float32, device=device)
+        self._selection_row_lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
+        self._provisional_rows = torch.zeros((rows, self.budget), dtype=torch.int32, device=device)
         if union:
             self._decode_lengths_device = self._selection_row_lengths
             return
-        self._decode_lengths_device = reserve_rows(n, dtype=torch.int32, device=device, fill=width)
-        self._row_mean = reserve_rows(
+        self._decode_lengths_device = torch.full((n,), width, dtype=torch.int32, device=device)
+        self._row_mean = torch.empty(
             n, self._num_layers, self._num_q_heads, 1, dtype=torch.float32, device=device
         )
         self._row_inv_std = torch.empty_like(self._row_mean)

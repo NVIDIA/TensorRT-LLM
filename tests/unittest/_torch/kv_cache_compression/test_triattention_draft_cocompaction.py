@@ -9,6 +9,8 @@ from unittest import mock
 import pytest
 import torch
 
+from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
+
 from .conftest import make_fake_v2 as _make_fake_v2
 from .conftest import make_request as _make_request
 from .conftest import make_tri_config as _make_tri_config
@@ -29,7 +31,7 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     moves.host_copy_done = mock.Mock()
     moves.last_use = event
     moves.source_lengths = host[1, :8]
-    moves.metadata_host, moves.lengths_and_offsets = host, host.numpy()
+    moves.metadata_host, moves.metadata_host_np = host, host.numpy()
     moves.metadata_device = metadata_device = mock.Mock()
     manager = tri.kv_cache_manager
     tri.draft_kv_cache_manager = draft_manager = _make_fake_v2(is_draft=True)
@@ -253,10 +255,10 @@ def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second)
     manager._single_request_scores = torch.empty(1)
     with (
         _mocked_eviction_gpu(manager) as stage,
-        mock.patch(
-            "tensorrt_llm._torch.kv_cache_compression.triattention.triattention.batch_buffer",
-            side_effect=torch.OutOfMemoryError,
+        mock.patch.object(
+            torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=42)
         ),
+        mock.patch.object(get_memory_buffers(), "get_buffer", side_effect=torch.OutOfMemoryError),
     ):
         stage.side_effect = execute
         batch = SimpleNamespace(generation_requests=requests)
@@ -274,7 +276,6 @@ def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second)
 @pytest.mark.cpu_only
 def test_batch_scores_reuse_allocator_and_report_oom():
     """Cached allocations bypass driver queries; only allocation OOM is recovered."""
-    from tensorrt_llm._torch.kv_cache_compression.buffers import get_memory_buffers
     from tensorrt_llm.logger import logger
 
     manager = _make_triattention()
@@ -299,14 +300,17 @@ def test_batch_scores_reuse_allocator_and_report_oom():
         ) as allocate,
         mock.patch.object(logger, "warning_once") as warning,
     ):
-        with mock.patch.object(manager, "select_tokens") as select_tokens:
+        from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import (
+            TokenEvictionManager,
+        )
+
+        with mock.patch.object(TokenEvictionManager, "_evict_batch") as evict:
             for _ in range(2):
-                for batch, select in manager._batches([1, 2]):
-                    select(batch)
-            assert (
-                select_tokens.call_args_list == [mock.call([1, 2], score_buffer=score_buffer)] * 2
-            )
-            assert [batch for batch, _ in manager._batches([1, 2])] == [[1], [2]]
+                manager._evict_batch([1, 2])
+            assert evict.call_args_list == [mock.call([1, 2], score_buffer=score_buffer)] * 2
+            evict.reset_mock()
+            manager._evict_batch([1, 2])
+            assert evict.call_args_list == [mock.call([1]), mock.call([2])]
         assert allocate.call_count == 3
         allocate.assert_called_with(
             [32], torch.float32, buffer_name="kvcc_batch_scores_42", reserve_buffer=False
@@ -315,6 +319,41 @@ def test_batch_scores_reuse_allocator_and_report_oom():
         assert "2 requests" in warning.call_args.args[0]
         assert "required bytes: 128" in warning.call_args.args[0]
         with pytest.raises(RuntimeError, match="unexpected allocation error"):
-            list(manager._batches([1, 2]))
+            manager._evict_batch([1, 2])
     assert allocate.call_count == 4
     warning.assert_called_once()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failed", [None, "target", "draft"])
+def test_resize_many_preserves_request_order_and_accounts_before_failure(failed):
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import TokenCompaction
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import EvictionRequest
+
+    compaction = TokenCompaction.__new__(TokenCompaction)
+    compaction.keep_count, compaction.draft_tail_length = 4, 2
+    target, draft = mock.Mock(), mock.Mock()
+    targets = [SimpleNamespace(manager=target) for _ in range(2)]
+    drafts = [SimpleNamespace(manager=draft) for _ in range(2)]
+    requests = [_make_request(7, py_prompt_len=2), _make_request(3, py_prompt_len=5)]
+    batch = [
+        EvictionRequest(requests[0], targets[0], drafts[0], 10, 1),
+        EvictionRequest(requests[1], targets[1], drafts[1], 12, 0),
+    ]
+
+    def resize_targets(*args):
+        assert [req.py_num_compressed_tokens for req in requests] == [4, 3]
+        return [True, failed != "target"]
+
+    target.resize_many.side_effect = resize_targets
+    draft.resize_many.return_value = [True, failed != "draft"]
+    if failed:
+        with pytest.raises(RuntimeError, match=f"{failed} KV for request 3"):
+            compaction.update_cache_lengths(batch)
+    else:
+        compaction.update_cache_lengths(batch)
+    target.resize_many.assert_called_once_with(targets, [7, 9], [None, None])
+    if failed == "target":
+        draft.resize_many.assert_not_called()
+    else:
+        draft.resize_many.assert_called_once_with(drafts, [8, 11], [None, None])

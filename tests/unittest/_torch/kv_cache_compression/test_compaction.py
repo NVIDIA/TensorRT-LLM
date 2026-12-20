@@ -11,8 +11,8 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import KVLayout
-from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction.standard_kv import (
-    build_standard_kv_copy,
+from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction.dense_kv import (
+    build_dense_kv_copy,
 )
 
 from .conftest import encode_block_offsets as _encode_block_offsets
@@ -34,7 +34,7 @@ def _compact(layout, pages, tails, *, kept_positions, source_lengths, prompt_len
         return torch.tensor(ends, dtype=torch.int32, device=pages.device)
 
     dense_offsets = offsets(keep_count)
-    copy_tokens = build_standard_kv_copy(
+    copy_tokens = build_dense_kv_copy(
         layout,
         block_offsets=_encode_block_offsets(pages),
         kept_positions=kept_positions.reshape(-1, keep_count),

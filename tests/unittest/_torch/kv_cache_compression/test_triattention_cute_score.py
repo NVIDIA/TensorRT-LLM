@@ -9,8 +9,8 @@ pure-PyTorch oracle; the contract test pins the no-fallback loud raise.
 import pytest
 import torch
 
-from tensorrt_llm._torch.kv_cache_compression import buffers
 from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import build_kv_layout
+from tensorrt_llm._torch.kv_cache_compression.triattention import triattention
 
 from .conftest import encode_block_offsets as _encode_block_offsets
 from .conftest import launch_split_scores as _launch_split_scores
@@ -339,24 +339,23 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
         scratch_sizes.append(scratch.numel())
     torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
     assert scratch_sizes[1] * 20 < scratch_sizes[0]
-    # Driver headroom must not reject an allocation the caching allocator can serve.
-    with mock.patch.object(torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")):
-        optional = buffers.batch_buffer(tri._single_request_scores, 2, name="batch_scores")
-        assert optional is not None and optional.data_ptr() != tri._single_request_scores.data_ptr()
-        reused = buffers.batch_buffer(tri._single_request_scores, 2, name="batch_scores")
-        assert reused is not None and reused.data_ptr() == optional.data_ptr()
+    # Verify the real scheduling path borrows a stream-local score buffer.
+    with (
+        mock.patch.object(torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")),
+        mock.patch.object(triattention.TokenEvictionManager, "_evict_batch") as evict,
+    ):
+        tri._evict_batch([1])
+        evict.assert_called_once_with([1])
+        tri._evict_batch([1, 2])
+        first = evict.call_args.kwargs["score_buffer"]
+        assert first.data_ptr() != tri._single_request_scores.data_ptr()
+        tri._evict_batch([1, 2])
+        assert evict.call_args.kwargs["score_buffer"].data_ptr() == first.data_ptr()
         with torch.cuda.stream(torch.cuda.Stream()):
-            other = buffers.batch_buffer(tri._single_request_scores, 2, name="batch_scores")
-            assert other is not None and other.data_ptr() != optional.data_ptr()
-        del optional
-
-    with mock.patch.object(torch.cuda, "mem_get_info") as query:
-        assert [batch for batch, _ in tri._batches([1])] == [[1]]
-        with mock.patch.object(tri, "_shared_score_mapping", object()):
-            assert [batch for batch, _ in tri._batches([1, 2])] == [[1], [2]]
+            tri._evict_batch([1, 2])
+            assert evict.call_args.kwargs["score_buffer"].data_ptr() != first.data_ptr()
         with pytest.raises(ValueError, match="batch capacity"):
-            list(tri._batches([1] * (tri._request_capacity + 1)))
-        query.assert_not_called()
+            tri._evict_batch([1] * (tri._request_capacity + 1))
 
     # Exercise allocation failure through the scheduling entry point, including
     # publication and resize, on the first eviction after initialization.
@@ -420,7 +419,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
                     torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")
                 ),
                 mock.patch.object(
-                    buffers,
+                    triattention,
                     "get_memory_buffers",
                     return_value=SimpleNamespace(get_buffer=allocate),
                 ),
