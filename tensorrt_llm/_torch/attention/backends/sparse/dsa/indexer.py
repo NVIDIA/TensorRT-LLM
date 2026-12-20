@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch._subclasses.fake_tensor import FakeTensor
 
 import tensorrt_llm
 import tensorrt_llm.bindings
@@ -21,6 +22,12 @@ from tensorrt_llm._startup_errors import OomKind, out_of_memory_kind
 from tensorrt_llm._torch.attention.backends.interface import MLAParams, PositionalEmbeddingParams
 from tensorrt_llm._torch.attention.rotary_embedding import RotaryEmbedding
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+
+if IS_CUTLASS_DSL_AVAILABLE:
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
+        cute_dsl_fp4_paged_mqa_logits,
+        cute_dsl_fp8_paged_mqa_logits,
+    )
 from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.modules.layer_norm import LayerNorm
 from tensorrt_llm._torch.modules.linear import Linear
@@ -29,7 +36,7 @@ from tensorrt_llm._torch.modules.multi_stream_utils import (
     maybe_execute_in_parallel,
 )
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
-from tensorrt_llm._torch.utils import Fp4QuantizedTensor, maybe_compile
+from tensorrt_llm._torch.utils import Fp4QuantizedTensor, is_torch_compiling, maybe_compile
 from tensorrt_llm._utils import (
     get_sm_version,
     is_sm_100f,
@@ -93,6 +100,11 @@ _INDEXER_MQA_LOGITS_ELEM_BUDGET = get_indexer_mqa_logits_elem_budget()
 _INDEXER_PACKED_LOGITS_ELEM_BUDGET = int(
     os.environ.get("TLLM_INDEXER_PACKED_LOGITS_ELEM_BUDGET", 1 << 28)
 )
+# Per-device allocator pool of the eager compressed MQA logits; see _run_mqa_logits.
+# Kept for the life of the process (except on explicit device OOM eviction): PyTorch's
+# CUDA ``MemPool`` destructor runs ``cudaFree`` with the GIL held, which can deadlock
+# with another in-process executor replaying a CUDA graph that runs Python host functions
+# on the same GPU.
 _MQA_LOGITS_POOLS: dict[int, torch.cuda.MemPool] = {}
 _MQA_LOGITS_POOLS_LOCK = Lock()
 
@@ -108,6 +120,9 @@ def _run_mqa_logits(
         pool = _MQA_LOGITS_POOLS.get(device_index)
         if pool is None:
             pool = _MQA_LOGITS_POOLS[device_index] = torch.cuda.MemPool()
+            from tensorrt_llm._torch.memory.monitor import pools as monitor_pools
+
+            monitor_pools.register_pool(pool.id, "dsa_mqa_logits")
     try:
         with torch.cuda.use_mem_pool(pool, device=device):
             return run()
@@ -726,6 +741,15 @@ class IndexerPrefillChunkMetadata:
     kv_prefix_len: Optional[int] = None
     # Device prefixes for the fused throwaway Top-K, built on first use and reused per layer.
     throwaway_plans: PlanCache = field(default_factory=dict)
+
+
+def _omit_fp4_emission_buffers(tensor: torch.Tensor) -> bool:
+    """Return whether compiled/fake tracing must omit undeclared FP4 emission buffers."""
+    return (
+        torch.compiler.is_compiling()
+        or is_torch_compiling()
+        or (isinstance(tensor, torch.Tensor) and (tensor.is_meta or isinstance(tensor, FakeTensor)))
+    )
 
 
 def _split_prefill_queries(
@@ -2422,6 +2446,7 @@ class Indexer(nn.Module):
                     # ext tiers are single-CTA/sort-path only; row reordering
                     # routes the Top-K through order_row, which excludes them
                     and metadata.kv_lens_row_reorder is None
+                    and not _omit_fp4_emission_buffers(q_decode)
                 ):
                     gvr_emit_kwargs = self.top_k.prepare_gvr_emission(
                         num_generations,
@@ -2454,7 +2479,7 @@ class Indexer(nn.Module):
                     elif dsl_kernel_split:
                         dsl_schedule_meta = metadata.scheduler_metadata_buffer_expanded
 
-                    logits_decode = torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+                    logits_decode = cute_dsl_fp4_paged_mqa_logits(
                         dsl_q,
                         decode_q_scale,
                         k_cache,
@@ -2486,7 +2511,7 @@ class Indexer(nn.Module):
                         fp8_schedule_meta = metadata.scheduler_metadata_buffer_expanded
                     elif dsl_kernel_split:
                         fp8_schedule_meta = metadata.scheduler_metadata_buffer_expanded
-                    logits_decode = torch.ops.trtllm.cute_dsl_fp8_paged_mqa_logits(
+                    logits_decode = cute_dsl_fp8_paged_mqa_logits(
                         dsl_q,
                         k_cache,
                         weights_decode,
