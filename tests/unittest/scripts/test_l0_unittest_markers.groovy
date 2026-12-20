@@ -37,7 +37,8 @@ def binding = new Binding([
     CBTS_COVERAGE: 'cbts_coverage',
     testFilter: [:],
 ])
-def builder = new GroovyShell(binding).parse(methods.join('\n'))
+// The standalone Groovy shell does not load the Jenkins CPS plugin.
+def builder = new GroovyShell(binding).parse(methods.join('\n').replace('@NonCPS', ''))
 
 [
     ['DGX_B200-PyTorch-1',                 'pre_merge',  '(not cpu_only) and not post_merge'],

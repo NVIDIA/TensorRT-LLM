@@ -599,6 +599,55 @@ def test_verified_download_replaces_the_destination(helper: Helper) -> None:
     assert not helper.part.exists()
 
 
+@pytest.mark.parametrize("prefix", ["", "bolted-"])
+def test_dispatcher_reads_only_metadata_and_returns_worker_location(
+    helper: Helper, prefix: str
+) -> None:
+    server = helper.artifactory
+    package = f"{BUILD_DIR}/{prefix}TensorRT-LLM-GH200.tar.gz"
+    metadata = f"{BUILD_DIR}/dispatcher-TensorRT-LLM-GH200.tar.gz"
+    server.publish("aws", b"worker", package)
+    server.publish("aws", b"scripts", metadata)
+
+    result = helper.run("--dispatcher", package, str(helper.dest))
+
+    assert result.returncode == 0, result.stderr
+    assert helper.dest.read_bytes() == b"scripts"
+    assert result.stdout == f"{server.base_url('aws')}/{package} {_sha1(b'worker')}\n"
+    assert server.file_path("aws", package) not in server.paths("aws")
+
+
+def test_dispatcher_requires_the_selected_worker_package(helper: Helper) -> None:
+    server = helper.artifactory
+    server.publish("aws", b"scripts", f"{BUILD_DIR}/dispatcher-TensorRT-LLM.tar.gz")
+    server.publish("aws", b"unoptimized")
+
+    result = helper.run("--dispatcher", f"{BUILD_DIR}/bolted-TensorRT-LLM.tar.gz", str(helper.dest))
+
+    assert result.returncode == 2
+    assert not helper.dest.exists()
+
+
+@pytest.mark.parametrize(("status", "expected"), [(404, 0), (403, 3), (503, 4)])
+def test_dispatcher_falls_back_only_for_missing_metadata(
+    helper: Helper, status: int, expected: int
+) -> None:
+    server = helper.artifactory
+    server.publish("aws", b"worker")
+    metadata = f"{BUILD_DIR}/dispatcher-TensorRT-LLM.tar.gz"
+    server.routes[("aws", server.storage_path("aws", metadata))] = Reply(status)
+
+    result = helper.run("--dispatcher", LEGACY_PATH, str(helper.dest))
+
+    assert result.returncode == expected, result.stderr
+    if status == 404:
+        assert helper.dest.read_bytes() == b"worker"
+        assert result.stdout == f"{server.file_url('aws')} {_sha1(b'worker')}\n"
+    else:
+        assert not helper.dest.exists()
+        assert server.file_path("aws") not in server.paths("aws")
+
+
 # ---------------------------------------------------------------------------
 # A file that the location does not have
 # ---------------------------------------------------------------------------
@@ -1410,9 +1459,7 @@ EXIT_CODE_READERS = [
     ExitCodeReader(
         "jenkins/L0_Test.groovy",
         _GROOVY_DEFINITION,
-        lambda text: _between(
-            text, "priorTags.each { priorTag ->", 'sh "cd ${priorDir} && tar -xzf ${tarName}"'
-        ),
+        lambda text: _between(text, "priorTags.each { priorTag ->", "def xmlFiles = sh("),
     ),
     # Collect Test Result and the coverage step list and read a run's test results.
     ExitCodeReader(
@@ -1897,13 +1944,6 @@ TIMED_READS = [
         "timeoutMinutes",
         id="prefetched-read",
     ),
-    pytest.param(
-        "jenkins/L0_Test.groovy",
-        "def renderTestDB(",
-        "readStartMs",
-        "readMinutes",
-        id="cbts-test-db",
-    ),
 ]
 
 
@@ -1981,6 +2021,24 @@ def test_a_prefetched_read_without_a_time_limit_enters_no_timeout_step() -> None
         "if (timeoutMinutes > 0) {",
         "startMs = System.currentTimeMillis()",
     ], OWN_TIME_LIMIT
+
+
+def test_cbts_times_only_the_download_not_the_use_of_a_prefetched_file() -> None:
+    text = (REPO_ROOT / "jenkins/L0_Test.groovy").read_text()
+    prefetch = _braced_block(text, "def prefetchTestlistInputs(")
+    render = _braced_block(text, "def renderTestDB(")
+    use = _braced_block(text, "def fetchOrUsePrefetched(")
+
+    # Both paths use prefetchBuildArtifact's interruption handling. A failed prefetch
+    # must not bind credentials again or give the download a second time limit.
+    assert re.search(r"^CBTS_READ_MINUTES = 10$", text, re.M)
+    assert "cbts.cbts_test_db_artifact_path, dir, CBTS_READ_MINUTES)" in prefetch
+    assert "cbts.cbts_test_db_artifact_path, CBTS_READ_MINUTES)" in render
+    assert "timeout(" not in render
+    direct = _braced_block(use, "if (prefetched == null)")
+    assert "artifactPath, dir, timeoutMinutes)" in direct
+    assert "prefetchBuildArtifact(" not in use.replace(direct, "")
+    assert not re.search(r"\bfetchBuildArtifact\(", use)
 
 
 def test_the_plc_lookup_of_the_image_tags_has_a_time_limit() -> None:
