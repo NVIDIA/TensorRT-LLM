@@ -11,7 +11,7 @@ the seam-straddling case a char-level stub could never expose is exercised.
 from __future__ import annotations
 
 import threading
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 from unittest.mock import patch
 
 import pytest
@@ -25,6 +25,9 @@ from tensorrt_llm.inputs.prefix_token_cache import (
 )
 from tensorrt_llm.inputs.registry import DefaultInputProcessor, enable_cache_split_encode
 from tensorrt_llm.sampling_params import SamplingParams
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerFast
 
 pytestmark = pytest.mark.cpu_only
 
@@ -587,7 +590,7 @@ def test_qwen2vl_processor_skips_the_cache_for_special_token_tokenizers(
     assert processor._prefix_token_cache is None
 
 
-def _fast_tokenizer(bos_token: str | None = "<s>"):
+def _fast_tokenizer(bos_token: str | None = "<s>") -> PreTrainedTokenizerFast:
     """A small byte-level BPE fast tokenizer, trained in process, with bos_token added."""
     tokenizers = pytest.importorskip("tokenizers")
     from transformers import PreTrainedTokenizerFast
@@ -625,6 +628,19 @@ def test_split_encode_is_identical_to_full_tokenization() -> None:
     _assert_checkpoints_are_valid(
         cache, lambda text: tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
     )
+
+
+def test_split_encode_offsets_match_full_tokenization() -> None:
+    tokenizer, cache = _fast_tokenizer(), _cache(min_chars=64)
+    assert cache.enable_split_encode(tokenizer)
+    text = _chat_turns(40)[-1]
+    full = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+    ids, offsets = cache._split(text)
+    assert len(cache._split.cuts(text)) > 1
+    assert ids == full["input_ids"]
+    assert list(offsets) == [tuple(o) for o in full["offset_mapping"]]
+    assert offsets[-1] == tuple(full["offset_mapping"][-1])
+    assert offsets[2:5] == [tuple(o) for o in full["offset_mapping"][2:5]]
 
 
 def test_split_encode_cuts_into_at_most_max_pieces() -> None:

@@ -44,7 +44,16 @@ from array import array
 from collections import OrderedDict
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Callable, ClassVar, Iterator, Mapping, NamedTuple, Protocol, Sequence
+from typing import (
+    Callable,
+    ClassVar,
+    Iterator,
+    Mapping,
+    NamedTuple,
+    Protocol,
+    Sequence,
+    overload,
+)
 
 from ..logger import logger
 
@@ -158,26 +167,46 @@ class PrefixTokenCacheConfig:
         return cls(**overrides)
 
 
-class _ChunkOffsets(Sequence):
-    """Character offsets of a split encode, materialized one piece at a time.
+class _Encoding(Protocol):
+    """The part of a tokenizers Encoding that a split encode reads."""
 
-    The cache reads a few offsets per prompt, so the full offset list of a long
-    prompt is never built.
+    @property
+    def ids(self) -> list[int]: ...
+
+    def token_to_chars(self, token_index: int) -> tuple[int, int]: ...
+
+
+class _ChunkOffsets(Sequence):
+    """Character offsets of a split encode, read one token at a time.
+
+    The cache reads a few offsets per prompt, so no offset list of a long
+    prompt is built.
     """
 
-    __slots__ = ("_encodings", "_token_starts", "_char_starts", "_pieces", "_len")
+    __slots__ = ("_encodings", "_token_starts", "_char_starts", "_len")
 
-    def __init__(self, encodings, token_starts: list[int], char_starts: list[int], length: int):
+    def __init__(
+        self,
+        encodings: Sequence[_Encoding],
+        token_starts: list[int],
+        char_starts: list[int],
+        length: int,
+    ) -> None:
         self._encodings = encodings
         self._token_starts = token_starts
         self._char_starts = char_starts
-        self._pieces: dict[int, list] = {}
         self._len = length
 
     def __len__(self) -> int:
         return self._len
 
-    def __getitem__(self, index):
+    @overload
+    def __getitem__(self, index: int) -> tuple[int, int]: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[tuple[int, int]]: ...
+
+    def __getitem__(self, index: int | slice) -> tuple[int, int] | list[tuple[int, int]]:
         if isinstance(index, slice):
             return [self[i] for i in range(*index.indices(self._len))]
         if index < 0:
@@ -185,10 +214,7 @@ class _ChunkOffsets(Sequence):
         if not 0 <= index < self._len:
             raise IndexError(index)
         piece = bisect.bisect_right(self._token_starts, index) - 1
-        offsets = self._pieces.get(piece)
-        if offsets is None:
-            offsets = self._pieces[piece] = self._encodings[piece].offsets
-        start, end = offsets[index - self._token_starts[piece]]
+        start, end = self._encodings[piece].token_to_chars(index - self._token_starts[piece])
         shift = self._char_starts[piece]
         return (start + shift, end + shift)
 
