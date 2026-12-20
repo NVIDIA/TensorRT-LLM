@@ -446,8 +446,10 @@ def _zmq_queue_limits() -> dict[int, int]:
 
 
 # The notification queues' TCP keepalive: the timing of NIQL's own TCP endpoints (tcp_tune in
-# niql_remote.c). A connection whose peer or path is gone then fails within about two minutes of
-# silence (60 s idle, then six probes 10 s apart). The kernel sends the probes: no thread wakes.
+# niql_remote.c). An idle connection whose peer or path is gone then fails within about two minutes
+# (60 s of silence, then six probes 10 s apart). The kernel sends the probes: no thread wakes.
+# Keepalive probes only an idle connection: one with a notice in flight fails instead when the
+# kernel's retransmissions of it run out (tcp_retries2, about 15 minutes by default).
 _ZMQ_KEEPALIVE_IDLE_S = 60
 _ZMQ_KEEPALIVE_INTVL_S = 10
 _ZMQ_KEEPALIVE_CNT = 6

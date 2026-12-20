@@ -2632,8 +2632,8 @@ def test_a_leaders_connection_that_ends_before_the_pin_keeps_every_rank_on_the_e
 def test_zeromq_notification_connections_keep_tcp_keepalive_on_both_ends() -> None:
     """Both ends of a notification queue's connection keep TCP keepalive on with the timing of
     NIQL's TCP endpoints (60 s of silence, then six probes 10 s apart), as the runtime's options
-    set it before each queue binds or connects, so a connection whose peer or path is gone ends
-    within about two minutes. Read from each end's TCP socket, by the descriptor its queue's monitor
+    set it before each queue binds or connects, so an idle connection whose peer or path is gone
+    ends within about two minutes. Read from each end's TCP socket, by the descriptor its queue's monitor
     reports. Fail-before: the options held only the limits."""
     import os
     import socket

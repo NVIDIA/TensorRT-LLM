@@ -596,10 +596,13 @@ waits in one poll on its queue and the monitor, without a timer, so nothing
 wakes while the group is idle; frames still pass only through the queue's own
 ``poll`` and ``get``, and their HMAC check. Both ends of each ``ZeroMqQueue``
 connection keep TCP keepalive on, with the TCP channel's timing: a probe after
-60 s of silence, then six 10 s apart. So a connection whose peer or path is
-gone ends within about two minutes. The cost is the TCP channel's: a drop of
-the leader's connection after setup ends the follower's loop, and so the world,
-even when no notice was in flight.
+60 s of silence, then six 10 s apart. So an idle connection whose peer or path
+is gone ends within about two minutes; keepalive probes only an idle
+connection, so one with a notice in flight ends instead when the kernel's
+retransmissions of it run out (about 15 minutes with Linux's default
+``tcp_retries2``). The cost is the TCP channel's: a drop of the leader's
+connection after setup ends the follower's loop, and so the world, even when no
+notice was in flight.
 
 A parked follower does not delay that containment: the launcher's kill ends it
 as it ends a follower in the original wait. In a two-node test under Slurm
