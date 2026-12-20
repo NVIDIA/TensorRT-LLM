@@ -410,10 +410,12 @@ def _model_pin_opted_out() -> bool:
 
 
 def will_pin_executor_thread(hooks: object) -> bool:
-    """Whether :func:`arm_executor_thread` will pin the executor thread, from the settings it reads, before the
-    thread exists: a positive core count (TRTLLM_EXECUTOR_THREAD_PIN_CORES, else the model's
-    ``RuntimeHooks.executor_thread_pin_cores``) that the affinity opt-out does not drop. Its plan can still find no
-    free core at loop entry, which it logs."""
+    """Whether :func:`arm_executor_thread` will pin the executor thread to cores of its own, before the thread
+    exists: a positive core count (TRTLLM_EXECUTOR_THREAD_PIN_CORES, else the model's
+    ``RuntimeHooks.executor_thread_pin_cores``) that the affinity opt-out does not drop, and a plan that finds this
+    rank free cores. The plan is made here, from the mask the executor thread will start with, and kept, so the loop
+    entry pins the same cores. A plan that raises (an invalid TRTLLM_EXECUTOR_THREAD_PIN_RESERVE_TAIL, say) or finds
+    no free core pins nothing; the loop entry then fails or skips the same way, and logs it."""
     from .runtime_hooks import RuntimeHooks
 
     try:
@@ -422,13 +424,21 @@ def will_pin_executor_thread(hooks: object) -> bool:
         )
     except ValueError:
         return False  # arm_executor_thread warns and pins nothing
-    return ncores > 0 and not _model_pin_opted_out()
+    if ncores <= 0 or _model_pin_opted_out():
+        return False
+    try:
+        dedicated = _plan_executor_pin(ncores, pin_reserve_tail())[0]
+    except (OSError, RuntimeError, ValueError):
+        return False  # arm_executor_thread's pin fails the same way, and warns
+    return bool(dedicated)
 
 
 def arm_executor_thread(executor) -> None:
     """Called once on the executor thread at loop entry: pins it to ``pin_cores`` cores (the model's
     ``RuntimeHooks.executor_thread_pin_cores`` unless TRTLLM_EXECUTOR_THREAD_PIN_CORES is set).
-    :func:`will_pin_executor_thread` answers ahead whether it will."""
+    :func:`will_pin_executor_thread` answers ahead whether it will. A pin that then fails or pins nothing is
+    recorded (host_completion.set_executor_thread_pinned), so the executor's later result waits sleep."""
+    from ..host_completion import set_executor_thread_pinned
     from .runtime_hooks import RuntimeHooks
 
     model = getattr(getattr(executor, "model_engine", None), "model", None)
@@ -469,6 +479,9 @@ def arm_executor_thread(executor) -> None:
             ncores, stop=executor._pin_remask_stop
         )
     except (OSError, RuntimeError, ValueError) as error:
+        set_executor_thread_pinned(False)
         logger.warning(f"Executor thread pinning failed on rank {rank}: {error}")
         return
+    if executor._pin_remask_thread is None:
+        set_executor_thread_pinned(False)  # no core was free: nothing is pinned
     logger.info(f"Executor thread pinning on rank {rank}: {pin}")

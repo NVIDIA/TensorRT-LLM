@@ -366,8 +366,9 @@ class ModelEngine:
         # 0 unless the model or TRTLLM_DISAGG_GEN_PREFETCH_REQUESTS asks for it).
         # Every pool sized later reads the same value.
         set_model_default(runtime_hooks_of(self.model).disagg_gen_prefetch_requests)
-        # Where the executor thread will run on cores of its own, its result host waits spin. Set before any
-        # result event is created (RouteCapture's below): an event keeps the flags it is created with.
+        # Where the executor thread will run on cores of its own (its pin's plan finds it free cores), its result
+        # host waits spin. Set before any result event is created (RouteCapture's below): an event keeps the
+        # flags it is created with.
         set_executor_thread_pinned(will_pin_executor_thread(runtime_hooks_of(self.model)))
         self.disagg_gen_prefetch_requests = resolve_disagg_gen_prefetch_requests(
             is_disagg=is_disagg_enabled(getattr(self.llm_args, "cache_transceiver_config", None)),

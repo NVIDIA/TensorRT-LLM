@@ -78,18 +78,26 @@ def set_executor_thread_pinned(pinned: bool) -> None:
     no other thread may use its cores, so a sleeping wait frees no CPU time
     there. ``background`` waits run on helper threads, which the pin keeps off
     those cores, so they still sleep. The model engine sets it once the model
-    is loaded, from the settings that pin the thread, before it creates any
-    ``result`` event: an event keeps the flags it is created with.
+    is loaded, from the pin's plan (``host_stall.will_pin_executor_thread``),
+    before it creates any ``result`` event: an event keeps the flags it is
+    created with. If the pin then fails or pins nothing at loop entry,
+    ``host_stall.arm_executor_thread`` clears it: later events and stream
+    waits sleep, while events created before then keep spinning, as with ``0``.
+    A change is logged.
 
     Args:
         pinned: Whether the executor thread will run on cores of its own.
     """
     global _executor_thread_pinned
+    changed = _executor_thread_pinned != bool(pinned)
     _executor_thread_pinned = bool(pinned)
-    if _executor_thread_pinned and host_completion_policy()["result"]:
+    if changed and host_completion_policy()["result"]:
         logger.info(
             "Host-completion events: the executor thread runs on cores of its own, so its "
             "result waits spin"
+            if _executor_thread_pinned
+            else "Host-completion events: the executor thread has no cores of its own, so its "
+            "result waits sleep"
         )
 
 
