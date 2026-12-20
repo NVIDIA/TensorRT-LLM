@@ -6567,14 +6567,14 @@ uvicorn = ["uvicorn (>=0.34.0)"]
 
 [[package]]
 name = "starlette"
-version = "1.11.1"
+version = "1.11.2"
 description = "The little ASGI library that shines."
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "starlette-1.11.1-py3-none-any.whl", hash = "sha256:46888dc77b765c260339ff1e0a60e99af9b3b7b2c99406f82659aa38d2fa289a"},
-    {file = "starlette-1.11.1.tar.gz", hash = "sha256:7a64dce8da5876dbb8d5d2e973c1c46e72afcdaa1ad69635a8162913e60c3649"},
+    {file = "starlette-1.11.2-py3-none-any.whl", hash = "sha256:90b90d0111f9dee1411d613b4a57efb31e6cd8c3f506efddd5f7b15dd32e1aa1"},
+    {file = "starlette-1.11.2.tar.gz", hash = "sha256:1b1fea89bb142be4c71d5f5570ad4f113a418c5909c5bb351a69a041a4cd89dc"},
 ]
 
 [package.dependencies]

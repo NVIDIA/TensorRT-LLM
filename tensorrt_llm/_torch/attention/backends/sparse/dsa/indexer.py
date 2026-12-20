@@ -100,6 +100,11 @@ _INDEXER_MQA_LOGITS_ELEM_BUDGET = get_indexer_mqa_logits_elem_budget()
 _INDEXER_PACKED_LOGITS_ELEM_BUDGET = int(
     os.environ.get("TLLM_INDEXER_PACKED_LOGITS_ELEM_BUDGET", 1 << 28)
 )
+# Per-device allocator pool of the eager compressed MQA logits; see _run_mqa_logits.
+# Kept for the life of the process (except on explicit device OOM eviction): PyTorch's
+# CUDA ``MemPool`` destructor runs ``cudaFree`` with the GIL held, which can deadlock
+# with another in-process executor replaying a CUDA graph that runs Python host functions
+# on the same GPU.
 _MQA_LOGITS_POOLS: dict[int, torch.cuda.MemPool] = {}
 _MQA_LOGITS_POOLS_LOCK = Lock()
 
@@ -115,6 +120,9 @@ def _run_mqa_logits(
         pool = _MQA_LOGITS_POOLS.get(device_index)
         if pool is None:
             pool = _MQA_LOGITS_POOLS[device_index] = torch.cuda.MemPool()
+            from tensorrt_llm._torch.memory.monitor import pools as monitor_pools
+
+            monitor_pools.register_pool(pool.id, "dsa_mqa_logits")
     try:
         with torch.cuda.use_mem_pool(pool, device=device):
             return run()

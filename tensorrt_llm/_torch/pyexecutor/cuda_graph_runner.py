@@ -996,10 +996,10 @@ class CUDAGraphRunner:
         the step's shape and the variants already settled, whatever the
         earlier ones are.
         """
+        if self._capture_allowed or key in self.graph_metadata:
+            return key
         shape = key._replace(variants=())
         for index in reversed(range(len(key.variants))):
-            if self._capture_allowed or key in self.graph_metadata:
-                return key
             settled = key.variants[index + 1:]
             captured = sorted({
                 captured_key.variants[index]
@@ -1013,6 +1013,8 @@ class CUDAGraphRunner:
                 key.variants[index], captured))
             key = key._replace(variants=key.variants[:index] + (value, ) +
                                settled)
+            if index and key in self.graph_metadata:
+                return key
         return key
 
     def _ragged_verify_bucket(self, batch: ScheduledRequests) -> Optional[int]:
@@ -1260,12 +1262,13 @@ class CUDAGraphRunner:
             return None, None, None
         if is_mixed_encoder_decoder:
             key = self._get_compatible_mixed_encoder_decoder_key(key)
-        if key.variants:
+        graph_metadata = self.graph_metadata.get(key)
+        if graph_metadata is None and key.variants and not self._capture_allowed:
             key = self._get_compatible_variant_key(key)
-
-        if key in self.graph_metadata:
-            return self.graph_metadata[key][
-                "attn_metadata"], self.graph_metadata[key]["spec_metadata"], key
+            graph_metadata = self.graph_metadata.get(key)
+        if graph_metadata is not None:
+            return graph_metadata["attn_metadata"], graph_metadata[
+                "spec_metadata"], key
 
         # Capturing a mixed graph on a live batch would execute its KV-cache
         # writes during graph warmup/capture and could resize shared attention
