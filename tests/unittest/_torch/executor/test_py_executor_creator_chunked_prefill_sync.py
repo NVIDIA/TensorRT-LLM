@@ -46,14 +46,19 @@ from tensorrt_llm.llmapi.llm import LLM
 from tensorrt_llm.mapping import CpType
 from tensorrt_llm.sampling_params import SamplingParams
 
+pytestmark = pytest.mark.cpu_only
+
 
 def _make_model_engine(chunked_prefill: bool) -> SimpleNamespace:
     return SimpleNamespace(attn_runtime_features=SimpleNamespace(chunked_prefill=chunked_prefill))
 
 
-@pytest.mark.parametrize("sm_version", [89, 121])
+@pytest.mark.parametrize("sm_version", [75, 89, 121])
 def test_mla_gate_disables_chunked_prefill_on_unsupported_sm(sm_version: int) -> None:
-    """An unsupported SM version clears the args flag and the runtime flag."""
+    """An unsupported SM version clears the args flag and the runtime flag.
+
+    SM75 is the Tesla T4 case. SM121 supports block reuse only.
+    """
     llm_args = SimpleNamespace(enable_chunked_prefill=True)
     model_engine = _make_model_engine(chunked_prefill=True)
 
