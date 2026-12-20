@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
 import re
 import shlex
@@ -24,6 +25,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
+import tomllib
 
 pytestmark = pytest.mark.cpu_only
 
@@ -44,7 +46,7 @@ def _function_body(source: str, name: str, next_name: str) -> str:
 def _extract_groovy_sh_steps(body: str) -> list[str]:
     """Extract literal sh triple-quoted and double-quoted scripts in order."""
     steps: list[str] = []
-    pattern = re.compile(r'sh\s+"""(.*?)"""|sh\s+"((?:\\.|[^"\\])*)"', re.DOTALL)
+    pattern = re.compile(r'\bsh\s+"""(.*?)"""|\bsh\s+"((?:\\.|[^"\\])*)"', re.DOTALL)
     for match in pattern.finditer(body):
         if match.group(1) is not None:
             script = match.group(1).replace("\\\n", "").replace('\\"', '"').replace("\\\\", "\\")
@@ -55,7 +57,8 @@ def _extract_groovy_sh_steps(body: str) -> list[str]:
 
 
 def _run_agent_flow_pytest_steps(
-    test_source: str, stage_name: str = "CPU-AgentFlow-UnitTest"
+    test_source: str,
+    stage_name: str = "CPU-AgentFlow-UnitTest",
 ) -> tuple[int, ET.Element]:
     body = _function_body(L0_TEST, "runLLMAgentFlowTest", "generateTimeoutTestResultXml")
     all_steps = _extract_groovy_sh_steps(body)
@@ -63,6 +66,10 @@ def _run_agent_flow_pytest_steps(
     if pytest_idx is None:
         raise AssertionError("runLLMAgentFlowTest has no pytest sh step")
     steps = all_steps[pytest_idx:]
+    agent_flow_pyproject = tomllib.loads(
+        (REPO_ROOT / "agent-flow" / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    addopts = agent_flow_pyproject["tool"]["pytest"]["ini_options"]["addopts"]
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
@@ -70,7 +77,7 @@ def _run_agent_flow_pytest_steps(
         tests_dir = agent_flow_root / "tests"
         tests_dir.mkdir(parents=True)
         (agent_flow_root / "pyproject.toml").write_text(
-            '[tool.pytest.ini_options]\naddopts = "-p no:rerunfailures --strict-config"\n',
+            f"[tool.pytest.ini_options]\naddopts = {json.dumps(addopts)}\n",
             encoding="utf-8",
         )
         (tests_dir / "test_sample.py").write_text(test_source, encoding="utf-8")
@@ -100,6 +107,8 @@ def _run_agent_flow_pytest_steps(
                 .replace("${stageName}", stage_name)
                 .replace("${deselect}", "")
             )
+            if "${" in rendered or r"\$" in rendered:
+                raise AssertionError(f"Unmodeled Groovy expansion in sh step:\n{rendered}")
             proc = subprocess.run(
                 ["bash", "-e", "-c", rendered],
                 cwd=workspace,
