@@ -782,15 +782,13 @@ def _log_levels(monkeypatch) -> Mock:
 def _helper_or_skip(load, needs: str):
     """``load()`` from NIQL's helper, skipping only where there is no helper to load.
 
-    The helper is ``TLLM_REMOTE_WAKE_LIBRARY`` or TensorRT-LLM's ``libth_common.so``, which
-    the Linux build always links NIQL's objects into. A helper that is there but cannot be
+    The helper is TensorRT-LLM's ``libth_common.so``, which the Linux build always links NIQL's
+    objects into. A helper that is there but cannot be
     loaded, lacks an export or lays a struct out otherwise fails the test: a skip would hide
     the broken binding that these tests check.
     """
-    if not os.environ.get(_remote_wake._LIBRARY_ENV) and not os.path.exists(
-        _remote_wake._TH_COMMON_LIBRARY
-    ):
-        pytest.skip(f"needs {needs} (libth_common.so or TLLM_REMOTE_WAKE_LIBRARY)")
+    if not os.path.exists(_remote_wake._TH_COMMON_LIBRARY):
+        pytest.skip(f"needs {needs} (libth_common.so)")
     return load()
 
 
@@ -834,9 +832,8 @@ def _node_wake_or_skip(impl: str) -> None:
     broken fails, as in test_cpu_wake.
 
     Both implementations need Linux futexes and ``/dev/shm``. ``native`` also needs its helper
-    (``TLLM_NODE_WAKE_LIBRARY`` or TensorRT-LLM's ``libth_common.so``), and is skipped only where
-    neither is there: a helper that cannot be loaded or lacks an export fails the test, since a
-    skip would hide the broken helper.
+    (TensorRT-LLM's ``libth_common.so``), and is skipped only where it is not there: a helper that
+    cannot be loaded or lacks an export fails the test, since a skip would hide the broken helper.
     """
     from tensorrt_llm._torch.pyexecutor import cpu_wake
 
@@ -844,8 +841,8 @@ def _node_wake_or_skip(impl: str) -> None:
         pytest.skip("needs Linux futexes and /dev/shm")
     if impl != "native":
         return
-    if not os.environ.get(cpu_wake._LIBRARY_ENV) and not os.path.exists(cpu_wake._DEFAULT_LIBRARY):
-        pytest.skip("needs the node wake helper (libth_common.so or TLLM_NODE_WAKE_LIBRARY)")
+    if not os.path.exists(cpu_wake._DEFAULT_LIBRARY):
+        pytest.skip("needs the node wake helper (libth_common.so)")
     cpu_wake._native_library()
 
 

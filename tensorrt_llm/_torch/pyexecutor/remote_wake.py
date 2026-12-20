@@ -424,7 +424,6 @@ def open_notice(key: bytes, data: bytes, epoch: int) -> Notice:
 
 
 # ---------------------------------------------------------------------- RDMA
-_LIBRARY_ENV = "TLLM_REMOTE_WAKE_LIBRARY"
 _VERBS, _TCP = 1, 4
 _ROLE_SEND, _ROLE_RECV = 1, 2
 _F_AFFINE_ONLY, _F_NUMA_ONLY, _F_PARK_ON_IRQ_CPU = 1, 2, 4
@@ -1199,7 +1198,7 @@ def pair_library() -> types.SimpleNamespace:
         OSError: The helper cannot be loaded, predates NIQL ABI 1.13, or lays a
             struct out otherwise.
     """
-    return _load_pair(os.environ.get(_LIBRARY_ENV) or _TH_COMMON_LIBRARY)
+    return _load_pair(_TH_COMMON_LIBRARY)
 
 
 def _desc_from(data: bytes) -> _EndpointDesc:
@@ -1396,7 +1395,7 @@ class Measured:
 
 
 def remote_library() -> types.SimpleNamespace:
-    """Load NIQL's ``niql_remote`` from ``TLLM_REMOTE_WAKE_LIBRARY`` or TensorRT-LLM's ``libth_common.so``.
+    """Load NIQL's ``niql_remote`` from TensorRT-LLM's ``libth_common.so``.
 
     Every function this module binds is needed, so the library must be NIQL
     ABI 2.7 (1.0.0-rc8.32) or newer, the first with the TCP route query by
@@ -1407,7 +1406,7 @@ def remote_library() -> types.SimpleNamespace:
             this module binds (as a library older than NIQL ABI 2.7 does),
             which the error names, or it lays out a mirrored struct otherwise.
     """
-    return _load(os.environ.get(_LIBRARY_ENV) or _TH_COMMON_LIBRARY)
+    return _load(_TH_COMMON_LIBRARY)
 
 
 def _deadline_ns(deadline: float) -> int:
@@ -1956,7 +1955,7 @@ def group_library() -> types.SimpleNamespace:
     Raises:
         OSError: The library cannot be loaded or does not export them.
     """
-    return _load_group(os.environ.get(_LIBRARY_ENV) or _TH_COMMON_LIBRARY)
+    return _load_group(_TH_COMMON_LIBRARY)
 
 
 class NoticeFanout:
@@ -2093,14 +2092,13 @@ def probe(argv: list[str] | None = None) -> int:
     """Print which RDMA card each GPU of this host would receive on, read-only.
 
     ``python3 -m tensorrt_llm._torch.pyexecutor.remote_wake --probe [--gpu BDF]
-    [--job-devices LIST] [--sys-root DIR]``:
+    [--job-devices LIST]``:
     for each GPU (or only ``--gpu``), the same line a remote follower logs at
     setup (its choice and why, then every card with its tier or reason, PCIe
     distance, address, VRF, evidence and never rules, and netdevs), then one
-    JSON line with every card. The helper library comes from
-    ``TLLM_REMOTE_WAKE_LIBRARY`` or TensorRT-LLM's ``libth_common.so``. Reads
-    ``/sys`` and ``/proc`` only; needs no root, GPU or network, and changes
-    nothing.
+    JSON line with every card. The helper is TensorRT-LLM's
+    ``libth_common.so``. Reads ``/sys`` and ``/proc`` only; needs no root, GPU
+    or network, and changes nothing.
     """
     import argparse
     import dataclasses
@@ -2114,14 +2112,13 @@ def probe(argv: list[str] | None = None) -> int:
         "--job-devices",
         help="the job's device list in NCCL_IB_HCA's syntax (default: the environment's; '': none)",
     )
-    parser.add_argument("--sys-root", help="a fake /sys and /proc root (tests)")
     args = parser.parse_args(argv)
-    options = dict(sys_root=args.sys_root, job_devices=args.job_devices)
+    options = dict(job_devices=args.job_devices)
     # Every read comes first, so a failed one prints only its diagnostic: no line of a GPU and no
     # JSON line.
     try:
         everything = topology(args.gpu, **options)
-        gpus = [args.gpu] if args.gpu else _topology_gpus(args.sys_root) or [None]
+        gpus = [args.gpu] if args.gpu else _topology_gpus() or [None]
         views = [(gpu, topology(gpu, **options)) for gpu in gpus]
     except OSError as error:
         print(f"remote_wake --probe: {error}", file=sys.stderr)
@@ -2149,16 +2146,11 @@ def probe(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _topology_gpus(sys_root: str | None) -> list[str]:
+def _topology_gpus() -> list[str]:
     """Every GPU's PCI address, as the topology lists them."""
     lib = remote_library()
     out = _Topology(size=ctypes.sizeof(_Topology))
-    options = _TopologyOptions(
-        size=ctypes.sizeof(_TopologyOptions),
-        cpu=-1,
-        numa=-1,
-        sys_root=None if sys_root is None else os.fsencode(sys_root),
-    )
+    options = _TopologyOptions(size=ctypes.sizeof(_TopologyOptions), cpu=-1, numa=-1)
     _check(lib.topology(ctypes.byref(options), ctypes.byref(out)), "niql_remote_topology")
     return [out.gpus[index].pci.decode() for index in range(out.ngpus)]
 

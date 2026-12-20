@@ -28,9 +28,8 @@ library loads, otherwise through ``python``, chosen once per process
 ``native``
     The functions of ``cpp/tensorrt_llm/thop/nodeWake.cpp``. Waiters count
     themselves in the segment before they park, so a publish with nobody
-    parked makes no system call. ``TLLM_NODE_WAKE_LIBRARY`` names the shared
-    library that exports them; the default is TensorRT-LLM's
-    ``libs/libth_common.so``.
+    parked makes no system call. TensorRT-LLM's ``libs/libth_common.so``
+    exports them.
 
 Every process of a group must use the same implementation: the segment
 records the creator's, and :meth:`NodeWakeGroup.attach` rejects a mismatch.
@@ -81,7 +80,6 @@ _SIZE = 128
 # no published value has.
 _CLOSED_BIT = 0x80000000
 MAX_WAKE_VALUE = 0x7FFFFFFF
-_LIBRARY_ENV = "TLLM_NODE_WAKE_LIBRARY"
 _DEFAULT_LIBRARY = str(Path(__file__).absolute().parents[2] / "libs" / "libth_common.so")
 _NATIVE_SIGNATURES = {
     # name: (restype, argtypes, releases the GIL). A publish never blocks, so
@@ -199,12 +197,12 @@ def bind_native(path: str, signatures: dict, prefix: str) -> types.SimpleNamespa
 
 
 def _native_library() -> types.SimpleNamespace:
-    """Load the native helper from ``TLLM_NODE_WAKE_LIBRARY`` or TensorRT-LLM's libraries.
+    """Load the native helper from TensorRT-LLM's ``libth_common.so``.
 
     Raises:
         OSError: The library cannot be loaded or does not export the helper.
     """
-    return _load_native(os.environ.get(_LIBRARY_ENV) or _DEFAULT_LIBRARY)
+    return _load_native(_DEFAULT_LIBRARY)
 
 
 @functools.cache

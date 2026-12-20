@@ -34,7 +34,7 @@ throughput gain or transparent recovery after a rank fails.
 Configuration
 -------------
 
-Set these variables before creating the executor, and propagate them to every
+Set this variable before creating the executor, and propagate it to every
 participating MPI rank through the launcher's normal environment mechanism:
 
 ``TLLM_MPI_IDLE_NOTIFICATION``
@@ -43,14 +43,6 @@ participating MPI rank through the launcher's normal environment mechanism:
     any participating MPI rank opts the entire group out. Other values are
     rejected collectively. This is not a live toggle for an already running
     executor.
-
-``TLLM_NODE_WAKE_LIBRARY`` and ``TLLM_REMOTE_WAKE_LIBRARY``
-    For tests: the path of a library that exports the native node-wake helper,
-    or NIQL's ``niql_remote`` functions, built separately. Unset uses
-    ``tensorrt_llm/libs/libth_common.so``. A ``niql_remote`` library must be
-    NIQL ABI 2.7 (1.0.0-rc8.32) or newer: the remote tier binds every function
-    it calls when it loads the library, and a library that lacks one does not
-    load.
 
 Nothing else is configured: each follower on another node finds its own card
 and address (see Notification channels below). A group with a follower on a

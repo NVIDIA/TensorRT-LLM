@@ -4,14 +4,11 @@
 """CPU-only tests for the same-node wake group, on real futexes and shared memory.
 
 Each node-group test that depends on the implementation runs for both: ``python``
-and ``native``. The native cases need the helper library
-(``TLLM_NODE_WAKE_LIBRARY`` or TensorRT-LLM's ``libth_common.so``) and are skipped
-without it.
+and ``native``. The native cases need the helper library (TensorRT-LLM's
+``libth_common.so``) and are skipped without it.
 """
 
 import _ctypes
-import ctypes
-import ctypes.util
 import errno
 import multiprocessing
 import os
@@ -39,16 +36,16 @@ def _require(impl: str) -> None:
     """Skip where this host cannot run ``impl``; a native helper that is there but broken fails.
 
     Both need Linux futexes and ``/dev/shm``. ``native`` also needs its helper
-    (``TLLM_NODE_WAKE_LIBRARY`` or TensorRT-LLM's ``libth_common.so``), and is skipped
-    only where neither is there: a helper that cannot be loaded or lacks an export
-    fails the test, since a skip would hide the broken helper these tests check.
+    (TensorRT-LLM's ``libth_common.so``), and is skipped only where it is not there:
+    a helper that cannot be loaded or lacks an export fails the test, since a skip
+    would hide the broken helper these tests check.
     """
     if not cpu_wake.node_wake_supported("python"):
         pytest.skip("needs Linux futexes and /dev/shm")
     if impl != "native":
         return
-    if not os.environ.get(cpu_wake._LIBRARY_ENV) and not os.path.exists(cpu_wake._DEFAULT_LIBRARY):
-        pytest.skip("needs the node wake helper (libth_common.so or TLLM_NODE_WAKE_LIBRARY)")
+    if not os.path.exists(cpu_wake._DEFAULT_LIBRARY):
+        pytest.skip("needs the node wake helper (libth_common.so)")
     cpu_wake._native_library()
 
 
@@ -769,7 +766,7 @@ def test_the_native_helper_is_used_when_it_loads(monkeypatch) -> None:
 def test_python_is_used_without_the_helper(monkeypatch) -> None:
     cpu_wake.node_wake_impl.cache_clear()
     try:
-        monkeypatch.setenv("TLLM_NODE_WAKE_LIBRARY", "/nonexistent/libnode_wake.so")
+        monkeypatch.setattr(cpu_wake, "_DEFAULT_LIBRARY", "/nonexistent/libth_common.so")
         assert cpu_wake.node_wake_impl() == "python"
     finally:
         monkeypatch.undo()
@@ -778,18 +775,13 @@ def test_python_is_used_without_the_helper(monkeypatch) -> None:
 
 @needs_node_wake
 def test_a_missing_native_helper_skips_and_a_broken_one_fails(monkeypatch, tmp_path) -> None:
-    monkeypatch.delenv(cpu_wake._LIBRARY_ENV, raising=False)
     monkeypatch.setattr(cpu_wake, "_DEFAULT_LIBRARY", str(tmp_path / "libth_common.so"))
     with pytest.raises(pytest.skip.Exception):
         _require("native")
     _require("python")
-    # A helper that loads but lacks the helper's exports (the C library here) fails.
-    monkeypatch.setenv(cpu_wake._LIBRARY_ENV, ctypes.util.find_library("c") or "libc.so.6")
+    # A library that loads but lacks the helper's exports (ctypes' own extension here) fails.
+    monkeypatch.setattr(cpu_wake, "_DEFAULT_LIBRARY", _ctypes.__file__)
     with pytest.raises(OSError, match="does not export trtllm_node_wake_"):
-        _require("native")
-    # So does a helper that the setting names and that is not there.
-    monkeypatch.setenv(cpu_wake._LIBRARY_ENV, str(tmp_path / "missing.so"))
-    with pytest.raises(OSError):
         _require("native")
 
 
@@ -800,7 +792,7 @@ def test_an_unknown_or_unloadable_implementation_leaves_the_node_tier_unsupporte
     assert not cpu_wake.node_wake_supported("fast")
     with pytest.raises(ValueError):
         NodeWakeGroup.create(impl="fast")
-    monkeypatch.setenv("TLLM_NODE_WAKE_LIBRARY", "/nonexistent/libnode_wake.so")
+    monkeypatch.setattr(cpu_wake, "_DEFAULT_LIBRARY", "/nonexistent/libth_common.so")
     assert not cpu_wake.node_wake_supported("native")
     with pytest.raises(OSError):
         NodeWakeGroup.create(impl="native")

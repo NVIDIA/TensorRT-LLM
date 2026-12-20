@@ -878,7 +878,7 @@ def test_a_dial_from_a_vrf_card_enters_the_screened_vrf_before_binding_its_addre
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
     lib = _remote_library_or_skip()
-    hooks = ctypes.CDLL(os.environ.get(remote_wake._LIBRARY_ENV) or remote_wake._TH_COMMON_LIBRARY)
+    hooks = ctypes.CDLL(remote_wake._TH_COMMON_LIBRARY)
     if not all(hasattr(hooks, f"niql_test_set_{name}") for name in ("tcp_bind", "bindtodevice")):
         pytest.skip("needs NIQL's test hooks in the helper (a NIQL_TEST_HOOKS=1 build)")
     (tmp_path / "sys/class/net/lo").mkdir(parents=True)
@@ -1235,9 +1235,7 @@ def test_a_roce_card_whose_vrf_niql_could_not_read_has_no_socket_address(
     from pathlib import Path
 
     _helper_or_skip(_remote_wake.pair_library, "NIQL's pair verdict in the helper")
-    hooks = ctypes.CDLL(
-        os.environ.get(_remote_wake._LIBRARY_ENV) or _remote_wake._TH_COMMON_LIBRARY
-    )
+    hooks = ctypes.CDLL(_remote_wake._TH_COMMON_LIBRARY)
     if not all(hasattr(hooks, f"niql_test_set_{name}") for name in ("link_fail", "rtnl_link")):
         pytest.skip("needs NIQL's test hooks in the helper (a NIQL_TEST_HOOKS=1 build)")
     # Only the tree's cards count, not a job list of the host running the test.
@@ -1692,7 +1690,7 @@ def test_native_measure_times_two_endpoints_and_leaves_both_clean() -> None:
         # NIQL's own rule on the two medians, not a copy of it: the first leg (RDMA's) unless the
         # TCP median is lower by more than the tie band.
         choose = remote_wake.bind_native(
-            os.environ.get(remote_wake._LIBRARY_ENV) or remote_wake._TH_COMMON_LIBRARY,
+            remote_wake._TH_COMMON_LIBRARY,
             {
                 "niql_remote_measure_choose": (
                     ctypes.c_int32,

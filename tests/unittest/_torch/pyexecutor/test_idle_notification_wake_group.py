@@ -327,7 +327,7 @@ def test_group_binding_keeps_the_gil(monkeypatch) -> None:
         return SimpleNamespace()
 
     monkeypatch.setattr(remote_wake, "bind_native", bind)
-    monkeypatch.setenv("TLLM_REMOTE_WAKE_LIBRARY", "/opt/helper/libwake.so")
+    monkeypatch.setattr(remote_wake, "_TH_COMMON_LIBRARY", "/opt/helper/libwake.so")
     remote_wake._load_group.cache_clear()
     try:
         remote_wake.group_library()
@@ -597,7 +597,7 @@ def test_a_broken_node_wake_helper_fails_rather_than_skips(monkeypatch, tmp_path
         pytest.skip("needs Linux futexes and /dev/shm")
     broken = tmp_path / "libth_common.so"
     broken.write_text("not a library\n")
-    monkeypatch.setenv(cpu_wake._LIBRARY_ENV, str(broken))
+    monkeypatch.setattr(cpu_wake, "_DEFAULT_LIBRARY", str(broken))
     assert not cpu_wake.node_wake_supported("native")
     with pytest.raises(OSError):
         _node_wake_or_skip("native")

@@ -358,7 +358,7 @@ def test_the_probe_prints_each_gpus_view_or_only_why_it_cannot(monkeypatch, fail
         return views[gpu_pci]
 
     monkeypatch.setattr(remote_wake, "topology", topology)
-    monkeypatch.setattr(remote_wake, "_topology_gpus", lambda sys_root: list(gpus))
+    monkeypatch.setattr(remote_wake, "_topology_gpus", lambda: list(gpus))
     monkeypatch.setattr(remote_wake.socket, "gethostname", lambda: "host0.example")
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
@@ -737,7 +737,7 @@ def _host(tmp_path, shape: str):
 
 @pytest.fixture
 def niql_path_rules():
-    """NIQL's path rules, in the helper (libth_common.so or TLLM_REMOTE_WAKE_LIBRARY)."""
+    """NIQL's path rules, in the helper (libth_common.so)."""
     _helper_or_skip(_remote_wake.remote_library, "NIQL's path rules in the helper")
 
 
@@ -1313,7 +1313,7 @@ def test_rdma_binding_structures_match_the_helper() -> None:
 def test_rdma_domain_without_its_helper_says_so(monkeypatch, tmp_path) -> None:
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
-    monkeypatch.setenv("TLLM_REMOTE_WAKE_LIBRARY", str(tmp_path / "missing.so"))
+    monkeypatch.setattr(remote_wake, "_TH_COMMON_LIBRARY", str(tmp_path / "missing.so"))
     with pytest.raises(remote_wake.RdmaUnavailable) as raised:
         remote_wake.RdmaDomain("127.0.0.1", receiver=True)
     assert raised.value.reason == "no-helper"
