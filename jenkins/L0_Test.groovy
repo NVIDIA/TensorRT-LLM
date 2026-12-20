@@ -325,8 +325,7 @@ SLURM_TIMEOUT_RETRY_FRACTION = 0.9
 // monitor/agent exception surfaces while the job is in one of these, the failure
 // is a transient infra blip (lost SSH/agent) -- not a test result -- so the stage
 // should retry rather than defer an opaque exception to the classifier (which
-// could mistake it for a test failure and not retry). Mirrors the active-state
-// set the sbatch resubmit guard reuses an existing job on.
+// could mistake it for a test failure and not retry).
 SLURM_NON_TERMINAL_STATES = [
     "RUNNING", "PENDING", "CONFIGURING", "COMPLETING",
     "REQUEUED", "RESIZING", "SUSPENDED", "SIGNALING", "STOPPED",
@@ -3053,26 +3052,16 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     set -xEeuo pipefail
                     trap 'rc=\$?; echo "Error in file \${BASH_SOURCE[0]} on line \$LINENO: \$BASH_COMMAND (exit \$rc)"; exit \$rc' ERR
 
-                    # Reuse an already-active job after an ambiguous frontend disconnect.
+                    # Each stage attempt has its own workspace. A frontend retry must track
+                    # the same job even if it finished or accounting cannot see it yet.
                     if [ -f "${jobWorkspace}/slurm_job_id.txt" ]; then
                         previous_job_id=\$(cat "${jobWorkspace}/slurm_job_id.txt")
-                        echo "Found previous Slurm job ID: \${previous_job_id}"
-                        previous_state=\$(sacct -j "\${previous_job_id}" --format=State -Pn --allocations 2>/dev/null | head -1 | cut -d'|' -f1 | awk '{print \$1}' || true)
-                        if [ -z "\${previous_state}" ]; then
-                            previous_state=\$(scontrol show job "\${previous_job_id}" 2>/dev/null | tr ' ' '\\n' | sed -n 's/^JobState=//p' | head -1 || true)
+                        if [[ ! \$previous_job_id =~ ^[0-9]+\$ ]]; then
+                            echo "Invalid Slurm job ID. Refusing to submit a duplicate job." >&2
+                            exit 1
                         fi
-                        case "\${previous_state}" in
-                            RUNNING|PENDING|CONFIGURING|COMPLETING|REQUEUED|RESIZING|SUSPENDED|SIGNALING|STOPPED)
-                                echo "Reusing active Slurm job \${previous_job_id} in state \${previous_state}"
-                                exit 0
-                                ;;
-                            *)
-                                echo "Previous Slurm job \${previous_job_id} is not active (state='\${previous_state:-UNKNOWN}'). Cleaning it up before resubmission."
-                                scancel "\${previous_job_id}" || true
-                                # Wait for 120 seconds to ensure the previous job is canceled
-                                sleep 120
-                                ;;
-                        esac
+                        echo "Reusing Slurm job \$previous_job_id"
+                        exit 0
                     fi
 
                     # Clean up workspace: remove all files/dirs not in the keep list
@@ -3158,11 +3147,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                 try {
                     // Every job gets the helper's netrc: the read helper on the node reads the
                     // package from artifactory.nvidia.com.
-                    // A frontend failover reruns this closure, which uploads it again; when the
-                    // submit script then reuses a job that has already downloaded, that copy stays
-                    // until cleanUpSlurmResources. A job that the submit script resubmits, or that
-                    // Slurm requeues, after the first run deleted it has no netrc, and its
-                    // download fails.
+                    // Frontend failover uploads the netrc again. If the job already downloaded
+                    // its artifacts, cleanUpSlurmResources removes the unused copy.
                     trtllm_utils.writeArtifactoryNetrc(artifactoryNetrcPathLocal)
                     jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600"]]
                     // The early submit deleted the builder's netrc when it found another stage's
@@ -3235,11 +3221,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             }
 
             runPytestStage(stageName) {
-                // Submit the Slurm job. Submit/metadata/track all run on the one
-                // frontend the enclosing withSlurmFrontendFailover pinned, so they
-                // share the job workspace (slurm_job_id.txt, scripts) on that login
-                // node; a frontend disconnect fails the whole closure over to a fresh
-                // frontend as a unit (the submit script reuses an active job).
+                // A frontend disconnect replays this closure. The shared workspace
+                // identifies the allocation for this attempt across frontends.
                 try {
                     Utils.exec(
                         pipeline,
@@ -3314,15 +3297,15 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     # Wait until Slurm job is done
                     while true; do
                         # Use --allocations to ensure we match the exact job ID and not job steps (like 123.batch, 123.0)
-                        # Tolerate transient sacct failures (e.g. slurmdbd unreachable) so the tracker survives controller blips.
-                        if ! STATUS=\$(sacct -j \$jobId --format=State -Pn --allocations 2>&1); then
-                            echo "Warning: sacct failed for job \$jobId: \$STATUS"
+                        # Accounting can lag behind submission or a frontend change.
+                        if ! STATUS=\$(sacct -j \$jobId --format=State -Pn --allocations) || [[ -z \$STATUS || \$STATUS == UNKNOWN ]]; then
+                            echo "Warning: Slurm state unavailable for job \$jobId. Retrying in 60 seconds."
                             sleep 60
                             continue
                         fi
 
-                        if [[ -z \$STATUS || \$STATUS == "RUNNING" || \$STATUS == "PENDING" || \$STATUS == "CONFIGURING" ]]; then
-                            echo "Slurm job \$jobId state: \${STATUS:-UNKNOWN}"
+                        if [[ \$STATUS == "RUNNING" || \$STATUS == "PENDING" || \$STATUS == "CONFIGURING" ]]; then
+                            echo "Slurm job \$jobId state: \$STATUS"
                             if [[ \$STATUS == "RUNNING" ]]; then
                                 currentLogSize=0
                                 if [ -f "${slurmJobLogPath}" ]; then
@@ -3415,12 +3398,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     true
                 )
 
-                // Monitor the job. The track script always exits 0 once it records a
-                // verdict, so a re-run can't change a terminal state. A frontend lost
-                // mid-monitor is recovered by the enclosing withSlurmFrontendFailover
-                // -- it fails the closure over to another frontend and the submit guard
-                // reuses the still-active job -- so the monitor needs no same-frontend
-                // retries of its own.
+                // The tracker records the verdict even for jobs that finished during failover.
+                // The verdict checks below handle test failures.
                 // The job is tracked in the foreground of one step and the checkpoint
                 // watcher runs in its background, so that Blue Ocean draws the stage as
                 // one box. Every PROGRESS_UPLOAD_INTERVAL_SEC, the watcher copies the
