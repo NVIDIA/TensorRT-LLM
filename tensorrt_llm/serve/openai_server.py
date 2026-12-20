@@ -1817,7 +1817,11 @@ class OpenAIServer(_VideoRoutesMixin):
                 harmony_adapter_factory=get_harmony_adapter
                 if self.use_harmony else None,
                 chat_template=self.chat_template,
-                multimodal_server_config=self.multimodal_server_config,
+                # Only the embeddings limit: the truncate routes keep the
+                # loader's own media decode defaults.
+                multimodal_server_config=MultimodalServerConfig(
+                    embeds_max_bytes=self.multimodal_server_config.
+                    embeds_max_bytes),
             )
             self.resource_governor.register_routes(self.app)
         else:

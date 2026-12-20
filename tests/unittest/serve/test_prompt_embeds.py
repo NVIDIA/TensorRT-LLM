@@ -309,7 +309,10 @@ def test_mm_byte_limit_is_read_at_startup(
         config = dataclasses.replace(config, env=((MM_EMBEDS_MAX_BYTES_ENV, "100000"),))
     server = serve_env.build_openai_server(config)
     client = serve_env.client(server.app, lifespan=False)
-    assert server.resource_governor.multimodal_server_config is server.multimodal_server_config
+    # The governor takes the limit alone, not the media decode options.
+    governor_config = server.resource_governor.multimodal_server_config
+    assert governor_config.embeds_max_bytes == 100000
+    assert governor_config.media_io_kwargs is None
     assert server.multimodal_server_config.media_io_kwargs == {"video": {"num_frames": 4, "fps": 2}}
     # Neither a later environment nor another server built from the same
     # config changes this server's limit.

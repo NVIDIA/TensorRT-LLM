@@ -88,8 +88,7 @@ class ResourceGovernor:
         multimodal_server_config: Optional[MultimodalServerConfig] = None,
     ):
         self.resource_governor_queue = resource_governor_queue
-        # The server's media decode options and embeddings limit, as on the
-        # chat route.
+        # Carries the server's embeddings limit for the truncate routes.
         self.multimodal_server_config = multimodal_server_config
         self.tokenizer = tokenizer
         self.model_config = model_config
