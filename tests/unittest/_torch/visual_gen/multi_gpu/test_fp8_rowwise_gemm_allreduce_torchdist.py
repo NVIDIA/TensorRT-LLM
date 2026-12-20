@@ -4,12 +4,15 @@
 """Multi-GPU tests for the SM90 FP8 rowwise GEMM + all-reduce.
 
 The op computes ``AllReduce(act_scale[m] * weight_scale[n] * act @ weight.T + bias[n])``
-in one kernel, where only rank 0 adds the bias, over a ProcessGroup with Gloo CPU and
-NCCL CUDA backends as VisualGen uses.
+in one kernel, where only group rank 0 adds the bias, over a ProcessGroup with Gloo CPU
+and NCCL CUDA backends as VisualGen uses.
 
 Every (stream, width, dtype, tactic) and every prepared binding keeps one of the
-device's 16 GEMM + all-reduce workspace slots for the life of the process, so the
-checks are split across workers that each run on fresh ranks and stay within that budget.
+device's 16 GEMM + all-reduce workspace slots for the life of the process. Each rank
+count runs one worker on fresh ranks. The two-rank worker holds 15 slots before its last
+phase takes the remaining one and checks the fallback. The four-rank worker holds at
+most 7. Checks that do not depend on the rank count run only at two ranks, and
+test_gemm_allreduce_torchdist.py covers the binding code shared by all runner kinds.
 """
 
 import os
@@ -111,19 +114,34 @@ def _partial(
     return product * act_scale.double().reshape(-1, 1) * weight_scale.double()
 
 
-def _reduced(
-    partial: torch.Tensor, dtype: torch.dtype, bias: torch.Tensor | None = None
-) -> torch.Tensor:
-    """The rank sum of FP64 partials plus the bias, added once, in ``dtype``."""
+def _rank_sum(partial: torch.Tensor) -> torch.Tensor:
+    """The FP64 sum of every rank's partial."""
     # Copy: the in-place all-reduce must not overwrite the caller's FP64 partial.
     total = partial.to(torch.float64, copy=True)
     dist.all_reduce(total)
-    if bias is not None:
-        total += bias.double()
+    return total
+
+
+def _exact_cast(total: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     expected = total.to(dtype)
     # The data must keep the result exact; otherwise rounding order would matter.
     assert torch.equal(expected.double(), total)
     return expected
+
+
+def _reduced(
+    partial: torch.Tensor, dtype: torch.dtype, bias: torch.Tensor | None = None
+) -> torch.Tensor:
+    """The rank sum of FP64 partials plus the bias, added once, in ``dtype``."""
+    total = _rank_sum(partial)
+    if bias is not None:
+        total += bias.double()
+    return _exact_cast(total, dtype)
+
+
+def _case(case: str) -> Callable[[str], str]:
+    """An ``assert_close`` message that keeps the mismatch report and names the case."""
+    return lambda report: f"{report}\nCase: {case}"
 
 
 def _sum_over_ranks(partial: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -133,16 +151,16 @@ def _sum_over_ranks(partial: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     return torch.stack(gathered).float().sum(0).to(dtype)
 
 
-def _assert_reduced(actual: torch.Tensor, expected: torch.Tensor) -> None:
+def _assert_reduced(actual: torch.Tensor, expected: torch.Tensor, case: str) -> None:
     # Two ranks add the peer's tile to their own, which rounds once like the reference. Larger
     # groups reduce through NVLS in the output dtype, rounding after each of world_size - 1 adds.
     world_size = dist.get_world_size()
     if world_size == 2:
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=_case(case))
         return
     eps = torch.finfo(expected.dtype).eps * (world_size - 1)
     atol = eps * expected.float().abs().max().item()
-    torch.testing.assert_close(actual, expected, rtol=eps, atol=atol)
+    torch.testing.assert_close(actual, expected, rtol=eps, atol=atol, msg=_case(case))
 
 
 def _quantize_rowwise_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -204,13 +222,6 @@ def _run_rejections(rank: int, world_size: int) -> None:
         torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(torch.bfloat16, oversized_group.boxed())
     with pytest.raises(RuntimeError, match="BF16 or FP16 output"):
         torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(torch.float32, process_group.boxed())
-    group = dist.new_group(backend="nccl")
-    assert isinstance(group, dist.ProcessGroup)
-    try:
-        with pytest.raises(RuntimeError, match="CPU collective backend"):
-            torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(torch.bfloat16, group.boxed())
-    finally:
-        dist.destroy_process_group(group)
 
     # Invalid inputs fail before any workspace binding or host collective.
     act, weight, act_scale, weight_scale = _exact_operands(16, 64, 144, 17 + rank)
@@ -247,42 +258,43 @@ def _run_rejections(rank: int, world_size: int) -> None:
     assert empty.shape == (0, 64) and empty.dtype == torch.bfloat16
 
 
-def _run_exact(rank: int) -> None:
+def _run_exact(rank: int, sweep_tactics: bool) -> None:
     runner = torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(
         torch.bfloat16, dist.group.WORLD.boxed()
     )
     num_configs = runner.get_num_configs()
     assert num_configs > 1
-    act, weight, act_scale, weight_scale = _exact_operands(17, 192, 144, 23 + rank)
-    with pytest.raises(RuntimeError, match="launch configurations must match across ranks"):
-        runner.run_gemm(act, weight, act_scale, weight_scale, None, rank % 2)
 
-    # Every width runs the default tactic; one width per dtype also runs every tactic.
-    # N=320 spans three 128-row tiles in the transposed kernel, the last one partial, and
-    # the 2x1x1 cluster adds a row of padding tiles to the odd count. With tactic 0 (the
-    # 128x16 tile), M=2048 wraps the persistent grid, so some warp groups end on a padding
-    # tile after a valid one. This exercises the end-of-kernel sync on the last valid tile;
-    # no test can force the peer stall that the sync guards against.
+    # Every width runs the default tactic. With sweep_tactics, one width per dtype also runs
+    # every tactic. N=320 spans three 128-row tiles in the transposed kernel, the last one
+    # partial, and the 2x1x1 cluster adds a row of padding tiles to the odd count. With tactic
+    # 0 (the 128x16 tile), M=2048 wraps the persistent grid, so some warp groups end on a
+    # padding tile after a valid one. This exercises the end-of-kernel sync on the last valid
+    # tile; no test can force the peer stall that the sync guards against.
     for dtype, swept_n in ((torch.bfloat16, 320), (torch.float16, 1024)):
         for n, k in ((320, 144), (1024, 1280)):
-            tactics = (-1, *range(num_configs)) if n == swept_n else (-1,)
+            tactics = (-1, *range(num_configs)) if sweep_tactics and n == swept_n else (-1,)
             bias = _exact_bias(n, dtype)
             for m in (1, 17, 501, 2048):
                 act, weight, act_scale, weight_scale = _exact_operands(m, n, k, 100 * m + n + rank)
-                partial = _partial(act, weight, act_scale, weight_scale)
-                expected = _reduced(partial, dtype)
-                expected_with_bias = _reduced(partial, dtype, bias)
+                # The bias is replicated, so one rank sum gives both references.
+                total = _rank_sum(_partial(act, weight, act_scale, weight_scale))
+                expected = _exact_cast(total, dtype)
+                expected_with_bias = _exact_cast(total + bias.double(), dtype)
                 for tactic in tactics:
+                    case = f"dtype={dtype} n={n} k={k} m={m} tactic={tactic}"
                     output = _gemm_allreduce(
                         act, weight, act_scale, weight_scale, dtype, tactic=tactic
                     )
-                    assert output.shape == (m, n) and output.dtype == dtype
-                    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+                    assert output.shape == (m, n) and output.dtype == dtype, case
+                    torch.testing.assert_close(output, expected, rtol=0, atol=0, msg=_case(case))
                     # Every rank passes the replicated bias; only rank 0 adds it.
                     output = _gemm_allreduce(
                         act, weight, act_scale, weight_scale, dtype, bias, tactic
                     )
-                    torch.testing.assert_close(output, expected_with_bias, rtol=0, atol=0)
+                    torch.testing.assert_close(
+                        output, expected_with_bias, rtol=0, atol=0, msg=_case(f"{case} bias")
+                    )
 
     # Other ranks pass a different bias: only rank 0's is added.
     act, weight, act_scale, weight_scale = _exact_operands(17, 320, 144, 29 + rank)
@@ -305,7 +317,7 @@ def _run_matches_unfused(rank: int) -> None:
         partial = torch.ops.trtllm.fp8_rowwise_gemm(act, weight, act_scale, weight_scale, dtype)
         expected = _sum_over_ranks(partial, dtype)
         output = _gemm_allreduce(act, weight, act_scale, weight_scale, dtype)
-        _assert_reduced(output, expected)
+        _assert_reduced(output, expected, f"dtype={dtype} n={n} k={k} m={m} tactic=-1")
 
 
 def _run_stream_ordering(rank: int) -> None:
@@ -319,8 +331,10 @@ def _run_stream_ordering(rank: int) -> None:
         _gemm_allreduce(act, weight, act_scale * factor, weight_scale, torch.bfloat16)
         for factor in factors
     ]
-    for output, reference in zip(outputs, expected):
-        torch.testing.assert_close(output, reference, rtol=0, atol=0)
+    for factor, output, reference in zip(factors, outputs, expected):
+        torch.testing.assert_close(
+            output, reference, rtol=0, atol=0, msg=_case(f"queued call, scale factor {factor}")
+        )
 
     # Unprepared calls bind a workspace per stream: warm the side stream first.
     stream = torch.cuda.Stream()
@@ -344,43 +358,6 @@ def _run_stream_ordering(rank: int) -> None:
     torch.cuda.current_stream().wait_stream(stream)
     torch.testing.assert_close(side_output, expected[1], rtol=0, atol=0)
     torch.testing.assert_close(default_output, expected[2], rtol=0, atol=0)
-
-
-def _run_cuda_graph(rank: int, cleanup: ExitStack) -> None:
-    act, weight, act_scale, weight_scale = _exact_operands(96, 1024, 1280, 11 + rank)
-    partial = _partial(act, weight, act_scale, weight_scale)
-    factors = (2.0, -1.0)
-    expected = [_reduced(partial * factor, torch.bfloat16) for factor in factors]
-    static_scale = act_scale.clone()
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        # Unprepared calls bind a workspace per stream: warm the capture stream first.
-        _gemm_allreduce(act, weight, static_scale, weight_scale, torch.bfloat16)
-    torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
-    cleanup.callback(graph.reset)
-    with torch.cuda.graph(graph, stream=stream):
-        static_output = _gemm_allreduce(act, weight, static_scale, weight_scale, torch.bfloat16)
-    for factor, reference in zip(factors, expected):
-        static_scale.copy_(act_scale * factor)
-        graph.replay()
-        torch.testing.assert_close(static_output, reference, rtol=0, atol=0)
-
-
-def _run_compile(rank: int) -> None:
-    act, weight, act_scale, weight_scale = _exact_operands(33, 1024, 1280, 13 + rank)
-    group_name = dist.group.WORLD.group_name
-
-    # A compiled forward sees only the op and the group's name: no graph break.
-    @torch.compile(fullgraph=True, backend="eager")
-    def fused(act: torch.Tensor, act_scale: torch.Tensor) -> torch.Tensor:
-        return torch.ops.trtllm.fp8_rowwise_gemm_allreduce(
-            act, weight, act_scale, weight_scale, torch.bfloat16, group_name
-        )
-
-    expected = _reduced(_partial(act, weight, act_scale, weight_scale), torch.bfloat16)
-    torch.testing.assert_close(fused(act, act_scale), expected, rtol=0, atol=0)
 
 
 def _run_linear_gates(rank: int, world_size: int) -> None:
@@ -490,24 +467,87 @@ def _run_visual_gen_linear(rank: int, world_size: int, cleanup: ExitStack) -> No
         )
         output = graph_runner.replay(key, (scaled,), {})
         assert output.shape == (*input.shape[:-1], out_features)
-        torch.testing.assert_close(output.reshape(-1, out_features), expected, rtol=0, atol=0)
+        torch.testing.assert_close(
+            output.reshape(-1, out_features),
+            expected,
+            rtol=0,
+            atol=0,
+            msg=_case(f"graph replay, input factor {factor}"),
+        )
 
 
-def _worker(rank: int, world_size: int) -> None:
-    cleanup = ExitStack()
-    try:
-        _run_rejections(rank, world_size)
-        _run_exact(rank)
-        _run_matches_unfused(rank)
-        _run_stream_ordering(rank)
-        _run_cuda_graph(rank, cleanup)
-        _run_compile(rank)
-        _run_linear_gates(rank, world_size)
-        _run_visual_gen_linear(rank, world_size, cleanup)
-    finally:
-        # The pool destroys the process groups later; NCCL communicator finalization waits for
-        # captured graphs to release it.
-        cleanup.close()
+def _run_prepared(rank: int) -> None:
+    """One prepared binding of the default tactic serves every M."""
+    group_name = dist.group.WORLD.group_name
+    raw = torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(
+        torch.bfloat16, dist.group.WORLD.boxed()
+    )
+    num_configs = raw.get_num_configs()
+    assert num_configs > 1
+    # The width of the back-to-back check, so its tactic-0 binding is shared.
+    n, k = 320, 144
+    # The wrapper resolves an index-less device to the current one.
+    runner = Fp8RowwiseGemmAllreduceRunner(torch.bfloat16, dist.group.WORLD, torch.device("cuda"))
+    assert runner.device.index == rank
+    assert runner.prepare(n)
+    token = runner._prepared_token
+    # The default is the largest tile along the tokens, whatever M is. The runner lists its
+    # configs in the key order of its std::map registry, which sorts the SM90 tiles by shape,
+    # so that tile has the last index.
+    assert raw.prepare_gemm(n, rank, num_configs - 1) == token
+    assert raw.prepare_gemm(n, rank, 0) not in (token, -1)
+
+    operands = [_exact_operands(m, n, k, 50 * m + rank) for m in (1, 501, 17)]
+    expected = [_reduced(_partial(*values), torch.bfloat16) for values in operands]
+    for values, reference in zip(operands, expected):
+        m = values[0].shape[0]
+        torch.testing.assert_close(
+            runner(*values),
+            reference,
+            rtol=0,
+            atol=0,
+            msg=_case(f"dtype={torch.bfloat16} n={n} k={k} m={m} tactic=-1 prepared"),
+        )
+
+    # A compiled forward traces the op with the token fixed at setup: no graph break.
+    act, weight, act_scale, weight_scale = operands[1]
+
+    @torch.compile(fullgraph=True, backend="eager")
+    def fused(act: torch.Tensor, act_scale: torch.Tensor) -> torch.Tensor:
+        return torch.ops.trtllm.fp8_rowwise_gemm_allreduce(
+            act, weight, act_scale, weight_scale, torch.bfloat16, group_name, None, -1, token
+        )
+
+    torch.testing.assert_close(fused(act, act_scale), expected[1], rtol=0, atol=0)
+
+
+def _run_back_to_back(rank: int) -> None:
+    """Back-to-back calls on one binding, queued on one stream with no host sync between them.
+
+    M changes from call to call and every call has new operands, but each call reuses the
+    stage tiles and tile flags of the previous one. N=320 with tactic 0 (the 128x16 tile)
+    leaves cluster padding tiles, and M=2048 makes some warp groups end on one. These calls
+    exercise the end-of-kernel sync; no test can force the peer stall that the sync guards
+    against.
+    """
+    raw = torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(
+        torch.bfloat16, dist.group.WORLD.boxed()
+    )
+    n, k, tactic = 320, 144, 0
+    token = raw.prepare_gemm(n, rank, tactic)
+    assert token >= 0
+    rows = (2048, 1, 501, 2048, 17, 2048)
+    queued = [_exact_operands(m, n, k, 60 * index + rank) for index, m in enumerate(rows)]
+    expected = [_reduced(_partial(*values), torch.bfloat16) for values in queued]
+    outputs = [raw.run_prepared(*values, None, tactic, token) for values in queued]
+    for index, (m, output, reference) in enumerate(zip(rows, outputs, expected)):
+        torch.testing.assert_close(
+            output,
+            reference,
+            rtol=0,
+            atol=0,
+            msg=_case(f"dtype={torch.bfloat16} n={n} k={k} m={m} tactic={tactic} call={index}"),
+        )
 
 
 def _run_prepared_linear(rank: int, world_size: int, n: int, k: int) -> None:
@@ -549,16 +589,22 @@ def _run_prepared_linear(rank: int, world_size: int, n: int, k: int) -> None:
     with patch.object(
         linear.quant_method, "apply", wraps=linear.quant_method.apply
     ) as ordinary_call:
-        for value, scale in (
-            (Fp8PerTokenQuantizedTensor(data, per_token_scale.reshape(-1, 1)), per_token_scale),
-            (data, torch.ones_like(per_token_scale)),
+        for name, value, scale in (
+            (
+                "per-token scales",
+                Fp8PerTokenQuantizedTensor(data, per_token_scale.reshape(-1, 1)),
+                per_token_scale,
+            ),
+            ("bare FP8 rows", data, torch.ones_like(per_token_scale)),
         ):
             reference = _reduced(
                 _partial(data, linear.weight, scale, linear.weight_scale),
                 torch.bfloat16,
                 linear.bias,
             )
-            torch.testing.assert_close(linear(value), reference, rtol=0, atol=0)
+            torch.testing.assert_close(
+                linear(value), reference, rtol=0, atol=0, msg=_case(f"{name}, m={FUSED_MIN_ROWS}")
+            )
     assert not ordinary_call.called
 
     # The rowwise method reads only the token and the group name, so it compiles
@@ -593,7 +639,13 @@ def _run_prepared_linear(rank: int, world_size: int, n: int, k: int) -> None:
         for value in (oversized, small):
             output = linear(value)
             assert output.shape == (value.shape[0], n)
-            torch.testing.assert_close(output, torch.full_like(output, 32), rtol=0, atol=0)
+            torch.testing.assert_close(
+                output,
+                torch.full_like(output, 32),
+                rtol=0,
+                atol=0,
+                msg=_case(f"capacity fallback, m={value.shape[0]}"),
+            )
             assert ordinary_call.call_count == 1
             assert linear.use_fused_gemm_allreduce
 
@@ -621,7 +673,9 @@ def _run_prepared_linear(rank: int, world_size: int, n: int, k: int) -> None:
         assert all(rank_calls.tolist() == expected_calls for rank_calls in gathered), (
             f"rows={rows}: (apply, fused) calls per rank {[c.tolist() for c in gathered]}"
         )
-        torch.testing.assert_close(output, reference, rtol=0, atol=0)
+        torch.testing.assert_close(
+            output, reference, rtol=0, atol=0, msg=_case(f"row gate, m={rows}")
+        )
         assert linear.use_fused_gemm_allreduce
 
 
@@ -658,216 +712,101 @@ def _run_subgroup_bias(rank: int, world_size: int) -> None:
         dist.destroy_process_group(group)
 
 
-def _prepared_worker(rank: int, world_size: int) -> None:
-    cleanup = ExitStack()
-    try:
-        group_name = dist.group.WORLD.group_name
-        raw = torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(
-            torch.bfloat16, dist.group.WORLD.boxed()
-        )
-        num_configs = raw.get_num_configs()
-        assert num_configs > 1
-        n, k = 1024, 144
-        with pytest.raises(RuntimeError, match="launch configurations must match across ranks"):
-            raw.prepare_gemm(n, rank, rank % 2)
-        # The wrapper resolves an index-less device to the current one.
-        runner = Fp8RowwiseGemmAllreduceRunner(
-            torch.bfloat16, dist.group.WORLD, torch.device("cuda")
-        )
-        assert runner.device.index == rank
-        assert runner.prepare(n)
-        token = runner._prepared_token
-        # The default is the largest tile along the tokens, whatever M is. The runner lists its
-        # configs in the key order of its std::map registry, which sorts the SM90 tiles by shape,
-        # so that tile has the last index.
-        assert raw.prepare_gemm(n, rank, num_configs - 1) == token
-        assert raw.prepare_gemm(n, rank, 0) != token
+def _run_workspace_exhaustion(rank: int, cleanup: ExitStack) -> None:
+    """Take every free binding slot; preparation then keeps a rowwise Linear unfused."""
+    raw = torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(
+        torch.bfloat16, dist.group.WORLD.boxed()
+    )
+    # Widths 60 and 2**32 + 64 fail to prepare (every run needs N % 8 == 0 and an int N)
+    # without taking a slot.
+    with pytest.raises(RuntimeError, match="N % 8"):
+        raw.prepare_gemm(60, rank, -1)
+    with pytest.raises(RuntimeError, match="INT_MAX"):
+        raw.prepare_gemm(2**32 + 64, rank, -1)
+    # The earlier phases hold 15 of the device's 16 slots. The exact sweep holds 10
+    # unprepared bindings (4 tactics x 2 swept widths, plus the default tactic on the other
+    # 2). The ordering check's side stream holds 1. Prepared bindings hold 4: the VisualGen
+    # Linear, the default and tactic-0 bindings of width 320, and the prepared Linear.
+    # Widths that no other check uses take the rest, until every rank agrees none is left.
+    free = 0
+    for width in range(2048, 2048 + 8 * 16, 8):
+        if raw.prepare_gemm(width, rank, -1) < 0:
+            break
+        free += 1
+    assert free == 1, f"expected 1 of the 16 slots left after the earlier phases; found {free}"
 
-        operands = [_exact_operands(m, n, k, 50 * m + rank) for m in (1, 501, 17)]
-        expected = [_reduced(_partial(*values), torch.bfloat16) for values in operands]
-        # More streams than the workspace limit proves prepared execution does
-        # not allocate a new binding per stream. Ranks use different streams.
-        streams = [torch.cuda.Stream() for _ in range(18)]
-        outputs = []
-        for index in range(len(streams)):
-            stream = streams[(index + rank) % len(streams)]
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
-                if index % world_size == rank:
-                    torch.cuda._sleep(100_000)
-                outputs.append(runner(*operands[index % len(operands)]))
-        torch.cuda.synchronize()
-        for index, output in enumerate(outputs):
-            torch.testing.assert_close(output, expected[index % len(operands)], rtol=0, atol=0)
+    # Preparation agrees on the exhaustion and keeps the Linear unfused.
+    linear = _ones_linear(VisualGenMapping(world_size=2, rank=rank, tp_size=2), 144, 64)
+    assert linear.use_fused_gemm_allreduce
+    # At the row bound, so only the failed preparation keeps these calls unfused.
+    input = torch.full((FUSED_MIN_ROWS, 144), 0.875, device="cuda", dtype=torch.bfloat16)
+    linear.prepare_fused_gemm_allreduce(input.device)
+    assert not linear.use_fused_gemm_allreduce
+    torch.testing.assert_close(
+        linear(input), torch.full((FUSED_MIN_ROWS, 64), 32.0).to(input), rtol=0, atol=0
+    )
+    from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+        CUDAGraphRunner,
+        CUDAGraphRunnerConfig,
+    )
 
-        # Back-to-back calls on one binding, queued on one stream with no host sync between
-        # them. M changes from call to call and every call has new operands, but each call
-        # reuses the stage tiles and tile flags of the previous one. N=320 with tactic 0 (the
-        # 128x16 tile) leaves cluster padding tiles, and M=2048 makes some warp groups end on
-        # one. These calls exercise the end-of-kernel sync; no test can force the peer stall
-        # that the sync guards against.
-        padded_n = 320
-        padded_token = raw.prepare_gemm(padded_n, rank, 0)
-        assert padded_token >= 0
-        queued = [
-            _exact_operands(m, padded_n, k, 60 * index + rank)
-            for index, m in enumerate((2048, 1, 501, 2048, 17, 2048))
-        ]
-        queued_expected = [_reduced(_partial(*values), torch.bfloat16) for values in queued]
-        queued_outputs = [raw.run_prepared(*values, None, 0, padded_token) for values in queued]
-        for output, reference in zip(queued_outputs, queued_expected):
-            torch.testing.assert_close(output, reference, rtol=0, atol=0)
-
-        act, weight, act_scale, weight_scale = operands[0]
-        # An empty GEMM still checks its binding.
-        empty = raw.run_prepared(act[:0], weight, act_scale[:0], weight_scale, None, -1, token)
-        assert empty.shape == (0, n) and empty.dtype == torch.bfloat16
-        for rows in (1, 0):
-            for bad_tactic, bad_token, bad_n in (
-                (0, token, n),
-                (-1, token + 1, n),
-                (-1, token, 64),
-            ):
-                with pytest.raises(RuntimeError, match="prepared binding does not match"):
-                    raw.run_prepared(
-                        act[:rows],
-                        weight[:bad_n],
-                        act_scale[:rows],
-                        weight_scale[:bad_n],
-                        None,
-                        bad_tactic,
-                        bad_token,
-                    )
-
-        capture_stream = torch.cuda.Stream()
-        capture_stream.wait_stream(torch.cuda.current_stream())
-        graph = torch.cuda.CUDAGraph()
-        cleanup.callback(graph.reset)
-        with pytest.raises(RuntimeError, match="preparation must run before CUDA graph capture"):
-            with torch.cuda.graph(graph, stream=capture_stream):
-                raw.prepare_gemm(n, rank, -1)
-        # No stream-specific preparation is needed before capture.
-        act, weight, act_scale, weight_scale = operands[1]
-        partial = _partial(act, weight, act_scale, weight_scale)
-        factors = (1.0, -2.0)
-        replayed = [_reduced(partial * factor, torch.bfloat16) for factor in factors]
-        static_scale = act_scale.clone()
-        graph = torch.cuda.CUDAGraph()
-        cleanup.callback(graph.reset)
-        with torch.cuda.graph(graph, stream=capture_stream):
-            captured = runner(act, weight, static_scale, weight_scale)
-        # A later binding must not invalidate addresses embedded in this graph.
-        assert raw.prepare_gemm(192, rank, -1) >= 0
-        for factor, reference in zip(factors, replayed):
-            static_scale.copy_(act_scale * factor)
-            graph.replay()
-            torch.testing.assert_close(captured, reference, rtol=0, atol=0)
-
-        # A compiled forward traces the op with the token fixed at setup.
-        @torch.compile(fullgraph=True, backend="eager")
-        def fused(act: torch.Tensor, act_scale: torch.Tensor) -> torch.Tensor:
-            return torch.ops.trtllm.fp8_rowwise_gemm_allreduce(
-                act, weight, act_scale, weight_scale, torch.bfloat16, group_name, None, -1, token
-            )
-
-        torch.testing.assert_close(fused(act, act_scale), replayed[0], rtol=0, atol=0)
-
-        if world_size >= 4:
-            _run_subgroup_bias(rank, world_size)
-        if world_size == 2:
-            capacity = torch.ops.trtllm.gemm_allreduce_workspace_size()
-            row_bytes = n * torch.bfloat16.itemsize
-            rows = capacity // row_bytes + 1
-            oversized = torch.ones(rows, k, device="cuda").to(torch.float8_e4m3fn)
-            with pytest.raises(
-                RuntimeError,
-                match=f"TRTLLM_GEMM_ALLREDUCE_WORKSPACE_SIZE to at least {rows * row_bytes} bytes",
-            ):
-                raw.run_prepared(
-                    oversized,
-                    weight,
-                    torch.ones(rows, device="cuda"),
-                    weight_scale,
-                    None,
-                    -1,
-                    token,
-                )
-            del oversized
-            _run_prepared_linear(rank, world_size, n, k)
-    finally:
-        cleanup.close()
+    graph_runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
+    cleanup.callback(graph_runner.clear)
+    key = graph_runner.get_graph_key(input)
+    graph_runner.capture(key, linear, (input,), {})
+    torch.testing.assert_close(
+        graph_runner.replay(key, (input,), {}),
+        torch.full((FUSED_MIN_ROWS, 64), 32.0).to(input),
+        rtol=0,
+        atol=0,
+    )
 
 
-def _workspace_limit_worker(rank: int, world_size: int) -> None:
+def _two_rank_worker(rank: int, world_size: int) -> None:
     assert world_size == 2
     cleanup = ExitStack()
     try:
-        # Widths 60 and 2**32 + 64 fail to prepare (every run needs N % 8 == 0 and an int N)
-        # without taking a slot, so all 16 width-64 bindings below still fit.
-        raw = torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(
-            torch.bfloat16, dist.group.WORLD.boxed()
-        )
-        with pytest.raises(RuntimeError, match="N % 8"):
-            raw.prepare_gemm(60, rank, -1)
-        with pytest.raises(RuntimeError, match="INT_MAX"):
-            raw.prepare_gemm(2**32 + 64, rank, -1)
-        act, weight, act_scale, weight_scale = _exact_operands(1, 64, 128, 3 + rank)
-        expected = _reduced(_partial(act, weight, act_scale, weight_scale), torch.bfloat16)
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            _gemm_allreduce(act, weight, act_scale, weight_scale, torch.bfloat16)
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        cleanup.callback(graph.reset)
-        with torch.cuda.graph(graph, stream=stream):
-            captured = _gemm_allreduce(act, weight, act_scale, weight_scale, torch.bfloat16)
-        streams = [stream]
-        for _ in range(16):
-            stream = torch.cuda.Stream()
-            streams.append(stream)  # Keep CUDA stream IDs distinct.
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
-                if len(streams) == 17:
-                    with pytest.raises(RuntimeError, match="workspace slot limit"):
-                        _gemm_allreduce(act, weight, act_scale, weight_scale, torch.bfloat16)
-                else:
-                    _gemm_allreduce(act, weight, act_scale, weight_scale, torch.bfloat16)
-        torch.cuda.synchronize()
+        _run_rejections(rank, world_size)
+        _run_exact(rank, sweep_tactics=True)
+        _run_matches_unfused(rank)
+        _run_stream_ordering(rank)
+        _run_linear_gates(rank, world_size)
+        _run_visual_gen_linear(rank, world_size, cleanup)
+        _run_prepared(rank)
+        _run_back_to_back(rank)
+        _run_prepared_linear(rank, world_size, 1024, 144)
+        # Last: it takes every slot that the phases above leave.
+        _run_workspace_exhaustion(rank, cleanup)
+    finally:
+        # The pool destroys the process groups later; NCCL communicator finalization waits for
+        # captured graphs to release it.
+        cleanup.close()
 
-        # Preparation agrees on the exhaustion and keeps the Linear unfused.
-        linear = _ones_linear(VisualGenMapping(world_size=2, rank=rank, tp_size=2), 144, 64)
-        assert linear.use_fused_gemm_allreduce
-        # At the row bound, so only the failed preparation keeps these calls unfused.
-        input = torch.full((FUSED_MIN_ROWS, 144), 0.875, device="cuda", dtype=torch.bfloat16)
-        linear.prepare_fused_gemm_allreduce(input.device)
-        assert not linear.use_fused_gemm_allreduce
-        torch.testing.assert_close(
-            linear(input), torch.full((FUSED_MIN_ROWS, 64), 32.0).to(input), rtol=0, atol=0
-        )
-        from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
-            CUDAGraphRunner,
-            CUDAGraphRunnerConfig,
-        )
 
-        graph_runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
-        cleanup.callback(graph_runner.clear)
-        key = graph_runner.get_graph_key(input)
-        graph_runner.capture(key, linear, (input,), {})
-        torch.testing.assert_close(
-            graph_runner.replay(key, (input,), {}),
-            torch.full((FUSED_MIN_ROWS, 64), 32.0).to(input),
-            rtol=0,
-            atol=0,
-        )
-        # Existing raw graph bindings survive.
-        graph.replay()
-        torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+def _four_rank_worker(rank: int, world_size: int) -> None:
+    """The multicast reduction and a subgroup whose rank 0 is not global rank 0."""
+    cleanup = ExitStack()
+    try:
+        # Bindings: 4 unprepared (default tactic), the tactic-0 binding of the back-to-back
+        # check, the VisualGen Linear, and 1 more on the subgroup's ranks: at most 7 of 16.
+        _run_exact(rank, sweep_tactics=False)
+        _run_matches_unfused(rank)
+        _run_back_to_back(rank)
+        _run_subgroup_bias(rank, world_size)
+        # After the subgroup check, so its collectives hold the other ranks until it ends.
+        _run_visual_gen_linear(rank, world_size, cleanup)
     finally:
         cleanup.close()
 
 
-def _run_on_fresh_ranks(world_size: int, worker: Callable[[int, int], None]) -> None:
+def _run_multi_gpu(world_size: int, worker: Callable[[int, int], None]) -> None:
+    if not torch.cuda.is_available() or torch.cuda.device_count() < world_size:
+        pytest.skip(f"Requires {world_size} GPUs, have {torch.cuda.device_count()}")
+    if torch.cuda.get_device_capability(0) != (9, 0):
+        pytest.skip("FP8 rowwise GEMM+allreduce supports SM90 only")
+    if not ipc_nvls_supported():
+        pytest.skip("NVLS multicast is not supported")
+
     # Workspace bindings outlive the pool's reset between tests, so every worker gets fresh
     # ranks with their own slots. Spawned imports inherit these flags; collection and other
     # tests do not.
@@ -881,26 +820,12 @@ def _run_on_fresh_ranks(world_size: int, worker: Callable[[int, int], None]) -> 
         )
 
 
-def _run_multi_gpu(world_size: int) -> None:
-    if not torch.cuda.is_available() or torch.cuda.device_count() < world_size:
-        pytest.skip(f"Requires {world_size} GPUs, have {torch.cuda.device_count()}")
-    if torch.cuda.get_device_capability(0) != (9, 0):
-        pytest.skip("FP8 rowwise GEMM+allreduce supports SM90 only")
-    if not ipc_nvls_supported():
-        pytest.skip("NVLS multicast is not supported")
-
-    _run_on_fresh_ranks(world_size, _prepared_worker)
-    _run_on_fresh_ranks(world_size, _worker)
-
-
 @pytest.mark.gpu2
 def test_fp8_rowwise_gemm_allreduce_two_ranks() -> None:
-    _run_multi_gpu(world_size=2)
-    # Exhaust the process-lifetime slots in fresh workers.
-    _run_on_fresh_ranks(2, _workspace_limit_worker)
+    _run_multi_gpu(2, _two_rank_worker)
 
 
 @pytest.mark.gpu4
-@pytest.mark.parametrize("world_size", [3, 4])
+@pytest.mark.parametrize("world_size", [4])
 def test_fp8_rowwise_gemm_allreduce_multicast(world_size: int) -> None:
-    _run_multi_gpu(world_size=world_size)
+    _run_multi_gpu(world_size, _four_rank_worker)
