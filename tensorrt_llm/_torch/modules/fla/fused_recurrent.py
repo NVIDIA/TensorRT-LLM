@@ -65,8 +65,12 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     DISABLE_OUTPUT_CALCULATION: tl.
     constexpr,  # whether to disable output calculation
     CACHE_INTERMEDIATE_STATES: tl.constexpr,
+    SWAP_GRID: tl.constexpr = False,
 ):
-    i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    if SWAP_GRID:
+        i_nh, i_v, i_k = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    else:
+        i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
@@ -202,7 +206,10 @@ def fused_recurrent_gated_delta_rule_update_fwd(
         o = output.unsqueeze(0) if output is not None else q.new_empty(
             NK, *v.shape)
 
-    grid = (NK, NV, N * HV)
+    # CUDA limits gridDim.z to 65535. Preserve the existing launch geometry
+    # when possible and move N * HV to gridDim.x when it exceeds the limit.
+    swap_grid = N * HV > 65535
+    grid = (N * HV, NV, NK) if swap_grid else (NK, NV, N * HV)
 
     fused_recurrent_gated_delta_rule_update_fwd_kernel[grid](
         q=q,
@@ -229,6 +236,7 @@ def fused_recurrent_gated_delta_rule_update_fwd(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         DISABLE_STATE_UPDATE=disable_state_update,
         DISABLE_OUTPUT_CALCULATION=disable_output_calculation,
+        SWAP_GRID=swap_grid,
         num_warps=num_warps,
         num_stages=num_stages,
     )
