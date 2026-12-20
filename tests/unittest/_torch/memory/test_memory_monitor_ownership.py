@@ -604,8 +604,8 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     del reused_pool
     gc.collect()
 
-    # 2c. Backend claims: FlashInfer per-device XQA cache and CSA2 tile/family workspaces
-    #     are attributed under ATTENTION_WORKSPACE.
+    # 2c. Backend claims: FlashInfer XQA, CSA2, FMHA plan/shared-prefix, beam, GQA, and
+    #     mixed-precision workspaces are attributed under ATTENTION_WORKSPACE.
     from tensorrt_llm._torch.attention.backends import flashinfer as fi_backend_mod
 
     class _WeakObj:
@@ -621,7 +621,35 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     qsa_ws_addr = 0x6700_0000
     qsa_unmanaged_addr = 0x6900_0000
     qsa_indptr_addr = 0x6B00_0000
+    csa2_arena_addr = 0x8000_0000
+    csa2_own_scratch_addr = 0x8004_0000
+    csa2_swa_view_addr = 0x8008_0000
+    fmha_plan_addr = 0x8020_0000
+    fmha_plan_stale_ws_addr = 0x8024_0000
+    fmha_plan_lengths_addr = 0x8028_0000
+    fmha_bs_route_addr = 0x8040_0000
+    fmha_bs_offsets_addr = 0x8060_0000
+    fmha_bs_dummy_addr = 0x8080_0000
+    fmha_bs_sage_addr = 0x80A0_0000
+    fmha_bs_cap_route_addr = 0x80C0_0000
+    fmha_sp_perm_addr = 0x80E0_0000
+    fmha_sp_shared_addr = 0x8100_0000
+    fmha_sp_empty_addr = 0x8120_0000
+    fmha_sp_prefix_q_addr = 0x8140_0000
+    fmha_sp_tail_split_addr = 0x8160_0000
+    beam_ws_addr = 0x8180_0000
+    other_beam_ws_addr = 0x8190_0000
+    gqa_split_addr = 0x81A0_0000
+    gqa_rep_addr = 0x81C0_0000
+    gqa_partial_o_addr = 0x81E0_0000
+    gqa_partial_lse_addr = 0x8200_0000
+    mp_overlay_addr = 0x8220_0000
+    from tensorrt_llm._torch.attention.backends.fmha import beam_shared_prefix as beam_mod
     from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_generation as fa4_gen_mod
+    from tensorrt_llm._torch.attention.backends.fmha import gqa_kv_replica as gqa_partial_mod
+    from tensorrt_llm._torch.attention.backends.fmha import gqa_kv_replica_fused as gqa_rep_mod
+    from tensorrt_llm._torch.attention.backends.fmha import gqa_split_kv_decode as gqa_split_mod
+    from tensorrt_llm._torch.attention.backends.sparse import mixed_precision_high_rows as mp_mod
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import module as csa2_mod
     from tensorrt_llm._torch.attention.backends.sparse.qsa import prims_ts_core as qsa_mod
 
@@ -651,11 +679,80 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
         _qo_indptr={(0, 8): _fake_cuda(qsa_indptr_addr, nbytes=size)},
     )
     monkeypatch.setattr(qsa_mod, "_CORE", fake_qsa_core)
+    beam_mgr = _WeakObj()
+    other_beam_mgr = _WeakObj()
+    monkeypatch.setattr(beam_mod, "_float_workspace", beam_mod.weakref.WeakKeyDictionary())
+    beam_mod._float_workspace[beam_mgr] = _fake_cuda(beam_ws_addr, nbytes=128 * MB)
+    beam_mod._float_workspace[other_beam_mgr] = _fake_cuda(other_beam_ws_addr, nbytes=128 * MB)
+    monkeypatch.setattr(
+        gqa_split_mod, "_BUFFERS", {0: (_fake_cuda(gqa_split_addr, nbytes=size), object())}
+    )
+    monkeypatch.setattr(
+        gqa_rep_mod,
+        "_STATES",
+        {0: SimpleNamespace(workspace=_fake_cuda(gqa_rep_addr, nbytes=size), counters=None)},
+    )
+    monkeypatch.setattr(
+        gqa_partial_mod,
+        "_PUSHED_PARTIAL_PLACEHOLDERS",
+        {
+            (0, torch.bfloat16): (
+                _fake_cuda(gqa_partial_o_addr, nbytes=size),
+                _fake_cuda(gqa_partial_lse_addr, nbytes=size),
+            )
+        },
+    )
+    monkeypatch.setattr(
+        mp_mod, "_overlay_claims", {0: (_fake_cuda(mp_overlay_addr, nbytes=size), 1)}
+    )
+    bs_wrapper = SimpleNamespace(
+        plan_state=SimpleNamespace(
+            route_workspace=_fake_cuda(fmha_bs_route_addr, nbytes=size),
+            row_route_offsets=_fake_cuda(fmha_bs_offsets_addr, nbytes=size),
+            dummy_kv_valid_bits=_fake_cuda(fmha_bs_dummy_addr, nbytes=size),
+            sage_scales=_fake_cuda(fmha_bs_sage_addr, nbytes=size),
+        ),
+        captured_plan_states={
+            1: SimpleNamespace(
+                route_workspace=_fake_cuda(fmha_bs_cap_route_addr, nbytes=size),
+            )
+        },
+    )
+    sp_state = SimpleNamespace(
+        buffers=SimpleNamespace(
+            perm=_fake_cuda(fmha_sp_perm_addr, nbytes=size),
+            shared=_fake_cuda(fmha_sp_shared_addr, nbytes=size),
+            empty=_fake_cuda(fmha_sp_empty_addr, nbytes=size),
+            prefix=SimpleNamespace(q=_fake_cuda(fmha_sp_prefix_q_addr, nbytes=size)),
+            tail=SimpleNamespace(
+                split_workspace=(_fake_cuda(fmha_sp_tail_split_addr, nbytes=size),)
+            ),
+        )
+    )
     csa2_md = _WeakObj(
+        kv_cache_manager=beam_mgr,
         _csa2_query_tiles={
             ("k",): SimpleNamespace(workspace=_fake_cuda(csa2_tile_addr, nbytes=size))
         },
         _csa2_family_workspaces={("f",): _fake_cuda(csa2_family_addr, nbytes=size)},
+        _csa2_prims_ts_arenas={("bank", 0): _fake_cuda(csa2_arena_addr, nbytes=size)},
+        _csa2_buffers={
+            "scratch": _fake_cuda(csa2_own_scratch_addr, nbytes=1),
+            "swa_pages/0": _fake_cuda(csa2_swa_view_addr),
+        },
+        fmha_plan_caches={
+            "prims_ts_sparse_mla.workspace": {"buffer": _fake_cuda(fmha_plan_addr, nbytes=size)},
+            "prims_ts_dsa_sparse_mla": {
+                ("k",): SimpleNamespace(
+                    wrapper=SimpleNamespace(
+                        workspace_buffer=_fake_cuda(fmha_plan_stale_ws_addr, nbytes=size)
+                    ),
+                    lengths=_fake_cuda(fmha_plan_lengths_addr, nbytes=size),
+                )
+            },
+            "prims_ts_block_sparse": {("k",): bs_wrapper},
+            "sampling_shared_prefix": sp_state,
+        },
     )
     assert claim_attention_metadata(csa2_md) is True
     backend_claims = claimed_runtime_storages(device_index=0)
@@ -668,6 +765,29 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     assert (qsa_ws_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (qsa_unmanaged_addr, ATTENTION_WORKSPACE) in backend_claims
     assert (qsa_indptr_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (csa2_arena_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (csa2_own_scratch_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (csa2_swa_view_addr, ATTENTION_WORKSPACE) not in backend_claims
+    assert (fmha_plan_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_plan_stale_ws_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_plan_lengths_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_bs_route_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_bs_offsets_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_bs_dummy_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_bs_sage_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_bs_cap_route_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_sp_perm_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_sp_shared_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_sp_empty_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_sp_prefix_q_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (fmha_sp_tail_split_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (beam_ws_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (other_beam_ws_addr, ATTENTION_WORKSPACE) not in backend_claims
+    assert (gqa_split_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (gqa_rep_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (gqa_partial_o_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (gqa_partial_lse_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (mp_overlay_addr, ATTENTION_WORKSPACE) in backend_claims
     # Stream-scoped release drops only the target stream's O-A workspace.
     csa2_mod.release_o_a_input_workspaces(device_index=0, stream_handle=11)
     assert list(csa2_mod._O_A_INPUT_WORKSPACES) == [(0, 22)]
@@ -740,7 +860,7 @@ def test_runtime_claims_attribute_buffers_and_attention_workspaces(
     assert fa4_mgr_cap not in fa4_gen_mod._split_workspaces
     assert all(a.data_ptr() != b.data_ptr() for a, b in zip(cap1, cap2, strict=True))
 
-    del csa2_md, fa4_mgr, fa4_mgr_cpu, fa4_mgr_cap
+    del csa2_md, fa4_mgr, fa4_mgr_cpu, fa4_mgr_cap, beam_mgr, other_beam_mgr
     gc.collect()
     assert len(fa4_gen_mod._split_workspaces) == 0
 
