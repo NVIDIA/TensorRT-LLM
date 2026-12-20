@@ -80,6 +80,39 @@ def test_the_executor_reads_the_setting_before_its_communicator(
     get.assert_called_once_with(mapping)
 
 
+def test_the_cuda_object_broadcast_fence_never_reads_the_setting(
+    monkeypatch: pytest.MonkeyPatch,
+    cuda_event_calls: list[tuple[dict, Mock]],
+) -> None:
+    """TorchDist's CUDA object broadcast serves every TorchDist user, with or without an executor,
+    so its fence is a plain event, as on main: a fence is plain in every mode. With an invalid
+    setting, the root still records the fence and reaches the size broadcast. Fail-before: the
+    root's fence read the setting after its staging copies and raised before the broadcast, so its
+    peers waited."""
+    from tensorrt_llm._torch.distributed.communicator import TorchDist
+
+    monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", "blocking")
+    staging = {"bcast_fence": None, "bcast_pinned": None}
+    size, pinned_size = torch.zeros(1, dtype=torch.int64), torch.zeros(1, dtype=torch.int64)
+    owner = SimpleNamespace(
+        _cuda_obj_guard=contextlib.nullcontext,
+        _cuda_obj_stream_ctx=contextlib.nullcontext,
+        _cuda_obj_staging_for=lambda pg: staging,
+        _cuda_bcast_size_buffers=lambda staging, width: (size, pinned_size),
+    )
+    broadcast = Mock()
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch.distributed, "broadcast", broadcast)
+
+    assert TorchDist._cuda_broadcast_object(owner, None, "group", 0, allow_none=True) is None
+
+    broadcast.assert_called_once_with(size, src=0, group="group")
+    assert [flags for flags, _ in cuda_event_calls] == [{}]
+    fence = cuda_event_calls[0][1]
+    fence.record.assert_called_once_with()
+    assert staging["bcast_fence"] is fence
+
+
 @pytest.mark.parametrize(
     ("mode", "blocking_kinds"),
     [
