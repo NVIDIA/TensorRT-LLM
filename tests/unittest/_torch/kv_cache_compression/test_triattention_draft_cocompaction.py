@@ -9,7 +9,7 @@ from unittest import mock
 import pytest
 import torch
 
-from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
+from tensorrt_llm._torch.memory_buffer_utils import Buffers
 
 from .conftest import make_fake_v2 as _make_fake_v2
 from .conftest import make_request as _make_request
@@ -28,11 +28,12 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
 
     event = mock.Mock(device=torch.device("cpu"))
     row = dense_kv._MetadataRow
-    host = torch.zeros(len(row), 9, dtype=torch.int32)
+    host = torch.zeros(len(row) + 2, 9, dtype=torch.int32)
     host[:, 1:] = -1  # Stale values from a larger batch.
     tri = _make_triattention(budget=4, beta=4)
     tri.compaction = moves = DenseKVCompaction.__new__(DenseKVCompaction)
-    moves.position_capacity, moves.swa_window = 4, 2
+    moves.position_capacity, moves.swa_windows = 4, (2,)
+    moves.max_requests_per_round = 8
     moves.host_copy_done = mock.Mock()
     moves.last_use = event
     moves.source_lengths = host[row.SOURCE_LENGTH, :-1]
@@ -97,9 +98,10 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     assert host[row.SOURCE_LENGTH].tolist() == [8] + [0] * 8
     assert host[row.PREFIX_LENGTH].tolist() == [1] + [0] * 8
     assert host[row.SELECTED_COUNT].tolist() == [4] + [0] * 8
-    assert host[row.SWA_DESTINATION].tolist() == [3] + [0] * 8
+    swa_offsets, swa_destinations = host[dense_kv._SLIDING_ROWS]
+    assert swa_destinations.tolist() == [3] + [0] * 8
     assert host[row.DENSE_OFFSETS].tolist() == [0] + [4] * 8
-    assert host[row.SWA_OFFSETS].tolist() == [0] + [2] * 8
+    assert swa_offsets.tolist() == [0] + [2] * 8
     assert host[row.DRAFT_OFFSETS].tolist() == [0] + [5] * 8
     for cache in (manager, draft_manager):
         cache.index_mapper.gather_k_block_offsets.assert_called_once_with(
@@ -125,12 +127,15 @@ def test_speculative_modes_are_an_explicit_per_method_allowlist():
 
     assert TokenEvictionManager.supported_speculative_modes == ()
     kv = SimpleNamespace(enable_block_reuse=False)
+    union_modes = {Mode.MTP, Mode.MTP_EAGLE_ONE_MODEL, Mode.EAGLE3_ONE_MODEL}
     for policy in ("union", "per_head", "per_layer_perhead"):
         method = _make_triattention(eviction_mode=policy)
+        expected = union_modes if policy == "union" else set()
+        assert set(method.supported_speculative_modes) == expected
         with mock.patch("tensorrt_llm._torch.pyexecutor._util.is_sm_100f", return_value=True):
             for mode in Mode:
                 spec = SimpleNamespace(spec_dec_mode=mode)
-                if mode in method.supported_speculative_modes:
+                if mode in expected:
                     validate_kv_cache_compression_compatibility(method.config, kv, spec)
                 else:
                     with pytest.raises(ValueError, match="speculative decoding"):
@@ -236,7 +241,6 @@ def test_compressed_count_is_monotone_and_tracks_confirmed_length():
 def test_request_admission_does_not_grow_score_buffer():
     manager = _make_triattention(budget=128, beta=64)
     assert manager._selection_width_capacity == 256
-    manager._selection_width_capacity = 260
     manager._score_token_capacity = 0
     manager._launch_score = None
     manager.kv_cache_manager = SimpleNamespace(max_seq_len=65536, tokens_per_block=64)
@@ -251,6 +255,11 @@ def test_request_admission_does_not_grow_score_buffer():
     for request in requests:
         manager.on_request_init(request)
 
+    manager._build_score_runtime.assert_not_called()
+
+    manager.kv_cache_manager = SimpleNamespace(max_seq_len=1050, tokens_per_block=128)
+    manager.on_request_init(_make_request(1, py_prompt_len=850, py_max_new_tokens=200))
+    assert manager._selection_width_capacity == 256
     manager._build_score_runtime.assert_not_called()
 
     # The largest phase offset must still fit the inclusive FP32 integer bound.
@@ -272,20 +281,6 @@ def test_request_admission_does_not_grow_score_buffer():
     manager.kv_cache_manager.max_seq_len = limit + 1
     with pytest.raises(ValueError, match="exact-FP32"):
         manager.on_request_init(_make_request(8, py_prompt_len=100, py_max_new_tokens=1 << 25))
-    manager._build_score_runtime.assert_not_called()
-
-
-@pytest.mark.cpu_only
-def test_request_admission_accepts_unaligned_sequence_limit_without_growth():
-    manager = _make_triattention(budget=128, beta=64)
-    manager._selection_width_capacity = 256
-    manager._score_token_capacity = 0
-    manager._launch_score = None
-    manager.kv_cache_manager = SimpleNamespace(max_seq_len=1050, tokens_per_block=128)
-    manager._build_score_runtime = mock.Mock()
-
-    manager.on_request_init(_make_request(1, py_prompt_len=850, py_max_new_tokens=200))
-
     manager._build_score_runtime.assert_not_called()
 
 
@@ -328,7 +323,7 @@ def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second)
         mock.patch.object(
             torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=42)
         ),
-        mock.patch.object(get_memory_buffers(), "get_buffer", side_effect=torch.OutOfMemoryError),
+        mock.patch.object(Buffers, "_allocate_raw", side_effect=torch.OutOfMemoryError),
     ):
         stage.side_effect = execute
         batch = SimpleNamespace(generation_requests=requests)
@@ -345,7 +340,7 @@ def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second)
 
 @pytest.mark.cpu_only
 def test_batch_scores_reuse_allocator_and_report_oom():
-    """Cached allocations bypass driver queries; only allocation OOM is recovered."""
+    """Round allocations bypass driver queries. Only allocation OOM is recovered."""
     from tensorrt_llm.logger import logger
 
     manager = _make_triattention()
@@ -355,11 +350,8 @@ def test_batch_scores_reuse_allocator_and_report_oom():
     with (
         mock.patch.object(torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")),
         mock.patch.object(
-            torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=42)
-        ),
-        mock.patch.object(
-            get_memory_buffers(),
-            "get_buffer",
+            Buffers,
+            "_allocate_raw",
             side_effect=[
                 score_buffer,
                 score_buffer,
@@ -369,13 +361,11 @@ def test_batch_scores_reuse_allocator_and_report_oom():
         ) as allocate,
         mock.patch.object(logger, "warning_once") as warning,
     ):
-        assert manager._batch_score_buffer(2) is score_buffer
-        assert manager._batch_score_buffer(2) is score_buffer
+        assert manager._batch_score_buffer(2).data_ptr() == score_buffer.data_ptr()
+        assert manager._batch_score_buffer(2).data_ptr() == score_buffer.data_ptr()
         assert manager._batch_score_buffer(2) is None
         assert allocate.call_count == 3
-        allocate.assert_called_with(
-            [32], torch.float32, buffer_name="kvcc_batch_scores_42", reserve_buffer=False
-        )
+        allocate.assert_called_with(128)
         warning.assert_called_once()
         assert "2 requests" in warning.call_args.args[0]
         assert "required bytes: 128" in warning.call_args.args[0]
@@ -410,9 +400,9 @@ def test_resize_many_preserves_request_order_and_accounts_before_failure(failed)
     draft.resize_many.return_value = [True, failed != "draft"]
     if failed:
         with pytest.raises(RuntimeError, match=f"{failed} KV for request 3"):
-            update_cache_lengths(batch, [6, 9])
+            update_cache_lengths(batch, [range(2, 6), range(2, 9)])
     else:
-        update_cache_lengths(batch, [6, 9])
+        update_cache_lengths(batch, [range(2, 6), range(2, 9)])
     target.resize_many.assert_called_once_with(targets, [7, 9], [None, None])
     if failed == "target":
         draft.resize_many.assert_not_called()
@@ -442,3 +432,78 @@ def test_overlap_uses_actual_draft_width_per_request():
     draft.kv_cache_map[7].capacity = 9
     with pytest.raises(RuntimeError, match="Invalid draft KV reservation"):
         manager.collect_eviction_requests(requests, reserved_ids={7, 8})
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("target_width, separate_draft", [(1, True), (5, True), (5, False)])
+def test_suspended_speculation_excludes_unreclaimed_slots(target_width, separate_draft):
+    """Keep accepted KV and the next allocation through two skipped rewinds."""
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType
+
+    manager = _make_triattention(budget=24, beta=8)
+    target = manager.kv_cache_manager
+    draft = _make_fake_v2(is_draft=True) if separate_draft else None
+    caches = [target, draft] if draft else [target]
+    request = _make_request(
+        7,
+        py_prompt_len=8,
+        py_num_compressed_tokens=8,
+        py_num_accepted_draft_tokens=1,
+        py_num_accepted_draft_tokens_indices=[],
+        py_rewind_len=target_width - 1,
+    )
+    batch = SimpleNamespace(generation_requests=[request])
+    for cache in caches:
+        cache.kv_cache_type = CacheType.SELF
+        cache.max_total_draft_tokens = 5
+        cache.num_extra_kv_tokens = 4
+        cache._generation_kv_capacity_headroom = 10
+        cache.kv_cache_map[7] = SimpleNamespace(
+            is_active=False, capacity=35 + 4, history_length=8, resize=mock.Mock(return_value=True)
+        )
+    with mock.patch.object(manager, "_initialize_dense_kv"):
+        manager.bind_kv_cache_managers(target, draft)
+
+    with _mocked_eviction_gpu(manager) as stage:
+        for confirmed in (37, 39):
+            request.max_beam_num_tokens = confirmed + request.py_num_compressed_tokens + 1
+            for cache in caches:
+                width = 5 if cache.is_draft else target_width
+                cache.kv_cache_map[7].capacity += 1 + width
+                cache._inflight_draft_lens[7] = [width]
+                cache.update_resources(batch)
+                assert 7 not in cache._inflight_draft_lens
+                cache.kv_cache_map[7].resize.assert_not_called()
+            manager.on_generation_step_end(batch)
+        stage.assert_not_called()
+
+        # One additional confirmed row and a new six-slot overlap allocation.
+        request.max_beam_num_tokens += 1
+        for cache in caches:
+            cache.kv_cache_map[7].is_active = True
+            cache.kv_cache_map[7].capacity += 1 + 6
+        target._inflight_draft_lens[7] = [5]
+        manager.on_generation_step_begin(SimpleNamespace(generation_requests=[request]))
+        manager.on_generation_step_end(batch)
+        (item,) = stage.call_args.args[0]
+        assert item.source_length == 40
+        assert item.target_tail_length == 10
+        assert item.draft_tail_length == (10 if separate_draft else 0)
+        assert request.py_num_compressed_tokens == 16
+        for cache in caches:
+            cache.kv_cache_map[7].resize.assert_called_once_with(32 + 10, None)
+        assert not manager._unreclaimed_slots
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("reset", ["free_resources", "on_request_init"])
+def test_suspended_slots_do_not_survive_request_reuse(reset):
+    manager = _make_triattention(budget=4, beta=4)
+    request = _make_request(7, py_prompt_len=2)
+    manager._unreclaimed_slots = {7: (4, 0)}
+    getattr(manager, reset)(request)
+    manager.kv_cache_manager.kv_cache_map[7] = SimpleNamespace(
+        is_active=True, capacity=10, history_length=2
+    )
+    (item,) = manager.collect_eviction_requests([request])
+    assert item.source_length == 10

@@ -72,6 +72,13 @@ def validate_llm_args(llm_args: TorchLlmArgs) -> None:
             "is untested. Run with tensor parallelism only."
         )
 
+    compression = getattr(llm_args, "kv_cache_compression_config", None)
+    if getattr(compression, "changes_physical_kv_length", False):
+        raise NotImplementedError(
+            "The mooncake-store connector does not support KV compression that changes "
+            "the physical KV length. Compaction can invalidate saved page indices."
+        )
+
     # Only configs with an index-V cache declare the setting.
     sparse_config = llm_args.sparse_attention_config
     if sparse_config is not None and not getattr(sparse_config, "sparse_disable_index_value", True):

@@ -42,13 +42,14 @@ def _pack_move_sources_kernel(
     MOVE_CAPACITY: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
     DENSE_TOTAL: tl.constexpr,
-    SWA_TOTAL: tl.constexpr,
-    SWA_WINDOW: tl.constexpr,
+    NUM_WINDOWS: tl.constexpr,
+    WINDOWS: tl.constexpr,
+    WINDOW_STRIDES: tl.constexpr,
+    OFFSET_STRIDE: tl.constexpr,
     BLOCK: tl.constexpr = 256,
 ):
     """Pack retained positions or the latest window, then append the protected tail in order."""
     COPIES: tl.constexpr = NUM_KV_HEADS if DECISION_ROWS == 1 else 1
-    HAS_SWA: tl.constexpr = SWA_TOTAL > 0
     request = tl.program_id(0)
     decision_row = tl.program_id(1)
     row = request * DECISION_ROWS + decision_row
@@ -58,10 +59,6 @@ def _pack_move_sources_kernel(
     dense_end = tl.load(dense_move_offsets + request + 1)
     dense_count = dense_end - dense_begin
     valid_len = tl.load(source_lengths + request)
-    if HAS_SWA:
-        swa_begin = tl.load(swa_move_offsets + request)
-        swa_end = tl.load(swa_move_offsets + request + 1)
-        swa_count = swa_end - swa_begin
     for move_start in tl.static_range(0, MOVE_CAPACITY, BLOCK):
         move = move_start + tl.arange(0, BLOCK)
         kept = tl.load(kept_row + move, mask=move < selected, other=0)
@@ -71,13 +68,16 @@ def _pack_move_sources_kernel(
             output_row = decision_row.to(tl.int64) + copy
             dense_dst = output_row * DENSE_TOTAL + dense_begin + move
             tl.store(dense_move_indices + dense_dst, dense_source, mask=move < dense_count)
-            if HAS_SWA:
-                # Sliding layers share the first dense layer's rows across layers.
-                swa_dst = output_row * SWA_TOTAL + swa_begin + move
+            # One set of consecutive positions per window size, shared by all its layers.
+            for group in tl.static_range(NUM_WINDOWS):
+                start = swa_move_offsets + group * OFFSET_STRIDE + request
+                begin = tl.load(start)
+                count = tl.load(start + 1) - begin
+                dst = output_row * WINDOW_STRIDES[group] + begin + move
                 tl.store(
-                    swa_move_indices + swa_dst,
-                    valid_len - SWA_WINDOW + move,
-                    mask=(move < swa_count) & (output_row < NUM_KV_HEADS),
+                    swa_move_indices[group] + dst,
+                    valid_len - WINDOWS[group] + move,
+                    mask=(move < count) & (output_row < NUM_KV_HEADS),
                 )
 
 
@@ -104,6 +104,13 @@ def build_dense_kv_copy(
     decision_rows = int(kept_positions.shape[0]) // max_requests
     # Pool shape [pages, K/V, heads, tokens, dim].
     num_kv_heads = int(first_pool.shape[2])
+    # All full and sliding layers in this cache share the same packed head axis.
+    if any(
+        layer_pools[layer].shape[2] != num_kv_heads
+        for layers in (dense_layers, *layout.sliding_layers.values())
+        for layer in layers
+    ):
+        raise ValueError("Dense KV compaction requires the same number of KV heads in each layer")
     if selected_counts.shape != (max_requests,) or selected_counts.dtype != torch.int32:
         raise ValueError("Expected one int32 selection count per request")
     if selected_counts.device != device or not selected_counts.is_contiguous():
@@ -123,19 +130,19 @@ def build_dense_kv_copy(
         device=device,
     )
     move_groups = [(dense_layers, dense_move_indices, dense_move_offsets, dense_destination_starts)]
-    swa_move_indices = None
-    swa_window = 0
-    if layout.swa_layers:
-        if layout.swa_window is None or swa_destination_starts is None or swa_move_offsets is None:
-            raise ValueError("Sliding layers need a window, destination starts and move offsets")
-        swa_window = layout.swa_window
-        swa_move_indices = torch.empty(
-            (num_kv_heads, (swa_window + protected_tail_capacity) * max_requests),
+    swa_move_indices = []
+    windows = tuple(layout.sliding_layers)
+    for group, (window, layers) in enumerate(layout.sliding_layers.items()):
+        if swa_destination_starts is None or swa_move_offsets is None:
+            raise ValueError("Sliding layers need destination starts and move offsets")
+        indices = torch.empty(
+            (num_kv_heads, (window + protected_tail_capacity) * max_requests),
             dtype=torch.int32,
             device=device,
         )
+        swa_move_indices.append(indices)
         move_groups.append(
-            (layout.swa_layers, swa_move_indices, swa_move_offsets, swa_destination_starts)
+            (layers, indices, swa_move_offsets[group], swa_destination_starts[group, :max_requests])
         )
 
     pack_args = (
@@ -144,17 +151,19 @@ def build_dense_kv_copy(
         dense_move_offsets,
         dense_move_indices,
         swa_move_offsets,
-        swa_move_indices,
+        tuple(swa_move_indices),
         selected_counts,
     )
     pack_constants = dict(
         POSITION_CAPACITY=position_capacity,
         DECISION_ROWS=decision_rows,
-        MOVE_CAPACITY=max(position_capacity, swa_window) + protected_tail_capacity,
+        MOVE_CAPACITY=max((position_capacity, *windows)) + protected_tail_capacity,
         NUM_KV_HEADS=num_kv_heads,
         DENSE_TOTAL=int(dense_move_indices.shape[-1]),
-        SWA_TOTAL=int(swa_move_indices.shape[-1]) if swa_move_indices is not None else 0,
-        SWA_WINDOW=swa_window,
+        NUM_WINDOWS=len(windows),
+        WINDOWS=windows,
+        WINDOW_STRIDES=tuple(indices.shape[1] for indices in swa_move_indices),
+        OFFSET_STRIDE=max_requests + 1,
     )
     launches = []
     for layers, move_indices, move_offsets, destination_starts in move_groups:

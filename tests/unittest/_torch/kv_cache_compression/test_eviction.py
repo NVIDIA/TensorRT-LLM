@@ -23,7 +23,7 @@ from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import (
     EvictionCapabilities,
     TokenEvictionManager,
 )
-from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
+from tensorrt_llm._torch.memory_buffer_utils import Buffers
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm.mapping import Mapping
 
@@ -54,7 +54,7 @@ class _FixedPositions(TokenEvictionManager):
         with use_buffers(moves.last_use, consumer=self.kv_cache_manager._stream) as stream:
             moves.prepare_inputs(batch, stream, destinations)
             moves.compact(len(batch))
-        update_cache_lengths(batch, [dest.stop for dest in destinations])
+        update_cache_lengths(batch, destinations)
 
     def on_request_init(self, request, **kwargs):
         self.evict([request])
@@ -65,7 +65,8 @@ class _FixedPositions(TokenEvictionManager):
 
 def _fixed_policy(pools, pages, caches, *, window=None, extra_tokens=0):
     cache = make_fake_v2()
-    cache.pp_layers = cache.layer_offsets = list(range(len(pools)))
+    cache.pp_layers = list(range(len(pools)))
+    cache.layer_offsets = {i: i for i in cache.pp_layers}
     cache.layer_to_pool_mapping_dict = dict.fromkeys(cache.pp_layers, 0)
     cache.num_pools, cache.max_batch_size, cache.max_blocks_per_seq = 1, len(caches), 4
     cache.tokens_per_block = pools[0].shape[-2]
@@ -175,6 +176,7 @@ def test_explicit_eviction_skips_missing_or_short_caches() -> None:
     method = _FixedPositions(config=SimpleNamespace())
     method.kv_cache_manager = SimpleNamespace(
         num_extra_kv_tokens=1,
+        _retained_generation_allocations={},
         kv_cache_map={
             1: SimpleNamespace(is_active=False),
             2: SimpleNamespace(is_active=True, capacity=8, history_length=4),
@@ -184,6 +186,89 @@ def test_explicit_eviction_skips_missing_or_short_caches() -> None:
     assert not method.collect_eviction_requests(
         [make_request(i, py_prompt_len=4) for i in range(3)]
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("width", [0, 2])
+def test_eviction_waits_for_retained_generation_allocation(width):
+    """Retire the older batch while a connector keeps the next allocation for retry."""
+    from tensorrt_llm.bindings.internal.batch_manager import CacheType
+
+    method = make_triattention(budget=32, beta=8)
+    target = method.kv_cache_manager
+    target.kv_cache_type = CacheType.SELF
+    request = make_request(
+        7,
+        py_beam_width=1,
+        py_num_accepted_draft_tokens=width,
+        py_num_accepted_draft_tokens_indices=[],
+        py_rewind_len=0,
+    )
+    other = make_request(8)
+    cache = SimpleNamespace(
+        is_active=True,
+        capacity=39 + 1 + width,
+        history_length=0,
+        beam_width=1,
+        resize=mock.Mock(return_value=True),
+    )
+    target.kv_cache_map[7] = cache
+    target.kv_cache_map[8] = SimpleNamespace(
+        is_active=True, capacity=40, history_length=0, resize=mock.Mock(return_value=True)
+    )
+    target._allocated_draft_lens = {7: width}
+    target._inflight_draft_lens[7] = [width]
+    target._generation_draft_slots = mock.Mock(return_value=width)
+    with mocked_eviction_gpu(method) as stage:
+        for batch in ([request, other], [request]):
+            target.keep_generation_allocation(request)
+            method.evict(batch)
+            stage.assert_called_once()
+            assert stage.call_args.args[0][0].request is other
+            assert request.py_num_compressed_tokens == 0
+            assert target.try_allocate_generation(request)
+            cache.resize.assert_not_called()
+        # The retry wrote the retained slot and accepted every draft token.
+        retry = SimpleNamespace(generation_requests=[request])
+        target.update_resources(retry)
+        cache.resize.assert_called_once_with(40 + width, None)
+        cache.resize.reset_mock()
+        method.on_generation_step_end(retry)
+        (item,) = stage.call_args.args[0]
+        assert item.request is request
+        assert item.source_length == 40 + width
+        cache.resize.assert_called_once_with(32, None)
+
+
+@pytest.mark.parametrize("rows,limit,width", [(1, 4095, 128), (4, 4096, 132)])
+def test_page_snapshots_follow_round_size_and_final_sequence_limit(rows, limit, width):
+    (pool,) = make_ramp_pools(1, pages=4, device="cuda")
+    target, draft = make_fake_v2(), make_fake_v2(is_draft=True)
+    for cache in (target, draft):
+        cache.pp_layers = [0]
+        cache.layer_offsets = cache.layer_to_pool_mapping_dict = {0: 0}
+        cache.num_pools, cache.max_batch_size, cache.max_blocks_per_seq = 1, 4, 132
+        cache.tokens_per_block = cache._ledger_tokens_per_block = 32
+        cache.max_seq_len = limit
+        cache._page_table_materializer.uses_device_staging = True
+        cache.get_buffers = mock.Mock(return_value=pool)
+    moves = DenseKVCompaction(
+        target,
+        draft,
+        build_dense_kv_layout(target),
+        kept_positions=torch.empty(4, 2, dtype=torch.int32, device="cuda"),
+        max_requests_per_round=rows,
+    )
+    first, second = moves.page_tables
+    assert first.base_rows.data_ptr() != second.base_rows.data_ptr()
+    for table in moves.page_tables:
+        assert table.host_rows.shape == table.base_rows.shape == (1, rows, 2, width)
+        assert table.block_offsets.shape == (1, 4, 2, width)
+    if rows == 1:
+        with pytest.raises(ValueError, match="capacity"):
+            moves.prepare_inputs(
+                [mock.sentinel.one, mock.sentinel.two], torch.cuda.current_stream(), []
+            )
 
 
 @pytest.mark.cpu_only
@@ -216,7 +301,6 @@ def test_compaction_rejects_layers_without_paired_kv(shape):
     [
         ("union", 1, False, ()),
         ("union", 2, True, ()),
-        ("union", 2, False, ("scoring",)),
         ("per_head", 2, False, ()),
         ("per_layer_perhead", 2, False, ()),
     ],
@@ -241,6 +325,7 @@ def test_triattention_cross_rank_stages(
 def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
     mapping = Mapping(world_size=2, rank=0, tp_size=2)
     method = make_triattention(budget=4, beta=4, eviction_mode="union", mapping=mapping)
+    assert method.cross_rank_stages == ("scoring",)
     requests = [make_request(index, py_prompt_len=2) for index in (7, 8)]
     caches = {
         request.py_request_id: SimpleNamespace(
@@ -254,7 +339,7 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
 
     with (
         mock.patch.object(Distributed, "get") as group,
-        mock.patch.object(get_memory_buffers(), "get_buffer") as allocate,
+        mock.patch.object(Buffers, "_allocate_raw") as allocate,
         mocked_eviction_gpu(method) as stage,
     ):
 
@@ -285,6 +370,12 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
         group.return_value.tp_allgather_int64.assert_called_with([-1], prefer_cpu=True)
         assert stage.call_count == 2
 
+        caches[8].history_length = 2
+        group.reset_mock()
+        with mock.patch.object(np, "asarray", side_effect=MemoryError), pytest.raises(MemoryError):
+            run(requests)
+        group.return_value.tp_allgather_int64.assert_called_once_with([-1], prefer_cpu=True)
+
         # Declaring an input dependency must not launch a score collective.
         method.cross_rank_stages = ("input",)
         assert method.stage_group("input") is group.return_value
@@ -293,6 +384,54 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
         run(requests[:1])
         group.assert_not_called()
         assert stage.call_count == 3
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("missing_on", ["local", "peer"])
+def test_missing_context_skips_only_that_request_on_every_rank(missing_on):
+    from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
+
+    class Observer(TokenEvictionManager):
+        capabilities = EvictionCapabilities(kv_layouts=("dense_kv",), parallelism=("tp",))
+
+        def on_context_chunk_end(self, requests):
+            return [requests[0].py_request_id] if missing_on == "local" else None
+
+        def should_evict(self, request, source_length):
+            return source_length > 4
+
+    cache = make_fake_v2()
+    cache.mapping = Mapping(world_size=2, rank=0, tp_size=2)
+    method = Observer(config=SimpleNamespace(changes_physical_kv_length=True))
+    method.bind_kv_cache_managers(cache)
+    resources = ResourceManager({ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER: method})
+    observe = resources.context_chunk_callback
+    assert observe is not None
+    first, second = make_request(2**64 - 1), make_request(8)
+    requests = [first, second]
+    cache.kv_cache_map = {
+        req.py_request_id: SimpleNamespace(is_active=True, capacity=8, history_length=0)
+        for req in requests
+    }
+
+    def gather(values, *, prefer_cpu):
+        assert prefer_cpu
+        peer = np.array(values, copy=True)
+        if peer.size > 1:
+            peer.reshape(2, -1)[0, -1] = int(missing_on == "peer")
+        return np.stack((values, peer))
+
+    with mock.patch.object(Distributed, "get") as group:
+        observe(requests)
+        group.assert_not_called()
+        vote = group.return_value.tp_allgather_int64
+        vote.side_effect = gather
+        (item,) = method.collect_eviction_requests(requests)
+        assert item.request is second
+        assert vote.call_count == 2
+        assert method._missing_context_ids == {first.py_request_id}
+        method.free_resources(first)
+        assert not method._missing_context_ids
 
 
 @pytest.mark.cpu_only
@@ -399,3 +538,137 @@ def test_eviction_checks_layout_and_stages_before_binding():
     with mock.patch.object(policy, "cross_rank_stages", ("scoirng",)):
         with pytest.raises(ValueError, match="Unknown token eviction"):
             policy.bind_kv_cache_managers(target)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("role", ["target", "draft"])
+def test_dense_eviction_requires_one_beam_before_binding(role: str) -> None:
+    policy = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
+    policy.capabilities = replace(policy.capabilities, supports_independent_draft_kv_cache=True)
+    target, draft = make_fake_v2(), make_fake_v2(is_draft=True)
+    cache = target if role == "target" else draft
+    cache.max_beam_width = 2
+    with pytest.raises(ValueError, match=f"{role}.*max_beam_width=1"):
+        policy.bind_kv_cache_managers(target, draft)
+    assert not target.kv_compression_manages_history and not draft.kv_compression_manages_history
+
+    cache.max_beam_width = 1
+    policy.bind_kv_cache_managers(target, draft)
+    assert target.kv_compression_manages_history and draft.kv_compression_manages_history
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "target_backend,target_heads,draft_backend,draft_heads,error",
+    [
+        ("VANILLA", (2,), "TRTLLM", (2,), "target.*HND.*NHD"),
+        ("TRTLLM", (2,), "VANILLA", (2,), "draft.*HND.*NHD"),
+        ("VANILLA", (1,), "TRTLLM", (2,), None),
+        ("TRTLLM", (2,), "VANILLA", (1,), None),
+        ("TRTLLM", (2, 4), "TRTLLM", (2,), "target.*same number of KV heads"),
+        ("TRTLLM", (2,), "TRTLLM", (4, 2), "draft.*same number of KV heads"),
+    ],
+)
+def test_dense_eviction_checks_each_writer_before_binding(
+    target_backend: str,
+    target_heads: tuple[int, ...],
+    draft_backend: str,
+    draft_heads: tuple[int, ...],
+    error: str | None,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor._util import create_kv_cache_compression_manager
+
+    from .conftest import make_test_pretrained_config, make_tri_config
+
+    model = SimpleNamespace(
+        model_config=SimpleNamespace(
+            attn_backend=target_backend, pretrained_config=make_test_pretrained_config()
+        ),
+        draft_config=SimpleNamespace(attn_backend=draft_backend),
+    )
+    engine = SimpleNamespace(model=model, mapping=Mapping(), spec_config=None)
+    with mock.patch("tensorrt_llm._torch.pyexecutor._util.is_sm_100f", return_value=True):
+        policy = create_kv_cache_compression_manager(
+            make_tri_config(),
+            model_engine=engine,
+            kv_cache_config=SimpleNamespace(enable_block_reuse=False),
+            has_independent_draft_kv_cache=True,
+        )
+    assert policy is not None
+    target, draft = make_fake_v2(), make_fake_v2(is_draft=True)
+    for cache, heads in ((target, target_heads), (draft, draft_heads)):
+        cache.pp_layers = list(range(len(heads)))
+        cache.layer_offsets = {i: i for i in cache.pp_layers}
+        # Like V2, return either contiguous view of the same storage on request.
+        pools = [torch.empty(1, 2, h, 32, 64, dtype=torch.bfloat16) for h in heads]
+        cache.get_buffers = lambda layer, kv_layout, pools=pools: (
+            pools[layer] if kv_layout == "HND" else pools[layer].view(1, 2, 32, -1, 64)
+        )
+
+    with mock.patch.object(policy, "_initialize_dense_kv") as initialize:
+        if error:
+            with pytest.raises(ValueError, match=error):
+                policy.bind_kv_cache_managers(target, draft)
+            initialize.assert_not_called()
+            assert not target.kv_compression_manages_history
+            assert not draft.kv_compression_manages_history
+        else:
+            policy.bind_kv_cache_managers(target, draft)
+            initialize.assert_called_once()
+            assert target.kv_compression_manages_history and draft.kv_compression_manages_history
+
+
+@pytest.mark.cpu_only
+def test_registered_kv_writer_uses_physical_strides() -> None:
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction.dense_kv import (
+        KVWriterLayouts,
+    )
+
+    layer = SimpleNamespace(layer_idx=3, attn_backend="VANILLA")
+    config = SimpleNamespace(
+        attn_backend="TRTLLM", extra_attrs={"attn_layers": {"3": lambda: layer}}
+    )
+    writers = KVWriterLayouts(SimpleNamespace(model_config=config))
+    cache = make_fake_v2()
+    cache.pp_layers = [3]
+    pool = torch.empty(1, 2, 2, 32, 64, dtype=torch.bfloat16)
+    # A strided NHD view of head-major storage is compatible even with multiple heads.
+    cache.get_buffers = mock.Mock(return_value=pool.transpose(2, 3))
+    writers.validate(cache, "target")
+    cache.get_buffers.assert_called_once_with(3, kv_layout="NHD")
+    cache.get_buffers.return_value = pool.view(1, 2, 32, 2, 64)
+    with pytest.raises(ValueError, match="target.*HND.*layer 3.*NHD"):
+        writers.validate(cache, "target")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("heads,sliding", [((2, 4), False), ((4, 2), False), ((2, 4), True)])
+def test_dense_copy_checks_head_count_before_allocating_indices(
+    heads: tuple[int, int], sliding: bool
+) -> None:
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import KVLayout
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction.dense_kv_kernels import (
+        build_dense_kv_copy,
+    )
+
+    layout = KVLayout(
+        tuple(torch.empty(1, 2, h, 32, 64, dtype=torch.bfloat16) for h in heads),
+        (0, 1),
+        (0,) if sliding else (0, 1),
+        {2: (1,)} if sliding else {},
+    )
+    row = torch.ones(1, dtype=torch.int32)
+    with (
+        mock.patch.object(torch, "empty", side_effect=AssertionError("allocated indices")),
+        pytest.raises(ValueError, match="same number of KV heads"),
+    ):
+        build_dense_kv_copy(
+            layout,
+            block_offsets=torch.zeros(2, 1, 2, 4, dtype=torch.int32),
+            kept_positions=row.view(1, 1),
+            source_lengths=row,
+            dense_destination_starts=row,
+            dense_move_offsets=torch.tensor([0, 1], dtype=torch.int32),
+            protected_tail_capacity=0,
+            selected_counts=row,
+        )

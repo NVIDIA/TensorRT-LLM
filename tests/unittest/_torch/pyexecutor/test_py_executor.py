@@ -135,6 +135,7 @@ def _forward_step_executor(
         _handle_errors=Mock(),
         _finish_inforward_snapshots=False,
         _on_context_chunk_end=None,
+        _requires_lockstep_updates=False,
         kv_cache_manager=Mock(),
     )
 
@@ -404,8 +405,46 @@ def test_context_chunk_end_skips_unobserved_work(case):
         batch.context_requests_last_chunk = [
             types.SimpleNamespace(is_dummy=case == "dummy", context_chunk_size=3)
         ]
-    _run_forward_step(executor, batch)
+    result = _run_forward_step(executor, batch)
+    engine.forward.assert_called_once()
     executor._on_context_chunk_end.assert_not_called()
+    if case == "failure":
+        assert result is None
+        executor._handle_errors.assert_called_once_with("decoder failure")
+    else:
+        assert result == engine.forward.return_value
+        executor._handle_errors.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["forward", "no_outputs", "observer"])
+def test_forward_cannot_skip_cross_rank_resource_updates(failure):
+    engine = Mock(route_capture=None)
+    engine.forward.return_value = None if failure == "no_outputs" else {}
+    executor = _forward_step_executor(engine)
+    executor._requires_lockstep_updates = True
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [
+        types.SimpleNamespace(is_dummy=False, context_chunk_size=3)
+    ]
+    error = RuntimeError("rank-local failure")
+    if failure == "forward":
+        engine.forward.side_effect = error
+    elif failure == "observer":
+        executor._on_context_chunk_end = Mock(side_effect=error)
+
+    with pytest.raises(RuntimeError) as caught:
+        _run_forward_step(executor, batch)
+    if failure == "observer":
+        executor._stream_ordering_events[1].record.assert_called_once_with(
+            executor.execution_stream
+        )
+        executor._kv_connector_wait_for_save.assert_called_once()
+    if failure == "no_outputs":
+        assert "Missing forward output" in str(caught.value)
+    else:
+        assert caught.value is error
+    engine.forward.assert_called_once()
+    executor._handle_errors.assert_not_called()
 
 
 def test_forward_step_keeps_draft_len_when_forward_fails():

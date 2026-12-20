@@ -26,7 +26,7 @@ requires_sm100 = pytest.mark.skipif(
 def _compact(layout, pages, tails, *, kept_positions, source_lengths, prompt_lengths):
     """Exercise the native copy with fixed positions and per-request tail lengths."""
     keep_count = kept_positions.shape[-1]
-    window = layout.swa_window
+    windows = tuple(layout.sliding_layers)
 
     def offsets(count):
         ends = list(accumulate((count + tail for tail in tails), initial=0))
@@ -42,8 +42,10 @@ def _compact(layout, pages, tails, *, kept_positions, source_lengths, prompt_len
         dense_destination_starts=prompt_lengths,
         dense_move_offsets=dense_offsets,
         protected_tail_capacity=max(tails),
-        swa_move_offsets=offsets(window) if window else None,
-        swa_destination_starts=prompt_lengths + (keep_count - window) if window else None,
+        swa_move_offsets=torch.stack([offsets(w) for w in windows]) if windows else None,
+        swa_destination_starts=(
+            torch.stack([prompt_lengths + keep_count - w for w in windows]) if windows else None
+        ),
     )
     copy_tokens(len(tails))
     return dense_offsets
@@ -155,17 +157,19 @@ def test_eager_compaction_preserves_exact_selected_bytes_and_tail(eviction_mode)
 @requires_sm100
 @pytest.mark.parametrize("per_layer", [False, True], ids=["shared", "per_layer"])
 def test_eager_compaction_rebases_masked_swa_window_and_tail(per_layer):
-    """All dense layers move their selected rows. Only one writes the shared SWA indices."""
+    """Each sliding layer keeps its own recent window and the same in-flight tail."""
     device = torch.device("cuda", torch.cuda.current_device())
     dense_pages = torch.tensor([[2, 0, 1], [5, 3, 4]], dtype=torch.int32, device=device)
     swa_pages = torch.tensor([[1, 2, 0], [4, 5, 3]], dtype=torch.int32, device=device)
-    initial = _make_ramp_pools(3, num_kv_heads=1, device=device)
+    initial = _make_ramp_pools(4, num_kv_heads=1, device=device)
     pools = [pool.clone() for pool in initial]
     keep = torch.tensor([[16, 32, 40, 56], [16, 24, 40, 48]], dtype=torch.int32, device=device)
     positions = torch.stack((keep, keep + 1), dim=1) if per_layer else keep[:, None]
     lengths, tails = [64, 56], [2, 1]
     _compact(
-        KVLayout(tuple(pools), (0, 0, 1), dense_layers=(0, 1), swa_layers=(2,), swa_window=2),
+        KVLayout(
+            tuple(pools), (0, 0, 1, 1), dense_layers=(0, 1), sliding_layers={2: (2,), 4: (3,)}
+        ),
         torch.stack((dense_pages, swa_pages)),
         tails,
         kept_positions=positions,
@@ -174,10 +178,11 @@ def test_eager_compaction_rebases_masked_swa_window_and_tail(per_layer):
     )
     for i, (length, tail) in enumerate(zip(lengths, tails, strict=True)):
         end = length + tail
-        for layer in range(3):
-            if layer == 2:
-                pages, start = swa_pages[i], 4
-                source = torch.arange(length - 2, end, device=device)
+        for layer in range(4):
+            if layer >= 2:
+                window = 2 if layer == 2 else 4
+                pages, start = swa_pages[i], 6 - window
+                source = torch.arange(length - window, end, device=device)
             else:
                 pages, start = dense_pages[i], 2
                 selected = positions[i, layer if per_layer else 0]

@@ -163,6 +163,11 @@ inside the callback. With overlap, the next forward can reuse the request
 before the previous iteration's resource update. Keep the callback local
 and read-only with respect to KV pages. Ranks without prefill work skip it.
 The existing `on_context_step_end` still receives only completed prompts.
+Return the IDs of requests with missing observations from `on_context_chunk_end`.
+The eviction manager skips those requests until release or replay. Ranks sharing
+scores agree on missing inputs in the same exchange that checks request order.
+A callback must not raise for missing data. Unexpected errors propagate after
+the forward stream handoff.
 
 These lifecycle points reuse PyExecutor's existing request cycle. When
 iteration-driven compression is enabled, the framework registers the
@@ -220,7 +225,28 @@ before the method takes ownership of cache history.
 The internal tuple describes support and does not enable modes in the engine.
 Use the existing `SpeculativeDecodingMode` members. TriAttention lists MTP,
 MTP-EAGLE and EAGLE3 for `union`, and leaves the tuple empty for other
-policies. Test these declarations against the existing admission checks.
+modes. The target's selection also moves any appended draft layers. Draft
+layers do not need calibration or contribute to target scores.
+
+The dense mover requires one beam and compatible HND strides for each
+writer. TriAttention supports pipeline parallelism for `per_layer_perhead`.
+With request-sharing TP, replicated KV heads require `union`. The
+`mooncake-store` connector rejects compression that changes physical KV
+length because shrinking and regrowing a cache can invalidate page indices.
+
+#### Handle failures across ranks
+
+Set `cross_rank_stages` at binding for each stage that exchanges data on the current deployment.
+Leave it empty for local work, including independent attention DP requests.
+The executor reads this declaration once at initialization.
+
+A rank that fails a forward cannot skip a collective that its peers expect.
+With a declared cross-rank stage, the executor propagates the failure to its rank-crash handler, including during prefill.
+With overlap scheduling, a local failure could otherwise skip the previous batch's resource update.
+The worker group must restart. A response to the local client does not release peers waiting in a collective.
+
+Keep the request agreement checks, including participation by ranks with no eligible requests.
+The failure path adds no collective to successful steps.
 
 #### Execute a round
 
@@ -234,13 +260,17 @@ policies. Test these declarations against the existing admission checks.
 3. For dense movement, bind the policy's contiguous int32 position rows on
    the cache device once. Supply one `range(start, stop)` per request to
    `prepare_inputs`. Full-attention layers preserve the prefix before `start`.
-   Sliding layers write the most recent window at `[stop - window, stop)`.
+   TriAttention scores only full-attention layers. The mover groups sliding
+   layers by their effective window and copies each recent suffix to
+   `[stop - window, stop)`. The decode budget must cover the largest window
+   so the suffix stays outside the prompt. Independent recurrent state has
+   no per-token rows to move.
    Only write private, mutable slots and retain the committed history. The first
    `stop - start` entries of each decision row must be increasing absolute
    source positions in `[start, source_length)`. The remaining columns are
    padding. Test this property outside the hot path to avoid a device readback.
 4. Complete selection and compaction on the ordered stream. Pass the same
-   `stop` values to `update_cache_lengths` after the stream handoff. They
+   destination ranges to `update_cache_lengths` after the stream handoff. They
    exclude the target and draft reservations. Use the reservations recorded on
    each `EvictionRequest` for both movement and resizing. Capacity headroom is
    an allocation bound and can exceed a step's actual draft width.

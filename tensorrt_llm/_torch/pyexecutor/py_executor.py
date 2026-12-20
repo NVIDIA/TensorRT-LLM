@@ -1038,6 +1038,7 @@ class PyExecutor:
     # (_overlap_loop_stream_scope).
     _loop_on_execution_stream = False
     _on_context_chunk_end: Optional[Callable[[List[LlmRequest]], None]] = None
+    _requires_lockstep_updates = False
     # Whether the model opted into running the overlap loop on the execution
     # stream (RuntimeHooks.loop_on_execution_stream); read once at construction.
     _execution_stream_loop_armed = False
@@ -1597,6 +1598,7 @@ class PyExecutor:
         self.draft_kv_cache_manager = self.resource_manager.resource_managers.get(
             ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
         self._on_context_chunk_end = self.resource_manager.context_chunk_callback
+        self._requires_lockstep_updates = self.resource_manager.requires_lockstep_updates
         self._is_kv_manager_v2 = isinstance(self.kv_cache_manager,
                                             KVCacheManagerV2)
         # A request its transferred first token ends never decodes, so its
@@ -2874,6 +2876,7 @@ class PyExecutor:
     def _event_loop_wrapper(self) -> None:
         crashed = False
         watchdog = None
+        error_delivered = None
         self._event_loop_completed = False
         try:
             self._apply_dynamo_recompile_limit()
@@ -2899,20 +2902,24 @@ class PyExecutor:
             # tells peers nothing, so a crash after that point -- the single
             # most common trigger for this kill -- still strands them.
             crashed = not self._event_loop_completed
-            if (crashed
-                    and getattr(self, "enable_attention_dp", False) and getattr(
-                        self, "kv_connector_manager", None) is not None):
-                # A callback can fail outside the synchronized start/poll gates.
-                # Mark retention before cleanup wakes shutdown callers.
-                self._kv_connector_failed = True
             if crashed:
+                # A local response cannot release peers blocked in a resource collective.
+                if not self._requires_lockstep_updates:
+                    error_delivered = self._event_loop_error_delivered
+                protect_transfers = (self._requires_lockstep_updates
+                                     and self._kv_connector_moves_kv)
+                if protect_transfers or (getattr(
+                        self, "enable_attention_dp", False) and getattr(
+                            self, "kv_connector_manager", None) is not None):
+                    # Keep buffers alive if a transfer can still use them during teardown.
+                    self._kv_connector_failed = True
                 # Armed BEFORE the error is reported and logged and before
                 # cleanup: cleanup can block without bound on a send handle
                 # wedged by the crash. A kill placed after it could be
                 # delayed or never fire.
                 watchdog = start_rank_crash_kill_watchdog(
                     self.dist.world_size,
-                    error_delivered=self._event_loop_error_delivered,
+                    error_delivered=error_delivered,
                 )
                 # One of the executor's own error exits: an out-of-memory
                 # crash is reported in every monitor mode but off, on its own
@@ -2979,10 +2986,9 @@ class PyExecutor:
                     if watchdog is not None:
                         watchdog.cancel()
                         deadline = watchdog.deadline
-                    hard_kill_on_rank_crash(
-                        self.dist.world_size,
-                        deadline=deadline,
-                        error_delivered=self._event_loop_error_delivered)
+                    hard_kill_on_rank_crash(self.dist.world_size,
+                                            deadline=deadline,
+                                            error_delivered=error_delivered)
 
     @property
     def is_warmup(self) -> bool:
@@ -3715,6 +3721,7 @@ class PyExecutor:
             raise RuntimeError(
                 "Cannot release resources after an executor hang")
         self._on_context_chunk_end = None
+        self._requires_lockstep_updates = False
         self.resource_manager = None
         self.scheduler = None
         self.kv_cache_manager = None
@@ -14756,6 +14763,12 @@ class PyExecutor:
                 if isinstance(outputs, dict):
                     self.runtime_draft_len = outputs.pop(
                         "runtime_draft_len", self.runtime_draft_len)
+                elif (outputs is None and microbatch_id is None
+                      and self._requires_lockstep_updates):
+                    # Intermediate pipeline stages can legitimately have no local output.
+                    raise RuntimeError(
+                        "Missing forward output before a cross-rank resource update"
+                    )
                 if track_gate_widths:
                     # DSpark can produce a wider block than this forward verified.
                     scheduled_requests.gate_verify_draft_len = self.runtime_draft_len
@@ -14771,6 +14784,7 @@ class PyExecutor:
                     self.kv_cache_manager.finish_inforward_snapshots(
                         scheduled_requests)
 
+                observer_error = None
                 # Overlap can run the next chunk before update_resources sees this one.
                 if (num_ctx_tokens and self._on_context_chunk_end is not None
                         and not self.is_warmup and outputs is not None):
@@ -14779,7 +14793,11 @@ class PyExecutor:
                         if not req.is_dummy and req.context_chunk_size > 0
                     ]
                     if chunks:
-                        self._on_context_chunk_end(chunks)
+                        try:
+                            self._on_context_chunk_end(chunks)
+                        except Exception as error:
+                            # Finish the successful forward's stream handoff before propagating.
+                            observer_error = error
 
             # Ensure the default stream waits for execution_stream to complete
             # before downstream operations use the outputs.
@@ -14794,6 +14812,8 @@ class PyExecutor:
                     wait_for_input_copy=self._wait_for_model_engine_input_copy)
 
             self._kv_connector_wait_for_save()
+            if observer_error is not None:
+                raise observer_error
             if route_capture is not None:
                 route_capture.finish_forward()  # R3: disarm between forwards
 
@@ -14829,6 +14849,10 @@ class PyExecutor:
                 # unblock peers without another connector collective. TP1 has
                 # no peers and retains its unsafe executor until process exit.
                 self._kv_connector_fail(error_msg)
+            if self._requires_lockstep_updates:
+                # Local recovery would skip the collective or drop a pending overlap batch.
+                # Let the event-loop crash handler release the other ranks.
+                raise
             self._handle_errors(error_msg)
             return None
 

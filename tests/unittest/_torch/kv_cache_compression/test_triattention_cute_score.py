@@ -339,14 +339,30 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
         scratch_sizes.append(scratch.numel())
     torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
     assert scratch_sizes[1] * 20 < scratch_sizes[0]
-    # Verify the real scheduling path borrows a stream-local score buffer.
+    # A batch can temporarily grow the score buffer without pinning its peak size.
     with mock.patch.object(torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")):
         assert tri._batch_score_buffer(1) is None
+        baseline = torch.cuda.memory_allocated()
         first = tri._batch_score_buffer(2)
         assert first.data_ptr() != tri._single_request_scores.data_ptr()
-        assert tri._batch_score_buffer(2).data_ptr() == first.data_ptr()
-        with torch.cuda.stream(torch.cuda.Stream()):
+        assert torch.cuda.memory_allocated() >= baseline + first.nbytes
+        other = torch.cuda.Stream()
+        allocate_raw = triattention.Buffers._allocate_raw
+
+        def allocate_on_other_stream(size):
+            assert torch.cuda.current_stream() == other
+            return allocate_raw(size)
+
+        with (
+            torch.cuda.stream(other),
+            mock.patch.object(
+                triattention.Buffers, "_allocate_raw", side_effect=allocate_on_other_stream
+            ),
+        ):
             assert tri._batch_score_buffer(2).data_ptr() != first.data_ptr()
+        del first
+        assert tri._batch_score_buffer(1) is None
+        assert torch.cuda.memory_allocated() == baseline
         with pytest.raises(ValueError, match="batch capacity"):
             tri._batch_score_buffer(tri._request_capacity + 1)
 
@@ -413,11 +429,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
                 mock.patch.object(
                     torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")
                 ),
-                mock.patch.object(
-                    triattention,
-                    "get_memory_buffers",
-                    return_value=SimpleNamespace(get_buffer=allocate),
-                ),
+                mock.patch.object(triattention.Buffers, "_allocate_raw", allocate),
                 mock.patch.object(
                     tri.compaction, "prepare_inputs", wraps=tri.compaction.prepare_inputs
                 ) as execute,

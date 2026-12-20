@@ -3071,6 +3071,8 @@ class BlockManager:
 # KV-cache compression framework (BaseResourceManager-based)             #
 # --------------------------------------------------------------------- #
 
+CompressionStage = Literal["input", "scoring"]
+
 
 class KVCacheCompressionManager(BaseResourceManager):
     """Framework base for KV-cache compression methods in PyExecutor.
@@ -3081,6 +3083,9 @@ class KVCacheCompressionManager(BaseResourceManager):
     mappings, or migration lifecycle.
     """
 
+    # Declare the stages that exchange data on this deployment before the executor starts.
+    cross_rank_stages: Tuple[CompressionStage, ...] = ()
+    _missing_context_ids: Optional[Set[int]] = None
     uses_iteration_lifecycle = True
     provides_cold_page_codec = False
     #: Version of the page format this method's cold-page codec writes. A
@@ -3095,6 +3100,10 @@ class KVCacheCompressionManager(BaseResourceManager):
         *,
         pretrained_config: Optional["PretrainedConfig"] = None,
     ) -> None:
+        if type(
+                self
+        ).on_context_chunk_end is not KVCacheCompressionManager.on_context_chunk_end:
+            self._missing_context_ids = set()
         self.config = config
         self.pretrained_config = pretrained_config
         self.kv_cache_manager: Optional["KVCacheManagerV2"] = None
@@ -3218,8 +3227,11 @@ class KVCacheCompressionManager(BaseResourceManager):
         """
 
     def on_context_chunk_end(self, requests: List["LlmRequest"],
-                             **kwargs) -> None:
-        """Observe this forward's local prefill chunks, including final chunks.
+                             **kwargs) -> Optional[Sequence[int]]:
+        """Return IDs with missing observations, or None if every chunk was observed.
+
+        A missing chunk makes that request's input incomplete until release or replay.
+        Report missing data explicitly. Unexpected exceptions are execution failures.
 
         Runs on the execution stream before request positions advance. Read
         context_current_position and context_chunk_size now. Do not resize
@@ -3281,6 +3293,8 @@ class KVCacheCompressionManager(BaseResourceManager):
         """
         for req in scheduled_batch.context_requests:
             if req.is_first_context_chunk:
+                if self._missing_context_ids:
+                    self._missing_context_ids.discard(req.py_request_id)
                 self.on_request_init(req)
         self.on_generation_step_begin(scheduled_batch)
 
@@ -3310,6 +3324,8 @@ class KVCacheCompressionManager(BaseResourceManager):
     def free_resources(self, request: "LlmRequest") -> None:
         """Fire :meth:`on_request_finish`."""
         self.on_request_finish(request)
+        if self._missing_context_ids:
+            self._missing_context_ids.discard(request.py_request_id)
 
 
 class ResourceManager:
@@ -3348,16 +3364,30 @@ class ResourceManager:
         return self.resource_managers.get(type)
 
     @property
+    def requires_lockstep_updates(self) -> bool:
+        """A rank cannot skip an update while its peers enter a compression collective."""
+        manager = self.resource_managers.get(
+            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
+        return isinstance(manager, KVCacheCompressionManager) and bool(
+            manager.cross_rank_stages)
+
+    @property
     def context_chunk_callback(
             self) -> Optional[Callable[[List[LlmRequest]], None]]:
         """Bind only an implemented hook before the executor enters its forward loop."""
         manager = self.resource_managers.get(
             ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
-        if (isinstance(manager, KVCacheCompressionManager)
-                and type(manager).on_context_chunk_end
-                is not KVCacheCompressionManager.on_context_chunk_end):
-            return manager.on_context_chunk_end
-        return None
+        if not isinstance(manager, KVCacheCompressionManager):
+            return None
+        missing = manager._missing_context_ids
+        if missing is None:
+            return None
+
+        def observe(requests: List[LlmRequest]) -> None:
+            if unavailable := manager.on_context_chunk_end(requests):
+                missing.update(unavailable)
+
+        return observe
 
     def get_request_kv_block_budgets(
             self,

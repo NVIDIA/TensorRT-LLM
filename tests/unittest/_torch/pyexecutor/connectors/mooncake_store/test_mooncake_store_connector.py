@@ -95,6 +95,7 @@ from tensorrt_llm.llmapi.llm_args import (
     NGramDecodingConfig,
     SADecodingConfig,
     SpeculativeConfig,
+    TriAttentionKvCacheCompressionConfig,
 )
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
@@ -5304,6 +5305,18 @@ def test_node_budget_counts_codec_arenas_without_stage_through_host():
         )
     # The codec's staging is not stage_through_host's to turn off.
     assert "turn off stage_through_host" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "connector", [MooncakeStoreConnectorScheduler, MooncakeStoreConnectorWorker]
+)
+def test_token_eviction_rejected_before_opening_store(connector):
+    args = make_llm_args()
+    args.kv_cache_compression_config = TriAttentionKvCacheCompressionConfig(
+        calibration_path="unused.pt"
+    )
+    with pytest.raises(NotImplementedError, match="mooncake-store.*physical KV length"):
+        connector(args)
 
 
 @pytest.mark.parametrize("quant", ["nvfp4", "turboquant", None])

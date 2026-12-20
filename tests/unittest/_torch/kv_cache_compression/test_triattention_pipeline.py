@@ -99,6 +99,81 @@ class TestConfigAndFactory:
             )
         init.assert_not_called()
 
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize(
+        "mode, pp, tp, attention_dp, error",
+        [
+            ("union", 2, 1, False, "pipeline parallelism"),
+            ("per_head", 2, 1, False, "pipeline parallelism"),
+            ("per_layer_perhead", 2, 1, False, None),
+            ("per_head", 1, 16, False, "replicated KV heads"),
+            ("per_layer_perhead", 1, 16, False, "replicated KV heads"),
+            ("union", 1, 16, False, None),
+            ("per_head", 1, 8, False, None),
+            ("per_head", 1, 16, True, None),
+        ],
+    )
+    def test_parallelism_before_calibration_and_at_bind(self, mode, pp, tp, attention_dp, error):
+        pretrained = _make_hf_config(
+            num_hidden_layers=2, num_attention_heads=64, num_key_value_heads=8
+        )
+        engine = _factory_model_engine(pretrained)
+        cache = _make_fake_v2()
+        cache.mapping = engine.mapping = Mapping(
+            world_size=pp * tp, pp_size=pp, tp_size=tp, enable_attention_dp=attention_dp
+        )
+        config = _make_tri_config(eviction_mode=mode)
+        kv = SimpleNamespace(enable_block_reuse=False)
+        with (
+            mock.patch("tensorrt_llm._torch.pyexecutor._util.is_sm_100f", return_value=True),
+            mock.patch.object(TriAttentionCompressionManager, "_load_calibration") as load,
+            mock.patch.object(TriAttentionCompressionManager, "_initialize_dense_kv") as initialize,
+        ):
+            if error:
+                with pytest.raises(ValueError, match=error):
+                    create_kv_cache_compression_manager(
+                        config, model_engine=engine, kv_cache_config=kv
+                    )
+                load.assert_not_called()
+                method = TriAttentionCompressionManager(config, pretrained_config=pretrained)
+                with pytest.raises(ValueError, match=error):
+                    method.bind_kv_cache_managers(cache)
+                initialize.assert_not_called()
+                assert not cache.kv_compression_manages_history
+                return
+            method = create_kv_cache_compression_manager(
+                config, model_engine=engine, kv_cache_config=kv
+            )
+            assert isinstance(method, TriAttentionCompressionManager)
+            method.bind_kv_cache_managers(cache)
+            initialize.assert_called_once_with()
+            assert cache.kv_compression_manages_history
+
+    @pytest.mark.cpu_only
+    def test_replication_uses_global_heads_of_each_scored_layer(self):
+        from tensorrt_llm._torch.model_config import KVCacheLayerSpec
+
+        pretrained = _make_hf_config(
+            num_hidden_layers=2, num_attention_heads=64, num_key_value_heads=16
+        )
+        engine = _factory_model_engine(pretrained)
+        engine.mapping = Mapping(world_size=16, tp_size=16)
+        specs = [KVCacheLayerSpec(64, 16, 64), KVCacheLayerSpec(64, 8, 64)]
+        engine.model.model_config.kv_cache_layer_specs = specs
+        config = _make_tri_config(eviction_mode="per_layer_perhead")
+        kv = SimpleNamespace(enable_block_reuse=False)
+        with (
+            mock.patch("tensorrt_llm._torch.pyexecutor._util.is_sm_100f", return_value=True),
+            mock.patch.object(TriAttentionCompressionManager, "_load_calibration") as load,
+        ):
+            with pytest.raises(ValueError, match="replicated KV heads"):
+                create_kv_cache_compression_manager(config, model_engine=engine, kv_cache_config=kv)
+            load.assert_not_called()
+            # A sliding layer keeps the same trailing window on each replica.
+            specs[1] = KVCacheLayerSpec(64, 8, 64, attention_window=4)
+            create_kv_cache_compression_manager(config, model_engine=engine, kv_cache_config=kv)
+            load.assert_called_once_with()
+
     def test_factory_allows_block_reuse_and_propagates_config_fields(self) -> None:
         # The factory contract is independent of GPU-owned persistent buffers.
         fake_v2 = _make_fake_v2(enable_block_reuse=True)
@@ -468,6 +543,88 @@ class TestEvictionLifecycle:
         )
         cache.resize.assert_called_once_with(1024 + manager.budget, None)
 
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize(
+        "mode, reuse_target, appended",
+        [("EAGLE3_ONE_MODEL", False, 1), ("MTP", False, 2), ("EAGLE3_ONE_MODEL", True, 0)],
+    )
+    def test_shared_manager_scores_target_and_moves_appended_kv(self, mode, reuse_target, appended):
+        from tensorrt_llm._torch.kv_cache_compression.triattention import triattention
+        from tensorrt_llm._torch.pyexecutor.resource_manager import get_pp_layers
+        from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
+
+        # The appended layer must not inherit the decoder's first sliding window.
+        engine = _factory_model_engine(
+            _make_hf_config(
+                num_hidden_layers=2,
+                num_attention_heads=2,
+                num_key_value_heads=1,
+                layer_types=["sliding_attention", "full_attention"],
+                sliding_window=4,
+            )
+        )
+        engine.mapping = Mapping(world_size=2, tp_size=2, enable_attention_dp=True)
+        engine.spec_config = SimpleNamespace(
+            spec_dec_mode=SpeculativeDecodingMode[mode],
+            _use_shared_kv_cache=reuse_target,
+            _num_draft_hidden_layers=1,
+            num_nextn_predict_layers=2,
+        )
+        target = _make_fake_v2()
+        target.mapping = engine.mapping
+        target.pp_layers, _ = get_pp_layers(2, engine.mapping, engine.spec_config)
+        target._legacy_draft_layer_ids = set(target.pp_layers[2:])
+        target.layer_offsets = target.layer_to_pool_mapping_dict = {i: i for i in target.pp_layers}
+        pools = [torch.empty(1, 2, 1, 32, 64) for _ in target.pp_layers]
+        target.get_buffers = lambda layer, kv_layout: pools[layer]
+        with (
+            mock.patch("tensorrt_llm._torch.pyexecutor._util.is_sm_100f", return_value=True),
+            mock.patch.object(triattention, "DenseKVCompaction") as copy,
+            mock.patch.object(
+                triattention, "build_score_pipeline", return_value=(None, None)
+            ) as score,
+            mock.patch.object(TriAttentionCompressionManager, "_warmup_eviction"),
+        ):
+            method = create_kv_cache_compression_manager(
+                _make_tri_config(),
+                model_engine=engine,
+                kv_cache_config=SimpleNamespace(enable_block_reuse=False),
+                has_independent_draft_kv_cache=False,
+            )
+            assert isinstance(method, TriAttentionCompressionManager)
+            method._calibration_q_real[1].fill_(1.0)
+            method.bind_kv_cache_managers(target)
+
+        moved = copy.call_args.args[2]
+        assert moved.global_layer_ids == tuple(range(2 + appended))
+        assert moved.dense_layers == tuple(range(1, 2 + appended))
+        assert moved.sliding_layers == {4: (0,)}
+        scored = score.call_args.args[0]
+        assert scored.global_layer_ids == (1,)
+        assert scored.dense_layers == (0,)
+        assert scored.layer_pools[scored.dense_layers[0]] is pools[1]
+        assert scored.layer_pool_ids[scored.dense_layers[0]] == 1
+        assert score.call_args.kwargs["q_real"][scored.dense_layers[0]].eq(1.0).all()
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("independent", [False, True])
+    @pytest.mark.parametrize("mode", ["per_head", "per_layer_perhead"])
+    def test_direct_bind_requires_union_for_draft_kv(self, mode, independent):
+        target = _make_fake_v2()
+        draft = _make_fake_v2(is_draft=True) if independent else None
+        if draft is None:
+            target.pp_layers = [0, 1, 2]
+            target.layer_offsets = {i: i for i in target.pp_layers}
+            target._legacy_draft_layer_ids = {2}
+        method = TriAttentionCompressionManager(
+            _make_tri_config(eviction_mode=mode), pretrained_config=_make_test_pretrained_config()
+        )
+        with pytest.raises(ValueError, match="eviction_mode='union'"):
+            method.bind_kv_cache_managers(target, draft)
+        assert method.kv_cache_manager is None
+        assert not target.kv_compression_manages_history
+        assert draft is None or not draft.kv_compression_manages_history
+
     @pytest.mark.parametrize("spec_mode", ["mtp", "eagle3"])
     def test_one_model_draft_co_compression_is_accepted(self, spec_mode):
         draft_manager = _make_fake_v2(is_draft=True)
@@ -529,10 +686,11 @@ class TestKernelMaskedSwa:
 
         layout = build_dense_kv_layout(cache, model_config=config.get_text_config())
         assert layout.dense_layers == (1, 3)
-        assert layout.swa_layers == (0, 2)
-        assert layout.swa_window == 128
+        assert layout.sliding_layers == {128: (0, 2)}
         cache.max_attention_window_vec = [130, None, 130, None]
-        assert build_dense_kv_layout(cache, model_config=config.get_text_config()).swa_window == 128
+        assert build_dense_kv_layout(
+            cache, model_config=config.get_text_config()
+        ).sliding_layers == {128: (0, 2)}
         cache._use_per_layer_page_tables = True
         cache._index_scale_ints = [2] * 4
         cache.get_layer_page_index_scale = lambda layer: 4 if layer == 1 else 2
@@ -547,3 +705,72 @@ class TestKernelMaskedSwa:
         method.pretrained_config = config
         with pytest.raises(ValueError, match="budget=127"):
             method.bind_kv_cache_managers(cache)
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("v2", [False, True])
+    def test_decoder_windows_override_config_and_skip_independent_state(self, v2):
+        from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
+            build_dense_kv_layout,
+        )
+
+        config = _make_hf_config(use_sliding_window=False, sliding_window=4)
+        engine = _factory_model_engine(config)
+        if v2:
+            engine.model.model = SimpleNamespace(sliding=[True, False, False, True], window=4)
+        else:
+            engine.model.model_config.extra_attrs = {
+                "attn_layers": {
+                    "0": lambda: SimpleNamespace(layer_idx=0, sliding_window=4),
+                    "2": lambda: SimpleNamespace(layer_idx=2, attention_window_size=None),
+                    "3": lambda: SimpleNamespace(layer_idx=3, attention_window_size=8),
+                }
+            }
+        with mock.patch("tensorrt_llm._torch.pyexecutor._util.is_sm_100f", return_value=True):
+            method = create_kv_cache_compression_manager(
+                _make_tri_config(),
+                model_engine=engine,
+                kv_cache_config=SimpleNamespace(enable_block_reuse=False),
+            )
+        assert isinstance(method, TriAttentionCompressionManager)
+        cache = _make_fake_v2()
+        cache.pp_layers = [0, 1, 2, 3]
+        cache.layer_offsets = cache.layer_to_pool_mapping_dict = {i: i for i in cache.pp_layers}
+        cache.is_local_recurrent_layer = lambda local: local == 1
+        cache.get_buffers = mock.Mock(return_value=torch.empty(1, 2, 1, 32, 64))
+        layout = build_dense_kv_layout(
+            cache,
+            model_config=config.get_text_config(),
+            attention_windows=method._attention_windows,
+        )
+        assert layout.global_layer_ids == (0, 2, 3)
+        assert layout.layer_pool_ids == (0, 2, 3)
+        assert layout.dense_layers == (1,)
+        assert layout.sliding_layers == ({4: (0, 2)} if v2 else {4: (0,), 8: (2,)})
+        assert [call.args[0] for call in cache.get_buffers.call_args_list] == [0, 2, 3]
+
+    @pytest.mark.cpu_only
+    def test_exaone_decoder_and_draft_windows(self):
+        config = _make_hf_config(
+            model_type="exaone_moe",
+            num_hidden_layers=4,
+            sliding_window=4,
+            layer_types=["sliding_attention"] * 3 + ["full_attention"],
+            sliding_windows=[4096, 8192, 4, 0],
+            mtp_layer_types=["sliding_attention"],
+            mtp_sliding_windows=[4],
+        )
+        method = TriAttentionCompressionManager(
+            _make_tri_config(budget=4096), pretrained_config=config
+        )
+        assert method._attention_windows == {0: 4096, 1: 8192, 2: 4, 3: None, 4: 4}
+        target, draft = _make_fake_v2(), _make_fake_v2(is_draft=True)
+        target.pp_layers = [0, 1, 2, 3]
+        target.layer_offsets = target.layer_to_pool_mapping_dict = {i: i for i in target.pp_layers}
+        target.get_buffers = mock.Mock(return_value=torch.empty(1, 2, 1, 32, 64))
+        draft.pp_layers = [4]
+        with pytest.raises(ValueError, match="draft compaction"):
+            method.bind_kv_cache_managers(target, draft)
+        assert not target.kv_compression_manages_history
+        assert not draft.kv_compression_manages_history
+        with pytest.raises(ValueError, match="budget=4096.*8192"):
+            method.bind_kv_cache_managers(target)

@@ -26,14 +26,15 @@ if TYPE_CHECKING:
 
 def update_cache_lengths(
     batch: Sequence[EvictionRequest],
-    retained_lengths: Sequence[int],
+    destinations: Sequence[range],
 ) -> None:
     """Account for every successful move before a resize can fail."""
-    if len(retained_lengths) != len(batch):
+    if len(destinations) != len(batch):
         raise ValueError("Each compacted request needs one retained length")
     targets, target_sizes = [], []
     drafts, draft_sizes = [], []
-    for item, kept in zip(batch, retained_lengths, strict=True):
+    for item, destination in zip(batch, destinations, strict=True):
+        kept = destination.stop
         request = item.request
         request.py_num_compressed_tokens += item.source_length - kept
         targets.append(item.target_cache)
@@ -49,9 +50,15 @@ def update_cache_lengths(
     ):
         if not caches:
             continue
+        if len(caches) == 1:
+            if not caches[0].resize(sizes[0], None):
+                raise RuntimeError(
+                    f"Failed to resize {name} KV for request {batch[0].request.py_request_id} to {sizes[0]} tokens"
+                )
+            continue
         owner = getattr(caches[0], "manager", None)
         resize_many = getattr(owner, "resize_many", None)
-        if len(caches) > 1 and resize_many is not None:
+        if resize_many is not None:
             results = resize_many(caches, sizes, [None] * len(caches))
         else:
             results = [cache.resize(size, None) for cache, size in zip(caches, sizes)]

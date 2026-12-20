@@ -4859,7 +4859,9 @@ class KvCacheCreator:
         return kv_cache_config.model_copy(update=dropped)
 
     def _create_kv_cache_compression_manager(
-        self, kv_cache_config: KvCacheConfig, has_separate_one_model_draft: bool
+        self,
+        kv_cache_config: KvCacheConfig,
+        has_separate_one_model_draft: bool = False
     ) -> Optional[KVCacheCompressionManager]:
         """Build the configured KV-cache compression manager.
 
@@ -5809,7 +5811,11 @@ def validate_kv_cache_compression_compatibility(
         supported = mode.is_mtp_eagle_one_model() or mode.is_eagle3_one_model()
         guidance = "one-model MTP-EAGLE or EAGLE3"
     else:
-        supported = mode.is_mtp_one_model() or mode.is_eagle3_one_model()
+        from ..kv_cache_compression.triattention.triattention import \
+            TriAttentionCompressionManager
+
+        supported = mode in TriAttentionCompressionManager.speculative_modes_for(
+            config)
         guidance = "one-model MTP or EAGLE3"
     if not supported:
         raise ValueError(
@@ -5927,6 +5933,8 @@ def create_kv_cache_compression_manager(
         return TriAttentionCompressionManager(
             config,
             pretrained_config=model_engine.model.model_config.pretrained_config,
+            model=model_engine.model,
+            mapping=model_engine.mapping,
         )
 
     logger.warning(

@@ -271,6 +271,18 @@ class TestResourceManagerAPI:
             target, batch, metadata, 2.0, include_finished_requests=True
         )
 
+    def test_only_cross_rank_stages_require_lockstep_updates(self, fake_kv_cache_manager):
+        resources = ResourceManager({})
+        assert not resources.requires_lockstep_updates
+        policy = _MockCompressionManager(fake_kv_cache_manager, [])
+        resources.register_resource_manager(
+            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER, policy
+        )
+        assert not resources.requires_lockstep_updates
+        for stage in ("input", "scoring"):
+            policy.cross_rank_stages = (stage,)
+            assert resources.requires_lockstep_updates
+
     def test_context_chunk_callback_is_opt_in(self, fake_kv_cache_manager):
         class Observer(_MockCompressionManager):
             def on_context_chunk_end(self, requests):

@@ -77,6 +77,7 @@ def make_fake_v2(enable_block_reuse=False, *, is_draft=False):
     fake_v2.kv_factor = 2
     fake_v2.layer_specs = None
     fake_v2._appended_draft_layer_specs = {}
+    fake_v2._legacy_draft_layer_ids = set()
     fake_v2.mapping = SimpleNamespace(
         tp_size=1,
         tp_rank=0,
@@ -90,6 +91,7 @@ def make_fake_v2(enable_block_reuse=False, *, is_draft=False):
     fake_v2.mixed_precision_high_layers = {}
     fake_v2._use_per_layer_page_tables = False
     fake_v2._inflight_draft_lens = {}
+    fake_v2._retained_generation_allocations = {}
     fake_v2._buffer_roles = set()
     fake_v2.max_beam_width = 1
     fake_v2.max_batch_size = 8
@@ -98,7 +100,7 @@ def make_fake_v2(enable_block_reuse=False, *, is_draft=False):
     fake_v2.max_total_draft_tokens = 0
     fake_v2._generation_kv_capacity_headroom = 1
     fake_v2.max_seq_len = 65536
-    fake_v2.tokens_per_block = 64
+    fake_v2.tokens_per_block = fake_v2._ledger_tokens_per_block = 64
     fake_v2.max_blocks_per_seq = 1028
     fake_v2.get_num_available_tokens = lambda *, token_num_upper_bound, **_: token_num_upper_bound
     fake_v2.max_attention_window_vec = []
@@ -329,10 +331,11 @@ def make_cute_buffers(
         target.max_blocks_per_seq = target._get_max_blocks_per_seq(seq_len)
         target._stream = torch.cuda.current_stream(layer_pools[0].device)
         target.pp_layers = list(range(num_layers))
-        target.layer_offsets = list(range(num_layers))
+        target.layer_offsets = {i: i for i in target.pp_layers}
         target.layer_to_pool_mapping_dict = dict(enumerate(layer_pool_ids))
         target.get_buffers = lambda layer, kv_layout: layer_pools[layer]
     manager = TriAttentionCompressionManager.__new__(TriAttentionCompressionManager)
+    manager._attention_windows = {}
     manager.kv_cache_manager = target
     manager.draft_kv_cache_manager = None
     manager.eviction_mode = eviction_mode
@@ -358,7 +361,9 @@ def make_cute_buffers(
         layout,
         kept_positions=manager._kept_positions,
     )
-    manager._build_score_runtime(score_token_capacity=seq_len, resident_requests=max_requests)
+    manager._build_score_runtime(
+        score_token_capacity=seq_len, score_layout=layout, resident_requests=max_requests
+    )
     return manager
 
 

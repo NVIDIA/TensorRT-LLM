@@ -352,8 +352,7 @@ def test_per_layer_score_selection_and_compaction_preserve_dense_layer_order():
         normalize_scores=False,
     )
     # No SWA in this layout: no window, no rebase row for the phase gather.
-    assert tri.compaction.swa_window is None
-    assert tri.compaction.swa_destination_starts is None
+    assert not tri.compaction.swa_windows
     # Native V2 staging contract: [pool, request, K/V, block] int32 pair with
     # a 4-aligned block width (PackedInt copy ABI) and a pinned host snapshot.
     table = tri.compaction.page_tables[0]

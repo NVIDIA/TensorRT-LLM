@@ -35,15 +35,19 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm.logger import logger
 
 from ...distributed import allgather
-from ...memory_buffer_utils import get_memory_buffers
+from ...memory_buffer_utils import Buffers
+from ...model_config import _get_kv_cache_layer_specs
 from ...modules.top_k import TopK, TopKImplementation
+from ...pyexecutor.config_utils import get_layer_attention_window
 from ...speculative.interface import SpeculativeDecodingMode
 from ..buffers import use_buffers
 from ..token_eviction.compaction import (
     DenseKVCompaction,
+    KVLayout,
     build_dense_kv_layout,
     update_cache_lengths,
 )
+from ..token_eviction.compaction.dense_kv import KVWriterLayouts
 from ..token_eviction.manager import EvictionCapabilities, EvictionRequest, TokenEvictionManager
 from .triattention_cute_score_fused import PADDED_HEAD_COLUMNS, build_score_pipeline
 from .triattention_kernels import (
@@ -56,7 +60,11 @@ from .triattention_kernels import (
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
-    from tensorrt_llm.llmapi.llm_args import TriAttentionKvCacheCompressionConfig
+    from tensorrt_llm.llmapi.llm_args import (
+        KvCacheCompressionConfig,
+        TriAttentionKvCacheCompressionConfig,
+    )
+    from tensorrt_llm.mapping import Mapping
 
     from ...pyexecutor.llm_request import LlmRequest
     from ...pyexecutor.scheduler import ScheduledRequests
@@ -73,6 +81,37 @@ _MEAN_PHASE_MAX_POSITION = 1 << 24
 _MEAN_PHASE_MAX_OFFSET = 1 << 16
 
 
+def _attention_windows(model, text_config) -> dict[int, int | None]:
+    """Read the decoder's effective windows once. A registered None means full attention."""
+    windows = {}
+    if getattr(text_config, "model_type", None) == "exaone_moe":
+        from ...models.modeling_exaone_moe import get_exaone_attention_window
+
+        # Resolve the whole decoder and MTP schedule, including layers on other PP ranks.
+        n = text_config.num_hidden_layers
+        draft_layers = len(getattr(text_config, "mtp_layer_types", None) or ())
+        windows = {
+            i: get_exaone_attention_window(text_config, i, i >= n) for i in range(n + draft_layers)
+        }
+
+    config = getattr(model, "model_config", None)
+    for ref in getattr(config, "extra_attrs", {}).get("attn_layers", {}).values():
+        layer = ref()
+        if hasattr(layer, "attention_window_size"):
+            windows[layer.layer_idx] = layer.attention_window_size
+        elif hasattr(layer, "sliding_window"):
+            windows[layer.layer_idx] = layer.sliding_window
+
+    # Modeling V2 GPT-OSS supplies its layer mask directly to the prefill and decode targets.
+    decoder = getattr(model, "model", None)
+    sliding = getattr(decoder, "sliding", None)
+    if isinstance(sliding, (list, tuple)) and hasattr(decoder, "window"):
+        windows.update(
+            {i: decoder.window if enabled else None for i, enabled in enumerate(sliding)}
+        )
+    return windows
+
+
 class TriAttentionCompressionManager(TokenEvictionManager):
     """KV-cache compression manager for periodic TriAttention eviction."""
 
@@ -83,11 +122,26 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         supports_independent_draft_kv_cache=True,
     )
 
+    @staticmethod
+    def speculative_modes_for(
+        config: "KvCacheCompressionConfig",
+    ) -> tuple[SpeculativeDecodingMode, ...]:
+        """Resolve the supported one-model modes before loading calibration."""
+        if not config.supports_speculative_decoding():
+            return ()
+        return (
+            SpeculativeDecodingMode.MTP,
+            SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL,
+            SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
+        )
+
     def __init__(
         self,
         config: "TriAttentionKvCacheCompressionConfig",
         *,
         pretrained_config: "PretrainedConfig",
+        model: torch.nn.Module | None = None,
+        mapping: Optional["Mapping"] = None,
     ) -> None:
         """Validate selector support before loading calibration or allocating buffers."""
         super().__init__(config, pretrained_config=pretrained_config)
@@ -96,16 +150,28 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 f"TriAttention budget must be at most 16384 for the Blackwell TopK selector; "
                 f"got {config.budget}"
             )
+        text_config = pretrained_config.get_text_config()
+        self._attention_windows = _attention_windows(model, text_config)
+        self._kv_writer_layouts = KVWriterLayouts(model) if model is not None else None
+        # The model describes global KV heads. Cache pools already contain the TP-local heads.
+        specs = _get_kv_cache_layer_specs(getattr(model, "model_config", None))
+        if specs:
+            self._global_kv_heads = tuple(spec.num_kv_heads for spec in specs)
+            for layer, spec in enumerate(specs):
+                self._attention_windows.setdefault(layer, spec.attention_window)
+        else:
+            self._global_kv_heads = getattr(
+                text_config,
+                "num_key_value_heads",
+                getattr(text_config, "num_attention_heads", None),
+            )
         self._prepared_generation_batch: Optional["ScheduledRequests"] = None
         self.budget = config.budget
         self.beta = config.beta
         self.eviction_mode = config.eviction_mode
-        if self.eviction_mode == "union":
-            self.supported_speculative_modes = (
-                SpeculativeDecodingMode.MTP,
-                SpeculativeDecodingMode.MTP_EAGLE_ONE_MODEL,
-                SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
-            )
+        self.supported_speculative_modes = self.speculative_modes_for(config)
+        if mapping is not None:
+            self._validate_parallelism(mapping)
         if self.eviction_mode == "union" and not config.normalize_scores:
             logger.warning("TriAttention union mode enables score normalization")
         self.normalize_scores = self.eviction_mode == "union" or config.normalize_scores
@@ -113,12 +179,59 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self.calibration_path = config.calibration_path
         self._load_calibration()
 
+    def _validate_parallelism(self, mapping: "Mapping") -> None:
+        """Require all layers and query heads that contribute to each decision."""
+        if mapping.pp_size > 1 and self.eviction_mode != "per_layer_perhead":
+            raise ValueError(
+                f"TriAttention {self.eviction_mode} requires cross-layer scores and does not "
+                "support pipeline parallelism. Use per_layer_perhead for PP."
+            )
+        if (
+            self.eviction_mode == "union"
+            or mapping.tp_size == 1
+            or not mapping.tp_group_shares_requests
+        ):
+            return
+        heads = self._global_kv_heads
+        if isinstance(heads, (tuple, list)):
+            # Sliding layers retain their window independently of the per-head selection.
+            text_config = self.pretrained_config.get_text_config()
+            scored = []
+            for layer, count in enumerate(heads):
+                if not count:
+                    continue
+                window = (
+                    self._attention_windows[layer]
+                    if layer in self._attention_windows
+                    else get_layer_attention_window(text_config, layer)
+                )
+                if window is None:
+                    scored.append(count)
+            heads = min(scored, default=None)
+        if heads is None or mapping.tp_size > heads:
+            raise ValueError(
+                f"TriAttention {self.eviction_mode} cannot score replicated KV heads. "
+                f"TP size {mapping.tp_size} requires at least that many global KV heads "
+                f"on each scored layer (minimum: {heads}). Use union for replicated heads."
+            )
+
     def bind_kv_cache_managers(
         self,
         kv_cache_manager: KVCacheManagerV2,
         draft_kv_cache_manager: Optional[KVCacheManagerV2] = None,
     ) -> None:
         """Finalize state whose geometry is owned by the constructed KVCMs."""
+        mapping = kv_cache_manager.mapping
+        self._validate_parallelism(mapping)
+        if self.eviction_mode != "union" and (
+            draft_kv_cache_manager is not None or kv_cache_manager.draft_layer_ids
+        ):
+            raise ValueError("TriAttention requires eviction_mode='union' to compact draft KV")
+        if draft_kv_cache_manager is not None and (
+            any(self._attention_windows.get(i) for i in draft_kv_cache_manager.pp_layers)
+            or any(draft_kv_cache_manager.max_attention_window_vec or ())
+        ):
+            raise ValueError("Dense draft compaction requires full-attention layers")
         max_draft_tokens = int(kv_cache_manager.max_total_draft_tokens)
         # Crossing a cadence can overshoot by D accepted draft tokens; one
         # suspended due round may resume with another 1 + D confirmed tokens.
@@ -127,7 +240,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             triton.cdiv(required_selection_width, _SELECTION_WIDTH_ALIGNMENT)
             * _SELECTION_WIDTH_ALIGNMENT
         )
-        mapping = kv_cache_manager.mapping
         share_scores = (
             self.eviction_mode == "union"
             and mapping.tp_size > 1
@@ -222,6 +334,8 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     def on_request_init(self, request: "LlmRequest", **kwargs) -> None:
         """Validate phase positions without allocating request-dependent storage."""
+        if self._unreclaimed_slots:
+            self._unreclaimed_slots.pop(request.py_request_id, None)
         max_position = int(request.py_prompt_len) + min(
             int(request.py_max_new_tokens),
             max(int(self.kv_cache_manager.max_seq_len) - int(request.py_prompt_len), 0),
@@ -274,20 +388,32 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             return
         count = len(candidates)
         scores = self._batch_score_buffer(count)
-        # Commit each serial move before starting the next request.
-        batches = ([item] for item in candidates) if count > 1 and scores is None else (candidates,)
         compaction = self.compaction
-        for batch in batches:
-            destinations = [
-                range(item.request.py_prompt_len, item.request.py_prompt_len + self.budget)
-                for item in batch
-            ]
-            with use_buffers(compaction.last_use, consumer=self.kv_cache_manager._stream) as stream:
+        consumer = self.kv_cache_manager._stream
+        serial = count > 1 and scores is None
+        batches = ([item] for item in candidates) if serial else (candidates,)
+
+        # Keep ownership across serial rounds on the same stream. A different consumer
+        # must see each move before resize can release that request's pages.
+        with use_buffers(compaction.last_use, consumer=consumer) as stream:
+            for batch in batches:
+                destinations = [
+                    range(item.request.py_prompt_len, item.request.py_prompt_len + self.budget)
+                    for item in batch
+                ]
                 compaction.prepare_inputs(batch, stream, destinations)
                 self.select_tokens(batch, score_buffer=scores)
                 compaction.compact(len(batch))
-            kept = [destination.stop for destination in destinations]
-            update_cache_lengths(batch, kept)
+                if batch[-1] is candidates[-1]:
+                    break
+                if stream is not None and consumer != stream:
+                    compaction.last_use.record(stream)
+                    consumer.wait_event(compaction.last_use)
+                update_cache_lengths(batch, destinations)
+        update_cache_lengths(batch, destinations)
+        if self._unreclaimed_slots:
+            for item in candidates:
+                self._unreclaimed_slots.pop(item.request.py_request_id, None)
 
     def _batch_score_buffer(self, count: int) -> torch.Tensor | None:
         """TP union uses the resident row so peers issue the same sequence of collectives."""
@@ -297,15 +423,10 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             raise ValueError("TriAttention request count exceeds batch capacity")
         scores = self._single_request_scores
         try:
-            # Keep the compiled single-request buffer intact and reuse extra rows on this stream.
+            # The caller stream owns this allocation for one round. A named buffer
+            # would keep the largest batch alive through subsequent prefills.
             with torch.cuda.device_of(scores):
-                stream = torch.cuda.current_stream()
-                return get_memory_buffers().get_buffer(
-                    [scores.numel() * count],
-                    scores.dtype,
-                    buffer_name=f"kvcc_batch_scores_{stream.cuda_stream}",
-                    reserve_buffer=False,
-                )
+                return Buffers._allocate_raw(scores.nbytes * count).view(scores.dtype)
         except torch.OutOfMemoryError:
             logger.warning_once(
                 f"Use serial eviction for {count} requests after allocation failure "
@@ -389,17 +510,38 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     def _initialize_dense_kv(self) -> None:
         """Bind the local calibration and compile the score pipeline."""
+        draft_layers = set(self.kv_cache_manager.draft_layer_ids)
+        # Appended draft layers do not repeat the decoder's window pattern.
+        for layer in draft_layers:
+            self._attention_windows.setdefault(layer, None)
         layout = build_dense_kv_layout(
-            self.kv_cache_manager, model_config=self.pretrained_config.get_text_config()
+            self.kv_cache_manager,
+            model_config=self.pretrained_config.get_text_config(),
+            attention_windows=self._attention_windows,
         )
-        if layout.swa_window is not None and self.budget < layout.swa_window:
+        longest_window = max(layout.sliding_layers, default=0)
+        if self.budget < longest_window:
             raise ValueError(
-                f"TriAttention budget={self.budget} must cover the sliding window {layout.swa_window}"
+                f"TriAttention budget={self.budget} must cover the sliding window {longest_window}"
             )
-        anchor_pool = layout.layer_pools[layout.dense_layers[0]]
+        # Only full-attention target layers need calibration. The mover keeps the full layout.
+        score_layout = layout
+        if draft_layers or layout.sliding_layers:
+            scored = [
+                i for i in layout.dense_layers if layout.global_layer_ids[i] not in draft_layers
+            ]
+            if not scored:
+                raise ValueError("TriAttention requires a full-attention target layer")
+            score_layout = KVLayout(
+                layer_pools=tuple(layout.layer_pools[i] for i in scored),
+                layer_pool_ids=tuple(layout.layer_pool_ids[i] for i in scored),
+                dense_layers=tuple(range(len(scored))),
+                global_layer_ids=tuple(layout.global_layer_ids[i] for i in scored),
+            )
+        anchor_pool = score_layout.layer_pools[score_layout.dense_layers[0]]
         self._device = device = anchor_pool.device
         _, _, num_kv_heads, tokens_per_block, _ = anchor_pool.shape
-        global_layers = self.kv_cache_manager.pp_layers
+        global_layers = score_layout.global_layer_ids
         if global_layers and max(global_layers) >= self._calibration_q_real.shape[0]:
             raise ValueError(
                 f"TriAttention calibration has {self._calibration_q_real.shape[0]} layers, "
@@ -434,7 +576,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._score_mlr_coef = mlr_coef
 
         self._phase_omega = self._omega.to(device=device, dtype=torch.float32).contiguous()
-        self._num_layers = len(layout.dense_layers)
+        self._num_layers = len(score_layout.dense_layers)
         self._num_q_heads = num_q_heads
         self._num_kv_heads = int(num_kv_heads)
         self._allocate_score_buffers(tp_size=tp_size, num_freqs=num_freqs)
@@ -443,8 +585,13 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             self.draft_kv_cache_manager,
             layout,
             kept_positions=self._kept_positions,
+            max_requests_per_round=1
+            if "scoring" in self.cross_rank_stages
+            else self._request_capacity,
         )
-        self._build_score_runtime(score_token_capacity=self._selection_width_capacity + 128)
+        self._build_score_runtime(
+            score_token_capacity=self._selection_width_capacity + 128, score_layout=score_layout
+        )
         self._warmup_eviction()
 
         logger.info(
@@ -499,11 +646,12 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self,
         *,
         score_token_capacity: int,
+        score_layout: KVLayout,
         resident_requests: int = 1,
     ) -> None:
         """Compile against the same page-table snapshot as compaction."""
         scores, launch_score = build_score_pipeline(
-            self.compaction.layout,
+            score_layout,
             block_offsets=self.compaction.block_offsets,
             source_lengths=self.compaction.source_lengths,
             prompt_lengths=self.compaction.prefix_lengths,
