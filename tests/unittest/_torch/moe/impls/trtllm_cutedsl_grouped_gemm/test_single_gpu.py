@@ -1,6 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CuTe DSL FC1 weight and scale interleaving and FC2 evict-first tuning."""
+"""CuTe DSL NVFP4 FC1 layouts and FC2 evict-first tuning.
+
+FC1 weights and scales use [gate16, up16] row groups on Rubin and [up64, gate64] on Blackwell.
+
+The FC2 evict-first runner tunes up to ``MoEDecodeOptions.fc2_weights_evict_first_rows``.
+When DEP4 warmup reaches that bound, the profiles and cache keys stay unchanged.
+"""
 
 from types import SimpleNamespace
 
@@ -15,7 +21,7 @@ from _torch.moe.impls.trtllm_cutedsl_grouped_gemm._fc1 import (
 )
 
 import tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops as cute_dsl_custom_ops
-from tensorrt_llm._torch.autotuner import AutoTuner
+from tensorrt_llm._torch.autotuner import AutoTuner, TuningConfig
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.moe.fused_moe import quantization as quant_mod
 from tensorrt_llm._torch.moe.fused_moe.quantization import (
@@ -125,8 +131,9 @@ def test_eplb_hooks_skip_non_gated_modules(monkeypatch):
     assert torch.equal(module.local_shared_w3_w1_tensors, raw)
 
 
-# Qwen3.5-397B NVFP4 under DEP4: 512 experts, top-10, EP4 (128 local experts), hidden 4096, expert I 1024.
-_EXPERTS, _TOP_K, _LOCAL, _HIDDEN, _INTER = 512, 10, 128, 4096, 1024
+# Qwen3.5-397B NVFP4 under DEP4.
+_DEP4_EXPERTS, _DEP4_TOP_K, _DEP4_LOCAL = 512, 10, 128
+_DEP4_HIDDEN, _DEP4_INTERMEDIATE = 4096, 1024
 # DEP4 GEN reference: CUDA graphs up to 48 requests x 7 rows (MTP 6) per rank. The evict-first bound is
 # those rows x dp_size; the generation-only autotuner warmup runs 48 x 7 rows per rank, which the EP4
 # dispatch receives from every rank.
@@ -134,12 +141,14 @@ _DEP4_BOUND = 48 * 7 * 4
 _DEP4_TUNING_TOKENS = 4 * 48 * 7
 
 
-def _evict_first_runner(monkeypatch, tile_size: int, evict_first: bool, max_tokens: int):
+def _evict_first_runner(
+    monkeypatch: pytest.MonkeyPatch, tile_size: int, evict_first: bool, max_tokens: int
+) -> "cute_dsl_custom_ops.Sm100BlockScaledContiguousGroupedGemmFinalizeFusionRunner":
     monkeypatch.setattr(cute_dsl_custom_ops, "get_sm_version", lambda: 103)
     return cute_dsl_custom_ops.Sm100BlockScaledContiguousGroupedGemmFinalizeFusionRunner(
-        _EXPERTS,
-        _TOP_K,
-        _LOCAL,
+        _DEP4_EXPERTS,
+        _DEP4_TOP_K,
+        _DEP4_LOCAL,
         0,
         tile_size,
         torch.bfloat16,
@@ -148,36 +157,45 @@ def _evict_first_runner(monkeypatch, tile_size: int, evict_first: bool, max_toke
     )
 
 
-def _tuning_helper(tile_size: int):
-    return cute_dsl_custom_ops.GroupedGemmInputsHelper(_EXPERTS, _TOP_K, _LOCAL, 0, tile_size)
+def _tuning_helper(tile_size: int) -> cute_dsl_custom_ops.GroupedGemmInputsHelper:
+    return cute_dsl_custom_ops.GroupedGemmInputsHelper(
+        _DEP4_EXPERTS, _DEP4_TOP_K, _DEP4_LOCAL, 0, tile_size
+    )
 
 
-def _tuning_inputs(tokens: int, tile_size: int) -> list:
+def _tuning_inputs(tokens: int, tile_size: int) -> list[torch.Tensor]:
     """Shapes of the finalize op's inputs for a call of ``tokens`` tokens (meta tensors: only shapes matter)."""
     rows = _tuning_helper(tile_size).get_max_num_permuted_tokens(tokens)
     meta = dict(device="meta")
     return [
-        torch.empty((rows, _INTER // 2), **meta),
-        torch.empty((_LOCAL, _HIDDEN, _INTER // 2), **meta),
-        torch.empty((rows * _INTER // 16,), **meta),
-        torch.empty((_LOCAL, _HIDDEN, _INTER // 16), **meta),
-        torch.empty((_LOCAL,), **meta),
-        torch.empty((tokens, _HIDDEN), **meta),
+        torch.empty((rows, _DEP4_INTERMEDIATE // 2), **meta),
+        torch.empty((_DEP4_LOCAL, _DEP4_HIDDEN, _DEP4_INTERMEDIATE // 2), **meta),
+        torch.empty((rows * _DEP4_INTERMEDIATE // 16,), **meta),
+        torch.empty((_DEP4_LOCAL, _DEP4_HIDDEN, _DEP4_INTERMEDIATE // 16), **meta),
+        torch.empty((_DEP4_LOCAL,), **meta),
+        torch.empty((tokens, _DEP4_HIDDEN), **meta),
         torch.empty((rows // tile_size,), **meta),
         torch.empty((rows // tile_size,), **meta),
         torch.empty((rows,), **meta),
         torch.empty((1,), **meta),
-        torch.empty((tokens, _TOP_K), **meta),
+        torch.empty((tokens, _DEP4_TOP_K), **meta),
     ]
 
 
-def _tuning_profiles(config, inputs) -> list:
+_ProfileShapes = tuple[tuple[int, ...], ...]
+
+
+def _tuning_profiles(config: TuningConfig, inputs: list[torch.Tensor]) -> list[_ProfileShapes]:
+    # Even with meta tensors, AutoTuner.get() reads the CUDA device name on first use.
     return [p.get_opt_shapes() for p in AutoTuner.get()._optimization_profiles(config, inputs)]
 
 
 @pytest.mark.parametrize("tile_size", [128, 256])
 @pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="Requires CUTLASS DSL")
-def test_evict_first_runner_tunes_up_to_its_bound(monkeypatch, tile_size) -> None:
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_evict_first_runner_tunes_up_to_its_bound(
+    monkeypatch: pytest.MonkeyPatch, tile_size: int
+) -> None:
     helper = _tuning_helper(tile_size)
     evict = _evict_first_runner(monkeypatch, tile_size, True, _DEP4_BOUND).get_tuning_config()
     assert evict.tune_max_num_tokens == helper.get_max_num_permuted_tokens(_DEP4_BOUND)
@@ -208,7 +226,10 @@ def test_evict_first_runner_tunes_up_to_its_bound(monkeypatch, tile_size) -> Non
 
 @pytest.mark.parametrize("tile_size", [128, 256])
 @pytest.mark.skipif(not IS_CUTLASS_DSL_AVAILABLE, reason="Requires CUTLASS DSL")
-def test_dep4_reference_tuning_is_unchanged(monkeypatch, tile_size) -> None:
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_dep4_reference_tuning_is_unchanged(
+    monkeypatch: pytest.MonkeyPatch, tile_size: int
+) -> None:
     """DEP4 GEN reference: the tuning call is at the evict-first bound, so the bound adds no profile, and every
     runtime call the evict-first runner serves (1..bound tokens) reads the same cache key."""
     assert _DEP4_TUNING_TOKENS == _DEP4_BOUND
@@ -217,7 +238,7 @@ def test_dep4_reference_tuning_is_unchanged(monkeypatch, tile_size) -> None:
     tuning_inputs = _tuning_inputs(_DEP4_TUNING_TOKENS, tile_size)
     assert _tuning_profiles(with_bound, tuning_inputs) == _tuning_profiles(without, tuning_inputs)
 
-    def key(config, shapes: tuple, at_runtime: bool) -> tuple:
+    def key(config: TuningConfig, shapes: _ProfileShapes, at_runtime: bool) -> _ProfileShapes:
         return AutoTuner._find_nearest_profile(
             tuple(torch.Size(s) for s in shapes),
             config.dynamic_tensor_specs,

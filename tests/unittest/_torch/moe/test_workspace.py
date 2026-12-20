@@ -115,7 +115,10 @@ class CutlassWorkload:
             ]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 class TestWorkspaceCUDA:
+    """These tests require native libraries built from the same revision as this checkout."""
+
     def test_cutlass_growth_reclamation_and_regrowth(self, monkeypatch: pytest.MonkeyPatch) -> None:
         workload = CutlassWorkload()
         monkeypatch.setattr(ops.MoERunner, "runner_dict", {})

@@ -23,13 +23,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 from _torch.moe.impls.trtllm_trtllm_gen_fused_moe.test_nvfp4_helpers import (
-    _BLOCK_SIZE,
-    _LAYOUTS,
-    _raw_operands,
-    _reference_fc1_rows,
-    _reference_pack,
-    _reference_scale_tiles,
-    _reference_shuffle_rows,
+    NVFP4_BLOCK_SIZE,
+    PACKING_LAYOUTS,
+    raw_operands,
+    reference_fc1_rows,
+    reference_pack,
+    reference_scale_tiles,
+    reference_shuffle_rows,
 )
 from _torch.moe.moe_test_utils import refit_moe_in_buckets
 from transformers import PretrainedConfig
@@ -65,7 +65,7 @@ _REQUIRES_SM100F = pytest.mark.skipif(
 
 
 @_REQUIRES_CUDA
-@pytest.mark.parametrize("hidden,padded_hidden,gated", _LAYOUTS)
+@pytest.mark.parametrize("hidden,padded_hidden,gated", PACKING_LAYOUTS)
 def test_cuda_pack_and_bias_match_independent_reference(
     hidden: int, padded_hidden: int, gated: bool
 ) -> None:
@@ -74,12 +74,12 @@ def test_cuda_pack_and_bias_match_independent_reference(
         NVFP4TRTLLMGenFusedMoEMethod,
     )
 
-    raw = _raw_operands(hidden, padded_hidden, gated, device="cuda")
-    expected = _reference_pack(raw, gated)
+    raw = raw_operands(hidden, padded_hidden, gated, device="cuda")
+    expected = reference_pack(raw, gated)
     fc1_bias = torch.arange(raw.fc1_weight.shape[0], dtype=torch.float32, device="cuda")
     fc2_bias = torch.arange(raw.fc2_weight.shape[0], dtype=torch.float32, device="cuda")
-    expected_fc1_bias = _reference_fc1_rows(fc1_bias, gated)
-    expected_fc2_bias = _reference_shuffle_rows(fc2_bias)
+    expected_fc1_bias = reference_fc1_rows(fc1_bias, gated)
+    expected_fc2_bias = reference_shuffle_rows(fc2_bias)
 
     module = SimpleNamespace(
         is_gated_activation=gated,
@@ -121,7 +121,7 @@ def _weight_bank(
                 0, 256, (width, width // 2), dtype=torch.uint8, generator=generator
             )
             weights[f"{key}.weight_scale"] = torch.ones(
-                (width, width // _BLOCK_SIZE), dtype=torch.float8_e4m3fn
+                (width, width // NVFP4_BLOCK_SIZE), dtype=torch.float8_e4m3fn
             )
             weights[f"{key}.weight_scale_2"] = torch.tensor(weight_scale)
             weights[f"{key}.input_scale"] = torch.tensor(input_scale)
@@ -137,7 +137,7 @@ def _make_moe(width: int, activation: MoEActivation, *, device: str = "cuda") ->
     moe = create_moe(
         routing_method=RenormalizeMoeRoutingMethod(top_k=2),
         model_config=config,
-        override_quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=_BLOCK_SIZE),
+        override_quant_config=QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=NVFP4_BLOCK_SIZE),
         num_experts=_EXPERTS,
         hidden_size=width,
         intermediate_size=width,
@@ -172,11 +172,11 @@ def _expected_state_dict_signature(padded: int) -> dict[str, tuple[torch.Size, t
         "backend.w3_w1_weight": (torch.Size((_EXPERTS, 2 * padded, padded // 2)), torch.uint8),
         "backend.w2_weight": (torch.Size((_EXPERTS, padded, padded // 2)), torch.uint8),
         "backend.w3_w1_weight_scale": (
-            torch.Size((_EXPERTS, 2 * padded, padded // _BLOCK_SIZE)),
+            torch.Size((_EXPERTS, 2 * padded, padded // NVFP4_BLOCK_SIZE)),
             torch.float8_e4m3fn,
         ),
         "backend.w2_weight_scale": (
-            torch.Size((_EXPERTS, padded, padded // _BLOCK_SIZE)),
+            torch.Size((_EXPERTS, padded, padded // NVFP4_BLOCK_SIZE)),
             torch.float8_e4m3fn,
         ),
         "backend.fc31_input_scale": (torch.Size(()), torch.float32),
@@ -203,13 +203,13 @@ def _independent_situ_runner_forward(
     padded = _PADDED if width == _LOGICAL else width
     pad_rows = padded - width
     pad_w_cols = (padded - width) // 2
-    pad_s_cols = (padded - width) // _BLOCK_SIZE
+    pad_s_cols = (padded - width) // NVFP4_BLOCK_SIZE
 
     fc1_w_list, fc1_s_list, fc2_w_list, fc2_s_list = [], [], [], []
     for expert in range(_EXPERTS):
         up = F.pad(weights[f"{expert}.w3.weight"].cuda(), (0, pad_w_cols, 0, pad_rows))
         gate = F.pad(weights[f"{expert}.w1.weight"].cuda(), (0, pad_w_cols, 0, pad_rows))
-        fc1_w_list.append(_reference_fc1_rows(torch.cat((up, gate)), gated=True))
+        fc1_w_list.append(reference_fc1_rows(torch.cat((up, gate)), gated=True))
 
         up_s = F.pad(
             weights[f"{expert}.w3.weight_scale"].cuda().view(torch.uint8),
@@ -220,20 +220,20 @@ def _independent_situ_runner_forward(
             (0, pad_s_cols, 0, pad_rows),
         )
         fc1_s_list.append(
-            _reference_scale_tiles(_reference_fc1_rows(torch.cat((up_s, gate_s)), gated=True)).view(
+            reference_scale_tiles(reference_fc1_rows(torch.cat((up_s, gate_s)), gated=True)).view(
                 torch.float8_e4m3fn
             )
         )
 
         down = F.pad(weights[f"{expert}.w2.weight"].cuda(), (0, pad_w_cols, 0, pad_rows))
-        fc2_w_list.append(_reference_shuffle_rows(down))
+        fc2_w_list.append(reference_shuffle_rows(down))
 
         down_s = F.pad(
             weights[f"{expert}.w2.weight_scale"].cuda().view(torch.uint8),
             (0, pad_s_cols, 0, pad_rows),
         )
         fc2_s_list.append(
-            _reference_scale_tiles(_reference_shuffle_rows(down_s)).view(torch.float8_e4m3fn)
+            reference_scale_tiles(reference_shuffle_rows(down_s)).view(torch.float8_e4m3fn)
         )
 
     fc1_w = torch.stack(fc1_w_list).contiguous()
@@ -256,7 +256,7 @@ def _independent_situ_runner_forward(
         strict=True,
     ):
         x_fp4, x_sf = torch.ops.trtllm.fp4_quantize(
-            F.pad(x_chunk, (0, pad_rows)), quant_scale, _BLOCK_SIZE, False, False
+            F.pad(x_chunk, (0, pad_rows)), quant_scale, NVFP4_BLOCK_SIZE, False, False
         )
         outputs = torch.ops.trtllm.fp4_block_scale_moe_runner(
             logits_chunk,
@@ -350,7 +350,7 @@ def test_padded_situ_forward_and_prequantized_input_match_old_v1(monkeypatch):
     expected_packed, expected_scales = torch.ops.trtllm.fp4_quantize(
         torch.nn.functional.pad(x[:2], (0, _PADDED - _LOGICAL)),
         torch.tensor(1 / _INPUT_SCALE, device=x.device),
-        _BLOCK_SIZE,
+        NVFP4_BLOCK_SIZE,
         False,
         False,
     )
