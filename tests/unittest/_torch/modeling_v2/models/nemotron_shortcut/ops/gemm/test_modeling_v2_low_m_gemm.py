@@ -16,6 +16,9 @@ from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm.fp8_m
     run_merged_fp8,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm.nvfp4_low_m import (
+    _tuning as nvfp4_low_m_tuning,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm.nvfp4_low_m import (
     supported as nvfp4_supported,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.gemm.nvfp4_low_m import (
@@ -226,7 +229,7 @@ def test_nvfp4_preq_low_m_gemm_certified_cells(cell, certifying, monkeypatch) ->
     assert_within_ulp(got, ref, element_ulp=4.0, rms_ulp=2.0)
 
 
-def test_low_m_gemm_guards() -> None:
+def test_low_m_gemm_guards(monkeypatch) -> None:
     x = torch.randn((4, 512), device="cuda", dtype=torch.bfloat16)
     w_q, w_sf = _make_nvfp4_weight(256, 512, seed=7)
     inv_scale = torch.tensor([1.0], dtype=torch.float32, device="cuda")
@@ -384,6 +387,10 @@ def test_low_m_gemm_guards() -> None:
         merged_fp8(x, w64, ws2, in_scale, 16, (16, 48), (1, 4, 1, False, 1))
     ok_pair = merged_fp8(x, w64, ws2, in_scale, 16, (16, 48), (1, 2, 1, False, 1))
     assert ok_pair is not None and ok_pair[0].shape == (4, 16) and ok_pair[1].shape == (4, 48)
+    ws0_2, srel_2 = make_merged_fp8_scales(ws2, (16, 48))
+    ref_pair = fp8_merged_gemm.reference(x, w64, ws2, in_scale, ws0_2, srel_2, 16, (16, 48))
+    assert_within_ulp(ok_pair[0], ref_pair[0], element_ulp=4.0, rms_ulp=2.0)
+    assert_within_ulp(ok_pair[1], ref_pair[1], element_ulp=4.0, rms_ulp=2.0)
 
     # run_merged_fp8 must return None (not raise) for misaligned BF16 data pointers.
     x_mis = torch.randn((4 * 512 + 4,), device="cuda", dtype=torch.bfloat16)[4:].view(4, 512)
@@ -395,6 +402,26 @@ def test_low_m_gemm_guards() -> None:
     assert nvfp4_supported(256, 0, 4) is False
     assert nvfp4_supported(0, 512, 4) is False
 
-    # Direct tuned_nvfp4_preq_low_m call (without OpWrapper validation) returns None on short x_sf.
+    # SeparateCublasLtRunner.forward must quantize row-strided BF16 views without failing.
+    x_strided = torch.randn((4, 520), device="cuda", dtype=torch.bfloat16)[:, :512]
+    assert not x_strided.is_contiguous()
+    _, sep_runner, _ = nvfp4_low_m_tuning()
+    got_sep = sep_runner.forward([x_strided, w_q, w_sf, inv_scale, alpha])
+    ref_sep = nvfp4_low_m_gemm.reference(x_strided, w_q, w_sf, inv_scale, alpha)
+    assert_within_ulp(got_sep, ref_sep, element_ulp=4.0, rms_ulp=2.0)
+
+    # Direct tuned_nvfp4_preq_low_m call rejects short x_sf before reaching AutoTuner.choose_one.
     short_sf = torch.empty((512,), dtype=x_sf.dtype, device="cuda")
+    orig_choose_one = AutoTuner.choose_one
+    choose_calls = 0
+
+    def _spy_choose_one(self, *args, **kwargs):
+        nonlocal choose_calls
+        choose_calls += 1
+        return orig_choose_one(self, *args, **kwargs)
+
+    monkeypatch.setattr(AutoTuner, "choose_one", _spy_choose_one)
     assert tuned_nvfp4_preq_low_m(x_q, short_sf, w_q, w_sf, alpha) is None
+    assert choose_calls == 0
+    _ = tuned_nvfp4_preq_low_m(x_q, x_sf, w_q, w_sf, alpha)
+    assert choose_calls == 1
