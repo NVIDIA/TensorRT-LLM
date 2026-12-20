@@ -21,7 +21,10 @@ from .conftest import mocked_eviction_gpu as _mocked_eviction_gpu
 @pytest.mark.cpu_only
 def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     """Keep target and draft work on the caller stream before manager handoff."""
-    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import TokenCompaction
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
+        TokenCompaction,
+        common,
+    )
 
     event = mock.Mock(device=torch.device("cpu"))
     host = torch.zeros(6, 9, dtype=torch.int32)
@@ -38,14 +41,25 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     moves.page_tables = []
     for cache in (manager, draft_manager):
         cache.kv_cache_map = {7: SimpleNamespace(is_active=True, capacity=8, history_length=0)}
-        cache._page_table_materializer.uses_device_staging = True
-        cache.materialize_block_offsets_snapshot = mock.Mock()
-        moves.page_tables.append((cache, None, None))
+        moves.page_tables.append(
+            SimpleNamespace(
+                manager=cache,
+                host_rows=host,
+                base_rows=mock.sentinel.source,
+                block_offsets=host,
+                copy_indices=[None, mock.sentinel.index],
+                index_scales=cache.index_scales,
+                kv_offset=cache.kv_offset,
+            )
+        )
     compute_stream = mock.Mock()
 
     with (
-        mock.patch(
-            "tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction.common.cudart.cudaMemcpyAsync",
+        mock.patch.object(common, "copy_base_page_rows_to_device") as copy_rows,
+        mock.patch.object(common, "copy_batch_block_offsets_to_device") as expand,
+        mock.patch.object(
+            common.cudart,
+            "cudaMemcpyAsync",
             side_effect=RuntimeError("Metadata upload failed"),
         ) as upload,
         mock.patch.object(
@@ -56,9 +70,11 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
             tri.evict([_make_request(7)])
 
     for cache in (manager, draft_manager):
-        cache.materialize_block_offsets_snapshot.assert_called_once_with(
-            None, [7], host_staging=None, stream=compute_stream
+        cache.index_mapper.gather_k_block_offsets.assert_called_once_with(
+            cache.host_kv_cache_block_offsets, host, [7], host.shape[-1]
         )
+    assert copy_rows.call_count == expand.call_count == 2
+    copy_rows.assert_called_with(host, mock.sentinel.source, 1, compute_stream.cuda_stream)
     moves.host_copy_done.record.assert_called_once_with(compute_stream)
     assert upload.call_args.args[:3] == (metadata_device.data_ptr(), host.data_ptr(), host.nbytes)
     assert upload.call_args.args[-1] == compute_stream.cuda_stream

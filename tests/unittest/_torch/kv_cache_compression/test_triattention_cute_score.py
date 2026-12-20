@@ -378,12 +378,14 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
 
     tri.kv_cache_manager._page_table_materializer.uses_device_staging = True
 
-    def stage(device, request_ids, *, host_staging, stream):
+    pages = original_offsets[:, :, 0].cpu() // 2
+
+    def gather(_, host, request_ids, num_blocks):
         for row, request_id in enumerate(request_ids):
-            device[:, row].copy_(original_offsets[:, request_id])
+            host[:, row, 0].copy_(pages[:, request_id, :num_blocks])
 
     with mock.patch.object(
-        tri.kv_cache_manager, "materialize_block_offsets_snapshot", side_effect=stage
+        tri.kv_cache_manager.index_mapper, "gather_k_block_offsets", side_effect=gather
     ):
         for mode in ("union", "per_head", "per_layer_perhead"):
             tri.eviction_mode = mode

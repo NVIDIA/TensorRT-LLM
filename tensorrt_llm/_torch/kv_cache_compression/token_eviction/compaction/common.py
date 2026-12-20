@@ -28,6 +28,7 @@ import torch
 
 from tensorrt_llm._utils import CUASSERT, cudart, prefer_pinned
 from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils import (
+    copy_base_page_rows_to_device,
     copy_batch_block_offsets_to_device,
 )
 
@@ -107,6 +108,18 @@ def build_kv_layout(manager: KVCacheManagerV2, *, model_config: dict | None = No
     return KVLayout(pools, pool_ids, tuple(dense), tuple(sliding), window)
 
 
+class _PageTable(NamedTuple):
+    """One cache's private snapshot. Only the device path needs a second copy of the base rows."""
+
+    manager: KVCacheManagerV2
+    host_rows: torch.Tensor
+    base_rows: torch.Tensor
+    block_offsets: torch.Tensor
+    copy_indices: list[torch.Tensor]
+    index_scales: torch.Tensor
+    kv_offset: torch.Tensor
+
+
 class TokenCompaction:
     """Share one set of retained positions between the target and optional draft cache."""
 
@@ -155,23 +168,33 @@ class TokenCompaction:
 
         self.page_tables = []
         self._copies = []
-        self.page_copy_indices = []
         for cache in (target, draft):
             if cache is None:
                 continue
             cache_layout = layout if cache is target else build_kv_layout(cache)
             shape = (cache.num_pools, capacity, 2, cache.max_blocks_per_seq)
-            staging = torch.empty(shape, **host)
-            if not cache.uses_device_page_table:
-                if not self.page_copy_indices:
-                    # Native code reads the number of active rows from the index tensor's length.
-                    indices = torch.arange(capacity, **host)
-                    self.page_copy_indices = [indices[:n] for n in range(capacity + 1)]
-                _check_page_table_is_gpu_addressable(
-                    host_rows=staging, copy_idx=self.page_copy_indices[-1]
-                )
+            host_rows = torch.empty(shape, **host)
             offsets = torch.empty(shape, dtype=torch.int32, device=device)
-            self.page_tables.append((cache, staging, offsets))
+            # Both paths expand the same K indices. On systems without mapped host memory,
+            # stage only the active base rows on the device before expansion.
+            if cache.uses_device_page_table:
+                base_rows = torch.empty_like(offsets)
+                indices = torch.arange(capacity, dtype=torch.int32, device=device)
+            else:
+                base_rows = host_rows
+                indices = torch.arange(capacity, **host)
+                _check_page_table_is_gpu_addressable(host_rows=host_rows, copy_idx=indices)
+            self.page_tables.append(
+                _PageTable(
+                    cache,
+                    host_rows,
+                    base_rows,
+                    offsets,
+                    [indices[:n] for n in range(capacity + 1)],
+                    cache.index_scales.to(base_rows.device),
+                    cache.kv_offset.to(base_rows.device),
+                )
+            )
             if cache is target:
                 self.block_offsets = offsets
             self._copies.append(
@@ -223,24 +246,27 @@ class TokenCompaction:
                 host[6, n:] = 0
 
         try:
-            for cache, staging, offsets in self.page_tables:
-                if cache.uses_device_page_table:
-                    cache.materialize_block_offsets_snapshot(
-                        offsets, ids, host_staging=staging, stream=stream
+            for table in self.page_tables:
+                cache = table.manager
+                # Overlap can update the live table before the GPU consumes it.
+                cache.index_mapper.gather_k_block_offsets(
+                    cache.host_kv_cache_block_offsets,
+                    table.host_rows,
+                    ids,
+                    table.block_offsets.shape[-1],
+                )
+                if table.base_rows is not table.host_rows:
+                    copy_base_page_rows_to_device(
+                        table.host_rows, table.base_rows, n, stream.cuda_stream
                     )
-                else:
-                    # Overlap can change the live page table before the GPU reads it.
-                    cache.index_mapper.gather_k_block_offsets(
-                        cache.host_kv_cache_block_offsets, staging, ids, offsets.shape[-1]
-                    )
-                    copy_batch_block_offsets_to_device(
-                        staging,
-                        offsets,
-                        self.page_copy_indices[n],
-                        cache.index_scales,
-                        cache.kv_offset,
-                        stream.cuda_stream,
-                    )
+                copy_batch_block_offsets_to_device(
+                    table.base_rows,
+                    table.block_offsets,
+                    table.copy_indices[n],
+                    table.index_scales,
+                    table.kv_offset,
+                    stream.cuda_stream,
+                )
             CUASSERT(
                 cudart.cudaMemcpyAsync(
                     self.metadata_device.data_ptr(),

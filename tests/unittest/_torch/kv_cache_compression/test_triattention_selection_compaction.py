@@ -357,7 +357,8 @@ def test_per_layer_score_selection_and_compaction_preserve_dense_layer_order():
     assert tri.compaction.swa_destination_starts is None
     # Native V2 staging contract: [pool, request, K/V, block] int32 pair with
     # a 4-aligned block width (PackedInt copy ABI) and a pinned host snapshot.
-    _, host, offsets = tri.compaction.page_tables[0]
+    table = tri.compaction.page_tables[0]
+    host, offsets = table.host_rows, table.block_offsets
     assert host.shape == offsets.shape
     assert host.shape[:3] == (2, 1, 2)
     assert host.shape[-1] % 4 == 0
@@ -377,8 +378,6 @@ def test_per_layer_score_selection_and_compaction_preserve_dense_layer_order():
 
     manager = tri.kv_cache_manager
     manager.index_mapper = SimpleNamespace(gather_k_block_offsets=gather_k_block_offsets)
-    manager.index_scales = torch.full((2,), 2, dtype=torch.int32, pin_memory=True)
-    manager.kv_offset = torch.ones(2, dtype=torch.int32, pin_memory=True)
     manager._stream = torch.cuda.Stream(device=device)
     manager.kv_cache_map[7] = SimpleNamespace(
         is_active=True,
@@ -403,15 +402,24 @@ def test_per_layer_score_selection_and_compaction_preserve_dense_layer_order():
 
 
 @requires_sm100
-def test_union_two_rounds_preserve_bytes_tail_and_v2_page_reuse():
+@pytest.mark.parametrize("page_table", ["auto", "1"], ids=["native", "device"])
+def test_union_two_rounds_preserve_bytes_tail_and_v2_page_reuse(monkeypatch, page_table):
     """Preserve bytes, tails, and V2 page reuse across two real eviction rounds."""
     pytest.importorskip("cutlass")
+    from torch.utils._python_dispatch import TorchDispatchMode
+
     import tensorrt_llm
     import tensorrt_llm.bindings
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import EvictionRequest
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
+    class NoTorchOps(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            pytest.fail(f"Unexpected operator preparing compaction inputs: {func}")
+
+    monkeypatch.setenv("TLLM_KVCM_V2_DEVICE_PAGE_TABLE", page_table)
     device = torch.device("cuda", torch.cuda.current_device())
     request_id = 7
     prompt_len = 2
@@ -527,6 +535,11 @@ def test_union_two_rounds_preserve_bytes_tail_and_v2_page_reuse():
             keep_count=keep_count,
             target=manager,
         )
+
+        request = _make_request(request_id, py_prompt_len=prompt_len)
+        item = EvictionRequest(request, cache, None, seq_len, protected_tail)
+        with NoTorchOps():
+            tri.compaction.prepare_inputs([item], torch.cuda.current_stream(device))
 
         def evict_once() -> tuple[torch.Tensor, torch.Tensor]:
             before = snapshot(seq_len + protected_tail)

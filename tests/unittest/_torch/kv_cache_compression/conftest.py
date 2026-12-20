@@ -93,6 +93,9 @@ def make_fake_v2(enable_block_reuse=False, *, is_draft=False):
     fake_v2.max_attention_window_vec = []
     fake_v2.kv_cache_manager_py_config = SimpleNamespace(layers=[])
     fake_v2.impl = object()
+    fake_v2.index_mapper = mock.Mock()
+    fake_v2.index_scales = torch.tensor([2], dtype=torch.int32)
+    fake_v2.kv_offset = torch.tensor([1], dtype=torch.int32)
     fake_v2.kv_cache_map = {}
     fake_v2._stream = mock.Mock()
     fake_v2.host_kv_cache_block_offsets = torch.zeros(1, 8, 2, 8, dtype=torch.int32)
@@ -308,6 +311,8 @@ def make_cute_buffers(
         target.max_batch_size = max_requests
         target.max_seq_len = seq_len
         target.num_pools = max(layer_pool_ids) + 1
+        target.index_scales = torch.full((target.num_pools,), 2, dtype=torch.int32, pin_memory=True)
+        target.kv_offset = torch.ones(target.num_pools, dtype=torch.int32, pin_memory=True)
         target._generation_kv_capacity_headroom = protected_tail_capacity
         target.tokens_per_block = target._ledger_tokens_per_block = int(layer_pools[0].shape[3])
         target.max_blocks_per_seq = target._get_max_blocks_per_seq(seq_len)

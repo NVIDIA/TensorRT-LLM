@@ -20,7 +20,6 @@ from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 
 from .conftest import (
-    encode_block_offsets,
     make_fake_v2,
     make_ramp_pools,
     make_request,
@@ -63,8 +62,9 @@ def _fixed_policy(pools, pages, caches, *, window=None, extra_tokens=0):
     policy.bind_kv_cache_managers(cache)
     layout = build_kv_layout(cache, model_config=config)
     policy.compaction = TokenCompaction(cache, None, layout, keep_count=3)
-    table = torch.tensor(pages, device="cuda", dtype=torch.int32)
-    policy.compaction.block_offsets.copy_(encode_block_offsets(table))
+    policy.compaction.page_tables[0].host_rows[0, :, 0].copy_(
+        torch.tensor(pages, dtype=torch.int32)
+    )
     return policy
 
 
@@ -78,26 +78,25 @@ def test_direct_positions_compact_two_rounds() -> None:
     batch = SimpleNamespace(generation_requests=[request], context_requests=[request])
     method = _fixed_policy([pool], [[0, 1, 0, 0]], {7: cache}, extra_tokens=1)
     address = method.compaction.kept_positions.data_ptr()
-    with mock.patch.object(method.kv_cache_manager, "materialize_block_offsets_snapshot"):
-        for iteration, positions in enumerate(([4, 30, 40], [4, 7, 8])):
-            if iteration:
-                cache.capacity = 10
-            before = pool.permute(1, 2, 0, 3, 4).reshape(2, 2, -1, 64).clone()
-            method.positions = torch.tensor([positions], dtype=torch.int32, device=pool.device)
-            # This policy runs at init and finish. Generation alone must not trigger it.
-            method.on_generation_step_end(batch)
-            assert cache.resize.call_count == iteration
-            if iteration:
-                request.state = LlmRequestState.GENERATION_COMPLETE
-                method.free_resources(request)
-            else:
-                request.state = LlmRequestState.CONTEXT_INIT
-                request.is_first_context_chunk = True
-                method.prepare_resources(batch)
-            expected = before[:, :, [0, 1, 2, 3, *positions, cache.capacity - 1]]
-            assert torch.equal(pool[0, :, :, :8], expected)
-            assert method.compaction.kept_positions.data_ptr() == address
-            assert request.py_num_compressed_tokens == (34, 36)[iteration]
+    for iteration, positions in enumerate(([4, 30, 40], [4, 7, 8])):
+        if iteration:
+            cache.capacity = 10
+        before = pool.permute(1, 2, 0, 3, 4).reshape(2, 2, -1, 64).clone()
+        method.positions = torch.tensor([positions], dtype=torch.int32, device=pool.device)
+        # This policy runs at init and finish. Generation alone must not trigger it.
+        method.on_generation_step_end(batch)
+        assert cache.resize.call_count == iteration
+        if iteration:
+            request.state = LlmRequestState.GENERATION_COMPLETE
+            method.free_resources(request)
+        else:
+            request.state = LlmRequestState.CONTEXT_INIT
+            request.is_first_context_chunk = True
+            method.prepare_resources(batch)
+        expected = before[:, :, [0, 1, 2, 3, *positions, cache.capacity - 1]]
+        assert torch.equal(pool[0, :, :, :8], expected)
+        assert method.compaction.kept_positions.data_ptr() == address
+        assert request.py_num_compressed_tokens == (34, 36)[iteration]
     assert cache.resize.call_args_list == [mock.call(8, None)] * 2
 
 
@@ -115,12 +114,10 @@ def test_direct_positions_batch_compacts_sliding_layers_without_scoring(window):
     }
     policy = _fixed_policy([dense, sliding], [[0, 0, 0, 0], [1, 0, 0, 0]], caches, window=window)
     policy.positions = torch.tensor([[4, 6, 8], [5, 7, 9]], dtype=torch.int32, device="cuda")
-    with mock.patch.object(
-        policy.kv_cache_manager, "materialize_block_offsets_snapshot"
-    ) as snapshot:
-        policy.evict(requests, reserved_ids={0, 1})
-    snapshot.assert_called_once()
-    assert snapshot.call_args.args[1] == [0, 1]
+    policy.evict(requests, reserved_ids={0, 1})
+    gather = policy.kv_cache_manager.index_mapper.gather_k_block_offsets
+    gather.assert_called_once()
+    assert gather.call_args.args[2] == [0, 1]
     for i, req in enumerate(requests):
         assert req.py_num_compressed_tokens == 3
         caches[i].resize.assert_called_once_with(8, None)
