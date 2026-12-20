@@ -1028,8 +1028,9 @@ def run_lamport_mixed_dtype_single_rank(tensor_parallel_size: int,
 @pytest.mark.parametrize("dtype_order", ["bf16_then_fp32", "fp32_then_bf16"])
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 def test_allreduce_lamport_mixed_dtype(mpi_pool_executor: MPIPoolExecutor,
+                                       mpi_pool_size: int,
                                        dtype_order: str) -> None:
-    tensor_parallel_size = mpi_pool_executor.num_workers
+    tensor_parallel_size = mpi_pool_size
     results = mpi_pool_executor.map(
         run_lamport_mixed_dtype_single_rank,
         *zip(*[(tensor_parallel_size, dtype_order)] * tensor_parallel_size),
@@ -1091,9 +1092,9 @@ def run_minimax_rms_odd_tokens_single_rank(tensor_parallel_size: int) -> bool:
 @pytest.mark.skipif(torch.cuda.device_count() < 2,
                     reason="Requires at least 2 GPUs for this test")
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
-def test_minimax_allreduce_rms_odd_tokens(
-        mpi_pool_executor: MPIPoolExecutor) -> None:
-    tensor_parallel_size = mpi_pool_executor.num_workers
+def test_minimax_allreduce_rms_odd_tokens(mpi_pool_executor: MPIPoolExecutor,
+                                          mpi_pool_size: int) -> None:
+    tensor_parallel_size = mpi_pool_size
     results = mpi_pool_executor.map(
         run_minimax_rms_odd_tokens_single_rank,
         *zip(*[(tensor_parallel_size, )] * tensor_parallel_size),
@@ -1144,7 +1145,10 @@ MHC_HIDDEN = 5120
 MHC_NORM_EPS = 1e-20
 
 
-def _mhc_inputs(m: int, seed: int, rank: int):
+def _mhc_inputs(
+    m: int, seed: int, rank: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+           torch.Tensor]:
     gen = torch.Generator(device="cuda").manual_seed(seed)
     res = torch.randn(m, 4, MHC_HIDDEN, generator=gen, device="cuda").bfloat16()
     post = 2 * torch.sigmoid(torch.randn(m, 4, generator=gen, device="cuda"))

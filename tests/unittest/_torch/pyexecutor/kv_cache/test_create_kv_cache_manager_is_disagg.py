@@ -38,7 +38,9 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
     CppMambaHybridCacheManager,
     MambaHybridCacheManagerV2,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import MambaStateLayout
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, KVCacheManager
+from tensorrt_llm._torch.recurrent_state_spec import recurrent_state_spec_from_mamba_params
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 
@@ -66,12 +68,15 @@ def _branch_of(manager: Any) -> str:
     """The branch that built `manager`, from its call.
 
     The recurrent branch passes keyword arguments alone, with the recurrent-state geometry:
-    `mamba_params` for a V2 manager, `mamba_d_state` and its siblings for a V1 one. The
+    `state_layout` for a V2 manager, `mamba_d_state` and its siblings for a V1 one. The
     other branches pass the cache config and type positionally; the MLA branch builds a
     key-only cache.
     """
     if not manager.args:
-        assert "mamba_params" in manager.kwargs or "mamba_d_state" in manager.kwargs
+        if isinstance(manager, MambaHybridCacheManagerV2):
+            assert isinstance(manager.kwargs.get("state_layout"), MambaStateLayout)
+        else:
+            assert "mamba_d_state" in manager.kwargs
         return "recurrent"
     assert len(manager.args) == 2
     return "mla" if manager.args[1] == CacheTypeCpp.SELFKONLY else "attention"
@@ -93,12 +98,6 @@ def _legacy_arguments(
 
 def _build(monkeypatch: pytest.MonkeyPatch, branch: str, manager_cls: type, is_disagg: bool) -> Any:
     """Build `manager_cls` through the branch of `_create_kv_cache_manager` named `branch`."""
-    # The recurrent branch is taken for a model class that declares recurrent state.
-    declaration = (
-        SimpleNamespace(recurrent_layer_mask=[True, False]) if branch == "recurrent" else None
-    )
-    monkeypatch.setattr(_util, "resolve_recurrent_state_spec", lambda config, **kwargs: declaration)
-    monkeypatch.setattr(_util, "is_mla", lambda config: branch == "mla")
     mamba_params = MambaKVCacheParams(
         state_size=16,
         conv_kernel=4,
@@ -112,6 +111,16 @@ def _build(monkeypatch: pytest.MonkeyPatch, branch: str, manager_cls: type, is_d
         dtype=torch.bfloat16,
         mamba_ssm_cache_dtype=torch.bfloat16,
     )
+    # The recurrent branch is taken for a model class that declares recurrent state.
+    declaration = (
+        recurrent_state_spec_from_mamba_params(mamba_params, conv_sections="x_b_c")
+        if branch == "recurrent"
+        else None
+    )
+    monkeypatch.setattr(
+        _util, "get_model_config_recurrent_state_spec", lambda config, **kwargs: declaration
+    )
+    monkeypatch.setattr(_util, "is_mla", lambda config: branch == "mla")
     monkeypatch.setattr(
         _util, "extract_mamba_kv_cache_params", lambda *args, **kwargs: mamba_params
     )

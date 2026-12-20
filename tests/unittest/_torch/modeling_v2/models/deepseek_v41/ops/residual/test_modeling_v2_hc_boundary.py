@@ -49,9 +49,14 @@ from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.residual.hc_pre_map
     hc_pre_mapping,
 )
 
+_CAPABILITY = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
+# `hc_pre_mapping` is certified on sm_10x and sm_120 (the sm_120 target's boundary); the other kernels here on sm_10x.
 pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10),
-    reason="the mHC kernels are Blackwell (sm_10x) kernels",
+    not (_CAPABILITY[0] == 10 or _CAPABILITY == (12, 0)),
+    reason="the mHC kernels are certified on sm_10x, and hc_pre_mapping also on sm_120",
+)
+_SM10X = pytest.mark.skipif(
+    _CAPABILITY[0] != 10, reason="the mHC kernels are Blackwell (sm_10x) kernels"
 )
 _SM103 = pytest.mark.skipif(
     not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 3)),
@@ -131,6 +136,7 @@ def test_pre_mapping_cells(cell, certifying):  # noqa: F811
     assert_within_ulp(got[3], ref[3], element_ulp=2.0, rms_ulp=0.2)
 
 
+@_SM10X
 def test_pre_mapping_tf32_splitk_tactic_is_within_the_engines_band():
     """The tactic the autotuner may pick instead of the exact-fp32 one."""
     from tensorrt_llm._torch.modules.mhc import mhc_cuda
@@ -154,6 +160,7 @@ def test_pre_mapping_tf32_splitk_tactic_is_within_the_engines_band():
     assert_within_ulp(h, ref[3], element_ulp=4.0, rms_ulp=1.0)
 
 
+@_SM10X
 @pytest.mark.parametrize("cell", hc_boundary.CELLS, ids=[c.why[:44] for c in hc_boundary.CELLS])
 def test_boundary_cells(cell, certifying):  # noqa: F811
     certifying(hc_boundary)
@@ -162,6 +169,7 @@ def test_boundary_cells(cell, certifying):  # noqa: F811
     _check_boundary(hc_boundary(*args), hc_boundary.reference(*args))
 
 
+@_SM10X
 @pytest.mark.parametrize("n,post", [(24, True), (160, False)])
 def test_boundary_sinkhorn_on_a_side_stream(n, post):
     """`sinkhorn_side`: the boundary without Sinkhorn iterations, then `mhc_sinkhorn` in place on another stream (the
@@ -177,6 +185,7 @@ def test_boundary_sinkhorn_on_a_side_stream(n, post):
     torch.testing.assert_close(got[3], plain[3], rtol=1e-5, atol=1e-6)
 
 
+@_SM10X
 def test_prewarm_compiles_every_tile_of_an_eager_step_once():
     """After the prewarm every rows tile of the single-pass kernel is compiled in the four variants an eager step takes
     (post update or not, MXFP8 layer input or not; Sinkhorn in the launch), so a serving step never compiles; a second
@@ -247,6 +256,7 @@ def _post_collapse_args(n, d, post, cell):
     return x, res, p, c, pre, w, NORM_EPS
 
 
+@_SM10X
 @pytest.mark.parametrize(
     "cell", hc_post_collapse_norm.CELLS, ids=[c.why[:44] for c in hc_post_collapse_norm.CELLS]
 )
@@ -294,6 +304,7 @@ def _assert_mxfp8_copy(h, copy, scales_exact=False):
     assert all(torch.equal(x, y) for x, y in zip(a, b))
 
 
+@_SM10X
 @pytest.mark.parametrize(
     "kind,n,post",
     [
@@ -318,6 +329,7 @@ def test_mxfp8_copy_of_the_layer_input(kind, n, post):
     _assert_mxfp8_copy(got[4], got[5], scales_exact=kind == "mega")
 
 
+@_SM10X
 def test_post_scale_and_row_ranges_are_refused():
     """The kernels hard-code the post multiplier 2 and serve fixed row ranges: another multiplier, or rows outside the
     range, would be computed with the wrong constant or not at all."""

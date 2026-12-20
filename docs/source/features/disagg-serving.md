@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Disaggregated Serving
 
 - [Motivation](#motivation)
@@ -204,7 +207,15 @@ The Python transceiver (`transceiver_runtime: PYTHON`, `KvCacheTransceiverV2`) r
 
 By default, only writes with at least 1024 descriptors averaging at most 16 KiB use the bounce buffer, so head-matched layouts (MLA, symmetric TP) stay on standard NIXL. To change this, set `agent_bounce_params`: lower `min_descriptor_count` (`0` means no minimum) or raise `max_average_descriptor_size` (for example `4MB`). Setting `max_average_descriptor_size: 0` stops this worker from sending through the bounce buffer; it still allocates the buffer and still receives bounced writes from peers. To turn the feature off entirely, set `kv_cache_bounce_size_mb: 0`.
 
-The two sides must also agree on `request_timeout_ms` (an `agent_bounce_params` key) and on the effective chunk size, `min(max_chunk_size, buffer size rounded down to a power of two)`. With the default `max_chunk_size` (32 MiB), the chunk sizes can only differ when a buffer is smaller than 32 MiB. If either value differs, the worker logs a WARNING when it first loads the peer's metadata, and then uses standard NIXL for that peer without further messages.
+The two sides must also agree on `request_timeout_ms` (an `agent_bounce_params` key) and on the effective chunk size, `min(max_chunk_size, buffer size rounded down to a power of two)`. With the default `max_chunk_size` (32 MiB), the chunk sizes can only differ when a buffer is smaller than 32 MiB. If either value differs, or the two sides run releases with different bounce protocols, the worker logs a WARNING when it first loads the peer's metadata, and then uses standard NIXL for that peer without further messages.
+
+A worker scatters bounced data only into the GPU memory it registered for KV cache transfer. A bounce message that asks a worker to receive data must carry the worker's receive token. The token is a random value the worker publishes in its transfer-agent metadata, next to the NIXL metadata that already lets a peer write that memory. Every reply must carry the random token of the request it answers. The tokens need no configuration.
+
+Security notes:
+
+- Set `internal_request_auth_key` when untrusted parties can connect to the workers. The rank-0 worker of each instance serves its transfer-agent metadata, receive token included, to every peer that passes the rank-info exchange, which without the key is anyone who can connect to it.
+- Nothing is encrypted, so neither the key nor the tokens protect against a party that can observe the traffic.
+- A holder of a worker's receive token can claim a request id at that worker before another sender uses it, so that sender's request is dropped as a duplicate and fails. While the worker has not registered a sender's current metadata (generation workers usually never load it), the holder can also intercept or forge the replies addressed to that sender.
 
 `agent_bounce_buffer_enable` is deprecated and ignored. Remove it from existing configs.
 
@@ -340,7 +351,7 @@ A single disaggregated server process is itself a single-threaded orchestrator a
 
 The two roles split as follows:
 
-- **Coordinator** — a single process that owns all cluster state: the ctx/gen routers, worker readiness, and (for the KV-cache-aware router) the single ZMQ event-ingest endpoint. It exposes an internal coordination API (`/select`, `/finish`, `/renew`, `/cluster_info`, `/health`, `/version`, and `/output_length` for [output-length prediction](#generation-admission-by-predicted-output-length)). The API has no authentication: any client that reaches the coordinator's port can reserve and release servers, and through `/output_length` record arbitrary in-range reply lengths, with or without a conversation ID. Such records change the named conversation's later predictions and also train the global models (median, ridge, trees) that predict every request, so they change the generation priority of all clients' requests, and the effect outlasts them (the ridge statistics cover all history). Keep the port reachable only from the fleet workers. The coordinator writes per-request access log lines (for `/select`, `/finish`, `/renew`, `/health`, and its other routes on both its Unix-socket and TCP listeners) only when debug logging is enabled for the `serve` module in the process running the coordinator: set `TLLM_LOG_LEVEL_BY_MODULE=debug:serve` there, or start that process with `--log_level debug` (`TLLM_LOG_LEVEL`, when set, takes precedence over `--log_level`, and a `TLLM_LOG_LEVEL_BY_MODULE` entry for `serve` takes precedence over both; when `disagg_coordinator_url` is set, apply this to the external coordinator process).
+- **Coordinator** — a single process that owns all cluster state: the ctx/gen routers, worker readiness, and (for the KV-cache-aware router) the single ZMQ event-ingest endpoint. It exposes an internal coordination API (`/select`, `/finish`, `/renew`, `/cluster_info`, `/health`, `/version`, and `/output_length` for [output-length prediction](#generation-admission-by-predicted-output-length)) on `hostname:port - 1` (plus an owner-only Unix socket for a co-located fleet). Set `internal_request_auth_key` to require signed requests on both listeners (see [Example: external coordinator](#example-external-coordinator)); without it, the API has no authentication, so keep the coordinator port reachable only from fleet workers (any caller reaching `/select` or `/output_length` can reserve/release servers or skew output-length predictions). A fleet's public `/cluster_info` exposes only `is_ready`. The coordinator writes per-request access log lines (for `/select`, `/finish`, `/renew`, `/health`, and its other routes on both its Unix-socket and TCP listeners) only when debug logging is enabled for the `serve` module in the process running the coordinator: set `TLLM_LOG_LEVEL_BY_MODULE=debug:serve` there, or start that process with `--log_level debug` (`TLLM_LOG_LEVEL`, when set, takes precedence over `--log_level`, and a `TLLM_LOG_LEVEL_BY_MODULE` entry for `serve` takes precedence over both; when `disagg_coordinator_url` is set, apply this to the external coordinator process).
 - **Fleet workers** — `num_workers` stateless disaggregated servers that share the public port via `SO_REUSEPORT` (each worker is its own process binding the same port, so the kernel load-balances incoming connections across them by 4-tuple hash). Each holds a lightweight delegating client: it computes the routing key locally (e.g. block hashes) and delegates the placement decision to the coordinator over HTTP. Workers own no routing state, so routing stays globally consistent no matter which worker terminates a connection. Each worker also gets a distinct `process_id` for the [global request ID](#unique-global-request-id).
 
 This is controlled by two fields in the disaggregated config:
@@ -414,6 +425,9 @@ port: 8000
 backend: pytorch
 num_workers: 4
 disagg_coordinator_url: "http://coordinator-host:7999"
+# Optional: set the same shared secret on the coordinator, fleets, and workers
+# registering in the coordinator's HTTP cluster storage to require signed requests.
+internal_request_auth_key: "<shared secret>"
 context_servers:
   num_instances: 2
   urls:
@@ -429,8 +443,17 @@ generation_servers:
     type: kv_cache_aware
 ```
 
+**Authenticating coordinator requests (optional):**
+
+`internal_request_auth_key` is optional — omitting it leaves coordinator requests unauthenticated, as in earlier releases. When set to the same non-empty secret on the coordinator, its fleets, and any workers registering in the coordinator's HTTP cluster storage:
+
+- **How it works:** clients sign every coordinator request with HMAC-SHA256 (derived from `internal_request_auth_key`; the key itself is never sent). The coordinator rejects unsigned, mismatched, replayed, or stale (>60 s) requests on both UDS and TCP, so keep node clocks synchronized (e.g., NTP) and use a distinct key per deployment. Replay windows are kept in memory per coordinator process, so a request recorded within 60 s before a coordinator restart can be accepted once more after restart.
+- **Fail-fast startup:** a fleet worker, or a context/generation worker registering directly at the coordinator port, exits immediately at startup if the coordinator rejects its key or does not enforce the key while the client has one.
+- **Scope and network boundary:** signing authenticates requests but does not encrypt traffic. On a fleet's public port, relayed HTTP cluster storage routes are public (the fleet does not verify incoming worker signatures and re-signs forwarded requests with its own key, so direct-port fail-fast mismatch checks apply only when registering at the coordinator port). Restrict the coordinator port to fleet nodes on untrusted networks, and use etcd with TLS and `record_auth_key` on shared nodes.
+- **Upgrades and health probes:** upgrade the coordinator, fleets, and registering workers together when enabling the key, and point health probes at the fleet's public `/health` (which requires no signature). When `internal_request_auth_key` is set, a fleet's public `/cluster_info` returns only `{"is_ready": ...}` (omitting internal worker topology such as `server_lists`); when unset, `/cluster_info` preserves its full response.
+
 ```{note}
-A fleet worker fails fast if its coordinator is unreachable: on startup it probes the coordinator's `/cluster_info` with bounded retry (up to `--server_start_timeout` seconds) and exits with an error rather than coming up and returning `Cluster is not ready` for every request.
+A fleet worker fails fast if its coordinator is unreachable: on startup it probes `/cluster_info` with bounded retry (up to `--server_start_timeout` seconds) and exits with an error rather than coming up and returning `Cluster is not ready` for every request. Authentication mismatches exit immediately without waiting for the timeout.
 ```
 
 ### DeepSeek-V4.1 DSpark context KV
@@ -469,8 +492,8 @@ With `bounded_replay_on_generation: false` (the default), a generation-only
 DSpark configuration leaves the prompt's draft KV unset. Native transfer rejects
 the mismatched layout at handoff. To migrate, enable the same DSpark configuration
 on both roles or disable it on both, and run the same TensorRT-LLM release on every
-worker. Restart generation workers after updating the context workers because
-generation caches the failed handshake per context endpoint.
+worker. After correcting the context configuration, a new request revalidates
+the native handshake once the generation worker's cached rejection expires.
 
 ### DeepSeek-V4.1 context decoder weights
 
@@ -509,6 +532,45 @@ safely replay or cancel the paired transfer. Context-first context requests and
 requests that bypass the handoff retain the configured retry policy. With
 remote-tail replay disabled, ordinary disaggregated requests retain their
 configured retry policy, including the transient TCP retry budget.
+
+### Video fast seek
+
+`trtllm-serve` decodes a video in order unless the server sets
+`--media_io_kwargs '{"video": {"enable_fast_seek": true}}'`. For some streams a
+seek returns other pixels than an in-order decode, so a server keys the KV
+cache and the encoder outputs it computes from frames decoded through fast seek
+apart from those of an in-order decode.
+
+Enable fast seek only for trusted inputs: a crafted file can make each seek
+decode most of the file again.
+
+With `schedule_style: generation_first`, the generation server decodes the
+video itself and stores the KV it receives from the context server under its
+own key. The context and generation servers of such a deployment must decode
+videos alike:
+
+- the same `enable_fast_seek`,
+- the same `OPENCV_FFMPEG_CAPTURE_OPTIONS` (a server where it is not empty
+  never seeks),
+- one OpenCV build (a seek needs the FFmpeg backend and `CAP_PROP_PTS`).
+
+Otherwise a repeated request for a video can reuse KV that a context server
+computed from other frames. To change the setting, restart the context servers
+first and the generation servers last: a generation server that ran while the
+two roles differed can keep that KV until it restarts. Until then, a request
+for a video can be answered from either decode.
+
+Matching settings do not cover an error on one server. A server that cannot
+read a video's index, or whose seek fails, decodes that video in order while
+the other server can still seek, and a repeated request for that video can
+then reuse KV from the other decode. The handoff does not compare how the two
+servers decoded a video. Leave `enable_fast_seek` off in a `generation_first`
+deployment that cannot accept this.
+
+Servers started with `--grpc` and the servers that
+`trtllm-serve disaggregated_mpi_worker` launches do not apply
+`--media_io_kwargs` and always decode in order. Keep `enable_fast_seek` off on
+every server of a deployment that includes them.
 
 ### Generation slot preemption (prototype)
 
@@ -605,11 +667,23 @@ Two prototype options of a generation server's configuration:
   rejected together with KV cache block reuse, KV cache events, a KV cache
   connector, routed-expert capture, context parallelism, the SA, NGram or AUTO
   drafters, KV cache manager V1, or a cache transceiver runtime other than
-  `PYTHON`.
+  `PYTHON`. For Helix context parallelism, see
+  `TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS` in [Environment Variables](#environment-variables).
 
 ## Environment Variables
 
 TRT-LLM uses some environment variables to control the behavior of disaggregated service.
+
+* `TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS` defaults to `0` (off). Set it to `1` to skip unused
+  prompt IDs when a disaggregated Helix generation worker broadcasts requests across ranks.
+  The frontend still sends the full prompt to rank zero.
+  The worker requires KV cache manager V2, the Python transceiver, disabled block reuse, and no KV cache connector.
+  The target and any separate drafter or draft model must opt in through `RuntimeHooks.supports_disagg_gen_skip_prompt_tokens`.
+  The worker keeps the full prompt when a feature needs the IDs, such as watermarking or repetition penalties.
+
+* `TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES` sets the minimum prompt size for this optimization.
+  Each prompt ID occupies four bytes. The default is `4096` bytes (1,024 IDs).
+  Set it to `0` to include all eligible nonempty prompts.
 
 * `TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT`: Set to `1` to request [PACT protection](#kv-transfer-lifecycle-enforcement-pact) for a supported Python/NIXL profile. Unset or `0` leaves context-first protection off; the existing FP4 bridge opt-in remains supported as described above. This setting is fixed at executor startup and does not release outstanding ownership claims.
 

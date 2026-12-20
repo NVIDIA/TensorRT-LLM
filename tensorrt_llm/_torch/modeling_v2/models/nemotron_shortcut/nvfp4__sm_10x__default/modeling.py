@@ -1,21 +1,27 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Mixed-precision text-generation target for Blackwell."""
+"""Mixed-precision text-generation target for Blackwell and Rubin."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import torch
 
+from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+from tensorrt_llm._utils import is_blackwell_datacenter
+
 from ..decoder import ShortcutDecoder, ShortcutForCausalLM, bind_projection
-from .ops import grouped_quantized_experts
+from ..ops.moe.nvfp4_fused_moe import _F32_MAX_RECIP_NORMAL, _F32_MIN_NORMAL
+from .ops import Nvfp4Projection, fused_nvfp4_experts, grouped_quantized_experts
 from .weights import load, plan_weights
 
 
 class Nvfp4Decoder(ShortcutDecoder):
     def __init__(self, model_config: Any) -> None:
+        self.uniform_expert_scales: dict[str, bool] = {}
         self.quant_config = model_config.quant_config
         self.nvfp4_kv = self.quant_config.quant_mode.has_fp4_kv_cache()
         self.weight_manifest, self.logical_shapes, self.projections = plan_weights(model_config)
@@ -62,9 +68,45 @@ class Nvfp4Decoder(ShortcutDecoder):
             views["inv_kv_scales"] = self.w[prefix + "inv_kv_scales"]
         return views
 
+    def _moe_views(self, prefix: str) -> dict:
+        views = super()._moe_views(prefix)
+        up, down = views["experts_up"], views["experts_down"]
+        placement = views.get("placement")
+        online_scales_uniform = (
+            placement is None
+            or not placement.online
+            or (
+                getattr(self, "uniform_expert_scales", {}).get(f"{prefix}experts_up", False)
+                and getattr(self, "uniform_expert_scales", {}).get(f"{prefix}experts_down", False)
+            )
+        )
+        if (
+            IS_CUTLASS_DSL_AVAILABLE
+            and is_blackwell_datacenter()
+            and online_scales_uniform
+            and isinstance(up, Nvfp4Projection)
+            and isinstance(down, Nvfp4Projection)
+            and up.weight.shape[0] > 0
+            and up.weight.shape[1] == down.weight.shape[2] * 2
+            and up.weight.shape[2] * 2 % 256 == 0
+            and 0 < self.topk <= 22
+            and self.moe_ep_size * up.weight.shape[0] <= 1024
+            and _F32_MIN_NORMAL <= self.clamp <= _F32_MAX_RECIP_NORMAL
+            and bool((up.inverse_input_scale == up.inverse_input_scale[0]).all())
+            and bool((down.inverse_input_scale == down.inverse_input_scale[0]).all())
+        ):
+            views["expert_op"] = partial(
+                fused_nvfp4_experts,
+                num_slots=self.moe_ep_size * up.weight.shape[0],
+                batch_invariant=self.batch_invariant
+                or self.model_config.moe_disable_finalize_fusion,
+            )
+        return views
+
     _grouped_experts = staticmethod(grouped_quantized_experts)
 
 
 class ShortcutNvfp4ForCausalLM(ShortcutForCausalLM):
     decoder_cls = Nvfp4Decoder
     weight_loader = staticmethod(load)
+    supports_nvfp4_kv_cache = True

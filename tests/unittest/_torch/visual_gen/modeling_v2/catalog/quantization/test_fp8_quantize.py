@@ -32,6 +32,7 @@ def test_dynamic_fp8(cell):
 @pytest.mark.parametrize("cell", quantize_e4m3_per_tensor.CELLS, ids=lambda cell: cell.why)
 def test_tuned_fp8(cell, tactic, monkeypatch):
     x = torch.arange(1, 193, device="cuda", dtype=torch.bfloat16).reshape(cell.spec["shape"])
+    te = None
     if tactic == "te":
         quantizer = fp8_quantize._te_quantizer()
         if quantizer is None:
@@ -45,7 +46,7 @@ def test_tuned_fp8(cell, tactic, monkeypatch):
     )
     actual, scale = quantize_e4m3_per_tensor(x)
     assert scale.dtype == torch.float32
-    if tactic == "te":
+    if te is not None:
         te.quantize.assert_called_once()
     reference_codes, reference_scale = quantize_e4m3_per_tensor.reference(x)
     assert reference_scale.dtype == torch.float32
@@ -114,6 +115,7 @@ def test_tuned_fp8_preserves_scale_between_bf16_values(
     _, v1_cudnn_scale = v1_cudnn._quantize_fp8(x)
     _, v1_cute_scale, _ = v1_fmha._quantize_fp8(x)
     for consumer_scale in (v2_cudnn_scale, v2_cute_scale, v1_cudnn_scale, v1_cute_scale):
+        assert isinstance(consumer_scale, torch.Tensor)
         assert consumer_scale.dtype == torch.float32
         torch.testing.assert_close(consumer_scale.reshape_as(v2_scale), v2_scale, rtol=0, atol=0)
 

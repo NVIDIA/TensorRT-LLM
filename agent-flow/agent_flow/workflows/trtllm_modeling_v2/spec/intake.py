@@ -5,8 +5,9 @@
 
 ``intake derive`` writes the derived spec (:mod:`.derive`) and stops: no run,
 no GPU, and no ``site.yaml`` required (without one the environment is left as
-an open question). INTAKE.md, beside this module, is the procedure the
-operator follows from there.
+an open question). ``intake e2e`` writes the target's generated e2e test from a
+spec, for a target built without a run (``run/startup/e2e_tests.py``). INTAKE.md,
+beside this module, is the procedure the operator follows from there.
 """
 
 from __future__ import annotations
@@ -19,10 +20,12 @@ import yaml
 
 from . import derive as derive_mod
 
-USAGE = """usage: trtllm-modeling-v2 intake derive ...
+USAGE = """usage: trtllm-modeling-v2 intake derive|e2e ...
 
   derive  derive a spec from --checkpoint, --goal and an optional --site; write it and its
           derive.report.md into --out, and stop
+  e2e     write the target's generated e2e test and its cases from --task into its checkout,
+          as a run does before its first turn; no GPU and no commit
 
 spec/INTAKE.md in the workflow's package is the procedure.
 """
@@ -78,6 +81,11 @@ def main(argv: list[str] | None = None) -> int:
     command, rest = argv[0], argv[1:]
     if command == "derive":
         return derive_main(rest)
+    if command == "e2e":
+        # The run's own writer: imported here, as it reads the contract the spec compiles to.
+        from ..run.startup import e2e_tests
+
+        return e2e_tests.main(rest)
     print(USAGE, file=sys.stderr)
     return 2
 

@@ -32,6 +32,7 @@
 #include <torch/extension.h>
 #include <vector>
 
+#include "direct_grpc/ringBridge.h"
 #include "engineWire.h"
 #include "tensorrt_llm/batch_manager/peftCacheManagerConfig.h"
 #include "tensorrt_llm/common/cudaArchitectures.h"
@@ -53,9 +54,11 @@
 #include "tensorrt_llm/nanobind/common/tllmExceptions.h"
 #include "tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.h"
 #include "tensorrt_llm/nanobind/executor/bindings.h"
+#include "tensorrt_llm/nanobind/genHost/genHost.h"
 #include "tensorrt_llm/nanobind/kvCacheCompression/bindings.h"
 #include "tensorrt_llm/nanobind/process_group/bindings.h"
 #include "tensorrt_llm/nanobind/runtime/bindings.h"
+#include "tensorrt_llm/nanobind/specHost/specHost.h"
 #include "tensorrt_llm/nanobind/suffixAutomaton/bindings.h"
 #include "tensorrt_llm/nanobind/testing/kvCacheManagerTestUtilBinding.h"
 #include "tensorrt_llm/nanobind/thop/bindings.h"
@@ -109,6 +112,8 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
                     name, option);
             }
         };
+        warnUnavailable(tc::ProfilerRegion::kNanobind, TRTLLM_ENABLE_NANOBIND_PROFILING != 0, "nanobind",
+            "ENABLE_NANOBIND_PROFILING");
         warnUnavailable(tc::ProfilerRegion::kNccl, TRTLLM_ENABLE_NCCL_PROFILING != 0, "nccl", "ENABLE_NCCL_PROFILING");
     }
 #endif
@@ -204,7 +209,9 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 
     auto buildInfo = m.def_submodule("BuildInfo");
     buildInfo.attr("ENABLE_MULTI_DEVICE") = nb::int_(ENABLE_MULTI_DEVICE);
+    buildInfo.attr("ENABLE_TORCH_DIST_NVLS") = nb::bool_(ENABLE_MULTI_DEVICE && !ENABLE_NVSHMEM);
     buildInfo.attr("ENABLE_NCCL_PROFILING") = nb::bool_(TRTLLM_ENABLE_NCCL_PROFILING);
+    buildInfo.attr("ENABLE_NANOBIND_PROFILING") = nb::bool_(TRTLLM_ENABLE_NANOBIND_PROFILING != 0);
 
     auto const toTuple = [](std::vector<int> const& architectures)
     {
@@ -567,12 +574,20 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
     auto mSuffixAutomaton = mInternal.def_submodule("suffix_automaton", "Suffix automaton internal bindings");
     tensorrt_llm::nanobind::suffix_automaton::initBindings(mSuffixAutomaton);
 
+    auto mSpecHost = mInternal.def_submodule("spec_host", "Speculative sampler and PyExecutor host loop bindings");
+    tensorrt_llm::nanobind::spec_host::initBindings(mSpecHost);
+
     auto mEngineWire = mInternal.def_submodule("engine_wire", "Native codec of the trtllm.engine.v1 wire");
     tensorrt_llm::nanobind::engine_wire::initBindings(mEngineWire);
+
+    auto mDirectRing = mInternal.def_submodule("_direct_ring", "Lock-free ring bridge for direct rank-0 gRPC");
+    tensorrt_llm::nanobind::direct_ring::initDirectRingBindings(mDirectRing);
 
     auto mCsa2HostPrep
         = mInternal.def_submodule("csa2_host_prep", "CSA2 and forward host preparation internal bindings");
     tensorrt_llm::nanobind::csa2_host_prep::initBindings(mCsa2HostPrep);
+    auto mGenHost = mInternal.def_submodule("gen_host", "Generation host scheduling");
+    tensorrt_llm::nanobind::gen_host::initBindings(mGenHost);
 
     // NVLS allocators
     nb::class_<tr::IpcNvlsHandle>(m, "IpcNvlsHandle")
@@ -590,6 +605,10 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
         "ipc_nvls_allocate", nb::overload_cast<size_t, std::set<int>>(&tr::ipcNvlsAllocate), nb::rv_policy::reference);
     m.def("ipc_nvls_free", &tr::ipcNvlsFree);
     m.def("ipc_nvls_supported", &tr::ipcNvlsSupported);
+    m.def("set_nccl_env_defaults", &tr::setNcclEnvDefaults,
+        "Set TRTLLM's NCCL environment defaults, keeping any value that is already set. Call it before the "
+        "first NCCL communicator of the process is created.\n It caches default value computation, "
+        "so OK to call it a second time with no perf impact.");
 
     m.def("steady_clock_now", []() { return std::chrono::steady_clock::now(); });
     // Global (offset-normalized) steady clock, matching what

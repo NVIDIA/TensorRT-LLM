@@ -68,6 +68,9 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
     #: pre-routed entry point).
     supports_prerouted_routing: bool = False
 
+    #: Enabled only on the DSpark V4.1 MXFP4 draft leaf.
+    sm103_draft_moe: bool = False
+
     #: The decode MoE engine's call state where the model declares its decode kernels (``decode_tuning``),
     #: created with the weights (``cache_derived_state``).
     decode_engine_state: torch.Tensor | None = None
@@ -158,6 +161,8 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
         why ``cache_derived_state`` below has to refill them. Runs before
         ``_check_configs``, which reads the slots back.
         """
+        for name in ("fc31_scale_c", "fc31_alpha", "fc2_alpha"):
+            self.register_parameter(name, None)
         super()._create_quant_method_weights()
         if self.is_situ_activation:
             self.act_alpha = nn.Parameter(self.act_alpha, requires_grad=False)
@@ -261,31 +266,35 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
         # activation parameters (which reuse this storage; see create_weights).
         gemm1_alpha, gemm1_beta = self.act_alpha, self.act_beta
 
-        output1_scale_scalar = get_data_or_none(self, "fc31_scale_c")
-        output1_scale_gate_scalar = get_data_or_none(self, "fc31_alpha")
-        output2_scale_scalar = get_data_or_none(self, "fc2_alpha")
+        gemm1_weights, gemm1_weights_scale = self.w3_w1_weight, self.w3_w1_weight_scale
+        gemm2_weights, gemm2_weights_scale = self.w2_weight, self.w2_weight_scale
+        gemm1_bias = self.w3_w1_bias if self.bias else None
+        gemm2_bias = self.w2_bias if self.bias else None
+        output1_scale_scalar = self.fc31_scale_c
+        output1_scale_gate_scalar = self.fc31_alpha
+        output2_scale_scalar = self.fc2_alpha
         # Dynamic EP: the weights hold every expert; calls without tables run the static range.
         local_offset, local_count = self.slot_start, self.expert_size_per_partition
         dynamic_ep = getattr(self, "dynamic_ep", None)
-        dynamic_kwargs = {}
+        dynamic_experts = 0
         if dynamic_ep is not None:
             local_offset, local_count = dynamic_ep[0], dynamic_ep[1]
-            dynamic_kwargs = {"dynamic_experts": self.expert_size_per_partition}
+            dynamic_experts = self.expert_size_per_partition
 
         outputs = self.op_backend.run_fp4_block_scale_moe(
             k.router_logits,
             k.routing_bias,
             k.x,
             k.x_sf,
-            self.w3_w1_weight,
-            self.w3_w1_weight_scale,
-            self.w3_w1_bias if self.bias else None,
+            gemm1_weights,
+            gemm1_weights_scale,
+            gemm1_bias,
             gemm1_alpha,
             gemm1_beta,
             self.act_clamp,
-            self.w2_weight,
-            self.w2_weight_scale,
-            self.w2_bias if self.bias else None,
+            gemm2_weights,
+            gemm2_weights_scale,
+            gemm2_bias,
             output1_scale_scalar,
             output1_scale_gate_scalar,
             output2_scale_scalar,
@@ -319,7 +328,8 @@ class TRTLLMGenFp4BlockScaleBase(TrtllmGenFusedMoEBase):
             routing_tables=ctx.routing_tables,
             cute_fc2_rows=self.cute_fc2_rows,
             sm103_lowm_moe_rows=self.sm103_lowm_moe_rows,
-            **dynamic_kwargs,
+            dynamic_experts=dynamic_experts,
+            sm103_draft_moe=self.sm103_draft_moe,
         )
 
         if not k.do_finalize:
@@ -377,7 +387,7 @@ class TRTLLMGenNvfp4Base(TRTLLMGenFp4BlockScaleBase):
         """
         return NVFP4TRTLLMGenFusedMoEMethod.scaling_vector_size
 
-    def _get_quant_method(self) -> object:
+    def _get_quant_method(self) -> NVFP4TRTLLMGenFusedMoEBaseMethod:
         # SiTu fills the act_alpha/act_beta slots from create_weights, which
         # runs after this, so keying off the tensor would make the method
         # depend on *when* it is asked for.

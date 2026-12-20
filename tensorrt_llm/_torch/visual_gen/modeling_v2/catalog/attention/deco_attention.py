@@ -29,23 +29,24 @@ def _kernels() -> ModuleType:
 def deco_unavailable_reason(recipe: "DeCoQuantAttentionConfig") -> str | None:
     """Why the current GPU has no DeCo-Attention kernel for the recipe; None when it has one.
 
-    An unset channel count is the GPU's default.
+    An unset channel count is the default of the GPU and ``recipe.qk_dtype``.
     """
     qk_dtype, v_dtype = recipe.qk_dtype, recipe.v_dtype
     try:
         kernels = _kernels()
-        formats = tuple(kernels.pv_formats())
+        pv_formats = tuple(kernels.pv_formats())
+        qk_formats = tuple(kernels.qk_formats())
     except (ImportError, OSError) as error:
         return f"The DeCo-Attention kernels do not import: {error}"
     except NotImplementedError:
         return "DeCo-Attention has kernels for SM100, SM103, SM107 and SM120 GPUs only."
-    if qk_dtype != "nvfp4" or v_dtype not in formats:
+    if qk_dtype not in qk_formats or v_dtype not in pv_formats:
         return (
             f"DeCo-Attention has no kernel for qk_dtype={qk_dtype!r}, v_dtype={v_dtype!r} on this "
-            f"GPU, whose kernels take qk_dtype='nvfp4' with v_dtype in {formats}."
+            f"GPU, whose kernels take qk_dtype in {qk_formats} with v_dtype in {pv_formats}."
         )
     try:
-        kernels.rank_pair((recipe.q_channels, recipe.k_channels))
+        kernels.rank_pair((recipe.q_channels, recipe.k_channels), qk=qk_dtype)
     except ValueError as error:
         return f"DeCo-Attention {error}"
     return None
@@ -109,7 +110,10 @@ def _launch(
         k,
         v,
         pv=recipe.v_dtype,
+        qk=recipe.qk_dtype,
         rank=(recipe.q_channels, recipe.k_channels),
+        bases=recipe.basis,
+        qk_smoothing=recipe.qk_smoothing,
         q_sample_rate=recipe.q_sample_rate,
         k_sample_rate=recipe.k_sample_rate,
         min_sample_rows=recipe.min_sample_rows,
@@ -119,14 +123,15 @@ def _launch(
 
 
 class DeCoAttention(AttentionOpWrapper):
-    """Self-attention on NVFP4 Q/K that corrects the first-order score quantization error, with V
-    smoothed over key blocks and quantized to ``recipe.v_dtype``.
+    """Self-attention on ``recipe.qk_dtype`` Q/K (NVFP4 or MXFP8) that corrects the first-order
+    score quantization error, with V smoothed over key blocks and quantized to ``recipe.v_dtype``.
 
     ``key_padding_mask`` ``[B, S]`` is read as each sample's count of leading tokens; padded rows
     get no attention weight and return zero. With ``token_tags`` ``[S]`` (0 video, positive text
-    or audio, negative padding), the two compensation terms share a basis computed from the Grams
-    of sampled video rows and all valid text and audio rows. Video gets weight 0.7 when both
-    groups are present. ``recipe`` sets the channels and sampling budgets.
+    or audio, negative padding), the compensation bases and the K mean of ``recipe.qk_smoothing``
+    are estimated from sampled video rows and all valid text and audio rows. Video gets weight 0.7
+    when both groups are present. ``recipe`` gives the compensation channels, the shared or
+    separate bases, the Q/K smoothing switch and the sampling budgets.
     A self-attention call the kernels do not take (``deco_attention_ineligible_reason``) runs
     unquantized with the same padding semantics.
     """
@@ -142,6 +147,27 @@ class DeCoAttention(AttentionOpWrapper):
         Cell(
             "FP8 V with per-sample padding",
             dict(v_dtype="fp8", tokens=8448, padding=(256, 0)),
+        ),
+        Cell(
+            "MXFP8 Q/K with per-sample padding and modality tags",
+            dict(
+                qk_dtype="mxfp8",
+                v_dtype="fp8",
+                tokens=8448,
+                padding=(256, 0),
+                archs=frozenset({Arch.SM_100, Arch.SM_103}),
+            ),
+        ),
+        Cell(
+            "Separate compensation bases with fused Q/K smoothing and modality tags",
+            dict(
+                qk_dtype="nvfp4",
+                v_dtype="fp8",
+                tokens=8448,
+                padding=(256, 0),
+                basis="separate",
+                qk_smoothing=True,
+            ),
         ),
         Cell(
             "Shorter sequence with per-sample padding runs unquantized",

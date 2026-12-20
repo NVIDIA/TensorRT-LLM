@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.visual_gen.pipeline import _PipelineUlyssesCEContext
 
 
 class H3SharedResource(Protocol):
@@ -42,6 +45,20 @@ class H3AttentionRuntime:
         self._resources: dict[object, H3SharedResource] = (
             {} if _parent is None else _parent._resources
         )
+        self._ulysses_ce_context: _PipelineUlyssesCEContext | None = None
+
+    @property
+    def ulysses_ce_context(self) -> _PipelineUlyssesCEContext | None:
+        return (
+            self._ulysses_ce_context if self._parent is None else self._parent._ulysses_ce_context
+        )
+
+    @ulysses_ce_context.setter
+    def ulysses_ce_context(self, value: _PipelineUlyssesCEContext | None) -> None:
+        if self._parent is None:
+            self._ulysses_ce_context = value
+        else:
+            self._parent._ulysses_ce_context = value
 
     def _key(self, resource_cls: type[Any], scope: object) -> object:
         effective = (

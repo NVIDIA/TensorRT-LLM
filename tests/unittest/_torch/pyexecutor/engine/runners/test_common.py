@@ -18,6 +18,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners import (
 from tensorrt_llm._torch.pyexecutor.engine.runners.common import (
     apply_position_id_offset,
     get_all_rank_num_tokens,
+    get_all_rank_num_tokens_and_contexts,
     get_padding_params,
     get_speculative_model,
     get_top_level_model,
@@ -154,6 +155,35 @@ def test_get_all_rank_num_tokens_reports_post_reduce_scatter_helix_count() -> No
 
     assert result == [3, 4]
     dist.tp_cp_allgather_int64.assert_called_once_with([3])
+
+
+def test_the_token_count_exchange_carries_every_ranks_context_requests() -> None:
+    """One more column of the same exchange gives every rank's context requests (adaptive EPLB of
+    an aggregated server); the helix count stays unscaled, and without attention DP this rank's
+    count is every rank's."""
+    metadata = SimpleNamespace(
+        get_adp_token_counts=lambda: [5],
+        set_adp_token_counts=lambda counts: AttentionMetadata.set_adp_token_counts(None, counts),
+    )
+    mapping = SimpleNamespace(has_cp_helix=lambda: False)
+    dist = SimpleNamespace(tp_allgather_int64=Mock(return_value=torch.tensor([[5, 2], [7, 0]])))
+    result = get_all_rank_num_tokens_and_contexts(
+        metadata, 2, enable_attention_dp=True, mapping=mapping, dist=dist
+    )
+    assert result == ([5, 7], [2, 0])
+    dist.tp_allgather_int64.assert_called_once_with([5, 2])
+    helix = SimpleNamespace(tp_cp_allgather_int64=Mock(return_value=torch.tensor([[3, 1], [4, 0]])))
+    helix_mapping = SimpleNamespace(cp_size=2, has_cp_helix=lambda: True)
+    result = get_all_rank_num_tokens_and_contexts(
+        metadata, 1, enable_attention_dp=True, mapping=helix_mapping, dist=helix
+    )
+    assert result == ([3, 4], [1, 0])
+    helix.tp_cp_allgather_int64.assert_called_once_with([3, 1])
+    for contexts, want in ((2, [2]), (None, None)):
+        result = get_all_rank_num_tokens_and_contexts(
+            metadata, contexts, enable_attention_dp=False, mapping=mapping, dist=None
+        )
+        assert result == (None, want)
 
 
 @pytest.mark.parametrize(

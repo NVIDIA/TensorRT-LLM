@@ -9,6 +9,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import AsyncGenerator
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -82,6 +83,7 @@ def _args() -> SimpleNamespace:
         enable_iter_perf_stats=True,
         guided_decoding_backend=None,
         reasoning_parser=None,
+        num_postprocess_workers=0,
         max_seq_len=100,
         max_batch_size=8,
         max_num_tokens=100,
@@ -107,7 +109,7 @@ def _result_metrics(tokens: int, prompt_tokens: int = 0) -> dict:
 
 async def _serving() -> None:
     import grpc
-    from conftest import FakeServicerContext
+    from servicer_context import FakeServicerContext
     from test_servicer import _FakeLlm, _FakeResultHandle
 
     from tensorrt_llm.grpc.openengine.bindings import generation_pb2, openengine_pb2_grpc
@@ -153,7 +155,7 @@ async def _serving() -> None:
     llm = _FakeLlm([])
     llm.args = _args()
     llm.llm_id = "test-engine"
-    llm._check_health = lambda: True
+    llm.check_health = lambda: True
     reads = []
 
     def get_stats(timeout):
@@ -189,7 +191,7 @@ async def _serving() -> None:
             assert _sample(text, "trtllm_openengine_rpc_outcomes_total") == 0
             assert reads and all(tid != threading.get_ident() for tid in reads)
             gate.set()
-            while await stream.read() is not grpc.aio.EOF:
+            while await stream.read() is not grpc.aio.EOF:  # pyrefly: ignore [missing-attribute]
                 pass
             text = await _scrape(metrics.port)
             assert _sample(text, "trtllm_request_success_total") == 2
@@ -268,6 +270,7 @@ async def _serving() -> None:
             )
             == 1
         )
+        assert isinstance(responses, AsyncGenerator)
         await responses.aclose()
         assert (
             _sample(

@@ -169,7 +169,7 @@ class MemoryReportGatherer:
         for _ in range(max_drain):
             if self._stop.is_set() or (deadline is not None and time.monotonic() >= deadline):
                 break
-            if self._queue.socket is None or not self._queue.socket.poll(timeout=0):
+            if self._queue.socket is None or not self._queue.poll(0):
                 break
             try:
                 msg, identity = self._queue._recv_data(return_identity=True)
@@ -217,9 +217,9 @@ class MemoryReportGatherer:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                poll_ms = max(1, int(min(remaining, _POLL_S) * 1000))
+                poll_s = min(remaining, _POLL_S)
                 self._queue.setup_lazily()
-                if self._queue.socket is None or not self._queue.socket.poll(timeout=poll_ms):
+                if self._queue.socket is None or not self._queue.poll(poll_s):
                     continue
                 try:
                     msg, identity = self._queue._recv_data(return_identity=True)

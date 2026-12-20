@@ -189,7 +189,9 @@ def test_vc_denoising_schedule(monkeypatch, prims_available, steps):
     impl = prims_dense.H3PrimsDenseAttention(num_heads=1, head_dim=2, recipe=recipe)
     reference = provider.VCAttentionPreprocessor()
     monkeypatch.setattr(
-        provider, "vc_quantize", lambda k, v, *, perm, demean: (perm.clone(), demean)
+        provider,
+        "vc_quantize",
+        lambda k, v, *, perm, demean, enable_pdl=None: (perm.clone(), demean),
     )
     monkeypatch.setattr(
         prims_dense,

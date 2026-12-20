@@ -44,9 +44,8 @@ from tensorrt_llm._torch.disaggregation.resource.utils import (
     get_physical_pool,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._utils import nvtx_range
-from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier, DataRole
+from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheTier, DataRole, SsmLayerConfig
 
 # Mapper kinds a V2 manager may declare via get_disagg_role_mapper_kinds().
 # A physical pool may mix kinds (V2 storage coalesces buffers purely by
@@ -471,6 +470,11 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
             )
         return num_kv_heads
 
+    def _is_recurrent_layer(internal_layer_id: int) -> bool:
+        return 0 <= internal_layer_id < len(config.layers) and isinstance(
+            config.layers[internal_layer_id], SsmLayerConfig
+        )
+
     pool_groups: List[PhysicalPoolGroup] = []
     storage_pg_to_list_idx: Dict[int, int] = {}
     layer_groups_by_id: List[LayerGroup | None] = [None] * len(manager.impl.buffer_grouping)
@@ -519,14 +523,17 @@ def _build_page_table_v2(manager) -> KVCachePageTable:
                 for iid, gid in zip(all_internal_layer_ids, all_global_layer_ids)
             ]
 
-            # A life cycle is recurrent when its layers are the manager's
-            # mamba layers. Recurrent and attention layers never share a life
-            # cycle: their buffer configs differ, so V2 groups them apart.
-            is_recurrent = isinstance(manager, MambaHybridCacheManagerV2) and any(
-                manager._is_local_mamba_layer(int(layer_id)) for layer_id in all_internal_layer_ids
+            # A life cycle is recurrent when its layers carry SsmLayerConfig.
+            # Recurrent and attention layers never share a life cycle: their
+            # buffer configs differ, so V2 groups them apart. Appended
+            # high-precision layers (mixed-precision KV, FP4-MLA rings) are
+            # appended inside config.layers as AttentionLayerConfig; any id
+            # outside config.layers is also treated as non-recurrent.
+            is_recurrent = any(
+                _is_recurrent_layer(int(layer_id)) for layer_id in all_internal_layer_ids
             )
             if is_recurrent and not all(
-                manager._is_local_mamba_layer(int(layer_id)) for layer_id in all_internal_layer_ids
+                _is_recurrent_layer(int(layer_id)) for layer_id in all_internal_layer_ids
             ):
                 raise ValueError(
                     f"Layer group {layer_group_id} mixes recurrent and attention layers"
@@ -604,4 +611,20 @@ def build_page_table_from_manager(manager: KVCacheManagerV2) -> KVCachePageTable
     """Build a KVCachePageTable from a V2 cache manager."""
     if not isinstance(manager, KVCacheManagerV2):
         raise ValueError("Python KV cache transfer requires KVCacheManagerV2; V1 is unsupported.")
-    return _build_page_table_v2(manager)
+    table = _build_page_table_v2(manager)
+    # A DKV transfer addresses individual physical pages, even for a TP-only group.
+    if manager.dkv is not None and table.tokens_per_block != manager.dkv.tokens_per_block:
+        raise ValueError("DKV transfer requires a page table with the physical page width")
+    draft = manager.independent_draft_layer_ids
+    if draft:
+        head_sharded = {
+            layer.local_layer_id
+            for group in table.layer_groups
+            if getattr(group, "cp_as_tp", False)
+            for layer in group.local_layers
+        }
+        if head_sharded != draft:
+            raise ValueError(
+                "KV transfer requires a head-sharded view for each independent draft layer"
+            )
+    return table

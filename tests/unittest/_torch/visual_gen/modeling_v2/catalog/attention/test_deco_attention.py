@@ -39,7 +39,7 @@ def _relative_error(out: torch.Tensor, ref: torch.Tensor) -> float:
         pytest.param(
             dict(v_dtype="fp8", tokens=8448, padding=(256, 0), untagged_rate=1 / 256),
             id="untagged-per-sample-padding-1over256",
-        )
+        ),
     ],
 )
 def test_deco_attention(spec, require_deco_kernels):
@@ -48,6 +48,9 @@ def test_deco_attention(spec, require_deco_kernels):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in certified:
         arch_names = ", ".join(sorted(arch.value for arch in cell_archs))
         pytest.skip(f"DeCo-Attention cell is certified on {arch_names}")
+    qk_dtype = spec.get("qk_dtype", "nvfp4")
+    basis = spec.get("basis", "shared")
+    qk_smoothing = spec.get("qk_smoothing", False)
     v_dtype, tokens, padding = spec["v_dtype"], spec["tokens"], spec["padding"]
     untagged_rate = spec.get("untagged_rate")
     require_deco_kernels(v_dtype)
@@ -66,7 +69,15 @@ def test_deco_attention(spec, require_deco_kernels):
         sampling = dict(
             q_sample_rate=untagged_rate, k_sample_rate=untagged_rate, min_sample_rows=64
         )
-    kwargs = dict(recipe=DeCoQuantAttentionConfig(v_dtype=v_dtype, **sampling))
+    kwargs = dict(
+        recipe=DeCoQuantAttentionConfig(
+            qk_dtype=qk_dtype,
+            v_dtype=v_dtype,
+            basis=basis,
+            qk_smoothing=qk_smoothing,
+            **sampling,
+        )
+    )
     if any(paddings):
         kwargs["key_padding_mask"] = tokens_mask
         k[~tokens_mask] = float("nan")
@@ -82,11 +93,16 @@ def test_deco_attention(spec, require_deco_kernels):
         actual = deco_attention(q, k, v, **kwargs)
     quantized = tokens >= DECO_MIN_SEQ_LEN
     assert prepare.call_count == int(quantized)
+    if quantized:
+        assert prepare.call_args.kwargs["qk"] == qk_dtype
+        assert prepare.call_args.kwargs["bases"] == basis
+        assert prepare.call_args.kwargs["qk_smoothing"] is qk_smoothing
     if any(paddings) and quantized:
         assert prepare.call_args.kwargs["valid_seq_lens"].tolist() == valid.tolist()
         if "token_tags" in kwargs:
             assert prepare.call_args.kwargs["rows"] is None
             assert prepare.call_args.kwargs["grams"] is not None
+            assert (prepare.call_args.kwargs["k_mean"] is not None) is qk_smoothing
         else:
             rows = provider.sample_rows(
                 tokens, q.device, tokens=tokens_mask, rate=untagged_rate, min_rows=64
@@ -115,6 +131,9 @@ def test_deco_attention(spec, require_deco_kernels):
                 k,
                 v,
                 pv=v_dtype,
+                qk=qk_dtype,
+                bases=basis,
+                qk_smoothing=qk_smoothing,
                 q_sample_rate=recipe.q_sample_rate,
                 k_sample_rate=recipe.k_sample_rate,
                 min_sample_rows=recipe.min_sample_rows,
@@ -172,6 +191,7 @@ def test_deco_v1_and_v2_share_host_threshold_and_validation() -> None:
     assert (
         DECO_MIN_SEQ_LEN == deco_backend.MIN_SEQ_LEN == kernels.SELF_ATTENTION_MIN_SEQ_LEN == 8192
     )
+    assert deco_backend.MIN_CROSS_SEQ_LEN == kernels.CROSS_ATTENTION_MIN_SEQ_LEN == 2048
     assert kernels.HEAD_DIM == kernels.api.HEAD_DIM == 128
 
     # Constant threshold reason avoids sequence-length log/compile specialization.
@@ -199,6 +219,48 @@ def test_deco_v1_and_v2_share_host_threshold_and_validation() -> None:
         kernels.ineligible_reason(cuda_8, cuda_8, cuda_8)
         == kernels.ineligible_reason(cuda_16, cuda_16, cuda_16)
         == "a sequence under the 8192-row quantization threshold"
+    )
+
+    # V1 cross-attention and grouped K/V rules live in _deco_eligibility behind allow_cross_and_gqa,
+    # while V2 remains self-attention.
+    cuda_q_cross = cast(
+        torch.Tensor,
+        SimpleNamespace(
+            ndim=4,
+            shape=(1, 2048, 4, 128),
+            is_cuda=True,
+            numel=lambda: 2048 * 4 * 128,
+            dtype=torch.bfloat16,
+        ),
+    )
+    cuda_kv_gqa = cast(
+        torch.Tensor,
+        SimpleNamespace(
+            ndim=4,
+            shape=(1, 4096, 2, 128),
+            is_cuda=True,
+            numel=lambda: 4096 * 2 * 128,
+            dtype=torch.bfloat16,
+        ),
+    )
+    assert (
+        kernels.ineligible_reason(cuda_q_cross, cuda_kv_gqa, cuda_kv_gqa)
+        == "cross-attention (q and k of different shapes)"
+    )
+    assert (
+        kernels.ineligible_reason(cuda_q_cross, cuda_kv_gqa, cuda_kv_gqa, allow_cross_and_gqa=True)
+        is None
+    )
+    assert (
+        kernels.ineligible_reason(
+            cuda_q_cross,
+            cuda_kv_gqa,
+            cuda_kv_gqa,
+            allow_cross_and_gqa=True,
+            is_cross_attention=True,
+            key_padding_mask=torch.ones(1, 4096, dtype=torch.bool),
+        )
+        == "a cross-attention key mask without a guaranteed valid prefix"
     )
 
     # Non-bool numeric masks with values > 1 convert cleanly to bool prefix counts.
@@ -274,7 +336,7 @@ def test_deco_run_self_attention_preserves_key_padding_mask_identity(
     mask = torch.tensor([[2, 2, 2, 2, 2, 0, 0, 0]], dtype=mask_dtype)
     captured: dict[str, object] = {}
 
-    def _fake_basis_inputs(
+    def _fake_smoothing_basis_inputs(
         q_in: torch.Tensor,
         k_in: torch.Tensor,
         resolved_rank: tuple[int, int],
@@ -282,22 +344,28 @@ def test_deco_run_self_attention_preserves_key_padding_mask_identity(
         valid_seq_lens: torch.Tensor | None,
         token_tags: torch.Tensor | None,
         **kwargs: object,
-    ) -> tuple[None, None]:
-        del q_in, k_in, resolved_rank, token_tags, kwargs
+    ) -> tuple[None, None, None]:
+        del q_in, k_in, resolved_rank, token_tags
         captured["tokens"] = tokens
         captured["valid_seq_lens"] = valid_seq_lens
-        return None, None
+        captured["qk"] = kwargs.get("qk")
+        captured["qk_smoothing"] = kwargs.get("qk_smoothing")
+        return None, None, None
 
-    monkeypatch.setattr(kernels, "rank_pair", lambda rank: (32, 32))
-    monkeypatch.setattr(kernels, "basis_inputs", _fake_basis_inputs)
+    monkeypatch.setattr(kernels, "rank_pair", lambda rank, qk=None: (32, 32))
+    monkeypatch.setattr(kernels, "smoothing_basis_inputs", _fake_smoothing_basis_inputs)
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
-    monkeypatch.setattr(kernels, "workspace_size", lambda *args: 16)
+    monkeypatch.setattr(kernels, "workspace_size", lambda *args, **kwargs: 16)
     monkeypatch.setattr(kernels, "prepare", lambda *args, **kwargs: "operands")
     monkeypatch.setattr(kernels, "attention", lambda operands, out: out)
 
-    out = kernels.run_self_attention(q, k, v, pv="fp8", key_padding_mask=mask)
+    out = kernels.run_self_attention(
+        q, k, v, pv="fp8", qk="mxfp8", bases="separate", qk_smoothing=True, key_padding_mask=mask
+    )
     assert out.shape == q.shape
     assert captured["tokens"] is mask
+    assert captured["qk"] == "mxfp8"
+    assert captured["qk_smoothing"] is True
     valid_lens = captured["valid_seq_lens"]
     assert isinstance(valid_lens, torch.Tensor)
     assert valid_lens.dtype == torch.int32

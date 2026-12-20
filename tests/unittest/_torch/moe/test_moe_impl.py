@@ -14,7 +14,6 @@
 # limitations under the License.
 """MoE implementation unit tests."""
 
-import ast
 import collections
 import dataclasses
 import importlib
@@ -24,8 +23,8 @@ import math
 import os
 import socket
 import sys
-from collections.abc import Callable
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, List, Literal, NamedTuple, Optional, Tuple
@@ -47,6 +46,7 @@ from _torch.moe.moe_test_utils import (
     iter_base_test_configs,
     mxfp8_fused_fc12_skip_reason,
     replay_tactics_and_check,
+    should_skip_cutedsl,
     should_skip_to_accelerate_ci,
     skip_if_insufficient_gpu_memory,
     supports_autotuner_capture,
@@ -61,10 +61,13 @@ from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
 from tensorrt_llm._torch.locality_domain_utils import is_locality_domain_enabled
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.moe.core.cutedsl.autotune.runners import nvfp4 as nvfp4_runners
+from tensorrt_llm._torch.moe.core.deepgemm_fp8_block_scales import DeepGemmScratchWorkspace
 from tensorrt_llm._torch.moe.fused_moe import (
     DeepSeekV3MoeRoutingMethod,
     DeepSeekV4MoeRoutingMethod,
     DefaultMoeRoutingMethod,
+    Llama4RenormalizeMoeRoutingMethod,
     RenormalizeMoeRoutingMethod,
     RenormalizeNaiveMoeRoutingMethod,
 )
@@ -136,6 +139,7 @@ from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
 )
 from tensorrt_llm._torch.moe.fused_moe.impl_environment import (
     MoEDep,
+    MoEEnvFlag,
     collect_moe_environment,
     override_moe_environment,
 )
@@ -554,78 +558,42 @@ def test_fused_comm_dummy_allreduce_brackets_every_chunk(
         torch.testing.assert_close(output, x[:num_tokens] + 1, atol=0, rtol=0)
 
 
-@pytest.fixture
-def rubin_fused_comm_scheduler_type() -> type:
-    # Importing the GLM Rubin target loads its SM107 native library. Execute just its scheduler
-    # class on top of the real shared scheduler, so this CPU test needs neither.
-    source = (
-        Path(__file__).resolve().parents[4]
-        / "tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa"
-        / "glm_5_2_nvfp4__sm_107__high_throughput/ops/moe/megamoe.py"
-    )
-    tree = ast.parse(source.read_text())
-    scheduler = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "RubinFusedCommScheduler"
-    )
-    namespace = {
-        "FusedCommMoEScheduler": FusedCommMoEScheduler,
-        "MoERunContext": MoERunContext,
-        "get_active_route_capture": lambda: None,
-        "ExpertStatistic": SimpleNamespace(should_record=lambda: False),
-        "get_calibrator": lambda: SimpleNamespace(mode=None),
-        "Mode": SimpleNamespace(NONE=None),
-    }
-    exec(compile(ast.Module(body=[scheduler], type_ignores=[]), str(source), "exec"), namespace)
-    return namespace["RubinFusedCommScheduler"]
-
-
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("enabled", [False, True])
 def test_fused_comm_dummy_allreduce_covers_forward_chunk_override(
-    monkeypatch: pytest.MonkeyPatch, rubin_fused_comm_scheduler_type: type, enabled: bool
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
 ) -> None:
-    """A rank on the GLM Rubin direct stage and an idle rank issue the same debug collectives."""
+    """A direct launch and an idle rank must issue the same debug collectives."""
     scheduler_module = importlib.import_module(FusedCommMoEScheduler.__module__)
     monkeypatch.setattr(scheduler_module, "_record_routes", lambda moe, routes, slots: routes)
     monkeypatch.setattr(scheduler_module, "get_active_route_capture", lambda: None)
     token_counts = (5, 0)
     num_chunks = 3
 
-    rank_events = []
-    for rank, num_tokens in enumerate(token_counts):
-        events = []
-        stage = SimpleNamespace(
-            topk_idx=torch.zeros((2, 1), dtype=torch.int32),
-            topk_weights=torch.ones((2, 1)),
-        )
-        prepare_direct_stage = Mock(return_value=stage)
-        moe = _dummy_allreduce_moe(
-            rank,
-            enabled,
-            events,
-            prepare_direct_stage=prepare_direct_stage,
-            route_and_quantize_into=lambda *args: stage,
-            quantize_input_into=lambda x, stage: events.append("quantize_into") or (x, None),
-            set_adaptive_launch_tokens=Mock(),
-        )
-        x, output = _run_dummy_allreduce_scheduler(
-            rubin_fused_comm_scheduler_type(moe), token_counts
+    rank_events: list[list[str]] = [[], []]
+    active = _dummy_allreduce_moe(0, enabled, rank_events[0])
+    idle = _dummy_allreduce_moe(1, enabled, rank_events[1])
+
+    def direct_chunk(x: torch.Tensor, router_logits: torch.Tensor, **_: object) -> torch.Tensor:
+        slots, weights = active.routing_method.apply(router_logits, None)
+        return active.backend.run_moe(
+            MoERunContext(x=x, x_sf=None, token_selected_experts=slots, token_final_scales=weights)
         )
 
-        assert prepare_direct_stage.call_count == (num_chunks if num_tokens else 0)
+    # Only the active rank bypasses the scheduler's routing and quantization.
+    schedulers = (FusedCommMoEScheduler(active), FusedCommMoEScheduler(idle))
+    monkeypatch.setattr(schedulers[0], "_forward_chunk", direct_chunk)
+    for scheduler, num_tokens in zip(schedulers, token_counts, strict=True):
+        x, output = _run_dummy_allreduce_scheduler(scheduler, token_counts)
         torch.testing.assert_close(output, x[:num_tokens] + 1, atol=0, rtol=0)
-        rank_events.append(events)
 
-    def expected(quantize: str) -> List[str]:
-        chunk_events = [quantize, "run_moe"]
+    def expected(*events: str) -> list[str]:
+        chunk_events = list(events)
         if enabled:
             chunk_events = ["allreduce", *chunk_events, "allreduce"]
         return chunk_events * num_chunks
 
-    # Rank 0 runs the direct stage; the idle rank 1 falls back to the base path.
-    assert rank_events == [expected("quantize_into"), expected("quantize")]
+    assert rank_events == [expected("run_moe"), expected("quantize", "run_moe")]
 
 
 @pytest.mark.cpu_only
@@ -691,6 +659,103 @@ def test_dummy_allreduce_uses_nccl_whatever_the_model_strategy(
     assert dummy.shape == (4,) and dummy.dtype == torch.float32
     if not attention_dp:
         assert moe.all_reduce.inputs == []
+
+
+class _DispatchIssued(Exception):
+    pass
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "post_quant,num_chunks,expected",
+    [
+        (True, 1, ["route", "quantize", "record", "dispatch"]),
+        (False, 1, ["route", "record", "dispatch", "quantize"]),
+        (True, 2, ["record", "chunks"]),
+    ],
+    ids=["quantize_then_dispatch", "dispatch_then_quantize", "chunked"],
+)
+def test_external_comm_scheduler_records_dispatch_start_event(
+    post_quant: bool, num_chunks: int, expected: List[str]
+):
+    """``dispatch_start_event`` is recorded once: right before ``comm.dispatch`` on the
+    single-chunk path in either quantize/dispatch order, and at entry on the chunked path."""
+    num_tokens, top_k = 2, 2
+    calls = []
+
+    def route(router_logits, input_ids):
+        calls.append("route")
+        return (
+            torch.zeros(num_tokens, top_k, dtype=torch.int32),
+            torch.ones(num_tokens, top_k),
+        )
+
+    def quantize_input(x, post_quant_comm=True):
+        calls.append("quantize")
+        return x, None
+
+    def dispatch(*, hidden_states, hidden_states_sf, token_selected_slots, token_final_scales, **_):
+        calls.append("dispatch")
+        return hidden_states, hidden_states_sf, token_selected_slots, token_final_scales
+
+    moe = SimpleNamespace(
+        comm=SimpleNamespace(
+            supports_post_quant_dispatch=lambda: post_quant,
+            uses_internal_dispatch_quantization=lambda: False,
+            dispatch=dispatch,
+        ),
+        use_dp=False,
+        repeat_idx=0,
+        repeat_count=1,
+        layer_idx=0,
+        num_slots=4,
+        apply_router_weight_on_input=False,
+        sort_routing_applies=False,
+        layer_load_balancer=None,
+        enable_dummy_allreduce=False,
+        calculate_num_chunks=lambda all_rank_num_tokens: num_chunks,
+        determine_communication_method=lambda all_rank_num_tokens, num_chunks: None,
+        _load_balancer_start_wait_gpu_stage=lambda is_first_call: None,
+        _using_dynamic_load_balancer=lambda: False,
+        _warmup_placement_route_counters=lambda row_offset: None,
+        _maybe_get_perfect_router_expert_ids=lambda ids: ids,
+        routing_method=SimpleNamespace(
+            requires_separated_routing=False, experts_per_token=top_k, apply=route
+        ),
+        backend=SimpleNamespace(
+            capabilities=SimpleNamespace(supports_moe_lora=False),
+            input_requirement=SimpleNamespace(
+                requires_run_moe_workspace=False,
+                requires_sanitized_expert_ids=False,
+                routing_scales_dtype=None,
+            ),
+            fused_route_quant_enabled=False,
+            _supports_load_balancer=lambda: False,
+            quantize_input=quantize_input,
+        ),
+    )
+    scheduler = ExternalCommMoEScheduler(moe)
+
+    def stop_after_dispatch(**_):
+        raise _DispatchIssued
+
+    def forward_multiple_chunks(x, *_, **__):
+        calls.append("chunks")
+        return x
+
+    scheduler._build_run_context = stop_after_dispatch
+    scheduler._forward_multiple_chunks = forward_multiple_chunks
+    with suppress(_DispatchIssued):
+        scheduler.forward(
+            torch.zeros(num_tokens, 8),
+            torch.zeros(num_tokens, 4),
+            do_finalize=True,
+            output_dtype=torch.bfloat16,
+            all_rank_num_tokens=None,
+            use_dp_padding=False,
+            dispatch_start_event=SimpleNamespace(record=lambda: calls.append("record")),
+        )
+    assert calls == expected
 
 
 @pytest.mark.cpu_only
@@ -800,9 +865,7 @@ def test_fp8_block_scale_moe_fallback_tactic_is_explicit_and_deterministic():
 def test_cutedsl_count_native_runner_keeps_both_tactics_and_threads_counts(
     monkeypatch: pytest.MonkeyPatch, use_direct_expert_metadata: bool
 ) -> None:
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.moe.fused_moe.cutedsl.runners.get_sm_version", lambda: 100
-    )
+    monkeypatch.setattr(nvfp4_runners, "get_sm_version", lambda: 100)
     forward_impl = MagicMock(return_value=torch.empty(1))
     runner = CuteDslFusedMoENvfp4Runner(
         forward_impl=forward_impl,
@@ -1444,7 +1507,6 @@ def _setup_cutedsl_nvfp4_fc1_zero_env(
 ) -> _Fc1ZeroEnv:
     """Build a GPU-free TrtllmCutedslGroupedGemmNvfp4Impl with stubbed FC1/FC2/memset ops."""
     import tensorrt_llm._torch.moe.fused_moe.cutedsl.grouped_gemm.nvfp4 as nvfp4_mod
-    import tensorrt_llm._torch.moe.fused_moe.cutedsl.runners as runners_mod
 
     class _DummyEvent:
         def record(self, stream: object | None = None) -> None:
@@ -1460,7 +1522,7 @@ def _setup_cutedsl_nvfp4_fc1_zero_env(
     _record_streams(monkeypatch)
     monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, _stream: None)
     monkeypatch.setattr(nvfp4_mod, "get_sm_version", lambda: 103)
-    monkeypatch.setattr(runners_mod, "get_sm_version", lambda: 103)
+    monkeypatch.setattr(nvfp4_runners, "get_sm_version", lambda: 103)
     tuner = AutoTuner()
     monkeypatch.setattr(AutoTuner, "get", classmethod(lambda cls: tuner))
 
@@ -2243,6 +2305,19 @@ def _ensure_single_proc_dist_for_megamoe(backend_type: MoeTestFamily, rank: int)
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("top_k,expected_skip", [(1, False), (2, True)])
+def test_cutedsl_nvfp4_llama4_skip(top_k: int, expected_skip: bool) -> None:
+    model = MoeModelConfig(8, top_k, 512, 512)
+    reason = should_skip_cutedsl(
+        MoeTestFamily.CUTEDSL,
+        QuantAlgo.NVFP4,
+        model,
+        routing_method_cls=Llama4RenormalizeMoeRoutingMethod,
+    )
+    assert (reason is not None) == expected_skip
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "overrides,expected_skip",
     [
@@ -2819,6 +2894,19 @@ def test_cutedsl_dense_gemm_returns_an_empty_output_for_an_empty_micro_batch():
     assert output.dtype == torch.bfloat16
 
 
+@pytest.fixture
+def _per_expert_fc2_alpha(impl_id: str) -> Iterator[None]:
+    """The general backend reference applies routing after FC1 requantization."""
+    if impl_test_family(impl_id) != MoeTestFamily.DENSEGEMM:
+        yield
+        return
+    env = collect_moe_environment()
+    flags = dict(env.env_flags)
+    flags[MoEEnvFlag.FUSED_FC2_ALPHA.value] = "0"
+    with override_moe_environment(dataclasses.replace(env, env_flags=tuple(sorted(flags.items())))):
+        yield
+
+
 @skip_pre_blackwell
 def test_cutedsl_nvfp4_pre_quant_scale_matches_cutlass():
     """CuteDSL and CUTLASS agree on an NVFP4_AWQ layer, and both match the reference.
@@ -2988,13 +3076,10 @@ def _class_named(legacy_backend: str) -> type:
 # =====================================================================
 # TRTLLM-Gen SiTu backend contract
 # =====================================================================
-# SiTu rides the generic SwiGLU geometry, so the host-side wiring is easy to
-# get wrong in ways no shape check catches: it reaches the cubin through the
-# same ``gemm1_alpha`` / ``gemm1_beta`` slots SwiGLU's constants use, and only
-# the activation kind separates them. Kernel-level coverage -- tactic
-# availability, launch evidence and SiTu-vs-SwiGLU numerics -- lives in
-# test_kimi_k3_situ_moe.py (and moe/kernels/serial/test_moe.py for the runner). These
-# are the contracts that hold without running a cubin.
+# SiTU and SwiGLU share the gemm1_alpha and gemm1_beta slots.
+# These host tests check the activation type that distinguishes them.
+# kernels/serial/test_moe.py checks tactic availability.
+# models/kimi_k3/test_kimi_k3_situ_moe.py checks kernel launches and numerical results.
 
 _situ_supported = pytest.mark.skipif(
     not is_sm_100f(),
@@ -4390,43 +4475,55 @@ def test_megamoe_deepgemm_primes_each_geometry_once_per_process(monkeypatch):
     assert all(layer._kernels_primed for layer in (first, same_geometry, other_geometry))
 
 
+@pytest.mark.cpu_only
 def test_megamoe_deepgemm_mpi_bootstrap_replaces_outer_launcher_world(monkeypatch):
     """A launcher env describing another world must not seed this MPI world.
 
     A disaggregated launcher can export its outer RANK/WORLD_SIZE into each
-    server, whose model runs in its own MPI world. The bootstrap must then
-    rendezvous over MPI and overwrite the stale variables.
+    server, whose model runs in its own split MPI communicator. The bootstrap
+    must rendezvous over that model communicator with a fresh TCPStore without
+    mutating the process environment and bind NCCL to the executor's selected GPU.
     """
+    import tensorrt_llm._utils as utils
+
     mpi_comm = MagicMock()
-    mpi_comm.Get_rank.return_value = 2
+    mpi_comm.Get_rank.return_value = 1
     mpi_comm.Get_size.return_value = 4
-    mpi_comm.bcast.return_value = ("model-host", 29501)
-    local_mpi_comm = MagicMock()
-    local_mpi_comm.Get_rank.return_value = 2
-    mpi_comm.Split_type.return_value = local_mpi_comm
-    mpi = SimpleNamespace(COMM_WORLD=mpi_comm, COMM_TYPE_SHARED=1)
+    mpi_comm.bcast.return_value = ("model-host", 29501, False, None, None)
+    store = MagicMock()
+    tcp_store = MagicMock(return_value=store)
     init_process_group = MagicMock()
 
-    monkeypatch.setitem(sys.modules, "mpi4py", SimpleNamespace(MPI=mpi))
+    monkeypatch.setattr(utils, "mpi_comm", lambda: mpi_comm)
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(dist, "TCPStore", tcp_store)
     monkeypatch.setattr(dist, "init_process_group", init_process_group)
-    monkeypatch.setattr(torch.cuda, "is_available", (lambda: False))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 5)
     monkeypatch.setenv("MASTER_ADDR", "outer-host")
     monkeypatch.setenv("MASTER_PORT", "29400")
-    monkeypatch.setenv("RANK", "1")
-    monkeypatch.setenv("WORLD_SIZE", "2")
+    monkeypatch.setenv("RANK", "5")
+    monkeypatch.setenv("WORLD_SIZE", "8")
 
     MegaMoEDeepGemm._maybe_init_dist_from_mpi()
 
     mpi_comm.bcast.assert_called_once_with(None, root=0)
-    assert os.environ["MASTER_ADDR"] == "model-host"
-    assert os.environ["MASTER_PORT"] == "29501"
-    assert os.environ["RANK"] == "2"
-    assert os.environ["WORLD_SIZE"] == "4"
+    tcp_store.assert_called_once()
+    assert tcp_store.call_args.args == ("model-host", 29501, 4)
+    assert tcp_store.call_args.kwargs["is_master"] is False
+    assert tcp_store.call_args.kwargs["timeout"] == ANY
+    assert os.environ["MASTER_ADDR"] == "outer-host"
+    assert os.environ["MASTER_PORT"] == "29400"
+    assert os.environ["RANK"] == "5"
+    assert os.environ["WORLD_SIZE"] == "8"
     init_process_group.assert_called_once_with(
         backend="nccl",
-        rank=2,
+        store=store,
+        rank=1,
         world_size=4,
-        device_id=None,
+        device_id=torch.device("cuda", 5),
     )
 
 
@@ -4541,6 +4638,59 @@ def test_cutlass_materializes_post_silu_clamp_mode():
 
     assert torch.equal(params.clamp, torch.full((2,), 5.0))
     assert params.clamp_after_silu is True
+
+
+@pytest.mark.cpu_only
+def test_deepgemm_empty_permutation_preserves_input_layout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check the V1 rank and routing arguments at the shared core's CUDA boundary."""
+    backend = DeepGemmFusedMoE(
+        routing_method=RenormalizeMoeRoutingMethod(top_k=1),
+        num_experts=4,
+        hidden_size=128,
+        intermediate_size=128,
+        dtype=torch.float16,
+        model_config=ModelConfig(
+            mapping=Mapping(world_size=2, tp_size=2, moe_ep_size=2, rank=1),
+            moe_backend="DEEPGEMM",
+            quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES),
+        ),
+    )
+    ctx = MoERunContext(
+        x=torch.empty((0, 128), dtype=torch.float16),
+        x_sf=None,
+        token_selected_experts=torch.empty((0, 1), dtype=torch.int32),
+        token_final_scales=torch.empty((0, 1), dtype=torch.float32),
+        output_dtype=torch.bfloat16,
+    )
+    permute = Mock(return_value=(torch.empty(0, dtype=torch.int32), None, None, None, None, None))
+    monkeypatch.setattr(torch.ops.trtllm, "moe_permute_op", permute, raising=False)
+    out = backend.run_moe(
+        ctx,
+        workspace=DeepGemmScratchWorkspace(
+            workspace_0=torch.empty(0, dtype=torch.float8_e4m3fn),
+            workspace_1=torch.empty(0, dtype=torch.bfloat16),
+            workspace_sf=torch.empty(0, dtype=torch.int32),
+        ),
+    )
+    permute.assert_called_once()
+    assert permute.call_args.args[0] is ctx.x
+    assert permute.call_args.args[1] is ctx.token_selected_experts
+    assert permute.call_args.args[2] is ctx.token_final_scales
+    assert permute.call_args.kwargs == {
+        "input_sf": None,
+        "num_experts_on_rank": 2,
+        "tp_size": 1,
+        "tp_rank": 0,
+        "ep_size": 2,
+        "ep_rank": 1,
+        "cluster_size": 1,
+        "cluster_rank": 0,
+        "min_latency_mode": False,
+        "use_fp8_block_scaling": True,
+        "skip_data_expand": True,
+    }
+    assert out.shape == ctx.x.shape
+    assert out.dtype == ctx.x.dtype
 
 
 def test_deepgemm_rejects_post_silu_clamp_materialization():
@@ -5130,6 +5280,91 @@ def test_megamoe_cutedsl_quantize_input_applies_pre_quant_scale(
     expected = x * backend.fc31_act_scale if has_pre_quant_scale else x
     torch.testing.assert_close(quantized, expected, rtol=0, atol=0)
     assert global_scale is backend.fc31_input_scale
+
+
+_Nvfp4Leaf = (
+    TrtllmCutedslGroupedGemmNvfp4Impl | TrtllmCutedslGroupedGemmNvfp4PlusImpl | CuteDslFc12FusedMoE
+)
+
+
+def _cpu_cutedsl_nvfp4_backend(
+    monkeypatch: pytest.MonkeyPatch,
+    leaf_cls: type[_Nvfp4Leaf],
+    quant_algo: QuantAlgo,
+    *,
+    top_k: int,
+) -> _Nvfp4Leaf:
+    monkeypatch.setattr(torch.cuda, "Stream", Mock())
+    monkeypatch.setattr(torch.cuda, "Event", Mock())
+    backend = leaf_cls(
+        routing_method=DefaultMoeRoutingMethod(top_k=top_k),
+        num_experts=2,
+        hidden_size=512,
+        intermediate_size=256,
+        dtype=torch.bfloat16,
+        model_config=ModelConfig(quant_config=QuantConfig(quant_algo=quant_algo)),
+    )
+    backend.post_load_weights()
+    return backend
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "leaf_cls, quant_algo, expert_fn",
+    [
+        (TrtllmCutedslGroupedGemmNvfp4Impl, QuantAlgo.NVFP4, "grouped_gemm_nvfp4_experts"),
+        (
+            TrtllmCutedslGroupedGemmNvfp4PlusImpl,
+            QuantAlgo.NVFP4_PLUS,
+            "grouped_gemm_nvfp4_plus_experts",
+        ),
+        (CuteDslFc12FusedMoE, QuantAlgo.NVFP4, "fused_fc12_nvfp4_experts"),
+    ],
+)
+def test_cutedsl_weight_view_binds_reloaded_parameters(
+    leaf_cls: type[_Nvfp4Leaf],
+    quant_algo: QuantAlgo,
+    expert_fn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first run after replacing packed weights must dispatch the new Parameters."""
+    backend = _cpu_cutedsl_nvfp4_backend(monkeypatch, leaf_cls, quant_algo, top_k=1)
+    tuner = Mock()
+    tuner.choose_one.return_value = (None, 128)
+    monkeypatch.setattr(AutoTuner, "get", Mock(return_value=tuner))
+    tables = tuple(torch.tensor([i], dtype=torch.int32) for i in range(6))
+    monkeypatch.setattr(torch.ops.trtllm, "moe_sort", Mock(return_value=tables), raising=False)
+    monkeypatch.setattr(torch.ops.trtllm, "cute_dsl_nvfp4_fc12_fused_rubin", Mock(), raising=False)
+    launch = Mock(return_value=torch.empty(2, backend.hidden_size, dtype=torch.bfloat16))
+    monkeypatch.setattr(importlib.import_module(leaf_cls.__module__), expert_fn, launch)
+    ctx = dataclasses.replace(
+        _cpu_run_context(),
+        x=torch.zeros(2, backend.hidden_size // 2, dtype=torch.uint8),
+        x_sf=torch.ones(2, backend.hidden_size // backend.scaling_vector_size, dtype=torch.uint8),
+    )
+    backend.run_moe(ctx)
+    launch.assert_called_once()
+    before = dict(backend.named_parameters())
+    backend.pre_reload_weights()
+    state = {name: tensor.clone() for name, tensor in backend.state_dict().items()}
+    backend.load_state_dict(state, assign=True)
+    backend.post_load_weights()
+    backend.run_moe(ctx)
+
+    assert launch.call_count == 2
+    view, fc2_input_scale = launch.call_args.args[2:4]
+    assert fc2_input_scale is backend.fc2_input_scale
+    names = {
+        "w3_w1_weight": "w3_w1_weight",
+        "fc1_weight_scale": "w3_w1_weight_scale",
+        "fc1_global_scale": "fc31_alpha",
+        "w2_weight": "w2_weight",
+        "fc2_weight_scale": "w2_weight_scale",
+        "fc2_global_scale": "fc2_alpha",
+    }
+    for field, name in names.items():
+        assert getattr(view, field) is getattr(backend, name)
+        assert getattr(view, field) is not before[name]
 
 
 def _make_cutedsl_sibling_for_quantize_input_test(
@@ -5900,6 +6135,10 @@ def test_megamoe_refused_decode_default_runs_its_phase_interleave_twin(
         def problem_desc_require(cls) -> dict:
             return {}
 
+        @classmethod
+        def impl_desc_require(cls) -> dict:
+            return {}
+
         def get_workspace_sizes(self) -> Tuple[int, int]:
             return 0, 4096
 
@@ -5928,6 +6167,7 @@ def test_megamoe_refused_decode_default_runs_its_phase_interleave_twin(
     warnings.clear()
     properties = megamoe_op.query_megamoe_kernel_properties(**query)
     assert (properties.shared_workspace_bytes, properties.supports_direct_inputs) == (4096, False)
+    assert properties.resolved_tactic == twin
     assert built == [("genphase", tuple(default[3])), ("generic", ("phase_interleave", None))]
     assert len(warnings) == 1 and "cluster refused here" in warnings[0][0]
     # A quantized combine defaults to a grouped tactic, which never tries the decode-only kernel.
@@ -5988,6 +6228,35 @@ def test_megamoe_blackwell_refuses_the_persistent_reduce_with_the_in_kernel_redu
     else:
         megamoe_op.query_megamoe_kernel_properties(**query)
         assert built and all(kernel.topk_reduce_persistent for kernel in built)
+
+
+@pytest.mark.cpu_only
+def test_megamoe_large_prefill_avoids_local_fc2_staging(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip(str(op.MEGAMOE_OP_UNAVAILABLE_REASON))
+    monkeypatch.setattr(op, "get_sm_version", lambda: 107)
+    monkeypatch.setattr(op, "_max_active_clusters", lambda size, *args: 184 // size)
+    query = dict(
+        world_size=4,
+        num_topk=6,
+        num_experts_per_rank=128,
+        hidden_size=7168,
+        intermediate_size_per_partition=3072,
+        expand_intermediate_size_per_partition=6144,
+        max_tokens_per_rank=16384,
+        gate_up_clamp=10.0,
+    )
+    runner = op.Sm100MegaMoENvfp4Runner(local_rank=0, output_dtype=torch.bfloat16, **query)
+    selected = runner._default_tactic(16384)
+    properties = op.query_megamoe_kernel_properties(**query)
+    assert properties.routes_adaptive and properties.resolved_tactic == selected
+    assert selected in runner.get_valid_tactics([torch.empty(16384, device="meta")], None)
+    kernel = runner._build_kernel_once(selected)
+    grouped = runner._build_kernel_once(op.default_megamoe_tactic(16384))
+    assert kernel.get_tmp_buffer_bytes() < grouped.get_tmp_buffer_bytes()
+    assert properties.shared_workspace_bytes == grouped.get_workspace_sizes()[1]
 
 
 @pytest.mark.gpu
@@ -6191,6 +6460,10 @@ def test_megamoe_runner_refuses_a_shared_workspace_smaller_than_its_kernel_needs
     runner = megamoe_op.Sm100MegaMoENvfp4Runner.__new__(megamoe_op.Sm100MegaMoENvfp4Runner)
     runner.world_size, runner.num_experts_per_rank, runner._profiling_scratch = 1, 18, None
     runner.ugpu_weight_layout = "none"
+    runner.num_topk = runner.hidden_size = runner.intermediate_size_per_partition = 1  # its key
+    runner.max_tokens_per_rank, runner.combine_format = 1, None
+    monkeypatch.setattr(megamoe_op, "_MEGAMOE_LAUNCHED_TACTICS", {})  # this launch's tactic only
+    monkeypatch.setattr(megamoe_op, "_MEGAMOE_RECORDING_LAUNCHES", True)  # as a balancer has it
     monkeypatch.setattr(
         runner, "_resolve_kernel_descriptor", lambda tactic, allow_fallback: (kernel, tactic)
     )
@@ -6204,11 +6477,141 @@ def test_megamoe_runner_refuses_a_shared_workspace_smaller_than_its_kernel_needs
     with pytest.raises(ValueError, match=r"has 4095 bytes, but the kernel for 18 experts"):
         runner.forward(
             inputs,
-            tactic=("not", "the", "default"),
+            tactic=megamoe_op._MEGAMOE_QUANTIZED_COMBINE_TACTIC,  # not the default
             peer_offsets=[0],
             shared_workspace=torch.empty(needed - 1, dtype=torch.uint8),
         )
     assert not launched
+    assert not megamoe_op._MEGAMOE_LAUNCHED_TACTICS  # a refused launch records no tactic
+    # A launch that fails after that check (here: its local workspace) records none either.
+    runner.adaptive_route_experts, runner.tactic_autotune = False, False
+    monkeypatch.setattr(runner, "_tactic_cache_key", lambda tactic: ((),))
+
+    def no_local_workspace(*args, **kwargs):
+        raise RuntimeError("no local workspace")
+
+    monkeypatch.setattr(megamoe_op, "_get_or_alloc_local_workspace", no_local_workspace)
+    with pytest.raises(RuntimeError, match="no local workspace"):
+        runner.forward(
+            inputs,
+            tactic=megamoe_op._MEGAMOE_QUANTIZED_COMBINE_TACTIC,
+            peer_offsets=[0],
+            shared_workspace=torch.empty(needed, dtype=torch.uint8),
+        )
+    assert not megamoe_op._MEGAMOE_LAUNCHED_TACTICS
+
+
+@pytest.mark.cpu_only
+def test_megamoe_workspaces_isolate_adaptive_routes_and_combine_formats(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Different layouts or wire formats need distinct buffers even at equal byte counts."""
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe_op
+
+    if not megamoe_op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip(str(megamoe_op.MEGAMOE_OP_UNAVAILABLE_REASON))
+    monkeypatch.setattr(megamoe_op, "_MEGAMOE_SYMM_PROVIDER_CACHE", {})
+
+    def make_provider(**kwargs):
+        return SimpleNamespace(**kwargs, _buf=torch.empty(1, dtype=torch.uint8, device="cpu"))
+
+    monkeypatch.setattr(megamoe_op, "MegaMoeSymmMemProvider", make_provider)
+    layout = dict(
+        process_group=SimpleNamespace(group_name="ep"),
+        world_size=4,
+        rank=0,
+        hidden_size=7168,
+        max_tokens_per_rank=256,
+        num_topk=6,
+        output_dtype=torch.bfloat16,
+        combine_format="bf16",
+        shared_workspace_bytes=1 << 20,
+    )
+    plain = megamoe_op.get_megamoe_symm_provider(**layout)
+    assert megamoe_op.get_megamoe_symm_provider(**layout) is plain
+    adaptive = megamoe_op.get_megamoe_symm_provider(**layout, adaptive_route=True)
+    assert adaptive is not plain
+    assert megamoe_op.get_megamoe_symm_provider(**layout, adaptive_route=True) is adaptive
+
+    target = dict(layout, combine_format="16e2m1xbf16")
+    monkeypatch.setattr(megamoe_op, "_MEGAMOE_PROFILING_SCRATCH_CACHE", {})
+    for get in (megamoe_op.get_megamoe_symm_provider, megamoe_op.get_megamoe_profiling_scratch):
+        assert get(**layout) is not get(**target)
+        assert get(**layout) is get(**layout)
+
+
+@pytest.mark.cpu_only
+def test_megamoe_cached_local_workspace_is_taken_with_its_tmp_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A launch that finds its local workspace cached takes it whole: the allocation holds the
+    kernel's tmp buffer behind the local workspace, so only another layout is refused."""
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe_op
+
+    if not megamoe_op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip(str(megamoe_op.MEGAMOE_OP_UNAVAILABLE_REASON))
+    monkeypatch.setattr(megamoe_op, "_MEGAMOE_LOCAL_WORKSPACE_CACHE", {})
+    kernel = SimpleNamespace(
+        get_workspace_sizes=lambda: (1216, 0), get_tmp_buffer_bytes=lambda: 4096
+    )
+    cached = torch.empty(1280 + 4096, dtype=torch.uint8)  # the local bytes padded to 128, then tmp
+    megamoe_op._MEGAMOE_LOCAL_WORKSPACE_CACHE["key"] = cached
+    monkeypatch.setattr(megamoe_op, "_MEGAMOE_TUNING_WORKSPACE_KEYS", {"key"})
+    get = megamoe_op._get_or_alloc_local_workspace
+    assert get(kernel, "key", torch.device("cpu")) is cached
+    assert megamoe_op._MEGAMOE_TUNING_WORKSPACE_KEYS == {"key"}
+    assert get(kernel, "key", torch.device("cpu"), latch_in_tuning_mode=False) is cached
+    megamoe_op._evict_latched_tuning_workspaces()
+    assert megamoe_op._MEGAMOE_LOCAL_WORKSPACE_CACHE["key"] is cached
+    # The tmp buffer behind the unpadded local bytes: only the 128-byte padding is missing.
+    megamoe_op._MEGAMOE_LOCAL_WORKSPACE_CACHE["key"] = torch.empty(1216 + 4096, dtype=torch.uint8)
+    with pytest.raises(RuntimeError, match="share its layout"):
+        megamoe_op._get_or_alloc_local_workspace(kernel, "key", torch.device("cpu"))
+
+
+@pytest.mark.cpu_only
+def test_megamoe_cached_local_workspace_checks_each_kernel_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A launch that finds its local workspace cached pays no layout check once its kernel has had
+    one: the kernel that allocated it never, another kernel sharing it (an adaptive-route variant
+    and its staged one) once, and a kernel of another layout is refused."""
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe_op
+
+    if not megamoe_op.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip(str(megamoe_op.MEGAMOE_OP_UNAVAILABLE_REASON))
+    monkeypatch.setattr(megamoe_op, "_MEGAMOE_LOCAL_WORKSPACE_CACHE", {})
+    queried = []
+
+    def kernel(name: str, local_bytes: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            get_workspace_sizes=lambda: queried.append(name) or (local_bytes, 0),
+            get_tmp_buffer_bytes=lambda: 4096,
+            require_zero_workspace_leading_bytes=(64, 0),
+        )
+
+    allocating, sharing, other = (
+        kernel("allocating", 1216),
+        kernel("sharing", 1216),
+        kernel("other", 2048),
+    )
+    # The allocation is 128-byte aligned, as a CUDA one is (a CPU one need not be).
+    backing = torch.zeros(1280 + 4096 + 128, dtype=torch.uint8)
+    start = -backing.data_ptr() % 128
+    cpu = torch.device("cpu")
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty", lambda *args, **kwargs: backing[start : start + 1280 + 4096])
+        workspace = megamoe_op._get_or_alloc_local_workspace(allocating, "key", cpu, False)
+    assert workspace.numel() == 1280 + 4096
+    queried.clear()
+    for _ in range(3):
+        assert megamoe_op._get_or_alloc_local_workspace(allocating, "key", cpu) is workspace
+    assert queried == []
+    for _ in range(3):
+        assert megamoe_op._get_or_alloc_local_workspace(sharing, "key", cpu) is workspace
+    assert queried == ["sharing"]
+    with pytest.raises(RuntimeError, match="share its layout"):
+        megamoe_op._get_or_alloc_local_workspace(other, "key", cpu)
 
 
 def _with_slot_copies(tensor: torch.Tensor, slots: int, sources: Tuple[int, ...]) -> torch.Tensor:
@@ -6999,7 +7402,8 @@ def _run_megamoe_prologue_helper() -> Callable[[int, bool, int], torch.Tensor]:
                 actual_expert_shape=None,
                 block_idx=cute.arch.block_idx(),
                 smem_workspace=self.smem,
-                smem_base=storage.buffer.data_ptr(),
+                # CuTe returns the generated SmemStorage instance for a struct allocation.
+                smem_base=storage.buffer.data_ptr(),  # pyrefly: ignore [missing-attribute]
                 device_workspace=self.device,
             )
             pipeline_init_arrive(cluster_shape_mn=(1, 1), is_relaxed=True)
@@ -7619,6 +8023,7 @@ TEST_PARAMS += generate_int8_woq_non_aligned_test_params()
 # - 128-alignment requirements for quantization
 #
 # ======================================================================
+@pytest.mark.usefixtures("_per_expert_fc2_alpha")
 @pytest.mark.parametrize(
     "dtype_activation,impl_id,quant_algo,seq_len,model_config,"
     "routing_method_cls,activation_type,swiglu_alpha,swiglu_beta,swiglu_limit,"
@@ -7650,9 +8055,6 @@ def test_moe_impl(
     4. swiglu_gptoss_style (SwiGlu with custom parameters) works correctly
     """
     backend_type = impl_test_family(impl_id)
-    # DENSEGEMM: disable fused fc2_alpha path for backend-level testing.
-    if backend_type == MoeTestFamily.DENSEGEMM:
-        monkeypatch.setenv("TRTLLM_MOE_FUSED_FC2_ALPHA", "0")
 
     # MEGAMOE_CUTEDSL threads per-expert fc31_alpha / fc2_alpha /
     # fc1_norm_const through the kernel ABI, so NVFP4QuantizeUtil's non-1
@@ -9255,23 +9657,8 @@ def test_cutedsl_fc12_run_moe_sort_tables(
     tuning_dispatch: bool,
 ) -> None:
     """Each forward reuses matching sort tables and skips empty batches."""
-    backend = CuteDslFc12FusedMoE.__new__(CuteDslFc12FusedMoE)
-    torch.nn.Module.__init__(backend)
-    backend._weights_created = True
-    backend.quant_config = SimpleNamespace(layer_quant_mode=SimpleNamespace(has_nvfp4=lambda: True))
-    backend.hidden_size = 16
-    backend.num_slots = 8
-    backend.use_fused_finalize = True
-    backend.activation_type = ActivationType.Swiglu
-    backend.act_clamp = float("inf")
-    backend.fc2_input_scale = torch.ones(1)
-    backend.mapping = SimpleNamespace(moe_ep_size=1)
-    backend._concurrent_sm_reserve = 0
-    backend.apply_router_weight_on_input = False
-    backend.routing_method = None
-    weights = MagicMock(expert_size_per_partition=8, slot_start=0)
-    backend._build_local_weight_view = lambda: weights
-    sort_outputs = (None,) * 6
+    backend = _cpu_cutedsl_nvfp4_backend(monkeypatch, CuteDslFc12FusedMoE, QuantAlgo.NVFP4, top_k=2)
+    sort_outputs = tuple(torch.tensor([i], dtype=torch.int32) for i in range(6))
     sort_tables = (
         MoESortTables(tile_size=sort_tile_size, outputs=sort_outputs)
         if sort_tile_size is not None
@@ -9282,13 +9669,20 @@ def test_cutedsl_fc12_run_moe_sort_tables(
 
     def fused_op(**kwargs) -> None:
         assert kwargs["reserved_sms"] == 0
+        assert kwargs["tile_idx_to_group_idx"] is sort_outputs[0]
+        assert kwargs["tile_idx_to_mn_limit"] is sort_outputs[1]
+        assert kwargs["expanded_idx_to_permuted_idx"] is sort_outputs[2]
+        assert kwargs["permuted_idx_to_expanded_idx"] is sort_outputs[3]
+        assert kwargs["num_non_exiting_tiles"] is sort_outputs[5]
+        assert kwargs["global_sf"] is backend.fc2_input_scale
+        assert kwargs["fc1_alpha"] is backend.fc31_alpha
+        assert kwargs["fc2_alpha"] is backend.fc2_alpha
         calls.append("kernel")
 
     monkeypatch.setattr(torch.ops.trtllm, "moe_sort", sort, raising=False)
     monkeypatch.setattr(
         torch.ops.trtllm, "cute_dsl_nvfp4_fc12_fused_rubin", fused_op, raising=False
     )
-    monkeypatch.setattr(CuteDslFc12FusedMoENvfp4Runner, "get_tuning_config", lambda self: None)
 
     def choose_one(name, runners, config, inputs):
         assert num_tokens > 0, "Empty batches must not enter autotuning"
@@ -9296,12 +9690,8 @@ def test_cutedsl_fc12_run_moe_sort_tables(
             runners[0](inputs, tactic=128)
         return runners[0], 128
 
-    tuner = SimpleNamespace(choose_one=Mock(side_effect=choose_one))
-    monkeypatch.setattr(
-        AutoTuner,
-        "get",
-        (staticmethod(lambda: tuner)),
-    )
+    tuner = Mock(choose_one=Mock(side_effect=choose_one))
+    monkeypatch.setattr(AutoTuner, "get", Mock(return_value=tuner))
     output = torch.empty((num_tokens, backend.hidden_size), dtype=torch.bfloat16)
     for _ in range(2):
         calls.clear()
@@ -9311,7 +9701,7 @@ def test_cutedsl_fc12_run_moe_sort_tables(
                 x=torch.zeros((num_tokens, backend.hidden_size // 2), dtype=torch.uint8),
                 token_selected_experts=torch.zeros((num_tokens, 2), dtype=torch.int32),
                 token_final_scales=torch.ones((num_tokens, 2), dtype=torch.float32),
-                x_sf=torch.ones(1, dtype=torch.uint8),
+                x_sf=torch.ones((num_tokens, backend.hidden_size // 16), dtype=torch.uint8),
                 comm_plan=MoECommPlan(
                     moe_output=output if provided_output else None,
                     enable_alltoall=False,
@@ -9655,6 +10045,7 @@ def _chunking_moe(backend, num_chunks: int) -> SimpleNamespace:
         split_chunk=lambda n, k: [n // k + (i < n % k) for i in range(k)],
         determine_communication_method=no_op,
         _using_dynamic_load_balancer=lambda: False,
+        _load_balancer_uses_replica_plan=lambda: False,
         _warmup_placement_route_counters=lambda row_offset: None,
         _load_balancer_start_wait_gpu_stage=no_op,
         _load_balancer_start_set_cpu_stage=no_op,
@@ -10014,6 +10405,34 @@ def test_configurable_moe_exposes_the_backend_lora_state():
 
 
 @pytest.mark.cpu_only
+def test_partial_fused_gate_up_preserves_missing_down_bias():
+    module = SimpleNamespace(
+        bias=True, tp_size=1, tp_rank=0, _add_raw_shared_weights_for_unmap=Mock()
+    )
+    weights = {
+        "gate_up_proj": torch.arange(8, dtype=torch.float32).reshape(1, 2, 4),
+        "gate_up_proj.bias": torch.tensor([[1.0, 2.0, 3.0, 4.0]]),
+    }
+    gate_up_bias = torch.zeros(1, 4)
+    down_bias = torch.tensor([[5.0, 6.0]])
+    original_down_bias = down_bias.clone()
+    UnquantizedFusedMoEMethod().load_expert_weights_to_dst(
+        module,
+        weights,
+        MoEWeightLoadingMode.FUSED_GATE_UP_PROJ,
+        load_expert_ids=[0],
+        dst_w3_w1_weights_tensor=torch.empty(1, 4, 2),
+        dst_w2_weights_tensor=torch.empty(1, 2, 2),
+        dst_w3_w1_bias_tensor=gate_up_bias,
+        dst_w2_bias_tensor=down_bias,
+        allow_partial_loading=True,
+    )
+    # The destination packs w3 before w1.
+    torch.testing.assert_close(gate_up_bias, torch.tensor([[3.0, 4.0, 1.0, 2.0]]))
+    torch.testing.assert_close(down_bias, original_down_bias)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("meta_init", [False, True])
 @pytest.mark.parametrize("bias", [False, True])
 @pytest.mark.parametrize("gptoss", [False, True])
@@ -10223,6 +10642,7 @@ def test_mxfp4_fp8_trtllm_gen_forwards_lean_intermediate_size(
     )
     out = leaf.run_moe(ctx)
 
+    assert isinstance(out, torch.Tensor)
     assert out.shape == (2, 2048)
     assert captured["intermediate_size"] == padded_intermediate
     assert captured["valid_hidden_size"] == 2048
@@ -10702,21 +11122,23 @@ def test_megamoe_kernel_barrier_mode_resolution_and_pdl_env_guard(monkeypatch):
     reqs = BlockScaledSwapAbMegaMoeKernel.impl_desc_require()
     assert {"nvlink_barrier_mode", "grid_sync_spin_ns", "sm_arch"} <= set(reqs)
 
-    def _build(*, world_size=4, **impl_overrides):
+    def _build(
+        *, world_size=4, tokens=128, local_experts=4, topk=4, combine="bf16", **impl_overrides
+    ):
         problem = ProblemDesc(
             {
-                "expert_count": world_size * 4,
+                "expert_count": world_size * local_experts,
                 "intermediate_gateup_size": 512,
                 "hidden_size": 1024,
                 "quant_kind": "nvfp4",
                 "a_major_mode": OperandMajorMode.K,
                 "b_major_mode": OperandMajorMode.K,
-                "combine_format": CombineFormat.parse("bf16"),
+                "combine_format": CombineFormat.parse(combine),
                 "gate_up_clamp": None,
                 "world_size": world_size,
-                "topk": 4,
+                "topk": topk,
                 "topk_index_dtype": cutlass.Int64,
-                "max_tokens_per_rank": 128,
+                "max_tokens_per_rank": tokens,
                 "apply_topk_at_fc1": True,
             }
         )
@@ -10744,6 +11166,25 @@ def test_megamoe_kernel_barrier_mode_resolution_and_pdl_env_guard(monkeypatch):
     assert k_v6.relaxed_poll is True
     assert k_v6.token_comm.use_local_tail_parity is True
     assert "_nvlbar_lockfree_double_buffered_gss64" in k_v6.name()
+
+    def flash(**kwargs):
+        return _build(sm_arch="sm_103", sm103_flash=True, **kwargs)
+
+    mid = flash()
+    router = mid.token_comm._router
+    assert mid.one_round_pull and router.mid_packed_sort and router.mid_fast_prefix
+    assert mid.ultra96 and mid.spin_ns_override == 8
+    assert not flash(use_2cta_instrs=False, mma_tiler_mnk=(128, 128, 256)).ultra96
+    assert mid.scheduler.num_scheduler_stages == 2
+    for experts, picks in ((1025, 4), (32, 33)):
+        # EP2 fits the metadata router's 129 push CTAs on GB300.
+        wide = flash(world_size=2, launch_cluster_count=72, local_experts=experts, topk=picks)
+        assert not wide.one_round_pull and not wide.one_round_dispatch
+    for combine, quantized in (("bf16", False), ("32e4m3xe8m0", True)):
+        high = flash(tokens=768, token_back_mode="epi_warps", combine=combine)
+        assert high.token_comm.token_back_enabled is quantized
+        assert high.scheduler.num_scheduler_stages == (2 if quantized else 4)
+    assert _build(sm_arch="sm_103", world_size=2).grid_sync_spin_ns == 64
 
     k_std = _build(nvlink_barrier_mode="standard")
     assert k_std.nvlink_barrier_mode == "standard"
@@ -10933,3 +11374,137 @@ def test_megamoe_symm_provider_separates_distinct_expert_counts(monkeypatch) -> 
     assert p_96 is p_96_again
     assert p_96 is not p_97
     assert len(created) == 2
+
+    # Reusing the same group_name with a new ProcessGroup instance must evict and release the
+    # stale provider and prune its fence/captured-pointer entries.
+    released_stale = []
+    stale_sw = torch.empty(16, dtype=torch.uint8)
+    stale_ptr = int(stale_sw.data_ptr())
+    p_96._regions = {True: SimpleNamespace(shared_workspace=stale_sw)}
+    p_96.release = lambda: released_stale.append("p_96") or 0
+    monkeypatch.setattr(
+        megamoe, "_MEGAMOE_FENCED_KEYS", {(1, stale_ptr, 4, "std"), (1, 999, 4, "std")}
+    )
+    monkeypatch.setattr(megamoe, "_MEGAMOE_CAPTURED_SHARED_PTRS", {stale_ptr, 999})
+    pg_new = SimpleNamespace(group_name="ep_test")
+    p_96_rebuilt = megamoe.get_megamoe_symm_provider(
+        **{**base, "process_group": pg_new}, num_experts_per_rank=96
+    )
+    assert released_stale == ["p_96"]
+    assert p_96_rebuilt is not p_96
+    assert len(created) == 3
+    assert megamoe._MEGAMOE_FENCED_KEYS == {(1, 999, 4, "std")}
+    assert megamoe._MEGAMOE_CAPTURED_SHARED_PTRS == {999}
+
+
+@pytest.mark.cpu_only
+def test_release_megamoe_caches_drops_providers_workspaces_and_capture_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Executor teardown must release CuteDSL MegaMoE symmetric providers, local workspaces,
+    shared-expert activation buffers, and reset graph-capture / fence state for worker reuse."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as megamoe
+    from tensorrt_llm._torch.moe.fused_moe.mega_moe import shared_expert
+
+    if not megamoe.IS_MEGAMOE_OP_AVAILABLE:
+        pytest.skip("MegaMoE CuteDSL op unavailable")
+
+    released_calls = []
+
+    class _FakeProvider:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self._buf = torch.empty(16, dtype=torch.uint8)
+
+        def release(self) -> int:
+            released_calls.append(self.tag)
+            nbytes = int(self._buf.nbytes) if self._buf is not None else 0
+            self._buf = None
+            return nbytes
+
+    good_provider = _FakeProvider("good")
+    scratch_provider = _FakeProvider("scratch")
+    runner = SimpleNamespace(
+        _profiling_scratch=object(),
+        _profiling_scratch_factory=object(),
+        _helper_ready_flags=object(),
+        _helper_ready_generation_tensor=object(),
+        _shared_live_row_word=object(),
+        _adaptive_route=object(),
+    )
+
+    monkeypatch.setattr(megamoe, "_ACTIVE_MEGAMOE_PROFILING_SCRATCH", object())
+    monkeypatch.setattr(megamoe, "_ACTIVE_MEGAMOE_PROFILING_SCRATCH_FACTORY", object())
+    monkeypatch.setattr(megamoe, "_ACTIVE_MEGAMOE_CUTE_WEIGHT_CACHE", object())
+    monkeypatch.setattr(megamoe, "_ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE", object())
+    monkeypatch.setattr(megamoe, "_MEGAMOE_SYMM_PROVIDER_CACHE", {"good": good_provider})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_PROFILING_SCRATCH_CACHE", {"scratch": scratch_provider})
+    monkeypatch.setattr(
+        megamoe,
+        "_MEGAMOE_LOCAL_WORKSPACE_CACHE",
+        {"ws": torch.empty(32, dtype=torch.uint8)},
+    )
+    monkeypatch.setattr(megamoe, "_MEGAMOE_TUNING_WORKSPACE_KEYS", {"ws"})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_CUTE_PTR_CACHE", {"p": object()})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_CU_STREAMS", {1: object()})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_RUNNER_CACHE", {"r": runner})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_FENCED_KEYS", {(1, 2, 4, "std")})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_FENCED_KEY_WS_REFS", {(1, 2, 4, "std"): (None, None)})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_CAPTURED_SHARED_PTRS", {2})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_LAUNCH_EPOCH", {1: 7})
+    monkeypatch.setattr(megamoe, "_MEGAMOE_GRAPH_CAPTURE_SEEN", True)
+
+    megamoe.release_megamoe_caches()
+    assert megamoe._ACTIVE_MEGAMOE_PROFILING_SCRATCH is None
+    assert megamoe._ACTIVE_MEGAMOE_PROFILING_SCRATCH_FACTORY is None
+    assert megamoe._ACTIVE_MEGAMOE_CUTE_WEIGHT_CACHE is None
+    assert megamoe._ACTIVE_MEGAMOE_CUTE_BUFFER_CACHE is None
+    assert megamoe._MEGAMOE_SYMM_PROVIDER_CACHE == {}
+    assert megamoe._MEGAMOE_PROFILING_SCRATCH_CACHE == {}
+    assert megamoe._MEGAMOE_LOCAL_WORKSPACE_CACHE == {}
+    assert megamoe._MEGAMOE_TUNING_WORKSPACE_KEYS == set()
+    assert megamoe._MEGAMOE_CUTE_PTR_CACHE == {}
+    assert megamoe._MEGAMOE_CU_STREAMS == {}
+    assert megamoe._MEGAMOE_FENCED_KEYS == set()
+    assert megamoe._MEGAMOE_FENCED_KEY_WS_REFS == {}
+    assert megamoe._MEGAMOE_CAPTURED_SHARED_PTRS == set()
+    assert megamoe._MEGAMOE_LAUNCH_EPOCH == {}
+    assert megamoe._MEGAMOE_GRAPH_CAPTURE_SEEN is False
+    assert runner._profiling_scratch is None
+    assert runner._profiling_scratch_factory is None
+    assert runner._helper_ready_flags is None
+    assert runner._helper_ready_generation_tensor is None
+    assert runner._shared_live_row_word is None
+    assert runner._adaptive_route is None
+    assert released_calls == ["good", "scratch"]
+
+    # Real MegaMoeSymmMemProvider.release() must drop buffer/handle/views/group and be idempotent.
+    raw_provider = object.__new__(megamoe.MegaMoeSymmMemProvider)
+    raw_provider._buf = torch.empty(24, dtype=torch.uint8)
+    raw_provider._handle = object()
+    raw_provider._regions = {True: SimpleNamespace(shared_workspace=raw_provider._buf)}
+    raw_provider.cute_views = {"k": object()}
+    raw_provider.process_group = SimpleNamespace(group_name="ep")
+    assert raw_provider.release() == 24
+    assert raw_provider._buf is None
+    assert raw_provider._handle is None
+    assert raw_provider._regions == {}
+    assert raw_provider.cute_views == {}
+    assert raw_provider.process_group is None
+    assert raw_provider.release() == 0
+
+    # Shared-expert activation buffers clear cleanly on teardown.
+    monkeypatch.setattr(
+        shared_expert,
+        "_ACTIVATION_BUFFERS",
+        {
+            ("cpu", 8, 64): (
+                torch.empty((8, 64), dtype=torch.uint8),
+                torch.empty(16, dtype=torch.uint8),
+            )
+        },
+    )
+    shared_expert.release_shared_activation_buffers()
+    assert shared_expert._ACTIVATION_BUFFERS == {}
