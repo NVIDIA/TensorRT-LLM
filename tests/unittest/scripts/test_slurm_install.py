@@ -749,7 +749,9 @@ def test_dispatcher_archive_keeps_scripts_and_test_inputs_but_not_binaries(tmp_p
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
 
-    subprocess.run(["bash", "-ec", command], cwd=tmp_path, check=True, timeout=30)
+    # Do not let macOS tar add AppleDouble metadata files to the Linux build fixture.
+    env = {**os.environ, "COPYFILE_DISABLE": "1"}
+    subprocess.run(["bash", "-ec", command], cwd=tmp_path, env=env, check=True, timeout=30)
     with tarfile.open(tmp_path / "dispatcher-worker.tar.gz") as archive:
         assert {member.name for member in archive if member.isfile()} == expected
 
