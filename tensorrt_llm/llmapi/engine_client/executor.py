@@ -527,7 +527,10 @@ class GenerationExecutor(ABC):
         return {}
 
     def get_engine_config(self) -> dict:
-        """Return resolved model and KV-cache dtype metadata from the runtime."""
+        """Return resolved runtime metadata from the runtime.
+
+        Implementations also carry the effective chunked prefill flag.
+        """
         return {}
 
     @staticmethod

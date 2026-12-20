@@ -57,6 +57,7 @@ from ..executor._load_balance_env import (LAUNCH_QUEUES_ENV,
                                           configure_moe_launch_queues)
 from ..executor.mpi_session import MpiPoolSession, external_mpi_comm_available
 from ..executor.request import DEFAULT_REQUEST_PRIORITY, PostprocParams
+from ..executor.rpc.rpc_common import RPCError
 from ..executor.startup_checks import (check_architecture_registered,
                                        check_quantization_compute_capability,
                                        check_visible_gpus)
@@ -787,6 +788,7 @@ class BaseLLM:
 
         try:
             self._executor: Optional[GenerationExecutor] = None
+            self._effective_llm_args_synced: bool = False
             self._encode_only: bool = False
             self._encoder_executor = None
 
@@ -800,6 +802,7 @@ class BaseLLM:
             self._generation_config_explicit_values: dict[str, Any] = {}
 
             self._build_model()
+            self._sync_effective_llm_args()
 
         except Exception:
             # _owns_mpi_session is assigned before this try block, so it is
@@ -2209,6 +2212,31 @@ class BaseLLM:
         if reason is not None:
             raise RequestRejectedError(reason)
 
+    def _sync_effective_llm_args(self) -> None:
+        """Copy the effective chunked prefill flag from the executor.
+
+        The worker can disable chunked prefill during engine creation.
+        The frontend copy of ``llm_args`` does not see that change. This
+        method reads the rank-0 engine config. The method then updates
+        the frontend flag before request validation uses the flag.
+        """
+        if getattr(self, "_is_remote_engine_frontend", False):
+            return
+        executor = getattr(self, "_executor", None)
+        get_engine_config = getattr(executor, "get_engine_config", None)
+        if get_engine_config is None:
+            return
+        try:
+            config = get_engine_config()
+        except RPCError as e:
+            logger.warning(f"Error fetching effective llm_args via RPC: {e}")
+            return
+        if not isinstance(config, dict):
+            return
+        value = config.get("enable_chunked_prefill")
+        if value is not None:
+            self.args.enable_chunked_prefill = bool(value)
+
     def _check_arguments(self, prompt_len: int, sampling_params: SamplingParams,
                          is_gen_only: bool) -> None:
         if self._is_remote_engine_frontend:
@@ -2216,9 +2244,22 @@ class BaseLLM:
             # validates each request against the engine's capabilities.
             return
 
+        if not getattr(self, "_effective_llm_args_synced", False):
+            sync = getattr(self, "_sync_effective_llm_args", None)
+            if sync is not None:
+                sync()
+                if getattr(self, "_executor", None) is not None:
+                    self._effective_llm_args_synced = True
+
         # Check prompt length against max_num_tokens to filter illegal requests.
-        # Skip check for gen-only requests.
-        if not self.args.enable_chunked_prefill and not is_gen_only:
+        # Skip check for gen-only requests. Skip the check when block reuse
+        # is on. The scheduler subtracts the reusable prefix from the prompt
+        # length. A cache-hit prompt can exceed the raw limit and still run.
+        kv_cache_config = getattr(self.args, "kv_cache_config", None)
+        block_reuse_enabled = bool(
+            getattr(kv_cache_config, "enable_block_reuse", False))
+        if (not self.args.enable_chunked_prefill and not is_gen_only
+                and not block_reuse_enabled):
             max_num_tokens = self.args.max_num_tokens
             parallel = self.args.parallel_config
             cp_size = parallel.cp_size

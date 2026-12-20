@@ -104,6 +104,27 @@ _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS_STR = "/".join(
     for sm_version in _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS)
 
 
+def _disable_mla_chunked_prefill_on_unsupported_sm(
+        llm_args, model_engine, enable_chunked_context: bool,
+        sm_version: Optional[int]) -> bool:
+    """Disable chunked prefill for MLA on an unsupported SM version.
+
+    The helper also clears the user-facing flag on ``llm_args``. Frontend
+    code reads that flag for request validation. The helper returns the
+    effective local state for the caller.
+    """
+    if not enable_chunked_context or not sm_version:
+        return enable_chunked_context
+    if sm_version in _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS:
+        return enable_chunked_context
+    logger.warning("Chunked Prefill for MLA can only be enabled on "
+                   f"{_MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS_STR}, "
+                   f"disable enable_chunked_context for SM{sm_version}")
+    llm_args.enable_chunked_prefill = False
+    model_engine.attn_runtime_features.chunked_prefill = False
+    return False
+
+
 def _validate_fp4_mla_chunk_unit(
         model_config, ctx_chunk_config: Optional[Tuple[StrEnum, int]]) -> None:
     """Require a tile-aligned chunk unit for FP4 MLA chunked prefill.
@@ -1468,13 +1489,8 @@ def _create_py_executor(
             )
             kv_cache_config.enable_block_reuse = False
             model_engine.attn_runtime_features.cache_reuse = False
-        if (enable_chunked_context and sm_version
-                not in _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS):
-            logger.warning("Chunked Prefill for MLA can only be enabled on "
-                           f"{_MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS_STR}, "
-                           f"disable enable_chunked_context for SM{sm_version}")
-            enable_chunked_context = False
-            model_engine.attn_runtime_features.chunked_prefill = False
+        enable_chunked_context = _disable_mla_chunked_prefill_on_unsupported_sm(
+            llm_args, model_engine, enable_chunked_context, sm_version)
         if fp4_mla and kv_cache_config.enable_block_reuse:
             fp4_mla_reuse_blocker = _fp4_mla_block_reuse_blocker(
                 model_engine.model.model_config,

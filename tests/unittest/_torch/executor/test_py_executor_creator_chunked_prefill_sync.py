@@ -12,432 +12,392 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Regression test for the chunked-prefill fallback desync.
+"""Regression tests for the chunked prefill fallback sync.
 
-When ``create_py_executor`` decides to disable chunked prefill via the
-FlashInfer-Star gate or the MLA SM gate, the user-facing
-``llm_args.enable_chunked_prefill`` flag must also be flipped to ``False``.
-The flip happens on the worker's own copy of ``llm_args``, so the tests below
-cover the full chain that keeps the main process in sync:
-
-1. the worker-side gate flips ``llm_args.enable_chunked_prefill``;
-2. ``BaseWorker.get_effective_llm_args`` exposes the mutated field;
-3. the executor proxies fetch it via RPC;
-4. ``LLM._sync_effective_llm_args`` patches the frontend ``LLM.args`` so
-   ``LLM._check_arguments`` runs the per-request prompt-length validation,
-   without rejecting cache-hit requests under kv-cache block reuse.
+The MLA gate in ``create_py_executor`` disables chunked prefill on
+unsupported SM versions. The gate must also clear the user-facing flag
+on ``llm_args``. The worker reports the effective flag in
+``get_engine_config``. ``BaseLLM`` copies the flag to the frontend
+before prompt validation. Block reuse changes the validation rule.
+The scheduler subtracts the reusable prefix from the prompt length.
 """
 
 from types import MethodType, SimpleNamespace
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional
 
 import pytest
 
-from tensorrt_llm._torch.pyexecutor import py_executor_creator
-from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.py_executor_creator import (
+    _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS,
+    _MLA_KV_CACHE_REUSE_SUPPORTED_SM_VERSIONS,
+    _disable_mla_chunked_prefill_on_unsupported_sm,
+)
 from tensorrt_llm.executor.base_worker import BaseWorker
-from tensorrt_llm.executor.proxy import GenerationExecutorProxy
 from tensorrt_llm.executor.rpc.rpc_common import RPCError
-from tensorrt_llm.executor.rpc_proxy import GenerationExecutorRpcProxy
-from tensorrt_llm.executor.utils import RequestError
+from tensorrt_llm.executor.utils import RequestRejectedError
+from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
+from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
 from tensorrt_llm.llmapi.llm import LLM
-from tensorrt_llm.quantization import QuantAlgo
+from tensorrt_llm.mapping import CpType
+from tensorrt_llm.sampling_params import SamplingParams
 
 
-class _DummyKvCacheCreator:
-    def __init__(self, **kwargs):
-        self._max_seq_len = kwargs["max_seq_len"]
-        self._kv_cache_config = kwargs["kv_cache_config"]
-        self._execution_stream = kwargs["execution_stream"]
-
-    def try_prepare_estimation(self):
-        return False
-
-    def build_managers(self, resources, estimating_kv_cache):
-        del estimating_kv_cache
-        resources[ResourceManagerType.KV_CACHE_MANAGER] = SimpleNamespace(
-            enable_block_reuse=self._kv_cache_config.enable_block_reuse,
-            _stream=self._execution_stream,
-        )
+def _make_model_engine(chunked_prefill: bool) -> SimpleNamespace:
+    return SimpleNamespace(attn_runtime_features=SimpleNamespace(chunked_prefill=chunked_prefill))
 
 
-class _DummyModelEngine:
-    def __init__(self, *, attn_runtime_features, kv_cache_quant_algo):
-        self.attn_runtime_features = attn_runtime_features
-        self.max_seq_len = 128
-        self.max_num_tokens = 128
-        self.sparse_attention_config = None
-        self.attn_metadata = None
-        self.model = SimpleNamespace(
-            model_config=SimpleNamespace(
-                enable_flash_mla=False,
-                is_generation=True,
-                pretrained_config=SimpleNamespace(),
-                quant_config=SimpleNamespace(kv_cache_quant_algo=kv_cache_quant_algo),
-            ),
-            vocab_size_padded=32000,
-        )
+@pytest.mark.parametrize("sm_version", [89, 121])
+def test_mla_gate_disables_chunked_prefill_on_unsupported_sm(sm_version: int) -> None:
+    """An unsupported SM version clears the args flag and the runtime flag."""
+    llm_args = SimpleNamespace(enable_chunked_prefill=True)
+    model_engine = _make_model_engine(chunked_prefill=True)
+
+    effective = _disable_mla_chunked_prefill_on_unsupported_sm(
+        llm_args, model_engine, True, sm_version
+    )
+
+    assert effective is False
+    assert llm_args.enable_chunked_prefill is False
+    assert model_engine.attn_runtime_features.chunked_prefill is False
 
 
-def _make_llm_args(
-    attn_backend: str = "TRTLLM", enable_chunked_prefill: bool = False
+@pytest.mark.parametrize("sm_version", list(_MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS))
+def test_mla_gate_preserves_chunked_prefill_on_supported_sm(sm_version: int) -> None:
+    """A supported SM version leaves chunked prefill enabled everywhere."""
+    llm_args = SimpleNamespace(enable_chunked_prefill=True)
+    model_engine = _make_model_engine(chunked_prefill=True)
+
+    effective = _disable_mla_chunked_prefill_on_unsupported_sm(
+        llm_args, model_engine, True, sm_version
+    )
+
+    assert effective is True
+    assert llm_args.enable_chunked_prefill is True
+    assert model_engine.attn_runtime_features.chunked_prefill is True
+
+
+def test_sm121_supports_cache_reuse_but_not_chunked_prefill() -> None:
+    """SM121 supports block reuse. SM121 does not support chunked prefill."""
+    assert 121 in _MLA_KV_CACHE_REUSE_SUPPORTED_SM_VERSIONS
+    assert 121 not in _MLA_CHUNKED_PREFILL_SUPPORTED_SM_VERSIONS
+
+
+def test_mla_gate_is_noop_when_chunked_prefill_is_already_off() -> None:
+    """The gate does nothing when chunked prefill is already off."""
+    llm_args = SimpleNamespace(enable_chunked_prefill=False)
+    model_engine = _make_model_engine(chunked_prefill=True)
+
+    effective = _disable_mla_chunked_prefill_on_unsupported_sm(llm_args, model_engine, False, 89)
+
+    assert effective is False
+    assert llm_args.enable_chunked_prefill is False
+    assert model_engine.attn_runtime_features.chunked_prefill is True
+
+
+@pytest.mark.parametrize("sm_version", [None, 0])
+def test_mla_gate_is_noop_without_sm_version(sm_version: Optional[int]) -> None:
+    """The gate does nothing when the SM version is unknown."""
+    llm_args = SimpleNamespace(enable_chunked_prefill=True)
+    model_engine = _make_model_engine(chunked_prefill=True)
+
+    effective = _disable_mla_chunked_prefill_on_unsupported_sm(
+        llm_args, model_engine, True, sm_version
+    )
+
+    assert effective is True
+    assert llm_args.enable_chunked_prefill is True
+    assert model_engine.attn_runtime_features.chunked_prefill is True
+
+
+def _make_worker(
+    llm_args: Optional[SimpleNamespace], engine: Optional[SimpleNamespace] = None
 ) -> SimpleNamespace:
-    kv_cache_config = SimpleNamespace(
-        enable_block_reuse=True,
-        enable_partial_reuse=False,
-        tokens_per_block=32,
-        max_attention_window=None,
-        mamba_state_cache_interval=1,
-    )
-    scheduler_config = SimpleNamespace(
-        context_chunking_policy=None,
-        capacity_scheduler_policy=None,
-    )
-    return SimpleNamespace(
-        garbage_collection_gen0_threshold=0,
-        lora_config=None,
-        kv_connector_config=None,
-        scheduler_config=scheduler_config,
-        peft_cache_config=SimpleNamespace(),
-        kv_cache_config=kv_cache_config,
-        decoding_config=None,
-        guided_decoding_backend=None,
-        custom_tokenizer=None,
-        trust_remote_code=False,
-        mm_encoder_only=False,
-        enable_chunked_prefill=enable_chunked_prefill,
-        attn_backend=attn_backend,
-        speculative_config=None,
-        disable_overlap_scheduler=True,
-        sleep_config=None,
-        cache_transceiver_config=None,
-        dwdp_config=None,
-        layer_wise_benchmarks_config=SimpleNamespace(
-            calibration_mode=None,
-            calibration_file_path=None,
-            calibration_layer_indices=None,
-        ),
-        sampler_type=None,
-        disable_flashinfer_sampling=False,
-        cuda_graph_config=None,
-        parallel_config=SimpleNamespace(to_mapping=lambda: SimpleNamespace()),
-        get_runtime_sizes=lambda: (1, 128, 128, 4),
-    )
-
-
-def _run_create_py_executor(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    sm_version: int,
-    attn_backend: str,
-    enable_chunked_prefill: bool,
-) -> Tuple[bool, List[bool]]:
-    """Run ``create_py_executor`` with mocked dependencies and return the
-    post-call value of ``llm_args.enable_chunked_prefill`` and the flags
-    observed by the ``validate_feature_combination`` stub.
-    """
-    llm_args = _make_llm_args(
-        attn_backend=attn_backend,
-        enable_chunked_prefill=enable_chunked_prefill,
-    )
-    fake_mapping = SimpleNamespace(
-        rank=0,
-        tp_size=1,
-        enable_attention_dp=False,
-        is_last_pp_rank=lambda: True,
-    )
-
-    monkeypatch.setattr(
-        py_executor_creator,
-        "_load_config_and_create_checkpoint_loader",
-        lambda llm_args, checkpoint_dir: (llm_args, None),
-    )
-    monkeypatch.setattr(py_executor_creator, "_get_mapping", lambda _: fake_mapping)
-    monkeypatch.setattr(
-        py_executor_creator.Distributed,
-        "get",
-        staticmethod(lambda mapping: SimpleNamespace()),
-    )
-    observed_flags: List[bool] = []
-    monkeypatch.setattr(
-        py_executor_creator,
-        "validate_feature_combination",
-        lambda llm_args, *args, **kwargs: observed_flags.append(llm_args.enable_chunked_prefill),
-    )
-    monkeypatch.setattr(
-        py_executor_creator,
-        "get_calibrator",
-        lambda: SimpleNamespace(init=lambda *a, **k: None, maybe_wrap_model=lambda m: m),
-    )
-    monkeypatch.setattr(
-        py_executor_creator,
-        "instantiate_sampler",
-        lambda *args, **kwargs: SimpleNamespace(),
-    )
-    monkeypatch.setattr(
-        py_executor_creator,
-        "get_spec_resource_manager",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        py_executor_creator,
-        "get_spec_drafter",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        py_executor_creator,
-        "_adjust_torch_mem_fraction",
-        lambda: None,
-    )
-    monkeypatch.setattr(
-        py_executor_creator,
-        "log_memory_usage",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(py_executor_creator, "is_mla", lambda _: True)
-    monkeypatch.setattr(py_executor_creator, "is_hybrid_linear", lambda _: False)
-    monkeypatch.setattr(py_executor_creator, "get_sm_version", lambda: sm_version)
-    monkeypatch.setattr(py_executor_creator, "KvCacheCreator", _DummyKvCacheCreator)
-
-    monkeypatch.setattr(
-        py_executor_creator.torch.cuda,
-        "mem_get_info",
-        lambda: (2 << 30, 4 << 30),
-    )
-    monkeypatch.setattr(py_executor_creator.torch.cuda, "empty_cache", lambda: None)
-    monkeypatch.setattr(
-        py_executor_creator.torch.cuda,
-        "reset_peak_memory_stats",
-        lambda: None,
-    )
-    monkeypatch.setattr(
-        py_executor_creator.torch.cuda,
-        "memory_stats",
-        lambda: {"allocated_bytes.all.current": 0},
-    )
-    monkeypatch.setattr(
-        py_executor_creator.torch.cuda,
-        "Stream",
-        lambda: SimpleNamespace(cuda_stream=123),
-    )
-
-    def _create_model_engine(**kwargs):
-        return _DummyModelEngine(
-            attn_runtime_features=kwargs["attn_runtime_features"],
-            kv_cache_quant_algo=QuantAlgo.NO_QUANT,
-        )
-
-    monkeypatch.setattr(py_executor_creator, "PyTorchModelEngine", _create_model_engine)
-
-    def _create_py_executor_instance(**kwargs):
-        return SimpleNamespace(
-            resource_manager=SimpleNamespace(
-                get_resource_manager=lambda rt: SimpleNamespace(
-                    enable_block_reuse=llm_args.kv_cache_config.enable_block_reuse,
-                    _stream=kwargs["execution_stream"],
-                ),
-            ),
-            model_engine=kwargs["model_engine"],
-            peft_cache_config=kwargs["peft_cache_config"],
-            execution_stream=kwargs["execution_stream"],
-            started=False,
-            start_worker=lambda: None,
-        )
-
-    monkeypatch.setattr(
-        py_executor_creator,
-        "create_py_executor_instance",
-        _create_py_executor_instance,
-    )
-
-    py_executor_creator.create_py_executor(llm_args=llm_args, checkpoint_dir=None)
-
-    return llm_args.enable_chunked_prefill, observed_flags
-
-
-def test_mla_unsupported_sm_fallback_syncs_llm_args_chunked_prefill(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When the MLA SM gate fires, llm_args.enable_chunked_prefill must
-    be flipped to False so the user-facing LLM._check_arguments runs the
-    per-request prompt-length validation."""
-    llm_args_chunked_prefill, observed_flags = _run_create_py_executor(
-        monkeypatch,
-        sm_version=89,
-        attn_backend="TRTLLM",
-        enable_chunked_prefill=True,
-    )
-    assert llm_args_chunked_prefill is False
-    assert observed_flags == [False]
-
-
-def test_flashinfer_star_fallback_syncs_llm_args_chunked_prefill(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When the FlashInfer-Star gate fires, llm_args.enable_chunked_prefill
-    must be flipped to False so the user-facing LLM._check_arguments runs
-    the per-request prompt-length validation."""
-    llm_args_chunked_prefill, observed_flags = _run_create_py_executor(
-        monkeypatch,
-        sm_version=90,
-        attn_backend="FLASHINFER_STAR_ATTENTION",
-        enable_chunked_prefill=True,
-    )
-    assert llm_args_chunked_prefill is False
-    assert observed_flags == [False]
-
-
-def test_supported_path_preserves_llm_args_chunked_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
-    """When neither gate fires, llm_args.enable_chunked_prefill must stay
-    as the user requested (chunked prefill on for a supported SM with
-    TRTLLM backend)."""
-    llm_args_chunked_prefill, observed_flags = _run_create_py_executor(
-        monkeypatch,
-        sm_version=90,
-        attn_backend="TRTLLM",
-        enable_chunked_prefill=True,
-    )
-    assert llm_args_chunked_prefill is True
-    assert observed_flags == [True]
-
-
-def _make_worker(llm_args: Optional[SimpleNamespace] = None) -> SimpleNamespace:
-    """A minimal worker-like object exposing the worker-side getter."""
-    worker = SimpleNamespace(llm_args=llm_args)
-    worker.get_effective_llm_args = MethodType(BaseWorker.get_effective_llm_args, worker)
+    """Create a minimal worker with the real ``get_engine_config`` method."""
+    worker = SimpleNamespace(llm_args=llm_args, engine=engine)
+    worker.get_engine_config = MethodType(BaseWorker.get_engine_config, worker)
     return worker
 
 
-def test_worker_get_effective_llm_args_exposes_mutated_field() -> None:
-    """The worker-side getter must report the post-engine-creation value of
-    enable_chunked_prefill, and stay a no-op without llm_args."""
-    llm_args = _make_llm_args(enable_chunked_prefill=False)
-    assert _make_worker(llm_args).get_effective_llm_args() == {"enable_chunked_prefill": False}
+@pytest.mark.parametrize("enable_chunked_prefill", [True, False])
+def test_worker_reports_effective_chunked_prefill_without_engine(
+    enable_chunked_prefill: bool,
+) -> None:
+    """The worker reports the args flag before engine creation completes."""
+    worker = _make_worker(
+        SimpleNamespace(enable_chunked_prefill=enable_chunked_prefill),
+        engine=SimpleNamespace(model_engine=None),
+    )
 
-    llm_args = _make_llm_args(enable_chunked_prefill=True)
-    assert _make_worker(llm_args).get_effective_llm_args() == {"enable_chunked_prefill": True}
-
-    assert _make_worker(None).get_effective_llm_args() == {}
-
-
-def _make_proxy(rpc_client: Optional[SimpleNamespace]) -> GenerationExecutorProxy:
-    proxy = object.__new__(GenerationExecutorProxy)
-    proxy.rpc_client = rpc_client
-    return proxy
+    assert worker.get_engine_config() == {"enable_chunked_prefill": enable_chunked_prefill}
 
 
-def _make_rpc_proxy(rpc_client: Optional[SimpleNamespace]) -> GenerationExecutorRpcProxy:
-    proxy = object.__new__(GenerationExecutorRpcProxy)
-    proxy.rpc_client = rpc_client
-    return proxy
+def test_worker_reports_effective_chunked_prefill_with_engine() -> None:
+    """The worker reports the args flag with the full engine config."""
+    model_config = SimpleNamespace(
+        torch_dtype=None,
+        pretrained_config=SimpleNamespace(
+            get_text_config=lambda: SimpleNamespace(torch_dtype=None)
+        ),
+        quant_config=SimpleNamespace(kv_cache_quant_algo=None, quant_algo=None),
+    )
+    engine = SimpleNamespace(
+        model_engine=SimpleNamespace(model=SimpleNamespace(model_config=model_config))
+    )
+    worker = _make_worker(SimpleNamespace(enable_chunked_prefill=False), engine=engine)
+
+    config = worker.get_engine_config()
+
+    assert config["enable_chunked_prefill"] is False
+    assert config["dtype"] is None
+    assert config["kv_cache_dtype"] is None
+    assert config["quantization"] is None
+
+
+def test_worker_reports_none_chunked_prefill_without_llm_args() -> None:
+    """The worker reports ``None`` when no ``llm_args`` object exists."""
+    worker = _make_worker(None, engine=SimpleNamespace(model_engine=None))
+
+    assert worker.get_engine_config() == {"enable_chunked_prefill": None}
+
+
+def _make_rpc_client(config: Any) -> SimpleNamespace:
+    return SimpleNamespace(get_engine_config=lambda: SimpleNamespace(remote=lambda: config))
 
 
 def _make_failing_rpc_client() -> SimpleNamespace:
-    """A present RPC client whose ``remote()`` call raises RPCError."""
+    """Create an RPC client that raises ``RPCError`` on every call."""
 
-    def _raise(*args, **kwargs):
+    def _raise() -> None:
         raise RPCError("worker unavailable")
 
-    return SimpleNamespace(get_effective_llm_args=lambda: SimpleNamespace(remote=_raise))
+    return SimpleNamespace(get_engine_config=lambda: SimpleNamespace(remote=_raise))
 
 
-def test_proxy_get_effective_llm_args_fetches_via_rpc() -> None:
-    """Both proxy flavors must fetch the effective llm_args from the worker
-    via RPC and fall back to {} when the client is unavailable or the RPC
-    call fails."""
-    rpc_client = SimpleNamespace(
-        get_effective_llm_args=lambda: SimpleNamespace(
-            remote=lambda: {"enable_chunked_prefill": False}
-        )
-    )
-
-    assert _make_proxy(rpc_client).get_effective_llm_args() == {"enable_chunked_prefill": False}
-    assert _make_rpc_proxy(rpc_client).get_effective_llm_args() == {"enable_chunked_prefill": False}
-
-    assert _make_proxy(None).get_effective_llm_args() == {}
-    assert _make_rpc_proxy(None).get_effective_llm_args() == {}
-
-    failing_rpc_client = _make_failing_rpc_client()
-    assert _make_proxy(failing_rpc_client).get_effective_llm_args() == {}
-    assert _make_rpc_proxy(failing_rpc_client).get_effective_llm_args() == {}
+def _make_proxy(cls: type, rpc_client: Optional[SimpleNamespace]) -> Any:
+    proxy = object.__new__(cls)
+    proxy.rpc_client = rpc_client
+    return proxy
 
 
-def test_ray_executor_get_effective_llm_args_fetches_via_rpc() -> None:
-    """The Ray executor must fetch the effective llm_args from the worker
-    via RPC like the other proxied executors, and fall back to {} when the
-    RPC call fails."""
+@pytest.mark.parametrize("proxy_cls", [GenerationExecutorProxy, GenerationExecutorRpcProxy])
+def test_proxy_propagates_engine_config(proxy_cls: type) -> None:
+    """Both proxies return the rank-0 engine config through RPC."""
+    config = {"enable_chunked_prefill": False, "dtype": None}
+    proxy = _make_proxy(proxy_cls, _make_rpc_client(config))
+
+    assert proxy.get_engine_config() == config
+
+
+@pytest.mark.parametrize("proxy_cls", [GenerationExecutorProxy, GenerationExecutorRpcProxy])
+def test_proxy_returns_empty_config_on_rpc_failure(proxy_cls: type) -> None:
+    """Both proxies return an empty dict when the RPC call fails."""
+    proxy = _make_proxy(proxy_cls, _make_failing_rpc_client())
+
+    assert proxy.get_engine_config() == {}
+
+
+@pytest.mark.parametrize("proxy_cls", [GenerationExecutorProxy, GenerationExecutorRpcProxy])
+def test_proxy_returns_empty_config_on_non_dict_response(proxy_cls: type) -> None:
+    """Both proxies return an empty dict for a non-dict RPC response."""
+    proxy = _make_proxy(proxy_cls, _make_rpc_client("not-a-dict"))
+
+    assert proxy.get_engine_config() == {}
+
+
+def test_ipc_proxy_returns_empty_config_without_rpc_client() -> None:
+    """The IPC proxy returns an empty dict without an RPC client."""
+    proxy = _make_proxy(GenerationExecutorProxy, None)
+
+    assert proxy.get_engine_config() == {}
+
+
+def test_ray_executor_propagates_engine_config_from_rank_zero() -> None:
+    """The Ray executor returns the rank-0 engine config."""
     pytest.importorskip("ray")
-    from tensorrt_llm.executor.ray_executor import RayExecutor
+    from tensorrt_llm.llmapi.engine_client.ray_executor import RayExecutor
 
-    proxy = object.__new__(RayExecutor)
-    proxy.rpc_client = SimpleNamespace(
-        get_effective_llm_args=lambda: SimpleNamespace(
-            remote=lambda: {"enable_chunked_prefill": False}
+    executor = object.__new__(RayExecutor)
+    executor.collective_rpc = lambda method, target_ranks=0: [{"enable_chunked_prefill": False}]
+
+    assert executor.get_engine_config() == {"enable_chunked_prefill": False}
+
+
+def test_ray_executor_returns_empty_config_on_bad_response() -> None:
+    """The Ray executor returns an empty dict for a bad collective response."""
+    pytest.importorskip("ray")
+    from tensorrt_llm.llmapi.engine_client.ray_executor import RayExecutor
+
+    executor = object.__new__(RayExecutor)
+    executor.collective_rpc = lambda method, target_ranks=0: []
+
+    assert executor.get_engine_config() == {}
+
+
+def test_generation_executor_default_engine_config_is_empty() -> None:
+    """The base executor returns an empty engine config by default."""
+    assert GenerationExecutor.get_engine_config(SimpleNamespace()) == {}
+
+
+class _FrontendLLM:
+    """Drive real ``BaseLLM`` checks without a checkpoint or a GPU."""
+
+    _check_arguments = LLM._check_arguments
+    _sync_effective_llm_args = LLM._sync_effective_llm_args
+    _check_one_model_speculative_sampling = LLM._check_one_model_speculative_sampling
+    _is_remote_engine_frontend = False
+
+    def __init__(
+        self,
+        *,
+        enable_chunked_prefill: bool,
+        enable_block_reuse: bool = False,
+        max_num_tokens: Optional[int] = 128,
+        cp_size: int = 1,
+        cp_type: Optional[CpType] = None,
+        executor: Any = None,
+    ) -> None:
+        cp_config = None
+        if cp_type is not None:
+            cp_config = SimpleNamespace(cp_type=cp_type)
+        self.args = SimpleNamespace(
+            backend="pytorch",
+            enable_chunked_prefill=enable_chunked_prefill,
+            max_num_tokens=max_num_tokens,
+            kv_cache_config=SimpleNamespace(enable_block_reuse=enable_block_reuse),
+            parallel_config=SimpleNamespace(cp_size=cp_size, cp_config=cp_config),
+            speculative_config=None,
         )
+        self._executor = executor
+        self._effective_llm_args_synced = False
+
+
+def _check(frontend: _FrontendLLM, prompt_len: int, *, is_gen_only: bool = False) -> None:
+    frontend._check_arguments(prompt_len, SamplingParams(max_tokens=4), is_gen_only=is_gen_only)
+
+
+def test_check_arguments_rejects_oversize_prompt() -> None:
+    """Chunked prefill off and reuse off rejects an oversize prompt."""
+    frontend = _FrontendLLM(enable_chunked_prefill=False, enable_block_reuse=False)
+
+    with pytest.raises(RequestRejectedError, match="should not exceed"):
+        _check(frontend, 200)
+
+
+def test_check_arguments_allows_oversize_prompt_with_block_reuse() -> None:
+    """Block reuse on allows an oversize cache-hit prompt.
+
+    SM121 with MLA is the motivating case. Block reuse is on for SM121.
+    Chunked prefill is off for SM121. The scheduler subtracts the
+    reusable prefix. The frontend must not reject the prompt.
+    """
+    frontend = _FrontendLLM(enable_chunked_prefill=False, enable_block_reuse=True)
+
+    _check(frontend, 200)
+
+
+def test_check_arguments_allows_oversize_prompt_with_chunked_prefill() -> None:
+    """Chunked prefill on allows an oversize prompt."""
+    frontend = _FrontendLLM(enable_chunked_prefill=True, enable_block_reuse=False)
+
+    _check(frontend, 200)
+
+
+def test_check_arguments_allows_gen_only_oversize_prompt() -> None:
+    """A generation-only request skips the prompt length check."""
+    frontend = _FrontendLLM(enable_chunked_prefill=False, enable_block_reuse=False)
+
+    _check(frontend, 200, is_gen_only=True)
+
+
+def test_check_arguments_scales_limit_with_context_parallel_size() -> None:
+    """Context parallelism scales the prompt limit by the CP size."""
+    frontend = _FrontendLLM(enable_chunked_prefill=False, cp_size=2)
+
+    _check(frontend, 200)
+    with pytest.raises(RequestRejectedError):
+        _check(frontend, 300)
+
+
+def test_check_arguments_ulysses_cp_does_not_scale_limit() -> None:
+    """Ulysses CP does not scale the prompt limit."""
+    frontend = _FrontendLLM(enable_chunked_prefill=False, cp_size=4, cp_type=CpType.ULYSSES)
+
+    with pytest.raises(RequestRejectedError):
+        _check(frontend, 200)
+
+
+def test_sync_applies_effective_chunked_prefill_once() -> None:
+    """The sync runs once and then validation uses the effective flag."""
+    calls: List[int] = []
+
+    def _get_engine_config() -> dict:
+        calls.append(1)
+        return {"enable_chunked_prefill": False}
+
+    frontend = _FrontendLLM(
+        enable_chunked_prefill=True,
+        enable_block_reuse=False,
+        executor=SimpleNamespace(get_engine_config=_get_engine_config),
     )
-    assert proxy.get_effective_llm_args() == {"enable_chunked_prefill": False}
 
-    failing_proxy = object.__new__(RayExecutor)
-    failing_proxy.rpc_client = _make_failing_rpc_client()
-    assert failing_proxy.get_effective_llm_args() == {}
+    with pytest.raises(RequestRejectedError):
+        _check(frontend, 200)
+    assert frontend.args.enable_chunked_prefill is False
+
+    with pytest.raises(RequestRejectedError):
+        _check(frontend, 200)
+    assert len(calls) == 1
 
 
-def test_llm_syncs_effective_llm_args_from_executor() -> None:
-    """LLM._sync_effective_llm_args must patch the frontend LLM.args with the
-    effective value reported by the (proxied) executor, so that frontend-side
-    validation reads the same state as the worker runtime."""
-    llm = LLM.__new__(LLM)
-    llm.args = SimpleNamespace(backend="pytorch", enable_chunked_prefill=True)
-    llm._executor = SimpleNamespace(
-        get_effective_llm_args=lambda: {"enable_chunked_prefill": False}
+def test_sync_failure_keeps_args_and_validation_behavior() -> None:
+    """An RPC failure in the sync leaves the frontend args unchanged."""
+
+    def _get_engine_config() -> dict:
+        raise RPCError("worker unavailable")
+
+    frontend = _FrontendLLM(
+        enable_chunked_prefill=True, executor=SimpleNamespace(get_engine_config=_get_engine_config)
     )
 
-    llm._sync_effective_llm_args()
+    frontend._sync_effective_llm_args()
 
-    assert llm.args.enable_chunked_prefill is False
+    assert frontend.args.enable_chunked_prefill is True
+    _check(frontend, 200)
 
 
-def test_llm_sync_is_noop_without_pytorch_backend() -> None:
-    """The sync must not touch non-PyTorch backends (e.g. AutoDeploy)."""
-    llm = LLM.__new__(LLM)
-    llm.args = SimpleNamespace(backend="_autodeploy", enable_chunked_prefill=True)
-    llm._executor = SimpleNamespace(
-        get_effective_llm_args=lambda: {"enable_chunked_prefill": False}
+def test_sync_is_noop_without_executor_config_method() -> None:
+    """The sync does nothing when the executor has no config method."""
+    frontend = _FrontendLLM(enable_chunked_prefill=True, executor=SimpleNamespace())
+
+    frontend._sync_effective_llm_args()
+
+    assert frontend.args.enable_chunked_prefill is True
+
+
+def test_sync_is_noop_without_executor() -> None:
+    """The sync does nothing when no executor exists."""
+    frontend = _FrontendLLM(enable_chunked_prefill=True, executor=None)
+
+    frontend._sync_effective_llm_args()
+
+    assert frontend.args.enable_chunked_prefill is True
+
+
+def test_remote_frontend_skips_sync_and_prompt_limit() -> None:
+    """A remote frontend does no sync and applies no local prompt limit."""
+    calls: List[int] = []
+
+    def _get_engine_config() -> dict:
+        calls.append(1)
+        return {"enable_chunked_prefill": False}
+
+    frontend = _FrontendLLM(
+        enable_chunked_prefill=True, executor=SimpleNamespace(get_engine_config=_get_engine_config)
     )
+    frontend._is_remote_engine_frontend = True
 
-    llm._sync_effective_llm_args()
+    _check(frontend, 20000)
 
-    assert llm.args.enable_chunked_prefill is True
-
-
-def _make_frontend_llm(*, enable_chunked_prefill: bool, enable_block_reuse: bool) -> LLM:
-    llm = LLM.__new__(LLM)
-    llm.args = SimpleNamespace(
-        backend="pytorch",
-        enable_chunked_prefill=enable_chunked_prefill,
-        max_num_tokens=128,
-        kv_cache_config=SimpleNamespace(enable_block_reuse=enable_block_reuse),
-        parallel_config=SimpleNamespace(cp_size=1),
-    )
-    return llm
-
-
-def test_check_arguments_rejects_oversize_without_block_reuse() -> None:
-    """With block reuse disabled and chunked prefill off, an oversized
-    request must be rejected up front."""
-    llm = _make_frontend_llm(enable_chunked_prefill=False, enable_block_reuse=False)
-    with pytest.raises(RequestError):
-        llm._check_arguments(
-            prompt_len=200, query_len=0, sampling_params=SimpleNamespace(), is_gen_only=False
-        )
-
-
-def test_check_arguments_allows_oversize_with_block_reuse() -> None:
-    """With block reuse enabled, the scheduler subtracts estimated reusable
-    prefix tokens from the prompt length, so the frontend must not reject a
-    cache-hit request that exceeds max_num_tokens in raw length (e.g. MLA on
-    SM121: block reuse on, chunked prefill disabled)."""
-    llm = _make_frontend_llm(enable_chunked_prefill=False, enable_block_reuse=True)
-    llm._check_arguments(
-        prompt_len=200, query_len=0, sampling_params=SimpleNamespace(), is_gen_only=False
-    )
+    assert calls == []
+    assert frontend.args.enable_chunked_prefill is True
