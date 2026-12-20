@@ -682,6 +682,28 @@ class TestResourceManager(unittest.TestCase):
             self.assertEqual(entry.adapter_size, expected_values[i][6])
             self.assertEqual(entry.num_slots, expected_values[i][7])
 
+    def test_peft_cache_manager_teardown_without_ensure_batch(self):
+        """Destroy PeftCacheManager under the GIL with active put workers."""
+        peft_cache_config = self.create_peft_cache_config()
+        weights, config = self.get_lora_data()
+
+        for i in range(16):
+            peft_cache_manager = PeftCacheManager(
+                peft_cache_config=peft_cache_config,
+                lora_config=LoraConfig(),
+                model_config=self.model_config,
+                lora_model_config=_text_lora_model_config(self.model_config),
+            )
+            lora_request = self._create_request(
+                request_id=i,
+                task_id=i + 1,
+                lora_weights=weights.copy(),
+                lora_config=config.copy(),
+            )
+            peft_cache_manager.add_request_peft(lora_request)
+            del lora_request
+            del peft_cache_manager
+
     def test_adjust_window_sizes_for_vswa(self):
         window_size_to_layers = {
             100: [0, 1, 2, 3],

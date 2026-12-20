@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -22,9 +22,11 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace tensorrt_llm::runtime
@@ -42,35 +44,50 @@ public:
     ~WorkerPool();
 
     template <class F>
-    auto enqueue(F&& task) -> std::future<typename std::invoke_result<F>::type>
+    auto enqueue(F&& task) -> std::future<std::invoke_result_t<std::decay_t<F>&>>
     {
-        using returnType = typename std::invoke_result<F>::type;
-        auto const taskPromise = std::make_shared<std::promise<returnType>>();
+        using TaskType = std::decay_t<F>;
+        using returnType = std::invoke_result_t<TaskType&>;
+        auto taskPromise = std::make_shared<std::promise<returnType>>();
+        auto future = taskPromise->get_future();
         {
             std::lock_guard<std::mutex> lock(mQueueMutex);
             mTasks.push(
-                [task = std::forward<F>(task), taskPromise]()
+                [taskHolder = std::optional<TaskType>(std::in_place, std::forward<F>(task)),
+                    taskPromise = std::move(taskPromise)]() mutable
                 {
                     try
                     {
                         if constexpr (std::is_void_v<returnType>)
                         {
-                            task();
+                            (*taskHolder)();
+                            // Destroy task captures before fulfilling the future so callers do not race teardown.
+                            taskHolder.reset();
                             taskPromise->set_value();
+                        }
+                        else if constexpr (std::is_reference_v<returnType>)
+                        {
+                            returnType result = (*taskHolder)();
+                            taskHolder.reset();
+                            taskPromise->set_value(result);
                         }
                         else
                         {
-                            taskPromise->set_value(task());
+                            returnType result = (*taskHolder)();
+                            taskHolder.reset();
+                            taskPromise->set_value(std::move(result));
                         }
                     }
                     catch (...)
                     {
-                        taskPromise->set_exception(std::current_exception());
+                        auto const exception = std::current_exception();
+                        taskHolder.reset();
+                        taskPromise->set_exception(exception);
                     }
                 });
         }
         condition.notify_one();
-        return taskPromise->get_future();
+        return future;
     }
 
 private:

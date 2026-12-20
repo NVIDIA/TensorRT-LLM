@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2022-2024, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2022-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@
 
 #include "workerPool.h"
 #include "tensorrt_llm/common/cudaUtils.h"
+#include "tensorrt_llm/common/optionalGilRelease.h"
 
 namespace tensorrt_llm::runtime
 {
@@ -58,6 +59,8 @@ WorkerPool::WorkerPool(std::size_t numWorkers, std::int32_t deviceId)
 
 WorkerPool::~WorkerPool()
 {
+    // Release the Python GIL if held before joining workers that may destroy Python-backed objects.
+    common::OptionalGilRelease const gilRelease;
     {
         std::unique_lock<std::mutex> lock(mQueueMutex);
         stop = true;
@@ -65,7 +68,10 @@ WorkerPool::~WorkerPool()
     condition.notify_all();
     for (std::thread& worker : mWorkers)
     {
-        worker.join();
+        if (worker.joinable())
+        {
+            worker.join();
+        }
     }
 }
 } // namespace tensorrt_llm::runtime

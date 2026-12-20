@@ -15,27 +15,30 @@
  * limitations under the License.
  */
 
-#include "kv_cache_manager_v2/utils/optionalGilRelease.h"
+#include "tensorrt_llm/common/optionalGilRelease.h"
 
-namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
+#include <atomic>
+
+TRTLLM_NAMESPACE_BEGIN
+
+namespace common
 {
 
 namespace
 {
-//! Written once, from the nanobind module initializer, before any object that could read it can
-//! exist -- so a plain pointer is enough. It is never cleared, and must not become mutable at run
-//! time without revisiting that.
-GilHooks const* gGilHooks = nullptr;
+std::atomic<GilHooks const*> sGilHooks{nullptr};
 } // namespace
 
 void setGilHooks(GilHooks const* hooks) noexcept
 {
-    gGilHooks = hooks;
+    sGilHooks.store(hooks, std::memory_order_release);
 }
 
 GilHooks const* gilHooks() noexcept
 {
-    return gGilHooks;
+    return sGilHooks.load(std::memory_order_acquire);
 }
 
-} // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
+} // namespace common
+
+TRTLLM_NAMESPACE_END
