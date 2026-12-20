@@ -5,16 +5,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 from ....pyexecutor.kv_cache.kv_cache_manager_v2 import Role
 
 if TYPE_CHECKING:
     from ....pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-    from .common import KVLayout
 
 
-def build_mla_layout(manager: KVCacheManagerV2) -> KVLayout:
+def build_mla_layout(manager: KVCacheManagerV2) -> NoReturn:
     """Identify the extra index data that must follow the retained positions."""
     # TODO: Copy latent rows and, for indexed layers, the index codes and scales together.
     indexed = any(

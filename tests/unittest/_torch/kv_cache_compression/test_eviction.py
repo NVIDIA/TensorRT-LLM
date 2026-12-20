@@ -11,9 +11,11 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.distributed.communicator import Distributed
+from tensorrt_llm._torch.kv_cache_compression.buffers import use_buffers
 from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
-    TokenCompaction,
-    build_kv_layout,
+    DenseKVCompaction,
+    build_dense_kv_layout,
+    update_cache_lengths,
 )
 from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import TokenEvictionManager
 from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
@@ -30,10 +32,27 @@ from .conftest import (
 
 
 class _FixedPositions(TokenEvictionManager):
+    compaction: DenseKVCompaction
     positions: torch.Tensor
 
-    def select_tokens(self, batch):
-        self.compaction.kept_positions[: len(batch)].copy_(self.positions)
+    def should_evict(self, request, source_length):
+        prefix = request.py_prompt_len if self.compaction.preserve_prompt else 0
+        return source_length > prefix + self.compaction.keep_count
+
+    def evict(self, requests, *, reserved_ids=()):
+        batch = self.collect_eviction_requests(requests, reserved_ids=reserved_ids)
+        if not batch:
+            return
+        moves = self.compaction
+        with use_buffers(moves.last_use, consumer=self.kv_cache_manager._stream) as stream:
+            moves.prepare_inputs(batch, stream)
+            moves.kept_positions[: len(batch)].copy_(self.positions)
+            moves.compact(len(batch))
+        kept = [
+            moves.keep_count + (r.request.py_prompt_len if moves.preserve_prompt else 0)
+            for r in batch
+        ]
+        update_cache_lengths(batch, kept)
 
     def on_request_init(self, request, **kwargs):
         self.evict([request])
@@ -42,7 +61,7 @@ class _FixedPositions(TokenEvictionManager):
         self.evict([request])
 
 
-def _fixed_policy(pools, pages, caches, *, window=None, extra_tokens=0):
+def _fixed_policy(pools, pages, caches, *, window=None, extra_tokens=0, preserve_prompt=True):
     cache = make_fake_v2()
     cache.pp_layers = cache.layer_offsets = list(range(len(pools)))
     cache.layer_to_pool_mapping_dict = dict.fromkeys(cache.pp_layers, 0)
@@ -54,15 +73,13 @@ def _fixed_policy(pools, pages, caches, *, window=None, extra_tokens=0):
     cache.get_buffers = lambda layer, kv_layout: pools[layer]
     cache._stream = torch.cuda.current_stream()
     cache.kv_cache_map = caches
-    config = (
-        dict(layer_types=["full_attention", "sliding_attention"], sliding_window=window)
-        if window
-        else None
-    )
+    cache.max_attention_window_vec = [None, window] if window else [None] * len(pools)
     policy = _FixedPositions(config=SimpleNamespace(changes_physical_kv_length=True))
     policy.bind_kv_cache_managers(cache)
-    layout = build_kv_layout(cache, model_config=config)
-    policy.compaction = TokenCompaction(cache, None, layout, keep_count=3)
+    layout = build_dense_kv_layout(cache)
+    policy.compaction = DenseKVCompaction(
+        cache, None, layout, keep_count=3, preserve_prompt=preserve_prompt
+    )
     policy.compaction.page_tables[0].host_rows[0, :, 0].copy_(
         torch.tensor(pages, dtype=torch.int32)
     )
@@ -99,6 +116,21 @@ def test_direct_positions_compact_two_rounds() -> None:
         assert method.compaction.kept_positions.data_ptr() == address
         assert request.py_num_compressed_tokens == (34, 36)[iteration]
     assert cache.resize.call_args_list == [mock.call(8, None)] * 2
+
+
+def test_direct_positions_can_evict_prompt_tokens() -> None:
+    (pool,) = make_ramp_pools(1, pages=1, device="cuda")
+    cache = SimpleNamespace(
+        is_active=True, capacity=7, history_length=0, resize=mock.Mock(return_value=True)
+    )
+    policy = _fixed_policy([pool], [[0, 0, 0, 0]], {7: cache}, preserve_prompt=False)
+    policy.positions = torch.tensor([[0, 3, 6]], dtype=torch.int32, device=pool.device)
+    expected = pool[0, :, :, [0, 3, 6]].clone()
+    request = make_request(7, py_prompt_len=7)
+    policy.evict([request])
+    assert torch.equal(pool[0, :, :, :3], expected)
+    assert request.py_num_compressed_tokens == 4
+    cache.resize.assert_called_once_with(3, None)
 
 
 @pytest.mark.parametrize("window", [2, 3])
@@ -140,10 +172,10 @@ def test_explicit_eviction_skips_missing_or_short_caches() -> None:
             2: SimpleNamespace(is_active=True, capacity=8, history_length=4),
         },
     )
-    method.compaction = SimpleNamespace(keep_count=3)
-    with mock.patch.object(method, "select_tokens") as execute:
-        method.evict([make_request(i, py_prompt_len=4) for i in range(3)])
-        execute.assert_not_called()
+    method.compaction = mock.Mock(keep_count=3, preserve_prompt=True)
+    assert not method.collect_eviction_requests(
+        [make_request(i, py_prompt_len=4) for i in range(3)]
+    )
 
 
 @pytest.mark.cpu_only
@@ -155,7 +187,7 @@ def test_compaction_rejects_layers_without_paired_kv(shape):
     target.layer_offsets = {0: 0}
     target.get_buffers = mock.Mock(return_value=pool)
     with pytest.raises(ValueError, match="paired K/V"):
-        build_kv_layout(target)
+        build_dense_kv_layout(target)
 
 
 @pytest.mark.cpu_only
@@ -179,6 +211,10 @@ def test_triattention_cross_rank_stages(
         with mock.patch.object(Distributed, "get") as group:
             policy.evict([])
             group.assert_not_called()
+    if attention_dp:
+        policy.cross_rank_stages = ("input",)
+        with pytest.raises(ValueError, match="shared requests"):
+            policy.stage_group("input")
 
 
 @pytest.mark.cpu_only
@@ -243,6 +279,7 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
         # Receiving peer inputs does not require the score collective.
         requests[0].py_num_compressed_tokens = 0
         method.cross_rank_stages = ("input",)
+        assert method.stage_group("input") is group.return_value
         group.reset_mock()
         run(requests[:1])
         group.assert_not_called()
@@ -288,5 +325,6 @@ def test_unsupported_layout_never_uses_paired_kv_copy(kind):
     cache.layer_offsets = {0: 0}
     if kind == "Sparse MLA":
         cache._buffer_roles = {(0, Role.INDEX_KEY)}
+    method = make_triattention()
     with pytest.raises(NotImplementedError, match=f"^{kind} compaction"):
-        build_kv_layout(cache)
+        method.bind_kv_cache_managers(cache)

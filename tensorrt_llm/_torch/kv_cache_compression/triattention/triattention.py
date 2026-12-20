@@ -23,7 +23,7 @@ KV pools must be read with ``kv_layout="HND"``. Calibration comes from the
 official tool (github.com/WeianMao/triattention) and is converted at load.
 """
 
-from collections.abc import Sequence
+from collections.abc import Collection, Iterable, Sequence
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -35,10 +35,15 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm.logger import logger
 
 from ...distributed import allgather
-from ...distributed.communicator import Distributed
 from ...memory_buffer_utils import get_memory_buffers
 from ...modules.top_k import TopK, TopKImplementation
-from ..token_eviction.compaction import TokenCompaction, build_kv_layout
+from ..buffers import use_buffers
+from ..token_eviction.compaction import (
+    DenseKVCompaction,
+    build_dense_kv_layout,
+    build_mla_layout,
+    update_cache_lengths,
+)
 from ..token_eviction.manager import EvictionRequest, TokenEvictionManager
 from .triattention_cute_score_fused import PADDED_HEAD_COLUMNS, build_score_pipeline
 from .triattention_kernels import (
@@ -121,7 +126,11 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             and mapping.tp_group_shares_requests
         )
         self.cross_rank_stages = ("scoring",) if share_scores else ()
-        self._initialize_triattention()
+        # Bind scoring and movement for the same cache representation.
+        if kv_cache_manager.kv_factor == 1:
+            build_mla_layout(kv_cache_manager)
+        else:
+            self._initialize_dense_kv()
 
     def _load_calibration(self) -> None:
         raw = torch.load(self.calibration_path, map_location="cpu", weights_only=True)
@@ -236,9 +245,10 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         )
         self.evict(active, reserved_ids=reserved_ids)
 
-    def should_evict(self, request: "LlmRequest", num_decode_tokens: int) -> bool:
+    def should_evict(self, request: "LlmRequest", source_length: int) -> bool:
         # The last compact ended at budget + compressed_tokens. A suspended
         # request catches up when it crosses that watermark.
+        num_decode_tokens = source_length - int(request.py_prompt_len)
         compressed = int(request.py_num_compressed_tokens)
         if (self.budget + compressed) // self.beta >= (num_decode_tokens + compressed) // self.beta:
             return False
@@ -249,20 +259,36 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             )
         return True
 
-    def _evict_batch(self, requests: Sequence[EvictionRequest]) -> None:
-        """Score all eligible requests together unless a rank runs out of memory."""
-        count = len(requests)
+    def evict(
+        self, requests: Iterable["LlmRequest"], *, reserved_ids: Collection[int] = ()
+    ) -> None:
+        """Keep the prompt and the selected decode tokens, then return unused pages."""
+        candidates = self.collect_eviction_requests(
+            requests, reserved_ids=reserved_ids, num_selected_tokens=self.budget
+        )
+        if not candidates:
+            return
+        count = len(candidates)
+        scores = self._batch_score_buffer(count)
+        # On OOM, commit each request before the next one can fail.
+        batches = ([item] for item in candidates) if count > 1 and scores is None else (candidates,)
+        compaction = self.compaction
+        for batch in batches:
+            with use_buffers(compaction.last_use, consumer=self.kv_cache_manager._stream) as stream:
+                compaction.prepare_inputs(batch, stream)
+                self.select_tokens(batch, score_buffer=scores)
+                compaction.compact(len(batch))
+            kept = [int(item.request.py_prompt_len) + self.budget for item in batch]
+            update_cache_lengths(batch, kept, draft_tail_length=compaction.draft_tail_length)
+
+    def _batch_score_buffer(self, count: int) -> torch.Tensor | None:
+        """Use batch scores only when every rank sharing decisions can allocate them."""
+        if count == 1:
+            return None
         if count > self._request_capacity:
             raise ValueError("TriAttention request count exceeds batch capacity")
-        if count == 1:
-            return super()._evict_batch(requests)
-
         scores = self._single_request_scores
-        group = (
-            Distributed.get(self.kv_cache_manager.mapping)
-            if "scoring" in self.cross_rank_stages
-            else None
-        )
+        group = self.stage_group("scoring")
         try:
             # Keep the compiled single-request buffer intact and reuse extra rows on this stream.
             with torch.cuda.device_of(scores):
@@ -288,15 +314,14 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             if not ready.all():
                 buffer = None
         if buffer is not None:
-            return super()._evict_batch(requests, score_buffer=buffer)
+            return buffer
 
         logger.warning_once(
             f"Use serial eviction for {count} requests after allocation failure "
             f"(required bytes: {scores.nbytes * count})",
             key="triattention_batch_scores_oom",
         )
-        for request in requests:
-            super()._evict_batch([request])
+        return None
 
     def select_tokens(
         self, batch: Sequence[EvictionRequest], *, score_buffer: torch.Tensor | None = None
@@ -329,7 +354,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         settle_ties(
             scores,
             lengths,
-            self.compaction.prompt_lengths,
+            self.compaction.prefix_lengths,
             indices,
             self.compaction.kept_positions,
             request_count=request_count,
@@ -344,7 +369,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             self.compaction.logical_lengths,
             self._phase_omega,
             self.compaction.source_lengths,
-            self.compaction.prompt_lengths,
+            self.compaction.prefix_lengths,
             self._mean_cos,
             self._mean_sin,
             self._decode_lengths_device,
@@ -356,7 +381,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             reduce_per_head_scores(
                 scores,
                 self._decode_lengths_device,
-                self.compaction.prompt_lengths,
+                self.compaction.prefix_lengths,
                 self._row_mean,
                 self._row_inv_std,
                 self._selection_scores_rows,
@@ -371,12 +396,10 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     # ---- persistent state + score runtime ----
 
-    def _initialize_triattention(self) -> None:
+    def _initialize_dense_kv(self) -> None:
         """Bind the local calibration and compile the score pipeline."""
-        if self.kv_cache_manager.kv_factor != 2:
-            raise ValueError("TriAttention scoring requires paired K/V heads")
-        layout = build_kv_layout(
-            self.kv_cache_manager, model_config=self.pretrained_config.get_text_config().to_dict()
+        layout = build_dense_kv_layout(
+            self.kv_cache_manager, model_config=self.pretrained_config.get_text_config()
         )
         anchor_pool = layout.layer_pools[layout.dense_layers[0]]
         self._device = device = anchor_pool.device
@@ -416,11 +439,12 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._num_q_heads = num_q_heads
         self._num_kv_heads = int(num_kv_heads)
         self._allocate_score_buffers(tp_size=tp_size, num_freqs=num_freqs)
-        self.compaction = TokenCompaction(
+        self.compaction = DenseKVCompaction(
             self.kv_cache_manager,
             self.draft_kv_cache_manager,
             layout,
             keep_count=self.budget,
+            preserve_prompt=True,
             rows_per_request=self._selection_rows_per_request,
         )
         self._build_score_runtime(score_token_capacity=self._selection_width_capacity + 128)
@@ -484,7 +508,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             self.compaction.layout,
             block_offsets=self.compaction.block_offsets,
             source_lengths=self.compaction.source_lengths,
-            prompt_lengths=self.compaction.prompt_lengths,
+            prompt_lengths=self.compaction.prefix_lengths,
             mean_cos=self._mean_cos,
             mean_sin=self._mean_sin,
             q_real=self._score_q_real,
@@ -500,3 +524,9 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._single_request_scores = scores
         self._score_token_capacity = score_token_capacity
         self._launch_score = launch_score
+
+    def shutdown(self) -> None:
+        # Drain raw copies before releasing the host storage that backs them.
+        if hasattr(self, "compaction"):
+            self.compaction.last_use.synchronize()
+        super().shutdown()

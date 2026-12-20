@@ -13,11 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run a token selection policy at any safe KV cache lifecycle hook."""
+"""Coordinate eviction across requests and participating tensor-parallel ranks."""
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import numpy as np
@@ -25,8 +25,6 @@ import numpy as np
 from ...distributed.communicator import Distributed
 from ...pyexecutor.llm_request import LlmRequestState
 from ...pyexecutor.resource_manager import KVCacheCompressionManager
-from ..buffers import use_buffers
-from .compaction import TokenCompaction
 
 if TYPE_CHECKING:
     from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
@@ -44,40 +42,41 @@ class EvictionRequest(NamedTuple):
     target_tail_length: int
 
 
+EvictionStage = Literal["input", "scoring"]
+
+
 class TokenEvictionManager(KVCacheCompressionManager):
-    """A policy chooses when to evict and which positions to keep. The runtime moves KV."""
+    """Coordinate requests and rank participation for token eviction."""
 
-    compaction: TokenCompaction
-    # Stages that need data from other ranks serving the same requests.
-    cross_rank_stages: tuple[Literal["input", "scoring"], ...] = ()
+    cross_rank_stages: tuple[EvictionStage, ...] = ()
 
-    def evict(self, requests: Iterable[LlmRequest], *, reserved_ids: Collection[int] = ()) -> None:
-        """Call after KV writes. Protect any next-step reservations in reserved_ids."""
-        candidates = self._collect_candidates(requests, reserved_ids)
-        if candidates:
-            self._evict_batch(candidates)
+    def stage_group(self, stage: EvictionStage) -> Distributed | None:
+        """Only ranks serving the same requests can share token data."""
+        if stage not in self.cross_rank_stages:
+            return None
+        mapping = self.kv_cache_manager.mapping
+        if not mapping.tp_group_shares_requests:
+            raise ValueError(f"Cross-rank {stage} requires shared requests")
+        return Distributed.get(mapping) if mapping.tp_size > 1 else None
 
-    def _evict_batch(self, requests: Sequence[EvictionRequest], **selection_inputs) -> None:
-        """Select and move all requests together before returning pages to the cache."""
-        compaction = self.compaction
-        with use_buffers(compaction.last_use, consumer=self.kv_cache_manager._stream) as stream:
-            compaction.prepare_inputs(requests, stream)
-            self.select_tokens(requests, **selection_inputs)
-            compaction.compact(len(requests))
-        compaction.update_cache_lengths(requests)
-
-    def should_evict(self, request: LlmRequest, num_decode_tokens: int) -> bool:
-        return num_decode_tokens > self.compaction.keep_count
-
-    def select_tokens(self, batch: Sequence[EvictionRequest]) -> None:
-        """Write increasing absolute positions to compaction.kept_positions for each request."""
+    def should_evict(self, request: LlmRequest, source_length: int) -> bool:
+        """Decide using the confirmed cache length, excluding in-flight reservations."""
         raise NotImplementedError
 
-    def _collect_candidates(
-        self, requests: Iterable[LlmRequest], reserved_ids: Collection[int]
+    def collect_eviction_requests(
+        self,
+        requests: Iterable[LlmRequest],
+        *,
+        reserved_ids: Collection[int] = (),
+        num_selected_tokens: int = 0,
     ) -> list[EvictionRequest]:
+        """Resolve live caches and check the shared score batch, including empty ranks.
+
+        reserved_ids protects the next step's in-flight writes. Policies with fixed-width
+        selection also compare that width before any rank allocates or moves KV.
+        """
         manager, draft = self.kv_cache_manager, self.draft_kv_cache_manager
-        group = Distributed.get(manager.mapping) if "scoring" in self.cross_rank_stages else None
+        group = self.stage_group("scoring")
         candidates = []
         try:
             for request in requests:
@@ -109,7 +108,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
                     raise RuntimeError(
                         f"Request {rid} KV length {length} is below finalized history {target_cache.history_length}"
                     )
-                if self.should_evict(request, length - int(request.py_prompt_len)):
+                if self.should_evict(request, length):
                     candidates.append(
                         EvictionRequest(request, target_cache, draft_cache, length, reserved)
                     )
@@ -119,10 +118,12 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 group.tp_allgather_int64([-1], prefer_cpu=True)
             raise
         if group is not None:
-            self._check_shared_requests(group, candidates)
+            self._check_shared_requests(group, candidates, num_selected_tokens)
         return candidates
 
-    def _check_shared_requests(self, group: Distributed, candidates: list[EvictionRequest]) -> None:
+    def _check_shared_requests(
+        self, group: Distributed, candidates: list[EvictionRequest], num_selected_tokens: int
+    ) -> None:
         """Agree on the request order before any rank enters a score collective."""
         count = len(candidates)
         if (group.tp_allgather_int64([count], prefer_cpu=True) != count).any():
@@ -137,16 +138,10 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 r.py_num_compressed_tokens,
                 n,
                 tail,
-                self.compaction.keep_count,
+                num_selected_tokens,
             )
             for r, _, _, n, tail in candidates
         ]
         plan = np.asarray(rows, dtype=np.uint64).view(np.int64).ravel()
         if (group.tp_allgather_int64(plan, prefer_cpu=True) != plan).any():
             raise RuntimeError("TP ranks disagree on eviction requests or lengths")
-
-    def shutdown(self) -> None:
-        # CUDA copies use raw host pointers. Drain them before releasing their owners.
-        if hasattr(self, "compaction"):
-            self.compaction.last_use.synchronize()
-        super().shutdown()

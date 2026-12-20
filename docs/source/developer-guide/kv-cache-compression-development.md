@@ -170,20 +170,30 @@ compression manager and invokes the corresponding hooks. Developers only need
 to subclass `KVCacheCompressionManager` and implement the hooks their method
 uses; the framework handles registration and callback wiring.
 
-### Cross-rank data dependencies
+### Token eviction
 
-Set `cross_rank_stages` to the stages that need data from other ranks serving
-the same requests. The default `()` keeps all stages local. A policy that
-needs both input shards and scores declares `("input", "scoring")`.
+`TokenEvictionManager` resolves live caches and protects next-step reservations.
+Implement `should_evict(request, source_length)` against the confirmed physical
+length. Call `collect_eviction_requests` at a safe hook on every participating
+rank, even when its request list is empty.
 
-- `"input"` declares a dependency on peer inputs. The policy schedules the
-  transfer when all peers participate. The prefill chunk hook stays local.
-- `"scoring"` enables TP request-order checks before scoring. The policy
-  chooses how to combine scores.
+A policy owns the eviction decision and binds compatible scoring and movement
+code together. TriAttention currently selects a fixed number of decode tokens
+and preserves the prompt. Other policies can select positions directly.
+`DenseKVCompaction` moves fixed-width selections in paired K/V pages. A latent
+cache needs its own scoring and movement implementation. After a successful
+move, pass the retained length of each request, excluding in-flight tokens,
+to `update_cache_lengths`.
 
-TriAttention sets `("scoring",)` when binding the cache managers for `union`
-with multiple TP ranks sharing requests. It sets `()` for all other cases,
-including attention DP ranks serving different requests.
+Declare `cross_rank_stages` when binding the cache managers. The default `()`
+keeps all stages local. `("input", "scoring")` declares both dependencies.
+
+- `stage_group("input")` identifies peers for a policy's input exchange.
+  Schedule the exchange where all ranks participate. The prefill chunk hook
+  runs only for local work.
+- `"scoring"` enables TP request alignment before scoring. The algorithm
+  chooses the reduction. TriAttention uses this only for `union` across
+  multiple TP ranks serving the same requests.
 
 ## Storage-bound methods
 

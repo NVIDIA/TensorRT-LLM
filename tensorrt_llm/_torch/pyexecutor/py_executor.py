@@ -178,10 +178,10 @@ from .request_utils import (RequestBroadcaster,
                             drain_queued_items, get_from_waiting_queue,
                             get_num_child_requests, merge_requests,
                             queued_prompt_length)
-from .resource_manager import (BaseResourceManager, KVCacheCompressionManager,
-                               KVCacheManager, NoFreeSlotsError,
-                               ResourceManager, ResourceManagerType,
-                               is_context_only_kv_cache, request_context)
+from .resource_manager import (BaseResourceManager, KVCacheManager,
+                               NoFreeSlotsError, ResourceManager,
+                               ResourceManagerType, is_context_only_kv_cache,
+                               request_context)
 from .response_utils import prepare_response, publish_execution_metadata
 from .runtime_hooks import ExecutorEvents, RuntimeHooks, runtime_hooks_of
 from .sampler import (NONFINITE_LOGITS_ERROR, AsyncWorkerMixin, Sampler,
@@ -1596,12 +1596,7 @@ class PyExecutor:
             ResourceManagerType.KV_CACHE_MANAGER)
         self.draft_kv_cache_manager = self.resource_manager.resource_managers.get(
             ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
-        compression = self.resource_manager.resource_managers.get(
-            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
-        if (isinstance(compression, KVCacheCompressionManager)
-                and type(compression).on_context_chunk_end
-                is not KVCacheCompressionManager.on_context_chunk_end):
-            self._on_context_chunk_end = compression.on_context_chunk_end
+        self._on_context_chunk_end = self.resource_manager.context_chunk_callback
         self._is_kv_manager_v2 = isinstance(self.kv_cache_manager,
                                             KVCacheManagerV2)
         # A request its transferred first token ends never decodes, so its

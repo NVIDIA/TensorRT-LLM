@@ -56,7 +56,7 @@ def _make_selection_buffers(
     tri._num_q_heads = num_query_heads
     tri._num_kv_heads = num_kv_heads
     tri.compaction = SimpleNamespace(
-        prompt_lengths=torch.zeros(max_requests, dtype=torch.int32, device=device)
+        prefix_lengths=torch.zeros(max_requests, dtype=torch.int32, device=device)
     )
     tri._allocate_score_buffers(tp_size=1, num_freqs=1)
     tri.compaction.kept_positions = torch.empty_like(tri._provisional_rows)
@@ -203,7 +203,7 @@ def test_union_eager_cuda_resolves_heavy_ties_and_ragged_lengths(keep_count, wid
         max_requests=request_count,
     )
     tri._decode_lengths_device.copy_(torch.tensor(decode_lengths, dtype=torch.int32, device=device))
-    tri.compaction.prompt_lengths[:request_count].copy_(
+    tri.compaction.prefix_lengths[:request_count].copy_(
         torch.tensor([prompt_len] * request_count, dtype=torch.int32, device=device)
     )
     tri._selection_scores_rows.copy_(scores.amax(dim=1))

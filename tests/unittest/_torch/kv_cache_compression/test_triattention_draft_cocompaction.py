@@ -22,17 +22,18 @@ from .conftest import mocked_eviction_gpu as _mocked_eviction_gpu
 def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     """Keep target and draft work on the caller stream before manager handoff."""
     from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
-        TokenCompaction,
-        common,
+        DenseKVCompaction,
+        dense_kv,
     )
 
     event = mock.Mock(device=torch.device("cpu"))
-    row = common._MetadataRow
+    row = dense_kv._MetadataRow
     host = torch.zeros(len(row), 9, dtype=torch.int32)
     host[:, 1:] = -1  # Stale values from a larger batch.
     tri = _make_triattention(budget=4, beta=4)
-    tri.compaction = moves = TokenCompaction.__new__(TokenCompaction)
+    tri.compaction = moves = DenseKVCompaction.__new__(DenseKVCompaction)
     moves.keep_count, moves.swa_window, moves.draft_tail_length = 4, 2, 1
+    moves.preserve_prompt = True
     moves.host_copy_done = mock.Mock()
     moves.last_use = event
     moves.source_lengths = host[row.SOURCE_LENGTH, :-1]
@@ -57,10 +58,10 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     compute_stream = mock.Mock()
 
     with (
-        mock.patch.object(common, "copy_base_page_rows_to_device") as copy_rows,
-        mock.patch.object(common, "copy_batch_block_offsets_to_device") as expand,
+        mock.patch.object(dense_kv, "copy_base_page_rows_to_device") as copy_rows,
+        mock.patch.object(dense_kv, "copy_batch_block_offsets_to_device") as expand,
         mock.patch.object(
-            common.cudart,
+            dense_kv.cudart,
             "cudaMemcpyAsync",
             side_effect=RuntimeError("Metadata upload failed"),
         ) as upload,
@@ -74,7 +75,7 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     # Every padded request has zero lengths and an empty move interval.
     assert host[row.LOGICAL_LENGTH].tolist() == [10] + [0] * 8
     assert host[row.SOURCE_LENGTH].tolist() == [8] + [0] * 8
-    assert host[row.PROMPT_LENGTH].tolist() == [1] + [0] * 8
+    assert host[row.PREFIX_LENGTH].tolist() == [1] + [0] * 8
     assert host[row.SWA_DESTINATION].tolist() == [3] + [0] * 8
     assert host[row.DENSE_OFFSETS].tolist() == [0] + [4] * 8
     assert host[row.SWA_OFFSETS].tolist() == [0] + [2] * 8
@@ -325,17 +326,9 @@ def test_batch_scores_reuse_allocator_and_report_oom():
         ) as allocate,
         mock.patch.object(logger, "warning_once") as warning,
     ):
-        from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import (
-            TokenEvictionManager,
-        )
-
-        with mock.patch.object(TokenEvictionManager, "_evict_batch") as evict:
-            for _ in range(2):
-                manager._evict_batch([1, 2])
-            assert evict.call_args_list == [mock.call([1, 2], score_buffer=score_buffer)] * 2
-            evict.reset_mock()
-            manager._evict_batch([1, 2])
-            assert evict.call_args_list == [mock.call([1]), mock.call([2])]
+        assert manager._batch_score_buffer(2) is score_buffer
+        assert manager._batch_score_buffer(2) is score_buffer
+        assert manager._batch_score_buffer(2) is None
         assert allocate.call_count == 3
         allocate.assert_called_with(
             [32], torch.float32, buffer_name="kvcc_batch_scores_42", reserve_buffer=False
@@ -344,7 +337,7 @@ def test_batch_scores_reuse_allocator_and_report_oom():
         assert "2 requests" in warning.call_args.args[0]
         assert "required bytes: 128" in warning.call_args.args[0]
         with pytest.raises(RuntimeError, match="unexpected allocation error"):
-            manager._evict_batch([1, 2])
+            manager._batch_score_buffer(2)
     assert allocate.call_count == 4
     warning.assert_called_once()
 
@@ -352,15 +345,15 @@ def test_batch_scores_reuse_allocator_and_report_oom():
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("failed", [None, "target", "draft"])
 def test_resize_many_preserves_request_order_and_accounts_before_failure(failed):
-    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import TokenCompaction
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
+        update_cache_lengths,
+    )
     from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import EvictionRequest
 
-    compaction = TokenCompaction.__new__(TokenCompaction)
-    compaction.keep_count, compaction.draft_tail_length = 4, 2
     target, draft = mock.Mock(), mock.Mock()
     targets = [SimpleNamespace(manager=target) for _ in range(2)]
     drafts = [SimpleNamespace(manager=draft) for _ in range(2)]
-    requests = [_make_request(7, py_prompt_len=2), _make_request(3, py_prompt_len=5)]
+    requests = [_make_request(7, py_prompt_len=2), _make_request(3, py_prompt_len=2)]
     batch = [
         EvictionRequest(requests[0], targets[0], drafts[0], 10, 1),
         EvictionRequest(requests[1], targets[1], drafts[1], 12, 0),
@@ -374,9 +367,9 @@ def test_resize_many_preserves_request_order_and_accounts_before_failure(failed)
     draft.resize_many.return_value = [True, failed != "draft"]
     if failed:
         with pytest.raises(RuntimeError, match=f"{failed} KV for request 3"):
-            compaction.update_cache_lengths(batch)
+            update_cache_lengths(batch, [6, 9], draft_tail_length=2)
     else:
-        compaction.update_cache_lengths(batch)
+        update_cache_lengths(batch, [6, 9], draft_tail_length=2)
     target.resize_many.assert_called_once_with(targets, [7, 9], [None, None])
     if failed == "target":
         draft.resize_many.assert_not_called()

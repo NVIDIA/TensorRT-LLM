@@ -74,6 +74,8 @@ def make_fake_v2(enable_block_reuse=False, *, is_draft=False):
     fake_v2.is_draft = is_draft
     fake_v2.kv_compression_manages_history = False
     fake_v2.kv_factor = 2
+    fake_v2.layer_specs = None
+    fake_v2._appended_draft_layer_specs = {}
     fake_v2.mapping = SimpleNamespace(
         tp_size=1, tp_rank=0, tp_group_shares_requests=True, cp_size=1, helix_repurposed_cp_size=1
     )
@@ -171,7 +173,7 @@ def make_triattention(*, mapping=None, **overrides):
         TriAttentionCompressionManager,
     )
 
-    with mock.patch.object(TriAttentionCompressionManager, "_initialize_triattention"):
+    with mock.patch.object(TriAttentionCompressionManager, "_initialize_dense_kv"):
         manager = TriAttentionCompressionManager(
             make_tri_config(**overrides),
             pretrained_config=make_test_pretrained_config(),
@@ -204,10 +206,9 @@ def make_request(request_id, **overrides):
 @contextmanager
 def mocked_eviction_gpu(manager):
     """Exercise scheduling, publication and resize without running CUDA."""
-    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import TokenCompaction
+    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import DenseKVCompaction
 
-    moves = TokenCompaction.__new__(TokenCompaction)
-    moves.keep_count = manager.budget
+    moves = DenseKVCompaction.__new__(DenseKVCompaction)
     moves.last_use = None
     draft = manager.draft_kv_cache_manager
     moves.draft_tail_length = None if draft is None else draft._generation_kv_capacity_headroom
@@ -296,8 +297,8 @@ def make_cute_buffers(
 ):
     """Build a bare manager with a real score pipeline over test pools."""
     from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
-        TokenCompaction,
-        build_kv_layout,
+        DenseKVCompaction,
+        build_dense_kv_layout,
     )
     from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
         TriAttentionCompressionManager,
@@ -338,18 +339,19 @@ def make_cute_buffers(
     manager._score_q_real = q_real
     manager._score_q_imag = q_imag
     manager._score_mlr_coef = mlr_coef
-    layout = build_kv_layout(target)
+    layout = build_dense_kv_layout(target)
     manager._num_layers = num_layers
     manager._num_q_heads = num_q_heads
     manager._num_kv_heads = int(layer_pools[0].shape[2])
     manager._device = layer_pools[0].device
     manager._allocate_score_buffers(tp_size=1, num_freqs=int(q_real.shape[2]))
-    manager.compaction = TokenCompaction(
+    manager.compaction = DenseKVCompaction(
         target,
         None,
         layout,
         keep_count=keep_count,
         rows_per_request=manager._selection_rows_per_request,
+        preserve_prompt=True,
     )
     manager._build_score_runtime(score_token_capacity=seq_len, resident_requests=max_requests)
     return manager
@@ -386,7 +388,7 @@ def stage_score_metadata(manager, request_count, source_lengths, decode_lengths,
         out=decode_lengths[:request_count],
     )
     manager.compaction.source_lengths[:request_count].copy_(source_lengths[:request_count])
-    manager.compaction.prompt_lengths[:request_count].copy_(prompt_lengths[:request_count])
+    manager.compaction.prefix_lengths[:request_count].copy_(prompt_lengths[:request_count])
 
 
 def launch_split_scores(

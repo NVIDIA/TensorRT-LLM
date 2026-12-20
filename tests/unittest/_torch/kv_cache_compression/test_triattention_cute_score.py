@@ -9,7 +9,7 @@ pure-PyTorch oracle; the contract test pins the no-fallback loud raise.
 import pytest
 import torch
 
-from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import build_kv_layout
+from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import build_dense_kv_layout
 from tensorrt_llm._torch.kv_cache_compression.triattention import triattention
 
 from .conftest import encode_block_offsets as _encode_block_offsets
@@ -257,7 +257,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
     )
     prompts.copy_(torch.tensor([7003, 4097], device="cuda", dtype=torch.int32))
     lengths.copy_(prompts + 193)
-    tri.compaction.prompt_lengths.copy_(prompts)
+    tri.compaction.prefix_lengths.copy_(prompts)
     tri.compaction.source_lengths.copy_(lengths)
     tri.compaction.logical_lengths.copy_(
         torch.tensor([8192, 1048575], device="cuda", dtype=torch.int32)
@@ -287,7 +287,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
     scratch_sizes = []
     for compact, capacity in ((False, 8192), (True, 384)):
         scratch, launch = build_score_pipeline(
-            build_kv_layout(tri.kv_cache_manager),
+            build_dense_kv_layout(tri.kv_cache_manager),
             block_offsets=tri.compaction.block_offsets,
             source_lengths=lengths,
             prompt_lengths=prompts,
@@ -340,22 +340,15 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
     torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0)
     assert scratch_sizes[1] * 20 < scratch_sizes[0]
     # Verify the real scheduling path borrows a stream-local score buffer.
-    with (
-        mock.patch.object(torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")),
-        mock.patch.object(triattention.TokenEvictionManager, "_evict_batch") as evict,
-    ):
-        tri._evict_batch([1])
-        evict.assert_called_once_with([1])
-        tri._evict_batch([1, 2])
-        first = evict.call_args.kwargs["score_buffer"]
+    with mock.patch.object(torch.cuda, "mem_get_info", side_effect=AssertionError("driver query")):
+        assert tri._batch_score_buffer(1) is None
+        first = tri._batch_score_buffer(2)
         assert first.data_ptr() != tri._single_request_scores.data_ptr()
-        tri._evict_batch([1, 2])
-        assert evict.call_args.kwargs["score_buffer"].data_ptr() == first.data_ptr()
+        assert tri._batch_score_buffer(2).data_ptr() == first.data_ptr()
         with torch.cuda.stream(torch.cuda.Stream()):
-            tri._evict_batch([1, 2])
-            assert evict.call_args.kwargs["score_buffer"].data_ptr() != first.data_ptr()
+            assert tri._batch_score_buffer(2).data_ptr() != first.data_ptr()
         with pytest.raises(ValueError, match="batch capacity"):
-            tri._evict_batch([1] * (tri._request_capacity + 1))
+            tri._batch_score_buffer(tri._request_capacity + 1)
 
     # Exercise allocation failure through the scheduling entry point, including
     # publication and resize, on the first eviction after initialization.
@@ -363,7 +356,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
 
     from .conftest import make_request
 
-    layout = build_kv_layout(tri.kv_cache_manager)
+    layout = build_dense_kv_layout(tri.kv_cache_manager)
     original_pools = [pool.clone() for pool in layout.layer_pools]
     original_offsets = tri.compaction.block_offsets.clone()
     requests = [make_request(i, py_prompt_len=int(prompts[i])) for i in range(2)]
@@ -396,7 +389,7 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             tri.pretrained_config = SimpleNamespace(
                 get_text_config=lambda: SimpleNamespace(to_dict=lambda: {})
             )
-            tri._initialize_triattention()
+            tri._initialize_dense_kv()
             # Initialization launches the fallback kernels with no KV reads or
             # moves: the entire nonzero pool must remain unchanged.
             for pool, original in zip(layout.layer_pools, original_pools):
@@ -484,7 +477,7 @@ def test_resident_selection_at_maximum_budget():
     from types import SimpleNamespace
 
     manager.compaction = SimpleNamespace(
-        prompt_lengths=torch.tensor([17], device="cuda", dtype=torch.int32)
+        prefix_lengths=torch.tensor([17], device="cuda", dtype=torch.int32)
     )
     manager._provisional_rows = torch.empty((1, manager.budget), device="cuda", dtype=torch.int32)
     manager.compaction.kept_positions = torch.empty_like(manager._provisional_rows)

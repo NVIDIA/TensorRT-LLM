@@ -64,7 +64,7 @@ def flat_calibration_pt(tmp_path):
 
 def _make_hf_config(**values):
     """Expose the normalized Hugging Face text-config contract."""
-    text_config = SimpleNamespace(to_dict=lambda: dict(values))
+    text_config = SimpleNamespace(**values, to_dict=lambda: dict(values))
     return SimpleNamespace(get_text_config=lambda: text_config)
 
 
@@ -92,9 +92,7 @@ class TestConfigAndFactory:
                 "tensorrt_llm._torch.pyexecutor._util.is_sm_100f",
                 return_value=True,
             ),
-            mock.patch.object(
-                TriAttentionCompressionManager, "_initialize_triattention"
-            ) as initialize,
+            mock.patch.object(TriAttentionCompressionManager, "_initialize_dense_kv") as initialize,
         ):
             mgr = create_kv_cache_compression_manager(
                 cfg,
@@ -318,7 +316,7 @@ class TestEvictionLifecycle:
         fake_v2 = _make_fake_v2()
         fake_v2.num_extra_kv_tokens = num_extra_kv_tokens
         fake_v2._generation_kv_capacity_headroom = num_extra_kv_tokens + 1 + kv_reserve_draft_tokens
-        with mock.patch.object(TriAttentionCompressionManager, "_initialize_triattention"):
+        with mock.patch.object(TriAttentionCompressionManager, "_initialize_dense_kv"):
             mgr = TriAttentionCompressionManager(
                 _make_tri_config(budget=8),
                 pretrained_config=_make_test_pretrained_config(),
@@ -454,7 +452,7 @@ class TestEvictionLifecycle:
     @pytest.mark.parametrize("spec_mode", ["mtp", "eagle3"])
     def test_one_model_draft_co_compression_is_accepted(self, spec_mode):
         draft_manager = _make_fake_v2(is_draft=True)
-        with mock.patch.object(TriAttentionCompressionManager, "_initialize_triattention"):
+        with mock.patch.object(TriAttentionCompressionManager, "_initialize_dense_kv"):
             manager = TriAttentionCompressionManager(
                 _make_tri_config(budget=8),
                 pretrained_config=_make_test_pretrained_config(),
@@ -493,8 +491,8 @@ class TestFixedScoreMetadata:
 class TestKernelMaskedSwa:
     def test_attention_layers_use_local_config_and_validate_window(self):
         from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
-            TokenCompaction,
-            build_kv_layout,
+            DenseKVCompaction,
+            build_dense_kv_layout,
         )
 
         cache = _make_fake_v2()
@@ -511,9 +509,14 @@ class TestKernelMaskedSwa:
             sliding_window=128,
         )
 
-        layout = build_kv_layout(cache, model_config=config.get_text_config().to_dict())
+        layout = build_dense_kv_layout(cache, model_config=config.get_text_config())
         assert layout.dense_layers == (1, 3)
         assert layout.swa_layers == (0, 2)
         assert layout.swa_window == 128
+        cache.max_attention_window_vec = [130, None, 130, None]
+        assert build_dense_kv_layout(cache, model_config=config.get_text_config()).swa_window == 128
+        cache.max_attention_window_vec[0] = 64
+        with pytest.raises(ValueError, match="retention"):
+            build_dense_kv_layout(cache, model_config=config.get_text_config())
         with pytest.raises(ValueError, match="budget=127"):
-            TokenCompaction(cache, None, layout, keep_count=127)
+            DenseKVCompaction(cache, None, layout, keep_count=127, preserve_prompt=True)

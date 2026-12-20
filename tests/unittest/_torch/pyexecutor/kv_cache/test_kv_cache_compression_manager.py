@@ -271,6 +271,23 @@ class TestResourceManagerAPI:
             target, batch, metadata, 2.0, include_finished_requests=True
         )
 
+    def test_context_chunk_callback_is_opt_in(self, fake_kv_cache_manager):
+        class Observer(_MockCompressionManager):
+            def on_context_chunk_end(self, requests):
+                self._record(f"chunk[{len(requests)}]")
+
+        resources = ResourceManager({})
+        assert resources.context_chunk_callback is None
+        key = ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+        resources.register_resource_manager(key, _MockCompressionManager(fake_kv_cache_manager, []))
+        assert resources.context_chunk_callback is None
+        calls = []
+        resources.register_resource_manager(key, Observer(fake_kv_cache_manager, calls))
+        callback = resources.context_chunk_callback
+        assert callback is not None
+        callback([_req(1)])
+        assert calls == ["m:chunk[1]"]
+
     def test_prepare_fires_init_on_first_chunk_only(self, fake_kv_cache_manager):
         rec = []
         m = _MockCompressionManager(fake_kv_cache_manager, rec, "s")

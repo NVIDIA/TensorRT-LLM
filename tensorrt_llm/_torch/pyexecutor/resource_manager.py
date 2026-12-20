@@ -3347,6 +3347,18 @@ class ResourceManager:
             self, type: ResourceManagerType) -> Optional[BaseResourceManager]:
         return self.resource_managers.get(type)
 
+    @property
+    def context_chunk_callback(
+            self) -> Optional[Callable[[List[LlmRequest]], None]]:
+        """Bind only an implemented hook before the executor enters its forward loop."""
+        manager = self.resource_managers.get(
+            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
+        if (isinstance(manager, KVCacheCompressionManager)
+                and type(manager).on_context_chunk_end
+                is not KVCacheCompressionManager.on_context_chunk_end):
+            return manager.on_context_chunk_end
+        return None
+
     def get_request_kv_block_budgets(
             self,
             request: LlmRequest) -> List[Tuple[ResourceManagerType, int, int]]:
