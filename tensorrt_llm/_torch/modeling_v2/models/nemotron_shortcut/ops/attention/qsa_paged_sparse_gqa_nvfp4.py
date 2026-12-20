@@ -723,11 +723,11 @@ def _sparse_gqa_nvfp4(
             )
         if (
             fp8_scale.dtype != torch.float32
-            or fp8_scale.numel() < 1
+            or fp8_scale.numel() != 1
             or not fp8_scale.is_contiguous()
         ):
             raise ValueError(
-                "NVFP4 sparse GQA: fp8_scale must be a non-empty contiguous fp32 tensor"
+                "NVFP4 sparse GQA: fp8_scale must be a 1-element contiguous fp32 tensor"
             )
     if not (softmax_scale > 0 and softmax_scale < float("inf")):
         raise ValueError("NVFP4 sparse GQA: softmax_scale must be finite and positive")

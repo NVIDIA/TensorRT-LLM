@@ -637,3 +637,22 @@ def test_splitk_launch_config_gates_block_n_by_width() -> None:
     assert _entry._splitk_launch_config(32, 8, 32)[0] == 32
     assert _entry._splitk_launch_config(32, 8, 64)[0] == 64
     assert _entry._splitk_launch_config(32, 8, 2048)[0] == 64
+
+
+def test_inline_fp8_scale_requires_single_element() -> None:
+    """Verify inline fp8_out launch rejects multi-element fp8_scale to match reference()."""
+    args = _build(_with(segments=((100, 2),)), seed=9101)
+    fp8_out = torch.empty_like(args["q"], dtype=torch.float8_e4m3fn)
+    bad_scale = torch.tensor([0.5, 1.0], dtype=torch.float32, device=DEV)
+    with pytest.raises(ValueError, match="1-element"):
+        op(**args, fp8_out=fp8_out, fp8_scale=bad_scale)
+    good_scale = torch.tensor([0.5], dtype=torch.float32, device=DEV)
+    out = op(**args, fp8_out=fp8_out, fp8_scale=good_scale)
+    ref_fp8 = torch.empty_like(fp8_out)
+    ref = op.reference(**args, fp8_out=ref_fp8, fp8_scale=good_scale)
+    _compare(out, ref)
+    expected_fp8 = torch.clamp(
+        out.float() * (1.0 / good_scale.float().reshape(())), -448.0, 448.0
+    ).to(torch.float8_e4m3fn)
+    assert torch.equal(fp8_out.view(torch.uint8), expected_fp8.view(torch.uint8))
+    torch.testing.assert_close(fp8_out.float(), ref_fp8.float(), atol=0.25, rtol=0.05)
