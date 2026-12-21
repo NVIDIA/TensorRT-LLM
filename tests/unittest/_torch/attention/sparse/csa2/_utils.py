@@ -3,11 +3,16 @@
 """Independent CSA2 test fixtures and mathematical references."""
 
 import gc
-from collections.abc import Callable
+import os
+import subprocess
+from collections.abc import Callable, Sequence
+from collections.abc import Mapping as TypingMapping
 from copy import copy
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
+import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
@@ -631,3 +636,177 @@ def _replay_paged_decode(batch, graph, check):
         graph.replay()
         torch.cuda.synchronize()
         check()
+
+
+def _selected_module_params(request: pytest.FixtureRequest) -> dict[str, list[dict[str, Any]]]:
+    """Map selected test function names in ``request.module`` to their parameter dicts."""
+    selected: dict[str, list[dict[str, Any]]] = {}
+    for item in request.session.items:
+        if not isinstance(item, pytest.Function) or item.module is not request.module:
+            continue
+        callspec = getattr(item, "callspec", None)
+        params = dict(callspec.params) if callspec is not None else {}
+        selected.setdefault(item.originalname, []).append(params)
+    return selected
+
+
+def _prims_ts_precompile_worker_budget() -> int:
+    """Worker count for parallel PrimTS test precompilation, or 0 when disabled."""
+    if (
+        os.environ.get("PYTEST_XDIST_WORKER")
+        or os.environ.get("FLASHINFER_CUTE_DSL_DISABLE_CACHE", "0") == "1"
+        or os.environ.get("FLASHINFER_DISABLE_JIT")
+    ):
+        return 0
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+    ):
+        return 0
+    raw = os.environ.get("TLLM_PRIMTS_WARM_WORKERS")
+    if raw is not None:
+        try:
+            workers = int(raw)
+        except ValueError:
+            workers = 0
+        return workers if workers >= 2 else 0
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except AttributeError:
+        cpus = os.cpu_count() or 1
+    workers = min(16, cpus // 2)
+    return workers if workers >= 2 else 0
+
+
+def _precompile_csa2_plans(
+    plans: Sequence[tuple[int, int, dict[str, object], bool]],
+    *,
+    device: torch.device | None = None,
+) -> None:
+    """Compile uncached CSA2 PrimTS kernels for ``plans`` in parallel workers.
+
+    Each entry is ``(rows, heads, options, exact)``: ``exact=False`` precompiles every
+    kernel ``precompile_packed_sparse_mla(device, rows, heads, **options)`` selects
+    across ``1..rows``; ``exact=True`` precompiles only the kernel selected by ``rows``.
+    """
+    budget = _prims_ts_precompile_worker_budget()
+    if budget < 2 or not plans:
+        return
+    from tensorrt_llm._torch.attention.backends.fmha import prims_ts_precompile
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import _prims_ts_packed as packed
+
+    resolved = (
+        torch.device("cuda", torch.cuda.current_device())
+        if device is None
+        else torch.device(device)
+    )
+    sm_count = torch.cuda.get_device_properties(resolved).multi_processor_count
+    seen: set[object] = set()
+    payloads: list[dict[str, object]] = []
+    for rows, heads, raw_options, exact in plans:
+        options = dict(raw_options)
+        full_options = packed._precompile_options(options)
+        if exact:
+            launch = packed._resolve_launch(
+                resolved,
+                rows,
+                heads,
+                full_options["max_topk"],
+                full_options["max_extra_topk"],
+                full_options["swa_cache_format"],
+                main_cache_format=full_options["main_cache_format"],
+                valid_prefix=full_options["valid_prefix"],
+                output_groups=full_options["output_groups"],
+                raw_selections=full_options["raw_selections"],
+            )
+            native = launch.nvfp4 or launch.gather
+            target = (
+                native.spec
+                if native is not None
+                else packed._compile_spec(
+                    launch,
+                    heads,
+                    full_options["max_topk"],
+                    full_options["max_extra_topk"],
+                    full_options["has_sinks"],
+                    full_options["swa_cache_format"],
+                    full_options["main_cache_format"],
+                    full_options["raw_selections"],
+                )
+            )
+            if target in seen or packed._kernel_cached(target):
+                seen.add(target)
+                continue
+            scan_limit = min(rows, sm_count * 2 + 16)
+            specs, native_specs = packed._precompile_specs(
+                resolved, scan_limit, heads, **full_options
+            )
+            first_row = specs.get(target) or native_specs.get(target)
+            if first_row is None and scan_limit < rows:
+                specs, native_specs = packed._precompile_specs(
+                    resolved, rows, heads, **full_options
+                )
+                first_row = specs.get(target) or native_specs.get(target)
+            if first_row is not None:
+                seen.add(target)
+                payloads.append(
+                    prims_ts_precompile.encode_payload(
+                        resolved.index, first_row, heads, options, kind="csa2_packed"
+                    )
+                )
+            continue
+        specs, native_specs = packed._precompile_specs(resolved, rows, heads, **full_options)
+        for kernels in (specs, native_specs):
+            for spec, first_row in kernels.items():
+                if spec in seen or packed._kernel_cached(spec):
+                    seen.add(spec)
+                    continue
+                seen.add(spec)
+                payloads.append(
+                    prims_ts_precompile.encode_payload(
+                        resolved.index, first_row, heads, options, kind="csa2_packed"
+                    )
+                )
+    if len(payloads) < 2:
+        return
+    try:
+        prims_ts_precompile.run_precompile_workers(payloads, min(budget, len(payloads)))
+    except (OSError, TypeError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+        # Tests fall back to local compilation if worker precompile fails.
+        pass
+
+
+def _precompile_csa2_plans_by_swa_exponent(
+    groups: TypingMapping[int | None, Sequence[tuple[int, int, dict[str, object], bool]]],
+    *,
+    device: torch.device | None = None,
+) -> None:
+    """Precompile CSA2 PrimTS plans grouped by ``TRTLLM_CSA2_SWA_FP8_AMAX`` exponent."""
+    if _prims_ts_precompile_worker_budget() < 2 or not groups:
+        return
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
+        SWA_FP8_AMAX_ENV,
+        swa_fp8_scale_exponent,
+    )
+
+    saved = os.environ.get(SWA_FP8_AMAX_ENV)
+    try:
+        for exponent, plans in groups.items():
+            if not plans:
+                continue
+            if exponent is None:
+                if saved is None:
+                    os.environ.pop(SWA_FP8_AMAX_ENV, None)
+                else:
+                    os.environ[SWA_FP8_AMAX_ENV] = saved
+            else:
+                os.environ[SWA_FP8_AMAX_ENV] = repr(448.0 * 2.0**exponent)
+            swa_fp8_scale_exponent.cache_clear()
+            _precompile_csa2_plans(plans, device=device)
+    finally:
+        if saved is None:
+            os.environ.pop(SWA_FP8_AMAX_ENV, None)
+        else:
+            os.environ[SWA_FP8_AMAX_ENV] = saved
+        swa_fp8_scale_exponent.cache_clear()
