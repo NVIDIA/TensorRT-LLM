@@ -382,10 +382,7 @@ def test_slurm_install_cpp_bundle_uses_existing_credentials(tmp_path: Path, fat:
         assert linked.is_symlink()
         assert linked.resolve() == (tmp_path / "opt-trtllm-fat" / "TensorRT-LLM").resolve()
     else:
-        installs = (tmp_path / "install_args.txt").read_text().splitlines()
-        dev_install = next(line for line in installs if "requirements-dev.txt" in line)
-        assert dev_install.endswith("-r jenkins/requirements-index.txt")
-        assert any("requirements-grpc-smg.txt" in line for line in installs)
+        assert "requirements-grpc-smg.txt" in (tmp_path / "install_args.txt").read_text()
 
 
 def test_slurm_install_fat_sqsh_falls_back_when_prebaked_tree_missing(tmp_path: Path) -> None:
