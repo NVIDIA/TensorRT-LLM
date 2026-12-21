@@ -189,7 +189,7 @@ Token budgets for multimodal items count against `max_num_tokens` and `max_seq_l
 
 ## Speculative Decoding
 
-Muse Spark Open supports speculative decoding with a **DFlash2 drafter** — a small draft model that cross-attends to hidden states captured from the target model and predicts multiple draft tokens in one forward pass. The published drafter checkpoint is [`nvidia/Muse-Spark-Open-816B-A42B-DFlash2`](https://huggingface.co/nvidia/Muse-Spark-Open-816B-A42B-DFlash2); the DFlash2 measurements in this guide use its revision of 2026-10-28. `examples/musespark_open/spec_dflash.yaml` holds a typical configuration, which drafts `K = 7` tokens per step:
+Muse Spark Open supports speculative decoding with a **DFlash2 drafter** — a small draft model that cross-attends to hidden states captured from the target model and predicts multiple draft tokens in one forward pass. The published drafter checkpoint is [`nvidia/Muse-Spark-Open-816B-A42B-DFlash2`](https://huggingface.co/nvidia/Muse-Spark-Open-816B-A42B-DFlash2). The DFlash2 measurements in this guide use its revision `22e2669e` (2026-10-28). `examples/musespark_open/spec_dflash.yaml` holds a typical configuration, which drafts `K = 7` tokens per step:
 
 ```yaml
 speculative_config:
@@ -211,7 +211,7 @@ The drafter pays off up to moderate concurrency. With the benchmark in [Benchmar
 | 32 | 1,349 / 1,918 | 0.88 / 0.68 | 22.7 / 13.4 |
 | 256 | 2,942 / 3,126 | 0.98 / 27.6 | 84.0 / 45.1 |
 
-At 256 concurrent requests the server is at capacity: requests wait about 28 s for their first token, and throughput is only 6 % higher than without the drafter. On GB300 the drafter measured a mean acceptance length of 4.3 tokens per step on SPEED-Bench coding prompts at temperature 0, and 3.5 at temperature 1.0.
+These runs used commit `4b604a2ad7` of the main branch. At 256 concurrent requests the server is at capacity. Requests wait about 28 s for their first token, and throughput is only 6 % higher than without the drafter. On GB300, the mean acceptance length was 4.3 tokens per step on SPEED-Bench coding prompts at temperature 0. At temperature 1.0, it was 3.5.
 
 DFlash requires the `TRTLLM` attention backend for the target model — the backend the validated aggregated recipe above already ships; a FlashInfer-attention configuration is refused at startup.
 
@@ -293,7 +293,7 @@ speculative_config:
 
 and set `kv_cache_config.pool_ratio` to `[0.29, 0.71]`: the drafter's layers join the sliding-window group, and this ratio keeps the two groups' share of tokens as in the recipes. Draft acceptance is strict. Leave `use_rejection_sampling` unset: with these recipes it passes validation, then fails during warm-up with an index-out-of-bounds error in a gather.
 
-The drafter trades time to first token for output speed. Results of 20-minute runs (2026-12-14), with a mean acceptance length of about 2.8 tokens per step:
+The drafter trades time to first token for output speed. Results of 20-minute runs (2026-12-14) at commit `4b604a2ad7` of the main branch, with a mean acceptance length of about 2.8 tokens per step:
 
 | Sessions | Speculation | Total throughput (tokens/s/GPU) | Output speed per session (tokens/s, p50 / p90) | TTFT (s, p50 / p90) |
 |---|---|---|---|---|
@@ -302,7 +302,9 @@ The drafter trades time to first token for output speed. Results of 20-minute ru
 | 48 | none | 27,741 | 25.5 / 70.4 | 1.2 / 2.9 |
 | 48 | DFlash2 | 34,036 | 42.8 / 122.3 | 2.1 / 4.1 |
 
-At 24 sessions the drafter raises throughput by 51 % and doubles the median output speed, for 0.4 s more median time to first token. At 48 sessions it raises throughput by 23 % and the median output speed by 68 %, for 0.9 s more median time to first token. At 48 sessions the server runs close to its capacity, so the gain there depends on how many draft tokens are accepted: in a run with a mean acceptance length of 2.5 instead of 2.8, throughput stayed at the level without speculation and the median time to first token rose to 7.6 s.
+At 24 sessions, the drafter raises throughput by 51 % and doubles the median output speed. The median time to first token increases by 0.4 s. At 48 sessions, the drafter raises throughput by 23 % and the median output speed by 68 %. The median time to first token increases by 0.9 s.
+
+At 48 sessions the server runs close to its capacity, so the gain depends on the acceptance length. With the drafter's earlier revision (2026-10-16), the mean acceptance length was 2.5. Throughput then stayed at the level without speculation, and the median time to first token rose to 7.6 s. To measure the acceptance length on your own traffic, set `per_request_spec_decode_stats: true` in the configuration. Each chat completion then reports its accepted and drafted token counts.
 
 ### Measuring with AgentX
 
