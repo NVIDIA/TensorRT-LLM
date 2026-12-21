@@ -1103,8 +1103,8 @@ def test_prims_ts_fp8_mla_scales_and_graph_replay(
         attention_window_size=max_seq_len,
         output=output,
         quant_q_buffer=query.view(torch.uint8),
-        mla_bmm1_scale=torch.tensor([bmm1_scale, bmm1_scale * math.log2(math.e)], device=device),
-        mla_bmm2_scale=torch.tensor([bmm2_scale], device=device),
+        bmm1_scale=torch.tensor([bmm1_scale, bmm1_scale * math.log2(math.e)], device=device),
+        bmm2_scale=torch.tensor([bmm2_scale], device=device),
     )
     metadata = SimpleNamespace(
         host_kv_cache_pool_pointers=None,
