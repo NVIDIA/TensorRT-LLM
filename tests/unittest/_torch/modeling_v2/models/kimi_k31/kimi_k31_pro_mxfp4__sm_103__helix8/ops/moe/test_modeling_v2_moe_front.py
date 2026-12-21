@@ -6,8 +6,9 @@ Each cell of the entry (all of its ``CELLS``) runs on four ranks: every rank bui
 weights from the cell's seed, packs its slice (``front_weight``), calls the entry on the shared input through the TP
 group's workspace and gates the result against the entry's reference (the replicated router GEMM + latent_down +
 ``kimi_k3_noaux_tc_mxfp8_quant`` [+ the shared gate_up + SiTU]) -- in plain PyTorch. The top-16 sets must match,
-the routing weights agree expert by expert (aligned by expert id, whatever the order), at most 1% of the MXFP8
-codes and at most 1% of the scales may differ (the latent's last bit), the SiTU within BF16-level error.
+the routing weights agree expert by expert (aligned by expert id, whatever the order), the dequantized MXFP8 latent
+agrees with the reference's within one E4M3 step of each element (a byte may differ where the BF16 latent rounds
+the other way, and a group's scale may then differ by a power of two), the SiTU within BF16-level error.
 
 MPI-spawning: under srun the pool hangs, so run it under ``mpirun -n 1`` without the Slurm/PMIx environment.
 """
@@ -73,6 +74,25 @@ def _weight_mismatches(ids, weights, r_ids, r_weights) -> int:
     return int(((got - want).abs() > 1e-2).sum())
 
 
+def _dequant_mismatches(codes, scales, r_codes, r_scales) -> int:
+    """The elements of the dequantized MXFP8 latent that differ from the reference's by more than one E4M3 step.
+
+    Both sides are dequantized (element * 2^(scale - 127)). One step is 2^-3 of the reference value, and at least
+    2^-9 of the larger group scale (the step of the smallest E4M3 subnormals). A byte that differs where the BF16
+    latent rounds the other way moves a value by at most this; any larger difference is a wrong value."""
+    rows = codes.shape[0]
+    groups = LATENT // 32
+
+    def dequant(c, sf):
+        scale = torch.exp2(sf.reshape(rows, groups).float() - 127).unsqueeze(-1)
+        return c.reshape(rows, groups, 32).float() * scale, scale
+
+    got, got_scale = dequant(codes, scales)
+    want, want_scale = dequant(r_codes, r_scales)
+    tolerance = want.abs() * 2**-3 + torch.maximum(got_scale, want_scale) * 2**-9
+    return int(((got - want).abs() > tolerance).sum())
+
+
 def _rank_cell(spec: dict, seed: int) -> dict:
     import tensorrt_llm
     from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__helix8.ops.moe import (
@@ -106,6 +126,7 @@ def _rank_cell(spec: dict, seed: int) -> dict:
     weight_bad = _weight_mismatches(ids, weights, r_ids, r_weights)
     code_bad = int((codes.view(torch.uint8) != r_codes.view(torch.uint8)).sum())
     scale_bad = int((scales.reshape(-1) != r_scales.reshape(-1)).sum())
+    value_bad = _dequant_mismatches(codes, scales, r_codes, r_scales)
     situ_err = 0.0
     if shared_cols:
         situ_err = (shared.float() - r_shared.float()).abs().max().item() / max(
@@ -119,6 +140,7 @@ def _rank_cell(spec: dict, seed: int) -> dict:
         code_elems=codes.numel(),
         scale_bad=scale_bad,
         scale_elems=scales.numel(),
+        value_bad=value_bad,
         situ_err=situ_err,
         shapes=(tuple(ids.shape), tuple(weights.shape), tuple(codes.shape), tuple(scales.shape)),
     )
@@ -139,8 +161,7 @@ def test_certified_cells(cell, mpi_pool_executor) -> None:
     for r in results:
         assert r["shapes"] == ((rows, 16), (rows, 16), (rows, LATENT), (rows, LATENT // 32)), r
         assert r["set_diff"] == 0 and r["weight_bad"] == 0, r
-        assert r["code_bad"] <= r["code_elems"] // 100, r
-        assert r["scale_bad"] <= r["scale_elems"] // 100, r
+        assert r["value_bad"] == 0, r
         assert r["situ_err"] <= 2e-2, r
 
 
@@ -180,6 +201,7 @@ def _rank_sort_cell(spec: dict, seed: int) -> dict:
     weight_bad = _weight_mismatches(ids, weights, r_ids, r_weights)
     code_bad = int((codes.view(torch.uint8) != r_codes.view(torch.uint8)).sum())
     scale_bad = int((scales.reshape(-1) != r_scales.reshape(-1)).sum())
+    value_bad = _dequant_mismatches(codes, scales, r_codes, r_scales)
     # The runner's tables of the call's own ids, in plain PyTorch.
     e2p, p2t, total, t2e, t2l, nt = sort_reference(ids, offset, local, tile)
     g_e2p, g_p2t, g_total, g_t2e, g_t2l, g_nt = prerouted
@@ -212,6 +234,7 @@ def _rank_sort_cell(spec: dict, seed: int) -> dict:
         code_elems=codes.numel(),
         scale_bad=scale_bad,
         scale_elems=scales.numel(),
+        value_bad=value_bad,
         tables=tables,
         mapping_ok=mapping_ok,
         local_rows=int(is_local.sum()),
@@ -234,7 +257,6 @@ def test_runner_sort_cells(cell, mpi_pool_executor) -> None:
     results = run_per_rank(mpi_pool_executor, _rank_sort_cell, spec, seed, world=WORLD)
     for r in results:
         assert r["set_diff"] == 0 and r["weight_bad"] == 0, r
-        assert r["code_bad"] <= r["code_elems"] // 100, r
-        assert r["scale_bad"] <= r["scale_elems"] // 100, r
+        assert r["value_bad"] == 0, r
         assert all(r["tables"].values()), r
         assert r["mapping_ok"], r

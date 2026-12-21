@@ -409,6 +409,27 @@ class MoeFrontRunnerSort(OpWrapper):
             local=112,
             hot=790,
         ),
+        _sort_cell(
+            24,
+            "tile 8 over 9..32 rows, MoE TP8 x EP1: all 896 experts local",
+            tile=8,
+            offset=0,
+            local=896,
+        ),
+        _sort_cell(
+            32,
+            "tile 8 at the row limit, MoE TP4 x EP2: the second rank's 448 experts (nonzero offset)",
+            tile=8,
+            offset=448,
+            local=448,
+        ),
+        _sort_cell(
+            16,
+            "tile 8 over 16 rows, MoE TP2 x EP4: the fourth rank's 224 experts (nonzero offset)",
+            tile=8,
+            offset=672,
+            local=224,
+        ),
     )
 
     note = """
