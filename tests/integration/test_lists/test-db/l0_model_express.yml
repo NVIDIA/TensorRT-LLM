@@ -119,3 +119,21 @@ l0_model_express:
   # Blackwell stage: the services run as Slurm job steps (jenkins/scripts/slurm_model_express_services.sh).
   - model_express/test_model_express.py::test_mx_donor_receiver[llama-bf16-tp1]
   - model_express/test_model_express.py::test_mx_donor_receiver[qwen3-bf16-tp1]
+- condition:
+    ranges:
+      # Two GB300 nodes with four GPUs each.
+      system_gpu_count:
+        gte: 8
+        lte: 8
+    wildcards:
+      gpu:
+      - '*gb300*'
+    terms:
+      stage: pre_merge
+      backend: pytorch
+      orchestrator: mpi
+  tests:
+  # Two-node stage, on demand only. The donor of each row runs on one node, and the HF
+  # baseline and the receiver run on the other (see jenkins/scripts/slurm_model_express_peer.sh).
+  - model_express/test_model_express.py::test_mx_donor_receiver_cross_node[llama-bf16-tp1]
+  - model_express/test_model_express.py::test_mx_donor_receiver_cross_node[qwen3_5-moe-397b-bf16-tp4] TIMEOUT (150)

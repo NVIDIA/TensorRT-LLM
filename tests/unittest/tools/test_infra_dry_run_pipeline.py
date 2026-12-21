@@ -200,7 +200,10 @@ class InfraDryRunPipelineTest(unittest.TestCase):
         test_step = sbatch[sbatch.index("def srunArgs = [") :]
         test_step = test_step[: test_step.index("\n", test_step.index("srun --kill-on-bad-exit=1"))]
         test_step_code = re.sub(r"//[^\n]*", "", test_step)
-        self.assertIn('${srunArgs.join(" ")}', test_step_code)
+        self.assertIn("def testStepArgs = srunArgs", test_step_code)
+        self.assertRegex(
+            test_step_code, r'srun --kill-on-bad-exit=1 \$\{testStepArgs\.join\(" "\)\} '
+        )
         self.assertNotIn("--overlap", test_step_code)
         launch_definition = 'mxServicesLaunch = """'
         launch_start = sbatch.index(launch_definition) + len(launch_definition)
@@ -221,6 +224,70 @@ class InfraDryRunPipelineTest(unittest.TestCase):
             "MX_WORKER_GRPC_PORT",
         ):
             self.assertIn(f"export {name}=", start_body)
+
+    def test_two_node_model_express_stage_runs_one_pytest_and_a_peer_step(self) -> None:
+        sbatch = _function_body(L0_TEST, "runLLMTestlistWithSbatch", "runLLMTestlistOnSlurm")
+        node_args = _function_body(L0_TEST, "getNodeArgs", "getPytestBaseCommandLine")
+        peer = (REPO_ROOT / "jenkins" / "scripts" / "slurm_model_express_peer.sh").read_text()
+        services = (
+            REPO_ROOT / "jenkins" / "scripts" / "slurm_model_express_services.sh"
+        ).read_text()
+
+        # Two nodes are the only multi-node ModelExpress jobs. Every ModelExpress Slurm stage,
+        # multi-node ones included, sets runWithSbatch, which runLLMTestlistOnSlurm requires.
+        self.assertIn("def mxTwoNodeMode = modelExpress && nodeCount == 2", sbatch)
+        stages = re.findall(
+            r'"([^"]*-ModelExpress-[^"]*)": \[("[^"]*", "l0_model_express"[^\]]*)\]', L0_TEST
+        )
+        slurm_stages = [(name, row) for name, row in stages if row.startswith('"auto:')]
+        self.assertIn("GB300-8_GPUs-2_Nodes-PyTorch-ModelExpress-OnDemand-1", dict(slurm_stages))
+        for name, row in slurm_stages:
+            self.assertTrue(row.rstrip().endswith("true"), f"{name} does not set runWithSbatch")
+        self.assertIn(
+            "if (modelExpress && (nodeCount > 2 || disaggMultiNodeMode || aggMultiNodeMode))",
+            sbatch,
+        )
+        # pytest runs once, as on one node: through run_tests.py, without
+        # trtllm-llmapi-launch or a PMIx world, with one task and all GPUs per node.
+        self.assertIn(
+            'def useRunTests = (nodeCount <= 1 || mxTwoNodeMode) && !stageName.contains("PerfSanity")',
+            sbatch,
+        )
+        self.assertEqual(sbatch.count("if (nodeCount > 1 && !mxTwoNodeMode) {"), 1)
+        self.assertIn("if(nodeCount > 1 && !mxTwoNodeMode) {", sbatch)
+        self.assertRegex(sbatch, r"getNodeArgs\([^\n]*, mxTwoNodeMode\)")
+        self.assertIn('"--ntasks-per-node=${oneTaskPerNode ? 1 : gpusPerNode}"', node_args)
+        # The peer step starts after the services and before the test step, which is pinned to
+        # the batch host. The spool is not a model_express* folder, which the copy-back follows.
+        two_node_start = sbatch.index("if (mxTwoNodeMode) {\n                            //")
+        two_node = sbatch[two_node_start : sbatch.index("def scriptContent", two_node_start)]
+        self.assertIn('export MX_E2E_PEER_DIR="${jobWorkspace}/mx_peer_spool"', two_node)
+        self.assertIn('mx_peer_start ${srunArgs.join(" ")} ${scriptMxPeerPathNode}', two_node)
+        self.assertIn(
+            'testStepArgs = ["--nodes=1", "--ntasks=1", "--nodelist=\\${SLURMD_NODENAME}"]',
+            two_node,
+        )
+        self.assertIn(
+            '${mxTwoNodeMode ? "export MX_SERVER_BIND=0.0.0.0" : ""}',
+            sbatch,
+        )
+        self.assertRegex(
+            sbatch,
+            r"if \(mxTwoNodeMode\) \{\n\s*jobFiles \+= \[\[local: scriptMxPeerLocalPath, "
+            r"remote: scriptMxPeerPathNode,",
+        )
+        # The services' EXIT trap stops the peer step first.
+        stop = services.index("mx_services_stop() {")
+        self.assertIn("    mx_peer_stop\n", services[stop : services.index("\n}\n", stop)])
+        # Both steps clear the MPI and Slurm environment: each worker starts its own MPI world.
+        self.assertIn('[[ "$stageName" == *-ModelExpress-* ]]', SLURM_RUN)
+        self.assertIn("for v in ${!PMI@} ${!PMIX@} ${!MPI@} ${!OMPI@} ${!SLURM@}; do", peer)
+        self.assertIn("slurm_install_setup", peer)
+        self.assertRegex(
+            peer,
+            r'exec python3 "\$modelExpressDefs/mx_peer_agent\.py" \\\n\s*--spool "\$MX_E2E_PEER_DIR"'
+            r' \\\n\s*--worker "\$modelExpressDefs/mx_e2e_worker\.py"',
+        )
 
     def test_parent_dry_run_is_opt_in_non_fail_fast_and_collects_results(self) -> None:
         helper = _function_body(L0_PARENT, "launchInfraDryRunTestJob", "launchStages")

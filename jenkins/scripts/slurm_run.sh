@@ -114,13 +114,15 @@ env | sort | sed -E 's/^([^=]*(TOKEN|SECRET|PASSWORD|CREDENTIALS)[^=]*)=.*/\1=<r
 
 echo "Full Command: $pytestCommand"
 
-# For single-node test runs or disaggregated benchmark/server runs, clear all
-# environment variables related to Slurm and MPI. This prevents test processes
-# (e.g., pytest) from incorrectly initializing MPI when running under a
-# single-node srun environment.
+# For single-node test runs, ModelExpress runs, or disaggregated benchmark/server
+# runs, clear all environment variables related to Slurm and MPI. A two-node
+# ModelExpress job also runs pytest on one node only. This prevents test processes
+# (e.g., pytest) from incorrectly initializing MPI when running under a single-node
+# srun environment.
 # TODO: check if we can take advantage of --export=None arg when execute srun instead
 # of unset them in the script
 if [ "${SLURM_JOB_NUM_NODES:-1}" -eq 1 ] || \
+   [[ "$stageName" == *-ModelExpress-* ]] || \
    [ "${DISAGG_SERVING_TYPE:-}" == "BENCHMARK" ] || \
    [ "${DISAGG_SERVING_TYPE:-}" == "DISAGG_SERVER" ]; then
     for v in ${!PMI@} ${!PMIX@} ${!MPI@} ${!OMPI@} ${!SLURM@}; do

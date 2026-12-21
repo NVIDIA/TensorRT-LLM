@@ -1451,8 +1451,12 @@ def _repository_text(relative_path: str) -> str:
     return (Path(__file__).parents[4] / relative_path).read_text(encoding="utf-8")
 
 
-def _mx_e2e_cases() -> dict[str, dict[str, object]]:
-    """Read the donor/receiver `_MX_CASES` rows without importing the integration harness."""
+def _mx_e2e_cases(table: str = "_MX_CASES") -> dict[str, dict[str, object]]:
+    """Read the donor/receiver rows of a case table without importing the integration harness.
+
+    `_MX_CASES` holds the rows that run all roles on one node, and
+    `_MX_CROSS_NODE_CASES` the rows that run the donor on another node.
+    """
     module = ast.parse(
         _repository_text("tests/integration/defs/model_express/test_model_express.py")
     )
@@ -1460,7 +1464,7 @@ def _mx_e2e_cases() -> dict[str, dict[str, object]]:
         statement.value
         for statement in module.body
         if isinstance(statement, ast.Assign)
-        and [ast.unparse(target) for target in statement.targets] == ["_MX_CASES"]
+        and [ast.unparse(target) for target in statement.targets] == [table]
     )
     rows: dict[str, dict[str, object]] = {}
     assert isinstance(cases, ast.Tuple)
@@ -1493,12 +1497,22 @@ def _mx_e2e_cases() -> dict[str, dict[str, object]]:
     return rows
 
 
-def _l0_model_express_blocks() -> list[tuple[tuple[str, ...], int, list[str]]]:
-    """Return the GPU wildcards, GPU count and donor/receiver case IDs of each `l0_model_express.yml` block."""
+_SINGLE_NODE_TEST_PREFIX = "model_express/test_model_express.py::test_mx_donor_receiver["
+_CROSS_NODE_TEST_PREFIX = "model_express/test_model_express.py::test_mx_donor_receiver_cross_node["
+
+
+def _l0_model_express_blocks(
+    prefix: str = _SINGLE_NODE_TEST_PREFIX,
+) -> list[tuple[tuple[str, ...], int, list[str]]]:
+    """Return the GPU wildcards, GPU count and donor/receiver case IDs of each `l0_model_express.yml` block.
+
+    `prefix` selects the test function: `test_mx_donor_receiver`, or
+    `test_mx_donor_receiver_cross_node` with `_CROSS_NODE_TEST_PREFIX`. A
+    `TIMEOUT (...)` after a test ID is not part of the case ID.
+    """
     test_db = yaml.safe_load(
         _repository_text("tests/integration/test_lists/test-db/l0_model_express.yml")
     )
-    prefix = "model_express/test_model_express.py::test_mx_donor_receiver["
     blocks = []
     for block in test_db["l0_model_express"]:
         gpu_count = block["condition"]["ranges"]["system_gpu_count"]
@@ -1508,7 +1522,7 @@ def _l0_model_express_blocks() -> list[tuple[tuple[str, ...], int, list[str]]]:
                 tuple(block["condition"]["wildcards"]["gpu"]),
                 gpu_count["gte"],
                 [
-                    test.removeprefix(prefix).removesuffix("]")
+                    test.split()[0].removeprefix(prefix).removesuffix("]")
                     for test in block["tests"]
                     if test.startswith(prefix)
                 ],
@@ -1671,6 +1685,9 @@ def test_mx_e2e_rows_outside_home_blocks_repeat_home_rows() -> None:
     for gpus, gpu_count, case_ids in _l0_model_express_blocks():
         if gpus == _L0_MODEL_EXPRESS_HOME_GPUS.get(gpu_count):
             continue
+        if (gpus, gpu_count) == _L0_MODEL_EXPRESS_TWO_NODE_BLOCK[:2]:
+            # `test_mx_cross_node_rows_run_in_the_two_node_block` checks this block.
+            continue
         assert gpus in _L0_MODEL_EXPRESS_BLOCK_SM_VERSIONS, f"No SM version for the {gpus} block"
         sm_version = _L0_MODEL_EXPRESS_BLOCK_SM_VERSIONS[gpus]
         for case_id in case_ids:
@@ -1685,6 +1702,77 @@ def test_mx_e2e_rows_outside_home_blocks_repeat_home_rows() -> None:
             assert sm_versions is None or sm_version in sm_versions, (
                 f"{case_id} would skip on the {gpus} block: its profile admits SMs {sm_versions}"
             )
+
+
+# The `l0_model_express.yml` block of the two-node stage: its GPU wildcards, the GPU count of
+# both nodes together, and the SM version of its GPUs.
+_L0_MODEL_EXPRESS_TWO_NODE_BLOCK = (("*gb300*",), 8, 103)
+# The profile of each cross-node row that repeats no single-node row.
+_MX_CROSS_NODE_ROW_PROFILES = {
+    "qwen3_5-moe-397b-bf16-tp4": "qwen3_5-moe-for-conditional-generation-bf16-cutlass-complete-v1",
+}
+
+
+@pytest.mark.cpu_only
+def test_mx_cross_node_rows_run_in_the_two_node_block() -> None:
+    """Each cross-node row runs once, in the two-node block, at a TP size and SM that its profile admits.
+
+    A cross-node row puts one TP group on each node, so one node must hold
+    its TP group. A row that repeats a single-node row keeps the fields of that
+    row. Every other row names its profile in `_MX_CROSS_NODE_ROW_PROFILES`, and
+    has the probe and MoE settings of that profile's rows. The two-node block
+    lists no single-node rows.
+    """
+    gpus, gpu_count, sm_version = _L0_MODEL_EXPRESS_TWO_NODE_BLOCK
+    cases = _mx_e2e_cases("_MX_CROSS_NODE_CASES")
+    single_node_cases = _mx_e2e_cases()
+    profiles = {
+        profile.profile_id: profile
+        for profile in mx_loading_mod.MX_POST_TRANSFORM_PROFILE_REGISTRY.profiles
+    }
+    profile_by_stem = {
+        _MX_E2E_ROWS[profile_id][0]: profile for profile_id, profile in profiles.items()
+    }
+
+    listed: list[str] = []
+    for block_gpus, block_gpu_count, case_ids in _l0_model_express_blocks(_CROSS_NODE_TEST_PREFIX):
+        for case_id in case_ids:
+            assert (block_gpus, block_gpu_count) == (gpus, gpu_count), (
+                f"{case_id} is listed outside the two-node block"
+            )
+        listed.extend(case_ids)
+    assert sorted(listed) == sorted(cases), "Each cross-node row needs exactly one test-list entry"
+    for block_gpus, block_gpu_count, case_ids in _l0_model_express_blocks():
+        if (block_gpus, block_gpu_count) == (gpus, gpu_count):
+            assert not case_ids, f"The two-node block lists single-node rows {case_ids}"
+
+    for case_id, row in cases.items():
+        tp_size = row["tp_size"]
+        assert row["min_devices"] == tp_size and 2 * tp_size <= gpu_count, (
+            f"{case_id} needs {row['min_devices']} GPUs per node, not {tp_size} of {gpu_count // 2}"
+        )
+        if case_id in single_node_cases:
+            single_node_row = single_node_cases[case_id]
+            assert {key: value for key, value in row.items() if key != "min_devices"} == {
+                key: value for key, value in single_node_row.items() if key != "min_devices"
+            }, f"{case_id} differs from the single-node row of the same ID"
+            profile = profile_by_stem[case_id.split("-tp", 1)[0]]
+        else:
+            profile = profiles[_MX_CROSS_NODE_ROW_PROFILES[case_id]]
+            # Like `test_mx_e2e_rows_and_ci_list_match_qualified_profile_registry`.
+            complete_model = profile.transfer_scope is PostTransformTransferScope.COMPLETE_MODEL
+            assert row.get("probe", "text") == ("image" if complete_model else "text")
+            assert row.get("moe_disable_finalize_fusion", False) == (
+                profile.runtime_constraints.moe_backends is not None
+            )
+        constraints = profile.runtime_constraints
+        assert tp_size in constraints.tp_sizes, (
+            f"{case_id}: {profile.profile_id} does not admit TP={tp_size}"
+        )
+        assert constraints.sm_versions is None or sm_version in constraints.sm_versions, (
+            f"{case_id} would skip on the two-node block: {profile.profile_id} admits SMs "
+            f"{constraints.sm_versions}"
+        )
 
 
 @pytest.mark.cpu_only
@@ -1801,10 +1889,13 @@ def test_documentation_prose_matches_qualified_profile_registry() -> None:
         )
     ]
     cases = _mx_e2e_cases()
+    cross_node_cases = _mx_e2e_cases("_MX_CROSS_NODE_CASES")
     case_id_pattern = r"\b[a-z][a-z0-9_]*(?:-[a-z0-9_]+)*?-(?:bf16|fp8-block)-tp\d+(?:-ep\d+)?\b"
-    assert set(re.findall(case_id_pattern, qualification_test)) == set(cases)
+    assert set(re.findall(case_id_pattern, qualification_test)) == set(cases) | set(
+        cross_node_cases
+    )
     assert set(re.findall(r"\bTRTLLM_MX_[A-Z0-9_]+_MODEL\b", qualification_test)) == {
-        row["model_env"] for row in cases.values()
+        row["model_env"] for row in (*cases.values(), *cross_node_cases.values())
     }
 
 

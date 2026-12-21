@@ -146,7 +146,9 @@ than about 120 GiB of memory each, such as B200 or B300. At TP=4 it takes about
 59 GiB per GPU, which H200 holds. Qwen3.5-397B-A17B shares the identity too. At
 TP=4 its roughly 807 GB of BF16 weights take about 188 GiB per GPU. It qualifies
 on GPUs with more memory than that, such as B300 or GB300. The Qwen3.5-35B-A3B
-rows exercise the TP=2 and TP=4 layouts, and no row loads the 122B or the 397B.
+rows exercise the TP=2 and TP=4 layouts. The cross-node row
+`qwen3_5-moe-397b-bf16-tp4` loads the 397B on two GB300 nodes, and no row loads
+the 122B.
 A deployment at TP greater than 4 falls back at the TP constraint. The text-only
 `Qwen3_5MoeForCausalLM` root is a different identity and falls back. The profile
 pins the CUTLASS MoE backend, which `moe_config.backend: AUTO` selects for BF16
@@ -270,8 +272,10 @@ vision-language root are the only qualified MoE roots. FP16, quantized weight
 formats other than SM90 FP8 block scales on Qwen3 and GLM-5, a quantized KV
 cache, alternate attention backends, YaRN or LongRoPE scaling, tied embeddings,
 TP greater than 2, PP greater than 1, CP greater than 1, LoRA, sparse attention
-other than the GLM-5 DSA layout, attention DP, multi-node transfer, and
-speculative decoding require separate qualification rows. The Qwen3.5 MoE
+other than the GLM-5 DSA layout, attention DP, an instance that spans nodes, and
+speculative decoding require separate qualification rows. A donor and a
+receiver on different nodes, each on one node, are qualified by the cross-node
+rows (see Qualification Test). The Qwen3.5 MoE
 vision-language root also qualifies TP=4. The Qwen3 FP8
 block-scale and GLM-5 profiles are pinned to SM90 because their realized weight
 and scale layouts differ on other GPU architectures. Each profile also pins its
@@ -489,8 +493,22 @@ Qwen3 profile rows `qwen3-tied-bf16-tp1` / `qwen3-tied-bf16-tp2` load the tied
 Qwen3-4B checkpoint, with an optional model path override in
 `TRTLLM_MX_QWEN3_TIED_MODEL`.
 
+**Cross-node rows.** `test_mx_donor_receiver_cross_node` runs the donor of a row
+on one node, and the HF baseline and the receiver on another node. Each node
+holds one TP group. pytest runs on the receiver's node. The `mx_peer_agent.py` of
+the donor's node starts the donor on request, through a spool directory on a
+filesystem that both nodes share. `MX_E2E_PEER_DIR` names the spool; without it,
+the rows skip, or fail under `TRTLLM_MX_E2E_REQUIRED=1`. The donor loads while
+the baseline runs. Besides the checks of the single-node rows, the donor and the
+receiver manifests must name different hosts. The rows are `llama-bf16-tp1`,
+which repeats the single-node row, and `qwen3_5-moe-397b-bf16-tp4`. The second
+row loads Qwen3.5-397B-A17B at TP=4, about 188 GiB per GPU, so each role fills
+one GB300 node. `TRTLLM_MX_QWEN3_5_397B_MODEL` overrides its default
+`Qwen3.5-397B-A17B` checkpoint. Its roles get 3000 seconds each instead of
+`TRTLLM_MX_E2E_TIMEOUT_S`.
+
 The H100 and H200 stages run isolated Redis and ModelExpress 0.5.1 servers as
-pod sidecars; the Blackwell stage runs them as Slurm job steps (below). Coverage is
+pod sidecars; the Blackwell stages run them as Slurm job steps (below). Coverage is
 tiered so that pull requests pay for one lightweight end-to-end canary while
 every qualified family still runs on each main commit:
 
@@ -501,6 +519,7 @@ every qualified family still runs on each main commit:
 | `DGX_H100-4_GPUs-PyTorch-ModelExpress-OnDemand-1` | On demand only | Every TP=2 row |
 | `DGX_H200-8_GPUs-PyTorch-ModelExpress-OnDemand-1` | On demand only | Every TP=4 row |
 | `DGX_B200-2_GPUs-PyTorch-ModelExpress-OnDemand-1` | On demand only | `llama-bf16-tp1` and `qwen3-bf16-tp1` on Blackwell |
+| `GB300-8_GPUs-2_Nodes-PyTorch-ModelExpress-OnDemand-1` | On demand only | The cross-node rows, on two GB300 nodes |
 
 Every ModelExpress stage is multi-GPU, so running any of them on a pull
 request requires the `ci: full pre-merge approved` label; the pre-merge
@@ -537,12 +556,27 @@ images, on ports chosen per job (see
 /bot run --stage-list "DGX_B200-2_GPUs-PyTorch-ModelExpress-OnDemand-1"
 ```
 
+The two-node GB300 stage also runs under Slurm. Its batch host runs the
+services, and the ModelExpress server listens on a routable address of that
+host. The test step runs on the batch host. The other node runs
+`mx_peer_agent.py` in the test container
+(`jenkins/scripts/slurm_model_express_peer.sh`), with its log in
+`model_express_services/peer.log`. The spool is `mx_peer_spool/` in the job
+workspace, outside the copied results, because the donor snapshots in it link
+the checkpoint files. Trigger it with:
+
+```text
+/bot run --stage-list "GB300-8_GPUs-2_Nodes-PyTorch-ModelExpress-OnDemand-1"
+```
+
 All stages set `TRTLLM_MX_E2E_REQUIRED=1`, so missing service, model,
 client, or NIXL prerequisites fail instead of skipping. Do not grow pre-merge
 coverage with each new family. Put its TP=1 row in the `post_merge` block of
 `tests/integration/test_lists/test-db/l0_model_express.yml`. Put its TP=2 rows
 in the four-GPU on-demand stage. Put any TP=4 rows in the eight-GPU on-demand
-stage. Keep a single representative row in the pre-merge block.
+stage. Put a row that needs a node for each role in `_MX_CROSS_NODE_CASES`, and
+list it in the two-node block. Keep a single representative row in the
+pre-merge block.
 
 ### Accuracy Canaries (Post-Merge)
 
