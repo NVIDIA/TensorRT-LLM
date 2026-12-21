@@ -823,6 +823,7 @@ def test_native_paged_owner_indexer_and_graph(monkeypatch, ratio, queries):
     if ratio == 1:
         assert metadata.csa2_candidates[0].shape[0] == tokens  # Candidate blocks were published.
     bound = metadata.prepare_indexer(0)
+    assert metadata.csa2_indexer_max_seq_len == metadata.csa2_global_max_positions[0]
     ptrs = (
         bound.csa2_indexer_k_cache.data_ptr(),
         bound.csa2_indexer_block_table.data_ptr(),
@@ -1078,7 +1079,7 @@ def test_packed_prefill_matches_per_request_path(candidate_source, monkeypatch):
     assert calls == list(zip([5, 6, 4], widths))
     # Plan the requests unmerged, as for the decoded MQA fallback.
     with monkeypatch.context() as context:
-        context.setattr("tensorrt_llm._utils.get_sm_version", lambda: 90)
+        context.setattr(CSA2TrtllmMetadata, "indexer_sm", 90)
         _plan_indexer(metadata)
     expected, expected_published = run()
     torch.testing.assert_close(_canonical(output), _canonical(expected), atol=0, rtol=0)
@@ -2543,6 +2544,8 @@ def test_publish_candidates_sparse_blocks_cuda_matches_torch(block_size, topk_bl
 @pytest.mark.parametrize("topk_blocks", [4, 6])
 @torch.inference_mode()
 def test_sparse_candidate_paged_decode_and_graph(monkeypatch, topk_blocks):
+    from tensorrt_llm import deep_gemm
+
     torch.manual_seed(4312)
     layout = _sparse_candidate_layout(topk_blocks, 8)
     packed_keys = pack_rows(torch.randn(512, 128, device="cuda", dtype=torch.bfloat16), "index")
@@ -2613,6 +2616,25 @@ def test_sparse_candidate_paged_decode_and_graph(monkeypatch, topk_blocks):
     assert schedule is not None and schedule.is_cuda
     # The schedule is shared by every consumer layer of a forward
     assert metadata.prepare_sparse_indexer(1, consumer.sparse_block)[4] is schedule
+    blocks = metadata.csa2_candidate_blocks[0]
+    num_sms = deep_gemm.get_num_sms()
+    cached = metadata.__dict__["_csa2_sparse_schedules"]
+    rebuilt = torch.empty(0, dtype=torch.uint8, device="cuda")
+    # Keep the forward and the other geometry fields fixed for each change.
+    for candidate_blocks, sparse_block, sms in (
+        (torch.cat((blocks, blocks[:, :4]), dim=1), consumer.sparse_block, num_sms),
+        (blocks, 16, num_sms),
+        (blocks, consumer.sparse_block, num_sms - 1),
+    ):
+        with monkeypatch.context() as changed:
+            changed.setattr(metadata, "_csa2_sparse_schedules", cached.copy())
+            changed.setitem(metadata.csa2_candidate_blocks, 0, candidate_blocks)
+            changed.setattr(deep_gemm, "get_num_sms", lambda sms=sms: sms)
+            changed.setattr(
+                deep_gemm, "get_paged_sparse_mqa_logits_metadata", lambda *args: rebuilt
+            )
+            result = metadata.prepare_sparse_indexer(1, sparse_block)
+            assert result is not None and result[4] is rebuilt
     assert pages.shape[1:] == (64, 1, 68)
     assert block_table.shape[0] == 3 and context_lens.shape == (3,)
     assert rows.tolist() == [0, 0, 1]

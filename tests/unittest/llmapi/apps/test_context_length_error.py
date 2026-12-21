@@ -18,9 +18,9 @@ message uses OpenAI's wording so agent frameworks can pattern-match it to
 trigger context compaction, and the error payload carries the
 machine-readable ``code: "context_length_exceeded"``.
 
-The message is raised in ``_deduce_max_tokens`` (executor/base_worker.py)
-and crosses the executor IPC boundary as a plain string, so the server
-recognizes it by text in ``OpenAIServer.create_error_response`` — the single
+The message is raised in ``_deduce_max_tokens`` (executor/base_worker.py).
+No exception type marks it, and some transports carry only the message, so
+the server recognizes it by text in ``OpenAIServer.create_error_response`` — the single
 chokepoint through which the chat, completions, and responses endpoints all
 render request errors. These tests cover the message builder, the detector,
 that chokepoint, and the disaggregated router's forwarding of the worker's

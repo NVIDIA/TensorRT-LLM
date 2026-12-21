@@ -67,6 +67,8 @@ class _CuTeGemmConfig(NamedTuple):
     pdl_prefetch_a: int = 0
     pdl_prefetch_b: int = 0
     split_k: int = 1
+    stream_k: bool = False
+    stream_k_planes: int = 3
 
 
 # Bitwise-exact (split_k=1) persistent CuTe DSL tactics profiled by MXFP8DenseCuTeDSLRunner.
@@ -107,6 +109,31 @@ _DENSE_CONFIGS: tuple[_CuTeGemmConfig, ...] = (
     _CuTeGemmConfig((256, 256), (2, 2), False, b_evict_first=False, raster_along_m=False),
     _CuTeGemmConfig((256, 256), (4, 1), False, b_evict_first=False, raster_along_m=False),
 )
+
+# The High O-B tile has no N padding. A 4x2 cluster multicasts B
+# across two 2-CTA MMA groups, and A across the two N tiles.
+_CSA2_OB_CONFIG = _CuTeGemmConfig(
+    (256, 256),
+    (4, 2),
+    False,
+    b_evict_first=True,
+    early_pdl_mode=1,
+    pdl_prefetch_b=4,
+)
+
+CSA2_STREAMK_ROWS = (16, 32)
+CSA2_STREAMK_CLUSTERS = 76
+_CSA2_STREAMK_CONFIG = _CuTeGemmConfig(
+    (256, 64),
+    (2, 1),
+    True,
+    a_evict_first=True,
+    early_pdl_mode=1,
+    pdl_prefetch_a=8,
+    stream_k=True,
+    stream_k_planes=5,
+)
+
 
 # Low-M narrow-grid hardware TMA-reduce Split-K tactics (MXFP8SplitKCuTeDSLRunner).
 # Indices are stable for AutoTuner JSON cache serialization (append-only).
@@ -168,7 +195,7 @@ def cached_max_active_clusters(device_id: int, cluster_size: int) -> int | None:
 
 
 def is_force_deterministic() -> bool:
-    """Whether ``FORCE_DETERMINISTIC=1`` disables non-deterministic Split-K tactics."""
+    """Whether to keep K-order accumulation in the MXFP8 dispatch."""
     return os.environ.get("FORCE_DETERMINISTIC", "0") == "1"
 
 
@@ -283,6 +310,80 @@ def _resolve_cache(runner_cache: dict | None) -> dict:
     return _COMPILED
 
 
+def _gemm_cache_key(
+    cfg: _CuTeGemmConfig,
+    device_index: int,
+    clusters: int,
+    m_exec: int,
+    n: int,
+    k: int,
+    defer_streamk: bool,
+) -> tuple:
+    key = (
+        cfg.tile,
+        cfg.cluster,
+        cfg.swap_ab,
+        cfg.a_evict_first,
+        cfg.b_evict_first,
+        cfg.swizzle_size,
+        cfg.raster_along_m,
+        cfg.early_pdl_mode,
+        cfg.pdl_prefetch_a,
+        cfg.pdl_prefetch_b,
+        cfg.split_k,
+        device_index,
+        clusters,
+    )
+    if cfg.stream_k:
+        return (*key, "streamk", cfg.stream_k_planes, defer_streamk, m_exec, n, k)
+    return key
+
+
+def _ready_tactics(
+    act: torch.Tensor, configs: tuple[_CuTeGemmConfig, ...], tactics: list[int], cache: dict
+) -> list[int]:
+    if not torch.cuda.is_current_stream_capturing():
+        return tactics
+    store = _resolve_cache(cache)
+    ready = []
+    for tactic in tactics:
+        cfg = configs[tactic]
+        clusters = cached_max_active_clusters(act.device.index, cfg.cluster[0] * cfg.cluster[1])
+        # These configurations have shape-independent cache keys.
+        if (
+            clusters is not None
+            and _gemm_cache_key(cfg, act.device.index, clusters, 0, 0, 0, False) in store
+        ):
+            ready.append(tactic)
+    return ready
+
+
+def csa2_streamk_ready(
+    inputs: list[torch.Tensor], *, defer: bool = False, cache: dict | None = None
+) -> bool:
+    """Check CSA2 Stream-K shape, launch capacity, and graph warmup."""
+    act, _, weight, _ = inputs
+    if (
+        is_force_deterministic()
+        or act.ndim != 2
+        or act.shape[0] not in ((64,) if defer else CSA2_STREAMK_ROWS)
+        or weight.shape != (5120, 8192)
+        or not _valid_mxfp8_inputs(torch.bfloat16, inputs)
+        or torch.cuda.get_device_capability(act.device) != (10, 3)
+    ):
+        return False
+    # Qualify only the measured full GB300 launch and its five-fragment layout.
+    clusters = cached_max_active_clusters(act.device.index, 2)
+    if clusters != CSA2_STREAMK_CLUSTERS:
+        return False
+    if not torch.cuda.is_current_stream_capturing():
+        return True
+    key = _gemm_cache_key(
+        _CSA2_STREAMK_CONFIG, act.device.index, clusters, act.shape[0], 5120, 8192, defer
+    )
+    return key in _resolve_cache(cache)
+
+
 def _run_cutedsl_mxfp8_gemm(
     act: torch.Tensor,
     act_scale: torch.Tensor,
@@ -291,6 +392,7 @@ def _run_cutedsl_mxfp8_gemm(
     cfg: _CuTeGemmConfig,
     *,
     cache: dict | None = None,
+    defer_streamk: bool = False,
 ) -> torch.Tensor:
     """Execute ``act[M, K] @ weight[N, K].T`` using persistent CuTe DSL with TVM-FFI.
 
@@ -305,15 +407,26 @@ def _run_cutedsl_mxfp8_gemm(
     from ..kernels.blackwell.dense_blockscaled_gemm_persistent import (
         Sm100BlockScaledPersistentDenseGemmKernel,
     )
+    from ..kernels.blackwell.mxfp8_streamk_gemm import StreamKLayout, streamk_column_masks
 
     m, k = act.shape
     n = weight.shape[0]
     target_m = tma_padded_row_target(m)
     m_exec = target_m if can_tma_pad_input(act, target_m) else m
-    if cfg.split_k > 1:
+    if defer_streamk:
+        out = None
+    elif cfg.split_k > 1:
         out = torch.zeros((m_exec, n), dtype=torch.bfloat16, device=act.device)
     else:
         out = torch.empty((m_exec, n), dtype=torch.bfloat16, device=act.device)
+    # Every Stream-K fragment is written once. Only the follow-up epilogue reads it,
+    # and only when its tile's partition spans that plane.
+    partials = out
+    if cfg.stream_k:
+        partials = torch.empty(
+            (cfg.stream_k_planes, m_exec, n), dtype=torch.float32, device=act.device
+        )
+    assert partials is not None
     sf_m, sf_n, sf_k = _pad(m_exec, 128) // 128, _pad(n, 128) // 128, _pad(k // 32, 4) // 4
     alpha = _get_alpha(act.device)
 
@@ -321,21 +434,7 @@ def _run_cutedsl_mxfp8_gemm(
     if clusters is None:
         raise RuntimeError("Compile the CuTe DSL MXFP8 GEMM before CUDA graph capture")
     store = _resolve_cache(cache)
-    key = (
-        cfg.tile,
-        cfg.cluster,
-        cfg.swap_ab,
-        cfg.a_evict_first,
-        cfg.b_evict_first,
-        cfg.swizzle_size,
-        cfg.raster_along_m,
-        cfg.early_pdl_mode,
-        cfg.pdl_prefetch_a,
-        cfg.pdl_prefetch_b,
-        cfg.split_k,
-        act.device.index,
-        clusters,
-    )
+    key = _gemm_cache_key(cfg, act.device.index, clusters, m_exec, n, k, defer_streamk)
     compiled = store.get(key)
     if compiled is None:
         if torch.cuda.is_current_stream_capturing():
@@ -354,6 +453,8 @@ def _run_cutedsl_mxfp8_gemm(
             early_pdl_mode=cfg.early_pdl_mode if cfg.early_pdl_mode > 0 else 1,
             pdl_prefetch_a=cfg.pdl_prefetch_a,
             pdl_prefetch_b=cfg.pdl_prefetch_b,
+            stream_k=cfg.stream_k,
+            stream_k_planes=cfg.stream_k_planes,
         )
 
         def ptr(t: torch.Tensor, dtype: type[cutlass.Numeric], align: int) -> cute.Pointer:
@@ -363,7 +464,19 @@ def _run_cutedsl_mxfp8_gemm(
         pb = ptr(weight, cutlass.Float8E4M3FN, 32)
         psa = ptr(act_scale, cutlass.Float8E8M0FNU, 16)
         psb = ptr(weight_scale, cutlass.Float8E8M0FNU, 16)
-        pc = ptr(out, cutlass.BFloat16, 16)
+        pc = ptr(partials, cutlass.Float32 if cfg.stream_k else cutlass.BFloat16, 16)
+        streamk_args = {}
+        if cfg.stream_k:
+            tile_m = cfg.tile[0] // (2 if cfg.tile[0] == 256 else 1)
+            cluster_m, cluster_n = tile_m * cfg.cluster[0], cfg.tile[1] * cfg.cluster[1]
+            layout = StreamKLayout(m_exec, cluster_m, cluster_n, clusters, cfg.stream_k_planes)
+            masks = streamk_column_masks(layout, n, (k + 127) // 128)
+            if not masks or not cfg.swap_ab:
+                raise ValueError("Stream-K reduction requires a one-row Swap-AB grid")
+            if out is not None:
+                streamk_args = dict(
+                    stream_k_out=ptr(out, cutlass.BFloat16, 16), stream_k_masks=masks
+                )
         if cfg.swap_ab:
             compiled = cute.compile(
                 gemm.wrapper,
@@ -384,6 +497,7 @@ def _run_cutedsl_mxfp8_gemm(
                 cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                 True,
                 options="--opt-level 2 --enable-tvm-ffi",
+                **streamk_args,
             )
         else:
             compiled = cute.compile(
@@ -420,10 +534,12 @@ def _run_cutedsl_mxfp8_gemm(
             act.data_ptr(),
             weight_scale.data_ptr(),
             act_scale.data_ptr(),
-            out.data_ptr(),
+            partials.data_ptr(),
             alpha,
+            *((out.data_ptr(),) if cfg.stream_k and out is not None else ()),
         )
     else:
+        assert out is not None
         compiled(
             m_exec,
             n,
@@ -438,7 +554,15 @@ def _run_cutedsl_mxfp8_gemm(
             out.data_ptr(),
             alpha,
         )
+    if out is None:
+        return partials
     return out[:m] if m_exec != m else out
+
+
+_SWAP_AB_CONFIGS = tuple(
+    _CuTeGemmConfig(tiler, cluster, swap_ab=True, a_evict_first=True)
+    for tiler, cluster in _TILE_CONFIGS
+)
 
 
 class MXFP8SwapABGemmRunner(TunableRunner):
@@ -460,23 +584,27 @@ class MXFP8SwapABGemmRunner(TunableRunner):
         if not _valid_mxfp8_inputs(self.output_dtype, inputs):
             return []
         # Distinct tile IDs also let the autotuner prime every cached JIT variant.
-        return list(range(len(_TILE_CONFIGS)))
+        return _ready_tactics(
+            inputs[0], _SWAP_AB_CONFIGS, list(range(len(_TILE_CONFIGS))), self.kernel_cache
+        )
 
     def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1) -> torch.Tensor:
         if not _valid_mxfp8_inputs(self.output_dtype, inputs):
             raise ValueError("Unsupported inputs or tactic for the MXFP8 Swap-AB GEMM")
         if tactic == -1:
-            tactic = 0
+            valid = self.get_valid_tactics(inputs, None)
+            if not valid:
+                raise RuntimeError("Compile the CuTe DSL MXFP8 GEMM before CUDA graph capture")
+            tactic = valid[0]
         elif not (0 <= tactic < len(_TILE_CONFIGS)):
             raise ValueError("Unsupported inputs or tactic for the MXFP8 Swap-AB GEMM")
         act, act_scale, weight, weight_scale = inputs
-        tiler, cluster = _TILE_CONFIGS[tactic]
         return _run_cutedsl_mxfp8_gemm(
             act,
             act_scale.view(torch.uint8),
             weight,
             weight_scale.view(torch.uint8),
-            _CuTeGemmConfig(tiler, cluster, swap_ab=True, a_evict_first=True),
+            _SWAP_AB_CONFIGS[tactic],
             cache=self.kernel_cache,
         )
 
@@ -553,7 +681,7 @@ class MXFP8DenseCuTeDSLRunner(TunableRunner):
                     if cfg.swizzle_size > 1 and m < 1024:
                         continue
             valid.append(idx)
-        return valid
+        return _ready_tactics(act, _DENSE_CONFIGS, valid, self.kernel_cache)
 
     def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1) -> torch.Tensor:
         if not is_blackwell_datacenter() or not _valid_mxfp8_inputs(self.output_dtype, inputs):
@@ -572,6 +700,53 @@ class MXFP8DenseCuTeDSLRunner(TunableRunner):
             weight,
             weight_scale.view(torch.uint8),
             _DENSE_CONFIGS[tactic],
+            cache=self.kernel_cache,
+        )
+
+
+class MXFP8Csa2OutputGemmRunner(MXFP8DenseCuTeDSLRunner):
+    """SM103 CSA2 O-B tactics with B/SFB multicast or FP32 Stream-K."""
+
+    def get_valid_tactics(
+        self, inputs: list[torch.Tensor], profile: OptimizationProfile | None, **kwargs
+    ) -> list[int]:
+        act, _, weight, _ = inputs
+        if self.output_dtype != torch.bfloat16:
+            return []
+        if act.ndim == 2 and act.shape[0] in CSA2_STREAMK_ROWS:
+            return [1] if csa2_streamk_ready(inputs, cache=self.kernel_cache) else []
+        if (
+            act.shape != (1536, 8192)
+            or weight.shape != (5120, 8192)
+            or not _valid_mxfp8_inputs(self.output_dtype, inputs)
+            or torch.cuda.get_device_capability(act.device) != (10, 3)
+        ):
+            return []
+        active_clusters = cached_max_active_clusters(act.device.index, 8)
+        # There are 30 clusters: 3 M groups by 10 N groups.
+        if active_clusters is None or active_clusters < 15:
+            return []
+        if torch.cuda.is_current_stream_capturing():
+            key = _gemm_cache_key(
+                _CSA2_OB_CONFIG, act.device.index, active_clusters, 1536, 5120, 8192, False
+            )
+            if key not in _resolve_cache(self.kernel_cache):
+                return []
+        return [0]
+
+    def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1) -> torch.Tensor:
+        valid = self.get_valid_tactics(inputs, None)
+        if tactic == -1 and valid:
+            tactic = valid[0]
+        if tactic not in valid:
+            raise ValueError("Unsupported inputs or tactic for the CSA2 O-B GEMM")
+        act, act_scale, weight, weight_scale = inputs
+        return _run_cutedsl_mxfp8_gemm(
+            act,
+            act_scale.view(torch.uint8),
+            weight,
+            weight_scale.view(torch.uint8),
+            _CSA2_OB_CONFIG if tactic == 0 else _CSA2_STREAMK_CONFIG,
             cache=self.kernel_cache,
         )
 
@@ -628,7 +803,7 @@ class MXFP8SplitKCuTeDSLRunner(TunableRunner):
             if base_tiles >= sms:
                 continue
             valid.append(idx)
-        return valid
+        return _ready_tactics(act, _SPLITK_CONFIGS, valid, self.kernel_cache)
 
     def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1) -> torch.Tensor:
         if is_force_deterministic():

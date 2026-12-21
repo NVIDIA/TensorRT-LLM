@@ -17,6 +17,7 @@
 Runs without a Mooncake installation and without a GPU.
 """
 
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -27,8 +28,12 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
 )
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import settings, validation
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.chain import HostChain
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import (
+    DEFAULT_STAGING_BUFFER_BYTES,
+)
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.metadata import (
     MooncakeStoreMetadata,
+    PageTransfer,
     RequestTransfers,
 )
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.worker import (
@@ -78,7 +83,9 @@ def chain_worker(saves=True, manager=None, host_tier_chain=True, loads=True, sta
     worker = object.__new__(MooncakeStoreConnectorWorker)
     worker._host_tier_chain = host_tier_chain
     worker._config = SimpleNamespace(
-        role=SimpleNamespace(saves=saves, loads=loads), stage_through_host=staging
+        role=SimpleNamespace(saves=saves, loads=loads),
+        stage_through_host=staging,
+        staging_buffer_bytes=DEFAULT_STAGING_BUFFER_BYTES,
     )
     worker._kv_cache_manager = manager
     worker._addressing = None
@@ -206,11 +213,22 @@ def test_an_exclusive_pool_keeps_the_pool_copies_of_multimodal_loads():
     worker._codec = None
     worker._load_staging = None
     worker._batch_size = 8
+    # The load state `__init__` sets: no background error, no stats, no restart.
+    worker._load_lock = threading.Lock()
+    worker._load_error = None
+    worker._unsettled_write = False
+    worker._load_stats = None
+    worker._recover_failed_loads = False
+    worker._failed_load_requests = set()
     worker._store = SimpleNamespace(
         batch_get_into_multi_buffers=lambda keys, addresses, sizes: [1] * len(keys)
     )
     worker.get_allocation_fence = lambda: (lambda request_ids: None)
-    loads = [RequestTransfers(1), RequestTransfers(2, keep_pool_copy=True)]
+    # One page per transfer, matching the one key `_resolve` emits for it.
+    loads = [
+        RequestTransfers(1, [PageTransfer(b"h1", 0, 0)]),
+        RequestTransfers(2, [PageTransfer(b"h2", 0, 1)], keep_pool_copy=True),
+    ]
     worker.get_connector_meta = lambda: MooncakeStoreMetadata(loads=loads)
     worker._resolve_pages = lambda transfers: [(f"k{t.request_id}", 0, 0) for t in transfers]
     worker._resolve = lambda transfers: (
@@ -240,13 +258,9 @@ def test_the_worker_reports_a_chain_that_did_not_stop():
 )
 def test_pinned_host_bytes_count_the_ring_and_each_staging_pool(loads, staging, staging_pools):
     """The automatic host tier is sized before staging is allocated, so staging is reported up front."""
-    from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.staging import (
-        MAX_STAGING_BUFFER_BYTES,
-    )
-
     worker = chain_worker(loads=loads, staging=staging)
     assert worker.pinned_host_bytes == (
-        HostChain.pinned_bytes() + staging_pools * MAX_STAGING_BUFFER_BYTES
+        HostChain.pinned_bytes() + staging_pools * DEFAULT_STAGING_BUFFER_BYTES
     )
     # The startup node budget counts staging on its own, so it is given the ring alone.
     assert worker._chain_ring_bytes == HostChain.pinned_bytes()
