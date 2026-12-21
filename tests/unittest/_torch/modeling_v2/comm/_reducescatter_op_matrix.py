@@ -97,6 +97,63 @@ SUBGROUPS: Dict[Tuple[int, ...], Any] = {}
 RANK = 0
 WORLD = 1
 GROUP: List[int] = [0]
+# The entry's own cells, then each target's (`_target_cells`).
+CELLS: Tuple[Any, ...] = ()
+
+
+def _target_cells() -> Dict[str, Tuple[Any, ...]]:
+    """`TARGET_CELLS`: the shapes each shipped target calls this entry with, by
+    target directory under `models/`. The entry's own `CELLS` are the op's
+    whoever calls it.
+
+    A function the rank body calls: `Cell` lives in tensorrt_llm, which the
+    launcher must not import.
+    """
+    from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
+
+    # Ergo under attention DP: every rank ran its own experts over the
+    # gathered rows, and the reduce-scatter sums the contributions and hands
+    # each rank its own rows back. bf16 at hidden 8192. `sizes=None` when the
+    # ranks hold equal row counts: the input is the rank count times a slice.
+    # The counts themselves when they differ: a ragged cell gives the first
+    # rank `first_rank_rows` and every other rank `rows_per_rank`. The group
+    # is every rank: 4 or 8 in one node, 8 over two GB300 trays, 16 over four.
+    # A run certifies the group size it is launched at.
+    ergo = dict(trailing=(8192,), dtype=torch.bfloat16, sizes=None)
+    return {
+        "ergo/ergo_mxfp4__sm_103__default": (
+            Cell(
+                why="ergo attention DP, decode: one row per rank after the split, hidden 8192",
+                spec=dict(rows_per_rank=1, **ergo),
+            ),
+            Cell(
+                why="ergo attention DP, a DSpark verify step of 8 requests per rank: 72 rows",
+                spec=dict(rows_per_rank=72, **ergo),
+            ),
+            Cell(
+                why="ergo attention DP, a max_num_tokens prefill chunk per rank: 16384 rows",
+                spec=dict(rows_per_rank=16384, **ergo),
+            ),
+            Cell(
+                why="ergo attention DP, one rank in an 8192-row prefill while the others "
+                "decode 64 rows each",
+                spec=dict(
+                    rows_per_rank=64,
+                    first_rank_rows=8192,
+                    trailing=(8192,),
+                    dtype=torch.bfloat16,
+                ),
+            ),
+        ),
+    }
+
+
+def _amp() -> int:
+    """The largest |k| a block draws by default: 31 up to 8 ranks, 15 at 16.
+
+    `WORLD * _amp() <= 255` is what `_block`'s exactness argument needs.
+    """
+    return min(31, 255 // WORLD)
 
 
 def _block(
@@ -106,7 +163,7 @@ def _block(
     seed: int,
     dtype: torch.dtype = torch.bfloat16,
     trailing: Tuple[int, ...] = (HIDDEN,),
-    amp: int = 31,
+    amp: Optional[int] = None,
 ) -> torch.Tensor:
     """The part of `rank`'s input that ends up on group position `dest`.
 
@@ -118,11 +175,13 @@ def _block(
 
     The float value set is multiples of 1/8 with |x| <= amp/8. bf16, fp16 and
     fp32 all represent k/8 exactly for |k| <= 255, and a sum of WORLD of them
-    reaches |k| <= 4 * 31 = 124, so **every partial sum is exact in every
+    reaches |k| <= WORLD * amp, which `_amp` keeps within 255 (4 * 31 = 124,
+    16 * 15 = 240), so **every partial sum is exact in every
     summation order**. That is what lets the assertions be bitwise despite the
     op summing in the input dtype (see check_reduction_is_deterministic_and_
     accumulates_in_the_input_dtype for what happens when they are not).
     """
+    amp = _amp() if amp is None else amp
     gen = torch.Generator(device="cuda").manual_seed((seed * 977 + rank) * 131 + dest + 1)
     shape = (rows, *trailing)
     if dtype in (torch.uint8, torch.int8, torch.int32, torch.int64):
@@ -140,7 +199,7 @@ def _input(
     seed: int,
     dtype: torch.dtype = torch.bfloat16,
     trailing: Tuple[int, ...] = (HIDDEN,),
-    amp: int = 31,
+    amp: Optional[int] = None,
 ) -> torch.Tensor:
     """One rank's whole contribution: every destination's block, concatenated."""
     return torch.cat(
@@ -156,7 +215,7 @@ def _ref(
     dtype: torch.dtype = torch.bfloat16,
     trailing: Tuple[int, ...] = (HIDDEN,),
     ranks: Optional[Sequence[int]] = None,
-    amp: int = 31,
+    amp: Optional[int] = None,
 ) -> torch.Tensor:
     """Arithmetic reference: the sum this group position is supposed to get.
 
@@ -422,22 +481,24 @@ def check_cuda_graph_captures_a_cold_first_call() -> None:
 
 
 def check_certified_cells() -> None:
-    """Drive the entry's own cell list, inside `validating`.
+    """Drive `entry.reducescatter.CELLS` and the targets' cells, inside `validating`.
 
     The rest of this file says things no cell can -- CUDA graph behaviour, call
     order, which stream the call lands on. This one says the plain thing: for
     every configuration the entry claims, the slice is the sum, bitwise, and the
     guard admits the input a shipped target passes.
     """
-    for i, cell in enumerate(entry.reducescatter.CELLS):
+    for i, cell in enumerate(CELLS):
         spec = cell.spec
         rows, trailing, dtype = spec["rows_per_rank"], spec["trailing"], spec["dtype"]
         seed = 9000 + 13 * i
-        sizes = [rows] * WORLD
+        # A ragged cell: the first rank gets `first_rank_rows` back, every other rank `rows`.
+        ragged = "first_rank_rows" in spec
+        sizes = [spec["first_rank_rows"] if ragged else rows] + [rows] * (WORLD - 1)
         x = _input(RANK, sizes, seed, dtype, trailing)
         with validating(entry.reducescatter):
-            out = reducescatter(x, spec["sizes"], GROUP)
-        assert out.shape == (rows, *trailing), (cell.why, out.shape)
+            out = reducescatter(x, sizes if ragged else spec["sizes"], GROUP)
+        assert out.shape == (sizes[RANK], *trailing), (cell.why, out.shape)
         _assert_bitwise(out, _ref(sizes, RANK, seed, dtype, trailing), cell.why)
         dist.barrier()
 
@@ -688,31 +749,35 @@ def check_round_trip_with_a_gather_returns_each_rank_its_own_rows() -> None:
     """The attention-DP MoE round trip, end to end, against a local reference.
 
     Gather every rank's tokens, let each rank apply its own expert window to
-    the whole token set, reduce-scatter the four partial outputs. The claim
+    the whole token set, reduce-scatter the partial outputs. The claim
     under test is that the scatter undoes the gather: rank i gets back exactly
-    the rows rank i contributed, holding the sum of the four windows.
+    the rows rank i contributed, holding the sum of the windows.
 
     `torch.ops.trtllm.allgather_pg` appears here as a **fixture**, to build the
     input the way the target will — never as the reference. The reference is
-    this rank's own rows times the sum of the four window scales, computed
+    this rank's own rows times the sum of the window scales, computed
     locally. The gathered tensor is also checked against a local `torch.cat`,
     so a wrong gather cannot be mistaken for a right reduce-scatter.
     """
     sizes = [1 + 4 * r for r in range(WORLD)]
     seed = 10500
-    # Scales are k/4 and payloads k/8 with |k| <= 7, so every product and every
-    # partial sum stays exactly representable and the gate can be bitwise.
-    own = [_block(r, 0, sizes[r], seed, amp=7) for r in range(WORLD)]
+    # Rank r scales by (r % 8 + 1) / 4 and payloads are k/8 with |k| <= amp, so a partial sum
+    # is k * m / 32 with m at most the sum of the scales' numerators. `amp` keeps k * m within
+    # 255 (7 up to 8 ranks, 3 at 16), so every product and every partial sum stays exactly
+    # representable and the gate can be bitwise.
+    numerators = [r % 8 + 1 for r in range(WORLD)]
+    amp = min(7, 255 // sum(numerators))
+    own = [_block(r, 0, sizes[r], seed, amp=amp) for r in range(WORLD)]
     mine = own[RANK]
     gathered = torch.ops.trtllm.allgather_pg(mine, sizes, GROUP, PG_BOXED)
     torch.cuda.synchronize()
     _assert_bitwise(gathered, torch.cat(own, dim=0), "gather fixture")
 
-    scale = float(RANK + 1) / 4.0
+    scale = numerators[RANK] / 4.0
     partial = (gathered.float() * scale).to(torch.bfloat16)
     out = reducescatter(partial, sizes, GROUP)
     torch.cuda.synchronize()
-    total_scale = sum((r + 1) / 4.0 for r in range(WORLD))
+    total_scale = sum(numerators) / 4.0
     assert out.shape == mine.shape, (out.shape, mine.shape)
     _assert_bitwise(out, (mine.float() * total_scale).to(torch.bfloat16), "round trip")
     dist.barrier()
@@ -1340,7 +1405,7 @@ CHECKS = (
 def _run_one_rank(device: Optional[int] = None) -> int:
     """Body of one spawned rank: run every test; a failing rank exits nonzero
     and the launcher kills its siblings."""
-    global RANK, WORLD, GROUP, PG_BOXED, SUBGROUPS, reducescatter, validating, entry
+    global RANK, WORLD, GROUP, PG_BOXED, SUBGROUPS, CELLS, reducescatter, validating, entry
     os.environ.setdefault("TLLM_DISABLE_MPI", "1")
     rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])
@@ -1362,7 +1427,7 @@ def _run_one_rank(device: Optional[int] = None) -> int:
     # the certified shape, and the wrapper hands the boxed group to the _pg
     # symbol -- the same routing the product's non-MPI mode does in
     # _torch/distributed/ops.py. The partial is only the call surface: the
-    # guard is armed on the entry itself, and `reference` and
+    # guard is armed on the entry itself, and `reference` and the entry's own
     # `CELLS` are read off `entry.reducescatter` directly.
     reducescatter = functools.partial(entry.reducescatter, process_group=PG_BOXED)
 
@@ -1370,9 +1435,11 @@ def _run_one_rank(device: Optional[int] = None) -> int:
     # `__extra_import_path__` mechanism is not in play. The mutation is confined
     # to these rank processes.
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from _cells import certified_cells
     from _validating import validating as _validating_cm
 
     validating = _validating_cm
+    CELLS = certified_cells(entry.reducescatter, _target_cells())
     RANK = rank
     WORLD = world
     GROUP = list(range(WORLD))

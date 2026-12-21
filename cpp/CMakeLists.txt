@@ -66,6 +66,8 @@ option(ENABLE_MULTI_DEVICE
        "Enable building with multi device support (requires NCCL, MPI,...)" ON)
 option(ENABLE_UCX "Enable building with UCX (Uniform Communication X) support"
        ON)
+option(TRTLLM_ENABLE_ENGINE_GRPC
+       "Enable building static insecure gRPC (trtllm_engine_grpc target)" OFF)
 option(ENABLE_NANOBIND_PROFILING
        "Emit PyTorch profiler regions around TensorRT-LLM nanobind calls" OFF)
 option(ENABLE_NCCL_PROFILING

@@ -121,6 +121,27 @@ FP8_QUANTIZATION = {
     "weight_block_size": [128, 128],
 }
 
+#: The ModelOpt NVFP4 export's `hf_quant_config.json`: 40 NVFP4 expert layers + FP8 PLE table.
+NVFP4_HF_QUANT_CONFIG = {
+    "producer": {"name": "modelopt", "version": "0.0.0"},
+    "quantization": {
+        "quant_algo": "MIXED_PRECISION",
+        "kv_cache_quant_algo": None,
+        "quantized_layers": {
+            **{
+                f"model.language_model.layers.{i}.mlp.experts": {
+                    "quant_algo": "NVFP4",
+                    "group_size": 16,
+                }
+                for i in range(40)
+            },
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding": {
+                "quant_algo": "FP8"
+            },
+        },
+    },
+}
+
 MEMBERS = {
     "tp1": dict(world_size=1, tp_size=1),
     "tp2": dict(world_size=2, tp_size=2),
@@ -153,16 +174,29 @@ def on_sm103(monkeypatch):
         monkeypatch.delenv(env, raising=False)
 
 
-def write_checkpoint(directory: Path, fp8: bool, text=None, vision=None, config=None, files=None):
+def write_checkpoint(
+    directory: Path,
+    fp8: bool,
+    text=None,
+    vision=None,
+    config=None,
+    files=None,
+    *,
+    nvfp4: bool = False,
+):
     """Write a synthetic Qwen4-35B-A3B `config.json` (plus optional `files`) into `directory`."""
+    assert not (fp8 and nvfp4)
     data = copy.deepcopy(CONFIG)
+    extra = dict(files or {})
     if fp8:
         data["quantization_config"] = copy.deepcopy(FP8_QUANTIZATION)
+    elif nvfp4:
+        extra.setdefault("hf_quant_config.json", copy.deepcopy(NVFP4_HF_QUANT_CONFIG))
     data["text_config"].update(text or {})
     data["vision_config"].update(vision or {})
     data.update(config or {})
     directory.mkdir(parents=True, exist_ok=True)
-    for name, content in {"config.json": data, **(files or {})}.items():
+    for name, content in {"config.json": data, **extra}.items():
         (directory / name).write_text(json.dumps(content))
     return directory
 
@@ -311,7 +345,7 @@ SHARED_DECLINED_CASES = (
         (10, 7),
         {},
         MTP3_OPTIONS,
-        "sm_107: the Qwen4-35B-A3B ModelCores run on sm_103",
+        "sm_107: this Qwen4-35B-A3B ModelCore runs on sm_103",
     ),
     ("dep8", Mapping(**DEP8), None, {}, MTP3_OPTIONS, "dep8: the Qwen4-35B-A3B ModelCores serve"),
     (

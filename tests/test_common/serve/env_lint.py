@@ -69,14 +69,9 @@ ENVS_IMPORTABLE_NAMES = frozenset({"EnvVar", "consume", "environment_variables"}
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _SERVE = Path("tensorrt_llm/serve")
 _ENVS_FILE = _SERVE / "envs.py"
-# VisualGen serving files; checked both in the main lint and under a visual_gen/
+# VisualGen serving package; checked both in the main lint and under a visual_gen/
 # test path because CI narrows VisualGen-only changes to tests under visual_gen/.
-_VISUAL_GEN_FILES = (
-    _SERVE / "openai_video_routes.py",
-    _SERVE / "visual_gen_utils.py",
-    _SERVE / "visual_gen_metrics.py",
-    _SERVE / "_visual_gen_errors.py",
-)
+_VISUAL_GEN_DIR = _SERVE / "api/visual_gen"
 _CLI_ENTRY = Path("tensorrt_llm/commands/serve.py")
 _CLI_PACKAGE = Path("tensorrt_llm/commands/serve_cli")
 _EXCLUDED_DIRS = (_SERVE / "scripts",)  # a published client package
@@ -198,7 +193,8 @@ def scope_files(repo_root: Path, *, visual_gen: bool) -> list[Path]:
     """
     repo_root = Path(repo_root)
     if visual_gen:
-        return [repo_root / path for path in _VISUAL_GEN_FILES if (repo_root / path).is_file()]
+        vg_dir = repo_root / _VISUAL_GEN_DIR
+        return sorted(vg_dir.rglob("*.py")) if vg_dir.is_dir() else []
     files = []
     for path in sorted((repo_root / _SERVE).rglob("*.py")):
         relative = path.relative_to(repo_root)
