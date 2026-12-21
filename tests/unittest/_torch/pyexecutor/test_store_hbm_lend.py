@@ -187,6 +187,20 @@ def test_a_buffer_that_cannot_be_freed_fails_retirement():
     assert not lend.close() and lend.buffer is not None and lend.store is not None
 
 
+def test_a_failed_cuda_free_keeps_the_pointer():
+    statuses, freed = ["failed", "ok"], []
+    runtime = SimpleNamespace(
+        cudaError_t=SimpleNamespace(cudaSuccess="ok"),
+        cudaSetDevice=lambda device: ("ok",),
+        cudaFree=lambda pointer: freed.append(pointer) or (statuses.pop(0),),
+    )
+    buffer = object.__new__(lend_mod.CudaBuffer)
+    buffer._cudart, buffer._device, buffer.pointer = runtime, 0, POINTER
+    assert buffer.free() is False and buffer.pointer == POINTER
+    assert buffer.free() is True and buffer.pointer == 0
+    assert freed == [POINTER, POINTER]
+
+
 def test_the_protocol_picks_the_buffer_kind(monkeypatch):
     # nvlink needs a FABRIC allocation; rdma registers a plain device allocation.
     built = []

@@ -410,14 +410,24 @@ def test_late_share_left_short_is_retried_and_close_waits_for_the_retry(logs, mo
 
     driver.allocate = allocate
     donor = make_donor([shd.DonorShare(0, 0, 100 * GIB)], node, driver)
-    donor.register_late()
-    assert in_retry.wait(10)
-    closer = threading.Thread(target=donor.close)
-    closer.start()
-    closer.join(0.3)
-    assert closer.is_alive()  # waits for the setup in flight
-    release.set()
-    closer.join(10)
+    closing = threading.Event()
+    closer = threading.Thread(target=lambda: closing.set() or donor.close())
+    try:
+        donor.register_late()
+        assert in_retry.wait(10)
+        closer.start()
+        assert closing.wait(10)
+        closer.join(0.3)
+        assert closer.is_alive()  # waits for the setup in flight
+    finally:
+        # Released and joined even when an assertion above failed.
+        release.set()
+        if closer.ident is not None:
+            closer.join(10)
+        retry_thread = donor._egm_late_retry_thread
+        if retry_thread is not None and retry_thread.ident is not None:
+            retry_thread.join(10)
+    assert not closer.is_alive()
     first, retry = records(logs, f"{shd.EGM_TAG}_LATE_LEND")
     assert first["lent"] == 0 and first["kept"] == {"0": 100 * GIB}
     assert retry["phase"] == "late_retry1" and retry["lent"] == 100 * GIB
