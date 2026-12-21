@@ -2333,6 +2333,17 @@ def test_glm5_next_bf16_and_partial_loading(monkeypatch) -> None:
     assert torch.equal(kda._packed_conv_weight[:4], q_conv_new.squeeze(1))
     assert torch.equal(kda._mtp_conv_weights[0], q_conv_new.squeeze(1).float())
 
+    # Fused verification can keep FP32 constants without native decode weights.
+    kda._w_q_t = kda._w_k_t = kda._w_v_t = None
+    captured = (kda._A_log_f32, kda._dt_bias_f32, kda._onorm_w_f32)
+    with torch.no_grad():
+        kda.A_log.fill_(3)
+        kda.dt_bias.fill_(4)
+        kda.o_norm.weight.fill_(5)
+    kda.post_load_weights()
+    for tensor, value in zip(captured, (3, 4, 5)):
+        assert torch.all(tensor == value)
+
     # 4. Sparse attention post_load_weights refreshes absorbed_kv_b in place after .data.copy_,
     #    including when absorbed_kv_b() was first materialized under torch.inference_mode().
     sparse = Glm5NextSparseAttention.__new__(Glm5NextSparseAttention)

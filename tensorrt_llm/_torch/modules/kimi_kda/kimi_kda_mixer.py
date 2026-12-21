@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, List, NamedTuple, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, List, NamedTuple, Optional, Tuple, Union, cast
 
 import torch
 from einops import rearrange
@@ -41,11 +41,16 @@ from ..mamba.fuse_elementwise_ops import extract_transpose_prefill_slice
 from ..mamba.layernorm_gated import RMSNorm, rms_norm_gated_token_major
 from ..mamba.recurrent_state_cache import reset_recurrent_state_rows
 from ..multi_stream_utils import maybe_execute_in_parallel
-from ._kda_kernels import KDAKernelDispatch, fused_kda_post_conv
+from ._kda_kernels import (
+    KDAKernelDispatch,
+    fused_kda_post_conv,
+    normalize_kda_gate_lower_bound,
+    validate_kda_prefill_bound,
+)
 from .kimi_k3_mamba_metadata import KDAVerifyMode
 
 if TYPE_CHECKING:
-    from .cache_manager import Kda2Fp4LayerCache
+    from .cache_manager import Kda2Fp4LayerCache, KDAReplayHost
     from .kimi_k3_mamba_metadata import KimiK3MambaMetadata
 
 # Heuristic ported from SGLang's Blackwell cutoff:
@@ -217,7 +222,7 @@ class KimiKDALinearAttention(nn.Module):
         if not 2 <= self.conv_size <= 4:
             raise ValueError(f"KDA supports convolution widths 2 through 4, got {self.conv_size}")
         self.use_full_rank_gate = lin.get("use_full_rank_gate", True)
-        self.gate_lower_bound = lin.get("gate_lower_bound", None)
+        self.gate_lower_bound = normalize_kda_gate_lower_bound(lin.get("gate_lower_bound"))
         self.rms_norm_eps = cfg.rms_norm_eps
 
         if mapping is not None and mapping.tp_size > 1 and not mapping.enable_attention_dp:
@@ -412,8 +417,7 @@ class KimiKDALinearAttention(nn.Module):
         2. Kernel-layout constants that ``_decode_via_optimized`` used to
            rebuild with ~6 device kernels per layer per decode step:
            transposed conv weights (bf16 ``[W, D]``) and fp32 copies of
-           ``A_log`` / ``dt_bias`` / ``o_norm.weight``; only built when the
-           optimized decode kernel is in use.
+           ``A_log`` / ``dt_bias`` / ``o_norm.weight`` for optimized kernels.
 
         The fused projections serve every decode and verify path.
         """
@@ -449,7 +453,8 @@ class KimiKDALinearAttention(nn.Module):
             if self._dispatch.uses_optimized_decode:
                 self._build_decode_kernel_constants()
             else:
-                self._build_fp32_gate_constants()
+                if self._dispatch.uses_optimized_prefill or self._dispatch.uses_optimized_verify:
+                    self._build_fp32_gate_constants()
                 self._build_mtp_conv_weights()
 
     @staticmethod
@@ -656,15 +661,17 @@ class KimiKDALinearAttention(nn.Module):
             if verify_mode is KDAVerifyMode.REPLAY_2FP4:
                 if ragged_verify or decode_rows % num_decodes:
                     raise ValueError("2FP4 DSpark requires uniform verification widths")
+                manager = cast("KDAReplayHost", attn_metadata.kv_cache_manager)
+                dummy_mask = manager.get_replay_dummy_request_mask()
+                if dummy_mask is None:
+                    raise RuntimeError("KDA 2FP4 replay requires the dummy-request mask")
                 decode_core = self.forward_decode_2fp4(
                     hidden_states[num_ctx_tokens:num_tokens],
                     conv_pool,
                     ssm_pool,
                     generation_state_indices,
                     generation_replay_state_indices,
-                    attn_metadata.kv_cache_manager.get_replay_dummy_request_mask()[
-                        num_prefills:batch_size
-                    ],
+                    dummy_mask[num_prefills:batch_size],
                     layer_cache,
                     output=output[num_ctx_tokens:num_tokens] if output is not None else None,
                 )
@@ -893,6 +900,7 @@ class KimiKDALinearAttention(nn.Module):
                 layer_cache, slot_indices, conv_pool, replay_slot_indices
             )
             return self._store_core(x2d.new_empty((0, self.num_heads, self.head_dim)), output)
+        validate_kda_prefill_bound(self.gate_lower_bound)
         x = x2d.unsqueeze(0)  # [1, T, hidden]
         if self._dispatch.uses_optimized_prefill:
             # Metadata owns stable int32 indices; never convert per layer.
@@ -1357,8 +1365,8 @@ class KimiKDALinearAttention(nn.Module):
             replay_indices,
             dummy_mask,
             layer_cache.history,
-            self._A_log_f32,
-            self._dt_bias_f32,
+            self._A_log_f32 if self._A_log_f32 is not None else self.A_log.float(),
+            self._dt_bias_f32 if self._dt_bias_f32 is not None else self.dt_bias.float(),
             self.gate_lower_bound,
             self.o_norm.eps,
             output=output,

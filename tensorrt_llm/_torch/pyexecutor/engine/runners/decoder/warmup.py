@@ -411,9 +411,9 @@ class DecoderWarmup:
         if model_config is None:
             return
         for layer_ref in model_config.extra_attrs.get("kda_layers", {}).values():
-            layer = layer_ref()
-            if layer is not None:
-                layer.validate_breakable_cuda_graph_decode()
+            validate_decode = getattr(layer_ref(), "validate_breakable_cuda_graph_decode", None)
+            if validate_decode is not None:
+                validate_decode()
 
     def run(self, resource_manager: ResourceManager) -> EagerWorkspaceReclaimer | None:
         """Warm up and capture graphs; return the eager workspace reclaimer to serve with."""

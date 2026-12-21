@@ -5,8 +5,8 @@
 from __future__ import annotations
 
 import importlib
-import math
 import os
+from numbers import Integral, Real
 from types import ModuleType
 from typing import Any, Callable, Optional, Tuple, cast
 
@@ -22,6 +22,7 @@ KDA_MTP_REPLAY_HISTORY_SIZE = 16
 # Rank-local head counts supported by cpp/tensorrt_llm/thop/kdaDecodeOp.cpp.
 _KDA_DECODE_SUPPORTED_HEAD_COUNTS = frozenset((1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96))
 _UNSET = object()
+_FP32_MAX = torch.finfo(torch.float32).max
 
 try:
     from tensorrt_llm._utils import get_sm_version as _tllm_get_sm_version
@@ -545,23 +546,43 @@ def kda_mtp_max_num_spec() -> int:
     return MAX_NUM_SPEC
 
 
+def normalize_kda_gate_lower_bound(value: object) -> float | None:
+    """Resolve the kernel scalar without changing the checkpoint configuration."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = float(value)
+    if isinstance(value, Real) and not isinstance(value, Integral):
+        bound = float(value)
+        if bound != value:
+            raise ValueError(f"KDA gate_lower_bound loses precision as a float: {value!r}")
+        value = bound
+    if not isinstance(value, (int, float)) or not is_kda_decode_bound_supported(value):
+        raise ValueError(f"KDA requires a non-positive FP32 gate_lower_bound, got {value!r}")
+    return float(value)
+
+
 def is_kda_prefill_bound_supported(gate_lower_bound: Optional[float]) -> bool:
-    """Whether optimized or safe KDA prefill accepts ``gate_lower_bound`` (strictly negative)."""
+    """BT16 prefix reciprocals and FLA safe gates require bounds in [-5, 0)."""
     return (
-        isinstance(gate_lower_bound, (int, float))
-        and not isinstance(gate_lower_bound, bool)
-        and math.isfinite(gate_lower_bound)
-        and gate_lower_bound < 0
+        gate_lower_bound is not None
+        and is_kda_decode_bound_supported(gate_lower_bound)
+        and -5.0 <= gate_lower_bound < 0
     )
 
 
+def validate_kda_prefill_bound(lower_bound: float | None) -> None:
+    """Allow unbounded FLA or a safe bounded gate before updating either state pool."""
+    if lower_bound is not None and not is_kda_prefill_bound_supported(lower_bound):
+        raise ValueError(f"KDA prefill requires gate_lower_bound in [-5, 0), got {lower_bound!r}")
+
+
 def is_kda_decode_bound_supported(gate_lower_bound: Optional[float]) -> bool:
-    """Whether native KDA decode and fused verify accept ``gate_lower_bound`` (finite ``<= 0``)."""
+    """Native decode and fused verification use a non-positive FP32 scalar."""
     return (
         isinstance(gate_lower_bound, (int, float))
         and not isinstance(gate_lower_bound, bool)
-        and math.isfinite(gate_lower_bound)
-        and gate_lower_bound <= 0
+        and -_FP32_MAX <= gate_lower_bound <= 0
     )
 
 
@@ -946,7 +967,7 @@ class KDAKernelDispatch:
             if not self.uses_optimized_prefill or initial_state is not None:
                 raise ValueError("Indexed prefill requires FlashInfer and no dense initial state")
             if not safe_gate or not is_kda_prefill_bound_supported(lower_bound):
-                raise ValueError("FlashInfer requires a finite negative gate bound")
+                raise ValueError("FlashInfer requires a safe gate bound in [-5, 0)")
             _load_prefill_module()
             out = torch.ops.trtllm.kda_prefill(
                 q,
@@ -969,14 +990,8 @@ class KDAKernelDispatch:
             )
             return out, None
 
-        if (
-            q.shape[1] > 0
-            and lower_bound is not None
-            and not is_kda_prefill_bound_supported(lower_bound)
-        ):
-            raise ValueError(
-                f"KDA prefill requires a finite negative gate_lower_bound, got {lower_bound!r}"
-            )
+        if q.shape[1] > 0:
+            validate_kda_prefill_bound(lower_bound)
 
         return _get_fla_chunk_kda()(
             q=q,

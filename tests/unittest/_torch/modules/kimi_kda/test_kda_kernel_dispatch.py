@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -78,7 +79,7 @@ def test_for_layer_resolves_env_switches_and_shape_gates(monkeypatch: pytest.Mon
     assert odd_heads.uses_optimized_verify
 
     # Missing, positive, or non-finite bounds reject optimized prefill, decode, and verify.
-    for invalid_bound in (None, 1.0, float("nan"), float("-inf"), float("inf")):
+    for invalid_bound in (None, 1.0, -1e39, float("nan"), float("-inf"), float("inf")):
         bad_bound = KDAKernelDispatch.for_layer(
             head_k_dim=128,
             head_dim=128,
@@ -107,9 +108,9 @@ def test_prefill_chunk_kda_rejects_non_negative_and_nonfinite_bounds_on_portable
     monkeypatch.setattr(
         _kda_kernels,
         "_get_fla_chunk_kda",
-        lambda: lambda **kw: (calls.append((kw["safe_gate"], kw["lower_bound"])), (kw["q"], None))[
-            1
-        ],
+        lambda: (
+            lambda **kw: (calls.append((kw["safe_gate"], kw["lower_bound"])), (kw["q"], None))[1]
+        ),
     )
     dispatch = KDAKernelDispatch()
     q = torch.zeros(1, 4, 2, 16)
@@ -130,8 +131,8 @@ def test_prefill_chunk_kda_rejects_non_negative_and_nonfinite_bounds_on_portable
     dispatch.prefill_chunk_kda(**common, safe_gate=True, lower_bound=-5.0)
     assert calls == [(False, None), (True, -5.0)]
 
-    for bad_bound in (0.0, 1.0, float("nan"), float("-inf"), float("inf")):
-        with pytest.raises(ValueError, match="finite negative gate_lower_bound"):
+    for bad_bound in (-6.0, 0.0, 1.0, float("nan"), float("-inf"), float("inf")):
+        with pytest.raises(ValueError, match="gate_lower_bound"):
             dispatch.prefill_chunk_kda(**common, safe_gate=True, lower_bound=bad_bound)
     assert len(calls) == 2
 
@@ -243,12 +244,39 @@ def test_finalize_decode_weights_builds_packed_conv_weight_on_fla_path(
     assert mixer._packed_conv_weight is not None
     assert mixer._packed_conv_weight.shape == (3 * mixer.proj_size, 4)
     assert mixer._mtp_conv_weights is not None and len(mixer._mtp_conv_weights) == 3
-    # FP32 gate constants stay available for MTP replay even when native decode is off.
-    assert mixer._A_log_f32 is not None and mixer._A_log_f32.dtype == torch.float32
-    assert mixer._dt_bias_f32 is not None and mixer._dt_bias_f32.dtype == torch.float32
-    assert mixer._onorm_w_f32 is not None and mixer._onorm_w_f32.dtype == torch.float32
-    # Optimized-only transposed decode constants stay unbuilt on FLA.
+    assert mixer._A_log_f32 is mixer._dt_bias_f32 is mixer._onorm_w_f32 is None
     assert mixer._w_q_t is None
+
+
+@pytest.mark.parametrize("bound", [-6.0, 0.0])
+def test_glm_prefill_rejects_unsafe_bound_before_updating_state(
+    monkeypatch: pytest.MonkeyPatch, bound: float
+) -> None:
+    from tensorrt_llm._torch.models.modeling_glm5_next import Glm5NextLinearAttention
+
+    monkeypatch.setattr(_kda_kernels, "is_kda_optimized_supported", lambda: True)
+    monkeypatch.setattr(_kda_kernels, "is_intree_prefill_available", lambda: True)
+    cfg = SimpleNamespace(
+        hidden_size=16,
+        rms_norm_eps=1e-5,
+        linear_lower_bound=bound,
+        linear_attn_config={"num_heads": 1, "head_dim": 128, "short_conv_kernel_size": 4},
+    )
+    layer = Glm5NextLinearAttention(cfg, layer_idx=0)
+    assert not layer._dispatch.uses_optimized_prefill
+    conv = torch.ones(1, 3 * 128, 3, dtype=torch.bfloat16)
+    ssm = torch.ones(1, 1, 128, 128)
+    with pytest.raises(ValueError, match="gate_lower_bound"):
+        layer.forward_prefill(
+            torch.zeros(1, 16, dtype=torch.bfloat16),
+            torch.tensor([0, 1]),
+            SimpleNamespace(has_initial_states=torch.tensor([False])),
+            1,
+            conv,
+            ssm,
+            torch.tensor([0], dtype=torch.int32),
+        )
+    assert torch.all(conv == 1) and torch.all(ssm == 1)
 
 
 def test_glm5_next_adapter_resolves_effective_gate_lower_bound(
@@ -318,6 +346,15 @@ def test_glm5_next_adapter_resolves_effective_gate_lower_bound(
     assert not kimi_layer._dispatch.uses_optimized_decode
     assert not kimi_layer._dispatch.uses_optimized_verify
 
+    with torch.device("meta"):
+        raw_cfg.linear_lower_bound = -1e39
+        with pytest.raises(ValueError, match="FP32"):
+            Glm5NextLinearAttention(raw_cfg, layer_idx=0)
+        kimi_cfg.linear_attn_config["gate_lower_bound"] = np.float32(-5)
+        kimi_layer = KimiKDALinearAttention(kimi_cfg, layer_idx=0)
+    assert type(kimi_layer.gate_lower_bound) is float
+    assert kimi_layer.gate_lower_bound == -5.0 and kimi_layer._dispatch.uses_optimized_prefill
+
 
 def test_kda_replay_cache_setup_and_sizing_align_with_verifier_gate(
     monkeypatch: pytest.MonkeyPatch,
@@ -341,6 +378,7 @@ def test_kda_replay_cache_setup_and_sizing_align_with_verifier_gate(
     )
     from tensorrt_llm._torch.modules.kimi_kda.kimi_kda_mixer import KimiKDALinearAttention
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import legacy
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
     from tensorrt_llm.mapping import Mapping
 
     monkeypatch.setattr(_kda_kernels, "is_kda_optimized_supported", lambda: True)
@@ -457,7 +495,8 @@ def test_kda_replay_cache_setup_and_sizing_align_with_verifier_gate(
 
     # Model-aware inferred unbounded Kimi falls back to working INTERMEDIATE scratch.
     unbounded_mgr = _build_v2_manager(model=unbounded_model, model_config=unbounded_cfg)
-    assert isinstance(unbounded_mgr._initialize_spec_state(), KDAIntermediateState)
+    intermediate = unbounded_mgr._initialize_spec_state()
+    assert isinstance(intermediate, KDAIntermediateState)
     assert unbounded_mgr.kda_verify_mode is KDAVerifyMode.INTERMEDIATE
 
     # Explicit kda_replay_num_spec with an incompatible verifier rejects at setup.
@@ -512,7 +551,67 @@ def test_kda_replay_cache_setup_and_sizing_align_with_verifier_gate(
             unbounded_cfg, mapping, spec_config=spec, kda_replay_num_spec=2
         )
     assert KDAReplayState.estimate_bytes_per_slot(zero_cfg, mapping, spec_config=spec) > 0
-    assert KDAReplayState.estimate_bytes_per_slot(glm_cfg, mapping, spec_config=spec) > 0
+    glm_bytes = KDAReplayState.estimate_bytes_per_slot(glm_cfg, mapping, spec_config=spec)
+    assert glm_bytes > 0
+    linear = glm_cfg.pretrained_config.linear_attn_config
+    linear["gate_lower_bound"] = "-5.0"
+    assert KDAReplayState.estimate_bytes_per_slot(glm_cfg, mapping, spec_config=spec) == glm_bytes
+    assert isinstance(
+        _build_v2_manager(model_config=glm_cfg)._initialize_spec_state(), KDAReplayState
+    )
+    assert linear["gate_lower_bound"] == "-5.0"
+    linear["gate_lower_bound"] = False
+    with pytest.raises(ValueError, match="gate_lower_bound"):
+        KDAReplayState.estimate_bytes_per_slot(glm_cfg, mapping, spec_config=spec)
+    assert (
+        KDAReplayState.estimate_bytes_per_slot(_kimi_cfg(np.float32(-5)), mapping, spec_config=spec)
+        > 0
+    )
+
+    geometry = kda_cm._resolve_base_geometry_from_source(source, mapping, conv_state_layout="q_k_v")
+    layout = geometry.to_layout(
+        mapping=mapping,
+        layer_mask=(True,),
+        pp_layers=(0,),
+        mamba_pp_layers=(0,),
+        max_batch_size=2,
+        spec_config=spec,
+    )
+    unbounded_mgr._state_layout = layout
+    unbounded_mgr._speculative_state = intermediate
+    intermediate.bind(
+        layout,
+        [torch.empty(2, *layout.ssm_state_shape)],
+        [torch.empty(2, *layout.conv_state_shape, dtype=layout.conv_state_dtype)],
+    )
+    allocated = sum(
+        t.nbytes
+        for t in (
+            intermediate.intermediate_ssm,
+            intermediate.intermediate_conv,
+            intermediate.intermediate_indices,
+        )
+    )
+    estimate = KimiK3HybridCacheManager._estimate_reserved_device_bytes
+    sizing = dict(max_batch_size=2, kv_cache_config=KvCacheConfig(), spec_config=spec)
+    assert (
+        estimate(unbounded_cfg, mapping, **sizing)
+        == unbounded_mgr._get_reserved_device_bytes()
+        == allocated
+        > 0
+    )
+    assert estimate(neg5_cfg, mapping, **sizing) == 0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spec, "decoding_type", "NGram")
+        with pytest.raises(ValueError, match="NGram.*speculative_config=None"):
+            estimate(unbounded_cfg, mapping, **sizing)
+        with pytest.raises(ValueError, match="NGram.*speculative_config=None"):
+            unbounded_mgr._initialize_spec_state()
+        assert ctx_mgr._initialize_spec_state() is None
+        assert isinstance(
+            _build_v2_manager(model_config=neg5_cfg)._initialize_spec_state(), KDAReplayState
+        )
 
     # V1 select_kda_replay_state and legacy_recurrent_manager_arguments enforce the same gate.
     assert (

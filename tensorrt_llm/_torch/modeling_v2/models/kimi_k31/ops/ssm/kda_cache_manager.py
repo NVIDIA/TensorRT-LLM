@@ -211,6 +211,8 @@ class K31GenInitDecodeHeadroom:
 class K31HybridCacheManager(UnifiedDraftCacheMixin, _EngineKimiK3HybridCacheManager):
     """KDA/MLA cache layout and K3-only replay lifecycle handling, with K3.1's replay state."""
 
+    _supports_intermediate_verification = False
+
     #: The gate on disaggregated gen-init admission (``prepare_disagg_gen_init``).
     gen_init_admission = K31GenInitDecodeHeadroom(_GEN_INIT_DECODE_HEADROOM_TOKENS)
     # Whether this manager gates gen-init admission: set by __init__, off under Helix, whose ledger blocks span the

@@ -543,6 +543,8 @@ class K3UllCacheManager(KimiK3HybridCacheManager):
     """FP4 MLA + appended draft layers (the base class) with KDA checkpoints (see the module
     docstring)."""
 
+    _supports_intermediate_verification = False
+
     @override
     def __init__(self, **pool_args) -> None:
         kv_cache_config = pool_args.get("kv_cache_config")

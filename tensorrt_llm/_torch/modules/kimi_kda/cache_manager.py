@@ -29,6 +29,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaAcceptanceBatch,
+    MambaBaseGeometry,
     MambaLayerCache,
     MambaStateLayout,
     _get_local_mamba_cache_layout,
@@ -63,7 +64,7 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     SsmLayerConfig,
 )
 
-from ._kda_kernels import KDA_MTP_REPLAY_HISTORY_SIZE
+from ._kda_kernels import KDA_MTP_REPLAY_HISTORY_SIZE, normalize_kda_gate_lower_bound
 from .kimi_k3_mamba_metadata import KDAVerifyMode
 from .replay_region import REPLAY_STATE_REGION, KDA2Fp4LiveHistory, KDAReplayRegion, ReplayLayout
 
@@ -358,6 +359,17 @@ class KDAIntermediateState:
 
     verify_mode = KDAVerifyMode.INTERMEDIATE
 
+    @staticmethod
+    def scratch_bytes(
+        local_layers: int, max_batch_size: int, tokens_per_step: int, bytes_per_layer: int
+    ) -> int:
+        """Count the per-token SSM and convolution planes and the shared row indices."""
+        if not local_layers:
+            return 0
+        return max_batch_size * (
+            local_layers * tokens_per_step * bytes_per_layer + torch.int32.itemsize
+        )
+
     def __init__(self) -> None:
         self._ssm_states: tuple[torch.Tensor, ...] = ()
         self._conv_states: tuple[torch.Tensor, ...] = ()
@@ -639,11 +651,11 @@ class KDAReplayState:
             return 0
         return torch.int64.itemsize
 
-    @classmethod
-    def _estimate_selected_replay(
-        cls, model_config: ModelConfig, mapping: Mapping, **kwargs: Any
-    ) -> tuple[dict[str, tuple[torch.dtype, list[int]]], int, bool] | None:
-        """Return the replay layout, local layer count and stochastic rounding, or ``None``."""
+    @staticmethod
+    def _estimate_verification(
+        model_config: ModelConfig, mapping: Mapping, **kwargs: Any
+    ) -> tuple[MambaBaseGeometry, int, int | None] | None:
+        """Return local geometry, layer count and replay width (None for intermediate state)."""
         if _is_disagg_context_server(kwargs.get("is_disagg", False)):
             return None
         spec_config = kwargs.get("spec_config")
@@ -657,7 +669,7 @@ class KDAReplayState:
             is_draft=kwargs.get("is_draft", False),
             use_separate_draft_kv_cache=kwargs.get("use_separate_draft_kv_cache", False),
         )
-        if not local_layers:
+        if not local_layers and getattr(spec_config, "decoding_type", None) != "NGram":
             return None
         # Kimi K3 keeps an fp32 recurrent state unless the cache configuration
         # opts in to bf16 (resolve_kimi_ssm_cache_dtype).
@@ -669,29 +681,30 @@ class KDAReplayState:
         )
         if geometry.ssm_state_encoding is not None:
             return None
+        width = _resolve_kda_replay_width(
+            spec_config,
+            num_spec,
+            geometry,
+            kda_fused_verify_unsupported_reason(
+                model=kwargs.get("model"), model_config=model_config
+            ),
+        )
+        return (geometry, local_layers, width) if local_layers else None
+
+    @classmethod
+    def _estimate_selected_replay(
+        cls, model_config: ModelConfig, mapping: Mapping, **kwargs: Any
+    ) -> tuple[dict[str, tuple[torch.dtype, list[int]]], int, bool] | None:
+        """Return the replay layout, local layer count and stochastic rounding, or ``None``."""
+        selection = cls._estimate_verification(model_config, mapping, **kwargs)
+        if selection is None:
+            return None
+        geometry, local_layers, num_spec = selection
+        if num_spec is None:
+            return None
+        spec_config = kwargs.get("spec_config")
         num_heads, head_v_dim, head_k_dim = geometry.effective_ssm_logical_shape
         conv_window = geometry.conv_state_shape[1]
-        if num_spec is None:
-            num_spec = get_kda_replay_num_spec(
-                spec_config,
-                manager_supports_replay=True,
-                head_k_dim=head_k_dim,
-                head_dim=head_v_dim,
-                conv_kernel=conv_window + 1,
-            )
-        if num_spec is None:
-            return None
-        reason = kda_fused_verify_unsupported_reason(
-            model=kwargs.get("model"),
-            model_config=model_config,
-        )
-        if reason is not None:
-            if kwargs.get("kda_replay_num_spec") is not None:
-                raise ValueError(
-                    f"{reason}; unset kda_replay_num_spec to use intermediate "
-                    "verification or disable speculative decoding (speculative_config=None)."
-                )
-            return None
         model_dtype = geometry.conv_state_dtype
         ssm_cache_dtype = geometry.ssm_state_dtype
         quant_config = model_config.quant_config
@@ -2042,13 +2055,13 @@ def resolve_kda_gate_lower_bound(pretrained_config: object | None) -> float | No
             )
             if bound is None and linear.get("safe_gate", True):
                 return -5.0
-            return bound
-        return getattr(text_config, "linear_lower_bound", -5.0)
+            return normalize_kda_gate_lower_bound(bound)
+        return normalize_kda_gate_lower_bound(getattr(text_config, "linear_lower_bound", -5.0))
 
     text_config = unwrap_kimi_text_config(pretrained_config)
     linear = getattr(text_config, "linear_attn_config", None)
     if isinstance(linear, dict):
-        return linear.get("gate_lower_bound", None)
+        return normalize_kda_gate_lower_bound(linear.get("gate_lower_bound"))
     return _UNSET_GATE_BOUND
 
 
@@ -2169,6 +2182,37 @@ def get_kda_replay_num_spec(
     )
 
 
+def _resolve_kda_replay_width(
+    spec_config: object | None,
+    requested_width: int | None,
+    layout: MambaBaseGeometry | MambaStateLayout,
+    unsupported_reason: str | None,
+) -> int | None:
+    """Select the same verification storage before sizing and during construction."""
+    if unsupported_reason is not None and requested_width is not None:
+        raise ValueError(
+            f"{unsupported_reason}; unset kda_replay_num_spec and disable speculative "
+            "decoding (speculative_config=None)."
+        )
+    width = requested_width
+    if width is None and unsupported_reason is None:
+        shape = layout.ssm_state_shape
+        conv = layout.conv_state_shape
+        width = get_kda_replay_num_spec(
+            spec_config,
+            manager_supports_replay=True,
+            head_k_dim=shape[2] if len(shape) == 3 else None,
+            head_dim=shape[1] if len(shape) == 3 else None,
+            conv_kernel=conv[1] + 1 if len(conv) >= 2 else None,
+        )
+    if width is None and getattr(spec_config, "decoding_type", None) == "NGram":
+        raise ValueError(
+            "KDA host NGram requires fused replay to commit accepted tokens. "
+            "Disable speculative decoding (speculative_config=None)."
+        )
+    return width
+
+
 def _uses_fp4_mla_cache_layout(
     dtype: DataType, kv_cache_type: CacheTypeCpp, pretrained_config: object
 ) -> bool:
@@ -2229,6 +2273,7 @@ class KDAReplayHost(_KDAReplayHostBase):
     _kda_replay_region: KDAReplayRegion | KDA2Fp4LiveHistory | None = None
     _kda_mtp_replay = False
     _kda_2fp4 = False
+    _supports_intermediate_verification = True
     _requested_num_spec: int | None = None
     _mamba_ssm_stochastic_rounding: bool = False
     _requested_draft_records: bool = False
@@ -2237,38 +2282,18 @@ class KDAReplayHost(_KDAReplayHostBase):
     def _initialize_spec_state(self) -> KDAIntermediateState | KDAReplayState | None:
         if self._kda_2fp4:
             return self._initialize_kda_2fp4_state()
-        requested_num_spec = self._requested_num_spec
-        num_spec = requested_num_spec
-        if num_spec is None:
-            layout = self._state_layout
-            if layout is not None and len(layout.ssm_state_shape) == 3:
-                _, head_v_dim, head_k_dim = layout.ssm_state_shape
-            else:
-                head_v_dim = head_k_dim = None
-            conv_kernel = (
-                layout.conv_state_shape[1] + 1
-                if layout is not None and len(layout.conv_state_shape) >= 2
-                else None
-            )
-            num_spec = get_kda_replay_num_spec(
-                self.spec_config,
-                manager_supports_replay=True,
-                head_k_dim=head_k_dim,
-                head_dim=head_v_dim,
-                conv_kernel=conv_kernel,
-            )
-        self.kda_context_only = self.kda_context_only and num_spec is not None
+        self.kda_context_only = self.kda_context_only and (
+            self.spec_config is not None or self._requested_num_spec is not None
+        )
         if self.kda_context_only:
             return None
+        num_spec = _resolve_kda_replay_width(
+            self.spec_config,
+            self._requested_num_spec,
+            self._state_layout,
+            self._kda_fused_verify_unsupported_reason,
+        )
         if num_spec is not None:
-            reason = self._kda_fused_verify_unsupported_reason
-            if reason is not None:
-                if requested_num_spec is not None:
-                    raise ValueError(
-                        f"{reason}; unset kda_replay_num_spec to use intermediate "
-                        "verification or disable speculative decoding (speculative_config=None)."
-                    )
-                return KDAIntermediateState()
             self._kda_replay = create_kda_replay_state(
                 num_spec,
                 self._state_layout,
@@ -2612,6 +2637,17 @@ class KDAReplayHost(_KDAReplayHostBase):
         reserved = super()._get_reserved_device_bytes()
         if isinstance(self._kda_replay_region, KDA2Fp4LiveHistory):
             reserved += self._kda_replay_region.reserved_gpu_bytes()
+        if (
+            isinstance(self._speculative_state, KDAIntermediateState)
+            and self.spec_config is not None
+        ):
+            layout = self._state_layout
+            reserved += KDAIntermediateState.scratch_bytes(
+                len(layout.mamba_pp_layers),
+                layout.max_batch_size,
+                self.spec_config.tokens_per_gen_step,
+                layout.base_state_bytes_per_layer,
+            )
         return reserved
 
     @classmethod
@@ -2641,10 +2677,21 @@ class KDAReplayHost(_KDAReplayHostBase):
         kv_cache_config: KvCacheConfig,
         **kwargs,
     ) -> int:
-        if not kv_cache_config.mamba_state_config.kda_2fp4_replay:
+        if kv_cache_config.mamba_state_config.kda_2fp4_replay:
+            return KDA2Fp4ReplayState.estimate_reserved_bytes(
+                model_config, mapping, max_batch_size, kv_cache_config=kv_cache_config, **kwargs
+            )
+        if not cls._supports_intermediate_verification:
             return 0
-        return KDA2Fp4ReplayState.estimate_reserved_bytes(
-            model_config, mapping, max_batch_size, kv_cache_config=kv_cache_config, **kwargs
+        selection = KDAReplayState._estimate_verification(model_config, mapping, **kwargs)
+        if selection is None or selection[2] is not None:
+            return 0
+        geometry, local_layers, _ = selection
+        return KDAIntermediateState.scratch_bytes(
+            local_layers,
+            max_batch_size,
+            kwargs["spec_config"].tokens_per_gen_step,
+            geometry.base_state_bytes_per_layer,
         )
 
     @classmethod

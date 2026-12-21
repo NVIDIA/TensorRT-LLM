@@ -1258,8 +1258,11 @@ class Glm5NextLinearAttention(KimiKDALinearAttention):
         if self._w_q_t is not None:
             for dst, w in zip((self._w_q_t, self._w_k_t, self._w_v_t), convs):
                 dst.copy_(w.transpose(0, 1))
+        if self._A_log_f32 is not None:
             self._A_log_f32.copy_(self.A_log)
+        if self._dt_bias_f32 is not None:
             self._dt_bias_f32.copy_(self.dt_bias)
+        if self._onorm_w_f32 is not None:
             self._onorm_w_f32.copy_(self.o_norm.weight)
         if self._packed_conv_weight is not None:
             self._packed_conv_weight.copy_(torch.cat(convs, dim=0))

@@ -3514,13 +3514,17 @@ class KVCacheManagerV2(BaseResourceManager):
         self._model_reserved_bytes = model_reserved_bytes
         model_reserved_error: Optional[ValueError] = None
         if model_reserved_bytes > 0 and quota < sys.maxsize:
-            if model_reserved_bytes >= quota:
+            remaining = quota - model_reserved_bytes
+            if remaining > 0:
+                # Native pools round up. Sync only capacity that fits beside the reservation.
+                remaining -= remaining % _gpu_alloc_granularity(remaining)
+            if remaining <= 0:
                 model_reserved_error = ValueError(
                     f"{model_reserved_bytes / (1 << 30):.2f}GiB of buffers beside the KV cache "
-                    f"pools exceed the {quota / (1 << 30):.2f}GiB device KV budget."
+                    f"pools leave no room for a pool in the {quota / (1 << 30):.2f}GiB device KV budget."
                 )
             else:
-                quota -= model_reserved_bytes
+                quota = remaining
                 logger.info(
                     f"Reserved {model_reserved_bytes / (1 << 30):.2f}GiB beside the KV cache "
                     f"pools. New quota is {quota / (1 << 30)}GiB"

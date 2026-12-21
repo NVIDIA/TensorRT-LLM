@@ -6532,6 +6532,33 @@ def test_v2_hybrid_intermediate_states_size_by_tokens_per_gen_step():
 
 
 @skip_no_cuda
+def test_v2_kda_intermediate_buffers_fit_the_gpu_byte_budget() -> None:
+    # The native pools round up to whole allocation units.
+    byte_limit = 25 << 20
+    mgr = _build_v2_hybrid_with_mamba_layer(
+        model_manager_cls=KimiK3HybridCacheManager,
+        max_batch_size=2,
+        spec_config=MTPDecodingConfig(max_draft_len=2),
+        conv_state_layout="q_k_v",
+        mamba_n_groups=4,
+        max_tokens=None,
+        max_gpu_total_bytes=byte_limit,
+    )
+    try:
+        state = mgr._speculative_state
+        assert isinstance(state, KDAIntermediateState)
+        scratch = (
+            state.intermediate_ssm.nbytes
+            + state.intermediate_conv.nbytes
+            + state.intermediate_indices.nbytes
+        )
+        assert mgr._get_reserved_device_bytes() == scratch > 0
+        assert mgr.impl.get_quota(GPU_LEVEL) + scratch <= byte_limit
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
 @pytest.mark.parametrize(
     "max_tokens,byte_limit,stochastic_rounding,expected_quota",
     [

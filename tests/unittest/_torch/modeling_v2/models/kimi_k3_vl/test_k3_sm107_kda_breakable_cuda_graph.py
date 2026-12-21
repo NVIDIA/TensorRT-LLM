@@ -16,6 +16,7 @@ import torch
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_utils import MetaInitMode
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.warmup import DecoderWarmup
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -88,3 +89,8 @@ def test_engine_checks_registered_kda_layer(target, monkeypatch) -> None:
     layer._onorm_w_f32 = torch.empty(1)
     engine.llm_args.prefill_cuda_graph_backend = PrefillCudaGraphBackend.BREAKABLE
     engine._validate_breakable_cuda_graph_compatibility()
+
+    warmup = object.__new__(DecoderWarmup)
+    warmup.model = engine.model
+    warmup._config = engine.llm_args
+    warmup._validate_breakable_cuda_graph_decode(SimpleNamespace(is_context_only_cache=False))
