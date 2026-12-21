@@ -5154,11 +5154,13 @@ def runLLMDocBuild(pipeline, config, versionOverride="")
             script: """
                 cd ${LLM_ROOT}/docs && \
                 pip3 install -r requirements.txt && \
-                pip3 install git+https://github.com/sphinx-doc/sphinx.git@v7.4.7 && \
                 doxygen Doxygen && \
                 export TRTLLM_DOCS_REQUIRE_IMPORT=1 && \
                 export LD_LIBRARY_PATH=\$(python3 ../scripts/cuda_driver_stub.py) && \
                 make html && \
+                grep -Fq 'id="cmdoption-trtllm-bench-model"' build/html/commands/trtllm-bench.html && \
+                grep -Fq 'id="cmdoption-trtllm-eval-model"' build/html/commands/trtllm-eval.html && \
+                grep -Fq 'id="cmdoption-trtllm-serve-serve-port"' build/html/commands/trtllm-serve/trtllm-serve.html && \
                 cd build/html && \
                 touch .nojekyll
             """
@@ -5208,18 +5210,15 @@ def runLLMAgentFlowTest(pipeline, stageName)
     // the same probe stalling the whole stage in-process.
     def deselect = [
         "tests/test_examples.py::test_workflow_entrypoint_modules_run_without_import_warnings",
-        "tests/workflows/trtllm_modeling_v2/test_native_accept.py::test_a_boot_image_outside_the_checkout_is_a_check_input",
     ].collect { "--deselect ${it}" }.join(" ")
+    // pytest writes the stage name into results.xml, also for a run that fails.
+    // Do not rename the suite in a later step: that step does not run after a failure.
     sh """
         cd ${agentFlowRoot} && \
         timeout 1200 python3 -m pytest tests -v ${deselect} \
+            -o junit_suite_name="${stageName}" \
             --junitxml=${WORKSPACE}/${stageName}/results.xml
     """
-
-    // Rename the JUnit testsuite from pytest's default "pytest" to the stage
-    // name so CI reporting attributes these cases to this stage (mirrors the
-    // unittest path in runLLMTestlistOnPlatformImpl).
-    sh "cd ${WORKSPACE}/${stageName} && sed -i 's/testsuite name=\"pytest\"/testsuite name=\"${stageName}\"/g' results.xml || true"
 }
 
 def generateTimeoutTestResultXml(pipeline, stageName) {
@@ -6876,7 +6875,7 @@ def runPackageSanityTest(pipeline, key, values, String versionOverride, boolean 
                 // wheel under test is linked against that libtorch, and a mismatch fails
                 // the import with an undefined c10 symbol instead of a version error.
                 // The internal mirror proxies https://download.pytorch.org/whl/cu132.
-                trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install torch==2.15.0+cu132 torchvision==0.29.2+cu132 --extra-index-url https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pytorch-cuda-thirteen-two-remote/simple")
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install torch==2.15.0+cu132 torchvision==0.29.2+cu132 --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/pytorch-cuda-thirteen-two-remote/simple")
             }
 
             // Read the wheel, the packaged build, and whatever else the sanity tests
@@ -7772,7 +7771,8 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         "DGX_H100-2_GPUs-PyTorch-Others-1": ["auto:dgx-h100-x2", "l0_dgx_h100", 1, 2, 2],
         "DGX_H100-2_GPUs-PyTorch-Others-2": ["auto:dgx-h100-x2", "l0_dgx_h100", 2, 2, 2],
         "DGX_H100-2_GPUs-PyTorch-Ray-1": ["auto:dgx-h100-x2", "l0_dgx_h100", 1, 1, 2],
-        "DGX_H100-4_GPUs-PyTorch-DeepSeek-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
+        "DGX_H100-4_GPUs-PyTorch-DeepSeek-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 2, 4],
+        "DGX_H100-4_GPUs-PyTorch-DeepSeek-2": ["auto:dgx-h100-x4", "l0_dgx_h100", 2, 2, 4],
         "DGX_H100-4_GPUs-PyTorch-Others-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 2, 4],
         "DGX_H100-4_GPUs-PyTorch-Others-2": ["auto:dgx-h100-x4", "l0_dgx_h100", 2, 2, 4],
         "DGX_H100-4_GPUs-PyTorch-Ray-1": ["auto:dgx-h100-x4", "l0_dgx_h100", 1, 1, 4],
@@ -7881,18 +7881,21 @@ def launchTestJobs(pipeline, testFilter, globalVars)
         // [platform, testList, splitId, splits, gpuCount, nodeCount?, runWithSbatch?, useClusterDurations?]
         // useClusterDurations=true: record actual test times so each cluster builds its own
         // .test_durations_<clusterName> baseline for load-balanced sharding.
-        "GB200-4_GPUs-PyTorch-1": ["auto:gb200-x4", "l0_gb200_multi_gpus", 1, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-2": ["auto:gb200-x4", "l0_gb200_multi_gpus", 2, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-3": ["auto:gb200-x4", "l0_gb200_multi_gpus", 3, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-4": ["auto:gb200-x4", "l0_gb200_multi_gpus", 4, 5, 4, 1, false, true],
-        "GB200-4_GPUs-PyTorch-5": ["auto:gb200-x4", "l0_gb200_multi_gpus", 5, 5, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-1": ["auto:gb200-x4", "l0_gb200_multi_gpus", 1, 6, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-2": ["auto:gb200-x4", "l0_gb200_multi_gpus", 2, 6, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-3": ["auto:gb200-x4", "l0_gb200_multi_gpus", 3, 6, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-4": ["auto:gb200-x4", "l0_gb200_multi_gpus", 4, 6, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-5": ["auto:gb200-x4", "l0_gb200_multi_gpus", 5, 6, 4, 1, false, true],
+        "GB200-4_GPUs-PyTorch-6": ["auto:gb200-x4", "l0_gb200_multi_gpus", 6, 6, 4, 1, false, true],
         "GB200-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb200-x4", "l0_gb200_multi_gpus", 1, 2, 4, 1, false, true],
         "GB200-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb200-x4", "l0_gb200_multi_gpus", 2, 2, 4, 1, false, true],
         "GB10-PyTorch-Post-Merge-1": ["gb10x-single", "l0_gb10", 1, 1],
-        "GB300-4_GPUs-PyTorch-1": ["auto:gb300-x4", "l0_gb300", 1, 4, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-2": ["auto:gb300-x4", "l0_gb300", 2, 4, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-3": ["auto:gb300-x4", "l0_gb300", 3, 4, 4, 1, true, false],
-        "GB300-4_GPUs-PyTorch-4": ["auto:gb300-x4", "l0_gb300", 4, 4, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-1": ["auto:gb300-x4", "l0_gb300", 1, 6, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-2": ["auto:gb300-x4", "l0_gb300", 2, 6, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-3": ["auto:gb300-x4", "l0_gb300", 3, 6, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-4": ["auto:gb300-x4", "l0_gb300", 4, 6, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-5": ["auto:gb300-x4", "l0_gb300", 5, 6, 4, 1, true, false],
+        "GB300-4_GPUs-PyTorch-6": ["auto:gb300-x4", "l0_gb300", 6, 6, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-1": ["auto:gb300-x4", "l0_gb300_multi_gpus", 1, 5, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-2": ["auto:gb300-x4", "l0_gb300_multi_gpus", 2, 5, 4, 1, true, false],
         "GB300-4_GPUs-PyTorch-Post-Merge-3": ["auto:gb300-x4", "l0_gb300_multi_gpus", 3, 5, 4, 1, true, false],
@@ -8473,7 +8476,7 @@ pipeline {
         HF_HOME="${env.WORKSPACE_TMP}/.cache/huggingface"
         CCACHE_DIR="${CCACHE_DIR}"
         GITHUB_MIRROR="https://artifactory.nvidia.com/artifactory/github-go-remote"
-        PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
+        PIP_INDEX_URL="https://artifactory.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
         // force datasets to be offline mode, to prevent CI jobs are downloading HF dataset causing test failures
         HF_DATASETS_OFFLINE=1
         CMAKE_POLICY_VERSION_MINIMUM="3.5"

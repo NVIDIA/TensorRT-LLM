@@ -3271,14 +3271,14 @@ files = [
 
 [[package]]
 name = "meson"
-version = "1.12.1"
+version = "1.13.0"
 description = "A high performance build system"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "meson-1.12.1-py3-none-any.whl", hash = "sha256:930bc7542cbd9f57009e182fd014eba48cf1a0180a7b9006d2d32d8f168d8b02"},
-    {file = "meson-1.12.1.tar.gz", hash = "sha256:ab0a6ca09f8ef70c564c8241fb5a23957886a0b53fb58412b5e07eaf07dba743"},
+    {file = "meson-1.13.0-py3-none-any.whl", hash = "sha256:7a0a42fbad2c72b18cfb78c6149e2005a8c425081380f7c6efdfd724afa389e2"},
+    {file = "meson-1.13.0.tar.gz", hash = "sha256:9c689a80a73bd51d98868f463f3554a64e4def838a609c2bfd223f048b0c2d02"},
 ]
 
 [package.extras]
@@ -6567,14 +6567,14 @@ uvicorn = ["uvicorn (>=0.34.0)"]
 
 [[package]]
 name = "starlette"
-version = "1.11.1"
+version = "1.11.2"
 description = "The little ASGI library that shines."
 optional = false
 python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "starlette-1.11.1-py3-none-any.whl", hash = "sha256:46888dc77b765c260339ff1e0a60e99af9b3b7b2c99406f82659aa38d2fa289a"},
-    {file = "starlette-1.11.1.tar.gz", hash = "sha256:7a64dce8da5876dbb8d5d2e973c1c46e72afcdaa1ad69635a8162913e60c3649"},
+    {file = "starlette-1.11.2-py3-none-any.whl", hash = "sha256:90b90d0111f9dee1411d613b4a57efb31e6cd8c3f506efddd5f7b15dd32e1aa1"},
+    {file = "starlette-1.11.2.tar.gz", hash = "sha256:1b1fea89bb142be4c71d5f5570ad4f113a418c5909c5bb351a69a041a4cd89dc"},
 ]
 
 [package.dependencies]
@@ -7667,4 +7667,4 @@ type = ["pytest-mypy (>=1.0.1) ; platform_python_implementation != \"PyPy\""]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.13"
-content-hash = "d14c3d66b0cd5756556b04069b0bb4f9ea1e15c83a1ffd33218f00fe57802e3e"
+content-hash = "969e313085316b451ab8147d4378111827f4630d33ef2c92b259e69346bfb51a"

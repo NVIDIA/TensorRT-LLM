@@ -27,7 +27,9 @@ Submodules may import ``openai_protocol`` (request/response types). Nothing here
 from . import (
     beam,
     deepseek_v41,
+    ergo,
     gpt_oss,
+    inkling2,
     kimi_k3,
     kimi_k31,
     minimax_m3,
@@ -42,7 +44,9 @@ from . import (
 __all__ = [
     "beam",
     "deepseek_v41",
+    "ergo",
     "gpt_oss",
+    "inkling2",
     "kimi_k3",
     "kimi_k31",
     "minimax_m3",

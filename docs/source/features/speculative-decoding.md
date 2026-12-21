@@ -208,6 +208,28 @@ startup or at load time with an error that names it. Only plain DFlash drafts
 can differ in width from the target. DFlash 2, LiLiCorr, DSpark and Laguna
 drafts reject such a config.
 
+When the draft is narrower than the target and runs on one GPU,
+TensorRT LLM folds `output_adapter` into the LM head. This needs a BF16 draft
+and an unquantized BF16 target LM head without a bias or LoRA. At load time,
+TensorRT LLM multiplies the two weights into a folded head of shape
+`[vocab_size, hidden_size]`. The folded head is a separate tensor in GPU
+memory, next to the target's LM head. The draft logits then come from one GEMM
+that reads `hidden_size` instead of `target_hidden_size` values for each
+vocabulary entry. For example, Qwen3-8B has a vocabulary of 151936 and a
+hidden size of 4096. For a draft with `hidden_size` 2048, the folded head uses
+about 620 MB. Each draft step reads it instead of the 1.24 GB target head.
+The fold changes the BF16 rounding of the draft logits, so the draft tokens
+and the output can change. The target still verifies each draft token. Other
+configurations, and `TRTLLM_DFLASH_FOLD_LM_HEAD=0`, keep the two GEMMs. At
+load time, an info log line tells whether TensorRT LLM folds `output_adapter`.
+If it does not, the line gives the reason.
+
+The folded head decreases the GPU memory that is available for the KV cache.
+In the Qwen3-8B example, with the default `free_gpu_memory_fraction` of 0.9,
+the KV cache gets about 560 MB less. A disaggregated context server does not
+read the folded head. Set `TRTLLM_DFLASH_FOLD_LM_HEAD=0` on such a server, or
+when the KV cache is too small for your batch size.
+
 #### DFlash draft KV cache
 
 With `attention_backend="TRTLLM"`, TRTLLM target attention, and the default
