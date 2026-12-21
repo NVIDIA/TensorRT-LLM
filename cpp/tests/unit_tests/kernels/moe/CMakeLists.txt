@@ -65,11 +65,13 @@ add_tllm_gtest(
   kernel
   SOURCES
   routeMapPaddingCheck.cpp
+  miniMax2RoutingPaddingTest.cpp
   $<TARGET_OBJECTS:qwen_fp8_moe_front_padding_test_objs>
   $<TARGET_OBJECTS:glm_fused_router_padding_test_objs>
   LINK_LIBRARIES
   tllm::common_environment
   tllm::runtime_buffers
+  tllm::kernel_trtllm_gen_moe_routing
   ${CUDA_RT_LIB}
   LABELS
   "unit;kernels;moe-routing;gpu")
