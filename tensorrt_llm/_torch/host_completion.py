@@ -29,8 +29,9 @@ serves:
     ``result`` and ``background`` waits block. ``fence`` waits spin, because
     a driver wake can take longer than a short spin. ``result`` waits also spin
     where the executor thread runs on cores of its own
-    (:func:`set_executor_thread_pinned`): no other thread may use those cores,
-    so a sleeping wait there frees no CPU time.
+    (:func:`set_executor_thread_pinned`): no other thread of the process may
+    use those cores or their SMT siblings, whoever pinned the thread, so a
+    sleeping wait there frees no CPU time for the process.
 ``0``
     No kind blocks: every event is a default ``torch.cuda.Event``, and
     :func:`synchronize_stream` calls ``Stream.synchronize()``.
@@ -72,21 +73,24 @@ def host_completion_policy() -> Mapping[str, bool]:
 
 
 def set_executor_thread_pinned(pinned: bool) -> None:
-    """Record whether the executor thread runs on cores of its own (``host_stall``'s pin).
+    """Record whether the executor thread runs on cores of its own.
 
     In ``auto``, the executor's ``result`` waits then spin, as with ``0``:
-    no other thread may use its cores, so a sleeping wait frees no CPU time
-    there. ``background`` waits run on helper threads, which the pin keeps off
-    those cores, so they still sleep. The model engine sets it once the model
-    is loaded, from the pin's plan (``host_stall.will_pin_executor_thread``),
-    before it creates any ``result`` event: an event keeps the flags it is
-    created with. If the pin then fails or pins nothing at loop entry,
-    ``host_stall.arm_executor_thread`` clears it: later events and stream
-    waits sleep, while events created before then keep spinning, as with ``0``.
-    A change is logged.
+    no other thread of the process may use its cores, so a sleeping wait frees
+    no CPU time there. ``background`` waits run on helper threads, which a pin
+    keeps off those cores, so they still sleep. The model engine sets it once
+    the model is loaded, from ``host_stall``'s pin plan
+    (``host_stall.will_pin_executor_thread``), before it creates any ``result``
+    event: an event keeps the flags it is created with. At loop entry,
+    ``host_stall.arm_executor_thread`` sets it again where its own pin does not
+    happen (none is asked for, or it fails or pins nothing): to whether the
+    thread runs on cores of its own anyway, pinned by the model's hooks before
+    the loop (``host_stall.executor_thread_has_own_cores``). Later events and
+    stream waits follow the new value; events created before then keep their
+    flags. A change is logged.
 
     Args:
-        pinned: Whether the executor thread will run on cores of its own.
+        pinned: Whether the executor thread runs, or will run, on cores of its own.
     """
     global _executor_thread_pinned
     changed = _executor_thread_pinned != bool(pinned)

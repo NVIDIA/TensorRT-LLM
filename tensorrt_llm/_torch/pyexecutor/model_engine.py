@@ -368,7 +368,8 @@ class ModelEngine:
         set_model_default(runtime_hooks_of(self.model).disagg_gen_prefetch_requests)
         # Where the executor thread will run on cores of its own (its pin's plan finds it free cores), its result
         # host waits spin. Set before any result event is created (RouteCapture's below): an event keeps the
-        # flags it is created with.
+        # flags it is created with. A pin that the model's hooks make before the loop is seen only at loop entry
+        # (host_stall.arm_executor_thread), so result events created before then keep sleeping.
         set_executor_thread_pinned(will_pin_executor_thread(runtime_hooks_of(self.model)))
         self.disagg_gen_prefetch_requests = resolve_disagg_gen_prefetch_requests(
             is_disagg=is_disagg_enabled(getattr(self.llm_args, "cache_transceiver_config", None)),

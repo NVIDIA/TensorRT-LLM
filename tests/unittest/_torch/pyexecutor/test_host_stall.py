@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Executor thread pin planning without a node-unique GPU identity."""
 
+import os
 import threading
 from types import SimpleNamespace
 
@@ -213,3 +214,132 @@ def test_the_loop_entry_pins_the_cores_the_prediction_planned(
 
     assert pinned == [planned] == [{2, 3}]
     assert len(reads) == 1
+
+
+# The executor thread's TID, and eight CPUs in SMT pairs (0, 1), (2, 3), (4, 5), (6, 7).
+_EXEC_TID = 100
+_PAIRS = {cpu: {cpu & ~1, cpu | 1} for cpu in range(8)}
+_ALL = frozenset(range(8))
+
+
+def _threads(monkeypatch: pytest.MonkeyPatch, masks: dict[int, set[int]]) -> dict[int, set[int]]:
+    """This process's threads as ``{tid: CPU mask}``, the executor thread's (TID 100) included: the
+    masks os.sched_getaffinity reads and os.sched_setaffinity writes, the TIDs /proc/self/task
+    lists, the executor thread's own TID, and the SMT pairs above as sysfs lists them."""
+    listdir, read = os.listdir, host_stall._read
+    prefix, suffix = "/sys/devices/system/cpu/cpu", "/topology/thread_siblings_list"
+
+    def sysfs(path: str) -> str:
+        if path.startswith(prefix) and path.endswith(suffix):
+            return ",".join(
+                str(cpu) for cpu in sorted(_PAIRS[int(path[len(prefix) : -len(suffix)])])
+            )
+        return read(path)
+
+    def sched_getaffinity(pid: int) -> set[int]:
+        tid = _EXEC_TID if pid == 0 else pid
+        if tid not in masks:
+            raise ProcessLookupError(tid)
+        return set(masks[tid])
+
+    def sched_setaffinity(pid: int, cpus) -> None:
+        masks[_EXEC_TID if pid == 0 else pid] = set(cpus)
+
+    monkeypatch.setattr(host_stall.os, "sched_getaffinity", sched_getaffinity, raising=False)
+    monkeypatch.setattr(host_stall.os, "sched_setaffinity", sched_setaffinity, raising=False)
+    monkeypatch.setattr(
+        host_stall.os,
+        "listdir",
+        lambda path: [str(tid) for tid in masks] if path == "/proc/self/task" else listdir(path),
+    )
+    monkeypatch.setattr(host_stall.threading, "get_native_id", lambda: _EXEC_TID)
+    monkeypatch.setattr(host_stall, "_read", sysfs)
+    return masks
+
+
+@pytest.mark.parametrize(
+    ("masks", "own"),
+    [
+        ({_EXEC_TID: {2}, 101: set(_ALL - {2, 3}), 102: {0, 1}}, True),
+        ({_EXEC_TID: set(_ALL), 101: set(_ALL), 102: set(_ALL)}, False),
+        ({_EXEC_TID: {2}, 101: set(_ALL - {2, 3}), 102: {2, 6}}, False),
+        ({_EXEC_TID: {2}, 101: set(_ALL - {2, 3}), 102: {3}}, False),
+        ({_EXEC_TID: {2}}, False),
+    ],
+    ids=["pinned", "unpinned", "shared_core", "smt_sibling", "no_other_thread"],
+)
+@pytest.mark.usefixtures("host_completion_mode")
+def test_the_loop_entry_finds_a_thread_on_cores_of_its_own_whoever_pinned_it(
+    monkeypatch: pytest.MonkeyPatch, masks: dict[int, set[int]], own: bool
+) -> None:
+    """With no pin of this module's, the loop entry checks whether the executor thread runs on cores
+    of its own anyway: no other thread of the process may run on its CPUs or on their SMT siblings.
+    If so, its result waits spin under auto. A thread on every CPU does not count, and neither does
+    one whose core, or that core's SMT sibling, another thread may use, nor one with no other thread
+    seen to keep off its cores. Fail-before: nothing was checked, so the result waits of a thread
+    pinned by another owner slept."""
+    from tensorrt_llm._torch import host_completion
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+
+    monkeypatch.delenv(host_stall.PIN_CORES_ENV, raising=False)
+    _threads(monkeypatch, masks)
+
+    host_stall.arm_executor_thread(_executor(RuntimeHooks()))
+
+    assert host_completion.host_completion_blocking("result") is not own
+
+
+@pytest.mark.parametrize("left", [False, True], ids=["all_moved_off", "one_left_on_the_sibling"])
+@pytest.mark.usefixtures("host_completion_mode")
+def test_a_models_own_pin_before_the_loop_keeps_its_result_waits_spinning(
+    monkeypatch: pytest.MonkeyPatch, left: bool
+) -> None:
+    """A model can pin the executor thread itself before the loop, as Kimi K3 ULL's step shell does
+    (ExecutorThreadPin, from StepShellEvents.before_overlap_loop). It asks this module for no pin, so
+    the plan recorded none. The loop entry then finds the thread on a core of its own, and its
+    result waits spin, as without this feature. A thread the pin could not move, here one allowed
+    only on the core's SMT sibling, still may use that core, so the waits sleep. Fail-before: the
+    record stayed as the plan left it, and the result waits slept on the pinned core."""
+    from tensorrt_llm._torch import host_completion
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.common import k3_ull_runtime
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+
+    monkeypatch.delenv(host_stall.PIN_CORES_ENV, raising=False)
+    masks = _threads(monkeypatch, {_EXEC_TID: set(_ALL), 101: set(_ALL), 102: set(_ALL)})
+    if left:
+        masks[103] = {3}
+    monkeypatch.setattr(k3_ull_runtime, "smt_siblings", lambda cpu: set(_PAIRS[cpu]))
+    monkeypatch.setattr(k3_ull_runtime, "physical_gpu_index", lambda: 0)
+
+    pin = k3_ull_runtime.ExecutorThreadPin.create()
+    assert pin is not None and masks[_EXEC_TID] == {pin.cpu} == {2}
+    assert masks[101] == masks[102] == set(_ALL - {2, 3})
+
+    host_stall.arm_executor_thread(_executor(RuntimeHooks()))
+
+    assert host_completion.host_completion_blocking("result") is left
+
+
+@pytest.mark.usefixtures("host_completion_mode")
+def test_with_0_the_loop_entry_reads_no_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With TLLM_HOST_COMPLETION_EVENTS=0 the result waits spin anyway, so the loop entry reads no
+    thread's mask for them. Fail-before: nothing was read either; this keeps the check off where it
+    cannot change a wait."""
+    from tensorrt_llm._torch import host_completion
+    from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+
+    monkeypatch.setenv("TLLM_HOST_COMPLETION_EVENTS", "0")
+    host_completion.host_completion_policy.cache_clear()
+    monkeypatch.delenv(host_stall.PIN_CORES_ENV, raising=False)
+    reads: list[int] = []
+
+    def sched_getaffinity(pid: int) -> set[int]:
+        reads.append(pid)
+        return {2}
+
+    monkeypatch.setattr(host_stall.os, "sched_getaffinity", sched_getaffinity, raising=False)
+
+    host_stall.arm_executor_thread(_executor(RuntimeHooks()))
+
+    assert reads == []
+    assert not host_completion.host_completion_blocking("result")
