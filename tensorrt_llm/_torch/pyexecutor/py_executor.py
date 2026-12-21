@@ -7670,8 +7670,11 @@ class PyExecutor:
                 and all(batch is None for batch in self.micro_batches))
 
     def _sync_gen_only_benchmark_has_insufficient_kv(
-            self, scheduler_fitting_disagg_gen_init_requests: List[LlmRequest],
-            wait_for_disagg_gen_transfer_progress: bool) -> bool:
+            self,
+            scheduler_fitting_disagg_gen_init_requests: List[LlmRequest],
+            wait_for_disagg_gen_transfer_progress: bool,
+            *,
+            gen_init_release_paused: bool = False) -> bool:
         """Return whether benchmark fill has terminal KV exhaustion.
 
         Model-parallel ranks can make different local scheduling decisions.
@@ -7706,7 +7709,8 @@ class PyExecutor:
                              >= self.benchmark_req_queues_size)
         local_no_fit = (local_has_stuck
                         and not scheduler_fitting_disagg_gen_init_requests
-                        and not wait_for_disagg_gen_transfer_progress)
+                        and not wait_for_disagg_gen_transfer_progress
+                        and not gen_init_release_paused)
         # A terminal vote exits every rank. Allow a rank's receive to settle
         # first, even if only a peer is short of KV: error cleanup otherwise
         # parks the request and the loop exits before its response or release.
@@ -7844,6 +7848,11 @@ class PyExecutor:
                     request.py_draft_tokens = [0] * self.max_total_draft_tokens
                 request.draft_tokens = [0] * self.max_total_draft_tokens
 
+        v2_scheduler = self._inner_v2_scheduler()
+        gen_init_release_paused = bool(
+            v2_scheduler is not None
+            and v2_scheduler._gen_init_pause_after_release
+            and v2_scheduler._gen_release_pending)
         scheduled_batch, scheduler_fitting_disagg_gen_init_requests, _ = self._schedule(
         )
         if getattr(self, "_check_helix_schedule", False):
@@ -7892,7 +7901,8 @@ class PyExecutor:
             # temporarily consuming the transfer budget.
             has_insufficient_kv = self._sync_gen_only_benchmark_has_insufficient_kv(
                 scheduler_fitting_disagg_gen_init_requests,
-                wait_for_disagg_gen_transfer_progress)
+                wait_for_disagg_gen_transfer_progress,
+                gen_init_release_paused=gen_init_release_paused)
             if has_insufficient_kv:
                 error_msg = (
                     f"Insufficient KV cache for gen-only benchmark mode: "
@@ -14724,6 +14734,13 @@ class PyExecutor:
                 f"Cross-iter MM encoder prefetch failed; falling back to "
                 f"in-iter encode.\n{traceback.format_exc()}")
 
+    def _inner_v2_scheduler(self) -> Optional[KVCacheV2Scheduler]:
+        """Unwrap any multimodal scheduler wrapper to reach KVCacheV2Scheduler, or None."""
+        sched = self.scheduler
+        if isinstance(sched, MultimodalScheduler):
+            sched = sched.scheduler
+        return sched if isinstance(sched, KVCacheV2Scheduler) else None
+
     @record_workflow_scope("trtllm::forward",
                            metadata_factory=_forward_workflow_metadata)
     def _forward_step(
@@ -15610,8 +15627,19 @@ class PyExecutor:
             self._kv_connector_fail(
                 f"Attempted to release request {request.request_id} with pending DMA"
             )
+        scheduler = (self._inner_v2_scheduler() if not for_recompute
+                     and request.py_request_termination_requested
+                     and request.is_generation_only_request
+                     and not request.is_dummy_request else None)
+        track_release = (scheduler is not None
+                         and scheduler._gen_init_pause_after_release
+                         and request.py_request_id
+                         in self.kv_cache_manager.kv_cache_map)
         self.sampler.release_request(request)
         self.resource_manager.free_resources(request)
+        if (track_release and scheduler is not None and request.py_request_id
+                not in self.kv_cache_manager.kv_cache_map):
+            scheduler.note_generation_release()
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
             with disagg_diagnostics.suppress_diagnostic_errors():
                 if request.is_context_only_request:

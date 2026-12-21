@@ -310,6 +310,8 @@ unset or when the safety sanitizer rejects the runtime value.
 | `scheduler_config.dynamic_batch_config.enable_batch_size_tuning` | `bool` | `value` |  |
 | `scheduler_config.dynamic_batch_config.enable_max_num_tokens_tuning` | `bool` | `value` |  |
 | `scheduler_config.enable_prefix_aware_scheduling` | `bool` | `value` |  |
+| `scheduler_config.gen_handoff_seat` | `bool` | `value` |  |
+| `scheduler_config.gen_init_pause_after_release` | `bool` | `value` |  |
 | `scheduler_config.gen_preemption.target_output_tps` | `float\|none` | `value` |  |
 | `scheduler_config.gen_preemption.tpot_budget` | `float\|none` | `value` |  |
 | `scheduler_config.max_gen_init_admissions_per_pass` | `int\|none` | `value` |  |

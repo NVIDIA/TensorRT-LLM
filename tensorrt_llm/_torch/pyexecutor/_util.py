@@ -6358,6 +6358,31 @@ def create_py_executor_resources(
         logger.warning(
             "scheduler_config.max_gen_init_admissions_per_pass is ignored: it "
             "needs the KV cache manager V2 scheduler")
+    gen_handoff_seat = (scheduler_config is not None
+                        and scheduler_config.gen_handoff_seat)
+    if gen_handoff_seat and not (isinstance(kv_cache_manager, KVCacheManagerV2)
+                                 and is_disagg and _disagg_role(llm_args)
+                                 == "generation" and not mapping.has_pp()
+                                 and not mapping.enable_attention_dp):
+        logger.warning(
+            "scheduler_config.gen_handoff_seat is ignored: it needs a "
+            "disaggregated generation server, the KV cache manager V2 scheduler, no "
+            "pipeline parallelism and no attention DP")
+        gen_handoff_seat = False
+    gen_init_pause_after_release = (
+        scheduler_config is not None
+        and scheduler_config.gen_init_pause_after_release)
+    lockstep_ranks = (mapping.has_pp() or mapping.has_cp() or
+                      (mapping.has_tp() and mapping.tp_group_shares_requests))
+    if gen_init_pause_after_release and not (isinstance(
+            kv_cache_manager, KVCacheManagerV2) and is_disagg
+                                             and not lockstep_ranks):
+        logger.warning(
+            "scheduler_config.gen_init_pause_after_release is ignored: it "
+            "needs a disaggregated server, the KV cache manager V2 scheduler "
+            "and independently scheduled ranks (no PP, CP, or TP without "
+            "attention DP)")
+        gen_init_pause_after_release = False
 
     if (not isinstance(kv_cache_manager, KVCacheManagerV2)
             and scheduler_config is not None
@@ -6405,6 +6430,8 @@ def create_py_executor_resources(
                 if scheduler_config is not None else None),
             exact_context_demotion=runtime_hooks_of(
                 model_engine.model).exact_context_demotion,
+            gen_handoff_seat=gen_handoff_seat,
+            gen_init_pause_after_release=gen_init_pause_after_release,
             store_lease_touch=model_hooks.store_lease_touch,
             enable_context_only_preemption=model_hooks.ctx_only_preemption,
             # Least-progress victims where context-only preemption applies

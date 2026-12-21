@@ -277,6 +277,8 @@ class KVCacheV2Scheduler(RequestScheduler):
     _schedule_generation_prefix: Callable | None = None
 
     _ctx_decoder_held = False
+    _gen_init_pause_after_release = False
+    _gen_release_pending = False
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
     _num_gen_init_cap_holds = 0
     _num_gen_init_transfer_budget_holds = 0
@@ -310,6 +312,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         context_demote_uncached_tokens: Optional[int] = None,
         context_demote_max_iters: Optional[int] = None,
         exact_context_demotion: bool = False,
+        gen_handoff_seat: bool = False,
+        gen_init_pause_after_release: bool = False,
         enable_context_only_preemption: Optional[bool] = None,
         preempt_least_prefill_progress: Optional[bool] = None,
         store_lease_touch: Optional[bool] = None,
@@ -557,6 +561,40 @@ class KVCacheV2Scheduler(RequestScheduler):
             os.environ.get("TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN", "0") == "1"
         )
 
+        # Handoff seat (scheduler_config.gen_handoff_seat, disaggregated
+        # generation server): a forward runs at most max_batch_size - 1
+        # requests. A generation-init request bypasses the request budget, so
+        # the last seat only takes the next request's KV handoff, whose
+        # transfer then runs beside the decoding requests instead of holding
+        # one of their places. Decoding requests are walked first: transfers
+        # land out of order, and one received earlier would otherwise take a
+        # decoding request's place and leave it out of the forward.
+        self._gen_handoff_seat = False
+        self._handoff_last_attempt: dict[int, int] = {}
+        if gen_handoff_seat:
+            if self.max_num_requests < 2:
+                logger.warning(
+                    "scheduler_config.gen_handoff_seat is ignored: it needs max_batch_size >= 2"
+                )
+            elif self._prioritize_first_token_gen:
+                logger.warning(
+                    "scheduler_config.gen_handoff_seat is ignored with "
+                    "TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN=1, which puts received requests first"
+                )
+            else:
+                self._gen_handoff_seat = True
+                self.max_num_requests -= 1
+                logger.info(
+                    f"KVCacheV2Scheduler: generation handoff seat on, at most "
+                    f"{self.max_num_requests} requests a forward"
+                )
+
+        # With scheduler_config.gen_init_pause_after_release, a pass right
+        # after this rank released a finished generation request admits no
+        # generation-init request (note_generation_release).
+        self._gen_init_pause_after_release = gen_init_pause_after_release
+        self._gen_release_pending = False
+
         # Long-prefill demotion (opt-in). Context scheduling is FCFS, so a
         # multi-hundred-k-token prefill takes the whole token budget for as many
         # iterations as it needs while the short cached turns behind it wait. A
@@ -796,6 +834,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             return False
         return exclusive_remote_mode is None or remote_mode == exclusive_remote_mode
 
+    def note_generation_release(self) -> None:
+        """The executor released a finished generation request: with
+        gen_init_pause_after_release, the next pass admits no generation-init request."""
+        if self._gen_init_pause_after_release:
+            self._gen_release_pending = True
+
     def set_disagg_transfer_admission_controller(self, controller) -> None:
         """Register the executor's KV-transfer window (DisaggTransferAdmissionController).
 
@@ -986,6 +1030,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         if self._store_probes:
             self._prune_store_probes(active_requests)
         active_requests = drop_decoder_context_requests_waiting_for_encoder_output(active_requests)
+        # gen_init_pause_after_release: consumed once per pass, so the loop's internal retry
+        # (defer_remote_tail_context) keeps the pause the first attempt applied.
+        pause_gen_init, self._gen_release_pending = self._gen_release_pending, False
+        if pause_gen_init:
+            # A terminal decoder release just freed KV pages and intentionally pauses GEN_INIT
+            # for one pass: reset the stall counter so this pause cannot fail a waiting transfer.
+            self._stalled_schedules = 0
         if self._ctx_srpt_max_wait_passes > 0:
             self._advance_ctx_srpt_clock(active_requests)
         if self._ctx_only_preempt:
@@ -1001,7 +1052,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             has_chunking,
             kv_blocked_ids,
         ) = self._schedule_loop(
-            active_requests, inflight_request_ids, transfer_held_requests=held_requests
+            active_requests,
+            inflight_request_ids,
+            transfer_held_requests=held_requests,
+            pause_gen_init=pause_gen_init,
         )
         self._defer_new_gen_init = bool(kv_blocked_ids)
         # One that failed in this pass, e.g. in an eviction WRITE that the C++ retried past it, before the batch runs.
@@ -1216,6 +1270,29 @@ class KVCacheV2Scheduler(RequestScheduler):
                     key=lambda req: req.state_value == self._disagg_gen_init_state_value,
                 )
 
+        if self._gen_handoff_seat:
+            decoding = LlmRequestState.GENERATION_IN_PROGRESS.value
+            if self._handoff_last_attempt:
+                # With both tiers full, a failed grow can suspend every later
+                # candidate. Try untested requests first, then the least recently
+                # tried, even when every candidate is in the same state.
+                received = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value
+                # Leave the stall detector's newest-first victim order intact.
+                requests_list = sorted(
+                    requests_list,
+                    key=lambda req: (
+                        req.state_value not in (decoding, received),
+                        self._handoff_last_attempt.get(req.py_request_id, 0),
+                        req.state_value != received,
+                    ),
+                )
+            else:
+                # Keep stall_order intact (do not mutate requests_list in place).
+                requests_list = sorted(
+                    requests_list,
+                    key=lambda req: req.state_value != decoding,
+                )
+
         # Resume deadlines take precedence over the first-token preference.
         if self._gen_resumed_ids:
             requests_list = sorted(
@@ -1282,10 +1359,15 @@ class KVCacheV2Scheduler(RequestScheduler):
         # --- Phase 1: generation / disagg only ---
         # Membership costs two binding calls per request; the set is usually empty.
         has_inflight = len(inflight_request_ids) > 0
+        release_pause_gen_init = pause_gen_init
+        forward_stopped = False
+        stalled_gen_id = None
         failed_allocation_tokens = None
         if (
             req_it_end > 2
             and self._schedule_generation_prefix is not None
+            # Handoff must track the blocked request and keep scanning for transfers.
+            and not self._gen_handoff_seat
             and not has_inflight
             and exclusive_remote_mode is None
             and budget.max_num_requests - budget.num_requests > 2
@@ -1401,7 +1483,12 @@ class KVCacheV2Scheduler(RequestScheduler):
 
             # Budget check for non-disagg requests (disagg bypasses this
             # because it doesn't participate in the forward pass).
-            if budget.requests_full:
+            if budget.requests_full or forward_stopped:
+                if self._gen_handoff_seat:
+                    # Keep scanning for receive-only DISAGG_GENERATION_INIT requests that can
+                    # still take the reserved handoff seat even after forward seats are full.
+                    req_it += 1
+                    continue
                 break
 
             if not (
@@ -1452,8 +1539,15 @@ class KVCacheV2Scheduler(RequestScheduler):
                 )
                 failed_allocation_tokens = None
                 if action is ScheduleAction.STOP:
+                    stalled_gen_id = req.py_request_id
                     break
                 if action is ScheduleAction.INSUFFICIENT_TOKENS:
+                    if self._gen_handoff_seat and not evicted:
+                        # Forward token budget could not fit the next decode request, but a
+                        # later receive-only INIT can still occupy the reserved handoff seat.
+                        forward_stopped = True
+                        req_it += 1
+                        continue
                     break
                 if action is ScheduleAction.KV_BLOCKED:
                     kv_blocked_ids.add(req.py_request_id)
@@ -1803,7 +1897,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             or scheduled_ctx
             or scheduled_encoder
             or disagg_candidates
-            or evicted
+            # A full lower tier can let the same decode resume and suspend forever.
+            or (evicted and not self._gen_handoff_seat)
             or recompute_paused
             or deferred_behind_contributor
             # A decoder-batching hold defers a request by one pass on purpose.
@@ -1837,13 +1932,29 @@ class KVCacheV2Scheduler(RequestScheduler):
                 req.py_request_id for req in active_requests
             )
 
-        # Phase and frozen-membership deferrals are not KV capacity stalls.
+        fresh_handoff_attempt = False
+        if self._gen_handoff_seat:
+            if made_progress:
+                self._handoff_last_attempt.clear()
+            elif stalled_gen_id is not None:
+                # Count stalls only after a full rotation tries each blocked request once.
+                # Otherwise _detect_deadlock can fail a holder before a runnable decode.
+                fresh_handoff_attempt = stalled_gen_id not in self._handoff_last_attempt
+                # Track the request that actually failed, never its untried victims.
+                self._handoff_last_attempt[stalled_gen_id] = self._sched_iter
+                if len(self._handoff_last_attempt) > len(requests_list):
+                    live = {req.py_request_id for req in requests_list}
+                    self._handoff_last_attempt = {
+                        rid: step for rid, step in self._handoff_last_attempt.items() if rid in live
+                    }
+
+        # Phase, frozen-membership, and release-pause deferrals are not KV capacity stalls.
         self._detect_deadlock(
             stall_order,
             inflight_request_ids,
             pending_ctx + starved_ctx,
             preempted_ids,
-            made_progress=made_progress,
+            made_progress=made_progress or fresh_handoff_attempt or release_pause_gen_init,
         )
         if disagg_gate is not None and disagg_gate.num_skipped:
             logger.debug(
