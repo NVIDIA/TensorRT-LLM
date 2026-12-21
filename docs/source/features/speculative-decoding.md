@@ -662,7 +662,12 @@ Use the following settings for multi-step decode.
   require individual forward and sampling boundaries.
 - Use a non-streaming greedy request that ignores EOS and has no stop
   sequences. Do not request log probabilities, generation logits or additional
-  outputs. The request must occupy sequence slot zero and use the full draft length.
+  outputs. Use the full draft length.
+
+The scheduler assigns sequence slots. Only slot zero supports multi-step
+decode. Other slots fall back to single-step decode. With overlap scheduling
+and `max_batch_size=1`, two slots typically alternate, so about half of
+otherwise eligible requests can use the graph.
 
 All TP ranks must agree on the KV reservation and parent graph. The executor
 uses single-step decode if the request lacks token or KV capacity.

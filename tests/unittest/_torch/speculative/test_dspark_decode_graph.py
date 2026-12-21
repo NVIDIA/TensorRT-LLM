@@ -493,6 +493,7 @@ def graph_runner():
         _hostfunc_graph_keys=set(),
         _step_input_prologue_keys={},
         _prologue_copiers={},
+        _multistep_chain_key=None,
         _multistep_chain_signature=None,
         _multistep_capture_failure=None,
         _multistep_chain=None,
@@ -537,7 +538,9 @@ def test_multistep_close_retries_only_live_handles(monkeypatch, graph_runner, fa
     executable, parent = object(), object()
     chain._exec, chain._parent = executable, parent
     graph_runner._multistep_chain = chain
+    graph_runner._multistep_chain_key = "decode"
     graph_runner._multistep_chain_signature = ("decode",)
+    child = graph_runner.graphs["decode"]
     driver = Mock()
     monkeypatch.setattr(module, "driver", driver)
     check = Mock(
@@ -548,16 +551,53 @@ def test_multistep_close_retries_only_live_handles(monkeypatch, graph_runner, fa
     monkeypatch.setattr(module, "_cuda_driver_check", check)
 
     with pytest.raises(RuntimeError, match="Destroy failed"):
-        graph_runner._close_multistep_chain()
+        CUDAGraphRunner.retire_graphs(graph_runner, lambda key: key == "decode")
+    child.reset.assert_not_called()
     assert graph_runner._multistep_chain_signature is None
     assert graph_runner._multistep_chain is chain
     assert chain._exec is (executable if fail_exec else None)
     assert chain._parent is parent
     assert driver.cuGraphDestroy.call_count == int(not fail_exec)
-    graph_runner._close_multistep_chain()
+    events = []
+    child.reset.side_effect = lambda: events.append("child")
+    driver.cuGraphDestroy.side_effect = lambda _: events.append("parent")
+    CUDAGraphRunner.retire_graphs(graph_runner, lambda key: key == "decode")
+    assert events == ["parent", "child"]
+    assert graph_runner._multistep_chain is None
     assert driver.cuGraphExecDestroy.call_count == 1 + int(fail_exec)
     assert driver.cuGraphDestroy.call_count == 1 + int(not fail_exec)
     assert chain._exec is chain._parent is None
+
+
+@pytest.mark.cpu_only
+def test_multistep_failed_instantiation_keeps_parent_until_cleanup(monkeypatch, graph_runner):
+    from tensorrt_llm._torch.pyexecutor import multistep_decode_graph as module
+
+    chain = object.__new__(MultistepDecodeGraph)
+    chain._children = ()
+    chain._exec = chain._parent = None
+    build = Mock(return_value=chain)
+    driver = Mock()
+    parent = object()
+    driver.cuGraphCreate.return_value = parent
+    driver.cuGraphInstantiate.side_effect = RuntimeError("Instantiation failed")
+    driver.cuGraphDestroy.side_effect = [RuntimeError("Destroy failed"), None]
+    monkeypatch.setattr(module, "MultistepDecodeGraph", build)
+    monkeypatch.setattr(module, "driver", driver)
+    monkeypatch.setattr(module, "_cuda_driver_check", lambda result, _: result)
+
+    with pytest.raises(RuntimeError, match="Destroy failed"):
+        CUDAGraphRunner.prepare_multistep_chain(graph_runner, None, None, (), 7)
+    assert graph_runner._multistep_chain_signature is None
+    assert graph_runner._multistep_chain is chain
+    assert chain._parent is parent
+    CUDAGraphRunner.retire_graphs(graph_runner, lambda key: key == "other")
+    driver.cuGraphDestroy.assert_called_once_with(parent)
+    CUDAGraphRunner.retire_graphs(graph_runner, lambda key: key == "decode")
+    assert driver.cuGraphDestroy.call_count == 2
+    assert chain._parent is None
+    assert graph_runner._multistep_chain is None
+    driver.cuGraphExecDestroy.assert_not_called()
 
 
 @pytest.mark.parametrize("fail_twice", [False, True])
@@ -567,7 +607,7 @@ def test_multistep_capture_only_caches_success_and_bounds_retries(
 ):
     from tensorrt_llm._torch.pyexecutor import multistep_decode_graph
 
-    graph = object()
+    graph = Mock()
     build = Mock(
         side_effect=[
             RuntimeError("Capture failed"),
@@ -663,6 +703,7 @@ def test_dspark_decode_graph_advances_and_snapshots_each_step(token_dtype):
     child.replay()
     chain = MultistepDecodeGraph(child, bindings, bound_outputs, followups=steps)
     try:
+        chain.instantiate()
         chain.replay()
         expected = [
             [14 + step, 15 + step, 16 + step, 1 + step % 2, 24 + step, 25 + step]

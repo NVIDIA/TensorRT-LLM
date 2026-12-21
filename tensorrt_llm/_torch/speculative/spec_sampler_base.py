@@ -1410,6 +1410,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         if self._store_copies_done is not None:
             # Preserve the ordinary first step's host snapshot before replacing the stores.
             current_cuda_stream().wait_event(self._store_copies_done)
+        # Multi-step admission requires both the sequence slot and batch index to be zero.
         self._scatter_to_stores(outputs, 0, [0])
         event = self._record_sampler_event()
         device = SampleStateTensorsSpec(

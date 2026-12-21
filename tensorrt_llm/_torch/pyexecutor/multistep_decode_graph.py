@@ -213,6 +213,9 @@ class MultistepDecodeGraph:
             )
             children.extend((decode, capture(transition)))
         self._children = tuple(children)
+
+    def instantiate(self) -> None:
+        """Create the native parent after the runner takes ownership of this chain."""
         parent = _cuda_driver_check(driver.cuGraphCreate(0), "cuGraphCreate")
         self._parent = parent
         try:

@@ -410,6 +410,7 @@ class CUDAGraphRunner:
     multistep_enabled = False
     last_multistep_replay_key: KeyType | None = None
     _multistep_chain: "MultistepDecodeGraph | None" = None
+    _multistep_chain_key: KeyType | None = None
     _multistep_chain_signature: tuple | None = None
     _multistep_capture_failure: tuple[tuple, int] | None = None
 
@@ -1824,6 +1825,9 @@ class CUDAGraphRunner:
             try:
                 self._multistep_chain = MultistepDecodeGraph(
                     self.graphs[key], inputs, outputs, followups)
+                # Instantiation can fail and leave a parent that still needs cleanup.
+                self._multistep_chain_key = key
+                self._multistep_chain.instantiate()
             except Exception:
                 self._multistep_capture_failure = (signature, attempts + 1)
                 raise
@@ -1837,6 +1841,7 @@ class CUDAGraphRunner:
         if self._multistep_chain is not None:
             self._multistep_chain.close()
             self._multistep_chain = None
+            self._multistep_chain_key = None
 
     def _max_padded_batch_size(self) -> int:
         """Largest padded batch size ``_get_padded_batch`` may choose.
@@ -2475,8 +2480,8 @@ class CUDAGraphRunner:
 
     def retire_graphs(self, matches: Callable[[KeyType], bool]) -> None:
         """Retire selected captures after their last replay has completed."""
-        if self._multistep_chain_signature is not None and matches(
-                self._multistep_chain_signature[0]):
+        if self._multistep_chain_key is not None and matches(
+                self._multistep_chain_key):
             self._close_multistep_chain()
         if (self._multistep_capture_failure is not None
                 and matches(self._multistep_capture_failure[0][0])):
