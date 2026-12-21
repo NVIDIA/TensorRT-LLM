@@ -25,6 +25,7 @@ from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import (
 )
 from tensorrt_llm._torch.memory_buffer_utils import Buffers
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.mapping import Mapping
 
@@ -201,6 +202,7 @@ def test_explicit_eviction_skips_missing_or_short_caches() -> None:
     method = _FixedPositions(config=SimpleNamespace())
     method.kv_cache_manager = SimpleNamespace(
         num_extra_kv_tokens=1,
+        _retained_generation_allocations={},
         kv_cache_map={
             1: SimpleNamespace(is_active=False),
             2: SimpleNamespace(is_active=True, capacity=8, history_length=4),
@@ -359,6 +361,27 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("consumes", [False, True])
+def test_chunk_observation_only_requires_tp_agreement_for_consumers(consumes):
+    class Observer(_FixedPositions):
+        capabilities = EvictionCapabilities(kv_layouts=("dense_kv",), parallelism=("tp",))
+        uses_context_for_eviction = consumes
+
+        def on_context_chunk_end(self, requests):
+            return None
+
+    cache = make_fake_v2()
+    cache.mapping = Mapping(world_size=2, rank=0, tp_size=2)
+    policy = Observer(config=SimpleNamespace(changes_physical_kv_length=False))
+    policy.bind_kv_cache_managers(cache)
+    assert policy.cross_rank_stages == (("input",) if consumes else ())
+    with mock.patch.object(Distributed, "get") as group:
+        group.return_value.tp_allgather.return_value = [set(), set()]
+        policy.update_resources(ScheduledRequests())
+        assert group.return_value.tp_allgather.call_count == int(consumes)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("missing_on", ["local", "peer"])
 def test_missing_context_skips_only_that_request_on_every_rank(missing_on):
     from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
@@ -401,20 +424,19 @@ def test_missing_context_skips_only_that_request_on_every_rank(missing_on):
     }
 
     with mock.patch.object(Distributed, "get") as group:
-        first_chunk = SimpleNamespace(context_requests=requests)
+        first_chunk = ScheduledRequests()
+        first_chunk.context_requests_chunking = requests
         method.prepare_resources(first_chunk)
         observe(first_chunk, requests)
         # The second chunk is vetoed after preparation. Only its pending marks expire.
         for req in requests:
             req.is_first_context_chunk, req.is_last_context_chunk = False, True
-        vetoed = SimpleNamespace(context_requests=requests)
+        vetoed = ScheduledRequests()
+        vetoed.context_requests_last_chunk = requests
         method.prepare_resources(vetoed)
         observe(vetoed, None)
-        batch = SimpleNamespace(
-            context_requests=requests,
-            context_requests_last_chunk=requests,
-            generation_requests=requests,
-        )
+        batch = ScheduledRequests()
+        batch.context_requests_last_chunk = batch.generation_requests = requests
         method.prepare_resources(batch)
         observe(batch, requests)
         group.assert_not_called()
@@ -433,7 +455,8 @@ def test_missing_context_skips_only_that_request_on_every_rank(missing_on):
         assert not method.collect_eviction_requests([])
         peer.clear()
         first.is_first_context_chunk = True
-        retry = SimpleNamespace(context_requests=[first])
+        retry = ScheduledRequests()
+        retry.context_requests_last_chunk = [first]
         method.prepare_resources(retry)
         observe(retry, [first])
         assert [r.request for r in method.collect_eviction_requests(requests)] == requests

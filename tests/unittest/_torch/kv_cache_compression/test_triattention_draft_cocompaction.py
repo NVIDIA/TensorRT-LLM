@@ -437,6 +437,11 @@ def test_overlap_uses_actual_draft_width_per_request():
             is_active=True, capacity=10 + tail, history_length=2
         )
         draft.kv_cache_map[rid] = SimpleNamespace(is_active=True, capacity=16)
+    for cache in (target, draft):
+        cache._retained_generation_allocations[7] = 0
+        (other,) = manager.collect_eviction_requests(requests, reserved_ids={8})
+        assert other.request is requests[1]
+        del cache._retained_generation_allocations[7]
     batch = manager.collect_eviction_requests(requests, reserved_ids={7, 8})
     assert [(r.source_length, r.target_tail_length, r.draft_tail_length) for r in batch] == [
         (10, 4, 6),

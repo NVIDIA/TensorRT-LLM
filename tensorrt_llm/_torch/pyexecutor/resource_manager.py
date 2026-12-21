@@ -24,6 +24,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import (TYPE_CHECKING, Callable, Dict, List, Literal, NamedTuple,
                     Optional, Sequence, Set, Tuple, Union, overload)
+from weakref import WeakValueDictionary
 
 import torch
 
@@ -3089,9 +3090,9 @@ class KVCacheCompressionManager(BaseResourceManager):
 
     # Declare the stages that exchange data on this deployment before the executor starts.
     cross_rank_stages: Tuple[CompressionStage, ...] = ()
-    _uses_context_for_eviction = False
+    uses_context_for_eviction = False
     _missing_context_ids: Optional[Set[int]] = None
-    _context_batches: Dict[int, "ScheduledRequests"]
+    _context_batches: WeakValueDictionary[int, "ScheduledRequests"]
     _agreed_missing_ids: Optional[Set[int]] = None
     uses_iteration_lifecycle = True
     provides_cold_page_codec = False
@@ -3109,11 +3110,10 @@ class KVCacheCompressionManager(BaseResourceManager):
     ) -> None:
         hook = type(self).on_context_chunk_end
         if hook is not KVCacheCompressionManager.on_context_chunk_end and (
-                self._uses_context_for_eviction
-                or type(self).on_context_step_end
+                self.uses_context_for_eviction or type(self).on_context_step_end
                 is not KVCacheCompressionManager.on_context_step_end):
             self._missing_context_ids = set()
-            self._context_batches = {}
+            self._context_batches = WeakValueDictionary()
         self.config = config
         self.pretrained_config = pretrained_config
         self.kv_cache_manager: Optional["KVCacheManagerV2"] = None
@@ -3345,16 +3345,17 @@ class KVCacheCompressionManager(BaseResourceManager):
         completed = scheduled_batch.context_requests_last_chunk
         missing = self._missing_context_ids
         if missing is not None:
-            if completed:
-                missing = missing.copy()
-                for req in completed:
-                    rid = req.py_request_id
-                    if self._context_batches.get(rid) is not scheduled_batch:
-                        missing.add(rid)
-                        continue
+            for req in completed:
+                rid = req.py_request_id
+                if self._context_batches.get(rid) is scheduled_batch:
                     del self._context_batches[rid]
-                    if req.is_finished:
-                        missing.add(rid)
+                    if not req.is_finished:
+                        continue
+                # Extra exclusions apply only to this update.
+                if rid not in missing:
+                    if missing is self._missing_context_ids:
+                        missing = missing.copy()
+                    missing.add(rid)
             self._agreed_missing_ids = self._missing_context_inputs(missing)
             if completed and self._agreed_missing_ids:
                 completed = [

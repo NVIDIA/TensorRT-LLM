@@ -429,6 +429,8 @@ def test_context_chunk_end_on_pipeline_stage_without_logits(last_stage):
         types.SimpleNamespace(is_dummy=False, context_chunk_size=2)
     ]
     assert _run_forward_step(executor, batch, microbatch_id=0) is None
+    engine.forward.assert_called_once()
+    executor._handle_errors.assert_not_called()
     if last_stage:
         executor._on_context_chunk_end.assert_not_called()
     else:

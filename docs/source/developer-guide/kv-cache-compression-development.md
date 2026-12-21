@@ -164,8 +164,9 @@ before the previous iteration's resource update. Keep the callback local
 and read-only with respect to KV pages. Ranks without prefill work skip it.
 The existing `on_context_step_end` still receives only completed prompts.
 Return the IDs of requests with missing observations from `on_context_chunk_end`.
-A local observer alone requires no rank coordination. When a final-context
-hook or an eviction policy consumes observations, ranks sharing requests
+A local observer alone requires no rank coordination. Set
+`uses_context_for_eviction = True` if candidate selection needs these observations.
+For this case and for observers with a final-context hook, ranks sharing requests
 exchange missing IDs on the CPU once per update. Local misses persist until
 release or replay. Peer misses apply only to that update. The final-context
 hook only sees live requests observed in the same forward.

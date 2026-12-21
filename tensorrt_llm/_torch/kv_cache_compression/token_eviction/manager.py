@@ -107,7 +107,6 @@ def kv_layout_kind(manager: KVCacheManagerV2) -> KVLayoutKind:
 class TokenEvictionManager(KVCacheCompressionManager):
     """Coordinate requests and rank participation for token eviction."""
 
-    _uses_context_for_eviction = True
     capabilities = EvictionCapabilities()
     supported_speculative_modes: tuple[SpeculativeDecodingMode, ...] = ()
     # Target and draft slots that KVCM could not reclaim while a request was suspended.
@@ -173,6 +172,8 @@ class TokenEvictionManager(KVCacheCompressionManager):
         """Resolve live requests and align peer scoring, including empty ranks."""
         manager, draft = self.kv_cache_manager, self.draft_kv_cache_manager
         unreclaimed = self._unreclaimed_slots
+        retained = manager._retained_generation_allocations
+        draft_retained = draft._retained_generation_allocations if draft is not None else ()
         missing = self._missing_context_ids
         group = self.stage_group("scoring")
         if missing is not None:
@@ -190,7 +191,8 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 ):
                     continue
                 rid = request.py_request_id
-                if missing and rid in missing:
+                # A veto leaves an unwritten slot even with zero draft tokens.
+                if rid in retained or rid in draft_retained or (missing and rid in missing):
                     continue
                 target_cache = manager.kv_cache_map.get(rid)
                 if target_cache is None:
