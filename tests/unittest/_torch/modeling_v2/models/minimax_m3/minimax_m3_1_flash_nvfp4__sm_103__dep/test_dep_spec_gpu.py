@@ -29,7 +29,7 @@
 * `later_key_merge.merge_later_keys` agrees with a float64 merge of the same operands, and FP8 E4M3 block keys and
   values give the bits of their bf16 widening. On FP8 E4M3 block keys and values with a finite right window, it
   agrees with the stock `dflash_merge_future_block_attention` at the PDL request limit and one request past it.
-* `decode_merge.decode_merge` gives, bit for bit, FlashInfer's trtllm-gen decode with `return_lse` followed by
+* `decode_merge.decode_merge` gives, bit for bit, native TRTLLM-Gen decode with `return_lse` followed by
   `later_key_merge.launch` on that log-sum-exp, on bf16 and FP8 E4M3 draft pools, without and with PDL.
 """
 
@@ -579,12 +579,11 @@ def test_later_key_merge_on_fp8_block_matches_stock_merge(batch):
 
 
 class _Drafter:
-    """The drafter attributes `decode_merge` reads: the trtllm-gen workspace, counters and SM count."""
+    """The drafter attributes `decode_merge` reads: the trtllm-gen workspace and counters."""
 
     def __init__(self):
         self._dflash_trtllm_gen_workspace = torch.zeros(128 << 20, dtype=torch.uint8, device="cuda")
         self._dflash_trtllm_gen_counters = torch.zeros(1 << 16, dtype=torch.uint8, device="cuda")
-        self._dflash_trtllm_gen_sm_count = torch.cuda.get_device_properties(0).multi_processor_count
 
 
 def _decode_operands(batch, cache_dtype, seed):
@@ -617,14 +616,6 @@ def _decode_operands(batch, cache_dtype, seed):
     return query, key, value, cache, tables, seq_lens, pages_per * PAGE
 
 
-def _bind_native_ops():
-    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep import (  # noqa: E501
-        native_ops,
-    )
-
-    decode_merge.bind(native_ops)
-
-
 @needs_sm103
 @pytest.mark.parametrize(
     "cache_dtype, batch, pdl_max_requests",
@@ -636,23 +627,30 @@ def _bind_native_ops():
     ],
 )
 def test_decode_merge_matches_decode_with_lse_and_merge(cache_dtype, batch, pdl_max_requests):
-    import flashinfer.decode
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
+        trtllm_gen_gqa_decode,
+    )
 
-    _bind_native_ops()
     drafter = _Drafter()
     query, key, value, cache, tables, seq_lens, max_seq_len = _decode_operands(
         batch, cache_dtype, 100 * batch + pdl_max_requests
     )
     pdl = batch <= pdl_max_requests
     expected = torch.empty(batch * BLK, HQ, HD, dtype=torch.bfloat16, device="cuda")
-    _, lse_log2 = flashinfer.decode.trtllm_batch_decode_with_kv_cache(
-        query=query.view(-1, HQ, HD), kv_cache=(cache[:, 0], cache[:, 1]),
-        workspace_buffer=drafter._dflash_trtllm_gen_workspace, block_tables=tables, seq_lens=seq_lens,
-        max_seq_len=max_seq_len, bmm1_scale=SCALE, bmm2_scale=1.0, window_left=WINDOW[0], out=expected,
-        sinks=None, enable_pdl=pdl, kv_layout="HND", backend="trtllm-gen", q_len_per_req=BLK, max_q_len=None,
-        cum_seq_lens_q=None, kv_cache_sf=None, uses_shared_paged_kv_idx=True, bmm1_scale_log2=None,
-        return_lse=True, multi_ctas_kv_counter_buffer=drafter._dflash_trtllm_gen_counters,
-    )  # fmt: skip
+    _, lse_log2 = trtllm_gen_gqa_decode(
+        query.view(-1, HQ, HD),
+        cache,
+        drafter._dflash_trtllm_gen_workspace,
+        tables,
+        seq_lens,
+        max_seq_len,
+        bmm1_scale=SCALE,
+        window_left=WINDOW[0],
+        out=expected,
+        q_len_per_req=BLK,
+        return_lse=True,
+        multi_ctas_kv_counter_buffer=drafter._dflash_trtllm_gen_counters,
+    )
     later_key_merge.launch(
         expected, lse_log2, query, key, value, SCALE, WINDOW[1], pdl=pdl, from_stats=False
     )

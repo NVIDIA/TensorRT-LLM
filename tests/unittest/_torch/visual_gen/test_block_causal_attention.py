@@ -999,42 +999,32 @@ def test_q_only_rejects_invalid_reads_before_native_launch(monkeypatch: pytest.M
 def test_graph_replay_after_larger_plan_warmup(monkeypatch, backend: str) -> None:
     """T1: a captured paged-attention output still matches FP32 SDPA after scratch growth.
 
-    TRTLLM reuses a workspace bucket for 40 then 48 tokens; FlashInfer grows its counters
-    past the SM-count floor. Weak references and saved addresses prove the captured allocation
-    survives; allocator churn makes an accidentally released allocation observable.
+    The FlashInfer backend's native paged context has no persistent scratch. It must still
+    replay correctly after a larger launch. TRTLLM reuses the same workspace bucket.
     """
     torch.manual_seed(15)
     buffers = []
-
-    def record(buffer: torch.Tensor) -> None:
-        buffers.append((weakref.ref(buffer), buffer.data_ptr(), buffer.numel()))
-
-    if backend == "flashinfer":
-        monkeypatch.setattr(FlashInferAttention, "_trtllm_gen_paged_buffers", {})
-        get_buffers = FlashInferAttention._trtllm_gen_buffers
-
-        def recording_buffers(
-            cls: type[FlashInferAttention], q: torch.Tensor, batch_size: int
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-            workspace, counters = get_buffers(q, batch_size)
-            record(counters)
-            return workspace, counters
-
-        monkeypatch.setattr(
-            FlashInferAttention, "_trtllm_gen_buffers", classmethod(recording_buffers)
-        )
-    else:
+    if backend == "trtllm":
         monkeypatch.setattr(TrtllmAttention, "_paged_kv_workspaces", {})
         native_attention = FallbackFmha.attention
 
         def recording_attention(**kwargs) -> None:
             native_attention(**kwargs)
-            record(kwargs["workspace"])
+            buffer = kwargs["workspace"]
+            buffers.append((weakref.ref(buffer), buffer.data_ptr(), buffer.numel()))
 
         monkeypatch.setattr(FallbackFmha, "attention", staticmethod(recording_attention))
+    else:
+        import flashinfer.prefill
 
-    sm_count = torch.cuda.get_device_properties(DEVICE).multi_processor_count
-    small_chunk, large_chunk = (40, 48) if backend == "trtllm" else (8, 1 << sm_count.bit_length())
+        def unexpected_flashinfer(*args, **kwargs) -> None:
+            pytest.fail("Paged rollout must run native TRTLLM-Gen")
+
+        monkeypatch.setattr(
+            flashinfer.prefill, "trtllm_batch_context_with_kv_cache", unexpected_flashinfer
+        )
+
+    small_chunk, large_chunk = (40, 48) if backend == "trtllm" else (8, 16)
     small = make_cache(32, spec=spec_for(chunk=small_chunk, causal_blocks={small_chunk: 1}))
     large = make_cache(32, spec=spec_for(chunk=large_chunk, causal_blocks={1: large_chunk}))
     try:
@@ -1044,9 +1034,10 @@ def test_graph_replay_after_larger_plan_warmup(monkeypatch, backend: str) -> Non
         q, k, v = rand_qkv(small_chunk)
         plan = small.plan(small_chunk)
         small.write_staged(0, k, v, plan)
-        with pytest.raises(RuntimeError, match="first needed during CUDA graph capture"):
-            with gc_safe_capture(torch.cuda.CUDAGraph()):
-                attention.forward_paged_kv(q[None], small.kv_buffer(0), small.tables(plan))
+        if backend == "trtllm":
+            with pytest.raises(RuntimeError, match="first needed during CUDA graph capture"):
+                with gc_safe_capture(torch.cuda.CUDAGraph()):
+                    attention.forward_paged_kv(q[None], small.kv_buffer(0), small.tables(plan))
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
@@ -1055,16 +1046,15 @@ def test_graph_replay_after_larger_plan_warmup(monkeypatch, backend: str) -> Non
         graph = torch.cuda.CUDAGraph()
         with gc_safe_capture(graph):
             output = run(attention, small, q, k, v)
-        captured_ref, captured_ptr, captured_size = buffers[-1]
+        captured = buffers[-1] if backend == "trtllm" else None
         run(attention, large, *rand_qkv(large_chunk), causal_block_size=1)
-        if backend == "trtllm":
+        if captured is not None:
+            captured_ref, captured_ptr, captured_size = captured
             assert buffers[-1][1] == captured_ptr, "larger plan must reuse the captured bucket"
-        else:
-            assert buffers[-1][2] > captured_size, "larger plan must require a larger allocation"
-        assert captured_ref() is not None, "captured scratch allocation was released"
-        assert captured_ref().data_ptr() == captured_ptr, "captured scratch storage moved"
-        scratch = torch.empty(captured_size, dtype=torch.uint8, device=DEVICE)
-        scratch.fill_(0xA5)
+            assert captured_ref() is not None, "captured scratch allocation was released"
+            assert captured_ref().data_ptr() == captured_ptr, "captured scratch storage moved"
+            scratch = torch.empty(captured_size, dtype=torch.uint8, device=DEVICE)
+            scratch.fill_(0xA5)
         q2, k2, v2 = rand_qkv(small_chunk)
         q.copy_(q2), k.copy_(k2), v.copy_(v2)
         graph.replay()

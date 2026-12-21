@@ -87,6 +87,47 @@ def _reference_prefix_state(
     return out.view(rows, num_heads, head_dim), lse2.view(rows, num_heads)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="Native paged context requires SM10x",
+)
+def test_native_prefix_output_and_lse_match_dense_attention():
+    """A beam group shares one prompt. The tail merge requires its base-2 LSE."""
+    from tensorrt_llm._torch.attention.backends.fmha.trtllm_gen_prepared_decode import (
+        trtllm_gen_paged_context,
+    )
+
+    gen = torch.Generator(device="cuda").manual_seed(1234)
+    # Each slot has three layers. Read the last layer in reverse page order.
+    pages = torch.randn(2, 3, 2, 2, 32, 128, device="cuda", dtype=torch.bfloat16, generator=gen)
+    pool = pages[:, -1]
+    q = torch.randn(4, 8, 128, device="cuda", dtype=torch.bfloat16, generator=gen)
+    out = torch.empty_like(q)
+    lse = torch.empty(q.shape[:2], dtype=torch.float32, device="cuda")
+    cu_kv = torch.tensor([0, 37], dtype=torch.int32, device="cuda")
+    trtllm_gen_paged_context(
+        q,
+        pool,
+        torch.tensor([[1, 0]], dtype=torch.int32, device="cuda"),
+        cu_kv[1:],
+        torch.tensor([0, 4], dtype=torch.int32, device="cuda"),
+        cu_kv,
+        4,
+        64,
+        out,
+        causal=False,
+        q_scaling=1.5,
+        lse=lse,
+        shared_page_ids=True,
+    )
+    k, v = pool.flip(0).permute(1, 0, 3, 2, 4).reshape(2, 64, 2, 128)[:, :37]
+    ref, ref_lse = _reference_prefix_state(
+        q, k.expand(4, -1, -1, -1), v.expand(4, -1, -1, -1), 2, 1.0 / (1.5 * math.sqrt(128))
+    )
+    torch.testing.assert_close(out.float(), ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(lse, ref_lse, atol=2e-2, rtol=0)
+
+
 @pytest.mark.parametrize("tail_len, with_mask, group", [(4, True, 2), (1, False, 4), (3, False, 1)])
 def test_merge_prefix_and_tail_matches_dense_attention(tail_len, with_mask, group):
     """Merge prefix and tail matches dense attention."""

@@ -1245,6 +1245,7 @@ void TrtllmGenFmha<MHA>::runGenerationImpl(MHA const& op, FmhaParams const& p, c
     // Cross-attention only.
     preprocessingParms.encoder_seq_lens = cross_attention ? sequence_lengths : nullptr;
 
+    auto* runner = mGenerationRunner.get();
     if (preparedQuery)
     {
         auto const queryScalarType = p.getQueryInput().scalar_type();
@@ -1253,11 +1254,24 @@ void TrtllmGenFmha<MHA>::runGenerationImpl(MHA const& op, FmhaParams const& p, c
             : queryScalarType == torch::kBFloat16                                ? DATA_TYPE_BF16
             : queryScalarType == torch::kHalf                                    ? DATA_TYPE_FP16
                                                                                  : DATA_TYPE_FP32;
-        TLLM_CHECK_WITH_INFO(queryDataType == mGenerationQDataType,
-            "The prepared query must have the dtype of the generation kernels' query.");
-        bool const queryIsFp8 = queryDataType == DATA_TYPE_E4M3;
-        TLLM_CHECK_WITH_INFO(!queryIsFp8 || (p.getBmm1Scale() != nullptr && p.getBmm2Scale() != nullptr),
-            "An FP8 prepared query requires bmm1_scale and bmm2_scale.");
+        if (queryDataType == DATA_TYPE_BF16 && op.quant_mode.hasFp8KvCache() && !op.is_fp8_out && !op.is_fp4_out)
+        {
+            // The same cached op can receive FP8 or BF16 prepared queries.
+            if (!mBf16QueryFp8KvRunner)
+            {
+                mBf16QueryFp8KvRunner = std::make_unique<TllmGenFmhaRunner>(
+                    DATA_TYPE_BF16, DATA_TYPE_E4M3, DATA_TYPE_E4M3, DATA_TYPE_BF16);
+            }
+            runner = mBf16QueryFp8KvRunner.get();
+        }
+        else
+        {
+            TLLM_CHECK_WITH_INFO(queryDataType == mGenerationQDataType,
+                "The prepared query must have the dtype of the generation kernels' query.");
+        }
+        TLLM_CHECK_WITH_INFO(
+            mGenerationQDataType != DATA_TYPE_E4M3 || (p.getBmm1Scale() != nullptr && p.getBmm2Scale() != nullptr),
+            "Prepared decode with a quantized KV cache requires bmm1_scale and bmm2_scale.");
     }
     else
     {
@@ -1430,11 +1444,12 @@ void TrtllmGenFmha<MHA>::runGenerationImpl(MHA const& op, FmhaParams const& p, c
     tllmRunnerParams.mForcePrepareSpecDecTreeMask = p.meta.force_prepare_spec_dec_tree_mask;
     tllmRunnerParams.mSkipSoftmaxThresholdScaleFactor
         = static_cast<float>(p.fwd.sparse_runtime_params.threshold_scale_factor_decode);
-    launchGeneration(p, tllmRunnerParams);
+    launchGeneration(p, tllmRunnerParams, *runner);
 }
 
 template <typename AttentionVariant>
-void TrtllmGenFmha<AttentionVariant>::launchGeneration(FmhaParams const& p, TllmGenFmhaRunnerParams& runnerParams)
+void TrtllmGenFmha<AttentionVariant>::launchGeneration(
+    FmhaParams const& p, TllmGenFmhaRunnerParams& runnerParams, TllmGenFmhaRunner& runner)
 {
     runnerParams.softmaxStatsPtr = p.getSoftmaxStatsTensor();
     float* const softmaxLse = p.returnsLse() ? p.fwd.softmax_stats_tensor->data_ptr<float>() : nullptr;
@@ -1446,7 +1461,7 @@ void TrtllmGenFmha<AttentionVariant>::launchGeneration(FmhaParams const& p, Tllm
         runnerParams.multiCtasKvScratchPtr
             = static_cast<int8_t*>(runnerParams.multiCtasKvScratchPtr) + trtllmGenSoftmaxStatsBytes(p);
     }
-    mGenerationRunner->run(runnerParams);
+    runner.run(runnerParams);
     if (softmaxLse != nullptr)
     {
         invokeFmhaSoftmaxStatsToLse(runnerParams.softmaxStatsPtr, softmaxLse, static_cast<int32_t>(p.num_tokens),
@@ -1637,7 +1652,7 @@ void TrtllmGenFmha<MLA>::runGenerationImpl(MLA const& op, FmhaParams const& p, c
         }
     }
 
-    launchGeneration(p, tllmRunnerParams);
+    launchGeneration(p, tllmRunnerParams, *mGenerationRunner);
     sync_check_cuda_error(stream);
 }
 
