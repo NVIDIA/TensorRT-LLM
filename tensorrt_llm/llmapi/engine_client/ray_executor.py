@@ -78,6 +78,8 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         self._memory_control_failed = False
         self._memory_operation_active: str | None = None
         self._memory_parked_tags: set[str] = set()
+        self._collective_shutdown: Optional[bool] = None
+        self._setup_failed: bool = False
         self.has_start_local_cluser = False
         runtime_env = {
             "env_vars": {
@@ -739,7 +741,13 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             self._collective_shutdown = any(result)
 
     def setup_engine_remote(self):
-        result = self.collective_rpc("setup_engine", non_block=False)
+        self._setup_failed = False
+        try:
+            result = self.collective_rpc("setup_engine", non_block=False)
+        except BaseException:
+            self._setup_failed = True
+            self._collective_shutdown = False
+            raise
         self._record_collective_shutdown(result)
         return result
 
@@ -751,7 +759,13 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             )
 
         # Setup engine on all workers
-        result = await self.collective_rpc_async("setup_engine")
+        self._setup_failed = False
+        try:
+            result = await self.collective_rpc_async("setup_engine")
+        except BaseException:
+            self._setup_failed = True
+            self._collective_shutdown = False
+            raise
         self._record_collective_shutdown(result)
         logger.info("setup_engine_remote_async finished")
 
@@ -804,30 +818,32 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
 
         # Then, shutdown the workers
         if hasattr(self, 'workers') and self.workers is not None:
-            agreed = getattr(self, "_collective_shutdown", None)
-            use_collective = (bool(agreed) if agreed is not None else
-                              uses_collective_shutdown(
-                                  getattr(self, "worker_kwargs",
-                                          {}).get("llm_args")))
-            if use_collective:
-                self._shutdown_workers_collectively()
-            else:
-                try:
-                    shutdown_refs = [
-                        worker.shutdown.remote() for worker in self.workers
-                    ]
-                    # Add timeout to prevent indefinite hanging
-                    ray.get(shutdown_refs, timeout=30.0)
-                except ray.exceptions.GetTimeoutError:
-                    logger.warning(
-                        "Timeout waiting for workers to shutdown after 30 seconds"
-                    )
-                except Exception as e:
-                    logger.warning(f"Error shutting down: {e}")
+            if not getattr(self, "_setup_failed", False):
+                agreed = getattr(self, "_collective_shutdown", None)
+                use_collective = (bool(agreed) if agreed is not None else
+                                  uses_collective_shutdown(
+                                      getattr(self, "worker_kwargs",
+                                              {}).get("llm_args")))
+                if use_collective:
+                    self._shutdown_workers_collectively()
+                else:
+                    try:
+                        shutdown_refs = [
+                            worker.shutdown.remote() for worker in self.workers
+                        ]
+                        # Add timeout to prevent indefinite hanging
+                        ray.get(shutdown_refs, timeout=30.0)
+                    except ray.exceptions.GetTimeoutError:
+                        logger.warning(
+                            "Timeout waiting for workers to shutdown after 30 seconds"
+                        )
+                    except Exception as e:
+                        logger.warning(f"Error shutting down: {e}")
 
-            # The engines are already stopped by the shutdown RPC above, so
-            # kill the actor processes explicitly instead of relying on
-            # handle garbage collection. ray.kill() only *initiates* an
+            # The engines are already stopped by the shutdown RPC above (or setup
+            # failed and actors must be killed directly without running peer
+            # collectives), so kill the actor processes explicitly instead of
+            # relying on handle garbage collection. ray.kill() only *initiates* an
             # asynchronous kill; _wait_for_cluster_resource_release() below
             # blocks until Ray has reclaimed the workers' resources.
             for worker in self.workers:

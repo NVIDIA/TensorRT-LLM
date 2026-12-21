@@ -32,7 +32,8 @@ import torch
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
-_RETAINED_FAILED_IPC: list[object] = []
+_RETAINED_OWNERS: list[object] = []
+_RETAINED_FAILED_IPC = _RETAINED_OWNERS
 
 
 def peer_host_info() -> tuple[str, str]:
@@ -189,7 +190,12 @@ class PeerBuffers:
         except RuntimeError as e:
             logger.warning(f"IPC peer buffers failed: {e}")
         # A rank whose allocation failed sends None in place of its handle: then no rank opens any.
-        handles = dist.tp_allgather(handle)
+        try:
+            handles = dist.tp_allgather(handle)
+        except BaseException:
+            if handle is not None:
+                cls._quarantine_ipc_memory(ipc)
+            raise
         if None in handles:
             return None
         ok = True
@@ -206,7 +212,12 @@ class PeerBuffers:
             logger.warning(f"IPC peer buffers failed: {e}")
             ok = False
         # Opening a peer handle can fail on one rank only: every rank falls back together.
-        if not all(dist.tp_allgather(ok)):
+        try:
+            all_ok = all(dist.tp_allgather(ok))
+        except BaseException:
+            cls._quarantine_ipc_memory(ipc)
+            raise
+        if not all_ok:
             close_ok = True
             for r, ptr in enumerate(ipc.peer_ptrs):
                 if r != mapping.tp_rank and ptr != 0:
@@ -218,19 +229,16 @@ class PeerBuffers:
             try:
                 all_closed = all(dist.tp_allgather(close_ok))
             except BaseException:
-                ipc.open_ipc = False
-                _RETAINED_FAILED_IPC.append(ipc)
+                cls._quarantine_ipc_memory(ipc)
                 raise
             if not all_closed:
-                ipc.open_ipc = False
-                _RETAINED_FAILED_IPC.append(ipc)
+                cls._quarantine_ipc_memory(ipc)
                 return None
             local_ptr = ipc.peer_ptrs[mapping.tp_rank]
             if local_ptr != 0:
                 err = cudart.cudaFree(local_ptr)[0]
                 if err != cudart.cudaError_t.cudaSuccess:
-                    ipc.open_ipc = False
-                    _RETAINED_FAILED_IPC.append(ipc)
+                    cls._quarantine_ipc_memory(ipc)
                     return None
                 ipc.peer_ptrs[mapping.tp_rank] = 0
             ipc.local_ptr = 0
@@ -239,8 +247,12 @@ class PeerBuffers:
                 IpcMemory._live.pop(id(ipc), None)
             return None
         # No rank writes before every rank's allocation is zeroed.
-        torch.cuda.synchronize()
-        dist.tp_barrier()
+        try:
+            torch.cuda.synchronize()
+            dist.tp_barrier()
+        except BaseException:
+            cls._quarantine_ipc_memory(ipc)
+            raise
         return cls(ipc.local_ptr, ipc.peer_ptrs, nbytes, PeerTransport.IPC, ipc)
 
     @classmethod
@@ -249,20 +261,180 @@ class PeerBuffers:
 
         # An mpi4py communicator or, without MPI, a ProcessGroupComm: only the calls both have.
         comm = TpMnnvlMemory.get_comm(mapping)
+        mem = None
+        ok = False
         try:
             mem = TpMnnvlMemory(mapping, nbytes)
             mem.as_torch_strided_tensor(torch.uint8)[mapping.tp_rank].zero_()
+            ok = True
         except RuntimeError as e:
             logger.warning(f"MNNVL peer buffers failed: {e}")
-            mem = None
         # Importing or mapping a peer handle can fail on one rank only: every rank falls back together.
-        if not all(comm.allgather(mem is not None)):
+        try:
+            all_ok = all(comm.allgather(ok))
+        except BaseException:
+            if mem is not None:
+                cls._quarantine_mnnvl_memory(mem)
+            raise
+        if not all_ok:
+            if mem is not None:
+                try:
+                    mem.close()
+                except BaseException as e:
+                    logger.warning(f"MNNVL peer buffers rollback close failed: {e}")
+                    cls._quarantine_mnnvl_memory(mem)
             return None
-        torch.cuda.synchronize()
-        # Every rank zeroed its buffer before any rank writes into it.
-        comm.barrier()
+        assert mem is not None
+        try:
+            torch.cuda.synchronize()
+            # Every rank zeroed its buffer before any rank writes into it.
+            comm.barrier()
+        except BaseException:
+            cls._quarantine_mnnvl_memory(mem)
+            raise
         peers = [mem.ptr + r * mem.rank_stride for r in range(mapping.tp_size)]
         return cls(peers[mapping.tp_rank], peers, nbytes, PeerTransport.MNNVL, mem)
+
+    @staticmethod
+    def _quarantine_ipc_memory(ipc: object) -> None:
+        ipc.open_ipc = False  # type: ignore[attr-defined]
+        _RETAINED_OWNERS.append(ipc)
+
+    @staticmethod
+    def _quarantine_mnnvl_memory(owner: object) -> None:
+        quarantine = getattr(owner, "quarantine", None)
+        if callable(quarantine):
+            quarantine()
+        _RETAINED_OWNERS.append(owner)
+
+    @classmethod
+    def quarantine_many(cls, bufs_list: Sequence["PeerBuffers"]) -> None:
+        """Retain exported PeerBuffers safely until process exit so destructors never free them."""
+        from tensorrt_llm._ipc_utils import IpcMemory
+
+        retained_bytes = 0
+        for bufs in bufs_list:
+            ka = getattr(bufs, "_keepalive", None)
+            retained_bytes += int(getattr(bufs, "nbytes", 0))
+            if bufs.transport == PeerTransport.IPC and isinstance(ka, IpcMemory):
+                cls._quarantine_ipc_memory(ka)
+                bufs._keepalive = None
+            else:
+                quarantine = getattr(ka, "quarantine", None)
+                if callable(quarantine):
+                    quarantine()
+                # Keep bufs._keepalive (e.g. TpMnnvlMemory) attached so the backing export stays mapped.
+                _RETAINED_OWNERS.append(bufs)
+        if bufs_list:
+            logger.warning(
+                f"Retaining {len(bufs_list)} peer buffer(s) ({retained_bytes / 1048576:.1f} MiB) "
+                "until process exit; restart the worker process to reclaim GPU memory."
+            )
+
+    @classmethod
+    def close_many_two_phase(
+        cls,
+        bufs_list: Sequence["PeerBuffers"],
+        mapping: Mapping,
+        *,
+        collective_safe: bool,
+        local_ok: bool = True,
+        local_error: Optional[BaseException] = None,
+    ) -> None:
+        """Release PeerBuffers honoring the CUDA IPC and MNNVL collective lifetime contract."""
+        if not bufs_list:
+            if local_error is not None:
+                raise local_error
+            return
+        if not collective_safe:
+            cls.quarantine_many(bufs_list)
+            if local_error is not None:
+                raise local_error
+            return
+        from cuda.bindings import runtime as cudart
+
+        from tensorrt_llm._ipc_utils import IpcMemory
+
+        from .communicator import Distributed
+
+        dist = Distributed.get(mapping)
+        rank = int(mapping.tp_rank)
+        ipc_bufs: list[tuple[PeerBuffers, IpcMemory]] = []
+        mnnvl_bufs: list[PeerBuffers] = []
+        close_ok = bool(local_ok)
+        close_errors: list[str] = []
+        # Phase 1: close peer IPC imports on every rank before any rank frees its exported buffer.
+        # Keep bufs._keepalive attached until the collective vote completes or owners are quarantined.
+        try:
+            for bufs in bufs_list:
+                ka = getattr(bufs, "_keepalive", None)
+                if bufs.transport == PeerTransport.IPC and isinstance(ka, IpcMemory):
+                    if local_ok:
+                        for r, ptr in enumerate(ka.peer_ptrs):
+                            if r != rank and ptr != 0:
+                                err = cudart.cudaIpcCloseMemHandle(ptr)[0]
+                                if err == cudart.cudaError_t.cudaSuccess:
+                                    ka.peer_ptrs[r] = 0
+                                else:
+                                    close_ok = False
+                                    close_errors.append(
+                                        f"cudaIpcCloseMemHandle(rank={r}) failed: {err}"
+                                    )
+                    ipc_bufs.append((bufs, ka))
+                else:
+                    mnnvl_bufs.append(bufs)
+            all_closed = all(dist.tp_allgather(close_ok))
+        except BaseException:
+            cls.quarantine_many(bufs_list)
+            raise
+        if not all_closed:
+            cls.quarantine_many(bufs_list)
+            if local_error is not None:
+                raise local_error
+            detail = "; ".join(close_errors) or "peer rank failed to drain or close IPC import"
+            raise RuntimeError(
+                f"PeerOffload V2 IPC import teardown failed; exports retained: {detail}"
+            )
+        # Phase 2: all peer imports are confirmed closed; release IPC and MNNVL owners explicitly
+        # and include all release failures in the final collective vote.
+        free_errors: list[str] = []
+        for bufs, ka in ipc_bufs:
+            bufs._keepalive = None
+            local_ptr = ka.peer_ptrs[rank]
+            if local_ptr != 0:
+                err = cudart.cudaFree(local_ptr)[0]
+                if err != cudart.cudaError_t.cudaSuccess:
+                    cls._quarantine_ipc_memory(ka)
+                    free_errors.append(f"cudaFree(rank={rank}) failed: {err}")
+                    continue
+                ka.peer_ptrs[rank] = 0
+            ka.local_ptr = 0
+            ka.open_ipc = False
+            with IpcMemory._live_lock:
+                IpcMemory._live.pop(id(ka), None)
+        for bufs in mnnvl_bufs:
+            ka = getattr(bufs, "_keepalive", None)
+            if ka is None:
+                continue
+            close_fn = getattr(ka, "close", None)
+            try:
+                if callable(close_fn):
+                    close_fn()
+                elif hasattr(ka, "ptr") and hasattr(type(ka), "close_mnnvl_memory"):
+                    type(ka).close_mnnvl_memory(ka.ptr)
+            except BaseException as err:
+                quarantine = getattr(ka, "quarantine", None)
+                if callable(quarantine):
+                    quarantine()
+                _RETAINED_OWNERS.append(bufs)
+                free_errors.append(f"MNNVL close(rank={rank}) failed: {err}")
+                continue
+            bufs._keepalive = None
+        all_freed = all(dist.tp_allgather(not free_errors))
+        if free_errors:
+            raise RuntimeError(f"PeerOffload V2 export free failed: {'; '.join(free_errors)}")
+        if not all_freed:
+            raise RuntimeError("PeerOffload V2 export free failed on peer rank")
 
 
 __all__ = [

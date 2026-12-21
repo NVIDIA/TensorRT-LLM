@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import (KvCacheConnectorAdmissionConfig,
                                               StoreHostDonorConfig)
 
+    from ..distributed.peer_offload_v2 import PeerOffloadV2Session
     from ..models.checkpoints.base_checkpoint_loader import BaseCheckpointLoader
 
 from ..attention.backends.fp4_mla.config import \
@@ -1054,7 +1055,7 @@ def _init_peer_offload_session(
     peer_offload_transferred: list[bool],
     allocation_scope: Callable[[ExecutorMemoryType],
                                Any] = (lambda _stage: nullcontext()),
-):
+) -> "Optional[PeerOffloadV2Session]":
     """Negotiate and attach the optional CSA2 PeerOffload V2 session during startup."""
     if getattr(sparse_attention_config, "algorithm", None) != "csa2":
         return None
@@ -2218,7 +2219,7 @@ def _create_py_executor(
                 _register_store_host_donor_late(py_executor, store_host_donor,
                                                 dist)
         if peer_offload_session is not None:
-            peer_offload_session.check_fault(sync=True)
+            _check_peer_offload_startup_fault(peer_offload_session, dist)
         if start_worker:
             _start_worker(py_executor, store_host_donor, _startup_timer,
                           creation_metrics)
@@ -2245,6 +2246,30 @@ def _describe(error: BaseException) -> str:
         parts.append(f"{type(error).__name__}: {error}")
         error = error.__cause__
     return " <- ".join(parts)
+
+
+def _check_peer_offload_startup_fault(
+    peer_offload_session: "PeerOffloadV2Session",
+    dist: Distributed,
+) -> None:
+    """Agree across TP ranks that the PeerOffload V2 session is fault-free before worker start."""
+    fault_error: Optional[BaseException] = None
+    try:
+        peer_offload_session.check_fault(sync=True)
+    except BaseException as exc:  # noqa: BLE001 - re-raised after the vote
+        fault_error = exc
+    failures = [
+        failure for failure in dist.tp_allgather(
+            None if fault_error is
+            None else f"rank {dist.rank}: {_describe(fault_error)}")
+        if failure is not None
+    ]
+    if fault_error is not None:
+        raise fault_error
+    if failures:
+        raise RuntimeError(
+            "PeerOffload V2 startup fault check failed on peer rank(s): " +
+            "; ".join(failures))
 
 
 def _fleet_vote(dist: Distributed, step: Callable[[], None]) -> None:

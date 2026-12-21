@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, Callable, Optional, cast
+from typing import TYPE_CHECKING, Callable, Optional, Sequence, cast
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.distributed.peer_offload_v2 import PeerOffloadV2Channel
 
 import numpy as np
 import torch
@@ -916,7 +919,12 @@ class CSA2Indexer(Indexer):
         return -(-(o + s) // 256) * 256
 
     def _score_offload_parts(
-        self, recv: torch.Tensor, plan: CSA2PeerOffload, pbytes: list[int], heads: int, ch_pay
+        self,
+        recv: torch.Tensor,
+        plan: CSA2PeerOffload,
+        pbytes: list[int],
+        heads: int,
+        ch_pay: PeerOffloadV2Channel,
     ) -> torch.Tensor:
         sels = torch.empty((plan.rows, self.index_topk), dtype=torch.int32, device=recv.device)
         off = row = 0
@@ -944,7 +952,16 @@ class CSA2Indexer(Indexer):
         return sels
 
     def _run_groups_with_peer_offload(
-        self, metadata, kv_source, groups, plan, q_data, weights, q_scale, visible, output
+        self,
+        metadata: CSA2TrtllmMetadata,
+        kv_source: int,
+        groups: Sequence[CSA2IndexerGroup],
+        plan: CSA2PeerOffload,
+        q_data: torch.Tensor,
+        weights: torch.Tensor,
+        q_scale: torch.Tensor,
+        visible: torch.Tensor,
+        output: torch.Tensor,
     ) -> None:
         if weights.dtype != torch.float32:
             raise ValueError("CSA2 peer offload ships FP32 index weights")

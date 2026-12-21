@@ -323,12 +323,36 @@ class MnnvlMemory:
     def __init__(self, mapping: Mapping, size: int):
         self.mapping = mapping
         self.segment_size = size
+        self._closed = False
+        self._quarantined = False
         self.ptr, self.rank_stride = type(self).open_mnnvl_memory(self.mapping, size)
 
+    def quarantine(self) -> None:
+        """Retain this MNNVL mapping until process exit without automatic destructor release."""
+        self._quarantined = True
+
+    def close(self) -> None:
+        """Explicitly unmap and release this MNNVL allocation, raising on failure."""
+        if getattr(self, "_closed", False) or getattr(self, "_quarantined", False):
+            return
+        if not hasattr(self, "ptr"):
+            self._closed = True
+            return
+        try:
+            type(self).close_mnnvl_memory(self.ptr)
+        except BaseException:
+            self._quarantined = True
+            raise
+        self._closed = True
+
     def __del__(self):
-        if not sys.is_finalizing():
-            if hasattr(self, "ptr"):
-                type(self).close_mnnvl_memory(self.ptr)
+        if (
+            not sys.is_finalizing()
+            and not getattr(self, "_closed", False)
+            and not getattr(self, "_quarantined", False)
+            and hasattr(self, "ptr")
+        ):
+            type(self).close_mnnvl_memory(self.ptr)
 
     @property
     def mapped(self) -> bool:
@@ -821,25 +845,34 @@ class MnnvlMemory:
                 f"Skipping cleanup of MNNVL allocation in terminal state {record.state.value}"
             )
             return
-        cls.allocated_map.pop(ptr)
         if record.state is _MnnvlAllocationState.MAPPED:
-            cls._unmap_and_release_handles(record)
-        cls.address_refcnt[record.start_address] -= 1
-
-        if cls.address_refcnt[record.start_address] == 0:
-            cls.address_refcnt.pop(record.start_address)
+            try:
+                cls._unmap_and_release_handles(record)
+            except BaseException:
+                record.state = _MnnvlAllocationState.BROKEN
+                raise
+            record.state = _MnnvlAllocationState.UNMAPPED
+        if cls.address_refcnt[record.start_address] == 1:
             device_ptr = cuda.CUdeviceptr(record.start_address)
             # cuMemAddressFree wants the exact length that was reserved. Taking it from this
             # record is sound because _address_window_fits() only lets allocations share a
             # range when their communicators agree on size.
-            _check_cu_result(
-                cuda.cuMemAddressFree(device_ptr, record.comm_size * record.rank_stride)
-            )
+            try:
+                _check_cu_result(
+                    cuda.cuMemAddressFree(device_ptr, record.comm_size * record.rank_stride)
+                )
+            except BaseException:
+                record.state = _MnnvlAllocationState.BROKEN
+                raise
+            cls.address_refcnt.pop(record.start_address)
             if record.start_address == cls.current_start_address:
                 cls.current_start_address = 0
                 cls.current_rank_stride = 0
                 cls.current_mem_offset = 0
                 cls.current_address_comm_size = 0
+        else:
+            cls.address_refcnt[record.start_address] -= 1
+        cls.allocated_map.pop(ptr)
 
     @classmethod
     def _unmap_and_release_handles(cls, record: _MnnvlAllocationRecord) -> None:

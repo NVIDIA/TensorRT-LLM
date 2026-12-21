@@ -56,6 +56,7 @@ from tensorrt_llm.bindings.executor import (ContextPhaseParams,
 # yapf: enable
 from tensorrt_llm.bindings.internal.batch_manager import (LlmRequestType,
                                                           ReqIdsSet)
+from tensorrt_llm.executor._load_balance_env import uses_collective_shutdown
 from tensorrt_llm.executor.request import TruncateKVCacheRequest
 from tensorrt_llm.inputs.multimodal import (get_multimodal_item_metadata,
                                             strip_mm_data_for_generation)
@@ -4282,6 +4283,13 @@ class PyExecutor:
         self._shutdown_sampler_complete = False
         return True
 
+    @property
+    def uses_collective_shutdown(self) -> bool:
+        """Whether tearing down this executor requires all-rank collective cleanup."""
+        return bool(
+            uses_collective_shutdown(getattr(self, "llm_args", None))
+            or getattr(self, "_peer_offload_session", None) is not None)
+
     def terminal_cleanup(self, *, local_safe: bool = True) -> None:
         """Collectively release model resources after all worker threads stop.
 
@@ -4291,7 +4299,11 @@ class PyExecutor:
         """
         engines = getattr(self, "_terminal_model_engines", ())
         peer_offload_session = getattr(self, "_peer_offload_session", None)
+        retained_peer_error = getattr(self, "_peer_offload_quarantined_error",
+                                      None)
         if not engines and peer_offload_session is None:
+            if retained_peer_error is not None:
+                raise retained_peer_error
             return
         # A failed or undrained KV connector may still DMA into memory the
         # graphs and pools use: vote unsafe, but still join the collectives so
@@ -4338,6 +4350,16 @@ class PyExecutor:
             except BaseException as error:
                 collective_errors.append(error)
                 peer_safe = False
+                self._peer_offload_quarantined_error = RuntimeError(
+                    "PeerOffload V2 buffers were retained for process lifetime "
+                    f"after failed teardown ({error}); restart worker processes "
+                    "to reclaim GPU memory")
+            else:
+                if not peer_safe:
+                    self._peer_offload_quarantined_error = RuntimeError(
+                        "PeerOffload V2 buffers were retained for process lifetime "
+                        "because collective teardown was unsafe; restart worker "
+                        "processes to reclaim GPU memory")
             collective_safe = collective_safe and peer_safe
             self._peer_offload_session = None
 
@@ -4347,8 +4369,7 @@ class PyExecutor:
             raise collective_errors[0]
         if not collective_safe:
             raise RuntimeError(
-                "MoE load-balancer collective shutdown was not safe on every rank"
-            )
+                "Collective model-resource shutdown was not safe on every rank")
 
         local_errors = []
         for engine in engines:
@@ -4367,6 +4388,8 @@ class PyExecutor:
         if local_errors:
             raise local_errors[0]
         self._terminal_model_engines = ()
+        if retained_peer_error is not None:
+            raise retained_peer_error
 
     def local_cleanup(self) -> None:
         """Rank-local teardown for executors without collective EP resources.

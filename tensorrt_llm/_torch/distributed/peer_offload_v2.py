@@ -43,7 +43,7 @@ from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 
-from .peer_buffers import PeerBuffers, PeerTransport
+from .peer_buffers import _RETAINED_OWNERS, PeerBuffers, PeerTransport
 
 PEER_OFFLOAD_V2_ENV = "TRTLLM_CSA2_PEER_OFFLOAD_V2"
 PEER_OFFLOAD_V2_MIN_GAP_ENV = "TRTLLM_CSA2_PEER_OFFLOAD_MIN_GAP_US"
@@ -89,22 +89,40 @@ _MIN_AUTO_MAX_NUM_TOKENS = 4096
 _DESC_RING = 512
 
 _KERNEL_CACHE: dict[tuple[bool, bool, bool, int], tuple[Any, Any, Any, Any]] = {}
-_LOGGED: set[tuple[Any, ...]] = set()
-# Non-collective or failed teardowns park exported IPC buffers here until process exit so a live
-# peer cannot suffer CUDA UB from freeing memory while its IPC import handle is still open.
-_RETAINED_IPC_OWNERS: list[object] = []
+# Non-collective or failed teardowns park exported IPC/MNNVL buffers here until process exit so a
+# live peer cannot suffer CUDA UB from freeing memory while its import mapping is still open.
+_RETAINED_IPC_OWNERS = _RETAINED_OWNERS
 
 
 class PeerOffloadTimeoutError(TimeoutError):
     """Raised when a bounded 4-slot PeerOffload V2 device wait exceeds its timeout."""
 
 
+def _env_bool(env: str, default: bool) -> bool:
+    raw = os.environ.get(env)
+    if raw is None or not raw.strip():
+        return default
+    text = raw.strip()
+    if text == "1":
+        return True
+    if text == "0":
+        return False
+    raise ValueError(f"Invalid {env}={raw!r}: expected '0' or '1'")
+
+
 def _env_int(env: str, default: int, lo: int = 1, hi: int | None = None) -> int:
+    raw = os.environ.get(env)
+    if raw is None or not raw.strip():
+        return default
+    text = raw.strip()
+    bounds = f"[{lo}, {hi}]" if hi is not None else f">= {lo}"
     try:
-        val = max(lo, int(os.environ.get(env, "").strip() or default))
-    except ValueError:
-        val = max(lo, default)
-    return min(hi, val) if hi is not None else val
+        val = int(text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {env}={raw!r}: expected an integer in range {bounds}") from exc
+    if val < lo or (hi is not None and val > hi):
+        raise ValueError(f"Invalid {env}={raw!r}: expected an integer in range {bounds}")
+    return val
 
 
 def _device_sm(device: Optional[torch.device] = None) -> int:
@@ -181,7 +199,7 @@ def peer_offload_v2_mapping_eligible(mapping: Any) -> bool:
 
 
 def peer_offload_v2_min_gap_us() -> int:
-    if os.environ.get(PEER_OFFLOAD_V2_ENV, "1").strip() == "0":
+    if not _env_bool(PEER_OFFLOAD_V2_ENV, True):
         return 0
     return _env_int(PEER_OFFLOAD_V2_MIN_GAP_ENV, 500, 0)
 
@@ -192,7 +210,7 @@ def peer_offload_v2_enabled() -> bool:
 
 
 def peer_offload_v2_own_first() -> bool:
-    return os.environ.get(PEER_OFFLOAD_V2_OWN_FIRST_ENV, "1").strip() != "0"
+    return _env_bool(PEER_OFFLOAD_V2_OWN_FIRST_ENV, True)
 
 
 def peer_offload_v2_timeout_ms() -> int:
@@ -317,18 +335,8 @@ def _alloc_pinned_mapped(
 
 
 def _quarantine_ipc_owners(bufs_list: list[PeerBuffers]) -> None:
-    """Retain exported PeerBuffers/IpcMemory safely until process exit so __del__ never frees."""
-    from tensorrt_llm._ipc_utils import IpcMemory
-
-    for bufs in bufs_list:
-        ka = getattr(bufs, "_keepalive", None)
-        if bufs.transport == PeerTransport.IPC and isinstance(ka, IpcMemory):
-            ka.open_ipc = False
-            _RETAINED_IPC_OWNERS.append(ka)
-            bufs._keepalive = None
-        else:
-            # Keep bufs._keepalive (e.g. TpMnnvlMemory) attached so the backing export stays mapped.
-            _RETAINED_IPC_OWNERS.append(bufs)
+    """Retain exported PeerBuffers safely until process exit so destructors never free them."""
+    PeerBuffers.quarantine_many(bufs_list)
 
 
 def _close_peer_buffers_two_phase(
@@ -339,94 +347,14 @@ def _close_peer_buffers_two_phase(
     local_ok: bool = True,
     local_error: Optional[BaseException] = None,
 ) -> None:
-    """Release ``PeerBuffers`` safely honoring the CUDA IPC / MNNVL lifetime contract.
-
-    In collective teardown (``collective_safe=True``): closes peer IPC import handles on every
-    rank (when ``local_ok=True``), votes on close success across the TP group so no rank frees an
-    export while a peer import remains open or a rank failed to drain, frees local exports only
-    after unanimous confirmation, and votes on the free outcome so ranks never diverge after
-    teardown/rollback. Any drain, vote, close, or free error quarantines all affected owners in
-    ``_RETAINED_IPC_OWNERS`` with ``open_ipc=False`` and raises.
-    In non-collective/crash teardown (``collective_safe=False``): retains exported owners until
-    process exit with ``open_ipc=False`` so live peers never hit CUDA UB from freed IPC memory,
-    then re-raises ``local_error`` if present.
-    """
-    if not bufs_list:
-        if local_error is not None:
-            raise local_error
-        return
-    if not collective_safe:
-        _quarantine_ipc_owners(bufs_list)
-        if local_error is not None:
-            raise local_error
-        return
-    from cuda.bindings import runtime as cudart
-
-    from tensorrt_llm._ipc_utils import IpcMemory
-
-    from .communicator import Distributed
-
-    dist = Distributed.get(mapping)
-    rank = int(mapping.tp_rank)
-    ipc_owners: list[IpcMemory] = []
-    mnnvl_bufs: list[PeerBuffers] = []
-    close_ok = bool(local_ok)
-    close_errors: list[str] = []
-    # Phase 1: close peer IPC imports on every rank before any rank frees its exported buffer.
-    # Keep bufs._keepalive attached until the collective vote completes or owners are quarantined.
-    try:
-        for bufs in bufs_list:
-            ka = getattr(bufs, "_keepalive", None)
-            if bufs.transport == PeerTransport.IPC and isinstance(ka, IpcMemory):
-                if local_ok:
-                    for r, ptr in enumerate(ka.peer_ptrs):
-                        if r != rank and ptr != 0:
-                            err = cudart.cudaIpcCloseMemHandle(ptr)[0]
-                            if err == cudart.cudaError_t.cudaSuccess:
-                                ka.peer_ptrs[r] = 0
-                            else:
-                                close_ok = False
-                                close_errors.append(
-                                    f"cudaIpcCloseMemHandle(rank={r}) failed: {err}"
-                                )
-                ipc_owners.append(ka)
-            else:
-                mnnvl_bufs.append(bufs)
-        all_closed = all(dist.tp_allgather(close_ok))
-    except BaseException:
-        _quarantine_ipc_owners(bufs_list)
-        raise
-    if not all_closed:
-        _quarantine_ipc_owners(bufs_list)
-        if local_error is not None:
-            raise local_error
-        detail = "; ".join(close_errors) or "peer rank failed to drain or close IPC import"
-        raise RuntimeError(f"PeerOffload V2 IPC import teardown failed; exports retained: {detail}")
-    # Phase 2: all peer imports are confirmed closed; detach holders and check every cudaFree.
-    for bufs in bufs_list:
-        bufs._keepalive = None
-    free_errors: list[str] = []
-    for ka in ipc_owners:
-        local_ptr = ka.peer_ptrs[rank]
-        if local_ptr != 0:
-            err = cudart.cudaFree(local_ptr)[0]
-            if err != cudart.cudaError_t.cudaSuccess:
-                # Quarantine failed allocation and keep live accounting intact; prevent __del__ UB.
-                ka.open_ipc = False
-                _RETAINED_IPC_OWNERS.append(ka)
-                free_errors.append(f"cudaFree(rank={rank}) failed: {err}")
-                continue
-            ka.peer_ptrs[rank] = 0
-        ka.local_ptr = 0
-        ka.open_ipc = False
-        with IpcMemory._live_lock:
-            IpcMemory._live.pop(id(ka), None)
-    mnnvl_bufs.clear()
-    all_freed = all(dist.tp_allgather(not free_errors))
-    if free_errors:
-        raise RuntimeError(f"PeerOffload V2 export free failed: {'; '.join(free_errors)}")
-    if not all_freed:
-        raise RuntimeError("PeerOffload V2 export free failed on peer rank")
+    """Release ``PeerBuffers`` safely honoring the CUDA IPC / MNNVL lifetime contract."""
+    PeerBuffers.close_many_two_phase(
+        bufs_list,
+        mapping,
+        collective_safe=collective_safe,
+        local_ok=local_ok,
+        local_error=local_error,
+    )
 
 
 if IS_CUTLASS_DSL_AVAILABLE:
@@ -1051,12 +979,11 @@ class PeerOffloadV2Channel:
             transport=bufs.transport.value,
             host_fault=(host_flag, host_flag_ptr),
         )
-        if ("chan", name, r) not in _LOGGED:
-            _LOGGED.add(("chan", name, r))
-            logger.info(
-                f"[PeerOffloadV2] '{name}' r={r} 4x{sa / 1048576:.1f} MiB "
-                f"t={ch.timeout_ms}ms ({ch.transport})"
-            )
+        logger.info_once(
+            f"[PeerOffloadV2] '{name}' r={r} 4x{sa / 1048576:.1f} MiB "
+            f"t={ch.timeout_ms}ms ({ch.transport})",
+            key=("peer_offload_v2", "chan", name, r),
+        )
         return ch
 
     @property
@@ -1095,10 +1022,12 @@ class PeerOffloadV2Channel:
         if self._closed:
             return
         self._closed = True
-        self._drain_local()
-        if retain_ipc and isinstance(self._keepalive, PeerBuffers):
-            _quarantine_ipc_owners([self._keepalive])
-        self._keepalive = None
+        try:
+            self._drain_local()
+        finally:
+            if retain_ipc and isinstance(self._keepalive, PeerBuffers):
+                _quarantine_ipc_owners([self._keepalive])
+            self._keepalive = None
 
     def _kernels(self) -> tuple[Any, Any, Any, Any]:
         return _get_kernels(self._use_v256, self.use_pdl, self._use_async_fence, self.device)
@@ -1215,11 +1144,12 @@ class PeerOffloadV2Channel:
                     f"Payload tensor {idx} byte size {nbytes} != segment size {seg[1]}"
                 )
             tensors.append(t if t.is_contiguous() else t.contiguous())
+        from ..modules.multi_stream_utils import _record_stream
+
         bnd = bounds if bounds.is_contiguous() else bounds.contiguous()
         stream = self._sync_stream()
-        for t in tensors:
-            t.record_stream(stream)
-        bnd.record_stream(stream)
+        _record_stream(tensors, stream)
+        _record_stream(bnd, stream)
         target_send_ep = self.host_send_ep + 1
         wait_ack = bool(is_first and self.host_send_ep >= 4)
         self._multipart_open = not is_last
@@ -1308,9 +1238,10 @@ class PeerOffloadV2Channel:
             raise ValueError("copy_if_ok requires a contiguous destination tensor")
         if not src.is_contiguous():
             raise ValueError("copy_if_ok requires a contiguous source tensor")
+        from ..modules.multi_stream_utils import _record_stream
+
         stream = self._sync_stream()
-        dst.record_stream(stream)
-        src.record_stream(stream)
+        _record_stream((dst, src), stream)
         ctas = min(self.push_ctas, max(1, (nbytes + 8191) // 8192))
         self._kernels()[3](
             dst.data_ptr(),
@@ -1335,9 +1266,11 @@ class PeerOffloadV2Channel:
             raise ValueError(f"Result byte size {nbytes} exceeds slot_bytes={self.slot_bytes}")
         if ack_channel is not None and (ack_channel.device != self.device or ack_channel._closed):
             raise ValueError("ack_channel must be an open channel on the same CUDA device")
+        from ..modules.multi_stream_utils import _record_stream
+
         sel = selections if selections.is_contiguous() else selections.contiguous()
         stream = self._sync_stream()
-        sel.record_stream(stream)
+        _record_stream(sel, stream)
         target_send_ep = self.host_send_ep + 1
         wait_ack = self.host_send_ep >= 4
         self.host_send_ep += 1
@@ -1423,39 +1356,66 @@ class PeerOffloadV2Session:
         from .communicator import Distributed
 
         dist = Distributed.get(mapping)
-        dev = (
-            _resolve_cuda_device(device)
-            if device is not None or torch.cuda.is_available()
-            else None
-        )
-        local_ok = (
-            dev is not None
-            and not torch.cuda.is_current_stream_capturing()
-            and peer_offload_v2_scenario_eligible(
-                mapping,
-                sparse_attention_config=sparse_attention_config,
-                max_num_tokens=max_num_tokens,
-                layout=layout,
-                device=dev,
-                sleep_config=sleep_config,
-                model_supported=model_supported,
+        dev: Optional[torch.device] = None
+        local_ok = False
+        config_error: Optional[str] = None
+        local_config_exc: Optional[ValueError] = None
+        min_gap = 0
+        pay_b = 0
+        res_b = 0
+        num_sms = 0
+        timeout_ms = 0
+        own_first = False
+        local_transport: Optional[str] = None
+        pay_flag: Optional[torch.Tensor] = None
+        res_flag: Optional[torch.Tensor] = None
+        pay_fptr = 0
+        res_fptr = 0
+        try:
+            dev = (
+                _resolve_cuda_device(device)
+                if device is not None or torch.cuda.is_available()
+                else None
             )
-        )
-        min_gap = peer_offload_v2_min_gap_us() if local_ok else 0
-        pay_b, res_b = peer_offload_v2_slot_bytes() if local_ok else (0, 0)
-        num_sms = _device_num_sms(dev) if local_ok else 0
-        timeout_ms = peer_offload_v2_timeout_ms() if local_ok else 0
-        own_first = peer_offload_v2_own_first() if local_ok else False
-        local_transport = _probe_local_transport(mapping) if local_ok else None
-        # Allocate the actual mapped host fault flags before voting so creation never splits.
-        pay_flag, pay_fptr = (
-            _alloc_pinned_mapped((1,), torch.int32) if local_ok and local_transport else (None, 0)
-        )
-        res_flag, res_fptr = (
-            _alloc_pinned_mapped((1,), torch.int32) if local_ok and local_transport else (None, 0)
-        )
+            capturing = (
+                bool(torch.cuda.is_current_stream_capturing())
+                if dev is not None and dev.type == "cuda" and torch.cuda.is_available()
+                else False
+            )
+            local_ok = (
+                dev is not None
+                and not capturing
+                and peer_offload_v2_scenario_eligible(
+                    mapping,
+                    sparse_attention_config=sparse_attention_config,
+                    max_num_tokens=max_num_tokens,
+                    layout=layout,
+                    device=dev,
+                    sleep_config=sleep_config,
+                    model_supported=model_supported,
+                )
+            )
+            if local_ok:
+                min_gap = peer_offload_v2_min_gap_us()
+                pay_b, res_b = peer_offload_v2_slot_bytes()
+                num_sms = _device_num_sms(dev)
+                timeout_ms = peer_offload_v2_timeout_ms()
+                own_first = peer_offload_v2_own_first()
+                local_transport = _probe_local_transport(mapping)
+                if local_transport:
+                    # Allocate the actual mapped host fault flags before voting so creation never splits.
+                    pay_flag, pay_fptr = _alloc_pinned_mapped((1,), torch.int32)
+                    res_flag, res_fptr = _alloc_pinned_mapped((1,), torch.int32)
+        except ValueError as exc:
+            local_config_exc = exc
+            config_error = str(exc)
+            local_ok = False
+        except RuntimeError as exc:
+            logger.warning(f"[PeerOffloadV2] Preflight capability probe failed: {exc}")
+            local_ok = False
         vote = (
             bool(local_ok and local_transport is not None and pay_fptr != 0 and res_fptr != 0),
+            config_error,
             local_transport,
             int(min_gap),
             int(pay_b),
@@ -1465,7 +1425,12 @@ class PeerOffloadV2Session:
             bool(own_first),
         )
         votes = dist.tp_allgather(vote)
-        if not all(v[0] for v in votes) or len({v[1:] for v in votes}) != 1:
+        config_errors = [v[1] for v in votes if v[1] is not None]
+        if config_errors:
+            if local_config_exc is not None:
+                raise local_config_exc
+            raise ValueError(f"PeerOffload V2 configuration error on peer rank: {config_errors[0]}")
+        if not all(v[0] for v in votes) or len({v[2:] for v in votes}) != 1:
             if any(v[0] for v in votes) and int(mapping.tp_rank) == 0:
                 logger.info(
                     f"[PeerOffloadV2] Disabled by collective startup vote mismatch: {votes}"
@@ -1477,16 +1442,17 @@ class PeerOffloadV2Session:
         pay_bufs = PeerBuffers.create(
             mapping, PeerOffloadV2Channel.buffer_bytes(pay_b), transport=agreed_transport
         )
-        res_bufs = (
-            PeerBuffers.create(
+        if pay_bufs is None:
+            return None
+        try:
+            res_bufs = PeerBuffers.create(
                 mapping, PeerOffloadV2Channel.buffer_bytes(res_b), transport=agreed_transport
             )
-            if pay_bufs is not None
-            else None
-        )
-        if pay_bufs is None or res_bufs is None:
-            if pay_bufs is not None:
-                _close_peer_buffers_two_phase([pay_bufs], mapping, collective_safe=True)
+        except BaseException:
+            _quarantine_ipc_owners([pay_bufs])
+            raise
+        if res_bufs is None:
+            _close_peer_buffers_two_phase([pay_bufs], mapping, collective_safe=True)
             return None
         r = int(mapping.tp_rank)
         pay_ch = res_ch = None
@@ -1551,14 +1517,13 @@ class PeerOffloadV2Session:
             )
             return None
         assert pay_ch is not None and res_ch is not None
-        if ("session", r, pay_b, res_b) not in _LOGGED:
-            _LOGGED.add(("session", r, pay_b, res_b))
-            mb = (_ipc_aligned(pay_bufs.nbytes) + _ipc_aligned(res_bufs.nbytes)) / 1048576
-            logger.info(
-                f"[PeerOffloadV2] Active (rank={r}, {mb:.1f} MiB, pay={pay_b >> 20} MiB, "
-                f"res={res_b >> 20} MiB, min_gap={min_gap}us, sms={num_sms}, "
-                f"t={timeout_ms}ms, own_first={own_first}, {pay_ch.transport})"
-            )
+        mb = (_ipc_aligned(pay_bufs.nbytes) + _ipc_aligned(res_bufs.nbytes)) / 1048576
+        logger.info_once(
+            f"[PeerOffloadV2] Active (rank={r}, {mb:.1f} MiB, pay={pay_b >> 20} MiB, "
+            f"res={res_b >> 20} MiB, min_gap={min_gap}us, sms={num_sms}, "
+            f"t={timeout_ms}ms, own_first={own_first}, {pay_ch.transport})",
+            key=("peer_offload_v2", "session", r, pay_b, res_b),
+        )
         return cls(
             mapping,
             pay_ch,
@@ -1567,6 +1532,20 @@ class PeerOffloadV2Session:
             num_sms=num_sms,
             own_first=own_first,
         )
+
+    def quarantine(self) -> None:
+        """Retain exported buffers until process exit without syncing or running collectives."""
+        if self._closed:
+            return
+        bufs: list[PeerBuffers] = [
+            ch._keepalive for ch in (self.pay, self.res) if isinstance(ch._keepalive, PeerBuffers)
+        ]
+        if bufs:
+            _quarantine_ipc_owners(bufs)
+        self._closed = True
+        for ch in (self.pay, self.res):
+            ch._closed = True
+            ch._keepalive = None
 
     def close_collective(self, *, collective_safe: bool = True) -> None:
         """Close this session's channels using two-phase IPC teardown when collective-safe."""

@@ -10,6 +10,7 @@ import types
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Optional
 
 import pytest
 
@@ -105,106 +106,139 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
     assert not _uses_collective_shutdown(args_no_sparse)
     assert not _uses_collective_shutdown(args_csa2)
 
-    # 1) BaseWorker + RpcWorker agree via setup_engine() based on actual _peer_offload_session
-    #    (covering auto-populated CSA2 where llm_args.sparse_attention_config is None AND declined
-    #    negotiation where _peer_offload_session is None).
+    # 1) BaseWorker + RpcWorker derive collective shutdown from the constructed engine's
+    #    uses_collective_shutdown capability (covering auto-populated CSA2 where
+    #    llm_args.sparse_attention_config is None AND declined negotiation where
+    #    _peer_offload_session is None) without issuing a post-setup MPI allgather.
     class _FakeBase:
+        def _engine_uses_collective_shutdown(self) -> bool:
+            raise NotImplementedError
+
         def setup_engine(self):
-            pass
+            self._setup_failed = False
+            self._collective_shutdown = self._engine_uses_collective_shutdown()
+            return self._collective_shutdown
 
     base_cls = _extract_class(
         _ROOT / "tensorrt_llm/executor/base_worker.py",
         "BaseWorker",
-        {"_engine_uses_collective_shutdown"},
+        {
+            "_engine_uses_collective_shutdown",
+            "_should_use_collective_shutdown",
+            "_quarantine_failed_setup_engine",
+        },
         {"uses_collective_shutdown": _uses_collective_shutdown, "_FakeBase": _FakeBase},
         bases=("_FakeBase",),
     )
-    comm_calls: list[tuple[bool, bool]] = []
+    comm_calls: list[str] = []
     fake_comm = SimpleNamespace(
         Get_size=lambda: 2,
-        barrier=lambda: None,
-        allgather=lambda v: (comm_calls.append(v), [v, v])[1],
+        barrier=lambda: comm_calls.append("barrier"),
+        allgather=lambda _v: (_ for _ in ()).throw(
+            AssertionError("setup_engine must not run post-start MPI allgather")
+        ),
     )
     rpc_cls = _extract_class(
         _ROOT / "tensorrt_llm/executor/rpc_worker.py",
         "RpcWorker",
-        {"setup_engine"},
-        {"mpi_comm": lambda: fake_comm, "_BaseWorker": base_cls, "Optional": object},
+        {"setup_engine", "shutdown"},
+        {
+            "mpi_comm": lambda: fake_comm,
+            "mpi_rank": lambda: 0,
+            "logger_debug": lambda *_a, **_kw: None,
+            "_BaseWorker": base_cls,
+            "Optional": Optional,
+        },
         bases=("_BaseWorker",),
     )
     rpc_w = rpc_cls()
     rpc_w.llm_args = args_no_sparse
-    rpc_w.engine = SimpleNamespace(_peer_offload_session=object())
+    rpc_w.engine = SimpleNamespace(uses_collective_shutdown=True, _peer_offload_session=object())
     agreed_on = rpc_w.setup_engine()
     assert agreed_on is True
     assert rpc_w._collective_shutdown is True and rpc_w._rpc_collective_shutdown is True
-    assert comm_calls == [(True, True)]
+    assert comm_calls == ["barrier"]
 
     rpc_w.llm_args = args_csa2
-    rpc_w.engine = SimpleNamespace(_peer_offload_session=None)
+    rpc_w.engine = SimpleNamespace(uses_collective_shutdown=False, _peer_offload_session=None)
     agreed_off = rpc_w.setup_engine()
     assert agreed_off is False
     assert rpc_w._collective_shutdown is False and rpc_w._rpc_collective_shutdown is False
 
-    # 1b) Tail setup_engine() failure on one rank participates in the gather and raises on both
-    #     ranks instead of hanging the surviving peer or RPC client.
-    peer_fail_comm = SimpleNamespace(
-        Get_size=lambda: 2,
-        barrier=lambda: None,
-        allgather=lambda v: [v, (False, True)],
-    )
-    rpc_peer_fail_cls = _extract_class(
-        _ROOT / "tensorrt_llm/executor/rpc_worker.py",
-        "RpcWorker",
-        {"setup_engine"},
-        {"mpi_comm": lambda: peer_fail_comm, "_BaseWorker": base_cls, "Optional": object},
-        bases=("_BaseWorker",),
-    )
-    rpc_pf = rpc_peer_fail_cls()
-    rpc_pf.llm_args = args_no_sparse
-    rpc_pf.engine = SimpleNamespace(_peer_offload_session=None)
-    with pytest.raises(RuntimeError, match="peer rank.*\\[1\\]"):
-        rpc_pf.setup_engine()
-    assert rpc_pf._collective_shutdown is True and rpc_pf._rpc_collective_shutdown is True
+    # 1b) Early or post-create setup failure on BaseWorker / RpcWorker propagates the original
+    #     error immediately without entering a mismatched allgather, quarantines any peer session,
+    #     and forces subsequent shutdown() to skip collective allgather/terminal_cleanup.
+    quarantined: list[bool] = []
 
     class _FailingBase:
+        def _quarantine_failed_setup_engine(self) -> None:
+            raise NotImplementedError
+
         def setup_engine(self):
+            self._setup_failed = True
+            self._collective_shutdown = False
+            self._quarantine_failed_setup_engine()
             raise RuntimeError("tail lora failure")
 
     fail_base_cls = _extract_class(
         _ROOT / "tensorrt_llm/executor/base_worker.py",
         "BaseWorker",
-        {"_engine_uses_collective_shutdown"},
+        {
+            "_engine_uses_collective_shutdown",
+            "_should_use_collective_shutdown",
+            "_quarantine_failed_setup_engine",
+        },
         {"uses_collective_shutdown": _uses_collective_shutdown, "_FailingBase": _FailingBase},
         bases=("_FailingBase",),
     )
-    local_fail_votes: list[tuple[bool, bool]] = []
-    local_fail_comm = SimpleNamespace(
-        Get_size=lambda: 2,
-        barrier=lambda: None,
-        allgather=lambda v: (local_fail_votes.append(v), [v, (True, False)])[1],
-    )
-    mpi_w_fail_cls = _extract_class(
-        _ROOT / "tensorrt_llm/executor/worker.py",
-        "GenerationExecutorWorker",
-        {"setup_engine"},
-        {"mpi_comm": lambda: local_fail_comm, "_BaseWorker": fail_base_cls, "Optional": object},
+    rpc_fail_cls = _extract_class(
+        _ROOT / "tensorrt_llm/executor/rpc_worker.py",
+        "RpcWorker",
+        {"setup_engine", "shutdown"},
+        {
+            "mpi_comm": lambda: fake_comm,
+            "mpi_rank": lambda: 0,
+            "logger_debug": lambda *_a, **_kw: None,
+            "_BaseWorker": fail_base_cls,
+            "Optional": Optional,
+        },
         bases=("_BaseWorker",),
     )
-    mpi_wf = mpi_w_fail_cls()
-    mpi_wf.llm_args = args_no_sparse
-    mpi_wf.engine = SimpleNamespace(_peer_offload_session=object())
+    rpc_wf = rpc_fail_cls()
+    rpc_wf.llm_args = args_no_sparse
+    rpc_wf.shutdown_event = threading.Event()
+    rpc_wf.engine = SimpleNamespace(
+        _peer_offload_session=SimpleNamespace(quarantine=lambda: quarantined.append(True))
+    )
     with pytest.raises(RuntimeError, match="tail lora failure"):
-        mpi_wf.setup_engine()
-    assert local_fail_votes == [(False, True)]
-    assert mpi_wf._collective_shutdown is True
+        rpc_wf.setup_engine()
+    assert quarantined == [True]
+    assert rpc_wf.engine._peer_offload_session is None
+    assert rpc_wf._setup_failed is True
+    assert rpc_wf._collective_shutdown is False and rpc_wf._rpc_collective_shutdown is False
+    # Subsequent shutdown on a failed-setup RpcWorker must NOT enter mpi_comm().allgather().
+    rpc_wf.shutdown()
+    assert rpc_wf.shutdown_event.is_set()
 
     # 2) GenerationExecutorRpcProxy records the startup-agreed bool from setup_engine_remote().
     proxy_cls = _extract_class(
         _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
         "GenerationExecutorRpcProxy",
-        {"setup_engine_remote", "_uses_collective_shutdown"},
-        {"uses_collective_shutdown": _uses_collective_shutdown},
+        {
+            "_check_setup_worker_error",
+            "setup_engine_remote",
+            "_uses_collective_shutdown",
+            "shutdown_remote",
+            "shutdown",
+            "_shutdown_failed_setup",
+        },
+        {
+            "Optional": Optional,
+            "uses_collective_shutdown": _uses_collective_shutdown,
+            "logger_debug": lambda *_a, **_kw: None,
+            "logger": SimpleNamespace(warning=lambda *_a, **_kw: None),
+            "threading": threading,
+        },
     )
     proxy = proxy_cls()
     proxy.worker_kwargs = {"llm_args": args_no_sparse}
@@ -215,22 +249,25 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
     assert proxy.setup_engine_remote() is True
     assert proxy._uses_collective_shutdown() is True
 
-    # 3) RayGPUWorker agrees across torch.distributed, propagates peer failure without hang,
-    #    uses _peer_offload_session in its shutdown() fallback if _collective_shutdown is None,
+    # 3) RayGPUWorker returns its constructed engine capability without running a post-start
+    #    torch.distributed.all_gather_object (which would race with executor idle broadcasts),
+    #    uses engine capability / _peer_offload_session fallback if _collective_shutdown is None,
     #    and RayExecutor records the bool list.
     fake_dist = SimpleNamespace(
         is_initialized=lambda: True,
         get_world_size=lambda: 2,
         barrier=lambda: None,
-        all_gather_object=lambda out, val: out.__setitem__(slice(None), [val, val]),
+        all_gather_object=lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("RayGPUWorker.setup_engine must not race an object allgather")
+        ),
     )
     ray_w_cls = _extract_class(
         _ROOT / "tensorrt_llm/executor/ray/gpu_worker.py",
         "RayGPUWorker",
         {"setup_engine", "shutdown"},
         {
-            "Any": object,
-            "Optional": object,
+            "Any": Any,
+            "Optional": Optional,
             "uses_collective_shutdown": _uses_collective_shutdown,
             "torch": SimpleNamespace(
                 distributed=fake_dist, cuda=SimpleNamespace(empty_cache=lambda: None)
@@ -246,12 +283,12 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
     )
     ray_w = ray_w_cls()
     ray_w.llm_args = args_no_sparse
-    ray_w.engine = SimpleNamespace(_peer_offload_session=object())
+    ray_w.engine = SimpleNamespace(uses_collective_shutdown=True, _peer_offload_session=object())
     assert ray_w.setup_engine() is True
     assert ray_w._collective_shutdown is True
 
-    # Shutdown fallback when _collective_shutdown is None (e.g. gather raised) must still
-    # route a session-owning RayGPUWorker through collective teardown instead of rank-local.
+    # Shutdown fallback when _collective_shutdown is None must still route a session-owning
+    # RayGPUWorker through collective teardown instead of rank-local.
     rank_local_called: list[bool] = []
     terminal_called: list[bool] = []
     ray_w_fb = ray_w_cls()
@@ -279,7 +316,7 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
         "RayExecutor",
         {"_record_collective_shutdown", "setup_engine_remote", "shutdown"},
         {
-            "Any": object,
+            "Any": Any,
             "uses_collective_shutdown": _uses_collective_shutdown,
             "logger_debug": lambda *_a, **_kw: None,
             "logger": SimpleNamespace(warning=lambda *_a, **_kw: None),
@@ -304,6 +341,226 @@ def test_collective_shutdown_negotiated_for_csa2_peer_offload_without_eplb(monke
     ray_exec._shutdown_workers_collectively = lambda: collective_called.append(True)
     ray_exec.shutdown()
     assert collective_called == [True]
+
+
+def test_failed_setup_after_peer_offload_aborts_cleanly_across_rpc_and_ray():
+    import concurrent.futures
+
+    # 1) RPC proxy: setup error (even when static EPLB would return True) disables collective
+    #    shutdown, skips shutdown/commit RPCs, and calls shutdown_abort on owned MPI sessions
+    #    or release_exit_joins on externally owned pools.
+    proxy_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
+        "GenerationExecutorRpcProxy",
+        {
+            "_check_setup_worker_error",
+            "setup_engine_remote",
+            "_uses_collective_shutdown",
+            "shutdown_remote",
+            "shutdown",
+            "_shutdown_failed_setup",
+        },
+        {
+            "Optional": Optional,
+            "uses_collective_shutdown": _uses_collective_shutdown,
+            "logger_debug": lambda *_a, **_kw: None,
+            "logger": SimpleNamespace(warning=lambda *_a, **_kw: None),
+            "threading": threading,
+        },
+    )
+    eplb_args = _llm_args(per_layer_dynamic=True)
+
+    # 1a) Rank-0 RPC setup failure on an owned MPI session.
+    rpc_calls: list[str] = []
+    aborted: list[str] = []
+    proxy_owned = proxy_cls()
+    proxy_owned.worker_kwargs = {"llm_args": eplb_args}
+    proxy_owned._shutdown_event = threading.Event()
+    proxy_owned._owns_mpi_session = True
+    proxy_owned.mpi_session = SimpleNamespace(
+        shutdown_abort=lambda *, reason=None: aborted.append(str(reason)),
+    )
+    proxy_owned.rpc_client = SimpleNamespace(
+        setup_engine=lambda: SimpleNamespace(
+            remote=lambda need_response=True: (_ for _ in ()).throw(
+                RuntimeError("setup failed after peer offload")
+            )
+        ),
+        shutdown=lambda: rpc_calls.append("shutdown"),
+        commit_shutdown=lambda: rpc_calls.append("commit"),
+        close=lambda: rpc_calls.append("close"),
+    )
+    with pytest.raises(RuntimeError, match="setup failed after peer offload"):
+        proxy_owned.setup_engine_remote()
+    assert proxy_owned._setup_failed is True
+    assert proxy_owned._uses_collective_shutdown() is False
+    proxy_owned.shutdown()
+    assert aborted == ["RPC worker setup_engine failed"]
+    assert rpc_calls == ["close"] and proxy_owned.mpi_session is None
+
+    # 1b) Follower worker_future fails while rank-0 setup RPC is still pending on an externally
+    #     owned pool -> original follower error propagates and pool is marked unusable via
+    #     release_exit_joins() without sending shutdown RPCs or blocking on worker futures.
+    released: list[bool] = []
+    pending_setup: concurrent.futures.Future = concurrent.futures.Future()
+    failed_follower: concurrent.futures.Future = concurrent.futures.Future()
+    failed_follower.set_exception(RuntimeError("follower cuda set_device failed"))
+    rpc_calls_ext: list[str] = []
+    proxy_ext = proxy_cls()
+    proxy_ext.worker_kwargs = {"llm_args": eplb_args}
+    proxy_ext._shutdown_event = threading.Event()
+    proxy_ext._owns_mpi_session = False
+    proxy_ext.worker_futures = [failed_follower]
+    proxy_ext.mpi_session = SimpleNamespace(release_exit_joins=lambda: released.append(True))
+    proxy_ext.rpc_client = SimpleNamespace(
+        setup_engine=lambda: SimpleNamespace(
+            remote_future=lambda need_response=True: pending_setup
+        ),
+        shutdown=lambda: rpc_calls_ext.append("shutdown"),
+        commit_shutdown=lambda: rpc_calls_ext.append("commit"),
+        close=lambda: rpc_calls_ext.append("close"),
+    )
+    with pytest.raises(RuntimeError, match="follower cuda set_device failed"):
+        proxy_ext.setup_engine_remote()
+    assert proxy_ext._setup_failed is True
+    proxy_ext.shutdown()
+    assert released == [True]
+    assert rpc_calls_ext == ["close"] and proxy_ext.mpi_session is None
+
+    # 2) RayExecutor: setup_engine_remote failure skips worker.shutdown.remote() on all actors
+    #    (preventing a surviving rank with a live engine from deadlocking in terminal_cleanup)
+    #    and immediately kills every worker actor.
+    ray_fake = _FakeRay()
+    ray_exec_cls = _extract_class(
+        _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
+        "RayExecutor",
+        {"_record_collective_shutdown", "setup_engine_remote", "shutdown"},
+        {
+            "Any": Any,
+            "uses_collective_shutdown": _uses_collective_shutdown,
+            "logger_debug": lambda *_a, **_kw: None,
+            "logger": SimpleNamespace(warning=lambda *_a, **_kw: None),
+            "ray": ray_fake,
+        },
+    )
+    ray_exec = ray_exec_cls()
+    ray_exec.worker_kwargs = {"llm_args": eplb_args}
+    ray_exec._shutdown_event = threading.Event()
+    ray_exec.main_loop = None
+    ray_exec.main_loop_task_obj = None
+    ray_exec.rpc_client = SimpleNamespace(close=lambda: None)
+    ray_exec.placement_group = None
+    ray_exec.bundle_indices = None
+    ray_exec.has_start_local_cluser = False
+    ray_exec._wait_for_cluster_resource_release = lambda timeout: None
+    w0_calls: list[str] = []
+    w1_calls: list[str] = []
+    w0 = SimpleNamespace(shutdown=SimpleNamespace(remote=lambda: w0_calls.append("shutdown")))
+    w1 = SimpleNamespace(shutdown=SimpleNamespace(remote=lambda: w1_calls.append("shutdown")))
+    ray_exec.workers = [w0, w1]
+    ray_exec.collective_rpc = lambda _m, non_block=False: (_ for _ in ()).throw(
+        RuntimeError("rank 1 setup failed")
+    )
+    with pytest.raises(RuntimeError, match="rank 1 setup failed"):
+        ray_exec.setup_engine_remote()
+    assert ray_exec._setup_failed is True and ray_exec._collective_shutdown is False
+    ray_exec.shutdown()
+    assert w0_calls == [] and w1_calls == []
+    assert ray_fake.killed == [w0, w1]
+
+
+def test_py_executor_uses_collective_shutdown_and_retained_quarantine_retry():
+    py_cls = _extract_class(
+        _ROOT / "tensorrt_llm/_torch/pyexecutor/py_executor.py",
+        "PyExecutor",
+        {"uses_collective_shutdown", "terminal_cleanup"},
+        {"uses_collective_shutdown": _uses_collective_shutdown},
+    )
+    ex = py_cls()
+    ex.llm_args = _llm_args(per_layer_dynamic=False)
+    ex._peer_offload_session = None
+    assert ex.uses_collective_shutdown is False
+    ex._peer_offload_session = object()
+    assert ex.uses_collective_shutdown is True
+    ex._peer_offload_session = None
+    ex.llm_args = _llm_args(per_layer_dynamic=True)
+    assert ex.uses_collective_shutdown is True
+
+    # If PeerOffload teardown fails and quarantines buffers for process lifetime, a later retry
+    # of terminal_cleanup must NOT silently succeed and report full GPU capacity reclaimed.
+    close_calls = [0]
+
+    def _fail_close(*, collective_safe=True):
+        close_calls[0] += 1
+        raise RuntimeError("drain boom")
+
+    ex_q = py_cls()
+    ex_q._terminal_model_engines = ()
+    ex_q._peer_offload_session = SimpleNamespace(
+        mapping=SimpleNamespace(tp_rank=0, tp_size=2),
+        close_collective=_fail_close,
+    )
+    fake_dist_mod = types.ModuleType("tensorrt_llm._torch.distributed.communicator")
+    fake_dist_mod.Distributed = SimpleNamespace(
+        get=lambda _m: SimpleNamespace(tp_allgather=lambda ok: [ok, ok])
+    )
+    prev_dist = sys.modules.get("tensorrt_llm._torch.distributed.communicator")
+    sys.modules["tensorrt_llm._torch.distributed.communicator"] = fake_dist_mod
+    try:
+        with pytest.raises(RuntimeError, match="drain boom"):
+            ex_q.terminal_cleanup(local_safe=True)
+        assert close_calls == [1] and ex_q._peer_offload_session is None
+        with pytest.raises(RuntimeError, match="retained for process lifetime"):
+            ex_q.terminal_cleanup(local_safe=True)
+        assert close_calls == [1]
+    finally:
+        if prev_dist is None:
+            sys.modules.pop("tensorrt_llm._torch.distributed.communicator", None)
+        else:
+            sys.modules["tensorrt_llm._torch.distributed.communicator"] = prev_dist
+
+
+def test_engine_runner_lifecycle_runs_terminal_and_local_cleanup():
+    # Coordinated shutdown must invoke terminal_cleanup(local_safe=...) even if executor.shutdown()
+    # raises, while constructor error rollback must guarantee local_cleanup() in finally.
+    runner_cls = _extract_class(
+        _ROOT / "tensorrt_llm/tools/layer_wise_benchmarks/engine_runner.py",
+        "EngineRunner",
+        {"shutdown"},
+        {
+            "Optional": Optional,
+            "logger": SimpleNamespace(info=lambda *_a, **_kw: None),
+        },
+    )
+    events_ok: list[object] = []
+    r_ok = runner_cls()
+    r_ok.release_batch = lambda: events_ok.append("release_batch")
+    r_ok.executor = SimpleNamespace(
+        shutdown_all_ranks=True,
+        shutdown=lambda: events_ok.append("shutdown"),
+        terminal_cleanup=lambda *, local_safe: events_ok.append(("terminal_cleanup", local_safe)),
+    )
+    r_ok.shutdown()
+    assert events_ok == ["release_batch", "shutdown", ("terminal_cleanup", True)]
+
+    events_fail: list[object] = []
+    r_fail = runner_cls()
+    r_fail.release_batch = lambda: events_fail.append("release_batch")
+    r_fail.executor = SimpleNamespace(
+        shutdown_all_ranks=True,
+        shutdown=lambda: (
+            events_fail.append("shutdown"),
+            (_ for _ in ()).throw(RuntimeError("executor shutdown failed")),
+        ),
+        terminal_cleanup=lambda *, local_safe: events_fail.append(("terminal_cleanup", local_safe)),
+    )
+    with pytest.raises(RuntimeError, match="executor shutdown failed"):
+        r_fail.shutdown()
+    assert events_fail == ["release_batch", "shutdown", ("terminal_cleanup", False)]
+
+    # Verify EngineRunner.__init__ error path runs local_cleanup() in finally.
+    source = (_ROOT / "tensorrt_llm/tools/layer_wise_benchmarks/engine_runner.py").read_text()
+    assert 'getattr(executor, "local_cleanup", None)' in source
 
 
 def test_py_executor_local_cleanup_quarantines_peer_offload_session():
