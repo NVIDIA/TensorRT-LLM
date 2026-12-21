@@ -863,6 +863,17 @@ class KVCacheV2Scheduler(RequestScheduler):
         """
         self._adp_prefill_cap = None if max_tokens is None else int(max_tokens)
 
+    @property
+    def missing_context_wait_bound(self) -> Optional[str]:
+        """Return the missing wait-bound setting when shorter context requests can delay longer ones indefinitely."""
+        if self._ctx_starvation_iterations is not None or self._ctx_srpt_max_wait_passes > 0:
+            return None
+        if self._ctx_shortest_first:
+            return "scheduler_config.context_starvation_iterations"
+        if self._ctx_demote_uncached_tokens > 0 and self._ctx_demote_max_iters == 0:
+            return "TLLM_V2_CTX_DEMOTE_MAX_ITERS"
+        return None
+
     def _has_indivisible_context_unit(self, req: LlmRequest) -> bool:
         """Return whether *req* requires an atomic context unit that a pass cap can stall."""
         if req.state_value == self._encoder_init_state_value:

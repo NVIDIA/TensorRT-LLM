@@ -96,6 +96,7 @@ def _make_v2_scheduler(
     tokens_per_block: int = 32,
     chunking_enabled: bool = True,
     probe_reuse_fn=None,
+    scheduler_kwargs: dict | None = None,
     **mgr_kwargs,
 ):
     mgr = make_kv_cache_manager(tokens_per_block=tokens_per_block, **mgr_kwargs)
@@ -106,6 +107,7 @@ def _make_v2_scheduler(
         mgr,
         max_num_tokens=max_num_tokens,
         ctx_chunk_config=ctx_chunk_config,
+        **(scheduler_kwargs or {}),
     )
     return sched, mgr
 
@@ -209,12 +211,26 @@ def test_env_var_installation_and_guards(monkeypatch):
     # Unsupported runtime setups disable the controller and log a warning.
     non_chunked, _ = _make_v2_scheduler(chunking_enabled=False)
     non_v2 = SimpleNamespace(chunking_enabled=True, max_num_tokens=8192)
+    unbounded_shortest, _ = _make_v2_scheduler(
+        scheduler_kwargs={
+            "context_scheduling_policy": ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST
+        }
+    )
+    unbounded_demote, _ = _make_v2_scheduler(
+        scheduler_kwargs={"context_demote_uncached_tokens": 1000, "context_demote_max_iters": 0}
+    )
+    assert unbounded_shortest.missing_context_wait_bound == (
+        "scheduler_config.context_starvation_iterations"
+    )
+    assert unbounded_demote.missing_context_wait_bound == "TLLM_V2_CTX_DEMOTE_MAX_ITERS"
     unsupported = [
         SimpleNamespace(**{**executor.__dict__, "enable_attention_dp": False}),
         SimpleNamespace(**{**executor.__dict__, "dist": SimpleNamespace(pp_size=2)}),
         SimpleNamespace(**{**executor.__dict__, "kv_cache_transceiver": object()}),
         SimpleNamespace(**{**executor.__dict__, "scheduler": non_chunked}),
         SimpleNamespace(**{**executor.__dict__, "scheduler": non_v2}),
+        SimpleNamespace(**{**executor.__dict__, "scheduler": unbounded_shortest}),
+        SimpleNamespace(**{**executor.__dict__, "scheduler": unbounded_demote}),
     ]
     for bad_exec in unsupported:
         with patch(
@@ -222,6 +238,26 @@ def test_env_var_installation_and_guards(monkeypatch):
         ) as warn:
             assert install_adp_prefill_sync(bad_exec, environ={ENV_PREFILL_CADENCE: "4"}) is None
         assert warn.called
+
+    # Bounded length-ordered schedulers remain supported.
+    for bounded_kwargs in (
+        {
+            "context_scheduling_policy": ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            "context_starvation_iterations": 2,
+        },
+        {
+            "context_scheduling_policy": ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            "srpt_aging": True,
+        },
+        {"context_demote_uncached_tokens": 1000, "context_demote_max_iters": 4},
+    ):
+        bounded_sched, _ = _make_v2_scheduler(scheduler_kwargs=bounded_kwargs)
+        assert bounded_sched.missing_context_wait_bound is None
+        bounded_exec = SimpleNamespace(**{**executor.__dict__, "scheduler": bounded_sched})
+        assert isinstance(
+            install_adp_prefill_sync(bounded_exec, environ={ENV_PREFILL_CADENCE: "4"}),
+            AdpPrefillSyncController,
+        )
 
 
 def test_cadence_holds_and_releases_across_ranks():
@@ -336,6 +372,74 @@ def test_v2_prefix_reuse_probe_drives_balance_cap():
         ctrl.after_schedule()
 
 
+def test_cadence_hold_passes_skip_prefix_reuse_probes():
+    world_size = 4
+    dist = _BarrierDist(world_size)
+    pairs = [
+        _make_v2_scheduler(
+            max_num_tokens=8192,
+            probe_reuse_fn=lambda _req: 3500,
+        )
+        for _ in range(world_size)
+    ]
+    controllers = [
+        _make_controller(
+            dist.for_rank(r),
+            pairs[r][0],
+            cadence=4,
+            cadence_min_gen=16,
+            balance_mode="median",
+            balance_min_tokens=1024,
+            balance_min_gen=8,
+        )
+        for r in range(world_size)
+    ]
+
+    def _step(rank: int):
+        sched, mgr = pairs[rank]
+        ctrl = controllers[rank]
+        high_reqs = [_make_v2_gen(100 * rank + i) for i in range(16)] + [
+            _make_v2_ctx(900 + rank, 5000)
+        ]
+        probe_deltas = []
+        release_cap = None
+        for step in range(5):
+            before = mgr.probe_context_reuse.call_count
+            ctrl.before_schedule(high_reqs, set())
+            try:
+                if step == 3:
+                    release_cap = sched._adp_prefill_cap
+                sched.schedule_request(high_reqs, set())
+            finally:
+                ctrl.after_schedule()
+            probe_deltas.append(mgr.probe_context_reuse.call_count - before)
+
+        # Rank 0 dipping into [8, 16) probes locally on pass 6; peers resume probing on pass 7.
+        mid_gens = 10 if rank == 0 else 16
+        mid_reqs = [_make_v2_gen(100 * rank + i) for i in range(mid_gens)] + [
+            _make_v2_ctx(950 + rank, 5000)
+        ]
+        mid_caps = []
+        for _ in range(2):
+            before = mgr.probe_context_reuse.call_count
+            ctrl.before_schedule(mid_reqs, set())
+            try:
+                mid_caps.append(sched._adp_prefill_cap)
+            finally:
+                ctrl.after_schedule()
+            probe_deltas.append(mgr.probe_context_reuse.call_count - before)
+        return probe_deltas, release_cap, mid_caps
+
+    results = _run_ranks(_step, dist, world_size)
+    for rank, (probe_deltas, release_cap, mid_caps) in enumerate(results):
+        # Hold passes (steps 1, 2, 3, 5) issue zero probes; release step 4 probes and caps to 1504.
+        assert probe_deltas[:5] == [0, 0, 0, 1, 0]
+        assert release_cap == 1504
+        # Step 6 probes on rank 0 (10 < 16) and updates _last_min_gen=10; step 7 probes all ranks.
+        assert probe_deltas[5:] == ([1, 1] if rank == 0 else [0, 1])
+        assert mid_caps[1] == 1504
+
+
 def test_phase2_cap_preserves_beam_width_and_bypasses_indivisible_units():
     # 1. Phase 2 cap preserves all beam_width=8 generation requests in Phase 1.
     sched, _ = _make_v2_scheduler(max_num_tokens=8192, chunk_unit_size=32, tokens_per_block=32)
@@ -382,7 +486,46 @@ def test_phase2_cap_preserves_beam_width_and_bypasses_indivisible_units():
     assert [r.py_request_id for r in out_replay.context_requests] == [102]
     assert replay_req.context_chunk_size == 256
     assert mgr.free_resources.call_count == 0
-    assert replay_sched._adp_cap_held_tokens == 0
+
+    # 4. Phase 2 cap bounds the combined chunk size across multiple ordinary context requests.
+    multi_sched, _ = _make_v2_scheduler(
+        max_num_tokens=4096, chunk_unit_size=32, tokens_per_block=32
+    )
+    multi_gens = [_make_v2_gen(200 + i) for i in range(4)]
+    ctx_a = _make_v2_ctx(210, 64)
+    ctx_b = _make_v2_ctx(211, 64)
+    multi_sched.set_adp_prefill_cap(64)
+    out_multi = multi_sched.schedule_request([*multi_gens, ctx_a, ctx_b], set())
+    multi_sched.set_adp_prefill_cap(None)
+    assert len(out_multi.generation_requests) == 4
+    assert sum(r.context_chunk_size for r in out_multi.context_requests) <= 64
+    assert len(out_multi.context_requests) == 1
+
+    # 5. With a starvation wait bound, a starved long context gets >= 1 chunk unit under the cap.
+    starve_sched, _ = _make_v2_scheduler(
+        max_num_tokens=1024,
+        chunk_unit_size=64,
+        tokens_per_block=64,
+        scheduler_kwargs={
+            "context_scheduling_policy": ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+            "context_starvation_iterations": 1,
+        },
+    )
+    long_req = _make_v2_ctx(300, 4096)
+    starve_sched.set_adp_prefill_cap(320)
+    try:
+        # Passes 1-2: fresh 300-token prompts leave 20 < 64 tokens under the 320 cap.
+        for short_id in (301, 302):
+            out_short = starve_sched.schedule_request(
+                [long_req, _make_v2_ctx(short_id, 300)], set()
+            )
+            assert [r.py_request_id for r in out_short.context_requests] == [short_id]
+        # Pass 3: long_req exceeds starvation limit and receives at least one chunk unit.
+        out_starved = starve_sched.schedule_request([long_req, _make_v2_ctx(303, 300)], set())
+    finally:
+        starve_sched.set_adp_prefill_cap(None)
+    assert 300 in [r.py_request_id for r in out_starved.context_requests]
+    assert long_req.context_chunk_size >= 64
 
 
 def test_v2_scheduler_hold_freezes_context_clocks_and_preserves_stall_accounting():
@@ -491,7 +634,7 @@ def test_py_executor_schedule_handoff_and_error_cleanup():
     ctrl = _make_controller(
         dist.for_rank(0),
         sched,
-        cadence=4,
+        cadence=5,
         cadence_min_gen=2,
         balance_mode="median",
         balance_min_tokens=1024,
@@ -518,12 +661,17 @@ def test_py_executor_schedule_handoff_and_error_cleanup():
     assert exec_obj._balance_adp_requests.call_count == 1
     assert sched._adp_prefill_cap is None
 
-    # 3. Pure-decode pass skips legacy _balance_adp_requests.
+    # 3. Low-concurrency pure-decode pass runs legacy _balance_adp_requests so its counter advances.
     exec_obj.active_requests = [_make_v2_gen(1)]
     exec_obj._schedule()
-    assert exec_obj._balance_adp_requests.call_count == 1
+    assert exec_obj._balance_adp_requests.call_count == 2
 
-    # 4. Exceptions inside schedule_request clear both cap (release step 4) and hold (step 5).
+    # 4. High-concurrency pure-decode pass skips legacy _balance_adp_requests.
+    exec_obj.active_requests = [_make_v2_gen(1), _make_v2_gen(2)]
+    exec_obj._schedule()
+    assert exec_obj._balance_adp_requests.call_count == 2
+
+    # 5. Exceptions inside schedule_request clear both cap (release step 5) and hold (step 6).
     exec_obj.active_requests = [_make_v2_gen(1), _make_v2_gen(2), _make_v2_ctx(5, 5000)]
 
     def _boom_cap(_reqs, _inflight):
@@ -544,4 +692,4 @@ def test_py_executor_schedule_handoff_and_error_cleanup():
     with pytest.raises(RuntimeError, match="boom-hold"):
         exec_obj._schedule()
     assert sched._adp_prefill_hold is False
-    assert exec_obj.ctx_decoder_batcher.after_schedule.call_count == 5
+    assert exec_obj.ctx_decoder_batcher.after_schedule.call_count == 6

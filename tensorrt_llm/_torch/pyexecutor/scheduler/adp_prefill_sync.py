@@ -20,6 +20,8 @@ Both controls are opt-in and off by default. Set environment variables to enable
 - ``TLLM_ADP_PREFILL_BALANCE_MODE``: Phase 2 context cap mode (``mean`` or ``median``; unset off).
 - ``TLLM_ADP_PREFILL_BALANCE_MIN_TOKENS``: minimum Phase 2 context cap floor (default 2048).
 - ``TLLM_ADP_PREFILL_BALANCE_MIN_GEN_REQUESTS``: minimum decodes per rank for cap (default 8).
+
+All attention-DP ranks must set identical ``TLLM_ADP_PREFILL_*`` values.
 """
 
 from __future__ import annotations
@@ -78,6 +80,7 @@ class AdpPrefillSyncController:
         self._balance_min_tokens = balance_min_tokens
         self._balance_min_gen_requests = balance_min_gen_requests
         self._cadence_step = 0
+        self._last_min_gen: int | None = None
         self._held = False
         self._capped = False
 
@@ -105,10 +108,21 @@ class AdpPrefillSyncController:
         cadence = self._cadence
         bal_mode = self._balance_mode
         is_release_step = cadence is None or ((self._cadence_step + 1) % cadence) == 0
+        # On non-release steps, probe only when cadence may not hold on this pass.
+        cadence_may_fall_through = (
+            self._cadence_min_gen_requests > self._balance_min_gen_requests
+            and (
+                real_gen_count < self._cadence_min_gen_requests
+                or (
+                    self._last_min_gen is not None
+                    and self._last_min_gen < self._cadence_min_gen_requests
+                )
+            )
+        )
         can_balance_this_pass = (
             bal_mode is not None
             and real_gen_count >= self._balance_min_gen_requests
-            and (is_release_step or self._cadence_min_gen_requests > self._balance_min_gen_requests)
+            and (is_release_step or cadence_may_fall_through)
         )
         should_probe = can_balance_this_pass and bool(ctx_requests)
         pending_prefill = 0
@@ -122,6 +136,7 @@ class AdpPrefillSyncController:
         dp_stats = self.executor.dist.tp_allgather_int64([pending_prefill, real_gen_count]).tolist()
         all_pending = [int(row[0]) for row in dp_stats]
         min_gen = min(int(row[1]) for row in dp_stats)
+        self._last_min_gen = min_gen
         any_pending = any(p > 0 for p in all_pending)
 
         cadence_held = False
@@ -155,9 +170,7 @@ class AdpPrefillSyncController:
                 self.scheduler.set_adp_prefill_cap(prefill_cap)
                 self._capped = True
 
-        return cadence is not None and (
-            not any_pending or min_gen >= self._cadence_min_gen_requests
-        )
+        return cadence is not None and min_gen >= self._cadence_min_gen_requests
 
     def after_schedule(self) -> None:
         """Clear any per-pass hold or Phase 2 context cap set by ``before_schedule``."""
@@ -285,6 +298,13 @@ def install_adp_prefill_sync(
         logger.warning(
             f"{ENV_PREFILL_CADENCE} and {ENV_PREFILL_BALANCE_MODE} require "
             "KVCacheV2Scheduler with chunked prefill; disabling both."
+        )
+        return None
+    missing_bound = scheduler.missing_context_wait_bound
+    if missing_bound is not None:
+        logger.warning(
+            f"{ENV_PREFILL_CADENCE} and {ENV_PREFILL_BALANCE_MODE} need a bound on how long "
+            f"shorter context requests can delay a longer one: set {missing_bound}; disabling both."
         )
         return None
 
