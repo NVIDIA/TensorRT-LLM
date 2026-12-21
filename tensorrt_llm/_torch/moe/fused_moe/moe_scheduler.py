@@ -782,6 +782,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
             or routing_aux is not None
         )
         supports_post_quant = moe.comm is None or moe.comm.supports_post_quant_dispatch()
+        x_sf = None
         used_fused_route_quant = False
         fused_result = None
         sort_tables = None
@@ -965,8 +966,6 @@ class ExternalCommMoEScheduler(MoEScheduler):
 
         # ========== Step 4: Communication prepare phase (NVLINK two-sided only) ==========
         local_statistic_tensor_for_dispatch = None
-        eplb_dispatch_kwargs = {}
-        should_update_eplb_after_dispatch = False
         if self._is_using_nvlink_two_sided():
             local_statistic_tensor = None
             if is_last_call:
@@ -986,9 +985,6 @@ class ExternalCommMoEScheduler(MoEScheduler):
                 local_statistic_tensor_for_dispatch = (
                     moe._load_balancer_get_local_statistic_tensor()
                 )
-            if local_statistic_tensor_for_dispatch is not None:
-                eplb_dispatch_kwargs["eplb_local_stats"] = local_statistic_tensor_for_dispatch
-                should_update_eplb_after_dispatch = True
 
         # ========== Step 5: Quantization + dispatch (pre/post-quant adaptive ordering) ==========
         input_ready_event = _wait_input_ready(input_ready_event)
@@ -1000,7 +996,9 @@ class ExternalCommMoEScheduler(MoEScheduler):
             if moe.enable_dummy_allreduce:
                 moe.dummy_allreduce()
 
-            dispatch_kwargs = dict(eplb_dispatch_kwargs)
+            dispatch_kwargs = {}
+            if local_statistic_tensor_for_dispatch is not None:
+                dispatch_kwargs["eplb_local_stats"] = local_statistic_tensor_for_dispatch
             # Only DeepEP.dispatch reads this; every other strategy absorbs it
             # through **kwargs, so the request does not need a comm-side test.
             if moe.backend.input_requirement.requires_sanitized_expert_ids:
@@ -1034,7 +1032,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
                     use_dp_padding=use_dp_padding,
                     **dispatch_kwargs,
                 )
-                if should_update_eplb_after_dispatch:
+                if local_statistic_tensor_for_dispatch is not None:
                     gathered_stats = moe.comm.get_eplb_gathered_statistics()
                     moe._load_balancer_update_statistic_with_gathered_statistic(gathered_stats)
             else:
@@ -1242,6 +1240,7 @@ class ExternalCommMoEScheduler(MoEScheduler):
         moe = self.moe
 
         # ========== Chunk preparation ==========
+        all_rank_chunk_size_list = None
         if moe.use_dp:
             # DP: need all ranks' token counts for reducescatter
             all_rank_chunk_size_list = [

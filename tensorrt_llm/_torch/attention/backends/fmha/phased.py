@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Optional, cast
 
@@ -28,8 +29,14 @@ from tensorrt_llm._torch.attention.backends.interface import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.bindings import DataType
 
 from .interface import Fmha
+from .utils import (
+    MAX_KV_POOL_INDEX,
+    get_current_kv_pool_growth_bound_bytes,
+    kv_pool_rebalance_enabled,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import (
@@ -42,7 +49,7 @@ if TYPE_CHECKING:
 class FmhaParams:
     """Phase inputs with exactly one of packed QKV or a separate query tensor.
 
-    MLA uses ``query_input`` with ``is_fused_qkv=False``.
+    MLA and prepared decode use ``query_input`` with ``is_fused_qkv=False``.
 
     This class also defines the native schema. Device token/sequence tensors are
     phase-local views; host tensors, block offsets and FP4 scaling factors remain
@@ -97,6 +104,17 @@ class FmhaParams:
     num_gen_tokens: int = 0
     # This layer's index within its KV-cache manager, from `attn.get_local_layer_idx(meta)`.
     local_layer_idx: int = 0
+    # A prepared query is [tokens, heads, head_dim] with RoPE applied and K/V already cached.
+    # Its heads may include folded draft tokens. FP8 queries default to the output's activation
+    # dtype unless the caller supplies the unquantized input dtype.
+    is_prepared_query: bool = False
+    activation_dtype: Optional[DataType] = None
+    # Optional caller-owned semaphores for a prepared launch. Otherwise the native op owns them.
+    multi_ctas_kv_counter: Optional[torch.Tensor] = cpp_field(dtype=torch.int32)
+    # Upper bound on segment requests times folded heads, for preallocating counters and stats.
+    max_num_segment_rows: int = 0
+    # Minimum number of KV splits per (sequence, KV head). Zero keeps the device default.
+    min_kv_splits: int = 0
 
 
 def get_spec_decoding_position_offsets(
@@ -198,6 +216,14 @@ class PhasedFmha(Fmha):
         self.context_out_head_size = attn.out_head_size(is_gen_only=False)
         self._v1_total_num_blocks_cache: Optional[tuple[object, int, int]] = None
 
+    # (weak manager, layer, pages): the V2 growth bound in pages, constant per manager
+    # and layer. Weak, so a shut-down manager (the KV-cache estimation one) is not kept
+    # alive by an instance that is not called again. On the class for instances built
+    # without running __init__.
+    _v2_growth_bound_cache: Optional[tuple["weakref.ReferenceType[KVCacheManagerV2]", int, int]] = (
+        None
+    )
+
     def _get_total_num_blocks(
         self,
         meta: "TrtllmAttentionMetadata",
@@ -217,13 +243,38 @@ class PhasedFmha(Fmha):
             return int(view_bound(local_layer_idx))
 
         if isinstance(kv_cache_manager, KVCacheManagerV2):
+            # Kernels bound page reads by this extent and decode CUDA graphs capture it,
+            # while KV pool rebalancing grows pools in place after capture. With
+            # rebalancing the current page bound would cut off the pages a later grow
+            # adds, so return a bound no pool can outgrow. Without it the pools keep
+            # their startup size and the current bound is exact.
             impl = kv_cache_manager.impl
-            upper_bound = impl.get_page_index_upper_bound(local_layer_idx, Role.KEY)
+            upper_bound = int(impl.get_page_index_upper_bound(local_layer_idx, Role.KEY))
+            if kv_pool_rebalance_enabled(kv_cache_manager):
+                # This runs for every layer on each eager step, so the growth bound
+                # (fixed per manager and layer) is cached: the branch makes one binding
+                # call, as before the bound existed.
+                cached = self._v2_growth_bound_cache
+                if (
+                    cached is not None
+                    and cached[0]() is kv_cache_manager
+                    and cached[1] == local_layer_idx
+                ):
+                    stable = cached[2]
+                else:
+                    stride = int(impl.get_page_stride(local_layer_idx, Role.KEY))
+                    stable = get_current_kv_pool_growth_bound_bytes() // stride
+                    self._v2_growth_bound_cache = (
+                        weakref.ref(kv_cache_manager),
+                        local_layer_idx,
+                        stable,
+                    )
+                upper_bound = max(upper_bound, stable)
             if kv_cache_manager._use_per_layer_page_tables:
                 # Per-layer tables include the layer offset and address the pool root.
                 converter = impl.get_page_index_converter(local_layer_idx, Role.KEY)
                 upper_bound += converter.layer_offset * converter.expansion
-            return int(upper_bound)
+            return min(MAX_KV_POOL_INDEX, int(upper_bound))
         if not isinstance(kv_cache_manager, KVCacheManager):
             raise TypeError(f"Unsupported KV cache manager: {type(kv_cache_manager).__name__}.")
 

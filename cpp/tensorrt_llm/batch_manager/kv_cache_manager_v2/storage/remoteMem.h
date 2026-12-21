@@ -33,10 +33,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda.h>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -129,8 +131,21 @@ public:
     [[nodiscard]] std::unique_ptr<RemoteTransferAttempt> submit(
         bool write, std::vector<RemoteIo> const& ios, size_t bytes, CUstream stream);
 
+    //! Pre-initialize any backend DSO's thread-local Logger on the calling helper thread without invoking CUDA APIs.
+    //! Throws on failure so helper threads fail closed before calling submit().
+    void prepareHelperThread(common::Logger::ThreadInitConfig const& loggerConfig);
+
+    //! Record the first transfer failure without throwing; the client has failed() from then on.
+    //! Pass `logImmediately = false` from helper threads to defer TLLM_LOG_ERROR to the main thread
+    //! via logPendingFailure() (and never log while holding mMutex).
+    void recordFailure(std::string_view message, bool logImmediately = true) noexcept;
+
+    //! Emit any failure recorded with `logImmediately = false` on the calling thread, outside mMutex.
+    void logPendingFailure() const noexcept;
+
     //! Record the first transfer failure and throw it as RemoteMemError; the client has failed() from then on.
-    [[noreturn]] void fail(std::string const& message);
+    //! Always records failure before constructing the exception so OOM cannot leave the client unmarked.
+    [[noreturn]] void fail(std::string_view message);
 
     //! Throws RemoteMemError when an earlier transfer failed. Call it before leasing page staging for a transfer: a
     //! failed level's unquiesced transfers may still hold all of it.
@@ -148,6 +163,11 @@ public:
     //! A transfer that never quiesced may still access the claimed chunks, the backend's registrations and its
     //! agent: keep the claims and leak the backend instead of releasing them.
     void abandon() noexcept;
+
+    [[nodiscard]] bool abandoned() const noexcept
+    {
+        return mAbandoned.load(std::memory_order_acquire);
+    }
 
     [[nodiscard]] std::string const& directory() const noexcept
     {
@@ -194,8 +214,9 @@ private:
     size_t mReportedDonors = 0;       // donors of this transport with a .ready or .failed file at the last refresh
     std::unordered_set<std::string> mForeignDonors; // ready donors of another transport, passed over
     std::string mLastClaimError;                    // why the last donor was withdrawn at claim time
-    bool mAbandoned = false;
+    std::atomic<bool> mAbandoned{false};
     std::string mFailure;                           // the first transfer failure
+    mutable bool mFailureLogged = false;
     std::atomic<bool> mFailed{false};
 };
 
@@ -206,6 +227,25 @@ private:
 //! The client of `options.directory`, moving pages through the backend `transferConfig` selects.
 [[nodiscard]] SharedPtr<RemoteMemClient> makeRemoteMemClient(
     RemoteMemOptions options, RemoteTransferConfig const& transferConfig);
+
+//! Test-only RAII override for makeRemoteMemClient()'s transfer backend factory so unit tests can exercise
+//! StorageManager / KvCacheManager with deterministic fake backends.
+using RemoteTransferBackendFactory
+    = std::function<std::unique_ptr<RemoteTransferBackend>(RemoteTransferConfig const&, std::string const&)>;
+
+class ScopedRemoteTransferBackendFactoryForTesting
+{
+public:
+    explicit ScopedRemoteTransferBackendFactoryForTesting(RemoteTransferBackendFactory factory);
+    ~ScopedRemoteTransferBackendFactoryForTesting() noexcept;
+
+    ScopedRemoteTransferBackendFactoryForTesting(ScopedRemoteTransferBackendFactoryForTesting const&) = delete;
+    ScopedRemoteTransferBackendFactoryForTesting& operator=(ScopedRemoteTransferBackendFactoryForTesting const&)
+        = delete;
+
+private:
+    RemoteTransferBackendFactory mPrevious;
+};
 
 //! A pool's slots in remote memory: whole chunks, each holding floor(chunk bytes / slot size) slots, in order.
 class RemoteRange

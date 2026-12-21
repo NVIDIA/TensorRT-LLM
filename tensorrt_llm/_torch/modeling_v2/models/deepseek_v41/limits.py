@@ -15,6 +15,7 @@ deployment that already has its target's layout.
 
 from __future__ import annotations
 
+import math
 import os
 from typing import TYPE_CHECKING, List, Optional
 
@@ -27,6 +28,8 @@ TOKENS_PER_BLOCK = 128
 # Positions of Engram look-back history per request (the targets' ring, `engram_hash` re-exports it; kept here so
 # routing imports no modeling code).
 ENGRAM_RING = 16
+# Capacity of cep2's Engram request-slot map (`req_slot` in `flash_nvfp4__sm_103__cep2/modeling.py`).
+_CEP2_MAX_REQS = 4096
 # Environment switches the built-in model honors and the targets do not implement.
 _DETERMINISM_ENV = ("FORCE_DETERMINISTIC", "FORCE_MHC_KERNEL_DETERMINISTIC")
 _ONE_SIDED_A2A_ENV = (
@@ -141,6 +144,74 @@ def _is_megamoe(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> 
         backend if backend not in (None, "AUTO") else getattr(model_config, "moe_backend", None)
     )
     return str(resolved or "").upper() == _MEGAMOE_BACKEND
+
+
+def require_peer_memory(model_config: ModelConfig) -> None:
+    """Check the actual TP placement collectively at construction, before creating workspaces."""
+    import torch
+    from cuda.bindings import driver as cuda
+
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+    from tensorrt_llm._torch.distributed.peer_buffers import (
+        device_supports_fabric,
+        peer_host_ids,
+        peer_host_info,
+    )
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
+    mapping = model_config.mapping
+    # Routing agrees on *_refused across all ranks. Direct construction has no such
+    # agreement, so its rank-local MNNVL check belongs in this exchange.
+    multi_node = mapping.is_multi_node()
+    no_mnnvl = False
+    reason = ipc_error = error = None
+    if not multi_node:
+        # A host can expose eight GPUs but run only four of the eight ranks.
+        mismatch = (
+            f"ranks span hosts but gpus_per_node={mapping.gpus_per_node} describes a single host. "
+            "Set gpus_per_node to the number of ranks per host. CUDA IPC is host-local"
+        )
+        # The built-in attention-TP path would open the same invalid IPC handles under auto.
+        if mapping.enable_attention_dp:
+            reason = mismatch
+        else:
+            ipc_error = mismatch
+    try:
+        if mapping.enable_attention_dp or multi_node:
+            no_mnnvl = _no_mnnvl()
+        if multi_node and not no_mnnvl:
+            device = torch.cuda.current_device()
+            if not device_supports_fabric(device):
+                reason = "the GPU does not support CUDA fabric handles"
+            elif not _is_megamoe(model_config, None):
+                handles = MnnvlMemory.get_allocation_prop(device).requestedHandleTypes
+                if (
+                    handles
+                    == cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+                ):
+                    reason = "MNNVL uses host-local POSIX file descriptors"
+    except Exception as exc:  # noqa: BLE001 -- report after every peer has joined
+        error = f"{type(exc).__name__}: {exc}"
+
+    peers = Distributed.get(mapping).tp_allgather(
+        (peer_host_info(), no_mnnvl, reason, ipc_error, error), small_payload=True
+    )
+    hosts = peer_host_ids([host for host, *_ in peers])
+    cross_host = len(set(hosts)) > 1
+    for rank, (_, _, _, ipc_error, error) in enumerate(peers):
+        if cross_host and ipc_error:
+            error = ipc_error
+        if error is not None:
+            raise RuntimeError(f"Peer memory check failed on rank {rank}: {error}")
+    for rank, (_, no_mnnvl, reason, _, _) in enumerate(peers):
+        if no_mnnvl:
+            raise NoTarget(f"Rank {rank}: the selected DeepSeek-V4.1 layout requires MNNVL")
+        if cross_host and reason:
+            raise NoTarget(
+                f"DeepSeek-V4.1 requires all ranks on one host or in one NVLink domain with CUDA "
+                f"fabric handles. Rank {rank}: {reason}"
+            )
 
 
 def _split_desc(model_config: ModelConfig) -> str:
@@ -344,7 +415,7 @@ def dep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
     refused += _env_refused(_ONE_SIDED_A2A_ENV, "dep2's all-to-all")
     # The experts exchange their rows only over the NVLink one-sided all-to-all, which needs MNNVL (the engine's
     # strategy selection, `NVLinkOneSided.is_platform_supported`, asks the same; GB300 NVL72 always has it).
-    if _no_mnnvl():
+    if llm_args is not None and _no_mnnvl():
         refused.append(
             "a platform without MNNVL (dep2's experts run over the NVLink one-sided all-to-all)"
         )
@@ -353,6 +424,104 @@ def dep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
     heads = getattr(_text_config(model_config), "num_attention_heads", None)
     if heads is not None and heads != 64:
         refused.append(f"num_attention_heads {heads} (dep2's attention kernels run 64 query heads)")
+    return refused
+
+
+def cep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = None) -> List[str]:
+    """What the cep2 target (context role: 2 ranks scheduled as tensor parallelism, attention context
+    parallelism, CuTe-DSL grouped-GEMM experts over its own NVLink one-sided all-to-all) does not run."""
+    refused = _common_refused(model_config, llm_args)
+    if bounded_replay_on_generation(model_config, llm_args):
+        refused.append("bounded_replay_on_generation (cep2 has no remote-tail replay)")
+    if serves_images(model_config, llm_args):
+        refused.append(
+            "a checkpoint with a vision tower served with its image encoder (cep2 has no image "
+            "class; set disable_mm_encoder=True to run it on text requests)"
+        )
+    if getattr(llm_args, "enable_return_routed_experts", False) or getattr(
+        model_config, "enable_return_routed_experts", False
+    ):
+        refused.append(
+            "enable_return_routed_experts (cep2's MoE path does not populate RouteCapture)"
+        )
+    beam_width = getattr(llm_args, "max_beam_width", None)
+    if beam_width is None:
+        beam_width = getattr(model_config, "max_beam_width", 1)
+    if beam_width is not None and int(beam_width) > 1:
+        refused.append(f"max_beam_width {beam_width} (CSA2 and cep2 support beam width 1 only)")
+    max_batch_size = getattr(llm_args, "max_batch_size", None)
+    if max_batch_size is None:
+        max_batch_size = getattr(model_config, "max_batch_size", None)
+    if max_batch_size is not None and int(max_batch_size) > _CEP2_MAX_REQS:
+        refused.append(
+            f"max_batch_size {max_batch_size} (cep2's Engram request-slot map holds at most "
+            f"{_CEP2_MAX_REQS} requests)"
+        )
+    text = _text_config(model_config)
+    kv_cfg = getattr(llm_args, "kv_cache_config", None)
+    if kv_cfg is not None and bool(getattr(kv_cfg, "enable_block_reuse", True)):
+        from tensorrt_llm._torch.configs.deepseek_v41 import (
+            bounded_replay_tokens,
+            decoder_bounded_replay_enabled,
+            encoder_replay_enabled,
+        )
+
+        # With block reuse on and Encoder replay off, an odd partial-prefix hit (e.g. 255 -> 253)
+        # reads raw ratio-2 compressor state at an interior even position that only the writer rank
+        # computed (`_cp_state` publishes chunk endpoints only). Encoder replay adjusts odd hits to
+        # replay that partner row instead.
+        max_num_tokens = getattr(llm_args, "max_num_tokens", None)
+        window_size = int(getattr(text, "sliding_window", None) or TOKENS_PER_BLOCK)
+        if not decoder_bounded_replay_enabled():
+            encoder_on = False
+        else:
+            try:
+                replay_window = max(window_size, bounded_replay_tokens(window_size))
+                encoder_on = encoder_replay_enabled(
+                    max_num_tokens=max_num_tokens, replay_window=replay_window
+                )
+            except ValueError as exc:
+                refused.append(str(exc))
+                encoder_on = True
+        if not encoder_on:
+            refused.append(
+                "kv_cache_config.enable_block_reuse without Encoder replay "
+                "(TRTLLM_V41_ENCODER_REPLAY=0, TRTLLM_V41_DECODER_BOUNDED_REPLAY=0, or "
+                "max_num_tokens <= bounded replay window; odd partial-prefix hits would read "
+                "unpublished ratio-2 compressor state on the peer)"
+            )
+    spec_config = getattr(model_config, "spec_config", None)
+    if spec_config is not None:
+        refused.append(
+            f"speculative decoding {spec_config.spec_dec_mode.name} (cep2 is the context role and has no "
+            "speculative path)"
+        )
+    if model_config.extra_attrs.get("breakable_prefill_cuda_graph", False):
+        refused.append("breakable_prefill_cuda_graph (cep2 runs context steps eagerly)")
+    refused += _backend_refused(model_config, llm_args, ("CUTEDSL",), "cep2's MoE")
+    refused += _balancer_refused(model_config, llm_args, "cep2's MoE")
+    if _low_precision_moe_combine(model_config, llm_args):
+        refused.append(
+            "moe_config.use_low_precision_moe_combine (cep2's all-to-all combines in bf16)"
+        )
+    refused += _env_refused(_ONE_SIDED_A2A_ENV, "cep2's all-to-all")
+    # The experts exchange their rows only over the NVLink one-sided all-to-all, which needs MNNVL (the engine's
+    # strategy selection, `NVLinkOneSided.is_platform_supported`, asks the same; GB300 NVL72 always has it).
+    if _no_mnnvl():
+        refused.append(
+            "a platform without MNNVL (cep2's experts run over the NVLink one-sided all-to-all)"
+        )
+    # The attention block is replicated on both ranks (attention context parallelism), so every rank runs all the
+    # query heads: the sparse decode and shared-bank context kernels serve 64.
+    heads = getattr(text, "num_attention_heads", None)
+    if heads is not None and heads != 64:
+        refused.append(f"num_attention_heads {heads} (cep2's attention kernels run 64 query heads)")
+    window = getattr(text, "sliding_window", None)
+    if window is not None and int(window) != TOKENS_PER_BLOCK:
+        refused.append(
+            f"sliding_window {window} (cep2's SWA kernels and paged window plan run a "
+            f"{TOKENS_PER_BLOCK}-token window)"
+        )
     return refused
 
 
@@ -378,7 +547,7 @@ def dep_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = No
     # Every dep world spans GB300 nodes: the TRTLLM-runner experts exchange their rows only over the NVLink one-sided
     # all-to-all and the Engram exchange maps its peer buffers over MNNVL (the engine's strategy selection,
     # `NVLinkOneSided.is_platform_supported`, asks the same; GB300 NVL72 always has it).
-    if _no_mnnvl():
+    if llm_args is not None and _no_mnnvl():
         refused.append(
             "a platform without MNNVL (dep's experts and Engram exchange run over NVLink peer memory)"
         )
@@ -475,7 +644,7 @@ def _tep8_allreduce_refused(
     if multi_node:
         # Across trays the Lamport workspace and the Engram all-gather map their peer buffers over MNNVL (GB300 NVL72
         # always has it; the dep targets ask the same).
-        if _no_mnnvl():
+        if llm_args is not None and _no_mnnvl():
             refused.append(
                 "a platform without MNNVL (tep8's split boundaries and Engram gathers span trays over NVLink peer "
                 "memory)"
@@ -555,6 +724,16 @@ def sm120_tp4_refused(
             f"moe_intermediate_size {inter} (the sm120 target splits the shared expert's intermediate dimension over "
             f"tp {mapping.tp_size} and each routed expert's over moe tp {mapping.moe_tp_size} into 128-column blocks)"
         )
+    # the decode kernels' per-rank widths: the routed experts' fc2 waits on at most 32 fc1 column tiles of 128
+    # (`routed_decode.KCOLS_MAX`), and the shared expert's split gate | up launch counts at most 128 tiles of 32 rows
+    # of its 128-padded piece (`shared_decode.COUNTER_WORDS`)
+    routed_cols = inter // max(mapping.moe_tp_size, 1)
+    shared_piece = -(-(inter // mapping.tp_size) // 128) * 128
+    if routed_cols > 32 * 128 or 2 * shared_piece // 32 > 128:
+        refused.append(
+            f"moe_intermediate_size {inter} (the sm120 decode kernels take at most {32 * 128} routed columns per "
+            f"moe tp rank and a {128 * 32 // 2}-wide shared expert piece)"
+        )
     # the shared expert is built `moe_intermediate_size` wide and loaded as that slice of the checkpoint's matrices
     shared = getattr(text, "n_shared_experts", None)
     if shared != 1:
@@ -571,9 +750,14 @@ def sm120_tp4_refused(
         refused.append(
             f"n_hash_layers {text.n_hash_layers} (the sm120 target routes every layer by score)"
         )
-    if getattr(text, "swiglu_limit", None) is None:
+    limit = getattr(text, "swiglu_limit", None)
+    if limit is None:
         refused.append(
             "a config without swiglu_limit (the sm120 target's experts clamp their SwiGLU)"
+        )
+    elif not (math.isfinite(float(limit)) and float(limit) > 0):
+        refused.append(
+            f"swiglu_limit {limit} (the sm120 decode experts take a finite positive SwiGLU clamp)"
         )
     # The W4A8 MXFP4 x MXFP8 grouped GEMMs exist only in the open-source CUTLASS MoE build (the engine's own gate,
     # `cutlass.eligibility.check_oss_cutlass_build`, reads the same query).
@@ -686,7 +870,7 @@ def default_refused(
                     "moe_config.use_low_precision_moe_combine (default's TRTLLM-runner MoE combines in bf16)"
                 )
             refused += _env_refused(_ONE_SIDED_A2A_ENV, "default's all-to-all")
-        if _no_mnnvl():
+        if llm_args is not None and _no_mnnvl():
             refused.append(
                 "a platform without MNNVL (default's attention-DP experts and Engram exchange run over NVLink peer "
                 "memory)"

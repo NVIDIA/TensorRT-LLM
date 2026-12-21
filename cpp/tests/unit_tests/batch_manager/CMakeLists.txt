@@ -16,10 +16,8 @@
 # Whole-archive keeps the poison listener's static registration in each test.
 add_library(tllm_kv_cache_test_support STATIC EXCLUDE_FROM_ALL
             kvCacheManagerV2PoisonCheck.cpp)
-target_link_libraries(
-  tllm_kv_cache_test_support
-  PUBLIC tllm::kv_cache
-  PRIVATE gtest)
+target_link_libraries(tllm_kv_cache_test_support
+                      PRIVATE tllm::kv_cache_host_memory gtest)
 target_compile_features(tllm_kv_cache_test_support PRIVATE cxx_std_20)
 
 add_tllm_gtest(
@@ -265,6 +263,18 @@ add_tllm_gtest(
   batch-manager
   SOURCES
   kvCacheManagerV2StagingBufferTest.cu
+  LINK_LIBRARIES
+  tllm::kv_cache
+  $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
+  LABELS
+  "unit;batch-manager;gpu")
+
+add_tllm_gtest(
+  kvCacheManagerV2RemoteIoPoolTest
+  OWNER
+  batch-manager
+  SOURCES
+  kvCacheManagerV2RemoteIoPoolTest.cpp
   LINK_LIBRARIES
   tllm::kv_cache
   $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
