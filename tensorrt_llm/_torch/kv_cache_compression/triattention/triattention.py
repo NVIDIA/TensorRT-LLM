@@ -457,7 +457,8 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         with torch.cuda.device_of(scores):
             for attempt in range(2):
                 try:
-                    return Buffers._allocate_raw(scores.nbytes * count).view(scores.dtype)
+                    buffer, _ = Buffers._allocate_raw(scores.nbytes * count)
+                    return buffer.view(scores.dtype)
                 except torch.OutOfMemoryError:
                     if attempt:
                         self._failed_reclaim_batch_size = count

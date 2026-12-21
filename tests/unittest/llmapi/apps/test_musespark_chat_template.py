@@ -16,8 +16,8 @@ import pytest
 from utils.llm_data import llm_models_root
 
 from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest, ChatCompletionToolsParam
+from tensorrt_llm.serve.parsers.tool.musespark_parser import MuseSparkToolParser
 from tensorrt_llm.serve.render import RenderResources, render_chat
-from tensorrt_llm.serve.tool_parser.musespark_parser import MuseSparkToolParser
 from tensorrt_llm.tokenizer import load_hf_tokenizer
 
 pytestmark = pytest.mark.cpu_only

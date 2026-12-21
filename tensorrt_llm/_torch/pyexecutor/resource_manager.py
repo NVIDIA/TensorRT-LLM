@@ -267,6 +267,10 @@ class BaseResourceManager(ABC):
     # ``has_state_layers()`` for this rank's layout (see
     # ``cache_keeps_recurrent_state``).
     keeps_recurrent_state: bool = False
+    # A cache whose decode path needs state that a request's prefill sets up
+    # first overrides this, so the decoder runner never runs a final-context
+    # row as a decode row of a CUDA graph.
+    promotes_final_contexts: bool = True
 
     @abstractmethod
     def get_max_resource_count(self) -> int:

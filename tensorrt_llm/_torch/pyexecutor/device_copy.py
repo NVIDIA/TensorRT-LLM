@@ -116,8 +116,9 @@ class CopySite(CopySiteEnum):
     GRAPH_POSITION_IDS = ("graph.position_ids", Direction.D2D)
     # Decoder inputs: host position ids.
     INPUT_POSITION_IDS = ("inputs.position_ids", Direction.H2D)
-    # Decoder inputs: a context pass's prompt-embedding rows and the input rows they overwrite.
-    PROMPT_EMBEDS_DST_ROWS = ("inputs.prompt_embeds_dst_rows", Direction.H2D)
+    # Decoder inputs: a context pass's prompt-embedding rows and their indices. One upload holds
+    # the target and step-0 draft input rows, and the uploaded row each draft input row reads.
+    PROMPT_EMBEDS_INDICES = ("inputs.prompt_embeds_indices", Direction.H2D)
     PROMPT_EMBEDS_ROWS = ("inputs.prompt_embeds_rows", Direction.H2D)
     # TrtllmAttentionMetadata.
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
@@ -141,6 +142,8 @@ class CopySite(CopySiteEnum):
     SPEC_RNG_OFFSETS = ("spec.rng_offsets", Direction.H2D)
     # SpecMetadata: the per-request divisors of the target-logprob kernel.
     SPEC_LOGPROB_DIVISORS = ("spec.logprob_divisors", Direction.H2D)
+    # LogitEditState: which slots' edited target logits are shifted by their row maximum.
+    SPEC_LOGIT_SHIFT_ROWS = ("spec.logit_shift_rows", Direction.H2D)
 
 
 class PrologueOp(Protocol):

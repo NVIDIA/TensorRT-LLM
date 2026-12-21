@@ -175,7 +175,8 @@ deepseek-ai/DeepSeek-V4.1-Flash:
   # trays as a disaggregated pair (ctx dep2 + gen tep8_moe_tp4_ep2, NIXL), full 5-shot split, flexible-extract:
   # 0.9196 (DSpark on); the built-in implementation scored 0.9158 +/- 0.0076 on the same pair. The floor is
   # that anchor minus 2 SE (SE = 0.0076), shared by both rows because DSpark is lossless. The three
-  # deepseek_v41 targets (dep2, tep8_moe_tp4_ep2, dep) read these rows: same checkpoint, same evaluator.
+  # deepseek_v41 targets (dep2, tep8_moe_tp4_ep2, dep) read these rows with the same evaluator. They load
+  # the 1017 export (MXFP4 Engram tables) and use the same floor.
   - quant_algo: MIXED_PRECISION
     kv_cache_quant_algo: FP8
     accuracy: 91.96
@@ -725,6 +726,17 @@ zai-org/GLM-5.3-Flash:
     kv_cache_quant_algo: FP8
     spec_dec_algo: MTP
     accuracy: 92.87
+Amazon-FMR/Ergo:
+  # Chat protocol with the thinking span, 8192 output tokens, all 1319 samples, flexible
+  # extraction, from CUDA graphs. GB300: TEP4 95.00, DEP4 94.24, TEP8 on two trays 95.00,
+  # DEP8 on two trays 94.92, DEP16 on four trays 94.84. B300: TEP4 94.69.
+  - quant_algo: W4A8_MXFP4_MXFP8
+    accuracy: 95.0
+  # With DSpark at eight draft tokens over an FP8 KV cache: 94.77.
+  - quant_algo: W4A8_MXFP4_MXFP8
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: DSpark
+    accuracy: 94.77
 mistralai/Mistral-Large-4-1T-A52B:
   # The ModelOpt MIXED_PRECISION export (NVFP4 routed experts, FP8 128x128 block linears), FP8
   # latent KV cache, set on an earlier NVFP4 checkpoint than the released one. Measured on an
@@ -781,3 +793,20 @@ Qwen/Qwen4-35B-A3B:
   - kv_cache_quant_algo: FP8
     spec_dec_algo: MTP
     accuracy: 95.94
+  # The ModelOpt NVFP4 checkpoint (MIXED_PRECISION: 40 trunk layers NVFP4 routed experts,
+  # per-tensor FP8 PLE table, BF16 MTP experts and attention/GDN; nvidia/Qwen4-35B-A3B-NVFP4
+  # @ 00b1f612ea8c), measured on GB300 under the same short-reasoning chat-template protocol,
+  # 1319 questions.
+  - quant_algo: MIXED_PRECISION
+    accuracy: 95.49
+  - quant_algo: MIXED_PRECISION
+    spec_dec_algo: MTP
+    accuracy: 95.49
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: MTP
+    accuracy: 95.72
+  - quant_algo: MIXED_PRECISION
+    kv_cache_quant_algo: NVFP4
+    spec_dec_algo: MTP
+    accuracy: 95.45

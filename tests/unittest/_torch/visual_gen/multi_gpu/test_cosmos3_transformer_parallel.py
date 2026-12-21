@@ -197,6 +197,46 @@ def test_cosmos3_cross_attention_backend_resolution(backend, mapping, expected):
         assert _resolve_cosmos3_cross_attention_backend(backend, mapping, recipe) == expected
 
 
+@pytest.mark.cpu_only
+def test_cosmos3_cross_attention_keeps_nccl_with_ce_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.visual_gen.attention import attention as attention_module
+    from tensorrt_llm._torch.visual_gen.attention.attention import Attention
+    from tensorrt_llm.visual_gen.args import ParallelConfig
+
+    plans: list[object] = []
+
+    def record_plan(inner: object, **kwargs: object) -> object:
+        plans.append(kwargs["ulysses_head_plan"])
+        return inner
+
+    monkeypatch.setattr(attention_module, "wrap_parallel_attention", record_plan)
+    # Equal Q/K/V head counts would otherwise attach a CE exchange.
+    pretrained = dict(_COSMOS3_TEST_CONFIG, num_key_value_heads=8)
+    config = _make_model_config(pretrained, ulysses_size=2)
+    config.parallel = ParallelConfig(ulysses_size=2, ulysses_head_plan="whole")
+    config.skip_create_weights_in_init = True
+    with torch.device("meta"):
+        cross = Cosmos3CrossAttention(
+            hidden_size=pretrained["hidden_size"],
+            num_attention_heads=pretrained["num_attention_heads"],
+            num_key_value_heads=pretrained["num_key_value_heads"],
+            head_dim=pretrained["head_dim"],
+            model_config=config,
+            recipe=QWEN3_RECIPE,
+        )
+        Attention(
+            hidden_size=pretrained["hidden_size"],
+            num_attention_heads=pretrained["num_attention_heads"],
+            num_key_value_heads=pretrained["num_key_value_heads"],
+            head_dim=pretrained["head_dim"],
+            config=config,
+        )
+    assert cross._is_cross_attention_layer
+    assert plans == [None, "whole"]
+
+
 def test_cosmos3_deco_cross_attention(require_deco_kernels):
     """A fused generation projection still attends to a separate text prefix."""
     device = require_deco_kernels()
