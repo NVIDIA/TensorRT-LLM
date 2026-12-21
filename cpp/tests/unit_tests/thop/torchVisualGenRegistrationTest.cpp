@@ -20,7 +20,8 @@ namespace
 {
 
 constexpr TorchRegistration kRegistrations[]
-    = {{"trtllm::dit_v_amax", c10::DispatchKey::CUDA, true}, {"trtllm::fmha_dense_fp8", c10::DispatchKey::CUDA, true},
+    = {{"trtllm::dit_ada_modulate", c10::DispatchKey::CUDA, true}, {"trtllm::dit_v_amax", c10::DispatchKey::CUDA, true},
+        {"trtllm::fmha_dense_fp8", c10::DispatchKey::CUDA, true},
         {"trtllm::fmha_dense_fp8_is_supported", c10::DispatchKey::CompositeExplicitAutograd, true},
         {"trtllm::fused_adaptive_layernorm", c10::DispatchKey::CUDA, true},
         {"trtllm::fused_adaptive_layernorm_quant", c10::DispatchKey::CUDA, true},
