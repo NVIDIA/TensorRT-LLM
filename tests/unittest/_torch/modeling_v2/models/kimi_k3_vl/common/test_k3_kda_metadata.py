@@ -38,8 +38,11 @@ class _Manager:
     """A cache manager stub that plans the given snapshots for the given request ids."""
 
     def __init__(self, plans):
+        from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+
         self.plans = plans
         self.calls = []
+        self.kda_verify_mode = KDAVerifyMode.INTERMEDIATE
 
     def get_kda_midchunk_snapshots(self, request_ids):
         self.calls.append(list(request_ids))

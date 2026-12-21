@@ -45,8 +45,14 @@ from tensorrt_llm._torch.visual_gen import pipeline as pipeline_module
 from tensorrt_llm._torch.visual_gen import session_worker as session_worker_module
 from tensorrt_llm._torch.visual_gen import slot_pool as slot_pool_module
 from tensorrt_llm._torch.visual_gen import streaming_executor as streaming_module
-from tensorrt_llm._torch.visual_gen.batching import DynamicBatchScheduler, request_batch_key
+from tensorrt_llm._torch.visual_gen.batching import (
+    BatchInfo,
+    DynamicBatchScheduler,
+    request_batch_key,
+)
 from tensorrt_llm._torch.visual_gen.executor import DiffusionRequest, DiffusionResponse
+from tensorrt_llm._torch.visual_gen.output import PipelineOutput
+from tensorrt_llm._torch.visual_gen.parallel.ce_transport import CeTransportUnrecoverableError
 from tensorrt_llm._torch.visual_gen.pipeline import (
     AdvanceResult,
     BasePipeline,
@@ -99,6 +105,7 @@ class CountingPipeline:
     supports_sessions = True
     default_generation_params: Dict[str, Any] = {}
     extra_param_specs: Dict[str, Any] = {}
+    ulysses_ce_use_count: int
     # The worker calls the hooks through the wrapper a real pipeline has.
     run_session_call = BasePipeline.run_session_call
     _run_scoped = BasePipeline._run_scoped
@@ -236,6 +243,8 @@ class FakeCommandPoller:
 
 def _make_executor(pipeline, session_config=None, *, rank=0, world_size=1, in_client_process=True):
     ex = StreamingDiffusionExecutor.__new__(StreamingDiffusionExecutor)
+    ex._sender_failure_callback = None
+    ex._sender_failure_event = threading.Event()
     ex.pipeline = pipeline
     ex.rank = rank
     ex.world_size = world_size
@@ -265,6 +274,158 @@ def _make_client():
     client._monitor_worker_liveness = False
     client._shutdown_started = False
     return client
+
+
+@pytest.mark.parametrize("waiting", ["idle", "session"])
+def test_external_sender_failure_wakes_streaming_worker(waiting: str) -> None:
+    worker = StreamingDiffusionExecutor.__new__(StreamingDiffusionExecutor)
+    worker._sender_failure_callback = lambda _: None
+    worker._sender_failure_event = threading.Event()
+    worker.controls_ipc = None
+
+    def no_request(timeout: float):
+        assert timeout == 0
+        raise queue.Empty
+
+    worker.requests_ipc = SimpleNamespace(
+        get=no_request,
+        drain=lambda: [],
+    )
+
+    def poll(timeout_ms: int):
+        assert timeout_ms == int(executor_module.POLL_TIMEOUT * 1000)
+        worker._sender_failure_event.set()
+        return []
+
+    worker._command_poller = SimpleNamespace(poll=poll)
+    if waiting == "idle":
+        assert worker._next_message() is None
+    else:
+        assert worker._wait_for_commands(None) == [None]
+
+
+@pytest.mark.parametrize(
+    "client_class",
+    [executor_module.DiffusionRemoteClient, StreamingDiffusionRemoteClient],
+    ids=["generation", "streaming"],
+)
+def test_ce_coordinator_keeps_output_producer_alive_through_handoff(client_class, monkeypatch):
+    async def check():
+        client = client_class.__new__(client_class)
+        client._ce_single_flight = True
+        client._ce_pending_response_ids = set()
+        client.pending_requests = queue.Queue()
+        client._request_to_send = None
+        client._iter_stats = SimpleNamespace(record_request_started=lambda *_: None)
+        client._event_loop = asyncio.get_running_loop()
+        sent, handoff, stored, aborted = [], [], [], []
+        client.requests_ipc = SimpleNamespace(
+            put_nowait=lambda req: sent.append(
+                req.request_id if isinstance(req, DiffusionRequest) else req.session_id
+            )
+        )
+        responses = []
+        client.responses_ipc = SimpleNamespace(
+            poll=lambda timeout: bool(responses), get=lambda: responses.pop(0)
+        )
+
+        async def store(response):
+            stored.append(response.request_id)
+
+        client._store_response = store
+        client._synchronize_ce_output_clones = lambda output: handoff.append("sync")
+        client._abort_worker_group = lambda error: aborted.append(error)
+        client.pending_requests.put(
+            DiffusionRequest(99, ["prompt"], batch_info=BatchInfo((1, 4), (1, 1), (1, 4)))
+        )
+        if client_class is StreamingDiffusionRemoteClient:
+            client.pending_requests.put(SessionOpen(DiffusionRequest(3, ["session"])))
+        client.pending_requests.put(DiffusionRequest(2, ["prompt"]))
+
+        client._process_requests(max_requests=2)
+        client._process_requests(max_requests=2)
+        assert sent == [99]
+        if client_class is StreamingDiffusionRemoteClient:
+            assert client._request_to_send is None
+            assert isinstance(client.pending_requests.queue[0], SessionOpen)
+
+        output, second_output, failed_output = PipelineOutput(), PipelineOutput(), PipelineOutput()
+
+        def to_tensor(self):
+            if self is failed_output:
+                raise RuntimeError("cannot rebuild IPC output")
+            handoff.append("clone")
+
+        monkeypatch.setattr(PipelineOutput, "to_tensor", to_tensor)
+        responses.append(DiffusionResponse(1, output=output))
+        client._process_responses(max_responses=1)
+        assert handoff == ["clone", "sync"]
+        client._process_requests(max_requests=2)
+        assert sent == [99] and client._ce_pending_response_ids == {4}
+
+        responses.append(DiffusionResponse(4, output=second_output))
+        client._process_responses(max_responses=1)
+        assert handoff == ["clone", "sync", "clone", "sync"]
+        client._process_requests(max_requests=2)
+        assert sent == ([99, 3, 2] if client_class is StreamingDiffusionRemoteClient else [99, 2])
+
+        responses.append(DiffusionResponse(2, output=failed_output))
+        client._process_responses(max_responses=1)
+        assert not client._ce_pending_response_ids
+        assert len(aborted) == 1 and "cannot rebuild IPC output" in aborted[0]
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert stored == [1, 4]
+
+    asyncio.run(check())
+
+
+def test_ce_shutdown_waits_for_output_handoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def check() -> None:
+        client = _make_client()
+        client.args = SimpleNamespace(batching_config=SimpleNamespace(max_batch_size=2))
+        client._ce_single_flight = True
+        client._ce_pending_response_ids = set()
+        client.shutdown_event = threading.Event()
+        client._check_worker_liveness = lambda: None
+        client._init_ipc = lambda: True
+        client._cleanup_ipc = lambda: None
+        client._process_controls = lambda: None
+        client._iter_stats = SimpleNamespace(record_request_started=lambda *_: None)
+        sent, handoff, passes, waits = [], [], [], []
+        client.requests_ipc = SimpleNamespace(
+            put_nowait=lambda request: sent.append(request.request_id)
+        )
+        client._send_shutdown = lambda: sent.append("shutdown")
+        client.pending_requests.put(DiffusionRequest(7, ["prompt"]))
+        client.pending_requests.put(None)
+
+        def process_responses(max_responses: int) -> bool:
+            passes.append(max_responses)
+            assert len(passes) <= 2, "the loop spun while the CE output was pending"
+            return False
+
+        async def wait_for_traffic() -> None:
+            waits.append(None)
+            if len(waits) == 1:
+                assert sent == [7] and not client.shutdown_event.is_set()
+                assert client._ce_pending_response_ids == {7}
+                assert list(client.pending_requests.queue) == [None]
+                client._materialize_response(DiffusionResponse(7, output=PipelineOutput()))
+
+        client._process_responses = process_responses
+        client._wait_for_traffic = wait_for_traffic
+        monkeypatch.setattr(PipelineOutput, "to_tensor", lambda self: handoff.append("clone"))
+        client._synchronize_ce_output_clones = lambda output: handoff.append("sync")
+
+        await client._serve_forever()
+
+        assert handoff == ["clone", "sync"]
+        assert not client._ce_pending_response_ids
+        assert sent == [7, "shutdown"] and client.shutdown_event.is_set()
+        assert waits and client.pending_requests.empty()
+
+    asyncio.run(check())
 
 
 class Harness:
@@ -591,6 +752,7 @@ class CrashingValidationPipeline(CountingPipeline):
 
     def validate_input(self, state, name, value):
         if value == 13:
+            # pyrefly: ignore [missing-attribute]
             value.strip()  # AttributeError: an int has none
 
 
@@ -1404,6 +1566,7 @@ def test_ready_signal_tells_the_client_whether_the_pipeline_has_sessions(monkeyp
         default_generation_params={},
         extra_param_specs={},
         supports_image_edit=False,
+        supports_dynamic_batching=False,
         ref_slot_specs={},
         supports_sessions=supported,
     )
@@ -1421,9 +1584,14 @@ def test_ready_signal_tells_the_client_whether_the_pipeline_has_sessions(monkeyp
     ex.rank = 0
     ex.device_id = 0
     ex.memory_monitor = SimpleNamespace(
-        startup=contextlib.nullcontext, claim_weights=lambda pipeline: None, arm=lambda: None
+        startup=contextlib.nullcontext,
+        claim_weights=lambda pipeline: None,
+        arm=lambda: None,
+        release=lambda: None,
     )
     ex.visual_gen_args = SimpleNamespace(compilation_config=SimpleNamespace(skip_warmup=True))
+    # The engine log line reads settings this stand-in does not have; it is tested on its own.
+    ex._log_engine = lambda: None
     ex.response_queue = queue.Queue()
     ex._load_pipeline()
     ready = ex.response_queue.get_nowait()
@@ -1876,9 +2044,9 @@ def _instrument(ex, events, published=None):
 
         ex.response_queue.put = _put
 
-    def _finalize(*args):
+    def _finalize(*args, **kwargs):
         events.append("status")
-        return finalize(*args)
+        return finalize(*args, **kwargs)
 
     def _send(tag, payload=None):
         events.append("tag:" + tag.value)
@@ -2104,6 +2272,89 @@ def rank_exits(monkeypatch):
 
     monkeypatch.setattr(session_worker_module.SessionWorker, "_fail_rank", record)
     return exits
+
+
+@pytest.mark.parametrize("phase", ["open", "advance", "close"])
+def test_unrecoverable_ce_exits_before_session_agreement(
+    monkeypatch: pytest.MonkeyPatch, rank_exits: list[tuple[str, BaseException]], phase: str
+) -> None:
+    pipe = CountingPipeline(initial=False)
+    worker = _make_executor(pipe, rank=0, world_size=2).session_worker
+    failure = CeTransportUnrecoverableError("interrupted CE exchange")
+
+    def fail_call(*args: object, **kwargs: object) -> None:
+        raise failure
+
+    monkeypatch.setattr(pipe, "run_session_call", fail_call)
+    monkeypatch.setattr(
+        worker,
+        "_finalize_advance",
+        lambda *args, **kwargs: pytest.fail("unrecoverable CE reached session agreement"),
+    )
+    with pytest.raises(_RankWouldExit):
+        if phase == "open":
+            worker._open_pipeline(_session_request(), None)
+        elif phase == "advance":
+            worker._advance_pipeline(object(), {}, None, "session advance")
+        else:
+            worker._close_pipeline(object(), "session")
+
+    assert len(rank_exits) == 1
+    assert rank_exits[0][1] is failure
+
+
+@pytest.mark.parametrize("phase", ["open", "advance", "close"])
+def test_session_deferred_error_after_ce_exits_before_agreement(
+    monkeypatch: pytest.MonkeyPatch, rank_exits: list[tuple[str, BaseException]], phase: str
+) -> None:
+    pipe = CountingPipeline(initial=False)
+    pipe.ulysses_ce_use_count = 0
+    worker = _make_executor(pipe, rank=0, world_size=2).session_worker
+
+    def fail_after_ce(*args: object, **kwargs: object) -> None:
+        pipe.ulysses_ce_use_count += 1
+        raise RuntimeError("deferred CUDA failure")
+
+    monkeypatch.setattr(pipe, "run_session_call", fail_after_ce)
+    monkeypatch.setattr(
+        worker,
+        "_finalize_advance",
+        lambda *args, **kwargs: pytest.fail("deferred CE error reached session agreement"),
+    )
+    with pytest.raises(_RankWouldExit):
+        if phase == "open":
+            worker._open_pipeline(_session_request(), None)
+        elif phase == "advance":
+            worker._advance_pipeline(object(), {}, None, "session advance")
+        else:
+            worker._close_pipeline(object(), "session")
+
+    assert len(rank_exits) == 1
+    assert isinstance(rank_exits[0][1], CeTransportUnrecoverableError)
+
+
+def test_session_completion_event_error_after_ce_exits_before_agreement(
+    monkeypatch: pytest.MonkeyPatch, rank_exits: list[tuple[str, BaseException]]
+) -> None:
+    class FailingEvent:
+        def synchronize(self) -> None:
+            raise RuntimeError("CUDA trap")
+
+    pipe = CountingPipeline(initial=False)
+    worker = _make_executor(pipe, rank=0, world_size=2).session_worker
+    monkeypatch.setattr(
+        session_worker_module.dist,
+        "all_reduce",
+        lambda *args, **kwargs: pytest.fail("deferred CE error reached session agreement"),
+    )
+
+    with pytest.raises(_RankWouldExit):
+        worker._finalize_advance(
+            AdvanceResult(event=FailingEvent()), None, "session advance", ce_used=True
+        )
+
+    assert len(rank_exits) == 1
+    assert isinstance(rank_exits[0][1], CeTransportUnrecoverableError)
 
 
 @pytest.fixture

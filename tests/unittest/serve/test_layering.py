@@ -38,6 +38,28 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 CONTRACTS = (
     Contract(
+        name="reasoning parsers are shared by LLM and serving",
+        importers=("tensorrt_llm.llmapi.reasoning", "tensorrt_llm.llmapi._name_registry"),
+        forbidden=("tensorrt_llm.serve", "tensorrt_llm.commands"),
+        fix="Keep reasoning parsers independent of serving.",
+    ),
+    Contract(
+        name="protocol conversion receives the selected constraint builder",
+        importers=("tensorrt_llm.serve.openai_protocol",),
+        forbidden=("tensorrt_llm.llmapi.reasoning", "tensorrt_llm.serve.serving_extensions"),
+        fix="Resolve structured output in the serving layer.",
+    ),
+    Contract(
+        name="tool parsers do not depend on request handlers",
+        importers=("tensorrt_llm.serve.parsers",),
+        forbidden=(
+            "tensorrt_llm.serve.openai_server",
+            "tensorrt_llm.serve.postprocess_handlers",
+            "tensorrt_llm.serve.responses_utils",
+        ),
+        fix="Keep request handling outside the parser package.",
+    ),
+    Contract(
         name="render core has no HTTP or executor dependency",
         importers=(
             "tensorrt_llm.serve.render.chat",
@@ -134,6 +156,33 @@ CONTRACTS = (
             "Endpoint packages and serve/_base/ must not import the composition root "
             "(serve/openai_server.py or serve/app.py); the root imports them and injects "
             "what they need. Move the shared helper to serve/_base/ instead."
+        ),
+    ),
+    Contract(
+        name="openai_protocol imports no handler module",
+        importers=("tensorrt_llm.serve.openai_protocol",),
+        forbidden=(
+            "tensorrt_llm.serve.openai_server",
+            "tensorrt_llm.serve.openai_disagg_server",
+            "tensorrt_llm.serve.openai_disagg_service",
+            "tensorrt_llm.serve.openai_service",
+            "tensorrt_llm.serve.coordinator_server",
+            "tensorrt_llm.serve.openai_video_routes",
+            "tensorrt_llm.serve.responses_utils",
+            "tensorrt_llm.serve.postprocess_handlers",
+            "tensorrt_llm.serve.harmony_adapter",
+            "tensorrt_llm.serve.anthropic_adapter",
+            "tensorrt_llm.serve.anthropic_batches",
+            "tensorrt_llm.serve.api",
+            "tensorrt_llm.serve.app",
+            "tensorrt_llm.serve.disagg",
+        ),
+        include_type_checking=True,
+        fix=(
+            "serve/openai_protocol/ holds request and response models and the helpers that turn "
+            "them into engine parameters; servers, handlers and routers import it, never the "
+            "reverse. Move the code that needs the handler module out of the "
+            "protocol package, or have the caller pass the value in."
         ),
     ),
     Contract(

@@ -771,7 +771,9 @@ def test_window_sized_draft_ratio(pp_size: int) -> None:
     assert manager._windowed_draft_pool_ratio(_configs(manager.layer_specs, 0), quota, 128) is None
 
 
-def _dspark_creator(*, is_disagg: bool, context_kernel: bool = False) -> KvCacheCreator:
+def _dspark_creator(
+    *, is_disagg: bool, tp_size: int, pp_size: int, context_kernel: bool = False
+) -> KvCacheCreator:
     """A creator for an NVFP4 MiniMax-M3 target with a BF16 standalone DSpark drafter."""
 
     def model_config(kv_quant_algo: Optional[QuantAlgo] = None) -> SimpleNamespace:
@@ -810,9 +812,7 @@ def _dspark_creator(*, is_disagg: bool, context_kernel: bool = False) -> KvCache
         draft_len_schedule=None,
     )
     creator._draft_config = draft
-    creator._mapping = SimpleNamespace(
-        pp_size=1, cp_size=1, tp_size=2, enable_attention_dp=False, pp_layers=range
-    )
+    creator._mapping = Mapping(world_size=tp_size * pp_size, tp_size=tp_size, pp_size=pp_size)
     creator._llm_args = SimpleNamespace(attn_backend="TRTLLM", kv_cache_compression_config=None)
     creator._model_engine = SimpleNamespace(
         model=SimpleNamespace(
@@ -853,7 +853,9 @@ def _gate_creator(
     folded_decode: bool = False,
 ) -> KvCacheCreator:
     """``_dspark_creator`` with one setting changed, for the unify-gate table."""
-    creator = _dspark_creator(is_disagg=is_disagg, context_kernel=context_kernel)
+    creator = _dspark_creator(
+        is_disagg=is_disagg, tp_size=tp_size, pp_size=pp_size, context_kernel=context_kernel
+    )
     if folded_decode:
         # A full non-causal draft layer lowers to the folded decode.
         creator._model_engine.model.draft_model.validate_block_attention_windows = lambda: [
@@ -879,8 +881,6 @@ def _gate_creator(
     if pool_ratio is not None:
         creator._pool_ratio_in = pool_ratio
     creator._sparse_attention_config = SimpleNamespace(implementation=implementation)
-    creator._mapping.tp_size = tp_size
-    creator._mapping.pp_size = pp_size
     if plain_v2:
         creator._kv_cache_manager_cls = KVCacheManagerV2
     if not nvfp4_target:

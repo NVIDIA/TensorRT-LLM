@@ -8,11 +8,15 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
 
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.attention.backends import AttentionMetadata
+
+from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.distributed.allreduce_helper import force_all_reduce_deterministic
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer, PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
@@ -20,9 +24,12 @@ from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.comm.reducescatter import reducescatter
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
-from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import eplb_call
+from tensorrt_llm._torch.modeling_v2.catalog.moe.eplb import EplbLayer, EplbLayers, eplb_call
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.logits_cast import widen_logits_to_fp32
+from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer, LoraModuleType
+from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.functional import AllReduceFusionOp, AllReduceStrategy
 from tensorrt_llm.logger import logger
 
@@ -31,6 +38,8 @@ from .gdp import GdpStep, gdp_mixer, prepare_gdp_step
 from .indexer import IndexPlan, IndexState
 from .lora import ShortcutLoraOwner
 from .moe import clamped_relu2, grouped_experts, routing_weights
+
+_FIXED_LAUNCH_ROWS = 128
 
 _CALL_CONSTANTS = dict(
     output_sf=None,
@@ -144,6 +153,56 @@ def bind_projection(weight: Any) -> Callable[..., torch.Tensor]:
     return partial(_quantized_projection, weight=weight)
 
 
+def _verify_single_node_tp8_mpi(world_size: int) -> bool:
+    """Return True for an unsplit host-local MPI session, False for a valid split session."""
+    from mpi4py import MPI
+
+    from tensorrt_llm import _bootstrap
+    from tensorrt_llm._utils import global_mpi_size, mpi_disabled, mpi_rank, mpi_world_size
+    from tensorrt_llm.bindings import BuildInfo, MpiComm
+
+    libs = getattr(torch.classes, "loaded_libraries", ())
+    has_th = any(os.path.basename(p) in ("libth_common.so", "th_common.dll") for p in libs)
+    ready = (
+        not mpi_disabled()
+        and os.getenv("TRT_LLM_NO_LIB_INIT", "0") != "1"
+        and BuildInfo.ENABLE_MULTI_DEVICE
+        and getattr(_bootstrap, "_inited", False)
+        and has_th
+        and MPI.Is_initialized()
+        and not MPI.Is_finalized()
+    )
+    if not ready or mpi_world_size() != world_size or global_mpi_size() < world_size:
+        raise RuntimeError("Single-node 8-rank TP requires an initialized MPI instance.")
+    if MpiComm.size() != world_size or MpiComm.rank() != mpi_rank():
+        raise RuntimeError("Single-node 8-rank TP requires a synchronized C++ MPI session.")
+    if global_mpi_size() > world_size:
+        return False
+    local_size = MpiComm.local_size()
+    if local_size != world_size:
+        raise RuntimeError(
+            f"Single-node 8-rank TP requires {world_size} local MPI ranks; got {local_size}."
+        )
+    return True
+
+
+class _TokenEmbeddings(nn.Module):
+    """Use the decoder's vocabulary table, including after meta materialization."""
+
+    def __init__(self, weights: nn.ParameterDict) -> None:
+        super().__init__()
+        # Storing the ParameterDict here would register it as a second child module.
+        self._get_weight = partial(weights.__getitem__, "embed")
+        self.num_embeddings, self.embedding_dim = weights["embed"].shape
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self._get_weight()
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return nn.functional.embedding(input_ids.long(), self.weight)
+
+
 class ShortcutDecoder(DecoderModel):
     # Sparse prefill constructs per-request plans from host context lengths.
     supports_prefill_cuda_graph = False
@@ -162,10 +221,17 @@ class ShortcutDecoder(DecoderModel):
         self.tp_group = list(mapping.tp_group)
         self.deterministic_allreduce = force_all_reduce_deterministic()
         # A request's output is independent of the requests batched with it only under
-        # FORCE_DETERMINISTIC=1. The fixed launch shapes this takes cost throughput.
+        # FORCE_DETERMINISTIC=1. The fixed launch shapes this takes cost throughput, and
+        # FixedRowsLogitsProcessor disables the engine's bounded context-logits workspace so
+        # prompt_logprobs and return_context_logits project all prompt rows at once in FP32.
         # Off by default; enable it when exact independence from co-batched requests is required.
         self.batch_invariant = os.getenv("FORCE_DETERMINISTIC", "0") == "1"
         self._apply_rows = self._fixed_rows if self.batch_invariant else self._direct_rows
+        # Batched torch.matmul changes its kernel and reduction order with row count on SM107;
+        # the ordered FP32 sum keeps each row independent of its co-batched rows.
+        self._blend_streams = (
+            self._blend_streams_ordered if self.batch_invariant else self._blend_streams_matmul
+        )
         self.tp_reduce = (
             self._identity_reduce
             if self.tp_size == 1
@@ -177,6 +243,7 @@ class ShortcutDecoder(DecoderModel):
         if mapping.tp_size > 1:
             if self.tp_size > 1 and not self.deterministic_allreduce:
                 raw_strategy = getattr(model_config, "allreduce_strategy", AllReduceStrategy.AUTO)
+                raw_strategy = AllReduceStrategy.AUTO if raw_strategy is None else raw_strategy
                 strategy = (
                     AllReduceStrategy[raw_strategy.upper()]
                     if isinstance(raw_strategy, str)
@@ -186,13 +253,38 @@ class ShortcutDecoder(DecoderModel):
                     raise ValueError(
                         f"allreduce_strategy={strategy.name} is not supported by ShortcutDecoder."
                     )
-                if strategy in (AllReduceStrategy.MNNVL, AllReduceStrategy.SYMM_MEM):
+                tp_spans_nodes = any(
+                    mapping.get_node_rank(r) != mapping.node_rank for r in mapping.tp_group
+                )
+                is_8gpu_tp = mapping.world_size == 8 and self.tp_size == 8
+                if tp_spans_nodes or (is_8gpu_tp and strategy == AllReduceStrategy.NCCL_SYMMETRIC):
+                    if strategy not in (AllReduceStrategy.AUTO, AllReduceStrategy.NCCL):
+                        scope = "across nodes" if tp_spans_nodes else "for 8-rank attention-TP"
+                        logger.warning_once(
+                            f"Nemotron Shortcut runs allreduce_strategy={strategy.name} as NCCL "
+                            f"{scope}.",
+                            key=f"shortcut_allreduce_nccl_{scope}_{strategy.name}",
+                        )
+                    strategy = AllReduceStrategy.NCCL
+                elif strategy in (AllReduceStrategy.MNNVL, AllReduceStrategy.SYMM_MEM):
                     logger.warning_once(
                         f"Nemotron Shortcut runs allreduce_strategy={strategy.name} as AUTO; "
                         f"its attention-TP all-reduce has no {strategy.name} kernel.",
                         key=f"shortcut_allreduce_{strategy.name}",
                     )
                     strategy = AllReduceStrategy.AUTO
+                if is_8gpu_tp and not tp_spans_nodes and strategy != AllReduceStrategy.NCCL:
+                    if not _verify_single_node_tp8_mpi(mapping.world_size):
+                        if strategy != AllReduceStrategy.AUTO:
+                            raise RuntimeError(
+                                "Single-node 8-rank TP IPC requires an unsplit MPI instance."
+                            )
+                        logger.warning_once(
+                            "Nemotron Shortcut runs allreduce_strategy=AUTO as NCCL in a split "
+                            "MPI session.",
+                            key="shortcut_allreduce_nccl_split_mpi_AUTO",
+                        )
+                        strategy = AllReduceStrategy.NCCL
                 ar_strategy = int(strategy)
             else:
                 ar_strategy = int(AllReduceStrategy.NCCL)
@@ -249,15 +341,22 @@ class ShortcutDecoder(DecoderModel):
         self.latent = cfg.moe_latent_size
         self.expert_inter = cfg.moe_intermediate_size // moe_tp
         self.local_experts = self.num_experts // ep
+        self.moe_ep_size = ep
         self.moe_ep_rank = mapping.moe_ep_rank
-        self.expert_placements = {}
+        self.eplb = EplbLayers()
+        self.eplb_host_copies: set[str] = set()
+        self.expert_placements: dict[str, EplbLayer] = {}
         from tensorrt_llm._torch.modeling_v2._router_index import moe_eplb_mode
 
         if moe_eplb_mode(model_config) is not None:
             from .expert_placement import create_placements
 
-            self.expert_placements = create_placements(
-                model_config, self.kinds, (_ATTN_MOE, _GDP_MOE), self.num_experts, self.topk
+            self.eplb, self.expert_placements = create_placements(
+                model_config,
+                self.kinds,
+                (_ATTN_MOE, _GDP_MOE),
+                self.num_experts,
+                self.topk,
             )
 
         attention_layers = [i for i, kind in enumerate(self.kinds) if kind == _ATTN_MOE]
@@ -340,6 +439,7 @@ class ShortcutDecoder(DecoderModel):
                 self.adapters[str(i)] = group
 
         self.w = w
+        self.embed_tokens = _TokenEmbeddings(self.w)
         self._layers = None
         self._kv_layer = {}
         self.prefill_target = PrefillTarget(self)
@@ -384,6 +484,25 @@ class ShortcutDecoder(DecoderModel):
         self._declare_matrix(w, f"{prefix}experts_down", (slots, self.latent, self.expert_inter), P)
         self._declare_matrix(w, f"{prefix}shared_up", (self.shared_inter, H), P)
         self._declare_matrix(w, f"{prefix}shared_down", (H, self.shared_inter), P)
+
+    def slot_weights(self, prefix: str) -> dict[str, nn.Parameter]:
+        """Per-slot expert weights and scales registered for online migration."""
+        head = f"{prefix}experts_"
+        return {
+            name.removeprefix(head): param
+            for name, param in self.w.items()
+            if name.startswith(head)
+        }
+
+    def bind_eplb_slots(self) -> None:
+        """Bind online EPLB slot storage before views capture parameter addresses."""
+        for prefix, eplb in self.expert_placements.items():
+            if eplb.online and prefix not in self.eplb_host_copies:
+                raise RuntimeError(
+                    f"Online expert placement of {prefix} has no host expert copies; only "
+                    "loading the checkpoint with load_format=AUTO shares them."
+                )
+            eplb.bind_slots(self.slot_weights(prefix))
 
     def build_layer_views(self) -> None:
         """Build matrix views and FP32 stream factors after loading the parameters."""
@@ -502,7 +621,7 @@ class ShortcutDecoder(DecoderModel):
             return op(x, *args, **kwargs)
         # GEMM and RMS reductions both change their reduction tree with M.
         # Keep their launch shape identical for single and co-batched tokens.
-        rows_per_launch = 128
+        rows_per_launch = _FIXED_LAUNCH_ROWS
         outputs = []
         for chunk in x.split(rows_per_launch):
             count = chunk.shape[0]
@@ -664,7 +783,12 @@ class ShortcutDecoder(DecoderModel):
         shared_in: torch.Tensor,
         sizes: list[int] | None,
         tp_reduce: Callable[[torch.Tensor], torch.Tensor],
+        *,
+        release_placement: bool = True,
     ) -> torch.Tensor:
+        placement = p.get("placement")
+        if placement is not None:
+            placement.prepare()
         logits = self.mm(routed_in, p["router"], out_dtype=torch.float32)
         weights, ids = routing_weights(logits, p["router_bias"], self.topk, self.routed_scale)
         latent = self.mm(routed_in, p["fc1_latent"])
@@ -673,7 +797,7 @@ class ShortcutDecoder(DecoderModel):
                 allgather(x, sizes, self.tp_group, self.process_group)
                 for x in (latent, ids, weights)
             ]
-        with eplb_call(p.get("placement"), ids) as (slot_ids, _):
+        with eplb_call(placement, ids, last=release_placement) as (slot_ids, _):
             mixed = p["expert_op"](
                 latent,
                 slot_ids,
@@ -683,6 +807,8 @@ class ShortcutDecoder(DecoderModel):
                 self.moe_ep_rank,
                 self.clamp,
             )
+        if placement is not None and release_placement:
+            placement.release()
         mixed = (
             reducescatter(mixed, sizes, self.tp_group, self.process_group)
             if self.attn_dp
@@ -691,10 +817,20 @@ class ShortcutDecoder(DecoderModel):
         routed = self.mm(self._norm(mixed.to(latent.dtype), p["fc2_norm"]), p["fc2_latent"])
         return routed + self._mlp(shared_in, p["shared_up"], p["shared_down"], tp_reduce)
 
+    @staticmethod
+    def _blend_streams_matmul(streams: torch.Tensor, factors: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(factors, streams)
+
+    def _blend_streams_ordered(self, streams: torch.Tensor, factors: torch.Tensor) -> torch.Tensor:
+        blended = streams[:, 0] * factors[0]
+        for idx in range(1, self.streams):
+            blended = blended + streams[:, idx] * factors[idx]
+        return blended
+
     def _read_streams(
         self, streams: torch.Tensor, factors: torch.Tensor, weight: torch.Tensor
     ) -> torch.Tensor:
-        return self._norm(torch.matmul(factors, streams).to(weight.dtype), weight)
+        return self._norm(self._blend_streams(streams, factors).to(weight.dtype), weight)
 
     def _norm_reads(
         self,
@@ -719,16 +855,17 @@ class ShortcutDecoder(DecoderModel):
         spec_metadata: Any = None,
         lora_params: Any = None,
     ) -> torch.Tensor:
-        if spec_metadata is not None:
-            raise ValueError("ShortcutForCausalLM handles speculative decoding metadata.")
-        rows = inputs_embeds.shape[0] if inputs_embeds is not None else input_ids.numel()
-        if rows and not self._kv_layer:
-            # MV2-EXCEPTION(modelcore): the runtime creates cache managers after loading;
-            # their fixed layer offsets become available only at the first nonempty step.
-            self._bind_cache_layout(attn_metadata)
-        target = self.prefill_target if attn_metadata.num_contexts else self.decode_target
-        prepared = target.prepare(attn_metadata, rows)
-        return target.forward(input_ids, inputs_embeds, prepared, lora_params)
+        with self.eplb.forward_scope():
+            if spec_metadata is not None:
+                raise ValueError("ShortcutForCausalLM handles speculative decoding metadata.")
+            rows = inputs_embeds.shape[0] if inputs_embeds is not None else input_ids.numel()
+            if rows and not self._kv_layer:
+                # MV2-EXCEPTION(modelcore): the runtime creates cache managers after loading;
+                # their fixed layer offsets become available only at the first nonempty step.
+                self._bind_cache_layout(attn_metadata)
+            target = self.prefill_target if attn_metadata.num_contexts else self.decode_target
+            prepared = target.prepare(attn_metadata, rows)
+            return target.forward(input_ids, inputs_embeds, prepared, lora_params)
 
 
 @dataclass(frozen=True)
@@ -848,7 +985,7 @@ class _DecoderTarget:
         return out
 
 
-@MoeLoadBalancer.supported(when=lambda feature: feature.mode == "static")
+@MoeLoadBalancer.supported(when=lambda feature: feature.mode in ("static", "online"))
 @PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
 class PrefillTarget(_DecoderTarget):
     """Context or mixed context/generation step on the core's loaded weights."""
@@ -856,12 +993,80 @@ class PrefillTarget(_DecoderTarget):
     decode = False
 
 
-@MoeLoadBalancer.supported(when=lambda feature: feature.mode == "static")
+@MoeLoadBalancer.supported(when=lambda feature: feature.mode in ("static", "online"))
 @PrefillCudaGraph.supported(when=lambda _: False, warning_if_not_support=True)
 class DecodeTarget(_DecoderTarget):
     """Generation or MTP verification step on the same loaded weights."""
 
     decode = True
+
+
+class FixedRowsLogitsProcessor(LogitsProcessor):
+    """Project logits in fixed-row output-head launches under FORCE_DETERMINISTIC=1.
+
+    Pads 1-D and 2-D inputs to ``_FIXED_LAUNCH_ROWS`` rows per launch so the
+    output-head GEMM keeps the same reduction tree regardless of batch size
+    (higher-rank inputs call ``lm_head`` directly). Multi-chunk 2-D inputs
+    pre-allocate a single output tensor and write each chunk into it directly,
+    avoiding an intermediate concatenated BF16 tensor. Because variable chunk
+    sizes would break batch invariance, this disables ``ContextLogitsPlan``;
+    steps serving ``prompt_logprobs`` or ``return_context_logits`` materialize
+    all prompt rows in FP32 at once without the bounded workspace or cross-rank
+    OOM coordination.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(allow_context_logits_plan=False)
+
+    @staticmethod
+    def _project_chunk(
+        lm_head: Callable[[torch.Tensor], torch.Tensor], chunk: torch.Tensor
+    ) -> torch.Tensor:
+        count = chunk.shape[0]
+        if count < _FIXED_LAUNCH_ROWS:
+            chunk = nn.functional.pad(chunk, (0, 0, 0, _FIXED_LAUNCH_ROWS - count))
+        return lm_head(chunk.contiguous())[:count]
+
+    @nvtx_range("LogitsProcessor")
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: Callable[[torch.Tensor], torch.Tensor],
+        attn_metadata: AttentionMetadata | None,
+        return_context_logits: bool = False,
+        *,
+        keep_lm_head_dtype: bool = False,
+    ) -> torch.Tensor:
+        if not return_context_logits:
+            if attn_metadata is not None:
+                last_tokens = torch.cumsum(attn_metadata.seq_lens_cuda, dim=0, dtype=torch.long) - 1
+                hidden_states = hidden_states[last_tokens]
+            else:
+                hidden_states = hidden_states[-1]
+
+        if hidden_states.ndim == 2 and hidden_states.shape[0] > _FIXED_LAUNCH_ROWS:
+            rows = hidden_states.shape[0]
+            out: torch.Tensor | None = None
+            for start in range(0, rows, _FIXED_LAUNCH_ROWS):
+                chunk = hidden_states[start : start + _FIXED_LAUNCH_ROWS]
+                projected = self._project_chunk(lm_head, chunk)
+                if out is None:
+                    out = torch.empty(
+                        (rows, *projected.shape[1:]),
+                        dtype=projected.dtype if keep_lm_head_dtype else torch.float32,
+                        device=projected.device,
+                    )
+                out[start : start + chunk.shape[0]].copy_(projected)
+            assert out is not None
+            return out
+
+        if hidden_states.ndim == 2 and hidden_states.shape[0] > 0:
+            logits = self._project_chunk(lm_head, hidden_states)
+        elif hidden_states.ndim == 1:
+            logits = self._project_chunk(lm_head, hidden_states.unsqueeze(0)).squeeze(0)
+        else:
+            logits = lm_head(hidden_states)
+        return logits if keep_lm_head_dtype else widen_logits_to_fp32(logits)
 
 
 class ShortcutForCausalLM(DecoderModelForCausalLM):
@@ -876,14 +1081,44 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
     def requires_kv_cache_manager_v2(cls, pretrained_config: Any = None) -> bool:
         return True
 
+    @staticmethod
+    def get_num_mtp_layers(pretrained_config: Any) -> int | None:
+        """Return 1 when prediction depths reuse one physical MTP layer."""
+        num_layers = getattr(pretrained_config, "num_nextn_predict_layers", None)
+        if num_layers is None:
+            num_layers = getattr(pretrained_config, "mtp_num_hidden_layers", None)
+        if (
+            num_layers is not None
+            and num_layers > 0
+            and getattr(pretrained_config, "mtp_use_repeated_layer", False)
+        ):
+            return 1
+        return None
+
     def __init__(self, model_config: Any) -> None:
         cfg = model_config.pretrained_config
+        if not isinstance(cfg, NemotronShortcutTextConfig) and hasattr(cfg, "text_config"):
+            cfg = cfg.text_config
+            model_config.pretrained_config = cfg
         super().__init__(
             self.decoder_cls(model_config),
             config=model_config,
             hidden_size=cfg.hidden_size,
             vocab_size=cfg.vocab_size,
         )
+        if self.model.batch_invariant:
+            self.logits_processor = FixedRowsLogitsProcessor()
+            if (
+                not self.model.mtp_enabled
+                and not model_config.mapping.enable_attention_dp
+                and not self.lm_head.has_any_quant
+            ):
+                logger.warning_once(
+                    "FORCE_DETERMINISTIC=1: Nemotron Shortcut projects the context logits of "
+                    "a step's prompt rows at once, in FP32, without the bounded context-logits "
+                    "workspace; leave room for them with kv_cache_config.free_gpu_memory_fraction.",
+                    key="shortcut_deterministic_context_logits",
+                )
         self.lora_owner = ShortcutLoraOwner(
             module_path="model",
             head_size=self.model.head_dim,
@@ -920,44 +1155,50 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
         return_context_logits: bool = False,
         spec_metadata: Any = None,
         lora_params: Any = None,
+        raw_input_ids: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> Any:
-        if self.spec_worker is None:
-            return super().forward(
-                attn_metadata,
-                input_ids,
-                position_ids,
-                inputs_embeds,
-                return_context_logits,
-                spec_metadata,
-                lora_params,
-                **kwargs,
+        with self.model.eplb.forward_scope():
+            if self.spec_worker is None:
+                return super().forward(
+                    attn_metadata,
+                    input_ids,
+                    position_ids,
+                    inputs_embeds,
+                    return_context_logits,
+                    spec_metadata,
+                    lora_params,
+                    **kwargs,
+                )
+            if spec_metadata is None:
+                raise ValueError("MTP requires speculative decoding metadata.")
+            hidden = self.model(
+                attn_metadata=attn_metadata,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                lora_params=lora_params,
             )
-        if spec_metadata is None:
-            raise ValueError("MTP requires speculative decoding metadata.")
-        hidden = self.model(
-            attn_metadata=attn_metadata,
-            input_ids=input_ids,
-            position_ids=position_ids,
-            inputs_embeds=inputs_embeds,
-            lora_params=lora_params,
-        )
-        logits = self.logits_processor(
-            hidden[spec_metadata.gather_ids], self.lm_head, attn_metadata, True
-        )
-        return self.spec_worker(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            hidden_states=hidden,
-            logits=logits,
-            attn_metadata=attn_metadata,
-            spec_metadata=spec_metadata,
-            draft_model=self.draft_model,
-            resource_manager=kwargs.get("resource_manager"),
-        )
+            logits = self.logits_processor(
+                hidden[spec_metadata.gather_ids], self.lm_head, attn_metadata, True
+            )
+            return self.spec_worker(
+                input_ids=input_ids if input_ids is not None else raw_input_ids,
+                position_ids=position_ids,
+                hidden_states=hidden,
+                logits=logits,
+                attn_metadata=attn_metadata,
+                spec_metadata=spec_metadata,
+                draft_model=self.draft_model,
+                resource_manager=kwargs.get("resource_manager"),
+            )
 
     def load_weights(self, weights: Mapping[str, Any], *args: Any, **kwargs: Any) -> None:
         self.weight_loader(self, weights)
+
+    def transform_weights(self) -> None:
+        super().transform_weights()
+        self.model.bind_eplb_slots()
 
     def cache_derived_state(self) -> None:
         super().cache_derived_state()

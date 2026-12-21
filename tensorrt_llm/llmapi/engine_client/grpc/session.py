@@ -38,7 +38,7 @@ from .errors import (
     error_code_to_public_message,
     error_info_to_exception,
 )
-from .frame_decoder import DecodedRow, FrameDecoder
+from .frame_decoder import _VALID_FINISHES, DecodedRow, FrameDecoder
 
 __all__ = [
     "RequestStream",
@@ -92,18 +92,6 @@ _DEFAULT_PROGRESS_FRAMES = 8
 _DEFAULT_PROGRESS_MS = 250
 _DEFAULT_CHANNEL_MAX_SEND_BYTES = 64 << 20
 _DEFAULT_MAX_QUEUED_ROWS = 16384
-_KNOWN_FINISH_REASONS: frozenset[int] = frozenset(
-    {
-        int(pb.common_pb2.FINISH_REASON_NOT_FINISHED),
-        int(pb.common_pb2.FINISH_REASON_END_ID),
-        int(pb.common_pb2.FINISH_REASON_STOP_SEQUENCE),
-        int(pb.common_pb2.FINISH_REASON_LENGTH),
-        int(pb.common_pb2.FINISH_REASON_TIMED_OUT),
-        int(pb.common_pb2.FINISH_REASON_CANCELLED),
-        int(pb.common_pb2.FINISH_REASON_ERROR),
-        int(pb.common_pb2.FINISH_REASON_CONTEXT_DONE),
-    }
-)
 
 
 class _RejectedRequestProto(Protocol):
@@ -134,9 +122,6 @@ def retry_scope_for_phase(phase: int) -> int:
     if phase == pb.common_pb2.PHASE_GENERATION_ONLY:
         return pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
     return pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
-
-
-_retry_scope_for_phase = retry_scope_for_phase
 
 
 def _decode_server_message(
@@ -187,7 +172,9 @@ class RequestStream:
         self._max_queued_rows = max(1, int(max_queued_rows))
         self._queue: asyncio.Queue[DecodedRow | BaseException | object] = asyncio.Queue()
         self._accepted_future: asyncio.Future[None] | None = None
+        self.sent = False
         self.accepted = False
+        self.rejection_code: int | None = None
         self.done = False
         self._exhausted = False
         self.cancelled_by_client = False
@@ -207,7 +194,15 @@ class RequestStream:
             return
         if self._accepted_future is None or self._accepted_future.cancelled():
             self._accepted_future = asyncio.get_running_loop().create_future()
-        await asyncio.shield(self._accepted_future)
+        try:
+            await asyncio.shield(self._accepted_future)
+        except asyncio.CancelledError:
+            # The last waiter may leave before a rejection. Observe any later exception
+            # without cancelling the shared future or changing what other waiters receive.
+            self._accepted_future.add_done_callback(
+                lambda future: None if future.cancelled() else future.exception()
+            )
+            raise
 
     def _mark_accepted(self) -> None:
         if not self.accepted:
@@ -219,6 +214,7 @@ class RequestStream:
         if self.done:
             return
         self.done = True
+        self.rejection_code = int(exc.code)
         self._terminal_error = exc
         if self._accepted_future is not None and not self._accepted_future.done():
             self._accepted_future.set_exception(exc)
@@ -278,10 +274,10 @@ class RequestStream:
 class SessionClient:
     """Manages one persistent grpc.aio SessionService.Stream per frontend per engine instance.
 
-    When ``frame_sink`` is provided, validated ``wire_codec.FrameRow`` lists for in-flight handles
-    are forwarded directly to ``frame_sink(frame_seq, rows)`` instead of passing through
-    ``FrameDecoder`` and per-request ``RequestStream`` queues; SubmitAck, iteration stats,
-    in-flight lifecycle bookkeeping, and flow-control progress reporting remain active.
+    When provided, ``frame_sink(frame_seq, rows)`` receives validated ``wire_codec.FrameRow`` lists
+    for in-flight handles and engine-fatal rows for retired handles. Rows bypass ``FrameDecoder``
+    and per-request ``RequestStream`` queues. SubmitAck, iteration stats, in-flight lifecycle
+    bookkeeping, and flow-control progress reporting remain active.
     """
 
     def __init__(
@@ -749,20 +745,20 @@ class SessionClient:
             raise EngineRequestError(
                 pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
                 "Session is not connected",
-                retry_scope=_retry_scope_for_phase(phase),
+                retry_scope=retry_scope_for_phase(phase),
             )
         if self._state.engine_dead:
             raise EngineRequestError(
                 pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
                 "Engine reported ENGINE_DEAD",
-                retry_scope=_retry_scope_for_phase(phase),
+                retry_scope=retry_scope_for_phase(phase),
                 engine_fatal=True,
             )
         if self._state.draining:
             raise EngineRequestError(
                 pb.common_pb2.ERROR_CODE_DRAINING,
                 "Engine is draining and not accepting new requests",
-                retry_scope=_retry_scope_for_phase(phase),
+                retry_scope=retry_scope_for_phase(phase),
             )
 
         req_copy = pb.request_pb2.Request()
@@ -950,46 +946,44 @@ class SessionClient:
                 stream.cancelled_by_client = True
                 self._inflight.pop(h, None)
                 self._decoder.clear_handle(h)
+                request = cast("pb.request_pb2.Request", req)
+                num_seq = max(1, int(request.sampling.num_sequences))
                 if self._frame_sink is not None:
                     stream._mark_accepted()
                     stream.done = True
-                    sink_cancel_rows.append(
-                        wire_codec.FrameRow(
+                for seq in range(num_seq):
+                    flags = wire_codec.ROW_FLAG_FIRST_ROW | wire_codec.ROW_FLAG_SEQ_FINAL
+                    if seq == num_seq - 1:
+                        flags |= wire_codec.ROW_FLAG_REQUEST_DONE
+                    if self._frame_sink is not None:
+                        sink_cancel_rows.append(
+                            wire_codec.FrameRow(
+                                handle=h,
+                                seq=seq,
+                                tokens=[],
+                                finish=pb.common_pb2.FINISH_REASON_CANCELLED,
+                                row_flags=flags,
+                            )
+                        )
+                        continue
+                    stream._push_row(
+                        DecodedRow(
+                            frame_seq=self._local_consumed_frame_seq,
+                            iter_first=0,
+                            iter_last=0,
                             handle=h,
-                            seq=0,
+                            seq=seq,
                             tokens=[],
+                            replace_from=wire_codec.NO_REPLACE_FROM,
+                            all_token_ids=[],
                             finish=pb.common_pb2.FINISH_REASON_CANCELLED,
-                            row_flags=(
-                                wire_codec.ROW_FLAG_FIRST_ROW
-                                | wire_codec.ROW_FLAG_SEQ_FINAL
-                                | wire_codec.ROW_FLAG_REQUEST_DONE
-                            ),
+                            row_flags=flags,
                             stop_index=wire_codec.NO_STOP_INDEX,
+                            cum_logprob=None,
+                            decoding_iter=0,
+                            cached_tokens=0,
                         )
                     )
-                    continue
-                stream._push_row(
-                    DecodedRow(
-                        frame_seq=self._local_consumed_frame_seq,
-                        iter_first=0,
-                        iter_last=0,
-                        handle=h,
-                        seq=0,
-                        tokens=[],
-                        replace_from=0,
-                        all_token_ids=[],
-                        finish=pb.common_pb2.FINISH_REASON_CANCELLED,
-                        row_flags=(
-                            wire_codec.ROW_FLAG_FIRST_ROW
-                            | wire_codec.ROW_FLAG_SEQ_FINAL
-                            | wire_codec.ROW_FLAG_REQUEST_DONE
-                        ),
-                        stop_index=wire_codec.NO_STOP_INDEX,
-                        cum_logprob=None,
-                        decoding_iter=0,
-                        cached_tokens=0,
-                    )
-                )
             else:
                 remaining.append((req, stream))
         self._pending_submits = remaining
@@ -1168,6 +1162,9 @@ class SessionClient:
 
                     batch_seq = self._next_batch_seq
                     self._next_batch_seq += 1
+                    for batch_handle in batch_handles:
+                        if (batch_stream := self._inflight.get(batch_handle)) is not None:
+                            batch_stream.sent = True
                     self._pending_batches.append((batch_seq, batch_handles))
                     await self._call.write(final_msg)
                     wrote_any = True
@@ -1359,7 +1356,7 @@ class SessionClient:
             EngineRequestError(
                 pb.common_pb2.ERROR_CODE_INTERNAL,
                 PUBLIC_DECODE_ERROR_MESSAGE,
-                retry_scope=_retry_scope_for_phase(stream.phase),
+                retry_scope=retry_scope_for_phase(stream.phase),
             )
         )
 
@@ -1416,9 +1413,15 @@ class SessionClient:
         for raw_row in raw_rows:
             handle = int(raw_row.handle)
             stream = self._inflight.get(handle)
-            if stream is None:
-                continue
-            if handle in completed_handles:
+            if stream is None or handle in completed_handles:
+                # The sink must see engine-wide failures even after the request has retired.
+                extra = raw_row.extra
+                if (
+                    isinstance(extra, pb.output_pb2.RowExtra)
+                    and extra.HasField("error")
+                    and extra.error.engine_fatal
+                ):
+                    kept_rows.append(raw_row)
                 continue
             raw_request_done = bool(int(raw_row.row_flags) & wire_codec.ROW_FLAG_REQUEST_DONE)
             if not stream.accepted:
@@ -1426,7 +1429,7 @@ class SessionClient:
             finish_code = int(raw_row.finish)
             is_err = (
                 finish_code == pb.common_pb2.FINISH_REASON_ERROR
-                or finish_code not in _KNOWN_FINISH_REASONS
+                or finish_code not in _VALID_FINISHES
             )
             if is_err or raw_request_done:
                 completed_handles[handle] = (stream, is_err and not raw_request_done)
@@ -1516,7 +1519,7 @@ class SessionClient:
                     else EngineRequestError(
                         pb.common_pb2.ERROR_CODE_INTERNAL,
                         "Engine returned FINISH_REASON_ERROR without ErrorInfo",
-                        retry_scope=_retry_scope_for_phase(stream.phase),
+                        retry_scope=retry_scope_for_phase(stream.phase),
                     )
                 )
                 stream._fail(exc)
@@ -1535,7 +1538,7 @@ class SessionClient:
                     EngineRequestError(
                         pb.common_pb2.ERROR_CODE_SLOW_CONSUMER,
                         f"Request output buffer exceeded limit of {stream.max_queued_rows} queued rows",
-                        retry_scope=_retry_scope_for_phase(stream.phase),
+                        retry_scope=retry_scope_for_phase(stream.phase),
                     ),
                     clear_buffer=True,
                 )
@@ -1647,7 +1650,7 @@ class SessionClient:
                 EngineRequestError(
                     code=code,
                     message=message,
-                    retry_scope=_retry_scope_for_phase(stream.phase),
+                    retry_scope=retry_scope_for_phase(stream.phase),
                     engine_fatal=engine_fatal,
                 )
             )

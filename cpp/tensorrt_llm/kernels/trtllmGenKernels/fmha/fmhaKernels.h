@@ -190,6 +190,7 @@ public:
         , mNumEltsPerSageAttnBlkP(numEltsPerSageAttnBlkP)
         , mNumEltsPerSageAttnBlkV(numEltsPerSageAttnBlkV)
     {
+        suppressTrtllmGenVerboseLogging();
     }
 
     void loadKernels()
@@ -327,14 +328,33 @@ public:
         {
             return true;
         }
-        // Dynamic sparse MLA uses cubin as a compiler issue in NVRTC path.
-        // This constraint can be removed when CUDA version upgrades to 13.2 or later.
-        if (isDynamicTokenSparse(options.mSparseType))
-        {
-            return false;
-        }
         return options.mFmhaKernelType == FmhaKernelType::SwapsMmaAbForGeneration
             && options.mDtypeKv != tg::Dtype::E2m1;
+    }
+
+    // The dynamic sparse MLA kernels compiled here have no precompiled fallback, and NVRTC 13.0 cannot build them: it
+    // lowers the __launch_bounds__ and __block_size__ attributes of the cluster-size-1 variants to both .maxntid and
+    // .reqntid, which ptxas rejects. Returns why the loaded NVRTC cannot compile the kernel for these options, or
+    // nothing if it can.
+    static std::optional<std::string> nvrtcUnsupportedReason(FmhaOptions const& options)
+    {
+        constexpr int kMinNvrtcVersionForDynamicSparse = 13010;
+        if (!isDynamicTokenSparse(options.mSparseType))
+        {
+            return std::nullopt;
+        }
+        static int const nvrtcVersion = tg::CudaRunner::getNvRtcVersion();
+        if (nvrtcVersion >= kMinNvrtcVersionForDynamicSparse)
+        {
+            return std::nullopt;
+        }
+        std::string const prefix = "TRTLLM-Gen dynamic sparse MLA kernels require NVRTC 13.1 or later, but ";
+        if (nvrtcVersion == 0)
+        {
+            return prefix + "NVRTC could not be loaded or its version could not be queried.";
+        }
+        return prefix + "the loaded NVRTC version is " + std::to_string(nvrtcVersion / 1000) + "."
+            + std::to_string((nvrtcVersion % 1000) / 10) + ".";
     }
 
     std::pair<bool, std::string> checkIfKernelExist(RunnerParams const& params) const
@@ -372,6 +392,10 @@ public:
 
         if (usesNvrtc(params, options))
         {
+            if (auto const reason = nvrtcUnsupportedReason(options))
+            {
+                return std::make_pair(false, *reason);
+            }
             // For the NVRTC path, we return supported as long as autotuner successfully selected a kernel config.
             return std::make_pair(true, "NVRTC path is supported");
         }
@@ -816,6 +840,8 @@ private:
     // The NVRTC config for the selected options; shared by run() and warmupOneKernel() so both produce the same kernel.
     FmhaConfig makeNvrtcConfig(FmhaOptions const& options, int32_t ctaDim, tg::CudaRunner::Grid const& grid) const
     {
+        auto const unsupportedReason = nvrtcUnsupportedReason(options);
+        TLLM_CHECK_WITH_INFO(!unsupportedReason.has_value(), "%s", unsupportedReason.value_or("").c_str());
         FmhaOptions const nvrtcOptions = nvrtcCompileOptions(options);
         FmhaConfig fmhaConfig;
         fmhaConfig.mOptions = nvrtcOptions;
@@ -946,13 +972,13 @@ private:
         int const numHeads = options.mNumHeadsQPerKv;
         TLLM_CHECK_WITH_INFO(numHeads > 0, "The MLA Q heads per KV head must be positive.");
         // Power-of-two groups of at least eight heads already have legal Q tiles.
-        if (numHeads >= 64 || (numHeads >= 8 && (numHeads & (numHeads - 1)) == 0))
+        if (numHeads >= 8 && (numHeads & (numHeads - 1)) == 0)
         {
             return;
         }
         bool const isSparse = isTokenSparse(options.mSparseType);
         // These selections already contain the whole head group in a legal Q8/Q16/Q64 tile.
-        if ((!isSparse && numHeads <= 16) || (isSparse && numHeads > 32))
+        if ((!isSparse && numHeads <= 16) || (isSparse && numHeads > 32 && numHeads < 64))
         {
             return;
         }
@@ -963,9 +989,27 @@ private:
         }
 
         int paddedTileSizeQ = 8;
-        while (paddedTileSizeQ < numHeads)
+        if (numHeads > 64)
         {
-            paddedTileSizeQ *= 2;
+            // A head group larger than one Q tile is split over several CTAs, which needs a
+            // tile that divides the head count. The default sparse selection is a Q64 tile, so
+            // groups that are not a multiple of 64 (e.g. 96 heads under attention DP)
+            // use their largest power-of-two divisor instead: three CTAs of 32 heads for 96.
+            // Dense MLA keeps its own selection.
+            if (!isSparse || numHeads % 64 == 0)
+            {
+                return;
+            }
+            paddedTileSizeQ = numHeads & -numHeads;
+            TLLM_CHECK_WITH_INFO(
+                paddedTileSizeQ >= 8, "Sparse MLA needs the Q heads per KV head (%d) to be a multiple of 8.", numHeads);
+        }
+        else
+        {
+            while (paddedTileSizeQ < numHeads)
+            {
+                paddedTileSizeQ *= 2;
+            }
         }
         bool const useSwapsMmaAb = paddedTileSizeQ <= 32;
         options.mFmhaKernelType
@@ -1146,6 +1190,20 @@ private:
         static constexpr std::string_view kBuildRelPath = kDefaultBuildRelPath;
 #endif
         return tensorrt_llm::common::getFmhaExecPath(kBuildRelPath, kBuildAbsDir);
+    }
+
+    static void suppressTrtllmGenVerboseLogging()
+    {
+        static std::once_flag sOnce;
+        std::call_once(sOnce,
+            []()
+            {
+                // GenLog in libTrtLlmGen.a defaults to INFO verbosity; silence per-call
+                // FmhaAutoTuner selection messages on cubin paths without resolving NVRTC headers.
+                FmhaInterface interface("/", /*exportsCubin=*/false, /*numRotations=*/1, /*verbose=*/false,
+                    /*enableDiskCache=*/false);
+                interface.setVerbose(false);
+            });
     }
 
     FmhaInterface& getFmhaInterface() const

@@ -955,6 +955,7 @@ def test_l0_slurm_secrets_reach_the_job_workspace_only_with_mode_600() -> None:
         "fatArtifactoryNetrcPathNode",
         "s3SecretKeyPathNode",
         '"${enrootConfigDirNode}/.credentials"',
+        '"${mxEnrootConfigDirNode}/.credentials"',
     }
     assert {
         remote for remote, found in entries.items() if any('mode: "600"' in e for e in found)
@@ -1281,6 +1282,14 @@ def test_l0_takes_checkpoints_from_a_watcher_beside_the_tests() -> None:
         assert f'"{name}=${{WORKSPACE}}/${{stageName}}/results.xml",' in batch
 
 
+def test_l0_require_final_slurm_results_accepts_empty_cbts_xml() -> None:
+    """Empty CBTS Slurm shards emit results-cbts-empty.xml instead of results.xml."""
+    body = _groovy_function_body(_l0_test_code_lines(), "requireFinalSlurmResults")
+    assert "!fileExists(finalXmlMarker)" in body
+    assert 'fileExists("${stageName}/results.xml")' in body
+    assert 'fileExists("${stageName}/results-cbts-empty.xml")' in body
+
+
 def test_l0_checkpoint_watcher_gets_its_target_only_with_its_netrc() -> None:
     """A netrc that cannot be written leaves the watcher without a target, and the stage goes on."""
     prepare = _groovy_function_body(_l0_test_code_lines(), "prepareCheckpointWatcher")
@@ -1314,11 +1323,14 @@ def test_l0_wheel_sanity_tests_get_no_checkpoint_netrc() -> None:
     code = "\n".join(lines)
 
     # The step names its attempt before it starts the sanity tests, and no other step does.
-    withheld = "CHECKPOINT_NETRC_WITHHELD << (toStageName(values[1], key) + sanityPostTag)"
+    withheld = "CHECKPOINT_NETRC_WITHHELD << (toStageName(values[0], key) + sanityPostTag)"
     assert code.count("CHECKPOINT_NETRC_WITHHELD <<") == 1
-    code.index(
+    run_call_start = code.index(
         'runLLMTestlistOnPlatform(pipeline, gpu_type, "l0_sanity_check"', code.index(withheld)
     )
+    run_call = code[run_call_start : code.index("\n", run_call_start)]
+    assert "toStageName(values[0], key)" in run_call
+    assert "sanityPostTag" in run_call
 
     # For such an attempt, the watcher gets no netrc and no target, so it uploads no checkpoint.
     prepare = _groovy_function_body(lines, "prepareCheckpointWatcher")

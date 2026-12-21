@@ -326,12 +326,17 @@ def test_step_names_the_monitor_spells_out_are_executor_steps():
     # values out; a renamed step would otherwise silently lose its category,
     # its advice or its sleep state.
     from tensorrt_llm._torch.memory.monitor.capture import _ADVICE_STEP, _TAG_CATEGORIES
-    from tensorrt_llm._torch.memory.monitor.names import CUDA_GRAPHS, WEIGHTS
+    from tensorrt_llm._torch.memory.monitor.names import (
+        ATTENTION_WORKSPACE,
+        CUDA_GRAPHS,
+        MEMORY_BUFFERS,
+        WEIGHTS,
+    )
     from tensorrt_llm._torch.memory.monitor.providers.kv_cache import KV_CACHE_SLEEP_TAG
     from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
 
     steps = {step.value for step in ExecutorMemoryType}
-    spelled = set(_TAG_CATEGORIES) - {WEIGHTS, CUDA_GRAPHS}
+    spelled = set(_TAG_CATEGORIES) - {WEIGHTS, CUDA_GRAPHS, MEMORY_BUFFERS, ATTENTION_WORKSPACE}
     spelled |= set(_ADVICE_STEP.values()) | {KV_CACHE_SLEEP_TAG}
     assert spelled <= steps, f"not executor steps: {sorted(spelled - steps)}"
 

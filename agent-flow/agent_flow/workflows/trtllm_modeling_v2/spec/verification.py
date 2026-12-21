@@ -162,6 +162,8 @@ DEFAULT_BENCHMARK = "gsm8k"
 #: ``references/<name>.yaml``), and their ``accuracy_core`` task.
 BENCHMARKS: dict[str, str] = {
     "gsm8k": "GSM8K",
+    # GSM8K under InferenceX's protocol: the chat template, a 12288-token budget, strict-match.
+    "gsm8k_inferencex": "GSM8KInferenceX",
     "mmlu": "MMLU",
     "gpqa_diamond": "GPQADiamond",
     "mmmu": "MMMU",
@@ -334,8 +336,7 @@ def estimate_run_minutes(
 ) -> float | None:
     """Estimated pure execution time (minutes, excluding model load) for one run of ``test``.
 
-    Returns ``None`` for tests whose workload is not from :data:`DATASETS` (arbitrary
-    ``pytest`` nodes). When ``evaluator_kwargs`` enables thinking mode,
+    Returns ``None`` without a reference timing. When ``evaluator_kwargs`` enables thinking mode,
     short-output benchmarks are scaled by :data:`THINKING_MULTIPLIER`.
     """
     if test.runner == RUN_SERVE:

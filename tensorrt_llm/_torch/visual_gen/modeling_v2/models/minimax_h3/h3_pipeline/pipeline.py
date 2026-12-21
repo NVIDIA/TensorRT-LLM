@@ -50,6 +50,8 @@ if TYPE_CHECKING:
 class MiniMaxH3Pipeline(H3PipelineBase):
     """MiniMax H3 functional pipeline for text and reference conditioning."""
 
+    _supports_seacache = True
+
     def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
         self.text_encoder_tp_size = int(
             getattr(getattr(pipeline_config, "parallel", None), "text_encoder_tp_size", 1)
@@ -103,16 +105,18 @@ class MiniMaxH3Pipeline(H3PipelineBase):
 
     @property
     def extra_param_specs(self) -> dict[str, ExtraParamSchema]:
+        specs = super().extra_param_specs
         if self.workflow != "ref2va":
-            return {}
+            return specs
         return {
+            **specs,
             "reference_order": ExtraParamSchema(
                 type="list",
                 default=None,
                 validator=validate_reference_order,
                 description="Ordered image:N/video:N/audio:N references (zero-based); "
                 "defaults to images, videos, then audio, preserving each slot's order.",
-            )
+            ),
         }
 
     def _init_transformer(self) -> None:
@@ -312,7 +316,6 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                     "for vision-conditioned request."
                 )
                 old_encoder = self.text_encoder
-                err: Exception | None = None
                 try:
                     if old_encoder is not None:
                         old_encoder.to("cpu")
@@ -323,20 +326,20 @@ class MiniMaxH3Pipeline(H3PipelineBase):
                     )
                 except Exception as exc:
                     err = exc
-                if err is not None:
-                    # Break traceback references so any partially loaded candidate is freed before rollback.
-                    err.__traceback__ = None
-                    gc.collect()
-                    if self.device.type == "cuda":
-                        torch.cuda.empty_cache()
-                    if old_encoder is not None:
-                        old_encoder.to(self.device)
-                        self.text_encoder = old_encoder
-                    raise err
-                self.text_encoder = candidate
-                del old_encoder
-                self._text_encoder_is_fused = False
-                return embeds
+                else:
+                    self.text_encoder = candidate
+                    del old_encoder
+                    self._text_encoder_is_fused = False
+                    return embeds
+                # Break traceback references so any partially loaded candidate is freed before rollback.
+                err.__traceback__ = None
+                gc.collect()
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                if old_encoder is not None:
+                    old_encoder.to(self.device)
+                    self.text_encoder = old_encoder
+                raise err
             input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
             with self.offloader.context_if_requested("text_encoder"):
                 return self.text_encoder.encode(input_ids).to(device=self.device, dtype=self.dtype)

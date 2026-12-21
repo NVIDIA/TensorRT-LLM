@@ -249,12 +249,14 @@ def test_category_changes_and_late_transfer_activation_wait_for_next_vote() -> N
         make_ctx_request(2, context_remaining_length=128),
         make_ctx_request(3, context_remaining_length=128),
     ]
-    for phase in (RemoteTailPhase.CONTEXT, RemoteTailPhase.DECODE, RemoteTailPhase.MIXED):
+    phases = (RemoteTailPhase.CONTEXT, RemoteTailPhase.DECODE, RemoteTailPhase.MIXED)
+    for phase in phases:
         scheduler.set_remote_tail_phase(phase, context_ids, generation_ids)
         result = scheduler.schedule_request(active, set())
         assert not result.context_requests
         assert not result.generation_requests
-    assert not manager.mock_calls
+    # Each scheduling pass releases the completion gate once and touches no cache.
+    assert manager.mock_calls == [call.begin_completion_admission(active)] * len(phases)
 
 
 def test_disabled_phase_preserves_existing_request_selection() -> None:
@@ -298,6 +300,7 @@ def test_phase_consensus_admits_busy_categories_including_idle_ranks() -> None:
         for executor, (context_ids, generation_ids) in zip(executors, local_ids):
             executor._select_remote_tail_phase(states, context_ids, generation_ids)
             assert executor._remote_tail_phase is RemoteTailPhase.MIXED
+            assert isinstance(executor.scheduler, Mock)
             executor.scheduler.set_remote_tail_phase.assert_called_with(
                 RemoteTailPhase.MIXED, context_ids, generation_ids
             )
@@ -599,6 +602,7 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         cp_size=1,
         mapping=object(),
         barrier=Mock(),
+        allgather=Mock(return_value=[None] * 4),
     )
     dummy = object()
     runner = SimpleNamespace(enabled=False, padding_enabled=True, padding_dummy_requests={})
@@ -625,6 +629,7 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         mm_encoder_item_scheduling_enabled=False,
         spec_decode_fast_paths=False,
         uses_torch_compile=False,
+        cuda_graph_config=None,
         moe_load_balancer=None,
         cuda_graph_runner=runner,
         model=SimpleNamespace(

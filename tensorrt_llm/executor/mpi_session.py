@@ -18,7 +18,8 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple, TypeVar
 
 import zmq
 
-from tensorrt_llm._bootstrap import _UNIFIED_CACHE_ENV_VARS
+from tensorrt_llm._bootstrap import (_UNIFIED_CACHE_ENV_VARS,
+                                     _clear_inherited_flashinfer_ccache)
 from tensorrt_llm.bindings.BuildInfo import ENABLE_MULTI_DEVICE
 from tensorrt_llm.logger import logger
 
@@ -41,14 +42,23 @@ else:
 T = TypeVar("T")
 
 # Environment that MpiPoolSession forwards from the parent to its workers.
-_FORWARDED_ENV_PREFIXES = ("TRTLLM", "TLLM")
+_NVCC_ENV_NAMES = (
+    "FLASHINFER_NVCC_LAUNCHER",
+    "FLASHINFER_EXTRA_CUDAFLAGS",
+    "NVCC_PREPEND_FLAGS",
+    "NVCC_APPEND_FLAGS",
+    "NVCC_CCBIN",
+)
+_FORWARDED_ENV_PREFIXES = ("TRTLLM", "TLLM", "CCACHE_")
 _FORWARDED_ENV_NAMES = (
     *_UNIFIED_CACHE_ENV_VARS,
     "FLASHINFER_CUBIN_DIR",
+    *_NVCC_ENV_NAMES,
     "MASTER_ADDR",
     "MASTER_PORT",
     # MPI may use an environment snapshot from MPI_Init.
-    "CUDA_SCALE_LAUNCH_QUEUES")
+    "CUDA_SCALE_LAUNCH_QUEUES",
+    "OVERRIDE_QUANT_ALGO")
 
 
 def _is_forwarded_env(name: str) -> bool:
@@ -536,6 +546,8 @@ class MpiPoolSession(MpiSession):
             mpi_info: MPI info for spawning the workers, as ``MPIPoolExecutor``
                 takes it (an ``MPI.Info`` or a mapping), e.g. to allow
                 oversubscription. ``None`` spawns with mpi4py's defaults.
+                Open MPI cache and NVCC environment hints override forwarded
+                parent settings. ``env_overrides`` takes precedence over both.
         """
         self.n_workers = n_workers
         self._wait_shutdown = wait_shutdown
@@ -701,6 +713,17 @@ class MpiPoolSession(MpiSession):
             for key, value in os.environ.items() if _is_forwarded_env(key)
         }
         workspace_managed = env.get(_FLASHINFER_WORKSPACE_MANAGED_ENV) == "1"
+        # Apply explicit worker overrides after removing the parent's generated settings.
+        _clear_inherited_flashinfer_ccache(env)
+        # Worker bootstrap clears these variables even when Open MPI supplied
+        # them explicitly. Restore only hints for the current spawn.
+        if self._mpi_info:
+            for key in ("env", "PMIX_ENVAR"):
+                for entry in self._mpi_info.get(key, "").split("\n"):
+                    name, sep, value = entry.partition("=")
+                    if sep and (name.startswith("CCACHE_")
+                                or name in _NVCC_ENV_NAMES):
+                        env[name] = value
         env.update(self._env_overrides)
         explicit_workspace_override = (_FLASHINFER_WORKSPACE_ENV
                                        in self._env_overrides)
@@ -923,6 +946,8 @@ class RemoteMpiCommSessionClient(MpiSession):
     """
     _global_instance = None
     _global_instance_lock = threading.Lock()
+    _worker_death: Optional[RemoteWorkerDeath] = None
+    _worker_death_unreported: bool = False
 
     def __new__(cls, addr: str, hmac_key: bytes):
         # Implement singleton pattern to reuse the same client connection
@@ -933,8 +958,9 @@ class RemoteMpiCommSessionClient(MpiSession):
                     f"Creating new global RemoteMpiCommSessionClient for {addr}\n",
                     "yellow")
                 instance = super().__new__(cls)
-                cls._global_instance = instance
+                instance.addr = addr
                 instance._initialized = False
+                cls._global_instance = instance
             else:
                 logger_debug(
                     f"Reusing existing global RemoteMpiCommSessionClient for {addr}\n",
@@ -942,24 +968,33 @@ class RemoteMpiCommSessionClient(MpiSession):
             return cls._global_instance
 
     def __init__(self, addr: str, hmac_key: bytes):
-        # Only initialize once
-        if self._initialized:
-            return
+        with self._global_instance_lock:
+            # Only initialize once
+            if self._initialized:
+                return
 
-        # FIXME: this is a hack to avoid circular import, resolve later
-        from tensorrt_llm.executor.ipc import ZeroMqQueue
-        self.addr = addr
-        logger_debug(f"RemoteMpiCommSessionClient connecting to {addr}\n",
-                     "yellow")
-        self.queue = ZeroMqQueue((addr, hmac_key),
-                                 is_server=False,
-                                 socket_type=zmq.PAIR,
-                                 use_hmac_encryption=True)
-        self._is_shutdown = False
-        # Non-error messages consumed by check_worker_error() while scanning
-        # for RemoteWorkerDeath are buffered here for poll() (submit_sync).
-        self._pending_responses: list = []
-        self._initialized = True
+            # FIXME: this is a hack to avoid circular import, resolve later
+            from tensorrt_llm.executor.ipc import ZeroMqQueue
+            self.addr = addr
+            logger_debug(f"RemoteMpiCommSessionClient connecting to {addr}\n",
+                         "yellow")
+            self.queue = ZeroMqQueue((addr, hmac_key),
+                                     is_server=False,
+                                     socket_type=zmq.PAIR,
+                                     use_hmac_encryption=True)
+            self._is_shutdown = False
+            # Non-error messages consumed by check_worker_error() while scanning
+            # for RemoteWorkerDeath are buffered here for poll() (submit_sync).
+            self._pending_responses: list = []
+            self._worker_death = None
+            self._worker_death_unreported = False
+            self._io_lock = threading.Lock()
+            self._initialized = True
+
+    def _record_worker_death_locked(self, death: RemoteWorkerDeath) -> None:
+        if self._worker_death is None:
+            self._worker_death = death
+            self._worker_death_unreported = True
 
     def submit(self,
                task: Callable[..., T],
@@ -988,8 +1023,19 @@ class RemoteMpiCommSessionClient(MpiSession):
         client_sys_path = tuple(
             path if os.path.isabs(path) else os.path.abspath(path)
             for path in sys.path)
-        self.queue.put(
-            RemoteTask(task, args, kwargs, sync=sync, sys_path=client_sys_path))
+        remote_task = RemoteTask(task,
+                                 args,
+                                 kwargs,
+                                 sync=sync,
+                                 sys_path=client_sys_path)
+        with self._io_lock:
+            if self._worker_death is not None:
+                raise self._worker_death.to_exception()
+        frame = self.queue._prepare_data(remote_task)
+        with self._io_lock:
+            if self._worker_death is not None:
+                raise self._worker_death.to_exception()
+            self.queue.send_raw(frame)
         return []
 
     def submit_sync(self, task, *args, **kwargs) -> List[T]:
@@ -1013,20 +1059,27 @@ class RemoteMpiCommSessionClient(MpiSession):
                 "RemoteMpiCommSessionClient received unexpected response")
         return res
 
-    def poll(self) -> bool:
+    def poll(self) -> Any:
         """Poll the queue for a response.
 
         Returns:
-            True if a response is received, False otherwise.
+            The next buffered or received response, or ``False`` if none is
+            ready before the poll interval expires.
         """
         if self._is_shutdown:
             return False
-        if self._pending_responses:
-            return self._pending_responses.pop(0)
-        response = self.queue.poll(0.1)
-        if response:
-            return self.queue.get()  # should get a True if success
-        return False
+        with self._io_lock:
+            if self._pending_responses:
+                return self._pending_responses.pop(0)
+            if self._worker_death is not None:
+                raise self._worker_death.to_exception()
+            if not self.queue.poll(0.1):
+                return False
+            msg = self.queue.get()
+            if isinstance(msg, RemoteWorkerDeath):
+                self._record_worker_death_locked(msg)
+                raise self._worker_death.to_exception()
+            return msg
 
     def check_worker_error(self) -> Optional[BaseException]:
         """Non-blockingly fetch a worker-death notification, if any.
@@ -1038,14 +1091,23 @@ class RemoteMpiCommSessionClient(MpiSession):
         """
         if self._is_shutdown:
             return None
+        if not self._io_lock.acquire(blocking=False):
+            return None
         try:
-            while self.queue.poll(0):
-                msg = self.queue.get()
-                if isinstance(msg, RemoteWorkerDeath):
-                    return msg.to_exception()
-                self._pending_responses.append(msg)
+            if self._worker_death is None:
+                while self.queue.poll(0):
+                    msg = self.queue.get()
+                    if isinstance(msg, RemoteWorkerDeath):
+                        self._record_worker_death_locked(msg)
+                        break
+                    self._pending_responses.append(msg)
+            if self._worker_death_unreported:
+                self._worker_death_unreported = False
+                return self._worker_death.to_exception()
         except Exception as e:
             logger_debug(f"check_worker_error poll failed: {e}\n", "grey")
+        finally:
+            self._io_lock.release()
         return None
 
     def abort(self):
