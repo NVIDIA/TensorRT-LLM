@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import itertools
 import math
+import os
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain
@@ -39,6 +40,8 @@ from .params import (
 )
 
 if TYPE_CHECKING:
+    from tensorrt_llm.mapping import Mapping
+
     from .....pyexecutor.llm_request import LlmRequest
     from .cache_manager import CSA2CacheManager
     from .decoder_replay import DecoderReplayPlan
@@ -231,6 +234,68 @@ class CSA2PrimsTSMainBank:
     selected_only: bool = False
 
 
+def _gvr_v2_fused_planning_enabled() -> bool:
+    """Use the same opt-in as the fused prefill selector on every TP rank."""
+    return os.getenv("TLLM_CSA2_PREFILL_TOPK") == "GVR_V2_Fused"
+
+
+def _gvr_v2_fused_prefill_step(
+    rows: int,
+    width: int,
+    chunk_size: int,
+    budget: int,
+    mapping: Mapping | None,
+    threshold: int,
+    default_step: int,
+) -> tuple[int, int]:
+    """Fit every TP shard, including dense fallback, inside the original logits budget."""
+    from ..dsa.indexer import _split_prefill_queries
+
+    if (
+        mapping is None
+        or mapping.tp_size != 8
+        or mapping.enable_attention_dp
+        or getattr(mapping, "cp_size", 1) != 1
+        or threshold < 0
+        or not 512 <= width <= 524288
+        or rows <= default_step
+    ):
+        return default_step, threshold
+
+    # A 32-head DeepGEMM tile pads to 4 rows and 256 columns. Use the widest
+    # prefix for every group so a missing page can always use masked logits.
+    columns = ceil_div(width, 256) * 256
+    local_rows = min(budget, 1 << 29) // columns // 4 * 4
+    capacity = min(chunk_size, mapping.tp_size * local_rows)
+    if capacity <= default_step:
+        return default_step, threshold
+
+    # Balance groups to avoid a short final group below the native TP threshold.
+    groups = ceil_div(rows, capacity)
+    step = ceil_div(rows, groups)
+    tail = rows - (groups - 1) * step
+    if step <= default_step or rows < threshold or tail < mapping.tp_size:
+        return default_step, threshold
+
+    # Apply the default split threshold to the original chunk. A nearly full
+    # chunk can span two tiles just below 8192 rows each. Keep explicit limits
+    # and smaller chunk/budget settings intact.
+    split_at = threshold
+    if threshold == 8192 and capacity >= threshold:
+        split_at = min(threshold, tail)
+    for count in (step, tail) if tail != step else (step,):
+        _, _, sizes = _split_prefill_queries(count, mapping, split_at)
+        if (
+            sizes is None
+            or len(sizes) != mapping.tp_size
+            or sum(sizes) != count
+            or min(sizes) < 1
+            or max(sizes) > local_rows
+        ):
+            return default_step, threshold
+    return step, split_at
+
+
 @dataclass
 class CSA2IndexerGroup:
     """One packed indexer MQA call over query rows ``[first, last)``.
@@ -251,6 +316,136 @@ class CSA2IndexerGroup:
     width: int
     keys: int
     descriptors: torch.Tensor | None
+
+
+def _gvr_v2_fused_prefetch_enabled() -> bool:
+    """Require both the fused selector and an explicit opt-in to page-table prefetch."""
+    return os.getenv("TLLM_GVR_V2_FUSED_PREFETCH") == "1" and _gvr_v2_fused_planning_enabled()
+
+
+@dataclass(frozen=True)
+class _GVRPrefillOwner:
+    """One owner and its row in the host copy of the prepared GLOBAL tables."""
+
+    source: torch.Tensor
+    groups: list[CSA2IndexerGroup]
+    host_row: torch.Tensor
+    version: int | None
+
+
+@dataclass
+class _GVRPrefillTables:
+    """One eager prepare shares one device-to-host transfer across eligible owners."""
+
+    serial: int
+    owners: dict[int, _GVRPrefillOwner]
+    ready: torch.cuda.Event | None
+
+    def table(
+        self, metadata: CSA2TrtllmMetadata, owner: int, groups: list[CSA2IndexerGroup]
+    ) -> torch.Tensor | None:
+        """Wait for the transfer once. Reject a different forward, table or owner plan."""
+        entry = self.owners.get(owner)
+        if (
+            entry is None
+            or metadata._csa2_forward_serial != self.serial
+            or metadata._csa2_buffers.get(_BANK_WRITER) != self.serial
+            or metadata.kv_cache_manager is not metadata._csa2_prepared_manager
+            or metadata.is_cuda_graph
+            or metadata.csa2_replay_mode is not None
+            or getattr(metadata, "csa2_remote_tail_mode", None) is not None
+            or metadata.csa2_query_layer_start
+            or metadata.csa2_num_context_requests != 1
+            or len(metadata.csa2_request_query_ranges) != 1
+            or metadata.csa2_global_page_tables.get(owner) is not entry.source
+            or metadata.csa2_indexer_groups.get(owner) is not groups
+            or entry.groups is not groups
+            or (entry.version is not None and entry.source._version != entry.version)
+        ):
+            return None
+        if self.ready is not None:
+            self.ready.synchronize()
+            self.ready = None
+        return entry.host_row
+
+
+def _gvr_prefetch_tables(metadata: CSA2TrtllmMetadata) -> _GVRPrefillTables | None:
+    """Copy final owner tables after the deferred eager upload. Host base rows can change."""
+    if not _gvr_v2_fused_prefetch_enabled():
+        return None
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
+
+    mapping = metadata.mapping
+    if (
+        metadata.is_cuda_graph
+        or metadata.csa2_replay_mode is not None
+        or getattr(metadata, "csa2_remote_tail_mode", None) is not None
+        or metadata.csa2_query_layer_start
+        or metadata.csa2_num_context_requests != 1
+        or len(metadata.csa2_request_query_ranges) != 1
+        or metadata._csa2_deferred_decode_outputs
+        or metadata.kv_cache_manager is not metadata._csa2_prepared_manager
+        or metadata._csa2_buffers.get(_BANK_WRITER) != metadata._csa2_forward_serial
+        or mapping is None
+        or mapping.tp_size != 8
+        or mapping.enable_attention_dp
+        or mapping.cp_size != 1
+        or torch.compiler.is_compiling()
+        or is_in_breakable_cuda_graph()
+    ):
+        return None
+    layout = cast("CSA2CacheManager", metadata.kv_cache_manager).layout
+    if (layout.index_heads, layout.index_head_dim, layout.index_topk) != (32, 128, 512):
+        return None
+    sources: dict[int, torch.Tensor] = {}
+    columns = 0
+    for owner, groups in metadata.csa2_indexer_groups.items():
+        if layout.compress_ratios[owner] != 2 or layout.layer(owner).candidate_source is not None:
+            continue
+        keys = max((group.keys for group in groups if group.is_prefill), default=0)
+        if not 47616 < keys <= 524288:
+            continue
+        source = metadata.csa2_global_page_tables[owner]
+        size = metadata.csa2_global_page_sizes[owner]
+        if (
+            size <= 0
+            or not source.is_cuda
+            or source.dtype != torch.int32
+            or source.ndim != 2
+            or source.shape[0] != 1
+        ):
+            return None
+        columns = max(columns, ceil_div(keys, size))
+        sources[owner] = source
+    if (
+        len(sources) < 2
+        or any(source.shape[1] < columns for source in sources.values())
+        or metadata.indexer_sm != 100
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+
+    device = torch.cuda.current_device()
+    if any(source.device.index != device for source in sources.values()):
+        return None
+
+    # The metadata bank keeps these rows immutable for this forward. Inference
+    # tensors have no version counter, so their lifetime ends at the next prepare.
+    packed = torch.cat([source[:, :columns] for source in sources.values()], dim=0)
+    host = maybe_pin_memory(torch.empty_like(packed, device="cpu"))
+    host.copy_(packed, non_blocking=True)
+    ready = torch.cuda.Event()
+    ready.record()
+    owners = {
+        owner: _GVRPrefillOwner(
+            source,
+            metadata.csa2_indexer_groups[owner],
+            host[i : i + 1],
+            None if source.is_inference() else source._version,
+        )
+        for i, (owner, source) in enumerate(sources.items())
+    }
+    return _GVRPrefillTables(metadata._csa2_forward_serial, owners, ready)
 
 
 class _CoalescedUploads:
@@ -375,6 +570,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     _csa2_defer_decode_outputs: bool = False
     _csa2_deferred_decode_outputs: bool = False
     _csa2_pending_owner_tables: tuple | None = None
+    _csa2_gvr_prefill_tables: _GVRPrefillTables | None = None
     _csa2_main_domain_matrix: np.ndarray | None = None
     _csa2_pending_prepare: tuple | None = None
     _csa2_model_driven: bool = False
@@ -754,11 +950,21 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
 
         rows, slices = [], []
         modes = [layout.layer(index) for index in layout.index_source_layer_ids]
+        # Decide from request metadata only. All ranks must use identical groups
+        # even if one rank later needs masked dense logits for a missing KV page.
+        tp_local_prefill = (
+            contexts == len(ranges) == 1
+            and not self.is_cuda_graph
+            and sm == 100
+            and _gvr_v2_fused_planning_enabled()
+            and (layout.index_heads, layout.index_head_dim, layout.index_topk) == (32, 128, 512)
+        )
         self.csa2_indexer_groups = {}
         for owner in sorted({layer.kv_source for layer in modes if layer.mode == CSA2Mode.FULL}):
             ratio = layout.compress_ratios[owner]
             max_positions = self.csa2_global_max_positions[owner]
             raw = []
+            split_at = self.indexer_q_split_threshold
             for request in range(requests):
                 begin, end = ranges[request]
                 is_prefill = request < contexts
@@ -768,6 +974,16 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     max_positions if fixed else min(max_positions, (prefix + end - begin) // ratio)
                 )
                 step = min(chunk_size, tile_rows(widest))
+                if tp_local_prefill and ratio == 2 and layout.layer(owner).candidate_source is None:
+                    step, split_at = _gvr_v2_fused_prefill_step(
+                        end - begin,
+                        widest,
+                        chunk_size,
+                        budget,
+                        self.mapping,
+                        self.indexer_q_split_threshold,
+                        step,
+                    )
                 for start in range(begin, end, step):
                     stop = min(start + step, end)
                     width = (
@@ -792,7 +1008,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     )
                     continue
                 local_start, local_end, sizes = _split_prefill_queries(
-                    last - first, self.mapping, self.indexer_q_split_threshold if is_prefill else -1
+                    last - first, self.mapping, split_at if is_prefill else -1
                 )
                 lo, hi = first + local_start, first + local_end
                 offset, keys, width = len(rows), 0, 0
@@ -2964,6 +3180,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self._prepare_shared_tables(uploads.copy)
         self._prepare_indexer_plans(uploads.copy)
         uploads.flush()
+        self._csa2_gvr_prefill_tables = _gvr_prefetch_tables(self)
         self._resolve_owner_tables(prepared_ends, False)
 
     def _steady_generation_step(
@@ -3189,6 +3406,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         if not hasattr(self, "_csa2_buffers"):
             self._csa2_buffers = {}
         self._csa2_buffers[_BANK_WRITER] = self._csa2_forward_serial
+        self._csa2_gvr_prefill_tables = None
         for layer_idx in getattr(self, "_csa2_priors", {}):
             self._refresh_indexer_prior(layer_idx)
         self._csa2_steady_snapshot = snapshot
@@ -3265,6 +3483,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         """Reset only per-model-forward publications, retaining prepared buffers."""
         self._csa2_model_driven = True
         self.reset_routing()
+        self._csa2_gvr_prefill_tables = None
         self.csa2_precomputed_kv_layers = set()
         self.csa2_replay_query_rows = None
         self.csa2_decoder_capture_lens = None

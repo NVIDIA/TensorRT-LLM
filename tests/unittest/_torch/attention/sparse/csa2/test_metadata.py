@@ -1264,6 +1264,250 @@ def test_graph_workspace_is_independent_of_context_gather_cap(
     assert wide() == prefill * 9 // 8
 
 
+def _fused_prefill_plan(rank=0, *, budget=1 << 29, layout=None, **changes):
+    """Use the final 16304 rows of a 1048496-token prompt, including compressed tail padding."""
+    args = dict(
+        indexer_sm=100,
+        csa2_request_query_ranges=((0, 16304),),
+        csa2_num_context_requests=1,
+        csa2_request_start_positions=(1032192,),
+        csa2_global_max_positions={0: 524288},
+        indexer_q_split_threshold=8192,
+        indexer_max_chunk_size=32768,
+        is_cuda_graph=False,
+        kv_cache_manager=SimpleNamespace(
+            layout=layout or CSA2Layout((2,), (0,), (0,)), indexer_logits_budget=budget
+        ),
+        mapping=SimpleNamespace(tp_rank=rank, tp_size=8, enable_attention_dp=False, cp_size=1),
+    )
+    metadata = SimpleNamespace(**{**args, **changes})
+    CSA2TrtllmMetadata._prepare_indexer_plans(metadata, lambda _, rows: rows)
+    return metadata
+
+
+@pytest.mark.cpu_only
+def test_fused_prefill_tp_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every padded local tile fits even if a missing page forces dense logits."""
+    option = "TLLM_CSA2_PREFILL_TOPK"
+    monkeypatch.delenv(option, raising=False)
+    original = _fused_prefill_plan().csa2_indexer_groups[0]
+    assert len(original) == 16 and all(g.sizes is None for g in original)
+    monkeypatch.setenv(option, "GVR_V2_Fused")
+    ranks = [_fused_prefill_plan(rank).csa2_indexer_groups[0] for rank in range(8)]
+    assert all(len(groups) == 2 for groups in ranks)
+    end = 0
+    for i, width in enumerate((520172, 524248)):
+        for groups in ranks:
+            group = groups[i]
+            assert (group.first, group.last) == (8152 * i, 8152 * (i + 1))
+            assert group.sizes == [1019] * 8
+            assert group.lo == end and group.hi == end + 1019
+            assert group.width == group.keys == width
+            np.testing.assert_array_equal(group.descriptors, [[0, width, 0, group.lo, 0]])
+            padded_rows = -(-(group.hi - group.lo) // 4) * 4
+            padded_columns = -(-width // 256) * 256
+            assert padded_rows * padded_columns <= 1 << 29
+            end = group.hi
+    assert end == 16304
+    monkeypatch.delenv(option)
+    assert len(_fused_prefill_plan().csa2_indexer_groups[0]) == 16
+
+
+@pytest.mark.cpu_only
+def test_fused_prefill_tp_plan_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unsupported layouts, graph frames and non-singleton batches keep native grouping."""
+
+    def snapshot(**kwargs):
+        groups = _fused_prefill_plan(**kwargs).csa2_indexer_groups[0]
+        return [
+            (g.first, g.last, g.lo, g.hi, g.sizes, g.width, g.keys, g.descriptors.tolist())
+            for g in groups
+        ]
+
+    for changes in (
+        dict(is_cuda_graph=True),
+        dict(indexer_sm=103),
+        dict(indexer_q_split_threshold=-1),
+        dict(indexer_q_split_threshold=16384),
+        dict(indexer_max_chunk_size=4096),
+        dict(budget=1 << 28),
+        dict(mapping=None),
+        dict(mapping=SimpleNamespace(tp_rank=0, tp_size=4, enable_attention_dp=False)),
+        dict(mapping=SimpleNamespace(tp_rank=0, tp_size=8, enable_attention_dp=True)),
+        dict(mapping=SimpleNamespace(tp_rank=0, tp_size=8, enable_attention_dp=False, cp_size=2)),
+        dict(layout=CSA2Layout((2,), (0,), (0,), index_topk=1024)),
+        dict(layout=CSA2Layout((2,), (0,), (0,), index_heads=16)),
+        dict(
+            csa2_request_query_ranges=((0, 16304), (16304, 16305)),
+            csa2_request_start_positions=(1032192, 2048),
+            csa2_num_context_requests=1,
+        ),
+        dict(
+            csa2_request_query_ranges=((0, 16304), (16304, 32608)),
+            csa2_request_start_positions=(1032192, 1032192),
+            csa2_num_context_requests=2,
+        ),
+    ):
+        monkeypatch.delenv("TLLM_CSA2_PREFILL_TOPK", raising=False)
+        expected = snapshot(**changes)
+        monkeypatch.setenv("TLLM_CSA2_PREFILL_TOPK", "GVR_V2_Fused")
+        assert snapshot(**changes) == expected, changes
+
+
+@pytest.mark.cpu_only
+def test_fused_prefill_tp_plan_ownership(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Full owners have independent plans. Reuse, publication and Reindex keep their contracts."""
+    layout = CSA2Layout((2, 2, 2, 1, 1), (0, 2, 3), (0, 2, 3, 4), candidate_source_layer_id=3)
+    maxima = {0: 524288, 2: 524288, 3: 1048576}
+    monkeypatch.setenv("TLLM_CSA2_PREFILL_TOPK", "GVR_V2_Fused")
+    plan = _fused_prefill_plan(layout=layout, csa2_global_max_positions=maxima)
+    groups = plan.csa2_indexer_groups
+    assert set(groups) == {0, 2, 3}
+    assert len(groups[0]) == len(groups[2]) == 2
+    assert groups[0][0] is not groups[2][0]
+    assert not np.shares_memory(groups[0][0].descriptors, groups[2][0].descriptors)
+    assert len(groups[3]) == 32 and all(g.sizes is None for g in groups[3])
+    assert layout.layer(4).consumes_candidates
+    assert set(plan.csa2_indexer_prefixes) == {(3, 0)}
+    prefix, width = plan.csa2_indexer_prefixes[3, 0]
+    assert width == 1048496
+    np.testing.assert_array_equal(prefix, [[0, width, 0, 0, 0]])
+
+
+def _fused_prefill_table_metadata(device: str = "cpu") -> SimpleNamespace:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import _BANK_WRITER
+
+    layout = CSA2Layout((2, 2), (0, 1), (0, 1))
+    metadata = _fused_prefill_plan(layout=layout, csa2_global_max_positions={0: 524288, 1: 524288})
+    metadata._csa2_forward_serial = 7
+    metadata._csa2_buffers = {_BANK_WRITER: 7}
+    metadata._csa2_prepared_manager = metadata.kv_cache_manager
+    metadata._csa2_deferred_decode_outputs = False
+    metadata.csa2_replay_mode = None
+    metadata.csa2_query_layer_start = 0
+    metadata.csa2_global_page_sizes = {0: 64, 1: 64}
+    metadata.csa2_global_page_tables = {
+        owner: torch.arange(8192, dtype=torch.int32, device=device).reshape(1, -1)
+        for owner in (0, 1)
+    }
+    return metadata
+
+
+@pytest.mark.cpu_only
+def test_fused_prefill_prefetch_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
+        _gvr_prefetch_tables,
+        _gvr_v2_fused_prefetch_enabled,
+    )
+
+    monkeypatch.delenv("TLLM_GVR_V2_FUSED_PREFETCH", raising=False)
+    monkeypatch.setenv("TLLM_CSA2_PREFILL_TOPK", "GVR_V2_Fused")
+    assert not _gvr_v2_fused_prefetch_enabled()
+    monkeypatch.setenv("TLLM_GVR_V2_FUSED_PREFETCH", "1")
+    assert _gvr_v2_fused_prefetch_enabled()
+    metadata = _fused_prefill_table_metadata()
+    assert _gvr_prefetch_tables(metadata) is None  # Host-only input.
+    monkeypatch.delenv("TLLM_CSA2_PREFILL_TOPK")
+    assert not _gvr_v2_fused_prefetch_enabled()
+
+
+@pytest.mark.cpu_only
+def test_fused_prefill_prefetch_lifetime(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
+        _BANK_WRITER,
+        _GVRPrefillOwner,
+        _GVRPrefillTables,
+    )
+
+    monkeypatch.setenv("TLLM_CSA2_PREFILL_TOPK", "GVR_V2_Fused")
+    with torch.inference_mode(False):
+        metadata = _fused_prefill_table_metadata()
+    tables = metadata.csa2_global_page_tables
+    plans = metadata.csa2_indexer_groups
+    ready = Mock()
+    owners = {
+        owner: _GVRPrefillOwner(table, plans[owner], table.clone(), table._version)
+        for owner, table in tables.items()
+    }
+    snapshot = _GVRPrefillTables(7, owners, ready)
+    assert snapshot.table(metadata, 0, plans[1]) is None
+    assert snapshot.table(metadata, 0, list(plans[0])) is None
+    for field, value in (
+        ("_csa2_forward_serial", 8),
+        ("_csa2_buffers", {_BANK_WRITER: 8}),
+        ("kv_cache_manager", object()),
+        ("csa2_indexer_groups", {0: list(plans[0])}),
+        ("csa2_global_page_tables", {0: tables[0].clone()}),
+        ("csa2_replay_mode", "decoder"),
+        ("is_cuda_graph", True),
+    ):
+        with monkeypatch.context() as change:
+            change.setattr(metadata, field, value)
+            assert snapshot.table(metadata, 0, plans[0]) is None
+    ready.synchronize.assert_not_called()
+    assert snapshot.table(metadata, 0, plans[0]) is owners[0].host_row
+    assert snapshot.table(metadata, 1, plans[1]) is owners[1].host_row
+    ready.synchronize.assert_called_once_with()
+    tables[0][0, 1] = -1
+    assert snapshot.table(metadata, 0, plans[0]) is None
+
+
+@pytest.mark.cpu_only
+def test_fused_prefill_prefetch_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
+
+    monkeypatch.setenv("TLLM_CSA2_PREFILL_TOPK", "GVR_V2_Fused")
+    metadata = _fused_prefill_table_metadata()
+    metadata._csa2_gvr_prefill_tables = None
+    indexer = SimpleNamespace(_fused_prefill_eligible=lambda metadata, group: True)
+    group = metadata.csa2_indexer_groups[0][0]
+    assert CSA2Indexer._group_prefix_limit(indexer, metadata, 0, [group]) is None
+    valid = torch.ones(4, dtype=torch.bool)
+    assert CSA2Indexer._fused_prefill_applies(indexer, metadata, group, valid)
+    valid[1] = False
+    assert not CSA2Indexer._fused_prefill_applies(indexer, metadata, group, valid)
+
+
+@skip_pre_blackwell
+def test_fused_prefill_prefetch_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first reader waits for the producer stream. Capture must never schedule a host copy."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import _gvr_prefetch_tables
+
+    monkeypatch.setenv("TLLM_CSA2_PREFILL_TOPK", "GVR_V2_Fused")
+    monkeypatch.setenv("TLLM_GVR_V2_FUSED_PREFETCH", "1")
+    metadata = _fused_prefill_table_metadata("cuda")
+    groups = metadata.csa2_indexer_groups
+    source = metadata.csa2_global_page_tables[0]
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        source[0, 5].fill_(-1)
+        snapshot = _gvr_prefetch_tables(metadata)
+    assert snapshot is not None and snapshot.ready is not None
+    ready = snapshot.ready
+    first = snapshot.table(metadata, 0, groups[0])
+    assert first is not None and first[0, 5].item() == -1
+    assert ready.query() and snapshot.ready is None
+    second = snapshot.table(metadata, 1, groups[1])
+    assert second is not None and second[0, 5].item() == 5
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(side):
+        graph.capture_begin(capture_error_mode="thread_local")
+        try:
+            source[0, 5].fill_(5)
+            blocked = _gvr_prefetch_tables(metadata)
+        finally:
+            graph.capture_end()
+        assert blocked is None
+        graph.replay()
+        refreshed = _gvr_prefetch_tables(metadata)
+    assert refreshed is not None
+    row = refreshed.table(metadata, 0, groups[0])
+    assert row is not None and row[0, 5].item() == 5
+
+
 @pytest.mark.cpu_only
 def test_selection_forward_key_names_one_forward(monkeypatch: pytest.MonkeyPatch) -> None:
     """Native staging, its shared bank and PrimTS's MAIN compaction share a group's first-layer
