@@ -589,19 +589,32 @@ class _GpuMemUsageSampler:
     cudaMemGetInfo takes a driver lock that other processes on the node can hold
     for tens of milliseconds. Reading it on every iteration stalls the executor
     loop and every rank waiting at the next collective whenever they do.
+
+    ``refresh_iters`` > 0 reads the device on the iterations that are a multiple
+    of it instead of by the clock, so attention-DP ranks read on the same
+    iteration. -1 never reads it, and the usage stays 0.
     """
 
     def __init__(
         self,
         refresh_interval_s: float = _GPU_MEM_USAGE_REFRESH_INTERVAL_S,
+        refresh_iters: int = 0,
     ) -> None:
         self._refresh_interval_s = refresh_interval_s
+        self._refresh_iters = refresh_iters
         self._used_bytes = 0
         self._next_refresh_time = -math.inf
 
-    def get(self) -> int:
+    def get(self, iteration: Optional[int] = None) -> int:
+        if self._refresh_iters < 0:
+            return self._used_bytes
         now = time.monotonic()
-        if now >= self._next_refresh_time:
+        if self._refresh_iters > 0 and iteration is not None:
+            due = (iteration % self._refresh_iters == 0
+                   or self._next_refresh_time == -math.inf)
+        else:
+            due = now >= self._next_refresh_time
+        if due:
             free_bytes, total_bytes = torch.cuda.mem_get_info()
             self._used_bytes = total_bytes - free_bytes
             self._next_refresh_time = now + self._refresh_interval_s
@@ -1089,6 +1102,8 @@ class PyExecutor:
     # Generation-only requests admitted beyond max_num_active_requests; set at
     # construction.
     disagg_gen_prefetch_requests = 0
+    # Prefetch slots per attention-DP rank in this pass (_adp_prefetch_slots).
+    _adp_prefetch_extra = 0
     # The executor-thread CPU pin's remask thread and its stop event; set by
     # host_stall.arm_executor_thread.
     _pin_remask_stop: Optional[threading.Event] = None
@@ -2070,7 +2085,8 @@ class PyExecutor:
 
         self.stats_lock = threading.Lock()
         self.stats = []
-        self._gpu_mem_usage_sampler = _GpuMemUsageSampler()
+        self._gpu_mem_usage_sampler = _GpuMemUsageSampler(refresh_iters=getattr(
+            self.llm_args, "iter_perf_stats_gpu_mem_refresh_iters", 0))
         self._pending_rank_observations: Dict[int, dict] = {}
         self._latest_kv_iter_stats = None
         self._last_kv_iter_stats_fetch_iter = None
@@ -5127,7 +5143,8 @@ class PyExecutor:
         stats.max_num_active_requests = self.max_num_active_requests
 
         if consume_deltas:
-            self._last_gpu_mem_usage = self._gpu_mem_usage_sampler.get()
+            self._last_gpu_mem_usage = self._gpu_mem_usage_sampler.get(
+                stats.iter)
         stats.gpu_mem_usage = self._last_gpu_mem_usage
         stats.cpu_mem_usage = 0
         stats.pinned_mem_usage = 0
@@ -7551,6 +7568,9 @@ class PyExecutor:
         if self.enable_joint_kv_cache_reuse:
             self.draft_kv_cache_manager.update_context_resources(
                 scheduled_batch)
+        elif getattr(self.draft_kv_cache_manager, "trims_idle_context_mirrors",
+                     False) is True:
+            self.draft_kv_cache_manager.trim_context_mirrors(scheduled_batch)
         cross_kv_cache_manager = self.resource_manager.get_resource_manager(
             ResourceManagerType.CROSS_KV_CACHE_MANAGER)
         if cross_kv_cache_manager is not None:
@@ -11913,6 +11933,28 @@ class PyExecutor:
         return (self.max_num_active_requests +
                 getattr(self, "disagg_gen_prefetch_requests", 0))
 
+    def _adp_prefetch_slots(self, waiting_queue: WaitingQueue) -> int:
+        """Extra requests each attention-DP rank may admit for KV prefetch.
+
+        ``disagg_gen_prefetch_requests`` when every request that one pop can
+        take from the head of the waiting queue is a generation-only request
+        without child requests, else 0. Every rank holds the same queue, so
+        every rank returns the same value. The forward batch stays capped at
+        max_batch_size by the scheduler.
+        """
+        prefetch = self.disagg_gen_prefetch_requests
+        if (prefetch <= 0 or self.is_warmup or self.is_benchmark_disagg
+                or not waiting_queue):
+            return 0
+        head = waiting_queue.peek_requests(
+            self.dist.tp_size * (self.max_num_active_requests + prefetch))
+        if any(item.child_req_ids or item.request is None
+               or getattr(item.request, "request_type",
+                          None) != RequestType.REQUEST_TYPE_GENERATION_ONLY
+               for item in head):
+            return 0
+        return prefetch
+
     def _limit_prefetch_admission(
             self, waiting_queue: WaitingQueue,
             new_requests: List[RequestQueueItem],
@@ -12192,11 +12234,14 @@ class PyExecutor:
             kv_balance = not (self.is_warmup or
                               (self.is_benchmark_disagg
                                and self._benchmark_fill_phase_active))
-            return self.adp_router.pop_requests(waiting_queue,
-                                                all_rank_states,
-                                                max_new_requests,
-                                                self.max_num_active_requests,
-                                                kv_balance=kv_balance)
+            # route_requests of this pass takes the same widened cap.
+            self._adp_prefetch_extra = self._adp_prefetch_slots(waiting_queue)
+            return self.adp_router.pop_requests(
+                waiting_queue,
+                all_rank_states,
+                max_new_requests + self.dist.tp_size * self._adp_prefetch_extra,
+                self.max_num_active_requests + self._adp_prefetch_extra,
+                kv_balance=kv_balance)
         mm_admission = getattr(self, "_mm_encoder_item_scheduling_enabled",
                                False)
         prefetch = getattr(self, "disagg_gen_prefetch_requests", 0)
@@ -12440,7 +12485,8 @@ class PyExecutor:
             all_ranks_new_requests, self.expected_num_active_requests = \
                 self.adp_router.route_requests(
                     all_rank_states, new_requests,
-                    self.max_num_active_requests, placement=placement)
+                    self.max_num_active_requests + self._adp_prefetch_extra,
+                    placement=placement)
             self.request_broadcaster.deliver_prompts(all_ranks_new_requests)
             new_requests_cur_rank = all_ranks_new_requests[self.dist.tp_rank]
 
@@ -15684,6 +15730,24 @@ class PyExecutor:
         else:
             self._do_terminate_request(request)
 
+    def _wait_device_before_release(self, request: LlmRequest) -> None:
+        """Wait for the device before a finished request's resources are freed.
+
+        Under the overlap scheduler without attention DP, the step after the
+        request's last step is already on the GPU here. Freeing its KV, sampler
+        and drafter state, and preparing the next request's inputs over the
+        same per-slot buffers, must wait for that step. Otherwise one tensor
+        parallel rank can stall while the others wait in an all-reduce. This
+        changes only the order: the tokens stay the same.
+        """
+        if (getattr(self, "enable_attention_dp", False)
+                or getattr(self, "disable_overlap_scheduler", True)
+                or getattr(request, "is_dummy_request", False) is True
+                or not torch.cuda.is_available()
+                or torch.cuda.is_current_stream_capturing()):
+            return
+        torch.cuda.synchronize()
+
     def _free_request_resources(self,
                                 request: LlmRequest,
                                 *,
@@ -15701,6 +15765,7 @@ class PyExecutor:
             self._kv_connector_fail(
                 f"Attempted to release request {request.request_id} with pending DMA"
             )
+        self._wait_device_before_release(request)
         self.sampler.release_request(request)
         self.resource_manager.free_resources(request)
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
@@ -16627,6 +16692,22 @@ class PyExecutor:
                 [request], gpu_times_cache=gpu_times_cache)
         return prepare_response(request)
 
+    def _response_error(self, request: LlmRequest,
+                        error: RuntimeError) -> LlmResponse:
+        """Finish *request* with an error response after its response creation raised.
+
+        The caller retires the request. A request that is still in a context
+        transmission state keeps its pages until its transfers end.
+        """
+        logger.error(
+            f"Response creation failed for request {request.py_request_id} "
+            f"(state {request.state}); failing only this request: {error}")
+        if not request.is_finished:
+            request.state = LlmRequestState.GENERATION_COMPLETE
+        return LlmResponse(request_id=request.py_request_id,
+                           error_msg=f"response creation failed: {error}",
+                           client_id=request.py_client_id)
+
     @nvtx_range("_handle_responses")
     @record_workflow_scope("trtllm::handle_responses")
     def _handle_responses(self,
@@ -16767,8 +16848,16 @@ class PyExecutor:
                     and not request.return_perf_metrics):
                 should_emit = False
             if should_emit:
-                response = self._create_request_response(
-                    request, gpu_times_cache)
+                try:
+                    response = self._create_request_response(
+                        request, gpu_times_cache)
+                except RuntimeError as error:
+                    # Fail only this request. Its error response rides the
+                    # response gather every rank enters, so no collective is added.
+                    response = None
+                    request_done = True
+                    new_responses.append(
+                        (req_id, self._response_error(request, error)))
                 if response:
                     if first_gen_emit:
                         request.py_gen_first_emitted = True

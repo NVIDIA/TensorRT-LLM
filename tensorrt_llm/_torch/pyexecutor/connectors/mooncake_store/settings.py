@@ -224,6 +224,7 @@ def _restate_pool_block(
         ),
         ("async_load", effective.async_load, pool.async_load),
         ("async_load_workers", effective.async_load_workers, pool.async_load_workers),
+        ("egm_load_streams", effective.egm_load_streams, pool.egm_load_streams),
         ("group_blocks", effective.group_blocks, pool.group_blocks),
     )
     # Settings where `None` means off rather than "not stated", so a config
@@ -231,6 +232,7 @@ def _restate_pool_block(
     nullable = (
         ("soft_pin_ttl_ms", effective.soft_pin_ttl_ms, pool.soft_pin_ttl_ms),
         ("stats_interval", effective.stats_interval, pool.stats_interval),
+        ("egm_direct_batch", effective.egm_direct_batch, pool.egm_direct_batch),
     )
     # Assignment adds to `model_fields_set`, so what the deployment stated for
     # itself has to be read before any of it is replaced. Only a value it chose

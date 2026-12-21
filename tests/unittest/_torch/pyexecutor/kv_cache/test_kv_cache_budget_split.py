@@ -34,6 +34,7 @@ from tensorrt_llm._torch.pyexecutor._util import (
     _STANDALONE_DRAFT_TOKENS_PER_BLOCK,
     CacheCost,
     KvCacheCreator,
+    torch_mem_safety_margin,
 )
 from tensorrt_llm._torch.pyexecutor.config_utils import uses_vswa_kv_cache_layout
 from tensorrt_llm._torch.pyexecutor.kv_cache import remote_donor
@@ -3185,3 +3186,45 @@ def test_standalone_draft_per_token_cost_keeps_the_quota_floor():
     assert kwargs == dict(
         mapping=None, tokens_per_block=32, is_draft=True, include_request_cost=True
     )
+
+
+@pytest.mark.parametrize(("trims", "pages"), [(False, 16 * 162), (True, 12 * 37 + 256)])
+def test_trimmed_draft_mirrors_are_funded_for_their_window(monkeypatch, trims, pages):
+    """A context server trims idle mirrors to their window: it funds 3/4 of the admissible mirrors
+    for the window alone plus two in-flight chunks, instead of a chunk per mirror."""
+    import tensorrt_llm._torch.pyexecutor._util as util_mod
+    import tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 as kvcm
+
+    creator = object.__new__(KvCacheCreator)
+    creator._speculative_config = None
+    creator._draft_kv_opt_ins = {}
+    creator._max_batch_size, creator._mapping, creator._is_disagg = 8, None, True
+    creator._disable_overlap_scheduler, creator._gen_preemption_headroom = False, 0
+    creator._max_num_tokens, creator._max_seq_len = 8192, 131072
+    creator._standalone_draft_mirror_window = lambda config, tokens_per_block: 2048
+    creator._trims_idle_draft_mirrors = lambda: trims
+    monkeypatch.setattr(kvcm, "_get_generation_kv_capacity", lambda *args, **kwargs: (0, 16))
+    monkeypatch.setattr(kvcm, "_compute_index_mapper_capacity", lambda *args, **kwargs: (16, 0))
+    monkeypatch.setattr(util_mod, "disagg_gen_prefetch_leases", lambda **kwargs: 0)
+    config = SimpleNamespace(enable_block_reuse=False, max_util_for_resume=1.0)
+    cost = creator._standalone_draft_pool_cost(CacheCost(slope=2), config, 64)
+    assert cost == CacheCost(slope=0, intercept=pages * 64 * 2)
+
+
+@pytest.mark.parametrize(("context_server", "budget_gib"), [(False, 75), (True, 60)])
+def test_context_server_keeps_its_free_memory_floor(context_server, budget_gib):
+    creator = object.__new__(KvCacheCreator)
+    creator._get_kv_size_per_token = lambda: 1
+    creator._kv_cache_config = KvCacheConfig(context_server_free_gpu_memory_bytes=40 * GB)
+    creator._is_context_server = lambda: context_server
+    before, budget = creator._cal_max_memory(20 * GB, 120 * GB, 0.75, 0)
+    assert (before, budget) == (100 * GB, budget_gib * GB)
+
+
+@pytest.mark.parametrize(
+    ("model_margin", "context_server", "expected"),
+    [(None, False, None), (None, True, 4 * GB), (8 * GB, True, 8 * GB)],
+)
+def test_context_server_raises_the_torch_margin(model_margin, context_server, expected):
+    config = KvCacheConfig(context_server_torch_memory_margin_bytes=4 * GB)
+    assert torch_mem_safety_margin(model_margin, config, context_server) == expected

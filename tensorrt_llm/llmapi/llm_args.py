@@ -3806,6 +3806,21 @@ class MooncakeStoreConfig(StrictBaseModel):
         description="Background load threads per rank when async_load is "
         "set. Each has its own CUDA stream and, under stage_through_host, an "
         "equal share of staging_buffer_bytes.")
+    egm_load_streams: PositiveInt = Field(
+        2,
+        telemetry=False,
+        status="prototype",
+        description="Copy threads that one asynchronous load spreads its "
+        "pages over when the pool runs over EGM (TLLM_MOONCAKE_STORE_EGM=1). "
+        "Each thread copies on its own stream. 1 keeps a load on one stream. "
+        "Ignored without EGM or async_load.")
+    egm_direct_batch: Optional[PositiveInt] = Field(
+        None,
+        telemetry=False,
+        status="prototype",
+        description="Page keys per store call on the asynchronous load "
+        "threads when the pool runs over EGM. None uses transfer_batch_size. "
+        "Ignored without EGM or async_load.")
     soft_pin_ttl_ms: Optional[PositiveInt] = Field(
         None,
         telemetry=False,
@@ -6634,6 +6649,14 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
                 "context_scheduling_policy='shortest_uncached_first'")
         return self
 
+    context_srpt_max_wait_s: Optional[_PositiveFiniteFloat] = Field(
+        default=None,
+        status="prototype",
+        description="With shortest-uncached-first aging on and ranks that "
+        "schedule their own requests (attention DP), the seconds a context "
+        "request waits before it goes ahead of the shortest-first order. None "
+        "uses 120 s. KV cache manager V2 scheduler only; ignored otherwise.")
+
     context_chunk_cap: Optional[ContextChunkCapConfig] = Field(
         default=None,
         status="prototype",
@@ -7723,6 +7746,23 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         description=
         "The maximum size in bytes of GPU memory that can be allocated for the KV cache. If both `max_gpu_total_bytes` and `free_gpu_memory_fraction` are specified, memory corresponding to the minimum will be allocated."
     )
+
+    context_server_free_gpu_memory_bytes: NonNegativeInt = Field(
+        default=0,
+        status="prototype",
+        description=
+        "On a disaggregated context server, the GPU memory in bytes that stays "
+        "free after the KV cache is allocated: the KV cache is made smaller "
+        "when free_gpu_memory_fraction would leave less. The transfer and "
+        "store libraries allocate device memory outside PyTorch after setup. "
+        "0 applies no floor. PyTorch backend with KV cache manager V2 only.")
+    context_server_torch_memory_margin_bytes: NonNegativeInt = Field(
+        default=0,
+        status="prototype",
+        description=
+        "On a disaggregated context server, the smallest margin in bytes that "
+        "the PyTorch memory cap keeps below the memory free after setup. 0 "
+        "keeps the model's margin (1 GiB by default). PyTorch backend only.")
 
     # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
     iteration_stats_interval: PositiveInt = Field(
@@ -10116,6 +10156,17 @@ class TorchLlmArgs(BaseLlmArgs):
         "iteration log likewise prints only on every Nth iteration, and a "
         "printed line's num_fetched counts the requests fetched since the "
         "previous line.",
+        status="prototype")
+
+    iter_perf_stats_gpu_mem_refresh_iters: int = Field(
+        default=0,
+        ge=-1,
+        description=
+        "How the gpuMemUsage of the iteration statistics is refreshed. 0 reads "
+        "the device at most once every 2 seconds. N > 0 reads it on the "
+        "iterations that are a multiple of N, so that attention-DP ranks read "
+        "it on the same iteration; use a multiple of iter_perf_stats_interval. "
+        "-1 never reads it and reports 0.",
         status="prototype")
 
     print_iter_log: bool = Field(

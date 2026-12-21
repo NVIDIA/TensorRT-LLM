@@ -3467,6 +3467,14 @@
             }
           ]
         },
+        "iter_perf_stats_gpu_mem_refresh_iters": {
+          "default": 0,
+          "description": "How the gpuMemUsage of the iteration statistics is refreshed. 0 reads the device at most once every 2 seconds. N > 0 reads it on the iterations that are a multiple of N, so that attention-DP ranks read it on the same iteration; use a multiple of iter_perf_stats_interval. -1 never reads it and reports 0.",
+          "minimum": -1,
+          "status": "prototype",
+          "title": "Iter Perf Stats Gpu Mem Refresh Iters",
+          "type": "integer"
+        },
         "iter_perf_stats_interval": {
           "default": 1,
           "description": "Build an iteration statistics record only every N executor iterations when enable_iter_perf_stats is true, which reduces the host overhead of collecting the statistics (including the per-request statistics of enable_iter_req_stats). A value of 1 builds a record every iteration. With N > 1, numCompletedRequests, numNewActiveRequests and the KV cache iteration deltas of skipped iterations are carried into a later record, so their totals stay exact but can be reported late. Without attention DP, one extra record is emitted when the last active request finishes in a skipped iteration; with attention DP, what is left after the last record of a busy period is reported when the executor resumes. All other fields describe only the sampled iteration, except gpuMemUsage, which is refreshed at most once every 2 seconds (so it can lag by up to 2 seconds and miss brief memory spikes that start and end between reads, even when N = 1). Prometheus counters built from sampled fields (e.g. speculative decoding draft and accepted token totals) reach only about 1/N of the true totals, and gauges such as KV cache utilization refresh every N iterations. With enable_iter_req_stats, requests that finish in a skipped iteration get no requestStats entry. With print_iter_log, the iteration log likewise prints only on every Nth iteration, and a printed line's num_fetched counts the requests fetched since the previous line.",
@@ -6425,6 +6433,22 @@
           "description": "Minimum priority for offloading unreferenced blocks from the hot tier to cold tiers. Blocks with priority at or above this value can be offloaded. Defaults to 30 when unset.",
           "title": "Cold Tier Offload Min Priority"
         },
+        "context_server_free_gpu_memory_bytes": {
+          "default": 0,
+          "description": "On a disaggregated context server, the GPU memory in bytes that stays free after the KV cache is allocated: the KV cache is made smaller when free_gpu_memory_fraction would leave less. The transfer and store libraries allocate device memory outside PyTorch after setup. 0 applies no floor. PyTorch backend with KV cache manager V2 only.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Context Server Free Gpu Memory Bytes",
+          "type": "integer"
+        },
+        "context_server_torch_memory_margin_bytes": {
+          "default": 0,
+          "description": "On a disaggregated context server, the smallest margin in bytes that the PyTorch memory cap keeps below the memory free after setup. 0 keeps the model's margin (1 GiB by default). PyTorch backend only.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Context Server Torch Memory Margin Bytes",
+          "type": "integer"
+        },
         "copy_on_partial_reuse": {
           "default": true,
           "description": "Whether partially matched blocks that are in use can be reused after copying them.",
@@ -8566,6 +8590,35 @@
             "exclude": true
           },
           "title": "Async Load Workers",
+          "type": "integer"
+        },
+        "egm_direct_batch": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Page keys per store call on the asynchronous load threads when the pool runs over EGM. None uses transfer_batch_size. Ignored without EGM or async_load.",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Egm Direct Batch"
+        },
+        "egm_load_streams": {
+          "default": 2,
+          "description": "Copy threads that one asynchronous load spreads its pages over when the pool runs over EGM (TLLM_MOONCAKE_STORE_EGM=1). Each thread copies on its own stream. 1 keeps a load on one stream. Ignored without EGM or async_load.",
+          "exclusiveMinimum": 0,
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Egm Load Streams",
           "type": "integer"
         },
         "exclusive_pool": {
@@ -11048,6 +11101,21 @@
           "default": "fcfs",
           "description": "Order in which pending context requests are admitted: 'fcfs' (arrival order) or 'shortest_uncached_first' (fewest prompt tokens not covered by reusable KV cache first, which lowers TTFT under load at the cost of fairness). Only the KV cache manager V2 scheduler supports 'shortest_uncached_first'.",
           "status": "prototype"
+        },
+        "context_srpt_max_wait_s": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "With shortest-uncached-first aging on and ranks that schedule their own requests (attention DP), the seconds a context request waits before it goes ahead of the shortest-first order. None uses 120 s. KV cache manager V2 scheduler only; ignored otherwise.",
+          "status": "prototype",
+          "title": "Context Srpt Max Wait S"
         },
         "context_starvation_iterations": {
           "anyOf": [
@@ -13584,6 +13652,14 @@
           "type": "null"
         }
       ]
+    },
+    "iter_perf_stats_gpu_mem_refresh_iters": {
+      "default": 0,
+      "description": "How the gpuMemUsage of the iteration statistics is refreshed. 0 reads the device at most once every 2 seconds. N > 0 reads it on the iterations that are a multiple of N, so that attention-DP ranks read it on the same iteration; use a multiple of iter_perf_stats_interval. -1 never reads it and reports 0.",
+      "minimum": -1,
+      "status": "prototype",
+      "title": "Iter Perf Stats Gpu Mem Refresh Iters",
+      "type": "integer"
     },
     "iter_perf_stats_interval": {
       "default": 1,

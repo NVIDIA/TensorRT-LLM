@@ -112,6 +112,26 @@ def test_iter_perf_stats_interval_defaults_and_validation() -> None:
 
 
 @pytest.mark.cpu_only
+def test_context_admission_and_memory_fields_reject_invalid_values() -> None:
+    assert SchedulerConfig(
+        context_srpt_max_wait_s=30).context_srpt_max_wait_s == 30.0
+    with pytest.raises(ValidationError, match="context_srpt_max_wait_s"):
+        SchedulerConfig(context_srpt_max_wait_s=0)
+    for name in ("context_server_free_gpu_memory_bytes",
+                 "context_server_torch_memory_margin_bytes"):
+        with pytest.raises(ValidationError, match=name):
+            KvCacheConfig(**{name: -1})
+    assert TorchLlmArgs(
+        model=llama_model_path,
+        iter_perf_stats_gpu_mem_refresh_iters=-1,
+    ).iter_perf_stats_gpu_mem_refresh_iters == -1
+    with pytest.raises(ValidationError,
+                       match="iter_perf_stats_gpu_mem_refresh_iters"):
+        TorchLlmArgs(model=llama_model_path,
+                     iter_perf_stats_gpu_mem_refresh_iters=-2)
+
+
+@pytest.mark.cpu_only
 def test_checkpoint_format_accepts_builtin_and_custom_strings() -> None:
     assert public_llmapi.CheckpointFormat is CheckpointFormat
     # A built-in format string becomes the enum member with that value.

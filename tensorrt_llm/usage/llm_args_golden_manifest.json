@@ -644,6 +644,11 @@
     {
       "capture_policy": "int",
       "kind": "value",
+      "path": "iter_perf_stats_gpu_mem_refresh_iters"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
       "path": "iter_perf_stats_interval"
     },
     {
@@ -767,6 +772,16 @@
       "capture_policy": "int|none",
       "kind": "value",
       "path": "kv_cache_config.cold_tier_offload_min_priority"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "kv_cache_config.context_server_free_gpu_memory_bytes"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "kv_cache_config.context_server_torch_memory_margin_bytes"
     },
     {
       "capture_policy": "bool",
@@ -1879,6 +1894,11 @@
       "capture_policy": "enum[ContextSchedulingPolicy]",
       "kind": "categorical",
       "path": "scheduler_config.context_scheduling_policy"
+    },
+    {
+      "capture_policy": "float|none",
+      "kind": "value",
+      "path": "scheduler_config.context_srpt_max_wait_s"
     },
     {
       "capture_policy": "int|none",

@@ -27,6 +27,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import config as config_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import master as master_module
@@ -1024,6 +1025,19 @@ def test_client_config_renders_eviction_and_stats_settings(tmp_path):
     assert config.soft_pin_ttl_ms is None
     assert config.group_blocks is False
     assert config.stats_interval is None
+
+
+def test_client_config_renders_egm_load_settings(tmp_path):
+    rendered, config = _rendered_client_config(tmp_path, egm_load_streams=4, egm_direct_batch=32)
+    assert (rendered["egm_load_streams"], rendered["egm_direct_batch"]) == (4, 32)
+    assert (config.egm_load_streams, config.egm_direct_batch) == (4, 32)
+
+    rendered, config = _rendered_client_config(tmp_path)
+    assert "egm_direct_batch" not in rendered
+    assert (config.egm_load_streams, config.egm_direct_batch) == (2, None)
+    for invalid in (dict(egm_load_streams=0), dict(egm_direct_batch=0)):
+        with pytest.raises(ValidationError):
+            MooncakeStoreConfig(pool="h:1", model_key="m", **invalid)
 
 
 # The connector itself, the registry preset that selects it, and the startup
