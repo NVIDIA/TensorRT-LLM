@@ -14788,6 +14788,7 @@ class PyExecutor:
                 enable_spec_decode=self.enable_spec_decode,
                 runtime_draft_len=self.runtime_draft_len)
 
+        observer_failed = False
         try:
             # Test-only fault injection: fail the Nth non-warmup forward step
             # (1-based, comma-separated list) so the forward-error survival
@@ -14876,6 +14877,15 @@ class PyExecutor:
                         with CudaStreamScope(self.execution_stream):
                             self._on_context_chunk_end(scheduled_requests,
                                                        chunks)
+            except Exception:
+                # Peers may already be sampling or running the next PP stage.
+                # Arm the shared failure path before stream handoff can fail.
+                observer_failed = True
+                mapping = self.model_engine.mapping
+                if (mapping.pp_size > 1 or mapping.cp_size > 1 or
+                    (mapping.tp_size > 1 and mapping.tp_group_shares_requests)):
+                    self._requires_lockstep_updates = True
+                raise
             finally:
                 if not self._loop_on_execution_stream:
                     self._stream_ordering_events[1].record(
@@ -14916,18 +14926,23 @@ class PyExecutor:
             error_msg = str(e)
             logger.error(
                 f"Encountered an error in forward function: {error_msg}")
-            if self.enable_attention_dp and self.kv_connector_manager is not None:
-                # Layer hooks and wait_for_save can fail after submitting DMA.
-                # Peers may be in model collectives. _event_loop_wrapper arms start_rank_crash_kill_watchdog and
-                # hard_kill_on_rank_crash; these propagate MPI abort/SIGKILL to
-                # unblock peers without another connector collective. TP1 has
-                # no peers and retains its unsafe executor until process exit.
-                self._kv_connector_fail(error_msg)
             if self._requires_lockstep_updates:
-                # Local recovery would skip the collective or drop a pending overlap batch.
-                # Let the event-loop crash handler release the other ranks.
+                # Local recovery could leave peers waiting on this rank.
                 raise
-            self._handle_errors(error_msg)
+            if self.enable_attention_dp and self.kv_connector_manager is not None:
+                # An outstanding transfer may still own the failed request's KV.
+                self._kv_connector_fail(error_msg)
+            if observer_failed:
+                # A failed forward discards both this batch and its overlap predecessor.
+                affected = scheduled_requests.all_requests()
+                if self.previous_batch is not None:
+                    affected.extend(
+                        self.previous_batch.scheduled_requests.all_requests())
+                ids = {id(req) for req in affected}
+                failed = [req for req in self.active_requests if id(req) in ids]
+                self._handle_errors(error_msg, requests=failed)
+            else:
+                self._handle_errors(error_msg)
             return None
 
     def _update_generation_requests_that_will_complete_next_iteration(

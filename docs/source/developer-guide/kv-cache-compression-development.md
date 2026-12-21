@@ -255,8 +255,11 @@ The executor reads this declaration once at initialization.
 
 A rank that fails a forward cannot skip a collective that its peers expect.
 With a declared cross-rank stage, the executor propagates the failure to its rank-crash handler, including during prefill.
-With overlap scheduling, a local failure could otherwise skip the previous batch's resource update.
-The worker group must restart. A response to the local client does not release peers waiting in a collective.
+A local observer that raises after a shared forward uses the same failure path.
+Other ranks may already be sampling or advancing the pipeline.
+A local error response cannot release peers waiting in a collective.
+On independent ranks, a recoverable observer error affects the current batch
+and any previous batch discarded by overlap scheduling.
 
 Keep the request agreement checks, including participation by ranks with no eligible requests.
 The failure path adds no collective to successful steps.
