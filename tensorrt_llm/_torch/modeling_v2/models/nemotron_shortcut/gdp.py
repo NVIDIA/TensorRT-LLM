@@ -230,6 +230,7 @@ def _recurrent_rows(
     return_ring_seeded: bool = False,
 ) -> Any:
     """Conv, recurrence, and gated RMSNorm of the first ``num_rows`` requests' rows."""
+    batch_invariant = getattr(core, "batch_invariant", False)
     gate, raw, beta, time = projection.split(
         (core.gdp_v, core.gdp_conv, core.m * core.gdp_heads, core.gdp_heads), dim=-1
     )
@@ -281,7 +282,7 @@ def _recurrent_rows(
             )
             md._gdp_conv_scratch = conv_scratch
         convolved = conv_scratch[:ctx_tokens]
-        if not core.batch_invariant and fast_causal_conv1d_fwd(
+        if not batch_invariant and fast_causal_conv1d_fwd(
             raw[:ctx_tokens],
             layer["gdp_conv"],
             cache.conv,
@@ -320,7 +321,7 @@ def _recurrent_rows(
 
     h, m, dv, dk = core.gdp_heads, core.m, core.gdp_dv, core.gdp_dk
     if (
-        not core.batch_invariant
+        not batch_invariant
         and time.is_cuda
         and time.stride(-1) == 1
         and beta.stride(-1) == 1
@@ -350,7 +351,7 @@ def _recurrent_rows(
             ctx_lens_cpu = md.seq_lens[:contexts]
             longest = int(ctx_lens_cpu.max())
             cu_cpu = None
-            if not core.batch_invariant:
+            if not batch_invariant:
                 cu_cpu = torch.zeros(contexts + 1, dtype=torch.int32)
                 torch.cumsum(ctx_lens_cpu.to(dtype=torch.int32), 0, out=cu_cpu[1:])
             md._gdp_ctx_cu_cache = (contexts, ctx_tokens, longest, cu_cpu)
@@ -391,7 +392,7 @@ def _recurrent_rows(
                     md._gdp_ctx_slots_cpu_cache = (contexts, slots_cpu)
         context = (qc, kc, vc, log_decay[:ctx_tokens], beta[:ctx_tokens], pool)
         prefilled = None
-        if not core.batch_invariant and supports_chunked_prefill(*context, longest):
+        if not batch_invariant and supports_chunked_prefill(*context, longest):
             prefilled = gdp_chunked_prefill(
                 *context,
                 pool_slots,
@@ -436,7 +437,7 @@ def _recurrent_rows(
         )
 
     result = None
-    if not core.batch_invariant:
+    if not batch_invariant:
         result = gdp_gated_rmsnorm_fast(out, gate, layer["gdp_norm"], core.gdp_eps, out=out_buf)
     if result is None and supports_gated_rmsnorm(out, gate, layer["gdp_norm"]):
         result = gdp_gated_rmsnorm(out, gate, layer["gdp_norm"], core.gdp_eps)

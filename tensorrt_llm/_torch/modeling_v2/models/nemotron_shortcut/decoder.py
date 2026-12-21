@@ -924,7 +924,7 @@ class ShortcutDecoder(DecoderModel):
                 max_total_rows=_DEP_LAMPORT_RAGGED_MAX_TOTAL,
                 device=dev,
             )
-        if not self.batch_invariant and self._moe_stream is None:
+        if dev.type == "cuda" and not self.batch_invariant and self._moe_stream is None:
             n_layers = self.num_layers
             self._moe_stream = torch.cuda.Stream(device=dev)
             self._fork_evs = [torch.cuda.Event() for _ in range(n_layers)]
@@ -2492,7 +2492,8 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
             )
             # DraftLayer has no GDP layers, so overlap target state promotion beside drafting.
             if (
-                getattr(self.spec_worker, "is_mtp_eagle", False)
+                torch.cuda.is_available()
+                and getattr(self.spec_worker, "is_mtp_eagle", False)
                 and not getattr(self.spec_worker, "_uses_external_shared_target_kv", True)
                 and getattr(self.spec_worker, "_promotion_stream", None) is None
                 and not self.model.batch_invariant
