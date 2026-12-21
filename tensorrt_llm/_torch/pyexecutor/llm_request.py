@@ -882,6 +882,9 @@ def release_undelivered_response(response: Any) -> None:
 
     Handles both native responses and responses decoded from the ZMQ wire.
     """
+    has_error = getattr(response, "has_error", None)
+    if callable(has_error) and has_error():
+        return
     result = getattr(response, "result", None)
     if isinstance(result, LlmResult):
         release_exported_handles(result)

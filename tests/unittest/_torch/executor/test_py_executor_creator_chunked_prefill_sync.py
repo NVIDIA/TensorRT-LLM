@@ -24,6 +24,7 @@ prefix from the prompt length.
 """
 
 import ast
+import sys
 import threading
 from pathlib import Path
 from types import MethodType, SimpleNamespace
@@ -249,44 +250,92 @@ def _make_proxy(cls: type, rpc_client: Optional[SimpleNamespace]) -> Any:
     return proxy
 
 
-@pytest.mark.parametrize("proxy_cls", [GenerationExecutorProxy, GenerationExecutorRpcProxy])
-def test_proxy_propagates_engine_config(proxy_cls: type) -> None:
-    """Both proxies return the rank-0 engine config through RPC."""
+def test_rpc_proxy_propagates_engine_config() -> None:
+    """The RPC proxy returns the rank-0 engine config through RPC."""
     config = {"enable_chunked_prefill": False, "dtype": None}
-    proxy = _make_proxy(proxy_cls, _make_rpc_client(config))
+    proxy = _make_proxy(GenerationExecutorRpcProxy, _make_rpc_client(config))
 
     assert proxy.get_engine_config() == config
 
 
-@pytest.mark.parametrize("proxy_cls", [GenerationExecutorProxy, GenerationExecutorRpcProxy])
-def test_proxy_engine_config_lookup_is_bounded(proxy_cls: type) -> None:
-    """Both proxies bound the metadata RPC with an explicit timeout."""
+def test_rpc_proxy_engine_config_lookup_is_bounded() -> None:
+    """The RPC proxy bounds the metadata RPC with an explicit timeout."""
     recorded: dict = {}
-    proxy = _make_proxy(proxy_cls, _make_rpc_client({"dtype": None}, recorded))
+    proxy = _make_proxy(GenerationExecutorRpcProxy,
+                        _make_rpc_client({"dtype": None}, recorded))
 
     assert proxy.get_engine_config() == {"dtype": None}
     assert recorded.get("timeout") == ENGINE_CONFIG_RPC_TIMEOUT_S
 
 
-@pytest.mark.parametrize("proxy_cls", [GenerationExecutorProxy, GenerationExecutorRpcProxy])
-def test_proxy_returns_empty_config_on_rpc_failure(proxy_cls: type) -> None:
-    """Both proxies return an empty dict when the RPC call fails."""
-    proxy = _make_proxy(proxy_cls, _make_failing_rpc_client())
+def test_rpc_proxy_returns_empty_config_on_rpc_failure() -> None:
+    """The RPC proxy returns an empty dict when the RPC call fails."""
+    proxy = _make_proxy(GenerationExecutorRpcProxy, _make_failing_rpc_client())
 
     assert proxy.get_engine_config() == {}
 
 
-@pytest.mark.parametrize("proxy_cls", [GenerationExecutorProxy, GenerationExecutorRpcProxy])
-def test_proxy_returns_empty_config_on_non_dict_response(proxy_cls: type) -> None:
-    """Both proxies return an empty dict for a non-dict RPC response."""
-    proxy = _make_proxy(proxy_cls, _make_rpc_client("not-a-dict"))
+def test_rpc_proxy_returns_empty_config_on_non_dict_response() -> None:
+    """The RPC proxy returns an empty dict for a non-dict RPC response."""
+    proxy = _make_proxy(GenerationExecutorRpcProxy, _make_rpc_client("not-a-dict"))
 
     assert proxy.get_engine_config() == {}
 
 
-def test_ipc_proxy_returns_empty_config_without_rpc_client() -> None:
-    """The IPC proxy returns an empty dict without an RPC client."""
-    proxy = _make_proxy(GenerationExecutorProxy, None)
+_CONTROL_PB2_STUB = SimpleNamespace(RUNTIME_METADATA_KIND_ENGINE_CONFIG=5)
+
+
+def _make_ipc_proxy(monkeypatch: pytest.MonkeyPatch,
+                    metadata_result: Any,
+                    recorded: Optional[dict] = None) -> GenerationExecutorProxy:
+    """Create an IPC proxy whose runtime metadata lookup is stubbed.
+
+    The generated contract protobufs may be absent from a source checkout,
+    so a stub module supplies ``control_pb2``.
+    """
+    monkeypatch.setitem(
+        sys.modules,
+        "tensorrt_llm.contracts.engine.v1.bindings",
+        SimpleNamespace(control_pb2=_CONTROL_PB2_STUB),
+    )
+    proxy = object.__new__(GenerationExecutorProxy)
+
+    def _get_runtime_metadata(kind: int,
+                              legacy_method: str,
+                              *,
+                              timeout: Optional[float] = None) -> Any:
+        if recorded is not None:
+            recorded.update(kind=kind, legacy_method=legacy_method, timeout=timeout)
+        return metadata_result
+
+    proxy._get_runtime_metadata = _get_runtime_metadata
+    return proxy
+
+
+def test_ipc_proxy_propagates_engine_config(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The IPC proxy returns the rank-0 engine config from runtime metadata."""
+    config = {"enable_chunked_prefill": False, "dtype": None}
+    proxy = _make_ipc_proxy(monkeypatch, config)
+
+    assert proxy.get_engine_config() == config
+
+
+def test_ipc_proxy_engine_config_lookup_is_bounded(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The IPC proxy bounds the metadata lookup with an explicit timeout."""
+    recorded: dict = {}
+    proxy = _make_ipc_proxy(monkeypatch, {"dtype": None}, recorded)
+
+    assert proxy.get_engine_config() == {"dtype": None}
+    assert recorded.get("timeout") == ENGINE_CONFIG_RPC_TIMEOUT_S
+    assert recorded.get("kind") == _CONTROL_PB2_STUB.RUNTIME_METADATA_KIND_ENGINE_CONFIG
+
+
+def test_ipc_proxy_returns_empty_config_when_metadata_missing(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The IPC proxy returns an empty dict when metadata is unavailable."""
+    proxy = _make_ipc_proxy(monkeypatch, None)
 
     assert proxy.get_engine_config() == {}
 
