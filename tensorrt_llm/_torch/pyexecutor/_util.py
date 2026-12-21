@@ -1623,8 +1623,7 @@ class KvCacheCreator:
             specs = self._local_layerwise_kv_cache_specs(model_config)
         except ValueError as exc:
             error = exc
-        _raise_on_every_rank(error, model_config.mapping,
-                             "Layer-wise KV cache setup")
+        _raise_on_every_rank(error, self._mapping, "Layer-wise KV cache setup")
         return specs
 
     def _local_layerwise_kv_cache_specs(

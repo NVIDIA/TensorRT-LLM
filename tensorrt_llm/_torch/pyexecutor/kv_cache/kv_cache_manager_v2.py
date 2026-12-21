@@ -4788,9 +4788,14 @@ class KVCacheManagerV2(BaseResourceManager):
         role_b = None if self.kv_cache_type == CacheTypeCpp.SELFKONLY else Role.VALUE
         return Role.KEY, role_b
 
-    @cached_property
+    @property
     def _partial_layer_specs(self) -> dict[int, KVCacheLayerSpec]:
         """Storage overrides for managers that define their own layer order."""
+        # Some managers append draft layers while building their cache config.
+        if not self._target_attention_layer_specs:
+            return self._appended_draft_layer_specs
+        if not self._appended_draft_layer_specs:
+            return self._target_attention_layer_specs
         return self._target_attention_layer_specs | self._appended_draft_layer_specs
 
     def _explicit_layer_spec(self, local_layer_id: int) -> Optional[KVCacheLayerSpec]:
