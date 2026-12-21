@@ -654,9 +654,12 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
         pytest.skip("SM103 only")
     monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
     # Use a small tail tile with the production key width and kernel specialization.
-    monkeypatch.setattr(
-        "tensorrt_llm._torch.attention.backends.sparse.csa2.metadata.FULL_PREFILL_MIN_ROWS", 256
-    )
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import metadata as planning
+
+    assert not planning.full_prefill_worthwhile(4096, 32768)
+    assert planning.full_prefill_worthwhile(32768, 32768)
+    monkeypatch.setattr(planning, "FULL_PREFILL_MIN_ROWS", 128)
+    monkeypatch.setattr(planning, "_FULL_PREFILL_MIN_SCORES", 0)
     torch.manual_seed(3801)
     rows, width = 257, 32768
     indexer, state, manager = _full_prefill_case(rows, width)

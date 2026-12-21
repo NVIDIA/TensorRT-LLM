@@ -73,11 +73,11 @@ from .kernel import (
     prefetch_candidate_blocks_,
 )
 from .metadata import (
-    FULL_PREFILL_MIN_KEYS,
     CSA2IndexerGroup,
     CSA2TrtllmMetadata,
     block_select_batch,
     csa2_side_stream,
+    full_prefill_worthwhile,
 )
 from .params import CSA2ForwardState, CSA2Layout, CSA2Mode, CSA2Params
 from .quantization import (
@@ -111,7 +111,8 @@ def prewarm_full_prefill_topk(manager: CSA2CacheManager) -> ThrowawayPrefillTopK
     max_keys = min(manager.max_seq_len // 2, capacity // 2, 1 << 19)
     # Keep the wrapper context bound valid for every width accepted by can_run.
     max_keys -= max_keys % 256
-    if max_keys < FULL_PREFILL_MIN_KEYS:
+    max_rows = manager.max_num_tokens or manager.max_seq_len
+    if not full_prefill_worthwhile(max_rows, max_keys):
         return None
     try:
         runner = ThrowawayPrefillTopK(
@@ -130,7 +131,7 @@ def prewarm_full_prefill_topk(manager: CSA2CacheManager) -> ThrowawayPrefillTopK
         # Check after pool creation, before TP ranks agree on workspace availability.
         ratio = min(layout.compress_ratios[i] for i in layout.kv_source_layer_ids)
         columns = ceil_div(manager.max_seq_len // ratio, 256) * 256
-        rows = ceil_div(manager.max_num_tokens or manager.max_seq_len, 16) * 16
+        rows = ceil_div(max_rows, 16) * 16
         elements = min(rows * columns, max(manager.indexer_logits_budget, 16 * columns))
         fallback_bytes = 4 * elements + columns * (INDEX_DATA_BYTES + INDEX_SCALE_BYTES + 1)
         if torch.cuda.mem_get_info()[0] < fallback_bytes:

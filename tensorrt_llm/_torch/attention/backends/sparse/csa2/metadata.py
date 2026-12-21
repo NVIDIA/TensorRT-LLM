@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 # Compressed prefix size and query count that amortize fused selection on SM103.
 FULL_PREFILL_MIN_KEYS = 32768
 FULL_PREFILL_MIN_ROWS = 4096
+_FULL_PREFILL_MIN_SCORES = 1 << 29
 
 _SWA_TILE = 128
 _HEAD_DIM = 512
@@ -281,6 +282,15 @@ class CSA2PrimsTSMainBank:
     page_size: int
     num_requests: int
     selected_only: bool = False
+
+
+def full_prefill_worthwhile(rows: int, keys: int) -> bool:
+    """Require enough local work to amortize the eager device status check."""
+    return (
+        rows >= FULL_PREFILL_MIN_ROWS
+        and keys >= FULL_PREFILL_MIN_KEYS
+        and rows * keys > _FULL_PREFILL_MIN_SCORES
+    )
 
 
 @dataclass
@@ -920,11 +930,15 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     fuse
                     and is_prefill
                     and end - begin >= FULL_PREFILL_MIN_ROWS
-                    and widest >= FULL_PREFILL_MIN_KEYS
                     and widest == (prefix + end - begin) // ratio
                 ):
-                    whole = (prefix, step)
-                    step = end - begin
+                    # Base the decision on the smallest shard so every TP rank agrees.
+                    _, _, sizes = _split_prefill_queries(
+                        end - begin, self.mapping, self.indexer_q_split_threshold
+                    )
+                    if full_prefill_worthwhile(min(sizes) if sizes else end - begin, widest):
+                        whole = (prefix, step)
+                        step = end - begin
                 for start in range(begin, end, step):
                     stop = min(start + step, end)
                     width = (
