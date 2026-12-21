@@ -254,9 +254,15 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         draft_layers = kv_cache_manager.draft_layer_ids
         if self.eviction_mode != "union" and (draft_kv_cache_manager is not None or draft_layers):
             raise ValueError("TriAttention requires eviction_mode='union' to compact draft KV")
+        text_config = self.pretrained_config.get_text_config()
         if draft_kv_cache_manager is not None and (
-            any(self._attention_windows.get(i) for i in draft_kv_cache_manager.pp_layers)
-            or any(draft_kv_cache_manager.max_attention_window_vec or ())
+            any(draft_kv_cache_manager.max_attention_window_vec or ())
+            # Only appended draft layers share the target model's window schedule.
+            or any(
+                self._attention_windows.get(i)
+                for i in draft_kv_cache_manager.pp_layers
+                if i >= text_config.num_hidden_layers
+            )
         ):
             raise ValueError("Dense draft compaction requires full-attention layers")
         max_draft_tokens = int(kv_cache_manager.max_total_draft_tokens)
@@ -271,7 +277,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             windows.setdefault(layer, None)
         layout = build_dense_kv_layout(
             kv_cache_manager,
-            model_config=self.pretrained_config.get_text_config(),
+            model_config=text_config,
             attention_windows=windows,
         )
         self._validate_parallelism(mapping, layout)

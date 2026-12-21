@@ -560,6 +560,24 @@ class TestEvictionLifecycle:
         assert score.call_args.args[0].layer_pool_ids == (1,)
         assert score.call_args.kwargs["q_real"][0].eq(1.0).all()
 
+    @pytest.mark.cpu_only
+    def test_separate_draft_uses_its_own_window_for_overlapping_layer_ids(self):
+        manager = _make_triattention()
+        target = _make_fake_v2(num_layers=2)
+        draft = _make_fake_v2(is_draft=True)
+        # Both caches have layer 0, but only the target's layer slides.
+        manager._attention_windows = {0: 4, 1: None}
+        draft.max_attention_window_vec = [None]
+        with mock.patch.object(manager, "_initialize_dense_kv") as initialize:
+            manager.bind_kv_cache_managers(target, draft)
+            target_layout, draft_layout = initialize.call_args.args
+            assert target_layout.sliding_layers == {4: (0,)}
+            assert not draft_layout.sliding_layers
+
+        draft.max_attention_window_vec = [4]
+        with pytest.raises(ValueError, match="draft compaction"):
+            manager.bind_kv_cache_managers(target, draft)
+
     @pytest.mark.parametrize("spec_mode", ["mtp", "eagle3"])
     def test_one_model_draft_co_compression_is_accepted(self, spec_mode):
         draft_manager = _make_fake_v2(is_draft=True)
@@ -692,5 +710,9 @@ class TestKernelMaskedSwa:
             _make_tri_config(budget=4096), pretrained_config=config
         )
         assert method._attention_windows == {0: 4096, 1: 8192, 2: 4, 3: None, 4: 4}
+        draft = _make_fake_v2(is_draft=True)
+        draft.pp_layers = [4]  # MTP uses an appended layer in the model's window schedule.
+        with pytest.raises(ValueError, match="draft compaction"):
+            method.bind_kv_cache_managers(_make_fake_v2(num_layers=4), draft)
         with pytest.raises(ValueError, match="budget=4096.*8192"):
             method.bind_kv_cache_managers(_make_fake_v2(num_layers=4))

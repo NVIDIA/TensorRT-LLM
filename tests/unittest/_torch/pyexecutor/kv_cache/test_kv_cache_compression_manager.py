@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from test_common.interface_checks import verify_instance
 
+from tensorrt_llm._torch.distributed.communicator import ReduceOp
 from tensorrt_llm._torch.pyexecutor import _util as util_mod
 from tensorrt_llm._torch.pyexecutor._util import create_kv_cache_compression_manager
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
@@ -517,6 +518,7 @@ def test_binding_vote_precedes_history_ownership(fake_kv_cache_manager, failure)
     manager = KVCacheCompressionManager(_PhysicalLengthChangingConfig(algorithm="test"))
 
     def vote(failed, **kw):
+        assert kw["op"] == ReduceOp.MAX
         assert failed == int(failure == "local") and manager.kv_cache_manager is None
         assert not fake_kv_cache_manager.kv_compression_manages_history
         return int(failure is not None)
