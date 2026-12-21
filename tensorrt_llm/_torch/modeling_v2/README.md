@@ -290,10 +290,12 @@ Start with the mixin's `encode_multimodal_inputs`, `prepare_multimodal_inputs`
 and `forward`. Override one only when the target has a clear reason. Together
 they batch compatible tower inputs, reuse encoder outputs across chunks and
 requests, and place each active embedding at its prompt position before calling
-the decoder. For a decoder that needs extra arguments, use
-`get_language_model_extra_forward_kwargs`. Both Qwen composites use it to pass the
-original token IDs, including media placeholder IDs, to per-layer embeddings (PLE)
-and one-model multi-token prediction (MTP).
+the decoder. The mixin also gives the decoder `spec_metadata`, `resource_manager`
+and `orig_input_ids`, the token IDs of the step with the media placeholder IDs.
+While LoRA is active, it also gives `lora_params`. For a decoder that needs other
+arguments, use `get_language_model_extra_forward_kwargs`. Some composites give the
+token IDs a second time, as `raw_input_ids`, because their decoders read that name.
+A new decoder reads `orig_input_ids`.
 
 Every routed V2 composite must pass the [CPU conformance test](../../../tests/unittest/_torch/multimodal/conformance/test_runtime_features.py).
 It checks text and multimodal embedding fusion for each declared modality,
