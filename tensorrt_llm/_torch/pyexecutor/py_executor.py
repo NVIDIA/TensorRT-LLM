@@ -150,6 +150,7 @@ from .hang_detector import (HangDetector, distributed_warmup_guard,
                             start_rank_crash_kill_watchdog)
 from .hang_diagnostics import create_executor_hang_diagnostics
 from .iteration_stats import IterationStatsRecord
+from .kv_cache.host_helper import RELEASE
 from .kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from .kv_cache.mamba_cache_manager import (BaseMambaCacheManager,
                                            MixedMambaHybridCacheManager)
@@ -1019,6 +1020,11 @@ class _ExecutorExecutionConfig:
     transfer_budget_is_explicit: bool = False
     # kv_cache_config.defer_generation_only_release.
     defer_generation_only_release: bool = False
+    # kv_cache_config.defer_context_only_release, deferred_release_thread
+    # and context_prefetch_blocks.
+    defer_context_only_release: bool = False
+    deferred_release_thread: bool = False
+    context_prefetch_blocks: int = 0
 
 
 def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
@@ -1096,8 +1102,12 @@ class PyExecutor:
     # count for the busy-path fetch; set at construction.
     _fetch_hint_enabled = False
     # Whether the overlap loop defers the KV cache close of finished
-    # generation-only requests (kv_cache_config.defer_generation_only_release).
+    # generation-only or context-only requests
+    # (kv_cache_config.defer_generation_only_release / defer_context_only_release).
     _defer_generation_only_release = False
+    # The KV cache manager's host helper (kv_cache_config.deferred_release_thread,
+    # context_prefetch_blocks), started by the overlap loop.
+    _kv_host_helper = None
     # Whether the model forward runs under torch.compile; read once at construction.
     _uses_torch_compile = False
     # TLLM_BENCHMARK_REQ_QUEUES_SIZE schedule state; see _configure_benchmark_req_queues_size.
@@ -1203,6 +1213,9 @@ class PyExecutor:
         gen_preemption: Optional[GenPreemptionConfig] = None,
         transfer_budget_is_explicit: bool = False,
         defer_generation_only_release: bool = False,
+        defer_context_only_release: bool = False,
+        deferred_release_thread: bool = False,
+        context_prefetch_blocks: int = 0,
     ) -> None:
         if kv_pool_rebalance_check_interval <= 0:
             raise ValueError(
@@ -1303,6 +1316,9 @@ class PyExecutor:
             enable_kv_pool_rebalance=enable_kv_pool_rebalance,
             transfer_budget_is_explicit=transfer_budget_is_explicit,
             defer_generation_only_release=defer_generation_only_release,
+            defer_context_only_release=defer_context_only_release,
+            deferred_release_thread=deferred_release_thread,
+            context_prefetch_blocks=context_prefetch_blocks,
         )
         self._resources_released = False
         self._kv_cache_managers_preserved = False
@@ -1623,9 +1639,10 @@ class PyExecutor:
         for manager in (self.kv_cache_manager, self.draft_kv_cache_manager):
             if isinstance(manager, KVCacheManagerV2):
                 manager.set_first_token_close_out(first_token_close_out)
-        self._defer_generation_only_release = (
-            self._is_kv_manager_v2
-            and self._execution_config.defer_generation_only_release)
+        execution_config = self._execution_config
+        self._defer_generation_only_release = self._is_kv_manager_v2 and (
+            execution_config.defer_generation_only_release
+            or execution_config.defer_context_only_release)
         # The KV cache manager takes Mamba snapshots inside the forward and
         # finishes them on the execution stream right after it (_forward_step).
         self._finish_inforward_snapshots = (
@@ -3965,6 +3982,20 @@ class PyExecutor:
                 return False
             if self.worker_started:
                 self.worker_thread.join()
+            # Drain remaining KV work before tearing down its resources, even
+            # when profiling keeps the manager for in-place expansion. This
+            # also stops the helper when the overlap loop exits on a raise.
+            # Log errors so KV connector shutdown still runs. A failed deferred
+            # close stays in _failed_deferred_closes for _shutdown_caches to
+            # retry and raise.
+            if getattr(self, "_is_kv_manager_v2",
+                       False) and self.kv_cache_manager is not None:
+                try:
+                    self._stop_kv_host_helper()
+                except Exception as e:
+                    logger.error(
+                        f"Error stopping KV host helper during teardown: "
+                        f"{e}\n{traceback.format_exc()}")
             # Stop the executor-thread pinning's remask thread, which restores
             # the masks it changed.
             pin_stop = getattr(self, "_pin_remask_stop", None)
@@ -9849,7 +9880,12 @@ class PyExecutor:
         underneath whatever holds them.
         """
         mgr = self.kv_cache_manager
-        if self._defer_generation_only_release:
+        # Prefetch can run independently of deferred closes. Neither may
+        # retain or acquire pages while adjust() moves them.
+        drain_host_helper = getattr(mgr, "drain_host_helper_work", None)
+        if drain_host_helper is not None:
+            drain_host_helper()
+        elif self._defer_generation_only_release:
             # adjust() moves pages; a deferred close must not hold any.
             mgr.flush_deferred_closes()
 
@@ -10168,12 +10204,14 @@ class PyExecutor:
         # release) runs after the next forward is queued instead of before the
         # next batch's preparation.
         defer_kv_close = self._defer_generation_only_release
-        if defer_kv_close:
-            self.kv_cache_manager.enable_deferred_close(True)
+        # Deferred closes the helper has not started by the end of a forward run
+        # here instead once this many are queued.
+        helper_release_backlog = 8
         # The events' optional per-iteration call (ExecutorEvents).
         on_iteration = (getattr(self._executor_events, "on_iteration", None)
                         if self._executor_events is not None else None)
-        with self._overlap_loop_stream_scope(), self._profiler() as profile_step, \
+        with self._kv_host_helper_scope() as helper, \
+                self._overlap_loop_stream_scope(), self._profiler() as profile_step, \
                 self.hang_detector, self._postlaunch_admission_scope():
             iter_start_time = time.time()
             iter_stats = None
@@ -10392,8 +10430,16 @@ class PyExecutor:
                         self._maybe_prefetch_next_iter_mm_encoders(
                             scheduled_batch)
 
-                if defer_kv_close:
-                    # Closes left by the previous iteration's terminations.
+                if defer_kv_close and (
+                        helper is None
+                        or not self.kv_cache_manager._helper_releases or
+                        helper.num_pending(RELEASE) > helper_release_backlog or
+                    (not can_queue and (self.previous_batch is None
+                                        or not should_process_previous_batch))):
+                    # Closes left by the previous iteration's terminations; the
+                    # host helper runs them in the GPU waits instead. When no
+                    # forward is queued and no previous-batch wait will open a
+                    # helper window, drain even a single queued close here.
                     self.kv_cache_manager.flush_deferred_closes()
 
                 # Staged responses go out now, so the response threads work
@@ -10408,9 +10454,13 @@ class PyExecutor:
                 if self.previous_batch is not None and should_process_previous_batch:
                     self._intake_window_started = time.monotonic()
                     self._intake_window.set()
+                    if helper is not None:
+                        helper.begin_wait()
                     try:
                         self._update_requests(self.previous_batch.sample_state)
                     finally:
+                        if helper is not None:
+                            helper.end_wait()
                         if not self.is_shutdown:
                             self._intake_window.clear()
                     # Turning off speculative decoding when Acceptance Rate is low.
@@ -10600,9 +10650,13 @@ class PyExecutor:
                 if not self.enable_attention_dp:
                     self._kv_connector_terminate_requests()
 
-                if defer_kv_close and not self.active_requests:
+                if defer_kv_close and (not self.active_requests or
+                                       (not can_queue
+                                        and self.previous_batch is None)):
                     # Requests terminated since the flush above: do not hold
-                    # their pages while the next fetch may block.
+                    # their pages while idle or when a waiting request (e.g.
+                    # DISAGG_GENERATION_INIT) has no forward in flight to open a
+                    # helper wait window.
                     self.kv_cache_manager.flush_deferred_closes()
 
                 if not can_queue:
@@ -11405,6 +11459,9 @@ class PyExecutor:
         if idle:
             # The fetch below may block until a request arrives.
             self._flush_staged_responses()
+            # Loop-head transfer failures can queue closes after the last tail drain.
+            if getattr(self, "_defer_generation_only_release", False):
+                self.kv_cache_manager.flush_deferred_closes()
             # In Ray path (TLLM_DISABLE_MPI=1), use a periodic heartbeat timeout so rank 0
             # reaches the broadcast path regularly to prevent trtllm-serve timeout when idle.
             timeout = datetime.timedelta(
@@ -14699,6 +14756,123 @@ class PyExecutor:
     @record_workflow_scope("trtllm::forward",
                            metadata_factory=_forward_workflow_metadata)
     def _forward_step(
+            self,
+            scheduled_requests: ScheduledRequests,
+            new_tensors_device: Optional[SampleStateTensors] = None,
+            *,
+            microbatch_id: int | None = None) -> Optional[dict[str, object]]:
+        helper = self._kv_host_helper
+        if helper is None:
+            return self._forward_step_impl(scheduled_requests,
+                                           new_tensors_device,
+                                           microbatch_id=microbatch_id)
+        # A CUDA graph is captured only for a batch with generation requests, in
+        # warmup, or by torch.compile: the helper starts nothing in such a
+        # forward and has finished its running item when it begins.
+        may_capture = (bool(scheduled_requests.generation_requests)
+                       or self.is_warmup or self._uses_torch_compile)
+        try:
+            helper.begin_forward(may_capture)
+            if not may_capture:
+                self.kv_cache_manager.offer_context_prefetch(
+                    self._context_prefetch_candidates(scheduled_requests))
+            return self._forward_step_impl(scheduled_requests,
+                                           new_tensors_device,
+                                           microbatch_id=microbatch_id)
+        finally:
+            helper.end_forward()
+
+    def _context_prefetch_candidates(
+            self,
+            scheduled_requests: ScheduledRequests) -> Iterator[LlmRequest]:
+        """Waiting first context chunks outside this batch: the ones the scheduler picked
+        (scheduler_config.context_prefetch_hold), else all of them in arrival order."""
+        scheduled = {
+            req.py_request_id
+            for req in scheduled_requests.context_requests
+        }
+        context_init = LlmRequestState.CONTEXT_INIT
+        picked = getattr(self.scheduler, "context_prefetch_candidates", None)
+        requests = picked if isinstance(picked, list) else self.active_requests
+        for req in requests:
+            if (req.state == context_init and req.is_first_context_chunk
+                    and not req.is_dummy_request
+                    and req.py_request_id not in scheduled):
+                yield req
+
+    @contextmanager
+    def _kv_host_helper_scope(self):
+        """Keep deferred closes and background KV work inside the overlap loop.
+
+        Stops the helper here only on a normal exit. On an exception,
+        ``_release_execution_resources`` stops the helper so
+        ``_event_loop_wrapper`` arms the crash-kill watchdog first and keeps
+        the loop error.
+        """
+        if self._defer_generation_only_release:
+            config = getattr(self, "_execution_config", None)
+            self.kv_cache_manager.enable_deferred_close(
+                True,
+                context_only=(config.defer_context_only_release
+                              if config is not None else False),
+                generation_only=(config.defer_generation_only_release
+                                 if config is not None else True))
+        yield self._start_kv_host_helper()
+        self._stop_kv_host_helper()
+
+    def _stop_kv_host_helper(self) -> None:
+        try:
+            if self._is_kv_manager_v2:
+                stop_host_helper = getattr(self.kv_cache_manager,
+                                           "stop_host_helper", None)
+                if stop_host_helper is not None:
+                    stop_host_helper()
+        finally:
+            self._kv_host_helper = None
+            if self._defer_generation_only_release:
+                self.kv_cache_manager.enable_deferred_close(False)
+
+    def _start_kv_host_helper(self):
+        """Start the KV cache manager's host helper for the overlap loop, or None."""
+        if not self._is_kv_manager_v2:
+            return None
+        config = getattr(self, "_execution_config", None)
+        if config is None:
+            self._kv_host_helper = None
+            return None
+        releases = (config.deferred_release_thread
+                    and self._defer_generation_only_release)
+        # torch.compile forwards never open a prefetch window (may_capture=True),
+        # so keep effective prefetch capacity at 0 while preserving deferred releases.
+        prefetch_blocks = config.context_prefetch_blocks
+        if prefetch_blocks and self._uses_torch_compile:
+            logger.warning(
+                "torch.compile disables context_prefetch_blocks and context_prefetch_hold"
+            )
+            prefetch_blocks = 0
+        if not (releases or prefetch_blocks):
+            self._kv_host_helper = None
+            return None
+        mapping = self.dist.mapping
+        if (releases or prefetch_blocks) and (
+                mapping.has_cp() or
+            (mapping.has_tp() and mapping.tp_group_shares_requests)):
+            # Ranks that schedule the same requests in lock step need the same
+            # free pages and reuse matches at every pass. The helper's timing
+            # differs between ranks, so their schedules could diverge.
+            logger.warning(
+                "kv_cache_config.deferred_release_thread and "
+                "context_prefetch_blocks and context_prefetch_hold are ignored on ranks that schedule "
+                "in lock step (tensor parallelism without attention DP, "
+                "context parallelism)")
+            self._kv_host_helper = None
+            return None
+        helper = self.kv_cache_manager.enable_host_helper(
+            self.device_id, releases=releases, prefetch_blocks=prefetch_blocks)
+        self._kv_host_helper = helper
+        return helper
+
+    def _forward_step_impl(
             self,
             scheduled_requests: ScheduledRequests,
             new_tensors_device: Optional[SampleStateTensors] = None,

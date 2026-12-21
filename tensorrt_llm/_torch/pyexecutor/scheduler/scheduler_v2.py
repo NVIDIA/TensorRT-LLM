@@ -49,6 +49,10 @@ from .scheduler import (
     drop_decoder_context_requests_waiting_for_encoder_output,
 )
 
+# Prefetch candidate selection (scheduler_config.context_prefetch_hold): engaged passes between
+# two log lines.
+_PREFETCH_HOLD_LOG_EVERY = 200
+
 # ---- Out-of-pages context retry gate ----
 # With the KV pool full, every pass re-runs the reuse probe and claim (prepare_context) and the
 # resize of each waiting first-chunk context request, and each attempt fails again. The gate
@@ -275,6 +279,13 @@ class KVCacheV2Scheduler(RequestScheduler):
     _schedule_generation_prefix: Callable | None = None
 
     _ctx_decoder_held = False
+    _reclaimed_pages = False
+    # scheduler_config.context_prefetch_hold (see __init__).
+    _prefetch_hold = False
+    # With the prefetch hold: the waiting first context chunks the last pass expects the next one
+    # to admit, for the host helper's GPU-tier prefetch (PyExecutor._context_prefetch_candidates).
+    # None: the executor offers waiting first chunks in arrival order.
+    context_prefetch_candidates: Optional[RequestList] = None
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
     _num_gen_init_cap_holds = 0
     _num_gen_init_transfer_budget_holds = 0
@@ -308,6 +319,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         context_demote_uncached_tokens: Optional[int] = None,
         context_demote_max_iters: Optional[int] = None,
         exact_context_demotion: bool = False,
+        context_prefetch_hold: bool = False,
         enable_context_only_preemption: Optional[bool] = None,
         preempt_least_prefill_progress: Optional[bool] = None,
         store_lease_touch: Optional[bool] = None,
@@ -635,6 +647,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Claimable reuse (probe results capped like the claim) of this scheduling
         # pass, by request id (_uncached_tokens).
         self._reuse_probes: dict[int, Optional[int]] = {}
+        self._init_context_prefetch_hold(context_prefetch_hold)
         # Opt-in (TLLM_CTX_SRPT_STORE_AWARE=1): shortest-uncached-first also counts the prefix a
         # KV connector can load, so a request its store holds is not ranked as a cold prompt.
         # Otherwise it ranks on the local cache only.
@@ -983,6 +996,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         if self._store_probes:
             self._prune_store_probes(active_requests)
         active_requests = drop_decoder_context_requests_waiting_for_encoder_output(active_requests)
+        # Pages given back by deferred closes in this pass (carried across internal retries):
+        # progress for the deadlock detector, as a preemption is.
+        self._reclaimed_pages = False
         if self._ctx_srpt_max_wait_passes > 0:
             self._advance_ctx_srpt_clock(active_requests)
         if self._ctx_only_preempt:
@@ -1473,6 +1489,13 @@ class KVCacheV2Scheduler(RequestScheduler):
 
             Under GUARANTEED_NO_EVICT, no request is given up: `req` waits.
             """
+            # Pages held by deferred closes (defer_context_only_release) come back first; `req`
+            # retries next pass, as after a preemption. Releasing already-closed pages does not
+            # evict any running request, so it still runs under GUARANTEED_NO_EVICT.
+            flush = getattr(self.kv_cache_manager, "flush_deferred_closes", None)
+            if self._short_manager is self.kv_cache_manager and flush is not None and flush():
+                self._reclaimed_pages = True
+                return True
             if self._guarantees_completion:
                 self._report_completion_shortfall(req, "its context chunk")
                 return False
@@ -1784,6 +1807,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             or deferred_behind_contributor
             # A decoder-batching hold defers a request by one pass on purpose.
             or self._ctx_decoder_held
+            or self._reclaimed_pages
         )
         if (
             self.remote_tail_phase is None
@@ -1798,7 +1822,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                 active_requests,
                 inflight_request_ids,
                 defer_remote_tail_context=True,
+                transfer_held_requests=transfer_held_requests,
                 prefix_waits=prefix_waits,
+            )
+
+        if self._prefetch_hold:
+            self._pick_prefetch_candidates(
+                pending_ctx, starved_ctx, scheduled_ctx, demoted_ids, prefix_waits
             )
 
         if self._ctx_demote_uncached_tokens:
@@ -1942,6 +1972,118 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _started_context(self, req: LlmRequest) -> bool:
         """Whether *req* has begun its prefill, so that parking it would hold its pages."""
         return req.context_current_position > 0 or self._holds_context_cache(req)
+
+    # ---- Prefetch candidate selection (scheduler_config.context_prefetch_hold) ----
+
+    def _init_context_prefetch_hold(self, enabled: bool) -> None:
+        """GPU-tier prefetches (kv_cache_config.context_prefetch_blocks) bring a waiting first
+        chunk's reusable prefix onto the GPU off the executor thread, under a forward, while
+        leaving its pages droppable. With candidate selection enabled, the scheduler picks what
+        the host helper prefetches: the waiting first chunks the next pass is expected to admit
+        (`_pick_prefetch_candidates`), rather than every waiting request in arrival order, which
+        would waste prefetch budget on demoted long prefills."""
+        self._prefetch_hold_counters: Counter = Counter()
+        if not enabled:
+            return
+        if not self._ctx_demote_uncached_tokens:
+            why = "long-prefill demotion (TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0, chunked prefill)"
+        elif self._ctx_shortest_first:
+            why = "the FCFS context order (shortest_uncached_first re-sorts every pass)"
+        else:
+            self._prefetch_hold = True
+            logger.info(
+                "KVCacheV2Scheduler: selecting context prefetch candidates when GPU prefetch "
+                "is available."
+            )
+            return
+        logger.warning(f"scheduler_config.context_prefetch_hold is ignored: it needs {why}")
+
+    def _prefetch_blocks_for(self, req: LlmRequest) -> int:
+        blocks_for = getattr(self.kv_cache_manager, "context_prefetch_blocks_for", None)
+        if callable(blocks_for):
+            blocks = blocks_for(req)
+            if isinstance(blocks, int):
+                return blocks
+        return int(req.prompt_len) // self.tokens_per_block
+
+    def _prefetch_estimate(self, req: LlmRequest) -> int:
+        """Charge the full remainder unless admission can discount a known prefix."""
+        remaining = req.context_remaining_length
+        if not self.enable_prefix_aware_scheduling or not req.is_first_context_chunk:
+            return remaining
+        rid = req.py_request_id
+        reusable = self._reuse_probes.get(rid)
+        if reusable is not None:
+            return remaining - min(max(reusable - req.context_current_position, 0), remaining)
+        estimate = req.py_uncached_prefill_tokens
+        return estimate if estimate is not None else remaining
+
+    def _pick_prefetch_candidates(
+        self,
+        pending_ctx: RequestList,
+        starved_ctx: RequestList,
+        scheduled_ctx: RequestList,
+        demoted_ids: set[int],
+        prefix_waits: dict,
+    ) -> None:
+        """Leave in `context_prefetch_candidates` the waiting first chunks the next pass is
+        expected to admit, within the helper's remaining prefetch block room."""
+        manager = self.kv_cache_manager
+        if not manager.context_prefetch_block_limit:
+            self.context_prefetch_candidates = None
+            return
+        room = manager.context_prefetch_block_room()
+        picked: RequestList = []
+        left = self.max_num_tokens
+        seats = self.max_num_requests
+        scheduled = {req.py_request_id for req in scheduled_ctx}
+        waits = prefix_waits or {}
+        waited_for = {owner for owner in waits.values() if owner is not None}
+        blocked_by_wait = False
+        for reqs in (pending_ctx, starved_ctx):
+            if blocked_by_wait or seats <= 0 or room <= 0 or (left is not None and left <= 0):
+                break
+            for req in reqs:
+                if seats <= 0 or room <= 0 or (left is not None and left <= 0):
+                    break
+                if req.state_value != self._context_init_state_value or req.is_dummy_request:
+                    continue
+                rid = req.py_request_id
+                if rid in waits or rid in waited_for:
+                    blocked_by_wait = True
+                    break
+                if rid in demoted_ids:
+                    continue
+                if rid in scheduled or not req.is_first_context_chunk:
+                    remaining = req.context_remaining_length - (
+                        req.context_chunk_size if rid in scheduled else 0
+                    )
+                    if remaining > 0:
+                        seats -= 1
+                        if left is not None:
+                            left -= remaining
+                    continue
+                seats -= 1
+                if self._holds_context_cache(req):
+                    if left is not None:
+                        left -= req.context_remaining_length
+                    continue
+                if not manager.has_context_prefetch(rid):
+                    req_blocks = self._prefetch_blocks_for(req)
+                    if 0 < req_blocks <= room:
+                        picked.append(req)
+                        room -= req_blocks
+                if left is not None:
+                    left -= self._prefetch_estimate(req)
+        counters = self._prefetch_hold_counters
+        counters["passes"] += 1
+        counters["picked"] += len(picked)
+        if counters["passes"] % _PREFETCH_HOLD_LOG_EVERY == 0:
+            logger.info(
+                "KVCacheV2Scheduler: context prefetch candidates "
+                + " ".join(f"{name}={value}" for name, value in sorted(counters.items()))
+            )
+        self.context_prefetch_candidates = picked
 
     # ---- Shortest-uncached-first context order ----
 
@@ -2446,6 +2588,10 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         try:
             prepared = self.kv_cache_manager.prepare_disagg_gen_init(req)
+            flush = getattr(self.kv_cache_manager, "flush_deferred_closes", None)
+            if not prepared and flush is not None and flush():
+                self._reclaimed_pages = True
+                prepared = self.kv_cache_manager.prepare_disagg_gen_init(req)
         except CompletionCapacityError as error:
             self._reject_request(req, str(error))
             return ScheduleAction.SKIP, 0
@@ -2642,7 +2788,7 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         # Prepare first so block reuse updates context_remaining_length
         # before budget check.
-        if not self._prepare_context_pair(req):
+        if not self._prepare_context_pair_with_reclaim(req):
             logger.debug(f"prepare_context failed for context request {req.py_request_id}")
             self._preempt_for_resume(req, preempt_for_pages)
             return ScheduleAction.STOP, 0, False
@@ -2766,7 +2912,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             return ScheduleAction.SKIP, 0, False
 
         # Prepare context (create _KVCache, block reuse, resume — no resize)
-        if not self._prepare_context_pair(req):
+        if not self._prepare_context_pair_with_reclaim(req):
             logger.debug(f"prepare_context failed for chunked context request {req.py_request_id}")
             if self._preempt_for_resume(req, preempt_for_pages):
                 return ScheduleAction.STOP, 0, False
@@ -3048,6 +3194,20 @@ class KVCacheV2Scheduler(RequestScheduler):
         if draft_manager is None or self._joint_draft_manager is not None:
             return True
         return draft_manager.admit_mirror(req)
+
+    def _prepare_context_pair_with_reclaim(self, req: LlmRequest) -> bool:
+        """Prepare target/draft caches, flushing deferred closes non-destructively on
+        target-pool refusal and retrying before failing."""
+        if self._prepare_context_pair(req):
+            return True
+        if (
+            self._short_manager is self.kv_cache_manager
+            and self.kv_cache_manager.flush_deferred_closes()
+        ):
+            self._reclaimed_pages = True
+            if self._prepare_context_pair(req):
+                return True
+        return False
 
     def _prepare_context_pair(self, req: LlmRequest) -> bool:
         """Prepare target/draft caches with one verified logical reuse depth."""

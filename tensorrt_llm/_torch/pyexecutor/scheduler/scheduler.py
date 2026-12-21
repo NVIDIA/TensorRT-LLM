@@ -860,6 +860,10 @@ class MultimodalScheduler(RequestScheduler):
     def take_decision_counters(self) -> tuple[int, int, int, int]:
         return self.scheduler.take_decision_counters()
 
+    @property
+    def context_prefetch_candidates(self) -> Optional[RequestList]:
+        return getattr(self.scheduler, "context_prefetch_candidates", None)
+
     def _new_encoder_step(self) -> _MultimodalEncoderStep:
         return _MultimodalEncoderStep(
             self.max_batch_size, self.max_num_tokens, self.bytes_per_encoder_embedding

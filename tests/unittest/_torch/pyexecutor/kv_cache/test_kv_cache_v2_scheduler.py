@@ -92,7 +92,11 @@ def _manager_for_release(request_id: int, is_draft: bool = False):
 
 def _finished_request(request_id: int, generation_only: bool = True) -> Mock:
     return Mock(
-        py_request_id=request_id, is_generation_only_request=generation_only, is_dummy=False
+        py_request_id=request_id,
+        is_generation_only_request=generation_only,
+        is_dummy=False,
+        py_request_termination_requested=True,
+        py_request_terminated=False,
     )
 
 
@@ -7594,6 +7598,349 @@ class TestDisaggAdmitBeforeAlloc:
         base, gated = self._both(64, reqs)
         assert ids(base.out.generation_requests) == ids(gated.out.generation_requests) == [2, 4]
         assert gated.admitted == [0] and gated.allocated == [0, 1]
+
+
+def _context_out_of_pages(closes_deferred: bool, **scheduler_kwargs):
+    """Request 0 runs out of pages beside started request 99, the preemption candidate."""
+    mgr = make_kv_cache_manager(
+        resize_context_fn=_out_of_pages_for(0),
+        has_cache_tier_below_gpu=False,
+    )
+    mgr.flush_deferred_closes.return_value = closes_deferred
+    sched = make_scheduler(mgr, max_num_tokens=1000, **scheduler_kwargs)
+    victim = make_ctx_request(99, 100, is_first_context_chunk=False)
+    return mgr, victim, sched.schedule_request([make_ctx_request(0, 100), victim], set())
+
+
+class TestDeferredClosesBeforeContextPreemption:
+    """defer_context_only_release: a context request out of pages closes the deferred releases
+    before it gives up a started request."""
+
+    def test_deferred_closes_go_first(self):
+        mgr, _, out = _context_out_of_pages(closes_deferred=True)
+        mgr.flush_deferred_closes.assert_called_once_with()
+        mgr.preempt_request.assert_not_called()
+        assert out.recompute_paused_requests == []
+
+    def test_pages_given_back_count_as_progress(self):
+        mgr = make_kv_cache_manager(
+            resize_context_fn=_out_of_pages_for(0), has_cache_tier_below_gpu=False
+        )
+        mgr.flush_deferred_closes.return_value = True
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        sched._stalled_schedules = 5
+        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
+
+        out = sched.schedule_request([make_ctx_request(0, 100), victim], set())
+
+        assert out.context_requests == [] and out.recompute_paused_requests == []
+        assert sched._stalled_schedules == 0
+
+    def test_without_deferred_closes_a_started_request_pays_as_before(self):
+        mgr, victim, out = _context_out_of_pages(closes_deferred=False)
+        mgr.preempt_request.assert_called_once_with(victim)
+        assert ids(out.recompute_paused_requests) == [99]
+
+
+class TestContextPrepareReclaimsNonDestructively:
+    """When prepare_context fails on the target pool, deferred closes are flushed
+    non-destructively and preparation is retried before giving up or stalling."""
+
+    @pytest.mark.parametrize(
+        "ctx_chunk_config",
+        [None, (ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 64)],
+        ids=["full", "chunked"],
+    )
+    def test_prepare_failure_flushes_deferred_closes_and_retries(self, ctx_chunk_config):
+        closes_pending = [True]
+
+        def flush():
+            had, closes_pending[0] = closes_pending[0], False
+            return had
+
+        mgr = make_kv_cache_manager(
+            prepare_context_fn=lambda req, reuse_limit=None: not closes_pending[0],
+            has_cache_tier_below_gpu=False,
+        )
+        mgr.flush_deferred_closes.side_effect = flush
+        sched = make_scheduler(mgr, max_num_tokens=1000, ctx_chunk_config=ctx_chunk_config)
+        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
+
+        out = sched.schedule_request([make_ctx_request(0, 100), victim], set())
+
+        mgr.flush_deferred_closes.assert_called_once_with()
+        mgr.preempt_request.assert_not_called()
+        assert ids(out.context_requests) == [0, 99]
+        assert out.recompute_paused_requests == []
+
+    @pytest.mark.parametrize("joint", [False, True], ids=["mirror-prepare", "joint-allocation"])
+    def test_draft_shortage_does_not_flush_target_closes(self, joint):
+        mgr = make_kv_cache_manager(tokens_per_block=64, enable_joint_kv_cache_reuse=joint)
+        mgr.flush_deferred_closes.return_value = True
+        draft_mgr = make_kv_cache_manager(tokens_per_block=64)
+        if joint:
+            draft_mgr.try_allocate_draft_context.side_effect = lambda req, n: n <= 64
+        else:
+            draft_mgr.admit_mirror.side_effect = lambda req: req.py_request_id != 0
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1024,
+            draft_kv_cache_manager=draft_mgr,
+            enable_recompute_pause=False,
+            ctx_chunk_config=(None, 64),
+        )
+
+        out = sched.schedule_request([make_ctx_request(0, 128), make_ctx_request(1, 64)], set())
+
+        assert ids(out.context_requests) == [1]
+        mgr.flush_deferred_closes.assert_not_called()
+        if joint:
+            assert [c.args[1] for c in draft_mgr.try_allocate_draft_context.call_args_list] == [
+                128,
+                64,
+            ]
+
+    def test_prepare_failure_reclaim_counts_as_progress_even_when_retry_fails(self):
+        closes_pending = [True]
+
+        def flush():
+            had, closes_pending[0] = closes_pending[0], False
+            return had
+
+        mgr = make_kv_cache_manager(prepare_context_fn=lambda req, reuse_limit=None: False)
+        mgr.flush_deferred_closes.side_effect = flush
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        sched._stalled_schedules = 5
+
+        out = sched.schedule_request([make_ctx_request(0, 100)], set())
+
+        assert out.context_requests == []
+        mgr.flush_deferred_closes.assert_called_once_with()
+        assert sched._stalled_schedules == 0
+
+
+class TestDisaggGenInitDeferredClose:
+    """When DISAGG_GENERATION_INIT cannot allocate because a deferred close still holds
+    pages, _try_schedule_disagg_gen_init flushes deferred closes and retries admission."""
+
+    def test_disagg_gen_init_flushes_single_deferred_close_and_admits(self):
+        closes_pending = [True]
+
+        def flush():
+            had, closes_pending[0] = closes_pending[0], False
+            return had
+
+        mgr = make_kv_cache_manager(has_cache_tier_below_gpu=False)
+        mgr.prepare_disagg_gen_init.side_effect = lambda req: not closes_pending[0]
+        mgr.flush_deferred_closes.side_effect = flush
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        waiting = make_disagg_request(7)
+
+        out = sched.schedule_request([waiting], set())
+
+        mgr.flush_deferred_closes.assert_called_once_with()
+        assert ids(out.fitting_disagg_gen_init_requests) == [7]
+
+    def test_disagg_gen_init_reclaim_counts_as_progress_when_retry_fails(self):
+        closes_pending = [True]
+
+        def flush():
+            had, closes_pending[0] = closes_pending[0], False
+            return had
+
+        mgr = make_kv_cache_manager(has_cache_tier_below_gpu=False)
+        mgr.prepare_disagg_gen_init.side_effect = lambda req: False
+        mgr.flush_deferred_closes.side_effect = flush
+        sched = make_scheduler(mgr, max_num_tokens=1000)
+        sched._stalled_schedules = 5
+
+        out = sched.schedule_request([make_disagg_request(7)], set())
+
+        assert out.fitting_disagg_gen_init_requests == []
+        mgr.flush_deferred_closes.assert_called_once_with()
+        assert sched._stalled_schedules == 0
+
+
+class TestContextPrefetchHold:
+    """scheduler_config.context_prefetch_hold: select the waiting first context chunks that the
+    next pass is expected to admit for GPU-tier prefetch, without reordering arrivals."""
+
+    def _make(self, hold=True, room=32, prefetched=(), max_num_tokens=1024, **demote):
+        mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=True)
+        mgr.context_prefetch_block_limit = 32
+        self.room = [room]
+        mgr.context_prefetch_block_room.side_effect = lambda: self.room[0]
+        mgr.has_context_prefetch.side_effect = lambda rid: rid in prefetched
+        demote.setdefault("context_demote_uncached_tokens", 1024)
+        demote.setdefault("context_demote_max_iters", 0)
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=max_num_tokens,
+            ctx_chunk_config=(None, 64),
+            context_prefetch_hold=hold,
+            **demote,
+        )
+        return sched, mgr
+
+    def _req(self, request_id, remaining, estimate=None):
+        req = make_ctx_request(request_id, context_remaining_length=remaining)
+        req.py_uncached_prefill_tokens = remaining if estimate is None else estimate
+        req.is_dummy_request = False
+        req.multimodal_hashes = None
+        return req
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"hold": False},
+            {"context_demote_uncached_tokens": 0},
+            {"context_scheduling_policy": ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST},
+        ],
+    )
+    def test_disabled_hold_preserves_admission_order(self, options):
+        sched, _ = self._make(**options)
+        assert not sched._prefetch_hold and sched.context_prefetch_candidates is None
+        long_req, new = self._req(0, 10_000), self._req(1, 200)
+        sched.schedule_request([long_req], set())
+        out = sched.schedule_request([long_req, new], set())
+        expected = [0] if "context_demote_uncached_tokens" in options else [1, 0]
+        assert ids(out.context_requests) == expected
+
+    def test_new_request_keeps_arrival_order_and_picks_waiting_candidates(self):
+        sched, _ = self._make(max_num_tokens=1024)
+        long_req, first, waiting = self._req(0, 10_000), self._req(1, 1024), self._req(2, 200)
+        out = sched.schedule_request([long_req, first, waiting], set())
+        assert ids(out.context_requests) == [1]
+        assert ids(sched.context_prefetch_candidates) == [2]
+        assert sched._prefetch_hold_counters["passes"] == 1
+        assert sched._prefetch_hold_counters["picked"] == 1
+
+    @pytest.mark.parametrize("estimated_reuse", [256, 320])
+    def test_hold_does_not_strand_two_prefills_in_eight_pages(self, estimated_reuse):
+        sched, mgr = self._make(
+            max_num_tokens=128, context_demote_uncached_tokens=192, enable_recompute_pause=False
+        )
+        active = [self._req(0, 448), self._req(1, 448, estimate=448 - estimated_reuse)]
+        for req in active:
+            req.is_last_context_chunk = False
+        held = {}
+
+        def prepare(req, reuse_limit=None):
+            rid = req.py_request_id
+            if rid not in held:
+                reuse = 256 if rid == 1 else 0
+                if sum(held.values()) + reuse > 512:
+                    return False
+                held[rid] = reuse
+                mgr.kv_cache_map[rid] = Mock(is_active=True)
+                req.context_current_position = req.prepopulated_prompt_len = reuse
+                req.context_remaining_length = req.prompt_len - reuse
+            return True
+
+        def resize(req, tokens):
+            if sum(held.values()) + tokens > 512:
+                return False
+            held[req.py_request_id] += tokens
+            return True
+
+        def free(req):
+            held.pop(req.py_request_id, None)
+            mgr.kv_cache_map.pop(req.py_request_id, None)
+
+        mgr.prepare_context.side_effect = prepare
+        mgr.resize_context.side_effect = resize
+        mgr.free_resources.side_effect = free
+        for _ in range(8):
+            out = sched.schedule_request(list(active), set())
+            assert not out.failed_requests and out.context_requests
+            for req in out.context_requests:
+                req.context_current_position += req.context_chunk_size
+                req.context_remaining_length -= req.context_chunk_size
+                req.is_first_context_chunk = False
+                req.is_last_context_chunk = req.context_remaining_length <= 128
+                if not req.context_remaining_length:
+                    active.remove(req)
+                    free(req)
+            if not active:
+                break
+        assert not active
+
+    def test_candidates_respect_helper_block_room(self):
+        sched, _ = self._make(room=4, max_num_tokens=1024)
+        long_req = self._req(0, 10_000)
+        running = self._req(1, 1024)
+        older, newer = self._req(2, 200), self._req(3, 200)
+        out = sched.schedule_request([long_req, running, older, newer], set())
+        assert ids(out.context_requests) == [1]
+        assert ids(sched.context_prefetch_candidates) == [2]
+
+    def test_no_candidates_without_room(self):
+        sched, _ = self._make(room=0, max_num_tokens=1024)
+        long_req, running, waiting = self._req(0, 10_000), self._req(1, 1024), self._req(2, 200)
+        out = sched.schedule_request([long_req, running, waiting], set())
+        assert ids(out.context_requests) == [1]
+        assert sched.context_prefetch_candidates == []
+
+    def test_candidates_are_what_the_next_pass_admits(self):
+        sched, _ = self._make(prefetched={2})
+        long_req, a, already, waiter, b, c = (
+            self._req(i, 10_000 if i == 0 else 600) for i in range(6)
+        )
+        a.py_uncached_prefill_tokens = 600
+        already.py_uncached_prefill_tokens = 300
+        b.py_uncached_prefill_tokens = 600
+        c.py_uncached_prefill_tokens = 600
+        sched._pick_prefetch_candidates(
+            [long_req, a, already, waiter, b, c], [], [], {0}, {3: None}
+        )
+        assert ids(sched.context_prefetch_candidates) == [1]
+        sched._pick_prefetch_candidates([long_req, a, already, b, c], [], [], {0}, {})
+        assert ids(sched.context_prefetch_candidates) == [1, 4]
+        started = self._req(6, 900)
+        started.is_first_context_chunk = False
+        sched._pick_prefetch_candidates([started, a, b], [], [], set(), {})
+        assert ids(sched.context_prefetch_candidates) == [1]
+
+    def test_picker_respects_token_seat_and_prefix_constraints(self):
+        sched, _ = self._make()
+        first, waiter, other = self._req(0, 1024), self._req(1, 128), self._req(2, 128)
+        for enabled, estimate in ((True, None), (False, 64)):
+            sched.enable_prefix_aware_scheduling = enabled
+            first.py_uncached_prefill_tokens = estimate
+            sched._pick_prefetch_candidates([first, other], [], [], set(), {})
+            assert ids(sched.context_prefetch_candidates) == [0]
+
+        sched.enable_prefix_aware_scheduling = True
+        owner = self._req(0, 128)
+        sched._pick_prefetch_candidates([owner, waiter, other], [], [], set(), {1: 0})
+        assert sched.context_prefetch_candidates == []
+        sched.max_num_requests = 1
+        owner.is_first_context_chunk = False
+        sched._pick_prefetch_candidates([owner, other], [], [], set(), {})
+        assert sched.context_prefetch_candidates == []
+
+    def test_picker_logs_counters_periodically(self, monkeypatch):
+        from tensorrt_llm._torch.pyexecutor.scheduler import scheduler_v2 as mod
+
+        sched, _ = self._make()
+        monkeypatch.setattr(mod, "_PREFETCH_HOLD_LOG_EVERY", 2)
+        req = self._req(0, 200)
+        with patch.object(mod.logger, "info") as info:
+            sched._pick_prefetch_candidates([req], [], [], set(), {})
+            info.assert_not_called()
+            sched._pick_prefetch_candidates([req], [], [], set(), {})
+            info.assert_called_once()
+        assert "passes=2" in info.call_args.args[0]
+        assert "picked=2" in info.call_args.args[0]
+
+    def test_without_prefetch_on_the_manager_the_executor_order_stays(self):
+        sched, mgr = self._make()
+        mgr.context_prefetch_block_limit = 0
+        long_req, new = self._req(0, 10_000), self._req(1, 200)
+        sched.schedule_request([long_req], set())
+        out = sched.schedule_request([long_req, new], set())
+        assert ids(out.context_requests) == [1, 0]
+        assert sched.context_prefetch_candidates is None
 
 
 def test_generation_init_deadlock_diagnostics_identify_blocked_request() -> None:
