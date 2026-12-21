@@ -206,6 +206,12 @@ def test_draft_moe(monkeypatch: pytest.MonkeyPatch, rows: int) -> None:
     check(replay)
 
 
+def _misaligned_weight(weight: torch.Tensor) -> torch.Tensor:
+    view = weight.new_empty(weight.numel() + 16)[16:].view_as(weight)
+    assert view.data_ptr() % 32 == 16
+    return view.copy_(weight)
+
+
 @torch.inference_mode()
 def test_draft_autotune(monkeypatch: pytest.MonkeyPatch) -> None:
     """Finalized warmup must time both unfinalized candidates and isolate their winner."""
@@ -255,7 +261,8 @@ def test_draft_autotune(monkeypatch: pytest.MonkeyPatch) -> None:
     ) -> float:
         if tactic == runner.DRAFT_TACTIC:
             assert not runner.do_finalize
-            runner.forward(inputs, tactic)
+            assert kwargs.get("is_profiling") is True
+            runner.forward(inputs, tactic, is_profiling=True)
             return 0.5 if prefer_native else 2.0
         return 1.0
 
@@ -292,6 +299,19 @@ def test_draft_autotune(monkeypatch: pytest.MonkeyPatch) -> None:
         assert eager_tactic == capture_tactic
         if prefer_native:
             assert eager_tactic == MxE4m3MxE2m1BlockScaleMoERunner.DRAFT_TACTIC
+
+            # Alignment can change without changing the cache key.
+            weight = args[10]
+            assert weight is not None
+            args[10] = _misaligned_weight(weight)
+            calls.clear()
+            choices.clear()
+            with autotune(skip_dynamic_tuning_buckets=True):
+                repaired = run(False)
+            args[10] = weight
+            assert choices == [eager_tactic]
+            assert calls == [True]
+            torch.testing.assert_close(repaired[0][repaired[2].long()], ref[0][ref[2].long()])
         else:
             assert isinstance(eager_tactic, list) and eager_tactic[1] >= 0
         graph.replay()
@@ -322,9 +342,9 @@ def test_draft_alignment_fallback(weight_index: int) -> None:
     expected = runner.forward(args)
     weight = args[weight_index]
     assert weight is not None
-    view = weight.new_empty(weight.numel() + 16)[16:].view_as(weight)
-    assert view.data_ptr() % 32 == 16
-    args[weight_index] = view.copy_(weight)
+    args[weight_index] = _misaligned_weight(weight)
+    with pytest.raises(NotImplementedError, match="alignment"):
+        runner.forward(args, runner.DRAFT_TACTIC, is_profiling=True)
     with pytest.raises(NotImplementedError, match="alignment"):
         torch.ops.trtllm.dsv4_draft_moe_sm103(
             args[2],

@@ -2100,6 +2100,7 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         output: Optional[torch.Tensor] = None,
         routing_tables: Optional[torch.Tensor] = None,
         routing_tiles: Tuple[int, ...] = (),
+        is_profiling: bool = False,
     ) -> Union[torch.Tensor, List[torch.Tensor]]:
         """``run_moe``'s output, or ``run_moe_ext``'s list when un-finalized or
         given ``routing_tables`` ([tiles, 5, width] int32 of local experts)."""
@@ -2128,8 +2129,9 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
                         args.topk_weights, self.local_expert_offset,
                         self.local_num_experts, table))
             except NotImplementedError:
-                # Never time the fallback as the native candidate.
-                if selected and AutoTuner.get().is_tuning_mode:
+                # A regular forward can reuse a cached tactic inside autotune().
+                # Only candidate profiling must reject the fallback timing.
+                if selected and is_profiling:
                     raise
         if selected:
             # Never pass the private config ID to the TRTLLM-Gen runner.
@@ -2573,12 +2575,16 @@ def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
                 # unfinalized candidates that graph capture will look up.
                 draft = copy(kernel_runner)
                 draft.do_finalize = False
-                tuner.choose_one(op_name, [draft], draft_config, input_tensors)
+                tuner.choose_one(op_name, [draft],
+                                 draft_config,
+                                 input_tensors,
+                                 is_profiling=True)
             else:
                 tuning_config_with_hook = draft_config
     kernel_runner, best_tactic = tuner.choose_one(op_name, [kernel_runner],
                                                   tuning_config_with_hook,
-                                                  input_tensors)
+                                                  input_tensors,
+                                                  is_profiling=True)
     input_tensors[0] = routing_logits
     input_tensors[-2] = topk_weights
     input_tensors[-1] = topk_ids
