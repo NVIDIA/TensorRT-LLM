@@ -612,9 +612,11 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine executor loop - adp_fetch_after_launch: the fetch moves after the launch; the
     # loop is the executor's.
     adp_fetch_after_launch: bool = False
-    # Per-slice wait deadline, in seconds, of the native KV sender's unowned writes; a slice in flight past it is
-    # parked so the worker serves the slices queued behind it (see native/transfer.py). None waits for every slice.
-    # Applied before the KV cache transceiver is created (transfer.set_model_send_slice_deadline).
+    # Per-slice wait deadline, in seconds, of the native KV sender's unowned KV and AUX writes; a write in flight past
+    # it is parked so the worker serves the items queued behind it (see native/transfer.py). None waits for every
+    # write. Remaining limit: a grouped, fabric or owned write, or a backpressured result socket, can still delay the
+    # items held behind a parked write, including a request's own AUX write. Applied before the KV cache transceiver
+    # is created (transfer.set_model_send_slice_deadline).
     # MV2-EXCEPTION(modelcore): engine KV transfer - kv_send_slice_deadline_s: the sender's per-slice wait; applied
     # before the transceiver is created.
     kv_send_slice_deadline_s: Optional[float] = None
