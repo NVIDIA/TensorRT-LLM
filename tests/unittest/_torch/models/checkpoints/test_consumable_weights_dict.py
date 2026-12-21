@@ -35,6 +35,20 @@ def test_filter_prefix_matches_the_scan_it_replaces():
         assert filter_weights(prefix, weights) == _scan(plain, prefix), prefix
 
 
+def test_filter_prefix_keeps_the_scan_result_when_names_collide():
+    """Two keys can have the same name after the prefix. The scan keeps the later key."""
+    plain = {"layer2.weight": 2.0, "layer1.weight": 1.0, "layer1.bias": 3.0}
+    weights = ConsumableWeightsDict(dict(plain))
+
+    expected = _scan(plain, "layer")
+    assert expected == {".weight": 1.0, ".bias": 3.0}
+    assert list(weights.filter_prefix("layer").items()) == list(expected.items())
+    assert filter_weights("layer", weights) == expected
+
+    del weights["layer1.weight"]
+    assert weights.filter_prefix("layer") == {".weight": 2.0, ".bias": 3.0}
+
+
 def test_filter_prefix_spans_keys_that_sort_past_the_separator():
     """The subtree bound must not stop at a key ordered above ``prefix.``."""
     weights = ConsumableWeightsDict({"a.weight": 1, "a/other": 2, "azz": 3, "b.weight": 4})
