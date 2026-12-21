@@ -21646,16 +21646,22 @@ class DraftModel:
     through the core on every read: this container is built while parameters are meta
     tensors, and materialization replaces the tensor objects."""
 
-    # The MTP layer is one sparse-GQA + MoE layer (no GDN or PLE sublayer), so target GDN
-    # recurrent-state promotion (`_commit_accepted_base_state`) shares zero writable buffers
-    # with the draft loop and may overlap on `_promotion_stream` even without `do_multi_stream()`.
-    promotes_target_state_beside = True
-    promotes_beside_without_multi_stream = True
-
     def __init__(self, core: Qwen4ExpDefaultModelingV2, lm_head, logits_processor) -> None:
         self.core = core
         self.mtp_layers = [MTPLayer(core, logits_processor)]
         self.lm_head = lm_head
+
+    @property
+    def promotes_target_state_beside(self) -> bool:
+        """The MTP layer has no GDN or PLE sublayer, so target GDN recurrent-state promotion
+        (`_commit_accepted_base_state`) shares no writable buffers with the draft loop and may
+        overlap on `_promotion_stream` for single-DP (`dp_size <= 1`, e.g. TP1/TEP) ranks;
+        attention-DP ranks keep inline promotion."""
+        return getattr(self.core, "dp_size", 1) <= 1
+
+    @property
+    def promotes_beside_without_multi_stream(self) -> bool:
+        return getattr(self.core, "dp_size", 1) <= 1
 
     @property
     def embed_tokens(self) -> torch.Tensor:
@@ -22176,7 +22182,9 @@ def _host_step_forms(core, device=None) -> dict:
     dp = _dp_decode_rank(core, device)
     tep = _tep4_layout(core) and _is_sm103(device)
     dp_steady = dp and _switch(DP_STEPEDGE_ENV, default=True)
-    tep_full = tep and _switch(TEP_STEPEDGE_FULL_ENV, default=False)
+    stepedge_full = _switch(TEP_STEPEDGE_FULL_ENV, default=False)
+    tep_full = tep and stepedge_full
+    dp_pack_rng = dp and stepedge_full
     replay_gap = (dp_steady and _switch(DP_RGAP_ENV, default=True)) or tep_full
     tep_steady = tep and _switch(TEP_STEPEDGE_ENV, default=True)
     for env, serves, why in (
@@ -22191,6 +22199,7 @@ def _host_step_forms(core, device=None) -> dict:
         "qsa_steady": dp_steady or tep_steady or tep_full,
         "qsa_replay_gap": replay_gap,
         "tep_full": tep_full,
+        "pack_spec_rng_uploads": tep_full or dp_pack_rng,
     }
 
 
@@ -22226,10 +22235,11 @@ def _runtime_hooks(spec_config=None, core=None) -> RuntimeHooks:
             )
 
     _tep_full = bool(forms.get("tep_full", False))
+    _pack_rng = bool(forms.get("pack_spec_rng_uploads", _tep_full))
     return RuntimeHooks(
         loop_on_execution_stream=True,
         iteration_timing_one_event=_switch(ONE_TIMING_EVENT_ENV, default=False) or _tep_full,
-        pack_spec_rng_uploads=_tep_full,
+        pack_spec_rng_uploads=_pack_rng,
         spec_small_h2d=_tep_full,
         skip_verify_row_gather=_tep_full,
         sampler_d2h_side_stream=_tep_full,

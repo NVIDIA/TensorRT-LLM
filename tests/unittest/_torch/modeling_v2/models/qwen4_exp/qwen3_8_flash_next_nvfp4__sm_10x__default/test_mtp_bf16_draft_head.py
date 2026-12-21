@@ -182,22 +182,28 @@ def test_post_load_weights_wires_bf16_draft_head(monkeypatch, mode):
 
 
 def test_draft_model_promotion_flags():
-    assert M.DraftModel.promotes_target_state_beside is True
-    assert M.DraftModel.promotes_beside_without_multi_stream is True
-
     pos_trunk = torch.zeros(4, dtype=torch.int32)
     pos_draft = torch.zeros(4, dtype=torch.int32)
     cm_trunk, cm_draft = object(), object()
 
-    # Unbound -> False.
+    # Unbound -> False; single-DP (`dp_size <= 1`, e.g. TP1/TEP) enables beside promotion.
     core = SimpleNamespace(
+        dp_size=1,
         _bound=None,
         _draft_bound=None,
         hot_compact_index=False,
         spec_rollback=SimpleNamespace(_compact=False),
     )
     draft = M.DraftModel(core, lm_head=None, logits_processor=None)
+    assert draft.promotes_target_state_beside is True
+    assert draft.promotes_beside_without_multi_stream is True
     assert draft.commits_auxiliary_state_beside is False
+
+    # Attention-DP (`dp_size > 1`, e.g. DEP8) keeps inline target-state promotion.
+    core.dp_size = 8
+    assert draft.promotes_target_state_beside is False
+    assert draft.promotes_beside_without_multi_stream is False
+    core.dp_size = 1
 
     # Shared manager / position_cache -> False.
     core._bound = SimpleNamespace(cm=cm_trunk, pools=SimpleNamespace(position_cache=pos_trunk))
@@ -280,3 +286,41 @@ def test_auxiliary_commit_retains_keepalive_when_manager_raises():
     with pytest.raises(RuntimeError, match="aux manager failed"):
         worker._commit_accepted_auxiliary_state(acc, retained=retained)
     assert retained == [staged]
+
+
+@pytest.mark.parametrize("layout", ["dep", "tep4"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_dep_and_tep_pack_spec_rng_uploads_follows_stepedge_full(monkeypatch, layout, enabled):
+    """`TRTLLM_QWEN4_EXP_TEP_STEPEDGE_FULL=1` enables `pack_spec_rng_uploads` on both DEP and TEP
+    ranks (while keeping TEP-only hooks off on DEP ranks), and stays off by default."""
+    monkeypatch.delenv(M.CTX_COLDIDX_ENV, raising=False)
+    monkeypatch.delenv(M.ONE_TIMING_EVENT_ENV, raising=False)
+    if enabled:
+        monkeypatch.setenv(M.TEP_STEPEDGE_FULL_ENV, "1")
+    else:
+        monkeypatch.delenv(M.TEP_STEPEDGE_FULL_ENV, raising=False)
+    monkeypatch.setattr(M, "_dp_decode_rank", lambda core, device: layout == "dep")
+    monkeypatch.setattr(M, "_tep4_layout", lambda core: layout == "tep4")
+    monkeypatch.setattr(M, "_is_sm103", lambda device: True)
+
+    core = SimpleNamespace()
+    hooks = M._runtime_hooks(None, core)
+    assert hooks.pack_spec_rng_uploads is enabled
+    assert hooks.spec_small_h2d is (enabled and layout == "tep4")
+
+
+def test_qsa_gated_compile_skips_unused_ungated_flavour():
+    """Neither `qsa_sparse_gqa_grouped_cute__decode` nor `qsa_paged_sparse_gqa_fp8_verify`
+    precompiles an unused ungated flavour when compiling a gated call."""
+    import inspect
+
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (
+        qsa_paged_sparse_gqa_fp8_verify as fp8_verify,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention import (
+        qsa_sparse_gqa_grouped_cute__decode as grouped_dec,
+    )
+
+    for mod in (fp8_verify, grouped_dec):
+        src = inspect.getsource(mod)
+        assert "flavours.append((False" not in src

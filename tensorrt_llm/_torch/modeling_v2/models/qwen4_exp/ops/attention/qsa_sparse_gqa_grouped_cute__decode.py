@@ -2685,13 +2685,9 @@ def sparse_gqa_grouped(
     # A launch plan depends on the call's row count: the first call of a geometry compiles every
     # plan its row counts can reach, so no serving step compiles one. Below `MIN_GROUPS` groups
     # the reach starts at the caller's `min_groups` (else at the call's own count), so a later
-    # call at fewer groups than the first, but not fewer than the caller routes, compiles none. A
-    # gated call also compiles the ungated flavours, which a mixed step's generation rows (and a
-    # draft-extend step's) call at the geometry a decode step calls gated.
+    # call at fewer groups than the first, but not fewer than the caller routes, compiles none.
     floor = min(MIN_GROUPS, n_groups if min_groups is None else int(min_groups))
     flavours = [(gated, gate_t, gate_stride, gate_hs)]
-    if gated:
-        flavours.append((False, q, 0, head_dim))
     for f_gated, f_gate, f_stride, f_hs in flavours:
         f_key = key[:13] + (f_gated,) + key[14:]
         planned_key = f_key[:5] + f_key[7:] + (floor,)

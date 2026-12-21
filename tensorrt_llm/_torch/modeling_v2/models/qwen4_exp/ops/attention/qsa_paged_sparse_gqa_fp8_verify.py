@@ -2183,13 +2183,10 @@ def fp8_sparse_gqa_verify_grouped(
     )
     # A launch plan depends on the call's row count: an eager step (a mixed step's
     # generation rows) meeting a new one would compile mid-serving, for seconds. The first
-    # call of a geometry compiles every plan its row counts can reach from the floor instead;
-    # a gated call also compiles the ungated flavour.
+    # call of a geometry compiles every plan its row counts can reach from the floor instead.
     floor = _floor(min_groups)
     if splits_given is None:
         flavours = [(gated, gate_t, gate_stride)]
-        if gated:
-            flavours.append((False, q, 0))
         max_groups = block_table.shape[0]
         for f_gated, f_gate, f_stride in flavours:
             f_key = key[:14] + (f_gated,) + key[15:]
