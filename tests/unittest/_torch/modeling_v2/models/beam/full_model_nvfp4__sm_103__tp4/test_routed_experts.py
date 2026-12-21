@@ -45,6 +45,10 @@ from tensorrt_llm._torch.modeling_v2.models.beam.ops.moe.beam_dispatch_combine i
     beam_dispatch_combine,
 )
 
+__extra_import_path__ = ["../../.."]
+from _validating import assert_within_ulp, certifying  # noqa: E402,F401
+
+op = routed_experts.nvfp4_routed_experts
 HIDDEN, INTER, TOP_K, SCALING = 5120, 640, 8, 2.5
 
 cpu_only = pytest.mark.cpu_only
@@ -437,16 +441,23 @@ def _case(tokens: int, pattern: str, seed: int, device="cuda", non_negative=Fals
     return h.to(device), ids.to(device), weights.float().to(device)
 
 
-PATTERNS = ["random", "concentrated", "few_experts", "zero_weights"]
+@cpu_only
+@pytest.mark.parametrize("bad_id", [-1, EXPERTS, 1])
+def test_invalid_expert_selection_is_rejected(bad_id):
+    h, ids, weights = _case(1, "random", seed=0, device="cpu")
+    ids[0] = torch.arange(TOP_K)
+    ids[0, 0] = bad_id
+    state = _operand_state(_fused_banks(EXPERTS, 128, 256, 128 * 32))
+    operands = nvfp4.BeamCheckpointLayoutNvfp4Sm103Tp4.expert_operands(state, 3)
+    with pytest.raises(AssertionError, match="duplicate expert|expert out of range"):
+        op.is_valid(h, ids, weights, operands, tune_max_rows=TOP_K)
 
 
 @needs_sm103
-@pytest.mark.parametrize("tokens", [1, 32, 129])
-@pytest.mark.parametrize("pattern", PATTERNS)
-def test_batched_routes_equal_each_token_alone_and_combine_exactly(
-    generated_layer, tokens, pattern
-):
-    h, ids, weights = _case(tokens, pattern, seed=tokens * 7 + len(pattern))
+@pytest.mark.parametrize("cell", op.CELLS, ids=lambda c: c.why)
+def test_batched_routes_equal_each_token_alone_and_combine_exactly(generated_layer, cell):
+    tokens = cell.spec["tokens"]
+    h, ids, weights = _case(**cell.spec, seed=cell.seed_base())
     record = {}
     local = _record_routes(
         h, ids, weights, generated_layer.operands, tune_max_rows=8 * 1024, record=record
@@ -474,10 +485,11 @@ def test_batched_routes_equal_each_token_alone_and_combine_exactly(
 
 
 @needs_sm103
-@pytest.mark.parametrize("tokens", [1, 32, 129])
-@pytest.mark.parametrize("pattern", PATTERNS)
+@pytest.mark.parametrize("cell", op.CELLS, ids=lambda c: c.why)
 def test_provider_equals_the_reference_provider_where_silu_is_exact(
-    saturated_layer, tokens, pattern
+    saturated_layer,
+    cell,
+    certifying,  # noqa: F811
 ):
     """Every gate output at least ``SILU_EXACT_FROM``: both activations compute silu(x) = x.
 
@@ -486,7 +498,8 @@ def test_provider_equals_the_reference_provider_where_silu_is_exact(
     quantization. Outside that range the two SiLU evaluations may differ in the last fp32 bit;
     the real-checkpoint replays compare that path against the entry provider.
     """
-    h, ids, weights = _case(tokens, pattern, seed=tokens * 7 + len(pattern), non_negative=True)
+    certifying(op)
+    h, ids, weights = _case(**cell.spec, seed=cell.seed_base(), non_negative=True)
     record = {}
     local = _record_routes(
         h, ids, weights, saturated_layer.operands, tune_max_rows=8 * 1024, record=record
@@ -495,6 +508,12 @@ def test_provider_equals_the_reference_provider_where_silu_is_exact(
     assert float(gates.float().min()) >= SILU_EXACT_FROM, float(gates.float().min())
     assert torch.equal(record["routes"], ref_routes)
     assert torch.equal(local, ref_local)
+    expected = op.reference(h, ids, weights, saturated_layer.operands, tune_max_rows=8 * 1024)
+    # The exact checks above use native GEMMs on both sides. PyTorch sums FC1 in a
+    # different order over 5120 columns. A BF16 rounding difference can change the
+    # FP4 input to FC2. On GB300 at 129 tokens this reached two rows and 5.1e-4
+    # relative RMS. Use one BF16 unit RMS and four at row scale for the outliers.
+    assert_within_ulp(local, expected, element_ulp=4.0, rms_ulp=1.0)
 
 
 @needs_sm103

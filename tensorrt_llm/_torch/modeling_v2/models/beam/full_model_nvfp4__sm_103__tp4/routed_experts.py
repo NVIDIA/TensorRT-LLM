@@ -38,10 +38,14 @@ import dataclasses
 
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.utils import ActivationType
 
 from .._constants import SUPPORTED_CONFIG
+from ..ops.activation.swiglu_fp32 import swiglu_fp32
+from ..ops.moe.beam_dispatch_combine import beam_dispatch_combine
 from .layout import GROUP
 
 HIDDEN_SIZE = SUPPORTED_CONFIG["hidden_size"]
@@ -121,58 +125,133 @@ def ordered_combine(
     return (acc * routed_scaling_factor).to(torch.bfloat16)
 
 
-@torch.no_grad()
-def nvfp4_routed_experts(
-    h: torch.Tensor,
-    ids: torch.Tensor,
-    weights: torch.Tensor,
-    operands: ExpertOperands,
-    *,
-    tune_max_rows: int,
-) -> torch.Tensor:
-    """The rank's MoE partial for ``h`` ``[T, 5120]`` bf16 -> ``[T, 5120]`` bf16 (before the TP sum).
+class BeamNvfp4RoutedExperts(OpWrapper):
+    """Grouped NVFP4 expert projections and Beam's ordered TP partial on one rank."""
 
-    ``ids`` ``[T, 8]`` int64 and ``weights`` ``[T, 8]`` fp32 are the router's selection and
-    normalized weights, used as given. ``tune_max_rows`` is the largest operator row count the
-    engine can issue (eight per token of its largest step), the autotuner's bound.
-    """
-    tokens = h.shape[0]
-    num_rows = tokens * EXPERTS_PER_TOKEN
-    # One token's expansion reshapes to a stride-0 view; the quantizer needs dense rows.
-    rows = (
-        h.unsqueeze(1)
-        .expand(tokens, EXPERTS_PER_TOKEN, HIDDEN_SIZE)
-        .reshape(num_rows, HIDDEN_SIZE)
-        .contiguous()
+    ARCHS = frozenset({Arch.SM_103})
+    CELLS = tuple(
+        Cell(
+            f"{shape}, {routing}",
+            dict(tokens=tokens, pattern=pattern),
+            seed=tokens * 7 + len(pattern),
+        )
+        for tokens, shape in ((1, "single decode row"), (32, "full warp"), (129, "partial tile"))
+        for pattern, routing in (
+            ("random", "independent top-8 routes"),
+            ("concentrated", "one expert receives every token"),
+            ("few_experts", "half the expert bank is idle"),
+            ("zero_weights", "every third route contributes zero"),
+        )
     )
-    fc1, fc1_sf = fp4_quantize(rows, operands.fc1_input_scale_inv, GROUP, False, True)
-    route_ids = ids.reshape(num_rows, 1).to(torch.int32)
-    unit_weights = torch.ones(num_rows, 1, dtype=torch.float32, device=h.device)
-    routes = torch.empty(num_rows, HIDDEN_SIZE, dtype=torch.bfloat16, device=h.device)
-    torch.ops.trtllm.fused_moe(
-        fc1,
-        route_ids,
-        unit_weights,
-        operands.fc1_weight,
-        None,
-        operands.fc2_weight,
-        None,
-        torch.bfloat16,
-        quant_scales=operands.quant_scales(),
-        input_sf=fc1_sf,
-        swizzled_input_sf=True,
-        tp_size=1,
-        tp_rank=0,
-        ep_size=1,
-        ep_rank=0,
-        use_fused_finalize=USE_FUSED_FINALIZE,
-        tune_max_num_tokens=tune_max_rows,
-        activation_type=int(ActivationType.Swiglu),
-        unpadded_hidden_size=HIDDEN_SIZE,
-        out_tensor=routes,
-    )
-    routes = routes.view(tokens, EXPERTS_PER_TOKEN, HIDDEN_SIZE)
-    return ordered_combine(routes, ids, weights)
+
+    @torch.no_grad()
+    def __call__(
+        self,
+        h: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        operands: ExpertOperands,
+        *,
+        tune_max_rows: int,
+    ) -> torch.Tensor:
+        """The rank's MoE partial for ``h`` ``[T, 5120]`` bf16 -> ``[T, 5120]`` bf16 (before the TP sum).
+
+        ``ids`` ``[T, 8]`` int64 and ``weights`` ``[T, 8]`` fp32 are the router's selection and
+        normalized weights, used as given. ``tune_max_rows`` is the largest operator row count the
+        engine can issue (eight per token of its largest step), the autotuner's bound.
+        """
+        tokens = h.shape[0]
+        num_rows = tokens * EXPERTS_PER_TOKEN
+        # One token's expansion reshapes to a stride-0 view; the quantizer needs dense rows.
+        rows = (
+            h.unsqueeze(1)
+            .expand(tokens, EXPERTS_PER_TOKEN, HIDDEN_SIZE)
+            .reshape(num_rows, HIDDEN_SIZE)
+            .contiguous()
+        )
+        fc1, fc1_sf = fp4_quantize(rows, operands.fc1_input_scale_inv, GROUP, False, True)
+        route_ids = ids.reshape(num_rows, 1).to(torch.int32)
+        unit_weights = torch.ones(num_rows, 1, dtype=torch.float32, device=h.device)
+        routes = torch.empty(num_rows, HIDDEN_SIZE, dtype=torch.bfloat16, device=h.device)
+        torch.ops.trtllm.fused_moe(
+            fc1,
+            route_ids,
+            unit_weights,
+            operands.fc1_weight,
+            None,
+            operands.fc2_weight,
+            None,
+            torch.bfloat16,
+            quant_scales=operands.quant_scales(),
+            input_sf=fc1_sf,
+            swizzled_input_sf=True,
+            tp_size=1,
+            tp_rank=0,
+            ep_size=1,
+            ep_rank=0,
+            use_fused_finalize=USE_FUSED_FINALIZE,
+            tune_max_num_tokens=tune_max_rows,
+            activation_type=int(ActivationType.Swiglu),
+            unpadded_hidden_size=HIDDEN_SIZE,
+            out_tensor=routes,
+        )
+        routes = routes.view(tokens, EXPERTS_PER_TOKEN, HIDDEN_SIZE)
+        return ordered_combine(routes, ids, weights)
+
+    def is_valid(
+        self,
+        h: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        operands: ExpertOperands,
+        *,
+        tune_max_rows: int,
+    ) -> None:
+        """Reject invalid routes before the int32 conversion in certification tests."""
+        assert h.ndim == 2 and h.shape[1] == HIDDEN_SIZE and h.dtype == torch.bfloat16
+        assert ids.dtype == torch.int64 and weights.dtype == torch.float32
+        assert ids.shape == weights.shape == (h.shape[0], EXPERTS_PER_TOKEN)
+        assert torch.all((ids >= 0) & (ids < operands.fc1_weight.shape[0])), "expert out of range"
+        ordered = ids.sort(dim=1).values
+        assert torch.all(ordered[:, 1:] != ordered[:, :-1]), "duplicate expert within a token"
+
+    def reference(
+        self,
+        h: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        operands: ExpertOperands,
+        *,
+        tune_max_rows: int,
+    ) -> torch.Tensor:
+        """Evaluate one expert at a time with the PyTorch references. Ignore the tuner bound."""
+
+        def expert(e: int, rows: torch.Tensor) -> torch.Tensor:
+            x, sf = fp4_quantize.reference(rows, operands.fc1_input_scale_inv, GROUP, False, True)
+            up, gate = nvfp4_gemm.reference(
+                x,
+                operands.fc1_weight[e].view(torch.uint8),
+                sf,
+                operands.fc1_block_scales[e].view(torch.uint8),
+                operands.fc1_alpha[e],
+                torch.bfloat16,
+            ).chunk(2, dim=-1)
+            act = swiglu_fp32.reference(gate, up)["act"]
+            x, sf = fp4_quantize.reference(act, operands.fc2_input_scale_inv[e], GROUP, False, True)
+            return nvfp4_gemm.reference(
+                x,
+                operands.fc2_weight[e].view(torch.uint8),
+                sf,
+                operands.fc2_block_scales[e].view(torch.uint8),
+                operands.fc2_alpha[e],
+                torch.bfloat16,
+            )
+
+        with true_fp32_matmul():
+            return beam_dispatch_combine.reference(h, ids, weights, expert, ROUTED_SCALING_FACTOR)
+
+
+nvfp4_routed_experts = BeamNvfp4RoutedExperts()
 
 
 __all__ = [
