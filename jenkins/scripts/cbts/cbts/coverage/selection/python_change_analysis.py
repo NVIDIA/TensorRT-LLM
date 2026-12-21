@@ -594,6 +594,7 @@ def _import_effects(
     *,
     added_exports: bool = False,
     annotation_imports: set[str] | None = None,
+    named_imports_checked: bool = False,
 ) -> list[str]:
     """Compare effects outside functions. Exclude verified additions."""
     effects = []
@@ -601,7 +602,10 @@ def _import_effects(
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        if isinstance(node, ast.If) and _trusted_type_checking_guard(node, tree.body):
+        if named_imports_checked:
+            if isinstance(node, ast.ImportFrom) and node.module != "__future__":
+                continue
+        elif isinstance(node, ast.If) and _trusted_type_checking_guard(node, tree.body):
             continue
         if annotation_imports and isinstance(node, ast.ImportFrom):
             node = copy.copy(node)
@@ -624,6 +628,7 @@ def _import_effects(
                 if old and not node.decorator_list and _new_private_field(child, old, tree):
                     continue
                 fields.append(child)
+            node = copy.copy(node)
             node.body = fields
         effects.append(ast.dump(node))
     return effects
@@ -925,16 +930,6 @@ def _module_import_from_delta(
         {current[local] for local in changed_locals if local in current},
         current.keys() - previous.keys(),
     )
-
-
-def _module_effects(tree: ast.Module) -> list[str]:
-    """Keep module statements outside the named import and declaration checks."""
-    return [
-        ast.dump(node)
-        for node in tree.body
-        if not isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-        and (not isinstance(node, ast.ImportFrom) or node.module == "__future__")
-    ]
 
 
 def _split_import_replaces_call(
@@ -2257,7 +2252,9 @@ def analyze_python_changes(
         binding_names.update(names)
     # Deleted statements can share an import's diff anchor. Compare complete images.
     if handled_import_from_delta and deleted_lines and old_tree is not None:
-        if _module_effects(old_tree) != _module_effects(tree):
+        if _import_effects(old_tree, named_imports_checked=True) != _import_effects(
+            tree, named_imports_checked=True
+        ):
             return PythonChangeFacts(set(), set(), {}, "unresolved import replacement")
     binding_names.update(deleted_binding_names)
 
