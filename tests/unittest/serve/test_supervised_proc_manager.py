@@ -1463,14 +1463,145 @@ def test_pgid_grandchild_killed_after_leader_exits(tmp_path: Path) -> None:
     gc_pid = int(gc_pid_file.read_text().strip())
 
     # Wait briefly for kernel process table to reflect termination of the grandchild.
+    # In containers whose PID 1 does not reap orphans, a killed grandchild remains
+    # in zombie ('Z'/'X') state where os.kill(pid, 0) still succeeds; treat both
+    # ESRCH and zombie state as terminated.
     def _gc_dead() -> bool:
         try:
             os.kill(gc_pid, 0)
-            return False
         except ProcessLookupError:
             return True
+        try:
+            stat_data = Path(f"/proc/{gc_pid}/stat").read_bytes()
+        except OSError:
+            return False
+        rparen = stat_data.rfind(b")")
+        if rparen == -1:
+            return False
+        fields = stat_data[rparen + 2 :].split()
+        return bool(fields) and fields[0] in (b"Z", b"X")
 
     _wait_until(_gc_dead, timeout=5.0)
+
+
+@pytest.mark.skipif(
+    not (sys.platform.startswith("linux") and os.path.isdir("/proc")),
+    reason="Requires Linux procfs to inspect zombie process/thread states",
+)
+def test_pgid_is_alive_ignores_zombie_only_group() -> None:
+    """A process group with only a zombie is dead, while live threads or unreadable members stay alive."""
+    from tensorrt_llm.serve._supervised.proc_manager import _pgid_is_alive
+
+    def _stat_state(pid: int) -> bytes | None:
+        try:
+            stat_data = Path(f"/proc/{pid}/stat").read_bytes()
+        except OSError:
+            return None
+        rparen = stat_data.rfind(b")")
+        if rparen == -1:
+            return None
+        fields = stat_data[rparen + 2 :].split()
+        return fields[0] if fields else None
+
+    # 1. Zombie-only group -> False; mixed group with an unreadable live member -> True.
+    proc = subprocess.Popen([sys.executable, "-c", "pass"], process_group=0)
+    live: subprocess.Popen[bytes] | None = None
+    try:
+        _wait_until(lambda: _stat_state(proc.pid) in (b"Z", b"X"), timeout=5.0)
+        os.killpg(proc.pid, 0)
+        assert not _pgid_is_alive(proc.pid)
+
+        live = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            process_group=proc.pid,
+        )
+        assert _pgid_is_alive(proc.pid)
+
+        real_open = open
+
+        def _deny_live_stat(path, *args, **kwargs):
+            if path == f"/proc/{live.pid}/stat":
+                raise PermissionError("simulated unreadable /proc/<pid>/stat")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=_deny_live_stat):
+            assert _pgid_is_alive(proc.pid)
+    finally:
+        if live is not None:
+            live.kill()
+            live.wait(timeout=5.0)
+        proc.wait(timeout=5.0)
+
+    # 2. Main thread exited via pthread_exit() (main stat='Z') while worker thread is alive -> True,
+    # including across a worker-thread handoff during /proc/<pid>/task scanning.
+    threaded = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent(
+                """\
+                import ctypes, sys, threading, time
+                def _handoff():
+                    sys.stdin.read(1)
+                    threading.Thread(target=time.sleep, args=(30,)).start()
+                threading.Thread(target=_handoff).start()
+                ctypes.CDLL(None).pthread_exit(None)
+                """
+            ),
+        ],
+        stdin=subprocess.PIPE,
+        process_group=0,
+    )
+    try:
+        _wait_until(lambda: _stat_state(threaded.pid) == b"Z", timeout=5.0)
+        assert _pgid_is_alive(threaded.pid)
+
+        task_dir = f"/proc/{threaded.pid}/task"
+        real_listdir = os.listdir
+        triggered = False
+
+        def _handoff_listdir(path):
+            nonlocal triggered
+            entries = real_listdir(path)
+            if path == task_dir and not triggered:
+                triggered = True
+                assert threaded.stdin is not None
+                threaded.stdin.write(b"x")
+                threaded.stdin.flush()
+                orig = set(entries)
+                _wait_until(
+                    lambda: len(real_listdir(task_dir)) == 2
+                    and bool(set(real_listdir(task_dir)) - orig),
+                    timeout=5.0,
+                )
+            return entries
+
+        with mock.patch("os.listdir", side_effect=_handoff_listdir):
+            assert _pgid_is_alive(threaded.pid)
+        assert _pgid_is_alive(threaded.pid)
+    finally:
+        threaded.kill()
+        threaded.wait(timeout=5.0)
+
+    # 3. Consecutive fork handoffs during /proc scanning never produce a false-dead verdict.
+    import io
+
+    snapshots = iter([["10", "11"], ["10", "12"], ["10", "13"]])
+
+    def _handoff_proc_listdir(path: str) -> list[str]:
+        return next(snapshots) if path == "/proc" else ["10"]
+
+    def _handoff_proc_open(path: str, *args, **kwargs):
+        if path in ("/proc/11/stat", "/proc/12/stat", "/proc/13/stat"):
+            raise FileNotFoundError(path)
+        return io.BytesIO(b"10 (leader) Z 1 10 10")
+
+    with (
+        mock.patch("os.listdir", side_effect=_handoff_proc_listdir),
+        mock.patch("builtins.open", side_effect=_handoff_proc_open),
+        mock.patch("os.killpg"),
+    ):
+        assert _pgid_is_alive(10)
 
 
 def test_engine_epoch_mismatch_and_shm_token_sweep(tmp_path: Path) -> None:

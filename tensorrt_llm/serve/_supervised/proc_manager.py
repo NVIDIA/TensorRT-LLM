@@ -44,6 +44,7 @@ import signal
 import socket
 import stat
 import subprocess  # nosec B404 - supervisor spawns managed engine and frontend processes without shell
+import sys
 import tempfile
 import threading
 import time
@@ -321,8 +322,160 @@ def _sanitize_engine_env() -> dict[str, str]:
     return env
 
 
+def _pid_has_non_zombie_task(pid_str: str) -> bool:
+    """Return True if any thread in ``/proc/<pid>/task`` is non-zombie or unreadable."""
+    task_dir = f"/proc/{pid_str}/task"
+    try:
+        tids = os.listdir(task_dir)
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except OSError:
+        return True
+    for tid in tids:
+        if not tid.isdigit():
+            continue
+        try:
+            with open(f"{task_dir}/{tid}/stat", "rb") as f:
+                data = f.read()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return True
+        rparen = data.rfind(b")")
+        if rparen == -1:
+            return True
+        fields = data[rparen + 2 :].split()
+        if not fields or fields[0] not in (b"Z", b"X"):
+            return True
+    # Re-enumerate once to catch a worker thread handoff (old thread spawned a
+    # replacement and exited between os.listdir and reading its stat).
+    try:
+        tids2 = os.listdir(task_dir)
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except OSError:
+        return True
+    seen_tids = set(tids)
+    return any(tid.isdigit() and tid not in seen_tids for tid in tids2)
+
+
+def _scan_proc_entries_for_pgid(entries: list[str], pgid: int) -> tuple[bool | None, bool]:
+    """Scan a snapshot of numeric ``/proc`` entries for members of ``pgid``.
+
+    Returns ``(result, saw_zombie)`` where ``result`` is:
+      - ``True`` if a confirmed non-zombie member (or non-zombie thread) is found,
+      - ``None`` if an unreadable/unparsable entry could belong to ``pgid``
+        (caller must treat the scan as inconclusive),
+      - ``False`` if all scanned entries were cleanly checked without finding
+        a live member in ``pgid``.
+    """
+    saw_zombie = False
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as f:
+                data = f.read()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            try:
+                if os.getpgid(int(name)) != pgid:
+                    continue
+            except ProcessLookupError:
+                continue
+            except OSError:
+                pass
+            return None, saw_zombie
+        rparen = data.rfind(b")")
+        if rparen == -1:
+            try:
+                if os.getpgid(int(name)) != pgid:
+                    continue
+            except ProcessLookupError:
+                continue
+            except OSError:
+                pass
+            return None, saw_zombie
+        fields = data[rparen + 2 :].split()
+        if len(fields) < 3:
+            try:
+                if os.getpgid(int(name)) != pgid:
+                    continue
+            except ProcessLookupError:
+                continue
+            except OSError:
+                pass
+            return None, saw_zombie
+        try:
+            pgrp = int(fields[2])
+        except ValueError:
+            return None, saw_zombie
+        if pgrp != pgid:
+            continue
+        state = fields[0]
+        if state in (b"Z", b"X"):
+            if _pid_has_non_zombie_task(name):
+                return True, saw_zombie
+            saw_zombie = True
+        else:
+            return True, saw_zombie
+    return False, saw_zombie
+
+
+def _pgid_has_non_zombie_member(pgid: int) -> bool | None:
+    """Return whether Linux ``/proc`` shows a non-zombie process in ``pgid``.
+
+    Returns ``True`` if at least one non-zombie member (or non-zombie thread
+    inside a process whose leader thread called ``pthread_exit()``) exists,
+    ``False`` if every member found in ``pgid`` is a fully zombie/dead process
+    (e.g. an orphaned grandchild awaiting reaping by a non-reaping container
+    PID 1), or ``None`` when non-Linux, ``/proc`` is unavailable/inconclusive,
+    or no entries for ``pgid`` were observed.
+    """
+    if not sys.platform.startswith("linux") or not os.path.isdir("/proc"):
+        return None
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    result, saw_zombie = _scan_proc_entries_for_pgid(entries, pgid)
+    if result is not False:
+        return result
+    if not saw_zombie:
+        return None
+    # Re-check any numeric PIDs spawned while scanning (e.g. a member that
+    # forked a replacement into ``pgid`` and exited before we read its stat).
+    # Require a quiescent ``/proc`` snapshot (no newly spawned PIDs) before
+    # concluding the group contains only zombies; otherwise fall back to None.
+    seen_entries = {name for name in entries if name.isdigit()}
+    for _ in range(2):
+        try:
+            entries_next = os.listdir("/proc")
+        except OSError:
+            return None
+        new_entries = [name for name in entries_next if name.isdigit() and name not in seen_entries]
+        if not new_entries:
+            return False
+        seen_entries.update(new_entries)
+        result_next, _ = _scan_proc_entries_for_pgid(new_entries, pgid)
+        if result_next is not False:
+            return result_next
+    return None
+
+
 def _pgid_is_alive(pgid: int) -> bool:
-    """Return True if at least one process in ``pgid`` still exists."""
+    """Return True if at least one non-zombie process in ``pgid`` still exists."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    live = _pgid_has_non_zombie_member(pgid)
+    if live is not None:
+        return live
+    # Re-probe once in case the last member exited during the /proc scan.
     try:
         os.killpg(pgid, 0)
         return True
