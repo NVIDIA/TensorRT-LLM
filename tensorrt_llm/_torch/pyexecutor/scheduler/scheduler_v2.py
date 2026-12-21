@@ -1699,8 +1699,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         # iteration as a stall even though the contributor is running. Deferring
         # is itself the progress in that case.
         deferred_behind_contributor = False
-        # Only context-only batches take Mamba snapshots inside the forward.
-        self._inforward_snapshot_rows_left = 0 if scheduled_gen else self._inforward_snapshot_rows
+        # Only context-only batches take Mamba snapshots inside the forward. A
+        # no-mix context-first pass drops its generation rows once a context
+        # chunk is scheduled, so its step is context-only.
+        self._inforward_snapshot_rows_left = (
+            0 if scheduled_gen and not no_mix_ctx_first else self._inforward_snapshot_rows
+        )
         first_chunk_contributors: dict = {}
         context_init_ids = (
             {
