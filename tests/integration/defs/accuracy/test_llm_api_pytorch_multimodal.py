@@ -510,9 +510,9 @@ class TestKimiK3(LlmapiAccuracyTestHarness):
     # thinks by default. preserve_caller_max_tokens keeps max_tokens=16384
     # over lm-eval's 512-token MMMU default — without it the CoT is truncated
     # before the response channel opens, the extractor silently falls back,
-    # and the score sinks toward the K2.5 reference floor (see
-    # references/mmmu.yaml): treat such a score with clean logs as a harness
-    # failure, not a model regression.
+    # and the score sinks toward about 81.6 (see references/mmmu.yaml):
+    # treat such a score with clean logs as a harness failure, not a model
+    # regression.
     EXTRA_EVALUATOR_KWARGS: ClassVar[dict] = dict(
         post_process_fn=extract_kimi_k3_mmmu_answer,
         preserve_caller_max_tokens=True,

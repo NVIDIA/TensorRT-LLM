@@ -641,9 +641,9 @@ def test_ctx_only_without_dwdp_sizes_from_ctx_parallelism(submit_module: ModuleT
 
 # ------------------------- online-EPLB /dev/shm mount ----------------------------
 BENCHMARK_UTILS_PATH = REPO_ROOT / "jenkins" / "scripts" / "perf" / "benchmark_utils.py"
-KIMI_K25_EPLB416_CONFIG = (
+DSV32_ONLINE_EPLB_CONFIG = (
     "tests/scripts/perf-sanity/disaggregated/"
-    "gb300_kimi-k25-thinking-fp4_8k1k_con1024_ctx1_dep4_gen1_dep32_eplb416_mtp3_ccb-NIXL.yaml"
+    "gb300_deepseek-v32-fp4_8k1k_con1024_ctx1_dep4_gen1_dep32_eplb256_mtp3_ccb-NIXL.yaml"
 )
 DSV4_STATIC_EPLB_CONFIG = (
     "tests/scripts/perf-sanity/disaggregated/"
@@ -752,7 +752,7 @@ def test_uses_online_eplb_rejects_non_mapping_extra_llm_api_config(
 
 def test_uses_online_eplb_on_checked_in_configs(benchmark_utils_module: ModuleType):
     assert benchmark_utils_module.uses_online_eplb(
-        _load_repo_yaml(KIMI_K25_EPLB416_CONFIG), str(REPO_ROOT)
+        _load_repo_yaml(DSV32_ONLINE_EPLB_CONFIG), str(REPO_ROOT)
     )
     assert not benchmark_utils_module.uses_online_eplb(
         _load_repo_yaml(DSV4_STATIC_EPLB_CONFIG), str(REPO_ROOT)
@@ -800,7 +800,7 @@ def test_ci_submit_adds_eplb_shm_mount_to_launch_script(
 ):
     test_id = (
         "perf/test_perf_sanity.py::test_e2e[disagg-gen_only-"
-        "gb300_kimi-k25-thinking-fp4_8k1k_con1024_ctx1_dep4_gen1_dep32_eplb416_mtp3_ccb-NIXL]"
+        "gb300_deepseek-v32-fp4_8k1k_con1024_ctx1_dep4_gen1_dep32_eplb256_mtp3_ccb-NIXL]"
     )
     test_list = tmp_path / "test_list.txt"
     test_list.write_text(test_id + "\n")
@@ -849,7 +849,7 @@ def test_local_submit_adds_eplb_shm_mount_to_launch_script(
 ):
     test_id = (
         "perf/test_perf_sanity.py::test_e2e[disagg-e2e-"
-        "gb300_kimi-k25-thinking-fp4_8k1k_con1024_ctx1_dep4_gen1_dep32_eplb416_mtp3_ccb-NIXL]"
+        "gb300_deepseek-v32-fp4_8k1k_con1024_ctx1_dep4_gen1_dep32_eplb256_mtp3_ccb-NIXL]"
     )
     _fake_sinfo(monkeypatch, local_submit_module, "gpu:4\n")
     launch = tmp_path / "launch.sh"
