@@ -525,7 +525,7 @@ storage variant without probing attributes or inferring behavior from optional t
 |---|---|---|---|---|
 | Mamba2 | `Mamba2VerifyMode` (`modules/mamba/replay_metadata.py`, `modules/mamba/cache_manager.py`) | `mamba2_verify_mode` | `INTERMEDIATE`, `REPLAY` | `uses_mamba_ssm_stochastic_rounding(requested, ssm_cache_dtype)` |
 | GDN | `GDNVerifyMode` (`modules/fla/gdn_metadata.py`, `modules/fla/cache_manager.py`) | `gdn_verify_mode` | `INTERMEDIATE`, `CACHED_REPLAY`, `FLASHINFER_RING_REPLAY`, `MTP_REPLAY` | `gdn_mtp_replay_layer_unsupported_reason(layer)` |
-| KDA | `KDAVerifyMode` (`modules/kimi_kda/kimi_k3_mamba_metadata.py`, `modules/kimi_kda/cache_manager.py`) | `kda_verify_mode` | `INTERMEDIATE`, `FUSED_REPLAY`, `MTP_REPLAY`, `CHECKPOINT` | `is_kda_verify_shape_supported(head_k_dim, head_dim, conv_kernel)` |
+| KDA | `KDAVerifyMode` (`modules/kimi_kda/kimi_k3_mamba_metadata.py`, `modules/kimi_kda/cache_manager.py`) | `kda_verify_mode` | `INTERMEDIATE`, `FUSED_REPLAY`, `MTP_REPLAY`, `CHECKPOINT`, `REPLAY_2FP4` | `is_kda_verify_shape_supported(head_k_dim, head_dim, conv_kernel)` |
 
 Rules:
 
@@ -547,6 +547,8 @@ Rules:
   returns a two-tensor `MambaLayerCache` view (`conv` and `temporal`) that exposes the family's
   `INTERMEDIATE` mode. On the manager, `mamba2_verify_mode` and `gdn_verify_mode` return `None`
   without speculative decoding, while `kda_verify_mode` returns `KDAVerifyMode.INTERMEDIATE`.
+  KDA 2FP4 is the exception. Its manager and layer views report `REPLAY_2FP4` for ordinary decode,
+  DSpark and context-only workers. Context-only workers have no replay history.
   On the Helix16 checkpoint manager, `kda_verify_mode` reports `KDAVerifyMode.CHECKPOINT` once
   checkpoint storage is selected, while a per-layer view reports `CHECKPOINT` only after its
   checkpoint buffers are bound.

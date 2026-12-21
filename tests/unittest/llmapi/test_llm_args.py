@@ -158,6 +158,32 @@ def test_checkpoint_io_policy_rejects_unknown_value() -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("kwargs", [
+    {
+        "load_format": "DUMMY"
+    },
+    {
+        "checkpoint_format": "MX"
+    },
+    {
+        "checkpoint_loader": object()
+    },
+    {
+        "model_kwargs": {
+            "num_hidden_layers": 1
+        }
+    },
+])
+def test_model_streamer_policy_rejects_incompatible_config(
+        kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValidationError,
+                       match="checkpoint_io_policy='model_streamer'"):
+        TorchLlmArgs(model=llama_model_path,
+                     checkpoint_io_policy="model_streamer",
+                     **kwargs)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("model_kwargs", "expected"),
     [
@@ -3405,8 +3431,38 @@ def test_KvCacheConfig_remote_cache_validation(tmp_path):
     # The default transport is NIXL with its defaults.
     nixl = remote(directory=str(tmp_path), donor={"size": 1 << 30}).transport
     assert isinstance(nixl, llm_args_mod.RemoteNixlTransportConfig)
-    assert (nixl.kind, nixl.transfer_timeout_s,
-            nixl.ucx_devices) == ("nixl", 30.0, None)
+    assert (nixl.kind, nixl.transfer_timeout_s, nixl.ucx_devices,
+            nixl.num_workers) == ("nixl", 30.0, None, None)
+    assert (level.io_threads, level.keep_copy_after_restore,
+            level.write_through, level.protected_copy_fraction,
+            level.staging_buffer_size) == (0, False, False, 1.0, 0)
+    # Valid NIXL async remote I/O + write-through configuration.
+    async_cfg = KvCacheConfig(
+        remote_cache_config={
+            "directory": str(tmp_path),
+            "transport": {
+                "kind": "nixl",
+                "num_workers": 4,
+            },
+            "level": {
+                "size": 64 << 30,
+                "io_threads": 2,
+                "keep_copy_after_restore": True,
+                "write_through": True,
+                "protected_copy_fraction": 0.5,
+                "staging_buffer_size": 256 << 20,
+            },
+        })
+    assert async_cfg.remote_cache_config is not None
+    assert isinstance(async_cfg.remote_cache_config.transport,
+                      llm_args_mod.RemoteNixlTransportConfig)
+    assert async_cfg.remote_cache_config.level is not None
+    assert async_cfg.remote_cache_config.transport.num_workers == 4
+    assert async_cfg.remote_cache_config.level.io_threads == 2
+    assert async_cfg.remote_cache_config.level.keep_copy_after_restore is True
+    assert async_cfg.remote_cache_config.level.write_through is True
+    assert async_cfg.remote_cache_config.level.protected_copy_fraction == 0.5
+    assert async_cfg.remote_cache_config.level.staging_buffer_size == 256 << 20
     assert KvCacheConfig().remote_cache_config is None
 
     for bad in (
@@ -3502,6 +3558,61 @@ def test_KvCacheConfig_remote_cache_validation(tmp_path):
             "transport": {
                 "kind": "nixl",
                 "transfer_timeout_s": float("inf")
+            }
+        },
+        {
+            "level": {
+                "size": 1,
+                "io_threads": 2
+            },
+            "transport": {
+                "kind": "fabric"
+            }
+        },
+        {
+            "level": {
+                "size": 1,
+                "write_through": True
+            }
+        },
+        {
+            "level": {
+                "size": 1,
+                "io_threads": 2,
+                "write_through": True
+            },
+            "transport": {
+                "kind": "fabric"
+            }
+        },
+        {
+            "level": {
+                "size": 1,
+                "io_threads": 257
+            }
+        },
+        {
+            "level": {
+                "size": 1,
+                "protected_copy_fraction": 1.5
+            }
+        },
+        {
+            "donor": {
+                "size": 1 << 30
+            },
+            "transport": {
+                "kind": "nixl",
+                "num_workers": 0
+            }
+        },
+        {
+            "donor": {
+                "size": 1 << 30
+            },
+            "transport": {
+                "kind": "fabric",
+                "num_workers": 2
             }
         },
             # The old flat fields are gone.

@@ -1529,6 +1529,7 @@ def test_v2_layer_spec_costing_preserves_sink_and_reuse_policy() -> None:
     manager._has_cp_helix = False
     manager.max_attention_window_vec = [128, 128, 128, None]
     manager.tokens_per_block = 64
+    manager._ledger_tokens_per_block = 64
     manager.max_batch_size = 2
     manager.max_num_tokens = 256
     manager._generation_kv_capacity_headroom = 1
@@ -1641,6 +1642,7 @@ def test_v2_quota_from_max_tokens_models_context_swa_scratch(preemption):
     manager.pp_layers = [4, 5, 6]
     manager.max_attention_window_vec = [128, 128, None]
     manager.tokens_per_block = 64
+    manager._ledger_tokens_per_block = 64
     manager.max_batch_size = 4
     manager.gen_preemption_headroom = 2 if preemption else 0
     manager.max_num_tokens = 1000

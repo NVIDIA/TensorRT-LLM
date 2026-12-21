@@ -102,6 +102,8 @@ def _manager(offload: bool) -> Mock:
     # The page-table builder accepts only a KVCacheManagerV2.
     return Mock(
         spec=KVCacheManagerV2,
+        dkv=None,
+        independent_draft_layer_ids=frozenset(),
         get_disagg_pool_view_partition=None,
         get_disagg_ignored_roles=lambda: frozenset(),
         impl=impl,
