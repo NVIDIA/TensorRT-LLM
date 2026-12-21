@@ -5,6 +5,7 @@
 import array
 import asyncio
 import base64
+import copy
 import dataclasses
 import functools
 import importlib
@@ -93,6 +94,7 @@ from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
 from tensorrt_llm.serve._base.request_context import RequestContext
 from tensorrt_llm.serve._base.routing import (RoleGroup, ServerCapabilities,
                                               attach_routers)
+from tensorrt_llm.serve._base.serving import BaseServing
 from tensorrt_llm.serve._base.sse import chat_stream_generator
 from tensorrt_llm.serve._frontend_processes import (_frontend_affinity_ports,
                                                     _frontend_ready_timeout_s)
@@ -102,7 +104,8 @@ from tensorrt_llm.serve.api.anthropic.serving import (
     AnthropicMessagesServing)
 from tensorrt_llm.serve.api.ops.system.serving import SystemServing
 from tensorrt_llm.serve.chat_tokenization import tokenize_harmony_chat_request
-from tensorrt_llm.serve.chat_utils import (load_chat_template,
+from tensorrt_llm.serve.chat_utils import (MM_EMBEDS_MAX_BYTES_ENV,
+                                           load_chat_template,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
 from tensorrt_llm.serve.cluster_storage import create_cluster_storage_client
@@ -154,6 +157,7 @@ from tensorrt_llm.serve.postprocess_handlers import (
     responses_api_streaming_post_processor, select_postproc_strategy)
 from tensorrt_llm.serve.prompt_embeds import (DISABLED_MESSAGE,
                                               ChatPromptEmbedsPart,
+                                              byte_limit_from_env,
                                               decode_prompt_embeds,
                                               has_prompt_embeds_parts,
                                               model_hidden_size,
@@ -911,7 +915,10 @@ class OpenAIServer:
         self.metadata_server = (create_metadata_server(metadata_server_cfg)
                                 if self._registers_server else None)
         self.disagg_cluster_config = disagg_cluster_config
-        self.multimodal_server_config = multimodal_server_config
+        # A copy, so neither the media-IO defaults nor the embeddings limit
+        # below reach another server built from the same config.
+        self.multimodal_server_config = copy.copy(multimodal_server_config
+                                                  or MultimodalServerConfig())
         # Seed media-IO decode defaults from the model's input processor, then
         # let the server's --media_io_kwargs win (per-request kwargs still
         # override at request time).
@@ -920,12 +927,11 @@ class OpenAIServer:
             model_pref = ip.get_preferred_media_io_kwargs() or {}
             _validate_media_io_kwargs(model_pref)
             if model_pref:
-                cfg = self.multimodal_server_config or MultimodalServerConfig()
+                cfg = self.multimodal_server_config
                 merged = {m: dict(kw) for m, kw in model_pref.items()}
                 for modality, kw in (cfg.media_io_kwargs or {}).items():
                     merged.setdefault(modality, {}).update(kw)
                 cfg.media_io_kwargs = merged
-                self.multimodal_server_config = cfg
         if server_role is ServerRole.VISUAL_GEN and self._is_visual_gen:
             from tensorrt_llm.serve.api.visual_gen.utils import \
                 check_path_response_policy
@@ -937,6 +943,15 @@ class OpenAIServer:
         # Read at startup so a bad TRTLLM_PROMPT_EMBEDS_MAX_BYTES fails here.
         self._prompt_embeds_max_bytes = (prompt_embeds_max_bytes()
                                          if enable_prompt_embeds else None)
+        # TRTLLM_MM_EMBEDS_MAX_BYTES, if set, replaces the configured limit;
+        # every OpenAIServer reads it at startup, so a bad value fails here.
+        self.multimodal_server_config.embeds_max_bytes = byte_limit_from_env(
+            envs.TRTLLM_MM_EMBEDS_MAX_BYTES, MM_EMBEDS_MAX_BYTES_ENV,
+            self.multimodal_server_config.embeds_max_bytes)
+        logger.info(
+            "Per-request embeddings limits: image/video embeddings "
+            f"{self.multimodal_server_config.embeds_max_bytes} bytes, "
+            f"prompt_embeds {self._prompt_embeds_max_bytes or 'disabled'}.")
         self._internal_disagg_auth_key = internal_disagg_auth_key
         self._enable_rl_control_endpoints = enable_rl_control_endpoints
         self._rl_control_api_key = rl_control_api_key
@@ -1591,15 +1606,7 @@ class OpenAIServer:
         HTTPStatus.INTERNAL_SERVER_ERROR: "InternalServerError",
     }
 
-    @staticmethod
-    def create_error_response(
-            message: str,
-            err_type: str = "BadRequestError",
-            status_code: HTTPStatus = HTTPStatus.BAD_REQUEST,
-            error_code: Optional[Union[int, str]] = None) -> Response:
-        error_response = error_body(message, err_type, status_code, error_code)
-        return JSONResponse(content=error_response.model_dump(),
-                            status_code=status_code.value)
+    create_error_response = staticmethod(BaseServing.create_error_response)
 
     def _create_error_response_for_exception(
             self,
@@ -1730,6 +1737,11 @@ class OpenAIServer:
                 harmony_adapter_factory=get_harmony_adapter
                 if self.use_harmony else None,
                 chat_template=self.chat_template,
+                # Only the embeddings limit: the truncate routes keep the
+                # loader's own media decode defaults.
+                multimodal_server_config=MultimodalServerConfig(
+                    embeds_max_bytes=self.multimodal_server_config.
+                    embeds_max_bytes),
             )
             self.resource_governor.register_routes(self.app)
         else:

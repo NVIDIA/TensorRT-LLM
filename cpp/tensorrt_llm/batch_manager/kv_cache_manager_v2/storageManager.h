@@ -743,12 +743,11 @@ private:
     [[nodiscard]] size_t backgroundRemoteWriteBudget() const noexcept;
     //! The client of a remote tier's rendezvous directory, created on first use; null for any other tier.
     SharedPtr<RemoteMemClient> remoteClientFor(CacheTierConfig const& tier);
-    //! A hot-to-remote or remote-to-hot migration: the cold-page codec runs against the page-staging buffer and the
-    //! remote level's client moves the bytes. Separate from the disk path.
+    //! Copy hot pools directly for mapped memory with the default codec. Otherwise run the codec on staging.
     void submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel srcLevel, LayerGroupId batchingLayerGroupId,
         PageIndexPair const* pageIndices, size_t numPages, CUstream stream, bool requireRemoteWriteConfirm = false);
-    //! A cold-to-cold migration where either side is a remote level, through the page-staging buffer. A failed
-    //! transfer on the host throws RemoteMemError before any page is pointed at its new slot.
+    //! Copy encoded pages directly within one mapped client or between that client and local memory.
+    //! Stage transfers across clients so a failed read or write retires only the affected client.
     void submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel srcLevel, PoolGroupIndex dstPgIdx,
         PoolGroupIndex srcPgIdx, PageIndexPair const* pageIndices, size_t numPages, CUstream stream,
         bool requireRemoteWriteConfirm = false);
@@ -778,6 +777,7 @@ private:
     void recordDroppedPage(Page const& page, bool belowPriorityThreshold = false);
 
     bool mEnableStats;
+    bool const mUsesDefaultConcatCodec;
     std::map<std::pair<CacheLevel, PoolGroupIndex>, StorageMovementStatistics> mMovementStats;
     LifeCycleRegistry const& mLifeCycles;
     std::shared_ptr<EventSink> mEventSink;
