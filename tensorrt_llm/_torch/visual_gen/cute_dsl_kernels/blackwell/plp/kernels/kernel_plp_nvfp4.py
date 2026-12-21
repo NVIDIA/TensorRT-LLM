@@ -121,7 +121,7 @@ from .common import (
     PACKED_QUERY_ROWS_PER_HEAD,
     PARTIAL_ROW_PITCH,
     TILE,
-    _copy_packed_kv,
+    cp_async_bulk_1d_global2shared,
     _pack_float8_codes,
     thread_fmax,
     _tmem_acquire,
@@ -2974,11 +2974,11 @@ class BlackwellPlpAttentionForward:
                 if shared_cluster:
                     _multicast_packed_kv(dest, src, handle.barrier, peer_ready + index, phase, lead)
                 else:
-                    _copy_packed_kv(dest, src, PACKED_KV_SLOT, handle.barrier)
+                    cp_async_bulk_1d_global2shared(dest, src, PACKED_KV_SLOT, handle.barrier)
             else:
                 _multicast_packed_kv(dest, src, handle.barrier, peer_ready + index, phase, lead)
         else:
-            _copy_packed_kv(dest, src, PACKED_KV_SLOT, handle.barrier)
+            cp_async_bulk_1d_global2shared(dest, src, PACKED_KV_SLOT, handle.barrier)
 
     def s2t_copy_and_partition(self, sSF: cute.Tensor, tSF: cute.Tensor):
         """Partition a scale-factor tensor for the shared-memory to tensor-memory copy."""

@@ -51,10 +51,10 @@ from . import tile_scheduler
 from .common import (
     PARTIAL_ROW_PITCH,
     TILE,
-    _copy_packed_kv,
     _pack_float8_codes,
     _tmem_acquire,
     _tmem_release,
+    cp_async_bulk_1d_global2shared,
     make_aligned_tensor,
     make_thread_cooperative_group,
     offset_pipeline,
@@ -819,7 +819,7 @@ class _BlackwellRotatedAttention:
                 destination, source, handle.barrier, peer + handle.index, phase, leader, mc_mask
             )
         else:
-            _copy_packed_kv(destination, source, self.packed_kv_slot, handle.barrier)
+            cp_async_bulk_1d_global2shared(destination, source, self.packed_kv_slot, handle.barrier)
 
     @cute.jit
     def load_tiles(

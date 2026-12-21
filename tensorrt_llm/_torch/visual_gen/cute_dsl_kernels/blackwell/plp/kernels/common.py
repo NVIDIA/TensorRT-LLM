@@ -70,9 +70,15 @@ def _tmem_release():
 
 
 @cute.jit
-def _copy_packed_kv(dst, src, size: int, barrier):
-    """Start the bulk copy of `size` bytes at `src` in global memory to `dst` in shared memory;
-    `barrier` counts the bytes."""
+def cp_async_bulk_1d_global2shared(dst, src, size: int, barrier):
+    """Start an asynchronous copy of `size` bytes from `src` in global memory to `dst` in the
+    shared memory of this CTA.
+
+    The copy moves the bytes as they are. It does not use a TMA descriptor and it does not
+    swizzle. When the copy is complete, the byte count of `barrier` decreases by `size`. One
+    thread of the calling warp issues the copy. The two addresses and `size` must be multiples
+    of 16 bytes.
+    """
     with cute.arch.elect_one():
         cute.arch.inline_ptx(
             "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes "
