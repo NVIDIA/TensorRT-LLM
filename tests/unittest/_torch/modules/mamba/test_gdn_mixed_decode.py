@@ -18,6 +18,18 @@ from tensorrt_llm._utils import is_sm_100f
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 
 
+def _flashinfer_prefill_enabled() -> bool:
+    return gdn_dispatch.GDNKernelDispatch(
+        head_k_dim=128,
+        head_v_dim=128,
+        num_k_heads_per_tp=4,
+        num_v_heads_per_tp=8,
+        conv_dim_per_tp=2048,
+        conv_kernel_size=4,
+        activation="silu",
+    ).use_flashinfer_prefill
+
+
 def _make_layer(*, fused_prefill: bool = False) -> Qwen3NextGatedDeltaNet:
     layer = Qwen3NextGatedDeltaNet.__new__(Qwen3NextGatedDeltaNet)
     torch.nn.Module.__init__(layer)
@@ -57,7 +69,7 @@ def prefill_backend(
         "FORCE_DETERMINISTIC", "0" if request.param == "flashinfer_workspace" else "1"
     )
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1" if use_flashinfer else "0")
-    if use_flashinfer and not gdn_dispatch.use_flashinfer_gdn_prefill():
+    if use_flashinfer and not _flashinfer_prefill_enabled():
         pytest.skip("FlashInfer GDN prefill is unavailable on this GPU")
     yield request.param
 
@@ -230,7 +242,7 @@ def test_fused_prefill_conv_under_force_deterministic(
     gets next to decodes; without it a context-only batch keeps the fused path."""
     monkeypatch.setenv("FORCE_DETERMINISTIC", "1" if deterministic else "0")
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1" if use_flashinfer else "0")
-    if use_flashinfer and not gdn_dispatch.use_flashinfer_gdn_prefill():
+    if use_flashinfer and not _flashinfer_prefill_enabled():
         pytest.skip("FlashInfer GDN prefill is unavailable on this GPU")
     torch.manual_seed(42)
     assert gdn_prefill_conv_supported(128, 128, 4, "silu", 2048, 4)
@@ -300,7 +312,7 @@ def test_forward_core_runs_prefill_groups_from_host_offsets(
     """A batch with more prefill requests than the state workspace holds runs in groups."""
     monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
-    if not gdn_dispatch.use_flashinfer_gdn_prefill() or is_sm_100f():
+    if not _flashinfer_prefill_enabled() or is_sm_100f():
         pytest.skip("Only FlashInfer GDN prefill on SM90/SM120 uses a state workspace")
     torch.manual_seed(42)
     layer = _make_layer()

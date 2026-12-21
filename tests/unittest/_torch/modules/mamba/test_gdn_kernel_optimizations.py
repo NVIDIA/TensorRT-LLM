@@ -958,7 +958,12 @@ def test_gdn_replay_verify_dispatches_by_history_layout(monkeypatch, ring_mode):
         calls.clear()
         num_decodes, draft_token_num = 3, 4
         conv_dim = 64
-        conv_buf = torch.zeros(num_decodes, conv_dim, draft_token_num, dtype=torch.bfloat16)
+        conv_buf = (
+            torch.arange(num_decodes * conv_dim * draft_token_num, dtype=torch.bfloat16)
+            .reshape(num_decodes, conv_dim, draft_token_num)
+            .contiguous()
+        )
+        expected_flat = conv_buf.transpose(1, 2).reshape(num_decodes, draft_token_num, conv_dim)
         monkeypatch.setattr(
             gdn_dispatch,
             "causal_conv1d_update_triton",
@@ -1001,6 +1006,11 @@ def test_gdn_replay_verify_dispatches_by_history_layout(monkeypatch, ring_mode):
         assert q_t.untyped_storage().data_ptr() == k_t.untyped_storage().data_ptr()
         assert q_t.untyped_storage().data_ptr() == v_t.untyped_storage().data_ptr()
         assert q_t.stride(1) == k_t.stride(1) == v_t.stride(1) == conv_dim
+        assert torch.equal(q_t, expected_flat[..., :16].reshape(num_decodes, draft_token_num, 2, 8))
+        assert torch.equal(
+            k_t, expected_flat[..., 16:32].reshape(num_decodes, draft_token_num, 2, 8)
+        )
+        assert torch.equal(v_t, expected_flat[..., 32:].reshape(num_decodes, draft_token_num, 4, 8))
     else:
         assert set(calls) == {"triton"}
         kwargs = calls["triton"]

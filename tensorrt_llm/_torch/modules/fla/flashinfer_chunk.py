@@ -44,6 +44,7 @@ from typing import Literal, Optional, Tuple, Union
 import torch
 
 from tensorrt_llm._torch.modules.fla._flashinfer_compat import (
+    get_current_sm_version,
     get_flashinfer_module,
     get_sm100_prefill_direct_launcher,
 )
@@ -135,7 +136,11 @@ def chunk_gated_delta_rule_indexed_direct(
     launching when the direct launcher is unavailable or the sequence count is
     above the indexed threshold; the caller then uses the generic entry."""
     enabled = _INDEXED_STATE_IO if indexed_state_io is None else indexed_state_io
-    if not enabled or cu_seqlens.shape[0] - 1 > _INDEXED_STATE_IO_MAX_SEQS or not is_sm_100f():
+    if (
+        not enabled
+        or cu_seqlens.shape[0] - 1 > _INDEXED_STATE_IO_MAX_SEQS
+        or not is_sm_100f(get_current_sm_version(pool.device))
+    ):
         return False
     launcher = get_sm100_prefill_direct_launcher()
     if launcher is None:
@@ -285,12 +290,13 @@ def chunk_gated_delta_rule(
     # (``use_cp=False``) and a handful of sequences: the indexed variant pays
     # ~1 us per sequence.
     indexed_io_enabled = _INDEXED_STATE_IO if indexed_state_io is None else indexed_state_io
+    sm100f = is_sm_100f(get_current_sm_version(initial_state.device))
     if (
         indexed_io_enabled
         and inplace_indexed_state_update
         and use_cp is False
         and cu_seqlens.shape[0] - 1 <= _INDEXED_STATE_IO_MAX_SEQS
-        and is_sm_100f()
+        and sm100f
     ):
         assert initial_state_indices is not None
         assert initial_state_indices.dtype in (torch.int32, torch.int64), (
@@ -340,7 +346,7 @@ def chunk_gated_delta_rule(
     # only the gmem load/store format), so passing bf16/fp16 state there is
     # numerically identical to the fp32 round-trip while moving half the bytes.
     # SM90/SM120 still require fp32 state.
-    state_dtype = initial_state.dtype if is_sm_100f() else torch.float32
+    state_dtype = initial_state.dtype if sm100f else torch.float32
     num_seqs = cu_seqlens.shape[0] - 1
     if state_workspace is not None:
         assert len(state_workspace) == 2

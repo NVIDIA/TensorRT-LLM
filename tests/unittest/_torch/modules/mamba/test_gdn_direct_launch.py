@@ -201,10 +201,10 @@ def test_fused_prefill_conv_takes_the_direct_scan_launch(monkeypatch, ctx_lens):
     straight from its packed views: the launcher gets bit-identical q / k / v / alpha / beta, slots and lengths as
     through the public adapter, and the output and states are bitwise the adapter's."""
     monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
-    if not gd.use_flashinfer_gdn_prefill():
-        pytest.skip("FlashInfer GDN prefill is unavailable")
     dev = "cuda"
     mixer = _make_fused_prefill_mixer()
+    if not mixer._dispatch.use_flashinfer_prefill:
+        pytest.skip("FlashInfer GDN prefill is unavailable")
     assert mixer._dispatch.fused_prefill_conv
     conv_dim = mixer.conv_dim_per_tp
     width = mixer.conv_kernel_size - 1

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import types
 from types import SimpleNamespace
+from typing import Optional
 
 import pytest
 import torch
@@ -26,6 +27,7 @@ from tensorrt_llm._torch.modules.fla import _flashinfer_compat as fi_compat
 from tensorrt_llm._torch.modules.fla import (
     flashinfer_cached_replay,
     flashinfer_chunk,
+    fused_recurrent,
     fused_sigmoid_gating_recurrent,
     gdn_dispatch,
 )
@@ -33,11 +35,22 @@ from tensorrt_llm._torch.modules.fla.chunk import chunk_gated_delta_rule as trit
 from tensorrt_llm._utils import is_flashinfer_gdn_decode_supported_arch, is_sm_100f
 
 
+def _reset_compat_caches() -> None:
+    fi_compat._sm_version_for_device.cache_clear()
+    fi_compat.get_flashinfer_module.cache_clear()
+    fi_compat._get_flashinfer_gdn_prefill_module.cache_clear()
+    fi_compat.get_sm100_prefill_direct_launcher.cache_clear()
+    fi_compat._bf16_state_decode_compat = None
+    fi_compat._ring_replay_compat = None
+    fi_compat._wide_vec_entries.clear()
+    fi_compat._cu_streams.clear()
+
+
 @pytest.fixture
 def _clean_compat_caches():
-    fi_compat.clear_compat_caches()
+    _reset_compat_caches()
     yield
-    fi_compat.clear_compat_caches()
+    _reset_compat_caches()
 
 
 def _make_dispatch(**overrides) -> gdn_dispatch.GDNKernelDispatch:
@@ -58,10 +71,14 @@ def _make_dispatch(**overrides) -> gdn_dispatch.GDNKernelDispatch:
 @pytest.mark.cpu_only
 def test_gdn_dispatch_single_point_env_resolution_and_gate_convention(monkeypatch):
     """All 7 GDN env vars resolve once at init and expose explicit prefill_g_is_linear."""
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda: True)
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda: True)
-    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda: False)
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_prefill_available", lambda: True)
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: True
+    )
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: True
+    )
+    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: False)
+    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_prefill_available", lambda *_args, **_kw: True)
     monkeypatch.setattr(
         gdn_dispatch,
         "get_bf16_state_decode_compat",
@@ -151,7 +168,7 @@ def test_compat_missing_prefill_direct_launcher_falls_back_to_public(monkeypatch
         raise ImportError(name)
 
     monkeypatch.setattr(fi_compat.importlib, "import_module", fake_import)
-    monkeypatch.setattr(flashinfer_chunk, "is_sm_100f", lambda: True)
+    monkeypatch.setattr(flashinfer_chunk, "is_sm_100f", lambda *_args, **_kw: True)
 
     assert fi_compat.get_sm100_prefill_direct_launcher() is None
     q = torch.zeros(1, 4, 2, 16, dtype=torch.bfloat16)
@@ -281,7 +298,9 @@ def test_compat_ring_replay_incompatibility_disables_ring_cleanly(monkeypatch, a
         lambda name: fake_mod if name.endswith("gdn_decode_bf16_wy_ucache_flush") else None,
     )
     monkeypatch.setattr(
-        flashinfer_cached_replay, "is_flashinfer_gdn_decode_supported_arch", lambda: True
+        flashinfer_cached_replay,
+        "is_flashinfer_gdn_decode_supported_arch",
+        lambda *_args, **_kw: True,
     )
     assert fi_compat.get_ring_replay_compat().available is False
     assert flashinfer_cached_replay.is_flashinfer_cached_replay_available() is False
@@ -293,18 +312,22 @@ def test_gdn_dispatch_short_circuits_flashinfer_probes(monkeypatch):
     monkeypatch.setattr(
         gdn_dispatch,
         "is_flashinfer_prefill_available",
-        lambda: pytest.fail("prefill probe must short-circuit"),
+        lambda *_args, **_kw: pytest.fail("prefill probe must short-circuit"),
     )
     monkeypatch.setattr(
         gdn_dispatch,
         "get_bf16_state_decode_compat",
         lambda: pytest.fail("decode probe must short-circuit"),
     )
-    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda: False)
+    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: False)
 
     # Case 1: Disabled via environment variables on supported arch.
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda: True)
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda: True)
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: True
+    )
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: True
+    )
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "0")
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "1")
     d_disabled = _make_dispatch()
@@ -312,8 +335,12 @@ def test_gdn_dispatch_short_circuits_flashinfer_probes(monkeypatch):
     assert d_disabled.flashinfer_decode_eligible is False
 
     # Case 2: Unsupported arch with env vars enabled.
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda: False)
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda: False)
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: False
+    )
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: False
+    )
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "0")
     d_arch = _make_dispatch()
@@ -321,7 +348,9 @@ def test_gdn_dispatch_short_circuits_flashinfer_probes(monkeypatch):
     assert d_arch.flashinfer_decode_eligible is False
 
     # Case 3: Non-128 head dim on supported decode arch skips decode probe.
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda: True)
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: True
+    )
     d_head64 = _make_dispatch(head_k_dim=64, head_v_dim=64, conv_dim_per_tp=1024)
     assert d_head64.flashinfer_decode_eligible is False
 
@@ -366,9 +395,13 @@ def test_gdn_dispatch_isolates_blackwell_kernel_imports(monkeypatch):
 @pytest.mark.cpu_only
 def test_gdn_dispatch_decode_direct_launch_guards_multitoken_batches(monkeypatch):
     """Multi-token or missing-cu_seqlens decode calls fall back to Triton instead of T=1 direct launch."""
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda: False)
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda: True)
-    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda: True)
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: False
+    )
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: True
+    )
+    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: True)
     monkeypatch.setattr(
         gdn_dispatch,
         "get_bf16_state_decode_compat",
@@ -449,10 +482,15 @@ def test_prefill_fallback_on_missing_api_plain_kernel_cuda_or_shape(monkeypatch,
     """Incompatible FlashInfer prefill module, plain binding, CUDA version, or K!=V selects Triton."""
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "1")
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda: True)
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda: False)
-    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda: True)
-    monkeypatch.setattr(fi_compat, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: True
+    )
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: False
+    )
+    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: True)
+    monkeypatch.setattr(gdn_dispatch, "get_current_sm_version", lambda *_args, **_kw: 100)
+    monkeypatch.setattr(fi_compat, "get_current_sm_version", lambda *_args, **_kw: 100)
     monkeypatch.setattr(
         fi_compat, "_cuda_major_version", lambda: 12 if case == "cuda12_sm100" else 13
     )
@@ -496,9 +534,13 @@ def test_decode_fallback_when_compat_import_raises(monkeypatch, exc_cls):
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "0")
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "0")
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN_VERIFY", "0")
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda: False)
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda: True)
-    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda: True)
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: False
+    )
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: True
+    )
+    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: True)
 
     def fake_import(name: str):
         if name == "flashinfer.gdn_kernels.gdn_decode_bf16_state":
@@ -518,15 +560,24 @@ def test_indexed_state_io_override_beats_module_default(monkeypatch):
     direct_calls: list[dict[str, object]] = []
     public_calls: list[dict[str, object]] = []
     gather_calls: list[int] = []
+    scatter_calls: list[tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = []
 
     def fake_direct(*args, **kwargs):
         direct_calls.append(kwargs)
 
     def fake_public(**kwargs):
         public_calls.append(kwargs)
-        return kwargs["output"], kwargs["initial_state"]
+        sentinel = torch.full_like(kwargs["output_state"], 7.5)
+        return kwargs["output"], sentinel
 
-    monkeypatch.setattr(flashinfer_chunk, "is_sm_100f", lambda: True)
+    def fake_scatter(src, dst, idx):
+        scatter_calls.append((src, dst, idx))
+        if idx is None:
+            dst.copy_(src.to(dst.dtype))
+        else:
+            dst[idx] = src.to(dst.dtype)
+
+    monkeypatch.setattr(flashinfer_chunk, "is_sm_100f", lambda *_args, **_kw: True)
     monkeypatch.setattr(flashinfer_chunk, "get_sm100_prefill_direct_launcher", lambda: fake_direct)
     monkeypatch.setattr(
         flashinfer_chunk,
@@ -541,9 +592,7 @@ def test_indexed_state_io_override_beats_module_default(monkeypatch):
             torch.zeros(len(indices), *pool.shape[1:], dtype=kw.get("out_dtype", torch.float32)),
         )[1],
     )
-    monkeypatch.setattr(
-        flashinfer_chunk, "cast_scatter_fp32_vk_to_vk", lambda *args, **kwargs: None
-    )
+    monkeypatch.setattr(flashinfer_chunk, "cast_scatter_fp32_vk_to_vk", fake_scatter)
 
     q = torch.zeros(1, 4, 2, 16, dtype=torch.bfloat16)
     k = torch.zeros(1, 4, 2, 16, dtype=torch.bfloat16)
@@ -591,6 +640,11 @@ def test_indexed_state_io_override_beats_module_default(monkeypatch):
     assert len(direct_calls) == 0
     assert len(gather_calls) == 1
     assert len(public_calls) == 1 and "state_indices" not in public_calls[0]
+    assert len(scatter_calls) == 1
+    assert scatter_calls[0][1] is pool
+    assert torch.equal(scatter_calls[0][2], indices)
+    assert torch.all(pool[1] == 7.5)
+    assert torch.all(pool[[0, 2, 3]] == 0.0)
 
     # Module default False overridden to True -> both direct and generic use indexed launch.
     monkeypatch.setattr(flashinfer_chunk, "_INDEXED_STATE_IO", False)
@@ -667,11 +721,22 @@ def test_resident_fp8_unavailable_falls_through_to_next_verify_path(monkeypatch)
 
 
 @pytest.mark.cpu_only
-def test_fp16_activation_with_bf16_state_falls_back_to_triton(monkeypatch):
+@pytest.mark.parametrize(
+    ("input_dtype", "output_dtype"),
+    [(torch.float16, torch.bfloat16), (torch.bfloat16, torch.float16)],
+    ids=["fp16_in_bf16_out", "bf16_in_fp16_out"],
+)
+def test_fp16_activation_with_bf16_state_falls_back_to_triton(
+    monkeypatch, input_dtype, output_dtype
+):
     """FP16 activations or outputs with a BF16 state pool route to Triton instead of FlashInfer."""
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda: False)
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda: True)
-    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda: True)
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: False
+    )
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: True
+    )
+    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: True)
     monkeypatch.setattr(
         gdn_dispatch,
         "get_bf16_state_decode_compat",
@@ -703,32 +768,31 @@ def test_fp16_activation_with_bf16_state_falls_back_to_triton(monkeypatch):
         "_flashinfer_gdn_decode",
         lambda *a, **k: pytest.fail("FlashInfer BF16 decode must not run on FP16"),
     )
-    triton_calls: list[torch.dtype] = []
+    triton_calls: list[tuple[torch.dtype, torch.dtype]] = []
     monkeypatch.setattr(
         gdn_dispatch,
         "triton_fused_sigmoid_gating_delta_rule_update",
-        lambda **kw: (triton_calls.append(kw["output"].dtype), kw["output"])[1],
+        lambda **kw: (triton_calls.append((kw["q"].dtype, kw["output"].dtype)), kw["output"])[1],
     )
 
     ssm_states = torch.zeros(4, hv, dv, dk, dtype=torch.bfloat16)
-    output_fp16 = torch.empty(1, 2, hv, dv, dtype=torch.float16)
+    output_buf = torch.empty(1, 2, hv, dv, dtype=output_dtype)
     dispatch.decode_recurrent(
-        mixed_qkv=torch.zeros(2, conv_dim, dtype=torch.float16),
-        a=torch.zeros(2, hv, dtype=torch.float16),
-        b=torch.zeros(2, hv, dtype=torch.float16),
+        mixed_qkv=torch.zeros(2, conv_dim, dtype=input_dtype),
+        a=torch.zeros(2, hv, dtype=input_dtype),
+        b=torch.zeros(2, hv, dtype=input_dtype),
         A_log=torch.zeros(hv),
         dt_bias=torch.zeros(hv),
         ssm_states=ssm_states,
         state_indices=torch.tensor([0, 1], dtype=torch.int32),
         cu_seqlens_long=torch.tensor([0, 1, 2], dtype=torch.int64),
-        output=output_fp16,
+        output=output_buf,
         prefer_direct_launch=True,
     )
-    assert triton_calls == [torch.float16]
-    assert dispatch._can_use_flashinfer_verify(ssm_states, 2, input_dtype=torch.float16) is False
+    assert triton_calls == [(input_dtype, output_dtype)]
     assert (
         dispatch._can_use_flashinfer_verify(
-            ssm_states, 2, input_dtype=torch.bfloat16, output_dtype=torch.float16
+            ssm_states, 2, input_dtype=input_dtype, output_dtype=output_dtype
         )
         is False
     )
@@ -751,7 +815,9 @@ def test_ring_replay_probe_is_readonly_until_strided_launch(monkeypatch):
         lambda name: fake_mod if name.endswith("gdn_decode_bf16_wy_ucache_flush") else None,
     )
     monkeypatch.setattr(
-        flashinfer_cached_replay, "is_flashinfer_gdn_decode_supported_arch", lambda: True
+        flashinfer_cached_replay,
+        "is_flashinfer_gdn_decode_supported_arch",
+        lambda *_args, **_kw: True,
     )
 
     assert flashinfer_cached_replay.is_flashinfer_cached_replay_available() is True
@@ -924,58 +990,6 @@ def test_wide_vec_entry_cache_keys_by_pool_device(monkeypatch, fi07_target):
     assert entry_dev1[1].device == torch.device("cuda", 1)
 
 
-@pytest.mark.cpu_only
-def test_fused_sigmoid_gating_disable_flashinfer_override(monkeypatch):
-    """Direct callers can override the import-time FlashInfer decode flag per call."""
-    monkeypatch.setattr(
-        fused_sigmoid_gating_recurrent,
-        "get_bf16_state_decode_compat",
-        lambda: fi_compat.FlashInferGdnDecodeCompat(available=True),
-    )
-    monkeypatch.setattr(
-        fused_sigmoid_gating_recurrent, "is_flashinfer_gdn_decode_supported_arch", lambda: True
-    )
-    calls: list[str] = []
-    monkeypatch.setattr(
-        fused_sigmoid_gating_recurrent,
-        "_flashinfer_gdn_decode",
-        lambda **kwargs: (calls.append("flashinfer"), kwargs["output"])[1],
-    )
-    monkeypatch.setattr(
-        fused_sigmoid_gating_recurrent,
-        "triton_fused_sigmoid_gating_delta_rule_update",
-        lambda **kwargs: (calls.append("triton"), kwargs["output"])[1],
-    )
-
-    N, H, HV, K, V = 2, 2, 4, 128, 128
-    out = torch.empty(1, N, HV, V, dtype=torch.bfloat16)
-    kwargs = dict(
-        A_log=torch.zeros(HV),
-        a=torch.zeros(N, HV, dtype=torch.bfloat16),
-        dt_bias=torch.zeros(HV),
-        softplus_beta=1.0,
-        softplus_threshold=20.0,
-        q=torch.zeros(1, N, H, K, dtype=torch.bfloat16),
-        k=torch.zeros(1, N, H, K, dtype=torch.bfloat16),
-        v=torch.zeros(1, N, HV, V, dtype=torch.bfloat16),
-        b=torch.zeros(N, HV, dtype=torch.bfloat16),
-        initial_state_source=torch.zeros(4, HV, V, K, dtype=torch.bfloat16),
-        initial_state_indices=torch.tensor([0, 1], dtype=torch.int32),
-        cu_seqlens=torch.tensor([0, 1, 2], dtype=torch.int64),
-        output=out,
-    )
-
-    monkeypatch.setattr(fused_sigmoid_gating_recurrent, "_DISABLE_FLASHINFER_GDN", False)
-    fused_sigmoid_gating_recurrent.fused_sigmoid_gating_delta_rule_update(
-        **kwargs, disable_flashinfer=True
-    )
-    monkeypatch.setattr(fused_sigmoid_gating_recurrent, "_DISABLE_FLASHINFER_GDN", True)
-    fused_sigmoid_gating_recurrent.fused_sigmoid_gating_delta_rule_update(
-        **kwargs, disable_flashinfer=False
-    )
-    assert calls == ["triton", "flashinfer"]
-
-
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not is_sm_100f(),
     reason="Requires SM100-family CUDA GPU with FlashInfer direct prefill launcher",
@@ -1135,3 +1149,459 @@ def test_gpu_decode_fallback_parity_when_wide_vec_private_symbols_missing(monkey
     assert routes == ["wide_vec", "public_decode"]
     torch.testing.assert_close(out_fb, out_ref, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(pool_fb, pool_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("_clean_compat_caches")
+def test_prefill_probe_uses_active_cuda_device_not_device_zero(monkeypatch):
+    """Mixed-GPU workers probe the current CUDA device instead of device 0."""
+    device_props = {
+        0: SimpleNamespace(major=9, minor=0),
+        1: SimpleNamespace(major=10, minor=0),
+    }
+    monkeypatch.setattr(fi_compat.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(fi_compat.torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(
+        fi_compat.torch.cuda, "get_device_properties", lambda idx: device_props[idx]
+    )
+    monkeypatch.setattr(fi_compat, "_cuda_major_version", lambda: 13)
+    monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
+    monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "1")
+
+    fake_fi = types.SimpleNamespace(chunk_gated_delta_rule=lambda *a, **k: None)
+    fake_prefill = types.SimpleNamespace(
+        chunk_gated_delta_rule_sm90=None,
+        chunk_gated_delta_rule_sm100=lambda *a, **k: None,
+    )
+
+    def fake_import(name: str):
+        if name == "flashinfer":
+            return fake_fi
+        if name == "flashinfer.gdn_prefill":
+            return fake_prefill
+        raise ImportError(name)
+
+    monkeypatch.setattr(fi_compat.importlib, "import_module", fake_import)
+    assert fi_compat.get_current_sm_version() == 100
+    assert fi_compat.is_flashinfer_prefill_available() is True
+
+    dispatch = _make_dispatch()
+    assert dispatch.use_flashinfer_prefill is True
+    assert dispatch.prefill_needs_state_workspace is False
+
+
+@pytest.mark.cpu_only
+def test_deterministic_mode_pins_plain_prefill_and_fp32_mixed_beta(monkeypatch):
+    """Deterministic mode pins use_cp=False across prefill paths and keeps FP32 mixed prompt beta."""
+    from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNVerifyMode, InforwardSnapshotSplit
+    from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
+    monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "1")
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: True
+    )
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda *_args, **_kw: True
+    )
+    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: True)
+    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_prefill_available", lambda *_args, **_kw: True)
+
+    dispatch = _make_dispatch()
+    captured_use_cp: list[object] = []
+
+    def fake_chunk(**kwargs):
+        captured_use_cp.append(kwargs.get("use_cp"))
+        out_t = kwargs.get("output")
+        if out_t is None:
+            out_t = torch.zeros_like(kwargs["v"])
+        return out_t, torch.zeros_like(kwargs["initial_state"])
+
+    dispatch.prefill_chunk_fn = fake_chunk
+    q = torch.zeros(1, 2, 4, 128, dtype=torch.bfloat16)
+    k = torch.zeros(1, 2, 4, 128, dtype=torch.bfloat16)
+    v = torch.zeros(1, 2, 8, 128, dtype=torch.bfloat16)
+    g = torch.ones(1, 2, 8, dtype=torch.float32)
+    beta = torch.ones(1, 2, 8, dtype=torch.float32)
+    ssm = torch.zeros(4, 8, 128, 128, dtype=torch.bfloat16)
+    idx = torch.tensor([0], dtype=torch.int32)
+    cu = torch.tensor([0, 2], dtype=torch.int64)
+
+    # Both >4096-token and mixed-verify (pin_plain_kernel=False) calls stay pinned to use_cp=False.
+    dispatch.prefill_scan(
+        query=q,
+        key=k,
+        value=v,
+        g=g,
+        beta=beta,
+        ssm_states=ssm,
+        state_indices=idx,
+        cu_seqlens=cu,
+        num_prefill_tokens=4097,
+        output=None,
+        g_linear=True,
+        pin_plain_kernel=True,
+    )
+    dispatch.prefill_scan(
+        query=q,
+        key=k,
+        value=v,
+        g=g,
+        beta=beta,
+        ssm_states=ssm,
+        state_indices=idx,
+        cu_seqlens=cu,
+        num_prefill_tokens=16,
+        output=None,
+        g_linear=True,
+        pin_plain_kernel=False,
+    )
+    split = InforwardSnapshotSplit(
+        k=1,
+        num_tail_tokens=1,
+        cu=torch.tensor([0, 1], dtype=torch.int64),
+        gather=torch.tensor([0], dtype=torch.int64),
+        live=torch.tensor([0], dtype=torch.int64),
+        main_rows=torch.tensor([0], dtype=torch.int64),
+        split_rows=torch.tensor([0], dtype=torch.int64),
+        stage_rows=torch.tensor([0], dtype=torch.int64),
+        tail_tok=torch.tensor([1], dtype=torch.int64),
+        cu_tail=torch.tensor([0, 1], dtype=torch.int64),
+        tail_slots=torch.tensor([0], dtype=torch.int64),
+        conv_win=torch.tensor([0], dtype=torch.int64),
+    )
+    dispatch.prefill_scan(
+        query=q,
+        key=k,
+        value=v,
+        g=g,
+        beta=beta,
+        ssm_states=ssm,
+        state_indices=idx,
+        cu_seqlens=cu,
+        num_prefill_tokens=2,
+        output=torch.zeros_like(v),
+        g_linear=True,
+        inforward_split=split,
+        stage_ssm=torch.zeros(1, 8, 128, 128, dtype=torch.bfloat16),
+    )
+    assert captured_use_cp == [False, False, False, False]
+
+    # Mixed prefill + verify keeps FP32 beta for deterministic prompt rows.
+    layer = Qwen3NextGatedDeltaNet.__new__(Qwen3NextGatedDeltaNet)
+    torch.nn.Module.__init__(layer)
+    layer.conv1d = SimpleNamespace(weight=torch.zeros(8, 4), bias=None)
+    layer.A_log = torch.zeros(8)
+    layer.dt_bias = torch.zeros(8)
+    seen_beta_dtypes: list[torch.dtype] = []
+
+    def spy_conv_prefill(**kw):
+        seen_beta_dtypes.append(kw["beta_dtype"])
+        return q, k, v, g, beta, None
+
+    layer._dispatch = SimpleNamespace(
+        force_deterministic=dispatch.force_deterministic,
+        prefill_g_is_linear=dispatch.prefill_g_is_linear,
+        can_use_fused_prefill_conv=lambda **kw: False,
+        conv_prefill=spy_conv_prefill,
+        prefill_scan=lambda **kw: torch.zeros(1, 2, 8, 128),
+        verify=lambda **kw: torch.zeros(1, 2, 8, 128),
+    )
+
+    layer.forward_extend(
+        conv_states=torch.zeros(4, 8, 3),
+        ssm_states=ssm,
+        spec_metadata=SimpleNamespace(runtime_draft_len=1),
+        intermediate_conv_states=torch.zeros(1, 2, 8, 3),
+        intermediate_ssm_states=torch.zeros(1, 2, 8, 128, 128),
+        is_target_verify=True,
+        mixed_qkv=torch.zeros(4, 8, dtype=torch.float16),
+        a=torch.zeros(4, 8, dtype=torch.float16),
+        b=torch.zeros(4, 8, dtype=torch.float16),
+        batch_size=2,
+        has_initial_states=torch.zeros(2, dtype=torch.bool),
+        cache_indices=torch.tensor([0, 1], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32),
+        query_start_loc_long=torch.tensor([0, 2, 4], dtype=torch.int64),
+        num_prefill_tokens=2,
+        num_decode_tokens=2,
+        state_indices_p=torch.tensor([0], dtype=torch.int32),
+        state_indices_d=torch.tensor([1], dtype=torch.int32),
+        num_prefill=1,
+        num_decodes=1,
+        verify_mode=GDNVerifyMode.INTERMEDIATE,
+    )
+    assert seen_beta_dtypes == [torch.float32]
+
+
+@pytest.mark.cpu_only
+def test_prefill_graph_key_skips_capacity_calculation_for_single_context(monkeypatch):
+    """Single-context batches satisfy the one-state floor without recomputing workspace capacity."""
+    from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
+
+    layer = Qwen3NextGatedDeltaNet.__new__(Qwen3NextGatedDeltaNet)
+    torch.nn.Module.__init__(layer)
+    layer.layer_idx = 0
+    layer.prefill_graphable = True
+    layer._dispatch = SimpleNamespace(prefill_needs_state_workspace=True)
+
+    monkeypatch.setattr(
+        gdn_dispatch.GDNKernelDispatch,
+        "prefill_state_workspace_capacity",
+        staticmethod(lambda _shape: pytest.fail("single-context must skip capacity calculation")),
+    )
+
+    t = torch.zeros(2, dtype=torch.int32)
+    layer_cache = SimpleNamespace(conv=torch.zeros(2, 8, 3), temporal=torch.zeros(2, 8, 16, 16))
+    attn_metadata = SimpleNamespace(
+        num_contexts=1,
+        seq_lens=torch.tensor([4]),
+        mamba_metadata=SimpleNamespace(
+            inforward_split=None,
+            query_start_loc=t,
+            query_start_loc_long=t,
+            state_indices=t,
+            has_initial_states=t,
+        ),
+        kv_cache_manager=SimpleNamespace(mamba_layer_cache=lambda _idx: layer_cache),
+    )
+    assert layer.prefill_graph_key(attn_metadata) is not None
+
+
+@pytest.mark.cpu_only
+def test_gdn_verify_rejects_branching_trees_before_state_work(monkeypatch):
+    """Branching speculative trees raise NotImplementedError; linear and single-child pass."""
+    from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNVerifyMode
+    from tensorrt_llm._torch.modules.mamba.gdn_mixer import (
+        Qwen3NextGatedDeltaNet,
+        _reject_branching_verify_tree,
+    )
+
+    # Linear chains, single-child trees (topK == 1), and 1-draft trees are allowed.
+    _reject_branching_verify_tree(SimpleNamespace(is_spec_dec_tree=False), draft_token_num=4)
+    _reject_branching_verify_tree(
+        SimpleNamespace(
+            is_spec_dec_tree=True,
+            is_spec_dec_dynamic_tree=True,
+            max_total_draft_tokens=3,
+            spec_resource_manager=SimpleNamespace(
+                spec_tree_manager=SimpleNamespace(dynamic_tree_max_topK=1)
+            ),
+        ),
+        draft_token_num=4,
+    )
+    _reject_branching_verify_tree(
+        SimpleNamespace(
+            is_spec_dec_tree=True,
+            is_spec_dec_dynamic_tree=True,
+            max_total_draft_tokens=1,
+            spec_resource_manager=SimpleNamespace(
+                spec_tree_manager=SimpleNamespace(dynamic_tree_max_topK=2)
+            ),
+        ),
+        draft_token_num=2,
+    )
+
+    # Branching tree (fanout > 1 and > 1 draft token) fails before any prefill conv runs.
+    branching_meta = SimpleNamespace(
+        runtime_draft_len=2,
+        is_spec_dec_tree=True,
+        is_spec_dec_dynamic_tree=True,
+        max_total_draft_tokens=4,
+        spec_resource_manager=SimpleNamespace(
+            spec_tree_manager=SimpleNamespace(dynamic_tree_max_topK=2)
+        ),
+    )
+    layer = Qwen3NextGatedDeltaNet.__new__(Qwen3NextGatedDeltaNet)
+    torch.nn.Module.__init__(layer)
+    layer.conv1d = SimpleNamespace(weight=torch.zeros(8, 4), bias=None)
+    layer.A_log = torch.zeros(8)
+    layer.dt_bias = torch.zeros(8)
+    layer._dispatch = SimpleNamespace(
+        prefill_g_is_linear=False,
+        can_use_fused_prefill_conv=lambda **kw: False,
+        conv_prefill=lambda **kw: pytest.fail("branching tree must fail before prefill conv"),
+        verify=lambda **kw: pytest.fail("branching tree must fail before verify"),
+    )
+    with pytest.raises(NotImplementedError, match="branching speculative decoding trees"):
+        layer.forward_extend(
+            conv_states=torch.zeros(4, 8, 3),
+            ssm_states=torch.zeros(4, 2, 4, 4),
+            spec_metadata=branching_meta,
+            intermediate_conv_states=torch.zeros(1, 3, 8, 3),
+            intermediate_ssm_states=torch.zeros(1, 3, 2, 4, 4),
+            is_target_verify=True,
+            mixed_qkv=torch.zeros(5, 8),
+            a=torch.zeros(5, 2),
+            b=torch.zeros(5, 2),
+            batch_size=2,
+            has_initial_states=torch.zeros(2, dtype=torch.bool),
+            cache_indices=torch.tensor([0, 1], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32),
+            query_start_loc_long=torch.tensor([0, 2, 5], dtype=torch.int64),
+            num_prefill_tokens=2,
+            num_decode_tokens=3,
+            state_indices_p=torch.tensor([0], dtype=torch.int32),
+            state_indices_d=torch.tensor([1], dtype=torch.int32),
+            num_prefill=1,
+            num_decodes=1,
+            verify_mode=GDNVerifyMode.INTERMEDIATE,
+        )
+
+
+@pytest.mark.cpu_only
+def test_fused_recurrent_grid_x_and_physical_stride_validation(monkeypatch):
+    """Fused recurrent maps N*HV to grid X (>65535 safe) and validates physical state strides."""
+    launched: list[tuple[tuple[int, int, int], dict[str, object]]] = []
+
+    class _FakeKernel:
+        def __getitem__(self, grid):
+            def _launch(**kwargs):
+                launched.append((grid, kwargs))
+
+            return _launch
+
+    monkeypatch.setattr(
+        fused_recurrent, "fused_recurrent_gated_delta_rule_update_fwd_kernel", _FakeKernel()
+    )
+
+    N, T, H, HV, K, V = 1024, 2, 16, 64, 16, 16
+    q = torch.empty(N, T, H, K, device="meta")
+    k = torch.empty(N, T, H, K, device="meta")
+    v = torch.empty(N, T, HV, V, device="meta")
+    g = torch.empty(N, T, HV, device="meta")
+    beta = torch.empty(N, T, HV, device="meta")
+    h0 = torch.empty(N, HV, V, K, device="meta")
+    idx = torch.empty(N, dtype=torch.int32, device="meta")
+    inter = torch.empty(N, 4, HV, V, K, device="meta")
+    out = torch.empty(N, T, HV, V, device="meta")
+
+    fused_recurrent.fused_recurrent_gated_delta_rule_update_fwd(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=K**-0.5,
+        initial_state_source=h0,
+        initial_state_indices=idx,
+        disable_state_update=True,
+        intermediate_states_buffer=inter,
+        cache_steps=2,
+        output=out,
+    )
+    assert len(launched) == 1
+    grid, kw = launched[0]
+    assert grid == (N * HV, 2, 1)
+    assert grid[2] <= 65535
+    assert kw["stride_h0_slot"] == h0.stride(0)
+    assert kw["stride_inter_slot"] == inter.stride(0)
+    assert kw["stride_inter_step"] == inter.stride(1)
+
+    # Non-packed inner state layout and under-sized step capacity are rejected before launch.
+    bad_inner = torch.empty(2, 4, HV, K, V, device="meta").transpose(-1, -2)
+    with pytest.raises(ValueError, match="packed inner"):
+        fused_recurrent._resolve_state_strides(
+            initial_state_source=None,
+            intermediate_states_buffer=bad_inner,
+            cache_steps=None,
+            cu_seqlens=None,
+            T=2,
+            HV=HV,
+            V=V,
+            K=K,
+        )
+    too_short = torch.empty(2, 1, HV, V, K, device="meta")
+    with pytest.raises(ValueError, match="step capacity"):
+        fused_recurrent._resolve_state_strides(
+            initial_state_source=None,
+            intermediate_states_buffer=too_short,
+            cache_steps=None,
+            cu_seqlens=None,
+            T=2,
+            HV=HV,
+            V=V,
+            K=K,
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA GPU")
+def test_gpu_fused_recurrent_shortened_step_and_strided_views():
+    """Fused recurrent writes shortened draft steps and strided state views by physical strides."""
+    torch.manual_seed(0)
+    dev = "cuda"
+    B, T, alloc_steps, H, HV, K, V = 2, 2, 4, 2, 4, 16, 16
+    scale = K**-0.5
+
+    q = torch.randn(B, T, H, K, device=dev, dtype=torch.float16) * 0.2
+    k = torch.randn(B, T, H, K, device=dev, dtype=torch.float16) * 0.2
+    v = torch.randn(B, T, HV, V, device=dev, dtype=torch.float16) * 0.2
+    g = -torch.rand(B, T, HV, device=dev, dtype=torch.float32) * 0.5
+    beta = torch.sigmoid(torch.randn(B, T, HV, device=dev, dtype=torch.float16))
+
+    # Non-contiguous outer slot stride on h0 and step-strided backing view on intermediate buffer.
+    h0_backing = torch.randn(6, HV, V, K, device=dev, dtype=torch.bfloat16) * 0.1
+    h0_view = h0_backing[::2]  # shape [3, HV, V, K], outer stride = 2 * HV * V * K
+    h0_ref = h0_view.clone()
+
+    inter_backing = torch.full(
+        (4, alloc_steps * 2, HV, V, K), -9.0, device=dev, dtype=torch.bfloat16
+    )
+    indices = torch.tensor([2, 0], device=dev, dtype=torch.int32)
+
+    # Compute exact FP32 reference for the two active steps.
+    ref_out = torch.empty(B, T, HV, V, device=dev, dtype=torch.float32)
+    ref_inter = torch.empty(B, T, HV, V, K, device=dev, dtype=torch.float32)
+    for b_idx in range(B):
+        slot = int(indices[b_idx].item())
+        state = h0_ref[slot].float().transpose(-1, -2).clone()  # [HV, K, V]
+        for t_idx in range(T):
+            q_t = q[b_idx, t_idx].float().repeat_interleave(HV // H, dim=0)
+            k_t = k[b_idx, t_idx].float().repeat_interleave(HV // H, dim=0)
+            q_t = q_t / torch.sqrt((q_t * q_t).sum(dim=-1, keepdim=True) + 1e-6)
+            k_t = k_t / torch.sqrt((k_t * k_t).sum(dim=-1, keepdim=True) + 1e-6)
+            v_t = v[b_idx, t_idx].float()
+            g_t = torch.exp(g[b_idx, t_idx]).unsqueeze(-1).unsqueeze(-1)
+            beta_t = beta[b_idx, t_idx].float().unsqueeze(-1)
+            state = state * g_t
+            delta = (v_t - (state * k_t.unsqueeze(-1)).sum(dim=1)) * beta_t
+            state = state + k_t.unsqueeze(-1) * delta.unsqueeze(1)
+            ref_out[b_idx, t_idx] = (state * (q_t * scale).unsqueeze(-1)).sum(dim=1)
+            ref_inter[b_idx, t_idx] = state.transpose(-1, -2)
+        h0_ref[slot] = state.transpose(-1, -2).to(h0_ref.dtype)
+
+    # Exercise shortened cache_steps=T < alloc_steps and omitted cache_steps=None on strided views.
+    for cache_steps in (T, None):
+        h0_case_backing = h0_backing.clone()
+        h0_case = h0_case_backing[::2]
+        inter_case_backing = inter_backing.clone()
+        inter_case = inter_case_backing[:3, ::2]
+
+        actual_out = fused_recurrent.fused_recurrent_gated_delta_rule_update(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state_source=h0_case,
+            initial_state_indices=indices,
+            use_qk_l2norm_in_kernel=True,
+            disable_state_update=False,
+            intermediate_states_buffer=inter_case,
+            cache_steps=cache_steps,
+        )
+        torch.testing.assert_close(actual_out.float(), ref_out, rtol=1e-2, atol=1e-2)
+        for b_idx in range(B):
+            slot = int(indices[b_idx].item())
+            torch.testing.assert_close(
+                inter_case[slot, :T].float(), ref_inter[b_idx], rtol=1e-2, atol=1e-2
+            )
+            assert torch.all(inter_case[slot, T:] == -9.0)
+            torch.testing.assert_close(
+                h0_case[slot].float(), h0_ref[slot].float(), rtol=1e-2, atol=1e-2
+            )
+        # Untouched slot 1 and interleaved backing rows stay intact (no input_guard copy loss).
+        assert torch.all(inter_case[1] == -9.0)
+        assert torch.equal(h0_case_backing[1::2], h0_backing[1::2])

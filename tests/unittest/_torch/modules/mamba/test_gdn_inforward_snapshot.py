@@ -19,15 +19,12 @@ import types
 import pytest
 import torch
 
-from tensorrt_llm._torch.modules.fla.chunk import chunk_gated_delta_rule as triton_chunk_gdr
 from tensorrt_llm._torch.modules.fla.flashinfer_chunk import (
     chunk_gated_delta_rule as flashinfer_chunk_gdr,
 )
+from tensorrt_llm._torch.modules.fla.gdn_dispatch import GDNKernelDispatch
 from tensorrt_llm._torch.modules.fla.gdn_dispatch import (
     inforward_split_prefill_core as _inforward_split_prefill_core,
-)
-from tensorrt_llm._torch.modules.fla.gdn_dispatch import (
-    use_flashinfer_gdn_prefill as _gdn_prefill_uses_flashinfer,
 )
 from tensorrt_llm._torch.modules.fla.gdn_infra import _inforward_split_conv_states
 from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
@@ -83,8 +80,24 @@ def _inputs(total, seed=0):
     return q, k, v, g, beta
 
 
+def _test_dispatch() -> GDNKernelDispatch:
+    return GDNKernelDispatch(
+        head_k_dim=HEAD_DIM,
+        head_v_dim=HEAD_DIM,
+        num_k_heads_per_tp=NUM_K_HEADS,
+        num_v_heads_per_tp=NUM_V_HEADS,
+        conv_dim_per_tp=CONV_DIM,
+        conv_kernel_size=D_CONV,
+        activation="silu",
+    )
+
+
+def _gdn_prefill_uses_flashinfer() -> bool:
+    return _test_dispatch().use_flashinfer_prefill
+
+
 def _resolved_chunk_fn():
-    return flashinfer_chunk_gdr if _gdn_prefill_uses_flashinfer() else triton_chunk_gdr
+    return _test_dispatch().prefill_chunk_fn
 
 
 def _chunk(q, k, v, g, beta, initial, start, end):

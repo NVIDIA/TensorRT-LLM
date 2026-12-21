@@ -20,7 +20,16 @@ from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not gdn_dispatch.use_flashinfer_gdn_prefill(),
+    not torch.cuda.is_available()
+    or not gdn_dispatch.GDNKernelDispatch(
+        head_k_dim=128,
+        head_v_dim=128,
+        num_k_heads_per_tp=4,
+        num_v_heads_per_tp=8,
+        conv_dim_per_tp=2048,
+        conv_kernel_size=4,
+        activation="silu",
+    ).use_flashinfer_prefill,
     reason="needs the FlashInfer GDN prefill",
 )
 

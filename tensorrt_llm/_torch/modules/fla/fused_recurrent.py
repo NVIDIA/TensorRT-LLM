@@ -34,7 +34,9 @@ from tensorrt_llm._torch.modules.fla.utils import input_guard
     "CACHE_INTERMEDIATE_STATES":
     lambda args: args["intermediate_states_buffer"] is not None,
 })
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=[
+    "T", "stride_h0_slot", "stride_inter_slot", "stride_inter_step"
+])
 def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     q,
     k,
@@ -47,7 +49,9 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     cu_seqlens,
     scale,
     intermediate_states_buffer,
-    cache_steps,
+    stride_h0_slot,
+    stride_inter_slot,
+    stride_inter_step,
     T,
     B: tl.constexpr,
     H: tl.constexpr,
@@ -66,19 +70,24 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     constexpr,  # whether to disable output calculation
     CACHE_INTERMEDIATE_STATES: tl.constexpr,
 ):
-    i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_nh = tl.program_id(0).to(tl.int64)
+    i_v = tl.program_id(1).to(tl.int64)
+    i_k = tl.program_id(2).to(tl.int64)
+    i_n = i_nh // HV
+    i_hv = i_nh % HV
     i_h = i_hv // (HV // H)
+    T64 = tl.full([], 0, tl.int64) + T
     if IS_VARLEN:
-        bos, eos = tl.load(cu_seqlens + i_n).to(
-            tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
-        all = T
-        T = eos - bos
+        bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+        eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        all = T64
+        seq_len = eos - bos
     else:
-        bos, eos = i_n * T, i_n * T + T
-        all = B * T
-    o_k = i_k * BK + tl.arange(0, BK)
-    o_v = i_v * BV + tl.arange(0, BV)
+        bos = i_n * T64
+        all = (tl.full([], 0, tl.int64) + B) * T64
+        seq_len = T64
+    o_k = i_k * BK + tl.arange(0, BK).to(tl.int64)
+    o_v = i_v * BV + tl.arange(0, BV).to(tl.int64)
 
     p_q = q + (bos * H + i_h) * K + o_k
     p_k = k + (bos * H + i_h) * K + o_k
@@ -93,24 +102,27 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     mask_k = o_k < K
     mask_v = o_v < V
     mask_h = mask_k[:, None] & mask_v[None, :]
+    state_inner_offset = i_hv * V * K + o_k[:, None] + o_v[None, :] * K
+    s_h0_slot = tl.full([], 0, tl.int64) + stride_h0_slot
+    s_inter_slot = tl.full([], 0, tl.int64) + stride_inter_slot
+    s_inter_step = tl.full([], 0, tl.int64) + stride_inter_step
 
     b_h = tl.zeros([BK, BV], dtype=tl.float32)
     if USE_INITIAL_STATE:
-        idx = tl.load(h0_indices + i_n)
+        idx = tl.load(h0_indices + i_n).to(tl.int64)
         # Add bounds checking for idx
         if idx >= 0:  # Assuming negative indices are invalid
             # Pool layout [slots, HV, V, K], K innermost (stride 1).
-            p_h0 = (h0_source + idx * HV * V * K + i_hv * V * K + o_k[:, None] +
-                    o_v[None, :] * K)
+            p_h0 = h0_source + idx * s_h0_slot + state_inner_offset
             b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
     # Prepare intermediate state cache variables if enabled
-    cache_idx = -1
+    cache_idx = tl.full([], -1, tl.int64)
     if CACHE_INTERMEDIATE_STATES:
-        cache_idx = tl.load(h0_indices + i_n)
+        cache_idx = tl.load(h0_indices + i_n).to(tl.int64)
 
-    step_idx = 0
-    for _ in range(0, T):
+    step_idx = tl.full([], 0, tl.int64)
+    for _ in range(0, seq_len):
         b_q = tl.load(p_q, mask=mask_k, other=0).to(tl.float32)
         b_k = tl.load(p_k, mask=mask_k, other=0).to(tl.float32)
         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
@@ -140,12 +152,11 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
         # store intermediate states if enabled
         if CACHE_INTERMEDIATE_STATES:
             if cache_idx >= 0:
-                # Match the SSM pool layout [slots, HV, V, K] with K innermost.
-                step_offset = step_idx * HV * V * K
+                # Address by physical slot and step strides so shortened draft steps
+                # write into the allocated row layout without stride drift.
                 cache_ptr = (intermediate_states_buffer +
-                             cache_idx * cache_steps * HV * V * K +
-                             step_offset + i_hv * V * K + o_k[:, None] +
-                             o_v[None, :] * K)
+                             cache_idx * s_inter_slot +
+                             step_idx * s_inter_step + state_inner_offset)
                 tl.store(cache_ptr,
                          b_h.to(cache_ptr.dtype.element_ty),
                          mask=mask_h)
@@ -162,11 +173,84 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     # Store final state back to h0_source with bounds checking
     # ssm states (pool layout [slots, HV, V, K], K innermost).
     if not DISABLE_STATE_UPDATE:
-        idx = tl.load(h0_indices + i_n)
+        idx = tl.load(h0_indices + i_n).to(tl.int64)
         if idx >= 0:  # Add bounds checking
-            p_h0 = (h0_source + idx * HV * V * K + i_hv * V * K + o_k[:, None] +
-                    o_v[None, :] * K)
+            p_h0 = h0_source + idx * s_h0_slot + state_inner_offset
             tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h)
+
+
+def _validate_packed_state_inner(tensor: torch.Tensor, *, name: str, hv: int,
+                                 v: int, k: int) -> None:
+    """Validate that the trailing ``(HV, V, K)`` dimensions are packed."""
+    expected = (hv, v, k)
+    actual = tuple(tensor.shape[-3:])
+    if actual != expected:
+        raise ValueError(f"{name} inner shape must be {expected}, got {actual}")
+    s_hv, s_v, s_k = tensor.stride()[-3:]
+    if (k > 1 and s_k != 1) or (v > 1 and s_v != k) or (hv > 1
+                                                        and s_hv != v * k):
+        raise ValueError(f"{name} must have packed inner (HV, V, K) strides "
+                         f"({v * k}, {k}, 1), got {(s_hv, s_v, s_k)}")
+
+
+def _resolve_state_strides(
+    *,
+    initial_state_source: Optional[torch.Tensor],
+    intermediate_states_buffer: Optional[torch.Tensor],
+    cache_steps: Optional[int],
+    cu_seqlens: Optional[torch.LongTensor],
+    T: int,
+    HV: int,
+    V: int,
+    K: int,
+) -> tuple[int, int, int]:
+    """Validate state layouts and return physical ``(h0_slot, inter_slot, inter_step)`` strides."""
+    stride_h0_slot = 0
+    if initial_state_source is not None:
+        if initial_state_source.ndim != 4:
+            raise ValueError(
+                f"initial_state_source must be 4D [slots, HV, V, K], got {initial_state_source.ndim}D"
+            )
+        _validate_packed_state_inner(initial_state_source,
+                                     name="initial_state_source",
+                                     hv=HV,
+                                     v=V,
+                                     k=K)
+        stride_h0_slot = initial_state_source.stride(0)
+
+    stride_inter_slot = 0
+    stride_inter_step = 0
+    if intermediate_states_buffer is not None:
+        _validate_packed_state_inner(
+            intermediate_states_buffer,
+            name="intermediate_states_buffer",
+            hv=HV,
+            v=V,
+            k=K,
+        )
+        if intermediate_states_buffer.ndim == 5:
+            alloc_steps = intermediate_states_buffer.shape[1]
+            if cu_seqlens is None and alloc_steps < T:
+                raise ValueError(
+                    f"intermediate_states_buffer step capacity ({alloc_steps}) is smaller than T ({T})"
+                )
+            stride_inter_slot = intermediate_states_buffer.stride(0)
+            stride_inter_step = intermediate_states_buffer.stride(1)
+        elif intermediate_states_buffer.ndim == 4:
+            eff_steps = T if cache_steps is None else cache_steps
+            if eff_steps < 1 or (cu_seqlens is None and eff_steps < T):
+                raise ValueError(
+                    f"cache_steps ({eff_steps}) must be at least T ({T}) for 4D intermediate_states_buffer"
+                )
+            stride_inter_step = intermediate_states_buffer.stride(0)
+            stride_inter_slot = eff_steps * stride_inter_step
+        else:
+            raise ValueError(
+                "intermediate_states_buffer must be 5D [slots, steps, HV, V, K] or "
+                f"4D [slots*steps, HV, V, K], got {intermediate_states_buffer.ndim}D"
+            )
+
+    return stride_h0_slot, stride_inter_slot, stride_inter_step
 
 
 def fused_recurrent_gated_delta_rule_update_fwd(
@@ -195,6 +279,17 @@ def fused_recurrent_gated_delta_rule_update_fwd(
     num_stages = 3
     num_warps = 1
 
+    stride_h0_slot, stride_inter_slot, stride_inter_step = _resolve_state_strides(
+        initial_state_source=initial_state_source,
+        intermediate_states_buffer=intermediate_states_buffer,
+        cache_steps=cache_steps,
+        cu_seqlens=cu_seqlens,
+        T=T,
+        HV=HV,
+        V=V,
+        K=K,
+    )
+
     if disable_output_calculation:
         # When output calculation is disabled, allocate minimal tensor
         o = q.new_empty(NK, 1, 1, 1, 1)  # minimal allocation
@@ -202,7 +297,7 @@ def fused_recurrent_gated_delta_rule_update_fwd(
         o = output.unsqueeze(0) if output is not None else q.new_empty(
             NK, *v.shape)
 
-    grid = (NK, NV, N * HV)
+    grid = (N * HV, NV, NK)
 
     fused_recurrent_gated_delta_rule_update_fwd_kernel[grid](
         q=q,
@@ -216,7 +311,9 @@ def fused_recurrent_gated_delta_rule_update_fwd(
         cu_seqlens=cu_seqlens,
         scale=scale,
         intermediate_states_buffer=intermediate_states_buffer,
-        cache_steps=0 if cache_steps is None else cache_steps,
+        stride_h0_slot=stride_h0_slot,
+        stride_inter_slot=stride_inter_slot,
+        stride_inter_step=stride_inter_step,
         T=T,
         B=B,
         H=H,
@@ -239,7 +336,9 @@ def fused_recurrent_gated_delta_rule_update_fwd(
 class FusedRecurrentUpdateFunction(torch.autograd.Function):
 
     @staticmethod
-    @input_guard(exclude_args=["output"])
+    @input_guard(exclude_args=[
+        "output", "initial_state_source", "intermediate_states_buffer"
+    ])
     def forward(
         ctx,
         q: torch.Tensor,

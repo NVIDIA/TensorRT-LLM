@@ -103,6 +103,33 @@ class GdnIterationContext(NamedTuple):
     g_linear: bool
 
 
+def _reject_branching_verify_tree(
+    spec_metadata: Optional[SpecMetadata], draft_token_num: int
+) -> None:
+    """Reject branching speculative trees until GDN conv and recurrence follow parent links."""
+    if spec_metadata is None:
+        return
+    is_tree = bool(
+        getattr(spec_metadata, "is_spec_dec_tree", False)
+        or getattr(spec_metadata, "is_spec_dec_dynamic_tree", False)
+    )
+    if not is_tree:
+        return
+    resource_mgr = getattr(spec_metadata, "spec_resource_manager", None)
+    tree_mgr = getattr(resource_mgr, "spec_tree_manager", None)
+    top_k = getattr(tree_mgr, "dynamic_tree_max_topK", None)
+    if top_k is not None and top_k <= 1:
+        return
+    max_total_draft = getattr(spec_metadata, "max_total_draft_tokens", None)
+    draft_budget = max_total_draft if max_total_draft is not None else draft_token_num - 1
+    if draft_budget <= 1 and draft_token_num <= 2:
+        return
+    raise NotImplementedError(
+        "GDN target verification does not support branching speculative decoding trees "
+        "(conv1d and recurrent state updates do not follow parent links)."
+    )
+
+
 class FusedVerifyPlan(NamedTuple):
     """Per-call state of a fused target-verify step (Qwen3NextGatedDeltaNet._fused_verify_plan).
 
@@ -949,6 +976,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         if is_target_verify:
             assert spec_metadata is not None
             draft_token_num = spec_metadata.runtime_draft_len + 1
+            _reject_branching_verify_tree(spec_metadata, draft_token_num)
             layer_cache = kwargs.get("layer_cache")
             verify_mode = kwargs["verify_mode"]
             assert verify_mode is not None
@@ -1063,6 +1091,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         if num_decode_tokens > 0 and is_target_verify:
             assert spec_metadata is not None
             draft_token_num = spec_metadata.runtime_draft_len + 1
+            _reject_branching_verify_tree(spec_metadata, draft_token_num)
             mixed_qkv_p = mixed_qkv[:num_prefill_tokens]
             mixed_qkv_d = mixed_qkv[num_prefill_tokens:]
             a_d = a[num_prefill_tokens:]
@@ -1105,7 +1134,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                     A_log=self.A_log,
                     dt_bias=self.dt_bias,
                     g_linear=g_linear,
-                    beta_dtype=b.dtype,
+                    beta_dtype=torch.float32 if dispatch.force_deterministic else b.dtype,
                     scratch=False,
                 )
                 output_p = output[:, :num_prefill_tokens, :, :] if output is not None else None
@@ -1394,6 +1423,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         # splits within one token bucket cannot replay stale group slices.
         if (
             split is None
+            and num_contexts > 1
             and self._dispatch.prefill_needs_state_workspace
             and num_contexts
             > GDNKernelDispatch.prefill_state_workspace_capacity(
@@ -1441,6 +1471,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             and kv_cache_manager.is_speculative()
             and has_layer_cache
         )
+        if is_target_verify:
+            _reject_branching_verify_tree(spec_metadata, spec_metadata.runtime_draft_len + 1)
         intermediate_state_indices = (
             _verify_intermediate_state_indices(kv_cache_manager, num_decodes, state_indices.device)
             if is_target_verify

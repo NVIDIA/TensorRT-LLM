@@ -38,6 +38,7 @@ import torch
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.modules.fla._flashinfer_compat import (
     get_bf16_state_decode_compat,
+    get_current_sm_version,
     is_flashinfer_prefill_available,
 )
 from tensorrt_llm._torch.modules.fla.cached_replay import (
@@ -135,15 +136,6 @@ _PREFILL_STATE_WORKSPACE_BYTES = 32 * 2**20
 _GDN_PREFILL_CP_MIN_TOKENS = 4096
 
 
-def use_flashinfer_gdn_prefill() -> bool:
-    """Return whether FlashInfer GDN prefill is enabled by env var and GPU arch."""
-    return (
-        os.getenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1") == "1"
-        and is_flashinfer_gdn_prefill_supported_arch()
-        and is_flashinfer_prefill_available()
-    )
-
-
 def inforward_split_prefill_core(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -158,6 +150,7 @@ def inforward_split_prefill_core(
     chunk_fn: Callable[..., tuple[torch.Tensor, Optional[torch.Tensor]]],
     g_is_linear: bool,
     fused_copies: bool = False,
+    use_cp: Optional[Literal["auto"] | bool] = None,
 ) -> torch.Tensor:
     """Run chunked GDN prefill for a context-only batch with in-forward snapshots.
 
@@ -165,6 +158,7 @@ def inforward_split_prefill_core(
     state slots, then recomputes the split tails from ``P`` and writes final
     prompt-end states to ``stage_ssm``.
     """
+    extra_kwargs = {"use_cp": use_cp} if use_cp is not None else {}
     initial = ssm_states.index_select(0, split.gather)
     core_out, final = chunk_fn(
         q=query,
@@ -179,6 +173,7 @@ def inforward_split_prefill_core(
         use_qk_l2norm_in_kernel=False,
         output=output,
         g_is_linear=g_is_linear,
+        **extra_kwargs,
     )
     assert final is not None
     final = final.to(ssm_states.dtype)
@@ -209,6 +204,7 @@ def inforward_split_prefill_core(
         head_first=False,
         use_qk_l2norm_in_kernel=False,
         g_is_linear=g_is_linear,
+        **extra_kwargs,
     )
     assert tail_final is not None
     tail_final = tail_final.to(stage_ssm.dtype)
@@ -293,10 +289,11 @@ class GDNKernelDispatch:
             os.environ.get("TLLM_GDN_PREFILL_INDEXED_STATE_IO", "1") == "1"
         )
 
-        # Resolve GPU architecture and FlashInfer capabilities once.
-        prefill_arch_ok = is_flashinfer_gdn_prefill_supported_arch()
-        decode_arch_ok = is_flashinfer_gdn_decode_supported_arch()
-        sm100f = is_sm_100f()
+        # Resolve GPU architecture and FlashInfer capabilities once for the active device.
+        sm_version = get_current_sm_version()
+        prefill_arch_ok = is_flashinfer_gdn_prefill_supported_arch(sm_version)
+        decode_arch_ok = is_flashinfer_gdn_decode_supported_arch(sm_version)
+        sm100f = is_sm_100f(sm_version)
         head_128 = head_k_dim == 128 and head_v_dim == 128
         # FlashInfer chunk prefill assumes square head states (K == V) and requires
         # head_dim == 128 on SM100-family Blackwell GPUs.
@@ -306,7 +303,7 @@ class GDNKernelDispatch:
             prefill_env
             and prefill_arch_ok
             and prefill_head_ok
-            and is_flashinfer_prefill_available()
+            and is_flashinfer_prefill_available(sm_version)
         )
         self.prefill_g_is_linear = self.use_flashinfer_prefill
         self.prefill_graphable = self.use_flashinfer_prefill
@@ -738,6 +735,9 @@ class GDNKernelDispatch:
         """Run GDN prefill scan via in-forward split, SM100 indexed direct, or chunked path."""
         if inforward_split is not None:
             assert stage_ssm is not None
+            split_use_cp = (
+                False if self.force_deterministic and self.use_flashinfer_prefill else None
+            )
             return inforward_split_prefill_core(
                 query,
                 key,
@@ -751,9 +751,13 @@ class GDNKernelDispatch:
                 g_is_linear=g_linear,
                 fused_copies=self.fused_split_copies,
                 chunk_fn=self.prefill_chunk_fn,
+                use_cp=split_use_cp,
             )
 
-        use_cp = self._prefill_use_cp(num_prefill_tokens) if pin_plain_kernel else "auto"
+        if self.force_deterministic:
+            use_cp: Literal["auto"] | bool = False
+        else:
+            use_cp = self._prefill_use_cp(num_prefill_tokens) if pin_plain_kernel else "auto"
         if (
             self.use_flashinfer_prefill
             and packed is not None

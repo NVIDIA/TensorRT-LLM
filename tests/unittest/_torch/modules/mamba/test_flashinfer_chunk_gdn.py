@@ -192,7 +192,7 @@ def test_state_workspace_rejects_invalid_buffer(monkeypatch, buffer_index, inval
         "get_flashinfer_module",
         lambda: SimpleNamespace(chunk_gated_delta_rule=kernel),
     )
-    monkeypatch.setattr(adapter, "is_sm_100f", lambda: False)
+    monkeypatch.setattr(adapter, "is_sm_100f", lambda *_args, **_kw: False)
     monkeypatch.setattr(adapter, "gather_cast_vk_to_fp32_vk", kernel)
     q, k, v, g, beta, cu = _make_inputs(
         [1, 1], num_q_heads=2, num_v_heads=2, head_dim=4, device="cpu"
@@ -235,8 +235,10 @@ def test_state_workspace_dispatch(monkeypatch, with_workspace, with_offsets):
 
     impl = Mock(return_value=(torch.empty(1), None))
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda: True)
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_prefill_available", lambda: True)
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: True
+    )
+    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_prefill_available", lambda *_args, **_kw: True)
     monkeypatch.setattr(gdn_dispatch, "flashinfer_chunk_gated_delta_rule", impl)
     dispatch = gdn_dispatch.GDNKernelDispatch(
         head_k_dim=128,
@@ -317,9 +319,11 @@ def _make_dispatch(monkeypatch, *, use_fi: bool, sm100f: bool):
     import tensorrt_llm._torch.modules.fla.gdn_dispatch as gdn_dispatch
 
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1" if use_fi else "0")
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda: True)
-    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_prefill_available", lambda: True)
-    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda: sm100f)
+    monkeypatch.setattr(
+        gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda *_args, **_kw: True
+    )
+    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_prefill_available", lambda *_args, **_kw: True)
+    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda *_args, **_kw: sm100f)
     return gdn_dispatch.GDNKernelDispatch(
         head_k_dim=128,
         head_v_dim=128,
