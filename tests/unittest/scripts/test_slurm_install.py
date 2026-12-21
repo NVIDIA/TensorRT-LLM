@@ -800,8 +800,8 @@ def test_l0_slurm_job_gets_the_read_helper_and_its_netrc() -> None:
         "if (!withholdNetrcOnFailover || shouldCopySanityNetrc(pipeline, remote, jobWorkspace)) {"
     ]
     assert (
-        'jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600"]]'
-        in body
+        "jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode,"
+        ' mode: "600", resendOnFailover: true]]' in body
     )
 
     # Before the netrc reaches the job workspace, the attempt's job is registered for the off-pod
@@ -884,11 +884,11 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
     uploads = [i for i, line in enumerate(stage_lines) if "uploadToSlurmWorkspace(" in line]
     assert len(uploads) == 2
     assert (
-        "uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, fatBuilderFiles)"
-        in (stage_lines[uploads[0]])
+        "uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, fatBuilderFiles,"
+        " uploadedBatches.fatBuilder)" in (stage_lines[uploads[0]])
     )
     assert (
-        "uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, jobFiles)"
+        "uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, jobFiles, uploadedBatches.job)"
         in (stage_lines[uploads[1]])
     )
 
@@ -913,7 +913,7 @@ def test_l0_slurm_initialize_test_uploads_in_two_batches() -> None:
     ]
 
     entries = _upload_entries(stage)
-    # A test list that a still-active job may be reading is replaced by a rename.
+    # Publish test lists only after the full batch has unpacked.
     atomic = {
         remote for remote, found in entries.items() if any("atomic: true" in e for e in found)
     }
