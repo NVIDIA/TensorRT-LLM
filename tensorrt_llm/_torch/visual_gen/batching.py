@@ -314,14 +314,26 @@ def randn_tensor_for_batch(
 
 
 def split_batch_output(output: PipelineOutput, batch_info: BatchInfo) -> list[PipelineOutput]:
-    """Split every media tensor before IPC, retaining each request's batch axis."""
+    """Split every media tensor before IPC, retaining each request's batch axis.
+
+    A dict of tensors (``lidar``) has each of its tensors split."""
     tensors = {
         f.name: getattr(output, f.name)
         for f in fields(output)
         if isinstance(getattr(output, f.name), torch.Tensor)
     }
+    tensor_dicts = {
+        f.name: getattr(output, f.name)
+        for f in fields(output)
+        if isinstance(getattr(output, f.name), dict)
+    }
     total = sum(batch_info.sample_counts)
-    for name, tensor in tensors.items():
+    checked = list(tensors.items()) + [
+        (f"{field}[{name!r}]", tensor)
+        for field, values in tensor_dicts.items()
+        for name, tensor in values.items()
+    ]
+    for name, tensor in checked:
         if tensor.ndim == 0 or tensor.shape[0] != total:
             raise ValueError(f"{name} batch dimension does not match dynamic batch size {total}")
     outputs = []
@@ -333,6 +345,13 @@ def split_batch_output(output: PipelineOutput, batch_info: BatchInfo) -> list[Pi
                 **{
                     name: tensor[offset : offset + count].clone()
                     for name, tensor in tensors.items()
+                },
+                **{
+                    field: {
+                        name: tensor[offset : offset + count].clone()
+                        for name, tensor in values.items()
+                    }
+                    for field, values in tensor_dicts.items()
                 },
             )
         )

@@ -339,6 +339,24 @@ def test_split_rejects_bad_output_before_delivery():
         )
 
 
+def test_split_slices_each_tensor_of_a_dict_field():
+    lidar = {
+        "range_m": torch.arange(3 * 2 * 4, dtype=torch.float32).view(3, 2, 4),
+        "frame_ids": torch.arange(3 * 2).view(3, 2),
+    }
+    out = PipelineOutput(video=torch.ones(3, 2, 4, 4, 3, dtype=torch.uint8), lidar=lidar)
+    parts = split_batch_output(out, BatchInfo((1, 2), (1, 2), (42, 17)))
+    assert [list(part.lidar) for part in parts] == [["range_m", "frame_ids"]] * 2
+    for name, tensor in lidar.items():
+        assert torch.equal(parts[0].lidar[name], tensor[:1])
+        assert torch.equal(parts[1].lidar[name], tensor[1:])
+    parts[0].lidar["range_m"].zero_()
+    assert lidar["range_m"][0].sum() > 0  # each request owns its slice
+    short = PipelineOutput(lidar={"frame_ids": torch.zeros(2, 4)})
+    with pytest.raises(ValueError, match=r"lidar\['frame_ids'\] batch dimension"):
+        split_batch_output(short, BatchInfo((1, 2), (1, 2), (1, 2)))
+
+
 @pytest.mark.parametrize("failure", [None, ValueError("bad request"), MemoryError("full"), "ipc"])
 def test_executor_routes_each_success_or_failure_and_continues(failure):
     executor = DiffusionExecutor.__new__(DiffusionExecutor)

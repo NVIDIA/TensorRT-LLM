@@ -5,7 +5,8 @@
 Two payload formats are supported:
 
 - ``"safetensors"``: writes a single file with named tensors
-  (``image``/``video``/``audio``/``action``). Scalar metadata
+  (``image``/``video``/``audio``/``action``, and each LiDAR range-view
+  tensor as ``lidar.<name>``, e.g. ``lidar.range_m``). Scalar metadata
   (``frame_rate``, ``audio_sample_rate``) is stored two ways: as a 0-d
   tensor under the same key (so ``safetensors.torch.load(bytes)`` returns
   it alongside the media tensors — consumers call ``.item()`` to unbox)
@@ -58,31 +59,56 @@ _BATCHED_RANKS: Dict[str, int] = {
     "action": 3,
 }
 
+# The LiDAR range view is a dict of tensors, written under ``lidar.<name>``:
+# ``range_m`` / ``intensity`` are unbatched at rank 3 ``(T, H, W)`` and
+# batched at rank 4; ``frame_ids`` is unbatched at rank 1 ``(T,)`` and
+# batched at rank 2.
+_LIDAR_BATCHED_RANKS: Dict[str, int] = {
+    "range_m": 4,
+    "intensity": 4,
+    "frame_ids": 2,
+}
 
-def _modalities(output: "VisualGenOutput") -> Tuple[Tuple[str, Optional[torch.Tensor]], ...]:
-    return (
-        ("image", output.image),
-        ("video", output.video),
-        ("audio", output.audio),
-        ("action", output.action),
-    )
+
+def _modalities(
+    output: "VisualGenOutput",
+) -> Tuple[Tuple[str, Optional[torch.Tensor], int], ...]:
+    """``(payload name, tensor, batched rank)`` of every media tensor of *output*."""
+    entries = [
+        (name, tensor, _BATCHED_RANKS[name])
+        for name, tensor in (
+            ("image", output.image),
+            ("video", output.video),
+            ("audio", output.audio),
+            ("action", output.action),
+        )
+    ]
+    for name, tensor in (output.lidar or {}).items():
+        rank = _LIDAR_BATCHED_RANKS.get(name)
+        if rank is None:
+            raise ValueError(
+                f"Unknown LiDAR output tensor {name!r}; expected {sorted(_LIDAR_BATCHED_RANKS)}."
+            )
+        entries.append((f"lidar.{name}", tensor, rank))
+    return tuple(entries)
 
 
 def infer_batch_size(output: "VisualGenOutput") -> int:
     """Return the leading batch dimension across the populated media tensors.
 
     Image is batched only at rank 4, video at rank 5, audio and action
-    at rank 3. An unbatched media tensor reports a batch size of 1 so list-path
+    at rank 3; the LiDAR tensors per :data:`_LIDAR_BATCHED_RANKS`. An
+    unbatched media tensor reports a batch size of 1 so list-path
     callers can still ask for ``[0]`` and get a single-item payload.
     Raises :class:`ValueError` when *output* carries no media tensor.
     """
     sizes = set()
     have_media = False
-    for name, tensor in _modalities(output):
+    for _, tensor, batched_rank in _modalities(output):
         if tensor is None:
             continue
         have_media = True
-        if tensor.dim() == _BATCHED_RANKS[name]:
+        if tensor.dim() == batched_rank:
             sizes.add(int(tensor.shape[0]))
         else:
             sizes.add(1)
@@ -126,10 +152,10 @@ def _collect_tensors_and_metadata(
     tensors: Dict[str, torch.Tensor] = {}
     metadata: Dict[str, Any] = {}
 
-    for name, src in _modalities(output):
+    for name, src, batched_rank in _modalities(output):
         if src is None:
             continue
-        if batch_index is not None and src.dim() == _BATCHED_RANKS[name]:
+        if batch_index is not None and src.dim() == batched_rank:
             sliced = src[batch_index]
         else:
             sliced = src
