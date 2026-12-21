@@ -225,7 +225,7 @@ l0_cpu:
   - unittest/evaluate/test_json_mode_eval.py
   - unittest/executor/test_base_worker.py ISOLATION
   # test_musespark_open_tokenizer.py reads the Muse Spark Open tokenizer files from LLM_MODELS_ROOT.
-  - unittest/llmapi --ignore=unittest/llmapi/apps --ignore=unittest/llmapi/test_additional_model_outputs.py --ignore=unittest/llmapi/test_config_database.py --ignore=unittest/llmapi/test_features_contract.py --ignore=unittest/llmapi/test_flashinfer_workspace.py --ignore=unittest/llmapi/test_mpi_lifecycle.py --ignore=unittest/llmapi/test_mpi_session.py --ignore=unittest/llmapi/test_tokenizer_multinode.py --ignore=unittest/llmapi/test_trtllm_serve_config_schemas.py
+  - unittest/llmapi --ignore=unittest/llmapi/apps --ignore=unittest/llmapi/test_additional_model_outputs.py --ignore=unittest/llmapi/test_config_database.py --ignore=unittest/llmapi/test_flashinfer_workspace.py --ignore=unittest/llmapi/test_mpi_lifecycle.py --ignore=unittest/llmapi/test_mpi_session.py --ignore=unittest/llmapi/test_trtllm_serve_config_schemas.py
   - unittest/grpc/openengine/test_coordinator.py
   - unittest/_torch/test_shared_tensor_cpu.py
   - unittest/grpc/openengine/test_frontend_lifecycle.py
@@ -261,20 +261,7 @@ l0_cpu:
   - unittest/inputs
   - unittest/kv_cache_manager_v2_tests
   # test_musespark_chat_template.py reads the Muse Spark Open tokenizer files from LLM_MODELS_ROOT.
-  - unittest/llmapi/apps --ignore=unittest/llmapi/apps/test_chat_utils_validator_iterator.py --ignore=unittest/llmapi/apps/test_openai_protocol_mm_processor_kwargs.py --ignore=unittest/llmapi/apps/test_openai_protocol_parallel_tool_calls.py --ignore=unittest/llmapi/apps/test_openai_protocol_tools.py --ignore=unittest/llmapi/apps/test_request_metrics.py --ignore=unittest/llmapi/apps/test_serve_lazy_import.py --ignore=unittest/llmapi/apps/visual_gen
-  # test_request_metrics.py as a whole is not registered on any list, so only the
-  # cases below are selected here. Registering the file would also enable a dozen
-  # pre-existing cases that have never run in CI, which belongs in its own change.
-  - unittest/llmapi/apps/test_request_metrics.py::test_header_derived_record_keeps_kv_transfer_without_kv_cache_size
-  - unittest/llmapi/apps/test_request_metrics.py::test_unpopulated_kv_transfer_timestamps_stay_absent
-  - unittest/llmapi/apps/test_request_metrics.py::test_jsonl_writer_drops_only_malformed_record
-  - unittest/llmapi/apps/test_request_metrics.py::TestJsonlWriterSurvival
-  - unittest/llmapi/apps/test_request_metrics.py::TestPerfMetricsJsonlWriterConfiguration
-  - unittest/llmapi/apps/test_request_metrics.py::test_input_metrics_survive_headers_disagg_and_jsonl
-  - unittest/llmapi/apps/test_request_metrics.py::test_input_metrics_are_request_local_and_exported
-  - unittest/llmapi/apps/test_request_metrics.py::test_file_middleware_intercepts_detail_headers
-  - unittest/llmapi/apps/test_request_metrics.py::test_record_is_submitted_when_stream_is_cancelled_before_final_body
-  - unittest/llmapi/apps/test_request_metrics.py::test_record_is_submitted_when_client_disconnects_at_done
+  - unittest/llmapi/apps --ignore=unittest/llmapi/apps/test_serve_lazy_import.py --ignore=unittest/llmapi/apps/visual_gen
   - unittest/llmapi/apps/test_serve_lazy_import.py
   - unittest/llmapi/test_additional_model_outputs.py -m "gpu1"
   - unittest/llmapi/test_mpi_session.py ISOLATION

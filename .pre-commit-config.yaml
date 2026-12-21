@@ -675,13 +675,11 @@ common-files: &common_files |
         tests/unittest/gc_utils.py |
         tests/unittest/llmapi/__init__.py |
         tests/unittest/llmapi/_run_mpi_comm_task.py |
-        tests/unittest/llmapi/_run_multi_llm_tasks.py |
         tests/unittest/llmapi/_run_multi_mpi_comm_tasks.py |
         tests/unittest/llmapi/apps/__init__.py |
         tests/unittest/llmapi/apps/_test_disagg_serving_multi_nodes.py |
         tests/unittest/llmapi/apps/_test_llm_chat.py |
         tests/unittest/llmapi/apps/_test_llm_server.py |
-        tests/unittest/llmapi/apps/_test_openai_cache_salt.py |
         tests/unittest/llmapi/apps/_test_openai_chat.py |
         tests/unittest/llmapi/apps/_test_openai_chat_guided_decoding.py |
         tests/unittest/llmapi/apps/_test_openai_chat_harmony.py |
@@ -705,15 +703,12 @@ common-files: &common_files |
         tests/unittest/llmapi/apps/test_tool_parsers.py |
         tests/unittest/llmapi/apps/utils.py |
         tests/unittest/llmapi/lora_test_utils.py |
-        tests/unittest/llmapi/run_llm.py |
-        tests/unittest/llmapi/run_llm_exit.py |
         tests/unittest/llmapi/run_llm_with_postproc.py |
         tests/unittest/llmapi/test_additional_model_outputs.py |
         tests/unittest/llmapi/test_executor.py |
         tests/unittest/llmapi/test_gc_utils.py |
         tests/unittest/llmapi/test_llm.py |
         tests/unittest/llmapi/test_llm_args.py |
-        tests/unittest/llmapi/test_llm_download.py |
         tests/unittest/llmapi/test_llm_kv_cache_events.py |
         tests/unittest/llmapi/test_llm_multi_gpu_pytorch.py |
         tests/unittest/llmapi/test_llm_pytorch.py |
@@ -1428,13 +1423,11 @@ legacy-files: &legacy_files |
         tests/unittest/gc_utils.py |
         tests/unittest/llmapi/__init__.py |
         tests/unittest/llmapi/_run_mpi_comm_task.py |
-        tests/unittest/llmapi/_run_multi_llm_tasks.py |
         tests/unittest/llmapi/_run_multi_mpi_comm_tasks.py |
         tests/unittest/llmapi/apps/__init__.py |
         tests/unittest/llmapi/apps/_test_disagg_serving_multi_nodes.py |
         tests/unittest/llmapi/apps/_test_llm_chat.py |
         tests/unittest/llmapi/apps/_test_llm_server.py |
-        tests/unittest/llmapi/apps/_test_openai_cache_salt.py |
         tests/unittest/llmapi/apps/_test_openai_chat.py |
         tests/unittest/llmapi/apps/_test_openai_chat_guided_decoding.py |
         tests/unittest/llmapi/apps/_test_openai_chat_harmony.py |
@@ -1458,15 +1451,12 @@ legacy-files: &legacy_files |
         tests/unittest/llmapi/apps/test_tool_parsers.py |
         tests/unittest/llmapi/apps/utils.py |
         tests/unittest/llmapi/lora_test_utils.py |
-        tests/unittest/llmapi/run_llm.py |
-        tests/unittest/llmapi/run_llm_exit.py |
         tests/unittest/llmapi/run_llm_with_postproc.py |
         tests/unittest/llmapi/test_additional_model_outputs.py |
         tests/unittest/llmapi/test_executor.py |
         tests/unittest/llmapi/test_gc_utils.py |
         tests/unittest/llmapi/test_llm.py |
         tests/unittest/llmapi/test_llm_args.py |
-        tests/unittest/llmapi/test_llm_download.py |
         tests/unittest/llmapi/test_llm_kv_cache_events.py |
         tests/unittest/llmapi/test_llm_multi_gpu_pytorch.py |
         tests/unittest/llmapi/test_llm_pytorch.py |

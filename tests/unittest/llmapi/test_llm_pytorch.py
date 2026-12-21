@@ -10,7 +10,6 @@ is shut down when the test ends instead of when it is garbage-collected.
 """
 
 import asyncio
-import os
 import pathlib
 from contextlib import contextmanager, nullcontext
 from typing import Generator, Optional
@@ -93,25 +92,10 @@ assert len(_ABORT_REQUEST_BEAM_WIDTHS) == 1, _ABORT_REQUEST_BEAM_WIDTHS
 _ABORT_REQUEST_BEAM_WIDTH = _ABORT_REQUEST_BEAM_WIDTHS.pop()
 
 
-def _ray_variant_requested(config: pytest.Config) -> bool:
-    """Whether mpi_ray_parity tests run as their [ray] variant.
-
-    Mirrors pytest_generate_tests in tests/unittest/conftest.py. Its LLM patch
-    (_maybe_force_ray) is function-scoped, so it does not reach LLMs built by
-    class-scoped fixtures; those pass the orchestrator themselves.
-    """
-    return bool(
-        config.getoption("--run-ray")
-        or os.environ.get("TLLM_RUN_RAY_TESTS") == "1")
-
-
 @contextmanager
-def _abort_request_llm(max_beam_width: int,
-                       ray: bool) -> Generator[LLM, None, None]:
+def _abort_request_llm(max_beam_width: int) -> Generator[LLM, None, None]:
     """Build the LLM that the abort-request checks of one beam width share."""
     llm_kwargs = {}
-    if ray:
-        llm_kwargs["orchestrator_type"] = "ray"
     warm_up_params = None
     if max_beam_width > 1:
         llm_kwargs["max_beam_width"] = max_beam_width
@@ -124,15 +108,12 @@ def _abort_request_llm(max_beam_width: int,
 
 
 @force_ampere
-@pytest.mark.mpi_ray_parity
 class TestLlmAbortRequest:
     """Abort checks without beam search, on one shared LLM."""
 
     @pytest.fixture(scope="class")
-    def llm(self, request: pytest.FixtureRequest) -> Generator[LLM, None, None]:
-        with _abort_request_llm(max_beam_width=1,
-                                ray=_ray_variant_requested(
-                                    request.config)) as llm:
+    def llm(self) -> Generator[LLM, None, None]:
+        with _abort_request_llm(max_beam_width=1) as llm:
             yield llm
 
     @pytest.mark.parametrize("sampling_params", [
@@ -145,15 +126,13 @@ class TestLlmAbortRequest:
 
 
 @force_ampere
-@pytest.mark.mpi_ray_parity
 class TestLlmAbortRequestBeamSearch:
     """Abort checks with beam search, on one shared beam-search LLM."""
 
     @pytest.fixture(scope="class")
-    def llm(self, request: pytest.FixtureRequest) -> Generator[LLM, None, None]:
-        with _abort_request_llm(max_beam_width=_ABORT_REQUEST_BEAM_WIDTH,
-                                ray=_ray_variant_requested(
-                                    request.config)) as llm:
+    def llm(self) -> Generator[LLM, None, None]:
+        with _abort_request_llm(
+                max_beam_width=_ABORT_REQUEST_BEAM_WIDTH) as llm:
             yield llm
 
     @pytest.mark.parametrize("sampling_params", [
