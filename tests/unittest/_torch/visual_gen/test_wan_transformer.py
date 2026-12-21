@@ -108,7 +108,7 @@ def _load_models(checkpoint_dir: str):
 
     # Initialize our model with the exact same weights as the HF model.
     our_model.load_weights({k: v for k, v in hf_model.state_dict().items()})
-    # Cast non-Linear embedder submodules (time_embedder, text_embedder) to target dtype.
+    # Run post-load hooks: text projection takes the target dtype; timestep MLP stays FP32.
     our_model.post_load_weights()
 
     return hf_model, our_model

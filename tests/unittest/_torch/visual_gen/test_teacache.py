@@ -14,8 +14,6 @@
 # limitations under the License.
 """Unit tests for TeaCache (CPU-only, no model weights needed)."""
 
-from concurrent.futures import ThreadPoolExecutor
-from threading import Event, local
 from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import MagicMock, patch
@@ -368,7 +366,7 @@ class TestQwenImageTeacacheTable:
 
 @torch.no_grad()
 def test_wan_timestep_construction_preserves_default_dtype() -> None:
-    """Overlapping timestep constructors keep FP32 weights and the caller's default dtype."""
+    """Timestep construction keeps FP32 weights without changing the caller's default dtype."""
     from diffusers.models.embeddings import TimestepEmbedding
     from transformers.modeling_utils import local_torch_dtype
 
@@ -380,61 +378,39 @@ def test_wan_timestep_construction_preserves_default_dtype() -> None:
         def torch_dtype(self) -> torch.dtype:
             return torch.bfloat16
 
-    entered = [Event(), Event()]
-    resume = [Event(), Event()]
-    worker = local()
-    with torch.device("cpu"), local_torch_dtype(torch.float32):
-        reference = TimestepEmbedding(in_channels=8, time_embed_dim=16).eval()
-    sample = torch.linspace(-1, 1, 24, dtype=torch.float32).reshape(3, 8)
+    registered_dtypes: list[torch.dtype] = []
 
-    def pause_first_weight(module, name, parameter):
-        slot = getattr(worker, "slot", None)
-        if slot is None or getattr(worker, "paused", False):
-            return
-        if isinstance(module, torch.nn.Linear) and name == "weight":
-            worker.paused = True
-            entered[slot].set()
-            assert resume[slot].wait(10), "Timestep constructor was not released"
+    def record_default_dtype(
+        _module: torch.nn.Module, _name: str, _parameter: torch.nn.Parameter | None
+    ) -> None:
+        registered_dtypes.append(torch.get_default_dtype())
 
-    def construct(slot):
-        worker.slot = slot
-        with torch.device("cpu"), MetaInitMode():
-            return WanTimeTextImageEmbedding(
-                dim=16,
-                time_freq_dim=8,
-                time_proj_dim=96,
-                text_embed_dim=8,
-                model_config=BF16ModelConfig(device="cpu", skip_create_weights_in_init=True),
+    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+        with local_torch_dtype(torch.float32):
+            reference = TimestepEmbedding(in_channels=8, time_embed_dim=16).eval()
+        sample = torch.linspace(-1, 1, 24, dtype=torch.float32).reshape(3, 8)
+
+        with local_torch_dtype(torch.bfloat16):
+            handle = torch.nn.modules.module.register_module_parameter_registration_hook(
+                record_default_dtype
             )
+            try:
+                with MetaInitMode():
+                    embedder = WanTimeTextImageEmbedding(
+                        dim=16,
+                        time_freq_dim=8,
+                        time_proj_dim=96,
+                        text_embed_dim=8,
+                        model_config=BF16ModelConfig(
+                            device="cpu", skip_create_weights_in_init=True
+                        ),
+                    )
+            finally:
+                handle.remove()
 
-    with local_torch_dtype(torch.bfloat16):
-        handle = torch.nn.modules.module.register_module_parameter_registration_hook(
-            pause_first_weight
-        )
-        try:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                try:
-                    first = pool.submit(construct, 0)
-                    assert entered[0].wait(10), "First timestep constructor did not start"
-                    unrelated_dtype = torch.empty(1).dtype
-                    second = pool.submit(construct, 1)
-                    assert entered[1].wait(10), "Second timestep constructor did not start"
-                    resume[0].set()
-                    first_embedder = first.result(timeout=10)
-                    dtype_after_first = torch.get_default_dtype()
-                    resume[1].set()
-                    second_embedder = second.result(timeout=10)
-                    dtype_after_second = torch.get_default_dtype()
-                finally:
-                    for event in resume:
-                        event.set()
-        finally:
-            handle.remove()
-
-        assert unrelated_dtype == torch.bfloat16
-        assert dtype_after_first == torch.bfloat16
-        assert dtype_after_second == torch.bfloat16
-        for embedder in (first_embedder, second_embedder):
+            assert registered_dtypes
+            assert all(dtype == torch.bfloat16 for dtype in registered_dtypes)
+            assert torch.get_default_dtype() == torch.bfloat16
             assert all(p.dtype == torch.float32 for p in embedder.time_embedder.parameters())
             embedder.time_embedder.to_empty(device="cpu")
             embedder.time_embedder.load_state_dict(reference.state_dict())

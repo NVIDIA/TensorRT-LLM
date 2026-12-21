@@ -125,8 +125,12 @@ class WanImageToVideoPipeline(BasePipeline):
         super().__init__(pipeline_config)
 
     def _compute_wan_timestep_embedding(
-        self, module, timestep=None, encoder_hidden_states=None, **kwargs
-    ):
+        self,
+        module: WanTransformer3DModel,
+        timestep: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        **kwargs: object,
+    ) -> torch.Tensor:
         """Compute timestep embedding for Wan I2V transformer.
 
         Returns timestep_proj when use_ret_steps=True (matches ret_steps coefficient

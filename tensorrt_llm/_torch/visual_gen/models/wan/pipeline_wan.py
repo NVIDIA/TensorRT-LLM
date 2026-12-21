@@ -160,8 +160,12 @@ class WanPipeline(BasePipeline):
         self._vsa_metadata_builder.clear()
 
     def _compute_wan_timestep_embedding(
-        self, module, timestep=None, encoder_hidden_states=None, **kwargs
-    ):
+        self,
+        module: WanTransformer3DModel,
+        timestep: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        **kwargs: object,
+    ) -> torch.Tensor:
         """Compute timestep embedding for WAN transformer.
 
         WAN uses a condition_embedder with timesteps_proj and time_embedder layers.
