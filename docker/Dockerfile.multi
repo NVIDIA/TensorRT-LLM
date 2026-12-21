@@ -192,10 +192,8 @@ RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=${CCACH
     --mount=type=secret,id=github_clone_token \
     --mount=type=secret,id=artifactory_netrc \
     --mount=type=bind,source=jenkins/scripts/fetch_build_artifact.sh,target=/src/tensorrt_llm/jenkins/scripts/fetch_build_artifact.sh \
-    --mount=type=bind,source=jenkins/requirements-index.txt,target=/src/tensorrt_llm/jenkins/requirements-index.txt \
     if [ -n "$GITHUB_MIRROR" ]; then \
       export PIP_INDEX_URL="https://artifactory.nvidia.com/artifactory/api/pypi/pypi-remote/simple"; \
-      export TRTLLM_PIP_INDEX_FILE=jenkins/requirements-index.txt; \
     fi && \
     # Authenticates `git submodule update` and the CMake FetchContent clones
     # (3rdparty/fetch_content.json) that this build pulls from github.com.
