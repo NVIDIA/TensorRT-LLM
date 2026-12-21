@@ -296,6 +296,7 @@ def make_ctx_request(
     req.request_id = request_id
     req.py_request_id = request_id
     req.state_value = CONTEXT_INIT
+    req.py_uncached_prefill_from_probe = False
     req.context_remaining_length = context_remaining_length
     req.prompt_len = prompt_len or context_remaining_length
     req.context_current_position = 0
@@ -316,6 +317,8 @@ def make_ctx_request(
     req.py_encoder_output_ready_event = None
     req.py_skip_cross_kv_projection = False
     req.py_ctx_sched_since_iter = None
+    req.py_prompt_embeds = None
+    req.prompt_embedding_table = None
     return req
 
 
@@ -7141,6 +7144,185 @@ class TestLongContextDemotionExact:
         last_older = max(i for i, scheduled in enumerate(order) if 0 in scheduled)
         assert order[:last_older] == [[0]] * last_older, order
 
+    @pytest.mark.parametrize("mode", ["cached_probe", "no_walk", "mid_pass_evict", "stale_older"])
+    def test_stale_short_estimate_preserves_demoted_prefill_order(self, mode):
+        """A cold prefill found long at prepare must keep its arrival order among
+        demoted requests. Starting the younger one first can strand both prefills
+        in a tiered pool sized to run them serially."""
+        reused_live = {1: 7_992 if mode == "mid_pass_evict" else 0}
+        mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=True)
+        mgr.committed_prompt_depth.side_effect = lambda prompt_len: prompt_len - 200
+        mgr.probe_context_reuse.side_effect = lambda req: reused_live.get(req.py_request_id, 0)
+        capacity, held = 8_960, {}
+
+        def resize(req, num_tokens):
+            if sum(held.values()) + num_tokens > capacity:
+                return False
+            held[req.py_request_id] = held.get(req.py_request_id, 0) + num_tokens
+            return True
+
+        def free(req):
+            held.pop(req.py_request_id, None)
+            mgr.kv_cache_map.pop(req.py_request_id, None)
+
+        def prepare_ctx(req, reuse_limit=None):
+            mgr.kv_cache_map[req.py_request_id] = Mock()
+            return True
+
+        mgr.prepare_context.side_effect = prepare_ctx
+        mgr.resize_context.side_effect = resize
+        mgr.free_resources.side_effect = free
+
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1024,
+            ctx_chunk_config=(None, 64),
+            context_demote_uncached_tokens=1024,
+            context_demote_max_iters=8,
+            exact_context_demotion=False,
+            context_demotion_probe=True,
+            context_demote_no_walk=(mode == "no_walk"),
+            enable_recompute_pause=False,
+        )
+
+        older = self._req(0, 8_192, 8_192)
+        newer = self._req(1, 8_192, None)
+        newer.is_dummy_request = False
+        newer.multimodal_hashes = None
+        newer.cache_salt = None
+        newer.lora_task_id = None
+        newer.py_prompt_embeds = None
+        newer.prompt_embedding_table = None
+        newer.py_conversation_params = SimpleNamespace(conversation_id="conv-1")
+        newer.get_tokens_view.return_value = list(range(8_192))
+        for req in (older, newer):
+            req.is_last_context_chunk = False
+
+        if mode == "no_walk":
+            prior = self._req(99, 8_192, None)
+            prior.is_dummy_request = False
+            prior.cache_salt = None
+            prior.lora_task_id = None
+            prior.py_prompt_embeds = None
+            prior.prompt_embedding_table = None
+            prior.py_conversation_params = SimpleNamespace(conversation_id="conv-1")
+            sched._ctx_prompt_records.record(prior, list(range(8_192)), 7_992)
+
+        if mode == "stale_older":
+            reused_live[0] = 7_992
+            older.py_uncached_prefill_tokens = None
+            newer.py_uncached_prefill_tokens = 8_192
+        elif mode == "cached_probe":
+            reused_live[1] = 7_992
+            short = self._req(2, 1024, 1024)
+            assert ids(sched.schedule_request([short, newer], set()).context_requests) == [2]
+            assert newer.py_uncached_prefill_tokens == 200
+            free(short)
+            reused_live[1] = 0
+        active = [older]
+
+        def run_iteration():
+            out = sched.schedule_request(list(active), set())
+            for req in out.context_requests:
+                req.context_current_position += req.context_chunk_size
+                req.context_remaining_length -= req.context_chunk_size
+                req.is_first_context_chunk = False
+                req.is_last_context_chunk = req.context_remaining_length <= 1024
+                if req.context_remaining_length == 0:
+                    active.remove(req)
+                    free(req)
+            return ids(out.context_requests)
+
+        if mode != "stale_older":
+            assert run_iteration() == [0]
+        active.append(newer)
+        mgr.probe_context_reuse.reset_mock()
+        order = [run_iteration()]
+        assert mgr.probe_context_reuse.call_count == int(mode in ("mid_pass_evict", "stale_older"))
+        reused_live.clear()
+        order.extend(run_iteration() for _ in range(15) if active)
+        assert not active, f"both prefills should finish serially; order {order}"
+        if mode == "no_walk":
+            assert sched._ctx_prompt_records.stats["no_walk"] == 1
+        last_older = max(i for i, scheduled in enumerate(order) if 0 in scheduled)
+        assert order[:last_older] == [[0]] * last_older, order
+
+    def test_aging_preserves_older_started_prefill_priority_in_tight_pool(self):
+        """Regression test: 9,984-token GPU tier, 1,024-token chunks, 8-pass aging limit.
+        Short request fills pass 1 while older 9,216-token prefill has a stale short estimate
+        and younger 9,216-token prefill is demoted first. Aging must promote the older started
+        prefill ahead of the younger one so both finish serially without stalling."""
+        mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=True)
+        capacity, held = 9_984, {}
+
+        def prepare_ctx(req, reuse_limit=None):
+            mgr.kv_cache_map[req.py_request_id] = Mock()
+            return True
+
+        def resize(req, num_tokens):
+            if sum(held.values()) + num_tokens > capacity:
+                return False
+            held[req.py_request_id] = held.get(req.py_request_id, 0) + num_tokens
+            return True
+
+        def free(req):
+            held.pop(req.py_request_id, None)
+            mgr.kv_cache_map.pop(req.py_request_id, None)
+
+        mgr.prepare_context.side_effect = prepare_ctx
+        mgr.resize_context.side_effect = resize
+        mgr.free_resources.side_effect = free
+
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1024,
+            ctx_chunk_config=(None, 64),
+            context_demote_uncached_tokens=1024,
+            context_demote_max_iters=8,
+            exact_context_demotion=True,
+            enable_recompute_pause=False,
+        )
+
+        short1 = self._req(100, 1024, 1024)
+        older = self._req(0, 9_216, 512)  # stale short estimate
+        younger = self._req(1, 9_216, 9_216)
+        older.is_last_context_chunk = False
+        younger.is_last_context_chunk = False
+        active = [short1, older, younger]
+
+        def step(extra_short_id=None):
+            if extra_short_id is not None:
+                active.append(self._req(extra_short_id, 1024, 1024))
+            out = sched.schedule_request(list(active), set())
+            assert not out.failed_requests and out.context_requests
+            for req in out.context_requests:
+                req.context_current_position += req.context_chunk_size
+                req.context_remaining_length -= req.context_chunk_size
+                req.is_first_context_chunk = False
+                req.is_last_context_chunk = req.context_remaining_length <= 1024
+                if req.context_remaining_length == 0:
+                    active.remove(req)
+                    free(req)
+            return ids(out.context_requests)
+
+        # Pass 1: short1 fills budget; younger gets skips=1 while older (unreached) has skips=0.
+        assert step() == [100]
+        # Pass 2: older prepares, discovers 9,216 tokens, defers in arrival order, and starts.
+        assert step() == [0]
+        # Passes 3..7: short traffic fills budget; younger reaches skips=7 while older has skips=6.
+        for sid in range(101, 106):
+            assert step(sid) == [sid]
+        # Pass 8: one more short arrives; younger reaches skips=8 first. Aging must promote
+        # older (started) first instead of starting younger beside older.
+        assert step(106) == [106]
+        assert step(107) == [0]
+        # Finish older and younger without deadlocking.
+        for _ in range(30):
+            if not active:
+                break
+            step()
+        assert not active
+
     @pytest.mark.parametrize("exact", [True, False])
     def test_held_request_goes_after_the_last_started_demoted_prefill(self, exact):
         """Known-short requests first, then the demoted ones in arrival order,
@@ -7261,6 +7443,114 @@ class TestLongContextDemotion:
             assert ids(out.context_requests) == [long_id]
         else:
             assert ids(out.recompute_paused_requests) == [long_id]
+
+
+class TestContextDemoteProbe:
+    """context_demotion_probe: a request without a router estimate is measured by
+    the scheduler's reuse probe, once while it waits, instead of never being demoted."""
+
+    def _make(self, probe=True, reused=None, prepared_remaining=None, **demote):
+        mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=True)
+        reused = reused or {}
+        prepared_remaining = prepared_remaining or {}
+
+        def prepare(req, reuse_limit=None):
+            if req.py_request_id in prepared_remaining:
+                req.context_remaining_length = prepared_remaining[req.py_request_id]
+            return True
+
+        mgr.prepare_context.side_effect = prepare
+        mgr.probe_context_reuse.side_effect = lambda req: reused.get(req.py_request_id)
+        demote.setdefault("context_demote_uncached_tokens", 1024)
+        demote.setdefault("context_demote_max_iters", 0)
+        with patch.dict("os.environ", {"TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS": "0"}):
+            sched = make_scheduler(
+                mgr,
+                max_num_tokens=1024,
+                ctx_chunk_config=(None, 64),
+                context_demotion_probe=probe,
+                **demote,
+            )
+        return sched, mgr
+
+    def _req(self, request_id, remaining, kv_start=0):
+        req = make_ctx_request(
+            request_id, context_remaining_length=remaining, is_first_context_chunk=kv_start == 0
+        )
+        req.context_current_position = kv_start
+        req.py_uncached_prefill_tokens = None
+        req.py_uncached_prefill_probed = False
+        return req
+
+    def _probes_of(self, mgr, request_id):
+        return [c.args[0].py_request_id for c in mgr.probe_context_reuse.call_args_list].count(
+            request_id
+        )
+
+    def test_probe_is_inactive_without_demotion(self):
+        sched, mgr = self._make(reused={1: 9_800}, context_demote_uncached_tokens=0)
+        long_req, forked = self._req(0, 10_000), self._req(1, 10_000)
+        out = sched.schedule_request([long_req, forked], set())
+        assert ids(out.context_requests) == [0]
+        mgr.probe_context_reuse.assert_not_called()
+
+    def test_probe_demotes_a_request_without_an_estimate(self):
+        sched, mgr = self._make(reused={0: 0, 1: 9_800}, prepared_remaining={1: 200})
+        long_req, forked = self._req(0, 10_000), self._req(1, 10_000)
+        out = sched.schedule_request([long_req, forked], set())
+        assert ids(out.context_requests) == [1, 0]
+        assert forked.context_chunk_size == 200
+        assert long_req.context_chunk_size == 768
+        assert long_req.py_uncached_prefill_tokens == 10_000
+        assert long_req.py_uncached_prefill_probed is True
+
+    def test_one_probe_per_waiting_request_bounded_by_max_iters(self):
+        sched, mgr = self._make(reused={0: 0}, context_demote_max_iters=2)
+        long_req = self._req(0, 10_000)
+        for iteration in range(1, 4):
+            short = self._req(100 + iteration, 1024)
+            out = sched.schedule_request([long_req, short], set())
+            assert ids(out.context_requests) == ([0] if iteration == 3 else [100 + iteration])
+        assert long_req.context_chunk_size == 1024
+        assert self._probes_of(mgr, 0) == 1
+        assert 0 in sched._ctx_demote_released
+
+    def test_started_prefill_is_judged_by_its_exact_remainder(self):
+        sched, mgr = self._make()
+        tail, short = self._req(0, 512, kv_start=9_600), self._req(1, 256)
+        out = sched.schedule_request([tail, short], set())
+        assert ids(out.context_requests) == [0, 1]
+        still_long = self._req(2, 5_000, kv_start=5_000)
+        out = sched.schedule_request([still_long, short], set())
+        assert ids(out.context_requests) == [1, 2]
+        assert self._probes_of(mgr, 0) == self._probes_of(mgr, 2) == 0
+
+    def test_probed_request_is_judged_by_its_remainder_once_started(self):
+        sched, mgr = self._make(reused={0: 0})
+        long_req = self._req(0, 10_000)
+        assert ids(sched.schedule_request([long_req], set()).context_requests) == [0]
+        assert long_req.py_uncached_prefill_tokens == 10_000
+        long_req.context_current_position = 9_600
+        long_req.context_remaining_length = 400
+        long_req.is_first_context_chunk = False
+        out = sched.schedule_request([long_req, self._req(1, 256)], set())
+        assert ids(out.context_requests) == [0, 1]
+        assert self._probes_of(mgr, 0) == 1
+
+    def test_nonexact_waiter_reuses_its_probe_until_admission(self):
+        reused = {1: 0}
+        sched, mgr = self._make(reused=reused, prepared_remaining={1: 200})
+        waits = {1: None}
+        sched._prefix_wait_planner = Mock()
+        sched._prefix_wait_planner.plan.side_effect = lambda reqs: dict(waits)
+        waiting = self._req(1, 10_000)
+        assert ids(sched.schedule_request([waiting], set()).context_requests) == []
+        reused[1] = 9_800
+        waits.clear()
+        out = sched.schedule_request([waiting], set())
+        assert ids(out.context_requests) == [1]
+        assert waiting.context_chunk_size == 200
+        assert self._probes_of(mgr, 1) == 1
 
 
 # ===========================================================================
@@ -7594,6 +7884,255 @@ class TestDisaggAdmitBeforeAlloc:
         base, gated = self._both(64, reqs)
         assert ids(base.out.generation_requests) == ids(gated.out.generation_requests) == [2, 4]
         assert gated.admitted == [0] and gated.allocated == [0, 1]
+
+
+class TestDemoteNoWalk:
+    """scheduler_config.context_demote_no_walk: the demotion probe takes a waiting request's reuse
+    from its conversation's earlier prompt where that proves it short."""
+
+    def _make(self, no_walk=True, probe=True, reused=None):
+        mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=True)
+        mgr.committed_prompt_depth.side_effect = lambda prompt_len: prompt_len // 64 * 64
+        reused = reused or {}
+        mgr.probe_context_reuse.side_effect = lambda req: reused.get(req.py_request_id)
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1024,
+            ctx_chunk_config=(None, 64),
+            context_demote_uncached_tokens=1024,
+            context_demote_max_iters=0,
+            context_demotion_probe=probe,
+            context_demote_no_walk=no_walk,
+        )
+        return sched, mgr
+
+    def _req(self, request_id, tokens, conversation="c0"):
+        req = make_ctx_request(request_id, context_remaining_length=len(tokens))
+        req.py_uncached_prefill_tokens = None
+        req.py_uncached_prefill_probed = False
+        req.is_dummy_request = False
+        req.multimodal_hashes = None
+        req.cache_salt = None
+        req.py_prompt_embeds = None
+        req.prompt_embedding_table = None
+        req.get_tokens_view.return_value = list(tokens)
+        req.py_conversation_params = (
+            None if conversation is None else SimpleNamespace(conversation_id=conversation)
+        )
+        return req
+
+    def _walks(self, mgr, request_id):
+        return [c.args[0].py_request_id for c in mgr.probe_context_reuse.call_args_list].count(
+            request_id
+        )
+
+    @staticmethod
+    def _prefill(sched, req, max_passes=10):
+        for _ in range(max_passes):
+            out = sched.schedule_request([req], set())
+            assert ids(out.context_requests) == [req.py_request_id]
+            chunk = req.context_chunk_size
+            req.context_current_position += chunk
+            req.context_remaining_length -= chunk
+            req.is_first_context_chunk = False
+            if req.context_remaining_length == 0:
+                caches = sched.kv_cache_manager.kv_cache_map
+                caches[req.py_request_id] = Mock(
+                    is_active=True, num_committed_tokens=req.context_current_position
+                )
+                sched.record_completed_prefills([req])
+                del caches[req.py_request_id]
+                return
+        raise AssertionError("prefill did not complete")
+
+    def test_only_active_committed_blocks_are_recorded(self):
+        sched, mgr = self._make()
+        req = self._req(0, list(range(256)))
+        req.context_remaining_length = 0
+        records = sched._ctx_prompt_records
+        sched.record_completed_prefills([req])
+        mgr.kv_cache_map[0] = Mock(is_active=False, num_committed_tokens=256)
+        sched.record_completed_prefills([req])
+        mgr.kv_cache_map[0] = Mock(is_active=True, num_committed_tokens=0)
+        sched.record_completed_prefills([req])
+        assert not records
+        mgr.kv_cache_map[0].num_committed_tokens = 127
+        sched.record_completed_prefills([req])
+        assert records.proven_depth(self._req(1, range(300)), range(300), lambda _: False) == 64
+
+    def test_a_continuing_turn_is_short_without_a_walk(self):
+        sched, mgr = self._make()
+        turn1 = list(range(3000))
+        writer = self._req(0, turn1)
+        self._prefill(sched, writer)
+        assert writer.context_current_position == 3000
+        turn2 = turn1 + list(range(5000, 5500))
+        turn2_req = self._req(1, turn2)
+        sched.schedule_request([turn2_req], set())
+        assert self._walks(mgr, 1) == 0
+        assert turn2_req.py_uncached_prefill_tokens == 556
+        assert sched._ctx_prompt_records.stats["no_walk"] == 1
+
+    def test_last_token_of_block_fork_and_prompt_embeds_walk(self):
+        sched, mgr = self._make(reused={1: 64, 2: 0})
+        turn1 = list(range(128))
+        self._prefill(sched, self._req(0, turn1))
+        fork = turn1[:127] + [9999, 10000]
+        sched.schedule_request([self._req(1, fork)], set())
+        assert self._walks(mgr, 1) == 1
+        embedded = self._req(2, turn1 + [200, 201])
+        embedded.py_prompt_embeds = object()
+        sched.schedule_request([embedded], set())
+        assert self._walks(mgr, 2) == 1
+
+    def test_recompute_resets_probed_estimate_for_longer_prompt(self):
+        reused = {0: 0}
+        sched, mgr = self._make(reused=reused)
+        sched._ctx_demote_uncached_tokens = 64
+        req = self._req(0, list(range(32)))
+        sched.schedule_request([req], set())
+        assert req.py_uncached_prefill_tokens == 32
+        assert req.py_uncached_prefill_probed is True
+        req.prompt_len = 128
+        req.context_remaining_length = 128
+        req.context_current_position = 0
+        req.is_first_context_chunk = True
+        req.py_uncached_prefill_probed = False
+        req.get_tokens_view.return_value = list(range(128))
+        short = self._req(1, list(range(16)))
+        out = sched.schedule_request([req, short], set())
+        assert req.py_uncached_prefill_tokens == 128
+        assert ids(out.context_requests)[0] == 1
+
+    @pytest.mark.parametrize("tail_start", [1000, 0])
+    def test_a_remote_tail_source_records_only_its_local_prefix(self, tail_start):
+        sched, mgr = self._make()
+        turn1 = list(range(3000))
+        writer = self._req(0, turn1)
+        writer.py_csa2_remote_tail_mode = "source"
+        writer.py_csa2_remote_tail_start = tail_start
+        writer.context_remaining_length = tail_start or len(turn1)
+        self._prefill(sched, writer)
+        sched.schedule_request([self._req(1, turn1 + list(range(5000, 5500)))], set())
+        stats = sched._ctx_prompt_records.stats
+        assert self._walks(mgr, 1) == 1
+        assert stats["no_walk"] == 0
+        assert stats["record_long"] == (1 if tail_start else 0)
+
+    def test_an_unfinished_prefill_leaves_no_record(self):
+        sched, mgr = self._make()
+        turn1 = list(range(3000))
+        writer = self._req(0, turn1)
+        out = sched.schedule_request([writer], set())
+        assert ids(out.context_requests) == [0] and writer.context_chunk_size < 3000
+        sched.schedule_request([self._req(1, turn1 + list(range(5000, 5500)))], set())
+        assert self._walks(mgr, 1) == 1
+        assert sched._ctx_prompt_records.stats["no_walk"] == 0
+
+    def test_a_record_that_leaves_the_request_long_is_walked(self):
+        sched, mgr = self._make(reused={1: 0})
+        turn1 = list(range(3000))
+        self._prefill(sched, self._req(0, turn1))
+        sched.schedule_request([self._req(1, turn1 + list(range(5000, 7000)))], set())
+        assert self._walks(mgr, 1) == 1
+        assert sched._ctx_prompt_records.stats["record_long"] == 1
+
+    def test_another_prefix_or_conversation_is_walked(self):
+        sched, mgr = self._make()
+        self._prefill(sched, self._req(0, list(range(3000))))
+        sched.schedule_request([self._req(1, [7] + list(range(1, 3200)))], set())
+        sched.schedule_request([self._req(2, list(range(3200)), conversation="c1")], set())
+        sched.schedule_request([self._req(3, list(range(3200)), conversation=None)], set())
+        assert [self._walks(mgr, i) for i in (1, 2, 3)] == [1, 1, 1]
+
+    def test_a_record_whose_request_still_holds_its_cache_is_not_trusted(self):
+        sched, mgr = self._make()
+        self._prefill(sched, self._req(0, list(range(3000))))
+        mgr.kv_cache_map[0] = Mock()
+        sched.schedule_request([self._req(1, list(range(3200)))], set())
+        assert self._walks(mgr, 1) == 1
+        assert sched._ctx_prompt_records.stats["inflight"] == 1
+
+    @pytest.mark.parametrize("probe, no_walk", [(False, True), (True, False)])
+    def test_prompt_records_require_both_probe_and_no_walk(self, probe, no_walk):
+        sched, mgr = self._make(probe=probe, no_walk=no_walk)
+        assert sched._ctx_prompt_records is None
+        sched.schedule_request([self._req(0, list(range(3000)))], set())
+        sched.schedule_request([self._req(1, list(range(3200)))], set())
+        assert self._walks(mgr, 1) == int(probe)
+
+
+class TestConversationPromptRecords:
+    """The records behind context_demote_no_walk."""
+
+    def _req(self, request_id, conversation="c0", salt=None):
+        return SimpleNamespace(
+            py_request_id=request_id,
+            is_dummy_request=False,
+            py_conversation_params=SimpleNamespace(conversation_id=conversation),
+            lora_task_id=None,
+            cache_salt=salt,
+        )
+
+    def _records(self, now):
+        from tensorrt_llm._torch.pyexecutor.scheduler.context_demote_records import (
+            ConversationPromptRecords,
+        )
+
+        return ConversationPromptRecords(clock=lambda: now[0])
+
+    def test_proves_the_deepest_matching_record(self):
+        now = [0.0]
+        records = self._records(now)
+        records.record(self._req(0), list(range(100)), 98)
+        records.record(self._req(1), list(range(50)) + [7] * 60, 108)
+        never_cached = lambda rid: False  # noqa: E731
+        assert records.proven_depth(self._req(2), list(range(120)), never_cached) == 98
+        assert records.proven_depth(self._req(3), list(range(50)) + [7] * 70, never_cached) == 108
+        assert records.proven_depth(self._req(4, salt="s"), list(range(120)), never_cached) is None
+        assert records.proven_depth(self._req(5), list(range(98)), never_cached) is None
+
+    def test_a_proved_continuation_extends_its_record(self):
+        now = [0.0]
+        records = self._records(now)
+        records.record(self._req(0), list(range(100)), 98)
+        turn2 = list(range(200))
+        assert records.proven_depth(self._req(1), turn2, lambda rid: False) == 98
+        records.record(self._req(1), turn2, 198)
+        (slot,) = records._records[("c0", None, None)]
+        assert (slot.request_id, slot.depth) == (1, 198)
+        assert list(slot.tokens[:198]) == turn2[:198]
+
+    def test_reader_proof_does_not_retain_evicted_prompt(self):
+        import weakref
+
+        records = self._records([0.0])
+        records.MAX_CONVERSATIONS = 1
+        records.record(self._req(0), [1, 2], 2)
+        tokens = weakref.ref(records._records[("c0", None, None)][0].tokens)
+        assert records.proven_depth(self._req(1), [1, 2, 3], lambda rid: False) == 2
+        records.record(self._req(2, conversation="other"), [4, 5], 2)
+        assert tokens() is None
+        records.record(self._req(0), [6, 7], 2)
+        records.record(self._req(1), [1, 2, 3], 3)
+        assert records.proven_depth(self._req(3), [1, 2, 3, 4], lambda rid: False) == 3
+
+    def test_sessions_take_their_own_slots_up_to_the_limit(self):
+        now = [0.0]
+        records = self._records(now)
+        for rid in range(4):
+            now[0] += 1.0
+            records.record(self._req(rid), [rid] * 50, 48)
+        slots = records._records[("c0", None, None)]
+        assert sorted(s.request_id for s in slots) == [1, 2, 3]
+
+    def test_old_records_are_not_trusted(self):
+        now = [0.0]
+        records = self._records(now)
+        records.record(self._req(0), list(range(100)), 98)
+        now[0] = records.MAX_AGE_S + 1
+        assert records.proven_depth(self._req(1), list(range(120)), lambda rid: False) is None
+        assert records.stats["stale"] == 1
 
 
 def test_generation_init_deadlock_diagnostics_identify_blocked_request() -> None:

@@ -37,6 +37,7 @@ from ..llm_request import (
     rewind_context_after_cache_drop,
 )
 from . import ctx_decoder_batch
+from .context_demote_records import ConversationPromptRecords
 from .prefix_wait_planner import PrefixWaitPlanner
 from .scheduler import (
     RemoteTailPhase,
@@ -275,6 +276,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     _schedule_generation_prefix: Callable | None = None
 
     _ctx_decoder_held = False
+    _ctx_prompt_records: Optional[ConversationPromptRecords] = None
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
     _num_gen_init_cap_holds = 0
     _num_gen_init_transfer_budget_holds = 0
@@ -308,6 +310,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         context_demote_uncached_tokens: Optional[int] = None,
         context_demote_max_iters: Optional[int] = None,
         exact_context_demotion: bool = False,
+        context_demote_no_walk: bool = False,
         enable_context_only_preemption: Optional[bool] = None,
         preempt_least_prefill_progress: Optional[bool] = None,
         store_lease_touch: Optional[bool] = None,
@@ -591,11 +594,14 @@ class KVCacheV2Scheduler(RequestScheduler):
         # above the threshold is checked once against the radix tree
         # (read-only probe, one walk per request), a request whose cache this
         # pool already holds is judged by its exact remainder, and a request
-        # ordered as short whose first prepare shows a long remainder goes
-        # behind the rest of the iteration.
+        # ordered as short whose first prepare shows a long remainder joins
+        # the demoted requests in arrival order.
         self._ctx_demote_exact = self._ctx_demote_uncached_tokens > 0 and exact_context_demotion
         # First-chunk requests ordered as short on the estimate alone this iteration.
         self._ctx_unverified_short: set[int] = set()
+        # Probe (context_demotion_probe): a request without a router estimate is
+        # measured once while waiting. Only exact demotion refreshes the probe
+        # after a prefix wait. A started prefill is always judged by its exact remainder.
         self._ctx_demote_probe = self._ctx_demote_uncached_tokens > 0 and bool(
             context_demotion_probe
         )
@@ -635,6 +641,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Claimable reuse (probe results capped like the claim) of this scheduling
         # pass, by request id (_uncached_tokens).
         self._reuse_probes: dict[int, Optional[int]] = {}
+        self._init_demote_no_walk(context_demote_no_walk)
         # Opt-in (TLLM_CTX_SRPT_STORE_AWARE=1): shortest-uncached-first also counts the prefix a
         # KV connector can load, so a request its store holds is not ranked as a cold prompt.
         # Otherwise it ranks on the local cache only.
@@ -1728,15 +1735,22 @@ class KVCacheV2Scheduler(RequestScheduler):
                     if action is ScheduleAction.SKIP:
                         continue
                     if action is ScheduleAction.DEFER:
-                        # Ordered as short, prepared, found long: it goes behind
-                        # the rest of this pass and counts as demoted for aging.
-                        # Starved requests carry a token cap and are never deferred.
+                        # Rejoin the demoted group in arrival order. Starting a younger
+                        # long prefill first would reverse their order next pass and
+                        # could strand both with their pages held in a tiered cache.
                         demoted_ids.add(req.py_request_id)
                         if eligible_left is not None and req.py_request_id in uncounted_ids:
                             # Its revisit is counted again.
                             uncounted_ids.discard(req.py_request_id)
                             eligible_left += 1
-                        ctx_requests.append(req)
+                        arrival = pending_ctx_index[req.py_request_id]
+                        insert_at = len(ctx_requests)
+                        for pos in range(idx + 1, len(ctx_requests)):
+                            other_id = ctx_requests[pos].py_request_id
+                            if other_id in demoted_ids and pending_ctx_index[other_id] > arrival:
+                                insert_at = pos
+                                break
+                        ctx_requests.insert(insert_at, req)
                         continue
                     has_chunking = has_chunking or chunking_flag
                     scheduled_ctx.append(req)
@@ -1807,9 +1821,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._ctx_demote_skips = {
                 rid: self._ctx_demote_skips.get(rid, 0) + 1 for rid in demoted_ids
             }
-            self._ctx_demote_released.intersection_update(
-                req.py_request_id for req in active_requests
-            )
+            live_ids = {req.py_request_id for req in active_requests}
+            self._ctx_demote_released.intersection_update(live_ids)
+            if self._ctx_prompt_records is not None:
+                self._ctx_prompt_records.prune_proofs(live_ids)
 
         # Phase and frozen-membership deferrals are not KV capacity stalls.
         self._detect_deadlock(
@@ -1840,27 +1855,27 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _probe_uncached_prefill(self, req: LlmRequest) -> int:
         """Probe and cache the uncached-prefill estimate once for an unestimated request."""
         req.py_uncached_prefill_probed = True
-        reused = self.kv_cache_manager.probe_context_reuse(req)
-        if reused is None:
-            estimate = req.context_remaining_length
-        else:
-            estimate = max(req.prompt_len - reused, 0)
+        estimate = self._demote_probe(req)
         req.py_uncached_prefill_tokens = estimate
+        req.py_uncached_prefill_from_probe = True
         return estimate
 
     def _is_long_context(self, req: LlmRequest) -> bool:
         """Whether the router's uncached-prefill estimate exceeds the threshold
         and, once mid-prefill, more than the threshold is actually left. A
-        request without an estimate is never long unless context_demotion_probe
-        populates one. No other radix probe runs unless exact demotion is on."""
+        request without an estimate is never long unless ``context_demotion_probe``
+        is on. No other radix probe runs unless exact demotion is on."""
         if req.state_value == self._encoder_init_state_value:
             return False
         estimate = req.py_uncached_prefill_tokens
-        if estimate is None and self._ctx_demote_probe and not req.py_uncached_prefill_probed:
-            estimate = self._probe_uncached_prefill(req)
+        threshold = self._ctx_demote_uncached_tokens
+        if self._ctx_demote_probe and (estimate is None or req.py_uncached_prefill_from_probe):
+            if self._started_context(req):
+                return req.context_remaining_length > threshold
+            if not req.py_uncached_prefill_probed:
+                estimate = self._probe_uncached_prefill(req)
         if estimate is None:
             return False
-        threshold = self._ctx_demote_uncached_tokens
         if self._ctx_demote_exact:
             if req.context_current_position > 0 or self._holds_context_cache(req):
                 return req.context_remaining_length > threshold
@@ -1886,6 +1901,23 @@ class KVCacheV2Scheduler(RequestScheduler):
         keep: RequestList = []
         deferred: RequestList = []
         self._ctx_unverified_short = set()
+        started_long = [
+            req
+            for req in pending_ctx
+            if self._started_context(req)
+            and (req.py_request_id in self._ctx_demote_released or self._is_long_context(req))
+        ]
+        if self._ctx_demote_max_iters > 0 and started_long:
+            # When any demoted request reaches the aging limit while a started long prefill
+            # already holds KV pages, promote the started long prefills first so an unstarted
+            # younger request cannot overtake them and pin pages beside them.
+            if any(
+                req.py_request_id not in self._ctx_demote_released
+                and self._ctx_demote_skips.get(req.py_request_id, 0) >= self._ctx_demote_max_iters
+                and self._is_long_context(req)
+                for req in pending_ctx
+            ):
+                self._ctx_demote_released.update(req.py_request_id for req in started_long)
         for req in pending_ctx:
             rid = req.py_request_id
             if rid not in self._ctx_demote_released and self._is_long_context(req):
@@ -1896,6 +1928,15 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if not aged_out:
                     deferred.append(req)
                     continue
+                if not self._started_context(req) and (started_long or deferred):
+                    # Preserve older demoted / started prefill priority instead of letting a
+                    # younger unstarted request jump ahead and pin pages concurrently.
+                    if not started_long and deferred:
+                        oldest = deferred.pop(0)
+                        self._ctx_demote_released.add(oldest.py_request_id)
+                        keep.append(oldest)
+                    deferred.append(req)
+                    continue
                 # Let through for good: a released request keeps its arrival
                 # order to the end of its prefill. Demoted again, a started
                 # prefill would hold its KV blocks without progress; a chunk
@@ -1903,11 +1944,14 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # them fill the pool and no context request can allocate.
                 self._ctx_demote_released.add(rid)
             elif (
-                self._ctx_demote_exact
-                and rid not in self._ctx_demote_released
+                rid not in self._ctx_demote_released
                 and req.py_uncached_prefill_tokens is not None
                 and req.context_current_position == 0
                 and not self._holds_context_cache(req)
+                and (
+                    self._ctx_demote_exact
+                    or (self._ctx_demote_probe and req.py_uncached_prefill_from_probe)
+                )
             ):
                 self._ctx_unverified_short.add(req.py_request_id)
             keep.append(req)
@@ -1925,6 +1969,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         if started:
             arrival = {req.py_request_id: i for i, req in enumerate(pending_ctx)}
             first = arrival[deferred[started[0]].py_request_id]
+            # Verify cached short estimates after prepare_context claims the actual prefix.
+            # Waiting requests need no extra radix walk on each pass.
             last = started[-1]
             held = [
                 req
@@ -1942,6 +1988,113 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _started_context(self, req: LlmRequest) -> bool:
         """Whether *req* has begun its prefill, so that parking it would hold its pages."""
         return req.context_current_position > 0 or self._holds_context_cache(req)
+
+    # ---- Demotion probe from conversation records (scheduler_config.context_demote_no_walk) ----
+
+    def _init_demote_no_walk(self, enabled: bool) -> None:
+        """The demotion probe (context_demotion_probe) walks a waiting request's whole prompt in
+        the radix tree. With no-walk, a request whose conversation's earlier prompt proves it
+        short is classified without the walk (`ConversationPromptRecords`)."""
+        if not enabled:
+            return
+        if not self._ctx_demote_probe or self._ctx_shortest_first:
+            logger.warning(
+                "scheduler_config.context_demote_no_walk is ignored: it needs "
+                "long-prefill demotion probing and the FCFS context order"
+            )
+            return
+        if self.kv_cache_manager.committed_prompt_depth(64 * self.tokens_per_block) == 0:
+            logger.warning(
+                "scheduler_config.context_demote_no_walk is ignored: the cache manager "
+                "cannot guarantee a reusable prompt depth. Using live probes."
+            )
+            return
+        self._ctx_prompt_records = ConversationPromptRecords()
+        logger.info(
+            "KVCacheV2Scheduler: the demotion probe takes a waiting request's reuse from its "
+            "conversation's earlier prompts where they prove it short (context_demote_no_walk)"
+        )
+
+    @staticmethod
+    def _has_prompt_embeddings(req: LlmRequest) -> bool:
+        """Whether *req* carries prompt embeddings whose rows are not determined by token IDs alone."""
+        return (
+            getattr(req, "py_prompt_embeds", None) is not None
+            or getattr(req, "prompt_embedding_table", None) is not None
+        )
+
+    def clear_demote_prompt_records(self) -> None:
+        """Clear saved conversation prompt records and probe caches after a prefix-cache reset."""
+        if self._ctx_prompt_records is not None:
+            self._ctx_prompt_records.clear()
+        self._reuse_probes.clear()
+
+    def record_completed_prefills(self, context_requests: RequestList) -> None:
+        """Record prompts of context requests whose final chunk has executed and committed KV."""
+        if self._ctx_prompt_records is None:
+            return
+        for req in context_requests:
+            if req.context_remaining_length == 0:
+                self._record_prompt(req)
+
+    def _demote_probe(self, req: LlmRequest) -> int:
+        """Uncached tokens of a waiting request for its demotion class: from the conversation
+        records where they prove it short, else the reuse probe (`_uncached_tokens`)."""
+        records = self._ctx_prompt_records
+        if (
+            records is not None
+            and req.is_first_context_chunk
+            and req.multimodal_hashes is None
+            and not self._has_prompt_embeddings(req)
+            and not self._holds_context_cache(req)
+        ):
+            depth = records.proven_depth(
+                req, req.get_tokens_view(0), self.kv_cache_manager.kv_cache_map.__contains__
+            )
+            if depth is not None:
+                limit = self.kv_cache_manager.context_reuse_claim_limit(req)
+                if limit is not None:
+                    depth = min(depth, limit)
+                remaining = req.context_remaining_length
+                uncached = remaining - min(max(depth - req.context_current_position, 0), remaining)
+                if uncached <= self._ctx_demote_uncached_tokens:
+                    records.stats["no_walk"] += 1
+                    return uncached
+                # A record is a lower bound of the reuse; the tree decides.
+                records.stats["record_long"] += 1
+        return self._uncached_tokens(req)
+
+    def _record_prompt(self, req: LlmRequest) -> None:
+        """Remember the prompt of a context request whose final context chunk has executed,
+        up to the complete dense blocks its prefill leaves reusable (`committed_prompt_depth`).
+
+        A remote-tail source prefills only its local prefix, up to `py_csa2_remote_tail_start`
+        (the generation worker replays the rest), so its record ends there; a start of 0 or a
+        remote-tail destination records nothing. Prompts with multimodal items or prompt
+        embeddings are not recorded because token IDs alone do not identify their KV."""
+        if (
+            req.multimodal_hashes is not None
+            or self._has_prompt_embeddings(req)
+            or getattr(req, "py_csa2_remote_tail_mode", None) == "destination"
+        ):
+            return
+        prefilled = req.prompt_len
+        if getattr(req, "py_csa2_remote_tail_mode", None) == "source":
+            tail_start = getattr(req, "py_csa2_remote_tail_start", None)
+            if tail_start is not None:
+                if tail_start == 0:
+                    return
+                prefilled = min(prefilled, tail_start)
+        manager = self.kv_cache_manager
+        cache = manager.kv_cache_map.get(req.py_request_id)
+        if cache is None or not cache.is_active:
+            return
+        tokens = req.get_tokens_view(0)
+        depth = manager.committed_prompt_depth(
+            min(prefilled, cache.num_committed_tokens, len(tokens))
+        )
+        if depth > 0:
+            self._ctx_prompt_records.record(req, tokens, depth)
 
     # ---- Shortest-uncached-first context order ----
 
@@ -2777,7 +2930,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             return ScheduleAction.SKIP, 0, False
 
         if req.py_request_id in self._ctx_unverified_short:
-            # Ordered as short on the router's estimate alone; the reuse claimed
+            # Ordered as short on an estimate or cached probe. The reuse claimed
             # just now makes the remainder exact. Once per request per iteration.
             # A first chunk that is not scheduled releases its admission, so the
             # retry matches its prefix again. A starved request (token_cap set)
@@ -2794,7 +2947,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     # as at the door (see _defer_long_context).
                     self._ctx_demote_released.add(req.py_request_id)
                 else:
-                    # The exact remainder replaces the estimate, so the next
+                    # The exact remainder replaces the estimate or probe, so the next
                     # iteration demotes the request at the door, where the
                     # aging bound applies, without preparing it first.
                     req.py_uncached_prefill_tokens = req.context_remaining_length

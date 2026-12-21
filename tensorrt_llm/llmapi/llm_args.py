@@ -6518,6 +6518,18 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
             "disables it."),
         status="prototype")
 
+    context_demote_no_walk: bool = Field(
+        default=False,
+        description=
+        ("Skip the demotion probe when a previous conversation prompt proves "
+         "the remaining prefill short. V2 checks the remainder at preparation. "
+         "Requires FCFS, chunked prefill, TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0 "
+         "and independently scheduled disaggregated context ranks without "
+         "attention DP. Only dense full attention with zero reuse backoff is "
+         "eligible. Sliding windows, recurrent snapshots, sparse offload, shared "
+         "draft blocks and draft lookahead use live probes."),
+        status="prototype")
+
     @model_validator(mode="after")
     def validate_waiting_queue_max_wait_s(self) -> 'SchedulerConfig':
         if (self.waiting_queue_max_wait_s is not None

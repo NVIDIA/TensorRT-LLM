@@ -12150,6 +12150,30 @@ class KVCacheManagerV2(BaseResourceManager):
                 self.impl.clear_stats_excluded(request_id)
         return True
 
+    def committed_prompt_depth(self, prompt_len: int) -> int:
+        """Prompt tokens a finished prefill of ``prompt_len`` tokens leaves reusable for a
+        later prompt that extends it, as a lower bound: complete dense full-attention blocks
+        with zero backoff. Returns 0 when reuse endpoints depend on backoff, lookahead,
+        sliding windows, sparse layers, or recurrent snapshots."""
+        if not self.enable_block_reuse or not self._can_publish_block_reuse:
+            return 0
+        if (
+            getattr(self, "reuse_match_backoff", 0) > 0
+            or getattr(self, "_shared_draft_block_width", 0) > 0
+            or getattr(self, "_draft_prompt_lookahead", 0) > 0
+            or getattr(self, "_record_branch_snapshots", False)
+            or getattr(self, "chunks_at_snapshot_points", False)
+            or self._sparse_kv_offload is not None
+        ):
+            return 0
+        windows = getattr(self, "max_attention_window_vec", None)
+        max_seq_len = getattr(self, "max_seq_len", None)
+        if windows and any(
+            w is not None and (max_seq_len is None or w < max_seq_len) for w in windows
+        ):
+            return 0
+        return prompt_len // self.tokens_per_block * self.tokens_per_block
+
     def free_resources(self, request: LlmRequest, pin_on_release: bool = False):
         # A request awaiting preemption can still be cancelled or fail while
         # its saves drain, and a dead entry here would block every later
