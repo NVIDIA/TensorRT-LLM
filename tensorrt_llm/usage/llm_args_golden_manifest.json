@@ -514,6 +514,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "enable_tokenization_cache_split_encode"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "encode_only"
     },
     {
@@ -971,6 +976,11 @@
       "capture_policy": "bool",
       "kind": "value",
       "path": "kv_cache_config.mamba_ssm_stochastic_rounding"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "kv_cache_config.mamba_state_config.kda_2fp4_replay"
     },
     {
       "capture_policy": "int",
@@ -1786,7 +1796,8 @@
         "mistral_large_4",
         "musespark",
         "nemotron-v3",
-        "qwen4"
+        "qwen4",
+        "ergo"
       ],
       "capture_policy": "allowlist|none",
       "kind": "categorical",

@@ -38,6 +38,7 @@ l0_b300:
   - unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_kernels.py::test_router_adaptive_route_is_bitwise_its_definition
   - unittest/_torch/moe/test_moe_module.py::test_dsv4_fused_route_quant_matches_separate_launches
   - unittest/_torch/modules/test_bf16_lm_head_sm103.py
+  - unittest/_torch/modules/test_mhc.py::test_sm103_mid_tma40_mhc_fold_accuracy_and_graph
   - unittest/_torch/modules/test_gated_mlp.py::test_fp8_block_scale_mlp_small_m_matches_deep_gemm
   # Three disjoint attention batches use the default per-entry timeout.
   # cpu_only cases run on CPU. kernels/parallel_hw_agnostic GPU cases run on
@@ -57,6 +58,7 @@ l0_b300:
   - unittest/_torch/attention/sparse/csa2/test_indexer.py -k "test_sm103_candidate_prefill"
   - unittest/_torch/attention/sparse/csa2/test_steady_page_tables.py::test_dynamic_batch_owner_copy_after_intervening_conversion
   - unittest/_torch/attention/sparse/csa2/test_block_select.py
+  - unittest/_torch/attention/sparse/csa2/test_gen_fmha.py
   - unittest/_torch/modeling/test_qsa_runtime_wiring.py
   - unittest/_torch/modeling/test_qwen4_exp_support.py
   - unittest/_torch/modeling/test_kimi_k3_mla.py -k "nvfp4 or layerwise"
@@ -143,19 +145,17 @@ l0_b300:
   - unittest/_torch/modeling_v2/norm TIMEOUT (30)
   - unittest/_torch/modeling_v2/quantization TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/ergo/ops TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4 TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4 TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/test_draft_front.py
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__low_latency TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/gpt_oss/gpt_oss_120b__sm_10x__default TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/inkling2/ops TIMEOUT (30)
-  # The qwen4_exp family's op tests, the FP8 and BF16 ModelCores' shared entries among them.
+  # The qwen4_exp family's op tests, the FP8, BF16 and NVFP4 ModelCores' shared entries among them.
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops TIMEOUT (60)
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default TIMEOUT (30)
-  # qwen4_exp Qwen3.8-Flash-Next FP8 ModelCore at tp1, pre-merge: MTP3, chunked prefill, block reuse,
-  # IndexShare, gsm8k and 3k-6k-token pass keys.
-  - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextFp8Sm10xDefault::test_tp1_mtp3_gsm8k_long_context TIMEOUT (60)
   - unittest/_torch/modeling_v2/models/minimax_m3/test_shared_kernel_contracts.py --import-mode=importlib TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4 --import-mode=importlib --ignore-glob=unittest/_torch/modeling_v2/models/minimax_m3/**/comm/* TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8 --import-mode=importlib --ignore-glob=unittest/_torch/modeling_v2/models/minimax_m3/**/comm/* TIMEOUT (30)
@@ -281,13 +281,11 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp16ep1/test_tp16_moetp16ep1_weights.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/moe/test_modeling_v2_k3r_experts.py
   - accuracy/modeling_v2/gpt_oss/gpt_oss_120b__sm_10x__default/test_accuracy.py::TestModelingV2GptOss120bSm10xDefault::test_gsm8k[tp1]
-  # qwen4_exp Qwen3.8-Flash-Next NVFP4 ModelCore at tp1, pre-merge: one MTP3 + IndexShare engine
-  # covering gsm8k, mmmu, synthetic videos, and 3k-6k-token pass keys.
-  - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp3_gsm8k_mmmu_video_long_context TIMEOUT (60)
-  # qwen4_exp Qwen4-35B-A3B ModelCores at tp1, pre-merge: the curated FP8 and BF16 engines with
-  # three MTP drafts. FP8: gsm8k, mmmu, video, and 3k-30k-token pass keys; BF16: gsm8k, mmmu, video.
+  # qwen4_exp Qwen4-35B-A3B ModelCores at tp1, pre-merge: the curated FP8, BF16 and NVFP4 engines with
+  # three MTP drafts. FP8/NVFP4: gsm8k, mmmu, video, and 3k-30k-token pass keys; BF16: gsm8k, mmmu, video.
   - accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default/test_accuracy.py::TestModelingV2Qwen435bA3bFp8Sm103Default::test_tp1_mtp3_gsm8k_mmmu_long_context TIMEOUT (60)
   - accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default/test_accuracy.py::TestModelingV2Qwen435bA3bBf16Sm103Default::test_tp1_mtp3_gsm8k_mmmu TIMEOUT (60)
+  - accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen435bA3bNvfp4Sm10xDefault::test_tp1_mtp3_gsm8k_mmmu_long_context TIMEOUT (60)
 - condition:
     ranges:
       system_gpu_count:
@@ -385,14 +383,19 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/attention -m post_merge TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/gemm -m post_merge TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops -m post_merge TIMEOUT (30)
+  # qwen4_exp Qwen3.8-Flash-Next FP8 and NVFP4 at tp1, post-merge (pre-merge covers the release
+  # Qwen4-35B-A3B FP8, BF16 and NVFP4 ModelCores).
+  - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextFp8Sm10xDefault::test_tp1_mtp3_gsm8k_long_context TIMEOUT (60)
+  - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp3_gsm8k_mmmu_video_long_context TIMEOUT (60)
   # qwen4_exp Qwen3.8-Flash-Next NVFP4 at tp1, post-merge: three drafts over CuTeDSL experts,
   # fp8 KV and a bf16 recurrent state (gsm8k and the pass keys, IndexShare off).
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp3_cutedsl_fp8_kv_bf16_state TIMEOUT (60)
   - accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_nvfp4_dflash
-  # qwen4_exp Qwen4-35B-A3B FP8 ModelCore at tp1, post-merge: the curated high-throughput engine
-  # (NVFP4 KV, per-conversation reuse, breakable prefill graph, IndexShare, an 8 GiB host KV tier):
-  # gsm8k with its acceptance length and a long prompt resent in one conversation.
+  # qwen4_exp Qwen4-35B-A3B FP8 and NVFP4 ModelCores at tp1, post-merge: the curated high-throughput
+  # engine (NVFP4 KV, per-conversation reuse, breakable prefill graph, IndexShare, 8 GiB host KV
+  # tier): gsm8k with its acceptance length and a long prompt resent in one conversation.
   - accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default/test_accuracy.py::TestModelingV2Qwen435bA3bFp8Sm103Default::test_tp1_high_throughput_gsm8k TIMEOUT (60)
+  - accuracy/modeling_v2/qwen4_exp/qwen4_35b_a3b_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen435bA3bNvfp4Sm10xDefault::test_tp1_high_throughput_gsm8k TIMEOUT (60)
   # Chunked prefill with fp8 KV and block reuse, fp8 block-scale MoE on DeepGEMM (nvbug 6084445).
   # Pre-merge runs it on H100 (l0_h100).
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_chunked_prefill[quant_dtype=fp8-kv_cache_reuse=True-fp8kv=True-overlap_scheduler=True]

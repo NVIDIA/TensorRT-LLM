@@ -410,7 +410,8 @@ options to speed up weight loading via efficient streaming from storage.
 
 - `native`: It reads the checkpoint files into the OS page cache if there is
   enough CPU memory. It then opens each tensor via mmap and loads them to GPU.
-  There could be many read contentions.
+  There could be many read contentions. It does not read the files first for a
+  model that drops the page cache of its checkpoint files while it loads them.
 - `rank_striped_read_ahead`: It divides the checkpoint files into pieces and
   reads each piece into the OS page cache while copying tensors to GPU at the
   same time. This assumes most tensors being copied are from the OS page cache.
