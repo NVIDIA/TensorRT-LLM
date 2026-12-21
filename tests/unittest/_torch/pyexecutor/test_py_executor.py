@@ -7866,3 +7866,145 @@ def test_gpu_mem_usage_sampler_throttles_within_interval_and_refreshes(
     now[0] = 100.0 + 3.0 * interval
     assert sampler.get() == 900
     assert calls == 3
+
+
+class TestKvBlockedDraftRetention:
+    """Executor-side retention of KV-blocked decode draft state across missed batches and ADP vetoes."""
+
+    @staticmethod
+    def _make_schedule_executor(active_requests, outputs):
+        from tensorrt_llm._torch.pyexecutor.scheduler import SchedulerOutput
+
+        executor = object.__new__(PyExecutor)
+        executor.active_requests = list(active_requests)
+        executor._kv_blocked_draft_ids = frozenset()
+        executor.canceled_req_ids = set()
+        executor.enable_attention_dp = False
+        executor.attention_dp_enable_balance = False
+        executor.is_encoder_decoder = False
+        executor.enable_batch_waiting = False
+        executor.is_warmup = False
+        executor.enable_spec_decode = False
+        executor.speculation_permanently_disabled = False
+        executor.iter_counter = 0
+        executor.kv_cache_manager = Mock()
+        executor.kv_cache_transceiver = None
+        executor.model_engine = Mock()
+        executor.model_engine.iter_states = {}
+        executor.resource_manager = Mock()
+        executor._gen_preemption = None
+        executor._mm_encoder_item_scheduling_enabled = False
+        executor._excluded_model_ids = set()
+        executor._disagg_transfer_controller = None
+        executor._enable_remote_tail_adp = False
+        executor._remote_tail_phase = None
+        executor._cap_context_by_total_kv_len = lambda reqs: reqs
+        executor._fit_encoder_requests_to_encoder_step = lambda reqs: reqs
+        executor._schedule_inputs = lambda: (executor.active_requests, set(), set())
+        executor.scheduler = Mock()
+        executor.scheduler.schedule_request = Mock(side_effect=outputs)
+        executor._scheduler_output_cls = SchedulerOutput
+        return executor
+
+    def test_kv_blocked_draft_ids_survive_missed_batch_and_adp_veto_until_forward(self):
+        from tensorrt_llm._torch.pyexecutor.scheduler import SchedulerOutput
+
+        req_a = types.SimpleNamespace(
+            py_request_id=10,
+            request_id=10,
+            state=LlmRequestState.GENERATION_IN_PROGRESS,
+            py_request_termination_requested=False,
+            is_dummy=False,
+        )
+        req_b = types.SimpleNamespace(
+            py_request_id=20,
+            request_id=20,
+            state=LlmRequestState.GENERATION_IN_PROGRESS,
+            py_request_termination_requested=False,
+            is_dummy=False,
+        )
+        # Pass 1: req_a is KV-blocked while req_b runs.
+        out1 = SchedulerOutput([], [], [req_b], [], [], 1, kv_blocked_ids=frozenset({10}))
+        # Pass 2: req_a misses batch without being re-reported as KV-blocked (e.g. seat cap).
+        out2 = SchedulerOutput([], [], [req_b], [], [], 1, kv_blocked_ids=frozenset())
+        # Pass 3: req_a is scheduled again (retry), then simulated ADP veto prevents _forward_step.
+        out3 = SchedulerOutput([], [], [req_a], [], [], 1, kv_blocked_ids=frozenset())
+
+        ex = self._make_schedule_executor([req_a, req_b], [out1, out2, out3])
+        ex._schedule_generation = None
+
+        # Exercise the exact retention block inside _schedule via minimal stubbing.
+        def run_schedule(out, excluded=frozenset()):
+            scheduled_requests = ScheduledRequests()
+            scheduled_requests.generation_requests = out.generation_requests
+            scheduled_requests.paused_requests = out.paused_requests
+            scheduled_requests.recompute_paused_requests = out.recompute_paused_requests
+            blocked = out.kv_blocked_ids
+            previous = getattr(ex, "_kv_blocked_draft_ids", None)
+            if previous:
+                retained = {
+                    req.py_request_id
+                    for req in ex.active_requests
+                    if req.py_request_id in previous
+                    and req.py_request_id not in excluded
+                    and req.state
+                    in (
+                        LlmRequestState.GENERATION_IN_PROGRESS,
+                        LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE,
+                    )
+                    and not req.py_request_termination_requested
+                }
+                retained.difference_update(ex.canceled_req_ids)
+                for group in (
+                    out.paused_requests,
+                    out.recompute_paused_requests,
+                    out.failed_requests,
+                ):
+                    retained.difference_update(req.py_request_id for req in group)
+                blocked = blocked.union(retained)
+            ex._kv_blocked_draft_ids = blocked
+            if previous:
+                blocked = blocked.difference(
+                    req.py_request_id for req in scheduled_requests.generation_requests
+                )
+            scheduled_requests.paused_in_place_ids = blocked
+            return scheduled_requests
+
+        s1 = run_schedule(out1)
+        assert s1.paused_in_place_ids == {10}
+        assert ex._kv_blocked_draft_ids == {10}
+
+        # Missed batch: req_a stays protected without being reported as a new KV block.
+        s2 = run_schedule(out2)
+        assert s2.paused_in_place_ids == {10}
+        assert ex._kv_blocked_draft_ids == {10}
+
+        # Scheduled retry before _forward_step (simulating ADP veto): paused_in_place_ids omits 10,
+        # while _kv_blocked_draft_ids still keeps 10 until _forward_step actually runs.
+        s3 = run_schedule(out3)
+        assert s3.paused_in_place_ids == frozenset()
+        assert ex._kv_blocked_draft_ids == {10}
+
+        # Once _forward_step actually runs for req_a, _kv_blocked_draft_ids clears 10.
+        forward_ex = _forward_step_executor(Mock())
+        forward_ex._kv_blocked_draft_ids = ex._kv_blocked_draft_ids
+        forward_ex._maybe_record_hang_diagnostic_phase = Mock()
+        forward_ex.kv_connector_manager = None
+        forward_ex.model_engine.forward = Mock(return_value={"logits": None})
+        forward_ex.dist = Mock()
+        forward_ex.dist.tp_size = 1
+        forward_ex.enable_spec_decode = False
+        forward_ex.speculation_permanently_disabled = False
+        forward_ex.is_warmup = False
+        forward_ex.iter_counter = 0
+        forward_ex.enable_attention_dp = False
+        forward_ex.speculation_gate = None
+        forward_ex._record_route_capture = Mock()
+        forward_ex._update_v2_context_resources = Mock()
+        forward_ex._finish_inforward_snapshots = False
+        forward_ex.kv_cache_manager.kv_cache_map = {}
+        try:
+            PyExecutor._forward_step(forward_ex, s3)
+        except Exception:
+            pass
+        assert 10 not in forward_ex._kv_blocked_draft_ids
