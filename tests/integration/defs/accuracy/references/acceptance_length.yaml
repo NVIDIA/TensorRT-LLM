@@ -456,3 +456,22 @@ ModelingV2ErgoMxfp4Sm103Default::dspark8:
 TestMuseSparkOpen::test_nvfp4_4gpus_dflash2:
   ref_al: 5.0516
   min_al: 4.7990
+
+# Read by TestModelingV2Qwen3527BFp8Sm120Tp4::test_mtp3_gsm8k_and_acceptance: three drafts of the
+# checkpoint's single MTP module, so acceptance length lives in [1.0, 4.0]. The values below were
+# measured on this target on 4x RTX PRO 4500 (TP4), full 1319-sample GSM8K under the harness
+# protocol, before the options were turned on by default. They are not measured again for the
+# default options (FP8 q/k/v/z projection, replay value tile 32, host_allreduce on; ba_kernel and
+# reduced_draft_head off). CI runs this test on RTX PRO 6000. min_al is 95% of ref_al.
+ModelingV2Qwen3527BFp8Sm120Tp4::mtp3:
+  ref_al: 3.633
+  min_al: 3.452
+# Read by the DFlash test of the same class (seven drafts with the Qwen3.6-27B-DFlash drafter, so
+# acceptance length lives in [1.0, 8.0]). The values below were measured on this target on
+# 4x RTX PRO 6000 (TP4) with every option off, before the options were turned on by default, full
+# 1319-sample GSM8K under the harness protocol (GSM8K 89.08 against the 89.39 reference). They are
+# not measured again for the default options. CI runs this test on RTX PRO 6000. min_al is 95% of
+# ref_al.
+ModelingV2Qwen3527BFp8Sm120Tp4::dflash7:
+  ref_al: 5.408
+  min_al: 5.1376
