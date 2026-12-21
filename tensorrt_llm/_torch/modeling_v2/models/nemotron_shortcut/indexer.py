@@ -1193,6 +1193,7 @@ class IndexState:
     def prefill_plan(self, md: Any, n_rows: int) -> IndexPlan:
         """Build an eager plan including cached prefixes, chunks, and mixed generation rows."""
         layout = self._cache_layout(md)
+        nvfp4_index = bool(getattr(layout, "nvfp4_index", self._nvfp4_index))
         seq = md.seq_lens_cuda[: md.num_seqs]
         kv = md.kv_lens_cuda_runtime[: md.num_seqs]
         requests = torch.repeat_interleave(
@@ -1242,7 +1243,7 @@ class IndexState:
                     force_per_row=False,
                     tile_m=prefill_tile_m,
                     is_decode=False,
-                    nvfp4_index=layout.nvfp4_index,
+                    nvfp4_index=nvfp4_index,
                 )
             else:
                 if num_ctx > 0:
@@ -1259,7 +1260,7 @@ class IndexState:
                             force_per_row=False,
                             tile_m=prefill_tile_m,
                             is_decode=False,
-                            nvfp4_index=layout.nvfp4_index,
+                            nvfp4_index=nvfp4_index,
                         )
                     )
                 if num_ctx < len(seq_lens):
@@ -1277,7 +1278,7 @@ class IndexState:
                             force_per_row=True,
                             tile_m=_DECODE_ROWS,
                             is_decode=True,
-                            nvfp4_index=layout.nvfp4_index,
+                            nvfp4_index=nvfp4_index,
                         )
                     )
         elif self.union and n_rows:
@@ -1297,7 +1298,7 @@ class IndexState:
             causal_tiles=causal_tiles,
             dense_kv=dense_kv,
             context_rows=self.context_rows,
-            fp16_logits=self._use_fp16_logits(width, nvfp4_index=layout.nvfp4_index),
+            fp16_logits=self._use_fp16_logits(width, nvfp4_index=nvfp4_index),
             enable_pdl=self.enable_pdl,
             nvfp4_kv_store=self.nvfp4_kv_store,
             nvfp4_sparse_gqa=self.nvfp4_sparse_gqa,

@@ -338,6 +338,8 @@ def test_bind_cache_layout_mnnvl_consensus_and_eager_dep_lmhead_lamport(
 
     dec = ShortcutDecoder.__new__(ShortcutDecoder)
     torch.nn.Module.__init__(dec)
+    dec.local_layer_ids = ()
+    dec.kinds = ()
     dec.w = {"embed": torch.zeros((2, 16))}
     dec.index = None
     dec.attn_dp = True
@@ -352,13 +354,17 @@ def test_bind_cache_layout_mnnvl_consensus_and_eager_dep_lmhead_lamport(
     dec._mnnvl_ar = None
     dec._cache_bound = False
 
+    md = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(mamba_layer_cache=True, layer_offsets={}),
+        host_kv_cache_pool_mapping=torch.zeros((0, 1), dtype=torch.int32),
+    )
     assert list(dec.named_modules()) == [("", dec)]
-    dec._bind_cache_layout(SimpleNamespace())
+    dec._bind_cache_layout(md)
     assert lam_calls == [torch.device("cpu")]
     assert dec._mnnvl_ar is None
 
     votes[:] = [True, True]
-    dec._bind_cache_layout(SimpleNamespace())
+    dec._bind_cache_layout(md)
     assert dec._mnnvl_ar is not None
 
 
