@@ -18,6 +18,7 @@ from typing import Optional
 import torch
 from torch import nn
 from transformers import Starcoder2Config
+from transformers.activations import ACT2FN
 
 from tensorrt_llm._torch.attention.attention import Attention
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
@@ -35,6 +36,7 @@ from tensorrt_llm._torch.modules.layer_norm import LayerNorm
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.modules.mlp import MLP
 from tensorrt_llm._torch.speculative import SpecMetadata
+from tensorrt_llm._torch.utils import gelu_tanh
 from tensorrt_llm.functional import PositionEmbeddingType
 
 
@@ -86,6 +88,13 @@ class Starcoder2Attention(Attention):
         )
 
 
+def _mlp_activation(hidden_act: str):
+    # gelu_tanh is the function MLP checks for its fused GELU(tanh) epilogue.
+    if hidden_act in ("gelu_pytorch_tanh", "gelu_new"):
+        return gelu_tanh
+    return ACT2FN[hidden_act]
+
+
 class Starcoder2DecoderLayer(DecoderLayer):
     """
     StarCoder2 Decoder Layer.
@@ -94,7 +103,7 @@ class Starcoder2DecoderLayer(DecoderLayer):
         - Layer normalization before attention (with bias)
         - Self-attention with GQA and sliding window
         - Layer normalization before MLP (with bias)
-        - MLP with GELU activation
+        - MLP with the activation named by config.hidden_act
     """
 
     def __init__(
@@ -116,7 +125,7 @@ class Starcoder2DecoderLayer(DecoderLayer):
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
                 bias=config.use_bias,
-                activation=nn.GELU(),
+                activation=_mlp_activation(config.hidden_act),
                 dtype=config.torch_dtype,
                 config=model_config,
             )

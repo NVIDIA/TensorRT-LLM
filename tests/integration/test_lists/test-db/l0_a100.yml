@@ -83,6 +83,7 @@ l0_a100:
     - unittest/_torch/modeling/test_modeling_qwen3vl.py
     - unittest/_torch/modeling/test_modeling_out_of_tree.py
     - unittest/_torch/modeling/test_modeling_speculative.py
+    - unittest/_torch/modeling/test_modeling_starcoder2.py
     - unittest/_torch/debugger
     - unittest/_torch/modules/test_multi_stream_utils.py
     - unittest/_torch/visual_gen/test_session_result.py
