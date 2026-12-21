@@ -1049,6 +1049,10 @@ def test_routed_v2_target_declares_multimodal_feature_gates() -> None:
             MultimodalConfig(encoder_attention_backend={"vision": "TRTLLM"}),
             "attention backend cannot be changed",
         ),
+        (
+            MultimodalConfig(encoder_attention_backend={"audio": "TRTLLM"}),
+            "Unknown encoder",
+        ),
     ]
     for multimodal_config, match in cases:
         config = ModelConfig(
@@ -1604,6 +1608,25 @@ def test_rejects_incompatible_vision_before_encoder_construction():
     }
     with pytest.raises(NoTarget, match="Pixtral axial image tower"):
         _route(None, 4, 2, settings={"media_config": media})
+
+    oversized_frame = {
+        "vision_config": {
+            "model_type": "pixtral",
+            "hidden_size": 8,
+            "num_attention_heads": 2,
+            "head_dim": 4,
+            "num_channels": 3,
+            "hidden_act": "silu",
+            "rope_parameters": {"rope_type": "axial", "rope_theta": 10000.0},
+            "image_size": 364,
+            "patch_size": 2,
+        },
+        "vision_feature_layer": -1,
+        "multimodal_projector_bias": False,
+        "projector_hidden_act": "gelu",
+    }
+    with pytest.raises(NoTarget, match="max_call_tokens"):
+        _route(None, 4, 2, settings={"media_config": oversized_frame})
 
 
 def test_served_archs_sets_agree(monkeypatch: pytest.MonkeyPatch) -> None:
