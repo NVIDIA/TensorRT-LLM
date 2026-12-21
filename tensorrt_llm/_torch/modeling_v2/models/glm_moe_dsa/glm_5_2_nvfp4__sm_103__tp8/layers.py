@@ -50,7 +50,7 @@ from tensorrt_llm._torch.utils import EventType, Fp4QuantizedTensor
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.bindings.internal.thop import BufferKind
 
-from . import dispatch
+from . import dispatch, three_kernel_routed
 from .attention import GlmMLA, reclass
 from .spec_worker import GlmMtpWorker
 
@@ -89,6 +89,7 @@ class GlmMoE(Deepseekv3MoE):
         do_finalize,
         router_logits=None,
         hop_routing_out=None,
+        three_kernel_handover=None,
     ):
         if dispatch.phase() is not dispatch.Phase.DECODE:
             return super().compute_routed_output(
@@ -108,12 +109,18 @@ class GlmMoE(Deepseekv3MoE):
             )
 
         # Router logits come from at most one producer: the post-attention hop (the
-        # argument), the router GEMM, or the native gate.
-        if router_logits is None and self.router_gemm is not None and not use_dp_padding:
-            # Returns None, before launching anything, outside its domain.
-            router_logits = self.router_gemm(hidden_states)
-        if router_logits is None:
-            router_logits = self.gate(hidden_states)
+        # argument), the router GEMM, or the native gate. None behind the three-kernel
+        # hop-routing head, which already wrote K2's tagged routing words.
+        has_three_head = (
+            three_kernel_handover is not None
+            and three_kernel_handover.rows == hidden_states.shape[0]
+        )
+        if router_logits is None and not has_three_head:
+            if self.router_gemm is not None and not use_dp_padding:
+                # Returns None, before launching anything, outside its domain.
+                router_logits = self.router_gemm(hidden_states)
+            if router_logits is None:
+                router_logits = self.gate(hidden_states)
 
         # The draft layer's BF16 routed experts (the TRT-LLM-Gen BF16 leaf) through
         # the draft routed-MoE kernels on the leaf's own buffers (routing math as noted in
@@ -122,6 +129,7 @@ class GlmMoE(Deepseekv3MoE):
         # decline).
         if (
             hidden_states_fp4 is None
+            and not has_three_head
             and not self.use_dp
             and not use_dp_padding
             and dispatch.is_enabled("draft_routed_moe")
@@ -155,6 +163,16 @@ class GlmMoE(Deepseekv3MoE):
                 and not do_finalize
                 and dispatch.is_enabled("routed_moe_into_hop")
             ):
+                # Opt-in (TRTLLM_GLM52_THREE_KERNEL=1): run the three-kernel K2 routed kernel into
+                # the hop's FP32 accumulator on the tagged routing words left by hop_route_head.
+                if has_three_head:
+                    routed_output = three_kernel_routed.routed_output_into_hop(
+                        self, hidden_states, routed_into_hop, three_kernel_handover
+                    )
+                    if routed_output is not None:
+                        return routed_output
+                    if router_logits is None:
+                        router_logits = self.gate(hidden_states)
                 # The hop-routing variant that also prefetches this layer's shared-expert
                 # weights into L2 before its dependency wait, so the shared expert on the
                 # auxiliary stream reads them from L2. None (decided before any device work)
@@ -237,6 +255,7 @@ class GlmMoE(Deepseekv3MoE):
         do_finalize: Optional[bool] = True,
         router_logits: Optional[torch.Tensor] = None,
         hop_routing_out: Optional[torch.Tensor] = None,
+        three_kernel_handover: Optional[three_kernel_routed.ThreeKernelHandover] = None,
     ) -> torch.Tensor:
         if dispatch.phase() is not dispatch.Phase.DECODE:
             return super().forward(
@@ -258,7 +277,15 @@ class GlmMoE(Deepseekv3MoE):
                 if (hidden_states_fp4 is not None and self.shared_experts_use_fp4)
                 else hidden_states
             )
-            shared_output = self.shared_experts(shared_input)
+            carveout = three_kernel_handover.carveout if three_kernel_handover is not None else 0
+            if carveout:
+                prev = torch._C._get_sm_carveout_experimental()
+                torch._C._set_sm_carveout_experimental(carveout)
+            try:
+                shared_output = self.shared_experts(shared_input)
+            finally:
+                if carveout:
+                    torch._C._set_sm_carveout_experimental(prev)
             if self.shared_output_scale is not None:
                 shared_output *= self.shared_output_scale
             return shared_output
@@ -271,6 +298,7 @@ class GlmMoE(Deepseekv3MoE):
                 do_finalize,
                 router_logits,
                 hop_routing_out,
+                three_kernel_handover,
             )
             return routed_output
 
@@ -644,13 +672,25 @@ class GlmDecoderLayer(_AdoptedLayerMixin, _PostAttentionHopMixin, DeepseekV3Deco
                 do_finalize=do_finalize,
                 router_logits=router_logits,
                 hop_routing_out=hop_routing_out,
+                three_kernel_handover=three_kernel_handover,
             )
 
         router_logits = None
         hop_routing_out = None
+        three_kernel_handover = None
         router_weight = self._post_attn_router_weight()
         routing_bias = self.mlp.gate.e_score_correction_bias if router_weight is not None else None
-        if (
+        # Opt-in (TRTLLM_GLM52_THREE_KERNEL=1): run the three-kernel hop-routing head directly on
+        # the post-attention hop transport, producing normed rows, routing words, and NVFP4 rows.
+        if into_hop_published and self._into_hop is not None and router_weight is not None:
+            head_out = three_kernel_routed.hop_route_head(
+                self.mlp, self._into_hop, residual, self.post_attention_layernorm, router_weight
+            )
+            if head_out is not None:
+                hidden_states, residual, three_kernel_handover = head_out
+        if three_kernel_handover is not None:
+            pass
+        elif (
             into_hop_published
             and self._hop_routing is not None
             and self._hop_routing.can_run(
