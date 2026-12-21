@@ -466,6 +466,8 @@ def route(
     ):
         served, quantization = _nvfp4_with_bf16_mtp_layer(pretrained_config)
         if served:
+            if model_config.moe_disable_finalize_fusion:
+                raise NoTarget("ModelingV2Glm52Nvfp4Sm103Tp8 requires the fused MoE finalize")
             _decline_unmixed_mla_rope(
                 "ModelingV2Glm52Nvfp4Sm103Tp8", "its rope_kv_append decode kernels"
             )

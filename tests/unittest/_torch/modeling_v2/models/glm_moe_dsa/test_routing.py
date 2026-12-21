@@ -1226,6 +1226,8 @@ def test_tp8_matches_glm53(monkeypatch):
     _stub_target(monkeypatch, _TP8_TARGET)
     config = _glm53_tp8_config()
     assert _qualified(modeling_v2_resolve(config, _llm_args("require"))) == _TP8_TARGET
+    config.moe_disable_finalize_fusion = True
+    assert modeling_v2_resolve(config, _llm_args("auto")) is None
 
 
 @pytest.mark.parametrize(
