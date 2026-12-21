@@ -27,16 +27,17 @@ TPB, RATIO, DIM = 32, 4, 128
 
 
 def build(spec, seed, convert_every_position=False):
-    """A bf16 index plane (each row's slots of a scratch-sliced `[pages, 32, 1, 128]` view), its
+    """A bf16 index plane (a scratch-sliced `[pages, tokens_per_block, 1, 128]` view), its
     anchors converted to e4m3 by the op under test, and the call's arguments.
     `convert_every_position`: the converter is handed every position of every request, anchors
     and not, as a writer's call names them; it must convert the anchors only."""
     gen = torch.Generator(device=DEV).manual_seed(seed)
     requests = spec["requests"]
     table = spec["table"]
-    pages_each = [(s + n) // TPB + 1 for s, n in requests]
+    tpb = spec["tokens_per_block"]
+    pages_each = [(s + n) // tpb + 1 for s, n in requests]
     pool_pages = sum(pages_each) + 3
-    raw = torch.randn(pool_pages, TPB, 2, DIM, generator=gen, device=DEV, dtype=torch.bfloat16)
+    raw = torch.randn(pool_pages, tpb, 2, DIM, generator=gen, device=DEV, dtype=torch.bfloat16)
     plane = raw[:, :, :1]  # a strided view, as the pool's planes are
     block_table = torch.full((len(requests) + 2, table), -1, dtype=torch.int32, device=DEV)
     ids = torch.randperm(pool_pages, generator=gen, device=DEV).to(torch.int32)
@@ -58,9 +59,9 @@ def build(spec, seed, convert_every_position=False):
         named_owners = torch.cat(
             [torch.full((s + n,), r, device=DEV) for r, (s, n) in enumerate(requests)]
         ).to(torch.int32)
-        index_anchors_to_fp8(plane, block_table, named_owners, named.long(), TPB, RATIO)
+        index_anchors_to_fp8(plane, block_table, named_owners, named.long(), tpb, RATIO)
     else:
-        index_anchors_to_fp8(plane, block_table, owners, every.long(), TPB, RATIO)
+        index_anchors_to_fp8(plane, block_table, owners, every.long(), tpb, RATIO)
     scratch = torch.randn(positions.numel(), 6, DIM, generator=gen, device=DEV).to(torch.bfloat16)
     args = dict(
         q=scratch[:, : spec["heads"]],
@@ -68,7 +69,7 @@ def build(spec, seed, convert_every_position=False):
         block_table=block_table,
         query_positions=positions.long(),
         request_indices=req,
-        tokens_per_block=TPB,
+        tokens_per_block=tpb,
         compress_ratio=RATIO,
         only_visible_blocks=spec["only_visible_blocks"],
         context_rows=spec["context_rows"],
@@ -97,6 +98,20 @@ def test_certified_cells(cell):
     _visible_close(out, ref, args["query_positions"])
     if not args["only_visible_blocks"]:
         assert torch.equal(torch.isinf(out), torch.isinf(ref))
+
+
+# MV2-EXCEPTION(unit-test): regression test; a page wider than a CuTe tile gave invalid
+# page-table reads in #23664.
+@_GPU
+def test_cute_flat_enabled_with_a_page_wider_than_its_tile(monkeypatch):
+    monkeypatch.setattr(_module, "_INDEX_CUTE_FLAT", True)
+    spec = _module._scores_spec(
+        requests=((512, 4),), tokens_per_block=512, rows_per_request=4, table=2
+    )
+    args, _, _ = build(spec, seed=23)
+    scores = qsa_index_scores_fp8(**args)
+    ref = qsa_index_scores_fp8.reference(**args)
+    _visible_close(scores, ref, args["query_positions"])
 
 
 @_GPU

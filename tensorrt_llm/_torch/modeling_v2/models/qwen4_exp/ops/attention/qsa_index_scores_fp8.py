@@ -927,6 +927,8 @@ def _qsa_index_scores_flat(
         and heads == 4
         and dim == 128
         and compress_ratio == 4
+        # Each 64-column CuTe tile addresses whole compressed pages.
+        and 64 % (tokens_per_block // compress_ratio) == 0
         and triton.cdiv(rows, 4) <= 128
     ):
         from .qsa_index_scores_fp8_cute_flat import qsa_index_scores_fp8_cute_flat

@@ -214,6 +214,8 @@ class IdxFp8CuteFlatV2:
         self.cr = cr
         self.compact_cache = bool(compact_cache)
         self.b_per_page = tpb // cr
+        if self.b_per_page <= 0 or bn % self.b_per_page:
+            raise ValueError("CuTe FP8 index tiles must contain whole compressed pages")
         self.pages_per_tile = bn // self.b_per_page
         self.pdl = pdl
         self.o_cum = 0

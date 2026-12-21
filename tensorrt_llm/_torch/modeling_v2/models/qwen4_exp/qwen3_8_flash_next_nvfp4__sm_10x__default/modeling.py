@@ -12206,7 +12206,7 @@ def _dp_a2a_fold_join(core) -> None:
         a2a.fold.join()
 
 
-def _dp_a2a_fold_check(core, a2a: _DpA2a, fold, rows: int, want, gen, device) -> dict:
+def _dp_a2a_fold_check(core, a2a: _DpA2a, fold, rows: int, want, gen, device, dist) -> dict:
     """`fin` / `inject` at `rows` own rows, eagerly, collective (every rank runs the same rounds:
     each a dispatch of the same rows and a combine): the reference -- the `routed` window
     finalized into the payload, the stock combine, `qwen4_exp_hc_inject_norm` -- then one round per
@@ -12214,18 +12214,25 @@ def _dp_a2a_fold_check(core, a2a: _DpA2a, fold, rows: int, want, gen, device) ->
     still get this rank's bytes; their rounds then differ and the form is dropped everywhere).
     Returns `{form: why}` for the wanted forms, "" when bitwise."""
     comm = a2a.comm
-    L = core._decode._layers[0]
-    H = core.hidden
-    x = (torch.randn([rows, H], generator=gen, device=device) * 0.7).to(torch.bfloat16)
-    lg = torch.randn([rows, core.num_experts], generator=gen, device=device).to(torch.bfloat16)
-    ids, wts = renorm_moe_routing_op(lg, topk=core.topk, output_dtype=torch.bfloat16)
-    ids, wts = (
-        _eplb544_map_ids(core, 0, ids.to(torch.int32), rank_phase=core.dp_rank).contiguous(),
-        wts.contiguous(),
-    )
-    xq, xsf = fp4_quantize(x, L.moe_gscale, _SF_VEC, False, False)
-    xsf = xsf.view(torch.uint8).view(rows, H // _SF_VEC)
-    hc, inj, norm, shared, gate = _dp_rs_inject_operands(core, rows, gen, device)
+    prep_err = ""
+    try:
+        L = core._decode._layers[0]
+        H = core.hidden
+        x = (torch.randn([rows, H], generator=gen, device=device) * 0.7).to(torch.bfloat16)
+        lg = torch.randn([rows, core.num_experts], generator=gen, device=device).to(torch.bfloat16)
+        ids, wts = renorm_moe_routing_op(lg, topk=core.topk, output_dtype=torch.bfloat16)
+        ids, wts = (
+            _eplb544_map_ids(core, 0, ids.to(torch.int32), rank_phase=core.dp_rank).contiguous(),
+            wts.contiguous(),
+        )
+        xq, xsf = fp4_quantize(x, L.moe_gscale, _SF_VEC, False, False)
+        xsf = xsf.view(torch.uint8).view(rows, H // _SF_VEC)
+        hc, inj, norm, shared, gate = _dp_rs_inject_operands(core, rows, gen, device)
+    except Exception as e:  # noqa: BLE001 -- skip this bucket together before dispatch
+        prep_err = f"{type(e).__name__}: {e}"
+    prep_errs = [e for e in dist.tp_allgather(prep_err) if e]
+    if prep_errs:
+        return {form: prep_errs[0] for form in ("fin", "inject") if form in want}
 
     def dispatch():
         gx, gsf, gid, gw = comm.dispatch(xq, xsf, ids, wts, [rows] * core.dp_size)
@@ -12370,14 +12377,14 @@ def _dp_a2a_fold_build(core, a2a: _DpA2a, want, own, device, notes: list) -> Non
                         fold.pdl,
                     )
                 )
+        gen = torch.Generator(device=device).manual_seed(20261203)
     except Exception as e:  # noqa: BLE001 -- every rank decides together below
         error = f"{type(e).__name__}: {e}"
     errors = [e for e in dist.tp_allgather(error) if e]
     if errors:
         notes.append(f"fin / inject not compiled: {errors[0]}")
         return
-    gen = torch.Generator(device=device).manual_seed(20261203)
-    mine = [_dp_a2a_fold_check(core, a2a, fold, r, want, gen, device) for r in rows_list]
+    mine = [_dp_a2a_fold_check(core, a2a, fold, r, want, gen, device, dist) for r in rows_list]
     every = dist.tp_allgather(mine)
     rows = {}
     for i, r in enumerate(rows_list):

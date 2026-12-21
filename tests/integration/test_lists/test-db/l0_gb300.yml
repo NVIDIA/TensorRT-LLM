@@ -191,7 +191,7 @@ l0_gb300:
   # uncovered in CI (CI provisions only 4-GPU GB300/B300 hosts; 2-node DEP8 accuracy jobs cover
   # multi-node execution instead of single-host 8-GPU IPC).
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_dep_lamport_round_trip.py
-  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_dep_lamport_rs_inject.py
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_dep_lamport_rs_inject.py::test_rs_inject_matches_reduce_scatter_then_inject_norm
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_dep_lamport_pack_gather.py
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_tep_finalize_allreduce.py
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops/moe/test_modeling_v2_tep_tp_sum_lamport.py
