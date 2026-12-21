@@ -745,3 +745,144 @@ def test_a_forced_allgather_gathers_on_every_rank(monkeypatch):
     )
     assert M._moe_alltoall(mapping) is False
     assert gathered == [False]
+
+
+def test_r1_layer_and_mtp_bind_attention_mlp_and_moe_layouts(nvfp4_layer, monkeypatch):
+    from dataclasses import replace
+
+    from tensorrt_llm._torch.attention.weights.mla import MlaAttentionWeights
+    from tensorrt_llm._torch.modeling_v2.weight_layout.attention.mla import (
+        build_mla_attention_weight_layout,
+    )
+    from tensorrt_llm._torch.moe.core.cutlass.unquantized import CutlassUnquantizedMoEWeights
+    from tensorrt_llm._torch.moe.core.gated_mlp import (
+        Nvfp4GatedMlpWeights,
+        UnquantizedGatedMlpWeights,
+    )
+
+    core, i, layers = nvfp4_layer
+    d = core.dims
+    j = d.num_layers
+
+    # Trunk attention + dense/shared MLP bundles carry their layout contracts and zero-copy views.
+    assert isinstance(layers[0].attn, MlaAttentionWeights)
+    assert layers[0].attn.layout is d.attn_layout
+    assert layers[0].attn.k_b_proj_trans.data_ptr() == core.w["l0_kvb"].data_ptr()
+    assert isinstance(layers[0].mlp, Nvfp4GatedMlpWeights)
+    assert layers[0].mlp.layout is d.mlp_layout
+    assert isinstance(layers[i].mlp, Nvfp4GatedMlpWeights)
+    assert layers[i].mlp.layout is d.mlp_layout
+
+    # MTP attention, bf16 routed experts, and bf16 shared expert carry their layout contracts.
+    mtp = M._mtp_views(core)
+    assert isinstance(mtp.attn, MlaAttentionWeights)
+    assert mtp.attn.layout is d.attn_layout
+    assert isinstance(mtp.moe, CutlassUnquantizedMoEWeights)
+    assert mtp.moe.layout is d.mtp_moe_launch_layout
+    assert mtp.moe.fc1_weight is core.w[f"l{j}_fc1"]
+    assert mtp.moe.fc2_weight is core.w[f"l{j}_fc2"]
+    assert isinstance(mtp.shared, UnquantizedGatedMlpWeights)
+    assert mtp.shared.layout is d.mtp_shared_layout
+    assert mtp.shared.fc1_weight.data_ptr() == core.w[f"l{j}_sh_gu"].data_ptr()
+    assert mtp.shared.fc2_weight.data_ptr() == core.w[f"l{j}_sh_dn"].data_ptr()
+
+    core._mtp = mtp
+    M._validate_core_weight_contracts(core, layers)
+
+    # _validate_core_weight_contracts fails fast when any attached layout contract drifts.
+    bad_attn = layers[0]._replace(
+        attn=replace(
+            layers[0].attn,
+            layout=build_mla_attention_weight_layout(
+                num_heads=d.heads,
+                qk_nope_head_dim=d.nope,
+                v_head_dim=d.v_dim,
+                has_q_lora=d.q_lora is not None,
+                dtype=d.dtype,
+                kv_b_group_order="interleaved",
+            ),
+        ),
+    )
+    with pytest.raises(AssertionError, match="MLA attention weight layout mismatch"):
+        M._validate_core_weight_contracts(core, [bad_attn, *layers[1:]])
+
+    bad_mlp = layers[0]._replace(
+        mlp=replace(layers[0].mlp, layout=replace(d.mlp_layout, fc1_half_order="up_gate")),
+    )
+    with pytest.raises(AssertionError, match="NVFP4 gated MLP weight layout mismatch"):
+        M._validate_core_weight_contracts(core, [bad_mlp, *layers[1:]])
+
+    core._mtp = mtp._replace(
+        moe=replace(mtp.moe, layout=replace(d.mtp_moe_launch_layout, fc1_half_order="gate_up")),
+    )
+    with pytest.raises(AssertionError, match="CUTLASS unquantized MoE weight layout mismatch"):
+        M._validate_core_weight_contracts(core, layers)
+
+    trimmed_slots = d.local_slots - 1
+    trimmed_trunk = replace(
+        layers[i].moe,
+        fc1_weight=layers[i].moe.fc1_weight[:trimmed_slots].contiguous(),
+        fc1_weight_scale=layers[i].moe.fc1_weight_scale[:trimmed_slots].contiguous(),
+        fc2_weight=layers[i].moe.fc2_weight[:trimmed_slots].contiguous(),
+        fc2_weight_scale=layers[i].moe.fc2_weight_scale[:trimmed_slots].contiguous(),
+        fc1_alpha=layers[i].moe.fc1_alpha[:trimmed_slots].contiguous(),
+        fc1_scale_c=layers[i].moe.fc1_scale_c[:trimmed_slots].contiguous(),
+        fc2_alpha=layers[i].moe.fc2_alpha[:trimmed_slots].contiguous(),
+    )
+    with pytest.raises(AssertionError, match=r"layer\.moe\.local_num_experts.*d\.local_slots"):
+        M._validate_core_weight_contracts(
+            core, [*layers[:i], layers[i]._replace(moe=trimmed_trunk), *layers[i + 1 :]]
+        )
+
+    trimmed_mtp = replace(
+        mtp.moe,
+        fc1_weight=mtp.moe.fc1_weight[:trimmed_slots].contiguous(),
+        fc2_weight=mtp.moe.fc2_weight[:trimmed_slots].contiguous(),
+    )
+    core._mtp = mtp._replace(moe=trimmed_mtp)
+    with pytest.raises(AssertionError, match=r"core\._mtp\.moe\.local_num_experts.*d\.local_slots"):
+        M._validate_core_weight_contracts(core, layers)
+    core._mtp = mtp
+
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v3.r1_0528_nvfp4__sm_10x__default.ops.moe.fused_moe import (  # noqa: E501
+        fused_moe,
+    )
+
+    with pytest.raises(AssertionError, match=r"input\.shape\[-1\].*weights\.hidden_size"):
+        fused_moe.is_valid(
+            torch.empty((1, d.hidden // 2), dtype=d.dtype),
+            torch.zeros((1, 2), dtype=torch.int32),
+            torch.ones((1, 2), dtype=torch.float32),
+            None,
+            None,
+            None,
+            None,
+            d.dtype,
+            [],
+            weights=mtp.moe,
+        )
+
+    # _mtp_experts forwards the tagged CutlassUnquantizedMoEWeights bundle to fused_moe.
+    hidden = torch.empty(1, d.hidden, dtype=torch.bfloat16)
+    topk_weights = torch.tensor([[0.5, 0.5]])
+    expert_ids = torch.tensor([[0, 1]], dtype=torch.int32)
+    slot_ids = torch.tensor([[d.slot_offset + 1, d.slot_offset]], dtype=torch.int32)
+    calls = []
+
+    @contextmanager
+    def map_slots(eplb, ids, *, rows, last=False):
+        yield slot_ids, None
+
+    def fake_fused_moe(*args, **kwargs):
+        calls.append((args, kwargs))
+        return [hidden]
+
+    monkeypatch.setattr(M, "cublas_mm", lambda *_: None)
+    monkeypatch.setattr(M, "noaux_tc_op", lambda *_: (topk_weights, expert_ids))
+    monkeypatch.setattr(M, "eplb_call", map_slots)
+    monkeypatch.setattr(M, "fused_moe", fake_fused_moe)
+    assert M._mtp_experts(core, mtp, hidden) is hidden
+    assert len(calls) == 1
+    assert calls[0][1]["weights"] is mtp.moe
+    assert calls[0][1]["fc1_expert_weights"] is None
+    assert calls[0][1]["fc2_expert_weights"] is None

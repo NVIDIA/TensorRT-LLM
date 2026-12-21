@@ -257,7 +257,7 @@ def check_target_composition(M) -> None:
     transport, whose rows are not compacted, native combine)."""
     from mpi4py import MPI
 
-    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.ops.moe.cute_dsl_moe_nvfp4 import (  # noqa: E501
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.cute_dsl_moe_nvfp4 import (
         cute_dsl_moe_layout,
         cute_dsl_moe_nvfp4,
     )

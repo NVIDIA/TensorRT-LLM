@@ -38,7 +38,7 @@ from .errors import (
     error_code_to_public_message,
     error_info_to_exception,
 )
-from .frame_decoder import DecodedRow, FrameDecoder
+from .frame_decoder import _VALID_FINISHES, DecodedRow, FrameDecoder
 
 __all__ = [
     "RequestStream",
@@ -92,18 +92,6 @@ _DEFAULT_PROGRESS_FRAMES = 8
 _DEFAULT_PROGRESS_MS = 250
 _DEFAULT_CHANNEL_MAX_SEND_BYTES = 64 << 20
 _DEFAULT_MAX_QUEUED_ROWS = 16384
-_KNOWN_FINISH_REASONS: frozenset[int] = frozenset(
-    {
-        int(pb.common_pb2.FINISH_REASON_NOT_FINISHED),
-        int(pb.common_pb2.FINISH_REASON_END_ID),
-        int(pb.common_pb2.FINISH_REASON_STOP_SEQUENCE),
-        int(pb.common_pb2.FINISH_REASON_LENGTH),
-        int(pb.common_pb2.FINISH_REASON_TIMED_OUT),
-        int(pb.common_pb2.FINISH_REASON_CANCELLED),
-        int(pb.common_pb2.FINISH_REASON_ERROR),
-        int(pb.common_pb2.FINISH_REASON_CONTEXT_DONE),
-    }
-)
 
 
 class _RejectedRequestProto(Protocol):
@@ -134,9 +122,6 @@ def retry_scope_for_phase(phase: int) -> int:
     if phase == pb.common_pb2.PHASE_GENERATION_ONLY:
         return pb.common_pb2.RETRY_SCOPE_FROM_PREFILL
     return pb.common_pb2.RETRY_SCOPE_SAME_REQUEST
-
-
-_retry_scope_for_phase = retry_scope_for_phase
 
 
 def _decode_server_message(
@@ -187,7 +172,9 @@ class RequestStream:
         self._max_queued_rows = max(1, int(max_queued_rows))
         self._queue: asyncio.Queue[DecodedRow | BaseException | object] = asyncio.Queue()
         self._accepted_future: asyncio.Future[None] | None = None
+        self.sent = False
         self.accepted = False
+        self.rejection_code: int | None = None
         self.done = False
         self._exhausted = False
         self.cancelled_by_client = False
@@ -227,6 +214,7 @@ class RequestStream:
         if self.done:
             return
         self.done = True
+        self.rejection_code = int(exc.code)
         self._terminal_error = exc
         if self._accepted_future is not None and not self._accepted_future.done():
             self._accepted_future.set_exception(exc)
@@ -757,20 +745,20 @@ class SessionClient:
             raise EngineRequestError(
                 pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
                 "Session is not connected",
-                retry_scope=_retry_scope_for_phase(phase),
+                retry_scope=retry_scope_for_phase(phase),
             )
         if self._state.engine_dead:
             raise EngineRequestError(
                 pb.common_pb2.ERROR_CODE_ENGINE_DEAD,
                 "Engine reported ENGINE_DEAD",
-                retry_scope=_retry_scope_for_phase(phase),
+                retry_scope=retry_scope_for_phase(phase),
                 engine_fatal=True,
             )
         if self._state.draining:
             raise EngineRequestError(
                 pb.common_pb2.ERROR_CODE_DRAINING,
                 "Engine is draining and not accepting new requests",
-                retry_scope=_retry_scope_for_phase(phase),
+                retry_scope=retry_scope_for_phase(phase),
             )
 
         req_copy = pb.request_pb2.Request()
@@ -1174,6 +1162,9 @@ class SessionClient:
 
                     batch_seq = self._next_batch_seq
                     self._next_batch_seq += 1
+                    for batch_handle in batch_handles:
+                        if (batch_stream := self._inflight.get(batch_handle)) is not None:
+                            batch_stream.sent = True
                     self._pending_batches.append((batch_seq, batch_handles))
                     await self._call.write(final_msg)
                     wrote_any = True
@@ -1365,7 +1356,7 @@ class SessionClient:
             EngineRequestError(
                 pb.common_pb2.ERROR_CODE_INTERNAL,
                 PUBLIC_DECODE_ERROR_MESSAGE,
-                retry_scope=_retry_scope_for_phase(stream.phase),
+                retry_scope=retry_scope_for_phase(stream.phase),
             )
         )
 
@@ -1438,7 +1429,7 @@ class SessionClient:
             finish_code = int(raw_row.finish)
             is_err = (
                 finish_code == pb.common_pb2.FINISH_REASON_ERROR
-                or finish_code not in _KNOWN_FINISH_REASONS
+                or finish_code not in _VALID_FINISHES
             )
             if is_err or raw_request_done:
                 completed_handles[handle] = (stream, is_err and not raw_request_done)
@@ -1528,7 +1519,7 @@ class SessionClient:
                     else EngineRequestError(
                         pb.common_pb2.ERROR_CODE_INTERNAL,
                         "Engine returned FINISH_REASON_ERROR without ErrorInfo",
-                        retry_scope=_retry_scope_for_phase(stream.phase),
+                        retry_scope=retry_scope_for_phase(stream.phase),
                     )
                 )
                 stream._fail(exc)
@@ -1547,7 +1538,7 @@ class SessionClient:
                     EngineRequestError(
                         pb.common_pb2.ERROR_CODE_SLOW_CONSUMER,
                         f"Request output buffer exceeded limit of {stream.max_queued_rows} queued rows",
-                        retry_scope=_retry_scope_for_phase(stream.phase),
+                        retry_scope=retry_scope_for_phase(stream.phase),
                     ),
                     clear_buffer=True,
                 )
@@ -1659,7 +1650,7 @@ class SessionClient:
                 EngineRequestError(
                     code=code,
                     message=message,
-                    retry_scope=_retry_scope_for_phase(stream.phase),
+                    retry_scope=retry_scope_for_phase(stream.phase),
                     engine_fatal=engine_fatal,
                 )
             )

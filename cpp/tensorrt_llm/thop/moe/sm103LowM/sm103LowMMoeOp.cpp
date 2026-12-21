@@ -18,6 +18,7 @@
 #include "tensorrt_llm/kernels/moe/sm103LowM/sm103LowMMoe.h"
 
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/ops/empty.h>
 #include <algorithm>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -424,10 +425,10 @@ void sm103LowMRouteQuant(at::Tensor const& parts, at::Tensor const& bias, at::Te
 }
 
 void sm103FastSharedFc1Swiglu(at::Tensor const& x, at::Tensor const& w13, at::Tensor const& s13, double swigluLimit,
-    at::Tensor& out, bool enablePdl)
+    at::Tensor& out, bool enablePdl, bool releaseBeforeWait)
 {
     TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.scalar_type() == at::kBFloat16 && x.is_contiguous()
-            && x.size(1) == sm103Moe::kFastSharedFc1Hidden,
+            && x.size(1) == sm103Moe::kFastSharedHidden,
         "sm103_fast_shared_fc1_swiglu: x must be contiguous CUDA bfloat16 [M, 5120]");
     at::Device const dev = x.device();
     checkSameDevice(dev, w13, "sm103_fast_shared_fc1_swiglu", "w13");
@@ -435,10 +436,10 @@ void sm103FastSharedFc1Swiglu(at::Tensor const& x, at::Tensor const& w13, at::Te
     checkSameDevice(dev, out, "sm103_fast_shared_fc1_swiglu", "out");
 
     TORCH_CHECK(w13.dim() == 2 && w13.scalar_type() == at::kByte && w13.is_contiguous()
-            && w13.size(1) == sm103Moe::kFastSharedFc1Hidden && (w13.size(0) % 16) == 0,
+            && w13.size(1) == sm103Moe::kFastSharedHidden && (w13.size(0) % 16) == 0,
         "sm103_fast_shared_fc1_swiglu: w13 must be contiguous CUDA uint8 [2*half_n, 5120] with half_n % 8 == 0");
     TORCH_CHECK(s13.dim() == 2 && s13.scalar_type() == at::kByte && s13.is_contiguous() && s13.size(0) == w13.size(0)
-            && s13.size(1) == sm103Moe::kFastSharedFc1Hidden / 32,
+            && s13.size(1) == sm103Moe::kFastSharedHidden / 32,
         "sm103_fast_shared_fc1_swiglu: s13 must be contiguous CUDA uint8 [2*half_n, 160]");
     int64_t const halfN = w13.size(0) / 2;
     TORCH_CHECK(out.dim() == 2 && out.scalar_type() == at::kBFloat16 && out.is_contiguous() && out.size(0) == x.size(0)
@@ -461,9 +462,50 @@ void sm103FastSharedFc1Swiglu(at::Tensor const& x, at::Tensor const& w13, at::Te
     params.swigluLimit = limF32;
     params.outBf16 = out.data_ptr();
     params.enablePdl = enablePdl;
+    params.releaseBeforeWait = releaseBeforeWait;
 
     sm103Moe::runFastSharedFc1(params, at::cuda::getCurrentCUDAStream(dev.index()));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+at::Tensor sm103FastSharedFc2Ab(
+    at::Tensor const& hidden, at::Tensor const& w2, at::Tensor const& s2, int64_t ctas, bool enablePdl)
+{
+    constexpr char const* kOp = "sm103_fast_shared_fc2_ab";
+    TORCH_CHECK(hidden.is_cuda() && hidden.dim() == 2 && hidden.scalar_type() == at::kBFloat16 && hidden.is_contiguous()
+            && hidden.size(0) >= 1 && hidden.size(0) <= sm103Moe::kFastSharedFc2MaxTokens,
+        kOp, ": expected contiguous CUDA bfloat16 [M, K], 1 <= M <= ", sm103Moe::kFastSharedFc2MaxTokens);
+    auto const dev = hidden.device();
+    checkSameDevice(dev, w2, kOp, "w2");
+    checkSameDevice(dev, s2, kOp, "s2");
+    auto const k = hidden.size(1);
+    TORCH_CHECK(k > 0 && k <= INT32_MAX, kOp, ": invalid K");
+    TORCH_CHECK(ctas > 0 && ctas <= INT32_MAX, kOp, ": invalid CTA count");
+    TORCH_CHECK(w2.dim() == 2 && w2.scalar_type() == at::kFloat8_e4m3fn && w2.is_contiguous()
+            && w2.size(0) == sm103Moe::kFastSharedHidden && w2.size(1) == k,
+        kOp, ": expected contiguous E4M3 w2 [5120, K]");
+    TORCH_CHECK(s2.dim() == 2 && s2.scalar_type() == at::kByte && s2.is_contiguous() && s2.size(0) == w2.size(0)
+            && s2.size(1) == k / 32,
+        kOp, ": expected contiguous uint8 s2 [5120, K/32]");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(hidden.data_ptr()) % 16 == 0
+            && reinterpret_cast<uintptr_t>(w2.data_ptr()) % 16 == 0,
+        kOp, ": hidden and w2 must be 16-byte aligned");
+
+    c10::cuda::CUDAGuard const deviceGuard(dev);
+    auto out = at::empty({hidden.size(0), w2.size(0)}, hidden.options());
+    sm103Moe::FastSharedFc2Params const params{
+        .numTokens = static_cast<int32_t>(hidden.size(0)),
+        .k = static_cast<int32_t>(k),
+        .ctas = static_cast<int32_t>(ctas),
+        .hidden = hidden.data_ptr(),
+        .weights = static_cast<uint8_t const*>(w2.data_ptr()),
+        .scales = s2.data_ptr<uint8_t>(),
+        .out = out.data_ptr(),
+        .enablePdl = enablePdl,
+    };
+    sm103Moe::runFastSharedFc2(params, at::cuda::getCurrentCUDAStream(dev.index()));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
 }
 
 } // namespace
@@ -495,7 +537,8 @@ TORCH_LIBRARY_FRAGMENT(trtllm, m)
         "float routed_scaling_factor=1.0, bool replicas=False, bool enable_pdl=True) -> ()");
     m.def(
         "sm103_fast_shared_fc1_swiglu(Tensor x, Tensor w13, Tensor s13, float swiglu_limit, Tensor(a!) out, "
-        "bool enable_pdl=True) -> ()");
+        "bool enable_pdl=True, bool release_before_wait=False) -> ()");
+    m.def("sm103_fast_shared_fc2_ab(Tensor hidden, Tensor w2, Tensor s2, int ctas, bool enable_pdl=True) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
@@ -504,5 +547,6 @@ TORCH_LIBRARY_IMPL(trtllm, CUDA, m)
     m.impl("sm103_lowm_moe_fc1", &tensorrt_llm::torch_ext::sm103LowMMoeFc1);
     m.impl("sm103_lowm_moe_fc2", &tensorrt_llm::torch_ext::sm103LowMMoeFc2);
     m.impl("sm103_lowm_route_quant", &tensorrt_llm::torch_ext::sm103LowMRouteQuant);
+    m.impl("sm103_fast_shared_fc2_ab", &tensorrt_llm::torch_ext::sm103FastSharedFc2Ab);
     m.impl("sm103_fast_shared_fc1_swiglu", &tensorrt_llm::torch_ext::sm103FastSharedFc1Swiglu);
 }

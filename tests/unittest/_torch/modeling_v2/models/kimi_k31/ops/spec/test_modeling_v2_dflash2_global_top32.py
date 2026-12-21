@@ -9,7 +9,7 @@ import zlib
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_mxfp4__sm_103__tep.ops.comm.lamport_allgather import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.comm.lamport_allgather import (  # noqa: E501
     lamport_allgather,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.ops.spec.dflash2_global_top32 import (  # noqa: E501

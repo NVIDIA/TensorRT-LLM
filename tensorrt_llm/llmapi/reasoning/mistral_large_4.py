@@ -16,15 +16,11 @@
 
 from typing import Any, Optional
 
-from tensorrt_llm.llmapi.reasoning_parser import (
-    BaseReasoningParser,
-    ReasoningParserResult,
-    _trailing_partial_marker,
-    register_reasoning_parser,
-)
+from .base import BaseReasoningParser, ReasoningParserResult, _trailing_partial_marker
+from .registry import register_reasoning_parser
 
 
-@register_reasoning_parser("mistral_large_4")
+@register_reasoning_parser("mistral_large_4", model_types=("mistral_large_4",))
 class MistralLarge4ReasoningParser(BaseReasoningParser):
     """Reasoning parser for Mistral-Large-4.
 
@@ -122,3 +118,17 @@ class MistralLarge4ReasoningParser(BaseReasoningParser):
         self._held_space = combined[len(body) :]
         if body:
             reasoning.append(body)
+
+    def structured_output_format(
+        self, content: dict[str, Any], chat_template_kwargs: Optional[dict[str, Any]]
+    ) -> Optional[dict[str, Any]]:
+        """Apply the raw grammar, with no structural tag around it.
+
+        A structural tag cannot open a ``[THINK]`` block before the constraint:
+        ``[THINK]`` and ``[/THINK]`` are control tokens, which the
+        Mistral-Large-4 xgrammar vocabulary holds as empty strings. Under
+        xgrammar the raw grammar constrains the response from the first
+        generated token, so it carries no reasoning; under llguidance a JSON
+        response may open with a reasoning section.
+        """
+        return None

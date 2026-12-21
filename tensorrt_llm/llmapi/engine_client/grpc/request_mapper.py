@@ -13,9 +13,15 @@ from typing import TypeGuard
 from google.protobuf.message import Message as ProtoMessage
 
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
 from .capabilities import CapabilityCache, param_domain_accepts
 from .errors import EngineValidationError
+from .handoff import (
+    GenerationRequestHandoff,
+    apply_context_request_disagg,
+    apply_generation_request_disagg,
+)
 
 __all__ = [
     "MappedRequest",
@@ -38,7 +44,7 @@ _LOGPROBS_MODE_TO_PROTO: dict[str, int] = {
 
 @dataclasses.dataclass
 class MappedRequest:
-    """Mapped trtllm.engine.v1.Request together with frontend-side stop metadata."""
+    """Mapped trtllm.engine.v1.Request together with frontend-side stop and disagg metadata."""
 
     request: pb.request_pb2.Request
     # Index-aligned metadata for Frame.stop_index -> stop_reason resolution:
@@ -46,6 +52,9 @@ class MappedRequest:
     stop_sequence_entries: list[tuple[int | str, tuple[int, ...]]] = dataclasses.field(
         default_factory=list
     )
+    phase: int = int(pb.common_pb2.PHASE_AGGREGATED)
+    disagg_request_id: int | None = None
+    handoff_key: tuple[str, int] | None = None
 
 
 def perf_metrics_emitted(
@@ -403,17 +412,19 @@ class RequestMapper:
         validate: bool = True,
         max_request_bytes: int = 0,
     ) -> MappedRequest:
-        """Synchronously build and validate an aggregated trtllm.engine.v1.Request."""
+        """Synchronously build and validate an aggregated or disaggregated trtllm.engine.v1.Request."""
         if prompt_adapter_request is not None:
             raise EngineValidationError(
                 "prompt_adapter_request is deprecated and not supported",
                 code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
                 field="prompt_adapter_request",
             )
-        if disaggregated_params is not None:
+        if disaggregated_params is not None and not isinstance(
+            disaggregated_params, DisaggregatedParams
+        ):
             raise EngineValidationError(
-                "disaggregated_params is not supported on the aggregated engine gRPC client",
-                code=pb.common_pb2.ERROR_CODE_UNSUPPORTED,
+                "disaggregated_params must be a DisaggregatedParams instance",
+                code=pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
                 field="disagg",
             )
         if lora_request is not None:
@@ -554,9 +565,116 @@ class RequestMapper:
                 if isinstance(ts, str) and ts and ts.isascii() and ts.isprintable():
                     req.trace.tracestate = ts
 
+        disagg_request_id: int | None = None
+        handoff_key: tuple[str, int] | None = None
+        if disaggregated_params is not None:
+            disagg_request_id, handoff_key = self._fill_disagg(
+                req,
+                disaggregated_params,
+                explicit_queue_age_us=queue_age_us,
+            )
+
         if validate:
             self._caps.validate_request(req, max_request_bytes=max_request_bytes)
-        return MappedRequest(request=req, stop_sequence_entries=stop_entries)
+        return MappedRequest(
+            request=req,
+            stop_sequence_entries=stop_entries,
+            phase=int(req.phase),
+            disagg_request_id=disagg_request_id,
+            handoff_key=handoff_key,
+        )
+
+    def _fill_disagg(
+        self,
+        req: pb.request_pb2.Request,
+        dp: DisaggregatedParams,
+        *,
+        explicit_queue_age_us: int | None,
+    ) -> tuple[int | None, tuple[str, int] | None]:
+        req_type = dp.request_type
+        if req_type is None or req_type == "context_and_generation":
+            return None, None
+        disagg_request_id: int | None = None
+        handoff_key: tuple[str, int] | None = None
+        gen_handoff: GenerationRequestHandoff | None = None
+
+        if req_type == "context_only":
+            apply_context_request_disagg(req, dp)
+            if req.disagg.HasField("request_id"):
+                disagg_request_id = int(req.disagg.request_id)
+                inst_id = self._caps.disagg_instance_id
+                if inst_id:
+                    handoff_key = (inst_id, disagg_request_id)
+        elif req_type == "generation_only":
+            caps_proto = self._caps.capabilities
+            is_benchmark_gen_only = (
+                dp.opaque_state is None
+                and caps_proto.HasField("disagg")
+                and bool(caps_proto.disagg.benchmark_gen_only)
+            )
+            if is_benchmark_gen_only:
+                req.phase = pb.common_pb2.PHASE_GENERATION_ONLY
+                req.disagg.SetInParent()
+                if dp.disagg_request_id is not None:
+                    rid = dp.disagg_request_id
+                    if (
+                        isinstance(rid, bool)
+                        or not isinstance(rid, int)
+                        or not (0 <= rid <= _UINT64_MAX)
+                    ):
+                        raise EngineValidationError(
+                            f"disagg_request_id must be uint64, got {rid!r}",
+                            field="disagg.request_id",
+                        )
+                    req.disagg.request_id = rid
+                    disagg_request_id = rid
+            else:
+                max_ho = self._caps.disagg_max_handoff_bytes or None
+                gen_handoff = apply_generation_request_disagg(
+                    req,
+                    dp,
+                    prompt_tail_omitted_tokens=0,
+                    max_handoff_bytes=max_ho,
+                )
+                disagg_request_id = gen_handoff.disagg_request_id
+                if gen_handoff.kv_handoff.ctx_instance_id:
+                    handoff_key = (gen_handoff.kv_handoff.ctx_instance_id, disagg_request_id)
+                if (
+                    gen_handoff.kv_handoff.HasField("expanded_prompt_tokens")
+                    and gen_handoff.kv_handoff.expanded_prompt_tokens.tokens
+                ):
+                    req.prompt_tokens[:] = [
+                        int(t) for t in gen_handoff.kv_handoff.expanded_prompt_tokens.tokens
+                    ]
+        else:
+            raise EngineValidationError(
+                f"Unsupported disaggregated_params.request_type: {req_type!r}",
+                field="disagg",
+            )
+
+        if explicit_queue_age_us is None and dp.orig_elapsed_s is not None:
+            raw_elapsed = dp.orig_elapsed_s
+            if (
+                isinstance(raw_elapsed, bool)
+                or not isinstance(raw_elapsed, (int, float))
+                or not math.isfinite(float(raw_elapsed))
+            ):
+                raise EngineValidationError(
+                    f"orig_elapsed_s must be a finite number, got {raw_elapsed!r}",
+                    field="queue_age_us",
+                )
+            is_gen_first_gen = int(req.phase) == int(pb.common_pb2.PHASE_GENERATION_ONLY) and int(
+                req.disagg.schedule_style
+            ) == int(pb.common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
+            if (
+                self._caps.supports_queue_age
+                and self._caps.supports_disagg_queue_age
+                and not is_gen_first_gen
+            ):
+                age_us = max(0, min(_UINT64_MAX, int(round(float(raw_elapsed) * 1_000_000))))
+                req.queue_age_us = age_us
+
+        return disagg_request_id, handoff_key
 
     def _fill_sampling(
         self,
