@@ -99,6 +99,14 @@ def test_2fp4_manager_keeps_packed_checkpoints_and_live_histories(manager_cls, d
         assert mgr.uses_replay_slots
         assert mgr.get_region_group_ids(REPLAY_STATE_REGION) == ()
         assert mgr._get_reserved_device_bytes() == live.reserved_gpu_bytes() > 0
+        state = mgr._kda_replay
+        buffers = [*state._stacked_history.values(), state._flush_flags, live._indices.tensor]
+        if dspark:
+            buffers.extend((state.candidate_x, state.old_lengths, state._commit_descriptors))
+        else:
+            buffers.extend((state.arrivals, state.workspace))
+        assert live.reserved_gpu_bytes() == sum(t.nbytes for t in buffers)
+        assert state.intermediate_indices is mgr._generation_state_indices
         ssm = mgr.all_ssm_states[0]
         assert ssm.dtype == torch.uint8
         assert tuple(ssm.shape[1:]) == (HEADS, 1, STATE_BYTES_PER_HEAD)

@@ -100,7 +100,7 @@ def test_for_layer_resolves_env_switches_and_shape_gates(monkeypatch: pytest.Mon
     assert not bad_shape.uses_optimized_verify
 
 
-def test_prefill_chunk_kda_rejects_non_negative_and_nonfinite_bounds_on_portable(
+def test_portable_prefill_preserves_bounds_outside_the_safe_chunk_range(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[tuple[bool, object]] = []
@@ -129,12 +129,14 @@ def test_prefill_chunk_kda_rejects_non_negative_and_nonfinite_bounds_on_portable
 
     dispatch.prefill_chunk_kda(**common, safe_gate=False, lower_bound=None)
     dispatch.prefill_chunk_kda(**common, safe_gate=True, lower_bound=-5.0)
-    assert calls == [(False, None), (True, -5.0)]
+    dispatch.prefill_chunk_kda(**common, safe_gate=True, lower_bound=-6.0)
+    dispatch.prefill_chunk_kda(**common, safe_gate=True, lower_bound=0.0)
+    assert calls == [(False, None), (True, -5.0), (False, -6.0), (False, 0.0)]
 
-    for bad_bound in (-6.0, 0.0, 1.0, float("nan"), float("-inf"), float("inf")):
+    for bad_bound in (1.0, float("nan"), float("-inf"), float("inf")):
         with pytest.raises(ValueError, match="gate_lower_bound"):
             dispatch.prefill_chunk_kda(**common, safe_gate=True, lower_bound=bad_bound)
-    assert len(calls) == 2
+    assert len(calls) == 4
 
 
 def test_conv_prefill_routes_between_optimized_and_portable(
@@ -246,11 +248,19 @@ def test_finalize_decode_weights_builds_packed_conv_weight_on_fla_path(
     assert mixer._mtp_conv_weights is not None and len(mixer._mtp_conv_weights) == 3
     assert mixer._A_log_f32 is mixer._dt_bias_f32 is mixer._onorm_w_f32 is None
     assert mixer._w_q_t is None
+    mixer.prepare_packed_decode_gates()
+    assert mixer._A_log_f32.dtype == mixer._dt_bias_f32.dtype == torch.float32
+    assert mixer._onorm_w_f32 is None
+    gates = mixer._A_log_f32, mixer._dt_bias_f32
+    mixer.A_log.detach().fill_(2)
+    mixer.dt_bias.detach().fill_(3)
+    mixer.finalize_decode_weights()
+    assert mixer._A_log_f32 is gates[0] and mixer._dt_bias_f32 is gates[1]
+    assert torch.all(gates[0] == 2) and torch.all(gates[1] == 3)
 
 
-@pytest.mark.parametrize("bound", [-6.0, 0.0])
-def test_glm_prefill_rejects_unsafe_bound_before_updating_state(
-    monkeypatch: pytest.MonkeyPatch, bound: float
+def test_glm_prefill_rejects_invalid_bound_before_updating_state(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from tensorrt_llm._torch.models.modeling_glm5_next import Glm5NextLinearAttention
 
@@ -259,11 +269,12 @@ def test_glm_prefill_rejects_unsafe_bound_before_updating_state(
     cfg = SimpleNamespace(
         hidden_size=16,
         rms_norm_eps=1e-5,
-        linear_lower_bound=bound,
+        linear_lower_bound=-6.0,
         linear_attn_config={"num_heads": 1, "head_dim": 128, "short_conv_kernel_size": 4},
     )
     layer = Glm5NextLinearAttention(cfg, layer_idx=0)
     assert not layer._dispatch.uses_optimized_prefill
+    layer.gate_lower_bound = float("nan")
     conv = torch.ones(1, 3 * 128, 3, dtype=torch.bfloat16)
     ssm = torch.ones(1, 1, 128, 128)
     with pytest.raises(ValueError, match="gate_lower_bound"):
@@ -350,10 +361,17 @@ def test_glm5_next_adapter_resolves_effective_gate_lower_bound(
         raw_cfg.linear_lower_bound = -1e39
         with pytest.raises(ValueError, match="FP32"):
             Glm5NextLinearAttention(raw_cfg, layer_idx=0)
-        kimi_cfg.linear_attn_config["gate_lower_bound"] = np.float32(-5)
-        kimi_layer = KimiKDALinearAttention(kimi_cfg, layer_idx=0)
-    assert type(kimi_layer.gate_lower_bound) is float
-    assert kimi_layer.gate_lower_bound == -5.0 and kimi_layer._dispatch.uses_optimized_prefill
+        for scalar in (np.float32(-5), np.int64(-5)):
+            kimi_cfg.linear_attn_config["gate_lower_bound"] = scalar
+            kimi_layer = KimiKDALinearAttention(kimi_cfg, layer_idx=0)
+            assert type(kimi_layer.gate_lower_bound) is float
+            assert (
+                kimi_layer.gate_lower_bound == -5.0 and kimi_layer._dispatch.uses_optimized_prefill
+            )
+        for invalid in (np.timedelta64(-5, "s"), np.bool_(False), np.int64(-(2**53 + 1))):
+            kimi_cfg.linear_attn_config["gate_lower_bound"] = invalid
+            with pytest.raises(ValueError, match="gate_lower_bound"):
+                KimiKDALinearAttention(kimi_cfg, layer_idx=0)
 
 
 def test_kda_replay_cache_setup_and_sizing_align_with_verifier_gate(
@@ -560,6 +578,8 @@ def test_kda_replay_cache_setup_and_sizing_align_with_verifier_gate(
         _build_v2_manager(model_config=glm_cfg)._initialize_spec_state(), KDAReplayState
     )
     assert linear["gate_lower_bound"] == "-5.0"
+    linear["gate_lower_bound"] = np.int64(-5)
+    assert KDAReplayState.estimate_bytes_per_slot(glm_cfg, mapping, spec_config=spec) == glm_bytes
     linear["gate_lower_bound"] = False
     with pytest.raises(ValueError, match="gate_lower_bound"):
         KDAReplayState.estimate_bytes_per_slot(glm_cfg, mapping, spec_config=spec)
@@ -594,6 +614,7 @@ def test_kda_replay_cache_setup_and_sizing_align_with_verifier_gate(
     )
     estimate = KimiK3HybridCacheManager._estimate_reserved_device_bytes
     sizing = dict(max_batch_size=2, kv_cache_config=KvCacheConfig(), spec_config=spec)
+    unbounded_mgr.kv_cache_config = sizing["kv_cache_config"]
     assert (
         estimate(unbounded_cfg, mapping, **sizing)
         == unbounded_mgr._get_reserved_device_bytes()

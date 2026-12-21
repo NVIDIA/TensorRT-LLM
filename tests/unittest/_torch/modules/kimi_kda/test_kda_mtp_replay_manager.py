@@ -275,6 +275,7 @@ def test_kda_mtp_replay_buffers_fit_the_gpu_byte_budget(manager_cls):
         assert mgr.kda_verify_mode is KDAVerifyMode.MTP_REPLAY
         native = mgr.impl.get_quota(GPU_LEVEL)
         assert mgr._get_external_cache_bytes(mgr.impl) == external
+        assert mgr.get_kv_cache_stats().allocated_bytes == native + external
         assert native + external <= byte_limit
         assert native < byte_limit
         assert mgr._kda_replay.candidate_x is not None
@@ -298,6 +299,8 @@ def test_v2_manager_selects_the_kda_mtp_replay(manager_cls, kda_mtp_replay):
         )
         # The replay verifies one-token steps too, so they are committed after sampling.
         assert mgr.commits_every_generation_step is kda_mtp_replay
+        assert mgr._kda_replay.intermediate_indices is mgr._generation_state_indices
+        assert mgr.intermediate_state_indices.tolist() == list(range(mgr.max_batch_size))
         assert mgr.replay_layer_group_id is not None
         layer_cache = mgr.mamba_layer_cache(mgr.mamba_pp_layers[0])
         if not kda_mtp_replay:
@@ -333,6 +336,7 @@ def test_kda_mtp_replay_cost_estimate_matches_the_region(monkeypatch, manager_cl
     mgr = _manager(manager_cls, num_spec, kda_mtp_replay=True)
     try:
         declared = mgr._kda_replay_region.bytes_per_slot
+        external = mgr._kda_replay.candidate_x.nbytes + mgr._kda_replay._work_items.nbytes
     finally:
         mgr.shutdown()
     # The geometry _manager builds: 6 local KDA layers of 6 heads, K = V = 128, Conv4.
@@ -340,6 +344,7 @@ def test_kda_mtp_replay_cost_estimate_matches_the_region(monkeypatch, manager_cl
         num_heads=6,
         head_dim=DIM,
         state_size=DIM,
+        n_groups=6,
         conv_kernel=4,
         dtype=torch.bfloat16,
         mamba_ssm_cache_dtype=torch.float32,
@@ -355,6 +360,24 @@ def test_kda_mtp_replay_cost_estimate_matches_the_region(monkeypatch, manager_cl
         kda_mtp_replay=True,
     )
     assert estimate == declared
+    from tensorrt_llm._torch.modules.kimi_kda.replay_region import KDAReplayRegion
+
+    kwargs = dict(
+        spec_config=MTPDecodingConfig(max_draft_len=num_spec),
+        kda_replay_num_spec=num_spec,
+        kda_mtp_replay=True,
+    )
+    fixed = manager_cls._estimate_fixed_region_bytes(
+        SimpleNamespace(quant_config=None),
+        Mapping(),
+        max_batch_size=4,
+        kv_cache_config=KvCacheConfig(max_util_for_resume=1.0),
+        **kwargs,
+    )
+    assert (
+        fixed
+        == KDAReplayRegion.estimate_slot_count(Mapping(), 4, 1.0, **kwargs) * declared + external
+    )
     capacity = KDA_MTP_REPLAY_HISTORY_SIZE + num_spec + 1
     assert estimate == 6 * (6 * capacity * DIM * (2 + 2 + 4)) + 16
 

@@ -396,6 +396,7 @@ def test_k3_initializes_only_the_selected_state(
     manager.layer_offsets = {0: 0, 1: 1}
     manager.get_region_group_ids = Mock(return_value=(2,))
     manager._host_state_indices = torch.zeros(4, dtype=torch.int32)
+    manager._generation_state_indices = torch.arange(4, dtype=torch.int32)
     manager._state_indices_buffer = SimpleNamespace(tensor=torch.zeros(4, dtype=torch.int32))
     manager._state_layout = object()
     manager.all_ssm_states, manager.all_conv_states = [], []
@@ -1725,6 +1726,7 @@ def test_kda_affine_estimator_includes_replay_scratch(
     from tensorrt_llm._torch.modules.kimi_kda import cache_manager as kda_module
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import common
 
+    monkeypatch.delenv("TRTLLM_KV_GUARD_PAGE", raising=False)
     layout = _layout()
     params = SimpleNamespace(
         n_groups=2,
@@ -1786,9 +1788,13 @@ def test_kda_affine_estimator_includes_replay_scratch(
     fixed_slots = math.ceil(living_caches / kv_config.max_util_for_resume)
     interval = kv_config.mamba_state_config.periodic_snapshot_interval
     slope = (state_bytes + interval - 1) // interval if reuse and interval > 0 else 0
+    # The estimator fixture declares two FP16 state planes of 2 x 4 x 4 elements and no typed convolution.
+    scratch = 0 if replay else layout.max_batch_size * (2 * 3 * 2 * 4 * 4 * 2 + 4)
     assert cost == (
         slope,
-        (layout.max_batch_size + dummy_slots) * state_bytes + fixed_slots * replay_per_slot,
+        (layout.max_batch_size + dummy_slots) * state_bytes
+        + fixed_slots * replay_per_slot
+        + scratch,
     )
 
 

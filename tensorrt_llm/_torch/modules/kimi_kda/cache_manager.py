@@ -19,6 +19,7 @@ if sys.version_info[:2] >= (3, 12):
 else:
     from typing_extensions import override
 
+from tensorrt_llm._errors import ResourceError
 from tensorrt_llm._torch.kda_prefill_schedule import KdaCopySite
 from tensorrt_llm._torch.pyexecutor.device_copy import upload
 from tensorrt_llm._torch.pyexecutor.kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
@@ -52,7 +53,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm._torch.virtual_memory import RestoreMode
+from tensorrt_llm._torch.virtual_memory import RestoreMode, preserve_contents
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -366,9 +367,8 @@ class KDAIntermediateState:
         """Count the per-token SSM and convolution planes and the shared row indices."""
         if not local_layers:
             return 0
-        return max_batch_size * (
-            local_layers * tokens_per_step * bytes_per_layer + torch.int32.itemsize
-        )
+        planes = local_layers * max_batch_size * tokens_per_step * bytes_per_layer
+        return planes + (-planes % torch.int32.itemsize) + max_batch_size * torch.int32.itemsize
 
     def __init__(self) -> None:
         self._ssm_states: tuple[torch.Tensor, ...] = ()
@@ -378,6 +378,47 @@ class KDAIntermediateState:
         self.intermediate_ssm: torch.Tensor | None = None
         self.intermediate_conv: torch.Tensor | None = None
         self.intermediate_indices: torch.Tensor | None = None
+        self._storage: torch.Tensor | None = None
+        self._scratch_bytes = 0
+
+    def reserve(self, size: int, device: torch.device, *, byte_limited: bool) -> int:
+        """Keep the same allocation from the draft split through pool sizing and binding."""
+        if self._storage is not None:
+            if self._storage.nbytes != size:
+                raise ResourceError(
+                    "KDA intermediate state changed size after the KV budget split."
+                )
+            return self._scratch_bytes
+        if not size:
+            return 0
+        can_quote = device.type == "cuda" and torch.cuda.get_allocator_backend() == "native"
+        unavailable = (
+            "Cannot determine the KDA scratch allocation size for this CUDA allocator. "
+            "Set speculative_config=None."
+        )
+        if byte_limited and not can_quote:
+            raise ResourceError(unavailable)
+        with preserve_contents():
+            storage = torch.zeros(size, dtype=torch.uint8, device=device)
+        self._scratch_bytes = size
+        if can_quote:
+            # Charge the live block, including allocator padding, independently of
+            # cached segments and unrelated allocations on other streams.
+            address = storage.data_ptr()
+            block_size = next(
+                (
+                    block["size"]
+                    for segment in torch.cuda.memory_snapshot()
+                    for block in segment["blocks"]
+                    if block["address"] == address
+                ),
+                None,
+            )
+            if block_size is None and byte_limited:
+                raise ResourceError(unavailable)
+            self._scratch_bytes = block_size or size
+        self._storage = storage
+        return self._scratch_bytes
 
     def bind(
         self,
@@ -390,31 +431,29 @@ class KDAIntermediateState:
         self._conv_states = tuple(conv_states)
         self._stacked_ssm = _stack_state_views(ssm_states)
         self._stacked_conv = _stack_state_views(conv_states)
-        if not context.mamba_pp_layers:
+        if not context.mamba_pp_layers or context.spec_config is None:
             return
-
-        device = ssm_states[0].device
-
-        if context.spec_config is not None:
-            tokens_per_step = context.spec_config.tokens_per_gen_step
-            common_shape = [
-                len(context.mamba_pp_layers),
-                context.max_batch_size,
-                tokens_per_step,
-            ]
-            self.intermediate_ssm = torch.zeros(
-                common_shape + list(context.ssm_state_shape),
-                dtype=context.ssm_state_dtype,
-                device=device,
-            )
-            self.intermediate_conv = torch.zeros(
-                common_shape + list(context.conv_state_shape),
-                dtype=context.conv_state_dtype,
-                device=device,
-            )
-            self.intermediate_indices = torch.arange(
-                context.max_batch_size, dtype=torch.int32, device=device
-            )
+        batch = context.max_batch_size
+        layers = len(context.mamba_pp_layers)
+        steps = context.spec_config.tokens_per_gen_step
+        shape = (layers, batch, steps)
+        size = self.scratch_bytes(layers, batch, steps, context.base_state_bytes_per_layer)
+        self.reserve(size, ssm_states[0].device, byte_limited=False)
+        assert self._storage is not None
+        ssm_bytes = math.prod(shape) * context.ssm_bytes
+        conv_bytes = math.prod(shape) * context.conv_bytes
+        self.intermediate_ssm = (
+            self._storage[:ssm_bytes]
+            .view(context.ssm_state_dtype)
+            .view(*shape, *context.ssm_state_shape)
+        )
+        self.intermediate_conv = (
+            self._storage[ssm_bytes : ssm_bytes + conv_bytes]
+            .view(context.conv_state_dtype)
+            .view(*shape, *context.conv_state_shape)
+        )
+        self.intermediate_indices = self._storage[-batch * torch.int32.itemsize :].view(torch.int32)
+        torch.arange(batch, out=self.intermediate_indices)
 
     def _layer_cache_fields(self, layer_offset: int) -> dict[str, torch.Tensor | None]:
         fields: dict[str, torch.Tensor | None] = {}
@@ -445,6 +484,7 @@ class KDAIntermediateState:
         self.intermediate_ssm = None
         self.intermediate_conv = None
         self.intermediate_indices = None
+        self._storage = None
 
     def make_layer_cache(
         self, layer_offset: int, conv: torch.Tensor, temporal: torch.Tensor
@@ -455,6 +495,13 @@ class KDAIntermediateState:
             verify_mode=self.verify_mode,
             **self._layer_cache_fields(layer_offset),
         )
+
+
+@dataclass(frozen=True)
+class _KDAReplayCost:
+    slot_bytes: int
+    stochastic_rounding: bool
+    external_bytes_per_request: int = 0
 
 
 class KDAReplayState:
@@ -640,14 +687,13 @@ class KDAReplayState:
         selected = cls._estimate_selected_replay(model_config, mapping, **kwargs)
         if selected is None:
             return 0
-        layout, local_layers, _ = selected
-        return _kda_replay_bytes_per_slot(layout, local_layers)
+        return selected.slot_bytes
 
     @classmethod
     def estimate_seed_bytes_per_slot(cls, model_config, mapping: Mapping, **kwargs) -> int:
         """Estimate the stochastic-rounding seed bytes of one recurrent-state slot."""
         selected = cls._estimate_selected_replay(model_config, mapping, **kwargs)
-        if selected is None or not selected[2]:
+        if selected is None or not selected.stochastic_rounding:
             return 0
         return torch.int64.itemsize
 
@@ -694,8 +740,8 @@ class KDAReplayState:
     @classmethod
     def _estimate_selected_replay(
         cls, model_config: ModelConfig, mapping: Mapping, **kwargs: Any
-    ) -> tuple[dict[str, tuple[torch.dtype, list[int]]], int, bool] | None:
-        """Return the replay layout, local layer count and stochastic rounding, or ``None``."""
+    ) -> _KDAReplayCost | None:
+        """Price the selected replay state, including scratch outside its slots."""
         selection = cls._estimate_verification(model_config, mapping, **kwargs)
         if selection is None:
             return None
@@ -735,7 +781,13 @@ class KDAReplayState:
             )
             if reason is None:
                 layout = _kda_mtp_replay_layout(num_spec + 1, num_heads, head_v_dim)
-                return layout, local_layers, False
+                return _KDAReplayCost(
+                    _kda_replay_bytes_per_slot(layout, local_layers),
+                    False,
+                    KDAMtpReplayState.external_bytes_per_request(
+                        local_layers, num_spec + 1, geometry.conv_state_shape[0]
+                    ),
+                )
         layout = _kda_replay_layout(
             num_spec,
             num_heads,
@@ -743,7 +795,7 @@ class KDAReplayState:
             conv_window,
             draft_records=state.draft_records,
         )
-        return layout, local_layers, stochastic_rounding
+        return _KDAReplayCost(_kda_replay_bytes_per_slot(layout, local_layers), stochastic_rounding)
 
     def bind(
         self,
@@ -783,11 +835,10 @@ class KDAReplayState:
             )
             for name, value in fields.items():
                 setattr(self, name, value)
-        self.intermediate_indices = torch.arange(
-            context.max_batch_size,
-            dtype=torch.int32,
-            device=device,
-        )
+        if self.intermediate_indices is None:
+            self.intermediate_indices = torch.arange(
+                context.max_batch_size, dtype=torch.int32, device=device
+            )
         if self._stochastic_rounding:
             self.rand_seed = allocate_mamba_seed_buffer(
                 cache_size,
@@ -1199,16 +1250,23 @@ class KDAMtpReplayState(KDAReplayState):
             context.conv_state_shape[0],
         ]
 
-    @override
-    def external_gpu_bytes(self, context: MambaStateLayout) -> int:
-        """``candidate_x`` and the commit's work items live outside the pools."""
-        if not context.mamba_pp_layers:
-            return 0
+    @staticmethod
+    def external_bytes_per_request(layers: int, width: int, conv_dim: int) -> int:
+        """Count the candidate inputs and the shared commit work item for one row."""
         from tensorrt_llm._torch.custom_ops.cute_dsl_kimi_k3_kda_mtp_commit import WI_MIN_WIDTH
 
-        candidate_bytes = math.prod(self._candidate_shape(context)) * torch.bfloat16.itemsize
-        work_item_bytes = context.max_batch_size * WI_MIN_WIDTH * torch.int32.itemsize
-        return candidate_bytes + work_item_bytes
+        return (
+            layers * width * conv_dim * torch.bfloat16.itemsize
+            + WI_MIN_WIDTH * torch.int32.itemsize
+        )
+
+    @override
+    def external_gpu_bytes(self, context: MambaStateLayout) -> int:
+        if not context.mamba_pp_layers:
+            return 0
+        return context.max_batch_size * self.external_bytes_per_request(
+            len(context.mamba_pp_layers), self.replay_step_width, context.conv_state_shape[0]
+        )
 
     @override
     def bind(
@@ -1588,14 +1646,28 @@ class KDA2Fp4ReplayState(KDAReplayState):
             self, manager._state_layout, capacity, scratch_row=manager.is_disagg
         )
 
+    @staticmethod
+    def _live_index_bytes(layers: int, batch_capacity: int) -> int:
+        """Flush flags span all layers. The row map covers the batch and padding dummies."""
+        from tensorrt_llm._torch.custom_ops.cute_dsl_kda_2fp4_replay import CK_MAX_ROWS
+
+        return (layers * CK_MAX_ROWS + batch_capacity) * torch.int32.itemsize
+
     def reserved_gpu_bytes(self, context: MambaStateLayout) -> int:
         """The live history table and the per-batch buffers ``bind`` allocates beside the pools."""
         if not context.mamba_pp_layers:
             return 0
         layers = len(context.mamba_pp_layers)
         table = (self.live_capacity or 0) * layers * self.bytes_per_slot(context, 0)
-        return table + self._batch_buffer_bytes(
-            layers, context.max_batch_size, self.tokens_per_gen_step, context.conv_state_shape[0]
+        return (
+            table
+            + self._live_index_bytes(layers, context.state_index_capacity)
+            + self._batch_buffer_bytes(
+                layers,
+                context.max_batch_size,
+                self.tokens_per_gen_step,
+                context.conv_state_shape[0],
+            )
         )
 
     @staticmethod
@@ -1634,16 +1706,22 @@ class KDA2Fp4ReplayState(KDAReplayState):
             ).values()
         )
         is_disagg = bool(kwargs.get("is_disagg", False))
+        dummy_slots = _num_reserved_dummy_slots(spec_config, max_batch_size, mapping)
         rows = KDA2Fp4ReplayState._history_capacity(
             max_batch_size,
             mapping,
             is_disagg=is_disagg,
             enable_block_reuse=kv_cache_config.enable_block_reuse,
             gen_preemption_headroom=int(kwargs.get("gen_preemption_headroom", 0)),
-            dummy_slots=_num_reserved_dummy_slots(spec_config, max_batch_size, mapping),
+            dummy_slots=dummy_slots,
         ) + int(is_disagg)
-        return rows * local_layers * row_bytes + KDA2Fp4ReplayState._batch_buffer_bytes(
-            local_layers, max_batch_size, tokens_per_gen_step, 3 * heads * head_dim
+        indices = KDA2Fp4ReplayState._live_index_bytes(local_layers, max_batch_size + dummy_slots)
+        return (
+            rows * local_layers * row_bytes
+            + indices
+            + KDA2Fp4ReplayState._batch_buffer_bytes(
+                local_layers, max_batch_size, tokens_per_gen_step, 3 * heads * head_dim
+            )
         )
 
     def flush(self, slots: list[int], rows: list[int]) -> None:
@@ -1726,9 +1804,6 @@ class KDA2Fp4ReplayState(KDAReplayState):
         # The manager's replay bookkeeping (transfer seeding) keys on this
         # vector; reset_replay_slots clears every layer's length.
         self.prev_num_accepted_tokens = self.histories[0].length
-        self.intermediate_indices = torch.arange(
-            context.max_batch_size, dtype=torch.int32, device=device
-        )
         if self.live_capacity is not None:
             # Compile and load the flush now rather than at the first suspension: every
             # length is still zero, so nothing is committed.
@@ -2274,10 +2349,62 @@ class KDAReplayHost(_KDAReplayHostBase):
     _kda_mtp_replay = False
     _kda_2fp4 = False
     _supports_intermediate_verification = True
+    _reserved_intermediate: KDAIntermediateState | None = None
     _requested_num_spec: int | None = None
     _mamba_ssm_stochastic_rounding: bool = False
     _requested_draft_records: bool = False
     _kda_fused_verify_unsupported_reason: str | None = None
+
+    def __init__(self, *, kda_intermediate_state: KDAIntermediateState | None = None, **kwargs):
+        self._reserved_intermediate = kda_intermediate_state
+        super().__init__(**kwargs)
+
+    @classmethod
+    def prepare_kda_generation(
+        cls,
+        model: torch.nn.Module,
+        spec_config: object | None,
+        is_disagg: bool,
+        max_batch_size: int,
+        max_num_tokens: int,
+        packed: bool,
+    ) -> None:
+        """Check host acceptance and prepare packed gates before profiling or splitting the budget."""
+        if _is_disagg_context_server(is_disagg):
+            return
+        if packed:
+            from .kimi_kda_mixer import KimiKDALinearAttention
+
+            for layer in model.modules():
+                if isinstance(layer, KimiKDALinearAttention):
+                    layer.prepare_packed_decode_gates()
+            return
+        if getattr(model.model_config, "modeling_v2_target", None) is not None:
+            return
+        decoding_type = getattr(spec_config, "decoding_type", None)
+        if decoding_type == "User_Provided":
+            from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import Glm5NextCacheManager
+
+            if cls is Glm5NextCacheManager:
+                raise ValueError(
+                    "GLM KDA cannot commit accepted User_Provided drafts. "
+                    "Disable speculative decoding (speculative_config=None)."
+                )
+        if decoding_type != "NGram":
+            return
+        # Fused replay commits accepted drafts on the next verification step.
+        schedule = spec_config.draft_len_schedule
+        limit = spec_config.max_concurrency
+        # The schedule counts paused residents too. Only the concurrency cutoff
+        # clamps the active count to the batch and token limits.
+        if (schedule and (min(schedule) > 1 or 0 in schedule.values())) or (
+            limit is not None
+            and limit < min(max_batch_size, max_num_tokens // (1 + spec_config.max_draft_len))
+        ):
+            raise ValueError(
+                "KDA host NGram cannot switch from verification to ordinary decode with pending drafts. "
+                "Unset max_concurrency and draft_len_schedule or set speculative_config=None."
+            )
 
     def _initialize_spec_state(self) -> KDAIntermediateState | KDAReplayState | None:
         if self._kda_2fp4:
@@ -2303,7 +2430,7 @@ class KDAReplayHost(_KDAReplayHostBase):
             )
             self._kda_replay.validate(self._state_layout)
             return self._kda_replay
-        return KDAIntermediateState()
+        return self._reserved_intermediate or KDAIntermediateState()
 
     def _initialize_kda_2fp4_state(self) -> KDA2Fp4ReplayState | None:
         """Pack the recurrent states as 2FP4 checkpoints and select their replay state.
@@ -2427,6 +2554,8 @@ class KDAReplayHost(_KDAReplayHostBase):
 
     def _setup_model_state(self) -> None:
         region = self._kda_replay_region
+        if self._kda_replay is not None and self.local_num_mamba_layers:
+            self._kda_replay.intermediate_indices = self._generation_state_indices
         if region is not None:
             region.bind(
                 self._get_state_buffer,
@@ -2633,6 +2762,13 @@ class KDAReplayHost(_KDAReplayHostBase):
             external += self._kda_replay.external_gpu_bytes(self._state_layout)
         return external
 
+    @override
+    def get_kv_cache_stats(self):
+        stats = super().get_kv_cache_stats()
+        if isinstance(self._kda_replay, KDAMtpReplayState):
+            stats.allocated_bytes += self._kda_replay.external_gpu_bytes(self._state_layout)
+        return stats
+
     def _get_reserved_device_bytes(self) -> int:
         reserved = super()._get_reserved_device_bytes()
         if isinstance(self._kda_replay_region, KDA2Fp4LiveHistory):
@@ -2642,11 +2778,16 @@ class KDAReplayHost(_KDAReplayHostBase):
             and self.spec_config is not None
         ):
             layout = self._state_layout
-            reserved += KDAIntermediateState.scratch_bytes(
+            size = KDAIntermediateState.scratch_bytes(
                 len(layout.mamba_pp_layers),
                 layout.max_batch_size,
                 self.spec_config.tokens_per_gen_step,
                 layout.base_state_bytes_per_layer,
+            )
+            reserved += self._speculative_state.reserve(
+                size,
+                torch.device("cuda"),
+                byte_limited=bool(self.kv_cache_config.max_gpu_total_bytes),
             )
         return reserved
 
@@ -2687,12 +2828,16 @@ class KDAReplayHost(_KDAReplayHostBase):
         if selection is None or selection[2] is not None:
             return 0
         geometry, local_layers, _ = selection
-        return KDAIntermediateState.scratch_bytes(
+        size = KDAIntermediateState.scratch_bytes(
             local_layers,
             max_batch_size,
             kwargs["spec_config"].tokens_per_gen_step,
             geometry.base_state_bytes_per_layer,
         )
+        state = kwargs.get("kda_intermediate_state")
+        if state is not None:
+            return state.reserve(size, torch.device("cuda"), byte_limited=True)
+        return size
 
     @classmethod
     def _states_bytes_per_layer(

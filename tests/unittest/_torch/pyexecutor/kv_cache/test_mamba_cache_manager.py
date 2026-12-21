@@ -4557,6 +4557,7 @@ def _build_v2_hybrid_with_mamba_layer(
     is_draft: bool = False,
     joint_kv_cache_reuse: bool = False,
     cold_page_codec_provider=None,
+    kda_intermediate_state=None,
 ) -> MambaHybridCacheManagerV2:
     """Construct a real MambaHybridCacheManagerV2."""
     # Draft layers of a combined speculative manager follow the model's layers in both masks.
@@ -4664,7 +4665,10 @@ def _build_v2_hybrid_with_mamba_layer(
         is_draft=is_draft,
         joint_kv_cache_reuse=joint_kv_cache_reuse,
         **(
-            {"kda_draft_records": kda_draft_records}
+            {
+                "kda_draft_records": kda_draft_records,
+                "kda_intermediate_state": kda_intermediate_state,
+            }
             if issubclass(model_cls, KimiK3HybridCacheManager)
             else {"index_state_dim": 16}
             if issubclass(model_cls, Glm5NextCacheManager)
@@ -6532,12 +6536,11 @@ def test_v2_hybrid_intermediate_states_size_by_tokens_per_gen_step():
 
 
 @skip_no_cuda
-def test_v2_kda_intermediate_buffers_fit_the_gpu_byte_budget() -> None:
-    # The native pools round up to whole allocation units.
-    byte_limit = 25 << 20
+@pytest.mark.parametrize("batch,byte_limit", [(2, 25 << 20), (1, (8 << 20) + 3588)])
+def test_v2_kda_intermediate_buffers_fit_the_gpu_byte_budget(batch, byte_limit) -> None:
     mgr = _build_v2_hybrid_with_mamba_layer(
         model_manager_cls=KimiK3HybridCacheManager,
-        max_batch_size=2,
+        max_batch_size=batch,
         spec_config=MTPDecodingConfig(max_draft_len=2),
         conv_state_layout="q_k_v",
         mamba_n_groups=4,
@@ -6552,10 +6555,69 @@ def test_v2_kda_intermediate_buffers_fit_the_gpu_byte_budget() -> None:
             + state.intermediate_conv.nbytes
             + state.intermediate_indices.nbytes
         )
-        assert mgr._get_reserved_device_bytes() == scratch > 0
-        assert mgr.impl.get_quota(GPU_LEVEL) + scratch <= byte_limit
+        address = state.intermediate_ssm.data_ptr()
+        block = next(
+            b
+            for segment in torch.cuda.memory_snapshot()
+            for b in segment["blocks"]
+            if b["address"] == address
+        )
+        assert mgr._get_reserved_device_bytes() == block["size"] >= scratch > 0
+        total = mgr.impl.get_quota(GPU_LEVEL) + block["size"]
+        assert mgr.get_kv_cache_stats().allocated_bytes == total <= byte_limit
     finally:
         mgr.shutdown()
+
+
+@skip_no_cuda
+def test_kda_draft_split_keeps_the_charged_scratch_allocation() -> None:
+    state = KDAIntermediateState()
+    spec = MTPDecodingConfig(max_draft_len=2)
+    reserved = KimiK3HybridCacheManager._estimate_reserved_device_bytes(
+        _kimi_model_config(),
+        Mapping(),
+        max_batch_size=2,
+        kv_cache_config=KvCacheConfig(),
+        spec_config=spec,
+        kda_intermediate_state=state,
+        use_separate_draft_kv_cache=True,
+    )
+    address = state._storage.data_ptr()
+    byte_limit = (6 << 20) + reserved
+    mgr = _build_v2_hybrid_with_mamba_layer(
+        model_manager_cls=KimiK3HybridCacheManager,
+        max_batch_size=2,
+        num_mamba_layers=2,
+        mamba_ssm_cache_dtype=torch.float32,
+        spec_config=spec,
+        conv_state_layout="q_k_v",
+        mamba_n_groups=4,
+        max_tokens=None,
+        max_gpu_total_bytes=byte_limit,
+        kda_intermediate_state=state,
+    )
+    try:
+        assert mgr._speculative_state.intermediate_ssm.data_ptr() == address
+        assert mgr.get_kv_cache_stats().allocated_bytes == byte_limit
+    finally:
+        mgr.shutdown()
+
+
+@skip_no_cuda
+def test_v2_kda_rejects_native_pool_floor_before_allocation(monkeypatch) -> None:
+    allocate = Mock(side_effect=AssertionError("infeasible native allocation"))
+    monkeypatch.setattr(KimiK3HybridCacheManager, "_allocate_cache_pools", allocate)
+    with pytest.raises(ValueError, match="GPU cache quota"):
+        _build_v2_hybrid_with_mamba_layer(
+            model_manager_cls=KimiK3HybridCacheManager,
+            max_batch_size=2,
+            spec_config=MTPDecodingConfig(max_draft_len=2),
+            conv_state_layout="q_k_v",
+            mamba_n_groups=4,
+            max_tokens=None,
+            max_gpu_total_bytes=6 << 20,
+        )
+    allocate.assert_not_called()
 
 
 @skip_no_cuda
@@ -10185,6 +10247,7 @@ def test_v2_kda_asymmetric_context_generation_transfer(monkeypatch):
 def _kda_cache_budget(monkeypatch, available, model, mapping, **kwargs):
     from tensorrt_llm._torch.modules.kimi_kda import _kda_kernels
 
+    monkeypatch.delenv("TRTLLM_KV_GUARD_PAGE", raising=False)
     monkeypatch.setattr(_kda_kernels, "is_kda_mtp_verify_available", lambda: available)
     monkeypatch.setattr(
         _kda_kernels,
@@ -10197,6 +10260,15 @@ def _kda_cache_budget(monkeypatch, available, model, mapping, **kwargs):
 
     monkeypatch.setattr(_kda_kernels, "kda_mtp_max_num_spec", _mock_max_num_spec)
     return KimiK3HybridCacheManager.get_cache_size_per_token(model, mapping, **kwargs)
+
+
+def _persistent_kda_budget(monkeypatch, model, mapping, **kwargs):
+    """Keep the same draft, snapshot and dummy rows while excluding both verification modes."""
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            KimiK3HybridCacheManager, "_estimate_reserved_device_bytes", lambda *a, **kw: 0
+        )
+        return _kda_cache_budget(patch, False, model, mapping, **kwargs)
 
 
 @pytest.mark.parametrize(
@@ -10233,9 +10305,11 @@ def test_kda_cache_budget_accounts_for_replay_role(
         spec_config=spec_config,
         is_disagg=is_disagg,
     )
-    baseline = _kda_cache_budget(monkeypatch, False, model, mapping, **kwargs)
+    baseline = _persistent_kda_budget(monkeypatch, model, mapping, **kwargs)
     result = _kda_cache_budget(monkeypatch, available, model, mapping, **kwargs)
-    if available and not (is_disagg and role == "context"):
+    if is_disagg and role == "context":
+        assert result == baseline
+    elif available:
         # Two layers: three BF16 [5,32] conv windows, two BF16 and one
         # FP32 [2,32] histories and BF16 [2,8] padded beta per layer;
         # one shared count per slot, padded to 16 bytes.
@@ -10245,9 +10319,11 @@ def test_kda_cache_budget_accounts_for_replay_role(
         # CUDA-graph padding dummies. The fixed pool adds the headroom resume needs.
         living_caches = 2 * 2 + _get_num_cuda_graph_padding_dummy_slots(spec_config, 2)
         fixed_slots = math.ceil(living_caches / kwargs["kv_cache_config"].max_util_for_resume)
-        assert result[1] - baseline[1] == fixed_slots * (2 * per_layer + 16)
+        assert result[1] == baseline[1] + fixed_slots * (2 * per_layer + 16)
     else:
-        assert result == baseline
+        # Intermediate verification holds three SSM and convolution states per generation row.
+        intermediate = 2 * (2 * 3 * (4 * 8 * 8 * 4 + 3 * 32 * 3 * 2) + 4)
+        assert result == (baseline[0], baseline[1] + intermediate)
 
 
 @pytest.mark.parametrize("enable_block_reuse", [False, True])
@@ -10282,7 +10358,8 @@ def test_kda_cache_budget_counts_one_replay_slot_per_living_cache(
         spec_config=spec_config,
         is_disagg=False,
     )
-    baseline = _kda_cache_budget(monkeypatch, False, model, mapping, **kwargs)
+    baseline = _persistent_kda_budget(monkeypatch, model, mapping, **kwargs)
+    fallback = _kda_cache_budget(monkeypatch, False, model, mapping, **kwargs)
     result = _kda_cache_budget(monkeypatch, True, model, mapping, **kwargs)
     # Without an explicit partition, splitting the four target layers plus
     # one MTP layer puts both KDA layers on rank 0. Partition [2,2] places one
@@ -10295,6 +10372,10 @@ def test_kda_cache_budget_counts_one_replay_slot_per_living_cache(
     replay_bytes_per_slot = 1504 * local_kda_layers + (16 if local_kda_layers else 0)
     slots = 8 + _get_num_cuda_graph_padding_dummy_slots(spec_config, 4) + int(enable_attention_dp)
     fixed_slots = math.ceil(slots / kwargs["kv_cache_config"].max_util_for_resume)
+    intermediate = (
+        4 * (local_kda_layers * 3 * (4 * 8 * 8 * 4 + 3 * 32 * 3 * 2) + 4) if local_kda_layers else 0
+    )
+    assert fallback == (baseline[0], baseline[1] + intermediate)
     assert result == (baseline[0], baseline[1] + fixed_slots * replay_bytes_per_slot)
 
 

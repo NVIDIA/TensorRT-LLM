@@ -183,6 +183,7 @@ from .page_table import ByHead, PageTableSpec, Replicated, explicit_layer_specs,
 from .regions import RegionLayout, RegionProvider, lay_out_regions
 from .sparse_offload_memory import (
     HostHistoryReservations,
+    life_cycle_pages,
     plan_host_history_bytes,
     request_page_bytes,
     solve_sparse_offload_capacity,
@@ -1402,6 +1403,25 @@ def _derive_request_windows_from_layer_types(
 def _gpu_alloc_granularity(quota: int) -> int:
     """Return the native GPU pool allocation unit for ``quota`` bytes."""
     return _introspection.tier_allocation_granularity(CacheTier.GPU_MEM, quota)
+
+
+def _gpu_pool_floor(config: KVCacheManagerConfigPy) -> int:
+    """Lower bound on GPU backing before native allocation raises the quota to min_slots."""
+    grain = _gpu_alloc_granularity(config.cache_tiers[0].quota)
+    state_slots = max(
+        (sum(max(1, kv.beam_width) for kv in batch.kv_caches) for batch in config.constraints),
+        default=0,
+    )
+    state_slots = math.ceil(state_slots / float(np.float32(config.max_util_for_resume)))
+    # Lifecycles with identical pool widths may share their backing. Every
+    # group needs at least one slot, and state also needs all resident rows.
+    groups: dict[tuple[int, ...], int] = {}
+    for page in life_cycle_pages(config.layers, config.tokens_per_block):
+        widths = page.device_pool_bytes
+        groups[widths] = max(groups.get(widths, 1), state_slots if page.is_state else 1)
+    return sum(
+        -(-size * slots // grain) * grain for widths, slots in groups.items() for size in widths
+    )
 
 
 def _get_static_cache_size_layer_components(
@@ -3510,10 +3530,19 @@ class KVCacheManagerV2(BaseResourceManager):
                 )
         # Model-owned buffers beside the pools also come out of the byte budget
         # before the pools are sized; max_tokens sizes the pools alone.
-        model_reserved_bytes = self._get_reserved_device_bytes()
+        has_model_reservations = (
+            type(self)._get_reserved_device_bytes is not KVCacheManagerV2._get_reserved_device_bytes
+        )
+        model_reserved_error: Optional[Exception] = None
+        try:
+            model_reserved_bytes = self._get_reserved_device_bytes()
+        except Exception as error:
+            if not has_model_reservations:
+                raise
+            model_reserved_error = error
+            model_reserved_bytes = 0
         self._model_reserved_bytes = model_reserved_bytes
-        model_reserved_error: Optional[ValueError] = None
-        if model_reserved_bytes > 0 and quota < sys.maxsize:
+        if has_model_reservations and quota < sys.maxsize:
             remaining = quota - model_reserved_bytes
             if remaining > 0:
                 # Native pools round up. Sync only capacity that fits beside the reservation.
@@ -3525,14 +3554,15 @@ class KVCacheManagerV2(BaseResourceManager):
                 )
             else:
                 quota = remaining
-                logger.info(
-                    f"Reserved {model_reserved_bytes / (1 << 30):.2f}GiB beside the KV cache "
-                    f"pools. New quota is {quota / (1 << 30)}GiB"
-                )
+                if model_reserved_bytes:
+                    logger.info(
+                        f"Reserved {model_reserved_bytes / (1 << 30):.2f}GiB beside the KV cache "
+                        f"pools. New quota is {quota / (1 << 30)}GiB"
+                    )
         # Each rank checks its own budget, so the check can fail on some ranks only. Every
         # rank of a manager class that reserves such buffers raises together; the class is
         # the same on every rank.
-        if type(self)._get_reserved_device_bytes is not KVCacheManagerV2._get_reserved_device_bytes:
+        if has_model_reservations:
             _raise_on_every_rank(
                 model_reserved_error, mapping, "Reserving the buffers beside the KV cache pools"
             )
@@ -3756,11 +3786,26 @@ class KVCacheManagerV2(BaseResourceManager):
 
         self.vocab_size = vocab_size
 
-        config = self._build_manager_config(
-            kv_cache_config,
-            tokens_per_block=tokens_per_block,
-            cache_tiers=cache_tiers,
-        )
+        layout_error = None
+        try:
+            config = self._build_manager_config(
+                kv_cache_config,
+                tokens_per_block=tokens_per_block,
+                cache_tiers=cache_tiers,
+            )
+            if has_model_reservations and gpu_byte_limit < sys.maxsize:
+                floor = _gpu_pool_floor(config)
+                if floor > gpu_byte_limit:
+                    raise ValueError(
+                        f"The GPU cache quota cannot fit at least {floor} bytes of native pools "
+                        f"beside {model_reserved_bytes} bytes of model buffers."
+                    )
+        except Exception as error:
+            if not has_model_reservations:
+                raise
+            layout_error = error
+        if has_model_reservations:
+            _raise_on_every_rank(layout_error, mapping, "Sizing native pools beside model buffers")
         if host_tier_numa_node is not None:
             config = replace(
                 config,
@@ -3826,6 +3871,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # may have independent draft layers to validate.
         sync_init_status = (
             has_host_cache_tier
+            or has_model_reservations
             or kv_cache_config.remote_cache_config is not None
             or self.dkv is not None
             or self._has_cp_helix
@@ -6181,6 +6227,8 @@ class KVCacheManagerV2(BaseResourceManager):
         max_gpu_total_bytes: int | None = None,
     ) -> KVCacheManagerPy:
         """Fit native pools and external storage within the physical GPU budget."""
+        # Native slot floors can exceed the requested pool quota even after rounding down.
+        reserved_bytes = getattr(self, "_model_reserved_bytes", 0)
         cache = KVCacheManagerPy(
             config, event_manager=event_manager, cold_page_codec=cold_page_codec
         )
@@ -6188,8 +6236,9 @@ class KVCacheManagerV2(BaseResourceManager):
         # A token limit sizes the native pools; their minimum slots and allocation
         # granularity can exceed that logical size. Only a byte limit caps the
         # combined physical allocation, including model-owned scratch.
-        if not external_bytes or not max_gpu_total_bytes:
+        if not max_gpu_total_bytes or not (external_bytes or reserved_bytes):
             return cache
+        max_gpu_total_bytes -= reserved_bytes
         native_bytes = cache.get_quota(GPU_LEVEL)
         if native_bytes + external_bytes <= max_gpu_total_bytes:
             return cache
@@ -6232,7 +6281,7 @@ class KVCacheManagerV2(BaseResourceManager):
         cache.shutdown()
         raise ValueError(
             "The GPU cache quota cannot accommodate native pools and "
-            f"external cache storage ({external_bytes} bytes)."
+            f"external cache storage ({external_bytes + reserved_bytes} bytes)."
         )
 
     def _windowed_draft_pool_ratio(

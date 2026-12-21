@@ -93,4 +93,12 @@ def test_engine_checks_registered_kda_layer(target, monkeypatch) -> None:
     warmup = object.__new__(DecoderWarmup)
     warmup.model = engine.model
     warmup._config = engine.llm_args
-    warmup._validate_breakable_cuda_graph_decode(SimpleNamespace(is_context_only_cache=False))
+    cache = SimpleNamespace(is_context_only_cache=False)
+    warmup._validate_breakable_cuda_graph_decode(cache)
+
+    def reject_decode() -> None:
+        raise ValueError("unsupported test decode")
+
+    monkeypatch.setattr(layer, "validate_breakable_cuda_graph_decode", reject_decode, raising=False)
+    with pytest.raises(ValueError, match="unsupported test decode"):
+        warmup._validate_breakable_cuda_graph_decode(cache)

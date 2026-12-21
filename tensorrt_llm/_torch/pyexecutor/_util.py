@@ -1413,6 +1413,17 @@ class KvCacheCreator:
         self._kv_cache_manager_cls = self._get_model_kv_cache_manager_cls()
         self._is_kv_cache_manager_v2 = issubclass(self._kv_cache_manager_cls,
                                                   KVCacheManagerV2)
+        self._target_reservations = {}
+        if self._is_kv_cache_manager_v2 and (
+                kv_cache_config.mamba_state_config.kda_2fp4_replay
+                or getattr(speculative_config, "decoding_type",
+                           None) in ("NGram", "User_Provided")):
+            from ..modules.kimi_kda.cache_manager import KDAReplayHost
+            if issubclass(self._kv_cache_manager_cls, KDAReplayHost):
+                self._kv_cache_manager_cls.prepare_kda_generation(
+                    model_engine.model, speculative_config, is_disagg,
+                    max_batch_size, max_num_tokens,
+                    kv_cache_config.mamba_state_config.kda_2fp4_replay)
         if self._is_agg_helix:
             if not self._is_kv_cache_manager_v2:
                 raise ValueError(
@@ -2934,6 +2945,7 @@ class KvCacheCreator:
                                             KVCacheManagerV2)
                                  and not estimating_kv_cache
                                  and self._target_guarantees_no_evict()),
+            **self._target_reservations,
             **managed_kwargs,
         )
         _arm_kv_cache_gil_fast_path(kv_cache_manager, self._model_engine.model)
@@ -4196,7 +4208,8 @@ class KvCacheCreator:
             self._model_engine.model.model_config,
             target_kv_cache_config,
             use_separate_draft_kv_cache=use_separate_draft_kv_cache,
-            include_request_cost=include_request_cost)
+            include_request_cost=include_request_cost,
+            **self._target_reservations)
         # Estimate the draft component directly so its independently modelled
         # affine intercept is preserved exactly.
         draft_kv = self._get_draft_cache_cost(
@@ -4956,10 +4969,35 @@ class KvCacheCreator:
                                and self._needs_gpu_kv_cache_budget_split(
                                    original_max_seq_len, self_kv_cache_config))
             if needs_gpu_split:
-                self_kv_cache_config, draft_kv_cache_config = (
-                    self._split_kv_cache_budget_for_draft(
-                        "max_gpu_total_bytes", self_kv_cache_config,
-                        draft_kv_cache_config))
+                if (self._is_kv_cache_manager_v2
+                        and self._speculative_config is not None
+                        and self_kv_cache_config.max_gpu_total_bytes):
+                    from ..modules.kimi_kda.cache_manager import (
+                        KDAIntermediateState, KDAReplayHost)
+                    manager_cls = self._kv_cache_manager_cls
+                    state_config = self_kv_cache_config.mamba_state_config
+                    if (issubclass(manager_cls, KDAReplayHost)
+                            and manager_cls._supports_intermediate_verification
+                            and not state_config.kda_2fp4_replay):
+                        self._target_reservations["kda_intermediate_state"] = (
+                            KDAIntermediateState())
+                split_error = None
+                try:
+                    self_kv_cache_config, draft_kv_cache_config = (
+                        self._split_kv_cache_budget_for_draft(
+                            "max_gpu_total_bytes", self_kv_cache_config,
+                            draft_kv_cache_config))
+                except Exception as error:
+                    if not self._is_kv_cache_manager_v2:
+                        raise
+                    split_error = error
+                # Ranks without a local draft cost must join this check too.
+                if self._is_kv_cache_manager_v2 and _any_rank_failed(
+                        split_error is not None, self._mapping):
+                    self._target_reservations.clear()
+                    raise split_error or ResourceError(
+                        "The target and draft KV caches exceed the GPU budget on another rank."
+                    )
             for budget_attr in self._OFFLOAD_TIER_BUDGET_ATTRS:
                 self_kv_cache_config, draft_kv_cache_config = (
                     self._split_kv_cache_budget_for_draft(
@@ -4980,12 +5018,15 @@ class KvCacheCreator:
 
         # The early donation goes to the final target, which owns it; a separate draft only waits for it.
         early_donor = None if estimating_kv_cache else self._remote_donor
-        kv_cache_manager = self._create_kv_cache_manager(
-            estimating_kv_cache,
-            kv_cache_config_override=self_kv_cache_config,
-            cold_page_codec_provider=cold_page_codec_provider,
-            remote_donor=early_donor,
-        )
+        try:
+            kv_cache_manager = self._create_kv_cache_manager(
+                estimating_kv_cache,
+                kv_cache_config_override=self_kv_cache_config,
+                cold_page_codec_provider=cold_page_codec_provider,
+                remote_donor=early_donor,
+            )
+        finally:
+            self._target_reservations.clear()
         if not estimating_kv_cache:
             # The manager owns it now, or the donation it started itself when the estimation was skipped; kept only
             # to mark it should startup fail after this. The draft waits for either and does not charge it again.

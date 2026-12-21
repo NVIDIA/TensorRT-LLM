@@ -136,7 +136,7 @@ class KDAReplayRegion(ReplayRegion["KDAReplayState"]):
         max_util_for_resume: float,
         **kwargs,
     ) -> int:
-        """Bytes of the fixed replay pool, as the manager will allocate it.
+        """Fixed replay pool and per-request scratch for the target/draft budget split.
 
         The pool holds ``replay_slot_count`` slots, the same count the region declares,
         times the bytes of one slot. Beam width is 1 for KDA; beam search would scale the
@@ -147,14 +147,15 @@ class KDAReplayRegion(ReplayRegion["KDAReplayState"]):
         draft_records = _resolve_kda_draft_records(kwargs)
         if draft_records:
             return 0
-        bytes_per_slot = KDAReplayState.estimate_bytes_per_slot(
+        cost = KDAReplayState._estimate_selected_replay(
             model_config, mapping, **{**kwargs, "kda_draft_records": draft_records}
         )
-        if not bytes_per_slot:
+        if cost is None:
             return 0
-        return bytes_per_slot * KDAReplayRegion.estimate_slot_count(
+        slots = KDAReplayRegion.estimate_slot_count(
             mapping, max_batch_size, max_util_for_resume, **kwargs
         )
+        return cost.slot_bytes * slots + cost.external_bytes_per_request * max_batch_size
 
     @staticmethod
     def estimate_slot_count(

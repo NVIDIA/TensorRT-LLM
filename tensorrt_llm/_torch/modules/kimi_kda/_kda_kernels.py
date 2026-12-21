@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import importlib
+import operator
 import os
 from numbers import Integral, Real
 from types import ModuleType
@@ -552,14 +553,19 @@ def normalize_kda_gate_lower_bound(value: object) -> float | None:
         return None
     if isinstance(value, str):
         value = float(value)
-    if isinstance(value, Real) and not isinstance(value, Integral):
+    if isinstance(value, Integral) and not isinstance(value, bool):
+        try:
+            value = operator.index(value)
+        except TypeError as exc:
+            raise ValueError(f"Invalid KDA gate_lower_bound: {value!r}") from exc
+    if isinstance(value, Real) and not isinstance(value, bool):
+        if not -_FP32_MAX <= value <= 0:
+            raise ValueError(f"KDA requires a non-positive FP32 gate_lower_bound, got {value!r}")
         bound = float(value)
         if bound != value:
             raise ValueError(f"KDA gate_lower_bound loses precision as a float: {value!r}")
-        value = bound
-    if not isinstance(value, (int, float)) or not is_kda_decode_bound_supported(value):
-        raise ValueError(f"KDA requires a non-positive FP32 gate_lower_bound, got {value!r}")
-    return float(value)
+        return bound
+    raise ValueError(f"Invalid KDA gate_lower_bound: {value!r}")
 
 
 def is_kda_prefill_bound_supported(gate_lower_bound: Optional[float]) -> bool:
@@ -572,9 +578,11 @@ def is_kda_prefill_bound_supported(gate_lower_bound: Optional[float]) -> bool:
 
 
 def validate_kda_prefill_bound(lower_bound: float | None) -> None:
-    """Allow unbounded FLA or a safe bounded gate before updating either state pool."""
-    if lower_bound is not None and not is_kda_prefill_bound_supported(lower_bound):
-        raise ValueError(f"KDA prefill requires gate_lower_bound in [-5, 0), got {lower_bound!r}")
+    """Validate the general FLA gate before updating either state pool."""
+    if lower_bound is not None and not is_kda_decode_bound_supported(lower_bound):
+        raise ValueError(
+            f"KDA prefill requires a non-positive FP32 gate_lower_bound, got {lower_bound!r}"
+        )
 
 
 def is_kda_decode_bound_supported(gate_lower_bound: Optional[float]) -> bool:
@@ -1007,7 +1015,8 @@ class KDAKernelDispatch:
             use_qk_l2norm_in_kernel=True,
             use_gate_in_kernel=True,
             use_beta_sigmoid_in_kernel=True,
-            safe_gate=safe_gate,
+            # General FLA still applies lower_bound without the safe chunk optimization.
+            safe_gate=safe_gate and is_kda_prefill_bound_supported(lower_bound),
             lower_bound=lower_bound,
             state_v_first=True,
             cu_seqlens=cu_seqlens,

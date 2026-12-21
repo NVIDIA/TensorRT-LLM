@@ -177,6 +177,42 @@ def _make_creator(
     return c
 
 
+def test_glm_host_drafts_require_a_commit_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import Glm5NextCacheManager
+    from tensorrt_llm.llmapi.llm_args import NGramDecodingConfig, UserProvidedDecodingConfig
+
+    def build(spec, *, disagg=False, target=None):
+        return _budget_creator(
+            KvCacheConfig(),
+            mapping=Mapping(),
+            max_num_tokens=16,
+            max_seq_len=128,
+            max_batch_size=2,
+            manager_cls=Glm5NextCacheManager,
+            target_model_config=SimpleNamespace(modeling_v2_target=target),
+            speculative_config=spec,
+            is_disagg=disagg,
+        )
+
+    user = UserProvidedDecodingConfig(max_draft_len=8, drafter=object())
+    with pytest.raises(ValueError, match="User_Provided.*speculative_config=None"):
+        build(user)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    build(user, disagg=True)
+    build(user, target=object)
+    build(MTPDecodingConfig(max_draft_len=1))
+    build(NGramDecodingConfig(max_draft_len=1, max_concurrency=2))
+    build(NGramDecodingConfig(max_draft_len=2, draft_len_schedule={1: 2, 2: 1}))
+    for options in (
+        dict(max_concurrency=1),
+        dict(draft_len_schedule={1: 1, 2: 0}),
+        dict(draft_len_schedule={1: 1, 3: 0}),
+        dict(draft_len_schedule={2: 1}),
+    ):
+        with pytest.raises(ValueError, match="NGram.*max_concurrency"):
+            build(NGramDecodingConfig(max_draft_len=1, **options))
+
+
 class TestSplitGpuBudgetForDraft:
     @pytest.mark.parametrize(
         "long_window, max_batch_size", [(32768, 2048), (32768, 1), (131072, 1)]
@@ -1159,6 +1195,18 @@ class TestBuildManagersBudgetGates:
             c._create_kv_cache_manager.call_args.kwargs["kv_cache_config_override"],
             c._create_one_model_draft_kv_cache_manager.call_args.kwargs["kv_cache_config_override"],
         )
+
+    def test_remote_split_failure_stops_a_rank_without_draft_cost(self, monkeypatch):
+        from tensorrt_llm._errors import ResourceError
+        from tensorrt_llm._torch.pyexecutor import _util
+
+        c = self._make_build_creator(0, total_gpu=10 * GB)
+        c._get_target_and_draft_cache_costs = Mock(return_value=None)
+        c._bound_unsplit_v2_draft_by_tokens = Mock(return_value=None)
+        monkeypatch.setattr(_util, "_any_rank_failed", lambda failed, mapping: True)
+        with pytest.raises(ResourceError, match="another rank"):
+            c.build_managers({})
+        c._create_kv_cache_manager.assert_not_called()
 
     @pytest.mark.parametrize("budget_attr", OFFLOAD_TIER_BUDGET_ATTRS)
     @pytest.mark.parametrize("estimating_kv_cache", [False, True])

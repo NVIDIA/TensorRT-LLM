@@ -208,7 +208,11 @@ def test_hybrid_cache_size_reserves_the_draft_scratch_of_every_request(
         ),
     )
     # Kimi K3's KDA seed and replay estimates read the model config and do not depend on the drafter.
-    for hook in ("_extra_state_bytes_per_rank", "_estimate_fixed_region_bytes"):
+    for hook in (
+        "_extra_state_bytes_per_rank",
+        "_estimate_fixed_region_bytes",
+        "_estimate_reserved_device_bytes",
+    ):
         monkeypatch.setattr(
             KimiK3HybridCacheManager, hook, getattr(MambaHybridCacheManagerV2, hook)
         )

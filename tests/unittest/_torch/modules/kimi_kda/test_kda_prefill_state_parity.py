@@ -108,6 +108,32 @@ def _make_inputs(
     return inputs, initial_state
 
 
+@torch.no_grad()
+@pytest.mark.parametrize("bound", [-5.5, 0.0])
+def test_general_prefill_matches_recurrent_gate(bound: float) -> None:
+    dispatch = KDAKernelDispatch.for_layer(
+        head_k_dim=128, head_dim=128, conv_kernel=4, gate_lower_bound=bound
+    )
+    inputs, state = _make_inputs(1, 65, 42, num_heads=1, initial_state_scale=0.01)
+    q, k, v, g, beta = inputs
+    args = dict(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        A_log=torch.zeros(1, device="cuda"),
+        dt_bias=torch.zeros(128, device="cuda"),
+        lower_bound=bound,
+    )
+    expected, expected_state = dispatch.decode_recurrent(**args, initial_state=state.clone())
+    actual, actual_state = dispatch.prefill_chunk_kda(
+        **args, initial_state=state, safe_gate=True, scale=HEAD_DIM**-0.5, cu_seqlens=None
+    )
+    torch.testing.assert_close(actual, expected, atol=0.01, rtol=0.02)
+    torch.testing.assert_close(actual_state, expected_state, atol=0.01, rtol=0.02)
+
+
 def _make_cu_seqlens(sequence_lengths: list[int]) -> torch.Tensor:
     return torch.tensor(
         [0, *torch.tensor(sequence_lengths).cumsum(0).tolist()],

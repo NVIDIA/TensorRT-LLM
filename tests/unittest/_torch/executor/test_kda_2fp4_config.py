@@ -149,6 +149,7 @@ def test_2fp4_live_history_budget(monkeypatch: pytest.MonkeyPatch, dspark: bool)
         batch_bytes = 2 * 4 * 4 * (3 * 4 * 128) * 2 + 2 * 4 * 4 + 2 * DESC_FIELDS * 8
     else:
         batch_bytes = (4 + REPLAY_WORKSPACE_INT32) * 4
+    batch_bytes += (2 * 1024 + rows) * 4  # Flush flags and batch-to-history indices.
     kwargs = dict(max_batch_size=4, kv_cache_config=_cache_config(), spec_config=spec_config)
     for manager_cls in (KimiK3HybridCacheManager, Glm5NextCacheManager):
         assert manager_cls._estimate_fixed_region_bytes(model, Mapping(), **kwargs) == 0
@@ -187,6 +188,7 @@ def test_2fp4_pp_history_rows(
 ) -> None:
     """At B=2, PP=2, a termination vote can retain four rows while four more are admitted."""
     from tensorrt_llm._torch.attention.backends.sparse.glm_kpool import Glm5NextCacheManager
+    from tensorrt_llm._torch.custom_ops.cute_dsl_kda_2fp4_replay import REPLAY_WORKSPACE_INT32
     from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDA2Fp4ReplayState
     from tensorrt_llm._torch.modules.kimi_kda.replay_region import KDA2Fp4LiveHistory
 
@@ -207,12 +209,13 @@ def test_2fp4_pp_history_rows(
         ssm_state_shape=(4, 1, STATE_BYTES_PER_HEAD),
         conv_state_shape=(3 * 4 * 128, 3),
         max_batch_size=2,
+        state_index_capacity=3,
     )
     mgr._kda_replay = KDA2Fp4ReplayState(None)
     mgr._region_providers()
     live = mgr._kda_replay_region
     assert isinstance(live, KDA2Fp4LiveHistory)
-    live.bind(None, {}, (), batch_capacity=2, device=torch.device("cpu"))
+    live.bind(None, {}, (), batch_capacity=3, device=torch.device("cpu"))
     indices = torch.zeros(2, dtype=torch.int32)
     # Keep the previous microbatches' rows until the vote, plus one paused request and a dummy.
     ids = list(range(request_rows + 2))
@@ -223,6 +226,9 @@ def test_2fp4_pp_history_rows(
         live.prepare(batch, {}, indices, indices, num_contexts=0, skip_unchanged=False)
     assert len(set(live.request_indices(ids))) == len(ids) == live.capacity
     assert mgr._kda_replay.live_capacity == live.capacity + int(disagg)
+    table = (request_rows + 2 + int(disagg)) * (4 * HISTORY_SIZE * 128 * 8 + 16)
+    expected = table + (2 + REPLAY_WORKSPACE_INT32 + 1024 + 3) * 4
+    assert live.reserved_gpu_bytes() == expected
     assert (
         cls._estimate_reserved_device_bytes(
             _model_config(),
@@ -232,7 +238,7 @@ def test_2fp4_pp_history_rows(
             is_disagg=disagg,
             gen_preemption_headroom=1,
         )
-        == live.reserved_gpu_bytes()
+        == expected
     )
 
 

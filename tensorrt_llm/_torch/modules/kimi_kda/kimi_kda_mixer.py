@@ -455,6 +455,8 @@ class KimiKDALinearAttention(nn.Module):
             else:
                 if self._dispatch.uses_optimized_prefill or self._dispatch.uses_optimized_verify:
                     self._build_fp32_gate_constants()
+                elif self._A_log_f32 is not None or self._dt_bias_f32 is not None:
+                    self.prepare_packed_decode_gates()
                 self._build_mtp_conv_weights()
 
     @staticmethod
@@ -512,6 +514,17 @@ class KimiKDALinearAttention(nn.Module):
         self._A_log_f32 = self.A_log.detach().float().contiguous()
         self._dt_bias_f32 = self.dt_bias.detach().float().contiguous()
         self._onorm_w_f32 = self.o_norm.weight.detach().float().contiguous()
+
+    def prepare_packed_decode_gates(self) -> None:
+        """Widen BF16 gates once for packed generation even if dense decode uses FLA."""
+        if self._A_log_f32 is not None:
+            self._A_log_f32.copy_(self.A_log.detach())
+        elif self.A_log.dtype != torch.float32:
+            self._A_log_f32 = self.A_log.detach().float().contiguous()
+        if self._dt_bias_f32 is not None:
+            self._dt_bias_f32.copy_(self.dt_bias.detach())
+        elif self.dt_bias.dtype != torch.float32:
+            self._dt_bias_f32 = self.dt_bias.detach().float().contiguous()
 
     def _build_decode_kernel_constants(self) -> None:
         """Kernel-layout constants shared by BF16 and FP8 projections."""
