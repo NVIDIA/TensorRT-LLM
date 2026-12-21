@@ -156,6 +156,7 @@ def _make_v2_manager(
     else:
         manager = object.__new__(KVCacheManagerV2)
     manager._use_per_layer_page_tables = False
+    manager.layer_offsets = {3: 0}
     for name, value in attributes.items():
         setattr(manager, name, value)
     return manager
@@ -747,7 +748,6 @@ def test_fp8_standard_supported(phase, dtype, use_v2) -> None:
 def test_fp8_support_uses_layer_storage_dtype() -> None:
     manager = _make_v2_manager(
         dtype=DataType.BF16,
-        layer_offsets={3: 0},
         layer_specs=(SimpleNamespace(dtype=DataType.FP8),),
         enable_swa_scratch_reuse=False,
         kv_offset=torch.tensor([128], dtype=torch.int32),

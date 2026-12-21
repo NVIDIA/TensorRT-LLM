@@ -277,7 +277,8 @@ def validate_and_set_mamba_ssm_cache_dtype(
 
 def _resolve_layerwise_kv_cache(model_config: ModelConfig,
                                 llm_args: TorchLlmArgs) -> ModelConfig:
-    if not model_config.layerwise_kv_cache_quant_algos:
+    recipe = model_config.layerwise_kv_cache_quant_algos
+    if not recipe:
         return model_config
     cache = llm_args.kv_cache_config
     if cache.dtype != "auto":
@@ -293,7 +294,7 @@ def _resolve_layerwise_kv_cache(model_config: ModelConfig,
 
     from ._util import _any_rank_failed, is_disagg_enabled
 
-    for name, algo in model_config.layerwise_kv_cache_quant_algos.items():
+    for name, algo in recipe.items():
         if algo not in ("FP8", "NVFP4"):
             raise UnsupportedError(
                 f"Layer {name} uses {algo}. Layer-wise KV cache requires FP8 or NVFP4."
@@ -334,7 +335,7 @@ def _resolve_layerwise_kv_cache(model_config: ModelConfig,
             "Layer-wise KV cache currently supports ordinary single-stage "
             "serving without speculation, context parallelism, window overrides, "
             "offload or cache transfer.")
-    if ("NVFP4" in model_config.layerwise_kv_cache_quant_algos.values()
+    if ("NVFP4" in recipe.values()
             and _any_rank_failed(get_sm_version() not in (100, 103), mapping)):
         raise UnsupportedError(
             "Layer-wise NVFP4 KV cache requires SM100 or SM103 on every rank.")
