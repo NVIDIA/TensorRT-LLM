@@ -43,8 +43,13 @@ from tensorrt_llm.executor.logprobs import Logprob
 from ..llm_request import LlmRequest, LlmRequestState
 from .logprobs import LogProbsStore
 from .ops.flashinfer import radix_topk_op, topk_module_ready
-from .ops.triton import gather_beam_histories, reorder_compact_stop_word_history
-from .sampler_common import _get_beam_width_out, _request_get_sampling_params, int_tensor
+from .ops.triton import (
+    fused_beam_log_softmax_topk,
+    fused_cba_step_and_writeback,
+    gather_beam_histories,
+    reorder_compact_stop_word_history,
+)
+from .sampler_common import _get_beam_width_out, int_tensor
 from .sampler_features import _SideStreamCopier
 
 BEAM_SEARCH_PAD_TOKEN = -1
@@ -436,6 +441,52 @@ def _pad_next_tokens(next_tokens: torch.Tensor, store_width: int) -> torch.Tenso
     )
 
 
+def _beam_candidate_stage2(
+    per_beam_vals: torch.Tensor,
+    per_beam_tokens: torch.Tensor,
+    *,
+    beam_width_out: int,
+    length_penalty: "torch.Tensor | float | None" = None,
+    cand_gen_lengths: Optional[torch.Tensor] = None,
+    diversity_rate: "torch.Tensor | float | None" = None,
+    source_beam_indices: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Stage 2 of two-stage beam candidate top-k over [batch, beam_width_in, stage1_k]."""
+    batch_size, beam_width_in, stage1_k = per_beam_vals.shape
+    beam_width_out = min(beam_width_out, beam_width_in * stage1_k)
+    keys = per_beam_vals
+    if diversity_rate is not None:
+        rate = (
+            diversity_rate.view(-1, 1, 1)
+            if isinstance(diversity_rate, torch.Tensor)
+            else diversity_rate
+        )
+        if source_beam_indices is None:
+            source_beam_indices = torch.arange(
+                beam_width_in, device=per_beam_vals.device, dtype=torch.int32
+            )
+        keys = keys + rate * source_beam_indices[:beam_width_in].view(1, -1, 1)
+    if length_penalty is not None:
+        assert cand_gen_lengths is not None, (
+            "cand_gen_lengths is required when length_penalty is active"
+        )
+        exponent = (
+            length_penalty.view(-1, 1)
+            if isinstance(length_penalty, torch.Tensor)
+            else length_penalty
+        )
+        # Candidate lengths are >= 1 by construction (active beams:
+        # generated + 1; finished beams froze after generating at least one
+        # token), so the power is always well-defined.
+        penalty_factor = cand_gen_lengths.to(per_beam_vals.dtype).pow(exponent)
+        keys = keys / penalty_factor.unsqueeze(-1)
+    _, selected = _beam_topk(keys.view(batch_size, -1), beam_width_out)
+    sorted_logprobs = per_beam_vals.view(batch_size, -1).gather(1, selected)
+    predecessor_beams = (selected // stage1_k).to(torch.int32)
+    tokens = per_beam_tokens.view(batch_size, -1).gather(1, selected).to(torch.int32)
+    return sorted_logprobs, predecessor_beams, tokens
+
+
 def beam_candidate_topk(
     logprobs: torch.Tensor,
     *,
@@ -490,7 +541,6 @@ def beam_candidate_topk(
     # Clamps are only relevant for tiny test vocabularies: stage 1 cannot
     # exceed the vocab, the global top-k cannot exceed the pooled candidates.
     stage1_k = min(beam_width_out, vocab_size)
-    beam_width_out = min(beam_width_out, beam_width_in * stage1_k)
     # Stage 1: raw per-beam top-k (the per-beam adjustments are constant
     # along the vocab axis, so raw ordering == adjusted ordering).
     per_beam_vals, per_beam_tokens = _beam_topk(
@@ -498,38 +548,15 @@ def beam_candidate_topk(
     )
     per_beam_vals = per_beam_vals.view(batch_size, beam_width_in, stage1_k)
     per_beam_tokens = per_beam_tokens.view(batch_size, beam_width_in, stage1_k)
-    # Stage 2: adjust only the survivors and pick the global top-k.
-    keys = per_beam_vals
-    if diversity_rate is not None:
-        rate = (
-            diversity_rate.view(-1, 1, 1)
-            if isinstance(diversity_rate, torch.Tensor)
-            else diversity_rate
-        )
-        if source_beam_indices is None:
-            source_beam_indices = torch.arange(
-                beam_width_in, device=logprobs.device, dtype=torch.int32
-            )
-        keys = keys + rate * source_beam_indices[:beam_width_in].view(1, -1, 1)
-    if length_penalty is not None:
-        assert cand_gen_lengths is not None, (
-            "cand_gen_lengths is required when length_penalty is active"
-        )
-        exponent = (
-            length_penalty.view(-1, 1)
-            if isinstance(length_penalty, torch.Tensor)
-            else length_penalty
-        )
-        # Candidate lengths are >= 1 by construction (active beams:
-        # generated + 1; finished beams froze after generating at least one
-        # token), so the power is always well-defined.
-        penalty_factor = cand_gen_lengths.to(logprobs.dtype).pow(exponent)
-        keys = keys / penalty_factor.unsqueeze(-1)
-    _, selected = _beam_topk(keys.view(batch_size, -1), beam_width_out)
-    sorted_logprobs = per_beam_vals.view(batch_size, -1).gather(1, selected)
-    predecessor_beams = (selected // stage1_k).to(torch.int32)
-    tokens = per_beam_tokens.view(batch_size, -1).gather(1, selected).to(torch.int32)
-    return sorted_logprobs, predecessor_beams, tokens
+    return _beam_candidate_stage2(
+        per_beam_vals,
+        per_beam_tokens,
+        beam_width_out=beam_width_out,
+        length_penalty=length_penalty,
+        cand_gen_lengths=cand_gen_lengths,
+        diversity_rate=diversity_rate,
+        source_beam_indices=source_beam_indices,
+    )
 
 
 class CBAStepResult(NamedTuple):
@@ -782,6 +809,7 @@ def _cba_step_compiled(*args: Any, **kwargs: Any) -> CBAStepResult:
 
 
 _cba_step_compiled_inner = torch.compile(_cba_step_math, dynamic=None, fullgraph=True)
+_DEFAULT_CBA_STEP_COMPILED_INNER = _cba_step_compiled_inner
 
 
 def beam_search_sampling_batch_cba(
@@ -850,54 +878,85 @@ def beam_search_sampling_batch_cba(
     device = logits.device
     slots = args.seq_slots
 
-    logprobs, softmax, batch_size = _beam_step_preprocess(
-        logits,
-        beam_width_in=beam_width_in,
-        row_stride=row_stride,
-        temperature=temperature,
-        return_probs=return_probs,
-        args=args,
-    )
-    # Beams latched finished by the finish handler after the previous step
-    # are harvested into the CBA below; mask their rows so the freed slots
-    # refill with active candidates from the other beams. Only STOP_WORDS
-    # latches can reach this point: LENGTH fires on all beams at once (their
-    # lengths are uniform here) and the END_ID flood below is all-beams too —
-    # either way the request stops that same step, so there is no next step
-    # to harvest them (finalize handles those paths instead).
-    harvest_mask = args.pending_harvest[slots, :beam_width_in]
-    logprobs = logprobs.masked_fill(harvest_mask.unsqueeze(-1), float("-inf"))
-    logprobs += args.cum_log_probs.unsqueeze(-1)[slots, :beam_width_in]
-
-    # --- Top 2K candidates by raw score (+ diversity), two-stage. The
-    # "at least K non-end candidates" invariant that keeps the K beam slots
-    # fillable relies on each source beam contributing at most one *end-token*
-    # candidate, which holds because end-token detection matches the single
-    # per-request end id (``end_ids``) below. Other ways a beam can finish do
-    # NOT add end-token candidates and so cannot break the invariant:
-    #   * Stop words (any length, including a second EOS supplied as a stop
-    #     word) are latched by the finish handler at the previous step and
-    #     harvested here (see the docstring). Their rows are masked to -inf
-    #     above, so the isfinite guard on ``is_end`` counts them as active
-    #     fillers, not end candidates.
-    #   * LENGTH / all-beam END_ID floods stop the whole request that step, so
-    #     there is no next step whose slots would need filling.
-    # A model with multiple EOS tokens is therefore supported by registering
-    # the extra EOS ids as stop words; matching several ids directly in
-    # ``is_end`` would instead require widening the candidate pool and is out
-    # of scope here.
-    if not isinstance(diversity_rate, torch.Tensor) and not diversity_rate:
-        diversity_rate = None
     # Each source beam contributes at most one finite end-token candidate, so
     # beam_width_in extra candidates on top of the slots to fill always leave
-    # >= num_beams active ones — also on narrowing variable-beam-width steps
-    # (beam_width_in > num_beams), where 2 * num_beams would not.
-    cand_cum, cand_pred, cand_tok = beam_candidate_topk(
-        logprobs,
-        beam_width_out=num_beams + max(num_beams, beam_width_in),
-        diversity_rate=diversity_rate,
-        source_beam_indices=args.beam_idx_arange,
+    # >= num_beams active ones (also on narrowing variable-beam-width steps).
+    cand_k = num_beams + max(num_beams, beam_width_in)
+    if not isinstance(diversity_rate, torch.Tensor) and not diversity_rate:
+        diversity_rate = None
+
+    effective_row_stride = beam_width_in if row_stride is None else row_stride
+    assert logits.dim() == 2, "logits should be 2D: [batch_size * beam_width, vocab_size]"
+    num_rows, vocab_size = logits.size()
+    assert effective_row_stride >= beam_width_in, (
+        f"row_stride ({effective_row_stride}) must cover beam_width_in ({beam_width_in})"
     )
+    batch_size = num_rows // effective_row_stride
+    assert batch_size == slots.size(0)
+
+    # Fused CUDA fast path: compute log_softmax + harvest mask + cum_log_probs
+    # + stage-1 per-beam top-k in one streaming Triton pass without materializing
+    # the [bs, beam_width_in, vocab_size] logprobs tensor.
+    stage1_k = min(cand_k, vocab_size)
+    use_fused_stage1 = (
+        logits.is_cuda
+        and not return_probs
+        and logits.stride(1) == 1
+        and slots.is_contiguous()
+        and args.cum_log_probs.stride(1) == 1
+        and args.pending_harvest.stride(1) == 1
+        and stage1_k <= 16
+        and vocab_size >= 1024
+    )
+    softmax: Optional[torch.Tensor] = None
+    if use_fused_stage1:
+        per_beam_vals, per_beam_tokens = fused_beam_log_softmax_topk(
+            logits,
+            beam_width_in=beam_width_in,
+            row_stride=effective_row_stride,
+            top_k=stage1_k,
+            slots=slots,
+            cum_log_probs=args.cum_log_probs,
+            pending_harvest=args.pending_harvest,
+            temperature=temperature,
+        )
+        cand_cum, cand_pred, cand_tok = _beam_candidate_stage2(
+            per_beam_vals,
+            per_beam_tokens,
+            beam_width_out=cand_k,
+            diversity_rate=diversity_rate,
+            source_beam_indices=args.beam_idx_arange,
+        )
+    else:
+        logprobs, softmax, batch_size = _beam_step_preprocess(
+            logits,
+            beam_width_in=beam_width_in,
+            row_stride=row_stride,
+            temperature=temperature,
+            return_probs=return_probs,
+            args=args,
+        )
+        # Beams latched finished by the finish handler after the previous step
+        # are harvested into the CBA below; mask their rows so the freed slots
+        # refill with active candidates from the other beams. Only STOP_WORDS
+        # latches can reach this point: LENGTH fires on all beams at once (their
+        # lengths are uniform here) and the END_ID flood below is all-beams too —
+        # either way the request stops that same step, so there is no next step
+        # to harvest them (finalize handles those paths instead).
+        harvest_mask = args.pending_harvest[slots, :beam_width_in]
+        logprobs = logprobs.masked_fill(harvest_mask.unsqueeze(-1), float("-inf"))
+        logprobs += args.cum_log_probs.unsqueeze(-1)[slots, :beam_width_in]
+
+        # Each source beam contributes at most one finite end-token candidate, so
+        # beam_width_in extra candidates on top of the slots to fill always leave
+        # >= num_beams active ones — also on narrowing variable-beam-width steps
+        # (beam_width_in > num_beams), where 2 * num_beams would not.
+        cand_cum, cand_pred, cand_tok = beam_candidate_topk(
+            logprobs,
+            beam_width_out=cand_k,
+            diversity_rate=diversity_rate,
+            source_beam_indices=args.beam_idx_arange,
+        )
 
     # Length penalty normalized to a per-request exponent tensor (0 == off),
     # so the compiled step math is branch-free.
@@ -914,10 +973,70 @@ def beam_search_sampling_batch_cba(
         # pool entry lengths are bounded by the running maximum generation
         # length; columns beyond it keep their (unread) previous content.
         snap_len = min(snap_len, cba.max_gen_len)
+
+    # On CUDA, run the CBA step and its store writebacks as three Triton kernels.
+    if (
+        logits.is_cuda
+        and slots.is_contiguous()
+        and args.seq_lens.is_contiguous()
+        and args.cache_indirection.stride(2) == 1
+        and cba.original_tokens.stride(2) == 1
+        and cba.cba_tokens.stride(2) == 1
+        and cba.original_log_probs.stride(2) == 1
+        and cba.cba_log_probs.stride(2) == 1
+        and args.cum_log_probs.stride(1) == 1
+        and args.new_log_probs.stride(1) == 1
+        and args.predecessor_beams.stride(1) == 1
+        and args.pending_harvest.stride(1) == 1
+        and args.finished_beams.stride(1) == 1
+        and cba.cba_normed_scores.stride(1) == 1
+        and cba.cba_cum_log_probs.stride(1) == 1
+        and cba.cba_lengths.stride(1) == 1
+        and cba.cba_normed_scores.size(1) <= 16
+        and num_beams <= 16
+        and cand_cum.size(1) <= 32
+        and _cba_step_compiled_inner is _DEFAULT_CBA_STEP_COMPILED_INNER
+    ):
+        slot_pred, slot_tok = fused_cba_step_and_writeback(
+            cand_cum=cand_cum.contiguous(),
+            cand_pred=cand_pred.contiguous(),
+            cand_tok=cand_tok.contiguous(),
+            slots=slots,
+            seq_lens=args.seq_lens,
+            exponent=exponent.contiguous(),
+            cache_indirection=args.cache_indirection,
+            original_tokens=cba.original_tokens,
+            original_log_probs=cba.original_log_probs,
+            cum_log_probs=args.cum_log_probs,
+            new_log_probs=args.new_log_probs,
+            predecessor_beams=args.predecessor_beams,
+            pending_harvest=args.pending_harvest,
+            finished_beams=args.finished_beams,
+            end_ids=cba.end_ids,
+            prompt_lens=cba.prompt_lens,
+            batch_dones=cba.batch_dones,
+            cba_caps=cba.cba_caps,
+            cba_normed_scores=cba.cba_normed_scores,
+            cba_cum_log_probs=cba.cba_cum_log_probs,
+            cba_lengths=cba.cba_lengths,
+            cba_tokens=cba.cba_tokens,
+            cba_log_probs=cba.cba_log_probs,
+            beam_width_in=beam_width_in,
+            num_beams=num_beams,
+            early_stopping=early_stopping,
+            max_seq_len=cba.max_seq_len,
+            snap_len=snap_len,
+            pad_token=BEAM_SEARCH_PAD_TOKEN,
+            not_finished_value=FinishReason.NOT_FINISHED.value,
+            length_value=FinishReason.LENGTH.value,
+        )
+        if args.stop_words_metadata is not None:
+            reorder_compact_stop_word_history(args.stop_words_metadata, slots, slot_pred)
+        return _pad_next_tokens(slot_tok, args.finished_beams.size(1)), softmax
+
     snap_arange = torch.arange(snap_len, device=device)
 
-    # CPU callers (unit tests) take the eager function: inductor's CPU
-    # compile latency would dominate, and the fusion only pays off on CUDA.
+    # CPU callers (unit tests) and large beam widths (>16) take the eager/compiled fallback.
     step_fn = _cba_step_compiled if logits.is_cuda else _cba_step_math
     if logits.is_cuda:
         for t in (cand_cum, cand_pred, cand_tok, slots, args.seq_lens, exponent):
@@ -1040,20 +1159,29 @@ class BeamSearchParams(NamedTuple):
 
     @classmethod
     def from_request(cls, request: LlmRequest) -> "BeamSearchParams":
-        params = _request_get_sampling_params(request)
-        assert params.beam_width_in is not None and params.beam_width_out is not None, (
-            "beam_width_in and beam_width_out must be specified for beam search"
-        )
-        temperature = params.temperature or 1.0
+        sc = request.sampling_config
+        bwa = sc.beam_width_array
+        is_ctx = request.is_context_init_state
+        if bwa:
+            bw_out = _get_beam_width_out(request)
+            bw_in = 1 if is_ctx else request.get_beam_width_by_iter(for_next_iteration=False)
+            row_stride = 1 if is_ctx else request.py_beam_width
+        else:
+            # Fixed beam width across iterations when beam_width_array is empty.
+            bw = request.py_beam_width
+            bw_in = 1 if is_ctx else bw
+            bw_out = bw
+            row_stride = bw_in
+        temperature = sc.temperature or 1.0
         assert temperature > 0, f"beam search needs temperature > 0, got {temperature}"
         return cls(
-            beam_width_in=params.beam_width_in,
-            beam_width_out=params.beam_width_out,
-            row_stride=params.row_stride or params.beam_width_in,
+            beam_width_in=bw_in,
+            beam_width_out=bw_out,
+            row_stride=row_stride,
             temperature=temperature,
-            length_penalty=params.length_penalty or 0.0,
-            diversity_rate=params.beam_search_diversity_rate or 0.0,
-            early_stopping=BeamSearchEarlyStop.from_raw(params.early_stopping),
+            length_penalty=sc.length_penalty or 0.0,
+            diversity_rate=sc.beam_search_diversity_rate or 0.0,
+            early_stopping=BeamSearchEarlyStop.from_raw(sc.early_stopping),
         )
 
     @property
@@ -1801,14 +1929,28 @@ class BeamSearchHandler:
             max_generated=max_generated,
             original_log_probs=cba.original_log_probs if return_log_probs else None,
         )
+        # Pack the three [group_size, K] float32 per-beam scalar tensors along
+        # dim=0 -> [3 * group_size, K] so they share one 2-D D2H copy + pinned
+        # allocation instead of 3 separate ones.
+        group_size = len(slots)
+        scalar_f32_host = d2h_copier(
+            torch.cat(
+                (
+                    store.cum_log_probs[slots_device],
+                    cba.cba_cum_log_probs[slots_device],
+                    cba.cba_normed_scores[slots_device],
+                ),
+                dim=0,
+            )
+        )
         return CBAGroupHost(
             pos={cast(int, slot): i for i, slot in enumerate(slots)},
             should_stop=d2h_copier(should_stop),
             active_tokens=d2h_copier(active_tokens_device),
-            cum=d2h_copier(store.cum_log_probs[slots_device]),
+            cum=scalar_f32_host[:group_size],
             cba_tokens=d2h_copier(cba.cba_tokens[slots_device, :, :snap_width]),
-            cba_cum=d2h_copier(cba.cba_cum_log_probs[slots_device]),
-            cba_normed=d2h_copier(cba.cba_normed_scores[slots_device]),
+            cba_cum=scalar_f32_host[group_size : 2 * group_size],
+            cba_normed=scalar_f32_host[2 * group_size :],
             cba_lengths=d2h_copier(cba.cba_lengths[slots_device]),
             active_log_probs=(
                 d2h_copier(active_log_probs_device) if active_log_probs_device is not None else None
