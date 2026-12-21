@@ -319,9 +319,11 @@ class mHC(nn.Module):
         if self._coeff_counters is None or not tc.MhcCoefficientTcKernel.supports(self.hidden_size):
             return False
         kernel = _boundary_kernel(self.fn.device, self.hidden_size)
-        self._tc_weight = kernel.prepare_coefficient_weight(self.fn)
+        weight = kernel.prepare_coefficient_weight(self.fn)
         self._tc_counters = tc.coefficient_counters(self.fn.device)
         self._tc_max_rows = self._tc_counters.numel() * tc.GROUP
+        # Prewarm can fail and be retried. Publish the readiness marker last.
+        self._tc_weight = weight
         return True
 
     def post_load_weights(self) -> None:

@@ -2806,6 +2806,18 @@ def test_single_pass_boundary_weight_follows_weight_updates():
     assert_matches(loaded)
 
 
+def _tc_reference_coefficients(
+    module: mHC, residual: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Independently round the mixer to TF32, including the bits below the BF16 high part.
+    tf32 = ((module.fn.view(torch.int32) + 0x1000) & -0x2000).view(torch.float32)
+    flat = residual.flatten(1).double()
+    mixes = (flat @ tf32.double().T) * torch.rsqrt(
+        flat.square().mean(1, keepdim=True) + module.norm_eps
+    )
+    return module.split_sinkhorn(mixes)
+
+
 @requires_cuda
 def test_sm103_tc_prefill_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     """Check the last counter group and replay the prewarmed kernel."""
@@ -2814,10 +2826,17 @@ def test_sm103_tc_prefill_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_boundary
     from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
 
-    module = _build_mhc(V41_REAL_HIDDEN_SIZE, single_pass=True)
-    # Isolate the TC prewarm from the independent boundary tile variants.
+    # Use a distinct variant so other tests cannot satisfy the first TC prewarm.
+    module = _build_mhc(
+        V41_REAL_HIDDEN_SIZE, single_pass=True, sinkhorn_iters=V41_SINKHORN_ITERS + 2
+    )
     monkeypatch.setattr(mhc_boundary, "prewarm", Mock(return_value=0))
-    module.prewarm_boundary(32768)
+    with monkeypatch.context() as failed:
+        failed.setattr(tc, "coefficient_counters", Mock(side_effect=torch.OutOfMemoryError))
+        with pytest.raises(torch.OutOfMemoryError):
+            module.prewarm_boundary(32768)
+    assert module._tc_weight is None
+    assert module.prewarm_boundary(32768) == 1
     assert module.prewarm_boundary(32768) == 0
     assert module._use_tc_v2(2048)
     assert tc.compiled(module.hidden_size, module.sinkhorn_iters)
@@ -2833,6 +2852,12 @@ def test_sm103_tc_prefill_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     expected = module.lagged_coefficients(residual)
     for got, want in zip(actual, expected, strict=True):
         torch.testing.assert_close(got, want, atol=0, rtol=0)
+    # Check the first expanded group, an interior row and the final counter group.
+    rows = [8192, 8193, 16384, 32767]
+    reference = _tc_reference_coefficients(module, residual[rows])
+    for got, want in zip(actual, reference, strict=True):
+        sample = got[rows].double()
+        torch.testing.assert_close(sample, want.view_as(sample), rtol=1e-5, atol=1e-6)
     assert module._tc_counters is not None
     assert torch.count_nonzero(module._tc_counters).item() == 0
 
@@ -4330,13 +4355,7 @@ def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
         module._tc_counters,
     )
     expected = tc.mhc_coefficients_tc(*args)
-    # Independently round the mixer to TF32, including the bits below the BF16 high part.
-    tf32 = ((module.fn.view(torch.int32) + 0x1000) & -0x2000).view(torch.float32)
-    flat = residual.flatten(1).double()
-    mixes = (flat @ tf32.double().T) * torch.rsqrt(
-        flat.square().mean(1, keepdim=True) + module.norm_eps
-    )
-    for got, want in zip(expected, module.split_sinkhorn(mixes)):
+    for got, want in zip(expected, _tc_reference_coefficients(module, residual), strict=True):
         torch.testing.assert_close(got.double(), want.view_as(got), rtol=1e-5, atol=1e-6)
     for cap, deferred in ((32, False), (64, False), (64, True)):
         actual = v2.mhc_coefficients_tc_v2(*args, max_ctas=cap, deferred_sinkhorn=deferred)
