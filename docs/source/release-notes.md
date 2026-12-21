@@ -77,13 +77,15 @@ All published functionality in the Release Notes has been fully tested and verif
   Raising either variable raises the limit. A VisualGen server's limit stays at 448 MiB or more.
   Requests that were accepted before can now be refused. These include bodies over 448 MiB that carry inline media data URLs,
   VisualGen base64 references or multipart uploads. With `TRTLLM_MM_EMBEDS_MAX_BYTES=1`, which refuses every embeddings part,
-  the limit is 64 MiB, or 88 MiB with `--enable_prompt_embeds`.
+  the limit of a server other than VisualGen is 64 MiB, or 88 MiB with `--enable_prompt_embeds`.
   The disaggregated frontend now reads `TRTLLM_MM_EMBEDS_MAX_BYTES` and does not start when it is set to anything other than
   a positive integer.
   A refused request gets HTTP 413 with an OpenAI error of type `RequestTooLargeError`, or an Anthropic `request_too_large`
-  error under `/v1/messages`. A refusal after a streamed response has started ends the stream with a `request_too_large`
-  error event instead. A streamed Responses request also gets HTTP 200 when the refusal comes while the frontend reads the
-  relayed stream, and the error event can then be the first event. `/v1/decisions` and `/v1/systemone` keep their own 32 MiB limit and error formats. The disaggregated
+  error under `/v1/messages`. A refusal after a streamed response has started ends the stream instead. The stream then
+  ends with an Anthropic `request_too_large` error event, or a Responses `error` event with code `request_too_large`.
+  A streamed Responses request also gets HTTP 200 when the refusal comes while the frontend reads the relayed stream.
+  That error event can then be the first event.
+  `/v1/decisions` and `/v1/systemone` keep their own 32 MiB limit and error formats. The disaggregated
   coordinator limits bodies to 16 MiB and refuses with a MessagePack error body.
   See [Request Body Limit](commands/trtllm-serve/trtllm-serve.rst#request-body-limit).
 - <span style="color: red">**[BREAKING CHANGE] Removed the compatibility forwarding at pre-reorganization import paths.**</span> Importing any of the following modules now raises `ImportError`; import from the module in parentheses instead:
