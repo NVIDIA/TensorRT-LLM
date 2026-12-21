@@ -574,6 +574,41 @@ class FlashAttention4(AttentionOpWrapper):
             raise ValueError("FA4 requires matching FP16 or BF16 Q/K/V tensors.")
         return _run_fa4_last_head_apart(q, k, v, softmax_scale, seqused_k, between, two_cta)
 
+    @torch.compiler.disable
+    def split_key_forward(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        softmax_scale: float,
+        seqused_k: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
+        num_splits: int = _FA4_TAIL_KEY_SPLITS,
+        two_cta: bool = False,
+    ) -> torch.Tensor:
+        """Run a non-causal split-key FA4 call, optionally writing into ``out``.
+
+        Used for short tail query blocks where splitting keys across idle SMs avoids a
+        partial trailing scheduling round.
+        """
+        if _flash_attn_fwd is None:
+            raise ImportError(
+                f"FlashAttention 4 is not available. Import error: {_flash_attn_fwd_import_error}"
+            ) from _flash_attn_fwd_import_error
+        with _fa4_forward_policy(two_cta):
+            output, _ = _call_fa4(
+                q,
+                k,
+                v,
+                softmax_scale,
+                False,
+                seqused_k,
+                out=out,
+                num_splits=num_splits,
+            )
+            return output
+
     def two_cta_forward_available(self) -> bool:
         """Whether a ``two_cta=True`` call can lift FA4's 2-CTA forward in this process.
 

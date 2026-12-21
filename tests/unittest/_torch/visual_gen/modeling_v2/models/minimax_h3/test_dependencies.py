@@ -92,6 +92,9 @@ _H3_PROVIDERS = {
         f"{_TORCH}.modules.low_m_gemm.low_m_gemm_dispatcher",
         f"{_TORCH}.modules.low_m_gemm.low_m_gemm_takes_rows",
     },
+    "kernels/dit_attn_cute.py": {
+        f"{_TORCH}.cute_dsl_utils.cute_dsl_target_matches",
+    },
     "kernels/qkv_qk_rope_cute.py": {
         f"{_TORCH}.cute_dsl_utils.cute_dsl_target_matches",
     },
