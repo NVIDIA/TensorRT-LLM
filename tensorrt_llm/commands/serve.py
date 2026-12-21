@@ -1306,7 +1306,8 @@ def launch_visual_gen_server(
         port: Server port.
         model: Model path or HuggingFace Hub model ID.
         visual_gen_args: Optional validated VisualGenArgs for model configuration.
-        metadata_server_cfg: Optional metadata server configuration.
+        metadata_server_cfg: Unsupported for standalone VisualGen serving;
+            passing a non-``None`` value raises ``ValueError``.
         media_load_workers: Size of the pool that reads uploads and
             ``format='path'`` references.
     """
@@ -1314,6 +1315,11 @@ def launch_visual_gen_server(
     from tensorrt_llm.media.encoding import _x264_preset
     from tensorrt_llm.serve.api.visual_gen.utils import \
         check_path_response_policy
+
+    if metadata_server_cfg is not None:
+        raise ValueError(
+            "--metadata_server_config_file is not supported for VisualGen serving."
+        )
 
     # Refuse a misconfigured path-response switch or MP4 preset before the model loads.
     check_path_response_policy()

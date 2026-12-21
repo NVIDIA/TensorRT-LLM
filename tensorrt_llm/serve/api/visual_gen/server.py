@@ -181,6 +181,8 @@ class VisualGenServer:
         runtime_control_api_key: Optional[str] = None,
         graceful_shutdown_timeout: Optional[int] = None,
     ) -> None:
+        if metadata_server_cfg is not None:
+            raise ValueError("metadata_server_cfg is not supported for standalone VisualGenServer.")
         if graceful_shutdown_timeout is not None and graceful_shutdown_timeout <= 0:
             raise ValueError(
                 "graceful_shutdown_timeout must be a positive number of "
@@ -192,10 +194,6 @@ class VisualGenServer:
         self.generator = generator
         self.graceful_shutdown_timeout = graceful_shutdown_timeout
         self.metadata_server_cfg = metadata_server_cfg
-        if metadata_server_cfg is not None:
-            logger.warning(
-                "metadata_server_cfg is not supported for standalone VisualGenServer and will be ignored."
-            )
 
         model_dir = Path(model)
         if model_dir.exists() and model_dir.is_dir():
