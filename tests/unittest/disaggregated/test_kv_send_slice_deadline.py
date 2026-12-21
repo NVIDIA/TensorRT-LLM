@@ -403,3 +403,42 @@ def test_the_setup_diagnostic_names_a_deadline_no_write_can_use(
     reason = transfer._send_deadline_unparkable_reason(sender, agent)
 
     assert (reason is not None) is unparkable
+
+
+class _StepStatus(_Status):
+    """A status that records each wait's timeout and finishes on its `finish_on`-th wait."""
+
+    def __init__(self, finish_on: int) -> None:
+        super().__init__()
+        self.timeouts = []
+        self._finish_on = finish_on
+
+    def wait(self, timeout_ms=None) -> bool:
+        self.timeouts.append(timeout_ms)
+        if len(self.timeouts) == self._finish_on:
+            self.finish()
+        return super().wait(timeout_ms)
+
+
+def test_an_unparked_write_settles_the_finished_parked_slices_while_it_waits():
+    status = _StepStatus(finish_on=2)
+    sender = _submitting_sender(status)
+    settled, dispatched = [], []
+    sender._settle_kv_submission = lambda *args: settled.append(args[-1])
+    sender._dispatch_write_meta = dispatched.append
+    parked_status = _Status()
+    sender._park_kv_send(_record(parked_status))
+    held = SimpleNamespace(name="next")
+    sender._parked_blocked[0][(5, 1)].append(held)
+    parked_status.finish()
+    task = _unowned_task()
+
+    assert sender._submit_transfer(task, 1, _write_request()) == (True, None)
+
+    step_ms = max(1, int(transfer._SEND_PARK_POLL_S * 1000))
+    # The first step settles the finished parked slice; with nothing parked the write is waited for as stock.
+    assert status.timeouts == [step_ms, None]
+    assert settled == [(True, None)] and sender._parked_sends[0] == []
+    # Slices held behind it wait for the worker's loop.
+    assert dispatched == [] and sender._parked_blocked[0] == {(5, 1): [held]}
+    assert task._native_inflight == 0

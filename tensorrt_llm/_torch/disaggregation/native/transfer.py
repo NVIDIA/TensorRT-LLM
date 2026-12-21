@@ -145,7 +145,8 @@ KV_TRANSFER_NUM_THREADS = int(os.environ.get("TRTLLM_KV_TRANSFER_NUM_THREADS", "
 # transfer agent reports a terminal state. Slices of the same stream wait behind a parked one, so result order is
 # kept. Only a single unowned KV write through the agent's fallback path, whose status reports in_progress, can be
 # parked; every other write (direct writes under agent recovery, owned, fabric, grouped and AUX writes, and
-# statuses without in_progress) keeps its own wait.
+# statuses without in_progress) keeps its own wait. An unparked fallback write whose status reports in_progress is
+# waited for in poll steps while its worker holds parked slices, which settle between the steps.
 
 _model_send_slice_deadline_s: Optional[float] = None
 # Slices a worker parks at most; past that it waits as without a deadline.
@@ -2155,7 +2156,7 @@ class Sender(SenderBase):
                             parked = True
                             raise _TransferDeadlineExpired(status, member.op, submitted_at)
                     else:
-                        completed = status.wait()
+                        completed = self._wait_unparked_write(status)
                     if not completed:
                         detail = getattr(status, "last_status_str", lambda: None)()
                         # The drain ACK may take a transfer timeout; the caller retains
@@ -2445,11 +2446,31 @@ class Sender(SenderBase):
             for pending in self._pending_settlements[thread_idx].values()
         )
 
-    def _poll_parked_kv_sends(self, thread_idx: int) -> None:
-        """Settle parked slices whose transfer reached a terminal state, then deliver, in order, the slices held
-        behind streams that no longer have a parked slice, while the worker has room to park."""
+    def _wait_unparked_write(self, status) -> bool:
+        """Wait for a write that does not park, as `status.wait()` does.
+
+        While this send worker holds parked slices, the write is waited for in `_SEND_PARK_POLL_S` steps and the
+        parked slices that finished are settled between the steps, so their results do not wait for this write.
+        Slices held behind them stay held until the worker's loop releases them.
+        """
+        idx = (
+            getattr(self._thread_local, "worker_idx", None)
+            if self._slice_deadline_ms is not None
+            else None
+        )
+        if idx is None or not hasattr(status, "in_progress"):
+            return status.wait()
+        step_ms = max(1, int(_SEND_PARK_POLL_S * 1000))
+        while self._parked_sends[idx]:
+            completed = status.wait(step_ms)
+            if completed or status.in_progress is not True:
+                return completed
+            self._settle_finished_parked_kv_sends(idx)
+        return status.wait()
+
+    def _settle_finished_parked_kv_sends(self, thread_idx: int) -> None:
+        """Settle the parked slices of worker `thread_idx` whose transfer reached a terminal state."""
         parked = self._parked_sends[thread_idx]
-        held = self._parked_blocked[thread_idx]
         for rec in list(parked):
             status = rec.expired.status
             completed = status.wait(0)
@@ -2457,6 +2478,13 @@ class Sender(SenderBase):
                 continue
             parked.remove(rec)
             self._settle_parked_kv_send(rec, completed)
+
+    def _poll_parked_kv_sends(self, thread_idx: int) -> None:
+        """Settle parked slices whose transfer reached a terminal state, then deliver, in order, the slices held
+        behind streams that no longer have a parked slice, while the worker has room to park."""
+        parked = self._parked_sends[thread_idx]
+        held = self._parked_blocked[thread_idx]
+        self._settle_finished_parked_kv_sends(thread_idx)
 
         def stream_parked(key: tuple[int, int]) -> bool:
             return any((r.write_meta.unique_rid, r.write_meta.peer_rank) == key for r in parked)
