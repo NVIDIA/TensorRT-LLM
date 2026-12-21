@@ -4330,12 +4330,70 @@ def test_mpi_comm_abandon_unblocks_interpreter_exit_with_wedged_rank0_worker(own
     import subprocess
     import sys
 
+    from tensorrt_llm.executor import mpi_session as mpi_session_mod
+
+    mpi_session_path = str(Path(mpi_session_mod.__file__).resolve())
+    executor_dir = str(Path(mpi_session_path).parent)
+    pkg_root = str(Path(executor_dir).parent)
+
     script = f"""
 import atexit
+import importlib.util
+import logging
 import sys
 import threading
+import types
 from types import SimpleNamespace
-from tensorrt_llm.executor.mpi_session import MpiCommSession, _Rank0Dispatcher
+
+# Load the real mpi_session.py without importing torch/tensorrt/mpi4py so the
+# subprocess tests interpreter shutdown deterministically instead of racing
+# heavy package imports against the subprocess timeout.
+def _pkg(name, path):
+    m = types.ModuleType(name)
+    m.__path__ = [path]
+    sys.modules[name] = m
+    return m
+
+_pkg("tensorrt_llm", {pkg_root!r})
+_pkg("tensorrt_llm.executor", {executor_dir!r})
+_pkg("tensorrt_llm.bindings", {pkg_root!r})
+_pkg("tensorrt_llm.llmapi", {pkg_root!r})
+
+bootstrap = types.ModuleType("tensorrt_llm._bootstrap")
+bootstrap._UNIFIED_CACHE_ENV_VARS = ()
+bootstrap._clear_inherited_flashinfer_ccache = lambda *a, **k: None
+sys.modules["tensorrt_llm._bootstrap"] = bootstrap
+
+build_info = types.ModuleType("tensorrt_llm.bindings.BuildInfo")
+build_info.ENABLE_MULTI_DEVICE = False
+sys.modules["tensorrt_llm.bindings.BuildInfo"] = build_info
+
+logger_mod = types.ModuleType("tensorrt_llm.logger")
+logger_mod.logger = logging.getLogger("test_mpi_session_exit")
+sys.modules["tensorrt_llm.logger"] = logger_mod
+
+utils_mod = types.ModuleType("tensorrt_llm._utils")
+utils_mod.global_mpi_rank = lambda: 0
+utils_mod.mpi_rank = lambda: 0
+sys.modules["tensorrt_llm._utils"] = utils_mod
+
+llmapi_utils = types.ModuleType("tensorrt_llm.llmapi.utils")
+llmapi_utils.logger_debug = lambda *a, **k: None
+llmapi_utils.print_colored = lambda *a, **k: None
+sys.modules["tensorrt_llm.llmapi.utils"] = llmapi_utils
+
+if importlib.util.find_spec("zmq") is None:
+    sys.modules["zmq"] = types.ModuleType("zmq")
+
+spec = importlib.util.spec_from_file_location(
+    "tensorrt_llm.executor.mpi_session", {mpi_session_path!r}
+)
+assert spec is not None and spec.loader is not None
+mpi_session = importlib.util.module_from_spec(spec)
+sys.modules["tensorrt_llm.executor.mpi_session"] = mpi_session
+spec.loader.exec_module(mpi_session)
+MpiCommSession = mpi_session.MpiCommSession
+_Rank0Dispatcher = mpi_session._Rank0Dispatcher
 
 started = threading.Event()
 mgr_started = threading.Event()
@@ -4398,7 +4456,7 @@ else:
     assert not getattr(dispatcher.executor, "_shutdown", False), "shared dispatcher must stay open"
 """
     proc = subprocess.run(
-        [sys.executable, "-c", script],
+        [sys.executable, "-B", "-c", script],
         capture_output=True,
         text=True,
         timeout=15,
