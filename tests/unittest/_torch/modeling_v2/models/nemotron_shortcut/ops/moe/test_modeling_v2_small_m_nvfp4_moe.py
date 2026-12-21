@@ -419,18 +419,21 @@ def test_small_m_per_stream_state_isolation() -> None:
 
     stream_a.wait_event(start_ev)
     stream_b.wait_event(start_ev)
-    for _ in range(4):
+    outs_a = [torch.empty_like(prep_a[-1]) for _ in range(4)]
+    outs_b = [torch.empty_like(prep_b[-1]) for _ in range(4)]
+    for out_a, out_b in zip(outs_a, outs_b):
         with torch.cuda.stream(stream_a):
-            small_m_experts(*prep_a, table, ep_rank=0, spare_sms=half_spare)
+            small_m_experts(*prep_a[:-1], out_a, table, ep_rank=0, spare_sms=half_spare)
         with torch.cuda.stream(stream_b):
-            small_m_experts(*prep_b, table, ep_rank=0, spare_sms=half_spare)
+            small_m_experts(*prep_b[:-1], out_b, table, ep_rank=0, spare_sms=half_spare)
     done_a.record(stream_a)
     done_b.record(stream_b)
     done_a.synchronize()
     done_b.synchronize()
 
-    torch.testing.assert_close(prep_a[-1], ref_a, rtol=2e-2, atol=2e-2)
-    torch.testing.assert_close(prep_b[-1], ref_b, rtol=2e-2, atol=2e-2)
+    for out_a, out_b in zip(outs_a, outs_b):
+        torch.testing.assert_close(out_a, ref_a, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(out_b, ref_b, rtol=2e-2, atol=2e-2)
 
 
 def test_small_m_high_topk_decode_segment_cap() -> None:
