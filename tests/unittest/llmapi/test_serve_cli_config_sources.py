@@ -502,6 +502,8 @@ def _record_launcher(
     module = inspect.getmodule(main.commands[subcommand].callback)
     assert module is not None
     monkeypatch.setattr(module, launcher, lambda **kwargs: calls.append(kwargs))
+    if hasattr(module, "get_is_diffusion_only_model"):
+        monkeypatch.setattr(module, "get_is_diffusion_only_model", lambda _model: False)
     monkeypatch.setattr(inspect.getmodule(get_llm_args), "device_count", lambda: 1)
     return calls
 
