@@ -6199,8 +6199,10 @@ def validate_no_mix_steps(
         raise ValueError(
             "RuntimeHooks.no_mix_steps is not supported with a KV cache "
             "connector that moves KV under attention DP: a deferred "
-            "generation row would give back pages the connector indexes. "
-            f"Connector: {type(kv_connector_manager).__name__}")
+            "generation row would give back pages the connector indexes "
+            f"(connector {type(kv_connector_manager).__name__}). "
+            "Remove kv_connector_config, use a capacity_only connector role, "
+            "or set enable_attention_dp=False.")
 
 
 def create_py_executor_resources(
