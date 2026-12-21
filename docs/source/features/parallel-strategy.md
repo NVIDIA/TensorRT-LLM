@@ -58,7 +58,8 @@ TensorRT LLM supports two strategies for attention modules:
 * The GEMM weights before and after the attention kernel are evenly sharded across GPUs, as are the attention `num_heads`.
 * Exceptions:
   1. **DeepSeek-R1**: the `fused_A` GEMM is *not* sharded.
-  2. **GQA / MQA / MLA**: if `num_heads < tensor_parallel_size`, the KV-cache is replicated on every GPU.
+  2. **GQA / MQA**: under head-based TP, replication depends on the number of KV heads (`num_kv_heads`), not query heads (`num_heads`). When `num_kv_heads < tensor_parallel_size`, each KV head is replicated across a group of `tensor_parallel_size / num_kv_heads` ranks (the division must be exact). For example, with two KV heads and TP=8, each KV head is held by four ranks; each rank holds one KV head, not the entire two-head cache. MQA has one KV head, so its cache is replicated across all TP ranks.
+  3. **MLA**: ordinary head-based TP replicates the shared latent KV cache across TP ranks, independently of the number of query heads. Cache-sharding strategies such as [Helix parallelism](../blogs/tech_blog/blog22_Helix_Parallelism_Scaling_Multi_Million_Token_Decoding_with_KV_Cache_Sharding.md) use a different layout.
 
 #### Data Parallelism (DP)
 
