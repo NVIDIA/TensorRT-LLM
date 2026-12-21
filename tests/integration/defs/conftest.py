@@ -743,16 +743,12 @@ def check_device_contain(keyword_list):
     return any(keyword in device for keyword in keyword_list)
 
 
-def is_ipc_nvls_supported() -> bool:
-    if not torch.cuda.is_available():
-        return False
+@pytest.fixture
+def require_nvls() -> None:
+    """Check NVLS hardware during setup, after pytest selects a dependent test."""
     from test_common.multicast import check_multicast
 
-    try:
-        check_multicast(None)
-    except pytest.skip.Exception:
-        return False
-    return True
+    check_multicast(None)
 
 
 skip_pre_ada = pytest.mark.skipif(
@@ -799,8 +795,7 @@ skip_device_contain_gb200 = pytest.mark.skipif(
     reason="This test is not supported on GB200 or GB100",
 )
 
-skip_no_nvls = pytest.mark.skipif(not is_ipc_nvls_supported(),
-                                  reason="NVLS is not supported")
+skip_no_nvls = pytest.mark.usefixtures("require_nvls")
 skip_no_hopper = pytest.mark.skipif(
     get_sm_version() != 90,
     reason="This test is only  supported in Hopper architecture")

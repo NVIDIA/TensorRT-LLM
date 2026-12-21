@@ -23,7 +23,7 @@ def driver(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         cuInit=Mock(return_value=(0,)),
         cuDriverGetVersion=Mock(return_value=(0, 12010)),
         cuDeviceGetCount=Mock(return_value=(0, 2)),
-        cuDeviceGet=Mock(side_effect=lambda device: (0, device)),
+        cuDeviceGet=Mock(side_effect=lambda device: (0, 1000 + device)),
         cuDeviceGetAttribute=Mock(return_value=(0, 1)),
     )
     bindings.driver = driver
@@ -90,6 +90,10 @@ def test_only_selected_visible_devices_are_probed(
     assert driver.cuDeviceGet.call_count == expected_queries
     assert driver.cuDeviceGet.call_args_list == [call(device) for device in range(expected_queries)]
     assert driver.cuDeviceGetAttribute.call_count == expected_queries
+    assert driver.cuDeviceGetAttribute.call_args_list == [
+        call(driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, 1000 + device)
+        for device in range(expected_queries)
+    ]
 
 
 def test_old_driver_skips(driver: SimpleNamespace) -> None:
