@@ -1374,6 +1374,140 @@ def test_fused_prefill_tp_plan_ownership(monkeypatch: pytest.MonkeyPatch) -> Non
     np.testing.assert_array_equal(prefix, [[0, width, 0, 0, 0]])
 
 
+def _fused_prefill_table_metadata(device: str = "cpu") -> SimpleNamespace:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import _BANK_WRITER
+
+    layout = CSA2Layout((2, 2), (0, 1), (0, 1))
+    metadata = _fused_prefill_plan(layout=layout, csa2_global_max_positions={0: 524288, 1: 524288})
+    metadata._csa2_forward_serial = 7
+    metadata._csa2_buffers = {_BANK_WRITER: 7}
+    metadata._csa2_prepared_manager = metadata.kv_cache_manager
+    metadata._csa2_deferred_decode_outputs = False
+    metadata.csa2_replay_mode = None
+    metadata.csa2_query_layer_start = 0
+    metadata.csa2_global_page_sizes = {0: 64, 1: 64}
+    metadata.csa2_global_page_tables = {
+        owner: torch.arange(8192, dtype=torch.int32, device=device).reshape(1, -1)
+        for owner in (0, 1)
+    }
+    return metadata
+
+
+@pytest.mark.cpu_only
+def test_fused_prefill_prefetch_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
+        _gvr_prefetch_tables,
+        _gvr_v2_fused_prefetch_enabled,
+    )
+
+    monkeypatch.delenv("TLLM_GVR_V2_FUSED_PREFETCH", raising=False)
+    monkeypatch.setenv("TLLM_CSA2_PREFILL_TOPK", "GVR_V2_Fused")
+    assert not _gvr_v2_fused_prefetch_enabled()
+    monkeypatch.setenv("TLLM_GVR_V2_FUSED_PREFETCH", "1")
+    assert _gvr_v2_fused_prefetch_enabled()
+    metadata = _fused_prefill_table_metadata()
+    assert _gvr_prefetch_tables(metadata) is None  # Host-only input.
+    monkeypatch.delenv("TLLM_CSA2_PREFILL_TOPK")
+    assert not _gvr_v2_fused_prefetch_enabled()
+
+
+@pytest.mark.cpu_only
+def test_fused_prefill_prefetch_lifetime(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
+        _BANK_WRITER,
+        _GVRPrefillOwner,
+        _GVRPrefillTables,
+    )
+
+    monkeypatch.setenv("TLLM_CSA2_PREFILL_TOPK", "GVR_V2_Fused")
+    with torch.inference_mode(False):
+        metadata = _fused_prefill_table_metadata()
+    tables = metadata.csa2_global_page_tables
+    plans = metadata.csa2_indexer_groups
+    ready = Mock()
+    owners = {
+        owner: _GVRPrefillOwner(table, plans[owner], table.clone(), table._version)
+        for owner, table in tables.items()
+    }
+    snapshot = _GVRPrefillTables(7, owners, ready)
+    assert snapshot.table(metadata, 0, plans[1]) is None
+    assert snapshot.table(metadata, 0, list(plans[0])) is None
+    for field, value in (
+        ("_csa2_forward_serial", 8),
+        ("_csa2_buffers", {_BANK_WRITER: 8}),
+        ("kv_cache_manager", object()),
+        ("csa2_indexer_groups", {0: list(plans[0])}),
+        ("csa2_global_page_tables", {0: tables[0].clone()}),
+        ("csa2_replay_mode", "decoder"),
+        ("is_cuda_graph", True),
+    ):
+        with monkeypatch.context() as change:
+            change.setattr(metadata, field, value)
+            assert snapshot.table(metadata, 0, plans[0]) is None
+    ready.synchronize.assert_not_called()
+    assert snapshot.table(metadata, 0, plans[0]) is owners[0].host_row
+    assert snapshot.table(metadata, 1, plans[1]) is owners[1].host_row
+    ready.synchronize.assert_called_once_with()
+    tables[0][0, 1] = -1
+    assert snapshot.table(metadata, 0, plans[0]) is None
+
+
+@pytest.mark.cpu_only
+def test_fused_prefill_prefetch_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
+
+    monkeypatch.setenv("TLLM_CSA2_PREFILL_TOPK", "GVR_V2_Fused")
+    metadata = _fused_prefill_table_metadata()
+    metadata._csa2_gvr_prefill_tables = None
+    indexer = SimpleNamespace(_fused_prefill_eligible=lambda metadata, group: True)
+    group = metadata.csa2_indexer_groups[0][0]
+    assert CSA2Indexer._group_prefix_limit(indexer, metadata, 0, [group]) is None
+    valid = torch.ones(4, dtype=torch.bool)
+    assert CSA2Indexer._fused_prefill_applies(indexer, metadata, group, valid)
+    valid[1] = False
+    assert not CSA2Indexer._fused_prefill_applies(indexer, metadata, group, valid)
+
+
+@skip_pre_blackwell
+def test_fused_prefill_prefetch_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first reader waits for the producer stream. Capture must never schedule a host copy."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import _gvr_prefetch_tables
+
+    monkeypatch.setenv("TLLM_CSA2_PREFILL_TOPK", "GVR_V2_Fused")
+    monkeypatch.setenv("TLLM_GVR_V2_FUSED_PREFETCH", "1")
+    metadata = _fused_prefill_table_metadata("cuda")
+    groups = metadata.csa2_indexer_groups
+    source = metadata.csa2_global_page_tables[0]
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        source[0, 5].fill_(-1)
+        snapshot = _gvr_prefetch_tables(metadata)
+    assert snapshot is not None and snapshot.ready is not None
+    ready = snapshot.ready
+    first = snapshot.table(metadata, 0, groups[0])
+    assert first is not None and first[0, 5].item() == -1
+    assert ready.query() and snapshot.ready is None
+    second = snapshot.table(metadata, 1, groups[1])
+    assert second is not None and second[0, 5].item() == 5
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(side):
+        graph.capture_begin(capture_error_mode="thread_local")
+        try:
+            source[0, 5].fill_(5)
+            blocked = _gvr_prefetch_tables(metadata)
+        finally:
+            graph.capture_end()
+        assert blocked is None
+        graph.replay()
+        refreshed = _gvr_prefetch_tables(metadata)
+    assert refreshed is not None
+    row = refreshed.table(metadata, 0, groups[0])
+    assert row is not None and row[0, 5].item() == 5
+
+
 @pytest.mark.cpu_only
 def test_selection_forward_key_names_one_forward(monkeypatch: pytest.MonkeyPatch) -> None:
     """Native staging, its shared bank and PrimTS's MAIN compaction share a group's first-layer

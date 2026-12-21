@@ -576,14 +576,21 @@ class CSA2Indexer(Indexer):
     def _group_prefix_limit(
         self, metadata: CSA2TrtllmMetadata, owner: int, groups: list[CSA2IndexerGroup]
     ) -> int | None:
-        """Check only once per owner and layer. Never reuse a bound across calls."""
-        if len(groups) < 2:
+        """Validate each owner's current capacity against its own page table."""
+        snapshot = getattr(metadata, "_csa2_gvr_prefill_tables", None)
+        if snapshot is None and len(groups) < 2:
             return None
         eligible = [g.keys for g in groups if self._fused_prefill_eligible(metadata, g)]
-        if len(eligible) < 2:
+        if not eligible:
             return None
+        table = snapshot.table(metadata, owner, groups) if snapshot is not None else None
+        if table is None:
+            # A single group can check the valid mask from its prefix gather.
+            if len(eligible) < 2:
+                return None
+            table = metadata.csa2_global_page_tables[owner]
         return self._dense_prefix(
-            metadata.csa2_global_page_tables[owner],
+            table,
             cast("CSA2CacheManager", metadata.kv_cache_manager).get_index_pages(owner),
             metadata.csa2_global_page_sizes[owner],
             metadata.csa2_global_max_positions[owner],

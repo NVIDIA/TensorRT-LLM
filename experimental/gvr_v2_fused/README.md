@@ -73,6 +73,17 @@ the hook checks the owner's page table once and limits fusion to prefixes ending
 first unbacked position. For a single eligible group, it checks the gathered validity mask.
 This check synchronizes with the host. No page-coverage proof carries over to a later call.
 
+### Optional page table prefetch
+
+For single-request TP8 prefill, set `TLLM_GVR_V2_FUSED_PREFETCH=1` before starting every worker.
+The default leaves prefetch disabled. This option also requires the fused selector.
+The deferred eager prepare batches the final page tables into one host transfer.
+The first eligible layer waits for the transfer. Each layer checks its own page row and backing capacity.
+Use prefetch only when the engine owns the page tables and keeps them immutable during each forward.
+Inference tensors have no version counter. External writes within the same forward can invalidate the snapshot.
+Replay, external page sources and unsupported configurations keep the existing checks.
+Unset the prefetch option to restore per-layer checks. Unset `TLLM_CSA2_PREFILL_TOPK` to restore the native path.
+
 ## Standalone API
 
 The standalone functions run the fused operator directly. The caller supplies a dense

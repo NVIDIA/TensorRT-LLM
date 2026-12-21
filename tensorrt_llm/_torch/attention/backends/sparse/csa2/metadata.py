@@ -318,6 +318,136 @@ class CSA2IndexerGroup:
     descriptors: torch.Tensor | None
 
 
+def _gvr_v2_fused_prefetch_enabled() -> bool:
+    """Require both the fused selector and an explicit opt-in to page-table prefetch."""
+    return os.getenv("TLLM_GVR_V2_FUSED_PREFETCH") == "1" and _gvr_v2_fused_planning_enabled()
+
+
+@dataclass(frozen=True)
+class _GVRPrefillOwner:
+    """One owner and its row in the host copy of the prepared GLOBAL tables."""
+
+    source: torch.Tensor
+    groups: list[CSA2IndexerGroup]
+    host_row: torch.Tensor
+    version: int | None
+
+
+@dataclass
+class _GVRPrefillTables:
+    """One eager prepare shares one device-to-host transfer across eligible owners."""
+
+    serial: int
+    owners: dict[int, _GVRPrefillOwner]
+    ready: torch.cuda.Event | None
+
+    def table(
+        self, metadata: CSA2TrtllmMetadata, owner: int, groups: list[CSA2IndexerGroup]
+    ) -> torch.Tensor | None:
+        """Wait for the transfer once. Reject a different forward, table or owner plan."""
+        entry = self.owners.get(owner)
+        if (
+            entry is None
+            or metadata._csa2_forward_serial != self.serial
+            or metadata._csa2_buffers.get(_BANK_WRITER) != self.serial
+            or metadata.kv_cache_manager is not metadata._csa2_prepared_manager
+            or metadata.is_cuda_graph
+            or metadata.csa2_replay_mode is not None
+            or getattr(metadata, "csa2_remote_tail_mode", None) is not None
+            or metadata.csa2_query_layer_start
+            or metadata.csa2_num_context_requests != 1
+            or len(metadata.csa2_request_query_ranges) != 1
+            or metadata.csa2_global_page_tables.get(owner) is not entry.source
+            or metadata.csa2_indexer_groups.get(owner) is not groups
+            or entry.groups is not groups
+            or (entry.version is not None and entry.source._version != entry.version)
+        ):
+            return None
+        if self.ready is not None:
+            self.ready.synchronize()
+            self.ready = None
+        return entry.host_row
+
+
+def _gvr_prefetch_tables(metadata: CSA2TrtllmMetadata) -> _GVRPrefillTables | None:
+    """Copy final owner tables after the deferred eager upload. Host base rows can change."""
+    if not _gvr_v2_fused_prefetch_enabled():
+        return None
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
+
+    mapping = metadata.mapping
+    if (
+        metadata.is_cuda_graph
+        or metadata.csa2_replay_mode is not None
+        or getattr(metadata, "csa2_remote_tail_mode", None) is not None
+        or metadata.csa2_query_layer_start
+        or metadata.csa2_num_context_requests != 1
+        or len(metadata.csa2_request_query_ranges) != 1
+        or metadata._csa2_deferred_decode_outputs
+        or metadata.kv_cache_manager is not metadata._csa2_prepared_manager
+        or metadata._csa2_buffers.get(_BANK_WRITER) != metadata._csa2_forward_serial
+        or mapping is None
+        or mapping.tp_size != 8
+        or mapping.enable_attention_dp
+        or mapping.cp_size != 1
+        or torch.compiler.is_compiling()
+        or is_in_breakable_cuda_graph()
+    ):
+        return None
+    layout = cast("CSA2CacheManager", metadata.kv_cache_manager).layout
+    if (layout.index_heads, layout.index_head_dim, layout.index_topk) != (32, 128, 512):
+        return None
+    sources: dict[int, torch.Tensor] = {}
+    columns = 0
+    for owner, groups in metadata.csa2_indexer_groups.items():
+        if layout.compress_ratios[owner] != 2 or layout.layer(owner).candidate_source is not None:
+            continue
+        keys = max((group.keys for group in groups if group.is_prefill), default=0)
+        if not 47616 < keys <= 524288:
+            continue
+        source = metadata.csa2_global_page_tables[owner]
+        size = metadata.csa2_global_page_sizes[owner]
+        if (
+            size <= 0
+            or not source.is_cuda
+            or source.dtype != torch.int32
+            or source.ndim != 2
+            or source.shape[0] != 1
+        ):
+            return None
+        columns = max(columns, ceil_div(keys, size))
+        sources[owner] = source
+    if (
+        len(sources) < 2
+        or any(source.shape[1] < columns for source in sources.values())
+        or metadata.indexer_sm != 100
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+
+    device = torch.cuda.current_device()
+    if any(source.device.index != device for source in sources.values()):
+        return None
+
+    # The metadata bank keeps these rows immutable for this forward. Inference
+    # tensors have no version counter, so their lifetime ends at the next prepare.
+    packed = torch.cat([source[:, :columns] for source in sources.values()], dim=0)
+    host = maybe_pin_memory(torch.empty_like(packed, device="cpu"))
+    host.copy_(packed, non_blocking=True)
+    ready = torch.cuda.Event()
+    ready.record()
+    owners = {
+        owner: _GVRPrefillOwner(
+            source,
+            metadata.csa2_indexer_groups[owner],
+            host[i : i + 1],
+            None if source.is_inference() else source._version,
+        )
+        for i, (owner, source) in enumerate(sources.items())
+    }
+    return _GVRPrefillTables(metadata._csa2_forward_serial, owners, ready)
+
+
 class _CoalescedUploads:
     """Batches the metadata H2D copies of one prepare into a single upload.
 
@@ -440,6 +570,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     _csa2_defer_decode_outputs: bool = False
     _csa2_deferred_decode_outputs: bool = False
     _csa2_pending_owner_tables: tuple | None = None
+    _csa2_gvr_prefill_tables: _GVRPrefillTables | None = None
     _csa2_main_domain_matrix: np.ndarray | None = None
     _csa2_pending_prepare: tuple | None = None
     _csa2_model_driven: bool = False
@@ -3049,6 +3180,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         self._prepare_shared_tables(uploads.copy)
         self._prepare_indexer_plans(uploads.copy)
         uploads.flush()
+        self._csa2_gvr_prefill_tables = _gvr_prefetch_tables(self)
         self._resolve_owner_tables(prepared_ends, False)
 
     def _steady_generation_step(
@@ -3274,6 +3406,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         if not hasattr(self, "_csa2_buffers"):
             self._csa2_buffers = {}
         self._csa2_buffers[_BANK_WRITER] = self._csa2_forward_serial
+        self._csa2_gvr_prefill_tables = None
         for layer_idx in getattr(self, "_csa2_priors", {}):
             self._refresh_indexer_prior(layer_idx)
         self._csa2_steady_snapshot = snapshot
@@ -3350,6 +3483,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         """Reset only per-model-forward publications, retaining prepared buffers."""
         self._csa2_model_driven = True
         self.reset_routing()
+        self._csa2_gvr_prefill_tables = None
         self.csa2_precomputed_kv_layers = set()
         self.csa2_replay_query_rows = None
         self.csa2_decoder_capture_lens = None
