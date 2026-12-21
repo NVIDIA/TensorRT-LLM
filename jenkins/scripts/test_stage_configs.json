@@ -57,6 +57,7 @@
       "platform": "dgx-h200-x8",
       "testDB": "l0_model_express",
       "splits": 1,
+      "maxSplits": 1,
       "gpuCount": 8,
       "modelExpressSidecar": true
     },
