@@ -2288,20 +2288,21 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         assert new_tokens_cuda.is_contiguous()
 
         # Fast path for single-step batches (e.g. beam search or non-spec decode):
-        # all requests have 1 step and batch_req_indices is a permutation of [0, N),
+        # all requests have 1 step and each group writes one row per request in [0, N),
         # so index_copy_ on dim 0 avoids building _UnpackedStepIndexer + expand + scatter_.
-        if new_tokens_cuda.size(0) == 1 and batch_next_tokens_cuda_int.size(
-            0
-        ) == seq_slots_cuda.size(0):
-            if batch_req_indices.equal(
-                torch.arange(batch_req_indices.size(0), dtype=batch_req_indices.dtype)
+        num_reqs = batch_req_indices.size(0)
+        if new_tokens_cuda.size(0) == 1 and batch_next_tokens_cuda_int.size(0) >= num_reqs:
+            if num_reqs == seq_slots_cuda.size(0) and batch_req_indices.equal(
+                torch.arange(num_reqs, dtype=batch_req_indices.dtype)
             ):
                 dest_slots_cuda = seq_slots_cuda
             else:
                 dest_slots_cuda = seq_slots[batch_req_indices].to(
                     device=new_tokens_cuda.device, dtype=torch.int64, non_blocking=True
                 )
-            new_tokens_cuda[0].index_copy_(0, dest_slots_cuda, batch_next_tokens_cuda_int)
+            new_tokens_cuda[0].index_copy_(
+                0, dest_slots_cuda, batch_next_tokens_cuda_int[:num_reqs]
+            )
         else:
             # Construct index mapping from slice indices of computed tensors
             # (packed request_idx and step dimensions) to linearized indices

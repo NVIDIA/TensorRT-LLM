@@ -8,6 +8,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 __all__ = [
     "MAX_FUSED_ELEMENTS_PER_REQUEST",
@@ -1385,11 +1386,10 @@ def fused_beam_log_softmax_topk(
     pending_harvest: torch.Tensor,
     temperature: Optional[float] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute per-beam log_softmax + harvest mask + cum_log_probs + stage-1 top-k in one pass.
+    """Compute per-beam log_softmax, harvest mask, cum_log_probs, and stage-1 top-k in one pass.
 
-    Eliminates the materialized ``[batch_size, beam_width_in, vocab_size]``
-    log-softmax tensor and three full-vocab passes (``log_softmax``,
-    ``masked_fill``, ``add_``) before stage-1 top-k.
+    Streams over the vocabulary in tiles without allocating a
+    ``[batch_size, beam_width_in, vocab_size]`` log-softmax tensor.
 
     Args:
         logits: CUDA 2-D tensor ``[batch_size * row_stride, vocab_size]`` with unit last stride.
@@ -1584,10 +1584,10 @@ def _cba_step_scalars_kernel(
     # 2. Pool merge: [0..POOL_W) existing | [POOL_W..POOL_W+NUM_CANDS) new end |
     #                [POOL_W+NUM_CANDS..POOL_W+NUM_CANDS+BEAM_IN) harvested.
     cand_denom = tl.where(
-        exp_val != 0.0, tl.exp(exp_val * tl.log(tl.maximum(cand_len, 1).to(tl.float32))), 1.0
+        exp_val != 0.0, libdevice.pow(tl.maximum(cand_len, 1).to(tl.float32), exp_val), 1.0
     )
     harv_denom = tl.where(
-        exp_val != 0.0, tl.exp(exp_val * tl.log(tl.maximum(gen_len, 1).to(tl.float32))), 1.0
+        exp_val != 0.0, libdevice.pow(tl.maximum(gen_len, 1).to(tl.float32), exp_val), 1.0
     )
 
     offs = tl.arange(0, ALL_W)
@@ -1645,7 +1645,7 @@ def _cba_step_scalars_kernel(
     else:
         bound_len = cand_len
     bound_denom = tl.where(
-        exp_val != 0.0, tl.exp(exp_val * tl.log(tl.maximum(bound_len, 1).to(tl.float32))), 1.0
+        exp_val != 0.0, libdevice.pow(tl.maximum(bound_len, 1).to(tl.float32), exp_val), 1.0
     )
     cand0_cum = tl.load(cand_cum_ptr + c_base).to(tl.float32)
     best_attainable = cand0_cum / bound_denom
@@ -1846,6 +1846,8 @@ def _cba_reorder_cache_indirection_kernel(
     tile = tl.program_id(1)
     slot = tl.load(slots_ptr + b).to(tl.int64)
     seq_len = tl.load(seq_lens_ptr + b).to(tl.int32)
+    if tile * BLOCK > seq_len:
+        return
     cols = tile * BLOCK + tl.arange(0, BLOCK)
     c_mask = cols < ci_width
     beams = tl.arange(0, BEAM_BLOCK)
@@ -1905,12 +1907,11 @@ def fused_cba_step_and_writeback(
     not_finished_value: int,
     length_value: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused Triton CBA step + in-place store writebacks + cache_indirection reorder.
+    """Run the CBA step, in-place store writebacks, and cache_indirection reorder on CUDA.
 
-    Replaces ``_cba_step_compiled`` plus all ~14 eager store writeback ops with
-    three lightweight Triton kernels (scalars/pool merge, race-free path update
-    with fast-skip when pool indices are unchanged, and in-place
-    ``cache_indirection`` reorder).
+    Executes three Triton kernels: scalar pool merge, race-free path update
+    (skipping when pool indices do not change), and in-place
+    ``cache_indirection`` reorder.
 
     Returns:
         ``(slot_pred, slot_tok)`` of shape ``[batch_size, num_beams]`` (int32).

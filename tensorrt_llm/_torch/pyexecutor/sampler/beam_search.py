@@ -878,6 +878,9 @@ def beam_search_sampling_batch_cba(
     device = logits.device
     slots = args.seq_slots
 
+    # Each source beam contributes at most one finite end-token candidate, so
+    # beam_width_in extra candidates on top of the slots to fill always leave
+    # >= num_beams active ones (also on narrowing variable-beam-width steps).
     cand_k = num_beams + max(num_beams, beam_width_in)
     if not isinstance(diversity_rate, torch.Tensor) and not diversity_rate:
         diversity_rate = None
@@ -971,9 +974,7 @@ def beam_search_sampling_batch_cba(
         # length; columns beyond it keep their (unread) previous content.
         snap_len = min(snap_len, cba.max_gen_len)
 
-    # Fused Triton CUDA path: replaces _cba_step_compiled plus ~14 eager store
-    # writeback ops and cache_indirection gather/scatter with 3 lightweight
-    # Triton kernels (no Dynamo guard overhead, no intermediate copies).
+    # On CUDA, run the CBA step and its store writebacks as three Triton kernels.
     if (
         logits.is_cuda
         and slots.is_contiguous()
@@ -1166,8 +1167,7 @@ class BeamSearchParams(NamedTuple):
             bw_in = 1 if is_ctx else request.get_beam_width_by_iter(for_next_iteration=False)
             row_stride = 1 if is_ctx else request.py_beam_width
         else:
-            # Non-VBWS (common case): py_beam_width is fixed across iterations;
-            # avoids 2 C++ get_beam_width_by_iter calls and UtilsSamplingParams alloc.
+            # Fixed beam width across iterations when beam_width_array is empty.
             bw = request.py_beam_width
             bw_in = 1 if is_ctx else bw
             bw_out = bw
