@@ -1203,10 +1203,13 @@ __global__ void __launch_bounds__(detail::kNumThreads, 1)
                 }
                 else
                 {
-                    r.x = (pos + 0 < keys) ? __ldg(rowIndices + pos + 0) : 0;
-                    r.y = (pos + 1 < keys) ? __ldg(rowIndices + pos + 1) : 0;
-                    r.z = (pos + 2 < keys) ? __ldg(rowIndices + pos + 2) : 0;
-                    r.w = (pos + 3 < keys) ? __ldg(rowIndices + pos + 3) : 0;
+                    // Pad from live keys in this query. This spreads tail gathers across the bank and
+                    // prevents an unselected NaN in row zero from entering the dense PV product.
+                    int const padRow = __ldg(rowIndices);
+                    r.x = (pos + 0 < keys) ? __ldg(rowIndices + pos + 0) : padRow;
+                    r.y = (pos + 1 < keys) ? __ldg(rowIndices + pos + 1) : padRow;
+                    r.z = (pos + 2 < keys) ? __ldg(rowIndices + pos + 2) : padRow;
+                    r.w = (pos + 3 < keys) ? __ldg(rowIndices + pos + 3) : padRow;
                 }
                 return r;
             };
