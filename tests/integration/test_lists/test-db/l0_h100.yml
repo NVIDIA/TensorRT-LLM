@@ -120,9 +120,9 @@ l0_h100:
   - unittest/disaggregated/test_cache_transceiver_single_process.py
   - unittest/disaggregated/test_cache_transceiver_harness.py
   - unittest/disaggregated/test_cache_transceiver_precheck_e2e.py
-  # Group the single-GPU KV cache event cases into one entry so they share one
-  # inner pytest session and session-reuse MPI worker.
-  - unittest/llmapi/test_llm_kv_cache_events.py::test_kv_cache_event_data_serialization unittest/llmapi/test_llm_kv_cache_events.py::test_mm_keys_in_stored_events unittest/llmapi/test_llm_kv_cache_events.py::test_cache_salt_in_stored_events unittest/llmapi/test_llm_kv_cache_events.py::test_non_ascii_cache_salt_in_stored_events unittest/llmapi/test_llm_kv_cache_events.py::test_expected_kv_cache_events unittest/llmapi/test_llm_kv_cache_events.py::test_expected_v2_kv_cache_events unittest/llmapi/test_llm_kv_cache_events.py::test_kv_cache_event_async_api unittest/llmapi/test_llm_kv_cache_events.py::test_llm_kv_events_api
+  # Group the single-GPU KV cache event cases into one entry via a positive -k
+  # selector so they share one inner pytest session/MPI worker and remain CBTS-trackable.
+  - unittest/llmapi/test_llm_kv_cache_events.py -k "test_kv_cache_event_data_serialization or test_mm_keys_in_stored_events or test_cache_salt_in_stored_events or test_non_ascii_cache_salt_in_stored_events or test_expected_kv_cache_events or test_expected_v2_kv_cache_events or test_kv_cache_event_async_api or test_llm_kv_events_api"
   - unittest/llmapi/test_return_routed_experts.py
   - unittest/llmapi/test_lm_head_dtype.py
   - unittest/scaffolding
