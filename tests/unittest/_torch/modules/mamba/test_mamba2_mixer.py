@@ -456,6 +456,11 @@ def test_verify_selective_state_update_routes_verify_modes(
         calls.append(("default", kwargs))
 
     t = torch.zeros(1)
+    state_batch_indices = torch.tensor([1, 2], dtype=torch.int32)
+    replay_batch_indices = torch.tensor([3, 4], dtype=torch.int32)
+    intermediate_state_indices = torch.tensor([5, 6], dtype=torch.int32)
+    replay_n_writes = torch.tensor([2, 1], dtype=torch.int32)
+    replay_work_items = torch.tensor([7, 8], dtype=torch.int32)
     layer_cache = SimpleNamespace(
         old_x=t,
         old_B=t,
@@ -467,12 +472,12 @@ def test_verify_selective_state_update_routes_verify_modes(
     base_kwargs = dict(
         dt_bias=t,
         dt_softplus=True,
-        state_batch_indices=t,
+        state_batch_indices=state_batch_indices,
         out=t,
         selective_state_update_func=fake_default_ssu,
         intermediate_states_buffer=t,
         cache_steps=3,
-        intermediate_state_indices=t,
+        intermediate_state_indices=intermediate_state_indices,
     )
 
     # 1. REPLAY mode uses replay kernel and increments persistent int64 Philox seed buffer.
@@ -490,13 +495,17 @@ def test_verify_selective_state_update_routes_verify_modes(
         rand_seed=seed,
         philox_rounds=10,
         layer_cache=layer_cache,
-        replay_batch_indices=t,
-        replay_n_writes=t,
-        replay_work_items=t,
+        replay_batch_indices=replay_batch_indices,
+        replay_n_writes=replay_n_writes,
+        replay_work_items=replay_work_items,
         **base_kwargs,
     )
     assert seed.tolist() == [6, 21]
     assert calls[-1][0] == "replay"
+    assert calls[-1][1]["state_batch_indices"] is state_batch_indices
+    assert calls[-1][1]["replay_batch_indices"] is replay_batch_indices
+    assert calls[-1][1]["n_writes"] is replay_n_writes
+    assert calls[-1][1]["replay_work_items"] is replay_work_items
     replay_seed = calls[-1][1]["rand_seed"]
     assert isinstance(replay_seed, torch.Tensor)
     assert replay_seed.shape == (1,) and replay_seed.dtype == torch.int64
@@ -517,6 +526,8 @@ def test_verify_selective_state_update_routes_verify_modes(
     )
     assert calls[-1][0] == "mtp_custom_op"
     assert calls[-1][1]["disable_state_update"] is True
+    assert calls[-1][1]["state_batch_indices"] is state_batch_indices
+    assert calls[-1][1]["intermediate_state_indices"] is intermediate_state_indices
 
     # 3. INTERMEDIATE dynamic tree routes to native Triton with retrieve_parent_token.
     parent_tok = torch.tensor([[0, 0, 1]], dtype=torch.int32)
@@ -537,8 +548,25 @@ def test_verify_selective_state_update_routes_verify_modes(
     assert calls[-1][1]["retrieve_parent_token"] is parent_tok
     assert calls[-1][1]["dt_softplus"] is False
     assert calls[-1][1]["disable_state_update"] is True
+    assert calls[-1][1]["state_batch_indices"] is state_batch_indices
+    assert calls[-1][1]["intermediate_state_indices"] is intermediate_state_indices
 
-    # Invalid mode/flag combinations fail before advancing the Philox seed.
+    # Invalid mode/flag combinations fail before advancing the Philox seed or invoking kernels.
+    calls_before_errors = len(calls)
+    with pytest.raises(ValueError, match="retrieve_parent_token"):
+        ssu_mod.verify_selective_state_update(
+            Mamba2VerifyMode.INTERMEDIATE,
+            t,
+            t,
+            t,
+            t,
+            t,
+            t,
+            t,
+            is_dyn_tree=True,
+            retrieve_parent_token=None,
+            **base_kwargs,
+        )
     with pytest.raises(NotImplementedError, match="stochastic rounding"):
         ssu_mod.verify_selective_state_update(
             Mamba2VerifyMode.INTERMEDIATE,
@@ -568,9 +596,9 @@ def test_verify_selective_state_update_routes_verify_modes(
             is_dyn_tree=True,
             retrieve_parent_token=parent_tok,
             layer_cache=layer_cache,
-            replay_batch_indices=t,
-            replay_n_writes=t,
-            replay_work_items=t,
+            replay_batch_indices=replay_batch_indices,
+            replay_n_writes=replay_n_writes,
+            replay_work_items=replay_work_items,
             **base_kwargs,
         )
     with pytest.raises(ValueError, match="intermediate_states_buffer"):
@@ -587,6 +615,7 @@ def test_verify_selective_state_update_routes_verify_modes(
             rand_seed=seed,
             **{**base_kwargs, "intermediate_states_buffer": None},
         )
+    assert len(calls) == calls_before_errors
     assert seed.tolist() == [6, 21]
 
     # 4. INTERMEDIATE linear default uses selective_state_update_func with rounding off and on.
@@ -605,6 +634,8 @@ def test_verify_selective_state_update_routes_verify_modes(
     )
     assert calls[-1][0] == "default"
     assert calls[-1][1]["disable_state_update"] is True
+    assert calls[-1][1]["state_batch_indices"] is state_batch_indices
+    assert calls[-1][1]["intermediate_state_indices"] is intermediate_state_indices
     assert "rand_seed" not in calls[-1][1]
 
     ssu_mod.verify_selective_state_update(
@@ -624,5 +655,7 @@ def test_verify_selective_state_update_routes_verify_modes(
     assert seed.tolist() == [7, 22]
     assert calls[-1][0] == "default"
     assert calls[-1][1]["disable_state_update"] is True
+    assert calls[-1][1]["state_batch_indices"] is state_batch_indices
+    assert calls[-1][1]["intermediate_state_indices"] is intermediate_state_indices
     assert calls[-1][1]["rand_seed"].item() == 7
     assert calls[-1][1]["dt_softplus"] is False

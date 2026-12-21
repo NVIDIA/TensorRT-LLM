@@ -19,6 +19,9 @@ from ..mamba.causal_conv1d_triton import causal_conv1d_update as causal_conv1d_u
 from . import _kda_decode
 
 KDA_MTP_REPLAY_HISTORY_SIZE = 16
+# Rank-local head counts supported by cpp/tensorrt_llm/thop/kdaDecodeOp.cpp.
+_KDA_DECODE_SUPPORTED_HEAD_COUNTS = frozenset((1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96))
+_UNSET = object()
 
 try:
     from tensorrt_llm._utils import get_sm_version as _tllm_get_sm_version
@@ -542,6 +545,31 @@ def kda_mtp_max_num_spec() -> int:
     return MAX_NUM_SPEC
 
 
+def is_kda_prefill_bound_supported(gate_lower_bound: Optional[float]) -> bool:
+    """Whether optimized or safe KDA prefill accepts ``gate_lower_bound`` (strictly negative)."""
+    return (
+        isinstance(gate_lower_bound, (int, float))
+        and not isinstance(gate_lower_bound, bool)
+        and math.isfinite(gate_lower_bound)
+        and gate_lower_bound < 0
+    )
+
+
+def is_kda_decode_bound_supported(gate_lower_bound: Optional[float]) -> bool:
+    """Whether native KDA decode and fused verify accept ``gate_lower_bound`` (finite ``<= 0``)."""
+    return (
+        isinstance(gate_lower_bound, (int, float))
+        and not isinstance(gate_lower_bound, bool)
+        and math.isfinite(gate_lower_bound)
+        and gate_lower_bound <= 0
+    )
+
+
+def is_kda_decode_heads_supported(num_heads: Optional[int]) -> bool:
+    """Whether native KDA single-token decode supports this rank-local head count."""
+    return num_heads is None or num_heads in _KDA_DECODE_SUPPORTED_HEAD_COUNTS
+
+
 def is_kda_verify_shape_supported(
     head_k_dim: int, head_dim: int, conv_kernel: Optional[int] = None
 ) -> bool:
@@ -555,13 +583,14 @@ def kda_mtp_replay_num_spec(
     head_k_dim: Optional[int] = None,
     head_dim: Optional[int] = None,
     conv_kernel: Optional[int] = None,
+    gate_lower_bound: Any = _UNSET,
 ) -> Optional[int]:
     """Draft count to size the KDA replay caches for, or ``None``.
 
     ``None`` keeps the legacy intermediate verification buffers, so the
     module runs the sequential FLA verify: either the fused kernel cannot
-    run here, the head or convolution geometry is unsupported, or ``num_spec``
-    exceeds what it supports.
+    run here, the head or convolution geometry is unsupported, the effective
+    gate lower bound is incompatible, or ``num_spec`` exceeds what it supports.
     """
     if conv_kernel is not None and conv_kernel != 4:
         return None
@@ -570,6 +599,8 @@ def kda_mtp_replay_num_spec(
         and head_dim is not None
         and not is_kda_verify_shape_supported(head_k_dim, head_dim, conv_kernel=conv_kernel)
     ):
+        return None
+    if gate_lower_bound is not _UNSET and not is_kda_decode_bound_supported(gate_lower_bound):
         return None
     if not is_kda_mtp_verify_available():
         return None
@@ -701,21 +732,20 @@ class KDAKernelDispatch:
         head_dim: int,
         conv_kernel: int,
         gate_lower_bound: Optional[float],
+        num_heads: Optional[int] = None,
     ) -> KDAKernelDispatch:
         """Build a dispatch instance from one KDA layer's geometry and env switches."""
         kernel_shape_ok = is_kda_verify_shape_supported(
             head_k_dim, head_dim, conv_kernel=conv_kernel
         )
         opt_prefill_enabled = os.getenv("TLLM_KDA_ENABLE_OPT_PREFILL", "1") == "1"
-        valid_bound = (
-            gate_lower_bound is not None
-            and math.isfinite(gate_lower_bound)
-            and gate_lower_bound < 0
-        )
+        prefill_bound_ok = is_kda_prefill_bound_supported(gate_lower_bound)
+        decode_bound_ok = is_kda_decode_bound_supported(gate_lower_bound)
+        decode_heads_ok = is_kda_decode_heads_supported(num_heads)
         return cls(
-            use_optimized_prefill=opt_prefill_enabled and kernel_shape_ok and valid_bound,
-            use_optimized_decode=kernel_shape_ok and valid_bound,
-            use_optimized_verify=kernel_shape_ok and valid_bound,
+            use_optimized_prefill=opt_prefill_enabled and kernel_shape_ok and prefill_bound_ok,
+            use_optimized_decode=kernel_shape_ok and decode_bound_ok and decode_heads_ok,
+            use_optimized_verify=kernel_shape_ok and decode_bound_ok,
         )
 
     @property
@@ -900,7 +930,7 @@ class KDAKernelDispatch:
         if state_pool is not None:
             if not self.uses_optimized_prefill or initial_state is not None:
                 raise ValueError("Indexed prefill requires FlashInfer and no dense initial state")
-            if not safe_gate or lower_bound is None:
+            if not safe_gate or not is_kda_prefill_bound_supported(lower_bound):
                 raise ValueError("FlashInfer requires a finite negative gate bound")
             _load_prefill_module()
             out = torch.ops.trtllm.kda_prefill(
@@ -923,6 +953,15 @@ class KDAKernelDispatch:
                 sm_reserve,
             )
             return out, None
+
+        if (
+            q.shape[1] > 0
+            and lower_bound is not None
+            and not is_kda_prefill_bound_supported(lower_bound)
+        ):
+            raise ValueError(
+                f"KDA prefill requires a finite negative gate_lower_bound, got {lower_bound!r}"
+            )
 
         return _get_fla_chunk_kda()(
             q=q,

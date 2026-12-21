@@ -334,6 +334,7 @@ class KimiKDALinearAttention(nn.Module):
             head_dim=self.head_dim,
             conv_kernel=self.conv_size,
             gate_lower_bound=self.gate_lower_bound,
+            num_heads=self.num_heads,
         )
         # SMs kept out of the prefill's persistent grids for a kernel resident
         # for the whole step; fixed before the model is built.
@@ -376,21 +377,26 @@ class KimiKDALinearAttention(nn.Module):
             self.register_to_config = True
 
     def validate_breakable_cuda_graph(self) -> None:
-        """Validate KDA requirements before BCG capture."""
+        """Validate startup KDA requirements for breakable CUDA graphs."""
         if not self._dispatch.use_indexed_ssm_pool:
             raise ValueError(
                 "Kimi K3 breakable CUDA graph requires TLLM_KDA_ENABLE_INDEXED_STATE_POOL=1"
             )
-        if not self._dispatch.uses_optimized_decode or not self.use_full_rank_gate:
-            raise ValueError(
-                "Kimi K3 breakable CUDA graph requires optimized KDA decode "
-                "with head_dim=128 and use_full_rank_gate=True on a supported GPU"
-            )
+        if not self.use_full_rank_gate:
+            raise ValueError("Kimi K3 breakable CUDA graph requires use_full_rank_gate=True")
         if (
             self._qkvg_proj_weight is None and self.qkvg_proj is None
         ) or self._bfa_proj_weight is None:
             raise ValueError(
                 "Kimi K3 breakable CUDA graph requires finalized QKVG/BFA decode weights"
+            )
+
+    def validate_breakable_cuda_graph_decode(self) -> None:
+        """Validate decode-kernel eligibility for generation-capable BCG workers."""
+        if not self._dispatch.uses_optimized_decode:
+            raise ValueError(
+                "Kimi K3 breakable CUDA graph requires optimized KDA decode "
+                "with head_dim=128 and use_full_rank_gate=True on a supported GPU"
             )
 
     def finalize_decode_weights(self) -> None:
@@ -441,6 +447,7 @@ class KimiKDALinearAttention(nn.Module):
             if self._dispatch.uses_optimized_decode:
                 self._build_decode_kernel_constants()
             else:
+                self._build_fp32_gate_constants()
                 self._build_mtp_conv_weights()
 
     @staticmethod
@@ -493,6 +500,12 @@ class KimiKDALinearAttention(nn.Module):
             offset += rows
         return fused
 
+    def _build_fp32_gate_constants(self) -> None:
+        """Prebuild FP32 gate and output-norm constants shared by decode and verify."""
+        self._A_log_f32 = self.A_log.detach().float().contiguous()
+        self._dt_bias_f32 = self.dt_bias.detach().float().contiguous()
+        self._onorm_w_f32 = self.o_norm.weight.detach().float().contiguous()
+
     def _build_decode_kernel_constants(self) -> None:
         """Kernel-layout constants shared by BF16 and FP8 projections."""
         self._w_q_t = (
@@ -504,9 +517,7 @@ class KimiKDALinearAttention(nn.Module):
         self._w_v_t = (
             self.v_conv1d.weight.detach().squeeze(1).transpose(0, 1).to(torch.bfloat16).contiguous()
         )
-        self._A_log_f32 = self.A_log.detach().float().contiguous()
-        self._dt_bias_f32 = self.dt_bias.detach().float().contiguous()
-        self._onorm_w_f32 = self.o_norm.weight.detach().float().contiguous()
+        self._build_fp32_gate_constants()
         # Build the fused-verify conv constants eagerly too, so the first
         # verify call never allocates (a capture-unsafe lazy allocation).
         self._build_mtp_conv_weights()

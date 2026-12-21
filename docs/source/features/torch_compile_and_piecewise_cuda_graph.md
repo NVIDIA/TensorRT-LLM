@@ -444,6 +444,7 @@ router and shared-expert computation is unchanged. PCG does not use this mask.
 Set `TLLM_MOE_TRIM_GRAPH_PADDING=0` before starting the process to disable
 trimming for comparison; this does not disable BCG itself.
 
-Kimi K3 BCG requires the indexed state pool, optimized full-rank KDA decode,
-and finalized decode projection weights. Unsupported configurations fail during
-initialization, before graph capture.
+Kimi K3 BCG requires the indexed state pool, full-rank gates, and finalized
+decode projection weights at initialization. Generation-capable caches also
+require optimized KDA decode before warmup forwards or graph capture.
+Context-only caches omit generation and skip the optimized decode check.

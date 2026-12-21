@@ -703,9 +703,17 @@ class Glm5NextLinearAttention(KimiKDALinearAttention):
         # GLM-5.3-Flash's output gate is always the low-rank ``g_a``/``g_b``
         # pair, which the shared mixer reads from the same key Kimi K3 uses.
         config = copy.copy(config)
-        config.linear_attn_config = dict(config.linear_attn_config)
-        config.linear_attn_config.setdefault("use_full_rank_gate", False)
-        linear = config.linear_attn_config
+        linear = dict(config.linear_attn_config)
+        linear.setdefault("use_full_rank_gate", False)
+        gate_lower_bound = (
+            linear["gate_lower_bound"]
+            if "gate_lower_bound" in linear
+            else getattr(config, "linear_lower_bound", -5.0)
+        )
+        if gate_lower_bound is None and linear.get("safe_gate", True):
+            gate_lower_bound = -5.0
+        linear["gate_lower_bound"] = gate_lower_bound
+        config.linear_attn_config = linear
         # The mixer's own row-parallel o_proj AllReduce (fixed strategy; the
         # size-aware Glm5NextAllReduce used elsewhere is a perf option, not a
         # correctness requirement, and AUTO's autotuner raced at TP4 decode).

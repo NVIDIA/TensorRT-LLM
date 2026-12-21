@@ -436,6 +436,7 @@ def _kimi_model_config() -> SimpleNamespace:
             "head_dim": 8,
             "num_heads": 4,
             "short_conv_kernel_size": 4,
+            "gate_lower_bound": -5.0,
             "kda_layers": [1, 3],
             "full_attn_layers": [2, 4],
         },

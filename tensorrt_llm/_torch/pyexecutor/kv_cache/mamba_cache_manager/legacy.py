@@ -131,6 +131,7 @@ def _resolve_legacy_replay_options(
     head_k_dim: int | None = None,
     head_dim: int | None = None,
     conv_kernel: int | None = None,
+    kda_fused_verify_unsupported_reason: str | None = None,
 ) -> tuple[str, bool, int | None]:
     """Resolve legacy replay policy before allocating model state.
 
@@ -140,7 +141,15 @@ def _resolve_legacy_replay_options(
     if model_type == "kimi_linear":
         from tensorrt_llm._torch.modules.kimi_kda.cache_manager import select_kda_replay_state
 
-        if kda_num_spec is None:
+        if kda_fused_verify_unsupported_reason is not None:
+            if kda_num_spec is not None:
+                raise ValueError(
+                    f"{kda_fused_verify_unsupported_reason}; unset kda_replay_num_spec to use "
+                    "intermediate verification or disable speculative decoding "
+                    "(speculative_config=None)."
+                )
+            kda_num_spec = None
+        elif kda_num_spec is None:
             state = select_kda_replay_state(
                 spec_config=spec_config,
                 manager_cls=manager_cls,
@@ -1604,6 +1613,7 @@ class MixedMambaHybridCacheManager(KVCacheManager, MambaCacheManager, MambaHybri
         use_replay_state_update: bool | None = False,
         mamba_ssm_stochastic_rounding: bool = False,
         kda_replay_num_spec: Optional[int] = None,
+        kda_fused_verify_unsupported_reason: Optional[str] = None,
         # Per-pool configurations forwarded to the C++ KVCacheManager ctor.
         # Lets a single manager host pools with mixed shapes (e.g. Gemma4
         # hybrid attention). See KVCacheManager.__init__.
@@ -1622,6 +1632,7 @@ class MixedMambaHybridCacheManager(KVCacheManager, MambaCacheManager, MambaHybri
             head_k_dim=mamba_d_state,
             head_dim=mamba_head_dim,
             conv_kernel=mamba_d_conv,
+            kda_fused_verify_unsupported_reason=kda_fused_verify_unsupported_reason,
         )
         assert not kv_cache_config.enable_block_reuse, (
             "mamba hybrid cache requires block reuse to be disabled in KV cache config"
@@ -2592,12 +2603,21 @@ def legacy_recurrent_manager_arguments(
     )
 
     if is_kimi_linear(config):
+        family_kwargs: Dict[str, object] = {"model_type": "kimi_linear"}
+        if issubclass(kv_cache_manager_cls, MixedMambaHybridCacheManager):
+            from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
+                kda_fused_verify_unsupported_reason,
+            )
+
+            reason = kda_fused_verify_unsupported_reason(model=model, pretrained_config=config)
+            if reason is not None:
+                family_kwargs["kda_fused_verify_unsupported_reason"] = reason
         # The MLA layers keep the absorbed latent cache: one head of the latent and RoPE widths.
         return (
             CacheTypeCpp.SELFKONLY,
             1,
             config.kv_lora_rank + config.qk_rope_head_dim,
-            {"model_type": "kimi_linear"},
+            family_kwargs,
         )
     if is_nemotron_hybrid(config):
         stochastic_rounding = getattr(quant_config, "mamba_ssm_stochastic_rounding", False)

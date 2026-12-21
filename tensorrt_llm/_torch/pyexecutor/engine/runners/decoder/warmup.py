@@ -44,7 +44,7 @@ from tensorrt_llm._torch.pyexecutor.workspace import EagerWorkspaceReclaimer
 from tensorrt_llm._torch.speculative import get_draft_kv_cache_manager
 from tensorrt_llm._torch.speculative.utils import get_draft_len_for_batch_size, get_static_draft_len
 from tensorrt_llm._utils import global_mpi_rank
-from tensorrt_llm.llmapi.llm_args import MiniMaxM3SparseAttentionConfig
+from tensorrt_llm.llmapi.llm_args import MiniMaxM3SparseAttentionConfig, PrefillCudaGraphBackend
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
@@ -398,6 +398,22 @@ class DecoderWarmup:
     def guided_decoder(self) -> CapturableGuidedDecoder | None:
         return self._inputs.guided_decoder
 
+    def _validate_breakable_cuda_graph_decode(self, kv_cache_manager) -> None:
+        """Validate KDA decode-kernel eligibility for generation-capable BCG workers."""
+        if (
+            self._config.prefill_cuda_graph_backend != PrefillCudaGraphBackend.BREAKABLE
+            or kv_cache_manager is None
+            or is_context_only_kv_cache(kv_cache_manager)
+        ):
+            return
+        model_config = getattr(self.model, "model_config", None)
+        if model_config is None:
+            return
+        for layer_ref in model_config.extra_attrs.get("kda_layers", {}).values():
+            layer = layer_ref()
+            if layer is not None:
+                layer.validate_breakable_cuda_graph_decode()
+
     def run(self, resource_manager: ResourceManager) -> EagerWorkspaceReclaimer | None:
         """Warm up and capture graphs; return the eager workspace reclaimer to serve with."""
         from tensorrt_llm._torch.modules.low_m_gemm import release_mma_staging_buffers
@@ -405,6 +421,7 @@ class DecoderWarmup:
         kv_cache_manager = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
+        self._validate_breakable_cuda_graph_decode(kv_cache_manager)
         # Warm here, not in AllReduce.__init__, to scope it to the LLM executor's graph capture.
         warmup_named_allreduce_topologies(self.model)
         from tensorrt_llm._torch.attention.backends.fmha.prims_ts_precompile import warmup_workers

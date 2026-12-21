@@ -31,6 +31,7 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     KDAReplayHost,
     KDAReplayState,
     _is_disagg_context_server,
+    kda_fused_verify_unsupported_reason,
     resolve_kda_spec_options,
 )
 from tensorrt_llm._torch.modules.kimi_kda.replay_region import KDAReplayRegion
@@ -160,6 +161,10 @@ class Glm5NextCacheManager(KDAReplayHost, MambaHybridCacheManagerV2):
         self._requested_num_spec = kda_replay_num_spec
         self._requested_draft_records = kda_draft_records
         self._kda_mtp_replay = kda_mtp_replay
+        self._kda_fused_verify_unsupported_reason = kda_fused_verify_unsupported_reason(
+            model=model,
+            model_config=model_config,
+        )
         self._kda_replay: KDAReplayState | None = None
         self._kda_replay_region: KDAReplayRegion | None = None
         pool_args.setdefault("conv_state_layout", "q_k_v")

@@ -675,6 +675,17 @@ class KDAReplayState:
             )
         if num_spec is None:
             return None
+        reason = kda_fused_verify_unsupported_reason(
+            model=kwargs.get("model"),
+            model_config=model_config,
+        )
+        if reason is not None:
+            if kwargs.get("kda_replay_num_spec") is not None:
+                raise ValueError(
+                    f"{reason}; unset kda_replay_num_spec to use intermediate "
+                    "verification or disable speculative decoding (speculative_config=None)."
+                )
+            return None
         model_dtype = geometry.conv_state_dtype
         ssm_cache_dtype = geometry.ssm_state_dtype
         quant_config = model_config.quant_config
@@ -1490,6 +1501,96 @@ def create_kda_replay_state(
     )
 
 
+_UNSET_GATE_BOUND = object()
+
+
+def resolve_kda_gate_lower_bound(pretrained_config: object | None) -> float | None | object:
+    """Resolve the effective KDA ``gate_lower_bound`` from ``pretrained_config``.
+
+    Returns ``_UNSET_GATE_BOUND`` when the config does not declare a KDA
+    ``linear_attn_config`` (for example, storage-only or non-KDA configs).
+    Matches the resolution order in ``Glm5NextLinearAttention`` and
+    ``KimiKDALinearAttention``.
+    """
+    if pretrained_config is None:
+        return _UNSET_GATE_BOUND
+    from tensorrt_llm._torch.pyexecutor.config_utils import (
+        is_glm5_next,
+        unwrap_glm5_next_text_config,
+        unwrap_kimi_text_config,
+    )
+
+    if is_glm5_next(pretrained_config):
+        text_config = unwrap_glm5_next_text_config(pretrained_config)
+        linear = getattr(text_config, "linear_attn_config", None)
+        if isinstance(linear, dict):
+            bound = (
+                linear["gate_lower_bound"]
+                if "gate_lower_bound" in linear
+                else getattr(text_config, "linear_lower_bound", -5.0)
+            )
+            if bound is None and linear.get("safe_gate", True):
+                return -5.0
+            return bound
+        return getattr(text_config, "linear_lower_bound", -5.0)
+
+    text_config = unwrap_kimi_text_config(pretrained_config)
+    linear = getattr(text_config, "linear_attn_config", None)
+    if isinstance(linear, dict):
+        return linear.get("gate_lower_bound", None)
+    return _UNSET_GATE_BOUND
+
+
+def kda_fused_verify_unsupported_reason(
+    *,
+    model: torch.nn.Module | None = None,
+    model_config: object | None = None,
+    pretrained_config: object | None = None,
+) -> str | None:
+    """Why fused KDA replay verification cannot run for this model or config, or ``None``.
+
+    Returns ``None`` when neither a built KDA model nor a KDA config is supplied
+    (storage-only constructors cannot infer a gate bound without a model).
+    """
+    from ._kda_kernels import is_kda_decode_bound_supported
+    from .kimi_kda_mixer import KimiKDALinearAttention
+
+    if isinstance(model, torch.nn.Module):
+        layers = [
+            module for module in model.modules() if isinstance(module, KimiKDALinearAttention)
+        ]
+        if layers:
+            for layer in layers:
+                if not is_kda_decode_bound_supported(layer.gate_lower_bound):
+                    return (
+                        "KDA fused speculative verification requires a finite non-positive "
+                        f"gate_lower_bound, got {layer.gate_lower_bound!r} on layer "
+                        f"{layer.layer_idx}"
+                    )
+                dispatch = getattr(layer, "_dispatch", None)
+                if dispatch is not None and not dispatch.uses_optimized_verify:
+                    return (
+                        "KDA fused speculative verification is disabled on layer "
+                        f"{layer.layer_idx} (verify_kernel_path={dispatch.verify_kernel_path!r})"
+                    )
+            return None
+
+    cfg = (
+        pretrained_config
+        if pretrained_config is not None
+        else getattr(model_config, "pretrained_config", None)
+    )
+    bound = resolve_kda_gate_lower_bound(cfg)
+    if bound is _UNSET_GATE_BOUND:
+        return None
+    if not is_kda_decode_bound_supported(bound):
+        return (
+            "KDA fused speculative verification requires a finite non-positive "
+            f"gate_lower_bound, got {bound!r}"
+        )
+    return None
+
+
 def select_kda_replay_state(
     *,
     spec_config: object | None,
@@ -1497,6 +1598,10 @@ def select_kda_replay_state(
     head_k_dim: int | None = None,
     head_dim: int | None = None,
     conv_kernel: int | None = None,
+    gate_lower_bound: Any = _UNSET_GATE_BOUND,
+    model: torch.nn.Module | None = None,
+    model_config: object | None = None,
+    pretrained_config: object | None = None,
 ) -> KDAReplayState | None:
     """Apply KDA fused-verify and manager gates at the feature owner."""
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
@@ -1504,6 +1609,15 @@ def select_kda_replay_state(
         MixedMambaHybridCacheManager,
     )
 
+    if (
+        kda_fused_verify_unsupported_reason(
+            model=model,
+            model_config=model_config,
+            pretrained_config=pretrained_config,
+        )
+        is not None
+    ):
+        return None
     manager_supports_replay = issubclass(
         manager_cls,
         (MambaHybridCacheManagerV2, MixedMambaHybridCacheManager),
@@ -1514,6 +1628,7 @@ def select_kda_replay_state(
         head_k_dim=head_k_dim,
         head_dim=head_dim,
         conv_kernel=conv_kernel,
+        gate_lower_bound=gate_lower_bound,
     )
     if num_spec is None:
         return None
@@ -1527,17 +1642,19 @@ def get_kda_replay_num_spec(
     head_k_dim: int | None = None,
     head_dim: int | None = None,
     conv_kernel: int | None = None,
+    gate_lower_bound: Any = _UNSET_GATE_BOUND,
 ) -> int | None:
     """Return the fused-verify replay width when its complete gate passes."""
     if spec_config is None or not manager_supports_replay:
         return None
-    from ._kda_kernels import kda_mtp_replay_num_spec
+    from ._kda_kernels import _UNSET, kda_mtp_replay_num_spec
 
     return kda_mtp_replay_num_spec(
         spec_config.tokens_per_gen_step - 1,
         head_k_dim=head_k_dim,
         head_dim=head_dim,
         conv_kernel=conv_kernel,
+        gate_lower_bound=_UNSET if gate_lower_bound is _UNSET_GATE_BOUND else gate_lower_bound,
     )
 
 
@@ -1603,9 +1720,11 @@ class KDAReplayHost(_KDAReplayHostBase):
     _requested_num_spec: int | None = None
     _mamba_ssm_stochastic_rounding: bool = False
     _requested_draft_records: bool = False
+    _kda_fused_verify_unsupported_reason: str | None = None
 
     def _initialize_spec_state(self) -> KDAIntermediateState | KDAReplayState | None:
-        num_spec = self._requested_num_spec
+        requested_num_spec = self._requested_num_spec
+        num_spec = requested_num_spec
         if num_spec is None:
             layout = self._state_layout
             if layout is not None and len(layout.ssm_state_shape) == 3:
@@ -1628,6 +1747,14 @@ class KDAReplayHost(_KDAReplayHostBase):
         if self.kda_context_only:
             return None
         if num_spec is not None:
+            reason = self._kda_fused_verify_unsupported_reason
+            if reason is not None:
+                if requested_num_spec is not None:
+                    raise ValueError(
+                        f"{reason}; unset kda_replay_num_spec to use intermediate "
+                        "verification or disable speculative decoding (speculative_config=None)."
+                    )
+                return KDAIntermediateState()
             self._kda_replay = create_kda_replay_state(
                 num_spec,
                 self._state_layout,
@@ -2124,6 +2251,10 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
         self._requested_num_spec = kda_replay_num_spec
         self._requested_draft_records = kda_draft_records
         self._kda_mtp_replay = kda_mtp_replay
+        self._kda_fused_verify_unsupported_reason = kda_fused_verify_unsupported_reason(
+            model=model,
+            model_config=model_config,
+        )
         self._kda_replay: KDAReplayState | None = None
         self._kda_replay_region: KDAReplayRegion | None = None
         pool_args.setdefault("conv_state_layout", "q_k_v")
@@ -2515,7 +2646,9 @@ __all__ = [
     "get_kda_replay_num_spec",
     "get_kimi_cache_params",
     "get_kimi_state_dtype",
+    "kda_fused_verify_unsupported_reason",
     "kda_mtp_replay_unsupported_reason",
+    "resolve_kda_gate_lower_bound",
     "resolve_kda_spec_options",
     "resolve_kimi_ssm_cache_dtype",
     "select_kda_replay_state",
