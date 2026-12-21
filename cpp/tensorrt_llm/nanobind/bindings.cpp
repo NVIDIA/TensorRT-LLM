@@ -87,15 +87,21 @@ using OptVec = std::optional<std::vector<T>>;
 
 namespace
 {
-// Check Py_IsInitialized() first because PyGILState_Check() returns 1 without an interpreter,
-// which causes PyEval_SaveThread() to abort the process.
+// Check Py_IsInitialized() and the current thread state instead of PyGILState_Check().
+// After any subinterpreter runs, PyGILState_Check() returns 1 on threads without the GIL,
+// which makes PyEval_SaveThread() abort the process.
 void* releaseGilIfHeld() noexcept
 {
-    if (Py_IsInitialized() != 0 && PyGILState_Check() != 0)
+    if (Py_IsInitialized() == 0)
     {
-        return PyEval_SaveThread();
+        return nullptr;
     }
-    return nullptr;
+#if PY_VERSION_HEX >= 0x030D0000
+    PyThreadState* const tstate = PyThreadState_GetUnchecked();
+#else
+    PyThreadState* const tstate = _PyThreadState_UncheckedGet();
+#endif
+    return tstate != nullptr ? PyEval_SaveThread() : nullptr;
 }
 
 void restoreGil(void* token) noexcept
