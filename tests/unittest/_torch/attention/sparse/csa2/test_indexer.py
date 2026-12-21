@@ -653,9 +653,13 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
     if get_sm_version() != 103:
         pytest.skip("SM103 only")
     monkeypatch.delenv(DISABLE_SM103_INDEXER_ENV, raising=False)
-    # Use a small tail tile with the production key width and kernel specialization.
-    from tensorrt_llm._torch.attention.backends.sparse.csa2 import metadata as planning
+    from types import SimpleNamespace
 
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import metadata as planning
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
+
+    # Use a small tail tile with the production key width and kernel specialization.
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
     assert not planning.full_prefill_worthwhile(4096, 32768)
     assert planning.full_prefill_worthwhile(32768, 32768)
     monkeypatch.setattr(planning, "FULL_PREFILL_MIN_ROWS", 128)
@@ -668,7 +672,29 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
     _plan_indexer(metadata)
     assert len(metadata.csa2_indexer_groups[0]) == 3
     expected = indexer(state, 0, rows)
+    # The estimator can use a smaller KV pool than the final executor.
+    layout = vars(manager.layout).copy()
+    layout["sliding_window"] = layout.pop("window_size")
+    config = SimpleNamespace(
+        pretrained_config=SimpleNamespace(**layout, num_attention_heads=128),
+        sparse_attention_config=None,
+        spec_config=None,
+        max_seq_len=manager.max_seq_len,
+        extra_attrs={},
+    )
+
+    def fixed_bytes():
+        return CSA2TrtllmAttention.runtime_workspace_fixed_bytes(
+            config,
+            Mapping(),
+            max_batch_size=1,
+            max_num_tokens=rows,
+            max_seq_len=1024,
+            enable_cuda_graph=False,
+        )
+
     monkeypatch.setenv("TRTLLM_THROWAWAY_TOPK", "0")
+    baseline_bytes = fixed_bytes()
     assert prewarm_full_prefill_topk(manager) is None
     monkeypatch.delenv("TRTLLM_THROWAWAY_TOPK")
     with monkeypatch.context() as context:
@@ -677,8 +703,11 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
     with monkeypatch.context() as context:
         context.setattr(torch.cuda, "mem_get_info", lambda: (0, 1 << 30))
         assert prewarm_full_prefill_topk(manager) is None
+    reserved = fixed_bytes() - baseline_bytes
+    before = torch.cuda.memory_allocated()
     runner = prewarm_full_prefill_topk(manager)
     assert runner is not None and runner.num_keys == width
+    assert reserved >= torch.cuda.memory_allocated() - before > 0
     assert runner.logits_dtype == torch.float32
     manager.throwaway_topk = runner
     _plan_indexer(metadata)
@@ -694,8 +723,18 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
         calls.append(kwargs["kv_prefix_len"])
         return run_chunk(q, weights, keys, scales, out, **kwargs)
 
+    accepted = []
+    try_run = indexer._try_run_throwaway
+
+    def record_selection(*args):
+        result = try_run(*args)
+        accepted.append(result)
+        return result
+
+    monkeypatch.setattr(indexer, "_try_run_throwaway", record_selection)
     monkeypatch.setattr(runner, "run_chunk", check_stage)
     actual = indexer(state, 0, rows)
+    assert accepted == [True]
     assert calls == [2 * width - rows + 1]
     assert torch.equal(actual, expected)
 
@@ -718,6 +757,7 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
         )
         assert torch.equal(indexer(state, 0, rows), expected)
         assert calls == [group.throwaway_prefix, shard.throwaway_prefix]
+        assert accepted == [True, True]
     _plan_indexer(metadata)
 
     # A rejected first tile must survive the next plan's status reset.
@@ -728,7 +768,9 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
         context.setattr(metadata, "indexer_max_chunk_size", 128)
         _plan_indexer(metadata)
         calls.clear()
+        accepted.clear()
         retried = indexer(tiny, 0, rows)
+        assert accepted == [False]
         assert calls == [group.throwaway_prefix + offset for offset in (0, 128, 256)]
         context.setattr(manager, "throwaway_topk", None)
         _plan_indexer(metadata)
@@ -750,7 +792,9 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
     )
     original = manager.index_pages
     manager.index_pages = _index_pages_from_rows(pack_rows(keys, "index"))
+    accepted.clear()
     selected = indexer(boundary, 0, rows)
+    assert accepted == [True]
     assert torch.equal(selected, torch.arange(512, device="cuda").expand_as(selected))
     # The live endpoint can shrink after planning. A now-invisible winner
     # must not displace the last visible key from the selection.
@@ -759,6 +803,7 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
         keys[-1, 0] = 2
         manager.index_pages = _index_pages_from_rows(pack_rows(keys, "index"))
         assert torch.equal(indexer(boundary, 0, rows), selected)
+        assert accepted == [True, False]
         keys[-1, 0] = 0
     # At a tie either of the two equal boundary scores is valid.
     keys[512] = keys[511]
@@ -775,7 +820,9 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
         return False
 
     monkeypatch.setattr(runner, "run_chunk", decline)
+    accepted.clear()
     assert torch.equal(indexer(state, 0, rows), expected)
+    assert accepted == [False]
     with monkeypatch.context() as context:
         context.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
         _plan_indexer(metadata)

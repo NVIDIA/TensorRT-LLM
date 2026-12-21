@@ -48,7 +48,7 @@ from ..dsa.indexer import (
     _split_prefill_queries,
 )
 from ..dsa.params import DSAParams
-from ..dsa.throwaway_topk import THROWAWAY_TOPK_ENV, ThrowawayPrefillTopK
+from ..dsa.throwaway_topk import THROWAWAY_TOPK_ENV, ThrowawayPrefillTopK, throwaway_topk_max_chunk
 from ..params import use_self_sampling_gvr
 from .block_select import PUBLISH_BLOCK, block_select_
 from .decode_select import (
@@ -91,9 +91,10 @@ if TYPE_CHECKING:
     from .cache_manager import CSA2CacheManager
 
 
-def prewarm_full_prefill_topk(manager: CSA2CacheManager) -> ThrowawayPrefillTopK | None:
-    """Build one MXFP4 workspace after KV allocation, before collective-bearing forwards."""
-    layout = manager.layout
+def full_prefill_workspace_bytes(layout: CSA2Layout, rows: int, max_seq_len: int) -> int:
+    """Bound one resident SM103 MXFP4 runner before the executor sizes the KV pool."""
+    keys = min(max_seq_len // 2, 1 << 19)
+    keys -= keys % 256
     if (
         not IS_CUTLASS_DSL_AVAILABLE
         or (layout.index_heads, layout.index_head_dim, layout.index_topk) != (32, 128, 512)
@@ -103,6 +104,28 @@ def prewarm_full_prefill_topk(manager: CSA2CacheManager) -> ThrowawayPrefillTopK
             for i in layout.kv_source_layer_ids
         )
         or not is_sm103_device()
+        or os.environ.get("TRTLLM_DISAGG_ROLE") == "generation"
+        or not full_prefill_worthwhile(rows, keys)
+    ):
+        return 0
+    try:
+        chunk = throwaway_topk_max_chunk()
+    except ValueError:
+        return 0
+    # The shared arena holds at most (18 * 512 + 8) int64 candidates per row
+    # or four dense recovery rows. Allow 8 KiB per row for Q, output, samples
+    # and metadata, plus key staging, scale scratch and fixed control buffers.
+    per_row = (18 * 512 + 8) * 8 + 8192
+    per_key = INDEX_DATA_BYTES + INDEX_SCALE_BYTES + 4 + 4 * 4
+    return chunk * per_row + keys * per_key + (1 << 20)
+
+
+def prewarm_full_prefill_topk(manager: CSA2CacheManager) -> ThrowawayPrefillTopK | None:
+    """Build one MXFP4 workspace after KV allocation, before collective-bearing forwards."""
+    layout = manager.layout
+    max_rows = manager.max_num_tokens or manager.max_seq_len
+    if (
+        not full_prefill_workspace_bytes(layout, max_rows, manager.max_seq_len)
         or torch.cuda.is_current_stream_capturing()
     ):
         return None
@@ -111,7 +134,6 @@ def prewarm_full_prefill_topk(manager: CSA2CacheManager) -> ThrowawayPrefillTopK
     max_keys = min(manager.max_seq_len // 2, capacity // 2, 1 << 19)
     # Keep the wrapper context bound valid for every width accepted by can_run.
     max_keys -= max_keys % 256
-    max_rows = manager.max_num_tokens or manager.max_seq_len
     if not full_prefill_worthwhile(max_rows, max_keys):
         return None
     try:

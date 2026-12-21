@@ -1322,6 +1322,7 @@ def test_csa2_prefill_workspace_requires_tp_agreement(peer_ready: bool, monkeypa
         pretrained_config=SimpleNamespace(index_n_heads=32, index_head_dim=128)
     )
     owner._config = SimpleNamespace(max_num_tokens=4096)
+    owner._warmup_timer = SimpleNamespace(purpose="final_executor")
     owner.dist.tp_allgather.return_value = [True, peer_ready]
     manager = Mock(
         spec=CSA2CacheManager, throwaway_topk=None, layout=SimpleNamespace(compress_ratios=[])
@@ -1330,10 +1331,16 @@ def test_csa2_prefill_workspace_requires_tp_agreement(peer_ready: bool, monkeypa
     with (
         patch.object(indexer, "prewarm_sparse_candidate_kernels", return_value=False),
         patch.object(indexer, "prewarm_prefill_topk", return_value=[]),
-        patch.object(indexer, "prewarm_full_prefill_topk", return_value=runner),
+        patch.object(indexer, "prewarm_full_prefill_topk", return_value=runner) as prewarm,
         patch.object(torch.cuda, "synchronize"),
     ):
+        owner._warmup_timer.purpose = "memory_profiling"
         DecoderWarmup._prewarm_csa2_sparse_indexer(owner, manager)
+        prewarm.assert_not_called()
+        owner.dist.tp_allgather.reset_mock()
+        owner._warmup_timer.purpose = "final_executor"
+        DecoderWarmup._prewarm_csa2_sparse_indexer(owner, manager)
+        prewarm.assert_called_once_with(manager)
 
     owner.dist.tp_allgather.assert_called_once_with(True)
     assert manager.throwaway_topk is (runner if peer_ready else None)

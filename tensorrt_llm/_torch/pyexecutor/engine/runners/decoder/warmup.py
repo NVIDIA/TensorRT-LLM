@@ -2125,6 +2125,8 @@ class DecoderWarmup:
             if (
                 runner is None
                 and self._config.max_num_tokens >= FULL_PREFILL_MIN_ROWS
+                # The fixed workspace reserve already includes the serving runner.
+                and self._warmup_timer.purpose != "memory_profiling"
                 and os.environ.get("TRTLLM_DISAGG_ROLE") != "generation"
             ):
                 runner = prewarm_full_prefill_topk(kv_cache_manager)
