@@ -129,6 +129,10 @@ def setup_case(tmp_path: Path) -> Case:
             "from ops import stable\nfrom helpers import new\ndef read(): return new()\n",
         ),
         (
+            "@register\nclass Plugin: pass\nfrom ops import old, stable\ndef read(): return old()\n",
+            "from ops import stable\nfrom helpers import new\ndef read(): return new()\n",
+        ),
+        (
             "from __future__ import annotations\n\nfrom typing import TYPE_CHECKING, List\n",
             "from typing import TYPE_CHECKING\n",
         ),
