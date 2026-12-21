@@ -26,8 +26,9 @@ This module provides low-level CUDA VMM operations including:
 from __future__ import annotations
 
 import functools
+import math
 import platform
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 
@@ -107,7 +108,11 @@ def align_down(value: int, alignment: int) -> int:
     return (value // alignment) * alignment
 
 
-def get_allocation_prop(device_id: int, fabric_only: bool = True) -> cuda.CUmemAllocationProp:
+def get_allocation_prop(
+    device_id: int,
+    fabric_only: bool = True,
+    handle_type: Optional[cuda.CUmemAllocationHandleType] = None,
+) -> cuda.CUmemAllocationProp:
     """Get allocation property for MNNVL memory.
 
     Args:
@@ -120,6 +125,8 @@ def get_allocation_prop(device_id: int, fabric_only: bool = True) -> cuda.CUmemA
             ``cuMemCreate`` call matches what ``transport.py`` will later
             export — see the docstring of :func:`peer_handle_type` for the
             arch table.
+        handle_type: Explicit shareable handle type to set, bypassing
+            ``fabric_only`` and :func:`peer_handle_type` when provided.
 
     Returns:
         CUmemAllocationProp configured for the device.
@@ -132,7 +139,9 @@ def get_allocation_prop(device_id: int, fabric_only: bool = True) -> cuda.CUmemA
     allocation_prop.type = cuda.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
     allocation_prop.location = location
 
-    if fabric_only:
+    if handle_type is not None:
+        allocation_prop.requestedHandleTypes = handle_type
+    elif fabric_only:
         allocation_prop.requestedHandleTypes = (
             cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
         )
@@ -141,33 +150,67 @@ def get_allocation_prop(device_id: int, fabric_only: bool = True) -> cuda.CUmemA
         # ``transport.py`` independently calls ``peer_handle_type()`` to
         # decide the export/import side; routing the create side through
         # the same helper guarantees the two cannot drift.
-        allocation_prop.requestedHandleTypes = peer_handle_type()
+        allocation_prop.requestedHandleTypes = peer_handle_type(device_id)
 
     return allocation_prop
 
 
+def _get_va_reservation_granularity(device_id: int) -> int:
+    """Query a VA reservation alignment compatible with peer handles without probing cuMemCreate."""
+    option = cuda.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED
+    unsupported = (
+        cuda.CUresult.CUDA_ERROR_NOT_SUPPORTED,
+        cuda.CUresult.CUDA_ERROR_NOT_PERMITTED,
+        cuda.CUresult.CUDA_ERROR_INVALID_VALUE,
+    )
+    posix_t = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+    fabric_t = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+    candidates = (fabric_t, posix_t) if "aarch64" in platform.machine().lower() else (posix_t,)
+    granularities: list[int] = []
+    last_unsupported_err = None
+    for candidate in candidates:
+        prop = get_allocation_prop(device_id, handle_type=candidate)
+        err, gran = cuda.cuMemGetAllocationGranularity(prop=prop, option=option)
+        if err in unsupported:
+            last_unsupported_err = err
+            continue
+        granularities.append(check_cu_result((err, gran)))
+    if not granularities:
+        assert last_unsupported_err is not None
+        check_cu_result((last_unsupported_err,))
+    return math.lcm(*granularities)
+
+
 @functools.lru_cache(maxsize=None)
-def _get_allocation_granularity_cached(device_id: int) -> int:
+def _get_allocation_granularity_cached(
+    device_id: int,
+    handle_type: Optional[cuda.CUmemAllocationHandleType] = None,
+) -> int:
     """Cached implementation of get_allocation_granularity (thread-safe via lru_cache)."""
-    allocation_prop = get_allocation_prop(device_id)
+    allocation_prop = get_allocation_prop(device_id, handle_type=handle_type)
     option = cuda.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED
     return check_cu_result(cuda.cuMemGetAllocationGranularity(prop=allocation_prop, option=option))
 
 
-def get_allocation_granularity(device_id: int, use_cache: bool = True) -> int:
+def get_allocation_granularity(
+    device_id: int,
+    use_cache: bool = True,
+    handle_type: Optional[cuda.CUmemAllocationHandleType] = None,
+) -> int:
     """Get allocation granularity for VMM on the specified device.
 
     Args:
         device_id: CUDA device ordinal.
         use_cache: If True, cache and reuse granularity per device (thread-safe).
+        handle_type: Optional shareable handle type to query granularity for.
 
     Returns:
         Allocation granularity in bytes (typically 2MB on GB200).
     """
     if use_cache:
-        return _get_allocation_granularity_cached(device_id)
+        return _get_allocation_granularity_cached(device_id, handle_type)
 
-    allocation_prop = get_allocation_prop(device_id)
+    allocation_prop = get_allocation_prop(device_id, handle_type=handle_type)
     option = cuda.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED
     return check_cu_result(cuda.cuMemGetAllocationGranularity(prop=allocation_prop, option=option))
 
@@ -192,24 +235,31 @@ def get_access_desc(device_id: int) -> cuda.CUmemAccessDesc:
     return madesc
 
 
-def peer_handle_type() -> cuda.CUmemAllocationHandleType:
-    """Return the appropriate peer-shareable handle type for the current arch.
+def peer_handle_type(device_id: Optional[int] = None) -> cuda.CUmemAllocationHandleType:
+    """Return the appropriate peer-shareable handle type for ``device_id``.
 
-    On aarch64 (GB200) we use ``CU_MEM_HANDLE_TYPE_FABRIC`` which routes
-    through the IMEX channel.  On x86_64 (B200/H100/H200 single-node hosts
-    with no IMEX) ``CU_MEM_HANDLE_TYPE_FABRIC`` is denied with
-    ``CUDA_ERROR_NOT_PERMITTED`` (800), so we use
-    ``CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`` and exchange the FDs
-    between sibling MPI workers via ``pidfd_open`` / ``pidfd_getfd``
-    (mirrors ``MnnvlMemory.get_allocation_prop`` in ``mnnvl_memory.py``).
+    Delegates to :meth:`MnnvlMemory.get_allocation_prop` so DWDP and MnnvlMemory
+    select the same handle type. Returns ``CU_MEM_HANDLE_TYPE_FABRIC`` on aarch64
+    when fabric handles are usable, and ``CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR``
+    otherwise.
     """
     arch = platform.machine().lower()
-    if "aarch64" in arch:
-        return cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
-    return cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+    if "aarch64" not in arch:
+        return cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+    if device_id is None:
+        if not torch.cuda.is_available():
+            return cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+        device_id = torch.cuda.current_device()
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+    return MnnvlMemory.get_allocation_prop(device_id).requestedHandleTypes
 
 
-def create_fabric_handle(size: int, device_id: int) -> int:
+def create_fabric_handle(
+    size: int,
+    device_id: int,
+    handle_type: Optional[cuda.CUmemAllocationHandleType] = None,
+) -> int:
     """Create a peer-shareable memory handle.
 
     The handle type is selected by ``peer_handle_type()``: FABRIC on
@@ -219,6 +269,7 @@ def create_fabric_handle(size: int, device_id: int) -> int:
     Args:
         size: Size in bytes (must be aligned to granularity).
         device_id: CUDA device ordinal.
+        handle_type: Explicit shareable handle type when the group already agreed.
 
     Returns:
         Handle as integer.
@@ -226,7 +277,7 @@ def create_fabric_handle(size: int, device_id: int) -> int:
     Raises:
         RuntimeError: If creation fails.
     """
-    allocation_prop = get_allocation_prop(device_id, fabric_only=False)
+    allocation_prop = get_allocation_prop(device_id, fabric_only=False, handle_type=handle_type)
     handle = check_cu_result(cuda.cuMemCreate(size, allocation_prop, flags=0))
     return int(handle)
 
@@ -249,9 +300,10 @@ def create_local_handle(size: int, device_id: int) -> int:
     Raises:
         RuntimeError: If creation fails.
     """
-    allocation_prop = get_allocation_prop(device_id, fabric_only=False)
-    # Override to HANDLE_TYPE_NONE (no shareable handle)
-    allocation_prop.requestedHandleTypes = cuda.CUmemAllocationHandleType(0)
+    allocation_prop = get_allocation_prop(
+        device_id,
+        handle_type=cuda.CUmemAllocationHandleType(0),
+    )
     handle = check_cu_result(cuda.cuMemCreate(size, allocation_prop, flags=0))
     return int(handle)
 
@@ -467,10 +519,11 @@ class VMMHandle:
             size: Size in bytes (will be aligned to granularity).
             device_id: CUDA device ordinal.
         """
-        granularity = get_allocation_granularity(device_id)
+        handle_type = peer_handle_type(device_id)
+        granularity = get_allocation_granularity(device_id, handle_type=handle_type)
         aligned_size = align_up(size, granularity)
 
-        self._handle = create_fabric_handle(aligned_size, device_id)
+        self._handle = create_fabric_handle(aligned_size, device_id, handle_type=handle_type)
         self._size = aligned_size
         self._device_id = device_id
         self._released = False
@@ -537,7 +590,7 @@ class VARegion:
             device_id: CUDA device ordinal.
         """
         self._device_id = device_id
-        self._granularity = get_allocation_granularity(device_id)
+        self._granularity = _get_va_reservation_granularity(device_id)
         aligned_size = align_up(size, self._granularity)
 
         self._va = reserve_va(aligned_size, self._granularity)

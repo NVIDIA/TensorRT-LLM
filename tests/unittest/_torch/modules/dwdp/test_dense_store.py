@@ -402,3 +402,42 @@ def test_a_refused_store_handle_is_named_with_its_chunk_size_and_layers(
         r"cuda:0 failed: injected failure of create #1",
         message,
     ), message
+
+
+def test_fabric_store_uses_fabric_granularity_ignoring_larger_posix_recommendation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FABRIC-only dense store sizing must follow FABRIC granularity, not POSIX recommendations."""
+    real_get_granularity = vmm.get_allocation_granularity
+    posix = vmm.cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+    layout = collect(2, chunk_mb=1)
+    fake = FakeVmm(monkeypatch)
+    monkeypatch.setattr(vmm, "get_allocation_granularity", real_get_granularity)
+    monkeypatch.setattr(vmm.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(
+        vmm.cuda,
+        "cuMemGetAllocationGranularity",
+        lambda prop, option: (
+            vmm.cuda.CUresult.CUDA_SUCCESS,
+            GRANULARITY * 4 if prop.requestedHandleTypes == posix else GRANULARITY,
+        ),
+    )
+    vmm._get_allocation_granularity_cached.cache_clear()
+    store = FabricShardStore(layout, 0, torch.device("cuda", 0))
+    try:
+        store.allocate()
+        own = store.export()
+        # Simulate a peer whose FABRIC and POSIX recommendations are both GRANULARITY (2 MiB).
+        peer_blobs = []
+        for chunk in layout.chunks:
+            blob = f"peer-1-chunk-{chunk.index}".encode()
+            peer_size = ((chunk.handle_bytes + GRANULARITY - 1) // GRANULARITY) * GRANULARITY
+            fake.payload_sizes[blob] = peer_size
+            peer_blobs.append(blob)
+        store.import_peers([own, peer_blobs])
+    finally:
+        mark = len(fake.calls)
+        store.release()
+        check_release(fake, mark)
+        assert fake.memory == {}
+        vmm._get_allocation_granularity_cached.cache_clear()

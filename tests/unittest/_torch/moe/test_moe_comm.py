@@ -3035,6 +3035,7 @@ def _worker_mnnvl_checkpoint_failure_injection(_unused=None) -> bool:
             start_address=1000,
             rank_stride=256,
             address_offset=32,
+            use_fabric=True,
             state=state,
         )
         _FailureInjectionMnnvlMemory.allocated_map = {obj.ptr: record}

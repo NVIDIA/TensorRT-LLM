@@ -278,6 +278,7 @@ class WeightBuffer:
         dwdp_size: int,
         device_id: int,
         num_slots: int,
+        granularity: Optional[int] = None,
     ) -> WeightBuffer:
         """Create all VA mappings and remote page pool.
 
@@ -299,6 +300,7 @@ class WeightBuffer:
             device_id: CUDA device ordinal.
             num_slots: Number of remote prefetch slots, each holding the
                 remote experts of one MoE layer.
+            granularity: Optional pre-agreed VMM allocation granularity in bytes.
 
         Returns:
             Ready-to-use WeightBuffer with all VA mappings established.
@@ -320,6 +322,7 @@ class WeightBuffer:
             dwdp_size=dwdp_size,
             device_id=device_id,
             num_slots=num_slots,
+            granularity=granularity,
         )
 
         try:
@@ -334,7 +337,10 @@ class WeightBuffer:
             slot_pages = _check_ring_fits(slot_sizes, buffer._pool_page_size, device_id)
 
             buffer._page_pool = PagePool.create(
-                slot_sizes, device_id, page_size=buffer._pool_page_size
+                slot_sizes,
+                device_id,
+                page_size=buffer._pool_page_size,
+                granularity=buffer._granularity,
             )
 
             # Step 3 & 4: Create composite VA mappings and tensor views
