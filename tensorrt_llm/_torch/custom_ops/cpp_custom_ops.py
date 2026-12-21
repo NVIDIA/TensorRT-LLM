@@ -336,6 +336,16 @@ def _register_fake():
             shape, dtype=out_dtype if out_dtype is not None else mat_a.dtype)
         return ret
 
+    if hasattr(torch.ops.trtllm, "sm103_fast_shared_fc2_ab"):
+
+        @torch.library.register_fake("trtllm::sm103_fast_shared_fc2_ab")
+        def _(hidden: torch.Tensor,
+              w2: torch.Tensor,
+              s2: torch.Tensor,
+              ctas: int,
+              enable_pdl: bool = True) -> torch.Tensor:
+            return hidden.new_empty((hidden.shape[0], w2.shape[0]))
+
     @torch.library.register_fake("trtllm::dsv3_router_gemm_op")
     def _(mat_a, mat_b, bias, out_dtype):
         shape = list(mat_a.shape)
@@ -507,6 +517,16 @@ def _register_fake():
           rope_cos_sin: Optional[torch.Tensor] = None) -> None:
         # Writes ``output`` (and ``output_scale``) in place and uses ``workspace`` as scratch.
         return None
+
+    @torch.library.register_fake(
+        "trtllm::csa2_fp4_paged_sparse_mqa_logits_sm103")
+    def _(q: torch.Tensor, scales: torch.Tensor, pages: torch.Tensor,
+          weights: torch.Tensor, schedule: torch.Tensor, blocks: int,
+          num_sms: int, enable_pdl: bool) -> torch.Tensor:
+        width = blocks * 8
+        stride = ((width + 511) // 512) * 512
+        return q.new_empty((q.shape[0], stride),
+                           dtype=torch.bfloat16)[:, :width]
 
     @torch.library.register_fake("trtllm::csa2_gather_rmsnorm_bf16_d512_sm103")
     def _(src: torch.Tensor, indices: torch.Tensor, weight: torch.Tensor,
@@ -1630,8 +1650,15 @@ def _register_fake():
             num_non_exiting_tiles = torch.empty((1, ),
                                                 dtype=torch.int32,
                                                 device=device)
+            from ..moe.fused_moe.routing import RoutingMethodType
+
+            # MiniMax2 routing writes bf16 weights whatever the bias dtype.
+            if routing_method_type == int(RoutingMethodType.MiniMax2):
+                token_final_scales_dtype = torch.bfloat16
+            else:
+                token_final_scales_dtype = routing_bias_dtype
             new_token_final_scales = torch.empty((num_tokens, top_k),
-                                                 dtype=routing_bias_dtype,
+                                                 dtype=token_final_scales_dtype,
                                                  device=device)
             return [
                 tile_idx_to_expert_idx, tile_idx_to_mn_limit,

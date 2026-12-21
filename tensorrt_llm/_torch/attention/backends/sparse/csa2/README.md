@@ -373,6 +373,12 @@ Normalization uses the shared `RMSNorm` module; index head weights are FP32,
 except that candidate consumers project BF16 weights, the dtype their sparse
 MQA logits read.
 
+On a full GB300 with attention TP1, the MXFP8 O-B AutoTuner can select
+Stream-K at 16 or 32 rows. Modeling V1 also uses Stream-K at eligible 64-row
+split mHC boundaries. FP32 fragment reduction can change BF16 rounding.
+`FORCE_DETERMINISTIC=1` disables these Stream-K paths.
+The separate 1536-row two-wave O-B tactic preserves K order.
+
 BF16 projection execution is the default. Optional
 `projection_quantization="mxfp8"` uses native MXFP8 linear/grouped output
 operations on SM100/SM103, with checkpoint scale validation and support for
@@ -475,6 +481,10 @@ Native CUDA and CuTe DSL paths on SM103 also accelerate decode,
 context staging, and bounded replay while retaining the upstream CuTe DSL /
 DeepGEMM / PyTorch paths as fallbacks:
 FP32 BlockSelect with optional candidate publication (`csa2_block_select_sm103`),
+FP32 bucketed fused decode Top-K (`csa2_cand_bucketed_topk_sm103`,
+1,024–4,096 columns with 64-row pages) and MXFP4 paged sparse MQA
+(`csa2_fp4_paged_sparse_mqa_logits_sm103`, 1,024–4,096 rows,
+2,048 candidate blocks, and 148 or 152 SMs) in the built-in CSA2 indexer,
 block-mapped Top-K (`csa2_sparse_topk_blocks_sm103`, width 16384 -> 512),
 single-CTA mapped radix Top-K (`csa2_mapped_radix_topk_sm103`, width <= 16384 -> 512),
 1-wave multi-CTA/SM ReindexSelect (`csa2_reindex_select_sm103` for batches above
@@ -484,6 +494,9 @@ stay on the CuTe DSL cluster kernel), fused Pre-MQA metadata + DeepGEMM schedule
 dynamic-scale dequantization (`csa2_stage_compact_dedup_sm103`,
 `csa2_stage_dequant_sm103`), work-balanced multi-request paged MQA full
 logits (`full_logits.py`, up to 4 requests x 8 rows, width >= 512),
+native FP4 paged MQA split rows from 256 rows for two and three queries
+(only pairs can publish, when the table spans all candidate blocks) and FP32 scheduling
+tactics for two, three, four and six queries,
 the SM103 TP8 8-head direct decode (`csa2_h8_sparse_decode`) and low-M MXFP8
 projection kernels (`csa2_rms_norm_mxfp8_1280`, `csa2_invrope_mxfp8_4096`),
 prefill prefix-key gather (`csa2_prefix_gather_sm103`, 256-bit transfers
@@ -503,10 +516,16 @@ It also disables index RoPE packing, mHC input reuse, O-B scheduling and the SM1
 Fallbacks include CuTe DSL, DeepGEMM, native FMHA with FP8 staging for 17–64 rows, and Triton RMSNorm and InvRoPE MXFP8.
 Some fallback reductions can differ by up to one BF16 ULP.
 Restart workers after changing the setting to refresh graph nodes and workspace reservations.
+The FP4 schedules preserve the FP32 reduction order. Each 32-head row doubles
+the first 24 ReLU values and halves their weights, including on the static path.
 
 The same switch also disables incremental page-table updates across batch sizes,
 packed uploads of changed rows, and the attention-DP unchanged-page check.
 The cache manager reads this switch when it creates the page tables.
+
+The Modeling V2 DeepSeek-V4.1 indexer keeps its existing scoring and selection.
+The built-in bucketed Top-K also checks the logits width during graph capture,
+where the width comes from the configured context limit divided by the ratio.
 
 ## Cache lifecycle and speculation
 
@@ -831,6 +850,9 @@ expressions. A steady generation step keeps the previous geometry and re-reads
 the page tables when a request joins, rows are remapped, or a request's page
 storage may have changed. It validates the write pages for joining and changed
 requests before those tables are used.
+
+CSA2 uses `decode_page_changes` by default to check the advance and page boundaries in one CPU pass.
+A discontinuity requires full preparation. NumPy performs the same check when the binding is unavailable or declines the inputs.
 
 `set_source_batch()` permits encoder source lengths to differ from decoder
 query lengths. Compressor output capacity follows source rows; incomplete

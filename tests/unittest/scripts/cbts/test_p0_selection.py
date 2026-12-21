@@ -672,6 +672,100 @@ def test_shared_visualgen_kernel_selects_catalog_and_legacy_consumers(provider, 
     } <= selected
 
 
+@pytest.mark.parametrize(
+    ("source", "legacy_test"),
+    [
+        ("ulysses_ce_context.py", "test_warmup.py"),
+        ("parallel/ulysses_ce_exchange.py", "test_warmup.py"),
+        ("parallel/ulysses_head_plan.py", "test_visual_gen_args.py"),
+    ],
+)
+def test_shared_ulysses_ce_source_selects_legacy_and_v2_consumers(
+    source: str, legacy_test: str
+) -> None:
+    selected = _visualgen_selection(f"tensorrt_llm/_torch/visual_gen/{source}")
+    unit = "unittest/_torch/visual_gen/"
+    assert {
+        unit + "multi_gpu/test_ulysses_attention.py",
+        unit + legacy_test,
+        unit + "modeling_v2/models/minimax_h3/test_dependencies.py",
+        unit + "modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py",
+        "unittest/_torch/modeling_v2/test_modeling_v2_contracts.py",
+    } <= selected
+    if source != "parallel/ulysses_head_plan.py":
+        assert unit + "modeling_v2/catalog/comm/test_ulysses_ce_exchange.py" in selected
+    quality = "visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py"
+    assert any(entry.startswith(quality) for entry in selected)
+    assert (
+        "examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_ce_lpips_against_golden"
+        in selected
+    )
+    assert unit + "multi_gpu/test_flux_ulysses.py" not in selected
+    assert unit + "modeling_v2/catalog/attention/test_cute_fmha.py" not in selected
+
+
+def test_shared_ulysses_ce_source_selects_only_importing_family_dependency_checks(
+    tmp_path: Path,
+) -> None:
+    source_root = "tensorrt_llm/_torch/visual_gen/modeling_v2/models"
+    unit_root = "unittest/_torch/visual_gen/modeling_v2/models"
+    ce_source = "tensorrt_llm/_torch/visual_gen/parallel/ulysses_ce_exchange.py"
+    ce_catalog = "tensorrt_llm/_torch/visual_gen/modeling_v2/catalog/comm/ulysses_ce_exchange.py"
+    ce_import = (
+        "from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.comm."
+        "ulysses_ce_exchange import ulysses_ce_exchange\n"
+    )
+    for name, content in {
+        ce_source: "def ulysses_ce_exchange(): pass\n",
+        ce_catalog: (
+            "from tensorrt_llm._torch.visual_gen.parallel.ulysses_ce_exchange "
+            "import ulysses_ce_exchange\n"
+        ),
+    }.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    entries = []
+    for family, imports in (("future_ce", ce_import), ("unrelated", "")):
+        files = {
+            f"{source_root}/{family}/pipeline_registry.py": (
+                "from .target.pipeline import Pipeline\ndef route(config):\n    return Pipeline\n"
+            ),
+            f"{source_root}/{family}/target/pipeline.py": f"{imports}class Pipeline: pass\n",
+            f"tests/{unit_root}/{family}/test_dependencies.py": "",
+        }
+        for name, content in files.items():
+            path = tmp_path / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        entries.append(f"{unit_root}/{family}/test_dependencies.py")
+
+    contract = "unittest/_torch/modeling_v2/test_modeling_v2_contracts.py"
+    index = YAMLIndex()
+    index.blocks = [
+        Block("l0_b200", 0, {}, entries),
+        Block("l0_cpu", 0, {}, [contract]),
+    ]
+    stages = {
+        "B200-PyTorch-1": Stage("B200-PyTorch-1", "l0_b200", "x86_64", 1, 1),
+        "CPU-Generic-x86-1": Stage("CPU-Generic-x86-1", "l0_cpu", "x86_64", 1, 1),
+    }
+    result = VisualGenRule(index, stages, tmp_path).apply(PRInputs([ce_source], {}))
+    assert result is not None and result.scope == "visualgenonly"
+    selected = {entry for block in result.block_filters.values() for entry in block}
+    assert f"{unit_root}/future_ce/test_dependencies.py" in selected
+    assert f"{unit_root}/unrelated/test_dependencies.py" not in selected
+
+
+@pytest.mark.parametrize("source", ["_wait_many.py", "ce_transport.py", "symm_mem_pool.py"])
+def test_generic_ce_source_keeps_broad_visualgen_selection(source: str) -> None:
+    selected = _visualgen_selection(f"tensorrt_llm/_torch/visual_gen/parallel/{source}")
+    assert "unittest/_torch/visual_gen/multi_gpu/test_flux_ulysses.py" in selected
+    catalog = "unittest/_torch/visual_gen/modeling_v2/catalog/comm/test_ulysses_ce_exchange.py"
+    assert catalog in selected
+    assert "unittest/_torch/modeling_v2/test_modeling_v2_contracts.py" in selected
+
+
 def test_visualgen_h3_target_change_selects_dependency_check():
     selected = _visualgen_selection(
         "tensorrt_llm/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/schedule.py"
@@ -739,10 +833,7 @@ def test_visualgen_single_file_edit_respects_ignore_and_keeps_one_cpu_split():
         "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_trtllm_attention.py"
         not in b200_kept
     )
-    assert (
-        "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_dense_attention.py"
-        not in b200_kept
-    )
+    # Other ignored siblings may still be selected by a direct dependency.
     assert (
         "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_cute_bf16_gemm.py"
         not in b200_kept

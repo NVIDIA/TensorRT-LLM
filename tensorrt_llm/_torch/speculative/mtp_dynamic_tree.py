@@ -531,6 +531,7 @@ class MTPEagleDynamicTreeWorker(MTPEagleWorker):
         # Context requests: accept the sampled golden token only.
         accepted_tokens[:num_contexts, 0].copy_(target_tokens[:num_contexts])
 
+        tree_valid = None
         if num_gens > 0:
             spec_tree_manager = self.spec_tree_manager
             target_predict = self._target_predict_buf[:num_gens]
@@ -588,7 +589,11 @@ class MTPEagleDynamicTreeWorker(MTPEagleWorker):
             ).to(torch.int32)
 
         num_accepted_tokens = self._apply_force_accepted_tokens(
-            num_accepted_tokens, num_contexts, self.max_draft_len
+            num_accepted_tokens,
+            num_contexts,
+            self.max_draft_len,
+            spec_metadata=spec_metadata,
+            tree_valid=tree_valid,
         )
         return accepted_tokens, num_accepted_tokens
 

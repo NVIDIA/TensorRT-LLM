@@ -1862,6 +1862,7 @@ def _make_v2_multimodal_scheduler(
 ) -> tuple[MultimodalScheduler, dict[int, int]]:
     kv_allocated = {}
     manager = Mock(spec=KVCacheManagerV2)
+    manager.dkv = None
     manager.kv_connector_manager = None
     manager.completion_admission_blocked.return_value = False
     manager.reserve_context_completion.return_value = True

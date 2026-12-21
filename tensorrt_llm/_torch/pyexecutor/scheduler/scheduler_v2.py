@@ -144,6 +144,11 @@ class BudgetTracker:
         if peft_pages > 0:
             self.commit_peft(req, peft_pages)
 
+    def commit_generation_prefix(self, num_tokens: int, num_requests: int) -> None:
+        """Charge a batch of single-beam generation requests without PEFT."""
+        self.num_tokens += num_tokens
+        self.num_requests += num_requests
+
     def hold(self, num_tokens: int, num_requests: int) -> None:
         """Set tokens and request slots aside for requests scheduled later in the iteration."""
         self.num_tokens += num_tokens
@@ -278,6 +283,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     _guarantees_completion: bool = False
     # Managers whose remote cache level failing stops this rank (recover_lost_kv_per_rank=False); empty otherwise.
     _lockstep_remote_managers: tuple = ()
+    _schedule_generation_prefix: Callable | None = None
 
     _ctx_decoder_held = False
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
@@ -320,6 +326,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         ctx_oop_retry_gate: Optional[bool] = None,
         context_chunk_cap: Optional[ContextChunkCapConfig] = None,
         context_demotion_probe: bool = False,
+        native_generation_admission: bool = False,
     ) -> None:
         """``recover_lost_kv_per_rank`` False is for ranks that schedule in lock step (TP without attention DP, CP,
         PP): a failed remote cache level then raises RemoteMemError out of ``schedule_request`` instead of re-matching,
@@ -338,6 +345,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             f"KVCacheV2Scheduler requires KVCacheManagerV2, got {type(kv_cache_manager).__name__}"
         )
         self.kv_cache_manager = kv_cache_manager
+        if kv_cache_manager.dkv is not None:
+            if (
+                draft_kv_cache_manager is not None
+                and draft_kv_cache_manager is not kv_cache_manager
+            ):
+                raise ValueError("DKV does not support a separate draft manager")
+            # Losing one shard invalidates the logical block for every rank.
+            recover_lost_kv_per_rank = False
         self.draft_kv_cache_manager = draft_kv_cache_manager
         self.enable_joint_kv_cache_reuse = kv_cache_manager.enable_joint_kv_cache_reuse
         # The draft pool to keep in lockstep with the target, or None when
@@ -455,6 +470,38 @@ class KVCacheV2Scheduler(RequestScheduler):
         self.has_cp_helix = kv_cache_manager._has_cp_helix
         # Every request runs at exactly max_beam_width (checked on admission).
         self._single_beam = kv_cache_manager.max_beam_width == 1
+        self._generation_in_progress_state_value = LlmRequestState.GENERATION_IN_PROGRESS.value
+        self._schedule_generation_prefix = None
+        if _env_switch("TLLM_V2_GEN_HOST_CPP", native_generation_admission):
+            if type(self) is not KVCacheV2Scheduler:
+                reason = "custom scheduler"
+            elif not self._single_beam:
+                reason = "beam search"
+            elif self.peft_cache_manager is not None:
+                reason = "PEFT"
+            elif (
+                not no_schedule_until_state.value
+                <= self._generation_in_progress_state_value
+                < no_schedule_after_state.value
+            ):
+                reason = "generation outside the scheduled state range"
+            else:
+                try:
+                    from tensorrt_llm.bindings.internal import gen_host
+                except ImportError:
+                    reason = "missing gen_host binding"
+                else:
+                    self._schedule_generation_prefix = gen_host.schedule_generation_prefix
+                    reason = None
+            if reason is not None:
+                logger.warning_once(
+                    f"Native generation admission unavailable ({reason}). Using Python.",
+                    key=f"native_generation_prefix_{reason}",
+                )
+            else:
+                logger.info(
+                    "KVCacheV2Scheduler enabled native generation admission for eligible batches."
+                )
         draft_mgr_name = (
             type(draft_kv_cache_manager).__name__ if draft_kv_cache_manager is not None else "None"
         )
@@ -978,6 +1025,25 @@ class KVCacheV2Scheduler(RequestScheduler):
         scheduled_encoder.sort(key=_get_lora_task_id)
         self._sort_requests(scheduled_ctx, scheduled_gen, has_chunking)
 
+        # A rank can skip a request before it reaches a cache claim.
+        # Compare complete schedules once, including empty batches.
+        dkv = self.kv_cache_manager.dkv
+        if dkv is not None:
+            decision = (
+                [r.py_request_id for r in scheduled_encoder],
+                [
+                    (r.py_request_id, r.context_current_position, r.context_chunk_size)
+                    for r in scheduled_ctx
+                ],
+                [r.py_request_id for r in scheduled_gen],
+                [r.py_request_id for r in evicted],
+                [r.py_request_id for r in recompute_paused],
+                [r.py_request_id for r in self._failed_requests],
+            )
+            decisions = dkv.all_gather(decision)
+            if any(other != decision for other in decisions):
+                raise RuntimeError(f"DKV ranks disagree on the schedule: {decisions}")
+
         return SchedulerOutput(
             encoder_requests=scheduled_encoder,
             context_requests=scheduled_ctx,
@@ -1199,6 +1265,71 @@ class KVCacheV2Scheduler(RequestScheduler):
         # --- Phase 1: generation / disagg only ---
         # Membership costs two binding calls per request; the set is usually empty.
         has_inflight = len(inflight_request_ids) > 0
+        if (
+            req_it_end > 2
+            and self._schedule_generation_prefix is not None
+            and not has_inflight
+            and exclusive_remote_mode is None
+            and budget.max_num_requests - budget.num_requests > 2
+            and requests_list[0].state_value == self._generation_in_progress_state_value
+        ):
+            req = requests_list[0]
+            head_tokens = 1 + get_draft_token_length(req)
+            max_tokens = budget.remaining_tokens
+            if max_tokens is not None and head_tokens > max_tokens:
+                req_it = req_it_end
+            else:
+                # Handle head refusals without a binding call. Keep the single-beam
+                # charge in sync with _try_schedule_generation and scheduleGenerationPrefix.
+                self._lost_kv_error = None
+                failed_allocation_tokens = None
+                if self._try_allocate_generation(req):
+                    req_it = 1
+                    tokens = 0
+                    remaining_tokens = None if max_tokens is None else max_tokens - head_tokens
+                    remaining_requests = budget.max_num_requests - budget.num_requests - 1
+                    if remaining_tokens != 0:
+                        admitted, tokens, failed_allocation_tokens = (
+                            self._schedule_generation_prefix(
+                                requests_list,
+                                remaining_requests,
+                                remaining_tokens,
+                                self._try_allocate_generation,
+                                req_it,
+                            )
+                        )
+                        req_it += admitted
+                    scheduled_gen = requests_list[:req_it]
+                    scheduled_beam_width = 1
+                    budget.commit_generation_prefix(head_tokens + tokens, req_it)
+                else:
+                    failed_allocation_tokens = head_tokens
+
+                if failed_allocation_tokens is not None:
+                    req = requests_list[req_it]
+                    action, tokens, scheduled_beam_width, req_it_end = (
+                        self._try_schedule_generation(
+                            req,
+                            budget,
+                            requests_list,
+                            req_it,
+                            req_it_end,
+                            recompute_pause_state,
+                            evicted,
+                            recompute_paused,
+                            inflight_request_ids,
+                            1,
+                            failed_allocation_tokens,
+                        )
+                    )
+                    if action is ScheduleAction.STOP:
+                        req_it = req_it_end
+                    else:
+                        if action is ScheduleAction.SCHEDULED:
+                            scheduled_gen.append(req)
+                            budget.commit(req, tokens, 0)
+                        req_it += 1
+
         while req_it < req_it_end:
             req = requests_list[req_it]
 
@@ -3309,32 +3440,41 @@ class KVCacheV2Scheduler(RequestScheduler):
         recompute_paused: RequestList,
         inflight_request_ids: set[int],
         scheduled_beam_width: int,
+        failed_allocation_tokens: int | None = None,
     ) -> tuple[ScheduleAction, int, int, int]:
         """Try to schedule a generation request.
 
         Returns ``(action, tokens, scheduled_beam_width, req_it_end)``.
         *tokens* is meaningful only when *action* is ``SCHEDULED``.
         """
-        beam_width = (
-            1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
-        )
-        req_tokens = beam_width + get_draft_token_length(req)
+        if failed_allocation_tokens is not None:
+            # Prefix admission already checked the budget and attempted allocation.
+            # Preserve the manager and any lost-KV error for the recovery steps below.
+            req_tokens = failed_allocation_tokens
+        else:
+            beam_width = (
+                1 if self._single_beam else req.get_beam_width_by_iter(for_next_iteration=False)
+            )
+            req_tokens = beam_width + get_draft_token_length(req)
 
-        if not budget.can_fit_tokens(req_tokens):
-            return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
+            if not budget.can_fit_tokens(req_tokens):
+                return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
 
-        if scheduled_beam_width == 0:
-            scheduled_beam_width = beam_width
-        elif scheduled_beam_width != beam_width:
-            return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
+            if scheduled_beam_width == 0:
+                scheduled_beam_width = beam_width
+            elif scheduled_beam_width != beam_width:
+                return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
 
-        self._lost_kv_error = None
-        success = self._try_allocate_generation(req)
+            self._lost_kv_error = None
+            if self._try_allocate_generation(req):
+                return ScheduleAction.SCHEDULED, req_tokens, scheduled_beam_width, req_it_end
+
         if self._lost_kv_error is not None:
             lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
             return lost, 0, scheduled_beam_width, req_it_end
 
-        if not success and self.kv_cache_manager.flush_deferred_closes():
+        success = False
+        if self.kv_cache_manager.flush_deferred_closes():
             # Finished requests whose close is deferred
             # (kv_cache_config.defer_generation_only_release) still hold pages.
             # Closing them now is never earlier than the immediate close they
