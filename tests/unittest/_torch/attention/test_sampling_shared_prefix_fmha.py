@@ -1208,7 +1208,7 @@ def _eagle3_llm(model, prompts, n, max_tokens, draft_len, block_reuse=True):
             use_kv_cache_manager_v2=True,
             free_gpu_memory_fraction=0.3,
         ),
-        cuda_graph_config=CudaGraphConfig(batch_sizes=[len(prompts) * n]),
+        cuda_graph_config=CudaGraphConfig(batch_sizes=[len(prompts) * n], enable_padding=True),
         skip_tokenizer_init=True,
         enable_iter_perf_stats=True,
     )
