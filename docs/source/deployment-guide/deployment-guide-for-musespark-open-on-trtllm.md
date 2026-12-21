@@ -304,7 +304,7 @@ The drafter trades time to first token for output speed. Results of 20-minute ru
 
 At 24 sessions, the drafter raises throughput by 51 % and doubles the median output speed. The median time to first token increases by 0.4 s. At 48 sessions, the drafter raises throughput by 23 % and the median output speed by 68 %. The median time to first token increases by 0.9 s.
 
-At 48 sessions the server runs close to its capacity, so the gain depends on the acceptance length. With the drafter's earlier revision (2026-10-16), the mean acceptance length was 2.5. Throughput then stayed at the level without speculation, and the median time to first token rose to 7.6 s. To measure the acceptance length on your own traffic, set `per_request_spec_decode_stats: true` in the configuration. Each chat completion then reports its accepted and drafted token counts.
+At 48 sessions the server runs close to its capacity, so the gain depends on the acceptance length. With the drafter's earlier revision (2026-10-16), the mean acceptance length was 2.5. Throughput then stayed at the level without speculation, and the median time to first token rose to 7.6 s. To measure the acceptance length on your own traffic, set `per_request_spec_decode_stats: true` in the configuration. Each choice of a chat completion then has a `speculative_decoding` object, and the request's acceptance length is `1 + total_accepted_draft_tokens / num_spec_steps`.
 
 ### Measuring with AgentX
 
