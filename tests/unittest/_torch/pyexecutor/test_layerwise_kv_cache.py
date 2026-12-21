@@ -76,7 +76,7 @@ def _recipe_args(*, speculative_config=None, **cache_options) -> SimpleNamespace
 )
 def test_recipe_rejects_unsupported_configuration(options, sm, error, monkeypatch):
     config = ModelConfig(
-        pretrained_config=LlamaConfig(num_hidden_layers=1),
+        pretrained_config=LlamaConfig.from_dict({"num_hidden_layers": 1}),
         attn_backend="TRTLLM",
         layerwise_kv_cache_quant_algos={"model.layers.0.self_attn": "NVFP4"},
     )
@@ -120,6 +120,7 @@ def _creator(config: ModelConfig, layers: dict[str, Attention]) -> KvCacheCreato
     config.extra_attrs["attn_layers"] = {name: ref(layer) for name, layer in layers.items()}
     creator = KvCacheCreator.__new__(KvCacheCreator)
     creator._model_engine = SimpleNamespace(model=SimpleNamespace(model_config=config))
+    creator._mapping = config.mapping
     creator._kv_cache_manager_cls = KVCacheManagerV2
     return creator
 
@@ -132,7 +133,7 @@ def _native_manager() -> FmhaManager:
 
 def test_nvfp4_kv_checks_decode_with_fp8_output() -> None:
     config = ModelConfig(
-        pretrained_config=LlamaConfig(num_hidden_layers=1, dtype=torch.float16),
+        pretrained_config=LlamaConfig.from_dict({"num_hidden_layers": 1, "dtype": torch.float16}),
         attn_backend="TRTLLM",
         layerwise_kv_cache_quant_algos={"model.layers.0.self_attn": "NVFP4"},
     )
@@ -168,7 +169,7 @@ def test_nvfp4_kv_checks_decode_with_fp8_output() -> None:
 
 def test_peer_failure_stops_recipe_setup(monkeypatch) -> None:
     config = ModelConfig(
-        pretrained_config=LlamaConfig(num_hidden_layers=1),
+        pretrained_config=LlamaConfig.from_dict({"num_hidden_layers": 1}),
         mapping=Mapping(world_size=2, tp_size=2),
         attn_backend="TRTLLM",
         layerwise_kv_cache_quant_algos={"model.layers.0.self_attn": "NVFP4"},
@@ -269,7 +270,7 @@ def test_recipe_checks_resolved_layer_geometry(field, value):
     layer = _attention(0, QuantConfig())
     setattr(layer, field, value)
     config = ModelConfig(
-        pretrained_config=Qwen3Config(num_hidden_layers=1, head_dim=128),
+        pretrained_config=Qwen3Config.from_dict({"num_hidden_layers": 1, "head_dim": 128}),
         layerwise_kv_cache_quant_algos={"model.layers.0.self_attn": "FP8"},
     )
     creator = _creator(config, {"0": layer})

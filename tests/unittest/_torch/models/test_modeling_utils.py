@@ -205,8 +205,8 @@ def test_qwen3vl_layerwise_kv_uses_checkpoint_names(
     model_cls = Qwen3MoeVLModel if moe else Qwen3VLModel
     prefix = "model.language_model.layers"
     config = ModelConfig(
-        pretrained_config=hf_config(
-            architectures=[architecture], vision_config={"deepstack_visual_indexes": []}
+        pretrained_config=hf_config.from_dict(
+            {"architectures": [architecture], "vision_config": {"deepstack_visual_indexes": []}}
         ),
         disable_mm_encoder=True,
         layerwise_kv_cache_quant_algos={
