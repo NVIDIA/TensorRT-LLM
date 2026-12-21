@@ -2884,7 +2884,7 @@ class _TorchLLM(BaseLLM):
             prompt_token_cache_config=self.args.prompt_token_cache_config,
             **input_processor_kwargs)
         self._tokenizer = self.input_processor.tokenizer
-        if self.args.tokenization_cache_split_encode:
+        if self.args.enable_tokenization_cache_split_encode:
             enable_cache_split_encode(self.input_processor)
 
         # Resolve encode_only mode (opt-in only)

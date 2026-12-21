@@ -823,4 +823,4 @@ def test_processor_split_encode_option_without_a_cache_warns(
     processor = _processor(monkeypatch, enabled=False)
     with patch.object(registry.logger, "warning") as warning:
         assert not enable_cache_split_encode(processor)
-    assert "tokenization_cache_split_encode is ignored" in warning.call_args.args[0]
+    assert "enable_tokenization_cache_split_encode is ignored" in warning.call_args.args[0]

@@ -9836,7 +9836,7 @@ class TorchLlmArgs(BaseLlmArgs):
         "Cache the tokenization of recent prompts so that a prompt extending a cached one only tokenizes its tail, which speeds up multi-turn serving with long prompts. Requires a fast tokenizer and applies only to prompts tokenized with add_special_tokens=False and no truncation. The output is identical to tokenizing the whole prompt.",
         status="prototype")
 
-    tokenization_cache_split_encode: bool = Field(
+    enable_tokenization_cache_split_encode: bool = Field(
         default=False,
         description=
         "With enable_tokenization_cache, the cache cuts the text that it tokenizes before occurrences of the "

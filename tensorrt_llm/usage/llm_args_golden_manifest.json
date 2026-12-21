@@ -513,6 +513,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "enable_tokenization_cache_split_encode"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "encode_only"
     },
     {
@@ -2513,11 +2518,6 @@
       "capture_policy": "int",
       "kind": "value",
       "path": "tensor_parallel_size"
-    },
-    {
-      "capture_policy": "bool",
-      "kind": "value",
-      "path": "tokenization_cache_split_encode"
     },
     {
       "allowed_values": [

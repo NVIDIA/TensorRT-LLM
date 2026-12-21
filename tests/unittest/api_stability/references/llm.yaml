@@ -250,7 +250,7 @@ methods:
         annotation: bool
         default: False
         status: prototype
-      tokenization_cache_split_encode:
+      enable_tokenization_cache_split_encode:
         annotation: bool
         default: False
         status: prototype

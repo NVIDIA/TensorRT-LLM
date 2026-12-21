@@ -215,9 +215,10 @@ def enable_cache_split_encode(input_processor: object) -> bool:
     """
     prefix_cache = prefix_token_cache_of(input_processor)
     if prefix_cache is None:
-        logger.warning("tokenization_cache_split_encode is ignored: the input "
-                       "processor has no prefix token cache "
-                       "(enable_tokenization_cache)")
+        logger.warning(
+            "enable_tokenization_cache_split_encode is ignored: the input "
+            "processor has no prefix token cache "
+            "(enable_tokenization_cache)")
         return False
     cache, cache_tokenizer = prefix_cache
     return cache.enable_split_encode(cache_tokenizer)

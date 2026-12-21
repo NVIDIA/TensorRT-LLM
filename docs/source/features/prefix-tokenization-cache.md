@@ -92,7 +92,7 @@ fails loudly rather than silently disabling a feature you turned on.
 - The router of a disaggregated server uses the same cache for its routing
   token ids when its `context_servers` / `generation_servers` section sets
   `enable_tokenization_cache`. The candidate scan runs outside the cache lock.
-  The router's cache does not apply `tokenization_cache_split_encode`.
+  The router's cache does not apply `enable_tokenization_cache_split_encode`.
 - An unexpected exception inside the cache disables it, with a warning, and the
   request is tokenized normally. A cache problem never fails a request.
 - The cache logs its configuration at startup and, every 1000 cache-eligible
@@ -104,14 +104,14 @@ fails loudly rather than silently disabling a feature you turned on.
 
 ## Split encode
 
-`tokenization_cache_split_encode: true` (prototype, off by default) makes the
+`enable_tokenization_cache_split_encode: true` (prototype, off by default) makes the
 cache tokenize the text it encodes in pieces. It needs
 `enable_tokenization_cache`; without the cache, the LLM logs a warning and
 ignores the option.
 
 ```yaml
 enable_tokenization_cache: true
-tokenization_cache_split_encode: true
+enable_tokenization_cache_split_encode: true
 ```
 
 - The cache cuts the text before occurrences of the tokenizer's BOS token.
