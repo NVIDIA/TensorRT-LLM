@@ -28,6 +28,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
@@ -87,7 +88,63 @@ constexpr std::string_view kFailedSuffix = ".failed";
 constexpr std::string_view kClaimPrefix = "claim.";
 constexpr mode_t kOthersWrite = S_IWGRP | S_IWOTH;
 
+CUresult copyBatch(CUdeviceptr* dst, CUdeviceptr* src, size_t* bytes, size_t count, CUstream stream) noexcept
+{
+    if (stream != nullptr && stream != CU_STREAM_LEGACY)
+    {
+        CUmemcpyAttributes attributes{};
+        attributes.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
+        attributes.flags = CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE;
+        size_t first = 0;
+        CUresult const result = cuMemcpyBatchAsync(dst, src, bytes, count, &attributes, &first, 1, stream);
+        if (result != CUDA_ERROR_NOT_SUPPORTED && result != CUDA_ERROR_INVALID_VALUE)
+        {
+            return result;
+        }
+    }
+    // Only retry this slice. Its sources remain immutable and its destinations are disjoint.
+    for (size_t i = 0; i < count; ++i)
+    {
+        CUresult const result = cuMemcpyAsync(dst[i], src[i], bytes[i], stream);
+        if (result != CUDA_SUCCESS)
+        {
+            return result;
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
 } // namespace
+
+void MappedCopyBatch::add(CUdeviceptr dst, CUdeviceptr src, size_t bytes)
+{
+    mDst[mCount] = dst;
+    mSrc[mCount] = src;
+    mBytes[mCount] = bytes;
+    if (++mCount == kCapacity)
+    {
+        flush();
+    }
+}
+
+void MappedCopyBatch::flush()
+{
+    if (mCount == 0)
+    {
+        return;
+    }
+    auto const result = copyBatch(mDst.data(), mSrc.data(), mBytes.data(), mCount, mStream);
+    mCount = 0;
+    if (result != CUDA_SUCCESS)
+    {
+        char const* name = nullptr;
+        cuGetErrorName(result, &name);
+        char message[192];
+        std::snprintf(message, sizeof(message), "KVCM2 remote level: direct mapped copy failed: %s (%d)",
+            name != nullptr ? name : "unknown CUDA error", static_cast<int>(result));
+        mClient.fail(message);
+    }
+}
 
 OwnedFd::~OwnedFd()
 {

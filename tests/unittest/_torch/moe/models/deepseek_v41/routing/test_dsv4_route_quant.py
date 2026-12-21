@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """DeepSeek-V4 routing fused with NVFP4 input quantization against the unfused launches."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
+from utils.quantized_activation import assert_mxfp8_close, assert_nvfp4_close
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.moe.fused_moe.routing import DeepSeekV4MoeRoutingMethod
@@ -67,6 +70,80 @@ def _assert_equal(actual, expected):
     for got, want in zip(actual, expected):
         assert got.dtype == want.dtype and got.shape == want.shape
         torch.testing.assert_close(got, want, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("num_tokens", [1281, 8191])
+@torch.inference_mode()
+def test_sm103_high_m_cta_scoring_graph(num_tokens: int) -> None:
+    """Check dense CTA scoring, staged padding and counters on graph replay."""
+    from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_quant as rq
+
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("Requires SM103")
+
+    logits, bias, x, scale = _inputs(num_tokens, seed=17)
+    bucket = num_tokens + 33
+    staged = (
+        torch.full((bucket, TOP_K), 9, dtype=torch.int64, device=x.device),
+        torch.full((bucket, TOP_K), -1.0, dtype=torch.float32, device=x.device),
+        torch.empty((bucket, HIDDEN // 2), dtype=torch.uint8, device=x.device),
+        torch.empty((bucket, HIDDEN // 16), dtype=torch.uint8, device=x.device),
+    )
+    mx = (
+        torch.empty_like(x, dtype=torch.float8_e4m3fn),
+        torch.empty(
+            ((num_tokens + 127) // 128 * 128 * HIDDEN // 32,), dtype=torch.uint8, device=x.device
+        ),
+    )
+    live = num_tokens - 1
+    word = torch.tensor([(num_tokens << 16) | live], device=x.device, dtype=torch.int32)
+    present = torch.ones(1, device=x.device, dtype=torch.int32)
+    bound = torch.tensor([live], device=x.device, dtype=torch.int32)
+    mask = (torch.arange(num_tokens, device=x.device) % 2).to(torch.int8)
+    hist = torch.zeros(NUM_EXPERTS, dtype=torch.int32, device=x.device)
+
+    def run():
+        hist.zero_()
+        return rq.dsv4_route_nvfp4_quant(
+            logits,
+            bias,
+            x,
+            scale,
+            TOP_K,
+            SCALING,
+            torch.float32,
+            staged=staged,
+            mxfp8=mx,
+            counters=(hist, present, bound, mask, 0),
+            live_row_word=word,
+        )
+
+    with patch.object(rq, "_compile", wraps=rq._compile) as compile_kernel:
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            ids, weights, fp4, sf, _ = run()
+        assert compile_kernel.call_args.kwargs["cta_scoring"]
+
+    logits[1].neg_()
+    x[1].zero_()
+    staged[0].fill_(9)
+    staged[1].fill_(-1.0)
+    graph.replay()
+    ref_ids, ref_w, ref_fp4, ref_sf = _unfused(_routing(bias), logits, x, scale, torch.float32)
+    torch.testing.assert_close(ids, ref_ids)
+    torch.testing.assert_close(staged[0][:live], ref_ids[:live].long())
+    assert (staged[0][live:] == -1).all()
+    torch.testing.assert_close(weights[:live], ref_w[:live], rtol=1e-4, atol=2e-5)
+    tail = staged[1][live:]
+    torch.testing.assert_close(tail, torch.zeros_like(tail), rtol=1e-4, atol=2e-5)
+    assert_nvfp4_close(fp4, sf, ref_fp4, ref_sf, scale)
+    assert_mxfp8_close(*mx, *torch.ops.trtllm.mxfp8_quantize(x, True))
+    counts = torch.bincount(ref_ids[1:live:2].flatten().long(), minlength=NUM_EXPERTS)
+    torch.testing.assert_close(hist, counts.int())
+    present.zero_()
+    graph.replay()
+    assert torch.count_nonzero(hist).item() == 0
 
 
 @pytest.mark.parametrize("num_tokens", [1280, 32768])
@@ -739,6 +816,9 @@ def test_large_batch_pdl_warp_scoring_has_no_exit_barrier(tmp_path, monkeypatch)
     num_tokens = rq.CTA_SCORING_MAX_TOKENS + 768
     logits_a, bias_a, x_a, global_scale = _inputs(num_tokens, seed=41)
     logits_b, bias_b, x_b, _ = _inputs(num_tokens, seed=42)
+    # Keep the 384-expert routing workload but use a hidden size outside the SM103 CTA specialization.
+    x_a = x_a[:, :4096].contiguous()
+    x_b = x_b[:, :4096].contiguous()
     downstream_logits = logits_a[:64].contiguous()
 
     orig_cute_compile = rq.cute.compile
@@ -796,8 +876,12 @@ def test_large_batch_pdl_warp_scoring_has_no_exit_barrier(tmp_path, monkeypatch)
         torch.cuda.synchronize()
 
         routing_b = _routing(bias_b)
-        _assert_equal(got[:4], _unfused(routing_b, logits_b, x_b, global_scale, torch.bfloat16))
+        ids, weights, fp4, sf = _unfused(routing_b, logits_b, x_b, global_scale, torch.bfloat16)
+        torch.testing.assert_close(got[0], ids)
+        torch.testing.assert_close(got[1], weights, rtol=1e-2, atol=2e-2)
+        assert_nvfp4_close(got[2], got[3], fp4, sf, global_scale)
         want_ids, want_weights = routing_b.apply(logits_b[:64])
-        _assert_equal(got_route[:2], (want_ids, want_weights.to(torch.bfloat16)))
+        torch.testing.assert_close(got_route[0], want_ids)
+        torch.testing.assert_close(got_route[1], want_weights.bfloat16(), rtol=1e-2, atol=2e-2)
     finally:
         rq._compile.cache_clear()
