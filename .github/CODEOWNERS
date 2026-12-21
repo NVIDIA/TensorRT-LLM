@@ -365,6 +365,8 @@
 /tensorrt_llm/_torch/attention/backends/sparse/*/cache_manager.py @NVIDIA/trt-llm-kv-cache-manager-devs
 /tensorrt_llm/_torch/modules/fla @NVIDIA/trt-llm-torch-attention-devs
 /tests/unittest/_torch/modules/fla @NVIDIA/trt-llm-torch-attention-devs
+# The KDA 2FP4 kernels, beside the KDA kernels in attention/kernels/blackwell/kimi_k3_kda.
+/tensorrt_llm/_torch/custom_ops/cute_dsl_kda_2fp4_* @NVIDIA/trt-llm-torch-attention-devs
 /tests/microbenchmarks/cute_dsl_kernels/paged_mqa_logits @NVIDIA/trt-llm-torch-attention-devs
 /scripts/trtllm_gen_fmha_stage_kv @NVIDIA/trt-llm-torch-attention-devs
 /tests/unittest/_torch/attention @NVIDIA/trt-llm-torch-attention-devs
@@ -611,6 +613,11 @@
 /tensorrt_llm/_torch/modeling_v2/models/deepseek_v41 @hbao-maker @NVIDIA/trt-llm-modeling-fallback
 /tests/unittest/_torch/modeling_v2/models/deepseek_v41 @hbao-maker @NVIDIA/trt-llm-modeling-fallback
 /tests/integration/defs/accuracy/modeling_v2/deepseek_v41 @hbao-maker @NVIDIA/trt-llm-modeling-fallback
+
+# Ergo: routing, targets, ops, and tests
+/tensorrt_llm/_torch/modeling_v2/models/ergo @erictsai-nv
+/tests/unittest/_torch/modeling_v2/models/ergo @erictsai-nv
+/tests/integration/defs/accuracy/modeling_v2/ergo @erictsai-nv
 
 # Uncomment only on release branches (e.g. release/0.19):
 # * @NVIDIA/trt-llm-release-branch-approval

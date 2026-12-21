@@ -4954,7 +4954,7 @@ def test_the_parsers_that_declare_single_call_stops():
         if parser_cls().single_call_stops
     }
     assert declaring == {
-        "deepseek_v32", "deepseek_v4", "deepseek_v41", "glm4", "glm47",
+        "deepseek_v32", "deepseek_v4", "deepseek_v41", "ergo", "glm4", "glm47",
         "kimi_k3"
     }
 
