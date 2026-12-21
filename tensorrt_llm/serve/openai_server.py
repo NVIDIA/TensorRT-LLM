@@ -2367,7 +2367,8 @@ class OpenAIServer(_VideoRoutesMixin):
 
     async def data_transceiver_state(self) -> JSONResponse:
         """Return the serialized DataTransceiverState as base64-encoded JSON."""
-        state = self.generator.get_data_transceiver_state()
+        getter = getattr(self.generator, "get_data_transceiver_state", None)
+        state = await asyncio.to_thread(getter) if callable(getter) else None
         if not state:
             return JSONResponse(
                 status_code=404,
@@ -5108,7 +5109,14 @@ class OpenAIServer(_VideoRoutesMixin):
         # Note: calling self.generator.disaggregated_params and startup_metrics below
         # may trigger an RPC sync call, blocking the server event loop. Since this server_info
         # is usually called only once before accepting requests, it's not a big concern.
-        content = {"disaggregated_params": self.generator.disaggregated_params}
+        try:
+            disaggregated_params = getattr(self.generator,
+                                           "disaggregated_params", {})
+        except NotImplementedError:
+            if self._has_cache_transceiver_config():
+                raise
+            disaggregated_params = {}
+        content = {"disaggregated_params": disaggregated_params}
         # A router or caller checks this before trusting prompt token ids that
         # another process rendered; it is computed once, then reused.
         render_fingerprint = getattr(self, "_render_fingerprint", None)
@@ -5151,8 +5159,11 @@ class OpenAIServer(_VideoRoutesMixin):
             live_tokens_per_block = await self._live_tokens_per_block()
             if live_tokens_per_block is not None:
                 content["tokens_per_block"] = live_tokens_per_block
-        content["startup_metrics"] = getattr(self.generator, "startup_metrics",
-                                             {})
+        try:
+            content["startup_metrics"] = getattr(self.generator,
+                                                 "startup_metrics", {})
+        except NotImplementedError:
+            content["startup_metrics"] = {}
         if self._is_external_grpc_engine():
             executor = getattr(self.generator, "_executor", None)
             engine_server_info = getattr(executor, "engine_server_info", None)

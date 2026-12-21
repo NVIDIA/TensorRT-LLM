@@ -21,12 +21,14 @@ from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager impo
     default_sparse_layer_ids,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
 from tensorrt_llm.logger import logger
 
 __all__ = [
     "NVFP4_INDEX_K_BYTES_PER_TOKEN",
     "NVFP4_INDEX_K_DIM",
     "MiniMaxM31KVCacheManagerV2",
+    "MiniMaxM31ZeroedKVCacheManagerV2",
     "get_sparse_disable_index_value_layer_ids",
 ]
 
@@ -162,3 +164,27 @@ class MiniMaxM31KVCacheManagerV2(MiniMaxM3KVCacheManagerV2, _IndexKViewShim):
             + num_sparse * NVFP4_INDEX_K_BYTES_PER_TOKEN
             + NVFP4_INDEX_K_DIM
         )
+
+
+class MiniMaxM31ZeroedKVCacheManagerV2(MiniMaxM31KVCacheManagerV2):
+    """`MiniMaxM31KVCacheManagerV2` whose pools are always zeroed at allocation.
+
+    The kernels that read whole pages (the sparse decode on a last page's tail, the NVFP4 index-K scorer) need every
+    byte no request wrote to be zero. The K / V, NVFP4 block scale and index-K views, the FP8 index-K sink and every
+    sparse cache arena are zeroed once, before any request runs, regardless of the base manager's zero-init setting.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for view in (
+            *self._kv_buffers.values(),
+            *self._block_scale_buffers.values(),
+            *self._index_k_buffers.values(),
+            self._nvfp4_index_k_sink,
+        ):
+            if view is not None:
+                view.zero_()
+        # An offloaded layer's arena view spans its whole pool with overlapping K and V planes, so each physical
+        # arena is cleared once as one contiguous byte range.
+        for base, nbytes in self._m3_arena_regions.items():
+            convert_to_torch_tensor(TensorWrapper(base, torch.uint8, [nbytes])).zero_()

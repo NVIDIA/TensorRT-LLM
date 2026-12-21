@@ -1202,8 +1202,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
             if side is not None:
                 torch.cuda.current_stream().wait_stream(side)
             if generation:
-                forward_args.mla_bmm1_scale = metadata.mla_bmm1_scale
-                forward_args.mla_bmm2_scale = metadata.mla_bmm2_scale
+                forward_args.bmm1_scale = metadata.mla_bmm1_scale
+                forward_args.bmm2_scale = metadata.mla_bmm2_scale
             elif forward_args.attention_input_type == AttentionInputType.context_only:
                 forward_args.quant_scale_qkv = forward_args.kv_scale_orig_quant
                 if inputs.projected_quant_q is not None:
