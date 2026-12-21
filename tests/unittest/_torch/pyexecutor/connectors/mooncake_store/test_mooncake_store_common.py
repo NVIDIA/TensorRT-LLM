@@ -863,6 +863,20 @@ def test_validate_node_budget_returns_the_figure_it_measured():
     assert validate_node_budget(config, ranks_on_node=2, available_bytes=available) is None
 
 
+def test_zero_claim_rank_participates_in_node_budget(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        validation_module, "_node_available_memory", lambda ranks: calls.append(ranks)
+    )
+    config = SimpleNamespace(
+        global_segment_size=0,
+        stage_through_host=False,
+        role=SimpleNamespace(loads=False, saves=False),
+    )
+    assert validate_node_budget(config, ranks_on_node=2) is None
+    assert calls == [2]
+
+
 class _MinLocalComm:
     """A local communicator whose MIN allreduce folds in the other ranks' readings."""
 

@@ -196,6 +196,36 @@ class TestBaseABC:
         assert target.kv_compression_manages_history is True
         assert draft.kv_compression_manages_history is True
 
+    def test_binding_is_published_only_after_peer_success(self):
+        method = KVCacheCompressionManager(_PhysicalLengthChangingConfig(algorithm="test"))
+        target, draft = _v2_manager(is_draft=False), _v2_manager(is_draft=True)
+        mapping = SimpleNamespace(world_size=2)
+
+        def check_before_vote(status, **kwargs):
+            assert status == 0
+            assert method.kv_cache_manager is method.draft_kv_cache_manager is None
+            assert (
+                not target.kv_compression_manages_history
+                and not draft.kv_compression_manages_history
+            )
+            return 1
+
+        with patch.object(util_mod.Distributed, "get") as group:
+            group.return_value.allreduce.side_effect = check_before_vote
+            with pytest.raises(RuntimeError, match="another rank"):
+                util_mod._bind_compression_manager(method, mapping, target, draft)
+            assert method.kv_cache_manager is method.draft_kv_cache_manager is None
+            group.return_value.allreduce.side_effect = None
+            group.return_value.allreduce.return_value = 0
+            util_mod._bind_compression_manager(method, mapping, target, draft)
+        assert method.kv_cache_manager is target and method.draft_kv_cache_manager is draft
+        assert target.kv_compression_manages_history and draft.kv_compression_manages_history
+        method.shutdown()
+        method.shutdown()
+        assert (
+            not target.kv_compression_manages_history and not draft.kv_compression_manages_history
+        )
+
     def test_rejects_non_v2_ownership(self):
         config = _compression_config()
         with pytest.raises(TypeError, match="requires KVCacheManagerV2"):
@@ -518,9 +548,9 @@ class TestKvCacheCreatorLifecycle:
         assert resources[ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER] is expected_manager
         expected_manager.bind_kv_cache_managers.assert_not_called()
 
-    def test_teardown_pops_and_shuts_down_compression_manager(self) -> None:
+    def test_profile_teardown_unbinds_compression_manager(self) -> None:
         creator = _new_cache_creator()
-        compression_manager = MagicMock()
+        compression_manager = MagicMock(spec=KVCacheCompressionManager)
         resources = {
             ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER: compression_manager,
             ResourceManagerType.KV_CACHE_MANAGER: MagicMock(),
@@ -529,7 +559,8 @@ class TestKvCacheCreatorLifecycle:
 
         creator.teardown_managers(resources)
 
-        compression_manager.shutdown.assert_called_once_with()
+        compression_manager.unbind_kv_cache_managers.assert_called_once_with()
+        compression_manager.shutdown.assert_not_called()
         assert ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER not in resources
 
 

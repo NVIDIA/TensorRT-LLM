@@ -241,6 +241,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         draft_kv_cache_manager: Optional[KVCacheManagerV2] = None,
     ) -> None:
         """Finalize state whose geometry is owned by the constructed KVCMs."""
+        self.unbind_kv_cache_managers()
         mapping = kv_cache_manager.mapping
         draft_layers = kv_cache_manager.draft_layer_ids
         if self.eviction_mode != "union" and (draft_kv_cache_manager is not None or draft_layers):
@@ -257,14 +258,15 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._selection_width_capacity = triton.cdiv(width, alignment) * alignment
         shared_tp = mapping.tp_size > 1 and mapping.tp_group_shares_requests
         self.cross_rank_stages = ("scoring",) if shared_tp and self.eviction_mode == "union" else ()
+        windows, writers = self._attention_windows.copy(), self._target_writers.copy()
         for layer in draft_layers:
-            self._attention_windows.setdefault(layer, None)
-            self._target_writers[layer] = self._draft_writers[layer]
+            windows.setdefault(layer, None)
+            writers[layer] = self._draft_writers[layer]
         layout = build_dense_kv_layout(
             kv_cache_manager,
             model_config=self.pretrained_config.get_text_config(),
-            attention_windows=self._attention_windows,
-            writers=self._target_writers,
+            attention_windows=windows,
+            writers=writers,
         )
         self._validate_parallelism(mapping, layout)
         longest_window = max(layout.sliding_layers, default=0)
@@ -277,7 +279,11 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         )
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
         self._request_capacity = kv_cache_manager.max_batch_size
-        self._initialize_dense_kv(layout, draft_layout)
+        try:
+            self._initialize_dense_kv(layout, draft_layout)
+        except BaseException:
+            self.unbind_kv_cache_managers()
+            raise
 
     def _load_calibration(self) -> None:
         raw = torch.load(self.calibration_path, map_location="cpu", weights_only=True)
@@ -592,10 +598,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 self._calibration_mlr_coef,
             )
         )
-        self._freq_scale_sq, self._phase_omega = (
-            x.to(device=device, dtype=torch.float32).contiguous()
-            for x in (self._freq_scale_sq, self._omega)
-        )
+        self._phase_omega = self._omega.to(device=device, dtype=torch.float32).contiguous()
         self._num_layers = len(score_layout.dense_layers)
         self._num_q_heads = num_q_heads
         self._num_kv_heads = int(num_kv_heads)
@@ -628,12 +631,14 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         zero scores so its normal execution path is initialized as well.
         This must run outside graph capture, before requests are admitted.
         """
-        self._score_tokens(1)
-        self._selection_scores_rows.zero_()
-        self._selection_row_lengths.fill_(self._selection_width_capacity)
-        self._select_topk_tokens(1)
-        self.compaction.compact(1)
-        torch.cuda.current_stream(self._single_request_scores.device).synchronize()
+        try:
+            self._score_tokens(1)
+            self._selection_scores_rows.zero_()
+            self._selection_row_lengths.fill_(self._selection_width_capacity)
+            self._select_topk_tokens(1)
+            self.compaction.compact(1)
+        finally:
+            torch.cuda.current_stream(self._single_request_scores.device).synchronize()
 
     def _allocate_score_buffers(self, *, tp_size: int, num_freqs: int) -> None:
         n, device = self._request_capacity, self._device
@@ -670,6 +675,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         resident_requests: int = 1,
     ) -> None:
         """Compile against the same page-table snapshot as compaction."""
+        self._score_freq_scale_sq = self._freq_scale_sq.to(self._mean_cos.device).contiguous()
         scores, launch_score = build_score_pipeline(
             score_layout,
             block_offsets=self.compaction.block_offsets,
@@ -680,7 +686,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             q_real=self._score_q_real,
             q_imag=self._score_q_imag,
             mlr_coef=self._score_mlr_coef,
-            freq_scale_sq=self._freq_scale_sq,
+            freq_scale_sq=self._score_freq_scale_sq,
             score_token_capacity=score_token_capacity,
             union_scores=(self._selection_scores_rows if self.eviction_mode == "union" else None),
             compact_scores=True,
@@ -691,8 +697,32 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._score_token_capacity = score_token_capacity
         self._launch_score = launch_score
 
-    def shutdown(self) -> None:
-        # Drain raw copies before releasing the host storage that backs them.
+    def unbind_kv_cache_managers(self) -> None:
+        if self.kv_cache_manager is None:
+            return
         if hasattr(self, "compaction"):
             self.compaction.last_use.synchronize()
-        super().shutdown()
+        # The score launcher captures both cache views and the per-phase tensors.
+        for name in (
+            "compaction",
+            "_launch_score",
+            "_single_request_scores",
+            "_score_q_real",
+            "_score_q_imag",
+            "_score_mlr_coef",
+            "_score_freq_scale_sq",
+            "_phase_omega",
+            "_mean_cos",
+            "_mean_sin",
+            "_selection_top_k",
+            "_selection_scores_rows",
+            "_selection_row_lengths",
+            "_provisional_rows",
+            "_kept_positions",
+            "_decode_lengths_device",
+            "_row_mean",
+            "_row_inv_std",
+        ):
+            vars(self).pop(name, None)
+        self._prepared_generation_batch = None
+        super().unbind_kv_cache_managers()

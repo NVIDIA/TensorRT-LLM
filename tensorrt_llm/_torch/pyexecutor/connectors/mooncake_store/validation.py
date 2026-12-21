@@ -314,13 +314,11 @@ def validate_node_budget(
     # layout is known, and `validate_staging_allocation` needs this figure,
     # read before any rank pins, to check them.
     transfers = config.role.loads or config.role.saves
-    if claimed <= 0 and not transfers:
-        return None
-
+    # Even a capacity donor with a zero claim must meet its peers in the node MIN.
     if available_bytes is None:
         available_bytes = _node_available_memory(ranks_on_node)
     if claimed <= 0:
-        return available_bytes
+        return available_bytes if transfers else None
     if available_bytes is None:
         logger.warning(
             "mooncake-store: cannot read this node's available memory, so the "

@@ -9,7 +9,7 @@ import os
 import platform
 import threading
 import traceback
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
@@ -26,7 +26,7 @@ from tensorrt_llm._torch.modules.dwdp.dense.manager import (
     DenseDwdpManager, get_global_dense_dwdp_manager)
 from tensorrt_llm._torch.modules.dwdp.dense.types import DenseMode
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
-    BaseResourceManager, ResourceManagerType)
+    BaseResourceManager, KVCacheCompressionManager, ResourceManagerType)
 from tensorrt_llm._utils import (get_sm_version, local_mpi_comm, local_mpi_size,
                                  mpi_disabled, normalize_disagg_role)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
@@ -386,18 +386,25 @@ def _create_kv_connector_manager(
     mapping: Mapping,
     spec_config: Optional[SpeculativeConfig],
     cache_transceiver_config: Optional[CacheTransceiverConfig],
+    model_engine: ModelEngine,
+    rollback: ExitStack,
 ) -> KvCacheConnectorManager:
-    """Finish connector admission on every rank before registering callbacks."""
+    """Keep the worker and callback on the startup stack until executor handoff."""
     kv_cache_config = llm_args.kv_cache_config
     kv_connector_config = llm_args.kv_connector_config
-    admission = nullcontext()
-    if (llm_args.kv_cache_compression_config is not None
-            or ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
-            in llm_args.extra_resource_managers):
-        admission = _coordinate_compression_startup(mapping,
-                                                    "KV connector admission")
+    config = llm_args.kv_cache_compression_config
+    injected = llm_args.extra_resource_managers.get(
+        ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
+    compressed = config is not None or injected is not None
+    mooncake = uses_connector(kv_connector_config, "mooncake-store")
+    worker = scheduler = None
+
+    def agree(phase):
+        return _coordinate_compression_startup(
+            mapping, phase) if compressed else nullcontext()
+
     with ExitStack() as cleanup:
-        with admission:
+        with agree("KV connector preflight"):
             # Model loading has resolved "auto". Executor initialization checks
             # the actual manager too, since incompatible features can select V1.
             v2_selection = kv_cache_config.use_kv_cache_manager_v2
@@ -438,17 +445,22 @@ def _create_kv_connector_manager(
                 spec_config, worker_cls, scheduler_cls,
                 cache_transceiver_config, v2_selection)
 
-            # The scheduler and worker may connect to one another during construction.
-            rank = tensorrt_llm.mpi_rank()
-            run_scheduler = rank == 0 or mapping.enable_attention_dp
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                worker_task = executor.submit(worker_cls, llm_args)
-                scheduler_task = None
-                if scheduler_cls is not None and run_scheduler:
-                    scheduler_task = executor.submit(scheduler_cls, llm_args)
-                worker = worker_task.result()
+            run_scheduler = scheduler_cls is not None and (
+                tensorrt_llm.mpi_rank() == 0 or mapping.enable_attention_dp)
+            if mooncake:
+                # Mooncake reads a local file before the node-wide memory check.
+                scheduler = scheduler_cls(llm_args) if run_scheduler else None
+                worker = worker_cls(llm_args, defer_store=True)
                 cleanup.callback(worker.shutdown)
-                scheduler = scheduler_task.result() if scheduler_task else None
+
+        with agree("KV connector admission"):
+            if worker is not None:
+                worker.open_store(llm_args)
+            else:
+                worker, scheduler = _create_connector_pair(
+                    worker_cls, scheduler_cls if run_scheduler else None,
+                    llm_args)
+                cleanup.callback(worker.shutdown)
 
             connector = KvCacheConnectorManager(
                 worker,
@@ -463,8 +475,53 @@ def _create_kv_connector_manager(
                                                   speculative_prefill_only,
                                                   connector)
             _validate_connector_kv_cache_manager(connector, llm_args)
-        cleanup.pop_all()
+            hooks = None
+            if config is not None and injected is not None:
+                hooks = (tuple(injected.cross_rank_stages),
+                         injected._missing_context_ids is not None)
+            if mooncake:
+                from .connectors.mooncake_store import settings
+                settings.apply_connector_overrides(kv_cache_config, connector)
+
+        with agree("KV connector callback setup"):
+            if config is not None and config.algorithm == "quantization_for_cold_page" and mapping.world_size > 1:
+                group = Distributed.get(mapping)
+                if group.broadcast(hooks, prefer_cpu=True) != hooks:
+                    raise ValueError(
+                        "Ranks disagree on KV compression observer participation"
+                    )
+            callback = worker.register_forward_pass_callable()
+        with agree("KV connector callback installation"):
+            if callback:
+                cleanup.callback(model_engine.register_forward_pass_callable,
+                                 None)
+                model_engine.register_forward_pass_callable(callback)
+        rollback.enter_context(cleanup.pop_all())
         return connector
+
+
+def _create_connector_pair(worker_cls, scheduler_cls, llm_args):
+    """Connect both halves concurrently. A failed peer cannot release a waiting constructor."""
+    pool = ThreadPoolExecutor(max_workers=2)
+    worker = pool.submit(worker_cls, llm_args)
+    try:
+        if scheduler_cls is None:
+            return worker.result(), None
+        scheduler = pool.submit(scheduler_cls, llm_args)
+        done, _ = wait((worker, scheduler), return_when=FIRST_EXCEPTION)
+        for task in done:
+            task.result()
+        return worker.result(), scheduler.result()
+    except BaseException:
+        # A worker that finishes after scheduler failure never reaches the caller.
+        def close_worker(task):
+            if not task.cancelled() and task.exception() is None:
+                task.result().shutdown()
+
+        worker.add_done_callback(close_worker)
+        raise
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _connector_runs_speculative_prefill_only(
@@ -551,10 +608,15 @@ def _validate_connector_kv_cache_manager(connector: KvCacheConnectorManager,
     injected = llm_args.extra_resource_managers.get(
         ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
     if injected is not None:
-        if config is not None:
+        observer = getattr(injected, "config", None)
+        if config is not None and (
+                config.algorithm != "quantization_for_cold_page"
+                or not isinstance(injected, KVCacheCompressionManager)
+                or injected.provides_cold_page_codec or getattr(
+                    observer, "changes_physical_kv_length", None) is not False):
             raise ValueError(
-                "Cannot overwrite the configured KV compression manager")
-        config = getattr(injected, "config", None)
+                "Only a length-preserving observer can share a cold-page codec")
+        config = observer
     shrinks = getattr(config, "changes_physical_kv_length", injected
                       is not None)
     if shrinks and uses_connector(llm_args.kv_connector_config,
@@ -1687,28 +1749,15 @@ def _create_py_executor(
         with _startup_timer.phase("store_host_donor_startup"):
             _fleet_vote(dist, store_host_donor.wait_startup)
 
+    connector_rollback = None
     if kv_connector_config is not None:
         logger.info(
             f"Initializing kv connector with config: {kv_connector_config}")
 
+        connector_rollback = startup_cleanup.enter_context(ExitStack())
         kv_connector_manager = _create_kv_connector_manager(
-            llm_args, mapping, spec_config, cache_transceiver_config)
-        forward_pass_callable = kv_connector_manager.worker.register_forward_pass_callable(
-        )
-        if forward_pass_callable:
-            model_engine.register_forward_pass_callable(forward_pass_callable)
-
-        if uses_connector(kv_connector_config, "mooncake-store"):
-            # Imported here because `registry.py` leaves a connector package to
-            # the importlib call above, off every other deployment's path.
-            from .connectors.mooncake_store import settings as mooncake_settings
-
-            # `BaseLLM.__init__` settles these for the usage report and the
-            # ranks alike; this covers a caller that reached an executor
-            # without the constructor, and a role it could not resolve. The KV
-            # cache manager is built after this and reads the result.
-            mooncake_settings.apply_connector_overrides(kv_cache_config,
-                                                        kv_connector_manager)
+            llm_args, mapping, spec_config, cache_transceiver_config,
+            model_engine, connector_rollback)
     else:
         kv_connector_manager = None
 
@@ -1897,6 +1946,9 @@ def _create_py_executor(
                 max_num_sequences=max_num_seq_slots,
             )
 
+            if connector_rollback is not None and not estimating_kv_cache:
+                connector_rollback.pop_all()
+
             # Originally, peft_cache_config might be mutated inside
             # create_py_executor_instance. Restore it here.
             peft_cache_config = py_executor.peft_cache_config
@@ -1991,7 +2043,12 @@ def _create_py_executor(
                     dense_dwdp_manager=dense_dwdp_manager,
                     max_num_sequences=max_num_seq_slots,
                 )
-                py_executor.rebind_resources(execution_resources)
+                try:
+                    py_executor.rebind_resources(execution_resources)
+                finally:
+                    # A failed rebind shuts down any connector it has taken over.
+                    if connector_rollback is not None and py_executor.kv_connector_manager is kv_connector_manager:
+                        connector_rollback.pop_all()
         except BaseException as error:
             # Also past the final build, whose target manager's shutdown would withdraw the donation unmarked.
             kv_cache_creator.close_remote_donor(error)

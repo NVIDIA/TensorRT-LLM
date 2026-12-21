@@ -5220,10 +5220,7 @@ class KvCacheCreator:
                              ResourceManagerType.CROSS_KV_CACHE_MANAGER):
             monitor_providers.unregister_providers_of(
                 resources.get(manager_type))
-        compression_manager = resources.pop(
-            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER, None)
-        if compression_manager is not None:
-            compression_manager.shutdown()
+        ResourceManager.detach_compression_manager(resources)
         kv_cache_manager = resources.pop(ResourceManagerType.KV_CACHE_MANAGER,
                                          None)
         if kv_cache_manager is not None:
@@ -6179,6 +6176,28 @@ def _coordinate_compression_startup(mapping: Mapping,
         raise RuntimeError(f"{phase} failed on another rank")
 
 
+def _bind_compression_manager(manager, mapping, target, draft):
+    """Stage built-in state off the live manager until every rank is ready."""
+    staged = None
+    try:
+        with _coordinate_compression_startup(mapping, "KV compression binding"):
+            if isinstance(manager, KVCacheCompressionManager):
+                manager.unbind_kv_cache_managers()
+                staged = copy.copy(manager)
+                staged._defer_history = True
+                staged.bind_kv_cache_managers(target, draft)
+            else:
+                manager.bind_kv_cache_managers(target, draft)
+    except BaseException:
+        if staged is not None:
+            staged.unbind_kv_cache_managers()
+        raise
+    if staged is not None:
+        del staged._defer_history
+        vars(manager).update(vars(staged))
+        manager._publish_history()
+
+
 def create_py_executor_resources(
     *,
     dist,
@@ -6392,11 +6411,9 @@ def create_py_executor_resources(
     compression_manager = resources.get(
         ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
     if compression_manager is not None:
-        with _coordinate_compression_startup(mapping, "KV compression binding"):
-            compression_manager.bind_kv_cache_managers(
-                resources[ResourceManagerType.KV_CACHE_MANAGER],
-                resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER),
-            )
+        _bind_compression_manager(
+            compression_manager, mapping, kv_cache_manager,
+            resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER))
     resource_manager = ResourceManager(resources)
 
     # KV cache manager runs last (others may depend on it), except the

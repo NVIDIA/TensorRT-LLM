@@ -21,6 +21,7 @@ the connector shipped with such declarations.
 """
 
 from collections.abc import Callable
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -292,6 +293,14 @@ def test_a_context_only_connector_exempts_only_dspark(
         ("context_only", None),
         ("speculative_prefill", None),
         ("cold_pages", None),
+        ("codec_observer", None),
+        ("codec_shrinker", ValueError),
+        ("codec_unknown", ValueError),
+        ("codec_peer_mismatch", ValueError),
+        ("callback_error", ValueError),
+        ("installation_error", ValueError),
+        ("peer_callback_error", RuntimeError),
+        ("peer_installation_error", RuntimeError),
         ("peer_error", RuntimeError),
         ("worker_error", ValueError),
         ("scheduler_error", ValueError),
@@ -301,7 +310,10 @@ def test_compression_connector_admission(case, error):
     from tensorrt_llm._torch.distributed.communicator import Distributed
     from tensorrt_llm._torch.pyexecutor import py_executor_creator as creator
     from tensorrt_llm._torch.pyexecutor.connectors.registry import CONNECTOR_REGISTRY
-    from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+    from tensorrt_llm._torch.pyexecutor.resource_manager import (
+        KVCacheCompressionManager,
+        ResourceManagerType,
+    )
 
     config = SimpleNamespace(
         algorithm="triattention", changes_physical_kv_length=case != "cold_pages"
@@ -326,10 +338,31 @@ def test_compression_connector_admission(case, error):
         injected = SimpleNamespace(config=config if case == "injected" else None)
         args.extra_resource_managers[ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER] = injected
         args.kv_cache_compression_config = None
+    if case.startswith("codec_"):
+        config.algorithm = "quantization_for_cold_page"
+        config.changes_physical_kv_length = False
+        observer = (
+            None
+            if case == "codec_unknown"
+            else SimpleNamespace(changes_physical_kv_length=case == "codec_shrinker")
+        )
+        args.extra_resource_managers[ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER] = (
+            KVCacheCompressionManager(observer)
+        )
     mapping = SimpleNamespace(world_size=2, enable_attention_dp=False)
     module = Mock()
     worker = module.Worker.return_value
-    worker.capacity_only = case in ("capacity_only", "mooncake_capacity", "peer_error")
+    worker.capacity_only = (
+        case in ("capacity_only", "mooncake_capacity", "peer_error")
+        or "callback" in case
+        or "installation" in case
+        or case.startswith("codec_")
+    )
+    engine = Mock()
+    if case == "callback_error":
+        worker.register_forward_pass_callable.side_effect = ValueError(case)
+    if case == "installation_error":
+        engine.register_forward_pass_callable.side_effect = [ValueError(case), None]
     if case == "worker_error":
         module.Worker.side_effect = ValueError(case)
     if case == "scheduler_error":
@@ -354,14 +387,61 @@ def test_compression_connector_admission(case, error):
             shutdown=worker.shutdown,
         )
         vote = group.return_value.allreduce
-        vote.side_effect = lambda failed, **kw: failed or case == "peer_error"
-        if error:
-            with pytest.raises(error):
-                _create_kv_connector_manager(args, mapping, None, None)
-            assert worker.shutdown.call_count == int(case != "worker_error")
-        else:
-            assert _create_kv_connector_manager(args, mapping, None, None) is manager.return_value
-            worker.shutdown.assert_not_called()
-        vote.assert_called_once()
-        assert vote.call_args.args[0] == int(error is not None and case != "peer_error")
-        worker.register_forward_pass_callable.assert_not_called()
+        peer_failure = {
+            "peer_error": 2,
+            "peer_callback_error": 3,
+            "peer_installation_error": 4,
+        }.get(case)
+        vote.side_effect = lambda failed, **kw: failed or vote.call_count == peer_failure
+        group.return_value.broadcast.side_effect = (
+            lambda hooks, **kw: None if case == "codec_peer_mismatch" else hooks
+        )
+        with ExitStack() as rollback:
+
+            def create():
+                return _create_kv_connector_manager(args, mapping, None, None, engine, rollback)
+
+            if error:
+                with pytest.raises(error):
+                    create()
+                if case != "worker_error":
+                    worker.shutdown.assert_called_once()
+                if "installation" not in case:
+                    engine.register_forward_pass_callable.assert_not_called()
+                else:
+                    engine.register_forward_pass_callable.assert_called_with(None)
+            else:
+                assert create() is manager.return_value
+                worker.shutdown.assert_not_called()
+                engine.register_forward_pass_callable.assert_called_once_with(
+                    worker.register_forward_pass_callable.return_value
+                )
+        if not error:
+            # A later startup failure before executor handoff still owns cleanup.
+            worker.shutdown.assert_called_once()
+            engine.register_forward_pass_callable.assert_called_with(None)
+        assert vote.call_args.args[0] == int(error is not None and not peer_failure)
+
+
+def test_scheduler_failure_releases_a_worker_that_finishes_later():
+    from threading import Event
+
+    from tensorrt_llm._torch.pyexecutor.py_executor_creator import _create_connector_pair
+
+    started, release, closed = Event(), Event(), Event()
+
+    def worker(args):
+        started.set()
+        assert release.wait(5)
+        return SimpleNamespace(shutdown=closed.set)
+
+    def scheduler(args):
+        assert started.wait(5)
+        raise ValueError("scheduler failed")
+
+    try:
+        with pytest.raises(ValueError, match="scheduler failed"):
+            _create_connector_pair(worker, scheduler, None)
+    finally:
+        release.set()
+    assert closed.wait(5)

@@ -3143,11 +3143,30 @@ class KVCacheCompressionManager(BaseResourceManager):
                                           and mapping.pp_size > 1)
         self.kv_cache_manager = kv_cache_manager
         self.draft_kv_cache_manager = draft_kv_cache_manager
-        kv_cache_manager.kv_compression_manages_history = (
-            self.config.changes_physical_kv_length)
-        if draft_kv_cache_manager is not None:
-            draft_kv_cache_manager.kv_compression_manages_history = (
-                self.config.changes_physical_kv_length)
+        if not self._defer_history:
+            self._publish_history()
+
+    _defer_history = False
+
+    def _publish_history(self) -> None:
+        for cache in (self.kv_cache_manager, self.draft_kv_cache_manager):
+            if cache is not None:
+                cache.kv_compression_manages_history = self.config.changes_physical_kv_length
+
+    def unbind_kv_cache_managers(self) -> None:
+        """Release this phase's pools without closing a caller-owned observer."""
+        if not self._defer_history:
+            for cache in (self.kv_cache_manager, self.draft_kv_cache_manager):
+                if cache is not None:
+                    cache.kv_compression_manages_history = False
+        self.kv_cache_manager = self.draft_kv_cache_manager = None
+        if self._missing_context_ids is not None:
+            self._missing_context_ids.clear()
+            self._context_batches.clear()
+            self._agreed_missing_ids = None
+
+    def shutdown(self) -> None:
+        self.unbind_kv_cache_managers()
 
     @property
     def has_independent_draft_kv_cache(self) -> bool:
@@ -3424,6 +3443,16 @@ class ResourceManager:
     def get_resource_manager(
             self, type: ResourceManagerType) -> Optional[BaseResourceManager]:
         return self.resource_managers.get(type)
+
+    @staticmethod
+    def detach_compression_manager(resources: dict) -> None:
+        """Profiling borrows the observer again for the serving pass."""
+        manager = resources.pop(
+            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER, None)
+        if isinstance(manager, KVCacheCompressionManager):
+            manager.unbind_kv_cache_managers()
+        elif manager is not None:
+            manager.shutdown()
 
     @property
     def requires_lockstep_updates(self) -> bool:
