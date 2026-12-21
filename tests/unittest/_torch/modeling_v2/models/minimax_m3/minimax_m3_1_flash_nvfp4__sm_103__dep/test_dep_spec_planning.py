@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The host-side planning of the MiniMax-M3.1 sm_103 DEP ModelCore's LM heads and speculative decoding: the wide head
-group's vocab-slice layout, the top-p renorm's launch plan, the DSpark worker's preconditions and failed-step cleanup,
-the sampler's workspace reservation and the vocab-parallel Markov block's setup after a failure, and the drafter
-merge hooks' operand checks. CPU only."""
+group's vocab-slice layout, the top-p renorm's launch plan, the DSpark worker's preconditions, failed-step cleanup and
+per-call drafter PDL, the sampler's workspace reservation and the vocab-parallel Markov block's setup after a failure,
+and the drafter merge hooks' operand checks. CPU only."""
 
 from types import SimpleNamespace
 
@@ -15,6 +15,7 @@ from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 try:
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep.spec import (  # noqa: E501
         decode_merge,
+        glue,
         later_key_merge,
         lmhead_tp,
         markov_vp,
@@ -69,6 +70,23 @@ def test_dspark_worker_preconditions():
         SimpleNamespace(has_markov_head=False),
     )
     assert worker.declines(worker.DSparkWorker.__new__(worker.DSparkWorker), drafter) == ""
+
+
+@pytest.mark.parametrize(
+    "world_size, requests, pdl", [(16, 1, False), (32, 7, True), (32, 8, False)]
+)
+def test_drafter_forward_pdl_follows_its_request_count(world_size, requests, pdl):
+    calls = []
+
+    class _Drafter:
+        def dflash_forward(self, **kwargs):
+            calls.append(kwargs)
+
+    dep_worker = worker.DepDSparkWorker.__new__(worker.DepDSparkWorker)
+    dep_worker.draft_pdl_max_requests = glue.DRAFT_PDL_MAX_REQUESTS[world_size]
+    noise = SimpleNamespace(shape=(requests, 8, 16))
+    dep_worker._draft_block_forward(_Drafter(), None, noise_embedding=noise, query_positions=None)
+    assert calls == [{"noise_embedding": noise, "query_positions": None, "enable_pdl": pdl}]
 
 
 @pytest.mark.parametrize("rows", [1, 80, 1100])
@@ -155,6 +173,9 @@ def test_dspark_worker_drops_the_head_handoff_of_a_failed_step(monkeypatch, fail
         assert handoff_key in lmhead_tp._SHARDS
 
 
+_FUSED_WORKSPACE = torch.zeros(16, dtype=torch.uint8)
+
+
 def _stub_sampler_state(monkeypatch):
     for name, value in (("topp_ws_bytes", 8), ("workspace", None), ("partials", None), ("sms", 0)):
         monkeypatch.setattr(sampler._State, name, value)
@@ -163,6 +184,8 @@ def _stub_sampler_state(monkeypatch):
         "get_device_properties",
         lambda device: SimpleNamespace(multi_processor_count=148),
     )
+    # The fused softmax + top-p launch's workspace, which `reserve` prebuilds on the device.
+    monkeypatch.setattr(sampler._fused, "prebuild", lambda device: _FUSED_WORKSPACE)
 
 
 def _sampler_overrides_decline() -> bool:
@@ -190,6 +213,7 @@ def test_a_failed_sampler_reservation_keeps_the_overrides_off_until_a_retry_comp
     assert reserved == (
         sampler._State.workspace.numel()
         + sampler._State.partials.numel() * sampler._State.partials.element_size()
+        + _FUSED_WORKSPACE.numel()
     )
 
 

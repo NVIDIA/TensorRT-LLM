@@ -15,9 +15,13 @@ from __future__ import annotations
 
 from typing import Optional, Tuple
 
-from ..ops.dspark.dspark_qkv_epilogue import qkv_norm_rope_append
+from tensorrt_llm.logger import logger
+
+from ..ops.dspark.dspark_qkv_epilogue import qkv_norm_rope_append, route_mx_qk_norm_rope
+from .dspark_s4 import MAX_FAST_BATCH
 from .mxdraft import _epi_log_once
 from .ops.attention import m3_draft_swa_decode as _swa
+from .ops.mx_gemv import op as _gemv
 
 
 class _QueryMark:
@@ -84,3 +88,34 @@ def _block_attention(mark: Optional[_QueryMark]):
         )
 
     return attention
+
+
+def install(worker, draft_model, block_size: int) -> dict:
+    """Install both drafter hooks on `worker` for `draft_model` at load (after `route_mx_linears`), and reserve
+    the attention's workspace for up to MAX_FAST_BATCH requests of `block_size` rows. Returns what was installed:
+    `qkv_layers` (drafter layers whose qkv projection takes the epilogue), `block_attention` and `prewait`."""
+    n_qk = route_mx_qk_norm_rope(draft_model, _gemv)
+    mark = _QueryMark() if n_qk else None
+    qk_on = bool(n_qk) and worker.enable_fused_qkv_norm_rope_append(draft_model, _marked_qkv(mark))
+    if not qk_on:
+        mark = None
+    attn = worker.enable_block_attention(draft_model, _block_attention(mark))
+    layers = list(getattr(getattr(draft_model, "model", None), "layers", []) or [])
+    if attn and layers and block_size > 0:
+        window_left = draft_model._resolve_block_attention(0)[1][0]
+        device = next(draft_model.parameters()).device
+        _swa.reserve(layers[0].self_attn.num_heads, block_size, window_left, MAX_FAST_BATCH, device)
+    rank = getattr(getattr(worker, "mapping", None), "tp_rank", None)
+    logger.info(
+        f"M3.1 DSpark: drafter qkv GEMV + q / k norm + RoPE + K / V append "
+        f"{f'on {n_qk} layers' if qk_on else 'off'}; split-KV block attention {'on' if attn else 'off'}"
+        f"{' (pre-wait decode after the qkv epilogue)' if attn and qk_on else ''} on rank {rank}"
+    )
+    return {
+        "qkv_layers": n_qk if qk_on else 0,
+        "block_attention": bool(attn),
+        "prewait": bool(attn and qk_on),
+    }
+
+
+__all__ = ["install"]

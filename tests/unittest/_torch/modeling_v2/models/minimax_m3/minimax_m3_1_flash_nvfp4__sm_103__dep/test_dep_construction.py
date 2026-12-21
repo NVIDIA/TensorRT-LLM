@@ -33,8 +33,10 @@ try:
         solopt_mxfp8_pins,
     )
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep.spec import (  # noqa: E501
+        block_verify,
         lmhead_tp,
         markov,
+        markov_vp,
         sampler,
         tail,
         worker,
@@ -49,6 +51,7 @@ from tensorrt_llm._torch.speculative import interface as spec_interface
 pytestmark = pytest.mark.cpu_only
 
 _WORLD_SIZE = 32
+_DRAFT_LEN = 7
 
 
 class _ConstructionFailed(Exception):
@@ -60,6 +63,7 @@ class _ConstructionFailed(Exception):
 _SHARED_SLOTS = (
     (sampler_flashinfer, "_TOP_P_RENORM_OVERRIDE"),
     (sampler_flashinfer, "_SOFTMAX_OVERRIDE"),
+    (sampler_flashinfer, "_COMPUTE_PROBS_OVERRIDE"),
     (spec_interface, "_PADDING_FILL_OVERRIDE"),
     (spec_interface, "_CHEAP_PADDING_ROWS"),
     (spec_dspark, "_ANCESTRAL_BLOCK_OVERRIDE"),
@@ -72,12 +76,16 @@ _OWN_SLOTS = (
     (markov._Ops, "pick"),
     (markov._Ops, "draw"),
     (markov._Ops, "proposal"),
+    (block_verify._Ops, "residual"),
+    (block_verify._Ops, "emit"),
+    (block_verify._Ops, "assemble"),
     (handoff, "_GEMM_OVERRIDE"),
     (m31_router_chain, "_LANE_WEIGHTS"),
 )
 _CONTAINER_SLOTS = (
     (q8kv4_decode, "_configured", list),
     (lmhead_tp, "_WIDE", list),
+    (markov_vp, "_NUM_POS", list),
     (solopt_mxfp8_pins, "_WF_EPILOGUE", list),
     (m31_router_chain, "_CLUSTER_OK", dict),
 )
@@ -174,8 +182,17 @@ def construct(monkeypatch):
     monkeypatch.setattr(attention_backend, "use_dep_backend", lambda attn: False)
     monkeypatch.setattr(handoff, "install", lambda linear: False)
     monkeypatch.setattr(decoder, "install", lambda layers: {"layers": len(layers)})
-    monkeypatch.setattr(worker, "install", lambda model: True)
+    monkeypatch.setattr(worker, "install", lambda model, draft_pdl_max_requests: True)
     monkeypatch.setattr(tail, "install", lambda spec_worker: True)
+    # Block verification binds the ModelCore's ops (stand-ins here) and installs on the stub worker below.
+    monkeypatch.setattr(
+        block_verify,
+        "bind",
+        lambda ops: [
+            setattr(block_verify._Ops, name, _sentinel(f"bound {name}"))
+            for name in ("residual", "emit", "assemble")
+        ],
+    )
 
     at_failure = {}
 
@@ -194,7 +211,12 @@ def construct(monkeypatch):
                 self_attn=SimpleNamespace(is_sparse_attention_layer=True, layer_idx=0, o_proj=None)
             )
             self.model = SimpleNamespace(layers=[layer])
-            self.spec_worker = None
+            self.spec_worker = SimpleNamespace(
+                max_draft_len=_DRAFT_LEN,
+                enable_block_verify_override=lambda verify: True,
+                enable_batch_slot_writes=lambda enabled: True,
+            )
+            self.draft_model = SimpleNamespace()
 
         def refusals(*args):
             if fail == "refusal":
@@ -202,7 +224,7 @@ def construct(monkeypatch):
                 return ["layer 0: not MegaMoE"]
             return []
 
-        def failing_install(model):
+        def failing_install(model, draft_pdl_max_requests):
             record()
             raise _ConstructionFailed
 
@@ -265,11 +287,16 @@ def test_successful_construction_keeps_its_process_wide_values(construct, previo
     assert model._dep_plan.world_size == _WORLD_SIZE
     assert sampler_flashinfer._TOP_P_RENORM_OVERRIDE is sampler.top_p_renorm
     assert sampler_flashinfer._SOFTMAX_OVERRIDE is sampler.softmax
+    assert sampler_flashinfer._COMPUTE_PROBS_OVERRIDE is sampler.compute_probs
     assert spec_interface._PADDING_FILL_OVERRIDE is sampler.pad_rows_fill
     assert spec_interface._CHEAP_PADDING_ROWS is True
     assert spec_dspark._ANCESTRAL_BLOCK_OVERRIDE is markov.draw_block
     assert handoff._GEMM_OVERRIDE is solopt_mxfp8_pins.handoff_gemm
     assert lmhead_tp._WIDE == [lmhead_tp.WIDE_GROUP[_WORLD_SIZE]]
+    assert markov_vp._NUM_POS == [_DRAFT_LEN]
+    assert block_verify._Ops.residual.sentinel == "bound residual"
+    assert model.draft_model.draft_kv_dtype is torch.float8_e4m3fn
+    assert model._dep_installed["spec"]["FP8 draft KV pool"] == 1
     assert op.BlackwellInferenceMegaMoE is _DepKernel
 
 

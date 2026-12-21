@@ -32,7 +32,7 @@ from tensorrt_llm._torch.speculative.interface import (
 from tensorrt_llm.logger import logger
 
 from ..ops.step_copy import rows_copy
-from .dspark_drafter_glue import DrafterPrep, merge_later_keys_
+from .dspark_drafter_glue import DrafterMlp, DrafterPrep, PrepOverlap, merge_later_keys_
 from .dspark_s4 import MAX_FAST_BATCH, S4WorkerMixin
 from .mxdraft import route_mx_linears
 from .ops import m3_step_nodes as _step_nodes
@@ -40,6 +40,7 @@ from .ops import m3_verify_bookkeep as _verify_bookkeep
 from .ops.comm import allgather_cast as _allgather_cast
 from .ops.embedding.m3_embedding import m3_embedding
 from .ops.gemm.m31_fc_shard import FcShard
+from .ops.sampling import m31_block_verify_fast as _fast_block_verify
 from .ops.spec_decode import strict_accept as _strict_accept
 from .ops.spec_decode.dspark_block_tables import enable_parallel_refresh, refresh_block_tables
 from .ops.spec_decode.dspark_ctx_advance import advance_ctx_and_read_view, enable_wide_advance
@@ -66,8 +67,19 @@ _WORKER_HOOKS = (
     "enable_fused_kv_rewind",
     # Armed by `DrafterPrep.install`.
     "enable_fused_drafter_inputs",
+    "enable_fused_prep_fold",
     "enable_fused_forward_indices",
     "enable_int32_accept_counts",
+    "enable_residual_clone",
+    # Armed by `DrafterMlp.install`.
+    "enable_drafter_mlp",
+    # Armed by `dspark_drafter_attn.install`.
+    "enable_fused_qkv_norm_rope_append",
+    "enable_block_attention",
+    # Armed by `PrepOverlap.build`.
+    "enable_target_rows_projection",
+    # Armed by `m31_block_verify_fast.install`.
+    "enable_block_verify_override",
 )
 
 _CAPTURE_COPY_LOGGED = [False]
@@ -379,9 +391,14 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         logger.info(
             f"M3.1 DSpark: gate_up GEMV + activation in one launch on {n_sw} layers on rank {rank}"
         )
+        DrafterMlp.install(self, draft_model)
         draft_model._dflash_merge_future_op = merge_later_keys_
+        from .dspark_drafter_attn import install as _install_drafter_attn
+
+        _install_drafter_attn(self, draft_model, k)
         self._prebuild_drafter_ar_norm(draft_model)
         self._prebuild_fc_shard(draft_model)
+        self._prep_overlap = PrepOverlap.build(self, draft_model, bool(fused_store))
         self.prebuild_s4(lm_head, draft_model)
         if lm_head is not None:
             _strict_accept.precompile((self.max_draft_len,), lm_head.weight.device)
@@ -399,6 +416,10 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         self._sharded_draw = self._prebuild_sharded_draw(lm_head, draft_model)
         if self._sharded_draw is not None:
             _spec_dspark.set_ancestral_block_override(_sharded_block_draw)
+        verify = _fast_block_verify.install(self)
+        logger.info(
+            f"M3.1 DSpark: four-launch block verification {'on' if verify else 'off'} on rank {rank}"
+        )
         fused_kv_rewind = False
         if lm_head is not None:
             _strict_accept.precompile_kv_rewind(lm_head.weight.device)

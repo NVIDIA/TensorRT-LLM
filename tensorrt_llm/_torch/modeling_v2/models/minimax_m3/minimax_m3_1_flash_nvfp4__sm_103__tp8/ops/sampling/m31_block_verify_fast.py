@@ -36,8 +36,8 @@ them is.
 The kernels are this ModelCore's `minimax_m31_tp8_block_residual` / `_block_emit` / `_block_assemble`
 (`csrc/blockVerifyFastSm103.cu`).
 
-`block_verify_override` is the worker's block-verification override: the worker asks it first with the sampler's
-per-slot draft-prob store and the rows' slots, and, if it declines, with the gathered rows.
+Installed with `SpecWorkerBase.enable_block_verify_override` (`install`): the worker asks it first with the
+sampler's per-slot draft-prob store and the rows' slots, and, if it declines, with the gathered rows.
 
 Contract: fp32 target probs [B, K + 1, V] contiguous, fp32 draft rows read as `draft[slot_ids[r], j, :V]` (or a [B,
 K, V] tensor) with unit stride over the vocabulary, int32 drafted tokens [B, K], int64 seeds and offsets [B], 1 <= K <= 16,
@@ -212,3 +212,8 @@ def block_verify_override(
     if not takes(draft, slot_ids, draft_tokens, target_probs, seed, offset):
         return None
     return verify(draft, slot_ids, draft_tokens, target_probs, seed, offset, sample_emitted)
+
+
+def install(worker) -> bool:
+    """Install the four-launch block verification on `worker` (at load, outside capture)."""
+    return worker.enable_block_verify_override(block_verify_override)

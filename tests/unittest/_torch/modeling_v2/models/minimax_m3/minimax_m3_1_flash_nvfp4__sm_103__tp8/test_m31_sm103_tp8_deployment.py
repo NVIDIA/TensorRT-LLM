@@ -58,6 +58,7 @@ def _refused(deployment, **overrides):
         sparse=_sparse(),
         spec_config=SimpleNamespace(max_draft_len=7),
         speculation_miss=None,
+        max_batch_size=1,
     )
     args.update(overrides)
     return deployment.refused(**args)
@@ -94,6 +95,7 @@ def test_the_run_deployment_is_admitted(deployment):
         (dict(spec_config=None), "no speculative decoding"),
         (dict(speculation_miss="speculative decoding EAGLE3, not standalone DSpark"), "EAGLE3"),
         (dict(spec_config=SimpleNamespace(max_draft_len=3)), "max_draft_len 3, not 7"),
+        (dict(max_batch_size=2), "max_batch_size 2, not 1..1"),
     ],
 )
 def test_each_unmet_requirement_is_named(deployment, overrides, reason):

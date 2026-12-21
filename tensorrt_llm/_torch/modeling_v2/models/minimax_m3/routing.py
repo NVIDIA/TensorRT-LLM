@@ -20,9 +20,10 @@ targets are text-only: they load no vision tower and refuse image input.
 MiniMax-M3.1-Flash has the same architecture class and text shape but another
 RoPE base, sparse attention on every layer and another quantization, so the
 MiniMax-M3 checks decline it. `route` then checks its own targets (sm107, a
-standalone MiniMax DSpark drafter or no speculative decoding; and the sm103 DEP4
-disaggregated context worker) before it raises; any other checkpoint keeps the
-MiniMax-M3 message.
+standalone MiniMax DSpark drafter or no speculative decoding; and on sm103 the
+DEP4 disaggregated context worker, the DEP16 / DEP32 disaggregated generation
+worker and the TP4 / TP8 decode workers) before it raises; any other checkpoint
+keeps the MiniMax-M3 message.
 
 """
 
@@ -520,6 +521,77 @@ def _m31_sm103_dep4ctx_refused(
     return refused
 
 
+# The sm103 DEP16 / DEP32 disaggregated generation worker's world sizes (its `deployment.WORLD_SIZES`), read before
+# its `deployment` module is imported: importing it loads the ModelCore's native ops.
+_M31_SM103_DEP_WORLD_SIZES = (16, 32)
+
+
+def _m31_disagg_generation(llm_args: TorchLlmArgs) -> bool:
+    """Whether this is the generation server of a disaggregated deployment (a KV cache transceiver and the GENERATION
+    server role)."""
+    return (
+        llm_args.cache_transceiver_config is not None
+        and normalize_disagg_role(os.environ.get(_DISAGG_ROLE_ENV)) == "generation"
+    )
+
+
+def _m31_sm103_dep_refused(
+    llm_args: TorchLlmArgs,
+    model_config: ModelConfig,
+    compute_capability: Tuple[int, int],
+    kv_cache_quant_algo: Any,
+    sparse: Any,
+    deployment: Any,
+) -> List[str]:
+    """Why the sm103 DEP16 / DEP32 generation ModelCore declines this deployment; empty when it is admitted.
+
+    The ModelCore's own contract (`deployment.deployment_mismatch` and `deployment.megamoe_cap_refusal`, which its
+    constructor checks again), then what only the deployment shows: the drafter checkpoint, the server role, LoRA,
+    the MSA KV pool zero-initialization and a speculative concurrency gate, which the attention-DP ranks' agreement
+    on greedy or sampled drafting (`RuntimeHooks.adp_group_sampling_agreement`) does not run with.
+    """
+    refused = []
+    spec_config = model_config.spec_config
+    mismatch = deployment.deployment_mismatch(
+        compute_capability,
+        model_config.mapping,
+        model_config.moe_backend,
+        spec_config,
+        kv_cache_quant_algo,
+        sparse,
+    )
+    if mismatch is not None:
+        refused.append(mismatch)
+    text_config = getattr(model_config.pretrained_config, "text_config", None)
+    top_k = _field(text_config, "num_experts_per_tok")
+    if not isinstance(top_k, int) or top_k <= 0:
+        refused.append(f"num_experts_per_tok {top_k!r} (needs a positive top-k)")
+    else:
+        cap_refusal = deployment.megamoe_cap_refusal(
+            deployment.DepPlan.from_model_config(model_config).megamoe_per_rank_cap, top_k
+        )
+        if cap_refusal is not None:
+            refused.append(cap_refusal)
+    speculation_miss = _m31_speculation_mismatch(spec_config) if spec_config is not None else None
+    if speculation_miss is not None:
+        refused.append(speculation_miss)
+    if getattr(spec_config, "max_concurrency", None) is not None:
+        refused.append("a speculative max_concurrency (every attention-DP rank must draft alike)")
+    if llm_args.lora_config is not None:
+        refused.append("LoRA adapters (lora_config)")
+    zero_init = os.environ.get(_KV_POOL_ZERO_INIT_ENV, "1")
+    if zero_init != "1":
+        refused.append(
+            f"{_KV_POOL_ZERO_INIT_ENV}={zero_init} (the MSA KV pool must be zero-initialized)"
+        )
+    if not _m31_disagg_generation(llm_args):
+        refused.append(
+            f"not the generation server of a disaggregated deployment (cache_transceiver_config and "
+            f"{_DISAGG_ROLE_ENV}=generation)"
+        )
+    return refused
+
+
 # The engine's MSA KV pool zero-initialization switch ("1" = on, the default). The M3.1 targets read page tails no
 # request has written, so they decline a process that turns it off.
 _KV_POOL_ZERO_INIT_ENV = "TRTLLM_M3_KV_POOL_ZERO_INIT"
@@ -680,11 +752,11 @@ def route(
 
         return ModelingV2MiniMaxM3Nvfp4Sm107Tp8
 
-    # MiniMax-M3.1-Flash (the same architecture class and shape, another checkpoint): the sm103 DEP4 context worker,
-    # and on Rubin GPUs (sm107): tp2 / tp4 /
-    # tp8 with tensor-parallel attention and experts; the 2-rank context worker with EP2 experts and tensor-parallel
-    # (tp2ctx) or attention-DP (dep2ctx) attention; the DEP4/8/16 generation worker (dep, built only when
-    # modeling_v2 is set). A standalone MiniMax DSpark drafter or no speculative decoding.
+    # MiniMax-M3.1-Flash (the same architecture class and shape, another checkpoint): on sm103 the DEP4 context
+    # worker, the DEP16 / DEP32 generation worker and the TP4 / TP8 decode workers, and on Rubin GPUs (sm107):
+    # tp2 / tp4 / tp8 with tensor-parallel attention and experts; the 2-rank context worker with EP2 experts and
+    # tensor-parallel (tp2ctx) or attention-DP (dep2ctx) attention; the DEP4/8/16 generation worker (dep, built only
+    # when modeling_v2 is set). A standalone MiniMax DSpark drafter or no speculative decoding.
     if shape == _SHAPE and _m31_mismatch(pretrained_config, text_config, quant_algo) is None:
         # Checked first: the sm107 generation worker has the same attention-DP EP4 layout.
         if compute_capability == _SM and _m31_sm103_dep4ctx_topology(mapping):
@@ -705,6 +777,100 @@ def route(
             )
 
             return ModelingV2MiniMaxM31FlashNvfp4Sm103Dep4ctx
+        # The disaggregated generation worker on 16 or 32 GB300 GPUs (sm103): attention DP over every rank with the
+        # experts split over all of them. The ModelCore's own checks are in its `deployment` module; importing it
+        # loads the ModelCore's native ops (NoTarget when this build does not carry them), so it is imported only for
+        # this topology.
+        if (
+            compute_capability == _SM
+            and mapping.enable_attention_dp
+            and mapping.world_size in _M31_SM103_DEP_WORLD_SIZES
+        ):
+            from .minimax_m3_1_flash_nvfp4__sm_103__dep import deployment as _sm103_dep
+
+            if _sm103_dep.is_dep(mapping):
+                sm103_dep_refused = _m31_sm103_dep_refused(
+                    llm_args,
+                    model_config,
+                    compute_capability,
+                    kv_cache_quant_algo,
+                    sparse,
+                    _sm103_dep,
+                )
+                if sm103_dep_refused:
+                    raise NoTarget(
+                        f"MiniMax-M3.1-Flash sm103 DEP{mapping.world_size} generation worker: "
+                        f"{'; '.join(sm103_dep_refused)}; the ModelCore serves the generation server of a "
+                        f"disaggregated deployment with attention DP and EP{mapping.world_size} "
+                        f"{_sm103_dep.MOE_BACKEND} experts, an NVFP4 KV cache, the msa sparse attention with an NVFP4 "
+                        "index-K cache, the fused QKV and index projection, and the standalone MiniMax DSpark drafter "
+                        f"at max_draft_len {_sm103_dep.DRAFT_LEN}"
+                    )
+                from .minimax_m3_1_flash_nvfp4__sm_103__dep.modeling import (
+                    ModelingV2MiniMaxM31FlashNvfp4Sm103Dep,
+                )
+
+                return ModelingV2MiniMaxM31FlashNvfp4Sm103Dep
+        # The disaggregated decode worker on 4 GB300 GPUs (sm103): tensor-parallel attention and experts (MoE TP4).
+        # Its checks are in its `deployment` module, imported only for this topology for the same reason.
+        if compute_capability == _SM and parallel == "tp4":
+            from .minimax_m3_1_flash_nvfp4__sm_103__tp4 import deployment as _sm103_tp4
+
+            sm103_tp4_refused = _sm103_tp4.refused(
+                compute_capability,
+                mapping,
+                getattr(llm_args.moe_config, "backend", None),
+                kv_cache_quant_algo == QuantAlgo.NVFP4,
+                sparse,
+                spec_config,
+                _m31_speculation_mismatch(spec_config),
+                llm_args.max_batch_size,
+                llm_args.cuda_graph_config,
+                text_config,
+            )
+            if sm103_tp4_refused:
+                raise NoTarget(
+                    f"MiniMax-M3.1-Flash sm103 TP4 decode worker: {'; '.join(sm103_tp4_refused)}; the ModelCore runs "
+                    "4 ranks of tensor-parallel attention and experts with the TRTLLM MoE backend, an NVFP4 KV cache, "
+                    "the msa sparse attention with an NVFP4 index-K cache, the fused QKV and index projection and "
+                    "top-16 blocks with 0 leading and 1 trailing forced block, the standalone MiniMax DSpark "
+                    f"drafter at max_draft_len {_sm103_tp4.DRAFT_LEN} and max_batch_size up to "
+                    f"{_sm103_tp4.MAX_BATCH_SIZE} on decode CUDA graphs"
+                )
+            from .minimax_m3_1_flash_nvfp4__sm_103__tp4.modeling import (
+                ModelingV2MiniMaxM31FlashNvfp4Sm103Tp4,
+            )
+
+            return ModelingV2MiniMaxM31FlashNvfp4Sm103Tp4
+        # The disaggregated decode worker on 8 GB300 GPUs over two trays (sm103): tensor-parallel attention and
+        # experts (MoE TP8), at the one request per step its decode CUDA graph is captured for.
+        if compute_capability == _SM and parallel == "tp8":
+            from .minimax_m3_1_flash_nvfp4__sm_103__tp8 import deployment as _sm103_tp8
+
+            sm103_tp8_refused = _sm103_tp8.refused(
+                compute_capability,
+                mapping,
+                getattr(llm_args.moe_config, "backend", None),
+                kv_cache_quant_algo == QuantAlgo.NVFP4,
+                sparse,
+                spec_config,
+                _m31_speculation_mismatch(spec_config),
+                llm_args.max_batch_size,
+            )
+            if sm103_tp8_refused:
+                raise NoTarget(
+                    f"MiniMax-M3.1-Flash sm103 TP8 decode worker: {'; '.join(sm103_tp8_refused)}; the ModelCore runs "
+                    "8 ranks of tensor-parallel attention and experts with the TRTLLM MoE backend, an NVFP4 KV cache, "
+                    "the msa sparse attention with an NVFP4 index-K cache, the fused QKV and index projection and "
+                    "top-16 blocks with 0 leading and 1 trailing forced block, the standalone MiniMax DSpark "
+                    f"drafter at max_draft_len {_sm103_tp8.DRAFT_LEN} and max_batch_size "
+                    f"{_sm103_tp8.MAX_BATCH_SIZE}"
+                )
+            from .minimax_m3_1_flash_nvfp4__sm_103__tp8.modeling import (
+                ModelingV2MiniMaxM31FlashNvfp4Sm103Tp8,
+            )
+
+            return ModelingV2MiniMaxM31FlashNvfp4Sm103Tp8
         m31_topology = _m31_topology(mapping)
         m31_refused = _m31_refused(
             compute_capability, m31_topology, kv_cache_quant_algo, spec_config
