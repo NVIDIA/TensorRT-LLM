@@ -78,7 +78,4 @@ class Qwen3MoeVLModel(Qwen3VLModelBase):
         weight_mapper = Qwen3VLMoeHfWeightMapper()
         weight_mapper.init_model_and_config(self.llm, self.model_config)
         filtered_weights = {k: v for k, v in weights.items() if not k.startswith("model.visual.")}
-        params_map = {
-            r"^model\.language_model\.(.*)$": r"model.\1",
-        }
-        self.llm.load_weights(filtered_weights, weight_mapper, params_map=params_map)
+        self.llm.load_weights(filtered_weights, weight_mapper, params_map=self._llm_params_map)

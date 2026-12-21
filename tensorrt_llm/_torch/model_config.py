@@ -33,9 +33,7 @@ from transformers.utils import HF_MODULES_CACHE
 
 from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
-from tensorrt_llm._torch.pyexecutor.config_utils import (is_nemotron_hybrid,
-                                                         is_nemotron_shortcut,
-                                                         load_pretrained_config)
+from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
 from tensorrt_llm._utils import (get_sm_version, is_sm_100f, is_sm_120f,
                                  torch_dtype_to_binding)
 from tensorrt_llm.bindings import LayerType as LayerTypeCpp
@@ -1207,9 +1205,10 @@ class ModelConfig(Generic[TConfig]):
                                    is not None else None)
             mixed_quant_configs = json_quant_configs.get(
                 'quantized_layers', None)
-            if not mixed_quant_configs and "kv_cache_quantized_layers" in json_quant_configs:
-                quant_config.quant_algo = None
-                return quant_config, None
+            if not mixed_quant_configs:
+                raise ModelLoadError(
+                    "MIXED_PRECISION weights require nonempty quantized_layers."
+                )
             if (kv_quant_lhs := json_extended_quant_configs.get(
                     "kv_cache_quant_algo", None)) is not None and (
                         kv_quant_rhs :=
@@ -2099,7 +2098,8 @@ class ModelConfig(Generic[TConfig]):
                 # 1024) whenever the user did not set it. Mirror the window_size
                 # handling below and consult model_fields_set. (index_n_heads /
                 # index_head_dim stay on `or` since their defaults are None.)
-                if 'index_topk' in sparse_attention_config.model_fields_set:
+                if ('index_topk' in sparse_attention_config.model_fields_set
+                        and sparse_attention_config.index_topk is not None):
                     index_topk = sparse_attention_config.index_topk
                 else:
                     index_topk = pretrained_config.index_topk
@@ -2175,24 +2175,32 @@ class ModelConfig(Generic[TConfig]):
                 # derive its hash multipliers) has no other way to find it.
                 if not getattr(pretrained_config, '_name_or_path', None):
                     pretrained_config._name_or_path = str(checkpoint_dir)
-                if pretrained_config.architectures[0] in [
-                        "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM",
-                        "MistralLarge4ForCausalLM"
-                ]:
-                    sparse_attention_config = kwargs.get(
-                        'sparse_attention_config')
+
+                def build_dsa_sparse_attention_config(
+                    dsa_config,
+                    sparse_attention_config,
+                    *,
+                    allow_rope_interleave_override: bool,
+                ):
                     indexer_rope_interleave = getattr(
-                        pretrained_config, 'indexer_rope_interleave', False)
+                        dsa_config, 'indexer_rope_interleave', False)
+                    if (sparse_attention_config
+                            and allow_rope_interleave_override
+                            and 'indexer_rope_interleave'
+                            in sparse_attention_config.model_fields_set):
+                        indexer_rope_interleave = sparse_attention_config.indexer_rope_interleave
                     if sparse_attention_config:
-                        index_n_heads = sparse_attention_config.index_n_heads or pretrained_config.index_n_heads
-                        index_head_dim = sparse_attention_config.index_head_dim or pretrained_config.index_head_dim
+                        index_n_heads = sparse_attention_config.index_n_heads or dsa_config.index_n_heads
+                        index_head_dim = sparse_attention_config.index_head_dim or dsa_config.index_head_dim
                         # Explicit-set check (see V4 path above): only honor a
                         # user-provided index_topk; otherwise take the
                         # checkpoint value rather than a truthy subclass default.
-                        if 'index_topk' in sparse_attention_config.model_fields_set:
+                        if ('index_topk'
+                                in sparse_attention_config.model_fields_set and
+                                sparse_attention_config.index_topk is not None):
                             index_topk = sparse_attention_config.index_topk
                         else:
-                            index_topk = pretrained_config.index_topk
+                            index_topk = dsa_config.index_topk
                         indexer_max_chunk_size = sparse_attention_config.indexer_max_chunk_size
                         skip_indexer_for_short_seqs = sparse_attention_config.skip_indexer_for_short_seqs
                         use_cute_dsl_topk = sparse_attention_config.use_cute_dsl_topk
@@ -2211,9 +2219,9 @@ class ModelConfig(Generic[TConfig]):
                             sparse_attention_config.kv_cache_offload_config,
                         }
                     else:
-                        index_n_heads = pretrained_config.index_n_heads
-                        index_head_dim = pretrained_config.index_head_dim
-                        index_topk = pretrained_config.index_topk
+                        index_n_heads = dsa_config.index_n_heads
+                        index_head_dim = dsa_config.index_head_dim
+                        index_topk = dsa_config.index_topk
                         indexer_max_chunk_size = None
                         skip_indexer_for_short_seqs = True
                         use_cute_dsl_topk = False
@@ -2227,27 +2235,34 @@ class ModelConfig(Generic[TConfig]):
                         indexer_k_dtype = "fp8"
                         index_share_for_mtp_iteration = None
                         offload_kwargs = {}
+                    return DeepSeekSparseAttentionConfig(
+                        index_n_heads=index_n_heads,
+                        index_head_dim=index_head_dim,
+                        index_topk=index_topk,
+                        indexer_max_chunk_size=indexer_max_chunk_size,
+                        skip_indexer_for_short_seqs=skip_indexer_for_short_seqs,
+                        use_cute_dsl_topk=use_cute_dsl_topk,
+                        use_cute_dsl_paged_mqa_logits=
+                        use_cute_dsl_paged_mqa_logits,
+                        q_split_threshold=q_split_threshold,
+                        indexer_rope_interleave=indexer_rope_interleave,
+                        enable_heuristic_topk=enable_heuristic_topk,
+                        use_self_sampling_topk=use_self_sampling_topk,
+                        use_gvr_emission=use_gvr_emission,
+                        gvr_deterministic_topk=gvr_deterministic_topk,
+                        indexer_k_dtype=indexer_k_dtype,
+                        index_share_for_mtp_iteration=
+                        index_share_for_mtp_iteration,
+                        **offload_kwargs)
+
+                if pretrained_config.architectures[0] in (
+                        "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM",
+                        "MistralLarge4ForCausalLM"):
                     kwargs[
-                        'sparse_attention_config'] = DeepSeekSparseAttentionConfig(
-                            index_n_heads=index_n_heads,
-                            index_head_dim=index_head_dim,
-                            index_topk=index_topk,
-                            indexer_max_chunk_size=indexer_max_chunk_size,
-                            skip_indexer_for_short_seqs=
-                            skip_indexer_for_short_seqs,
-                            use_cute_dsl_topk=use_cute_dsl_topk,
-                            use_cute_dsl_paged_mqa_logits=
-                            use_cute_dsl_paged_mqa_logits,
-                            q_split_threshold=q_split_threshold,
-                            indexer_rope_interleave=indexer_rope_interleave,
-                            enable_heuristic_topk=enable_heuristic_topk,
-                            use_self_sampling_topk=use_self_sampling_topk,
-                            use_gvr_emission=use_gvr_emission,
-                            gvr_deterministic_topk=gvr_deterministic_topk,
-                            indexer_k_dtype=indexer_k_dtype,
-                            index_share_for_mtp_iteration=
-                            index_share_for_mtp_iteration,
-                            **offload_kwargs)
+                        'sparse_attention_config'] = build_dsa_sparse_attention_config(
+                            pretrained_config,
+                            kwargs.get('sparse_attention_config'),
+                            allow_rope_interleave_override=False)
                 elif pretrained_config.architectures[
                         0] in _DEEPSEEK_V41_ARCHITECTURES:
                     sparse_config = kwargs.get('sparse_attention_config')
@@ -2354,6 +2369,14 @@ class ModelConfig(Generic[TConfig]):
                     kwargs[
                         'sparse_attention_config'] = DeepSeekV4SparseAttentionConfig(
                             **resolved_sparse_config)
+                elif (dsa_config :=
+                      getattr(pretrained_config, "dsa_indexer_config",
+                              None)) is not None:
+                    kwargs[
+                        'sparse_attention_config'] = build_dsa_sparse_attention_config(
+                            dsa_config,
+                            kwargs.get('sparse_attention_config'),
+                            allow_rope_interleave_override=True)
             else:
                 raise ValueError(
                     "checkpoint_dir is None. Cannot load model config without a valid checkpoint directory."
@@ -2429,6 +2452,7 @@ class ModelConfig(Generic[TConfig]):
 
         quant_config = QuantConfig()
         layer_quant_config = None
+        normalized: dict[str, Any] = {}
         layerwise_kv = {}
         require_deepseek_v4_routed_moe_layout = False
         requested_moe_backend = kwargs.get('moe_backend', 'AUTO')
@@ -2471,15 +2495,32 @@ class ModelConfig(Generic[TConfig]):
         # quantized ckpt in modelopt format
         elif quant_config_file := hf_quant_config_file:
             normalized = read_modelopt_quant_config(hf_quant_config_raw)
-            layerwise_kv = parse_modelopt_layerwise_kv_cache(normalized)
             # The file is authoritative; warn if the inline copy disagrees.
             # Done before _build_modelopt_quant_config since the builder may
             # mutate ``normalized`` via ``.update`` from quant_cfg.json.
             warn_if_inline_diverges(
                 normalized,
-                getattr(pretrained_config, "quantization_config", None),
+                hf_quant_config,
                 source_file="hf_quant_config.json",
             )
+            # A sidecar can supply just the weights or just the KV recipe.
+            if is_modelopt_quant_config(hf_quant_config):
+                if ("kv_cache_quantized_layers" not in normalized
+                        and normalized.get("kv_cache_quant_algo") is None):
+                    inline = hf_quant_config.get("quantization",
+                                                 hf_quant_config)
+                    if isinstance(
+                            inline,
+                            dict) and parse_modelopt_layerwise_kv_cache(inline):
+                        for key in ("kv_cache_schema_version",
+                                    "kv_cache_quantized_layers"):
+                            normalized[key] = inline[key]
+                if ("kv_cache_quantized_layers" in normalized
+                        and normalized.get("quant_algo") is None):
+                    normalized = read_modelopt_quant_config(
+                        hf_quant_config, kv_sidecar=normalized)
+                    hf_quant_config = None
+            layerwise_kv = parse_modelopt_layerwise_kv_cache(normalized)
             if architecture in _DEEPSEEK_V4_ARCHITECTURES:
                 require_deepseek_v4_routed_moe_layout = (
                     cls._has_deepseek_v4_layer_only_modelopt_quant_config(
@@ -2502,11 +2543,6 @@ class ModelConfig(Generic[TConfig]):
                         "quantization because hf_quant_config.json does not set "
                         "a global quant_algo.")
                     quant_config = hf_quant_config
-                    if layerwise_kv:
-                        # Only the weights come from the inline fallback.
-                        quant_config.kv_cache_quant_algo = None
-                        for config in (hf_layer_quant_config or {}).values():
-                            config.kv_cache_quant_algo = None
                     if hf_layer_quant_config is not None:
                         if layer_quant_config is None:
                             layer_quant_config = hf_layer_quant_config
@@ -2541,6 +2577,11 @@ class ModelConfig(Generic[TConfig]):
         elif quant_config_file := cached_file(checkpoint_dir, 'dtypes.json'):
             quant_config, layer_quant_config = cls._load_quant_config_from_dtypes_json(
                 quant_config_file, parse_request)
+
+        if (layerwise_kv and quant_config.quant_algo is None
+                and normalized.get("quantized_layers") is not None):
+            raise ModelLoadError(
+                "ModelOpt quantized_layers requires a global quant_algo.")
 
         if (has_deepseek_v41_dense_fp8 and quant_config.quant_algo
                 in (None, QuantAlgo.MIXED_PRECISION)):
@@ -2679,11 +2720,10 @@ class ModelConfig(Generic[TConfig]):
                                     attn_tp_size * attn_cp_size)
             model_config_cpp.set_num_kv_heads(num_kv_heads)
 
-        # For hybrid models (e.g., Nemotron-H with Mamba + Attention), LoRA can be applied
-        # to non-attention layers (e.g., Mamba in_proj/out_proj). Set num_lora_layers to
-        # total layers so the C++ LoRA validation accepts all layer indices.
-        if is_nemotron_hybrid(self.pretrained_config) or is_nemotron_shortcut(
-                self.pretrained_config):
+        # Hybrid models whose decoder includes non-attention layers still index
+        # LoRA modules by global layer index. Set num_lora_layers to total
+        # layers so C++ LoRA validation accepts every layer index.
+        if num_attention_layers < num_layers:
             model_config_cpp.set_num_lora_layers(num_layers)
 
         mlp_hidden_size = None

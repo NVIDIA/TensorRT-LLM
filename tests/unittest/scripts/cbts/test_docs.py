@@ -214,6 +214,22 @@ def test_documentation_does_not_trigger_backend_rules() -> None:
     assert not _is_openengine_claim("tensorrt_llm/grpc/openengine/guide.rst")
     assert not _is_spec_claim("examples/eagle/guide.rst")
     assert not _is_vg_claim("examples/visual_gen/guide.rst")
+    assert not _is_vg_claim("tensorrt_llm/serve/api/visual_gen/guide.rst")
+
+
+def test_agent_flow_packaged_markdown_triggers_agent_flow_stage() -> None:
+    path = (
+        "agent-flow/agent_flow/workflows/trtllm_modeling_v2/"
+        "agents/skills/trtllm-modeling-v2-features/references/features.md"
+    )
+    assert _is_agent_flow_claim(path)
+    result = Selector({}).run(
+        PRInputs(changed_files=[path], diffs={}),
+        [_docs_rule(), AgentFlowRule(YAMLIndex(), {})],
+    )
+
+    assert result.scope == "testsonly"
+    assert result.affected_stages == {DOCS_STAGE, AGENT_FLOW_STAGE}
 
 
 def test_modeling_v2_entries_cover_unit_and_accuracy_tests() -> None:

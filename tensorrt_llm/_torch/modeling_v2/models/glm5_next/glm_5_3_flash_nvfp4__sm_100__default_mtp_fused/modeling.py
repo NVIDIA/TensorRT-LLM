@@ -72,7 +72,11 @@ from tensorrt_llm._torch.pyexecutor.config_utils import unwrap_glm5_next_text_co
 from tensorrt_llm._torch.pyexecutor.sampler.ops import custom as fused_sampling
 from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as flashinfer_sampling
 from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import GREEDY_TEMPERATURE_THRESHOLD
-from tensorrt_llm._torch.speculative.interface import INVALID_PROMPT_LOOKAHEAD_TOKEN
+from tensorrt_llm._torch.speculative.interface import (
+    INVALID_PROMPT_LOOKAHEAD_TOKEN,
+    _nonfinite_row_flags,
+    _publish_nonfinite_request_flags,
+)
 from tensorrt_llm._torch.speculative.spec_tail_kernels import strict_accept
 from tensorrt_llm._torch.utils import AuxStreamType
 from tensorrt_llm._utils import async_tensor_h2d
@@ -134,13 +138,15 @@ UNCERTIFIED_GENERIC_CALLS = (
     "tensorrt_llm._torch.distributed.AllReduce",
     "tensorrt_llm._torch.modules.multi_stream_utils.maybe_execute_in_parallel",
     # The in-model MTP step: target-token sampling, strict acceptance, the draft argmax's TP exchange, the
-    # prompt-lookahead sentinel and the MoE load balancer's count of the MTP layer.
+    # prompt-lookahead sentinel, the non-finite row check and the MoE load balancer's count of the MTP layer.
     "tensorrt_llm._torch.pyexecutor.sampler.ops.custom",
     "tensorrt_llm._torch.pyexecutor.sampler.ops.flashinfer",
     "tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla.GREEDY_TEMPERATURE_THRESHOLD",
     "tensorrt_llm._torch.speculative.spec_tail_kernels.strict_accept",
     "tensorrt_llm._torch.distributed.ops.allgather",
     "tensorrt_llm._torch.speculative.interface.INVALID_PROMPT_LOOKAHEAD_TOKEN",
+    "tensorrt_llm._torch.speculative.interface._nonfinite_row_flags",
+    "tensorrt_llm._torch.speculative.interface._publish_nonfinite_request_flags",
     "tensorrt_llm._torch.moe.fused_moe.moe_load_balancer_set_repeated_for_next_layer",
 )
 
@@ -2171,9 +2177,13 @@ class Glm5NextMtpStep:
         num_contexts = attn_metadata.num_contexts
         num_gens = batch_size - num_contexts
         draft_len = spec_metadata.runtime_draft_len
+        # This step runs in place of a speculative worker, so it runs the worker's non-finite row check too.
+        nonfinite = _nonfinite_row_flags(hidden_states, attn_metadata, spec_metadata, self.mapping)
         target_tokens = self._sample_target(logits, spec_metadata)
         if draft_len == 0:
-            return self._without_drafts(logits, target_tokens, batch_size)
+            outputs = self._without_drafts(logits, target_tokens, batch_size)
+            _publish_nonfinite_request_flags(outputs, nonfinite, spec_metadata, num_contexts)
+            return outputs
 
         if num_gens > 0:
             draft_tokens = spec_metadata.draft_tokens.reshape(num_gens, draft_len)
@@ -2215,13 +2225,15 @@ class Glm5NextMtpStep:
         ]
         next_new_tokens = torch.cat([last_accepted.unsqueeze(1), next_draft_tokens], dim=1)
         attn_metadata.use_spec_decoding = True
-        return {
+        outputs = {
             "logits": logits,
             "new_tokens": accepted_tokens,
             "new_tokens_lens": num_accepted_tokens,
             "next_draft_tokens": next_draft_tokens,
             "next_new_tokens": next_new_tokens,
         }
+        _publish_nonfinite_request_flags(outputs, nonfinite, spec_metadata, num_contexts)
+        return outputs
 
     # -- acceptance ---------------------------------------------------------
 

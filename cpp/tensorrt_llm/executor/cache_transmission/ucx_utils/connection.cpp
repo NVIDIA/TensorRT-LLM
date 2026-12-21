@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -116,9 +116,13 @@ void UcxConnection::sendConnectionId(DataContext const& ctx, void const* data, s
 
     uint64_t tag = ((mSendTagPrefix & 0xFFFFFFFF) << 32)
         | static_cast<uint64_t>(tensorrt_llm::batch_manager::TransceiverTag::kID_TAG);
-    std::vector<char> buffer(size + sizeof(mConnectionId));
-    memcpy(buffer.data(), data, size);
-    memcpy(buffer.data() + size, &mConnectionIdInPeer, sizeof(mConnectionIdInPeer));
+    // The message contains the payload, then the ID of this connection in the peer.
+    auto const* dataBytes = static_cast<char const*>(data);
+    auto const* idBytes = reinterpret_cast<char const*>(&mConnectionIdInPeer);
+    std::vector<char> buffer;
+    buffer.reserve(size + sizeof(mConnectionIdInPeer));
+    buffer.insert(buffer.end(), dataBytes, dataBytes + size);
+    buffer.insert(buffer.end(), idBytes, idBytes + sizeof(mConnectionIdInPeer));
     auto req = mEndpoint->tagSend(buffer.data(), buffer.size(), ucxx::Tag(tag), false, completionCallback);
     if (!req->isCompleted())
     {

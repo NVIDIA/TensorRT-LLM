@@ -5,8 +5,8 @@ instead of quantizing.
 
 The stock boundary into layer i >= 1 runs FlashInfer's fused add + RMSNorm (layer i's ``input_layernorm``, layer i - 1's
 ``next_layer_layernorm``), then layer i's MXFP8 qkv_proj quantizes the normalized rows (``trtllm::mxfp8_quantize(x,
-True)``). At a site, the norm runs ``add_rmsnorm_mxfp8`` (kernels/megamoe), which also writes the rows' MXFP8 form,
-and a boundary DEP_TAIL's form (b) runs hands that form the same buffers (``tail``). Both are bitwise the stock pair
+True)``). At a site, the norm runs ``add_rmsnorm_mxfp8`` (kernels/megamoe), which also writes the rows' MXFP8 form.
+The results match the stock pair bitwise
 where ``megamoe_topk_reduce_add_rmsnorm_matches_flashinfer`` holds; the MXFP8 rows are bitwise both quantize tactics of
 the decode-graph ``mxfp8_quantize_gemm_autotuned`` (``merge_mxfp8``). The norm publishes the pair in ``SLOT`` keyed by
 its output; ``DepNormMxfp8LinearMethod`` (``merge_mxfp8.DepMergeMxfp8LinearMethod`` on this slot) takes it when its
@@ -19,7 +19,7 @@ Read at import.
 
 NORM_L2PF: at a site, the norm's CTAs also pull the first quarter of the next qkv_proj's MXFP8 weight and of
 its weight scales into L2 before the PDL wait, at 65..128 rows (``ops/add_rmsnorm.l2pf_ranges``); the outputs are
-unchanged. A boundary whose norm a DEP_TAIL form (b) runs does not prefetch (the tail kernel runs that norm).
+unchanged.
 ``TRTLLM_M31_DISABLE_NORM_L2PF=1`` arms no site. Read at import.
 """
 
@@ -38,6 +38,7 @@ from tensorrt_llm.logger import logger
 
 from .m31_switches import m31_disabled
 from .merge_mxfp8 import MAX_ROWS, DepMergeMxfp8LinearMethod, HandoffSlot, scale_bytes
+from .norm_checks import boundary_norm_decline_reason
 
 DEP_NORM_MXFP8 = not m31_disabled("DEP_NORM_MXFP8")
 NORM_L2PF = not m31_disabled("NORM_L2PF")
@@ -186,8 +187,6 @@ class DepNormMxfp8LinearMethod(DepMergeMxfp8LinearMethod):
 
 def site_decline_reason(layer: torch.nn.Module, next_layer: torch.nn.Module) -> Optional[str]:
     """Why the boundary from ``layer`` into ``next_layer`` carries no hand-off, or None if it may."""
-    from .tail import boundary_norm_decline_reason
-
     norm = getattr(next_layer, "input_layernorm", None)
     if norm is None or getattr(layer, "next_layer_layernorm", None) is not norm:
         return "the boundary norm is not the next layer's input norm"
@@ -239,5 +238,5 @@ def _log_l2pf_engagement(sites: int) -> None:
     else:
         _log_l2pf_once(
             f"on: {sites} qkv boundary norms prefetch 1/{L2PF_DIVISOR} of the qkv weight + scales at "
-            f"{L2PF_MIN_ROWS}..{L2PF_MAX_ROWS} rows (DEP_TAIL form (b) boundaries do not)"
+            f"{L2PF_MIN_ROWS}..{L2PF_MAX_ROWS} rows"
         )

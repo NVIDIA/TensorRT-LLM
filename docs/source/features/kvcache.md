@@ -74,8 +74,9 @@ The following example shows the quantization fields for two Qwen3 layers.
 Each layer uses the same format for keys and values. Other layers keep the model dtype.
 KV cache manager V2 allocates each layer's data and NVFP4 block scales at their native sizes.
 The recipe leaves weight quantization unchanged. Each NVFP4 layer needs a QKV projection that supplies KV scales.
-For NVFP4 KV with an unquantized attention output, use BF16 and the default 32 tokens per block.
-The PyTorch backend uses unit FP8 KV scales.
+NVFP4 decode requires `trtllm_gen` and at most 32 query heads per KV head on each tensor-parallel rank.
+For unquantized attention output or LoRA, use BF16 and 32 tokens per block with NVFP4 KV.
+The PyTorch backend requires unit FP8 KV scales. It rejects non-unit scales for FP8 recipe layers.
 
 For Nemotron-H, use attention names such as `backbone.layers.5.mixer` from the checkpoint.
 Keep the original layer numbers. Recurrent layers retain their own state layout.
@@ -637,11 +638,21 @@ free on each node, and is published short when it does not fit; with
 `compact_host_memory: true` a node that refuses a chunk first gets
 reclaim-and-compact passes (one donor per node at a time), otherwise that is left
 to the job prolog. Every rank that shares a directory must use the same
-transport. Both move pages through a pinned host staging ring. A NIXL batch is
-waited for on the scheduling thread (up to `transfer_timeout_s`), so offloading
-to a NIXL level under host-memory pressure adds that wait to the step that
-evicts; fabric copies are queued on the caller's stream. The cost of the NIXL wait
-on decode step time has not been measured.
+transport.
+
+With the default lossless codec, TensorRT LLM copies KV pages directly between
+the GPU or host tier and mapped fabric memory. TensorRT LLM batches independent
+copies on the migration stream. It submits individual copies on legacy streams
+or if CUDA reports an unsupported operation or an invalid batch.
+
+Custom codecs use a pinned host staging buffer for encoding and decoding.
+Transfers between different fabric clients use this buffer to isolate read and
+write failures. The `staging_buffer_size` setting applies only when the manager
+allocates a staging buffer.
+
+NIXL transfers also use the staging buffer. In synchronous mode, the scheduling
+thread waits for each NIXL batch for up to `transfer_timeout_s`.
+This wait adds to the eviction time under host memory pressure.
 
 **Sizing.** The donors' published memory must cover the claims. A claimant splits
 `level.size` across layer groups (by the hot tier's split, or `level.pool_ratio`)
