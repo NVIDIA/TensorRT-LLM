@@ -3314,9 +3314,16 @@ class KVCacheCompressionManager(BaseResourceManager):
         managers so PyExecutor passes ``attn_metadata`` /
         ``kv_cache_dtype_byte_size`` through transparently.
         """
-        if scheduled_batch.context_requests_last_chunk:
-            self.on_context_step_end(
-                scheduled_batch.context_requests_last_chunk)
+        completed = scheduled_batch.context_requests_last_chunk
+        if completed:
+            # Response handling may have released this execution or reset it for replay.
+            live = [
+                req for req in completed
+                if not req.py_request_resources_released
+                and req.state != LlmRequestState.CONTEXT_INIT
+            ]
+            if live:
+                self.on_context_step_end(live)
         self.on_generation_step_end(scheduled_batch)
 
     def free_resources(self, request: "LlmRequest") -> None:

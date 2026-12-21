@@ -5,11 +5,10 @@
 
 from __future__ import annotations
 
-import copy
-
 import torch
 
 from ..distributed.communicator import Distributed, ReduceOp, TorchDist
+from ..memory.monitor import providers as monitor_providers
 from ..pyexecutor.connectors.registry import uses_connector
 from ..pyexecutor.resource_manager import KVCacheCompressionManager, ResourceManagerType
 
@@ -34,46 +33,58 @@ def validate_connector(args, worker, speculative_prefill_only: bool) -> None:
         raise NotImplementedError("mooncake-store requires stable KV page indices")
     if worker.capacity_only is True:
         return
-    if (
-        (args.kv_connector_config.context_only or speculative_prefill_only)
-        and extra is None
-        and config.algorithm == "triattention"
-    ):
-        return
+    if args.kv_connector_config.context_only or speculative_prefill_only:
+        # Only the built-in policy guarantees that prefill never releases decode pages.
+        if extra is None and config.algorithm == "triattention":
+            return
+        if extra is not None:
+            from .triattention.triattention import TriAttentionCompressionManager
+
+            if type(extra) is TriAttentionCompressionManager:
+                return
     raise NotImplementedError("KV compression can release pages published to the KV connector")
 
 
-def bind_compression_manager(manager, mapping, target, draft):
-    """Publish history ownership only after all ranks have bound their local caches."""
-
-    if (
-        mapping.world_size == 1
-        or not isinstance(manager, KVCacheCompressionManager)
-        or not (manager.config.changes_physical_kv_length or manager.cross_rank_stages)
-    ):
+def bind_compression_manager(manager, mapping, target, draft) -> None:
+    """Bind the registered instance. Publish history ownership after all ranks succeed."""
+    if not isinstance(manager, KVCacheCompressionManager):
         manager.bind_kv_cache_managers(target, draft)
         return
 
-    group = Distributed.get(mapping)
-    # Keep the vote on the host even when a CUDA allocation failed.
-    staged = None
+    # All ranks register the manager. Only some may exchange data during inference.
+    group = Distributed.get(mapping) if mapping.world_size > 1 else None
     failed = True
     try:
+        try:
+            if manager.kv_cache_manager is not None:
+                manager.unbind_kv_cache_managers()
+            manager._defer_history = True
+            manager.bind_kv_cache_managers(target, draft)
+            failed = False
+        finally:
+            manager._defer_history = False
+            if group is not None:
+                # A CUDA allocation failure must still reach the host vote.
+                flag = int(failed)
+                if isinstance(group, TorchDist):
+                    flag = torch.tensor(flag, device="cpu")
+                if group.allreduce(flag, op=ReduceOp.MAX) and not failed:
+                    raise RuntimeError("KV compression binding failed on another rank")
+        manager._set_history_ownership(manager.config.changes_physical_kv_length)
+    except BaseException:
         manager.unbind_kv_cache_managers()
-        staged = copy.copy(manager)
-        staged._defer_history = True
-        staged.bind_kv_cache_managers(target, draft)
-        failed = False
-    finally:
-        flag = int(failed)
-        if isinstance(group, TorchDist):
-            flag = torch.tensor(flag, device="cpu")
-        if group.allreduce(flag, op=ReduceOp.MAX):
-            if staged is not None:
-                staged.unbind_kv_cache_managers()
-            if not failed:
-                raise RuntimeError("KV compression binding failed on another rank")
+        raise
 
-    del staged._defer_history
-    vars(manager).update(vars(staged))
-    manager._set_history_ownership(manager.config.changes_physical_kv_length)
+
+def release_profile_binding(manager, llm_args) -> None:
+    """The executor and the cache creator hold the same instance in separate registries."""
+    if isinstance(manager, KVCacheCompressionManager) and manager.kv_cache_manager is None:
+        return
+    monitor_providers.unregister_providers_of(manager)
+    extra = getattr(llm_args, "extra_resource_managers", {})
+    if isinstance(manager, KVCacheCompressionManager) and manager is extra.get(
+        ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+    ):
+        manager.unbind_kv_cache_managers()
+    else:
+        manager.shutdown()

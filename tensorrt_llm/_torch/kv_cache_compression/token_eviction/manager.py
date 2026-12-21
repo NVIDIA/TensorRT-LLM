@@ -137,6 +137,10 @@ class TokenEvictionManager(KVCacheCompressionManager):
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
         self._unreclaimed_slots = {} if kv_cache_manager.max_total_draft_tokens else None
 
+    def unbind_kv_cache_managers(self) -> None:
+        self._unreclaimed_slots = None
+        super().unbind_kv_cache_managers()
+
     def on_request_finish(self, request: LlmRequest, **kwargs) -> None:
         self._clear_eviction_state(request.py_request_id)
 

@@ -123,6 +123,7 @@ def fake_kv_cache_manager():
 def _req(rid, first_chunk=True):
     r = MagicMock(name=f"req{rid}")
     r.py_request_id = rid
+    r.py_request_resources_released = False
     r.is_first_context_chunk = first_chunk
     return r
 
@@ -311,6 +312,26 @@ class TestResourceManagerAPI:
         manager.update_resources(retry)
         assert events == ["m:observed", "m:on_context_step_end[1]", "m:on_generation_step_end"]
 
+    @pytest.mark.parametrize("observes_chunks", [True, False])
+    def test_final_context_excludes_released_and_recomputing_requests(
+        self, fake_kv_cache_manager, observes_chunks
+    ):
+        from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+
+        manager = _MockCompressionManager(fake_kv_cache_manager, [])
+        manager.on_context_step_end = MagicMock()
+        done, replay, live = _req(1), _req(2), _req(3)
+        batch = _batch(last_chunk=[done, replay, live])
+        if observes_chunks:
+            manager.on_context_chunk_end = MagicMock()
+            manager.on_context_chunk_end(batch.context_requests_last_chunk)
+        manager.free_resources(done)
+        done.py_request_resources_released = True
+        manager.free_resources(replay)
+        replay.state = LlmRequestState.CONTEXT_INIT
+        manager.update_resources(batch)
+        manager.on_context_step_end.assert_called_once_with([live])
+
     def test_step_end_fires_once_per_iteration(self, fake_kv_cache_manager):
         rec = []
         m = _MockCompressionManager(fake_kv_cache_manager, rec, "s")
@@ -400,6 +421,7 @@ class TestFactory:
 def _new_cache_creator() -> util_mod.KvCacheCreator:
     creator = object.__new__(util_mod.KvCacheCreator)
     creator._cache_transceiver_config = None
+    creator._llm_args = SimpleNamespace(extra_resource_managers={})
     return verify_instance(
         creator,
         "tensorrt_llm._torch.pyexecutor._util:KvCacheCreator",
@@ -464,8 +486,34 @@ class TestKvCacheCreatorLifecycle:
         assert ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER not in resources
 
 
+def test_profile_teardown_preserves_injected_observer(fake_kv_cache_manager):
+    from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
+
+    observer = KVCacheCompressionManager(_compression_config())
+    observer.shutdown = MagicMock(wraps=observer.shutdown)
+    observer.on_context_chunk_end = MagicMock()
+    creator = _new_cache_creator()
+    key = ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+    creator._llm_args.extra_resource_managers[key] = observer
+    bind_compression_manager(observer, SimpleNamespace(world_size=1), fake_kv_cache_manager, None)
+    creator.teardown_managers({key: observer})
+    assert observer.kv_cache_manager is None
+    observer.shutdown.assert_not_called()
+
+    serving = _v2_manager(is_draft=False)
+    bind_compression_manager(observer, SimpleNamespace(world_size=1), serving, None)
+    assert observer.kv_cache_manager is serving
+    observer.on_context_chunk_end([_req(1)])
+    observer.on_context_chunk_end.assert_called_once()
+    observer.shutdown()
+    observer.shutdown.assert_called_once()
+
+
 def test_kvcc_connector_admission():
     from tensorrt_llm._torch.kv_cache_compression.runtime import validate_connector
+    from tensorrt_llm._torch.kv_cache_compression.triattention.triattention import (
+        TriAttentionCompressionManager,
+    )
     from tensorrt_llm._torch.pyexecutor.connectors.registry import CONNECTOR_REGISTRY
 
     class MovingWorker:
@@ -488,27 +536,65 @@ def test_kvcc_connector_admission():
         validate_connector(args, MovingWorker(), False)
     validate_connector(args, MovingWorker(), True)
     validate_connector(args, CapacityWorker(), False)
+
+    class CustomPolicy(TriAttentionCompressionManager):
+        pass
+
+    key = ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+    config = args.kv_cache_compression_config
+    args.kv_cache_compression_config = None
+    for cls in (TriAttentionCompressionManager, CustomPolicy):
+        policy = cls.__new__(cls)
+        policy.config = config
+        args.extra_resource_managers[key] = policy
+        with (
+            nullcontext()
+            if cls is TriAttentionCompressionManager
+            else pytest.raises(NotImplementedError)
+        ):
+            validate_connector(args, MovingWorker(), True)
+        with pytest.raises(NotImplementedError):
+            validate_connector(args, MovingWorker(), False)
+    args.extra_resource_managers.clear()
+    args.kv_cache_compression_config = config
     args.kv_connector_config.connector_module = CONNECTOR_REGISTRY["mooncake-store"][
         "connector_module"
     ]
     with pytest.raises(NotImplementedError, match="mooncake"):
         validate_connector(args, CapacityWorker(), False)
     args.kv_cache_compression_config = SimpleNamespace(algorithm="quantization_for_cold_page")
-    args.extra_resource_managers[ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER] = (
-        KVCacheCompressionManager(_compression_config())
-    )
+    args.extra_resource_managers[key] = KVCacheCompressionManager(_compression_config())
     validate_connector(args, MovingWorker(), False)
+    args.extra_resource_managers[key] = KVCacheCompressionManager(config)
+    with pytest.raises(ValueError, match="length-preserving"):
+        validate_connector(args, MovingWorker(), False)
 
 
-def test_local_observer_binds_without_communication(fake_kv_cache_manager):
+def test_binding_preserves_observer_identity_and_votes_on_all_stages(fake_kv_cache_manager):
     from tensorrt_llm._torch.kv_cache_compression.runtime import bind_compression_manager
 
-    manager = KVCacheCompressionManager(_compression_config())
-    with patch.object(util_mod.Distributed, "get", side_effect=AssertionError("unexpected vote")):
-        bind_compression_manager(
-            manager, SimpleNamespace(world_size=2), fake_kv_cache_manager, None
-        )
-    assert manager.kv_cache_manager is fake_kv_cache_manager
+    class Observer(KVCacheCompressionManager):
+        __slots__ = ("pool",)
+
+        def bind_kv_cache_managers(self, target, draft=None):
+            super().bind_kv_cache_managers(target, draft)
+            self.pool = target
+            self.on_context_chunk_end = self.observe
+
+        def observe(self, requests):
+            assert self is manager and self.pool is fake_kv_cache_manager
+
+    with patch.object(util_mod.Distributed, "get") as dist:
+        dist.return_value.allreduce.return_value = 0
+        for rank in range(4):
+            manager = Observer(_compression_config())
+            manager.cross_rank_stages = ("input",) if rank >= 2 else ()
+            bind_compression_manager(
+                manager, SimpleNamespace(world_size=4), fake_kv_cache_manager, None
+            )
+            assert manager.pool is fake_kv_cache_manager
+            manager.on_context_chunk_end([])
+            assert dist.return_value.allreduce.call_count == rank + 1
 
 
 @pytest.mark.parametrize("failure", [None, "local", "peer"])
@@ -519,7 +605,7 @@ def test_binding_vote_precedes_history_ownership(fake_kv_cache_manager, failure)
 
     def vote(failed, **kw):
         assert kw["op"] == ReduceOp.MAX
-        assert failed == int(failure == "local") and manager.kv_cache_manager is None
+        assert failed == int(failure == "local")
         assert not fake_kv_cache_manager.kv_compression_manages_history
         return int(failure is not None)
 
@@ -532,6 +618,8 @@ def test_binding_vote_precedes_history_ownership(fake_kv_cache_manager, failure)
             bind_compression_manager(manager, mapping, fake_kv_cache_manager, draft)
         dist.return_value.allreduce.assert_called_once()
         assert fake_kv_cache_manager.kv_compression_manages_history == (failure is None)
+        assert manager.kv_cache_manager is (fake_kv_cache_manager if failure is None else None)
+        assert not manager._defer_history
 
 
 def test_executor_binds_iteration_manager_after_extra_resource_registration() -> None:

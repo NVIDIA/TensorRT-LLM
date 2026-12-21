@@ -205,6 +205,11 @@ def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second)
     manager.kv_cache_manager.kv_cache_map = dict(enumerate(target_caches))
     manager.draft_kv_cache_manager = _make_fake_v2(is_draft=True)
     manager.draft_kv_cache_manager.kv_cache_map = dict(enumerate(draft_caches))
+    manager._unreclaimed_slots = {0: (2, 1), 1: (2, 1)}
+    for cache in target_caches:
+        cache.capacity += 2
+    for cache in draft_caches:
+        cache.capacity += 1
     completed = []
 
     def execute(items, stream, destinations):
@@ -237,6 +242,7 @@ def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second)
         else:
             manager.on_generation_step_end(batch)
     assert completed == ([0] if fail_second else [0, 1])
+    assert manager._unreclaimed_slots == ({1: (2, 1)} if fail_second else {})
     assert requests[1].py_num_compressed_tokens == (0 if fail_second else 4)
     assert target_caches[1].resize.call_count == (0 if fail_second else 1)
     assert draft_caches[1].resize.call_count == (0 if fail_second else 1)

@@ -5214,7 +5214,8 @@ class KvCacheCreator:
         compression_manager = resources.pop(
             ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER, None)
         if compression_manager is not None:
-            compression_manager.shutdown()
+            from ..kv_cache_compression.runtime import release_profile_binding
+            release_profile_binding(compression_manager, self._llm_args)
         kv_cache_manager = resources.pop(ResourceManagerType.KV_CACHE_MANAGER,
                                          None)
         if kv_cache_manager is not None:

@@ -456,6 +456,10 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                     self._score_tp_union(group, batch, stream, destinations, count)
                 self._select_kept_ordinals(len(batch))
                 compaction.compact(len(batch))
+                # Later serial rounds can fail after this batch has already moved.
+                if self._unreclaimed_slots:
+                    for item in batch:
+                        self._clear_eviction_state(item.request.py_request_id)
                 if batch[-1] is candidates[-1]:
                     break
                 if stream is not None and consumer != stream:
@@ -463,9 +467,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                     consumer.wait_event(compaction.last_use)
                 update_cache_lengths(batch, destinations)
         update_cache_lengths(batch, destinations)
-        if self._unreclaimed_slots:
-            for item in candidates:
-                self._unreclaimed_slots.pop(item.request.py_request_id, None)
 
     def _score_tp_union(
         self,

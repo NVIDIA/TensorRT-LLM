@@ -148,7 +148,7 @@ points. Algorithms override only the hooks they need.
 |---|---|---|
 | `on_request_init(request)` | Before a request's first prefill chunk | Initialize request-local compression state |
 | `on_context_chunk_end(requests)` | After each local prefill forward, including the last chunk | Accumulate per-request statistics from the current chunk |
-| `on_context_step_end(requests)` | After a request's final prefill chunk | Compress the completed context before generation, when needed |
+| `on_context_step_end(requests)` | After the final prefill chunk, for requests that still own resources | Compress the live context before generation |
 | `on_generation_step_begin(scheduled_batch)` | Before each scheduled forward iteration | Prepare an iteration-level compression action, when needed |
 | `on_generation_step_end(scheduled_batch)` | After each scheduled forward iteration and KV-cache update | Compress the updated KV state before the next iteration, when needed |
 | `on_request_finish(request)` | When a request completes or aborts | Release request-local compression state |
@@ -161,6 +161,11 @@ Use this hook only to read inputs. Handle missing observations in the method.
 Track coverage by request and position if the algorithm requires a complete prompt.
 A replay can repeat a position. Clear request state on release. Unexpected hook
 exceptions propagate to the execution loop like other resource callback failures.
+
+Register the same manager on every participating rank. All ranks confirm binding once per
+resource setup, even if only some stages exchange data during inference. Profiling borrows
+an injected manager. Release its temporary cache views in `unbind_kv_cache_managers()`
+and call the base implementation. Reserve `shutdown()` for final cleanup.
 
 These lifecycle points reuse PyExecutor's existing request cycle. When
 iteration-driven compression is enabled, the framework registers the

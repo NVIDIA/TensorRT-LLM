@@ -187,7 +187,16 @@ def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_gra
     executor.kv_connector_manager = None
     executor.model_engine = engine
     executor.draft_model_engine = None
-    executor.resource_manager = types.SimpleNamespace(resource_managers={})
+    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheCompressionManager
+
+    observer = KVCacheCompressionManager(types.SimpleNamespace(changes_physical_kv_length=False))
+    observer.kv_cache_manager = Mock()
+    observer.unbind_kv_cache_managers = Mock(wraps=observer.unbind_kv_cache_managers)
+    observer.shutdown = Mock(wraps=observer.shutdown)
+    key = ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+    registered = {key: observer}
+    executor.llm_args = types.SimpleNamespace(extra_resource_managers=registered)
+    executor.resource_manager = types.SimpleNamespace(resource_managers=registered.copy())
     executor.virtual_memory_pools = None
     executor.sampler = object()
     executor.dwdp_manager = None
@@ -197,6 +206,18 @@ def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_gra
     with patch("torch.cuda.is_available", return_value=False):
         getattr(executor, shutdown_method)()
 
+    if releases_model_owned_graphs:
+        observer.shutdown.assert_called_once_with()
+    else:
+        from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+
+        creator = object.__new__(KvCacheCreator)
+        creator._llm_args = executor.llm_args
+        resources = registered.copy()
+        creator.teardown_managers(resources)
+        assert key not in resources and registered[key] is observer
+        observer.unbind_kv_cache_managers.assert_called_once_with()
+        observer.shutdown.assert_not_called()
     executor.executor_request_queue.enqueue_shutdown_request.assert_called_once()
     executor._profile_manager.cleanup.assert_called_once()
     engine.release_executor_resources.assert_called_once_with(
