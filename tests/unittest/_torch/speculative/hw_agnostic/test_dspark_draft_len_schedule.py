@@ -14,6 +14,7 @@
 # limitations under the License.
 """CPU tests for DSpark under a draft length schedule."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -42,6 +43,8 @@ def _worker(num_rows=2, worker_cls=DSv4DSparkWorker):
     worker.spec_config = SimpleNamespace(max_draft_len=BLOCK)
     worker.return_confidence = False
     worker.guided_decoder = None
+    worker.mapping = SimpleNamespace(enable_attention_dp=True)
+    worker._d2t = None
     worker._scratch_slot = num_rows
     worker._batch_to_slot = torch.arange(num_rows)
     worker._ctx_len = torch.zeros(num_rows + 1, dtype=torch.long)
@@ -71,10 +74,11 @@ def _worker(num_rows=2, worker_cls=DSv4DSparkWorker):
 
 def _draft_model():
     def forward(main_hidden, bonus, start_pos, **kwargs):
-        return None, None, torch.zeros(bonus.shape[0], BLOCK, 4)
+        return torch.zeros(bonus.shape[0], BLOCK), None, torch.zeros(bonus.shape[0], BLOCK, 4)
 
     return SimpleNamespace(
         block_size=BLOCK,
+        supports_greedy_token_reuse=True,
         forward_batched=Mock(side_effect=forward),
         project_captured_rows=Mock(side_effect=lambda captured, row_index: captured[row_index]),
         write_context_windows_batched=Mock(),
@@ -97,6 +101,7 @@ def _skip_outputs(batch_size):
 def _metadata(captured, **overrides):
     values = dict(
         runtime_draft_len=0,
+        use_rejection_sampling=False,
         is_cuda_graph=False,
         qo_indptr=None,
         verify_lens=None,
@@ -376,18 +381,28 @@ def test_warmup_step_without_speculation_restores_the_window_state():
     assert torch.equal(worker._valid_len, saved[1])
 
 
-def test_step_without_speculation_keeps_the_draft_moe_in_lockstep():
+@pytest.mark.parametrize("peer_gens, use_rejection_sampling", [(2, False), (2, True), (3, False)])
+def test_step_without_speculation_keeps_the_draft_moe_in_lockstep(
+    peer_gens, use_rejection_sampling
+):
     """Ranks sharing the draft MoE barrier make the same calls as a drafting peer."""
     worker = _worker()
     model = _draft_model()
     metadata = _metadata(
-        torch.zeros(2, 2), all_rank_num_gens=[2, 1], all_rank_draft_lens=[0, BLOCK]
+        torch.zeros(2, 2),
+        all_rank_num_gens=[2, peer_gens],
+        all_rank_draft_lens=[0, BLOCK],
+        use_rejection_sampling=use_rejection_sampling,
     )
 
     outputs = _forward(worker, model, metadata, 2, torch.tensor([[10, 20]]))
 
     model.forward_batched.assert_called_once()
-    assert model.forward_batched.call_args.kwargs["all_rank_num_tokens"] == [2 * BLOCK, BLOCK]
+    assert model.forward_batched.call_args.kwargs["all_rank_num_tokens"] == [
+        2 * BLOCK,
+        peer_gens * BLOCK,
+    ]
+    assert model.forward_batched.call_args.kwargs["return_logits"] is use_rejection_sampling
     # The block ran for the barrier only; its proposal is dropped.
     assert outputs["next_draft_tokens"].shape == (2, 0)
     assert worker._ctx_len[:2].tolist() == [11, 21]
@@ -405,6 +420,61 @@ def test_idle_rank_without_speculation_still_crosses_the_draft_moe_barrier():
     model.forward_batched.assert_not_called()
     model.run_moe_lockstep_noop.assert_called_once()
     assert model.run_moe_lockstep_noop.call_args.args[0] == [1, 2 * BLOCK]
+
+
+def test_failed_forward_drains_the_side_stream_window_write(monkeypatch):
+    from tensorrt_llm._torch.speculative import dspark_backfill_inputs
+
+    worker = _worker()
+    worker._take_prep_fork = Mock(
+        return_value=(torch.zeros(2, BLOCK + 1, 2), torch.zeros(2, BLOCK + 1, 2))
+    )
+    model = _draft_model()
+    model.dspark_model = SimpleNamespace(_dspark_freqs_table=Mock())
+    model.forward_batched.side_effect = RuntimeError("injected before the window wait")
+    side = Mock()
+    monkeypatch.setattr(dspark_module, "private_stream", lambda *args: side)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "Event", Mock())
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+    monkeypatch.setattr(
+        dspark_backfill_inputs,
+        "ring_main_kv_backfill_inputs",
+        lambda pos, counts, rows, hidden, width: (
+            pos[:, None],
+            torch.ones((2, 1), dtype=torch.bool),
+            hidden.index_select(0, rows),
+        ),
+    )
+    tokens = torch.zeros((2, 1), dtype=torch.int64)
+    counts = torch.ones(2, dtype=torch.int64)
+    prepared = (
+        tokens.flatten(),
+        torch.tensor([0, 4]),
+        torch.tensor([1, 1]),
+        counts,
+        torch.zeros(2, BLOCK, dtype=torch.int64),
+        torch.zeros(2, BLOCK, dtype=torch.int64),
+        torch.zeros(2, BLOCK, dtype=torch.bool),
+    )
+
+    with pytest.raises(RuntimeError, match="injected before the window wait"):
+        worker._draft_gen_block_batched(
+            model,
+            _metadata(torch.zeros(2, 2)),
+            SimpleNamespace(num_ctx_tokens=0),
+            tokens,
+            counts,
+            0,
+            2,
+            2,
+            tokens,
+            prepared=prepared,
+        )
+
+    model.write_context_windows_batched.assert_called_once()
+    side.synchronize.assert_called_once_with()
 
 
 @pytest.mark.parametrize("num_gens", [2, 0])

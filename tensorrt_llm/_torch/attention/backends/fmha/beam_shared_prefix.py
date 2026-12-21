@@ -818,8 +818,9 @@ class BeamSharedPrefixFmha(PhasedFmha):
         self._pool_views: Dict[int, torch.Tensor] = {}
         # (pool index, page-index scale, page stride) of this layer; fixed for the manager lifetime.
         self._layout: Optional[tuple[int, int, int]] = None
-        # The KV cache manager the cached views and layout belong to.
+        # The KV cache manager and its pool generation that the cached views and layout belong to.
         self._pool_manager: Optional[object] = None
+        self._pool_generation: int = -1
 
     @classmethod
     def _is_available(cls, attn: "TrtllmAttention") -> bool:
@@ -905,13 +906,15 @@ class BeamSharedPrefixFmha(PhasedFmha):
         return True
 
     def _refresh_manager(self, metadata: "TrtllmAttentionMetadata") -> None:
-        """Drop the cached views and layout when the KV cache manager changes: the executor
-        replaces the manager after memory estimation, and the old one's pools are freed."""
+        """Drop the cached views and layout when the KV cache manager changes or grows in place:
+        after memory estimation the executor either replaces the manager or expands its pools."""
         manager = metadata.kv_cache_manager
-        if self._pool_manager is not manager:
+        generation = getattr(manager, "pool_generation", 0)
+        if self._pool_manager is not manager or self._pool_generation != generation:
             self._pool_views.clear()
             self._layout = None
             self._pool_manager = manager
+            self._pool_generation = generation
 
     def _pool_view(self, metadata: "TrtllmAttentionMetadata") -> torch.Tensor:
         """This layer's KV pool in HND layout, cached per KV cache manager."""

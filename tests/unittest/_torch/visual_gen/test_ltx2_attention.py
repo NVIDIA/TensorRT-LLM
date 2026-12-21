@@ -102,10 +102,47 @@ def test_attention_ignore_survives_stage2_topology(
     assert model.active_topology == "stage2"
     assert isinstance(attention.attn, UlyssesAttention)
     stage2 = attention.attn.inner_backend
+    assert isinstance(stage2, ToyAttentionBackend)
     assert stage2 is not default and stage2.num_heads == 1
     assert (stage2.quant_attention_config is None) == excluded
     model.set_ulysses_topology(is_stage2=False)
     assert model.active_topology == "default" and attention.attn is default
+
+
+@pytest.mark.cpu_only
+def test_ulysses_head_plan_skips_ltx2_cross_attention(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An AV cross-attention layer keeps NCCL all-to-all while self-attention uses CE."""
+    from tensorrt_llm._torch.visual_gen.attention import attention as attention_module
+    from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
+    from tensorrt_llm._torch.visual_gen.models.ltx2.transformer_ltx2 import LTX2Attention
+    from tensorrt_llm.visual_gen.args import ParallelConfig
+
+    plans = []
+
+    def record_plan(inner: object, **kwargs: object) -> object:
+        plans.append(kwargs["ulysses_head_plan"])
+        return inner
+
+    monkeypatch.setattr(attention_module, "wrap_parallel_attention", record_plan)
+    config = _create_config()
+    config.visual_gen_mapping = VisualGenMapping(world_size=2, rank=0, ulysses_size=2)
+    config.parallel = ParallelConfig(ulysses_size=2, ulysses_head_plan="whole")
+    config.skip_create_weights_in_init = True
+    stage2_group = object()
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    with torch.device("meta"):
+        for context_dim in (None, 256):
+            LTX2Attention(
+                query_dim=256,
+                context_dim=context_dim,
+                heads=4,
+                dim_head=64,
+                config=config,
+                module_name="attn1" if context_dim is None else "video_to_audio_attn",
+                enable_sequence_parallel=True,
+                stage2_ulysses_group=stage2_group,
+            )
+    assert plans == ["whole", "whole", None, None]
 
 
 def _init_weights(module: torch.nn.Module, std: float = 0.02):

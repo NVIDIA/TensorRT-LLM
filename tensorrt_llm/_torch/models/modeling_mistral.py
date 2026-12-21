@@ -252,6 +252,8 @@ class MistralModel(DecoderModel):
 @register_auto_model("MistralForCausalLM")
 class MistralForCausalLM(DecoderModelForCausalLM[MistralModel, MistralConfig]):
 
+    supports_prompt_embeds = True
+
     def __init__(
         self,
         model_config: ModelConfig[MistralConfig],
@@ -829,7 +831,7 @@ class MistralNativeInputProcessor(MistralPixtralEncoderContract,
         return self._config
 
     @property
-    def tokenizer(self) -> AutoTokenizer:
+    def tokenizer(self) -> MistralTokenizer:
         return self._tokenizer
 
     @property

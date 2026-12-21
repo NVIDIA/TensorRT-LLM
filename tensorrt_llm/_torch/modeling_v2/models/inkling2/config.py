@@ -80,6 +80,11 @@ def expert_formats_from_quant_config(
     return tuple(formats.get(i, ExpertFormat.BF16) for i in range(num_layers))
 
 
+def text_config_of(pretrained_config: Any) -> Any:
+    """The text decoder's config: the composite config's `text_config`, or the config itself."""
+    return getattr(pretrained_config, "text_config", None) or pretrained_config
+
+
 def read_hf_quant_config(checkpoint_dir: Optional[str]) -> Optional[dict]:
     """The checkpoint's `hf_quant_config.json`, or None when it has none."""
     if not checkpoint_dir:

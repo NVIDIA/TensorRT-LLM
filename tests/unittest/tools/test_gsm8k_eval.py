@@ -148,7 +148,7 @@ def test_request_sends_exactly_the_protocol_fields(kwargs):
 
 
 def test_leak_check_covers_beam_parser_tags():
-    from tensorrt_llm.llmapi.reasoning_parser import _BEAM_TAGS
+    from tensorrt_llm.llmapi.reasoning.beam_harmony_text import _BEAM_TAGS
 
     assert set(protocol.CHANNEL_MARKERS) == set(_BEAM_TAGS)
 
@@ -927,6 +927,7 @@ with open(sys.argv[1], 'a') as lock:
                 str(tmp_path / ".lock"),
             ],
             check=False,
+            timeout=60,
         )
         assert child.returncode == 23
         with pytest.raises(runner.EvaluationError, match="already in use"):

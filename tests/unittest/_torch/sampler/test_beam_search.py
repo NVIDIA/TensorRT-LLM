@@ -21,13 +21,14 @@ import types
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from typing import Any, Callable, cast
+from unittest.mock import Mock
 
 import pytest
 import torch
 from test_beam_search_util import (BeamSearchTestOutput, DummyConfig,
                                    DummyConfigLoader, DummyWeightLoader,
                                    get_expected_outputs)
-from utils.util import assert_no_cuda_sync, force_ampere
+from utils.util import assert_no_cuda_sync
 
 from tensorrt_llm import LLM, DisaggregatedParams, SamplingParams, TorchLlmArgs
 from tensorrt_llm._torch.models.checkpoints import HfCheckpointLoader
@@ -39,18 +40,19 @@ from tensorrt_llm._torch.pyexecutor.sampler import (BeamHistory,
                                                     SampleStateTorch,
                                                     TorchSampler)
 from tensorrt_llm._torch.pyexecutor.sampler.beam_search import (
-    BEAM_SEARCH_PAD_TOKEN, BeamSearchEarlyStop, BeamSearchMetadata,
-    BeamSearchParams, BeamSearchStep, CBAGroupHost, CBAState,
-    _assemble_final_beams, _gather_beam_path, _prepare_beam_history_cba,
-    beam_search_sampling_batch_cba, finalize_beam)
+    BEAM_SEARCH_PAD_TOKEN, BeamSearchEarlyStop, BeamSearchHandler,
+    BeamSearchMetadata, BeamSearchParams, BeamSearchStep, BeamSearchStore,
+    CBAGroupHost, CBAState, _assemble_final_beams, _gather_beam_path,
+    _prepare_beam_history_cba, beam_search_sampling_batch_cba, finalize_beam)
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.bindings.internal.batch_manager import \
     LlmRequest as CppLlmRequest
 from tensorrt_llm.executor import RequestError
-from tensorrt_llm.executor.result import CompletionOutput, GenerationResult
 from tensorrt_llm.llmapi import (CacheTransceiverConfig, CudaGraphConfig,
                                  KvCacheConfig)
+from tensorrt_llm.llmapi.engine_client.result import (CompletionOutput,
+                                                      GenerationResult)
 from tensorrt_llm.sampling_params import LogitsProcessor
 
 
@@ -1368,10 +1370,6 @@ def test_beam_search_sampling_batch_diversity_rate() -> None:
         return BeamSearchMetadata(
             cache_indirection=torch.zeros(
                 (max_batch_size, beam_width, seq_len + 1), dtype=torch.int32),
-            cache_indirection_buffer=torch.full(
-                (max_batch_size, beam_width, seq_len + 1),
-                -1,
-                dtype=torch.int32),
             cum_log_probs=torch.zeros((max_batch_size, beam_width),
                                       dtype=torch.float32),
             seq_slots=seq_slots,
@@ -1477,9 +1475,6 @@ def _make_cba_metadata(max_batch, K, attn_len, snap_len, seq_len, prompt_len,
         cache_indirection=torch.full((max_batch, K, attn_len),
                                      _UNWRITTEN_INT,
                                      dtype=torch.int32),
-        cache_indirection_buffer=torch.full((max_batch, K, attn_len),
-                                            -1,
-                                            dtype=torch.int32),
         cum_log_probs=torch.zeros((max_batch, K), dtype=torch.float32),
         new_log_probs=torch.full((max_batch, K),
                                  _UNWRITTEN_FLOAT,
@@ -1587,6 +1582,286 @@ def test_beam_search_cba_insert_and_slots() -> None:
     # not done: CBA not full
     assert not m.cba.batch_dones[0].item()
     assert (m.finished_beams[0] == FinishReason.NOT_FINISHED.value).all()
+
+    # Verify fused Triton stage-1 (vocab >= 1024) + fused Triton CBA step match
+    # the eager/compiled reference on CUDA across EOS insertion, harvest latch,
+    # diversity_rate, and length_penalty.
+    if torch.cuda.is_available():
+        K_cu, vocab_cu, end_cu = 4, 4103, 7
+        # Use distinct per-slot prompt lengths with seq_slots=[2, 0] so any
+        # batch-vs-slot indexing bug on prompt_lens diverges from reference.
+        slot_prompt_lens = {2: 6, 0: 3}
+        slot_seq_lens = {2: 10, 0: 8}
+        m_ref = _make_cba_metadata(max_batch=3,
+                                   K=K_cu,
+                                   attn_len=32,
+                                   snap_len=16,
+                                   seq_len=10,
+                                   prompt_len=6,
+                                   end_id=end_cu,
+                                   batch=2)
+        m_ref.seq_slots = torch.tensor([2, 0], dtype=torch.int64)
+        m_ref.seq_lens = torch.tensor([slot_seq_lens[2], slot_seq_lens[0]],
+                                      dtype=torch.int32)
+        for slot, p_len in slot_prompt_lens.items():
+            m_ref.cba.prompt_lens[slot] = p_len
+        for s_idx, slot in enumerate((2, 0)):
+            p_len = slot_prompt_lens[slot]
+            s_len = slot_seq_lens[slot]
+            g_len = s_len - p_len
+            for b in range(K_cu):
+                m_ref.cache_indirection[slot, b, :] = (b + s_idx) % K_cu
+                m_ref.cba.original_tokens[slot, b, p_len:s_len] = (
+                    100 * (slot + 1) + 10 * b +
+                    torch.arange(g_len, dtype=torch.int32))
+                m_ref.cba.original_log_probs[slot, b, p_len:s_len] = (
+                    -0.1 * (b + 1) - 0.01 * torch.arange(g_len))
+            m_ref.cum_log_probs[slot] = torch.tensor([-0.5, -1.0, -1.5, -2.0])
+        m_ref.pending_harvest[0, 1] = True  # exercise harvest path on slot 0
+
+        torch.manual_seed(123)
+        logits_cu = torch.randn((2 * K_cu, vocab_cu),
+                                dtype=torch.float32,
+                                device="cpu")
+        logits_cu[0, end_cu] = 12.0  # slot 2 beam 0 triggers EOS pool insertion
+
+        def _move_meta(meta, dev):
+            from dataclasses import replace
+            cba_m = replace(
+                meta.cba,
+                end_ids=meta.cba.end_ids.to(dev),
+                prompt_lens=meta.cba.prompt_lens.to(dev),
+                original_tokens=meta.cba.original_tokens.to(dev),
+                batch_dones=meta.cba.batch_dones.to(dev),
+                cba_tokens=meta.cba.cba_tokens.to(dev),
+                cba_cum_log_probs=meta.cba.cba_cum_log_probs.to(dev),
+                cba_normed_scores=meta.cba.cba_normed_scores.to(dev),
+                cba_lengths=meta.cba.cba_lengths.to(dev),
+                cba_caps=meta.cba.cba_caps.to(dev),
+                original_log_probs=meta.cba.original_log_probs.to(dev),
+                cba_log_probs=meta.cba.cba_log_probs.to(dev),
+            )
+            return replace(
+                meta,
+                cache_indirection=meta.cache_indirection.to(dev),
+                cum_log_probs=meta.cum_log_probs.to(dev),
+                new_log_probs=meta.new_log_probs.to(dev),
+                seq_slots=meta.seq_slots.to(dev),
+                seq_lens=meta.seq_lens.to(dev),
+                finished_beams=meta.finished_beams.to(dev),
+                pending_harvest=meta.pending_harvest.to(dev),
+                predecessor_beams=meta.predecessor_beams.to(dev),
+                beam_idx_arange=meta.beam_idx_arange.to(dev),
+                cba=cba_m,
+            )
+
+        m_ref = _move_meta(m_ref, "cpu")
+        m_gpu = _move_meta(m_ref, "cuda")
+        tok_ref, _ = beam_search_sampling_batch_cba(
+            logits=logits_cu,
+            beam_width_in=K_cu,
+            beam_width_out=K_cu,
+            beam_search_args=m_ref,
+            temperature=1.0,
+            early_stopping=0,
+            length_penalty=0.8,
+            diversity_rate=0.25,
+            return_probs=False,
+        )
+        tok_gpu, _ = beam_search_sampling_batch_cba(
+            logits=logits_cu.cuda(),
+            beam_width_in=K_cu,
+            beam_width_out=K_cu,
+            beam_search_args=m_gpu,
+            temperature=1.0,
+            early_stopping=0,
+            length_penalty=0.8,
+            diversity_rate=0.25,
+            return_probs=False,
+        )
+        torch.testing.assert_close(tok_gpu.cpu(), tok_ref, rtol=0, atol=0)
+        torch.testing.assert_close(m_gpu.predecessor_beams.cpu(),
+                                   m_ref.predecessor_beams,
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cache_indirection.cpu(),
+                                   m_ref.cache_indirection,
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cum_log_probs.cpu(),
+                                   m_ref.cum_log_probs,
+                                   rtol=1e-5,
+                                   atol=1e-5)
+        torch.testing.assert_close(m_gpu.new_log_probs.cpu(),
+                                   m_ref.new_log_probs,
+                                   rtol=1e-5,
+                                   atol=1e-5)
+        torch.testing.assert_close(m_gpu.pending_harvest.cpu(),
+                                   m_ref.pending_harvest,
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.finished_beams.cpu(),
+                                   m_ref.finished_beams,
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cba.cba_normed_scores.cpu(),
+                                   m_ref.cba.cba_normed_scores,
+                                   rtol=1e-5,
+                                   atol=1e-5)
+        torch.testing.assert_close(m_gpu.cba.batch_dones.cpu(),
+                                   m_ref.cba.batch_dones,
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cba.original_log_probs.cpu(),
+                                   m_ref.cba.original_log_probs,
+                                   rtol=1e-5,
+                                   atol=1e-5)
+        # Empty (-inf) pool slots tie arbitrarily in torch.topk; compare every
+        # populated (finite-score) CBA entry across both EOS and harvest slots.
+        valid_cba = torch.isfinite(m_ref.cba.cba_normed_scores)
+        assert valid_cba[0].any() and valid_cba[2].any()
+        torch.testing.assert_close(m_gpu.cba.cba_lengths.cpu()[valid_cba],
+                                   m_ref.cba.cba_lengths[valid_cba],
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cba.cba_tokens.cpu()[valid_cba],
+                                   m_ref.cba.cba_tokens[valid_cba],
+                                   rtol=0,
+                                   atol=0)
+        torch.testing.assert_close(m_gpu.cba.cba_cum_log_probs.cpu()[valid_cba],
+                                   m_ref.cba.cba_cum_log_probs[valid_cba],
+                                   rtol=1e-5,
+                                   atol=1e-5)
+        torch.testing.assert_close(m_gpu.cba.cba_log_probs.cpu()[valid_cba],
+                                   m_ref.cba.cba_log_probs[valid_cba],
+                                   rtol=1e-5,
+                                   atol=1e-5)
+
+        # Verify large common logit offset (1e9) preserves normalization precision in fused stage-1.
+        from tensorrt_llm._torch.pyexecutor.sampler.ops.triton import \
+            fused_beam_log_softmax_topk
+
+        offset_logits = torch.full((1, 1024),
+                                   1.0e9,
+                                   dtype=torch.float32,
+                                   device="cuda")
+        fused_vals, _ = fused_beam_log_softmax_topk(
+            offset_logits,
+            beam_width_in=1,
+            row_stride=1,
+            top_k=2,
+            slots=torch.zeros((1, ), dtype=torch.int64, device="cuda"),
+            cum_log_probs=torch.zeros((1, 1),
+                                      dtype=torch.float32,
+                                      device="cuda"),
+            pending_harvest=torch.zeros((1, 1), dtype=torch.bool,
+                                        device="cuda"),
+        )
+        ref_val = torch.log_softmax(offset_logits.cpu(),
+                                    dim=-1)[:, :2].unsqueeze(1)
+        torch.testing.assert_close(fused_vals.cpu(),
+                                   ref_val,
+                                   rtol=1e-5,
+                                   atol=1e-5)
+
+    # Non-fp32 logits (bf16/fp16) must promote to float32 inside beam search so
+    # cum_log_probs, CBA scores, and returned softmax stay float32 and match fp32.
+    for lowp_dtype in (torch.bfloat16, torch.float16):
+        m_low = _make_cba_metadata(max_batch=1,
+                                   K=K,
+                                   attn_len=10,
+                                   snap_len=6,
+                                   seq_len=seq_len,
+                                   prompt_len=prompt,
+                                   end_id=end_id,
+                                   batch=1)
+        for b in range(K):
+            m_low.cache_indirection[0, b, :] = b
+            m_low.cba.original_tokens[0, b, prompt:seq_len] = torch.tensor(
+                [10 * (b + 1), 10 * (b + 1) + 1, 10 * (b + 1) + 2],
+                dtype=torch.int32)
+        m_low.cum_log_probs[0] = torch.tensor([-1.0, -1.2])
+        low_logits = logits.to(lowp_dtype)
+        low_tokens, low_softmax = beam_search_sampling_batch_cba(
+            logits=low_logits,
+            beam_width_in=K,
+            beam_width_out=K,
+            beam_search_args=m_low,
+            temperature=1.0,
+            early_stopping=0,
+            length_penalty=1.0,
+            return_probs=True,
+        )
+        assert low_softmax is not None and low_softmax.dtype == torch.float32
+        assert m_low.cum_log_probs.dtype == torch.float32
+        assert m_low.cba.cba_cum_log_probs.dtype == torch.float32
+        assert low_tokens[0].tolist() == tokens[0].tolist()
+        torch.testing.assert_close(m_low.cum_log_probs[0],
+                                   m.cum_log_probs[0],
+                                   atol=1e-4,
+                                   rtol=1e-4)
+        torch.testing.assert_close(m_low.cba.cba_cum_log_probs[0],
+                                   m.cba.cba_cum_log_probs[0],
+                                   atol=1e-4,
+                                   rtol=1e-4)
+
+    # Verify float16 logits promote to float32 before non-unit temperature division
+    # (dividing [60000, 59968] by 0.5 in float16 would overflow to inf/NaN).
+    fp16_overflow_logits = torch.full((K, vocab), -100.0, dtype=torch.float16)
+    fp16_overflow_logits[0, end_id] = 60000.0
+    fp16_overflow_logits[0, 1] = 59968.0
+    fp16_overflow_logits[1, 2] = 60000.0
+    m_fp16_t = _make_cba_metadata(max_batch=1,
+                                  K=K,
+                                  attn_len=10,
+                                  snap_len=6,
+                                  seq_len=seq_len,
+                                  prompt_len=prompt,
+                                  end_id=end_id,
+                                  batch=1)
+    m_fp32_t = _make_cba_metadata(max_batch=1,
+                                  K=K,
+                                  attn_len=10,
+                                  snap_len=6,
+                                  seq_len=seq_len,
+                                  prompt_len=prompt,
+                                  end_id=end_id,
+                                  batch=1)
+    for meta_t in (m_fp16_t, m_fp32_t):
+        for b in range(K):
+            meta_t.cache_indirection[0, b, :] = b
+            meta_t.cba.original_tokens[0, b, prompt:seq_len] = torch.tensor(
+                [10 * (b + 1), 10 * (b + 1) + 1, 10 * (b + 1) + 2],
+                dtype=torch.int32)
+        meta_t.cum_log_probs[0] = torch.tensor([-1.0, -1.2])
+    tok_fp16_t, prob_fp16_t = beam_search_sampling_batch_cba(
+        logits=fp16_overflow_logits,
+        beam_width_in=K,
+        beam_width_out=K,
+        beam_search_args=m_fp16_t,
+        temperature=0.5,
+        early_stopping=0,
+        length_penalty=1.0,
+        return_probs=True,
+    )
+    tok_fp32_t, prob_fp32_t = beam_search_sampling_batch_cba(
+        logits=fp16_overflow_logits.float(),
+        beam_width_in=K,
+        beam_width_out=K,
+        beam_search_args=m_fp32_t,
+        temperature=0.5,
+        early_stopping=0,
+        length_penalty=1.0,
+        return_probs=True,
+    )
+    assert prob_fp16_t is not None and torch.isfinite(prob_fp16_t).all()
+    assert torch.isfinite(m_fp16_t.cum_log_probs[0]).all()
+    assert tok_fp16_t[0].tolist() == tok_fp32_t[0].tolist()
+    torch.testing.assert_close(m_fp16_t.cum_log_probs[0],
+                               m_fp32_t.cum_log_probs[0],
+                               atol=1e-4,
+                               rtol=1e-4)
+    torch.testing.assert_close(prob_fp16_t, prob_fp32_t, atol=1e-4, rtol=1e-4)
 
 
 @_kernel_test
@@ -1950,7 +2225,6 @@ def create_default_sampler(test_params: GeneralTestParams) -> TorchSampler:
     return sampler
 
 
-@force_ampere
 def test_beam_groups_split_context_and_generation_rows() -> None:
     """A context and a generation request with the same beam widths are sampled
     in separate steps.
@@ -2226,7 +2500,8 @@ def test_vbws_rejects_decreasing_beam_width_array(beam_width_array: list[int],
     executor = types.SimpleNamespace(
         _is_kv_manager_v2=True,
         max_beam_width=request.py_beam_width,
-        kv_cache_manager=None,
+        kv_cache_manager=types.SimpleNamespace(
+            validate_completion_capacity=Mock()),
         kv_cache_transceiver=None,
         _configure_csa2_remote_tail=lambda _request: None,
         _validate_token_id_range=lambda _request: None,
@@ -2325,14 +2600,9 @@ def test_cba_finalize_merges_pool_and_orders_by_score() -> None:
     request.set_generated_tokens([[0] * (num_generated - 1)] * num_beams)
 
     total = prompt_len + num_generated
-    # Identity ancestry: each active beam keeps its own tokens, so the ordering
-    # rather than the gather is what this test observes.
-    cache_indirection = (torch.arange(num_beams,
-                                      dtype=torch.int64).view(-1, 1).expand(
-                                          -1, total).contiguous().unsqueeze(0))
-    original_tokens = torch.zeros((1, num_beams, total), dtype=torch.int32)
-    original_tokens[0, :, prompt_len:] = torch.tensor(
-        [[31, 32, 33, 34], [41, 42, 43, 44], [51, 52, 53, 54]],
+    # Active beams already gathered over their generated window [0, num_generated).
+    active_tokens = torch.tensor(
+        [[[31, 32, 33, 34], [41, 42, 43, 44], [51, 52, 53, 54]]],
         dtype=torch.int32)
 
     # Pool: entry 0 outranks every live beam, entry 1 sits between them,
@@ -2343,16 +2613,14 @@ def test_cba_finalize_merges_pool_and_orders_by_score() -> None:
 
     cba_group = CBAGroupHost(
         pos={0: 0},
-        token_base=0,
         should_stop=torch.tensor([True]),
-        cache_indirection=cache_indirection,
-        original_tokens=original_tokens,
+        active_tokens=active_tokens,
         cum=torch.tensor([[7.0, 5.0, 3.0]]),
         cba_tokens=cba_tokens,
         cba_cum=torch.tensor([[90.0, 6.0, 0.0]]),
         cba_normed=torch.tensor([[90.0, 6.0, float("-inf")]]),
         cba_lengths=torch.tensor([[2, 3, 0]], dtype=torch.int32),
-        original_log_probs=None,
+        active_log_probs=None,
         cba_log_probs=None,
     )
 
@@ -2413,29 +2681,19 @@ def test_cba_finalize_collects_beams_a_widening_step_produced() -> None:
     assert request.get_beam_width_by_iter(for_next_iteration=True) == num_beams
 
     total = prompt_len + num_generated
-    # Identity ancestry: the history must hold exactly the live beams, so what
-    # this test observes is how many of them were collected.
-    cache_indirection = (torch.arange(num_beams,
-                                      dtype=torch.int64).view(-1, 1).expand(
-                                          -1, total).contiguous().unsqueeze(0))
     active_tokens = [[31, 32, 33], [41, 42, 43], [51, 52, 53], [61, 62, 63]]
-    original_tokens = torch.zeros((1, num_beams, total), dtype=torch.int32)
-    original_tokens[0, :, prompt_len:] = torch.tensor(active_tokens,
-                                                      dtype=torch.int32)
 
     # An empty pool: every output beam has to come from the live ones.
     cba_group = CBAGroupHost(
         pos={0: 0},
-        token_base=0,
         should_stop=torch.tensor([True]),
-        cache_indirection=cache_indirection,
-        original_tokens=original_tokens,
+        active_tokens=torch.tensor([active_tokens], dtype=torch.int32),
         cum=torch.tensor([[4.0, 3.0, 2.0, 1.0]]),
         cba_tokens=torch.full((1, num_beams, total), pad, dtype=torch.int32),
         cba_cum=torch.zeros((1, num_beams)),
         cba_normed=torch.full((1, num_beams), float("-inf")),
         cba_lengths=torch.zeros((1, num_beams), dtype=torch.int32),
-        original_log_probs=None,
+        active_log_probs=None,
         cba_log_probs=None,
     )
 
@@ -2563,55 +2821,166 @@ def test_assemble_final_beams_matches_reference(seed, with_log_probs) -> None:
 
 
 @pytest.mark.cpu_only
-def test_cba_finalize_reads_snapshot_from_token_base() -> None:
-    """The group snapshot may start at the smallest prompt length.
+def test_cba_group_host_gathers_generated_window_independent_of_prompt_spread(
+) -> None:
+    """prepare_cba_group_host D2H scales with max_generated, not prompt spread.
 
-    prepare_cba_group_host copies cache_indirection / original_tokens from
-    ``token_base`` (the group's minimum prompt length) rather than position 0;
-    the builder must offset its generated-region slice accordingly.
+    With a short-prompt request and a long-prompt request in the same batch,
+    the per-step snapshot gathers each request's own generated window on device
+    through cache_indirection so column 0 is always the first generated token
+    and the transferred width is max_generated rather than
+    (max_prompt + max_generated - min_prompt).
     """
     num_beams = 2
-    num_generated = 3
-    request = make_beam_request(None, max_beam_width=num_beams)
-    request.state = LlmRequestState.GENERATION_IN_PROGRESS
-    request.py_decoding_iter = num_generated
-    request.decoding_iter = num_generated
-    request.py_seq_slot = 0
-    prompt_len = request.py_prompt_len
-    request.set_generated_tokens([[0] * (num_generated - 1)] * num_beams)
-    total = prompt_len + num_generated
-    # Snapshot starting two positions before the prompt end: the generated
-    # window sits at columns [2, 2 + num_generated).
-    token_base = prompt_len - 2
-    snap = total - token_base
-    cache_indirection = (torch.arange(num_beams,
-                                      dtype=torch.int64).view(-1, 1).expand(
-                                          -1, snap).contiguous().unsqueeze(0))
-    original_tokens = torch.zeros((1, num_beams, snap), dtype=torch.int32)
-    generated = torch.tensor([[31, 32, 33], [41, 42, 43]], dtype=torch.int32)
-    original_tokens[0, :, 2:] = generated
-    cba_group = CBAGroupHost(
-        pos={0: 0},
-        token_base=token_base,
-        should_stop=torch.tensor([True]),
-        cache_indirection=cache_indirection,
-        original_tokens=original_tokens,
-        cum=torch.tensor([[2.0, 1.0]]),
-        cba_tokens=torch.full((1, num_beams, num_generated),
-                              BEAM_SEARCH_PAD_TOKEN,
-                              dtype=torch.int32),
-        cba_cum=torch.zeros((1, num_beams)),
-        cba_normed=torch.full((1, num_beams), float("-inf")),
-        cba_lengths=torch.zeros((1, num_beams), dtype=torch.int32),
-        original_log_probs=None,
-        cba_log_probs=None,
+    max_seq_len = 256
+    short_prompt, long_prompt = 3, 200
+    short_gen, long_gen = 3, 2
+
+    def _make_req(req_id: int, slot: int, prompt_len: int, gen_len: int,
+                  return_log_probs: bool) -> LlmRequest:
+        sp = SamplingParams(n=num_beams,
+                            best_of=num_beams,
+                            use_beam_search=True,
+                            logprobs=0 if return_log_probs else None)
+        req = LlmRequest(
+            request_id=req_id,
+            seq_slot=slot,
+            max_new_tokens=16,
+            input_tokens=list(range(1, prompt_len + 1)),
+            end_id=-1,
+            sampling_config=SamplingConfig(sp._get_sampling_config()),
+            is_streaming=False,
+            return_log_probs=return_log_probs,
+        )
+        req.state = LlmRequestState.GENERATION_IN_PROGRESS
+        req.py_decoding_iter = gen_len
+        req.decoding_iter = gen_len
+        req.set_generated_tokens([[0] * (gen_len - 1)] * num_beams)
+        return req
+
+    req_short = _make_req(0, 0, short_prompt, short_gen, return_log_probs=True)
+    req_long = _make_req(1, 1, long_prompt, long_gen, return_log_probs=False)
+
+    store = BeamSearchStore.create(
+        cache_indirection_shape=(2, num_beams, max_seq_len),
+        max_num_sequences=2,
+        max_beam_width=num_beams,
+        device="cpu",
     )
-    builder = _prepare_beam_history_cba(request, cba_group=cba_group)
-    assert builder is not None
-    history = builder()
-    assert history is not None
-    torch.testing.assert_close(history.tokens, generated)
-    torch.testing.assert_close(history.cum_logprobs, torch.tensor([2.0, 1.0]))
+    cba = store.ensure_cba()
+
+    store.cache_indirection.zero_()
+    store.original_tokens.zero_()
+    cba.original_log_probs.zero_()
+    cba.cba_tokens.fill_(BEAM_SEARCH_PAD_TOKEN)
+    cba.cba_cum_log_probs.zero_()
+    cba.cba_normed_scores.fill_(float("-inf"))
+    cba.cba_lengths.zero_()
+    store.first_finish_reasons.fill_(FinishReason.LENGTH.value)
+
+    # Slot 0 (short prompt): non-identity ancestry swaps beams at pos 0..1.
+    store.cache_indirection[0, 0, short_prompt:short_prompt +
+                            short_gen] = torch.tensor([1, 1, 0],
+                                                      dtype=torch.int32)
+    store.cache_indirection[0, 1, short_prompt:short_prompt +
+                            short_gen] = torch.tensor([0, 0, 1],
+                                                      dtype=torch.int32)
+    store.original_tokens[0, :,
+                          short_prompt:short_prompt + short_gen] = torch.tensor(
+                              [[10, 11, 12], [20, 21, 22]], dtype=torch.int32)
+    cba.original_log_probs[0, :, short_prompt:short_prompt +
+                           short_gen] = torch.tensor([[-0.1, -0.2, -0.3],
+                                                      [-0.4, -0.5, -0.6]])
+    store.cum_log_probs[0] = torch.tensor([-1.0, -2.0])
+
+    # Slot 1 (long prompt): identity ancestry at offset 200.
+    store.cache_indirection[1, 0, long_prompt:long_prompt +
+                            long_gen] = torch.tensor([0, 0], dtype=torch.int32)
+    store.cache_indirection[1, 1, long_prompt:long_prompt +
+                            long_gen] = torch.tensor([1, 1], dtype=torch.int32)
+    store.original_tokens[1, :, long_prompt:long_prompt +
+                          long_gen] = torch.tensor([[31, 32], [41, 42]],
+                                                   dtype=torch.int32)
+    store.cum_log_probs[1] = torch.tensor([-0.5, -1.5])
+
+    copied_tensors: list[torch.Tensor] = []
+
+    def _copy_to_host(t: torch.Tensor) -> torch.Tensor:
+        copied_tensors.append(t)
+        return t.clone()
+
+    handler = BeamSearchHandler(
+        store=store,
+        max_seq_len=max_seq_len,
+        max_num_sequences=2,
+        use_speculative_d2h=False,
+        has_multi_token_stop_words=lambda _r: False,
+        copy_to_host=_copy_to_host,
+        make_side_stream_copier=nullcontext,
+    )
+    cba_group = handler.prepare_cba_group_host(
+        [req_short, req_long],
+        store.first_finish_reasons,
+        _copy_to_host,
+    )
+    assert cba_group is not None
+    # Active-beam D2H width is max_generated (3), not long_prompt + long_gen - short_prompt (199);
+    # CBA snapshot width is snap_width = max_generated + 1 (4).
+    assert cba_group.active_tokens.shape == (2, num_beams, short_gen)
+    assert cba_group.active_log_probs is not None
+    assert cba_group.active_log_probs.shape == (2, num_beams, short_gen)
+    copied_3d_widths = sorted(t.shape[-1] for t in copied_tensors
+                              if t.ndim == 3)
+    assert copied_3d_widths == [
+        short_gen, short_gen, short_gen + 1, short_gen + 1
+    ]
+
+    b_short = _prepare_beam_history_cba(req_short, cba_group=cba_group)
+    b_long = _prepare_beam_history_cba(req_long, cba_group=cba_group)
+    assert b_short is not None and b_long is not None
+    h_short = b_short()
+    h_long = b_long()
+    assert h_short is not None and h_long is not None
+    torch.testing.assert_close(
+        h_short.tokens,
+        torch.tensor([[20, 21, 12], [10, 11, 22]], dtype=torch.int32))
+    assert h_short.logprobs is not None
+    torch.testing.assert_close(
+        h_short.logprobs.squeeze(-1),
+        torch.tensor([[-0.4, -0.5, -0.3], [-0.1, -0.2, -0.6]]))
+    torch.testing.assert_close(
+        h_long.tokens, torch.tensor([[31, 32], [41, 42]], dtype=torch.int32))
+    assert h_long.logprobs is None
+    assert h_long.logprobs_indices is None
+
+    # Context-only requests never finalize on the context server, so
+    # prepare_beam_histories must skip all D2H copies for them, and in a mixed
+    # batch skipped requests keep their None slot aligned with eligible ones.
+    copied_tensors.clear()
+    ctx_only = _make_req(2, 0, long_prompt, 1, return_log_probs=False)
+    ctx_only_stub = types.SimpleNamespace(
+        py_beam_width=ctx_only.py_beam_width,
+        is_context_only_request=True,
+    )
+    builders, side_event = handler.prepare_beam_histories(
+        [cast(LlmRequest, ctx_only_stub)],
+        store.first_finish_reasons,
+    )
+    assert builders == [None]
+    assert side_event is None
+    assert copied_tensors == []
+
+    mixed_builders, _ = handler.prepare_beam_histories(
+        [cast(LlmRequest, ctx_only_stub), req_long],
+        store.first_finish_reasons,
+    )
+    assert len(mixed_builders) == 2
+    assert mixed_builders[0] is None
+    assert mixed_builders[1] is not None
+    h_mixed = mixed_builders[1]()
+    assert h_mixed is not None
+    torch.testing.assert_close(
+        h_mixed.tokens, torch.tensor([[31, 32], [41, 42]], dtype=torch.int32))
 
 
 def _beam_params(

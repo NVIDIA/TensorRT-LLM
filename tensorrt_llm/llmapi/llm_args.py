@@ -35,8 +35,8 @@ from pydantic import AliasChoices, BaseModel, ConfigDict
 from pydantic import Field as PydanticField
 from pydantic import (NonNegativeFloat, NonNegativeInt, PositiveInt,
                       PrivateAttr, SerializerFunctionWrapHandler, StrictInt,
-                      TypeAdapter, field_validator, model_serializer,
-                      model_validator)
+                      TypeAdapter, ValidationInfo, field_validator,
+                      model_serializer, model_validator)
 from strenum import StrEnum
 from transformers import PreTrainedTokenizerBase
 
@@ -273,43 +273,44 @@ class DecodeCudaGraphConfig(BaseCudaGraphConfig):
     mode: Literal["decode"] = Field(
         default="decode", description="CUDA graph configuration mode.")
 
-    sampling_variants: Optional[List[Literal[
-        "greedy", "advanced", "temperature_only"]]] = Field(
-            default=None,
-            min_length=1,
-            description=
-            "Sampling variants captured as CUDA graphs with one-engine speculative "
-            "decoding. 'greedy' serves decode batches whose requests all decode "
-            "greedily; 'advanced' serves batches with a sampled request, one whose "
-            "temperature, top-k, top-p or min-p does not resolve to greedy decoding "
-            "(a seed or a penalty alone does not); 'temperature_only' serves sampled "
-            "batches whose sampled requests are unseeded and set only a temperature of at least 1e-4, where the "
-            "target tokens are sampled from vocabulary-sharded logits: MTP-Eagle "
-            "one-model decode with spec-decode fast paths, or with "
-            "TLLM_SPEC_VOCAB_PARALLEL_TEMPERATURE=1 and an eligible vocabulary-sharded "
-            "LM head. Both MTP-Eagle paths require tensor parallelism without attention DP, "
-            "relaxed acceptance, guided decoding or watermark_config. Embedded "
-            "DSpark drafts in the target checkpoint (the DeepSeek-V4 "
-            "family) support this with tensor parallelism, or with attention DP and "
-            "enable_lm_head_tp_in_adp. Both need no rejection sampling or "
-            "penalties; elsewhere the first capture rejects it. By default every "
-            "variant the engine supports is captured. "
-            "Without 'temperature_only', temperature-only batches use "
-            "'advanced'. Without 'greedy', greedy batches use the sampled graphs "
-            "('temperature_only' if listed, else 'advanced') and still decode "
-            "greedily, but add sampling-parameter and RNG-state uploads, take the "
-            "sampled path in eager steps too, can break exact ties differently on "
-            "'advanced', and lose the argmax fast paths: with rejection sampling, "
-            "argmax drafting and its LM-head-TP path, and the vocabulary-sharded "
-            "target argmax where the model has one (models with the spec-decode fast "
-            "paths and embedded DSpark drafts keep it by listing "
-            "'temperature_only', unless they use rejection sampling; DFlash with "
-            "tensor parallelism keeps its shard selection "
-            "without rejection sampling and with advanced_sampling_mode "
-            "'no_topk_no_topp'). Without 'advanced', a sampled batch that "
-            "'temperature_only' does not serve runs eagerly; under attention DP the "
-            "whole step then runs eagerly on every rank.",
-            status="prototype")
+    sampling_variants: Optional[List[Literal["greedy", "advanced", "temperature_only"]]] = Field(
+        default=None,
+        min_length=1,
+        description=
+        "Sampling variants captured as CUDA graphs with one-engine speculative "
+        "decoding. 'greedy' serves decode batches whose requests all decode "
+        "greedily and none asks for target logprobs; 'advanced' serves batches with a sampled request, one whose "
+        "temperature, top-k, top-p or min-p does not resolve to greedy decoding "
+        "(a seed or a penalty alone does not); 'temperature_only' serves sampled "
+        "batches whose sampled requests are unseeded and set only a temperature of at least 1e-4, where the "
+        "target tokens are sampled from vocabulary-sharded logits or a fused Blackwell BF16 Gumbel-Max "
+        "target head: MTP-Eagle "
+        "one-model decode with spec-decode fast paths, or with "
+        "TLLM_SPEC_VOCAB_PARALLEL_TEMPERATURE=1 and an eligible vocabulary-sharded "
+        "LM head. Both MTP-Eagle paths require tensor parallelism without attention DP, "
+        "relaxed acceptance, guided decoding or watermark_config. Embedded "
+        "DSpark drafts in the target checkpoint (the DeepSeek-V4 "
+        "family) support this without pipeline parallelism: from vocabulary shards "
+        "(with tensor parallelism, or with attention DP and enable_lm_head_tp_in_adp), "
+        "or from a replicated BF16 LM head on Blackwell (SM100/SM103). Both need no rejection sampling or "
+        "penalties; elsewhere the first capture rejects it. By default every "
+        "variant the engine supports is captured. "
+        "Without 'temperature_only', temperature-only batches use "
+        "'advanced'. Without 'greedy', greedy batches use the sampled graphs "
+        "('temperature_only' if listed, else 'advanced') and still decode "
+        "greedily, but add sampling-parameter and RNG-state uploads, take the "
+        "sampled path in eager steps too, can break exact ties differently on "
+        "'advanced', and lose the argmax fast paths: with rejection sampling, "
+        "argmax drafting and its LM-head-TP path, and the vocabulary-sharded "
+        "target argmax where the model has one (models with the spec-decode fast "
+        "paths and embedded DSpark drafts keep it by listing "
+        "'temperature_only', unless they use rejection sampling; DFlash with "
+        "tensor parallelism keeps its shard selection "
+        "without rejection sampling and with advanced_sampling_mode "
+        "'no_topk_no_topp'). Without 'advanced', a sampled batch that "
+        "'temperature_only' does not serve runs eagerly; under attention DP the "
+        "whole step then runs eagerly on every rank.",
+        status="prototype")
 
     @field_validator("sampling_variants")
     @classmethod
@@ -1358,12 +1359,17 @@ class MiniMaxM3SparseAttentionConfig(_SparseKvCacheOffloadConfigMixin,
         default=True,
         description="If True, skip the index V branch (M3 checkpoint default).",
     )
-    indexer_kv_dtype: Literal["bf16", "fp8"] = Field(
+    indexer_kv_dtype: Literal["bf16", "fp8", "nvfp4"] = Field(
         default="bf16",
         description=
         "Storage and score-compute dtype for normalized index Q/K. 'fp8' uses "
         "unscaled E4M3 values with FP32 score accumulation and is supported only "
-        "by the MSA implementation.",
+        "by the MSA implementation. 'nvfp4' stores index-K as packed NVFP4 pages "
+        "(E2M1 with E4M3 16-element scales, no global scale; 72 bytes per token "
+        "instead of 128) with E4M3 index-Q: decode scores the pages directly, "
+        "prefill dequantizes them to E4M3 first. It is not exact against 'fp8' "
+        "(it changes which blocks are selected). It is supported only by the "
+        "MiniMax-M3.1-Flash Modeling V2 targets on the MSA implementation.",
         status="prototype",
     )
     fuse_qkv_index_projection: bool = Field(
@@ -1373,7 +1379,7 @@ class MiniMaxM3SparseAttentionConfig(_SparseKvCacheOffloadConfigMixin,
         "is sharded with the KV heads and index-K is replicated. MSA batches "
         "also use a horizontal norm/RoPE/cache-insertion producer for prefill, "
         "mixed, and CUDA-graph decode execution. The MiniMax-M3-specific path "
-        "requires the MSA implementation, indexer_kv_dtype='fp8', and an FP8 "
+        "requires the MSA implementation, indexer_kv_dtype='fp8' or 'nvfp4', and an FP8 "
         "or NVFP4 main KV cache. With enable_kv_cache_offload, layers with an "
         "NVFP4 main KV cache skip the producer and run the unfused norm, RoPE "
         "and cache writes.",
@@ -1428,14 +1434,21 @@ class MiniMaxM3SparseAttentionConfig(_SparseKvCacheOffloadConfigMixin,
         if self.indexer_kv_dtype == "fp8" and not self.sparse_disable_index_value:
             raise ValueError("MiniMax-M3 indexer_kv_dtype='fp8' requires "
                              "sparse_disable_index_value=True.")
+        if self.indexer_kv_dtype == "nvfp4" and not (
+                self.fuse_qkv_index_projection
+                and self.sparse_disable_index_value):
+            raise ValueError("MiniMax-M3 indexer_kv_dtype='nvfp4' requires "
+                             "fuse_qkv_index_projection=True and "
+                             "sparse_disable_index_value=True.")
         if self.fuse_qkv_index_projection and self.implementation != "msa":
             raise ValueError(
                 "MiniMax-M3 fuse_qkv_index_projection=True currently requires "
                 "the 'msa' implementation.")
-        if self.fuse_qkv_index_projection and self.indexer_kv_dtype != "fp8":
+        if self.fuse_qkv_index_projection and self.indexer_kv_dtype not in (
+                "fp8", "nvfp4"):
             raise ValueError(
                 "MiniMax-M3 fuse_qkv_index_projection=True currently requires "
-                "indexer_kv_dtype='fp8'.")
+                "indexer_kv_dtype='fp8' or 'nvfp4'.")
         return self
 
     def supports_backend(self, backend: str) -> bool:
@@ -2042,6 +2055,15 @@ class CSA2SparseAttentionConfig(BaseSparseAttentionConfig):
         "maximum logits that the CuTe DSL paged MQA logits kernel emits. "
         "Requires enable_heuristic_topk=True, use_self_sampling_topk=False and "
         "use_cute_dsl_paged_mqa_logits=True; other combinations are rejected.")
+    enable_mxfp8_splitk: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "Opt in to non-deterministic hardware TMA BF16-reduce Split-K MXFP8 "
+        "GEMM tactics in the CSA2 AutoTuner for low-M decode projections "
+        "(wq_a, wkv, o_b_proj) on SM100/SM103. Disabled by default so all "
+        "CSA2 MXFP8 projections remain deterministic and FP32-accumulated; "
+        "also overridden to off when FORCE_DETERMINISTIC=1.")
 
     @model_validator(mode="after")
     def _validate_gvr_emission(self):
@@ -2075,6 +2097,7 @@ class CSA2SparseAttentionConfig(BaseSparseAttentionConfig):
             enable_heuristic_topk=self.enable_heuristic_topk,
             use_self_sampling_topk=self.use_self_sampling_topk,
             use_gvr_emission=self.use_gvr_emission,
+            enable_mxfp8_splitk=self.enable_mxfp8_splitk,
         )
 
     def to_sparse_metadata_params(self, **kwargs):
@@ -2368,7 +2391,7 @@ class MoeLoadBalancerConfig(_MoeLoadBalancerConfigBase):
         description=
         "Initial expert placement keyed by MoE layer index. Each value has `num_slots` entries, gives the expert ID held by each global slot, and covers every expert."
     )
-    layer_updates_per_iter: int = Field(
+    layer_updates_per_iter: NonNegativeInt = Field(
         default=0,
         description=
         "Number of MoE layers whose expert placement is updated per iteration. 0 keeps the initial placement (static EPLB); a positive value enables online EPLB."
@@ -2507,8 +2530,106 @@ class MoePerLayerDynamicLoadBalancerConfig(_MoeLoadBalancerConfigBase):
                             ep_size=self._ep_size)
 
 
+class MoeAdaptiveLoadBalancerConfig(_MoeLoadBalancerConfigBase):
+    """Configure decode-time adaptive EPLB."""
+
+    mode: Literal["adaptive"] = Field(
+        default="adaptive",
+        description=
+        "EPLB mode. `adaptive` keeps one copy of every expert on its home slot and, while decoding, replicates hot experts into the remaining slots when the MoE backend's time model predicts that the replication repays its measured copy cost. Routing and statistics run inside CUDA graphs. Requires a MoE backend that supports adaptive EPLB (currently `MEGAMOE_CUTEDSL`).",
+        status="prototype")
+    num_slots: PositiveInt = Field(
+        description=
+        "Total number of expert slots across all EP ranks. Must be divisible by `ep_size` and at least the number of experts; the slots beyond one per expert hold replicas. A placement fills at most half of the replica slots (rounded up per rank); the other half stays empty so that every install has free slots to copy new replicas into.",
+        status="prototype")
+    balance: Literal["on", "off"] = Field(
+        default="on",
+        description=
+        "`on` balances the decode steps. `off` runs every balanced MoE layer as without a load balancer, on the home slots that hold one copy of each expert: no replica, route table lookup or statistics, the backend's kernel of the expert count per rank.",
+        status="prototype")
+    rows_per_expert: PositiveInt = Field(
+        default=512,
+        description=
+        "Routed rows a statistics window collects per expert before the policy decides. A window lasts as many forwards as the previous window's rows per forward need to reach it, so the counting noise of the per-expert load it measures is about 1/sqrt(rows_per_expert) (4.4 % at the default) at any batch size or draft length. That is a lower bound: measured on GB300 (DeepSeek-V4-Pro decode, EP16/EP32), a window's per-expert load differed from the next window's by about 6-11 % for varied prompts, and by up to about 30 % for one templated prompt set at large batches. The default is derived from the counting-noise bound, not tuned per model or platform.",
+        status="prototype")
+    time_model: Literal["auto", "off"] = Field(
+        default="auto",
+        description=
+        "Where the MoE backend's decode time model comes from. `auto`: the calibration of this run (GPU, EP group, slots and decode kernels) cached under `calibration_cache_dir`, else one measured during the CUDA graph warmup, before capture, and cached. `off`: none. Adaptive EPLB stays off with a warning when the time model is off or no measured bucket passes its hold-out check; a bucket that fails it has no trusted model, so no layout decision is made while the batch runs in that bucket.",
+        status="prototype")
+    calibration_cache_dir: Optional[str] = Field(
+        default=None,
+        description=
+        "Directory of the calibrations `time_model: auto` measures, one file per run identity, which rank 0 reads and writes; beside each, `<file>.times.json` keeps every bucket's design times to audit or replay its fit. Defaults to `adaptive_eplb` under `TRTLLM_CACHE_DIR`, where the autotuner keeps its cache; without either, or when the directory is not writable, a calibration lives in memory for the run only. After writing one, rank 0 deletes the oldest beyond the 32 newest by write time, each with its `.times.json`; only files that parse as calibrations count or are deleted, so a shared directory keeps everything else.",
+        status="prototype")
+
+    # ``yaml.safe_load`` reads the documented unquoted ``balance: off`` / ``time_model: off`` as
+    # ``False`` (and ``balance: on`` as ``True``), as for ``MemoryMonitorConfig.mode``; ``bool`` is
+    # checked because it is an ``int``. The schema admits the booleans too, so an editor agrees.
+    @field_validator("balance",
+                     mode="before",
+                     json_schema_input_type=Union[Literal["on", "off"], bool])
+    @classmethod
+    def _balance_from_yaml_scalar(cls, value: object) -> object:
+        """Read YAML's unquoted ``on`` and ``off`` as the switch."""
+        if isinstance(value, bool):
+            return "on" if value else "off"
+        return value
+
+    @field_validator("time_model",
+                     mode="before",
+                     json_schema_input_type=Union[Literal["auto", "off"],
+                                                  Literal[False]])
+    @classmethod
+    def _time_model_from_yaml_scalar(cls, value: object) -> object:
+        """Read YAML's unquoted ``off`` as ``off``; ``on`` names no time model, so it stays an error."""
+        if value is False:
+            return "off"
+        return value
+
+    def validate_expert_capacity(self, num_experts: int) -> None:
+        """Validate that every EP rank homes as many experts and every expert has a slot."""
+        if self._ep_size is None:
+            raise ValueError("Call setup() before validating expert capacity.")
+        if num_experts <= 0 or num_experts % self._ep_size != 0:
+            raise ValueError(
+                f"`num_experts` ({num_experts}) must be a positive multiple of "
+                f"`ep_size` ({self._ep_size}) for adaptive EPLB.")
+        if self.num_slots < num_experts:
+            raise ValueError(
+                f"`num_slots` ({self.num_slots}) must be at least `num_experts` "
+                f"({num_experts}) for adaptive EPLB.")
+        if self.balance == "off":  # no install copies a replica: the home slots suffice
+            return
+        least = self.least_slots(num_experts)
+        if self.num_slots < least:
+            raise ValueError(
+                f"`num_slots` ({self.num_slots}) must be at least {least} for adaptive EPLB "
+                f"with {num_experts} experts at `ep_size` {self._ep_size}: a layout leaves "
+                "half of each rank's spare slots free, and with no free slot on a rank no "
+                "install can copy a new replica there, so the layout freezes at its first one."
+            )
+
+    def least_slots(self, num_experts: int) -> int:
+        """The fewest slots with which every planned layout leaves each rank a free slot.
+
+        An install copies new replicas into free slots: the slots ``policy.active_slots`` leaves
+        unfilled, searched one rank's worth of slots at a time.
+        """
+        if self._ep_size is None:
+            raise ValueError("Call setup() before computing the least slots.")
+        from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.policy import (
+            ExpertGeometry, active_slots)
+        slots = num_experts
+        while active_slots(ExpertGeometry(num_experts, slots,
+                                          self._ep_size)) >= slots:
+            slots += self._ep_size
+        return slots
+
+
 MoeLoadBalancerConfigType = Annotated[
-    Union[MoeLoadBalancerConfig, MoePerLayerDynamicLoadBalancerConfig],
+    Union[MoeLoadBalancerConfig, MoePerLayerDynamicLoadBalancerConfig,
+          MoeAdaptiveLoadBalancerConfig],
     PydanticField(discriminator="mode"),
 ]
 _MOE_LOAD_BALANCER_ADAPTER = TypeAdapter(MoeLoadBalancerConfigType)
@@ -2528,9 +2649,7 @@ def _parse_load_balancer_config(value: Any) -> MoeLoadBalancerConfigType:
 
 def _resolve_load_balancer_config(value: Any) -> Any:
     """Resolve inline or YAML-backed EPLB input to its typed config."""
-    if value is None or isinstance(
-            value,
-        (MoeLoadBalancerConfig, MoePerLayerDynamicLoadBalancerConfig)):
+    if value is None or isinstance(value, _MoeLoadBalancerConfigBase):
         return value
 
     if isinstance(value, str):
@@ -2568,9 +2687,17 @@ def auto_moe_backend_for_load_balancer(
     """The backend an ``AUTO`` MoE selection runs under ``load_balancer``.
 
     Only MegaMoE CuteDSL consumes per-layer dynamic EPLB plans, so ``AUTO``
-    means ``MEGAMOE_CUTEDSL`` under that mode and stays ``AUTO`` otherwise.
-    The target (``MoeConfig``) and drafts registered into the target's
-    balancer resolve ``AUTO`` through this one rule.
+    means ``MEGAMOE_CUTEDSL`` under that mode and stays ``AUTO`` otherwise,
+    adaptive EPLB included. The target (``MoeConfig``) and drafts registered
+    into the target's balancer resolve an ``AUTO`` of their own through this
+    one rule, so the promotion it makes is per-layer dynamic EPLB's alone.
+    Adaptive EPLB promotes the target's ``AUTO`` apart
+    (``MoeConfig._check_adaptive_backend``): a draft that inherits the
+    target's backend follows it, but an explicit draft ``AUTO``, or a draft
+    next to a target ``moe_config.tactic``, resolves ``AUTO`` for its own
+    weights and can stay plain EP outside the balancer. Set
+    ``speculative_config.moe_tactic: cutedsl.mega_moe`` to run a compatible
+    NVFP4 draft on MegaMoE.
 
     Args:
         load_balancer: The EPLB config the MoE layers register into, or None.
@@ -2662,7 +2789,8 @@ class MoeConfig(StrictBaseModel):
 
     load_balancer: Optional[Union[MoeLoadBalancerConfigType, str]] = Field(
         default=None,
-        description="Configuration for standard or per-layer dynamic EPLB.")
+        description=
+        "Configuration for standard, per-layer dynamic or adaptive EPLB.")
 
     disable_finalize_fusion: bool = Field(
         default=False,
@@ -2713,7 +2841,12 @@ class MoeConfig(StrictBaseModel):
 
     @model_validator(mode="after")
     def resolve_load_balancer_compatibility(self) -> "MoeConfig":
-        """Resolve the backend required by per-layer dynamic EPLB."""
+        """Resolve the backend required by per-layer dynamic EPLB.
+
+        Also refuse a backend or tactic that cannot run adaptive EPLB.
+        """
+        if getattr(self.load_balancer, "mode", None) == "adaptive":
+            self._check_adaptive_backend()
         required_backend = auto_moe_backend_for_load_balancer(
             self.load_balancer)
         if required_backend == "AUTO":
@@ -2739,6 +2872,52 @@ class MoeConfig(StrictBaseModel):
             raise ValueError("per-layer dynamic EPLB requires "
                              f"backend={required_backend!r}")
         return self
+
+    def _check_adaptive_backend(self) -> None:
+        """Refuse a backend or tactic under which no MoE layer can balance.
+
+        The target's ``AUTO`` resolves to ``MEGAMOE_CUTEDSL``, as under
+        per-layer dynamic EPLB: the architecture's own ``AUTO`` choice
+        (``ModelConfig.resolve_moe_backend``) holds no implementation that
+        supports adaptive EPLB. A layer MegaMoE CuteDSL cannot serve (an MTP
+        layer in another format, say) runs as plain EP outside the balancer.
+        A backend or tactic that excludes every such implementation would
+        leave the balancer with no layer, so it is refused here, before the
+        model loads.
+
+        A draft that inherits the target's backend follows it onto MegaMoE.
+        An explicit ``speculative_config.moe_backend: AUTO``, or a target
+        ``moe_config.tactic`` with no draft override, resolves ``AUTO`` for
+        the draft's own weights (``auto_moe_backend_for_load_balancer``), so
+        an eligible NVFP4 draft can stay plain EP outside the balancer. Set
+        ``speculative_config.moe_tactic: cutedsl.mega_moe`` to run it on
+        MegaMoE.
+        """
+        supported = "MEGAMOE_CUTEDSL"
+        fix = (f"Set moe_config.backend to {supported!r} or 'AUTO' (AUTO "
+               f"selects {supported} for every layer it can serve), or drop "
+               "moe_config.load_balancer to run without a load balancer.")
+        why = (f"adaptive EPLB runs only on the {supported} MoE backend "
+               "(NVFP4 experts, SM100 / SM103 / SM107): the balancer installs "
+               "replicas into that backend's expert slots and routes through "
+               "its route table")
+        if self.tactic is not None:
+            request = _moe_tactic_request(self.tactic, "moe_config.tactic")
+            if not any(impl_cls.capabilities.supports_adaptive_eplb
+                       for impl_cls in request.impls):
+                matched = [
+                    impl_cls.descriptor.impl_id for impl_cls in request.impls
+                ]
+                raise ValueError(
+                    f"moe_config.tactic={self.tactic!r} matches {matched}, none "
+                    f"of which supports adaptive EPLB; {why}. Use a tactic "
+                    f"that matches {supported} (e.g. 'cutedsl.mega_moe'), or drop "
+                    "moe_config.load_balancer.")
+        elif self.backend == "AUTO":
+            self.backend = supported
+        elif self.backend != supported:
+            raise ValueError(f"moe_config.backend={self.backend!r} cannot run "
+                             f"adaptive EPLB: {why}. {fix}")
 
 
 Nvfp4Backend = Literal['cutlass', 'cublaslt', 'cutedsl', 'cuda_core', 'marlin']
@@ -2809,6 +2988,19 @@ class AttentionDpConfig(StrictBaseModel):
         "disaggregated generation workers. Has no effect with "
         "kv_cache_routing_conversation_affinity, or with "
         "enable_kv_cache_aware_routing when KV cache block reuse is enabled.",
+        status="prototype")
+    enable_cuda_graph_bucket_routing: bool = Field(
+        default=False,
+        description=
+        "Place a new request without an attention_dp_rank first on the "
+        "attention-DP ranks whose next captured decode CUDA graph batch size "
+        "is smallest, then by token load. Requires "
+        "cuda_graph_config.enable_padding. Has no effect on requests placed "
+        "by enable_kv_balanced_admission, on rounds with context-only or "
+        "multi-return (child) requests, with "
+        "kv_cache_routing_conversation_affinity, or when "
+        "enable_kv_cache_aware_routing uses the KV cache-aware router (KV "
+        "cache block reuse on, no helix context parallelism).",
         status="prototype")
     enable_kv_cache_aware_routing: bool = Field(
         default=False,
@@ -3584,7 +3776,65 @@ class MooncakeStoreConfig(StrictBaseModel):
         description="Copy pages through a pinned host buffer instead of "
         "registering the KV pools with Mooncake. For a host whose HCA cannot "
         "pin GPU pages; costs a copy each way. Ignored when role is "
-        "'capacity'.")
+        "'capacity'. Pinned memory per direction is staging_buffer_bytes.")
+    staging_buffer_bytes: Union[int, str] = Field(
+        "1GiB",
+        telemetry=False,
+        description="Pinned host memory per transfer direction when "
+        "stage_through_host is set, as a binary size ('512MiB') or a byte "
+        "count; ambiguous units such as 'GB' are refused. It bounds how many "
+        "pages one store call stages, not how large a page may be. With "
+        "async_load the load direction's share is split evenly across "
+        "async_load_workers. Counted per rank in the node memory check. "
+        "Ignored without stage_through_host.")
+    async_load: bool = Field(
+        False,
+        telemetry=False,
+        status="prototype",
+        description="Load a prefix the pool serves on background threads "
+        "while the request waits outside the batch, instead of inside the "
+        "executor iteration, so other requests keep computing during the "
+        "transfer. A page that is gone by load time restarts only that "
+        "request on a single rank or an attention-DP owner, and fails the "
+        "server under tensor parallelism. Validated with "
+        "disable_overlap_scheduler. Ignored unless role reads the pool "
+        "('both' or 'consumer').")
+    async_load_workers: PositiveInt = Field(
+        1,
+        telemetry=False,
+        status="prototype",
+        description="Background load threads per rank when async_load is "
+        "set. Each has its own CUDA stream and, under stage_through_host, an "
+        "equal share of staging_buffer_bytes.")
+    soft_pin_ttl_ms: Optional[PositiveInt] = Field(
+        None,
+        telemetry=False,
+        description="Soft-pin every page this server writes for this many "
+        "milliseconds, so the master evicts the pool by age instead of "
+        "refilling an eviction shortfall in shard order, which punches holes "
+        "into prefixes still in use. Must not exceed the master's "
+        "--max_kv_soft_pin_ttl (24 h by default), or every put is refused, "
+        "and the master must allow evicting soft-pinned objects (Mooncake's "
+        "default). Ignored unless the role writes; needs Mooncake 0.3.13 or "
+        "newer.")
+    group_blocks: bool = Field(
+        False,
+        telemetry=False,
+        description="Put every page of a block (all layer groups and "
+        "tensor-parallel shards) into one Mooncake eviction group, so the "
+        "master evicts a block whole rather than leaving pages that hold "
+        "space but can never hit. Mostly matters under tensor parallelism. "
+        "Ignored unless the role writes; needs Mooncake 0.3.13 or newer.")
+    stats_interval: Optional[float] = Field(
+        None,
+        gt=0,
+        allow_inf_nan=False,
+        telemetry=False,
+        description="Seconds between per-rank info-level log lines counting "
+        "prefix lookups stopped by a hole the pool evicted from a prefix it "
+        "otherwise still holds, and timing each phase of a prefix load. "
+        "Only a role that reads the pool counts anything. None disables the "
+        "counters at no cost.")
     local_hostname: Optional[str] = Field(
         None,
         telemetry=False,
@@ -3607,20 +3857,66 @@ class MooncakeStoreConfig(StrictBaseModel):
         "master to accept connections. Raise it when the wait spans a "
         "container start on another node. Expiring fails the server at "
         "startup.")
+    host_tier_chain: bool = Field(
+        False,
+        telemetry=False,
+        description="Put the pool behind this server's host cache tier: "
+        "nothing is written to the pool on compute, and a page the host tier "
+        "drops is put to the pool instead. Covers prompt blocks only. Needs a "
+        "host tier with no tier below it, a role that writes to the pool, and "
+        "no cold-page codec. Multimodal requests are not put.")
+    exclusive_pool: bool = Field(
+        False,
+        telemetry=False,
+        description="With host_tier_chain, keep each block in one tier: a "
+        "pool hit loaded into GPU pages has its pool copy removed 12 s after "
+        "the load, retried until 16.5 s. A server that finds a block relies on "
+        "the read lease its lookup takes (the master's --default_kv_lease_ttl, "
+        "10 s by default) to keep the block until it loads, and a removal the "
+        "lease still refuses keeps the copy, so the lease must outlast that "
+        "lookup-to-load gap and stay below 16.5 s.")
 
-    @field_validator("segment_size", mode="after")
+    local_reuse_backoff: Literal["off", "align"] = Field(
+        "off",
+        telemetry=False,
+        description="How a local prefix match is handled under one-model "
+        "speculative decoding, whose draft reads prompt tokens past each "
+        "position and so backs every local reuse match off by that lookahead. "
+        "'off' drops the backoff: local hits are used whole, and the draft KV "
+        "at the tail of a reused block may belong to a different next token, "
+        "which can lower draft acceptance. Strict acceptance preserves greedy "
+        "output, but relaxed acceptance and seeded sampling can produce "
+        "different text. "
+        "'align' keeps the backoff and aligns the match down to a block "
+        "boundary, so the pool serves the trimmed block (a transfer) along "
+        "with the rest of the prefix. Has no effect without one-model "
+        "speculative decoding or for a role that does not read the pool.")
+
+    @model_validator(mode="after")
+    def _check_host_tier_chain(self) -> "MooncakeStoreConfig":
+        """An exclusive pool removes the copies of what the chain puts back."""
+        if self.exclusive_pool and not self.host_tier_chain:
+            raise ValueError(
+                "mooncake_store.exclusive_pool needs host_tier_chain: true")
+        return self
+
+    @field_validator("segment_size", "staging_buffer_bytes", mode="after")
     @classmethod
-    def _check_segment_size(cls, value):
+    def _check_sizes(cls, value, info: ValidationInfo):
         """Reject a bad size here rather than in every rank after bringup."""
         from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import \
             parse_size
+        name = info.field_name
         try:
             parsed = parse_size(value, strict_units=True)
         except ValueError as exc:
-            raise ValueError(f"mooncake_store.segment_size: {exc}")
-        if parsed < 0:
+            raise ValueError(f"mooncake_store.{name}: {exc}")
+        if name == "segment_size" and parsed < 0:
             raise ValueError(f"mooncake_store.segment_size: {value!r} is "
                              f"{parsed} bytes; it cannot be negative.")
+        if name == "staging_buffer_bytes" and parsed <= 0:
+            raise ValueError(f"mooncake_store.staging_buffer_bytes: {value!r} "
+                             f"is {parsed} bytes; it must be positive.")
         return value
 
 
@@ -3676,6 +3972,15 @@ class KvCacheConnectorConfig(StrictBaseModel):
         "transfers after cancellation or shutdown. Can only shorten the "
         "existing transfer deadline. Expiration fails all ADP owners and requires process restart. "
         "Unused without attention DP.")
+    context_only: bool = Field(
+        default=False,
+        description="Declares a server that only runs context phases, i.e. a "
+        "disaggregated context server. A connector that transfers KV is then "
+        "allowed with DSpark speculative decoding: drafts are verified, and "
+        "rejected, only on the generation server, so the page lists this "
+        "connector tracks never shrink. Admission rejects, with a per-request error, any "
+        "request that needs decode; context-only requests and beam-width-one "
+        "requests with max_tokens=1 are accepted.")
 
     @model_validator(mode="after")
     def _resolve_preset(self) -> "KvCacheConnectorConfig":
@@ -3704,6 +4009,254 @@ class KvCacheConnectorConfig(StrictBaseModel):
                 "mooncake_store describes a Mooncake pool, but this config "
                 f"resolves to connector_module={self.connector_module!r}. "
                 "Set connector: mooncake-store, or drop mooncake_store.")
+        return self
+
+
+class StoreHostDonorLateAutoConfig(StrictBaseModel):
+    """Size the late donation per GPU from a host-memory budget.
+
+    After warmup each GPU (rank) lends
+    ``max(0, host_budget_per_gpu - store_per_gpu - peak - margin_per_gpu
+    - startup)``, where ``peak`` is ``head_process_peak_per_gpu`` on the head
+    node (the node that runs the pool master and the frontend) and
+    ``process_peak_per_gpu`` elsewhere, and ``startup`` is
+    ``startup_size_per_node`` over this server's ranks on the node. The
+    result is cut to the job's memory bound and rounded down to
+    ``granularity`` per NUMA node. AUTO needs a bound: a cgroup v2
+    memory.max above the process, or ``job_memory_limit``.
+    """
+    host_budget_per_gpu: Union[StrictInt, str] = Field(
+        status="prototype",
+        telemetry=False,
+        description="Host memory one GPU may account for (store plus "
+        "process), e.g. a quarter of the node's memory on a 4-GPU node.")
+    store_per_gpu: Union[StrictInt, str] = Field(
+        status="prototype",
+        telemetry=False,
+        description="Host store this GPU already holds outside the donor "
+        "(the KV connector's global segment). Checked against "
+        "global_segment_size in $MOONCAKE_CONFIG_PATH when that file is "
+        "readable.")
+    process_peak_per_gpu: Union[StrictInt, str] = Field(
+        status="prototype",
+        telemetry=False,
+        description="Peak process memory per GPU on a node without the "
+        "frontend, measured over a full run.")
+    head_process_peak_per_gpu: Union[StrictInt, str] = Field(
+        status="prototype",
+        telemetry=False,
+        description="Peak process memory per GPU on the head node, frontend "
+        "included, measured over a full run.")
+    margin_per_gpu: Union[StrictInt, str] = Field(
+        "2560MiB",
+        status="prototype",
+        telemetry=False,
+        description="Memory per GPU kept out of the donation.")
+    head_hosts: Optional[List[str]] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="Host names that count as head nodes. Default: the node "
+        "the pool master runs on. A node whose role cannot be determined "
+        "counts as a head node.")
+    granularity: Union[StrictInt, str] = Field(
+        "1GiB",
+        status="prototype",
+        telemetry=False,
+        description="Each NUMA node's late share is rounded down to a "
+        "multiple of this.")
+    job_memory_limit: Optional[Union[StrictInt, str]] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="Memory limit of this job on the node, checked against "
+        "the host memory in use on the node, in addition to any cgroup v2 "
+        "memory.max above this process. Device memory on GPU NUMA nodes is "
+        "not counted; host pages placed there are. Required for 'auto' when "
+        "no cgroup limit applies.")
+
+    @field_validator("host_budget_per_gpu",
+                     "store_per_gpu",
+                     "process_peak_per_gpu",
+                     "head_process_peak_per_gpu",
+                     "margin_per_gpu",
+                     "granularity",
+                     "job_memory_limit",
+                     mode="after")
+    @classmethod
+    def _check_size(cls, value, info: ValidationInfo):
+        if value is None:
+            return value
+        from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import \
+            parse_size
+        try:
+            parsed = parse_size(value, strict_units=True)
+        except ValueError as exc:
+            raise ValueError(
+                f"store_host_donor.late_auto.{info.field_name}: {exc}")
+        if parsed < 0:
+            raise ValueError(f"store_host_donor.late_auto.{info.field_name}: "
+                             f"{value!r} is negative")
+        if info.field_name in ("host_budget_per_gpu", "granularity",
+                               "job_memory_limit") and parsed == 0:
+            raise ValueError(
+                f"store_host_donor.late_auto.{info.field_name} must be > 0")
+        return value
+
+    @field_validator("head_hosts", mode="after")
+    @classmethod
+    def _check_head_hosts(cls, value):
+        if value is None:
+            return value
+        hosts = [host.strip() for host in value]
+        if not hosts or not all(hosts):
+            raise ValueError("store_host_donor.late_auto.head_hosts must be a "
+                             f"nonempty list of names, got {value}")
+        return hosts
+
+
+class StoreHostDonorConfig(StrictBaseModel):
+    """Plain host memory this server lends to a Mooncake store pool.
+
+    The worker itself registers the memory with the pool's master, so no KV
+    connector and no helper process is needed; a server that also runs the
+    'mooncake-store' connector keeps its connector client separate. Each
+    per-node size is split evenly over the node's CPU NUMA nodes and one of
+    this server's ranks per NUMA node registers that share with its memory
+    bound there (in a container this needs --cap-add SYS_NICE). Every server
+    on a node lends the sizes, and in a disaggregated config a top-level
+    store_host_donor is copied into every server section.
+    TLLM_DISABLE_STORE_HOST_DONOR=1 turns it off.
+    """
+    master: Optional[str] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="The pool: a master's 'host:port', or the "
+        "'file://<manifest>' a master published (as mooncake_store.pool). "
+        "Defaults to $MOONCAKE_MASTER, then to $MOONCAKE_CONFIG_PATH.")
+    protocol: Literal["rdma"] = Field(
+        "rdma",
+        status="prototype",
+        telemetry=False,
+        description="Transport the pool reaches this memory over. Only rdma: "
+        "a tcp segment is committed only when the pool writes it, so the "
+        "room checks before registration could not hold.")
+    device_name: Optional[str] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="RDMA devices, comma separated. Defaults to every active "
+        "InfiniBand device at the host's highest link rate. Mooncake's own "
+        "discovery ('auto-discovery', MC_MS_AUTO_DISC) and MC_FORCE_TCP are "
+        "refused: they can register over tcp.")
+    master_timeout: float = Field(
+        60.0,
+        gt=0,
+        allow_inf_nan=False,
+        status="prototype",
+        telemetry=False,
+        description="Seconds to wait for a 'file://' pool manifest to appear. "
+        "Expiring fails the server at startup.")
+    startup_size_per_node: Union[StrictInt, str] = Field(
+        0,
+        status="prototype",
+        telemetry=False,
+        description="Host bytes per node, for this server's ranks on it, "
+        "registered while the model loads, as a binary size ('512GiB') or a "
+        "byte count. Each server on a node lends this much.")
+    late_size_per_node: Union[StrictInt, str] = Field(
+        0,
+        status="prototype",
+        telemetry=False,
+        description="Host bytes per node, for this server's ranks on it, "
+        "registered after this server's ranks finished warmup and CUDA graph "
+        "capture; other servers on the node may still be starting. 'auto' "
+        "sizes it per GPU from the late_auto budget.")
+    numa_nodes: Optional[List[NonNegativeInt]] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="CPU NUMA nodes to split each node's sizes over. Defaults "
+        "to every NUMA node with CPUs that this process may allocate on.")
+    local_buffer_size: Union[StrictInt, str] = Field(
+        "1GiB",
+        status="prototype",
+        telemetry=False,
+        description="Transfer buffer of each donor client, on top of the "
+        "lent sizes.")
+    local_hostname: Optional[str] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="Address the segments are registered under. Defaults to "
+        "the interface that routes to the master.")
+    late_mode: Literal["auto", "same_client", "new_client"] = Field(
+        "auto",
+        status="prototype",
+        telemetry=False,
+        description="How the late size is registered: mounted on the startup "
+        "client ('same_client'), through a second client ('new_client'), or "
+        "the former when the Mooncake bindings support it ('auto').")
+    late_delay_seconds: NonNegativeFloat = Field(
+        0.0,
+        status="prototype",
+        telemetry=False,
+        description="0 registers the late size after warmup, before the "
+        "executor starts serving. A positive value registers it that many "
+        "seconds after the executor started, on a background thread.")
+    late_auto: Optional[StoreHostDonorLateAutoConfig] = Field(
+        None,
+        status="prototype",
+        telemetry=False,
+        description="Budget the late size is computed from when "
+        "late_size_per_node is 'auto'.")
+
+    @field_validator("startup_size_per_node",
+                     "late_size_per_node",
+                     "local_buffer_size",
+                     mode="after")
+    @classmethod
+    def _check_size(cls, value, info: ValidationInfo):
+        from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import \
+            parse_size
+        if info.field_name == "late_size_per_node" and value == "auto":
+            return value
+        try:
+            parsed = parse_size(value, strict_units=True)
+        except ValueError as exc:
+            raise ValueError(f"store_host_donor.{info.field_name}: {exc}")
+        if parsed < 0:
+            raise ValueError(f"store_host_donor.{info.field_name}: {value!r} "
+                             "is negative")
+        if info.field_name == "local_buffer_size" and parsed == 0:
+            raise ValueError("store_host_donor.local_buffer_size must be > 0")
+        return value
+
+    @field_validator("numa_nodes", mode="after")
+    @classmethod
+    def _check_numa_nodes(cls, value):
+        if value is not None and (not value or len(set(value)) != len(value)):
+            raise ValueError("store_host_donor.numa_nodes must be a nonempty "
+                             f"list without duplicates, got {value}")
+        return value
+
+    @model_validator(mode="after")
+    def _check_lends_something(self) -> "StoreHostDonorConfig":
+        from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config import \
+            parse_size
+        auto = self.late_size_per_node == "auto"
+        if auto != (self.late_auto is not None):
+            raise ValueError(
+                "store_host_donor: late_size_per_node 'auto' and late_auto go "
+                "together; set both or neither.")
+        if auto:
+            return self
+        if (parse_size(self.startup_size_per_node, strict_units=True) == 0 and
+                parse_size(self.late_size_per_node, strict_units=True) == 0):
+            raise ValueError(
+                "store_host_donor lends nothing: set startup_size_per_node "
+                "and/or late_size_per_node, or drop store_host_donor.")
         return self
 
 
@@ -4357,6 +4910,24 @@ def is_speculators_dspark_config(config_dict: dict) -> bool:
             and isinstance(config_dict.get("transformer_layer_config"), dict))
 
 
+def _resolve_speculators_dspark_layer_types(layer: dict, num_layers: int,
+                                            causal_swa: bool) -> list[str]:
+    """Derive per-layer attention types for a translated speculators DSpark config."""
+    if not causal_swa:
+        return ["full_attention"] * num_layers
+    explicit = layer.get("layer_types")
+    if explicit:
+        return list(explicit)
+    max_window_layers = layer.get("max_window_layers")
+    if max_window_layers is not None:
+        boundary = int(max_window_layers)
+        return [
+            "full_attention" if i < boundary else "sliding_attention"
+            for i in range(num_layers)
+        ]
+    return ["sliding_attention"] * num_layers
+
+
 def translate_speculators_dspark_config(config_dict: dict) -> dict:
     """Translate a speculators-format DSpark ``config.json`` for TRT-LLM.
 
@@ -4367,9 +4938,12 @@ def translate_speculators_dspark_config(config_dict: dict) -> dict:
     - ``aux_hidden_state_layer_ids`` name the layer whose input is captured;
       ``target_layer_ids`` name the 0-indexed layer whose output is, so each id
       is one less.
-    - The sliding window is dropped, because the drafter attention backends
-      reject non-causal windows. That is exact while the context fits in the
-      trained window (2048 tokens for the Kimi K3 drafter).
+    - Non-causal sliding windows are dropped (the drafter attention backends
+      reject them); causal windows (explicit ``is_causal=True``, or
+      ``sliding_window_non_causal is False`` when ``is_causal`` is not set,
+      with ``use_sliding_window`` and ``sliding_window``) are preserved.
+      An explicit ``is_causal`` takes precedence over ``sliding_window_non_causal``
+      and is forwarded on the translated config.
     - The checkpoint's ``block_size`` is not carried over: the runtime block
       follows ``max_draft_len``.
 
@@ -4403,18 +4977,36 @@ def translate_speculators_dspark_config(config_dict: dict) -> dict:
         key: layer[key]
         for key in _SPECULATORS_BACKBONE_KEYS if key in layer
     }
+    explicit_is_causal = config_dict.get("is_causal")
+    if explicit_is_causal is None:
+        explicit_is_causal = layer.get("is_causal")
+    if explicit_is_causal is not None:
+        declares_causal_window = bool(explicit_is_causal)
+    else:
+        declares_causal_window = (config_dict.get("sliding_window_non_causal")
+                                  is False)
+    causal_swa = (declares_causal_window
+                  and bool(layer.get("use_sliding_window"))
+                  and layer.get("sliding_window") is not None)
     translated.update(
         architectures=["Qwen3ForCausalLM"],
         model_type="qwen3",
         tie_word_embeddings=bool(config_dict.get("tie_word_embeddings", False)),
         torch_dtype=(config_dict.get("dtype") or config_dict.get("torch_dtype")
                      or "bfloat16"),
-        use_sliding_window=False,
-        sliding_window=None,
-        max_window_layers=num_layers,
-        layer_types=["full_attention"] * num_layers,
+        use_sliding_window=causal_swa,
+        sliding_window=int(layer["sliding_window"]) if causal_swa else None,
+        max_window_layers=(int(layer["max_window_layers"]) if causal_swa
+                           and layer.get("max_window_layers") is not None else
+                           num_layers),
+        layer_types=_resolve_speculators_dspark_layer_types(
+            layer, num_layers, causal_swa),
         dflash_config=dflash_config,
     )
+    if explicit_is_causal is not None:
+        translated["is_causal"] = bool(explicit_is_causal)
+    if causal_swa:
+        translated["sliding_window_non_causal"] = False
     rope_theta = (layer.get("rope_parameters") or {}).get("rope_theta")
     if rope_theta is not None:
         translated["rope_theta"] = rope_theta
@@ -4838,6 +5430,22 @@ class DSparkDecodingConfig(DecodingBaseConfig):
         "decode pass over context and block, on SM100/SM103/SM107. Which "
         "kernel each name selects: MLADSparkForCausalLM.")
 
+    context_kv_only: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "On a disaggregated context server, fold the standalone DSpark "
+        "drafter's projection into target hidden-state capture during prefill. "
+        "Requires a target that declares support for projected capture and "
+        "draft KV transfer. Leave disabled on generation servers.")
+
+    context_kv_dtype: Literal["auto"] = Field(
+        default="auto",
+        status="prototype",
+        description=
+        "Use the standalone DSpark drafter's native context KV storage dtype. "
+        "Only 'auto' is supported.")
+
     # Checkpoint adapters own the model-specific draft metadata. These runtime
     # attributes travel with the resolved config but are not public arguments.
     _draft_model_config: Optional[dict] = PrivateAttr(default=None)
@@ -4966,6 +5574,9 @@ class DSparkDecodingConfig(DecodingBaseConfig):
         """
         if self.speculative_model is None:
             return
+        if self.context_kv_only and self.draft_is_embedded_in_target:
+            raise ValueError(
+                "context_kv_only requires a standalone DSpark drafter.")
         # Several checkpoint spellings are in the wild for the same knobs
         # and all are accepted here, because a key the reader misses is
         # not an error -- it silently falls back to a default and the
@@ -5329,6 +5940,12 @@ class ExecutorMemoryType(StrEnum):
     MODEL_ENGINE_DRAFT = "draft_model"
     MODEL_WEIGHTS_MAIN = "model_weights"
     MODEL_WEIGHTS_DRAFT = "draft_model_weights"
+
+
+_RUNTIME_MEMORY_TYPES = tuple(
+    memory_type for memory_type in ExecutorMemoryType
+    if memory_type not in (ExecutorMemoryType.INIT_KV_CACHE,
+                           ExecutorMemoryType.INIT_EXTRA_RESOURCES))
 
 
 class RuntimeMemoryStatus(StrictBaseModel):
@@ -5807,6 +6424,20 @@ class GenPreemptionConfig(StrictBaseModel):
         return self.tpot_budget is not None or self.target_output_tps is not None
 
 
+class ContextChunkCapConfig(StrictBaseModel):
+    """Per-request cap on prompt tokens computed per step in KVCacheV2Scheduler."""
+    max_tokens_per_request: PositiveInt = Field(
+        description="Prompt tokens one context request computes at most per "
+        "step while the cap applies. A capped chunk that ends before a forced "
+        "snapshot point or the prompt end is rounded down to the chunk unit.")
+
+    min_waiting_requests: NonNegativeInt = Field(
+        default=24,
+        description="The cap applies only in steps where at least this many "
+        "context requests wait to be scheduled, so a request that runs alone "
+        "still gets the whole step budget. 0 applies it in every step.")
+
+
 @PybindMirror.mirror_pybind_fields(_SchedulerConfig)
 class SchedulerConfig(StrictBaseModel, PybindMirror):
     capacity_scheduler_policy: CapacitySchedulerPolicy = Field(
@@ -5904,6 +6535,14 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
                 "context_starvation_iterations requires "
                 "context_scheduling_policy='shortest_uncached_first'")
         return self
+
+    context_chunk_cap: Optional[ContextChunkCapConfig] = Field(
+        default=None,
+        status="prototype",
+        description="Cap the prompt tokens each context request computes per "
+        "step while enough context requests wait. KV cache manager V2 "
+        "scheduler with chunked prefill only; ignored otherwise. Disabled when "
+        "unset.")
 
     def _to_pybind(self) -> _SchedulerConfig:
         return _SchedulerConfig(
@@ -6043,7 +6682,7 @@ class KvCacheCompressionConfig(StrictBaseModel):
         return False
 
 
-_TURBOQUANT_BITS = (2, 3, 4)
+_TURBOQUANT_BITS = (2, 2.5, 3, 3.5, 4)
 _NVFP4_COLD_PAGE_OPTIONS = frozenset(
     {"nvfp4_residual_dim", "scale_checkpoint_path"})
 _TURBOQUANT_COLD_PAGE_OPTIONS = frozenset(
@@ -6106,8 +6745,13 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         default=4.0,
         status="prototype",
         json_schema_extra={"enum": list(_TURBOQUANT_BITS)},
-        description="TurboQuant bits per quantized value (codebook indices), "
-        "excluding per-vector scales: one of 2, 3, or 4. TurboQuant "
+        description=
+        "TurboQuant bits per quantized value: one of 2, 2.5, 3, 3.5, or 4. "
+        "2, 3, and 4 are codebook bits per value, plus one BF16 scale per vector. "
+        "2.5 and 3.5 follow the paper: a quarter of the channels, those with the "
+        "largest energy, take one bit more than the rest, so that with two BF16 "
+        "scales a 128-value vector takes 2.5 or 3.5 bits per value; they need "
+        "quantized widths divisible by 64 and a head-major KV cache. TurboQuant "
         "minimizes the reconstruction error (the paper's TurboQuant-mse).")
     turboquant_seed: NonNegativeInt = Field(
         default=5,
@@ -6133,8 +6777,8 @@ class ColdPageQuantizationCompressionConfig(KvCacheCompressionConfig):
         # bool is an int subclass: reject it rather than read True as 1 bit.
         if (isinstance(value, bool) or not isinstance(value, numbers.Real)
                 or value not in _TURBOQUANT_BITS):
-            raise ValueError("turboquant_bits must be one of 2, 3, or 4, "
-                             f"got {value!r}")
+            raise ValueError("turboquant_bits must be one of 2, 2.5, 3, 3.5, "
+                             f"or 4, got {value!r}")
         return float(value)
 
     @model_validator(mode="after")
@@ -6279,6 +6923,18 @@ _StrictNonNegativeInt = Annotated[StrictInt, PydanticField(ge=0)]
 class MambaStateConfig(StrictBaseModel):
     """Configuration for reusable Mamba recurrent-state snapshots."""
 
+    kda_2fp4_replay: bool = Field(
+        default=False,
+        status="prototype",
+        telemetry=True,
+        description="Enable native NVFP4 KDA replay for one-token decode "
+        "or DSpark verification with up to seven draft tokens. Checkpoints contain primary and residual FP4 "
+        "values with E4M3 block scales. Prefill reads and writes the packed "
+        "checkpoint; decode uses native NVFP4 checkpoint projections and "
+        "BF16 K/U plus FP32 cumulative-G history of length 16. Requires "
+        "Kimi KDA (Kimi K3 or GLM-5.3-Flash on their built-in models), "
+        "SM100/SM103, and KV cache manager V2. Disabled by default.")
+
     periodic_snapshot_interval: NonNegativeInt = Field(
         default=0,
         status="prototype",
@@ -6404,8 +7060,7 @@ class BlockReuseConfig(StrictBaseModel):
         "'per_request' commits them only after the final context chunk; "
         "'per_conversation' uses 'per_request' commits and retains committed "
         "SWA-window blocks and Mamba stable-boundary state for up to "
-        "`max_num_turns` completed turns. Periodic Mamba state snapshots "
-        "are disabled with 'per_conversation'. All reusable blocks remain "
+        "`max_num_turns` completed turns. All reusable blocks remain "
         "subject to normal cache eviction. "
         "Requests without conversation params use 'per_request' behavior. When "
         "'all_reusable' and SWA scratch reuse are both enabled, only non-scratch "
@@ -6575,6 +7230,15 @@ class RemoteNixlTransportConfig(StrictBaseModel):
         "Seconds one batch of page transfers of a remote level may take before "
         "the level fails, e.g. on a donor that died. At most 1e6.")
 
+    num_workers: Optional[PositiveInt] = Field(
+        default=None,
+        le=64,
+        status="prototype",
+        description=
+        "Optional worker thread count passed to the remote level's NIXL "
+        "transfer agent (`backend_params['num_workers']`). None keeps NIXL's "
+        "default (1).")
+
 
 class RemoteFabricTransportConfig(StrictBaseModel):
     """Remote cache transport over CUDA fabric memory.
@@ -6676,6 +7340,71 @@ class RemoteLevelConfig(StrictBaseModel):
         "publish while their own servers start, so this bounds the job's "
         "startup skew per wait, not in total. At most 1e6.")
 
+    io_threads: NonNegativeInt = Field(
+        default=0,
+        le=256,
+        status="prototype",
+        description=
+        "Worker threads for asynchronous host-concluded (NIXL) remote cache "
+        "I/O (0 to 256). 0 keeps NIXL transfers synchronous on the caller "
+        "thread; values > 0 run a per-manager background worker pool with "
+        "reads prioritized ahead of required writes and write-through. Only "
+        "supported with the `nixl` transport. Operates independently of "
+        "`write_through` and `keep_copy_after_restore`.")
+
+    keep_copy_after_restore: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "Keep a committed page's remote copy after restoring it, so its next "
+        "eviction back to the remote level reuses the slot without writing. "
+        "Keep False (exclusive mode) for capacity-constrained or peer-donated "
+        "RAM remote tiers comparable in size to local host memory: retained "
+        "copies duplicate pages still resident in upper tiers and displace "
+        "unique remote-only pages, reducing effective total capacity, prefix "
+        "reuse, and throughput. Intended for oversized remote tiers (much "
+        "larger than host memory) or write-bandwidth-limited backends.")
+
+    write_through: bool = Field(
+        default=False,
+        status="prototype",
+        description="Copy pages evicted GPU -> host to free remote slots in the "
+        "background, behind restores and required writes. Requires the `nixl` "
+        "transport and `io_threads > 0`; logs a warning and disables itself "
+        "if there is no host cache tier right above this remote level. Keep "
+        "False (exclusive mode) for capacity-constrained or peer-donated RAM "
+        "remote tiers comparable in size to local host memory: duplicate "
+        "copies consume remote slots up to `protected_copy_fraction` and "
+        "reduce usable capacity and prefix reuse. Only enable when remote "
+        "capacity greatly exceeds host memory and write bandwidth limits "
+        "eviction; asynchronous NIXL I/O (`io_threads > 0`) works with "
+        "`write_through=False`.")
+
+    protected_copy_fraction: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        status="prototype",
+        description=
+        "Share of this remote level's slots (0 to 1) that retained copies "
+        "(from `keep_copy_after_restore` or `write_through`) may hold ahead "
+        "of pages whose only copy is in the remote level. When full, copies "
+        "beyond this share are dropped before unique remote-only pages, and "
+        "write-through makes no copy beyond it. 1.0 protects copies ahead of "
+        "all unique remote-only pages (which can fill a RAM-sized remote tier "
+        "with duplicates of host memory); use lower values — or keep both "
+        "retention options False — when remote capacity, not write bandwidth, "
+        "limits reuse.")
+
+    staging_buffer_size: NonNegativeInt = Field(
+        default=0,
+        status="prototype",
+        description=
+        "Pinned host staging buffer size in bytes for remote page transfers. "
+        "0 uses the default (64 MiB). Larger sizes let more asynchronous NIXL "
+        "batches stay in flight concurrently without stalling on staging "
+        "reclamation.")
+
 
 class RemoteCacheConfig(StrictBaseModel):
     """KV cache manager v2 remote cache level in host memory that other ranks donate.
@@ -6716,6 +7445,16 @@ class RemoteCacheConfig(StrictBaseModel):
         if self.donor is None and self.level is None:
             raise ValueError(
                 "remote_cache_config needs a `donor`, a `level`, or both")
+        if self.level is not None:
+            if self.level.io_threads > 0 and self.transport.kind != "nixl":
+                raise ValueError(
+                    "remote_cache_config.level.io_threads > 0 is only "
+                    "supported with the `nixl` transport")
+            if self.level.write_through and (self.transport.kind != "nixl"
+                                             or self.level.io_threads == 0):
+                raise ValueError(
+                    "remote_cache_config.level.write_through requires the "
+                    "`nixl` transport with `io_threads > 0`")
         return self
 
 
@@ -7114,6 +7853,40 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         description="KV cache manager v2 configuration for block reuse policies."
     )
 
+    # This is a pure python field, not a pybind field. It is only for the Pytorch backend.
+    enable_disagg_completion_reservation: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "Reserve logical GPU KV capacity for completion on a disaggregated "
+        "server using KV cache manager v2, no host or disk tier, beam width 1, "
+        "one pipeline stage, and full attention on every layer. Explicit V1 "
+        "or offload configurations are rejected; other unmet conditions are "
+        "logged and disable reservation. Context-only requests reserve their "
+        "remaining prompt; every decoding request also reserves output growth, "
+        "including local full requests. Bounds are capped at idle pool capacity. "
+        "A deferred request holds back later admissions while admitted work "
+        "continues. No pages are allocated early. A connector can enable this "
+        "policy through requires_completion_reservation.")
+
+    @model_validator(mode='after')
+    def validate_disagg_completion_reservation(self) -> 'KvCacheConfig':
+        """Reject configuration-only incompatibilities before loading the model."""
+        if self.enable_disagg_completion_reservation:
+            if self.use_kv_cache_manager_v2 is False:
+                raise ValueError(
+                    "enable_disagg_completion_reservation requires use_kv_cache_manager_v2=True"
+                )
+            if self.host_cache_size is not None and self.host_cache_size > 0:
+                raise ValueError(
+                    "enable_disagg_completion_reservation requires host_cache_size=0"
+                )
+            if self.disk_cache_size:
+                raise ValueError(
+                    "enable_disagg_completion_reservation requires no disk cache tier"
+                )
+        return self
+
     def _to_pybind(self):
         config = _KvCacheConfig(
             enable_block_reuse=self.enable_block_reuse,
@@ -7293,22 +8066,6 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         return self
 
     @model_validator(mode='after')
-    def disable_periodic_mamba_snapshots_for_conversations(
-            self) -> 'KvCacheConfig':
-        """Use only explicit stable boundaries for conversation reuse."""
-        if (self.block_reuse_config.policy == "per_conversation"
-                and self.mamba_state_config.periodic_snapshot_interval != 0):
-            interval = self.mamba_state_config.periodic_snapshot_interval
-            logger.warning(
-                f"'kv_cache_config.mamba_state_config.periodic_snapshot_interval={interval}' "
-                "is ignored because "
-                "'kv_cache_config.block_reuse_config.policy=per_conversation' disables "
-                "periodic Mamba snapshots; setting it to 0.")
-            self.mamba_state_config = self.mamba_state_config.model_copy(
-                update={"periodic_snapshot_interval": 0})
-        return self
-
-    @model_validator(mode='after')
     def validate_disk_cache_config(self):
         if self.disk_cache_size is not None and self.disk_cache_size > 0:
             if not self.disk_cache_path:
@@ -7385,6 +8142,17 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             raise ValueError(
                 "kv_cache_config.defer_generation_only_release requires "
                 "kv_cache_config.use_kv_cache_manager_v2=True.")
+        return self
+
+    @model_validator(mode='after')
+    def validate_kda_2fp4_replay(self) -> 'KvCacheConfig':
+        if self.mamba_state_config.kda_2fp4_replay:
+            if self.use_kv_cache_manager_v2 is False:
+                raise ValueError(
+                    "KDA 2FP4 replay requires KV cache manager V2.")
+            if self.enable_kv_pool_rebalance:
+                raise ValueError(
+                    "KDA 2FP4 replay requires enable_kv_pool_rebalance=False.")
         return self
 
     @model_validator(mode='after')
@@ -7574,6 +8342,51 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
         "bounced writes; set kv_cache_bounce_size_mb=0 to turn the feature "
         "off.")
 
+    nixl_progress_thread_delay_us: Optional[NonNegativeInt] = Field(
+        default=None,
+        le=2_147_483_647,
+        description=
+        "Event-wait timeout in microseconds for the NIXL progress thread on "
+        "the Python (v2) transceiver with the C++ NIXL bindings agent (ignored "
+        "on the deprecated C++ transceiver and pure-Python NIXL agent). When "
+        "None (default), resolves to 2000 us on UCX and 0 us on LIBFABRIC. On "
+        "UCX, the progress thread arms worker event fds and waits in poll() "
+        "for the value rounded up to whole milliseconds, so armed worker "
+        "events wake immediately and active status checks progress UCX "
+        "directly, avoiding idle CPU spin-polling. On LIBFABRIC, a positive "
+        "value sleeps for that duration after each idle pass, which can add "
+        "latency. Upper bound 2,147,483,647 matches NIXL UCX's signed 32-bit "
+        "poll timeout. Set to 0 for zero-timeout spin-polling; scoped per "
+        "agent so remote-cache NIXL agents keep 0 us polling.")
+
+    nixl_num_workers: Optional[PositiveInt] = Field(
+        default=None,
+        le=256,
+        description=
+        "Number of shared UCX workers for the C++ NIXL transfer agent on the "
+        "Python (v2) transceiver (ignored on the deprecated C++ transceiver, "
+        "pure-Python NIXL agent, and non-UCX backends such as LIBFABRIC). "
+        "Added on top of dedicated TRTLLM_NIXL_NUM_THREADS workers when "
+        "num_threads > 0 so shared workers are never clamped to 1. When None "
+        "(default), falls back to TRTLLM_NIXL_NUM_WORKERS (raw total UCX "
+        "worker count) if set, otherwise the backend default (1 shared "
+        "worker). An explicit positive integer overrides "
+        "TRTLLM_NIXL_NUM_WORKERS.")
+
+    enable_nixl_numa_affinity: bool = Field(
+        default=False,
+        description=
+        "Opt-in NUMA pinning for NIXL agent and backend initialization "
+        "(spawned NIXL progress, listener, and UCX threads) to the host NUMA "
+        "node local to the rank's GPU, intersected with the calling thread's "
+        "existing CPU affinity mask (fail-closed if disjoint). Applies to the "
+        "Python (v2) transceiver with the C++ NIXL bindings agent only when "
+        "worker-level NUMA affinity is opted out "
+        "(TLLM_NUMA_AWARE_WORKER_AFFINITY=0); when worker-level affinity is "
+        "active (unset or 1), the worker policy already governs thread "
+        "placement and setting this flag to True logs a one-time warning and "
+        "has no effect.")
+
     @field_validator('agent_bounce_params', mode='before')
     @classmethod
     def coerce_agent_bounce_params_to_str(cls, v):
@@ -7697,7 +8510,7 @@ class DwdpConfig(StrictBaseModel):
 
     Dense DWDP (enable_dense) also shards the replicated dense weights of the
     MoE decoder layers, over the DWDP group or, without expert DWDP
-    (enable_experts=False), over the attention-DP ranks of one instance.
+    (enable_experts=False), over the attention-DP or Ulysses context-parallel ranks of one instance.
     """
     enable_experts: bool = Field(
         default=True,
@@ -7705,9 +8518,10 @@ class DwdpConfig(StrictBaseModel):
         "Expert DWDP: each worker of the DWDP group stores a range of the "
         "routed experts and prefetches the others from its peers. Set it to "
         "False, with enable_dense, for dense DWDP alone on one attention-DP "
-        "instance (enable_attention_dp with tensor_parallel_size > 1), whose "
-        "dense weights are then sharded over the instance's attention-DP "
-        "ranks; the expert DWDP fields (dwdp_size, num_groups, "
+        "instance (enable_attention_dp with tensor_parallel_size > 1) or one "
+        "Ulysses context-parallel instance (context_parallel_size > 1 at "
+        "tensor_parallel_size 1), whose dense weights are then sharded over "
+        "those ranks; the expert DWDP fields (dwdp_size, num_groups, "
         "num_experts_per_worker, num_prefetch_experts, contention_opt, "
         "num_prefetch_slots) must then keep their defaults.",
         status="prototype")
@@ -7717,21 +8531,16 @@ class DwdpConfig(StrictBaseModel):
         "Dense DWDP: row-shard the replicated dense weights of the MoE decoder "
         "layers (attention, shared expert, router and the other dense weights "
         "of the MoE block) over the DWDP group, or without expert DWDP over the "
-        "attention-DP ranks of the instance, and gather each layer into small "
-        "staging slots two layers ahead of its use, which frees most of them "
-        "for the KV cache. Only for models whose decoder layers provide dense "
-        "DWDP roots (Kimi-K3), on context servers: trtllm-serve refuses it on a "
-        "generation server (--server_role GENERATION, TRTLLM_DISAGG_ROLE="
-        "generation, or a generation server of a disaggregated MPI launch) and "
-        "warns on any other server without the context role, so launch "
-        "context servers with --server_role CONTEXT (gRPC servers: "
-        "TRTLLM_DISAGG_ROLE=context). Every server of the DWDP group must set "
-        "the same value. It needs eager execution "
-        "(no CUDA graphs, torch.compile or prefill CUDA graphs), no sleep, LoRA "
-        "or speculative config, locality domains off, pipeline and context "
-        "parallel size 1 and FABRIC peer handles; with expert DWDP also tensor "
-        "parallel size 1 and disable_overlap_scheduler=True, without it "
-        "enable_attention_dp with tensor_parallel_size > 1.",
+        "attention-DP or Ulysses context-parallel ranks of the instance, and "
+        "gather each layer into small staging slots two layers ahead of its "
+        "use, which frees most of them for the KV cache. Only for models whose "
+        "decoder provides dense DWDP roots (Kimi-K3), on context servers "
+        "(trtllm-serve refuses it on generation servers and warns without "
+        "--server_role CONTEXT / TRTLLM_DISAGG_ROLE=context). Every server of "
+        "the group must set the same value. Requires eager execution (no CUDA "
+        "graphs, torch.compile or prefill CUDA graphs), no sleep or LoRA, no "
+        "speculative config except DSpark with context_kv_only=True, locality "
+        "domains off, pipeline_parallel_size=1 and FABRIC peer handles.",
         status="prototype")
     copy_mode: Optional[Literal["per_slice", "batched", "gather"]] = Field(
         default=None,
@@ -7892,7 +8701,9 @@ _DENSE_DWDP_MODES = (
     "runs either with expert DWDP (dwdp_config.enable_experts=True, "
     "dwdp_size > 1, tensor_parallel_size=1, disable_overlap_scheduler=True) or "
     "without it on an attention-DP instance (dwdp_config.enable_experts=False, "
-    "enable_attention_dp=True, tensor_parallel_size > 1)")
+    "enable_attention_dp=True, tensor_parallel_size > 1) or a Ulysses CP "
+    "instance (dwdp_config.enable_experts=False, context_parallel_size > 1, "
+    "tensor_parallel_size=1)")
 
 
 def _validate_dense_dwdp_launch(args: 'TorchLlmArgs') -> None:
@@ -7901,10 +8712,9 @@ def _validate_dense_dwdp_launch(args: 'TorchLlmArgs') -> None:
     With expert DWDP the dense rows are sharded over the DWDP group, with
     tensor parallel size 1 and the overlap scheduler off, as expert DWDP runs.
     Without it every rank of an attention-DP instance (tensor parallel size
-    > 1) holds the same dense weights, so the rows are sharded over the
-    attention-DP group, and the overlap scheduler may stay on. Any other
-    launch is rejected with a message that names both modes, including expert
-    DWDP over an attention-DP instance. In both modes:
+    > 1) or Ulysses CP instance (cp_config.cp_type=ULYSSES, tensor parallel
+    size 1) holds the same dense weights, so the rows are sharded over that
+    group and the overlap scheduler may stay on. In both modes:
 
     * no ``cuda_graph_config`` or ``torch_compile_config``, and prefill CUDA
       graphs disabled: the per-layer hooks need eager single-stream execution,
@@ -7912,13 +8722,14 @@ def _validate_dense_dwdp_launch(args: 'TorchLlmArgs') -> None:
       reads with stream events in every forward;
     * no ``sleep_config``: the moved weights live in the staging slots and the
       row store, outside the memory pools that sleep and wake-up manage;
-    * no ``lora_config`` or ``speculative_config``: they read layer weights
-      outside the layer's read window;
+    * no ``lora_config``, and no ``speculative_config`` except a DSpark drafter
+      with ``context_kv_only=True``: other speculative configs read layer
+      weights outside the layer's read window, while ``context_kv_only`` folds
+      draft projection into target prefill hidden-state capture;
     * ``enable_locality_domains`` off: locality domains make ``Linear`` and
       ``MLA`` keep ``_locality_domain_*`` shard copies of their weights, which
       dense DWDP does not move, so they would stay replicated;
-    * pipeline and context parallel size 1: every rank of the group holds
-      every layer.
+    * pipeline parallel size 1: every rank of the group holds every layer.
     """
 
     def reject_mode(actual: str) -> NoReturn:
@@ -7934,11 +8745,28 @@ def _validate_dense_dwdp_launch(args: 'TorchLlmArgs') -> None:
             "dwdp_config.enable_dense=False.")
 
     tp_size = args.tensor_parallel_size
+    cp_size = args.context_parallel_size
     if args.dwdp_config.enable_experts:
         if tp_size != 1:
             reject_mode(f"expert DWDP with tensor_parallel_size={tp_size}")
         if not args.disable_overlap_scheduler:
             reject_mode("expert DWDP with disable_overlap_scheduler=False")
+    elif cp_size > 1:
+        cp_type = (args.cp_config.cp_type
+                   if args.cp_config is not None else None)
+        if cp_type != CpType.ULYSSES:
+            reject("cp_config.cp_type=ULYSSES with context_parallel_size > 1",
+                   f"cp_config.cp_type={cp_type}")
+        if args.enable_attention_dp:
+            reject(
+                "enable_attention_dp=False with Ulysses context parallelism "
+                "(the dense group is the context-parallel group)",
+                "enable_attention_dp=True")
+        if tp_size != 1:
+            reject("tensor_parallel_size=1 with Ulysses context parallelism",
+                   f"tensor_parallel_size={tp_size}")
+    elif cp_size != 1:
+        reject("context_parallel_size >= 1", f"context_parallel_size={cp_size}")
     else:
         if not args.enable_attention_dp:
             reject_mode("no expert DWDP and enable_attention_dp=False")
@@ -7952,15 +8780,23 @@ def _validate_dense_dwdp_launch(args: 'TorchLlmArgs') -> None:
         reject(
             f"prefill_cuda_graph_backend='{PrefillCudaGraphBackend.DISABLED}'",
             f"prefill_cuda_graph_backend='{prefill_graphs}'")
-    for name in ("sleep_config", "lora_config", "speculative_config"):
+    for name in ("sleep_config", "lora_config"):
         if getattr(args, name) is not None:
             reject(f"{name}=None", f"{name} is set")
+    spec = args.speculative_config
+    if spec is not None and not (isinstance(spec, DSparkDecodingConfig)
+                                 and spec.context_kv_only):
+        reject(
+            "speculative_config=None or a DSpark drafter with "
+            "context_kv_only=True",
+            f"speculative_config is a {type(spec).__name__}" +
+            (" with context_kv_only=False" if isinstance(
+                spec, DSparkDecodingConfig) else ""))
     if args.enable_locality_domains:
         reject("enable_locality_domains=False", "enable_locality_domains=True")
-    for name in ("pipeline_parallel_size", "context_parallel_size"):
-        size = getattr(args, name)
-        if size != 1:
-            reject(f"{name}=1", f"{name}={size}")
+    if args.pipeline_parallel_size != 1:
+        reject("pipeline_parallel_size=1",
+               f"pipeline_parallel_size={args.pipeline_parallel_size}")
 
 
 class BaseLlmArgs(StrictBaseModel):
@@ -8005,7 +8841,7 @@ class BaseLlmArgs(StrictBaseModel):
         "detokenization and before the per-endpoint response formatter (e.g. "
         "'my_pkg.guardrail.MyPostProcessorHook'). The class must be importable and "
         "picklable, take no constructor arguments, and be callable as "
-        "'__call__(chunk) -> verdict' (see tensorrt_llm.executor.postprocessor_hook). "
+        "'__call__(chunk) -> verdict' (see tensorrt_llm.llmapi.engine_client.postprocessor_hook). "
         "It runs once per output, per streaming chunk, and may rewrite, "
         "suppress, or terminate the output; it owns its own per-request state.",
         status="prototype")
@@ -8118,6 +8954,19 @@ class BaseLlmArgs(StrictBaseModel):
         description=
         "Guided decoding backend. llguidance is supported in PyTorch backend only."
     )
+
+    guided_decoding_rank_split: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "Split the guided decoding bitmask build across the tensor parallel ranks of one node: each rank fills "
+        "its share of the rows and the ranks exchange them through shared host memory, instead of every rank "
+        "building all rows. Needs guided_decoding_backend, tensor_parallel_size > 1, one node, no attention data "
+        "parallelism, no pipeline or context parallelism, and DSpark speculative decoding. "
+        "Useful when the grammars are complex (for example JSON schemas with many properties or bounded strings) "
+        "and many guided requests run together, so that building the mask takes longer than the target forward "
+        "step. With simple grammars (enum, regular expression, small schemas) or fast targets it brings no "
+        "benefit.")
 
     batched_logits_processor: Optional[object] = Field(
         default=None,
@@ -8245,12 +9094,14 @@ class BaseLlmArgs(StrictBaseModel):
         default=None,
         description="The parser to separate reasoning content from output.",
         status="prototype",
-        telemetry=TelemetryField.categorical('auto', 'deepseek-r1',
-                                             'poolside_v1', 'laguna', 'qwen3',
-                                             'qwen3_5', 'minimax_m2',
-                                             'minimax_m2_append_think',
-                                             'nano-v3', 'gemma4', 'kimi_k2',
-                                             'kimi_k25', 'k-exaone'))
+        # Plugins can register arbitrary names. Only report explicitly reviewed keys.
+        telemetry=TelemetryField.categorical(
+            'auto', 'deepseek-r1', 'poolside_v1', 'laguna', 'qwen3', 'qwen3_5',
+            'minimax_m2', 'minimax_m2_append_think', 'nano-v3', 'gemma4',
+            'kimi_k2', 'kimi_k25', 'k-exaone', 'beam_harmony_text',
+            'deepseek_v4', 'deepseek_v41', 'glm', 'glm45', 'glm47',
+            'glm_moe_dsa', 'inkling', 'kimi_k3', 'kimi_k31', 'minimax_m3',
+            'mistral_large_4', 'musespark', 'nemotron-v3', 'qwen4', 'ergo'))
 
     # TODO[Superjomn]: To deprecate this config.
     decoding_config: Optional[object] = Field(
@@ -8543,6 +9394,7 @@ class CheckpointIOPolicy(StrEnum):
     AUTO = "auto"
     NATIVE = "native"
     RANK_STRIPED_READ_AHEAD = "rank_striped_read_ahead"
+    MODEL_STREAMER = "model_streamer"
 
 
 class LoadFormat(Enum):
@@ -8757,6 +9609,43 @@ _TORCH_LLMARGS_REMOVED_ARG_CHECKS: Dict[str, Callable[[Any], None]] = {
 }
 
 TORCH_LLMARGS_REMOVED_ARGS = frozenset(_TORCH_LLMARGS_REMOVED_ARG_CHECKS)
+
+
+def generation_prompt_readers(
+        args: 'TorchLlmArgs',
+        *,
+        allow_context_parallelism: bool = False) -> list[str]:
+    """List engine features that need full prompt IDs during generation.
+
+    Only the Helix broadcaster can reconstruct positions for a split prompt.
+    """
+    spec = args.speculative_config
+    transceiver = args.cache_transceiver_config
+    full_prompt_readers = {
+        "KV cache block reuse":
+        args.kv_cache_config.enable_block_reuse,
+        "KV cache events":
+        args.kv_cache_config.event_buffer_max_size > 0,
+        "a KV cache connector":
+        args.kv_connector_config is not None,
+        "routed-expert capture":
+        args.enable_return_routed_experts,
+        "context parallelism":
+        not allow_context_parallelism and args.context_parallel_size > 1,
+        # AUTO resolves to the SA drafter when the executor is created.
+        "the SA / NGram / AUTO drafters":
+        isinstance(spec, (SADecodingConfig, NGramDecodingConfig,
+                          SaveHiddenStatesDecodingConfig, AutoDecodingConfig))
+        or getattr(spec, "sa_config", None) is not None,
+        # V1 can replay a paused request's prefill from its prompt ids.
+        "KV cache manager V1":
+        args.kv_cache_config.use_kv_cache_manager_v2 is False,
+        # The C++ transceiver keys KV transfers on the prompt ids.
+        "a cache transceiver runtime other than PYTHON":
+        transceiver is not None and transceiver.backend is not None
+        and transceiver.transceiver_runtime != "PYTHON",
+    }
+    return [name for name, on in full_prompt_readers.items() if on]
 
 
 class TorchLlmArgs(BaseLlmArgs):
@@ -9078,6 +9967,17 @@ class TorchLlmArgs(BaseLlmArgs):
         "Cache the tokenization of recent prompts so that a prompt extending a cached one only tokenizes its tail, which speeds up multi-turn serving with long prompts. Requires a fast tokenizer and applies only to prompts tokenized with add_special_tokens=False and no truncation. The output is identical to tokenizing the whole prompt.",
         status="prototype")
 
+    enable_tokenization_cache_split_encode: bool = Field(
+        default=False,
+        description=
+        "With enable_tokenization_cache, the cache cuts the text that it tokenizes before occurrences of the "
+        "tokenizer's BOS token. The fast tokenizer encodes the pieces in parallel in one call. This helps only "
+        "when a prompt contains the BOS token many times. Each piece but the last holds at least one eighth of "
+        "the text. At startup, the cache checks a probe string against the tokenizer's own call. It checks the "
+        "first prompt the same way. If either check fails, the cache tokenizes whole texts. Only the LLM's input "
+        "processor applies this option; the disaggregated router and trtllm-render do not.",
+        status="prototype")
+
     prompt_token_cache_config: Optional[PromptTokenCacheConfig] = Field(
         default=None,
         description=
@@ -9107,7 +10007,10 @@ class TorchLlmArgs(BaseLlmArgs):
         "request finishes in a skipped iteration; with attention DP, what is "
         "left after the last record of a busy period is reported when the "
         "executor resumes. All other fields describe only the sampled "
-        "iteration, so Prometheus counters built from them (e.g. speculative "
+        "iteration, except gpuMemUsage, which is refreshed at most once every "
+        "2 seconds (so it can lag by up to 2 seconds and miss brief memory "
+        "spikes that start and end between reads, even when N = 1). "
+        "Prometheus counters built from sampled fields (e.g. speculative "
         "decoding draft and accepted token totals) reach only about 1/N of the "
         "true totals, and gauges such as KV cache utilization refresh every N "
         "iterations. With enable_iter_req_stats, requests that finish in a "
@@ -9158,7 +10061,7 @@ class TorchLlmArgs(BaseLlmArgs):
     batch_wait_timeout_iters: NonNegativeInt = Field(
         default=0,
         description=
-        "Maximum number of iterations the scheduler will wait to accumulate new coming requests for improved GPU utilization efficiency. If greater than 0, the scheduler will delay batch processing to gather more requests up to the specified iteration limit. If 0, disables timeout-iters-based batching delays.",
+        "Maximum number of iterations the scheduler will wait to accumulate new coming requests for improved GPU utilization efficiency. If greater than 0, the scheduler will delay batch processing to gather more requests up to the specified iteration limit. If 0, disables timeout-iters-based batching delays. Context is held only while generation requests are scheduled and the scheduled tokens stay below batch_wait_max_tokens_ratio * max_num_tokens, so a hold needs batch_wait_max_tokens_ratio > 0. Each request is held for at most this many iterations in total and is never held again once released, so continuation chunks of a chunked prompt are not held.",
         status="prototype")
 
     batch_wait_max_tokens_ratio: float = Field(
@@ -9306,9 +10209,15 @@ class TorchLlmArgs(BaseLlmArgs):
         "'native' preserves the existing loader. "
         "'rank_striped_read_ahead' lets node-local ranks read disjoint "
         "SafeTensors extents while native mapping, materialization, and H2D "
-        "continue. Incompatible configurations select native I/O before "
-        "optimized reader or collective setup. Runtime-ineligible loads fall "
-        "back to native before model mutation.",
+        "continue. For 'auto' and 'rank_striped_read_ahead', incompatible "
+        "configurations select native I/O before optimized reader or "
+        "collective setup, and runtime-ineligible loads fall back to native "
+        "before model mutation. 'model_streamer' streams the SafeTensors "
+        "tensors that each node needs to GPU with Run:ai Model Streamer. It "
+        "requires a model that implements plan_model_streamer_load(), "
+        "load_format='AUTO', the built-in HF checkpoint loader, and "
+        "runai-model-streamer>=0.18.0, which TensorRT-LLM does not install. It "
+        "never falls back: an unsupported configuration raises an error.",
         status="prototype",
     )
 
@@ -9336,6 +10245,14 @@ class TorchLlmArgs(BaseLlmArgs):
         status="prototype",
     )
 
+    store_host_donor: Optional[StoreHostDonorConfig] = Field(
+        default=None,
+        description="Host memory this server lends to a Mooncake store pool, "
+        "registered by the worker itself; needs no KV connector.",
+        status="prototype",
+        telemetry=False,
+    )
+
     mm_encoder_only: bool = Field(
         default=False,
         description=
@@ -9345,14 +10262,13 @@ class TorchLlmArgs(BaseLlmArgs):
     disable_mm_encoder: bool = Field(
         default=False,
         description=
-        "Skip instantiating and loading the multimodal (e.g. vision) encoder "
-        "of a multimodal checkpoint and serve it text-only. Saves the "
-        "encoder's GPU memory (enlarging the KV cache pool) for workloads "
-        "that never send image/video/audio inputs; such requests are "
-        "rejected. Only takes effect for model implementations that support "
-        "it (currently Mistral3 and the Qwen3-VL / Qwen3.5-VL family); a "
-        "no-op otherwise. "
-        "Defaults to False.",
+        "Run no multimodal (e.g. vision) encoder on this worker. Prefill "
+        "requests with raw image, video or audio input are rejected; "
+        "attached embeddings are accepted when the model supports them. "
+        "Many multimodal models also skip building and loading the encoder, "
+        "which saves its GPU memory for the KV cache pool. "
+        "TLLM_MULTIMODAL_DISAGGREGATED=1 sets this on every worker except "
+        "the encoder worker (mm_encoder_only). Defaults to False.",
         status="prototype")
 
     encode_only: bool = Field(
@@ -9575,6 +10491,25 @@ class TorchLlmArgs(BaseLlmArgs):
         return self
 
     @model_validator(mode="after")
+    def validate_kda_2fp4_speculation(self) -> 'TorchLlmArgs':
+        """KDA 2FP4 replay verifies a linear DSpark chain of one width per step."""
+        spec = self.speculative_config
+        if not self.kv_cache_config.mamba_state_config.kda_2fp4_replay or spec is None:
+            return self
+        if not isinstance(spec, DSparkDecodingConfig):
+            raise ValueError(
+                "KDA 2FP4 speculative decoding currently supports DSpark only")
+        if not 2 <= spec.tokens_per_gen_step <= 8:
+            raise ValueError("KDA 2FP4 DSpark requires 1..7 draft tokens")
+        if spec.enable_confidence_scheduling:
+            raise ValueError(
+                "KDA 2FP4 DSpark does not support "
+                "speculative_config.enable_confidence_scheduling: its "
+                "verification needs one draft width for every request of a step"
+            )
+        return self
+
+    @model_validator(mode="after")
     def reject_csa2_kv_pool_rebalance(self) -> 'TorchLlmArgs':
         """Reject resizing while CSA2 pool views and captured decode descriptors are fixed."""
         if (isinstance(self.sparse_attention_config, CSA2SparseAttentionConfig)
@@ -9591,34 +10526,7 @@ class TorchLlmArgs(BaseLlmArgs):
         """Prompt-tail transport needs an engine that reads no full prompt."""
         if self.gen_prompt_tail_tokens is None:
             return self
-        spec = self.speculative_config
-        transceiver = self.cache_transceiver_config
-        full_prompt_readers = {
-            "KV cache block reuse":
-            self.kv_cache_config.enable_block_reuse,
-            "KV cache events":
-            self.kv_cache_config.event_buffer_max_size > 0,
-            "a KV cache connector":
-            self.kv_connector_config is not None,
-            "routed-expert capture":
-            self.enable_return_routed_experts,
-            "context parallelism":
-            self.context_parallel_size > 1,
-            # AUTO resolves to the SA drafter when the executor is created.
-            "the SA / NGram / AUTO drafters":
-            isinstance(spec,
-                       (SADecodingConfig, NGramDecodingConfig,
-                        SaveHiddenStatesDecodingConfig, AutoDecodingConfig))
-            or getattr(spec, "sa_config", None) is not None,
-            # V1 can replay a paused request's prefill from its prompt ids.
-            "KV cache manager V1":
-            self.kv_cache_config.use_kv_cache_manager_v2 is False,
-            # The C++ transceiver keys KV transfers on the prompt ids.
-            "a cache transceiver runtime other than PYTHON":
-            transceiver is not None and transceiver.backend is not None
-            and transceiver.transceiver_runtime != "PYTHON",
-        }
-        enabled = [name for name, on in full_prompt_readers.items() if on]
+        enabled = generation_prompt_readers(self)
         if enabled:
             raise ValueError(
                 "gen_prompt_tail_tokens sends generation workers only the "
@@ -9674,6 +10582,12 @@ class TorchLlmArgs(BaseLlmArgs):
                 "disable_mm_encoder and mm_encoder_only are mutually "
                 "exclusive: one skips the multimodal encoder, the other runs "
                 "only the multimodal encoder.")
+        # Encoder/prefill disaggregation: only the encoder worker encodes media.
+        if (not self.mm_encoder_only and not self.disable_mm_encoder
+                and os.getenv("TLLM_MULTIMODAL_DISAGGREGATED", "0") == "1"):
+            logger.info("Setting disable_mm_encoder=True because "
+                        "TLLM_MULTIMODAL_DISAGGREGATED=1.")
+            self.disable_mm_encoder = True
         return self
 
     @model_validator(mode="after")
@@ -9804,6 +10718,36 @@ class TorchLlmArgs(BaseLlmArgs):
             raise ValueError(
                 "Multimodal encoder parallelism across ranks does not support "
                 "mm_encoder_only yet.")
+        return self
+
+    @model_validator(mode="after")
+    def validate_encode_only_store_host_donor(self) -> 'TorchLlmArgs':
+        if self.encode_only and self.store_host_donor is not None:
+            raise ValueError(
+                "store_host_donor is not supported with encode_only: the "
+                "encoder executor never starts the donor.")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_guided_decoding_rank_split(self) -> 'TorchLlmArgs':
+        if not self.guided_decoding_rank_split:
+            return self
+        unmet = [
+            reason for ok, reason in (
+                (self.guided_decoding_backend is not None,
+                 "guided_decoding_backend to be set"),
+                (isinstance(self.speculative_config, DSparkDecodingConfig),
+                 "speculative_config to be DSpark"),
+                (self.tensor_parallel_size > 1, "tensor_parallel_size > 1"),
+                (not self.enable_attention_dp, "enable_attention_dp to be off"),
+                (self.pipeline_parallel_size == 1
+                 and self.context_parallel_size == 1,
+                 "pipeline_parallel_size == 1 and context_parallel_size == 1"),
+            ) if not ok
+        ]
+        if unmet:
+            raise ValueError("guided_decoding_rank_split requires " +
+                             ", ".join(unmet) + ".")
         return self
 
     @model_validator(mode="after")
@@ -10007,7 +10951,7 @@ class TorchLlmArgs(BaseLlmArgs):
         Mirrors the config-time-knowable conditions of
         ``KvCacheCreator.try_prepare_estimation``: the
         ``TRTLLM_SKIP_KV_CACHE_ESTIMATION`` env var, a VANILLA target
-        attention backend, and context parallelism other than aggregated
+        attention backend, and context parallelism other than Ulysses or aggregated
         Helix all skip estimation.
         Encoder-decoder targets also skip it but are only known from the
         model config at load time; they are treated as estimating here,
@@ -10018,6 +10962,8 @@ class TorchLlmArgs(BaseLlmArgs):
         if self.attn_backend == "VANILLA":
             return False
         if self.context_parallel_size > 1 and self.cp_config is not None:
+            if self.cp_config.cp_type == CpType.ULYSSES:
+                return True
             # Estimation profiles aggregated Helix only; disaggregated Helix
             # sizes the pool by fraction.
             is_disagg = (self.cache_transceiver_config is not None
@@ -10035,25 +10981,48 @@ class TorchLlmArgs(BaseLlmArgs):
     def _validate_dflash_target(self, config: "ModelConfig") -> None:
         """Check sampling and the drafter's context budget after the target is resolved."""
         spec = config.spec_config
-        if not isinstance(spec, DFlashDecodingConfig):
+        if not isinstance(spec, (DFlashDecodingConfig, DSparkDecodingConfig)):
             return
 
         from tensorrt_llm._torch.pyexecutor.runtime_hooks import \
-            runtime_hooks_of
+            class_runtime_hooks
 
-        mla = _is_mla_dflash_drafter(
-            _draft_checkpoint_config(spec.speculative_model))
-        standalone_mla = mla and not spec._use_shared_kv_cache
-        dflash_policy = runtime_hooks_of(
-            config.modeling_v2_target).dflash_policy
+        target = config.modeling_v2_target
+        dflash_policy = class_runtime_hooks(target).dflash_policy
+        if isinstance(spec, DSparkDecodingConfig):
+            if spec.context_kv_only:
+                from tensorrt_llm._torch.pyexecutor._util import _disagg_role
 
-        if (self.context_parallel_size > 1 and spec.use_rejection_sampling and
-                not (standalone_mla and self._dflash_helix_sampling_layout()
-                     and dflash_policy.supports_helix_rejection_sampling)):
+                if not dflash_policy.supports_context_kv_only:
+                    name = target.__name__ if target is not None else "the default target"
+                    raise ValueError(
+                        f"DSpark context_kv_only is not supported by {name}. "
+                        "Unset speculative_config.context_kv_only.")
+                if _disagg_role(self) != "context":
+                    raise ValueError(
+                        "DSpark context_kv_only requires a disaggregated context server. "
+                        "Unset speculative_config.context_kv_only on generation servers."
+                    )
+            if self.context_parallel_size <= 1 or not spec.use_rejection_sampling:
+                return
+            mla = standalone_mla = False
+            sampled_helix = (self.cp_config is not None
+                             and self.cp_config.cp_type == CpType.HELIX
+                             and not spec.draft_is_embedded_in_target)
+        else:
+            mla = _is_mla_dflash_drafter(
+                _draft_checkpoint_config(spec.speculative_model))
+            standalone_mla = mla and not spec._use_shared_kv_cache
+            sampled_helix = standalone_mla and self._dflash_helix_sampling_layout(
+            )
+
+        if (self.context_parallel_size > 1 and spec.use_rejection_sampling
+                and not (sampled_helix
+                         and dflash_policy.supports_helix_rejection_sampling)):
             if "use_rejection_sampling" in spec.model_fields_set:
                 raise ValueError(
                     "use_rejection_sampling=True is not supported for this configuration: "
-                    "context parallelism is active and the target does not support sampled DFlash."
+                    f"context parallelism is active and the target does not support sampled {spec.decoding_type}."
                 )
             spec.use_rejection_sampling = False
 
@@ -10213,6 +11182,26 @@ class TorchLlmArgs(BaseLlmArgs):
                     exclude={"decoding_type"})
                 self.speculative_config = Eagle3DecodingConfig(**eagle_data)
 
+            if isinstance(self.speculative_config, DSparkDecodingConfig):
+                spec_cfg = self.speculative_config
+                if not spec_cfg.max_draft_len:
+                    raise ValueError("DSpark max_draft_len must be > 0; got "
+                                     f"{spec_cfg.max_draft_len}")
+                from .._torch.models.checkpoints.dspark_config import \
+                    resolve_dspark_checkpoint
+                resolve_dspark_checkpoint(spec_cfg, self.model)
+                # Helix needs the resolved checkpoint before it reads the
+                # cached draft type. An implicit draft uses the target's mtp.* weights.
+                if spec_cfg.speculative_model is None:
+                    spec_cfg.speculative_model = self.model
+                    if not spec_cfg.draft_is_embedded_in_target:
+                        raise ValueError(
+                            "speculative_config.speculative_model is unset, "
+                            "which means 'load the draft from the target "
+                            "checkpoint', but the target has no mtp.* draft "
+                            "weights. Point speculative_model at a standalone "
+                            "DSpark drafter checkpoint directory.")
+
             if self.speculative_config.use_rejection_sampling:
                 # Supported paths: Eagle3 one-model, MTP-Eagle one-model,
                 # vanilla MTP, PARD, DFlash, DraftTarget one-model. Classify by
@@ -10256,17 +11245,32 @@ class TorchLlmArgs(BaseLlmArgs):
                 # group-synchronized so the LM-head-TP group's collectives stay
                 # uniform -- see SpecMetadata.group_all_greedy_sample). Only
                 # context parallelism remains gated.
-                # For DFlash on Helix, the resolved target decides whether its
-                # worker can sample over the full vocabulary. A hub checkpoint
-                # may still be unresolved here.
+                # The resolved Helix target decides whether its standalone DFlash/DSpark
+                # worker can verify vocabulary shards. A hub drafter may still be unresolved.
                 defer_helix = False
                 if spec_mode.is_dflash() and self._dflash_helix_sampling_layout(
                 ):
                     draft = _draft_checkpoint_config(
                         self.speculative_config.speculative_model)
                     defer_helix = draft is None or _is_mla_dflash_drafter(draft)
+                elif (isinstance(self.speculative_config, DSparkDecodingConfig)
+                      and self.modeling_v2 != "off"
+                      and self.context_parallel_size > 1
+                      and self.cp_config is not None
+                      and self.cp_config.cp_type == CpType.HELIX):
+                    defer_helix = not self.speculative_config.draft_is_embedded_in_target
                 rs_parallel_active = self.context_parallel_size > 1 and not defer_helix
-                rs_guided_active = self.guided_decoding_backend is not None
+                # Guided decoding is allowed with rejection sampling for DSpark
+                # only. Its verification runs against the grammar-masked target,
+                # which keeps rejection sampling lossless for any draft
+                # distribution q, and its workers sample the draft block
+                # unmasked and roll the grammar matcher back after
+                # verification; unit tests cover both workers. PARD, DFlash
+                # and the other methods stay gated: nothing covers their
+                # guided path with rejection sampling yet, and lifting the
+                # gate for them is a follow-up.
+                rs_guided_active = (self.guided_decoding_backend is not None
+                                    and not spec_mode.is_dspark())
                 rs_sa_active = getattr(self.speculative_config, "sa_config",
                                        None) is not None
                 rs_relaxed_active = getattr(
@@ -10300,7 +11304,7 @@ class TorchLlmArgs(BaseLlmArgs):
                             reasons.append(
                                 f"spec mode {spec_mode.name} is not a supported "
                                 "rejection-sampling path (supported: the Eagle3 "
-                                "one-model path, vanilla MTP, PARD, DFlash, and "
+                                "one-model path, vanilla MTP, PARD, DFlash, DSpark, and "
                                 "DraftTarget one-model)")
                         if rs_sa_active:
                             reasons.append("SA (sa_config) is active")
@@ -10372,28 +11376,6 @@ class TorchLlmArgs(BaseLlmArgs):
 
             if isinstance(self.speculative_config, DSparkDecodingConfig):
                 spec_cfg = self.speculative_config
-                if not spec_cfg.max_draft_len:
-                    raise ValueError("DSpark max_draft_len must be > 0; got "
-                                     f"{spec_cfg.max_draft_len}")
-                from .._torch.models.checkpoints.dspark_config import \
-                    resolve_dspark_checkpoint
-                resolve_dspark_checkpoint(spec_cfg, self.model)
-                # Same convention as MTP (see resolve_mtp_checkpoint_source):
-                # an unset speculative_model means "the draft lives in the
-                # target checkpoint". For DSpark that is the embedded
-                # DeepSeek-V4-Pro flavour, whose draft is the target's mtp.*
-                # namespace. Defaulting rather than rejecting keeps the
-                # spec-dec API consistent across algorithms; pointing
-                # speculative_model at the target explicitly is equivalent.
-                if spec_cfg.speculative_model is None:
-                    spec_cfg.speculative_model = self.model
-                    if not spec_cfg.draft_is_embedded_in_target:
-                        raise ValueError(
-                            "speculative_config.speculative_model is unset, "
-                            "which means 'load the draft from the target "
-                            "checkpoint', but the target has no mtp.* draft "
-                            "weights. Point speculative_model at a standalone "
-                            "DSpark drafter checkpoint directory.")
                 # Warm the embedded-vs-standalone probe here, while we are in
                 # the main process and the checkpoint path is known local. The
                 # flag then travels with the config, so no rank repeats the
@@ -10488,17 +11470,17 @@ class TorchLlmArgs(BaseLlmArgs):
         from tensorrt_llm._torch.speculative.interface import \
             supports_sharded_target_sampling
 
-        # Only an embedded DSpark draft samples target tokens from vocabulary shards.
-        dspark_shards = (
-            spec_config.spec_dec_mode.is_dspark()
-            and spec_config.draft_is_embedded_in_target
-            and (self.enable_lm_head_tp_in_adp if self.enable_attention_dp else
-                 self.tensor_parallel_size > 1))
+        # An embedded DSpark draft samples temperature-only target tokens without PP:
+        # from vocabulary shards (TP > 1 or ADP with enable_lm_head_tp_in_adp) or from a
+        # replicated BF16 head via the fused Blackwell Gumbel-Max epilogue.
+        dspark_temperature = (spec_config.spec_dec_mode.is_dspark()
+                              and spec_config.draft_is_embedded_in_target
+                              and self.pipeline_parallel_size == 1)
         # Batches never select temperature_only with rejection sampling,
         # penalties or a watermark.
         if (spec_config.use_rejection_sampling or spec_config.enable_penalty
                 or self.watermark_config is not None
-                or not (dspark_shards or supports_sharded_target_sampling(
+                or not (dspark_temperature or supports_sharded_target_sampling(
                     spec_config,
                     types.SimpleNamespace(
                         tp_size=self.tensor_parallel_size,
@@ -10506,9 +11488,9 @@ class TorchLlmArgs(BaseLlmArgs):
             raise ValueError(
                 "cuda_graph_config.sampling_variants lists 'temperature_only', which "
                 "needs MTP-Eagle one-model decoding with tensor parallelism and without "
-                "attention DP or relaxed acceptance, or an embedded DSpark draft with "
-                "tensor parallelism or with attention DP and enable_lm_head_tp_in_adp, "
-                "and no rejection sampling, penalties or watermark_config")
+                "attention DP or relaxed acceptance, or an embedded DSpark draft without "
+                "pipeline parallelism, and no rejection sampling, penalties or watermark_config"
+            )
         return self
 
     @model_validator(mode="after")
@@ -10568,6 +11550,27 @@ class TorchLlmArgs(BaseLlmArgs):
         if beam_loader and self.modeling_v2 != "require":
             raise ValueError(
                 "Beam NVFP4 checkpoint loading requires modeling_v2='require'")
+        return self
+
+    # NOTE: `validate_checkpoint_format()` must be placed before this function, as this
+    # function depends on the default checkpoint_format that it resolves.
+    # The order is enforced when Pydantic runs after-validators.
+    @model_validator(mode="after")
+    def validate_model_streamer_config(self) -> 'TorchLlmArgs':
+        if self.checkpoint_io_policy != CheckpointIOPolicy.MODEL_STREAMER:
+            return self
+        if self.load_format != LoadFormat.AUTO:
+            raise ValueError(
+                "checkpoint_io_policy='model_streamer' requires load_format='AUTO'"
+            )
+        if self.checkpoint_loader is not None or self.checkpoint_format != CheckpointFormat.HF:
+            raise ValueError(
+                "checkpoint_io_policy='model_streamer' requires the built-in HF "
+                "checkpoint loader (checkpoint_format='HF')")
+        if self.is_partial_model_loading:
+            raise ValueError(
+                "checkpoint_io_policy='model_streamer' does not support partial model loading"
+            )
         return self
 
     @model_validator(mode="after")
@@ -10746,24 +11749,15 @@ class TorchLlmArgs(BaseLlmArgs):
 
     @model_validator(mode='after')
     def validate_cp_type_with_context_parallelism(self) -> 'TorchLlmArgs':
-        """Require a HELIX cp_config when context parallelism is on.
-
-        The PyTorch executor implements context parallelism only with HELIX:
-        with context_parallel_size > 1, the attention modules and the request
-        path reject any other cp_type, and a missing cp_config.
-        """
+        """Check the CP layout. Model selection determines which models implement Ulysses."""
         if self.context_parallel_size <= 1:
             return self
-        if self.cp_config is None:
-            got = "no cp_config"
-        elif self.cp_config.cp_type != CpType.HELIX:
-            got = f"cp_config.cp_type {self.cp_config.cp_type.name}"
-        else:
-            return self
-        raise ValueError(
-            f"context_parallel_size {self.context_parallel_size} requires "
-            f"cp_config.cp_type HELIX, got {got}: the PyTorch backend "
-            "supports context parallelism only with cp_type HELIX.")
+        cp_type = self.cp_config.cp_type if self.cp_config is not None else None
+        if cp_type not in (CpType.HELIX, CpType.ULYSSES):
+            raise ValueError(
+                f"context_parallel_size {self.context_parallel_size} requires "
+                f"cp_config.cp_type HELIX or ULYSSES, got {cp_type!r}.")
+        return self
 
     def warn_on_unstable_feature_usage(self) -> 'TorchLlmArgs':
         """Warn on unstable feature usage."""

@@ -16,6 +16,7 @@ import hashlib
 import os
 import re
 import shlex
+import uuid
 import warnings
 from subprocess import CalledProcessError
 from typing import NoReturn, Optional
@@ -36,6 +37,8 @@ def merge_report(base_file, extra_file, output_file, is_retry=False):
 
     base_suite = base.getroot().find('testsuite')
     extra_suite = extra.getroot().find('testsuite')
+    if base_suite is None or extra_suite is None:
+        raise ValueError("Both JUnit reports must contain a testsuite")
 
     def merge_attr(name, type_=int):
         base_suite.attrib[name] = str(
@@ -43,20 +46,54 @@ def merge_report(base_file, extra_file, output_file, is_retry=False):
 
     merge_attr("time", type_=float)
 
+    properties = base_suite.find('properties')
+    complete = base_suite.find(
+        "properties/property[@name='pytest_session_complete']")
+    extra_complete = extra_suite.find(
+        "properties/property[@name='pytest_session_complete']")
+    report_id = base_suite.find(
+        "properties/property[@name='unittest_report_id']")
+    extra_id = extra_suite.find(
+        "properties/property[@name='unittest_report_id']")
+    session_complete = (complete is not None and complete.get('value') == 'true'
+                        and extra_complete is not None
+                        and extra_complete.get('value') == 'true'
+                        and report_id is not None
+                        and bool(report_id.get('value'))
+                        and extra_id is not None
+                        and report_id.get('value') == extra_id.get('value'))
+    for completion in (complete, extra_complete):
+        if completion is not None:
+            completion.set('value', str(session_complete).lower())
+
     if is_retry:
-        base_suite.attrib['failures'] = extra_suite.attrib['failures']
         # pytest may generate testcase node without classname or name attribute when worker crashed catastrophically.
         # Simply ignore these nodes since they are not meaningful.
         extra_suite_nodes = [
             element for element in extra_suite if 'name' in element.attrib
         ]
-        case_names = {(element.attrib['classname'], element.attrib['name'])
+        case_names = {(element.attrib.get('classname',
+                                          ''), element.attrib['name'])
                       for element in extra_suite_nodes}
-        base_suite[:] = [
+        merged_cases = [
             element for element in base_suite if 'name' in element.attrib
-            if (element.attrib['classname'],
+            if (element.attrib.get('classname', ''),
                 element.attrib['name']) not in case_names
         ] + extra_suite_nodes
+        base_suite[:] = merged_cases
+        if properties is not None:
+            base_suite.insert(0, properties)
+        counts = {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}
+        for case in merged_cases:
+            counts['tests'] += 1
+            if case.find('failure') is not None:
+                counts['failures'] += 1
+            elif case.find('error') is not None:
+                counts['errors'] += 1
+            elif case.find('skipped') is not None:
+                counts['skipped'] += 1
+        for attr, value in counts.items():
+            base_suite.attrib[attr] = str(value)
     else:
         merge_attr("errors")
         merge_attr("failures")
@@ -70,12 +107,15 @@ def merge_report(base_file, extra_file, output_file, is_retry=False):
     os.remove(extra_file)
 
 
-def _junit_all_tests_skipped(xml_path: str) -> bool:
+def _junit_all_tests_skipped(
+    xml_path: str,
+    expected: Optional[tuple[str, str]] = None,
+) -> bool:
     """Whether every named testcase in a JUnit report was skipped.
 
     The inner pytest exits 0 in that case, so ``test_unittests_v2`` would
     otherwise be recorded as PASSED. A missing, empty, malformed, or mixed
-    report returns False.
+    report returns False unless the caller requires a specific completed run.
 
     Counts ``skipped`` elements on the testcases. pytest's ``LogXML`` records
     a non-strict xfail as ``<skipped type="pytest.xfail">`` and includes it in
@@ -85,8 +125,20 @@ def _junit_all_tests_skipped(xml_path: str) -> bool:
     import xml.etree.ElementTree as ElementTree
     try:
         root = ElementTree.parse(xml_path).getroot()
-    except (OSError, ElementTree.ParseError):
+    except (OSError, ElementTree.ParseError) as exc:
+        if expected:
+            raise AssertionError(
+                f"Cannot read unittest report: {xml_path}") from exc
         return False
+    if expected:
+        props = {
+            p.get("name"): p.get("value")
+            for p in root.findall("testsuite/properties/property")
+        }
+        actual = (props.get("unittest_entry"), props.get("unittest_report_id"))
+        assert actual == expected, f"Wrong unittest report for {expected[0]}: {xml_path}"
+        assert props.get("pytest_session_complete") == "true", (
+            f"Incomplete unittest report: {xml_path}")
     cases = [case for case in root.iter("testcase") if case.get("name")]
     skipped = 0
     for case in cases:
@@ -210,6 +262,23 @@ def _parallel_config_key(case: str) -> str:
     return re.sub(r'\s+--ignore=\S+', '', case).strip()
 
 
+_CPU_THREAD_BUDGET_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS")
+
+
+def _cpu_worker_thread_env(num_workers: int) -> dict:
+    """Give each pytest-xdist worker an equal share of a CPU-only stage's threads.
+
+    CPU-only stages export their whole-core budget in ``OMP_NUM_THREADS`` and
+    ``MKL_NUM_THREADS``. The workers of one entry share that budget, so each
+    gets ``budget // num_workers`` threads, and at least one.
+    """
+    budget = os.environ.get(_CPU_THREAD_BUDGET_VARS[0])
+    if not budget:
+        return {}
+    per_worker = str(max(1, int(budget) // num_workers))
+    return {name: per_worker for name in _CPU_THREAD_BUDGET_VARS}
+
+
 def _unittest_case_filename(case: str) -> str:
     """Keep artifacts readable and distinguish full entries with a shared prefix."""
     prefix = re.sub(r'[/\s"\']+', '-', case)[:63]
@@ -248,6 +317,7 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     except pynvml.NVMLError:
         gpu_name = "CPU"
 
+    output_dir = os.path.abspath(output_dir)
     test_root = tests_path()
     dry_run = False
 
@@ -334,6 +404,11 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     else:
         output_xml = os.path.join(output_dir,
                                   f'results-sub-unittests-{case_fn}.xml')
+    report_id = str(uuid.uuid4())
+    request.node.user_properties.extend([
+        ("unittest_report", os.path.basename(output_xml)),
+        ("unittest_report_id", report_id),
+    ])
 
     command = [
         '-m',
@@ -435,6 +510,8 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     def run_command(cmd, num_workers=1):
         try:
             env = {'PYTHONPATH': build_pythonpath()}
+            env['TRTLLM_UNITTEST_ENTRY'] = case
+            env['TRTLLM_UNITTEST_REPORT_ID'] = report_id
             # This batch runs without -p cbts_plugin, so name the role for the CBTS coverage
             # bootstrap instead of leaving it to guess. Ignored when coverage is not enabled;
             # the bootstrap consumes the variable, so the pools this batch spawns do not
@@ -444,6 +521,8 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 env["S3_SECRET_KEY"] = s3_secret_key
             if num_workers > 1:
                 env['TORCHINDUCTOR_COMPILE_THREADS'] = '1'
+                if gpu_name == "CPU":
+                    env.update(_cpu_worker_thread_env(num_workers))
             llm_venv.run_cmd(
                 cmd,
                 cwd=test_root,
@@ -485,7 +564,8 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
     if num_workers == 1:
         # Do not bother with pytest-xdist at all if we don't need parallel execution
         command += ["-p", "no:xdist", f"--periodic-junit-xmlpath={output_xml}"]
-        passed = run_command(command) == 0
+        exit_code = run_command(command)
+        passed = exit_code == 0
     else:
         # Tests marked no_xdist need the GPU to themselves. The parallel phase
         # deselects them and lists them here; a serial phase runs them after it.
@@ -521,6 +601,7 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 # Every selected test is marked no_xdist: the serial phase
                 # below runs and reports all of them.
                 passed = True
+                exit_code = 0
             else:
                 _fail_unittests(
                     "no report generated, fatal failure in unittests (parallel phase)",
@@ -528,12 +609,19 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
         elif dry_run or passed:
             os.rename(parallel_output_xml, output_xml)
         else:
+            if not _junit_culprits(parallel_output_xml):
+                os.rename(parallel_output_xml, output_xml)
+                _fail_unittests(
+                    f"parallel phase exited with code {exit_code} without a "
+                    "failed test in its report; nothing to retry", output_xml,
+                    output_dir, case, unfinished_test_path)
             # Run failed case sequentially.
             retry_command = command + [
-                "-p", "no:xdist", "--xdist-phase=parallel", '--lf',
-                f"--periodic-junit-xmlpath={retry_output_xml}"
+                "-p", "no:xdist", "--xdist-phase=parallel", "--lf",
+                "--lfnf=none", f"--periodic-junit-xmlpath={retry_output_xml}"
             ]
-            passed = run_command(retry_command) == 0
+            exit_code = run_command(retry_command)
+            passed = exit_code == 0
 
             if os.path.exists(retry_output_xml):
                 merge_report(parallel_output_xml, retry_output_xml, output_xml,
@@ -564,15 +652,25 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 else:
                     os.rename(serial_output_xml, output_xml)
                 passed = passed and serial_exit_code == 0
+                if serial_exit_code and exit_code in (0, 1):
+                    exit_code = serial_exit_code
             elif not (no_xdist_tests is None
                       and serial_exit_code == _PYTEST_NO_TESTS_COLLECTED):
                 _fail_unittests(
                     "no report generated, fatal failure in unittests (no_xdist phase)",
                     output_xml, output_dir, case, unfinished_test_path)
 
+    if passed and _junit_culprits(output_xml):
+        passed = False
+        exit_code = 1
+
+    request.node.user_properties.append(("unittest_exit_code", str(exit_code)))
     if not passed:
         _fail_unittests("failure reported in unittests", output_xml, output_dir,
                         case, unfinished_test_path)
-    if _junit_all_tests_skipped(output_xml):
+    expected = None
+    if num_workers == 1 and case.startswith("unittest/_torch/visual_gen/"):
+        expected = (case, report_id)
+    if _junit_all_tests_skipped(output_xml, expected):
         import pytest
         pytest.skip(f"{case}: all unittests skipped")

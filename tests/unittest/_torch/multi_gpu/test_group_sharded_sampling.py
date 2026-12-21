@@ -209,8 +209,38 @@ def _run(world: int, group_size: int) -> bool:
             draft[-1, seed % (DRAFT_LEN + 1) :] += 1
             return hidden, draft
 
-        # Greedy: every member runs every call with the same row count before any assertion.
+        # Keep the ``plain`` reference on materialized logits even on Blackwell so ``grouped``
+        # is compared against true cuBLAS logits rather than a second fused argmax kernel.
+        plain.spec_worker.takes_fused_target_head = lambda *a, **kw: False
+
+        # Exercise GroupShardedVerify.prewarm_fused_argmax before the first grouped forward,
+        # recording readiness for every exercised row count before the eager loop can warm them.
+        # Derive fused eligibility from hardware + CuTe-DSL independently of _local_keys so a
+        # regression that leaves _local_keys=None fails loudly once collective work finishes.
+        from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
+        from tensorrt_llm._torch.kernels.blackwell.argmax_epilogue import (
+            is_bf16_argmax_ready,
+            supports_blackwell_fused_argmax,
+        )
+
         results = []
+        group_obj = grouped.spec_worker.group_verify
+        expect_fused = IS_CUTLASS_DSL_AVAILABLE and supports_blackwell_fused_argmax(weight.device)
+        if expect_fused:
+            results.append(group_obj is not None and group_obj._local_keys is not None)
+        if group_obj is not None and group_obj._local_keys is not None:
+            group_obj.prewarm_fused_argmax(25 * (DRAFT_LEN + 1))
+            for prewarm_gens in (1, 4, 25):
+                results.append(
+                    is_bf16_argmax_ready(
+                        group_size * prewarm_gens * (DRAFT_LEN + 1),
+                        group_obj.local_vocab,
+                        group_obj.weight.device,
+                    )
+                )
+            results.append(bool((group_obj._local_keys == 0).all().item()))
+
+        # Greedy: every member runs every call with the same row count before any assertion.
         for step in range(STEPS):
             num_gens = (1, 4, 25)[step % 3]
             hidden, draft = inputs(num_gens, 1000 + step)
@@ -229,6 +259,76 @@ def _run(world: int, group_size: int) -> bool:
             with torch.cuda.graph(graph):
                 out = accept(grouped, hidden, draft)
             graphs[num_gens] = (graph, hidden, draft, out)
+        # Cover warmed zero-width fused capture vs unready full-width capture fallback on Blackwell.
+        group_obj = grouped.spec_worker.group_verify
+        if expect_fused:
+            results.append(group_obj is not None and group_obj._local_keys is not None)
+        if group_obj is not None and group_obj._local_keys is not None:
+            from unittest.mock import patch
+
+            from tensorrt_llm._torch.kernels.blackwell import argmax_epilogue
+
+            cap_h, cap_d = inputs(1, 3500)
+            cap_norm = norm(cap_h)
+            group_obj.logits(cap_norm)
+            group_obj.sample(group_obj.slice_logits[: group_size * cap_h.shape[0], :0])
+            warm_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(warm_graph):
+                warm_logits = group_obj.logits(cap_norm)
+                warm_toks = group_obj.sample(warm_logits)
+            results.append(warm_logits.shape == (group_size * cap_h.shape[0], 0))
+            with patch.object(argmax_epilogue, "is_bf16_argmax_ready", lambda *a, **kw: False):
+                cold_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(cold_graph):
+                    cold_logits = group_obj.logits(cap_norm)
+                    cold_toks = group_obj.sample(cold_logits)
+            results.append(
+                cold_logits.shape == (group_size * cap_h.shape[0], group_obj.local_vocab)
+            )
+            new_h, _ = inputs(1, 3600)
+            cap_norm.copy_(norm(new_h))
+            warm_graph.replay()
+            cold_graph.replay()
+            torch.cuda.synchronize()
+            results.append(torch.equal(warm_toks, cold_toks))
+
+            # Eager cache-miss compile failure on one rank (rank 0 only) must fall back to
+            # materialized logits before entering the round so peers never hang in _select_kernel,
+            # and must remember the failed bucket instead of retrying on every eager call.
+            fail_h, _ = inputs(1, 3700)
+            fail_norm = norm(fail_h)
+            ref_toks = head(fail_norm).argmax(dim=-1)
+            if rank == 0:
+                compile_attempts = 0
+
+                def _fail_once_compile(*a, **kw):
+                    nonlocal compile_attempts
+                    compile_attempts += 1
+                    raise RuntimeError("injected eager compile failure")
+
+                with (
+                    patch.object(argmax_epilogue, "is_bf16_argmax_ready", lambda *a, **kw: False),
+                    patch.object(
+                        argmax_epilogue, "bf16_head_argmax_keys", side_effect=_fail_once_compile
+                    ),
+                ):
+                    for _ in range(2):
+                        asym_logits = group_obj.logits(fail_norm)
+                        asym_toks = group_obj.sample(asym_logits)
+                        results.append(
+                            asym_logits.shape
+                            == (group_size * fail_h.shape[0], group_obj.local_vocab)
+                        )
+                        results.append(torch.equal(asym_toks, ref_toks))
+                results.append(compile_attempts == 1)
+                group_obj._failed_fused_buckets.clear()
+            else:
+                for _ in range(2):
+                    asym_logits = group_obj.logits(fail_norm)
+                    asym_toks = group_obj.sample(asym_logits)
+                    results.append(asym_logits.shape == (group_size * fail_h.shape[0], 0))
+                    results.append(torch.equal(asym_toks, ref_toks))
+            torch.cuda.synchronize()
         for step in range(STEPS):
             graph, hidden, draft, got = graphs[(1, 25)[step % 2]]
             new_hidden, new_draft = inputs(draft.shape[0], 4000 + step)
@@ -329,6 +429,99 @@ def test_group_sharded_verify_matches_replicated_head(mpi_pool_executor, group_s
     results = mpi_pool_executor.map(_run, *zip(*[(world, group_size)] * world))
     for result in results:
         assert result is True
+
+
+@torch.inference_mode()
+def _run_sm103_dep4(world: int) -> bool:
+    from unittest.mock import patch
+
+    # Resolve torch.ops in the worker so cloudpickle does not capture it.
+    import torch
+
+    from tensorrt_llm._torch.speculative.dspark_v41 import DSv41DSparkWorker
+
+    rank = tensorrt_llm.mpi_rank()
+    torch.cuda.set_device(rank)
+    mapping = Mapping(
+        world_size=world,
+        rank=rank,
+        gpus_per_node=world,
+        tp_size=world,
+        enable_attention_dp=True,
+        enable_lm_head_tp_in_adp=True,
+    )
+    shard = 32320  # Four-way V4.1 Flash head, including the 16-row greedy dispatch.
+    head = LMHead(world * shard, 5120, dtype=torch.bfloat16, mapping=mapping).cuda()
+    head.weight.zero_()
+    # Shard 1 wins the tie despite its larger local index. Shard 3 wins the next
+    # replay with a lower score, so stale keys would select the previous token.
+    max_rows = 5
+    ids = torch.arange(world * max_rows, device="cuda")
+    head.weight[shard + 17 + ids, ids] = 2
+    head.weight[3 * shard + ids, ids] = 2
+    head.weight[3 * shard + ids, len(ids) + ids] = 1
+    worker = DSv41DSparkWorker(
+        types.SimpleNamespace(
+            max_draft_len=3,
+            spec_dec_mode=SpeculativeDecodingMode.DSPARK,
+            use_rejection_sampling=False,
+            enable_penalty=False,
+            acceptance_rate_window_size=None,
+            acceptance_rate_threshold=None,
+        ),
+        mapping,
+    )
+    worker.prepare_vocab_sharded_sampling(head)
+    group = worker.group_verify
+    assert group is not None
+    native = torch.ops.trtllm.bf16_head_argmax_keys_sm103
+    calls = []
+
+    def record(inputs: torch.Tensor, *args) -> None:
+        native(inputs, *args)
+        calls.append(len(inputs))
+
+    results = []
+    with patch.object(torch.ops.trtllm, "bf16_head_argmax_keys_sm103", record):
+        for rows in (3, 4, 5):
+            x = head.weight.new_zeros((rows, 5120))
+            start = rank * max_rows
+            x[:, start : start + rows].fill_diagonal_(1)
+            group.sample(group.logits(x))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                tokens = group.sample(group.logits(x))
+            graph.replay()
+            results.append((tokens.clone(), (x @ head.weight.T).argmax(-1)))
+            x.zero_()
+            start += len(ids)
+            x[:, start : start + rows].fill_diagonal_(1)
+            graph.replay()
+            results.append((tokens.clone(), (x @ head.weight.T).argmax(-1)))
+
+        # Temperature sampling must use logits even at 12 total rows.
+        temperatures = torch.ones(3, device="cuda")
+        seeds = torch.arange(3, device="cuda")
+        logits = group.logits(x[:3], temperatures, seeds, torch.zeros_like(seeds))
+        group.sample(logits)
+
+    # Finish all collective rounds before checking any rank's observations.
+    torch.cuda.synchronize()
+    assert logits.shape == (12, shard)
+    assert calls == [12, 12, 16, 16]
+    for actual, expected in results:
+        assert torch.equal(actual, expected), f"rank {rank}: {actual} != {expected}"
+    return True
+
+
+@pytest.mark.skipif(
+    torch.cuda.device_count() < GPUS_PER_NODE or torch.cuda.get_device_capability() != (10, 3),
+    reason="requires four SM103 GPUs",
+)
+@pytest.mark.parametrize("mpi_pool_executor", [GPUS_PER_NODE], indirect=True)
+def test_sm103_dep4_greedy_replay(mpi_pool_executor) -> None:
+    world = mpi_pool_executor.num_workers
+    assert list(mpi_pool_executor.map(_run_sm103_dep4, [world] * world)) == [True] * world
 
 
 if __name__ == "__main__":

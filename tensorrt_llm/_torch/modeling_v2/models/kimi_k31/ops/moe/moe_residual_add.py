@@ -57,18 +57,36 @@ class K31MoeResidualAdd(OpWrapper):
     """
 
     def __call__(
-        self, prefix: torch.Tensor, routed: torch.Tensor, shared: torch.Tensor
+        self,
+        prefix: torch.Tensor,
+        routed: torch.Tensor,
+        shared: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return _k31_moe_residual_add(prefix, routed, shared)
+        return _k31_moe_residual_add(prefix, routed, shared, out=out)
 
     def reference(
-        self, prefix: torch.Tensor, routed: torch.Tensor, shared: torch.Tensor
+        self,
+        prefix: torch.Tensor,
+        routed: torch.Tensor,
+        shared: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The two PyTorch BF16 adds the op replaces."""
-        return prefix + (routed + shared)
+        return torch.add(prefix, routed + shared, out=out)
 
-    def is_valid(self, prefix: torch.Tensor, routed: torch.Tensor, shared: torch.Tensor) -> None:
+    def is_valid(
+        self,
+        prefix: torch.Tensor,
+        routed: torch.Tensor,
+        shared: torch.Tensor,
+        *,
+        out: torch.Tensor | None = None,
+    ) -> None:
         """Nothing to add: the op raises on every layout it would read wrongly."""
+        del prefix, routed, shared, out
         return None
 
 

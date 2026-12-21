@@ -252,7 +252,7 @@ Ask with one multi-select question:
 | KV cache reuse | off |
 | speculative decoding | off |
 | disaggregated serving | off |
-| multimodal (vision part) | off; offer only when Part 1 found the model multimodal |
+| multimodal | off; offer only when Part 1 found the model multimodal |
 
 - All chosen features except disagg and multimodal go into one criterion,
   named as in the table: the end-to-end accuracy bar is met with all of them
@@ -264,9 +264,18 @@ Ask with one multi-select question:
   notes, and use the MTP variant of the tip.
 - **Disagg** gets its own criterion: `trtllm-eval` runs the model
   in-process and cannot drive a disaggregated server.
-- **Multimodal chosen:** add MMMU with the same rules as GSM8K (reference
-  score or measured or required baseline, same tolerance, same feature set),
-  and ask where its data comes from as for GSM8K.
+- **Multimodal chosen:** ask which modalities the checkpoint supports and must
+  verify (image, video, audio). Add MMMU for vision-enabled models and any
+  extra chosen modality benchmark. Use the same rules as GSM8K: reference
+  score or measured or required baseline, same tolerance, and same feature
+  set. Ask where its data comes from, as for GSM8K. Require all P0 multimodal
+  features in `tensorrt_llm/_torch/modeling_v2/README.md#multimodal-targets`
+  by default. Ask only which ones are waived and why. Record the default
+  requirement or any waivers with reasons using the multimodal P0 features tip
+  below. For a Modeling V2 target, include the V2 multimodal tip below. Use
+  the
+  [multimodal onboarding guide](../../../.claude/skills/trtllm-model-onboard-multimodal/SKILL.md#modeling-v2-targets)
+  to identify which features the target's towers and processor support.
   **Multimodal model but not chosen:** add the text-only tip.
 
 ## Finish
@@ -343,6 +352,9 @@ Fill the `<...>` slots; keep the wording.
 - Spec/disagg, no notes: `"<Speculative decoding|Disaggregated serving>: the algorithm and configuration are left to the planner to infer from the checkpoint and the codebase."`
 - Spec, no notes, MTP checkpoint: `"Speculative decoding: the checkpoint has <N> MTP layer(s) (<CONFIG KEY>); the algorithm and configuration are left to the planner to infer from the checkpoint and the codebase."`
 - Text only: `"Text model only; the vision tower and projector are out of scope."`
+- Multimodal P0 features, no waivers: `"Require all P0 multimodal features listed in tensorrt_llm/_torch/modeling_v2/README.md#multimodal-targets."`
+- Multimodal P0 features, waivers: `"Require all P0 multimodal features listed in tensorrt_llm/_torch/modeling_v2/README.md#multimodal-targets except <WAIVED FEATURES> (<REASON>)."`
+- V2 multimodal: `"Follow the qwen4_exp example, the Multimodal targets section of tensorrt_llm/_torch/modeling_v2/README.md, and the Multimodal composite rules in tensorrt_llm/_torch/modeling_v2/CODE_RULES.md. Declare llm_class and mm_encoder_specs with MultimodalEncoderSpec on MultimodalModelForCausalLM, and use the shared encode, prepare and forward methods unless the target has a clear reason to override one. For breakable prefill, stage fused embeddings before replaying the captured decoder body (for example, Qwen passes original token IDs via get_language_model_extra_forward_kwargs). Verify the target appears in _v2_composites(), passes tests/unittest/_torch/multimodal/conformance/test_runtime_features.py, and with disable_mm_encoder builds no towers and skips their weight keys."`
 
 ## Output shape
 

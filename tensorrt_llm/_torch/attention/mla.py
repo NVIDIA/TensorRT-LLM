@@ -29,6 +29,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.utils.fp4_utils import NVFP4_SF_VEC_SIZE
 
+from ..custom_ops.fast_custom_op import fast_custom_op
 from ..cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE, IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from ..distributed import AllReduceParams
 from ..locality_domain.policy import LocalityDomainExecutionPlanner, LocalityDomainPolicy
@@ -65,6 +66,7 @@ from .backends.interface import AttentionBackend, PositionalEmbeddingParams, Pre
 from .backends.sparse.hooks import get_sparse_mla_hooks
 from .backends.sparse.mixed_precision_high_rows import store_mixed_precision_high_rows
 from .backends.utils import create_attention
+from .mla_rope_hadamard import mla_rope_hadamard_enabled, reject_mla_rope_hadamard
 from .rotary_embedding import RotaryEmbedding
 
 _MIN_STRIDED_KV_EXPAND_TOKENS = 4096
@@ -132,7 +134,7 @@ def create_mla_outputs_impl(hidden_states: torch.Tensor, layer_idx: str) -> torc
     return outputs[0]
 
 
-@torch.library.custom_op("trtllm::create_mla_outputs", mutates_args=())
+@fast_custom_op("trtllm::create_mla_outputs", mutates_args=(), device_types=None)
 def create_mla_outputs(hidden_states: torch.Tensor, layer_idx: str) -> torch.Tensor:
     return create_mla_outputs_impl(hidden_states, layer_idx)
 
@@ -142,9 +144,11 @@ def _create_mla_outputs_fake(hidden_states: torch.Tensor, layer_idx: str) -> tor
     return create_mla_outputs_impl(hidden_states, layer_idx)
 
 
-@torch.library.custom_op(
+@fast_custom_op(
     "trtllm::mla_custom_op_inplace",
     mutates_args=("output",),
+    device_types=None,
+    disable_grad=True,
 )
 def mla_custom_op_inplace(
     hidden_states: torch.Tensor,
@@ -172,6 +176,19 @@ def mla_custom_op_inplace(
         attn_output=[output],
         latent_cache_gen=latent_cache_gen,
     )
+
+
+@mla_custom_op_inplace.register_fake
+def _mla_custom_op_inplace_fake(
+    hidden_states: torch.Tensor,
+    position_ids: Optional[torch.Tensor],
+    layer_idx: str,
+    output: torch.Tensor,
+    latent_cache_gen: Optional[torch.Tensor],
+    hidden_states_fp4: Optional[torch.Tensor] = None,
+    hidden_states_sf: Optional[torch.Tensor] = None,
+) -> None:
+    return None
 
 
 maybe_bcg_mla_custom_op_inplace = eager_on_graph(mla_custom_op_inplace)
@@ -860,6 +877,18 @@ class MLA(nn.Module):
         self.rope_fusion = self.mqa.support_fused_rope()
         self.rotary_emb = None
         self.apply_rotary_emb = not self.rope_fusion
+        # TRTLLM_MLA_ROPE_HADAMARD=1 takes effect in the MLA RoPE kernels of the TRTLLM backend; a
+        # latent without a RoPE part has nothing to mix.
+        if mla_rope_hadamard_enabled() and self.qk_rope_head_dim > 0:
+            if self.kv_cache_dtype == "fp8_ds_mla":
+                reject_mla_rope_hadamard("MLA with the fp8_ds_mla KV cache")
+            for backend in (self.mha, self.mqa):
+                if backend is not None and not backend.supports_mla_rope_mixing():
+                    reject_mla_rope_hadamard(
+                        f"MLA on the {type(backend).__name__} attention backend"
+                    )
+            if self.apply_rotary_emb:
+                reject_mla_rope_hadamard("MLA with the RoPE applied by the module")
         if self.apply_rotary_emb:
             self.rotary_emb = RotaryEmbedding(
                 pos_embd_params.rope,
@@ -904,6 +933,8 @@ class MLA(nn.Module):
         )
         mla_weight_dtype = torch.float8_e4m3fn if has_fp8_block_scales else self.dtype
         if _uses_dense_fp4_mla(self):
+            # Its cache updates apply the RoPE in kernels of their own.
+            reject_mla_rope_hadamard("dense FP4 MLA (an NVFP4 KV cache without sparse attention)")
             # The absorption weights follow kv_b_proj: BF16, or FP8 with
             # 128x128 block scales. Generation has a BMM for each that writes
             # into the same fused Q slice, and the context path expands KV
@@ -1107,7 +1138,6 @@ class MLA(nn.Module):
         """Resolve whether q_a_layernorm can fuse q_b_proj NVFP4 input quantization."""
         if self._qa_fused_scale is not None:
             return self._qa_fused_scale if self._qa_fused_scale is not False else None
-        eligible = False
         if (
             not self.is_lite
             and getattr(self, "q_a_layernorm", None) is not None
@@ -1116,12 +1146,12 @@ class MLA(nn.Module):
             qb = self.q_b_proj
             qa = self.q_a_layernorm
             if is_static_nvfp4_input_eligible(qb) and not qa.use_gemma and not qa.is_nvfp4:
-                eligible = True
-        if eligible:
-            self.q_a_layernorm.is_nvfp4 = True
-            self.q_a_layernorm.nvfp4_scale = qb.input_scale
-        self._qa_fused_scale = qb.input_scale if eligible else False
-        return self._qa_fused_scale if eligible else None
+                qa.is_nvfp4 = True
+                qa.nvfp4_scale = qb.input_scale
+                self._qa_fused_scale = qb.input_scale
+                return self._qa_fused_scale
+        self._qa_fused_scale = False
+        return None
 
     def _q_a_layernorm_maybe_fused(self, q: torch.Tensor, return_norm_out: bool = False):
         """Apply q_a_layernorm and fuse static NVFP4 input quantization when eligible."""
@@ -2091,8 +2121,8 @@ class MLA(nn.Module):
             cu_q_seqlens=cu_q_seqlens,  # used by `mlaGeneration`
             cu_kv_seqlens=cu_kv_seqlens,  # used by `mlaGeneration`
             fmha_scheduler_counter=fmha_scheduler_counter,  # used by `mlaGeneration`
-            mla_bmm1_scale=mla_bmm1_scale,  # used by `mlaGeneration`
-            mla_bmm2_scale=mla_bmm2_scale,  # used by `mlaGeneration`
+            bmm1_scale=mla_bmm1_scale,  # used by `mlaGeneration`
+            bmm2_scale=mla_bmm2_scale,  # used by `mlaGeneration`
             quant_q_buffer=quant_q_buffer,  # used by `mlaGeneration`
             helix_v_up=helix_v_up,
             **kwargs,
