@@ -749,6 +749,7 @@ def _fetch_stub(**overrides):
         _has_pending_connector_transfers=lambda: False,
         _has_pending_context_retirement=lambda: False,
         _idle_kv_transfer_poll_timeout=lambda: None,
+        _idle_direct_postproc_poll_timeout=lambda: None,
         _stats_has_pending_work=False,
         _has_pending_iteration_stats_work=lambda: False,
         _next_idle_heartbeat_time=0.0,

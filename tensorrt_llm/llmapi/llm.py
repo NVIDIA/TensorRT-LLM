@@ -581,6 +581,8 @@ class BaseLLM:
         self._executor_cls = kwargs.pop("executor_cls", GenerationExecutor)
         enable_routing_load = kwargs.pop("_enable_routing_load", False)
         openengine_discovery = kwargs.pop("_openengine_discovery", None)
+        self._offload_frontend_config = kwargs.pop("_offload_frontend_config",
+                                                   None)
         self._orchestrator_type = kwargs.get("orchestrator_type", None)
         self._llm_id = None
         self._disaggregated_params: dict | None = None
@@ -600,6 +602,7 @@ class BaseLLM:
                     env_overrides,
                     process_endpoint=os.getenv("TLLM_ENGINE_ENDPOINT"))
             launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
+            initial_attach_env = os.getenv("TLLM_EXECUTOR_ATTACH_INFO")
             # Rebalance validation and launch-queue setup read process state.
             # Apply caller overrides before either one observes that state.
             self._process_env_overrides(env_overrides)
@@ -607,6 +610,9 @@ class BaseLLM:
             # env_overrides so TorchLlmArgs validators do not probe local GPUs
             # via torch.cuda.device_count() on CPU-only remote frontends.
             attach_env = os.getenv("TLLM_EXECUTOR_ATTACH_INFO")
+            if not attach_env and initial_attach_env:
+                attach_env = initial_attach_env
+                os.environ["TLLM_EXECUTOR_ATTACH_INFO"] = initial_attach_env
             endpoint_env = os.getenv("TLLM_ENGINE_ENDPOINT")
             supervised = getattr(self, "_supervised_attach_info",
                                  None) is not None
@@ -617,7 +623,11 @@ class BaseLLM:
                     "TLLM_EXECUTOR_ATTACH_INFO and TLLM_ENGINE_ENDPOINT cannot "
                     "be set at the same time.")
             self._is_remote_engine_frontend = endpoint_env is not None
-            self._is_attached_frontend = (bool(attach_env) or supervised
+            self._is_classic_attached_frontend = (
+                bool(attach_env) and not self._is_remote_engine_frontend
+                and not supervised)
+            self._is_attached_frontend = (self._is_classic_attached_frontend
+                                          or supervised
                                           or self._is_remote_engine_frontend)
             if self._is_remote_engine_frontend:
                 from .engine_client._endpoint_config import \
@@ -663,7 +673,9 @@ class BaseLLM:
             if backend == "pytorch":
                 logger.info("Using LLM with PyTorch backend")
                 llm_args_cls = TorchLlmArgs
-                if self._orchestrator_type == "ray" or mpi_disabled():
+                if self._orchestrator_type == "ray" or (
+                        mpi_disabled()
+                        and not self._is_classic_attached_frontend):
                     self._orchestrator_type = "ray"
                     os.environ["TLLM_DISABLE_MPI"] = "1"
                     # Propagate to args construction
@@ -1663,6 +1675,30 @@ class BaseLLM:
                 if not multimodal_params.has_content():
                     multimodal_params = None
                 else:
+                    if getattr(self._executor, "_is_remote_offload_frontend",
+                               False):
+
+                        def _has_local_tensor_or_handle(obj: Any) -> bool:
+                            if isinstance(obj, torch.Tensor):
+                                return True
+                            if isinstance(obj, dict):
+                                if multimodal_params._is_shared_tensor_dict(
+                                        obj):
+                                    return True
+                                return any(
+                                    _has_local_tensor_or_handle(v)
+                                    for v in obj.values())
+                            if isinstance(obj, (list, tuple)):
+                                return any(
+                                    _has_local_tensor_or_handle(v) for v in obj)
+                            return False
+
+                        if _has_local_tensor_or_handle(
+                                multimodal_params.multimodal_data):
+                            raise ValueError(
+                                "Cross-node offloaded GEN frontend cannot "
+                                "export node-local multimodal tensor handles "
+                                "to remote GEN")
                     # Convert to shared tensor handle to reduce IPC overhead
                     multimodal_params.to_handle("multimodal_data")
                     owns_exports = True
@@ -2982,18 +3018,21 @@ class _TorchLLM(BaseLLM):
             tokenizer=self.tokenizer,
             tokenizer_dir=self._tokenizer_dir,
             llm_args=self.args,
+            offload_frontend_config=getattr(self, "_offload_frontend_config",
+                                            None),
             **remote_kwargs)
 
     def _validate_args_for_torch_backend(self, kwargs: dict) -> None:
         """Validate that only arguments supported by the PyTorch backend are passed.
         """
         # Values of removed args are vetted by TorchLlmArgs._drop_removed_args.
-        accepted_keys = (set(TorchLlmArgs.model_fields.keys())
-                         | TORCH_LLMARGS_REMOVED_ARGS
-                         | {
-                             '_mpi_session', '_enable_routing_load',
-                             '_openengine_discovery', 'backend'
-                         })
+        accepted_keys = (
+            set(TorchLlmArgs.model_fields.keys())
+            | TORCH_LLMARGS_REMOVED_ARGS
+            | {
+                '_mpi_session', '_enable_routing_load', '_openengine_discovery',
+                '_offload_frontend_config', 'backend'
+            })
 
         # Check if any arguments not supported by the PyTorch backend are passed.
         unsupported_args = [key for key in kwargs if key not in accepted_keys]

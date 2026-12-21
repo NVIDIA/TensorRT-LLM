@@ -40,12 +40,14 @@ class PerfMetricsMiddleware:
         writer: Optional[PerfMetricsJsonlWriter] = None,
         adjusted_clock: Optional[AdjustedSteadyClock] = None,
         input_processing_observer: Callable[[str, float, str | None], None] | None = None,
+        emit_clock_sync_header: bool = True,
     ):
         self._app = app
         self._expose_headers = expose_headers
         self._writer = writer
         self._adjusted_clock = adjusted_clock
         self._input_processing_observer = input_processing_observer
+        self._emit_clock_sync_header = emit_clock_sync_header
 
     async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -82,7 +84,11 @@ class PerfMetricsMiddleware:
                     headers.extend(
                         (name.encode(), value.encode()) for name, value in public_headers.items()
                     )
-                if return_metrics and self._adjusted_clock is not None:
+                if (
+                    return_metrics
+                    and self._emit_clock_sync_header
+                    and self._adjusted_clock is not None
+                ):
                     receive_time = scope.get("state", {}).get("server_arrival_time")
                     if receive_time is not None:
                         clock_sync = build_clock_sync_header(

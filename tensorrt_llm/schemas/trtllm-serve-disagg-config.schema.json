@@ -12573,6 +12573,186 @@
           }
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "offload_generation_frontend": {
+            "const": true
+          }
+        },
+        "required": [
+          "offload_generation_frontend"
+        ]
+      },
+      "then": {
+        "allOf": [
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "internal_request_auth_key": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "internal_request_auth_key"
+                ]
+              },
+              {
+                "properties": {
+                  "context_servers": {
+                    "properties": {
+                      "internal_request_auth_key": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "internal_request_auth_key"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "context_servers"
+                ]
+              },
+              {
+                "properties": {
+                  "generation_servers": {
+                    "properties": {
+                      "internal_request_auth_key": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "internal_request_auth_key"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "generation_servers"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "num_serve_frontends": {
+                    "minimum": 2,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "num_serve_frontends"
+                ]
+              },
+              {
+                "properties": {
+                  "generation_servers": {
+                    "properties": {
+                      "num_serve_frontends": {
+                        "minimum": 2,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "num_serve_frontends"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "generation_servers"
+                ]
+              }
+            ]
+          },
+          {
+            "anyOf": [
+              {
+                "properties": {
+                  "num_postprocess_workers": {
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "num_postprocess_workers"
+                ]
+              },
+              {
+                "properties": {
+                  "generation_servers": {
+                    "properties": {
+                      "num_postprocess_workers": {
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "num_postprocess_workers"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "generation_servers"
+                ]
+              }
+            ]
+          }
+        ],
+        "properties": {
+          "disagg_cluster": {
+            "type": "null"
+          },
+          "disagg_coordinator_url": {
+            "type": "null"
+          },
+          "generation_servers": {
+            "properties": {
+              "num_postprocess_workers": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "num_serve_frontends": {
+                "minimum": 2,
+                "type": "integer"
+              },
+              "orchestrator_type": {
+                "not": {
+                  "enum": [
+                    "ray",
+                    "rpc"
+                  ]
+                }
+              },
+              "serve_frontend_affinity_port_stride": {
+                "type": "null"
+              },
+              "urls": {
+                "maxItems": 1,
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "required": [
+              "urls"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "generation_servers"
+        ]
+      }
     }
   ],
   "description": "Static YAML checks only; runtime validation remains authoritative.",
@@ -13784,6 +13964,30 @@
       "$ref": "#/$defs/Nvfp4GemmConfig",
       "description": "NVFP4 GEMM backend config.",
       "status": "beta"
+    },
+    "offload_generation_frontend": {
+      "default": false,
+      "description": "Relocate generation HTTP frontends and PostprocWorkers onto the disaggregated coordinator node and enable per-ADP direct response push when eligible.",
+      "type": "boolean"
+    },
+    "offload_generation_frontend_bind_interface": {
+      "anyOf": [
+        {
+          "description": "Optional network interface name (e.g. 'eth0' or 'ib0') used to resolve the non-wildcard IPv4 bind address for cross-node offload TCP endpoints.",
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "offload_generation_frontend_port": {
+      "default": 18677,
+      "description": "Coordinator loopback (127.0.0.1) port hosting the offloaded generation HTTP frontends.",
+      "maximum": 65535,
+      "minimum": 1,
+      "type": "integer"
     },
     "orchestrator_type": {
       "anyOf": [

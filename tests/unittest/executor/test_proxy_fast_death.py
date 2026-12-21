@@ -311,6 +311,7 @@ def test_worker_publishes_identities_before_backend_construction(monkeypatch):
 
     worker_queues = _Mock(
         frontend_result_queue_addrs=None,
+        offload_config=None,
         request_queue_addr=("request", b"key"),
         worker_init_status_queue_addr=("status", b"key"),
         resource_governor_queue_addr=None,
@@ -366,7 +367,7 @@ def test_non_leader_worker_raises_its_classified_error(monkeypatch):
 
     with pytest.raises(RuntimeError, match="^Executor worker returned error on rank 1: ") as e:
         worker_module.worker_main(
-            worker_queues=_Mock(frontend_result_queue_addrs=None),
+            worker_queues=_Mock(frontend_result_queue_addrs=None, offload_config=None),
             log_level=worker_module.logger.level,
             worker_cls=_OomWorker,
             ready_signal=GenerationExecutorProxy.READY_SIGNAL,

@@ -670,6 +670,39 @@ Two prototype options of a generation server's configuration:
   `PYTHON`. For Helix context parallelism, see
   `TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS` in [Environment Variables](#environment-variables).
 
+### Offloaded generation frontends and direct per-ADP postproc push (opt-in)
+
+Setting `offload_generation_frontend: true` (default `false`) in the top-level disaggregated config relocates attached generation HTTP frontends (`frontend_id >= 1`) and `PostprocWorker` processes onto the coordinator node, letting each attention-DP (ADP) rank push attached-frontend responses directly over TCP instead of gathering through Rank 0. Requests from the launcher frontend (`frontend_id == 0`) continue to route back to Rank 0's response channel.
+
+The snippet below shows the **additions to a working MPI disaggregated deployment YAML**, including the multi-rank attention-DP settings (`tensor_parallel_size > 1`, `enable_attention_dp: true`, `pipeline_parallel_size: 1`, `context_parallel_size: 1`) required for per-ADP direct push:
+
+```yaml
+# Additions to a working MPI disaggregated YAML (with context_servers configured):
+internal_request_auth_key: "<shared-cluster-secret>"
+offload_generation_frontend: true
+offload_generation_frontend_bind_interface: "eth0"  # optional; must exist and be reachable on both coordinator and GEN launchers
+offload_generation_frontend_port: 18677             # optional coordinator loopback port
+generation_servers:
+  num_instances: 1
+  urls: ["gen-node-0:8003"]
+  tensor_parallel_size: 8
+  pipeline_parallel_size: 1
+  context_parallel_size: 1
+  enable_attention_dp: true
+  num_serve_frontends: 8
+  num_postprocess_workers: 8
+```
+
+Requirements, security boundary, and operational notes:
+
+* **Config & launch prerequisites**: Exactly one static `generation_servers` instance with `num_serve_frontends > 1`, `num_postprocess_workers > 0`, `TLLM_ENGINE_PROTO_MODE=off`, and an input processor that runs without a GPU (`DefaultInputProcessor` or `runs_without_gpu=True`). Incompatible with `--metadata_server_config_file`, dynamic `disagg_cluster` discovery, external `disagg_coordinator_url`, `ray`/`rpc` orchestrators, `serve_frontend_affinity_port_stride`, and raw multimodal media on `generation_first` or GEN-local prefill requests (use `context_first` disaggregation with portable CTX handoffs). Generation workers may be launched either via `trtllm-serve disaggregated_mpi_worker -c <disagg_config.yaml>` or via standalone `trtllm-serve MODEL --config <gen_config.yaml>` by setting `offload_generation_frontend_disagg_config: <disagg_config.yaml>` (and optional `offload_generation_frontend_instance_idx`) in `<gen_config.yaml>` on the shared filesystem.
+* **Coordinator asset access & path fallback**: In addition to the shared manifest directory, the coordinator node needs readable access to the model metadata/config, tokenizer files, and any `post_processor_hook` importable assets. When generation workers stage checkpoints on node-local storage (such as `/raid/...`) that is unreachable on the coordinator node, specify a coordinator-reachable `model` or `tokenizer` path in `<disagg_config.yaml>` so offloaded `PostprocWorker` and frontend processes automatically fall back to it.
+* **Authentication & secret-free rendezvous manifests**: Requires `internal_request_auth_key`. Each launch generates a fresh `session_nonce` and derives domain-separated HMAC-SHA256 keys in memory for every channel (`manifest:attach`, `manifest:direct_ppw`, `manifest:ppw_ready`, `frontend`, `rpc`, `direct_ppw`, `ppw_meta`, `ppw_feedin:<i>`). Rendezvous manifests live in a validated non-symlink `0700` deployment-scoped directory beside the disagg YAML, contain **no secret keys**, and do not use a manifest age limit: instead, admission verifies the HMAC-SHA256 signature (`manifest_mac`), optional shared `TRTLLM_DISAGG_DEPLOYMENT_ID`, TCP reachability of the advertised request endpoint (`probe_tcp_endpoint`), and an authenticated rank-0 RPC session probe verifying `session_nonce` and minting a monotonic attach epoch. Because the shared disagg YAML itself holds `internal_request_auth_key`, restrict permissions (for example `0600` on the YAML file and `0700` on its parent directory when both launchers run as the same UID).
+* **Threat model & zero-pickle direct push**: The per-ADP direct TCP push channel and intra-GEN Rank-0 retirement/fallback channel use HMAC-SHA256 + `msgpack` frames and never invoke `pickle.loads`. Request ingress, stats RPC, and legacy fallback channels use `ZeroMqQueue` HMAC-SHA256 authentication over pickle. HMAC-SHA256 provides authentication/integrity, not encryption; deploy only on a trusted private cluster network and protect `internal_request_auth_key`.
+* **Network binding & ports**: Offload TCP sockets never bind `0.0.0.0:*`; every endpoint binds exclusively to the IPv4 address resolved from `offload_generation_frontend_bind_interface` (which must name a reachable interface present on both the coordinator and GEN launchers) or the node's non-loopback hostname IPv4 when omitted, on ephemeral ports. Coordinator-local attached frontends bind `127.0.0.1:offload_generation_frontend_port` and serve internal coordinator generation traffic only (standalone stateful batch APIs such as `/v1/batches` are not routed across offloaded GEN frontends).
+* **Shared filesystem**: Generation launcher and coordinator nodes must share the directory containing the disaggregated YAML config.
+* **Batching & sender memory accounting**: With per-ADP direct push enabled, a fetch that starts idle returns the items received during its bounded poll without starting a `batch_wait_timeout_ms` fill window, even when its first request arrives during that poll. Each rank's `DirectPostprocSender` `max_queue_bytes` is a per-sender estimate for its waiting deque (not a total process-memory cap): when the waiting deque is empty, it admits one oversized batch even while an earlier batch is being encoded or sent.
+
 ## Environment Variables
 
 TRT-LLM uses some environment variables to control the behavior of disaggregated service.

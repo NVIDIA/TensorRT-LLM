@@ -727,6 +727,7 @@ def test_worker_acks_profile_errors_and_keeps_processing(
         worker_queues=Mock(
             frontend_result_queue_addrs=None,
             resource_governor_queue_addr=None,
+            offload_config=None,
             request_queue_addr=("request", b"key"),
             worker_init_status_queue_addr=("status", b"key"),
             result_queue_addr=("result", b"key"),

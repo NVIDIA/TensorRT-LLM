@@ -267,6 +267,7 @@ def _abort(executor: PyExecutor, request: LlmRequest, *, repeats: int = 1) -> No
     worker.doing_shutdown = True  # The test does not start or own an executor process.
     worker.engine = executor
     worker._client_id_to_request_id = {101: request.py_request_id}
+    worker._results_lock = threading.RLock()
     for _ in range(repeats):
         worker.abort_request(101)
     raw = executor.executor_request_queue.get_request_queue()

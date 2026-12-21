@@ -985,6 +985,18 @@ def test_postproc_worker_discards_late_inflight_responses_after_local_stop():
     worker._tokenizer = _FakeTokenizer()
     worker._post_processor_hook = None
     worker._to_stop = asyncio.Event()
+    worker._direct_pull_sock = None
+    worker._meta_pull_pipe = None
+    worker._direct_pull_hmac = None
+    worker._pre_reg_fp = OrderedDict()
+    worker._pending_direct = OrderedDict()
+    worker._pending_direct_bytes = 0
+    worker._pending_direct_client_bytes = {}
+    worker._pending_direct_tail_error = {}
+    worker._direct_errored_cids = OrderedDict()
+    worker._direct_dereg_cids = OrderedDict()
+    worker._direct_prompt_info = {}
+    worker._direct_return_perf_metrics = set()
 
     async def _collect():
         batches = []
