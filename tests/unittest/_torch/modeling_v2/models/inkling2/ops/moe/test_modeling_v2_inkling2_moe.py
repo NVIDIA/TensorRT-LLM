@@ -300,8 +300,8 @@ def test_mxfp8_certified_cells(cell, certifying) -> None:  # noqa: F811
     args = _mxfp8_args(cell.spec, _seed(cell.why))
     out = inkling2_mxfp8_experts(*args)
     ref = inkling2_mxfp8_experts.reference(*args)
-    # Same products; the bf16 GEMMs accumulate in another order, which moves a few SiTU outputs
-    # across an E4M3 rounding boundary before the down projection.
+    # Same products; the block-scaled MMAs accumulate in another order, which moves a few SiTU
+    # outputs across an E4M3 rounding boundary before the down projection.
     assert _rel_rms(out, ref) < 2e-3, _rel_rms(out, ref)
 
 

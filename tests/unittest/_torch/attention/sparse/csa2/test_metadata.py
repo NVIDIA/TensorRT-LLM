@@ -4,6 +4,7 @@
 
 from contextlib import nullcontext
 from copy import copy
+from functools import partial
 from itertools import accumulate
 from types import SimpleNamespace
 
@@ -1169,7 +1170,7 @@ def test_graph_workspace_is_independent_of_context_gather_cap(
     manager_requests: tuple[CSA2CacheManager, list[LlmRequest]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
-    from tensorrt_llm._torch.attention.backends.sparse.dsa import indexer as dsa_indexer
+    from tensorrt_llm._torch.attention.backends.sparse.params import csa2_indexer_logits_budget
     from tensorrt_llm._torch.metadata import KVCacheParams
 
     if torch.cuda.get_device_capability()[0] != 10:
@@ -1214,13 +1215,14 @@ def test_graph_workspace_is_independent_of_context_gather_cap(
     assert not get_attention_workspace_is_chunked_prefill_bounded(model_config)
     # At this power-of-two geometry, eager and graph arenas have equal size.
     # Compare the estimator declaration against real retained GPU storage, plus
-    # one prefill indexer group's FP32 logits (8 rows x 512 columns, or the
-    # element budget) and block maxima. Per attended token, the ratio-1 owner's
+    # one prefill group's FP32 logits (padded to 16 rows x 512 columns even
+    # under a sub-tile budget) and block maxima. Per attended token, the ratio-1 owner's
     # shared bank stages a BF16 row and a selection word, and one indexer group
     # gathers a 69-byte key; neither depends on the logits budget.
     rate = 512 * 2 + 4 + 69
-    for budget, logits in ((1 << 31, 8 * 512), (1024, 1024)):
-        monkeypatch.setattr(dsa_indexer, "_INDEXER_MQA_LOGITS_ELEM_BUDGET", budget)
+    logits = 16 * 512
+    for budget in (1 << 31, 1024):
+        monkeypatch.setenv("TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET", str(budget))
         assert get_attention_workspace_fixed_bytes(
             model_config,
             Mapping(),
@@ -1228,8 +1230,38 @@ def test_graph_workspace_is_independent_of_context_gather_cap(
             max_num_tokens=8,
             max_seq_len=512,
             enable_cuda_graph=True,
-        ) == 2 * expected + 4 * (logits + logits // 8)
+        ) == 2 * expected + 4 * (logits + logits // 8) + 4 * (2 * 512 + 2 * 512 // 8)
         assert get_attention_workspace_bytes_per_token(model_config, Mapping()) == rate
+
+    monkeypatch.setattr(CSA2TrtllmMetadata, "workspace_reservation_bytes", lambda *a, **kw: 0)
+    model_config.extra_attrs = {}
+    monkeypatch.setenv("TLLM_INDEXER_MQA_LOGITS_ELEM_BUDGET", str(1 << 28))
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    wide = partial(
+        get_attention_workspace_fixed_bytes,
+        model_config,
+        Mapping(),
+        max_batch_size=512,
+        max_num_tokens=512,
+        max_seq_len=1 << 20,
+        enable_cuda_graph=False,
+    )
+    prefill, decode = 1 << 30, 2 << 30
+    assert wide() == (prefill + decode) * 9 // 8
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    assert wide() == prefill * 9 // 8
+    assert wide(enable_cuda_graph=True) == (prefill + decode) * 9 // 8
+    metadata.csa2_request_query_ranges = [(0, 8192)]
+    metadata.csa2_num_context_requests = 1
+    metadata.csa2_request_start_positions = [253952]
+    metadata.csa2_global_max_positions = {1: 131072, 3: 262144}
+    manager.indexer_logits_budget = csa2_indexer_logits_budget(model_config)
+    metadata._prepare_indexer_plans(lambda _, rows: rows)
+    assert [group.hi - group.lo for group in metadata.csa2_indexer_groups[3]] == [1024] * 8
+    model_config.modeling_v2_target = object()
+    assert wide() == (prefill + decode) * 9 // 8
+    model_config.extra_attrs["csa2_context_swa_layer_limit"] = 1
+    assert wide() == prefill * 9 // 8
 
 
 @pytest.mark.cpu_only

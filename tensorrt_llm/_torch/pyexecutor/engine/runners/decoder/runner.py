@@ -466,6 +466,8 @@ class DecoderRunner(ScheduledModelRunner):
             mm_item_scheduler=mm_item_scheduler,
             host_uploader=self._host_uploader,
             dspark_context_worker=getattr(draft_model, "is_dspark_context_worker", False) is True,
+            drafter_takes_prompt_embeds=getattr(draft_model, "takes_prompt_embeds_rows", False)
+            is True,
         )
 
     def _cuda_graphs_kwargs(self) -> dict[str, Any]:
@@ -489,6 +491,7 @@ class DecoderRunner(ScheduledModelRunner):
             context_promotion_supported=self._context_graph_promotion_supported,
             warmup_inputs=self._buffers.input_ids_cuda,
             moe_load_balancer=self._moe_load_balancer,
+            on_discard_graphs=self._h2d_cache.clear if self._h2d_cache is not None else None,
         )
 
     @property
@@ -565,10 +568,18 @@ class DecoderRunner(ScheduledModelRunner):
     def warmup(self, resource_manager: ResourceManager) -> None:
         self._eager_workspace_reclaimer = None
         self._eager_workspace_reclaimer = self._warmup.run(resource_manager)
+        if self._h2d_cache is not None:
+            # Drop warmup shadows (including any from a discarded single-pass retry)
+            # so they do not pin cleared private metadata buffers.
+            self._h2d_cache.clear()
 
     def release_graphs(self, *, release_nccl_window_owners: bool = True) -> None:
         if self._host_uploader is not None:
             self._host_uploader.synchronize()
+        if self._h2d_cache is not None:
+            # Its shadows keep destinations' storages alive; clear before the
+            # graphs' private metadata buffers are released below.
+            self._h2d_cache.clear()
         self._graphs.release(release_nccl_window_owners=release_nccl_window_owners)
 
     def wait_for_input_copy(self) -> None:

@@ -340,6 +340,8 @@ def _make_fake_v2_manager(
     )
     return Mock(
         spec=KVCacheManagerV2,
+        dkv=None,
+        independent_draft_layer_ids=frozenset(),
         get_disagg_pool_view_partition=None,
         get_disagg_ignored_roles=lambda: frozenset(),
         impl=impl,

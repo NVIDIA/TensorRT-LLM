@@ -798,6 +798,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         # Whether this replicated BF16 head can capture the temperature-only Gumbel-Max graph.
         self._supports_fused_target_gumbel: bool = False
         # Instance-owned key workspace for fused target verification (isolated from other streams).
+        self._sm103_argmax_rows = 0
         self._fused_target_keys: Optional[torch.Tensor] = None
         self._retired_fused_target_keys: list[torch.Tensor] = []
         # The draft model of the last forward, boxed so it is not registered as a submodule, and the
@@ -870,7 +871,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 # rank keeps its draft length: the acceptance-rate gate can stop one rank alone. The
                 # group head computes BF16 logits, so a head with another output dtype stays replicated.
                 if not (
-                    spec.use_rejection_sampling
+                    group_size not in (2, 4, 8)
+                    or spec.use_rejection_sampling
                     or spec.enable_penalty
                     or (
                         spec.acceptance_rate_window_size
@@ -990,7 +992,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         self, lm_head: nn.Module, attn_metadata: Any, spec_metadata: SpecMetadata
     ) -> bool:
         """Whether this replicated BF16 verify step skips logits materialization via fused
-        CuTe-DSL argmax (greedy) or exact Block-32/64 Gumbel-Max (temperature-only)."""
+        BF16 argmax (greedy) or exact Block-32/64 Gumbel-Max (temperature-only)."""
         self._fused_target_tokens = None
         if not self._supports_replicated_bf16_head(lm_head):
             return False
@@ -1031,8 +1033,11 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 self._fused_target_keys is None
                 or self._fused_target_keys.device != weight.device
                 or self._fused_target_keys.numel() < rows
-                or not is_bf16_argmax_ready(
-                    rows, lm_head.num_embeddings, weight.device, gumbel=is_temp_only
+                or (
+                    (is_temp_only or rows > self._sm103_argmax_rows)
+                    and not is_bf16_argmax_ready(
+                        rows, lm_head.num_embeddings, weight.device, gumbel=is_temp_only
+                    )
                 )
             ):
                 return False
@@ -1178,6 +1183,16 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     valid_n=valid_n,
                     keys=key_buf,
                 )
+            elif rows <= self._sm103_argmax_rows:
+                from ..kernels.blackwell.argmax_epilogue import (
+                    _ensure_bf16_aligned,
+                    argmax_tokens_from_keys,
+                )
+
+                torch.ops.trtllm.bf16_head_argmax_keys_sm103(
+                    _ensure_bf16_aligned(normalized), lm_head.weight, valid_n, 0, key_buf
+                )
+                tokens = argmax_tokens_from_keys(key_buf[:rows])
             else:
                 tokens = bf16_head_argmax(normalized, lm_head.weight, valid_n=valid_n, keys=key_buf)
             self._fused_target_tokens = tokens

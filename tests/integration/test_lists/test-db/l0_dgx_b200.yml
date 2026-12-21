@@ -46,6 +46,8 @@ l0_dgx_b200:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_ulysses_qkv.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py -k "test_h3_ulysses_and_parallel_vae or test_h3_tensor_parallel[VANILLA-2-1]"
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_ulysses_peer_write_multi_gpu.py -k "2gpu"
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_distributed_transformer_and_vae.py::test_h3_ulysses_head_groups
+  - unittest/_torch/visual_gen/modeling_v2/catalog/comm/test_ulysses_ce_exchange.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/multi_gpu/test_minimax_h3_text_encoder_tp.py::test_minimax_h3_text_encoder_tp[tp2_world2]
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_tp2_example_lpips TIMEOUT (30)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_parallel_quality.py::test_minimax_h3_text_encoder_tp_lpips[2] TIMEOUT (30)
@@ -61,7 +63,7 @@ l0_dgx_b200:
   - unittest/_torch/visual_gen/multi_gpu/test_wan_async_ulysses.py
   - unittest/_torch/visual_gen/multi_gpu/test_cosmos3_transformer_parallel.py -m "not gpu4"
   - unittest/_torch/visual_gen/multi_gpu/test_parallel_conv.py -k "2gpu or TestHaloExchangeValidation or TestSpatialChannelsLastFormat"
-  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py -k "TestAllToAll4D or TestAllToAll5D or (TestUlyssesAttention and not TestUlyssesAttentionEdgeCases) or test_different_batch_sizes or test_different_head_dims or test_forward_async_redistributes_vsa_gates or test_ulysses_fp8_matches_single_gpu[2-1] or test_ulysses_fp8_cuda_graph_replay"
+  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py -k "TestAllToAll4D or TestAllToAll5D or (TestUlyssesAttention and not TestUlyssesAttentionEdgeCases and not test_head_chunked_exchange[4] and not test_whole_group_dynamic_fp8) or test_different_batch_sizes or test_different_head_dims or test_forward_async_redistributes_vsa_gates or test_ulysses_fp8_matches_single_gpu[2-1] or test_ulysses_fp8_cuda_graph_replay"
   - unittest/_torch/visual_gen/multi_gpu/test_wan_tp.py -k "test_wan_vsa_gates_follow_ulysses_aligned_tp_q_shard or (TestWanT2VTP and not TestWanT2VTPUlyssesCombined) or TestWanI2VTP"
   - unittest/_torch/visual_gen/multi_gpu/test_parallel_wino_vae.py -k "2gpu"
   - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and [2]"
@@ -95,6 +97,8 @@ l0_dgx_b200:
   - unittest/_torch/visual_gen/multi_gpu/test_tp_attention.py -k "TestTPAttention or test_tp_ulysses_combined"
   - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and not [2] and not [8]"
   - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py -k "not (TestAllToAll4D or TestAllToAll5D or (TestUlyssesAttention and not TestUlyssesAttentionEdgeCases) or test_different_batch_sizes or test_different_head_dims or test_forward_async_redistributes_vsa_gates or test_ulysses_fp8_matches_single_gpu[2-1] or test_ulysses_fp8_cuda_graph_replay)"
+  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_head_chunked_exchange[4]
+  - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_whole_group_dynamic_fp8
   - unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py -k "test_default_order_cfg2_ulysses2 or test_allreduce_over_tp_group or test_attn2d_mesh_rank_and_group or test_vae_group_and_adj_groups or test_vae_group_full_world_cfg2_ulysses2 or test_tp2_attn2d_2x1_groups"
   - unittest/_torch/visual_gen/multi_gpu/test_wan_pipeline_parallel.py::TestWanPipelineParallel::test_cfg2_ulysses2_pvae2
   - unittest/_torch/visual_gen/multi_gpu/test_wan_token_sharded_tp.py -m "not gpu2 and not gpu8"
@@ -106,7 +110,7 @@ l0_dgx_b200:
   # and the pair exchange next to large bf16 one-shot all-reduces.
   - unittest/_torch/multi_gpu/test_vocab_parallel_selection.py
   - unittest/_torch/multi_gpu/test_group_sharded_sampling.py
-  - unittest/_torch/moe/test_deepseek_v41_shared_moe.py
+  - unittest/_torch/moe/models/deepseek_v41/test_parallel_moe.py::test_deepseek_v41_shared_moe
   - disaggregated/test_disaggregated.py::test_disaggregated_gpt_oss_120b_harmony[gpt_oss/gpt-oss-120b]
   # Aggregated Helix TP2 x CP2 with FP8 KV and chunk-aware MLA profiling.
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_agg_helix_tp2cp2 TIMEOUT (60)
@@ -149,7 +153,7 @@ l0_dgx_b200:
   # GPT-OSS MXFP4/FP8 reference checks for DEP/DeepEP and TTP (aligned and padded shards).
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu -k "trtllm.trtllm_gen.fused_moe. and W4A8_MXFP4_FP8 and 1.702 and bfloat16 and Renormalize and ((DEP and DEEPEP and not DEEPEPLOWLATENCY and e60_k4_h2048_i1408) or (TTP and NVLINK_ONE_SIDED and (e8_k1_h512_i512 or e60_k4_h2048_i1408)))"
   # MegaMoE CuteDSL on four ranks drops padding rows under every combine format.
-  - unittest/_torch/moe/test_megamoe_live_rows_gpu.py::test_megamoe_cutedsl_drops_padding_rows
+  - unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py::test_megamoe_cutedsl_drops_padding_rows
 - condition:
     ranges:
       system_gpu_count:
@@ -188,7 +192,6 @@ l0_dgx_b200:
       backend: pytorch
       orchestrator: mpi
   tests:
-  - disaggregated/test_disaggregated.py::test_disaggregated_ctxpp4_gentp4
   - disaggregated/test_disaggregated.py::test_disaggregated_overlap_gen_first[ctx_pp4]
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_auto_dtype_with_helix[fifo_v2-cudagraph:with_padding-pp1dp2cp2-overlap_on] TIMEOUT (60)
   # DeepSeek-V4.1-Flash 1P1D: attention DP4/EP4 context and generation workers, DSpark on
@@ -261,6 +264,7 @@ l0_dgx_b200:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_4gpus[moe_tactic=cutedsl.grouped_gemm-mtp_nextn=2-ep4-fp8kv=False-attention_dp=True-cuda_graph=False-overlap_scheduler=False-low_precision_combine=True-torch_compile=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_4gpus[moe_tactic=cutedsl.grouped_gemm-mtp_nextn=2-ep4-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-low_precision_combine=True-torch_compile=False]
   - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_lpips_against_golden_multi_gpu[ulysses4]
+  - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_ce_lpips_against_golden
   - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_lpips_against_golden_multi_gpu[cfg2_ulysses2]
   - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_lpips_against_golden_multi_gpu[attn2d_2x2]
   - examples/visual_gen/test_visual_gen_multi_gpu.py::test_wan22_t2v_lpips_against_golden_tp[tp2]
@@ -341,6 +345,7 @@ l0_dgx_b200:
       orchestrator: mpi
   tests:
   - accuracy/test_disaggregated_serving.py::TestQwen3NextInstruct::test_auto_dtype[use_py_transceiver=True] TIMEOUT (60)
+  - disaggregated/test_disaggregated.py::test_disaggregated_ctxpp4_gentp4
   - unittest/_torch/visual_gen/multi_gpu/test_flux2_transformer_parallel.py
   # MiniMax-H3 peer-write Ulysses on eight ranks, where a rank owns 7 heads: the QKV GEMM that
   # stores into the head owners, the store kernels and the copy-engine return.

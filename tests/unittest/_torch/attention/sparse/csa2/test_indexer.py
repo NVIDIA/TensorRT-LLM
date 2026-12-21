@@ -823,6 +823,7 @@ def test_native_paged_owner_indexer_and_graph(monkeypatch, ratio, queries):
     if ratio == 1:
         assert metadata.csa2_candidates[0].shape[0] == tokens  # Candidate blocks were published.
     bound = metadata.prepare_indexer(0)
+    assert metadata.csa2_indexer_max_seq_len == metadata.csa2_global_max_positions[0]
     ptrs = (
         bound.csa2_indexer_k_cache.data_ptr(),
         bound.csa2_indexer_block_table.data_ptr(),
@@ -1078,7 +1079,7 @@ def test_packed_prefill_matches_per_request_path(candidate_source, monkeypatch):
     assert calls == list(zip([5, 6, 4], widths))
     # Plan the requests unmerged, as for the decoded MQA fallback.
     with monkeypatch.context() as context:
-        context.setattr("tensorrt_llm._utils.get_sm_version", lambda: 90)
+        context.setattr(CSA2TrtllmMetadata, "indexer_sm", 90)
         _plan_indexer(metadata)
     expected, expected_published = run()
     torch.testing.assert_close(_canonical(output), _canonical(expected), atol=0, rtol=0)
@@ -1107,7 +1108,7 @@ def test_metadata_v2_indexer_caches_follow_owner_plans(monkeypatch: pytest.Monke
     from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata
 
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr("tensorrt_llm._utils.get_sm_version", lambda: 100)
+    monkeypatch.setattr(CSA2Metadata, "indexer_sm", 100)
     monkeypatch.setattr(indexer_module, "get_sm_version", lambda: 100)
     monkeypatch.setattr(indexer_module, "_HAS_SPARSE_MQA_LOGITS", True)
     monkeypatch.setattr(indexer_module, "maybe_pin_memory", lambda tensor: tensor)

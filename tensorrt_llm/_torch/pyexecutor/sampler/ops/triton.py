@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Triton kernels for finish reasons, compact stop words, embedding bias, and selected logprobs."""
+"""Triton kernels for finish reasons, stop words, embedding bias, beam gather, and logprobs."""
 
 import functools
+from typing import Optional
 
 import torch
 import triton
@@ -14,7 +15,9 @@ __all__ = [
     "compact_stop_words",
     "reorder_compact_stop_word_history",
     "sparse_embedding_bias_add",
+    "gather_beam_histories",
     "selected_raw_logprobs",
+    "streaming_prompt_logprobs",
     "store_selected_logprobs",
 ]
 
@@ -941,3 +944,274 @@ def sparse_embedding_bias_add(
         output_cuda.stride(0),
         BLOCK=block,
     )
+
+
+@triton.jit(
+    do_not_specialize=(
+        "stride_ci_slot",
+        "stride_ci_beam",
+        "stride_tok_slot",
+        "stride_tok_beam",
+        "stride_lp_slot",
+        "stride_lp_beam",
+        "max_beam_width",
+        "max_seq_len",
+        "max_generated",
+        "out_beams",
+    )
+)
+def _gather_beam_histories_kernel(
+    cache_indirection_ptr,
+    original_tokens_ptr,
+    original_log_probs_ptr,
+    slots_ptr,
+    prompt_lens_ptr,
+    out_tokens_ptr,
+    out_log_probs_ptr,
+    stride_ci_slot,
+    stride_ci_beam,
+    stride_tok_slot,
+    stride_tok_beam,
+    stride_lp_slot,
+    stride_lp_beam,
+    max_beam_width,
+    max_seq_len,
+    max_generated,
+    out_beams,
+    HAS_LOG_PROBS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req = tl.program_id(0)
+    beam = tl.program_id(1)
+    tile = tl.program_id(2)
+    slot = tl.load(slots_ptr + req).to(tl.int64)
+    prompt_len = tl.load(prompt_lens_ptr + req).to(tl.int64)
+    offsets = tile * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < max_generated
+    positions = tl.maximum(tl.minimum(prompt_len + offsets, max_seq_len - 1), 0)
+    ci_ptrs = cache_indirection_ptr + slot * stride_ci_slot + beam * stride_ci_beam + positions
+    src_beam = tl.load(ci_ptrs, mask=mask, other=0).to(tl.int64)
+    src_beam = tl.maximum(tl.minimum(src_beam, max_beam_width - 1), 0)
+    tok = tl.load(
+        original_tokens_ptr + slot * stride_tok_slot + src_beam * stride_tok_beam + positions,
+        mask=mask,
+        other=0,
+    )
+    out_base = (req.to(tl.int64) * out_beams + beam) * max_generated + offsets.to(tl.int64)
+    tl.store(out_tokens_ptr + out_base, tok, mask=mask)
+    if HAS_LOG_PROBS:
+        lp = tl.load(
+            original_log_probs_ptr + slot * stride_lp_slot + src_beam * stride_lp_beam + positions,
+            mask=mask,
+            other=0.0,
+        )
+        tl.store(out_log_probs_ptr + out_base, lp, mask=mask)
+
+
+def gather_beam_histories(
+    *,
+    cache_indirection: torch.Tensor,
+    original_tokens: torch.Tensor,
+    slots: torch.Tensor,
+    prompt_lens: torch.Tensor,
+    num_beams: int,
+    max_generated: int,
+    original_log_probs: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Gather each request's active-beam generated window through ``cache_indirection``.
+
+    Produces ``[requests, num_beams, max_generated]`` tensors where column ``t``
+    of row ``i`` is ``original_tokens[slots[i], src_beam, min(prompt_lens[i] + t,
+    max_seq_len - 1)]`` with ``src_beam = clamp(cache_indirection[slots[i], beam,
+    pos], 0, max_beam_width - 1)``. When ``original_log_probs`` is provided, the
+    matching log-probs are gathered in the same kernel launch.
+    """
+    num_requests = slots.numel()
+    device = original_tokens.device
+    max_generated = max(max_generated, 0)
+    out_tokens = torch.empty(
+        (num_requests, num_beams, max_generated),
+        dtype=original_tokens.dtype,
+        device=device,
+    )
+    out_log_probs: Optional[torch.Tensor] = None
+    if original_log_probs is not None:
+        out_log_probs = torch.empty(
+            (num_requests, num_beams, max_generated),
+            dtype=original_log_probs.dtype,
+            device=device,
+        )
+    if num_requests == 0 or num_beams == 0 or max_generated <= 0:
+        return out_tokens, out_log_probs
+
+    assert cache_indirection.stride(2) == 1, "cache_indirection must have unit last stride"
+    assert original_tokens.stride(2) == 1, "original_tokens must have unit last stride"
+    assert slots.is_contiguous() and prompt_lens.is_contiguous()
+    if original_log_probs is not None:
+        assert original_log_probs.stride(2) == 1, "original_log_probs must have unit last stride"
+
+    if device.type != "cuda":
+        # CPU fallback for cpu_only unit tests.
+        positions = prompt_lens[:, None] + torch.arange(max_generated, device=device)
+        positions.clamp_(min=0, max=original_tokens.size(2) - 1)
+        slot_index = slots[:, None, None]
+        position_index = positions[:, None, :]
+        beam_index = torch.arange(num_beams, device=device)[None, :, None]
+        ind = cache_indirection[slot_index, beam_index, position_index].long()
+        ind.clamp_(0, original_tokens.size(1) - 1)
+        out_tokens.copy_(original_tokens[slot_index, ind, position_index])
+        if original_log_probs is not None and out_log_probs is not None:
+            out_log_probs.copy_(original_log_probs[slot_index, ind, position_index])
+        return out_tokens, out_log_probs
+
+    # Fixed BLOCK with do_not_specialize compiles one binary across all
+    # generation lengths instead of triggering JIT stalls at each power-of-2
+    # or divisibility boundary mid-generation.
+    block = 256
+    tiles = triton.cdiv(max_generated, block)
+    _gather_beam_histories_kernel[(num_requests, num_beams, tiles)](
+        cache_indirection,
+        original_tokens,
+        original_log_probs if original_log_probs is not None else original_tokens,
+        slots,
+        prompt_lens,
+        out_tokens,
+        out_log_probs if out_log_probs is not None else out_tokens,
+        cache_indirection.stride(0),
+        cache_indirection.stride(1),
+        original_tokens.stride(0),
+        original_tokens.stride(1),
+        original_log_probs.stride(0) if original_log_probs is not None else 0,
+        original_log_probs.stride(1) if original_log_probs is not None else 0,
+        original_tokens.size(1),
+        original_tokens.size(2),
+        max_generated,
+        num_beams,
+        HAS_LOG_PROBS=original_log_probs is not None,
+        BLOCK=block,
+    )
+    return out_tokens, out_log_probs
+
+
+@triton.jit(do_not_specialize=("row_stride", "vocab_size"))
+def _streaming_prompt_logprobs_kernel(
+    logits_ptr,
+    targets_ptr,
+    out_target_lp_ptr,
+    out_target_rank_ptr,
+    out_max_ptr,
+    out_log_sum_ptr,
+    row_stride,
+    vocab_size,
+    HAS_TARGETS: tl.constexpr,
+    NORMALIZED: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    row_ptr = logits_ptr + row.to(tl.int64) * row_stride
+
+    if HAS_TARGETS:
+        tgt = tl.load(targets_ptr + row).to(tl.int64)
+        in_vocab = (tgt >= 0) & (tgt < vocab_size)
+        safe_tgt = tl.where(in_vocab, tgt, 0)
+        tgt_val = tl.where(in_vocab, tl.load(row_ptr + safe_tgt).to(tl.float32), -float("inf"))
+        gt_count = tl.full((), 0, tl.int32)
+
+    if NORMALIZED:
+        m = tl.full((), 0.0, tl.float32)
+        log_sum = tl.full((), 0.0, tl.float32)
+        if HAS_TARGETS:
+            for start in range(0, vocab_size, BLOCK):
+                cols = start + tl.arange(0, BLOCK)
+                mask = cols < vocab_size
+                vals = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+                gt_count += tl.sum((mask & (vals > tgt_val)).to(tl.int32), 0)
+    else:
+        m = tl.full((), -float("inf"), tl.float32)
+        s = tl.full((), 0.0, tl.float32)
+        for start in range(0, vocab_size, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            mask = cols < vocab_size
+            vals = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+            tile_max = tl.max(vals, 0)
+            new_m = tl.maximum(m, tile_max)
+            scale_old = tl.where(m == -float("inf"), 0.0, tl.exp(m - new_m))
+            tile_exp = tl.where(new_m == -float("inf"), 0.0, tl.exp(vals - new_m))
+            s = s * scale_old + tl.sum(tl.where(mask, tile_exp, 0.0), 0)
+            m = new_m
+        log_sum = tl.log(s)
+        if HAS_TARGETS:
+            # Compare normalized FP32 logprobs using this kernel's row stats so
+            # FP32 normalization ties share a rank (last bits may differ from F.log_softmax).
+            target_lp = tl.where(in_vocab, (tgt_val - m) - log_sum, -float("inf"))
+            for start in range(0, vocab_size, BLOCK):
+                cols = start + tl.arange(0, BLOCK)
+                mask = cols < vocab_size
+                vals = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+                norm_vals = (vals - m) - log_sum
+                gt_count += tl.sum((mask & (norm_vals > target_lp)).to(tl.int32), 0)
+
+    tl.store(out_max_ptr + row, m)
+    tl.store(out_log_sum_ptr + row, log_sum)
+    if HAS_TARGETS:
+        lp = tgt_val if NORMALIZED else (tgt_val - m) - log_sum
+        tl.store(out_target_lp_ptr + row, tl.where(in_vocab, lp, -float("inf")))
+        tl.store(out_target_rank_ptr + row, gt_count + 1)
+
+
+def streaming_prompt_logprobs(
+    logits: torch.Tensor,
+    targets: torch.Tensor | None,
+    *,
+    normalized: bool = False,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Compute per-row log-softmax normalization stats, target logprob, and 1-based rank.
+
+    Streams over the vocabulary without materializing a ``[rows, vocab]`` FP32
+    log-softmax buffer. For raw logits with targets, pass 1 accumulates online
+    log-sum-exp stats and pass 2 counts strictly greater normalized logprobs.
+
+    Args:
+        logits: CUDA floating-point tensor of shape ``[rows, vocab]`` with unit last stride.
+        targets: Optional contiguous CUDA int64/int32 tensor of shape ``[rows]`` containing
+            target token IDs; out-of-vocabulary IDs report logprob ``-inf``.
+        normalized: Whether ``logits`` already hold log probabilities.
+
+    Returns:
+        ``(target_logprobs, target_ranks, row_max, row_log_sum)`` on ``logits.device``.
+        ``target_logprobs`` (float32) and ``target_ranks`` (int32, 1-based) are None
+        when ``targets`` is None. ``row_max`` and ``row_log_sum`` (float32, ``[rows]``)
+        satisfy ``log_softmax(x) = (x - row_max) - row_log_sum`` (and are 0 when
+        ``normalized=True``).
+    """
+    rows, vocab = logits.shape
+    device = logits.device
+    has_targets = targets is not None
+    out_lp = torch.empty((rows,), dtype=torch.float32, device=device) if has_targets else None
+    out_rank = torch.empty((rows,), dtype=torch.int32, device=device) if has_targets else None
+    out_max = torch.empty((rows,), dtype=torch.float32, device=device)
+    out_log_sum = torch.empty((rows,), dtype=torch.float32, device=device)
+    if rows == 0 or vocab == 0:
+        return out_lp, out_rank, out_max, out_log_sum
+    assert logits.is_cuda, "streaming_prompt_logprobs requires a CUDA tensor"
+    assert logits.stride(1) == 1, "logits must have unit last stride"
+    if targets is not None:
+        assert targets.is_contiguous() and targets.numel() == rows
+    targets_arg = out_max if targets is None else targets
+    target_lp_arg = out_max if out_lp is None else out_lp
+    target_rank_arg = out_max if out_rank is None else out_rank
+    _streaming_prompt_logprobs_kernel[(rows,)](
+        logits,
+        targets_arg,
+        target_lp_arg,
+        target_rank_arg,
+        out_max,
+        out_log_sum,
+        logits.stride(0),
+        vocab,
+        HAS_TARGETS=has_targets,
+        NORMALIZED=normalized,
+        BLOCK=4096,
+        num_warps=8,
+    )
+    return out_lp, out_rank, out_max, out_log_sum

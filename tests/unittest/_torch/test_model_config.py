@@ -1893,3 +1893,93 @@ def test_hf_remote_code_lock_and_worker_init_tolerate_cache_permission_denial(
         for name in list(sys.modules):
             if name == "eacces_cached_pkg" or name.startswith("eacces_cached_pkg."):
                 sys.modules.pop(name, None)
+
+
+def _make_nemotron_h_config(
+    architecture: str, pattern: str = "M-M-*", **extra: object
+) -> types.SimpleNamespace:
+    cfg = make_pretrained_config(
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=64,
+        num_hidden_layers=len(pattern),
+    )
+    cfg.architectures = [architecture]
+    cfg.hybrid_override_pattern = pattern
+    cfg.ssm_state_size = 128
+    cfg.conv_kernel = 4
+    cfg.mamba_num_heads = 8
+    cfg.n_groups = 4
+    cfg.mamba_head_dim = 64
+    cfg.torch_dtype = torch.bfloat16
+    for key, value in extra.items():
+        setattr(cfg, key, value)
+    return cfg
+
+
+def _make_qwen3_next_config() -> types.SimpleNamespace:
+    layer_types = ["linear_attention", "full_attention", "linear_attention", "full_attention"]
+    cfg = make_pretrained_config(
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=64,
+        num_hidden_layers=len(layer_types),
+    )
+    cfg.architectures = ["Qwen3NextForCausalLM"]
+    cfg.layer_types = layer_types
+    cfg.linear_key_head_dim = 64
+    cfg.linear_conv_kernel_dim = 4
+    cfg.linear_num_value_heads = 8
+    cfg.linear_num_key_heads = 4
+    cfg.linear_value_head_dim = 64
+    cfg.torch_dtype = torch.bfloat16
+    return cfg
+
+
+@pytest.mark.parametrize(
+    ("pretrained_config", "expected_layers", "expected_attn_layers", "expected_pp2_rank1_first"),
+    [
+        (_make_nemotron_h_config("NemotronHForCausalLM", "M-M-*"), 5, 1, 3),
+        (_make_qwen3_next_config(), 4, 2, 2),
+        (make_pretrained_config(head_dim=64, num_hidden_layers=4), 4, 4, 2),
+    ],
+    ids=["nemotron_h", "qwen3_next", "pure_attention"],
+)
+def test_get_bindings_model_config_num_lora_layers_covers_hybrid_layers(
+    pretrained_config: types.SimpleNamespace,
+    expected_layers: int,
+    expected_attn_layers: int,
+    expected_pp2_rank1_first: int,
+) -> None:
+    model_config = ModelConfig(pretrained_config=pretrained_config)
+    bindings_cfg = model_config.get_bindings_model_config(tokens_per_block=32)
+
+    assert bindings_cfg.num_attention_layers(1) == expected_attn_layers
+    assert bindings_cfg.num_lora_layers(1, 0) == expected_layers
+    assert bindings_cfg.first_lora_layer(2, 1) == expected_pp2_rank1_first
+
+
+def test_get_bindings_model_config_num_lora_layers_shortcut_and_mtp() -> None:
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutForCausalLM
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+
+    shortcut_cfg = NemotronShortcutTextConfig(
+        dtype=torch.bfloat16,
+        num_nextn_predict_layers=2,
+        mtp_use_repeated_layer=True,
+    )
+    plain = ModelConfig(pretrained_config=shortcut_cfg).get_bindings_model_config(
+        tokens_per_block=32
+    )
+    assert plain.num_attention_layers(1) == 1
+    assert plain.num_lora_layers(1, 0) == shortcut_cfg.num_hidden_layers
+
+    spec = MTPDecodingConfig(max_draft_len=2)
+    update_spec_config_from_model_config(spec, shortcut_cfg, ShortcutForCausalLM)
+    with_mtp = ModelConfig(
+        pretrained_config=shortcut_cfg, spec_config=spec
+    ).get_bindings_model_config(tokens_per_block=32)
+    assert with_mtp.num_attention_layers(1) == 2
+    assert with_mtp.num_lora_layers(1, 0) == shortcut_cfg.num_hidden_layers + 1

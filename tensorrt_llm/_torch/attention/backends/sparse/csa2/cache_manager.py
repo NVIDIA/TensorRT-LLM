@@ -68,6 +68,7 @@ from .....configs.deepseek_v41 import (
     decoder_bounded_replay_enabled,
     encoder_replay_enabled,
 )
+from ..params import get_indexer_mqa_logits_elem_budget
 from . import host_prep, sm103_support
 from .page_table_bounds import PageTableBounds
 from .params import CSA2Layout, SwaCacheFormat, resolve_swa_cache_format, swa_fp8_scale_exponent
@@ -378,6 +379,7 @@ class CSA2CacheManager(KVCacheManagerV2):
         sparse_attention_config=None,
         layout: CSA2Layout | None = None,
         context_swa_layer_limit: int | None = None,
+        indexer_logits_budget: int | None = None,
         bounded_replay_on_generation: bool = False,
         encoder_replay: bool | None = None,
         num_kv_heads: int = 1,
@@ -388,6 +390,9 @@ class CSA2CacheManager(KVCacheManagerV2):
         # Set only after the model has actually removed its decoder weights.
         # Keep logical model-layer IDs; only the physical SWA groups are pruned.
         self.context_swa_layer_limit = context_swa_layer_limit
+        if indexer_logits_budget is None:
+            indexer_logits_budget = get_indexer_mqa_logits_elem_budget()
+        self.indexer_logits_budget = indexer_logits_budget
         self.bounded_replay_on_generation = bounded_replay_on_generation
         spec_config = kwargs.get("spec_config")
         if spec_config is not None:

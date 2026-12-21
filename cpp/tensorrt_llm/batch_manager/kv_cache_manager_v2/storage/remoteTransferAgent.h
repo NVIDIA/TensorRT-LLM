@@ -27,6 +27,7 @@
 namespace tensorrt_llm::executor::kv_cache
 {
 class BaseTransferAgent;
+using InitThreadLoggerWithoutCudaFn = bool (*)(int level, int rank) noexcept;
 } // namespace tensorrt_llm::executor::kv_cache
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
@@ -81,9 +82,12 @@ public:
     [[nodiscard]] std::unique_ptr<RemoteTransferAttempt> submit(bool write, std::vector<RemoteDonor> const& donors,
         std::vector<RemoteIo> const& ios, size_t bytes, CUstream stream) override;
 
+    void prepareHelperThread(common::Logger::ThreadInitConfig const& loggerConfig) override;
+
 private:
     std::unique_ptr<executor::kv_cache::BaseTransferAgent> mTransferAgent;
     std::string mKind;
+    executor::kv_cache::InitThreadLoggerWithoutCudaFn mInitHelperLogger{nullptr};
     std::vector<std::string> mLoadedDonors;
     std::unordered_map<MemAddress, std::pair<size_t, int>> mLocalRegions; // base -> (bytes, refs)
 };

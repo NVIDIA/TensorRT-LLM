@@ -72,6 +72,7 @@ from ..modules.mhc.hyper_connection import HCState, mHC
 from ..modules.mhc.mhc_lowm import (
     LOWM_MAX_TOKENS,
     MMA_SYNC_MAX_TOKENS,
+    Csa2ObMhc,
     MoeCombinePlane,
     MoeSharedAdd,
     MoeUnfinalized,
@@ -208,6 +209,7 @@ class DeepseekV41Attention(CSA2Attention):
         row_split: PassRows | None = None,
         live_rows: PassRows | None = None,
         after_live_rows: Callable[[], None] | None = None,
+        streamk_mhc: Csa2ObMhc | None = None,
         **kwargs,
     ):
         """``row_split`` (decoder-pass graphs) keeps the row-wise projections in the graph;
@@ -225,6 +227,7 @@ class DeepseekV41Attention(CSA2Attention):
                 row_split,
                 live_rows,
                 after_live_rows,
+                streamk_mhc,
                 **kwargs,
             )
         finally:
@@ -240,6 +243,7 @@ class DeepseekV41Attention(CSA2Attention):
         row_split: PassRows | None,
         live_rows: PassRows | None,
         after_live_rows: Callable[[], None] | None,
+        streamk_mhc: Csa2ObMhc | None,
         **kwargs,
     ):
         if kwargs.get("lora_params") is not None:
@@ -267,7 +271,11 @@ class DeepseekV41Attention(CSA2Attention):
         )
         if not partial:
             return super().forward(
-                hidden_states, positions, attn_metadata, hidden_states_mxfp8=hidden_states_mxfp8
+                hidden_states,
+                positions,
+                attn_metadata,
+                hidden_states_mxfp8=hidden_states_mxfp8,
+                streamk_mhc=streamk_mhc,
             )
         self.o_b_proj.reduce_output = False
         try:
@@ -1533,7 +1541,6 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         Carry the FFN's pre to the next block in the returned HCState. The MoE may skip the
         filler rows ``unrouted_rows`` marks.
         """
-        # Coefficients the previous layer's split FFN boundary left on the coefficient stream.
         hc_state.wait_coefficients()
         residual = hc_state.residual
         pre_mix = hc_state.pre_mix
@@ -1843,8 +1850,11 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                     norm_eps=self.input_layernorm.variance_epsilon,
                     mxfp8=mxfp8,
                     skip_bf16=skip_bf16,
+                    sinkhorn_stream=self._mhc_coeff_stream,
+                    return_coeff_event=True,
                 )
                 residual, attn_pre, post_mix, comb_mix, layer_input = boundary[:5]
+                attn_coeff_event = boundary[-1]
                 if mxfp8 and boundary[5] is not None:
                     if prefill_mxfp8:
                         layer_input_mxfp8 = MhcPrefillInput(boundary[5])
@@ -1852,12 +1862,16 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                         layer_input_mxfp8 = MxFp8QuantizedTensor(*boundary[5], is_sf_swizzled=True)
                 del boundary
             else:
-                attn_pre, post_mix, comb_mix, layer_input = self.hc_attn.pre_mapping_lagged(
+                boundary = self.hc_attn.pre_mapping_lagged(
                     residual,
                     pre_mix,
                     norm_weight=self.input_layernorm.weight,
                     norm_eps=self.input_layernorm.variance_epsilon,
+                    sinkhorn_stream=self._mhc_coeff_stream,
+                    return_coeff_event=True,
                 )
+                attn_pre, post_mix, comb_mix, layer_input, attn_coeff_event = boundary
+                del boundary
         if skip_bf16:
             assert attn_metadata.num_ctx_tokens == 0, (
                 "skip_bf16 passes a stale BF16 layer_input and is only safe when "
@@ -1874,11 +1888,21 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 residual.reshape(residual.shape[0], -1),
                 getattr(attn_metadata, "csa2_replay_query_rows", None),
             )
+        streamk_mhc = (
+            Csa2ObMhc(
+                self.post_attention_layernorm.variance_epsilon,
+                residual_after_wait=attn_coeff_event is None,
+                nvfp4=self._moe_nvfp4_input,
+            )
+            if ffn_split and lamport is None and residual.shape[0] == 64
+            else None
+        )
         x_attn = self.self_attn(
             position_ids=position_ids,
             hidden_states=layer_input,
             attn_metadata=attn_metadata,
             hidden_states_mxfp8=layer_input_mxfp8,
+            streamk_mhc=streamk_mhc,
             # The split FFN boundary loads its constant inputs, and after a split entry also
             # its residual, before its PDL wait, so the all-reduce may release it once its own
             # wait returns.
@@ -1919,7 +1943,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 )
             )
         else:
-            residual, ffn_pre, post_mix, comb_mix, layer_input = self.hc_ffn.fused_hc_lagged(
+            boundary = self.hc_ffn.fused_hc_lagged(
                 x_attn,
                 residual,
                 post_mix,
@@ -1929,7 +1953,10 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
                 norm_eps=self.post_attention_layernorm.variance_epsilon,
                 nvfp4_scale=nvfp4_scale,
                 fp8_1x128=self._shared_fp8_1x128,
+                sinkhorn_stream=self._mhc_coeff_stream,
+                return_coeff_event=True,
             )
+            residual, ffn_pre, post_mix, comb_mix, layer_input, ffn_coeff_event = boundary
         # The next layer's split entry loads its residual before its PDL wait, or all-reduces the
         # MoE output itself.
         trigger_allreduce_at_end = not (
@@ -2083,6 +2110,7 @@ class DeepseekV41Model(DeepseekV4Model):
             sm103_lowm_moe_rows=_MOE_SM103_LOWM_ROWS,
             sm103_lowm_route_quant=True,
             sm103_fast_shared_fc1=True,
+            sm103_fast_shared_fc2=True,
         )
         # Batch-1 attention-TP workers split each MoE call's experts over the two EP ranks.
         model_config.extra_attrs["moe_dynamic_ep"] = True
@@ -4500,6 +4528,8 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
     model: DeepseekV41Model
     model_cls = DeepseekV41Model
     weight_loader_cls = DeepseekV41WeightLoader
+    # Not validated with prompt_embeds, with or without Engram.
+    supports_prompt_embeds = False
     target_only_extra_attrs = (*DeepseekV4ForCausalLM.target_only_extra_attrs, MOE_DECODE_OPTIONS)
 
     @property

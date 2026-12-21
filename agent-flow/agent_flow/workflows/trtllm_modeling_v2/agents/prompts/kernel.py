@@ -41,6 +41,7 @@ class KernelContext:
     shared: tuple[str, ...]
     environment_kind: str
     devices: int
+    touches: tuple[str, ...] | None = None
 
 
 def _tier(value: Any) -> int | None:
