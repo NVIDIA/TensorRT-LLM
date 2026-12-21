@@ -22,7 +22,7 @@ from pydantic import Field as PydanticField
 
 from tensorrt_llm.llmapi.utils import StrictBaseModel
 
-from ..params import SparseParams, SparseRuntimeParams
+from ..params import SparseParams
 from ..timestep_phase import graph_phase_for_timestep
 
 _RESERVED_FORMULA_KEYS = frozenset({"formula", "target_sparsity"})
@@ -371,22 +371,6 @@ class SkipSoftmaxScheduler:
         if graph_phase == 0:
             return 0.0, 0.0
         return self.threshold_scale_factor_prefill, self.threshold_scale_factor_decode
-
-    def get_runtime_params(
-        self,
-        *,
-        runtime_params: Optional[SparseRuntimeParams] = None,
-        timestep: Any = None,
-        graph_phase: Optional[int] = None,
-    ) -> SparseRuntimeParams:
-        """Set skip-softmax thresholds on the supplied per-call parameters or a new instance."""
-        if runtime_params is None:
-            runtime_params = SparseRuntimeParams()
-        (
-            runtime_params.threshold_scale_factor_prefill,
-            runtime_params.threshold_scale_factor_decode,
-        ) = self.resolve_thresholds(timestep=timestep, graph_phase=graph_phase)
-        return runtime_params
 
 
 @dataclass(frozen=True)
