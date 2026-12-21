@@ -2257,7 +2257,6 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                              or self._vswa_pool_indices_cache is not None):
             decode_blocks = num_blocks[self.num_contexts:]
             max_blocks = int(decode_blocks.max())
-            max_plan_len = None
             for plan_params, wrappers in self._plan_params_to_wrappers.items():
                 if plan_params.attention_mask_data is not None:
                     continue
@@ -2333,15 +2332,8 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 wrappers.decode_block_table_active_width = active_width
                 kv_lens_buf = getattr(decode_wrapper, '_kv_lens_buffer', None)
                 if reuse_plan:
-                    # run() also reads the host launch bound during capture. Account
-                    # for reserved pages just as plan(indptr, last_page_len) does.
-                    if max_plan_len is None:
-                        plan_lens = flashinfer.get_seq_lens(
-                            paged_kv_indptr_decode,
-                            paged_kv_last_page_len[self.num_contexts:],
-                            self.page_size)
-                        max_plan_len = int(plan_lens.max())
-                    decode_wrapper._max_kv_len = max_plan_len
+                    # Keep the same launch bound from warmup through capture. A tighter
+                    # bound can select a different kernel that needs JIT compilation.
                     refreshed_plans.add(plan_params)
                 if kv_lens_buf is not None:
                     decode_kv_lens = _to_int32_tensor(
