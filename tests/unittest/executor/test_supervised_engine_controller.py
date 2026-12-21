@@ -2853,33 +2853,50 @@ def test_supervised_thinking_continuation_rollback_concurrent_death_wakes_once(t
 
     res_q: Queue = Queue()
     result = SimpleNamespace(request_id="req-1", queue=res_q, abort=Mock())
+    death_notified = threading.Event()
+    death_thread_holder: list[threading.Thread] = []
+
+    class _SignalOnPutQueue(Queue):
+        def put(self, item, *args, **kwargs):
+            super().put(item, *args, **kwargs)
+            death_notified.set()
+
+    res_q = _SignalOnPutQueue()
+    result.queue = res_q
 
     class _ConcurrentDeathDict(dict):
-        """Triggers concurrent dead-marker publication right inside rollback pop()."""
+        """Triggers concurrent dead-marker publication from another thread right inside rollback pop()."""
 
         def pop(self, key, *args):
             if key == 2:
-                proxy._check_supervised_engine_dead_marker()
+                t = threading.Thread(target=proxy._check_supervised_engine_dead_marker, daemon=True)
+                death_thread_holder.append(t)
+                t.start()
+                assert death_notified.wait(timeout=5)
             return super().pop(key, *args)
 
     proxy._results = _ConcurrentDeathDict({1: result})
 
     continuation = SimpleNamespace(set_id=lambda _id: None)
-    thinking = SimpleNamespace(
-        active_id=1,
+    thinking_budget = SimpleNamespace(
         consume=lambda _res: (None, False, continuation),
+        submitted=True,
+        aborted=False,
+        sequence_index=0,
     )
-    proxy._thinking_requests = {"req-1": thinking}
+    proxy._thinking_requests = {"req-1": {1: thinking_budget}}
     proxy._get_next_client_id = lambda: 2
     proxy._send_request = Mock(side_effect=EngineDeadError(RuntimeError("worker died")))
     fake_response = SimpleNamespace(client_id=1)
     proxy.result_queue = SimpleNamespace(get=Mock(return_value=fake_response))
 
     assert proxy.dispatch_result_task() is True
+    assert len(death_thread_holder) == 1
+    death_thread_holder[0].join(timeout=5)
+    assert not death_thread_holder[0].is_alive()
     assert proxy._engine_dead is True
-    assert proxy._results.get(1) is result
-    assert 2 not in proxy._results
-    assert thinking.active_id == 1
+    assert proxy._results == {}
+    assert "req-1" not in proxy._thinking_requests
 
     woke = res_q.get(timeout=1)
     assert isinstance(woke, EngineDeadError)
@@ -2935,8 +2952,13 @@ def test_supervised_thinking_budget_cancel_saturation_fails_request_deterministi
     res_q: Queue = _DeathDuringPutQueue()
     result = SimpleNamespace(request_id="req-cancel-sat", queue=res_q)
     proxy._results = {7: result}
-    thinking = SimpleNamespace(active_id=7, consume=lambda _res: (None, True, None))
-    proxy._thinking_requests = {"req-cancel-sat": thinking}
+    thinking_budget = SimpleNamespace(
+        consume=lambda _res: (None, True, None),
+        submitted=True,
+        aborted=False,
+        sequence_index=0,
+    )
+    proxy._thinking_requests = {"req-cancel-sat": {7: thinking_budget}}
     proxy._send_request = Mock(return_value=False)
     proxy.result_queue = SimpleNamespace(get=Mock(return_value=SimpleNamespace(client_id=7)))
 
@@ -3008,8 +3030,8 @@ def test_supervised_thinking_budget_cancel_saturation_fails_request_deterministi
     proxy._engine_dead = False
     proxy._fatal_error = None
     proxy._request_sender = SimpleNamespace(_closed=False)
-    active_thinking = SimpleNamespace(active_id=13, aborted=False)
-    proxy._thinking_requests = {13: active_thinking}
+    active_thinking = SimpleNamespace(submitted=True, aborted=False)
+    proxy._thinking_requests = {13: {13: active_thinking}}
     proxy._send_request = Mock(return_value=False)
     with pytest.raises(RuntimeError, match="saturated"):
         proxy.abort_request(13)
