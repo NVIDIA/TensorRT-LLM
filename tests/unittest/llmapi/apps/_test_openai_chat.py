@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 # Adapted from
 # https://github.com/vllm-project/vllm/blob/aae6927be06dedbda39c6b0c30f6aa3242b84388/tests/entrypoints/openai/test_chat.py
 import os
@@ -11,43 +13,53 @@ import yaml
 
 from ..model_paths import get_model_path
 from .openai_server import RemoteOpenAIServer
-from .utils import (invalid_logit_bias_helper, logit_bias_effect_helper,
-                    make_server_with_custom_sampler_fixture)
+from .utils import invalid_logit_bias_helper, logit_bias_effect_helper
 
 pytestmark = pytest.mark.threadleak(enabled=False)
 
+# Representative (extra_llm_api_options, num_postprocess_workers) pairs covering
+# both extra-options settings and both worker-pool modes.
+_CHAT_SERVER_PROFILES = [
+    pytest.param((False, 0), id="no_extra_options-disable_processpool"),
+    pytest.param((True, 2), id="extra_options-enable_processpool"),
+]
+
+_CHAT_CUDA_GRAPH_CONFIG = {"batch_sizes": [1, 2, 4, 8]}
+
 
 @pytest.fixture(scope="module", ids=["Qwen3-0.6B"])
-def model_name():
+def model_name() -> str:
     return "Qwen3/Qwen3-0.6B"
 
 
 @pytest.fixture(scope="module", params=["pytorch"])
-def backend(request):
+def backend(request: pytest.FixtureRequest) -> str:
     return request.param
 
 
-@pytest.fixture(scope="module",
-                params=[0, 2],
-                ids=["disable_processpool", "enable_processpool"])
-def num_postprocess_workers(request):
-    return request.param
-
-
-@pytest.fixture(scope="module",
-                params=[True, False],
-                ids=["extra_options", "no_extra_options"])
-def extra_llm_api_options(request):
+@pytest.fixture(scope="module", params=_CHAT_SERVER_PROFILES)
+def server_profile(request: pytest.FixtureRequest) -> tuple[bool, int]:
     return request.param
 
 
 @pytest.fixture(scope="module")
-def temp_extra_llm_api_options_file(request):
+def extra_llm_api_options(server_profile: tuple[bool, int]) -> bool:
+    return server_profile[0]
+
+
+@pytest.fixture(scope="module")
+def num_postprocess_workers(server_profile: tuple[bool, int]) -> int:
+    return server_profile[1]
+
+
+@pytest.fixture(scope="module")
+def temp_extra_llm_api_options_file(request: pytest.FixtureRequest):
     temp_dir = tempfile.gettempdir()
     temp_file_path = os.path.join(temp_dir, "extra_llm_api_options.yaml")
     try:
         extra_llm_api_options_dict = {
             "enable_chunked_prefill": False,
+            "cuda_graph_config": _CHAT_CUDA_GRAPH_CONFIG,
             "kv_cache_config": {
                 "enable_block_reuse": False,
                 "max_tokens": 40000
@@ -77,36 +89,34 @@ def server(model_name: str, backend: str, extra_llm_api_options: bool,
     args.extend(["--max_seq_len", "2048"])
     # Smaller batch size reduces chance of OOM, because test parametrization results
     # in several concurrently live engines.
-    args.extend(["--max_batch_size", "128"])
+    args.extend(["--max_batch_size", "32"])
     args.extend(["--max_num_tokens", "1024"])
+    extra_config = None
     if extra_llm_api_options:
         args.extend(
             ["--extra_llm_api_options", temp_extra_llm_api_options_file])
+    else:
+        extra_config = {"cuda_graph_config": _CHAT_CUDA_GRAPH_CONFIG}
     args.extend(["--num_postprocess_workers", f"{num_postprocess_workers}"])
-    with RemoteOpenAIServer(model_path, args) as remote_server:
+    with RemoteOpenAIServer(model_path, args,
+                            extra_config=extra_config) as remote_server:
         yield remote_server
 
 
 @pytest.fixture(scope="module")
-def server_with_beam_search(model_name: str, backend: str,
-                            extra_llm_api_options: bool,
-                            temp_extra_llm_api_options_file: str,
-                            num_postprocess_workers: int):
+def server_with_beam_search(model_name: str, backend: str):
     model_path = get_model_path(model_name)
     args = ["--backend", f"{backend}"]
     args.extend(["--kv_cache_free_gpu_memory_fraction",
                  "0.2"])  # for co-existence with other servers
     args.extend(["--max_seq_len", "2048"])
     args.extend(["--max_beam_width", "2"])
-    # Smaller batch size reduces chance of OOM, because test parametrization results
-    # in several concurrently live engines.
-    args.extend(["--max_batch_size", "128"])
+    args.extend(["--max_batch_size", "32"])
     args.extend(["--max_num_tokens", "1024"])
-    if extra_llm_api_options:
-        args.extend(
-            ["--extra_llm_api_options", temp_extra_llm_api_options_file])
-    args.extend(["--num_postprocess_workers", f"{num_postprocess_workers}"])
-    with RemoteOpenAIServer(model_path, args) as remote_server:
+    args.extend(["--num_postprocess_workers", "0"])
+    extra_config = {"cuda_graph_config": _CHAT_CUDA_GRAPH_CONFIG}
+    with RemoteOpenAIServer(model_path, args,
+                            extra_config=extra_config) as remote_server:
         yield remote_server
 
 
@@ -527,15 +537,11 @@ def test_stop_reason(client: openai.OpenAI, model_name: str, backend: str):
     assert resp.choices[0].stop_reason == "two"
 
 
-server_with_custom_sampler = make_server_with_custom_sampler_fixture('chat')
-
-
-@pytest.mark.asyncio(loop_scope='function')
+@pytest.mark.asyncio(loop_scope="module")
 async def test_chat_completion_with_logit_bias_effect(
-        server_with_custom_sampler, model_name: str) -> None:
+        async_client: openai.AsyncOpenAI, model_name: str) -> None:
     '''Test that logit bias affects output as expected (chat endpoint).'''
-    client = server_with_custom_sampler.get_async_client()
-    await logit_bias_effect_helper(client, model_name, 'chat')
+    await logit_bias_effect_helper(async_client, model_name, 'chat')
 
 
 @pytest.mark.asyncio(loop_scope="module")

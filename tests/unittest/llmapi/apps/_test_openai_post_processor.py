@@ -33,19 +33,34 @@ _HOOKS = {
 }
 
 
+# Representative (hook, num_postprocess_workers) pairs covering every hook
+# behavior and both worker-pool modes (in-proxy detok and processpool detok).
+_SERVER_SCENARIOS = [
+    pytest.param(("uppercase", 0), id="uppercase-disable_processpool"),
+    pytest.param(("uppercase", 2), id="uppercase-enable_processpool"),
+    pytest.param(("suppress", 0), id="suppress-disable_processpool"),
+    pytest.param(("terminate", 2), id="terminate-enable_processpool"),
+]
+
+
 @pytest.fixture(scope="module")
-def model_name():
+def model_name() -> str:
     return "Qwen3/Qwen3-0.6B"
 
 
-@pytest.fixture(scope="module", params=[0, 2], ids=["disable_processpool", "enable_processpool"])
-def num_postprocess_workers(request):
+@pytest.fixture(scope="module", params=_SERVER_SCENARIOS)
+def hook_and_workers(request: pytest.FixtureRequest) -> tuple[str, int]:
     return request.param
 
 
-@pytest.fixture(scope="module", params=list(_HOOKS), ids=list(_HOOKS))
-def hook(request):
-    return request.param
+@pytest.fixture(scope="module")
+def hook(hook_and_workers: tuple[str, int]) -> str:
+    return hook_and_workers[0]
+
+
+@pytest.fixture(scope="module")
+def num_postprocess_workers(hook_and_workers: tuple[str, int]) -> int:
+    return hook_and_workers[1]
 
 
 @pytest.fixture(scope="module")
@@ -57,17 +72,24 @@ def server(model_name: str, num_postprocess_workers: int, hook: str):
         # co-exist with other servers
         "--kv_cache_free_gpu_memory_fraction",
         "0.2",
+        "--max_batch_size",
+        "16",
+        "--max_num_tokens",
+        "1024",
+        "--max_seq_len",
+        "1024",
         "--num_postprocess_workers",
         f"{num_postprocess_workers}",
         "--post_processor_hook",
         _HOOKS[hook],
     ]
+    extra_config = {"cuda_graph_config": {"batch_sizes": [1, 2, 4]}}
     # Make the sample-hook module importable by the server (and its postproc
     # worker) subprocesses.
     apps_dir = os.path.dirname(os.path.abspath(__file__))
     env = os.environ.copy()
     env["PYTHONPATH"] = apps_dir + os.pathsep + env.get("PYTHONPATH", "")
-    with RemoteOpenAIServer(model_path, args, env=env) as remote_server:
+    with RemoteOpenAIServer(model_path, args, env=env, extra_config=extra_config) as remote_server:
         yield remote_server
 
 

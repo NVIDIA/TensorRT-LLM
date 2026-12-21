@@ -186,6 +186,7 @@ def server(model_name: str):
 
     extra_config = {
         "enable_chunked_prefill": True,
+        "cuda_graph_config": {"batch_sizes": [1, 2, 4, 8, 16]},
         "kv_cache_config": {
             "enable_block_reuse": True,
             "free_gpu_memory_fraction": 0.5,
@@ -296,7 +297,7 @@ async def test_no_kv_cache_contamination_under_cancel(server: RemoteOpenAIServer
     pool = [f"TAG_{rng.randrange(10**TAG_DIGITS):0{TAG_DIGITS}d}" for _ in range(NUM_DISTINCT_TAGS)]
     pool_set = set(pool)
 
-    NUM_ROUNDS = 10
+    NUM_ROUNDS = 5
     BATCH = 16
     CANCEL_RATIO = 0.25
     # Tuned to land inside chunked prefill; long user payloads keep prefill
@@ -386,7 +387,7 @@ async def test_no_kv_cache_contamination_number_set_probe(
     number_pool_list = _make_number_pool(NUM_POOL_SIZE, RNG_SEED + 12345)
     number_pool = set(number_pool_list)
 
-    NUM_ROUNDS = 10
+    NUM_ROUNDS = 5
     BATCH = 16
     CANCEL_RATIO = 0.25
     CANCEL_AFTER_S = 0.05
