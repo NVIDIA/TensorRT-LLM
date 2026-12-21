@@ -20,11 +20,10 @@ Which groups of a page are pooled is marked in the plane by the forward (`qsa_co
 behind every anchor writer, `core.cold_index_marks`). A step that resumes a restored request --
 a context turn at the `L - 2` snapshot, or a decode step at the request's own position -- reads
 of the side planes only the anchors, the first-token coordinates and the raw keys of the partial
-group and the one before it, which the cold page holds; so the codec does not depend on the
-worker's role (none is known when the KV cache manager builds it). Every byte a kernel reads
-comes back bitwise;
-measured on the overlay this ports: ops micros on engine-size pools, a real KVCacheManagerV2 disk
-round trip, context-engine resumes (48 / 48) and 192 / 192 probe records against the switch off.
+group and the one before it, which the cold page holds. Disaggregated generation workers use plain
+migration because imported pages can lack the markers the codec needs to locate those groups.
+The codec preserves every byte that the kernels read. Checks included a KVCacheManagerV2 disk
+round trip, 48 context resumes and 192 probe records with the codec enabled and disabled.
 """
 
 from __future__ import annotations
@@ -85,6 +84,7 @@ class QsaColdIndexPages(KVCacheCompressionManager):
 
     uses_iteration_lifecycle = False
     provides_cold_page_codec = True
+    cold_page_codec_supports_disagg_generation = False
 
     def __init__(self) -> None:
         super().__init__(QsaColdIndexConfig())

@@ -12,6 +12,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import qsa_cold_pages as P
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default import (  # noqa: E501
     modeling as M,
 )
+from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
 
 pytestmark = pytest.mark.cpu_only
 
@@ -87,6 +88,36 @@ def test_the_shell_offers_its_codec_under_the_switch(monkeypatch, switch):
         monkeypatch.delenv(M.CTX_COLDIDX_ENV, raising=False)
     hooks = M._runtime_hooks(SimpleNamespace(max_draft_len=3))
     assert (hooks.cold_page_codec is not None) is switch
+
+
+@pytest.mark.parametrize(
+    "is_disagg, role, uses_codec",
+    [
+        (False, None, True),
+        (True, "context", True),
+        (True, "generation", False),
+        (True, None, False),
+    ],
+)
+def test_workers_that_can_receive_unmarked_pages_use_plain_migration(
+    monkeypatch, is_disagg, role, uses_codec
+):
+    monkeypatch.setenv(M.INDEX_KEY_FP8_ENV, "1")
+    monkeypatch.setenv(M.CTX_COLDIDX_ENV, "1")
+    monkeypatch.delenv(M.HOT_COMPACT_INDEX_ENV, raising=False)
+    monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
+    hooks = M._runtime_hooks(SimpleNamespace(max_draft_len=3))
+    creator = KvCacheCreator.__new__(KvCacheCreator)
+    creator._llm_args = SimpleNamespace(
+        kv_cache_compression_config=None,
+        env_overrides={"TRTLLM_DISAGG_ROLE": role} if role else None,
+    )
+    creator._model_engine = SimpleNamespace(model=SimpleNamespace(runtime_hooks=hooks))
+    creator._is_disagg = is_disagg
+    creator._cold_page_codec_provider_built = False
+
+    provider = creator._create_kv_cache_compression_manager(_kv_config())
+    assert (provider is not None) is uses_codec
 
 
 @pytest.mark.parametrize("side_role", ["qsa_side_planes", "qsa_side_planes_fp8"])

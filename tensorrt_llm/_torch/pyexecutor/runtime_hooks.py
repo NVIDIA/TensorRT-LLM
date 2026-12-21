@@ -330,6 +330,16 @@ class RuntimeHooks:
     step_input_pack_factory: Optional[Callable[[torch.device], StepInputPack]] = field(
         default=None, kw_only=True
     )
+    # Off by default. When enabled, pinned host buffers prefer the GPU's NUMA node.
+    # This covers stock copy packs, steady MTP staging and standard V2 KV block tables
+    # for the target and separate draft. Custom packs and cross-attention tables keep
+    # their own allocators. DeepSeek V4, CSA2 and the FP4 MLA layout allocate their
+    # own block tables.
+    # Placement requires managed worker affinity and a compatible launcher memory policy.
+    # Small buffers share up to 32 MiB of retained VMM mappings per device and NUMA node.
+    # Larger buffers and VMM misses use registered host pages. If placement fails,
+    # the executor falls back to the usual PyTorch allocator.
+    numa_local_pinned_buffers: bool = field(default=False, kw_only=True)
     decode_prologue: Optional[DecodePrologue] = None
     executor_events: Optional[ExecutorEvents] = None
     # Skip host-to-device metadata copies whose values the destination already holds.

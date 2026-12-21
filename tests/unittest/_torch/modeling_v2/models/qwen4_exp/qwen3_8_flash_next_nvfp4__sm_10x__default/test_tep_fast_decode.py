@@ -909,7 +909,10 @@ def test_index_rows32_is_bitwise_the_request_groups_eager_and_replayed(monkeypat
 # ---- `TEP_GQA_ROWS32_ENV`: the e4m3 entry at 17-32 rows through the dispatch (GPU) ----
 
 
-@_GPU
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
+    reason="the e4m3 decode kernel requires SM103",
+)
 @pytest.mark.parametrize("rows", [20, 24, 28, 32])
 def test_tep4_gqa_rows32_eager_step_and_its_replay(rows):
     """Past split-K's 16 rows a tep4 rank under `TEP_GQA_ROWS32_ENV` takes the e4m3 entry through

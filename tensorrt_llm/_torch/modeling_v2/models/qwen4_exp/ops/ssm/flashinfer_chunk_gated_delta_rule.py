@@ -31,6 +31,7 @@ import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modules.fla.flashinfer_chunk import _aligned_rows
 from tensorrt_llm._torch.modules.fla.flashinfer_chunk import (
     chunk_gated_delta_rule as _fi_chunk_gated_delta_rule,
 )
@@ -460,8 +461,8 @@ def flashinfer_chunk_gdn_inforward_split(
     (`stage_idx`: the staging rows in the pool's index dtype), the call a tail iteration of
     its own makes, their outputs replacing the first pass's. Every tail carries a state, so
     the launch that zeroes fresh ones is skipped. When exactly one sequence is split its
-    tail is the row slice `[tail_lo, tail_hi)`, read and written in place of five gathers
-    and a scatter; `(-1, -1)` takes the gathers.
+    tail is the row slice `[tail_lo, tail_hi)`. Only unaligned gate slices need copies.
+    `(-1, -1)` takes the gathers.
 
     On return each planned slot holds the state at P, which the cache manager commits, and
     `stage[stage_rows]` the state at the prompt end, which it copies back into the slot
@@ -494,8 +495,8 @@ def flashinfer_chunk_gdn_inforward_split(
     if tail_lo >= 0:
         _chunk_inplace(
             q3[tail_lo:tail_hi].unsqueeze(0), k3[tail_lo:tail_hi].unsqueeze(0),
-            v3[tail_lo:tail_hi].unsqueeze(0), g3[tail_lo:tail_hi].unsqueeze(0),
-            beta3[tail_lo:tail_hi].unsqueeze(0),
+            v3[tail_lo:tail_hi].unsqueeze(0), _aligned_rows(g3, tail_lo, tail_hi).unsqueeze(0),
+            _aligned_rows(beta3, tail_lo, tail_hi).unsqueeze(0),
             None, stage, stage_idx, None, cu_tail, out[tail_lo:tail_hi].unsqueeze(0), True,
             all_carried=True,
         )  # fmt: skip

@@ -452,9 +452,9 @@ def test_rank_local_symmetric_peer_map_failure_raises_on_every_rank(monkeypatch,
 
 
 @pytest.mark.cpu_only
-def test_mnnvl_post_export_failure_raises_on_every_rank(monkeypatch):
-    """On the multi-node / world>4 MNNVL path, a rank-local post-export error after
-    `TpMnnvlMemory` is reduced with `ReduceOp.MIN` so healthy peers raise instead of hanging."""
+@pytest.mark.parametrize("fail_site", ["map", "view"])
+def test_mnnvl_post_export_failure_raises_on_every_rank(monkeypatch, fail_site):
+    """Every rank votes after handle exchange, including a rank that fails to map a peer."""
     from types import SimpleNamespace
 
     import torch.distributed as dist
@@ -467,10 +467,12 @@ def test_mnnvl_post_export_failure_raises_on_every_rank(monkeypatch):
 
     class _FakeTpMnnvl:
         def __init__(self, mapping, nbytes):
+            if cur_rank["value"] == 1 and fail_site == "map":
+                raise RuntimeError("synthetic rank-1 cuMemMap failure")
             self._nbytes = nbytes
 
         def as_torch_strided_tensor(self, dtype):
-            if cur_rank["value"] == 1:
+            if cur_rank["value"] == 1 and fail_site == "view":
                 raise RuntimeError("synthetic rank-1 MNNVL view failure")
             return torch.empty((8, self._nbytes // 2), dtype=dtype, device="cpu")
 

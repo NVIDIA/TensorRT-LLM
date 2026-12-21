@@ -64,6 +64,7 @@ from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc import qwen4_exp_hc_inject_norm as _hn
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import _dep_a2a_config
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import dep_lamport_rs_inject as _rs
 
 _VEC = 8
@@ -1686,7 +1687,12 @@ def _compile(key):
 def supported(hidden: int, hc_count: int, topk: int, world: int) -> bool:
     """The geometry: `dep_lamport_rs_inject`'s (a hidden in (2048, 4096], up to 8 streams), at most
     16 target ranks a token (two source groups) and 64 ranks."""
-    return _rs.supported(hidden, hc_count) and min(topk, world) <= 2 * _GROUP and world <= 64
+    return (
+        _dep_a2a_config.supports_fusion(world)
+        and _rs.supported(hidden, hc_count)
+        and min(topk, world) <= 2 * _GROUP
+        and world <= 64
+    )
 
 
 def ctas_per_slot(slots: int, hc_count: int, sm_count: int):
@@ -1721,8 +1727,6 @@ def _al(n: int) -> int:
     return (n + 255) // 256 * 256
 
 
-#: Enable 2-kernel PDL combine-fold path for slots >= 24 or world > 16 (default on; set =0 to disable).
-_COMM_2K = os.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0"
 #: Optional push-CTA count override for 2-kernel combine-fold (empty: world - 1).
 _FOLD2K_CPUSH_RAW = os.environ.get("TRTLLM_QWEN4_EXP_FOLD2K_CPUSH", "").strip()
 _FOLD2K_CPUSH = int(_FOLD2K_CPUSH_RAW) if _FOLD2K_CPUSH_RAW else None
@@ -1822,7 +1826,7 @@ class A2aFold:
                 int(st["runtime_max_tokens_per_rank"]) == slots
                 and int(st["local_num_tokens"]) == local
             )
-        if _COMM_2K and (slots >= 24 or self.world > 16):
+        if _dep_a2a_config.use_two_kernels(self.world, slots):
             _cp = _FOLD2K_CPUSH if _FOLD2K_CPUSH is not None else (self.world - 1)
             return run_2k(
                 self,
@@ -1958,6 +1962,8 @@ def build(comm, rank: int, world: int, hidden: int, topk: int, hc_count: int, pd
     layout and its scratch region armed (masks 0, target ranks -1). Rank-local: it compiles
     nothing (`A2aFold.compiled` does; call that outside graph capture) and exchanges nothing.
     Call it with no round in flight."""
+    if not _dep_a2a_config.supports_fusion(world):
+        raise ValueError(f"Fused combine with {world} ranks requires TRTLLM_QWEN4_EXP_COMM_2K=1")
     from tensorrt_llm._torch.moe.fused_moe.communication import nvlink_one_sided as _nos
 
     thop = _nos._tllm_internal.thop

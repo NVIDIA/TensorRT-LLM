@@ -217,6 +217,20 @@ def test_sparse_gqa_dispatch(monkeypatch, rows, p, grouped, splitk, expected):
         assert out == expected[0] and calls == [expected]
 
 
+@pytest.mark.parametrize("budget, expected", [(2048, 513), (4096, 4099)])
+def test_packed_quads_require_a_grouped_plan(monkeypatch, budget, expected):
+    """TP4 MTP-3 can pack only a selection that fits the grouped kernel after expansion."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 3))
+    monkeypatch.setattr(M, "_DP_GQA_PACKED_QUADS_384", True)
+    core = SimpleNamespace(token_topk=budget, compress_ratio=4, dp_topk_cluster_rows=128)
+    q = torch.empty(384, 6, 256, dtype=torch.bfloat16, device="meta")
+    k = torch.empty(1, 1, 32, 256, dtype=torch.float8_e4m3fn, device="meta")
+    scores = torch.empty(384, 8192, device="meta")
+    assert M._decode_selection_width(core, q, k, scores, budget // 4, 4) == expected
+    expanded = torch.empty(384, budget + 3, dtype=torch.int32, device="meta")
+    assert M.qsa_sparse_gqa_grouped_cute.serves(q, k, expanded, 4) == (budget == 2048)
+
+
 def test_sparse_gqa_grouped_needs_four_token_blocks(monkeypatch):
     """The grouped kernel reads each four-column quad of a row as one four-token block: at
     another compress ratio (two-token blocks, whose expansion of two non-adjacent blocks is

@@ -31,6 +31,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from tensorrt_llm._torch.kernels.blackwell.moe_decode_front import _ld_f32, _nvfp4_block
 from tensorrt_llm._torch.kernels.blackwell.moe_route_front import route_one_token
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc import qwen4_exp_hc_inject_norm as _hn
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import _dep_a2a_config
 
 _NOMINAL_CLOCK_HZ = 2_000_000_000
 _DEFAULT_TIMEOUT_SEC = 300
@@ -925,8 +926,6 @@ def _al(n: int) -> int:
     return (n + 255) // 256 * 256
 
 
-#: Enable 2-kernel PDL dispatch path for slots >= 24 or world > 16 (default on; set =0 to disable).
-_COMM_2K = os.environ.get("TRTLLM_QWEN4_EXP_COMM_2K", "1") != "0"
 #: Opt-in zero-copy 2-kernel dispatch workspace (default off; set =1 to enable).
 _DISP2K_ZC = os.environ.get("TRTLLM_QWEN4_EXP_DISP2K_ZC", "0") != "0"
 #: Poll/push CTA factors and L2 prefetch line count for 2-kernel dispatch (fixed at load).
@@ -1003,7 +1002,7 @@ class A2aDispatchFused:
         if (
             lut_buf is not None
             or int(logits.shape[1]) != self.num_experts
-            or (_COMM_2K and (slots >= 24 or self.world > 16))
+            or _dep_a2a_config.use_two_kernels(self.world, slots)
         ):
             if self._tmask_buf is None or self._tmask_buf.shape[0] < slots:
                 self._tmask_buf = torch.empty(
@@ -1099,7 +1098,7 @@ class A2aDispatchFused:
         rwts: torch.Tensor,
     ):
         """Drop-in single-phase 16-src parallel dispatch over pre-quantized NVFP4 inputs."""
-        if _COMM_2K and (slots >= 24 or self.world > 16):
+        if _dep_a2a_config.use_two_kernels(self.world, slots):
             if self._tmask_buf is None or self._tmask_buf.shape[0] < slots:
                 self._tmask_buf = torch.empty(
                     (max(slots, 512),), dtype=torch.int32, device=xq.device
@@ -1164,6 +1163,8 @@ def build(
     c_disp: int = 2,
     invalid_id: int = -1,
 ) -> A2aDispatchFused:
+    if not _dep_a2a_config.supports_fusion(world):
+        raise ValueError(f"Fused dispatch with {world} ranks requires TRTLLM_QWEN4_EXP_COMM_2K=1")
     from tensorrt_llm._torch.moe.fused_moe.communication import nvlink_one_sided as _nos
 
     thop = _nos._tllm_internal.thop

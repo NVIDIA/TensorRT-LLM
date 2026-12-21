@@ -10,6 +10,8 @@ counted by `LamportSteps` over regions the shell's forward opens. The collective
 no kernel runs.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -316,6 +318,28 @@ def test_shell_step_is_one_region(comm):
     assert args[0] == "md" and args[5] == "sm"
 
 
+def test_dep32_fusion_requires_two_kernels(monkeypatch):
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
+        dep_a2a_combine_fold as fold,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
+        dep_a2a_dispatch_fused as dispatch,
+    )
+
+    monkeypatch.setattr(M._dep_a2a_config, "COMM_2K", False)
+    assert fold.supported(2560, 4, 10, 16)
+    assert not fold.supported(2560, 4, 10, 32)
+    with pytest.raises(ValueError, match="COMM_2K"):
+        fold.build(None, 0, 32, 2560, 10, 4, False)
+    with pytest.raises(ValueError, match="COMM_2K"):
+        dispatch.build(None, 0, 32, 2560, 512, 10)
+
+    monkeypatch.setattr(M._dep_a2a_config, "COMM_2K", True)
+    assert fold.supported(2560, 4, 10, 32)
+    assert M._dep_a2a_config.use_two_kernels(32, 1)
+    assert not M._dep_a2a_config.use_two_kernels(16, 1)
+
+
 def test_dep_a2a_dispatch_fused_poller_timeout_and_dep16_48row_no_zc(monkeypatch):
     """Every `poller(...)` call in `dep_a2a_dispatch_fused.py` forwards `timeout_cycles`
     (matching the 3/7/15-peer `_poll_all_*` arity), and with zero-copy disabled the 48-row DEP16
@@ -361,7 +385,7 @@ def test_dep_a2a_dispatch_fused_poller_timeout_and_dep16_48row_no_zc(monkeypatch
             return torch.zeros((48, 8), dtype=torch.bfloat16)
 
     monkeypatch.setattr(disp_mod, "_DISP2K_ZC", False)
-    monkeypatch.setattr(M, "_COMM_2K", True)
+    monkeypatch.setattr(M._dep_a2a_config, "COMM_2K", True)
     monkeypatch.setattr(M, "_DISP2K_INLINE_PASS1", False)
     monkeypatch.setattr(M, "_FUSED_ROUTER_SHARED", False)
     monkeypatch.setattr(M, "_dp_a2a_fold_forms", lambda *a, **kw: frozenset({"fin"}))
@@ -404,104 +428,146 @@ def test_dep_a2a_dispatch_fused_poller_timeout_and_dep16_48row_no_zc(monkeypatch
     assert ordinary_calls == []
 
 
-def test_fc12_in_place_preload_failure_aborts_every_rank(monkeypatch):
-    """When `in_place` is agreed before the first write and one rank fails mid-repack after
-    overwriting layer 0, every rank raises instead of falling back with corrupted primary weights.
-    When `in_place` is False (dual copy), failure falls back cleanly on every rank."""
+def _run_two_ranks(run):
+    """Give each rank the actual values from both participants in each collective."""
+    barrier = Barrier(2, timeout=10)
+    votes = [None, None]
+
+    class _Rank:
+        def __init__(self, rank):
+            self.rank = rank
+
+        def tp_allgather(self, value):
+            votes[self.rank] = value
+            barrier.wait()
+            gathered = list(votes)
+            barrier.wait()
+            return gathered
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        ranks = [executor.submit(run, _Rank(rank)) for rank in range(2)]
+        for rank in ranks:
+            rank.result()
+
+
+def test_fold_preparation_failure_skips_dispatch_on_both_ranks(monkeypatch):
+    def quantize(x, rank, *args):
+        if rank == 1:
+            raise RuntimeError("quantization failed")
+        return x, torch.zeros((x.shape[0], x.shape[1] // M._SF_VEC), dtype=torch.uint8)
+
+    monkeypatch.setattr(M, "fp4_quantize", quantize)
+    monkeypatch.setattr(M, "renorm_moe_routing_op", lambda logits, **kw: (logits.int(), logits))
+
+    def check_rank(dist):
+        core = SimpleNamespace(
+            _decode=SimpleNamespace(_layers=[SimpleNamespace(moe_gscale=dist.rank)]),
+            hidden=128,
+            hc_count=4,
+            topk=2,
+            num_experts=2,
+            dp_rank=dist.rank,
+            dp_size=2,
+        )
+        comm = SimpleNamespace(dispatch=lambda *args: pytest.fail("dispatch after a failed vote"))
+        errors = M._dp_a2a_fold_check(
+            core,
+            SimpleNamespace(comm=comm),
+            None,
+            4,
+            {"fin", "inject"},
+            torch.Generator(),
+            "cpu",
+            dist,
+        )
+        assert errors == dict.fromkeys(("fin", "inject"), "RuntimeError: quantization failed")
+
+    _run_two_ranks(check_rank)
+
+
+@pytest.mark.parametrize("in_place", [True, False], ids=["in_place_abort", "dual_copy_fallback"])
+def test_fc12_preload_failure_is_handled_across_ranks(monkeypatch, in_place):
+    """Fail rank 1 after one layer was repacked and exercise the real build's shared decision."""
     from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import (
+        dep_a2a_combine_fold as fold,
+    )
     from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe import fc12_bridge as fb
 
-    class _FakeRunner:
-        def __init__(self):
-            self._compiled = object()
-            self._ws_cap = 0
+    monkeypatch.setattr(Distributed, "get", staticmethod(lambda mapping: mapping.dist))
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12", "1")
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_MAX_M", "256")
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_INPLACE", "1" if in_place else "0")
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_DUAL_COPY", "0" if in_place else "1")
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
 
-        def ensure_workspace(self, cap, inter, hidden, dev, num_layers=64):
-            self._ws_cap = max(self._ws_cap, cap)
+    # The synthetic kernel checks succeed on both ranks. The real preload below fails.
+    monkeypatch.setattr(M, "_load_fc12_bridge", lambda: fb)
+    monkeypatch.setattr(M, "renorm_moe_routing_op", lambda logits, **kw: (logits.int(), logits))
+    monkeypatch.setattr(M, "_eplb544_map_ids", lambda core, layer, ids, **kw: ids)
+    monkeypatch.setattr(
+        M,
+        "fp4_quantize",
+        lambda x, *args: (x, torch.zeros((x.shape[0], x.shape[1] // M._SF_VEC), dtype=torch.uint8)),
+    )
+    monkeypatch.setattr(
+        M, "_dp_a2a_routed_front", lambda *args: SimpleNamespace(g2=None, w=None, e2p=None)
+    )
+    monkeypatch.setattr(fold, "finalize_reference", lambda *args: torch.ones(1))
+    monkeypatch.setattr(
+        fb,
+        "_get_runner",
+        lambda *args, **kw: SimpleNamespace(ensure_workspace=lambda *a, **k: None),
+    )
 
-    def _run_two_ranks(in_place_flag: bool, fail_on_layer1: bool):
-        outcomes = []
-        # Pre-compute per-rank preload outcomes in lock step to emulate tp_allgather.
-        rank_results = []
-        for rank in (0, 1):
-            layers = [
-                SimpleNamespace(
-                    fc1_w=torch.full((2, 128, 8), 10 + i, dtype=torch.uint8),
-                    fc1_s=torch.full((2, 128, 1), 20 + i, dtype=torch.uint8),
-                )
-                for i in range(2)
-            ]
-            core = SimpleNamespace(
-                hidden=128,
-                local_experts=2,
-                topk=10,
-                dp_size=4,
-                dp_rank=rank,
-                max_verify_rows=4,
-                num_experts=8,
-                mapping=SimpleNamespace(rank=rank, tp_rank=rank, tp_size=2),
-                model_config=SimpleNamespace(cuda_graph_batch_sizes=[4]),
-                _decode=SimpleNamespace(_layers=layers),
+    def repack(core, layer, hidden, in_place):
+        if core.dp_rank == 1 and layer is core._decode._layers[1]:
+            raise RuntimeError("OOM on layer 1")
+        if in_place:
+            layer.fc1_w.fill_(99)
+        else:
+            core._fc12_repacked = {id(layer): layer.fc1_w.clone()}
+        return layer.fc1_w, layer.fc1_s
+
+    monkeypatch.setattr(fb, "_repack_layer_fc1", repack)
+
+    def build_rank(dist):
+        layers = [
+            SimpleNamespace(
+                fc1_w=torch.full((2, 128, 8), 10 + i, dtype=torch.uint8),
+                fc1_s=torch.full((2, 128, 1), 20 + i, dtype=torch.uint8),
+                moe_gscale=None,
             )
-            monkeypatch.setenv("TRTLLM_QWEN4_EXP_DEP_FUSED_FC12", "1")
-            monkeypatch.setenv(
-                "TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_INPLACE", "1" if in_place_flag else "0"
-            )
-            monkeypatch.setenv(
-                "TRTLLM_QWEN4_EXP_DEP_FUSED_FC12_DUAL_COPY", "0" if in_place_flag else "1"
-            )
-            monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-            monkeypatch.setattr(fb, "_get_runner", lambda *a, **kw: _FakeRunner())
+            for i in range(2)
+        ]
+        core = SimpleNamespace(
+            hidden=128,
+            local_experts=2,
+            topk=2,
+            dp_size=2,
+            dp_rank=dist.rank,
+            max_verify_rows=4,
+            num_experts=4,
+            mapping=SimpleNamespace(rank=dist.rank, dist=dist),
+            model_config=SimpleNamespace(cuda_graph_batch_sizes=[16]),
+            _decode=SimpleNamespace(_layers=layers),
+        )
+        state = SimpleNamespace(tactics={128: (128,)}, views={128: [(None, None, torch.empty(1))]})
+        a2a = SimpleNamespace(routed={128}, states={128: state}, fold_rows={64: {"fin"}})
+        notes = []
+        if in_place:
+            with pytest.raises(RuntimeError, match="in-place preload failed across ranks:.*OOM"):
+                M._dp_a2a_fc12_build(core, a2a, torch.device("cpu"), notes)
+            assert int(layers[0].fc1_w[0, 0, 0]) == 99
+        else:
+            M._dp_a2a_fc12_build(core, a2a, torch.device("cpu"), notes)
+            assert notes == ["DEP_FUSED_FC12 preload failed: RuntimeError: OOM on layer 1"]
+            assert core._fc12_repacked == {}
+            assert [int(layer.fc1_w[0, 0, 0]) for layer in layers] == [10, 11]
+        assert not core._fc12_ready
 
-            call_idx = [0]
-
-            def _fake_repack(c, layer, hidden, in_place, _rank=rank, _ci=call_idx):
-                idx = _ci[0]
-                _ci[0] += 1
-                if in_place:
-                    layer.fc1_w.fill_(99)
-                if fail_on_layer1 and _rank == 1 and idx == 1:
-                    raise RuntimeError("OOM on layer 1")
-                return layer.fc1_w, layer.fc1_s
-
-            monkeypatch.setattr(fb, "_repack_layer_fc1", _fake_repack)
-            err = ""
-            try:
-                ok = fb.preload_core_fc12(
-                    core,
-                    max_g_served=256,
-                    in_place=in_place_flag,
-                    runner_max_m={128: 16384},
-                )
-                if not ok:
-                    err = "preload returned False"
-            except Exception as exc:  # noqa: BLE001
-                err = f"{type(exc).__name__}: {exc}"
-            rank_results.append((core, err, bool(getattr(core, "_fc12_weights_mutated", False))))
-
-        # Both ranks now evaluate the same collective result `(perrs, any_mutated)`.
-        perrs = [e for _, e, _ in rank_results if e]
-        any_mutated = any(m for _, _, m in rank_results)
-        for core, _, _ in rank_results:
-            if perrs and in_place_flag and any_mutated:
-                outcomes.append("raise")
-            elif perrs:
-                outcomes.append("fallback")
-            else:
-                outcomes.append("ready")
-        return outcomes, rank_results
-
-    # In-place with rank 1 failing on layer 1 after layer 0 was overwritten -> BOTH ranks abort.
-    outcomes_ip, res_ip = _run_two_ranks(in_place_flag=True, fail_on_layer1=True)
-    assert outcomes_ip == ["raise", "raise"]
-    assert res_ip[0][2] is True and res_ip[1][2] is True
-
-    # Dual-copy with rank 1 failing on layer 1 -> original weights intact, BOTH ranks fall back.
-    outcomes_dc, res_dc = _run_two_ranks(in_place_flag=False, fail_on_layer1=True)
-    assert outcomes_dc == ["fallback", "fallback"]
-    assert res_dc[0][2] is False and res_dc[1][2] is False
-    assert int(res_dc[1][0]._decode._layers[0].fc1_w[0, 0, 0]) == 10
-    assert Distributed is not None
+    _run_two_ranks(build_rank)
 
 
 def test_fc12_preload_sizes_dep16_n256_and_dep8_moe_sort_fallback_for_capture(monkeypatch):

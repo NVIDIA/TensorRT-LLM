@@ -38,6 +38,7 @@ l0_b300:
   - unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_kernels.py::test_router_adaptive_route_is_bitwise_its_definition
   - unittest/_torch/moe/test_moe_module.py::test_dsv4_fused_route_quant_matches_separate_launches
   - unittest/_torch/modules/test_bf16_lm_head_sm103.py
+  - unittest/_torch/modules/test_mhc.py::test_sm103_mid_tma40_mhc_fold_accuracy_and_graph
   - unittest/_torch/modules/test_gated_mlp.py::test_fp8_block_scale_mlp_small_m_matches_deep_gemm
   # Three disjoint attention batches use the default per-entry timeout.
   # cpu_only cases run on CPU. kernels/parallel_hw_agnostic GPU cases run on
@@ -57,6 +58,7 @@ l0_b300:
   - unittest/_torch/attention/sparse/csa2/test_indexer.py -k "test_sm103_candidate_prefill"
   - unittest/_torch/attention/sparse/csa2/test_steady_page_tables.py::test_dynamic_batch_owner_copy_after_intervening_conversion
   - unittest/_torch/attention/sparse/csa2/test_block_select.py
+  - unittest/_torch/attention/sparse/csa2/test_gen_fmha.py
   - unittest/_torch/modeling/test_qsa_runtime_wiring.py
   - unittest/_torch/modeling/test_qwen4_exp_support.py
   - unittest/_torch/modeling/test_kimi_k3_mla.py -k "nvfp4 or layerwise"
@@ -143,6 +145,7 @@ l0_b300:
   - unittest/_torch/modeling_v2/norm TIMEOUT (30)
   - unittest/_torch/modeling_v2/quantization TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/deepseek_v3/r1_0528_nvfp4__sm_10x__default TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/ergo/ops TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_nvfp4__sm_10x__tp4 TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4 TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/test_draft_front.py

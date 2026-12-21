@@ -1312,6 +1312,7 @@ def _qsa_index_scores_flat(
         and compress_ratio == 4
         and q.stride(1) == dim
         and block_table.stride(0) == block_table.shape[1]
+        # Each 64-column CuTe tile addresses whole compressed pages.
         and 64 % (tokens_per_block // compress_ratio) == 0
         and max_blocks % 2 == 0
         and triton.cdiv(rows, rows_per_request) <= 128

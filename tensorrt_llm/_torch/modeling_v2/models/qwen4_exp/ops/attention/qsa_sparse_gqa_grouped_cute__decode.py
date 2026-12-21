@@ -2431,9 +2431,18 @@ def _compile_plan(pkey: tuple, plan_kw: dict, plan_args: tuple):
 def takes_grouped(
     q, k_cache, selected_tokens, rows_per_request, min_groups: int = MIN_GROUPS
 ) -> bool:
-    """Whether `sparse_gqa_grouped` serves this call (on shapes only, so a per-capture constant):
-    an e4m3 pool on SM103/SM107, 2..4 rows a request, at least `min_groups` groups (`MIN_GROUPS`
-    unless the caller asks for as few as `SMALL_MIN_GROUPS`), a shared-memory plan."""
+    """Check an expanded selection against the grouped kernel's launch constraints."""
+    return takes_grouped_width(q, k_cache, selected_tokens.shape[1], rows_per_request, min_groups)
+
+
+def takes_grouped_width(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    width: int,
+    rows_per_request: int,
+    min_groups: int = MIN_GROUPS,
+) -> bool:
+    """Check the expanded token width before allocating packed or expanded selections."""
     if not SMALL_MIN_GROUPS <= int(min_groups):
         raise ValueError(f"min_groups={min_groups}: at least {SMALL_MIN_GROUPS}")
     if q.dim() != 3 or k_cache.dim() != 4 or k_cache.dtype != torch.float8_e4m3fn:
@@ -2449,7 +2458,7 @@ def takes_grouped(
     if not archs.fast_path("qsa_grouped_decode", torch.cuda.get_device_capability(q.device)):
         return False
     group = num_q_heads // k_cache.shape[1]
-    return _layout(rpr, group, selected_tokens.shape[1], 1) is not None
+    return _layout(rpr, group, width, 1) is not None
 
 
 def _compile_grouped(key: tuple, kern_kw: dict, compile_args: tuple):
@@ -2867,6 +2876,7 @@ class QsaSparseGqaGroupedCute(OpWrapper):
     """
 
     serves = staticmethod(takes_grouped)
+    serves_width = staticmethod(takes_grouped_width)
 
     def __call__(
         self,

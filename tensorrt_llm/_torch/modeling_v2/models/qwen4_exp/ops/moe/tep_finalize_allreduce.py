@@ -2045,12 +2045,13 @@ def _alloc_symmetric(shape, world: int, rank: int, dev, mapping=None):
         for s in shape:
             numel *= int(s)
         nbytes = numel * 2
-        mem = TpMnnvlMemory(mapping, nbytes)
         buffer = None
         peer_buffers = None
         peers = None
         err = None
         try:
+            # Mapping peer handles can still fail locally after the constructor's last exchange.
+            mem = TpMnnvlMemory(mapping, nbytes)
             all_buf = mem.as_torch_strided_tensor(torch.bfloat16)
             buffer = all_buf[rank, :numel].view(shape)
             buffer.view(torch.int16).fill_(_NEG_ZERO_BF16_I16)
