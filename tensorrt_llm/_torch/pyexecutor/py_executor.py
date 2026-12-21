@@ -6841,7 +6841,11 @@ class PyExecutor:
                     sample_state_scheduled_requests,
                     attn_metadata,
                     kv_cache_dtype_byte_size,
-                    skip_kv_cache_manager=self._is_kv_manager_v2)
+                    skip_kv_cache_manager=self._is_kv_manager_v2,
+                    # During shutdown each PP rank drains its own queue. No
+                    # matching compression collective is guaranteed then.
+                    skip_kv_cache_compression=(self._requires_lockstep_updates
+                                               and self._event_loop_completed))
 
                 self._remove_inflight_ids(scheduled_requests)
 

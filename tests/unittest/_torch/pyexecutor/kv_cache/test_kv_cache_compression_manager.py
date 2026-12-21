@@ -229,8 +229,10 @@ class TestBaseABC:
 
 
 class TestResourceManagerAPI:
-    @pytest.mark.parametrize("skip_target", [False, True])
-    def test_update_preserves_other_managers_and_metadata(self, skip_target: bool) -> None:
+    @pytest.mark.parametrize("skip_target,draining", [(False, False), (True, False), (True, True)])
+    def test_update_preserves_other_managers_and_metadata(
+        self, skip_target: bool, draining: bool
+    ) -> None:
         calls = []
         metadata = MagicMock(name="attention_metadata")
         draft = MagicMock(name="draft_kv_cache_manager")
@@ -248,12 +250,19 @@ class TestResourceManagerAPI:
         )
         batch = _batch(generation=[_req(1)])
 
-        manager.update_resources(batch, metadata, 2.0, skip_kv_cache_manager=skip_target)
+        manager.update_resources(
+            batch,
+            metadata,
+            2.0,
+            skip_kv_cache_manager=skip_target,
+            skip_kv_cache_compression=draining,
+        )
 
         expected = [("draft", (batch,))]
         if not skip_target:
             expected.append(("target", (batch, metadata, 2.0)))
-        expected.append(("compression", (batch,)))
+        if not draining:
+            expected.append(("compression", (batch,)))
         assert calls == expected
 
     def test_real_v2_target_receives_relocation_metadata(self):

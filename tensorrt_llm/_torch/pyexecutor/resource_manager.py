@@ -3091,6 +3091,7 @@ class KVCacheCompressionManager(BaseResourceManager):
     # Declare the stages that exchange data on this deployment before the executor starts.
     cross_rank_stages: Tuple[CompressionStage, ...] = ()
     uses_context_for_eviction = False
+    _sync_pp_observations = False
     _missing_context_ids: Optional[Set[int]] = None
     _context_batches: WeakValueDictionary[int, "ScheduledRequests"]
     _agreed_missing_ids: Optional[Set[int]] = None
@@ -3133,10 +3134,13 @@ class KVCacheCompressionManager(BaseResourceManager):
                 draft_kv_cache_manager, KVCacheManagerV2):
             raise TypeError(
                 "draft KV-cache compression requires KVCacheManagerV2")
-        if self._missing_context_ids is not None and not self.cross_rank_stages:
+        if self._missing_context_ids is not None:
             mapping = kv_cache_manager.mapping
-            if mapping.tp_size > 1 and mapping.tp_group_shares_requests:
+            if (not self.cross_rank_stages and mapping.tp_size > 1
+                    and mapping.tp_group_shares_requests):
                 self.cross_rank_stages = ("input", )
+            self._sync_pp_observations = (self.config.changes_physical_kv_length
+                                          and mapping.pp_size > 1)
         self.kv_cache_manager = kv_cache_manager
         self.draft_kv_cache_manager = draft_kv_cache_manager
         kv_cache_manager.kv_compression_manages_history = (
@@ -3257,12 +3261,20 @@ class KVCacheCompressionManager(BaseResourceManager):
         if self._agreed_missing_ids is not None:
             return self._agreed_missing_ids
         mapping = self.kv_cache_manager.mapping
-        if not mapping.tp_group_shares_requests or mapping.tp_size == 1:
-            return missing
-        group = Distributed.get(mapping)
-        # All ranks participate with their local set, even when it is empty.
-        peers = group.tp_allgather(missing, small_payload=True, prefer_cpu=True)
-        return set().union(*peers) if any(peers) else missing
+        # Reduce within each shared TP group first. Each PP group then sees
+        # every stage's exclusions, without mixing independent attention DP requests.
+        if mapping.tp_size > 1 and mapping.tp_group_shares_requests:
+            peers = Distributed.get(mapping).tp_allgather(missing,
+                                                          small_payload=True,
+                                                          prefer_cpu=True)
+            if any(peers):
+                missing = set().union(*peers)
+        if self._sync_pp_observations:
+            stages = Distributed.get(mapping).pp_allgather(missing,
+                                                           prefer_cpu=True)
+            if any(stages):
+                missing = set().union(*stages)
+        return missing
 
     def on_context_step_end(self, requests: List["LlmRequest"],
                             **kwargs) -> None:
@@ -3418,8 +3430,8 @@ class ResourceManager:
         """A rank cannot skip an update while its peers enter a compression collective."""
         manager = self.resource_managers.get(
             ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
-        return isinstance(manager, KVCacheCompressionManager) and bool(
-            manager.cross_rank_stages)
+        return isinstance(manager, KVCacheCompressionManager) and (bool(
+            manager.cross_rank_stages) or manager._sync_pp_observations)
 
     @property
     def context_chunk_callback(
@@ -3542,6 +3554,7 @@ class ResourceManager:
         attn_metadata: Optional["AttentionMetadata"] = None,
         kv_cache_dtype_byte_size: Optional[float] = None,
         skip_kv_cache_manager: bool = False,
+        skip_kv_cache_compression: bool = False,
     ):
         for resource_type, resource_manager in self.resource_managers.items():
             if hasattr(resource_manager, "update_resources"):
@@ -3551,7 +3564,8 @@ class ResourceManager:
                     resource_manager.update_resources(scheduled_batch,
                                                       attn_metadata,
                                                       kv_cache_dtype_byte_size)
-                else:
+                elif not (skip_kv_cache_compression and resource_type
+                          == ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER):
                     resource_manager.update_resources(scheduled_batch)
 
     def free_resources(self, request: LlmRequest):

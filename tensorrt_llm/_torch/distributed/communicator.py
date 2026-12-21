@@ -230,7 +230,10 @@ class Distributed(ABC):
         def tp_gather(self, obj: _T, root: int = 0, /) -> list[_T] | None:
             ...
 
-        def pp_allgather(self, obj: _T) -> list[_T]:
+        def pp_allgather(self,
+                         obj: _T,
+                         *,
+                         prefer_cpu: bool = False) -> list[_T]:
             ...
 
         def pp_broadcast(self, obj: object, root: int = 0) -> Any:
@@ -1249,7 +1252,10 @@ class MPIDist(Distributed):
 
     def pp_allgather(self,
                      obj: object,
-                     chunk_size: int = 4 * 1024 * 1024) -> object:
+                     chunk_size: int = 4 * 1024 * 1024,
+                     *,
+                     prefer_cpu: bool = False) -> object:
+        # MPI object gathers already run on the host.
         with self._record_mpi("pp_allgather",
                               "pp",
                               payload=obj,
@@ -2225,7 +2231,7 @@ class TorchDist(Distributed):
             return output_list
 
     @log_op
-    def pp_allgather(self, obj):
+    def pp_allgather(self, obj, *, prefer_cpu: bool = False):
         if isinstance(obj, torch.Tensor):
             output_list = [
                 torch.empty_like(obj)
@@ -2233,14 +2239,12 @@ class TorchDist(Distributed):
             ]
             dist.all_gather(output_list, obj, group=self.mapping.pp_group_pg)
             return output_list
-        elif (vote_pg := self._cuda_obj_pg("pp")) is not None:
+        vote_pg = None if prefer_cpu else self._cuda_obj_pg("pp")
+        if vote_pg is not None:
             return self._cuda_allgather_object(obj, vote_pg)
-        else:
-            output_list = [None] * self.mapping.pp_group_pg.size()
-            dist.all_gather_object(output_list,
-                                   obj,
-                                   group=self.mapping.pp_group_pg)
-            return output_list
+        output_list = [None] * self.mapping.pp_group_pg.size()
+        dist.all_gather_object(output_list, obj, group=self.mapping.pp_group_pg)
+        return output_list
 
     @log_op
     def pp_gather(self, obj, dst=0):

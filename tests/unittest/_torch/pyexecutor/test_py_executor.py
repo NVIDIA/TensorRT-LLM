@@ -7548,7 +7548,7 @@ def test_non_last_pp_rank_drains_every_relay_send():
     assert waited == [0, 1, 2, 3]
 
 
-@pytest.mark.parametrize("loop", ["overlap", "pp"])
+@pytest.mark.parametrize("loop", ["overlap", "pp", "pp_drain"])
 def test_v2_generation_update_runs_before_cancel_and_responses(loop):
     executor = object.__new__(PyExecutor)
     executor.kv_connector_manager = None
@@ -7583,6 +7583,8 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
         executor._merge_pending_transfer_responses = Mock()
         executor._process_previous_batch()
     else:
+        executor._requires_lockstep_updates = True
+        executor._event_loop_completed = loop == "pp_drain"
         executor._update_requests = Mock()
         executor.speculation_gate = None
         executor._update_v2_context_resources = Mock()
@@ -7620,8 +7622,11 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
 
     assert events == ["target_update", "cancel", "responses", "other_updates"]
     executor.kv_cache_manager.update_resources.assert_called_once_with(batch, metadata, 2.0)
+    expected = {"skip_kv_cache_manager": True}
+    if loop != "overlap":
+        expected["skip_kv_cache_compression"] = loop == "pp_drain"
     executor.resource_manager.update_resources.assert_called_once_with(
-        batch, metadata, 2.0, skip_kv_cache_manager=True
+        batch, metadata, 2.0, **expected
     )
 
 

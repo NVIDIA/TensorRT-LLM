@@ -166,10 +166,13 @@ The existing `on_context_step_end` still receives only completed prompts.
 Return the IDs of requests with missing observations from `on_context_chunk_end`.
 A local observer alone requires no rank coordination. Set
 `uses_context_for_eviction = True` if candidate selection needs these observations.
-For this case and for observers with a final-context hook, ranks sharing requests
-exchange missing IDs on the CPU once per update. Local misses persist until
-release or replay. Peer misses apply only to that update. The final-context
-hook only sees live requests observed in the same forward.
+For these consumers and final-context hooks, ranks sharing requests exchange
+missing IDs on the CPU. If compression can shorten KV, PP stages also share
+these exclusions within each pipeline. A miss on one stage skips that request
+on all stages. Independent attention DP requests stay separate.
+Each group participates once per resource update, even with no local misses.
+The final-context hook and eviction use the same result. Local misses persist
+until release or replay. Peer misses apply only to that update.
 A callback must not raise for missing data. Unexpected errors propagate after
 the forward stream handoff.
 

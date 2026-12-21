@@ -361,33 +361,45 @@ def test_shared_decision_checks_even_empty_ranks_before_scoring() -> None:
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("consumes", [False, True])
-def test_chunk_observation_only_requires_tp_agreement_for_consumers(consumes):
+@pytest.mark.parametrize("consumes, shrinks", [(False, True), (True, False)])
+def test_chunk_observation_only_requires_tp_agreement_for_consumers(consumes, shrinks):
     class Observer(_FixedPositions):
-        capabilities = EvictionCapabilities(kv_layouts=("dense_kv",), parallelism=("tp",))
+        capabilities = EvictionCapabilities(kv_layouts=("dense_kv",), parallelism=("tp", "pp"))
         uses_context_for_eviction = consumes
 
         def on_context_chunk_end(self, requests):
             return None
 
     cache = make_fake_v2()
-    cache.mapping = Mapping(world_size=2, rank=0, tp_size=2)
-    policy = Observer(config=SimpleNamespace(changes_physical_kv_length=False))
+    cache.mapping = Mapping(world_size=4, rank=0, tp_size=2, pp_size=2)
+    policy = Observer(config=SimpleNamespace(changes_physical_kv_length=shrinks))
     policy.bind_kv_cache_managers(cache)
     assert policy.cross_rank_stages == (("input",) if consumes else ())
     with mock.patch.object(Distributed, "get") as group:
         group.return_value.tp_allgather.return_value = [set(), set()]
         policy.update_resources(ScheduledRequests())
         assert group.return_value.tp_allgather.call_count == int(consumes)
+        group.return_value.pp_allgather.assert_not_called()
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("missing_on", ["local", "peer"])
-def test_missing_context_skips_only_that_request_on_every_rank(missing_on):
+@pytest.mark.parametrize(
+    "tp,pp,attention_dp,missing_on",
+    [
+        (2, 1, False, "local"),
+        (2, 1, False, "tp"),
+        (1, 3, False, "pp"),
+        (2, 2, False, "tp"),
+        (2, 2, True, "pp"),
+    ],
+)
+def test_missing_context_skips_only_that_request_on_every_rank(tp, pp, attention_dp, missing_on):
     from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
 
     class Observer(TokenEvictionManager):
-        capabilities = EvictionCapabilities(kv_layouts=("dense_kv",), parallelism=("tp",))
+        capabilities = EvictionCapabilities(
+            kv_layouts=("dense_kv",), parallelism=("tp", "pp", "attention_dp")
+        )
 
         def on_context_chunk_end(self, requests):
             return (
@@ -407,10 +419,13 @@ def test_missing_context_skips_only_that_request_on_every_rank(missing_on):
             return source_length > 4
 
     cache = make_fake_v2()
-    cache.mapping = Mapping(world_size=2, rank=0, tp_size=2)
+    cache.mapping = Mapping(
+        world_size=tp * pp, rank=0, tp_size=tp, pp_size=pp, enable_attention_dp=attention_dp
+    )
     method = Observer(config=SimpleNamespace(changes_physical_kv_length=True))
     method.bind_kv_cache_managers(cache)
     resources = ResourceManager({ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER: method})
+    assert resources.requires_lockstep_updates
     observe = resources.context_chunk_callback
     assert observe is not None
     first, second = [
@@ -440,17 +455,27 @@ def test_missing_context_skips_only_that_request_on_every_rank(missing_on):
         method.prepare_resources(batch)
         observe(batch, requests)
         group.assert_not_called()
-        peer = {first.py_request_id} if missing_on == "peer" else set()
+        peer = {first.py_request_id}
+        tp_miss = peer if missing_on == "tp" else set()
+        pp_miss = peer if missing_on == "pp" else set()
         comm = group.return_value
-        comm.tp_allgather.side_effect = lambda ids, **kw: [ids, peer]
+        comm.tp_allgather.side_effect = lambda ids, **kw: [ids, tp_miss]
+        comm.pp_allgather.side_effect = lambda ids, **kw: [ids, pp_miss] + [set()] * (pp - 2)
         comm.tp_allgather_int64.side_effect = lambda rows, **kw: np.stack((rows, rows))
         method.update_resources(batch)
-        assert comm.tp_allgather.call_count == 1
-        assert comm.tp_allgather.call_args.kwargs["prefer_cpu"]
+        shared_tp = tp > 1 and not attention_dp
+        assert comm.tp_allgather.call_count == int(shared_tp)
+        if shared_tp:
+            assert comm.tp_allgather.call_args.kwargs["prefer_cpu"]
+        if pp > 1:
+            # Make the TP peer's miss visible in the other stages of the pipeline.
+            comm.pp_allgather.assert_called_once_with(tp_miss, prefer_cpu=True)
+        else:
+            comm.pp_allgather.assert_not_called()
         assert method.completed == [second]
         (item,) = method.candidates
         assert item.request is second
-        assert comm.tp_allgather_int64.call_count == 2
+        assert comm.tp_allgather_int64.call_count == (2 if shared_tp else 0)
         assert bool(method._missing_context_ids) == (missing_on == "local")
         assert not method.collect_eviction_requests([])
         peer.clear()
