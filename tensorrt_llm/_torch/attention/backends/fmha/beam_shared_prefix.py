@@ -17,8 +17,8 @@
 
 A decode step is split in two parts and merged with the log-sum-exp recombination:
 
-* **prefix**: one paged-prefill call (FlashInfer, or FA4 with ``TLLM_BEAM_SHARED_PREFIX_BACKEND=fa4``)
-  where a request's ``beam_width`` queries attend the shared prompt through beam 0's page table;
+* For the prefix, FlashInfer, FA4 or native TRTLLM-Gen reads the shared prompt through
+  beam zero's page table for all beams.
 * **tail**: the generated positions, gathered per beam through ``cache_indirection``, plus the
   current token from the layer input.
 
@@ -52,7 +52,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     PredefinedAttentionMask,
 )
 from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
-from tensorrt_llm._utils import maybe_pin_memory, prefer_pinned
+from tensorrt_llm._utils import is_sm_100f, maybe_pin_memory, prefer_pinned
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantMode
@@ -80,11 +80,12 @@ LIB_NAME = "beam_shared_prefix"
 MAX_TAIL_ENV = "TLLM_BEAM_SHARED_PREFIX_MAX_TAIL"
 DEFAULT_MAX_TAIL = 8
 BACKEND_ENV = "TLLM_BEAM_SHARED_PREFIX_BACKEND"
-"""FlashInfer prefill backend for the prefix call. Default ``fa2``, the kernel
+"""Prefix kernel. Native TRTLLM-Gen uses ``trtllm-gen`` on SM10x. Default ``fa2``, the kernel
 family the TRTLLM FlashInfer backend pins for paged prefill; ``fa3`` or
 ``auto`` select the Hopper kernels. ``fa4`` runs the prefix through the FlashAttention-4 kernels
 shared with the n-sample library (``shared_prefix_fa4``; SM90, bf16, head size 64 or 128)."""
 DEFAULT_BACKEND = "fa2"
+NATIVE_BACKEND = "trtllm-gen"
 FA4_BACKEND = "fa4"
 FUSED_TAIL_ENV = "TLLM_BEAM_SHARED_PREFIX_FUSED_TAIL"
 """Set to 0 to run the tail attention and merge as separate PyTorch ops instead of
@@ -392,7 +393,7 @@ def _kv_manager_supported(kv_cache_manager) -> bool:
 def metadata_eligible(metadata: "TrtllmAttentionMetadata") -> bool:
     """Batch-level preconditions shared by planning and library selection."""
     return (
-        IS_FLASHINFER_AVAILABLE
+        (IS_FLASHINFER_AVAILABLE or _backend_from_env() == NATIVE_BACKEND)
         and metadata.beam_width > 1
         and metadata.num_generations > 0
         and not metadata.is_cross
@@ -678,6 +679,66 @@ def _create_wrapper(
     )
 
 
+def _native_prefix(
+    q: torch.Tensor,
+    pool: torch.Tensor,
+    pages: torch.Tensor,
+    lengths: torch.Tensor,
+    workspace: torch.Tensor,
+    beam_width: int,
+    sm_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read beam zero's prompt and return the prefix output and base-2 LSE in beam order."""
+    from .trtllm_gen_prepared_decode import trtllm_gen_gqa_decode, trtllm_gen_paged_context
+
+    rows, heads, dim = q.shape
+    batch = rows // beam_width
+    kv_heads = pool.size(2)
+    group = heads // kv_heads
+    bound = pages.size(1) * pool.size(3)
+    # A single query per request sees the complete prompt. Fold beams into each KV
+    # head's query group when the result fits the native decode probe's 32:1 limit.
+    if beam_width * group <= 32:
+        folded = q.view(batch, beam_width, kv_heads, group, dim).transpose(1, 2)
+        result = trtllm_gen_gqa_decode(
+            folded.reshape(batch, beam_width * heads, dim),
+            pool,
+            workspace,
+            pages,
+            lengths,
+            bound,
+            bmm1_scale=sm_scale,
+            return_lse=True,
+        )
+        assert isinstance(result, tuple)
+        out, lse = result
+        out = out.view(batch, kv_heads, beam_width, group, dim).transpose(1, 2)
+        lse = lse.view(batch, kv_heads, beam_width, group).transpose(1, 2)
+        return out.reshape_as(q).contiguous(), lse.reshape(rows, heads).contiguous()
+
+    # Wider groups use a dense context launch with one query per beam.
+    cu_q = torch.arange(0, rows + 1, beam_width, dtype=torch.int32, device=q.device)
+    cu_kv = torch.nn.functional.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
+    out = torch.empty_like(q)
+    lse = torch.empty((rows, heads), dtype=torch.float32, device=q.device)
+    trtllm_gen_paged_context(
+        q,
+        pool,
+        pages,
+        lengths,
+        cu_q,
+        cu_kv,
+        beam_width,
+        bound,
+        out,
+        causal=False,
+        q_scaling=1.0 / (sm_scale * math.sqrt(dim)),
+        lse=lse,
+        shared_page_ids=True,
+    )
+    return out, lse
+
+
 def _step_indices(
     state: _BeamStepState, metadata: "TrtllmAttentionMetadata", num_pages: int
 ) -> _StepIndices:
@@ -825,7 +886,10 @@ class BeamSharedPrefixFmha(PhasedFmha):
     @classmethod
     def _is_available(cls, attn: "TrtllmAttention") -> bool:
         """Whether this layer's attention module can use the library."""
-        if not IS_FLASHINFER_AVAILABLE:
+        if _backend_from_env() == NATIVE_BACKEND:
+            if not is_sm_100f():
+                return False
+        elif not IS_FLASHINFER_AVAILABLE:
             return False
         if (
             getattr(attn, "is_mla_enable", False)
@@ -979,13 +1043,16 @@ class BeamSharedPrefixFmha(PhasedFmha):
         sm_scale = 1.0 / (math.sqrt(head_dim) * attn.q_scaling)
         key = _PlanKey(num_heads, num_kv_heads, head_dim, qkv.dtype, sm_scale)
         use_fa4 = state.config.fa4
+        native = state.config.backend == NATIVE_BACKEND
         wrapper = None
         slot = None
         if use_fa4:
             slot = state.fa4_slots.get(key)
         else:
             wrapper = state.wrappers.get(key)
-        if (slot if use_fa4 else wrapper) is None or state.planned_step.get(key) != plan.step:
+        if not native and (
+            (slot if use_fa4 else wrapper) is None or state.planned_step.get(key) != plan.step
+        ):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError(
                     f"{type(self).__name__}: the prefix plan was requested during CUDA graph "
@@ -1035,7 +1102,27 @@ class BeamSharedPrefixFmha(PhasedFmha):
                 _sync_checkpoint(f"layer {attn.layer_idx}: KV write")
 
         # Shared prefix: all beams of a request against the prompt KV.
-        if use_fa4:
+        if native:
+            # All beams share beam zero's prompt. Derive lengths and page IDs on device
+            # so replay reads the current step, including empty prompt placeholders.
+            prompt = slice(metadata.num_contexts, metadata.num_contexts + rows, plan.beam_width)
+            lengths = (
+                torch.minimum(
+                    metadata.prompt_lens_cuda_runtime[prompt],
+                    metadata.kv_lens_cuda_runtime[prompt] - 1,
+                )
+                .clamp_min(1)
+                .to(torch.int32)
+            )
+            pages = (
+                metadata.kv_cache_block_offsets[state.pool_index, prompt, 0, :] // state.page_stride
+            )
+            q_contig = q.contiguous()
+            prefix_out, prefix_lse = _native_prefix(
+                q_contig, pool, pages, lengths, params.workspace, plan.beam_width, sm_scale
+            )
+            lse_scale = 1.0
+        elif use_fa4:
             # FlashAttention-4: normalized output [rows, heads, dim] and natural-log LSE
             # [heads, rows] (the fused kernel reads it through strides).
             fa4 = slot.prefix
@@ -1050,7 +1137,7 @@ class BeamSharedPrefixFmha(PhasedFmha):
             prefix_out, prefix_lse = wrapper.run(q_contig, pool, return_lse=True)
             lse_scale = 1.0
         if check:
-            _sync_checkpoint(f"layer {attn.layer_idx}: FlashInfer prefix attention")
+            _sync_checkpoint(f"layer {attn.layer_idx}: Shared-prefix attention")
             _check_prefix_against_reference(
                 state,
                 metadata,
@@ -1283,7 +1370,7 @@ def _check_prefix_against_reference(
     tol_out, tol_lse = 5e-2, 2e-2
     if worst_out > tol_out or worst_lse > tol_lse:
         raise RuntimeError(
-            f"{LIB_NAME} check: FlashInfer prefix attention disagrees with the dense reference "
+            f"{LIB_NAME} check: Shared-prefix attention disagrees with the dense reference "
             f"at layer {layer_idx}: max |out| diff / (1 + |ref|) {worst_out:.4f}, max |lse2| "
             f"diff {worst_lse:.4f} (backend {state.config.backend})"
         )

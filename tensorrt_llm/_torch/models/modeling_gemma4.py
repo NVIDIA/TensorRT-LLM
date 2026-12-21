@@ -518,9 +518,8 @@ class Gemma4Attention(QKNormRoPEAttention):
             # the rotate split, matching HF's rotate_half(head_dim//2) pairing.
             self.rotary_emb.head_dim = layer_head_dim
 
-        # With FlashInfer, use trtllm-gen only on datacenter Blackwell and FA2
-        # elsewhere. The TRTLLM backend selects phased FMHA directly and does
-        # not expose this FlashInfer option.
+        # Shared-KV MTP needs FlashInfer metadata. Its trtllm-gen plans launch
+        # native paged attention on SM10x. Other devices use FlashInfer FA2.
         if hasattr(self.attn, "flashinfer_backend"):
             self.attn.flashinfer_backend = "trtllm-gen" if is_sm_100f() else "fa2"
 

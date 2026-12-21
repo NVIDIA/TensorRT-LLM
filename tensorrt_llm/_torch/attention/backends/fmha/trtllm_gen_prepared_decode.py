@@ -211,15 +211,22 @@ def _mla_attention(
     return attn, TrtllmGenFmha(attn)
 
 
-def _validate_kv_cache(query: torch.Tensor, cache: torch.Tensor) -> None:
+def _validate_kv_cache(
+    query: torch.Tensor, cache: torch.Tensor, *, allow_bf16_q_fp8_kv: bool = False
+) -> None:
     if cache.shape[-1] != query.shape[-1]:
         raise ValueError("The KV cache head dimension must match the query head dimension.")
-    if cache.dtype != query.dtype or cache.dtype not in (
+    mixed = (
+        allow_bf16_q_fp8_kv and query.dtype == torch.bfloat16 and cache.dtype == torch.float8_e4m3fn
+    )
+    if (cache.dtype != query.dtype and not mixed) or cache.dtype not in (
         torch.float16,
         torch.bfloat16,
         torch.float8_e4m3fn,
     ):
-        raise ValueError("The KV cache and query must have the same FP16, BF16, or FP8 E4M3 dtype.")
+        raise ValueError(
+            f"Incompatible KV cache and query dtypes: {cache.dtype} and {query.dtype}."
+        )
     if cache.device != query.device:
         raise ValueError("The KV cache must be on the query device.")
 
@@ -227,6 +234,8 @@ def _validate_kv_cache(query: torch.Tensor, cache: torch.Tensor) -> None:
 def _gqa_pool_layout(
     query: torch.Tensor,
     kv_cache: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+    *,
+    allow_bf16_q_fp8_kv: bool = False,
 ) -> Tuple[int, int, int, torch.dtype, int, int]:
     """Return ``(base_ptr, num_kv_heads, tokens_per_block, dtype, page_mult, v_offset)`` for an HND pool.
 
@@ -245,8 +254,10 @@ def _gqa_pool_layout(
         raise ValueError(
             f"Expected matching nonempty 4-D HND K/V views, got {k_pool.shape} and {v_pool.shape}."
         )
-    _validate_kv_cache(query, k_pool)
-    _validate_kv_cache(query, v_pool)
+    if k_pool.dtype != v_pool.dtype:
+        raise ValueError("K and V cache dtypes must match.")
+    _validate_kv_cache(query, k_pool, allow_bf16_q_fp8_kv=allow_bf16_q_fp8_kv)
+    _validate_kv_cache(query, v_pool, allow_bf16_q_fp8_kv=allow_bf16_q_fp8_kv)
     sub = k_pool[0].numel()
     mult, rem = divmod(int(k_pool.stride(0)), sub)
     v_off, rem_v = divmod((v_pool.data_ptr() - k_pool.data_ptr()) // k_pool.element_size(), sub)
@@ -297,6 +308,61 @@ def _expand_shared_gqa_block_table(
     return torch.stack((k_pages, k_pages + v_offset), dim=1).contiguous()
 
 
+def trtllm_gen_paged_context(
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    cu_q: torch.Tensor,
+    cu_kv: torch.Tensor,
+    max_q_len: int,
+    max_kv_len: int,
+    out: torch.Tensor,
+    *,
+    causal: bool,
+    window_left: int = -1,
+    q_scaling: float = 1.0,
+    lse: torch.Tensor | None = None,
+    shared_page_ids: bool = False,
+) -> None:
+    """Run native context FMHA over existing HND pages, without RoPE or cache writes.
+
+    The page table holds separate K/V plane IDs [B, 2, P], or shared page IDs [B, P].
+    Query and output are packed [T, H, D]. Optional FP32 LSE [T, H] is in base two.
+    """
+    _, _, _, dtype, page_mult, v_offset = _gqa_pool_layout(query, kv_cache)
+    if shared_page_ids:
+        block_tables = _expand_shared_gqa_block_table(block_tables, page_mult, v_offset)
+    bmm1_scale = bmm2_scale = None
+    if dtype == torch.float8_e4m3fn:
+        device_index = _device_index(query.device)
+        scale = 1.0 / (q_scaling * math.sqrt(query.shape[-1]))
+        bmm1_scale = _fp8_bmm1_scale_tensor(scale, device_index)
+        bmm2_scale = _fp8_bmm2_scale_tensor(1.0, device_index)
+    # A layer can occupy just two planes in each multi-layer page. Include the gaps
+    # between pages in the TMA extent without copying the cache or its last trailing gap.
+    k = kv_cache[:, 0]
+    planes = (k.size(0) - 1) * page_mult + v_offset + 1
+    pool = k.as_strided((planes, *k.shape[1:]), (k[0].numel(), *k.stride()[1:]))
+    torch.ops.trtllm.fmha_paged_context(
+        query.contiguous(),
+        pool,
+        block_tables.contiguous(),
+        seq_lens,
+        cu_q,
+        cu_kv,
+        out,
+        max_q_len,
+        max_kv_len,
+        causal,
+        window_left,
+        q_scaling,
+        bmm1_scale,
+        bmm2_scale,
+        lse,
+    )
+
+
 def trtllm_gen_gqa_decode(
     query: torch.Tensor,
     kv_cache: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
@@ -311,6 +377,7 @@ def trtllm_gen_gqa_decode(
     out: Optional[torch.Tensor] = None,
     q_len_per_req: int = 1,
     return_lse: bool = False,
+    return_softmax_stats: bool = False,
     lse: Optional[torch.Tensor] = None,
     multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None,
     uses_shared_paged_kv_idx: bool = True,
@@ -320,9 +387,13 @@ def trtllm_gen_gqa_decode(
     Supports both single-token (including folded-head) and multi-token causal/windowed decode,
     returning base-2 LSE when ``return_lse`` is True. Caller-provided ``out`` must be contiguous.
     An optional ``lse`` buffer must be contiguous FP32 [num_tokens, num_heads] on the query device.
+    An FP8 cache accepts either FP8 or BF16 queries. The BF16 path preserves the query precision.
+    With ``return_softmax_stats``, return raw FP32 (max, sum) pairs for a fused reduction.
     """
+    if return_softmax_stats and (return_lse or lse is not None):
+        raise ValueError("Choose either compact LSE or raw softmax stats.")
     kv_pool_ptr, num_kv_heads, tokens_per_block, kv_dtype, page_mult, v_offset = _gqa_pool_layout(
-        query, kv_cache
+        query, kv_cache, allow_bf16_q_fp8_kv=True
     )
 
     batch = int(seq_lens.shape[0])
@@ -389,7 +460,13 @@ def trtllm_gen_gqa_decode(
 
     if return_lse and lse is None:
         lse = torch.empty((num_tokens, num_heads_q), dtype=torch.float32, device=q_3d.device)
-    lse_buf = lse if return_lse else None
+    stats = lse if return_lse else None
+    if return_softmax_stats:
+        # The last tile may write past the live rows. Match the native LSE workspace guard.
+        rows = num_tokens * num_heads_q
+        guard_pairs = (1 << 20) // 8  # One MiB of float2 pairs.
+        storage = torch.empty((rows + guard_pairs, 2), dtype=torch.float32, device=q_3d.device)
+        stats = storage[:rows].view(num_tokens, num_heads_q, 2)
 
     counter = (
         multi_ctas_kv_counter_buffer.view(torch.int32)
@@ -418,8 +495,8 @@ def trtllm_gen_gqa_decode(
                 is_fused_qkv=False,
                 bmm1_scale=bmm1_scale_tensor,
                 bmm2_scale=bmm2_scale_tensor,
-                softmax_stats_tensor=lse_buf,
-                softmax_stats_is_lse=lse_buf is not None,
+                softmax_stats_tensor=stats,
+                softmax_stats_is_lse=return_lse,
             ),
             workspace=workspace,
             query_input=q_3d,
@@ -445,9 +522,8 @@ def trtllm_gen_gqa_decode(
     _sync_resized_workspace(workspace_buffer, workspace)
     if not fp8_kv and float(bmm2_scale) != 1.0:
         out_3d.mul_(float(bmm2_scale))
-    if return_lse:
-        assert lse_buf is not None
-        return out, lse_buf
+    if stats is not None:
+        return out, stats
     return out
 
 
@@ -737,4 +813,5 @@ __all__ = [
     "trtllm_gen_batch_decode_with_kv_cache_mla",
     "trtllm_gen_gqa_decode",
     "trtllm_gen_mla_decode",
+    "trtllm_gen_paged_context",
 ]

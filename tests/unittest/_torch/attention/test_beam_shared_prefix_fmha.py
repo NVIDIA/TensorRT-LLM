@@ -41,6 +41,7 @@ from tensorrt_llm._torch.attention.backends.fmha.beam_shared_prefix import (
     _float_workspace,
     _get_float_workspace,
     _HostPlan,
+    _native_prefix,
     _plan_wrapper,
     _PlanKey,
     _step_indices,
@@ -85,6 +86,36 @@ def _reference_prefix_state(
     out = torch.einsum("rkgt,rtkd->rkgd", torch.softmax(scores, dim=-1), v_prefix.float())
     lse2 = torch.logsumexp(scores, dim=-1) * _LOG2E
     return out.view(rows, num_heads, head_dim), lse2.view(rows, num_heads)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    reason="Native paged context requires SM10x",
+)
+@pytest.mark.parametrize("beams", [4, 9], ids=["decode", "context"])
+def test_native_prefix_output_and_lse_match_dense_attention(beams):
+    """A beam group shares one prompt. The tail merge requires its base-2 LSE."""
+    gen = torch.Generator(device="cuda").manual_seed(1234)
+    # Each slot has three layers. Read the last layer in reverse page order.
+    pages = torch.randn(2, 3, 2, 2, 32, 128, device="cuda", dtype=torch.bfloat16, generator=gen)
+    pool = pages[:, -1]
+    q = torch.randn(beams, 8, 128, device="cuda", dtype=torch.bfloat16, generator=gen)
+    scale = 1.0 / (1.5 * math.sqrt(128))
+    out, lse = _native_prefix(
+        q,
+        pool,
+        torch.tensor([[1, 0]], dtype=torch.int32, device="cuda"),
+        torch.tensor([37], dtype=torch.int32, device="cuda"),
+        torch.empty(0, dtype=torch.uint8, device="cuda"),
+        beams,
+        scale,
+    )
+    k, v = pool.flip(0).permute(1, 0, 3, 2, 4).reshape(2, 64, 2, 128)[:, :37]
+    ref, ref_lse = _reference_prefix_state(
+        q, k.expand(beams, -1, -1, -1), v.expand(beams, -1, -1, -1), 2, scale
+    )
+    torch.testing.assert_close(out.float(), ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(lse, ref_lse, atol=2e-2, rtol=0)
 
 
 @pytest.mark.parametrize("tail_len, with_mask, group", [(4, True, 2), (1, False, 4), (3, False, 1)])

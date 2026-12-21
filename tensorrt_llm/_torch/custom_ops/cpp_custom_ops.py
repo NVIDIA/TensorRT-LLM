@@ -2262,6 +2262,26 @@ def _register_fake():
     ):
         return q.new_empty(q.shape, dtype=out_dtype)
 
+    @torch.library.register_fake("trtllm::fmha_paged_context")
+    def _(
+        q: torch.Tensor,
+        kv_pool: torch.Tensor,
+        block_tables: torch.Tensor,
+        seq_lens_kv: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_kv: torch.Tensor,
+        out: torch.Tensor,
+        max_q_len: int,
+        max_kv_len: int,
+        causal: bool,
+        window_left: int,
+        q_scaling: float,
+        bmm1_scale: Optional[torch.Tensor],
+        bmm2_scale: Optional[torch.Tensor],
+        lse: Optional[torch.Tensor],
+    ) -> None:
+        return None
+
     @torch.library.register_fake("trtllm::fmha_paged_context_fp8")
     def _(
         q: torch.Tensor,
