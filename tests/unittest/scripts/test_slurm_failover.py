@@ -17,6 +17,7 @@
 """Exercise the submit and tracking scripts that L0 sends to Slurm frontends."""
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -30,12 +31,13 @@ _PIPELINE = Path(__file__).resolve().parents[3] / "jenkins" / "L0_Test.groovy"
 def _script(name: str) -> str:
     source = _PIPELINE.read_text(encoding="utf-8")
     body = source.split(f'def {name} = """', 1)[1].split('"""', 1)[0]
-    budget = (
-        "${SlurmConfig.withGpuBudget(pipeline, partition.clusterName, "
-        '"sbatch ${scriptLaunchPathNode}", gpuCount)}'
-    )
+    states = source.split("SLURM_NON_TERMINAL_STATES = [", 1)[1].split("]", 1)[0]
+    live = "|".join(re.findall(r'"([A-Z_]+)"', states))
+    assert "RUNNING" in live
     return (
-        body.replace(budget, "sbatch launch.sh")
+        re.sub(r"\${SlurmConfig\.withGpuBudget\(.*?\)\}", "sbatch launch.sh", body)
+        .replace("${SLURM_NON_TERMINAL_STATES.join('|')}", live)
+        .replace("${invalidJobIdMarker}", "Invalid recorded Slurm job ID")
         .replace("\\$", "$")
         .replace("\\\\", "\\")
         .replace("${jobWorkspace}", ".")
@@ -49,7 +51,7 @@ def _script(name: str) -> str:
 _STUBS = r"""
 sbatch() { echo submit >> ../calls; echo "Submitted batch job 42"; }
 scancel() { echo cancel >> ../calls; }
-scontrol() { return 1; }
+squeue() { return 1; }
 tail() { :; }
 sleep() { echo "$1" >> sleeps; }
 timeout() { shift 3; "$@"; }
@@ -110,11 +112,14 @@ def test_frontend_retry_preserves_job_and_results(
     assert (workspace / "slurm_job_result.txt").read_text().strip() == expected
 
 
-@pytest.mark.parametrize("job_id", ["", "12x"])
-def test_invalid_record_blocks_resubmission(tmp_path: Path, job_id: str) -> None:
+@pytest.mark.parametrize(
+    ("record", "job_id"),
+    [("slurm_job_id.txt", ""), ("slurm_job_id.txt", "12x"), ("slurm_job_id.txt.tmp", "42")],
+)
+def test_invalid_record_blocks_resubmission(tmp_path: Path, record: str, job_id: str) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    (workspace / "slurm_job_id.txt").write_text(job_id, encoding="utf-8")
+    (workspace / record).write_text(job_id, encoding="utf-8")
     result = subprocess.run(
         ["bash", "-c", _STUBS + _script("scriptSubmit")],
         cwd=workspace,
@@ -122,6 +127,7 @@ def test_invalid_record_blocks_resubmission(tmp_path: Path, job_id: str) -> None
         timeout=10,
     )
     assert result.returncode != 0
+    assert b"Invalid recorded Slurm job ID" in result.stderr
     assert not (tmp_path / "calls").exists()
 
 
@@ -150,56 +156,56 @@ sacct() {
     assert (tmp_path / "sleeps").read_text().splitlines().count("60") == 4
 
 
-def _dispatch() -> str:
-    source = _PIPELINE.read_text(encoding="utf-8")
-    loop = source[source.index("unresolved=0") : source.index("# Once the job has ended")]
-    finish = source[source.index(r'if [ "\$rc" -ne 0 ] && [ "\$unresolved" = 1 ]; then') :].split(
-        '"""', 1
-    )[0]
-    return (
-        (loop + finish)
-        .replace("\\$", "$")
-        .replace("${trackHosts.join(' ')}", "first second")
-        .replace("${slurmJobId}", "42")
-        .replace("${trackCmd}", 'bash tracker "$trackHost"')
-        .replace("${unresolvedMarker}", "unresolved")
+@pytest.mark.parametrize("state", ["UNKNOWN", "", "unavailable"])
+def test_three_consecutive_misses_hand_off_the_tracker(tmp_path: Path, state: str) -> None:
+    commands = r"""
+sacct() {
+    echo query >> queries
+    [[ "$STATE" != unavailable ]] || return 1
+    echo "$STATE"
+}
+squeue() { echo COMPLETED; }
+"""
+    result = subprocess.run(
+        ["bash", "-c", _STUBS + commands + _script("scriptTrack")],
+        cwd=tmp_path,
+        env={**os.environ, "STATE": state},
+        capture_output=True,
+        timeout=10,
     )
+    assert result.returncode == 75
+    assert (tmp_path / "queries").read_text().splitlines() == ["query"] * 3
+    assert (tmp_path / "sleeps").read_text().splitlines() == ["60", "60"]
+    assert not (tmp_path / "slurm_job_result.txt").exists()
 
 
-@pytest.mark.parametrize("recover", [True, False])
-def test_tracking_moves_once_per_unavailable_frontend(tmp_path: Path, recover: bool) -> None:
-    tracker = r"""
-echo "$1" >> visits
-host=$1
+@pytest.mark.parametrize("live_state", ["RUNNING", "PENDING", "CONFIGURING"])
+def test_controller_can_confirm_a_live_job_during_accounting_outage(
+    tmp_path: Path, live_state: str
+) -> None:
+    commands = r"""
 sacct() {
     case "$3" in
         --format=State)
-            echo "$host" >> queries
-            if [[ $host == second && $RECOVER == yes ]]; then
-                echo COMPLETED
-            else
-                echo UNKNOWN
-            fi ;;
+            echo query >> queries
+            [[ $(wc -l < queries) -gt 3 ]] || return 1
+            echo COMPLETED ;;
         --format=ExitCode) echo 0:0 ;;
         --format=NodeList) echo node1 ;;
     esac
 }
+squeue() {
+    [[ "$*" == "-h --jobs=42 --states=all -o %T" ]] || return 1
+    echo "$LIVE_STATE"
+}
 """
-    (tmp_path / "tracker").write_text(_STUBS + tracker + _script("scriptTrack"), encoding="utf-8")
-    result = subprocess.run(
-        ["bash", "-c", _STUBS + _dispatch()],
+    subprocess.run(
+        ["bash", "-c", _STUBS + commands + _script("scriptTrack")],
         cwd=tmp_path,
-        env={**os.environ, "RECOVER": "yes" if recover else "no"},
+        env={**os.environ, "LIVE_STATE": live_state},
+        check=True,
         capture_output=True,
         timeout=10,
     )
-    assert (tmp_path / "visits").read_text().splitlines() == ["first", "second"]
-    assert (tmp_path / "queries").read_text().splitlines() == ["first"] * 3 + ["second"] * (
-        1 if recover else 3
-    )
-    assert (tmp_path / "sleeps").read_text().splitlines() == (
-        ["60", "60", "10"] if recover else ["60"] * 4
-    )
-    assert result.returncode == (0 if recover else 75)
-    assert (tmp_path / "unresolved").exists() == (not recover)
-    assert (tmp_path / "slurm_job_result.txt").exists() == recover
+    assert (tmp_path / "sleeps").read_text().splitlines() == ["300"] * 3 + ["10"]
+    assert (tmp_path / "slurm_job_result.txt").read_text().strip() == "COMPLETED|0"
