@@ -189,16 +189,24 @@ class PerLayerDynamicMoeLoadBalancer(BaseMoeLoadBalancer):
             raise RuntimeError("one per-layer dynamic EPLB manager cannot span CUDA devices")
         return self._copy_stream
 
-    def get_ep_comm(self, process_group: Any) -> Any:
-        """Return this model's adapter for its resolved EP ProcessGroup."""
+    def get_ep_comm(self, process_group: Any = None) -> Any:
+        """Return the model's EP communicator, resolving the mapped group on first use."""
         from .arena import _EpComm
 
-        if self._ep_comm is None:
-            self._ep_comm = _EpComm(process_group)
-        elif self._ep_comm.process_group is not process_group:
+        comm = self._ep_comm
+        if comm is None:
+            if process_group is None:
+                from ....distributed.initialization import moe_ep_process_group
+
+                if self.mapping is None:
+                    raise ValueError("MoE rebalance requires an EP ProcessGroup or a model mapping")
+                process_group = moe_ep_process_group(self.mapping)
+            comm = _EpComm(process_group)
+        elif process_group is not None and comm.process_group is not process_group:
             raise RuntimeError("one per-layer dynamic EPLB manager cannot span EP ProcessGroups")
-        self._ep_comm.validate_geometry(expected_rank=self.ep_rank, expected_world=self.ep_size)
-        return self._ep_comm
+        comm.validate_geometry(expected_rank=self.ep_rank, expected_world=self.ep_size)
+        self._ep_comm = comm
+        return comm
 
     def get_scheduler_spin_bound(self) -> Any:
         """Return the spin bound of this model's planner, shared by its layers.
