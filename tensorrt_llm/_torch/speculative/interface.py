@@ -4686,8 +4686,10 @@ class SpecWorkerBase(nn.Module, ABC):
         Hook contract: see SpecWorkerBase._spec_tail. `verify(draft, slot_ids,
         draft_tokens, target_probs, seed, offset, sample_emitted)` returns
         `block_verify`'s (accepted tokens, accepted counts) bit for bit. `draft`
-        is either the sampler's per-slot draft-prob store with `slot_ids` the
-        generation rows' slots (read in place), or the gathered [rows, drafts,
+        is the sampler's per-slot draft-prob store with `slot_ids` the
+        generation rows' slots (read in place) when the slot-indexed chain
+        override is installed (set_chain_speculative_sampling_slot_override)
+        and the rows need no copy; otherwise it is the gathered [rows, drafts,
         vocab] probabilities with `slot_ids` None. `sample_emitted(weights)`
         draws the emitted token from unnormalized residual weights as the stock
         path does.
