@@ -432,12 +432,14 @@ def _selected_raw_logprobs_kernel(
     source = tl.load(rows + row).to(tl.int64)
     token = tl.load(sampled_tokens + row)
     columns = tl.arange(0, BLOCK)
-    values = tl.load(logits + source * row_stride + columns, columns < VOCAB, other=-float("inf"))
+    values = tl.load(
+        logits + source * row_stride + columns, columns < VOCAB, other=-float("inf")
+    ).to(tl.float32)
     maximum = tl.max(values, 0)
     shifted = values - maximum
     log_sum = tl.log(tl.sum(tl.exp(shifted), 0))
     logprobs = shifted - log_sum
-    sampled = (tl.load(logits + source * row_stride + token) - maximum) - log_sum
+    sampled = (tl.load(logits + source * row_stride + token).to(tl.float32) - maximum) - log_sum
     rank = tl.sum(((columns < VOCAB) & (logprobs > sampled)).to(tl.int32), 0)
     tl.store(sampled_values + row, sampled)
     tl.store(sampled_ranks + row, rank)
@@ -487,7 +489,9 @@ def _raw_logprobs_partials_kernel(
     tile = tl.program_id(1)
     source = tl.load(rows + row).to(tl.int64)
     columns = tile * BLOCK + tl.arange(0, BLOCK)
-    values = tl.load(logits + source * row_stride + columns, columns < VOCAB, other=-float("inf"))
+    values = tl.load(
+        logits + source * row_stride + columns, columns < VOCAB, other=-float("inf")
+    ).to(tl.float32)
     maximum = tl.max(values, 0)
     total = tl.sum(tl.exp(values - maximum), 0)
     tl.store(partial_max + row * TILES + tile, maximum)
@@ -570,7 +574,7 @@ def _raw_logprobs_normalize_kernel(
     tl.store(log_sums + row, log_sum)
     source = tl.load(rows + row).to(tl.int64)
     token = tl.load(tokens + row)
-    value = tl.load(logits + source * row_stride + token)
+    value = tl.load(logits + source * row_stride + token).to(tl.float32)
     tl.store(sampled + row, (value - maximum) - log_sum)
     if TOP_K:
         offsets = tl.arange(0, CANDIDATES)
@@ -601,7 +605,9 @@ def _raw_logprobs_rank_kernel(
     tile = tl.program_id(1)
     source = tl.load(rows + row).to(tl.int64)
     columns = tile * BLOCK + tl.arange(0, BLOCK)
-    values = tl.load(logits + source * row_stride + columns, columns < VOCAB, other=-float("inf"))
+    values = tl.load(
+        logits + source * row_stride + columns, columns < VOCAB, other=-float("inf")
+    ).to(tl.float32)
     # Compare normalized float32 values so rounding ties have the same rank semantics.
     normalized = (values - tl.load(maxima + row)) - tl.load(log_sums + row)
     rank = tl.sum(((columns < VOCAB) & (normalized > tl.load(sampled + row))).to(tl.int32), 0)
@@ -661,7 +667,9 @@ def _raw_logprobs_direct_topk_kernel(
     row = tl.program_id(0)
     source = tl.load(rows + row).to(tl.int64)
     columns = tl.arange(0, BLOCK)
-    values = tl.load(top_values + source * TOP_K + columns, columns < TOP_K, other=0.0)
+    values = tl.load(top_values + source * TOP_K + columns, columns < TOP_K, other=0.0).to(
+        tl.float32
+    )
     tokens = tl.load(top_tokens + source * TOP_K + columns, columns < TOP_K, other=0)
     values = (values - tl.load(maxima + row)) - tl.load(log_sums + row)
     tl.store(out_values + row * TOP_K + columns, values, columns < TOP_K)
@@ -793,7 +801,8 @@ def selected_raw_logprobs(
     """Compute selected raw logprobs without a full-vocabulary output tensor.
 
     Args:
-        logits: CUDA float32 scores of shape [input_rows, vocab], with unit last stride.
+        logits: CUDA float32, bfloat16, or float16 scores of shape [input_rows, vocab],
+            with unit last stride. All reductions and normalization run in float32.
         rows: Contiguous CUDA int32 or int64 source indices of shape [rows].
         sampled_tokens: Contiguous CUDA int32 or int64 token IDs of shape [rows].
         top_k: Number of candidates to return, between zero and the vocabulary size.
