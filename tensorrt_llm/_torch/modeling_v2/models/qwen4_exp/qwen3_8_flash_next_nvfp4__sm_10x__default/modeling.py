@@ -20775,6 +20775,11 @@ class ModelingV2Qwen38FlashNextNvfp4Sm10xDefault(
                     f"TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE=1 at {layout}: DEP CuTeDSL MoE requires "
                     "an attention-DP deployment (dp_size > 1)"
                 )
+            if requested == "TRTLLM":
+                raise NoTarget(
+                    f"moe_config.backend=TRTLLM conflicts with DEP CuTeDSL MoE at {layout}. "
+                    "Set TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE=0 to use TRTLLM."
+                )
             if capability is None:
                 capability = torch.cuda.get_device_capability()
             if capability != archs.SM_103:

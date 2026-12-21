@@ -658,19 +658,28 @@ _DEP16 = dict(
 
 
 def test_dep16_and_cutedsl_routing_gates(monkeypatch):
-    """DEP16 / DEP CuTeDSL MoE declines unsupported platforms and layouts before weights load."""
+    """Check DEP CuTeDSL MoE backend and platform requirements before loading weights."""
     from tensorrt_llm import _utils as tllm_utils
     from tensorrt_llm._torch.moe.fused_moe.communication.nvlink_one_sided import NVLinkOneSided
 
     monkeypatch.setenv(routing.DEP16_ENV, "1")
+    monkeypatch.setenv(routing.DEP32_ENV, "1")
     monkeypatch.delenv("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", raising=False)
     monkeypatch.delenv("TRTLLM_QWEN4_EXP_DP_MOE_A2A", raising=False)
     monkeypatch.delenv("TRTLLM_QWEN4_EXP_EPLB544_JSON", raising=False)
     monkeypatch.setattr(tllm_utils, "mpi_disabled", lambda: False)
     monkeypatch.setattr(NVLinkOneSided, "is_platform_supported", classmethod(lambda cls: True))
 
-    # Default dep16 with SM103 + MPI + MNNVL routes cleanly.
-    _claimed(_model_config(**_DEP16))
+    # DEP16 and DEP32 select CuTeDSL by default when the backend is AUTO.
+    dep32 = dict(_DEP16, world_size=32, tp_size=32, moe_ep_size=32)
+    for layout in (_DEP16, dep32):
+        config = _model_config(**layout)
+        _claimed(config)
+        trtllm = replace(config, moe_backend_requested="TRTLLM")
+        _declined(trtllm, match=r"moe_config\.backend=TRTLLM.*DEP CuTeDSL MoE")
+        with monkeypatch.context() as env:
+            env.setenv("TRTLLM_QWEN4_EXP_DEP_CUTEDSL_MOE", "0")
+            _claimed(trtllm)
 
     # Missing MPI or MNNVL declines before weights load.
     monkeypatch.setattr(tllm_utils, "mpi_disabled", lambda: True)
