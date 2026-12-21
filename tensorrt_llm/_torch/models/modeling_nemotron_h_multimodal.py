@@ -68,7 +68,6 @@ from .modeling_multimodal_mixin import (
     encode_multimodal_by_groups,
 )
 from .modeling_multimodal_utils import (
-    _is_mm_disagg,
     filter_mm_token_from_input_ids,
     find_input_mm_embeds,
     fuse_input_embeds,
@@ -3023,8 +3022,8 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
         # to be the LLM-only config and no longer has vision_config /
         # sound_config / force_image_size / etc.
         mm_pretrained = self._mm_model_config.pretrained_config
-        # Normal workers own encoders. MM E/P handoff uses attached embeddings.
-        is_multimodal_encoder_worker = not _is_mm_disagg()
+        # A worker without encoders uses attached embeddings.
+        is_multimodal_encoder_worker = not self._mm_model_config.disable_mm_encoder
         if self.vision_encoder is None and is_multimodal_encoder_worker:
             self.vision_encoder = NemotronHVisionEncoder(self._mm_model_config).eval().to("cuda")
         sound_config = getattr(mm_pretrained, "sound_config", None)
@@ -3118,20 +3117,33 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
     )
 
     @staticmethod
+    def get_language_model_config(pretrained_config: Any) -> Any:
+        """Return the NemotronH language-model config nested under ``llm_config``."""
+        return getattr(pretrained_config, "llm_config", None) or pretrained_config
+
+    @staticmethod
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,
         quant_config: Optional["QuantConfig"] = None,
     ) -> "RecurrentStateSpec":
         """Return the NemotronH backbone's declaration, read from ``llm_config``."""
-        llm_config = getattr(pretrained_config, "llm_config", None) or pretrained_config
+        llm_config = NemotronHMultimodalModel.get_language_model_config(pretrained_config)
         return NemotronHForCausalLM.get_recurrent_state_spec(llm_config, quant_config=quant_config)
 
     @staticmethod
     def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
         """Return the NemotronH backbone's cache manager class."""
-        llm_config = getattr(pretrained_config, "llm_config", None) or pretrained_config
+        llm_config = NemotronHMultimodalModel.get_language_model_config(pretrained_config)
         return NemotronHForCausalLM.get_recurrent_kv_cache_manager_cls(llm_config)
+
+    @staticmethod
+    def get_mamba_lora_projection_dims(
+        pretrained_config: Any,
+    ) -> Optional[tuple[int, int]]:
+        """Return the NemotronH backbone's global Mamba2 LoRA projection dims."""
+        llm_config = NemotronHMultimodalModel.get_language_model_config(pretrained_config)
+        return NemotronHForCausalLM.get_mamba_lora_projection_dims(llm_config)
 
     def post_config(self):
         # use llm.config as config for pytorch model engine

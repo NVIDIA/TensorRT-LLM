@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 1993-2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 1993-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -25,7 +25,7 @@ namespace cutlass::communication::collective
 using namespace cute;
 
 template <class ElementT_, int ThreadCount_, int Unroll_, class TileShape_, class StrideMNL_, class SystemBarrier_,
-    class LayoutD_, bool OneShot_>
+    class LayoutD_, bool OneShot_, bool SyncTwoRankTileReuse_ = false>
 class CollectiveAllReduceMulticastWarpSpecialized
 {
 public:
@@ -201,7 +201,8 @@ public:
         auto [M, N, K, L] = problem_shape;
         auto [m, n, k, l] = tile_coord;
 
-        if (!tile_valid(m, n) || params_ptr->world_size <= 2)
+        constexpr int kMaxRanksWithoutTileSync = SyncTwoRankTileReuse_ ? 1 : 2;
+        if (!tile_valid(m, n) || params_ptr->world_size <= kMaxRanksWithoutTileSync)
         {
             return; // nothing to do
         }
@@ -210,7 +211,7 @@ public:
 
         sync_threads();
 
-        // Wait for all multicast writes to be visible to us.
+        // Wait for peer reads (two ranks) or multicast writes to finish before tile reuse.
         // This is safe between phases.
         SystemBarrier::arrive_and_wait<cuda::thread_scope::thread_scope_system>(
             params_ptr->barrier_params_final_sync, thread_idx, tile_index, params_ptr->rank, params_ptr->world_size);

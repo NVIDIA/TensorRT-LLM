@@ -515,6 +515,49 @@ manager and call `update_mamba_states()` and the registered handlers themselves,
 `AUXILIARY_STATE` answer is not reached from them. A `modeling_v2` model whose kernels apply the
 acceptance themselves does not raise the event either.
 
+## Family cache–kernel variant contracts
+
+Each recurrent family defines a `VerifyMode` enum. Both the cache manager and its per-layer
+cache payload expose this mode. Family metadata and mixers dispatch directly on the selected
+storage variant without probing attributes or inferring behavior from optional tensors.
+
+| Family | Enum (defined / re-exported) | Manager & layer-cache property | Variants | Shared startup gate |
+|---|---|---|---|---|
+| Mamba2 | `Mamba2VerifyMode` (`modules/mamba/replay_metadata.py`, `modules/mamba/cache_manager.py`) | `mamba2_verify_mode` | `INTERMEDIATE`, `REPLAY` | `uses_mamba_ssm_stochastic_rounding(requested, ssm_cache_dtype)` |
+| GDN | `GDNVerifyMode` (`modules/fla/gdn_metadata.py`, `modules/fla/cache_manager.py`) | `gdn_verify_mode` | `INTERMEDIATE`, `CACHED_REPLAY`, `FLASHINFER_RING_REPLAY`, `MTP_REPLAY` | `gdn_mtp_replay_layer_unsupported_reason(layer)` |
+| KDA | `KDAVerifyMode` (`modules/kimi_kda/kimi_k3_mamba_metadata.py`, `modules/kimi_kda/cache_manager.py`) | `kda_verify_mode` | `INTERMEDIATE`, `FUSED_REPLAY`, `MTP_REPLAY`, `CHECKPOINT` | `is_kda_verify_shape_supported(head_k_dim, head_dim, conv_kernel)` |
+
+Rules:
+
+- **One concrete state class per GDN variant.** `GDNReplayState` is an abstract base;
+  `GDNCachedReplayState` (Triton double-buffered history and all-layer commit),
+  `GDNFlashInferRingReplayState` (32-row ring buffer and `cache_base`), and `GDNMtpReplayState`
+  each allocate and bind only their own variant's fields. `KDAReplayState` stays concrete because
+  KDA fused verify and its `modeling_v2` subclasses instantiate and type-check it directly.
+- **Shared family mixins.** `GDNReplayManagerMixin` (`modules/fla/cache_manager.py`) is mixed into
+  `Qwen35HybridCacheManager` and `Qwen4ExpHybridCacheManager` (also owning `all_layer_state_pools()`
+  with cache invalidation on bind restore and shutdown); `KDAReplayHost`
+  (`modules/kimi_kda/cache_manager.py`) is mixed into `KimiK3HybridCacheManager` and
+  `Glm5NextCacheManager`. All readers (V1/V2 mixers, metadata, and `modeling_v2` targets) dispatch
+  on `mamba2_verify_mode`, `gdn_verify_mode`, or `kda_verify_mode` directly; only the orthogonal
+  all-layer commit capability `use_gdn_cached_replay_all_layer_commit` remains a separate boolean.
+  Metadata adapters also tolerate an absent family mode when a foreign or test manager does not
+  expose one.
+- **Non-speculative views and readiness.** Without speculative decoding, each V2 family manager
+  returns a two-tensor `MambaLayerCache` view (`conv` and `temporal`) that exposes the family's
+  `INTERMEDIATE` mode. On the manager, `mamba2_verify_mode` and `gdn_verify_mode` return `None`
+  without speculative decoding, while `kda_verify_mode` returns `KDAVerifyMode.INTERMEDIATE`.
+  On the Helix16 checkpoint manager, `kda_verify_mode` reports `KDAVerifyMode.CHECKPOINT` once
+  checkpoint storage is selected, while a per-layer view reports `CHECKPOINT` only after its
+  checkpoint buffers are bound.
+- **V1 compatibility protocol.** V1 managers (`legacy.py`) implement `mamba2_verify_mode`,
+  `gdn_verify_mode`, `kda_verify_mode`, `all_layer_state_pools()`, `inforward_snapshot_plan`,
+  `replay_layer_group_id`, and `intermediate_state_indices`. `PythonMambaCacheManager.State` and
+  `SpeculativeState` implement the per-layer mode properties and `uniform_verify_steps`. Call
+  `uniform_verify_steps` only on a sliced per-layer view from `at_layer_idx()` with bound
+  verification buffers. Plain `State` views and unbound views raise `RuntimeError`, and whole-pool
+  `SpeculativeState` tensors keep the layer axis at dimension 0.
+
 ## Disaggregation
 
 V2 disaggregated transfer reads recurrent-state metadata through manager declarations and the

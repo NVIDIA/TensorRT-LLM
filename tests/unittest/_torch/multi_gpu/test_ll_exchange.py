@@ -357,9 +357,28 @@ def _sample_accept(tp):
         )
         return fused_strict_accept(tokens, draft, nc, b, force)
 
-    def fused(logits, temps, draft, nc, b, seed, force):
+    def fused(
+        logits: torch.Tensor,
+        temps: torch.Tensor,
+        draft: torch.Tensor,
+        nc: int,
+        b: int,
+        seed: torch.Tensor,
+        force: tuple | None,
+        real_rows: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
         return sample_and_strict_accept(
-            ex, logits, rank * SHARD, temps, seed, GREEDY_TEMPERATURE_THRESHOLD, draft, nc, b, force
+            ex,
+            logits,
+            rank * SHARD,
+            temps,
+            seed,
+            GREEDY_TEMPERATURE_THRESHOLD,
+            draft,
+            nc,
+            b,
+            force,
+            real_draft_rows=real_rows,
         )
 
     def check(a, b, nc, what):
@@ -384,8 +403,16 @@ def _sample_accept(tp):
             for step, (nc, ng) in enumerate(((0, 5), (2, 3), (0, 8), (1, 0))):
                 logits, temps, draft = inputs(nc, ng, step)
                 b = nc + ng
+                real = None
+                if tp == 2 and nc and ng and force_kind == "draw":
+                    # The first generation row must reject its first draft.
+                    temps[nc] = 0
+                    draft[0, 0] = (draft[0, 0] + 1) % vocab
+                    real = torch.arange(ng, device="cuda") != 0
                 ref = stock(logits, temps, draft, nc, b, seeds[0], force_of(0))
-                got = fused(logits, temps, draft, nc, b, seeds[1], force_of(1))
+                if real is not None:
+                    ref[1][nc] = 1
+                got = fused(logits, temps, draft, nc, b, seeds[1], force_of(1), real)
                 assert got is not None
                 torch.cuda.synchronize()
                 check(ref, got, nc, (force_kind, step))
