@@ -150,7 +150,7 @@ def test_cute_kernel_matches_torch_oracle(case):
         mean_sin,
         oracle_inputs,
     ) = _build_case(prompt_len=prompt_len, seed=20260719, **case)
-    device = tri._single_request_scores.device
+    device = tri._score_scratch.device
 
     oracle = _torch_tri_score_oracle(
         pools,
@@ -344,21 +344,9 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
         assert tri._batch_score_buffer(1) is None
         baseline = torch.cuda.memory_allocated()
         first = tri._batch_score_buffer(2)
-        assert first.data_ptr() != tri._single_request_scores.data_ptr()
+        assert first.data_ptr() != tri._score_scratch.data_ptr()
         assert torch.cuda.memory_allocated() >= baseline + first.nbytes
-        other = torch.cuda.Stream()
-        allocate_raw = triattention.Buffers._allocate_raw
-
-        def allocate_on_other_stream(size):
-            assert torch.cuda.current_stream() == other
-            return allocate_raw(size)
-
-        with (
-            torch.cuda.stream(other),
-            mock.patch.object(
-                triattention.Buffers, "_allocate_raw", side_effect=allocate_on_other_stream
-            ),
-        ):
+        with torch.cuda.stream(torch.cuda.Stream()):
             assert tri._batch_score_buffer(2).data_ptr() != first.data_ptr()
         del first
         assert tri._batch_score_buffer(1) is None
@@ -402,9 +390,6 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             tri._selection_width_capacity = 256
             for pool, original in zip(layout.layer_pools, original_pools):
                 pool.copy_(original)
-            tri.pretrained_config = SimpleNamespace(
-                get_text_config=lambda: SimpleNamespace(to_dict=lambda: {})
-            )
             tri._initialize_dense_kv(layout)
             # Initialization launches the fallback kernels with no KV reads or
             # moves: the entire nonzero pool must remain unchanged.
@@ -465,12 +450,12 @@ def test_compact_workspace_matches_absolute_scores_and_bounded_phase():
             for pool, expected in zip(layout.layer_pools, fallback_pools):
                 torch.testing.assert_close(pool, expected, rtol=0, atol=0)
 
-    assert tri._single_request_scores.numel() == 8 * 2 * (tri._selection_width_capacity + 128)
+    assert tri._score_scratch.numel() == 8 * 2 * (tri._selection_width_capacity + 128)
     assert tri._score_token_capacity < int(prompts.min())
-    ptr = tri._single_request_scores.data_ptr()
+    ptr = tri._score_scratch.data_ptr()
     with mock.patch.object(torch, "empty", side_effect=AssertionError("admission allocated")):
         tri.on_request_init(make_request(0, py_prompt_len=7003, py_max_new_tokens=100000))
-    assert tri._single_request_scores.data_ptr() == ptr
+    assert tri._score_scratch.data_ptr() == ptr
 
 
 @requires_sm100
@@ -493,18 +478,18 @@ def test_resident_selection_at_maximum_budget():
         prefix_lengths=torch.tensor([17], device="cuda", dtype=torch.int32)
     )
     manager._provisional_rows = torch.empty((1, manager.budget), device="cuda", dtype=torch.int32)
-    manager._kept_positions = torch.empty_like(manager._provisional_rows)
+    manager._kept_ordinal_rows = torch.empty_like(manager._provisional_rows)
     # Exercise the same all-equal selection input used by initialization warmup.
-    manager._select_topk_tokens(1)
+    manager._select_kept_ordinals(1)
     expected = torch.arange(17, 17 + manager.budget, device="cuda", dtype=torch.int32)[None]
-    torch.testing.assert_close(manager._kept_positions, expected, rtol=0, atol=0)
+    torch.testing.assert_close(manager._kept_ordinal_rows, expected, rtol=0, atol=0)
     scores = torch.randperm(width, device="cuda").float()[None]
     manager._selection_scores_rows.copy_(scores)
     expected = torch.topk(scores, manager.budget).indices.sort(dim=-1).values.int() + 17
     torch.cuda.synchronize()
     allocated = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
-    manager._select_topk_tokens(1)
+    manager._select_kept_ordinals(1)
     torch.cuda.synchronize()
     assert torch.cuda.max_memory_allocated() == allocated
-    torch.testing.assert_close(manager._kept_positions, expected, rtol=0, atol=0)
+    torch.testing.assert_close(manager._kept_ordinal_rows, expected, rtol=0, atol=0)

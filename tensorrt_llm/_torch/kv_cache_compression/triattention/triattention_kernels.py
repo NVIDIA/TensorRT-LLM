@@ -266,7 +266,7 @@ def _settle_ties_kernel(
     selection_row_lengths,
     prompt_lengths,
     provisional_rows,
-    kept_positions,
+    kept_ordinal_rows,
     WIDTH: tl.constexpr,
     KEEP_COUNT: tl.constexpr,
     SELECTION_ROWS: tl.constexpr,
@@ -276,10 +276,11 @@ def _settle_ties_kernel(
     request = tl.program_id(0)
     selection_domain = tl.program_id(1)
     row = request * SELECTION_ROWS + selection_domain
-    row_output = kept_positions + row * KEEP_COUNT
+    row_output = kept_ordinal_rows + row * KEEP_COUNT
     row_scores = selection_scores_rows + row * WIDTH
     row_selected = provisional_rows + row * KEEP_COUNT
-    # The score rows start after the prompt. The cache positions include it.
+    # Rebases the decode-relative ordinals to absolute positions (per request:
+    # every selection row of a request shares its pinned prompt length).
     prompt_length = tl.load(prompt_lengths + request)
 
     threshold = float("inf")
@@ -340,25 +341,25 @@ def _settle_ties_kernel(
 
 
 def settle_ties(
-    scores: torch.Tensor,
-    lengths: torch.Tensor,
-    prompts: torch.Tensor,
-    provisional: torch.Tensor,
-    kept_positions: torch.Tensor,
+    selection_scores_rows: torch.Tensor,
+    selection_row_lengths: torch.Tensor,
+    prompt_lengths: torch.Tensor,
+    provisional_rows: torch.Tensor,
+    kept_ordinal_rows: torch.Tensor,
     *,
     request_count: int,
+    selection_rows_per_request: int,
 ) -> None:
-    """Settle TopK ties into ascending absolute token positions."""
-    rows = scores.shape[0] // request_count
-    _settle_ties_kernel[(request_count, rows)](
-        scores,
-        lengths,
-        prompts,
-        provisional,
-        kept_positions,
-        WIDTH=scores.shape[1],
-        KEEP_COUNT=kept_positions.shape[1],
-        SELECTION_ROWS=rows,
+    """Settle TopK score ties into ascending absolute token ordinals."""
+    _settle_ties_kernel[(request_count, selection_rows_per_request)](
+        selection_scores_rows,
+        selection_row_lengths,
+        prompt_lengths,
+        provisional_rows,
+        kept_ordinal_rows,
+        WIDTH=int(selection_scores_rows.shape[1]),
+        KEEP_COUNT=int(kept_ordinal_rows.shape[1]),
+        SELECTION_ROWS=selection_rows_per_request,
     )
 
 

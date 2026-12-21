@@ -792,7 +792,7 @@ class ModelEngine:
         """Return model-engine warmup time metrics."""
         return self._metrics
 
-    def register_forward_pass_callable(self, callable: Callable | None) -> None:
+    def register_forward_pass_callable(self, callable: Callable) -> None:
         """Install the KV connector hook on the decoder runner."""
         if isinstance(self._runner, DecoderRunner):
             self._runner.forward_pass_callable = callable

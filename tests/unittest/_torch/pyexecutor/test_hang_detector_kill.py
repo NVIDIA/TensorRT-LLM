@@ -758,57 +758,6 @@ def test_event_loop_wrapper_hands_both_kill_paths_this_executors_gate(monkeypatc
     assert all(gate is ex._event_loop_error_delivered for _, gate in seen)
 
 
-@pytest.mark.parametrize("failure", ["upload", "scoring"])
-def test_cross_rank_resource_failure_keeps_peer_exit_armed(monkeypatch, failure):
-    """A local error after TP agreement must reach the crash handler before score exchange."""
-    import numpy as np
-    from _torch.kv_cache_compression.conftest import make_request, make_triattention
-
-    from tensorrt_llm._torch.distributed.communicator import Distributed
-    from tensorrt_llm._torch.pyexecutor import py_executor as pe
-    from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
-    from tensorrt_llm.mapping import Mapping
-
-    events, seen = [], []
-    _stub_kill_paths(pe, monkeypatch, events, seen=seen)
-    ex = _bare_executor(pe, monkeypatch, world_size=2, is_shutdown=False)
-    ex.kv_connector_manager = SimpleNamespace(capacity_only=False)
-    ex._kv_connector_failed = False
-    mapping = Mapping(world_size=2, rank=0, tp_size=2)
-    policy = make_triattention(budget=4, beta=4, mapping=mapping)
-    policy.kv_cache_manager.kv_cache_map[7] = SimpleNamespace(
-        is_active=True, capacity=10, history_length=2
-    )
-    policy.compaction = Mock(last_use=None)
-    policy._score_tokens = Mock()
-    error = RuntimeError(failure)
-    failing_call = policy.compaction.prepare_inputs if failure == "upload" else policy._score_tokens
-    failing_call.side_effect = error
-    resources = ResourceManager({ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER: policy})
-    ex._requires_lockstep_updates = resources.requires_lockstep_updates
-    batch = SimpleNamespace(
-        generation_requests=[make_request(7, py_prompt_len=2)], context_requests_last_chunk=[]
-    )
-
-    def cleanup():
-        assert ex._kv_connector_failed
-        ex._mark_loop_error_delivered(ex._event_loop_error)
-        events.append("cleanup")
-
-    ex.event_loop = lambda: resources.update_resources(batch)
-    ex._executor_loop_cleanup = cleanup
-    with patch.object(Distributed, "get") as group, pytest.raises(RuntimeError) as caught:
-        agree = group.return_value.tp_allgather_int64
-        agree.side_effect = lambda rows, **kwargs: np.stack([rows, rows])
-        ex._event_loop_wrapper()
-    assert caught.value is ex._event_loop_error is error
-    assert agree.call_count == 2
-    policy.compaction.compact.assert_not_called()
-    assert ex._event_loop_error_delivered.is_set()
-    assert seen == [("watchdog", None), ("kill", None)]
-    assert events == [("watchdog", 2), "cleanup", "cancel", ("kill", 2, 1234.5)]
-
-
 def test_event_loop_wrapper_kills_world_when_cleanup_raises(monkeypatch):
     """The kill must not be skippable by a cleanup failure.
 

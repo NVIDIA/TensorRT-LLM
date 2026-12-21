@@ -1616,8 +1616,13 @@ class PyExecutor:
             ResourceManagerType.KV_CACHE_MANAGER)
         self.draft_kv_cache_manager = self.resource_manager.resource_managers.get(
             ResourceManagerType.DRAFT_KV_CACHE_MANAGER)
-        self._on_context_chunk_end = self.resource_manager.context_chunk_callback
-        self._requires_lockstep_updates = self.resource_manager.requires_lockstep_updates
+        compression = self.resource_manager.resource_managers.get(
+            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
+        self._on_context_chunk_end = getattr(compression,
+                                             "context_chunk_callback", None)
+        self._requires_lockstep_updates = getattr(compression,
+                                                  "requires_lockstep_updates",
+                                                  False)
         self._is_kv_manager_v2 = isinstance(self.kv_cache_manager,
                                             KVCacheManagerV2)
         # A request its transferred first token ends never decodes, so its
@@ -2906,7 +2911,6 @@ class PyExecutor:
     def _event_loop_wrapper(self) -> None:
         crashed = False
         watchdog = None
-        error_delivered = None
         self._event_loop_completed = False
         try:
             self._apply_dynamo_recompile_limit()
@@ -2932,24 +2936,20 @@ class PyExecutor:
             # tells peers nothing, so a crash after that point -- the single
             # most common trigger for this kill -- still strands them.
             crashed = not self._event_loop_completed
+            if (crashed
+                    and getattr(self, "enable_attention_dp", False) and getattr(
+                        self, "kv_connector_manager", None) is not None):
+                # A callback can fail outside the synchronized start/poll gates.
+                # Mark retention before cleanup wakes shutdown callers.
+                self._kv_connector_failed = True
             if crashed:
-                # A local response cannot release peers blocked in a resource collective.
-                if not self._requires_lockstep_updates:
-                    error_delivered = self._event_loop_error_delivered
-                protect_transfers = (self._requires_lockstep_updates
-                                     and self._kv_connector_moves_kv)
-                if protect_transfers or (getattr(
-                        self, "enable_attention_dp", False) and getattr(
-                            self, "kv_connector_manager", None) is not None):
-                    # Keep buffers alive if a transfer can still use them during teardown.
-                    self._kv_connector_failed = True
                 # Armed BEFORE the error is reported and logged and before
                 # cleanup: cleanup can block without bound on a send handle
                 # wedged by the crash. A kill placed after it could be
                 # delayed or never fire.
                 watchdog = start_rank_crash_kill_watchdog(
                     self.dist.world_size,
-                    error_delivered=error_delivered,
+                    error_delivered=self._event_loop_error_delivered,
                 )
                 # One of the executor's own error exits: an out-of-memory
                 # crash is reported in every monitor mode but off, on its own
@@ -3016,9 +3016,10 @@ class PyExecutor:
                     if watchdog is not None:
                         watchdog.cancel()
                         deadline = watchdog.deadline
-                    hard_kill_on_rank_crash(self.dist.world_size,
-                                            deadline=deadline,
-                                            error_delivered=error_delivered)
+                    hard_kill_on_rank_crash(
+                        self.dist.world_size,
+                        deadline=deadline,
+                        error_delivered=self._event_loop_error_delivered)
 
     @property
     def is_warmup(self) -> bool:
@@ -14930,10 +14931,18 @@ class PyExecutor:
             logger.error(
                 f"Encountered an error in forward function: {error_msg}")
             if self._requires_lockstep_updates:
-                # Local recovery could leave peers waiting on this rank.
+                # A transfer may still own the pages when a peer is waiting in KVCC.
+                if self._kv_connector_moves_kv:
+                    self._kv_connector_failed = True
                 raise
-            if self.enable_attention_dp and self.kv_connector_manager is not None:
-                # An outstanding transfer may still own the failed request's KV.
+            if (self.enable_attention_dp
+                    and self.kv_connector_manager is not None
+                    and (not observer_failed or self._kv_connector_moves_kv)):
+                # Layer hooks and wait_for_save can fail after submitting DMA.
+                # Peers may be in model collectives. _event_loop_wrapper arms start_rank_crash_kill_watchdog and
+                # hard_kill_on_rank_crash; these propagate MPI abort/SIGKILL to
+                # unblock peers without another connector collective. TP1 has
+                # no peers and retains its unsafe executor until process exit.
                 self._kv_connector_fail(error_msg)
             if observer_failed:
                 # A failed forward discards both this batch and its overlap predecessor.
@@ -16815,7 +16824,8 @@ class PyExecutor:
 
     def _mark_loop_error_delivered(self, error: BaseException) -> None:
         # The mark lets the rank-crash kill stand down, so only the loop's recorded error may set it.
-        if error is self._event_loop_error:
+        # A local waiter cannot release peers waiting in a KV compression collective.
+        if error is self._event_loop_error and not self._requires_lockstep_updates:
             self._event_loop_error_delivered.set()
 
     def _terminate_requests(self,

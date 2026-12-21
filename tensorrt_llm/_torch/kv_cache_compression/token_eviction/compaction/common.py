@@ -51,20 +51,18 @@ def update_cache_lengths(
         if not caches:
             continue
         if len(caches) == 1:
-            if not caches[0].resize(sizes[0], None):
-                raise RuntimeError(
-                    f"Failed to resize {name} KV for request {batch[0].request.py_request_id} to {sizes[0]} tokens"
-                )
-            continue
-        owner = getattr(caches[0], "manager", None)
-        resize_many = getattr(owner, "resize_many", None)
-        if resize_many is not None:
-            results = resize_many(caches, sizes, [None] * len(caches))
+            if caches[0].resize(sizes[0], None):
+                continue
+            row = 0
         else:
-            results = [cache.resize(size, None) for cache, size in zip(caches, sizes)]
-        if not all(results):
-            row = results.index(False)
-            rid = batch[row].request.py_request_id
-            raise RuntimeError(
-                f"Failed to resize {name} KV for request {rid} to {sizes[row]} tokens"
+            resize_many = getattr(getattr(caches[0], "manager", None), "resize_many", None)
+            results = (
+                resize_many(caches, sizes, [None] * len(caches))
+                if resize_many is not None
+                else [cache.resize(size, None) for cache, size in zip(caches, sizes)]
             )
+            if all(results):
+                continue
+            row = results.index(False)
+        rid = batch[row].request.py_request_id
+        raise RuntimeError(f"Failed to resize {name} KV for request {rid} to {sizes[row]} tokens")

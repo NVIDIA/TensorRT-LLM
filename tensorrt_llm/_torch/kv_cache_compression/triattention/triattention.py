@@ -166,6 +166,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         pretrained_config: "PretrainedConfig",
         model: torch.nn.Module | None = None,
         mapping: Optional["Mapping"] = None,
+        has_appended_mtp: bool = False,
     ) -> None:
         """Validate selector support before loading calibration or allocating buffers."""
         super().__init__(config, pretrained_config=pretrained_config)
@@ -175,6 +176,10 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 f"got {config.budget}"
             )
         text_config = pretrained_config.get_text_config()
+        if has_appended_mtp and getattr(text_config, "model_type", None) == "exaone_moe":
+            raise ValueError(
+                "TriAttention cannot score non-rotary EXAONE keys with appended MTP layers."
+            )
         self._attention_windows, self._target_writers, self._draft_writers = _attention_metadata(
             model, text_config
         )
@@ -455,7 +460,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             return None
         if count > self._request_capacity:
             raise ValueError("TriAttention request count exceeds batch capacity")
-        scores = self._single_request_scores
+        scores = self._score_scratch
         # Always try the raw allocation. Avoid evicting unrelated buffers on consecutive
         # failures of the same size.
         skip_reclaim = self._failed_reclaim_batch_size == count
@@ -485,39 +490,14 @@ class TriAttentionCompressionManager(TokenEvictionManager):
     ) -> None:
         """Score locally, combine shared scores and select the retained positions."""
         request_count = len(batch)
-        self._score_tokens(request_count, score_buffer)
+        self._score_requests(request_count, score_buffer)
         if "scoring" in self.cross_rank_stages:
             scores = self._selection_scores_rows
             gathered = allgather(scores[:request_count], self.kv_cache_manager.mapping, dim=0)
             fold_union_ranks(gathered, scores, request_count=request_count)
-        self._select_topk_tokens(request_count)
+        self._select_kept_ordinals(request_count)
 
-    def _select_topk_tokens(self, request_count: int) -> None:
-        """Select top-k and settle ties by lowest token index."""
-        n = request_count * self._selection_rows_per_request
-        scores, lengths = self._selection_scores_rows[:n], self._selection_row_lengths[:n]
-        indices = self._provisional_rows[:n]
-        if request_count == 1:
-            # REREAD uses the warmed resident path without spill storage.
-            from ...custom_ops.cute_dsl_custom_ops import CuteDSLTopKDecodeSingleCTARunner
-
-            CuteDSLTopKDecodeSingleCTARunner.forward(
-                scores, lengths, self.budget, 1, output_indices=indices, overflow_policy="REREAD"
-            )
-        else:
-            self._selection_top_k(
-                scores, indices, is_prefill=False, sequence_lengths=lengths, scan_lengths=lengths
-            )
-        settle_ties(
-            scores,
-            lengths,
-            self.compaction.prefix_lengths,
-            indices,
-            self._kept_positions,
-            request_count=request_count,
-        )
-
-    def _score_tokens(
+    def _score_requests(
         self, request_count: int, score_buffer: Optional[torch.Tensor] = None
     ) -> None:
         """Write local selection scores into resident outputs on the current stream."""
@@ -532,7 +512,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             self._decode_lengths_device,
             request_count=request_count,
         )
-        scores = self._single_request_scores if score_buffer is None else score_buffer
+        scores = self._score_scratch if score_buffer is None else score_buffer
         self._launch_score(request_count, score_buffer)
         if self.eviction_mode != "union":
             reduce_per_head_scores(
@@ -550,6 +530,42 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 normalize_scores=self.normalize_scores,
                 compact_scores=True,
             )
+
+    def _select_kept_ordinals(self, request_count: int) -> None:
+        """Select top-k tokens and settle score ties into kept-ordinal rows."""
+        rows = request_count * self._selection_rows_per_request
+        # The trailing 1 is next_n: decode scores one query token per request.
+        if request_count == 1:
+            # Pin the warmed resident path to this specialization: caller-owned
+            # outputs and REREAD need no spill buffer or adaptive kernel dispatch.
+            from ...custom_ops.cute_dsl_custom_ops import CuteDSLTopKDecodeSingleCTARunner
+
+            CuteDSLTopKDecodeSingleCTARunner.forward(
+                input_values=self._selection_scores_rows[:rows],
+                seq_lens=self._selection_row_lengths[:rows],
+                top_k=self.budget,
+                next_n=1,
+                output_indices=self._provisional_rows[:rows],
+                overflow_policy="REREAD",
+            )
+        else:
+            self._selection_top_k(
+                self._selection_scores_rows[:rows],
+                self._provisional_rows[:rows],
+                is_prefill=False,
+                sequence_lengths=self._selection_row_lengths[:rows],
+                scan_lengths=self._selection_row_lengths[:rows],
+                next_n=1,
+            )
+        settle_ties(
+            self._selection_scores_rows,
+            self._selection_row_lengths,
+            self.compaction.prefix_lengths,
+            self._provisional_rows,
+            self._kept_ordinal_rows,
+            request_count=request_count,
+            selection_rows_per_request=self._selection_rows_per_request,
+        )
 
     # ---- persistent state + score runtime ----
 
@@ -571,7 +587,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 global_layer_ids=tuple(layout.global_layer_ids[i] for i in scored),
             )
         anchor_pool = score_layout.layer_pools[score_layout.dense_layers[0]]
-        self._device = device = anchor_pool.device
+        device = anchor_pool.device
         _, _, num_kv_heads, tokens_per_block, _ = anchor_pool.shape
         global_layers = score_layout.global_layer_ids
         if global_layers and max(global_layers) >= self._calibration_q_real.shape[0]:
@@ -602,13 +618,17 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._num_layers = len(score_layout.dense_layers)
         self._num_q_heads = num_q_heads
         self._num_kv_heads = int(num_kv_heads)
-        self._allocate_score_buffers(tp_size=tp_size, num_freqs=num_freqs)
+        self._mean_cos = torch.empty(
+            self._request_capacity, num_freqs, dtype=torch.float32, device=device
+        )
+        self._mean_sin = torch.empty_like(self._mean_cos)
+        self._allocate_selection_buffers(device, tp_size=tp_size)
         round_size = 1 if "scoring" in self.cross_rank_stages else self._request_capacity
         self.compaction = DenseKVCompaction(
             self.kv_cache_manager,
             self.draft_kv_cache_manager,
             layout,
-            kept_positions=self._kept_positions,
+            kept_positions=self._kept_ordinal_rows,
             draft_layout=draft_layout,
             max_requests_per_round=round_size,
         )
@@ -632,40 +652,74 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         This must run outside graph capture, before requests are admitted.
         """
         try:
-            self._score_tokens(1)
+            self._score_requests(1)
             self._selection_scores_rows.zero_()
             self._selection_row_lengths.fill_(self._selection_width_capacity)
-            self._select_topk_tokens(1)
+            self._select_kept_ordinals(1)
             self.compaction.compact(1)
         finally:
-            torch.cuda.current_stream(self._single_request_scores.device).synchronize()
+            torch.cuda.current_stream(self._score_scratch.device).synchronize()
 
-    def _allocate_score_buffers(self, *, tp_size: int, num_freqs: int) -> None:
-        n, device = self._request_capacity, self._device
-        self._mean_cos = torch.empty(n, num_freqs, dtype=torch.float32, device=device)
-        self._mean_sin = torch.empty_like(self._mean_cos)
-        union = self.eviction_mode == "union"
-        layers = self._num_layers if self.eviction_mode == "per_layer_perhead" else 1
-        self._selection_rows_per_request = 1 if union else layers * self._num_kv_heads
-        rows = self._request_capacity * self._selection_rows_per_request
-        width = self._selection_width_capacity
-        if rows * width * (tp_size if union else 1) >= 2**31:
-            raise ValueError("Selection rectangle overflows 32-bit indexing")
+    def _allocate_selection_buffers(self, device: torch.device, *, tp_size: int) -> None:
+        """Allocate fixed manager-lifetime TopK inputs and outputs."""
         self._selection_top_k = TopK(
-            self.budget, decode_implementation=TopKImplementation.CUTE_DSL_RADIX
+            self.budget,
+            decode_implementation=TopKImplementation.CUTE_DSL_RADIX,
         )
-        self._selection_scores_rows = torch.empty(rows, width, dtype=torch.float32, device=device)
-        self._selection_row_lengths = torch.full((rows,), width, dtype=torch.int32, device=device)
-        self._provisional_rows = torch.zeros((rows, self.budget), dtype=torch.int32, device=device)
-        self._kept_positions = torch.empty_like(self._provisional_rows)
+        request_capacity = self._request_capacity
+        selection_width = self._selection_width_capacity
+        union = self.eviction_mode == "union"
+        self._selection_rows_per_request = (
+            1
+            if union
+            else self._num_kv_heads
+            * (self._num_layers if self.eviction_mode == "per_layer_perhead" else 1)
+        )
+        selection_rows = request_capacity * self._selection_rows_per_request
+        selection_rect = selection_rows * selection_width
         if union:
-            self._decode_lengths_device = self._selection_row_lengths
-            return
-        self._decode_lengths_device = torch.full((n,), width, dtype=torch.int32, device=device)
-        self._row_mean = torch.empty(
-            n, self._num_layers, self._num_q_heads, 1, dtype=torch.float32, device=device
+            selection_rect = max(
+                selection_rect,
+                tp_size * request_capacity * selection_width,
+            )
+        if selection_rect >= 2**31:
+            raise ValueError(f"selection rectangle overflows 32-bit indexing: {selection_rect}")
+
+        self._decode_lengths_device = torch.full(
+            (request_capacity,), selection_width, dtype=torch.int32, device=device
         )
-        self._row_inv_std = torch.empty_like(self._row_mean)
+        if union:
+            self._selection_scores_rows = torch.empty(
+                (request_capacity, selection_width),
+                dtype=torch.float32,
+                device=device,
+            )
+            self._selection_row_lengths = self._decode_lengths_device
+        else:
+            score_shape = (
+                request_capacity,
+                self._num_layers,
+                self._num_q_heads,
+                1,
+            )
+            self._row_mean = torch.empty(score_shape, dtype=torch.float32, device=device)
+            self._row_inv_std = torch.empty_like(self._row_mean)
+            self._selection_scores_rows = torch.empty(
+                (selection_rows, selection_width),
+                dtype=torch.float32,
+                device=device,
+            )
+            self._selection_row_lengths = torch.full(
+                (selection_rows,),
+                selection_width,
+                dtype=torch.int32,
+                device=device,
+            )
+
+        self._provisional_rows = torch.zeros(
+            (selection_rows, self.budget), dtype=torch.int32, device=device
+        )
+        self._kept_ordinal_rows = torch.empty_like(self._provisional_rows)
 
     def _build_score_runtime(
         self,
@@ -676,7 +730,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
     ) -> None:
         """Compile against the same page-table snapshot as compaction."""
         self._score_freq_scale_sq = self._freq_scale_sq.to(self._mean_cos.device).contiguous()
-        scores, launch_score = build_score_pipeline(
+        score_scratch, launch_score = build_score_pipeline(
             score_layout,
             block_offsets=self.compaction.block_offsets,
             source_lengths=self.compaction.source_lengths,
@@ -693,36 +747,21 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             resident_requests=resident_requests,
         )
 
-        self._single_request_scores = scores
+        self._score_scratch = score_scratch
         self._score_token_capacity = score_token_capacity
         self._launch_score = launch_score
 
     def unbind_kv_cache_managers(self) -> None:
         if self.kv_cache_manager is None:
             return
-        if hasattr(self, "compaction"):
+        if getattr(self, "compaction", None) is not None:
             self.compaction.last_use.synchronize()
-        # The score launcher captures both cache views and the per-phase tensors.
-        for name in (
-            "compaction",
-            "_launch_score",
-            "_single_request_scores",
-            "_score_q_real",
-            "_score_q_imag",
-            "_score_mlr_coef",
-            "_score_freq_scale_sq",
-            "_phase_omega",
-            "_mean_cos",
-            "_mean_sin",
-            "_selection_top_k",
-            "_selection_scores_rows",
-            "_selection_row_lengths",
-            "_provisional_rows",
-            "_kept_positions",
-            "_decode_lengths_device",
-            "_row_mean",
-            "_row_inv_std",
-        ):
-            vars(self).pop(name, None)
+        # Drop per-binding views and compiled kernels. Keep the calibration for rebinding.
+        self.compaction = self._launch_score = self._score_scratch = None
+        self._score_q_real = self._score_q_imag = self._score_mlr_coef = None
+        self._score_freq_scale_sq = self._phase_omega = self._mean_cos = self._mean_sin = None
+        self._selection_top_k = self._selection_scores_rows = self._selection_row_lengths = None
+        self._provisional_rows = self._kept_ordinal_rows = self._decode_lengths_device = None
+        self._row_mean = self._row_inv_std = None
         self._prepared_generation_batch = None
         super().unbind_kv_cache_managers()

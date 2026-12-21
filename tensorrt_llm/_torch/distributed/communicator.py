@@ -230,10 +230,7 @@ class Distributed(ABC):
         def tp_gather(self, obj: _T, root: int = 0, /) -> list[_T] | None:
             ...
 
-        def pp_allgather(self,
-                         obj: _T,
-                         *,
-                         prefer_cpu: bool = False) -> list[_T]:
+        def pp_allgather(self, obj: _T) -> list[_T]:
             ...
 
         def pp_broadcast(self, obj: object, root: int = 0) -> Any:
@@ -423,11 +420,7 @@ class Distributed(ABC):
         return obj
 
     @abstractmethod
-    def tp_allgather(self,
-                     obj,
-                     *,
-                     small_payload: bool = False,
-                     prefer_cpu: bool = False):
+    def tp_allgather(self, obj, *, small_payload: bool = False):
         pass
 
     def allgather_ints(self, values: List[int]) -> List[List[int]]:
@@ -1202,8 +1195,7 @@ class MPIDist(Distributed):
                      obj: object,
                      chunk_size: int = 4 * 1024 * 1024,
                      *,
-                     small_payload: bool = False,
-                     prefer_cpu: bool = False) -> object:
+                     small_payload: bool = False) -> object:
         """Gather objects across the TP group using native or chunked transport.
 
         Args:
@@ -1211,7 +1203,6 @@ class MPIDist(Distributed):
             chunk_size: Maximum serialized bytes per chunk.
             small_payload: Use native allgather when every rank has a small
                 payload.
-            prefer_cpu: MPI object gathers already use host memory.
 
         Returns:
             Gathered objects in communicator rank order.
@@ -1252,10 +1243,7 @@ class MPIDist(Distributed):
 
     def pp_allgather(self,
                      obj: object,
-                     chunk_size: int = 4 * 1024 * 1024,
-                     *,
-                     prefer_cpu: bool = False) -> object:
-        # MPI object gathers already run on the host.
+                     chunk_size: int = 4 * 1024 * 1024) -> object:
         with self._record_mpi("pp_allgather",
                               "pp",
                               payload=obj,
@@ -2100,12 +2088,8 @@ class TorchDist(Distributed):
         return obj
 
     @log_op
-    def tp_allgather(self,
-                     obj,
-                     *,
-                     small_payload: bool = False,
-                     prefer_cpu: bool = False):
-        vote_pg = None if prefer_cpu else self._cuda_obj_pg("tp")
+    def tp_allgather(self, obj, *, small_payload: bool = False):
+        vote_pg = self._cuda_obj_pg("tp")
         if isinstance(obj, torch.Tensor):
             if not obj.is_cuda and vote_pg is not None:
                 return self._cuda_allgather_cpu_tensor(obj, vote_pg)
@@ -2231,7 +2215,7 @@ class TorchDist(Distributed):
             return output_list
 
     @log_op
-    def pp_allgather(self, obj, *, prefer_cpu: bool = False):
+    def pp_allgather(self, obj):
         if isinstance(obj, torch.Tensor):
             output_list = [
                 torch.empty_like(obj)
@@ -2239,12 +2223,14 @@ class TorchDist(Distributed):
             ]
             dist.all_gather(output_list, obj, group=self.mapping.pp_group_pg)
             return output_list
-        vote_pg = None if prefer_cpu else self._cuda_obj_pg("pp")
-        if vote_pg is not None:
+        elif (vote_pg := self._cuda_obj_pg("pp")) is not None:
             return self._cuda_allgather_object(obj, vote_pg)
-        output_list = [None] * self.mapping.pp_group_pg.size()
-        dist.all_gather_object(output_list, obj, group=self.mapping.pp_group_pg)
-        return output_list
+        else:
+            output_list = [None] * self.mapping.pp_group_pg.size()
+            dist.all_gather_object(output_list,
+                                   obj,
+                                   group=self.mapping.pp_group_pg)
+            return output_list
 
     @log_op
     def pp_gather(self, obj, dst=0):

@@ -156,25 +156,10 @@ points. Algorithms override only the hooks they need.
 All six hooks default to no-op. For example, an algorithm that can derive all
 round inputs at generation end does not need a generation-begin snapshot.
 
-`on_context_chunk_end` runs once per forward with real prefill work, on the
-execution stream before the executor advances request positions. Read the
-range `[context_current_position, context_current_position + context_chunk_size)`
-inside the callback. With overlap, the next forward can reuse the request
-before the previous iteration's resource update. Keep the callback local
-and read-only with respect to KV pages. Ranks without prefill work skip it.
-The existing `on_context_step_end` still receives only completed prompts.
-Return the IDs of requests with missing observations from `on_context_chunk_end`.
-A local observer alone requires no rank coordination. Set
-`uses_context_for_eviction = True` if candidate selection needs these observations.
-For these consumers and final-context hooks, ranks sharing requests exchange
-missing IDs on the CPU. If compression can shorten KV, PP stages also share
-these exclusions within each pipeline. A miss on one stage skips that request
-on all stages. Independent attention DP requests stay separate.
-Each group participates once per resource update, even with no local misses.
-The final-context hook and eviction use the same result. Local misses persist
-until release or replay. Peer misses apply only to that update.
-A callback must not raise for missing data. Unexpected errors propagate after
-the forward stream handoff.
+`on_context_chunk_end` runs before positions advance. Return IDs with missing inputs.
+Final-context hooks and policies with `uses_context_for_eviction = True` skip those IDs
+until replay or release. Consumers agree on exclusions across shared TP ranks and,
+when shortening KV, across PP stages. Standalone observers stay local.
 
 These lifecycle points reuse PyExecutor's existing request cycle. When
 iteration-driven compression is enabled, the framework registers the
@@ -184,118 +169,18 @@ uses; the framework handles registration and callback wiring.
 
 ### Token eviction
 
-Implement a `TokenEvictionManager` and register its config and factory as
-described in [Register Python admission and construction](#2-register-python-admission-and-construction).
-Override the lifecycle hooks above on the method itself. For example, a
-policy that only observes prefill chunks can implement `on_context_chunk_end`.
-The resource manager binds the callback only when the method overrides it.
+Declare verified layouts and deployments in `EvictionCapabilities` and list supported speculative modes.
+Register the same manager and `cross_rank_stages` on all participating ranks.
+Enter collectives in the same order even when a rank has no candidates.
 
-#### Declare the deployment contract
+After KV writes, call `collect_eviction_requests` with next-step reservations.
+The policy decides when to evict in `should_evict`. On the ordered stream, call
+`prepare_inputs`, select increasing absolute positions and compact. Preserve committed
+history and call `update_cache_lengths` before releasing pages.
 
-Declare the supported deployments on the manager class. The factory calls
-`capabilities.validate(...)` with the existing KVCC compatibility checks,
-before the constructor loads calibration data or KVCM allocates pages.
-Use the executor's decision about a separate draft cache. The speculative
-decoding mode alone does not determine who owns draft pages.
-
-Resolve `cross_rank_stages` from the actual mapping before calling the base
-binding method. This example shares scores across TP ranks that serve the
-same requests.
-
-```python
-capabilities = EvictionCapabilities(
-    kv_layouts=("dense_kv",),
-    parallelism=("tp", "attention_dp"),
-)
-
-def bind_kv_cache_managers(self, kv_cache_manager, draft_kv_cache_manager=None):
-    mapping = kv_cache_manager.mapping
-    share = mapping.tp_size > 1 and mapping.tp_group_shares_requests
-    self.cross_rank_stages = ("scoring",) if share else ()
-    super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
-```
-
-Capabilities default to empty or disabled. Binding uses the same validator
-for the actual managers and checks both cache layouts and rank participation
-before the method takes ownership of cache history.
-
-| Declaration or configuration | Required behavior and test |
-|---|---|
-| `dense_kv` | Verify the backend writes HND pages, then check local pools, auxiliary buffers and sliding windows. Compare the moved bytes with a reference across page boundaries. |
-| `mla`, `sparse_mla` | Supply compatible scoring and movement for shared latent rows. Move associated index data and scales with the same positions. TriAttention currently declines both. |
-| `tp`, `attention_dp` | Distinguish supported topologies from data dependencies. Test request order, empty ranks and a single-rank allocation failure. Attention DP ranks with different requests must act locally. |
-| `pp`, `cp` | Map the owning PP rank's global layers to local cache rows. For CP, translate global token positions to shards. Test uneven partitions. The dense copy currently declines CP. |
-| `supports_disaggregated_serving` | Preserve source pages until the P/D transfer completes. Test cancellation and a generation request before and after import. Transfer additional algorithm state explicitly if required. |
-| `supports_independent_draft_kv_cache` | An independent draft cache has its own page table and reserved tail. Test both caches across accepted and rejected draft tokens. |
-| `supported_speculative_modes` | The eviction manager lists the resolved `SpeculativeDecodingMode` members the algorithm supports. Test accepted and rejected modes with overlap on and off. |
-
-The internal tuple describes support and does not enable modes in the engine.
-Use the existing `SpeculativeDecodingMode` members. TriAttention lists MTP,
-MTP-EAGLE and EAGLE3 for `union`, and leaves the tuple empty for other
-modes. The target's selection also moves any appended draft layers. Draft
-layers do not need calibration or contribute to target scores. Appended MTP
-layers on EXAONE are unsupported because its full-attention keys skip RoPE.
-
-The dense mover requires one beam and compatible HND strides for each
-writer. TriAttention supports pipeline parallelism for `per_layer_perhead`.
-With request-sharing TP, replicated KV heads require `union`.
-
-KV connectors publish appended pages. After a shrink, a connector can
-retain an index for a page that now belongs to another request. Length-changing
-compression therefore requires a capacity-only connector or no connector.
-TriAttention also works with a connector restricted to context-only or
-speculative-prefill-only requests because it only shrinks KV during decode.
-`mooncake-store` rejects length-changing compression in every role.
-
-#### Handle failures across ranks
-
-Set `cross_rank_stages` at binding for each stage that exchanges data on the current deployment.
-Leave it empty for local work, including independent attention DP requests.
-The executor reads this declaration once at initialization.
-
-A rank that fails a forward cannot skip a collective that its peers expect.
-With a declared cross-rank stage, the executor propagates the failure to its rank-crash handler, including during prefill.
-A local observer that raises after a shared forward uses the same failure path.
-Other ranks may already be sampling or advancing the pipeline.
-A local error response cannot release peers waiting in a collective.
-On independent ranks, a recoverable observer error affects the current batch
-and any previous batch discarded by overlap scheduling.
-
-Keep the request agreement checks, including participation by ranks with no eligible requests.
-The failure path adds no collective to successful steps.
-
-#### Execute a round
-
-1. Implement `should_evict(request, source_length)` using the confirmed physical
-   length. Call `collect_eviction_requests` at a safe hook with any next-step
-   reservations. Ranks sharing scores must call even with no candidates.
-2. Declare `"input"` for peer input shards and `"scoring"` for peer scores.
-   Use `stage_group` only at points all participating ranks reach. The prefill
-   chunk callback is local. The policy arranges the exchange and reduction.
-   TriAttention scores TP union requests one at a time in the agreed order.
-3. For dense movement, bind the policy's contiguous int32 position rows on
-   the cache device once. Supply one `range(start, stop)` per request to
-   `prepare_inputs`. Full-attention layers preserve the prefix before `start`.
-   TriAttention scores only full-attention layers. The mover groups sliding
-   layers by their effective window and copies each recent suffix to
-   `[stop - window, stop)`. The decode budget must cover the largest window
-   so the suffix stays outside the prompt. Independent recurrent state has
-   no per-token rows to move.
-   Only write private, mutable slots and retain the committed history. The first
-   `stop - start` entries of each decision row must be increasing absolute
-   source positions in `[start, source_length)`. The remaining columns are
-   padding. Test this property outside the hot path to avoid a device readback.
-4. Complete selection and compaction on the ordered stream. Pass the same
-   destination ranges to `update_cache_lengths` after the stream handoff. They
-   exclude the target and draft reservations. Use the reservations recorded on
-   each `EvictionRequest` for both movement and resizing. A skipped forward
-   may retain its allocation. With attention DP, TriAttention retries deferred
-   eviction at the next generation start once transfers finish and only the
-   new step owns a reservation, before publishing its page table.
-
-For example, `range(4, 7)` and `range(4, 6)` keep three and two selected
-positions in one batch. See
-`tests/unittest/_torch/kv_cache_compression/test_eviction.py` for an implementation without scoring.
+TriAttention uses dense KV and preserves sliding windows. PP needs per-layer decisions.
+Replicated KV heads require union scoring. MLA compaction is unimplemented.
+Connectors that track only appended pages cannot safely follow shrinking and regrowth.
 
 ## Storage-bound methods
 

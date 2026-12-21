@@ -19,7 +19,7 @@ _WIDTH_KEEP_CASES = [
 
 
 def _settle_oracle(scores, row_lengths, row_prompt_offsets, provisional, output, keep_count):
-    """Settle tied provisional scores deterministically into ascending positions."""
+    """Settle tied provisional scores deterministically into ascending ordinals."""
     rows_total, width = scores.shape
     for row in range(rows_total):
         lanes = [int(i) for i in provisional[row, :keep_count] if int(i) >= 0]
@@ -106,17 +106,22 @@ def test_settle_matches_torch_oracle(eviction_mode, width, keep_count):
             provisional,
             output_actual,
             request_count=request_count,
+            selection_rows_per_request=selection_rows,
         )
         torch.cuda.synchronize(device)
 
-        assert torch.equal(output_actual, output_reference), f"kept positions differ (seed {seed})"
+        assert torch.equal(output_actual, output_reference), f"kept ordinals differ (seed {seed})"
 
 
 def test_settle_handles_topk_sentinel_padding():
-    """Ignore TopK's -1 padding without reading outside the score row.
+    """Rows shorter than KEEP_COUNT arrive -1-padded and must settle inertly.
 
-    Only valid positions may overwrite the output. Short rows leave the remaining
-    slots untouched, and full rows must still match the reference exactly.
+    The production top-k pads a row shorter than KEEP_COUNT with -1
+    sentinels (a zero-width padded row is all sentinels). The settle's
+    threshold gather must skip those lanes -- never touching the score byte
+    before the row -- while emitting exactly the real ordinals; the output
+    slots past a short row's length stay untouched (rows that short move
+    nothing downstream). Full rows must keep byte-identical behavior.
     """
     device = torch.device("cuda", torch.cuda.current_device())
     rows_total, width, keep_count = 4, 33, 7
@@ -148,6 +153,7 @@ def test_settle_handles_topk_sentinel_padding():
         provisional,
         output,
         request_count=rows_total,
+        selection_rows_per_request=1,
     )
     torch.cuda.synchronize(device)
 
@@ -156,13 +162,13 @@ def test_settle_handles_topk_sentinel_padding():
         emitted = min(length, keep_count)
         if length > keep_count:
             # Reference keep set: score-descending with lowest-index ties,
-            # emitted as ascending absolute positions.
+            # emitted as ascending absolute ordinals.
             order = sorted(range(length), key=lambda i: (-float(scores[row, i]), i))
             expected = sorted(order[:keep_count])
         else:
             expected = list(range(length))
         expected_row = torch.tensor(
-            [position + prompt for position in expected], dtype=torch.int32, device=device
+            [ordinal + prompt for ordinal in expected], dtype=torch.int32, device=device
         )
         assert torch.equal(output[row, :emitted], expected_row), f"row {row}"
         assert (output[row, emitted:] == stale).all(), f"row {row} tail"

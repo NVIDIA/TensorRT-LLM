@@ -3109,10 +3109,12 @@ class KVCacheCompressionManager(BaseResourceManager):
         *,
         pretrained_config: Optional["PretrainedConfig"] = None,
     ) -> None:
-        hook = type(self).on_context_chunk_end
-        if hook is not KVCacheCompressionManager.on_context_chunk_end and (
-                self.uses_context_for_eviction or type(self).on_context_step_end
-                is not KVCacheCompressionManager.on_context_step_end):
+        base = KVCacheCompressionManager
+        self._observes_chunks = type(
+            self).on_context_chunk_end is not base.on_context_chunk_end
+        consumes = self.uses_context_for_eviction or type(
+            self).on_context_step_end is not base.on_context_step_end
+        if self._observes_chunks and consumes:
             self._missing_context_ids = set()
             self._context_batches = WeakValueDictionary()
         self.config = config
@@ -3143,22 +3145,19 @@ class KVCacheCompressionManager(BaseResourceManager):
                                           and mapping.pp_size > 1)
         self.kv_cache_manager = kv_cache_manager
         self.draft_kv_cache_manager = draft_kv_cache_manager
-        if not self._defer_history:
-            self._publish_history()
+        self._set_history_ownership(self.config.changes_physical_kv_length)
 
     _defer_history = False
 
-    def _publish_history(self) -> None:
-        for cache in (self.kv_cache_manager, self.draft_kv_cache_manager):
-            if cache is not None:
-                cache.kv_compression_manages_history = self.config.changes_physical_kv_length
-
-    def unbind_kv_cache_managers(self) -> None:
-        """Release this phase's pools without closing a caller-owned observer."""
+    def _set_history_ownership(self, enabled: bool) -> None:
         if not self._defer_history:
             for cache in (self.kv_cache_manager, self.draft_kv_cache_manager):
                 if cache is not None:
-                    cache.kv_compression_manages_history = False
+                    cache.kv_compression_manages_history = enabled
+
+    def unbind_kv_cache_managers(self) -> None:
+        """Release this phase's pools without closing a caller-owned observer."""
+        self._set_history_ownership(False)
         self.kv_cache_manager = self.draft_kv_cache_manager = None
         if self._missing_context_ids is not None:
             self._missing_context_ids.clear()
@@ -3275,25 +3274,39 @@ class KVCacheCompressionManager(BaseResourceManager):
         caches here: the executor has yet to reconcile this forward's KV.
         """
 
+    @property
+    def requires_lockstep_updates(self) -> bool:
+        return bool(self.cross_rank_stages) or self._sync_pp_observations
+
+    @property
+    def context_chunk_callback(self):
+        return self._finish_context_chunk if self._observes_chunks else None
+
+    def _finish_context_chunk(self, batch: "ScheduledRequests",
+                              executed: Optional[List[LlmRequest]]) -> None:
+        """A scheduling veto clears only the pending chunk, without calling the observer."""
+        unavailable = self.on_context_chunk_end(
+            executed) if executed is not None else None
+        missing = self._missing_context_ids
+        if missing is None:
+            return
+        requests = batch.context_requests if executed is None else executed
+        for req in requests:
+            rid = req.py_request_id
+            if self._context_batches.get(rid) is batch:
+                missing.discard(rid)
+                if executed is None or not req.is_last_context_chunk:
+                    del self._context_batches[rid]
+        if unavailable:
+            missing.update(unavailable)
+
     def _missing_context_inputs(self, missing: Set[int]) -> Set[int]:
         """Share exclusions once per update, including empty local contributions."""
         if self._agreed_missing_ids is not None:
             return self._agreed_missing_ids
-        mapping = self.kv_cache_manager.mapping
-        # Reduce within each shared TP group first. Each PP group then sees
-        # every stage's exclusions, without mixing independent attention DP requests.
-        if mapping.tp_size > 1 and mapping.tp_group_shares_requests:
-            peers = Distributed.get(mapping).tp_allgather(missing,
-                                                          small_payload=True,
-                                                          prefer_cpu=True)
-            if any(peers):
-                missing = set().union(*peers)
-        if self._sync_pp_observations:
-            stages = Distributed.get(mapping).pp_allgather(missing,
-                                                           prefer_cpu=True)
-            if any(stages):
-                missing = set().union(*stages)
-        return missing
+        from ..kv_cache_compression.runtime import missing_context_inputs
+        return missing_context_inputs(self.kv_cache_manager.mapping, missing,
+                                      self._sync_pp_observations)
 
     def on_context_step_end(self, requests: List["LlmRequest"],
                             **kwargs) -> None:
@@ -3453,50 +3466,6 @@ class ResourceManager:
             manager.unbind_kv_cache_managers()
         elif manager is not None:
             manager.shutdown()
-
-    @property
-    def requires_lockstep_updates(self) -> bool:
-        """A rank cannot skip an update while its peers enter a compression collective."""
-        manager = self.resource_managers.get(
-            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
-        return isinstance(manager, KVCacheCompressionManager) and (bool(
-            manager.cross_rank_stages) or manager._sync_pp_observations)
-
-    @property
-    def context_chunk_callback(
-        self
-    ) -> Optional[Callable[["ScheduledRequests", Optional[List[LlmRequest]]],
-                           None]]:
-        """Bind only an implemented hook before the executor enters its forward loop."""
-        manager = self.resource_managers.get(
-            ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
-        if not isinstance(manager, KVCacheCompressionManager):
-            return None
-        if type(
-                manager
-        ).on_context_chunk_end is KVCacheCompressionManager.on_context_chunk_end:
-            return None
-
-        def observe(batch: "ScheduledRequests",
-                    executed: Optional[List[LlmRequest]]) -> None:
-            # A veto rolls back this batch without invoking the policy.
-            if executed is None:
-                requests, unavailable = batch.context_requests, None
-            else:
-                requests = executed
-                unavailable = manager.on_context_chunk_end(requests)
-            missing = manager._missing_context_ids
-            if missing is not None:
-                for req in requests:
-                    rid = req.py_request_id
-                    if manager._context_batches.get(rid) is batch:
-                        missing.discard(rid)
-                        if executed is None or not req.is_last_context_chunk:
-                            del manager._context_batches[rid]
-                if unavailable:
-                    missing.update(unavailable)
-
-        return observe
 
     def get_request_kv_block_budgets(
             self,

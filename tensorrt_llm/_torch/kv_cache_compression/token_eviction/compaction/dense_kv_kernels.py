@@ -13,12 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pack dense and sliding-window indices and launch the native KV copies."""
+"""Batched physical KV-cache compaction: an algorithm-neutral mover.
 
-from __future__ import annotations
+``build_compaction_params`` pre-binds one cache's launch parameters;
+each round the caller writes its keep decision into the agreed rows and
+``compact`` packs every cache's move sources and fires its native launches.
+"""
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import torch
 import triton
@@ -30,45 +33,52 @@ if TYPE_CHECKING:
 
 @triton.jit
 def _pack_move_sources_kernel(
-    kept_positions,
-    source_lengths,
+    kept_ordinal_rows,
+    valid_seq_lens,
     dense_move_offsets,
     dense_move_indices,
     swa_move_offsets,
     swa_move_indices,
     selected_counts,
-    POSITION_CAPACITY: tl.constexpr,
+    KEEP_COUNT: tl.constexpr,
     DECISION_ROWS: tl.constexpr,
     MOVE_CAPACITY: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
     DENSE_TOTAL: tl.constexpr,
-    NUM_WINDOWS: tl.constexpr,
     WINDOWS: tl.constexpr,
     OFFSET_STRIDE: tl.constexpr,
     BLOCK: tl.constexpr = 256,
 ):
-    """Pack retained positions or the latest window, then append the protected tail in order."""
-    COPIES: tl.constexpr = NUM_KV_HEADS if DECISION_ROWS == 1 else 1
+    """Pack one decision row into one family's move sources: dense rows emit the
+    kept tokens then the protected tail; SWA rows emit the latest window
+    (ascending order: the native copy moves in place)."""
+    BROADCAST: tl.constexpr = DECISION_ROWS == 1
     request = tl.program_id(0)
     decision_row = tl.program_id(1)
     row = request * DECISION_ROWS + decision_row
-    kept_row = kept_positions + row * POSITION_CAPACITY
-    selected = tl.load(selected_counts + request)
+    kept_row = kept_ordinal_rows + row * KEEP_COUNT
     dense_begin = tl.load(dense_move_offsets + request)
     dense_end = tl.load(dense_move_offsets + request + 1)
     dense_count = dense_end - dense_begin
-    valid_len = tl.load(source_lengths + request)
+    valid_len = tl.load(valid_seq_lens + request)
+    selected = tl.load(selected_counts + request)
     for move_start in tl.static_range(0, MOVE_CAPACITY, BLOCK):
         move = move_start + tl.arange(0, BLOCK)
         kept = tl.load(kept_row + move, mask=move < selected, other=0)
         dense_source = tl.where(move < selected, kept, valid_len + move - selected)
-        # A shared selection feeds all heads. Other selections already have one row per head.
-        for copy in tl.static_range(COPIES):
-            output_row = decision_row.to(tl.int64) + copy
-            dense_dst = output_row * DENSE_TOTAL + dense_begin + move
-            tl.store(dense_move_indices + dense_dst, dense_source, mask=move < dense_count)
-        # All heads in a sliding layer use the same consecutive positions.
-        for group in tl.static_range(NUM_WINDOWS):
+        if BROADCAST:
+            # The one decision row per request feeds every KV head's packed row.
+            for head in tl.static_range(0, NUM_KV_HEADS):
+                tl.store(
+                    dense_move_indices + head * DENSE_TOTAL + dense_begin.to(tl.int64) + move,
+                    dense_source,
+                    mask=move < dense_count,
+                )
+        else:
+            dense_output = decision_row.to(tl.int64) * DENSE_TOTAL + dense_begin.to(tl.int64) + move
+            tl.store(dense_move_indices + dense_output, dense_source, mask=move < dense_count)
+        # All heads in a sliding layer share the same trailing positions.
+        for group in tl.static_range(len(WINDOWS)):
             start = swa_move_offsets + group * OFFSET_STRIDE + request
             begin = tl.load(start)
             count = tl.load(start + 1) - begin
@@ -79,107 +89,150 @@ def _pack_move_sources_kernel(
             )
 
 
-def build_dense_kv_copy(
-    layout: KVLayout,
+@dataclass
+class CompactionParams:
+    decision_rows: int = 0
+    pack_args: Tuple[object, ...] = ()
+    pack_constexprs: Dict[str, object] = field(default_factory=dict)
+    compact_args: List[Tuple[object, ...]] = field(default_factory=list)
+
+
+def build_compaction_params(
+    layout: "KVLayout",
     *,
     block_offsets: torch.Tensor,
-    kept_positions: torch.Tensor,
+    kept_ordinals: torch.Tensor,
+    selected_counts: torch.Tensor,
     source_lengths: torch.Tensor,
-    dense_destination_starts: torch.Tensor,
+    dense_destination_bases: torch.Tensor,
     dense_move_offsets: torch.Tensor,
     protected_tail_capacity: int,
-    selected_counts: torch.Tensor,
-    swa_move_offsets: torch.Tensor | None = None,
-    swa_destination_starts: torch.Tensor | None = None,
-) -> Callable[[int], None]:
-    """Bind the page tables and position rows once for all local layers of one cache."""
+    swa_move_offsets: Optional[torch.Tensor] = None,
+    swa_destination_bases: Optional[torch.Tensor] = None,
+) -> CompactionParams:
+    """Pre-bind one compacted cache's launch parameters; only :func:`compact` reads them."""
     layer_pools = layout.layer_pools
     dense_layers = layout.dense_layers
+    layer_pool_ids = layout.layer_pool_ids
+    kv_block_offsets = block_offsets
+    kept_ordinal_rows = kept_ordinals
+    valid_seq_lens = source_lengths
+    token_starts = dense_destination_bases
+    protected_tail_capacity = int(protected_tail_capacity)
+
+    params = CompactionParams()
     first_pool = layer_pools[dense_layers[0]]
     device = first_pool.device
-    max_requests = int(source_lengths.shape[0])
-    position_capacity = int(kept_positions.shape[1])
-    decision_rows = int(kept_positions.shape[0]) // max_requests
+    max_requests = int(valid_seq_lens.shape[0])
+    keep_count = int(kept_ordinal_rows.shape[1])
+    params.decision_rows = int(kept_ordinal_rows.shape[0]) // max_requests
     # Pool shape [pages, K/V, heads, tokens, dim].
     num_kv_heads = int(first_pool.shape[2])
-    # All full and sliding layers in this cache share the same packed head axis.
-    if any(
-        layer_pools[layer].shape[2] != num_kv_heads
-        for layers in (dense_layers, *layout.sliding_layers.values())
-        for layer in layers
-    ):
+    if any(pool.shape[2] != num_kv_heads for pool in layer_pools):
         raise ValueError("Dense KV compaction requires the same number of KV heads in each layer")
-    if selected_counts.shape != (max_requests,) or selected_counts.dtype != torch.int32:
-        raise ValueError("Expected one int32 selection count per request")
-    if selected_counts.device != device or not selected_counts.is_contiguous():
-        raise ValueError("Selection counts must be contiguous on the KV device")
-    if decision_rows * max_requests != int(kept_positions.shape[0]):
-        raise ValueError("kept_positions rows must be a multiple of max_requests")
-    if decision_rows not in (1, num_kv_heads, len(dense_layers) * num_kv_heads):
+    if (
+        selected_counts.shape != (max_requests,)
+        or selected_counts.dtype != torch.int32
+        or selected_counts.device != device
+        or not selected_counts.is_contiguous()
+    ):
         raise ValueError(
-            f"unsupported decision layout: {decision_rows} rows for "
+            "Expected one contiguous int32 selection count per request on the KV device"
+        )
+    if params.decision_rows * max_requests != int(kept_ordinal_rows.shape[0]):
+        raise ValueError("kept_ordinal_rows rows must be a multiple of max_requests")
+    if params.decision_rows not in (1, num_kv_heads, len(dense_layers) * num_kv_heads):
+        raise ValueError(
+            f"unsupported decision layout: {params.decision_rows} rows for "
             f"{num_kv_heads} heads x {len(dense_layers)} dense layers"
         )
-    per_layer_sources = len(dense_layers) > 1 and decision_rows == len(dense_layers) * num_kv_heads
+    per_layer_sources = (
+        len(dense_layers) > 1 and params.decision_rows == len(dense_layers) * num_kv_heads
+    )
     dense_index_prefix = (len(dense_layers), num_kv_heads) if per_layer_sources else (num_kv_heads,)
     dense_move_indices = torch.empty(
-        (*dense_index_prefix, (position_capacity + protected_tail_capacity) * max_requests),
+        (*dense_index_prefix, (keep_count + protected_tail_capacity) * max_requests),
         dtype=torch.int32,
         device=device,
     )
-    move_groups = [(dense_layers, dense_move_indices, dense_move_offsets, dense_destination_starts)]
+    dense_entries = [
+        (
+            layer,
+            layer_pools[layer],
+            kv_block_offsets[layer_pool_ids[layer], :max_requests, 0],
+        )
+        for layer in dense_layers
+    ]
+    dense_slots = (
+        {layer: slot for slot, layer in enumerate(dense_layers)} if per_layer_sources else None
+    )
+
     swa_move_indices = []
     windows = tuple(layout.sliding_layers)
+    move_groups = [
+        (dense_entries, dense_move_indices, dense_move_offsets, token_starts, dense_slots),
+    ]
     for group, (window, layers) in enumerate(layout.sliding_layers.items()):
-        if swa_destination_starts is None or swa_move_offsets is None:
+        if swa_move_offsets is None or swa_destination_bases is None:
             raise ValueError("Sliding layers need destination starts and move offsets")
         indices = torch.empty(
-            (1, (window + protected_tail_capacity) * max_requests),
-            dtype=torch.int32,
-            device=device,
+            (1, (window + protected_tail_capacity) * max_requests), dtype=torch.int32, device=device
         )
         swa_move_indices.append(indices)
+        entries = [
+            (i, layer_pools[i], block_offsets[layer_pool_ids[i], :max_requests, 0]) for i in layers
+        ]
         move_groups.append(
-            (layers, indices, swa_move_offsets[group], swa_destination_starts[group, :max_requests])
+            (
+                entries,
+                indices,
+                swa_move_offsets[group],
+                swa_destination_bases[group, :max_requests],
+                None,
+            )
         )
 
-    pack_args = (
-        kept_positions,
-        source_lengths,
+    move_capacity = max((keep_count, *windows)) + protected_tail_capacity
+    params.pack_args = (
+        kept_ordinal_rows,
+        valid_seq_lens,
         dense_move_offsets,
         dense_move_indices,
         swa_move_offsets,
         tuple(swa_move_indices),
         selected_counts,
     )
-    pack_constants = dict(
-        POSITION_CAPACITY=position_capacity,
-        DECISION_ROWS=decision_rows,
-        MOVE_CAPACITY=max((position_capacity, *windows)) + protected_tail_capacity,
+    params.pack_constexprs = dict(
+        KEEP_COUNT=keep_count,
+        DECISION_ROWS=params.decision_rows,
+        MOVE_CAPACITY=move_capacity,
         NUM_KV_HEADS=num_kv_heads,
         DENSE_TOTAL=int(dense_move_indices.shape[-1]),
-        NUM_WINDOWS=len(windows),
         WINDOWS=windows,
         OFFSET_STRIDE=max_requests + 1,
     )
-    launches = []
-    for layers, move_indices, move_offsets, destination_starts in move_groups:
-        # Each pool uses the original layer indices within the selection rows.
+    for entries, move_indices, move_offsets, destination_bases, slots in move_groups:
         grouped = {}
-        for slot, layer in enumerate(layers):
-            pool = layer_pools[layer]
-            key = (layout.layer_pool_ids[layer], pool.dtype, pool.device, pool.shape[1:])
-            grouped.setdefault(key, []).append((slot, pool))
-        for (pool_id, *_), entries in grouped.items():
-            pools = [pool for _, pool in entries]
+        for layer, pool, page_table in entries:
+            key = (
+                layer_pool_ids[layer],
+                str(pool.dtype),
+                str(pool.device),
+                tuple(int(value) for value in pool.shape[1:]),
+                tuple(int(value) for value in page_table.shape),
+            )
+            grouped.setdefault(key, []).append((layer, pool, page_table))
+        for group_entries in grouped.values():
+            layers = tuple(entry[0] for entry in group_entries)
+            pools = list(entry[1] for entry in group_entries)
             source_layer_indices = None
-            if move_indices.ndim == 3:
+            if slots is not None:
                 source_layer_indices = torch.tensor(
-                    [slot for slot, _ in entries],
+                    [slots[layer] for layer in layers],
                     dtype=torch.int32,
                     device=device,
                 )
-            launches.append(
+            params.compact_args.append(
                 (
                     pools,
                     torch.tensor(
@@ -187,17 +240,29 @@ def build_dense_kv_copy(
                         dtype=torch.int64,
                         device=device,
                     ),
-                    block_offsets[pool_id, :max_requests, 0],
+                    group_entries[0][2],
                     move_indices,
                     move_offsets,
-                    destination_starts,
+                    destination_bases,
                     source_layer_indices,
                 )
             )
 
-    def copy_tokens(request_count: int) -> None:
-        _pack_move_sources_kernel[(request_count, decision_rows)](*pack_args, **pack_constants)
-        for args in launches:
-            torch.ops.trtllm.sparse_kv_cache_compact_layers(*args)
+    return params
 
-    return copy_tokens
+
+def compact(
+    params: Tuple[CompactionParams, ...],
+    request_count: int,
+) -> None:
+    """Pack each cache's move sources and fire its native compacts, in order
+    (pure mover: the caller owns the decision rows and the round's completion ordering).
+    ``request_count`` only sizes the Triton pack grid; the native op takes the batch
+    from the page-table view's row count and validates the companion tensors against it."""
+    # One launch per (cache, pool group); each launch covers every layer in the group.
+    for cache_params in params:
+        _pack_move_sources_kernel[(request_count, cache_params.decision_rows)](
+            *cache_params.pack_args, **cache_params.pack_constexprs
+        )
+        for args in cache_params.compact_args:
+            torch.ops.trtllm.sparse_kv_cache_compact_layers(*args)

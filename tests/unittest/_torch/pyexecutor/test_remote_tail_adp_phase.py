@@ -22,7 +22,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.graphs import Decoder
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import RankState
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import RemoteTailPhase, ScheduledRequests
 
@@ -580,7 +580,9 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         get_kv_cache_stats=lambda: SimpleNamespace(max_num_blocks=0),
         get_max_resource_count=lambda: 0,
     )
-    resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: manager})
+    resource_manager = SimpleNamespace(
+        resource_managers={ResourceManagerType.KV_CACHE_MANAGER: manager}
+    )
     scheduler = make_scheduler(make_kv_cache_manager())
     transceiver = (
         SimpleNamespace(

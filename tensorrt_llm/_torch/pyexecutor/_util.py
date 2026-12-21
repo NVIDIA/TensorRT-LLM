@@ -61,7 +61,7 @@ from ..attention.backends.sparse.params import \
     get_indexer_mqa_logits_workspace_bytes
 from ..disaggregation.kv_cache_transceiver import (AttentionTypeCpp,
                                                    create_kv_cache_transceiver)
-from ..distributed.communicator import Distributed, ReduceOp, TorchDist
+from ..distributed.communicator import Distributed, ReduceOp
 from ..hostfunc import set_low_latency_dispatch
 from ..memory.monitor import names as monitor_names
 from ..memory.monitor import providers as monitor_providers
@@ -5992,20 +5992,16 @@ def create_kv_cache_compression_manager(
             model_engine.mapping,
             is_disagg=is_disagg,
             has_independent_draft_kv_cache=has_independent_draft_kv_cache)
-        pretrained = model_engine.model.model_config.pretrained_config
         spec = model_engine.spec_config
-        if (spec is not None and not has_independent_draft_kv_cache
-                and spec.spec_dec_mode.is_mtp_one_model()
-                and getattr(pretrained.get_text_config(), "model_type", None)
-                == "exaone_moe" and get_num_spec_layers(spec)):
-            raise ValueError(
-                "TriAttention cannot score non-rotary EXAONE keys with appended MTP layers."
-            )
         return TriAttentionCompressionManager(
             config,
-            pretrained_config=pretrained,
+            pretrained_config=model_engine.model.model_config.pretrained_config,
             model=model_engine.model,
             mapping=model_engine.mapping,
+            has_appended_mtp=(spec is not None
+                              and not has_independent_draft_kv_cache
+                              and spec.spec_dec_mode.is_mtp_one_model()
+                              and get_num_spec_layers(spec) > 0),
         )
 
     logger.warning(
@@ -6149,53 +6145,6 @@ def _disagg_role(llm_args: Optional[TorchLlmArgs]) -> str:
         role = os.environ.get("TRTLLM_DISAGG_ROLE")
     return "context" if normalize_disagg_role(
         role) == "context" else "generation"
-
-
-@contextmanager
-def _coordinate_compression_startup(mapping: Mapping,
-                                    phase: str) -> Iterator[None]:
-    """Fail before warmup on every rank, even if one GPU cannot allocate a scalar."""
-    if mapping.world_size == 1:
-        yield
-        return
-    group = Distributed.get(mapping)
-
-    def vote(failed: int):
-        # TorchDist routes Python scalars to CUDA. A CPU tensor selects Gloo.
-        if isinstance(group, TorchDist):
-            return group.allreduce(torch.tensor(failed, device="cpu"),
-                                   op=ReduceOp.MAX)
-        return group.allreduce(failed, op=ReduceOp.MAX)
-
-    try:
-        yield
-    except BaseException:
-        vote(1)
-        raise
-    if vote(0):
-        raise RuntimeError(f"{phase} failed on another rank")
-
-
-def _bind_compression_manager(manager, mapping, target, draft):
-    """Stage built-in state off the live manager until every rank is ready."""
-    staged = None
-    try:
-        with _coordinate_compression_startup(mapping, "KV compression binding"):
-            if isinstance(manager, KVCacheCompressionManager):
-                manager.unbind_kv_cache_managers()
-                staged = copy.copy(manager)
-                staged._defer_history = True
-                staged.bind_kv_cache_managers(target, draft)
-            else:
-                manager.bind_kv_cache_managers(target, draft)
-    except BaseException:
-        if staged is not None:
-            staged.unbind_kv_cache_managers()
-        raise
-    if staged is not None:
-        del staged._defer_history
-        vars(manager).update(vars(staged))
-        manager._publish_history()
 
 
 def create_py_executor_resources(
@@ -6411,7 +6360,8 @@ def create_py_executor_resources(
     compression_manager = resources.get(
         ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
     if compression_manager is not None:
-        _bind_compression_manager(
+        from ..kv_cache_compression.runtime import bind_compression_manager
+        bind_compression_manager(
             compression_manager, mapping, kv_cache_manager,
             resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER))
     resource_manager = ResourceManager(resources)

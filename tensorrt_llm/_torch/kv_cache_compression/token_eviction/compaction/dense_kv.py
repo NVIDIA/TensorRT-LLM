@@ -32,7 +32,7 @@ from tensorrt_llm.bindings.internal.batch_manager.kv_cache_manager_v2_utils impo
 
 from ....pyexecutor.config_utils import get_layer_attention_window
 from ....pyexecutor.kv_cache.kv_cache_manager_v2 import Role, _check_page_table_is_gpu_addressable
-from .dense_kv_kernels import build_dense_kv_copy
+from .dense_kv_kernels import build_compaction_params, compact
 
 if TYPE_CHECKING:
     from ....pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -214,7 +214,7 @@ class DenseKVCompaction:
         swa_offsets, swa_starts = rows[_SLIDING_ROWS].view(2, len(self.swa_windows), capacity + 1)
 
         self.page_tables = []
-        self._copies = []
+        params = []
         for cache in (target, draft):
             if cache is None:
                 continue
@@ -256,20 +256,21 @@ class DenseKVCompaction:
             offset_row = (
                 _MetadataRow.DENSE_OFFSETS if cache is target else _MetadataRow.DRAFT_OFFSETS
             )
-            self._copies.append(
-                build_dense_kv_copy(
+            params.append(
+                build_compaction_params(
                     cache_layout,
                     block_offsets=offsets,
-                    kept_positions=kept_positions,
+                    kept_ordinals=kept_positions,
                     selected_counts=rows[_MetadataRow.SELECTED_COUNT, :capacity],
                     source_lengths=self.source_lengths,
-                    dense_destination_starts=self.prefix_lengths,
+                    dense_destination_bases=self.prefix_lengths,
                     dense_move_offsets=rows[offset_row],
                     protected_tail_capacity=cache._generation_kv_capacity_headroom,
                     swa_move_offsets=swa_offsets if cache is target else None,
-                    swa_destination_starts=swa_starts if cache is target else None,
+                    swa_destination_bases=swa_starts if cache is target else None,
                 )
             )
+        self._params = tuple(params)
         self.last_use = torch.cuda.current_stream(device).record_event()
         self.host_copy_done = torch.cuda.Event()
 
@@ -369,5 +370,4 @@ class DenseKVCompaction:
 
     def compact(self, request_count: int) -> None:
         """Apply the same retained positions to the target and any independent draft cache."""
-        for copy_tokens in self._copies:
-            copy_tokens(request_count)
+        compact(self._params, request_count)

@@ -570,7 +570,7 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
     #: pages each admitted request needs to finish have to stay free.
     requires_completion_reservation = True
 
-    def __init__(self, llm_args: TorchLlmArgs, *, defer_store: bool = False):
+    def __init__(self, llm_args: TorchLlmArgs):
         super().__init__(llm_args)
 
         validate_llm_args(llm_args)
@@ -760,11 +760,6 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # A cold-page codec stages every page in pinned arenas, whatever
         # `stage_through_host` says, so its budget is counted up front whenever
         # the compression config may supply one.
-        if not defer_store:
-            self.open_store(llm_args)
-
-    def open_store(self, llm_args: TorchLlmArgs) -> None:
-        """Enter the node budget collective only after all ranks passed local setup."""
         may_encode_pages = _may_encode_pages(llm_args)
         #: Whether `validate_node_budget` counted `staging_buffer_bytes` per
         #: direction; a codec arena opened without it is re-checked in full.

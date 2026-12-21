@@ -3,6 +3,7 @@
 
 """TriAttention draft lifecycle, ordering, admission, and cache resizing."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
@@ -15,132 +16,32 @@ from .conftest import make_fake_v2 as _make_fake_v2
 from .conftest import make_request as _make_request
 from .conftest import make_tri_config as _make_tri_config
 from .conftest import make_triattention as _make_triattention
-from .conftest import mocked_eviction_gpu as _mocked_eviction_gpu
+from .conftest import mocked_eviction_internals as _mocked_eviction_internals
 
 
 @pytest.mark.cpu_only
 def test_eviction_hands_back_to_target_when_metadata_upload_fails():
     """Keep target and draft work on the caller stream before manager handoff."""
-    from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
-        DenseKVCompaction,
-        dense_kv,
-    )
-
-    event = mock.Mock(device=torch.device("cpu"))
-    row = dense_kv._MetadataRow
-    host = torch.zeros(len(row) + 2, 9, dtype=torch.int32)
-    host[:, 1:] = -1  # Stale values from a larger batch.
     tri = _make_triattention(budget=4, beta=4)
-    tri.compaction = moves = DenseKVCompaction.__new__(DenseKVCompaction)
-    moves.position_capacity, moves.swa_windows = 4, (2,)
-    moves.max_requests_per_round = 8
-    moves.host_copy_done = mock.Mock()
-    moves.last_use = event
-    moves.source_lengths = host[row.SOURCE_LENGTH, :-1]
-    moves.metadata_host, moves.metadata_host_np = host, host.numpy()
-    moves.metadata_device = metadata_device = mock.Mock()
-    manager = tri.kv_cache_manager
-    tri.draft_kv_cache_manager = draft_manager = _make_fake_v2(is_draft=True)
-    moves.page_tables = []
-    for cache in (manager, draft_manager):
-        cache.kv_cache_map = {7: SimpleNamespace(is_active=True, capacity=8, history_length=0)}
-        moves.page_tables.append(
-            SimpleNamespace(
-                manager=cache,
-                host_rows=host,
-                base_rows=mock.sentinel.source,
-                block_offsets=host,
-                copy_indices=[None, mock.sentinel.index],
-                index_scales=cache.index_scales,
-                kv_offset=cache.kv_offset,
-            )
-        )
-    draft_manager.kv_cache_map[7].capacity = 9
-    compute_stream = mock.Mock()
-
-    # Reject malformed ranges before the first page copy, even with an active draft.
-    item = tri.collect_eviction_requests(
-        [_make_request(7, py_prompt_len=1, py_num_compressed_tokens=2)]
-    )
-    for ranges in (
-        [],
-        [range(-1, 2)],
-        [range(1, 7)],
-        [range(6, 9)],
-        [range(0, 1)],
-        [range(0, 3, 2)],
-    ):
-        with pytest.raises(ValueError):
-            moves.prepare_inputs(item, compute_stream, ranges)
-    for cache in (item[0].target_cache, item[0].draft_cache):
-        cache.history_length = 2  # The retained length fits, but the first write does not.
-        with pytest.raises(ValueError, match="committed history"):
-            moves.prepare_inputs(item, compute_stream, [range(1, 5)])
-        cache.history_length = 0
-    manager.index_mapper.gather_k_block_offsets.assert_not_called()
-    draft_manager.index_mapper.gather_k_block_offsets.assert_not_called()
+    target = tri.kv_cache_manager
+    draft = tri.draft_kv_cache_manager = _make_fake_v2(is_draft=True)
+    for cache, capacity in ((target, 8), (draft, 9)):
+        cache.kv_cache_map[7] = SimpleNamespace(is_active=True, capacity=capacity, history_length=1)
+    stream = mock.Mock()
+    event = mock.Mock(device=torch.device("cpu"))
+    request = _make_request(7, py_prompt_len=1, py_num_compressed_tokens=2)
     with (
-        mock.patch.object(dense_kv, "copy_base_page_rows_to_device") as copy_rows,
-        mock.patch.object(dense_kv, "copy_batch_block_offsets_to_device") as expand,
-        mock.patch.object(
-            dense_kv.cudart,
-            "cudaMemcpyAsync",
-            side_effect=RuntimeError("Metadata upload failed"),
-        ) as upload,
-        mock.patch.object(
-            torch.cuda, "current_stream", return_value=compute_stream
-        ) as current_stream,
+        _mocked_eviction_internals(tri) as upload,
+        mock.patch.object(torch.cuda, "current_stream", return_value=stream),
     ):
+        tri.compaction.last_use = event
+        upload.side_effect = RuntimeError("Metadata upload failed")
         with pytest.raises(RuntimeError, match="Metadata upload failed"):
-            tri.evict([_make_request(7, py_prompt_len=1, py_num_compressed_tokens=2)])
-
-    # Every padded request has zero lengths and an empty move interval.
-    assert host[row.LOGICAL_LENGTH].tolist() == [10] + [0] * 8
-    assert host[row.SOURCE_LENGTH].tolist() == [8] + [0] * 8
-    assert host[row.PREFIX_LENGTH].tolist() == [1] + [0] * 8
-    assert host[row.SELECTED_COUNT].tolist() == [4] + [0] * 8
-    swa_offsets, swa_destinations = host[dense_kv._SLIDING_ROWS]
-    assert swa_destinations.tolist() == [3] + [0] * 8
-    assert host[row.DENSE_OFFSETS].tolist() == [0] + [4] * 8
-    assert swa_offsets.tolist() == [0] + [2] * 8
-    assert host[row.DRAFT_OFFSETS].tolist() == [0] + [5] * 8
-    for cache in (manager, draft_manager):
-        cache.index_mapper.gather_k_block_offsets.assert_called_once_with(
-            cache.host_kv_cache_block_offsets, host, [7], host.shape[-1]
-        )
-    assert copy_rows.call_count == expand.call_count == 2
-    copy_rows.assert_called_with(host, mock.sentinel.source, 1, compute_stream.cuda_stream)
-    moves.host_copy_done.record.assert_called_once_with(compute_stream)
-    assert upload.call_args.args[:3] == (metadata_device.data_ptr(), host.data_ptr(), host.nbytes)
-    assert upload.call_args.args[-1] == compute_stream.cuda_stream
-    # One event records the current execution stream. Only the target manager
-    # owns the post-round resize/release handoff.
-    current_stream.assert_called_once_with(event.device)
-    event.record.assert_called_once_with(compute_stream)
-    manager._stream.wait_event.assert_called_once_with(event)
-
-
-@pytest.mark.cpu_only
-def test_speculative_modes_are_an_explicit_per_method_allowlist():
-    from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import TokenEvictionManager
-    from tensorrt_llm._torch.pyexecutor._util import validate_kv_cache_compression_compatibility
-    from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode as Mode
-
-    assert TokenEvictionManager.supported_speculative_modes == ()
-    kv = SimpleNamespace(enable_block_reuse=False)
-    union_modes = {Mode.MTP, Mode.MTP_EAGLE_ONE_MODEL, Mode.EAGLE3_ONE_MODEL}
-    for policy in ("union", "per_head", "per_layer_perhead"):
-        method = _make_triattention(eviction_mode=policy)
-        expected = union_modes if policy == "union" else set()
-        assert set(method.supported_speculative_modes) == expected
-        with mock.patch("tensorrt_llm._torch.pyexecutor._util.is_sm_100f", return_value=True):
-            for mode in Mode:
-                spec = SimpleNamespace(spec_dec_mode=mode)
-                if mode in expected:
-                    validate_kv_cache_compression_compatibility(method.config, kv, spec)
-                else:
-                    with pytest.raises(ValueError, match="speculative decoding"):
-                        validate_kv_cache_compression_compatibility(method.config, kv, spec)
+            tri.evict([request])
+    assert upload.call_args.args[1] is stream
+    event.record.assert_called_once_with(stream)
+    target._stream.wait_event.assert_called_once_with(event)
+    assert request.py_num_compressed_tokens == 2
 
 
 @pytest.mark.cpu_only
@@ -206,7 +107,7 @@ def test_compressed_count_is_monotone_and_tracks_confirmed_length():
     cache.capacity = confirmed
     previous_count = 0
     eviction_rounds = 0
-    with _mocked_eviction_gpu(manager) as stage:
+    with _mocked_eviction_internals(manager) as internals:
         for _ in range(6):
             uncompressed += 2
             confirmed += 2
@@ -233,7 +134,7 @@ def test_compressed_count_is_monotone_and_tracks_confirmed_length():
     # executor call runs on the compression manager, which carries both cache
     # managers while handing completion back through the target manager.
     assert draft_cache.resize.call_args_list == [mock.call(6, None)] * eviction_rounds
-    assert len(stage.call_args_list) == eviction_rounds
+    assert len(internals.call_args_list) == eviction_rounds
     assert manager.kv_cache_manager is target
     assert manager.draft_kv_cache_manager is draft_manager
 
@@ -318,9 +219,9 @@ def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second)
                 raise RuntimeError("second request failed")
         completed.append(request.py_request_id)
 
-    manager._single_request_scores = torch.empty(1)
+    manager._score_scratch = torch.empty(1)
     with (
-        _mocked_eviction_gpu(manager) as stage,
+        _mocked_eviction_internals(manager) as internals,
         mock.patch.object(
             torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=42)
         ),
@@ -328,7 +229,7 @@ def test_serial_eviction_updates_each_cache_before_the_next_request(fail_second)
         mock.patch.object(Buffers, "_evict_unreserved", return_value=0),
         mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
     ):
-        stage.side_effect = execute
+        internals.side_effect = execute
         batch = SimpleNamespace(generation_requests=requests)
         if fail_second:
             with pytest.raises(RuntimeError, match="second request failed"):
@@ -348,7 +249,7 @@ def test_batch_scores_reuse_allocator_and_report_oom():
 
     manager = _make_triattention()
     manager._request_capacity = 2
-    manager._single_request_scores = torch.empty(16, dtype=torch.float32)
+    manager._score_scratch = torch.empty(16, dtype=torch.float32)
     score_buffer = torch.empty(32, dtype=torch.float32)
     with (
         mock.patch.object(
@@ -373,7 +274,7 @@ def test_batch_scores_reuse_allocator_and_report_oom():
         mock.patch.object(logger, "warning_once") as warning,
     ):
         assert manager._batch_score_buffer(2).data_ptr() == score_buffer.data_ptr()
-        reclaim.assert_called_once_with(device_index=manager._single_request_scores.get_device())
+        reclaim.assert_called_once_with(device_index=manager._score_scratch.get_device())
         assert manager._batch_score_buffer(2) is None
         assert allocate.call_count == 4
         assert manager._batch_score_buffer(2) is None
@@ -390,138 +291,79 @@ def test_batch_scores_reuse_allocator_and_report_oom():
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("failed", [None, "target", "draft"])
-def test_resize_many_preserves_request_order_and_accounts_before_failure(failed):
+def test_overlap_resizes_after_accounting_for_each_reservation(failed):
     from tensorrt_llm._torch.kv_cache_compression.token_eviction.compaction import (
         update_cache_lengths,
     )
-    from tensorrt_llm._torch.kv_cache_compression.token_eviction.manager import EvictionRequest
 
-    target, draft = mock.Mock(), mock.Mock()
-    targets = [SimpleNamespace(manager=target) for _ in range(2)]
-    drafts = [SimpleNamespace(manager=draft) for _ in range(2)]
-    requests = [_make_request(7, py_prompt_len=2), _make_request(3, py_prompt_len=2)]
-    batch = [
-        EvictionRequest(requests[0], targets[0], drafts[0], 10, 1, 2),
-        EvictionRequest(requests[1], targets[1], drafts[1], 12, 0, 1),
-    ]
-
-    def resize_targets(*args):
-        assert [req.py_num_compressed_tokens for req in requests] == [4, 3]
-        return [True, failed != "target"]
-
-    target.resize_many.side_effect = resize_targets
-    draft.resize_many.return_value = [True, failed != "draft"]
-    if failed:
-        with pytest.raises(RuntimeError, match=f"{failed} KV for request 3"):
-            update_cache_lengths(batch, [range(2, 6), range(2, 9)])
-    else:
-        update_cache_lengths(batch, [range(2, 6), range(2, 9)])
-    target.resize_many.assert_called_once_with(targets, [7, 9], [None, None])
-    if failed == "target":
-        draft.resize_many.assert_not_called()
-    else:
-        draft.resize_many.assert_called_once_with(drafts, [8, 10], [None, None])
-
-
-@pytest.mark.cpu_only
-def test_overlap_uses_actual_draft_width_per_request():
-    manager = _make_triattention(budget=4, beta=4)
-    target = manager.kv_cache_manager
-    draft = manager.draft_kv_cache_manager = _make_fake_v2(is_draft=True)
+    policy = _make_triattention(budget=4, beta=4)
+    target = policy.kv_cache_manager
+    draft = policy.draft_kv_cache_manager = _make_fake_v2(is_draft=True)
     target.num_extra_kv_tokens = 2
     target._generation_kv_capacity_headroom = draft._generation_kv_capacity_headroom = 6
     target._inflight_draft_lens = {7: [1], 8: [3]}
-    requests = [_make_request(rid, py_prompt_len=2) for rid in (7, 8)]
-    for rid, tail in ((7, 4), (8, 6)):
-        target.kv_cache_map[rid] = SimpleNamespace(
-            is_active=True, capacity=10 + tail, history_length=2
-        )
-        draft.kv_cache_map[rid] = SimpleNamespace(is_active=True, capacity=16)
+    requests = [_make_request(i, py_prompt_len=2) for i in (7, 8)]
+    for cache in (target, draft):
+        for rid, size in ((7, 14 if cache is target else 16), (8, 18)):
+            cache.kv_cache_map[rid] = SimpleNamespace(
+                manager=cache, is_active=True, capacity=size, history_length=2
+            )
     for cache in (target, draft):
         cache._retained_generation_allocations[7] = 0
-        (other,) = manager.collect_eviction_requests(requests, reserved_ids={8})
+        (other,) = policy.collect_eviction_requests(requests, reserved_ids={8})
         assert other.request is requests[1]
         del cache._retained_generation_allocations[7]
-    batch = manager.collect_eviction_requests(requests, reserved_ids={7, 8})
-    assert [(r.source_length, r.target_tail_length, r.draft_tail_length) for r in batch] == [
-        (10, 4, 6),
-        (10, 6, 6),
-    ]
-    draft.kv_cache_map[7].capacity = 9
-    with pytest.raises(RuntimeError, match="Invalid draft KV reservation"):
-        manager.collect_eviction_requests(requests, reserved_ids={7, 8})
+    batch = policy.collect_eviction_requests(requests, reserved_ids={7, 8})
+    assert [r.source_length for r in batch] == [10, 12]
+
+    def resize(*args):
+        assert [req.py_num_compressed_tokens for req in requests] == [4, 3]
+        return [True, failed != "target"]
+
+    target.resize_many = mock.Mock(side_effect=resize)
+    draft.resize_many = mock.Mock(return_value=[True, failed != "draft"])
+    with (
+        pytest.raises(RuntimeError, match=f"{failed} KV for request 8") if failed else nullcontext()
+    ):
+        update_cache_lengths(batch, [range(2, 6), range(2, 9)])
+    target.resize_many.assert_called_once_with(
+        list(target.kv_cache_map.values()), [10, 15], [None, None]
+    )
+    if failed == "target":
+        draft.resize_many.assert_not_called()
+    else:
+        draft.resize_many.assert_called_once_with(
+            list(draft.kv_cache_map.values()), [12, 15], [None, None]
+        )
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("target_width, separate_draft", [(1, True), (5, True), (5, False)])
-def test_suspended_speculation_excludes_unreclaimed_slots(target_width, separate_draft):
-    """Keep accepted KV and the next allocation through two skipped rewinds."""
-    from tensorrt_llm.bindings.internal.batch_manager import CacheType
-
-    manager = _make_triattention(budget=24, beta=8)
-    target = manager.kv_cache_manager
+@pytest.mark.parametrize("separate_draft", [False, True])
+def test_suspended_speculation_excludes_unreclaimed_slots(separate_draft):
+    """Two skipped rewinds must not double-count the first reservation."""
+    policy = _make_triattention(budget=24, beta=8)
+    target = policy.kv_cache_manager
     draft = _make_fake_v2(is_draft=True) if separate_draft else None
+    request = _make_request(7, py_prompt_len=8, py_num_compressed_tokens=8)
     caches = [target, draft] if draft else [target]
-    request = _make_request(
-        7,
-        py_prompt_len=8,
-        py_num_compressed_tokens=8,
-        py_num_accepted_draft_tokens=1,
-        py_num_accepted_draft_tokens_indices=[],
-        py_rewind_len=target_width - 1,
-    )
-    batch = SimpleNamespace(generation_requests=[request])
     for cache in caches:
-        cache.kv_cache_type = CacheType.SELF
         cache.max_total_draft_tokens = 5
         cache.num_extra_kv_tokens = 4
         cache._generation_kv_capacity_headroom = 10
-        cache.kv_cache_map[7] = SimpleNamespace(
-            is_active=False, capacity=35 + 4, history_length=8, resize=mock.Mock(return_value=True)
-        )
-    with mock.patch.object(manager, "_initialize_dense_kv"):
-        manager.bind_kv_cache_managers(target, draft)
-
-    with _mocked_eviction_gpu(manager) as stage:
-        for confirmed in (37, 39):
-            request.max_beam_num_tokens = confirmed + request.py_num_compressed_tokens + 1
-            for cache in caches:
-                width = 5 if cache.is_draft else target_width
-                cache.kv_cache_map[7].capacity += 1 + width
-                cache._inflight_draft_lens[7] = [width]
-                cache.update_resources(batch)
-                assert 7 not in cache._inflight_draft_lens
-                cache.kv_cache_map[7].resize.assert_not_called()
-            manager.on_generation_step_end(batch)
-        stage.assert_not_called()
-
-        # One additional confirmed row and a new six-slot overlap allocation.
-        request.max_beam_num_tokens += 1
+        cache.kv_cache_map[7] = SimpleNamespace(is_active=False, capacity=39, history_length=8)
+    with mock.patch.object(policy, "_initialize_dense_kv"):
+        policy.bind_kv_cache_managers(target, draft)
+    for confirmed in (37, 39):
+        request.max_beam_num_tokens = confirmed + request.py_num_compressed_tokens + 1
         for cache in caches:
-            cache.kv_cache_map[7].is_active = True
-            cache.kv_cache_map[7].capacity += 1 + 6
-        target._inflight_draft_lens[7] = [5]
-        manager.on_generation_step_begin(SimpleNamespace(generation_requests=[request]))
-        manager.on_generation_step_end(batch)
-        (item,) = stage.call_args.args[0]
-        assert item.source_length == 40
-        assert item.target_tail_length == 10
-        assert item.draft_tail_length == (10 if separate_draft else 0)
-        assert request.py_num_compressed_tokens == 16
-        for cache in caches:
-            cache.kv_cache_map[7].resize.assert_called_once_with(32 + 10, None)
-        assert not manager._unreclaimed_slots
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("reset", ["free_resources", "on_request_init"])
-def test_suspended_slots_do_not_survive_request_reuse(reset):
-    manager = _make_triattention(budget=4, beta=4)
-    request = _make_request(7, py_prompt_len=2)
-    manager._unreclaimed_slots = {7: (4, 0)}
-    getattr(manager, reset)(request)
-    manager.kv_cache_manager.kv_cache_map[7] = SimpleNamespace(
-        is_active=True, capacity=10, history_length=2
-    )
-    (item,) = manager.collect_eviction_requests([request])
-    assert item.source_length == 10
+            cache.kv_cache_map[7].capacity += 6 if cache.is_draft else 4
+        assert not policy.collect_eviction_requests([request])
+    for cache in caches:
+        cache.kv_cache_map[7].is_active = True
+        cache.kv_cache_map[7].capacity += 7  # One confirmed token and six next-step slots.
+    target._inflight_draft_lens[7] = [5]
+    (item,) = policy.collect_eviction_requests([request], reserved_ids={7})
+    assert item.source_length == 40 and item.target_tail_length == 10
+    assert item.draft_tail_length == (10 if draft else 0)
+    policy.free_resources(request)
+    assert not policy._unreclaimed_slots

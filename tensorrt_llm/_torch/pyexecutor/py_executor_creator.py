@@ -9,8 +9,8 @@ import os
 import platform
 import threading
 import traceback
-from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
-from contextlib import ExitStack, contextmanager, nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 import torch
@@ -26,7 +26,7 @@ from tensorrt_llm._torch.modules.dwdp.dense.manager import (
     DenseDwdpManager, get_global_dense_dwdp_manager)
 from tensorrt_llm._torch.modules.dwdp.dense.types import DenseMode
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
-    BaseResourceManager, KVCacheCompressionManager, ResourceManagerType)
+    BaseResourceManager, ResourceManagerType)
 from tensorrt_llm._utils import (get_sm_version, local_mpi_comm, local_mpi_size,
                                  mpi_disabled, normalize_disagg_role)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
@@ -70,7 +70,6 @@ from ..speculative import (get_num_extra_kv_tokens, get_spec_drafter,
                            should_use_separate_draft_kv_cache)
 from ..virtual_memory import scope as virtual_memory_scope
 from ._util import (KvCacheCreator, _adjust_torch_mem_fraction,
-                    _coordinate_compression_startup,
                     create_py_executor_instance, create_py_executor_resources,
                     instantiate_sampler, is_agg_helix, is_disagg_enabled,
                     is_mla, kv_cache_manager_v2_incompatible_features)
@@ -381,149 +380,6 @@ def _flashinfer_one_engine_spec_supported(attn_backend: str,
     return not should_use_separate_draft_kv_cache(spec_config)
 
 
-def _create_kv_connector_manager(
-    llm_args: TorchLlmArgs,
-    mapping: Mapping,
-    spec_config: Optional[SpeculativeConfig],
-    cache_transceiver_config: Optional[CacheTransceiverConfig],
-    model_engine: ModelEngine,
-    rollback: ExitStack,
-) -> KvCacheConnectorManager:
-    """Keep the worker and callback on the startup stack until executor handoff."""
-    kv_cache_config = llm_args.kv_cache_config
-    kv_connector_config = llm_args.kv_connector_config
-    config = llm_args.kv_cache_compression_config
-    injected = llm_args.extra_resource_managers.get(
-        ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
-    compressed = config is not None or injected is not None
-    mooncake = uses_connector(kv_connector_config, "mooncake-store")
-    worker = scheduler = None
-
-    def agree(phase):
-        return _coordinate_compression_startup(
-            mapping, phase) if compressed else nullcontext()
-
-    with ExitStack() as cleanup:
-        with agree("KV connector preflight"):
-            # Model loading has resolved "auto". Executor initialization checks
-            # the actual manager too, since incompatible features can select V1.
-            v2_selection = kv_cache_config.use_kv_cache_manager_v2
-
-            # V1 registers a single pool. V2 checks its resolved layer groups
-            # during executor initialization.
-            max_attention_window = kv_cache_config.max_attention_window
-            if (uses_vswa_kv_cache_layout(max_attention_window)
-                    and v2_selection is False):
-                raise NotImplementedError(
-                    "KV connector is not supported with VSWA (Variable Sliding Window Attention) "
-                    "in this configuration. Use KVCacheManagerV2 with a connector "
-                    "that implements the per-layer-group APIs, or use a single attention window."
-                )
-
-            if mapping.enable_attention_dp and v2_selection is False:
-                raise NotImplementedError(
-                    "KV connector attention data parallelism requires KVCacheManagerV2. "
-                    "Set kv_cache_config.use_kv_cache_manager_v2=True.")
-
-            module = importlib.import_module(
-                kv_connector_config.connector_module)
-            worker_cls = getattr(module,
-                                 kv_connector_config.connector_worker_class)
-            scheduler_cls = getattr(
-                module, kv_connector_config.connector_scheduler_class)
-
-            if mapping.enable_attention_dp:
-                KvCacheConnectorManager.validate_attention_dp(
-                    worker_cls,
-                    scheduler_cls,
-                    pp_size=mapping.pp_size,
-                    cp_size=mapping.cp_size)
-
-            # The speculation refusal runs after construction, because
-            # `capacity_only` is a worker property.
-            speculative_prefill_only = _connector_runs_speculative_prefill_only(
-                spec_config, worker_cls, scheduler_cls,
-                cache_transceiver_config, v2_selection)
-
-            run_scheduler = scheduler_cls is not None and (
-                tensorrt_llm.mpi_rank() == 0 or mapping.enable_attention_dp)
-            if mooncake:
-                # Mooncake reads a local file before the node-wide memory check.
-                scheduler = scheduler_cls(llm_args) if run_scheduler else None
-                worker = worker_cls(llm_args, defer_store=True)
-                cleanup.callback(worker.shutdown)
-
-        with agree("KV connector admission"):
-            if worker is not None:
-                worker.open_store(llm_args)
-            else:
-                worker, scheduler = _create_connector_pair(
-                    worker_cls, scheduler_cls if run_scheduler else None,
-                    llm_args)
-                cleanup.callback(worker.shutdown)
-
-            connector = KvCacheConnectorManager(
-                worker,
-                scheduler,
-                enable_attention_dp=mapping.enable_attention_dp,
-                context_only=kv_connector_config.context_only,
-                speculative_prefill_only=speculative_prefill_only)
-            cleanup.pop_all()
-            cleanup.callback(connector.shutdown)
-            _validate_speculative_connector_role(connector)
-            _refuse_speculation_next_to_connector(spec_config, v2_selection,
-                                                  speculative_prefill_only,
-                                                  connector)
-            _validate_connector_kv_cache_manager(connector, llm_args)
-            hooks = None
-            if config is not None and injected is not None:
-                hooks = (tuple(injected.cross_rank_stages),
-                         injected._missing_context_ids is not None)
-            if mooncake:
-                from .connectors.mooncake_store import settings
-                settings.apply_connector_overrides(kv_cache_config, connector)
-
-        with agree("KV connector callback setup"):
-            if config is not None and config.algorithm == "quantization_for_cold_page" and mapping.world_size > 1:
-                group = Distributed.get(mapping)
-                if group.broadcast(hooks, prefer_cpu=True) != hooks:
-                    raise ValueError(
-                        "Ranks disagree on KV compression observer participation"
-                    )
-            callback = worker.register_forward_pass_callable()
-        with agree("KV connector callback installation"):
-            if callback:
-                cleanup.callback(model_engine.register_forward_pass_callable,
-                                 None)
-                model_engine.register_forward_pass_callable(callback)
-        rollback.enter_context(cleanup.pop_all())
-        return connector
-
-
-def _create_connector_pair(worker_cls, scheduler_cls, llm_args):
-    """Connect both halves concurrently. A failed peer cannot release a waiting constructor."""
-    pool = ThreadPoolExecutor(max_workers=2)
-    worker = pool.submit(worker_cls, llm_args)
-    try:
-        if scheduler_cls is None:
-            return worker.result(), None
-        scheduler = pool.submit(scheduler_cls, llm_args)
-        done, _ = wait((worker, scheduler), return_when=FIRST_EXCEPTION)
-        for task in done:
-            task.result()
-        return worker.result(), scheduler.result()
-    except BaseException:
-        # A worker that finishes after scheduler failure never reaches the caller.
-        def close_worker(task):
-            if not task.cancelled() and task.exception() is None:
-                task.result().shutdown()
-
-        worker.add_done_callback(close_worker)
-        raise
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
-
-
 def _connector_runs_speculative_prefill_only(
         spec_config: Optional[SpeculativeConfig], worker_cls: type,
         scheduler_cls: Optional[type],
@@ -601,60 +457,79 @@ def _refuse_speculation_next_to_connector(
         "disable speculative decoding to run a connector.")
 
 
-def _validate_connector_kv_cache_manager(connector: KvCacheConnectorManager,
-                                         llm_args: TorchLlmArgs) -> None:
-    """Check the resolved worker role before publishing any page indices."""
-    config = llm_args.kv_cache_compression_config
-    injected = llm_args.extra_resource_managers.get(
-        ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
-    if injected is not None:
-        observer = getattr(injected, "config", None)
-        if config is not None and (
-                config.algorithm != "quantization_for_cold_page"
-                or not isinstance(injected, KVCacheCompressionManager)
-                or injected.provides_cold_page_codec or getattr(
-                    observer, "changes_physical_kv_length", None) is not False):
-            raise ValueError(
-                "Only a length-preserving observer can share a cold-page codec")
-        config = observer
-    shrinks = getattr(config, "changes_physical_kv_length", injected
-                      is not None)
-    if shrinks and uses_connector(llm_args.kv_connector_config,
-                                  "mooncake-store"):
-        raise NotImplementedError(
-            "mooncake-store requires stable KV page indices")
+def _validate_speculative_connector(spec_config: Optional[SpeculativeConfig],
+                                    use_kv_cache_manager_v2: bool | str,
+                                    speculative_prefill_only: bool,
+                                    connector: KvCacheConnectorManager) -> None:
+    """Validate the connector against speculative decoding, or shut it down and re-raise.
+
+    The connector's worker and scheduler already exist, so a refusal releases
+    them before re-raising.
+
+    Args:
+        spec_config: The resolved speculative config, or None.
+        use_kv_cache_manager_v2: `kv_cache_config.use_kv_cache_manager_v2`.
+        speculative_prefill_only: Whether the connector runs in that mode.
+        connector: The constructed connector manager.
+
+    Raises:
+        NotImplementedError: From `_refuse_speculation_next_to_connector`.
+        ValueError: From `_validate_speculative_connector_role`.
+    """
+    try:
+        _validate_speculative_connector_role(connector)
+        _refuse_speculation_next_to_connector(spec_config,
+                                              use_kv_cache_manager_v2,
+                                              speculative_prefill_only,
+                                              connector)
+    except (NotImplementedError, ValueError):
+        connector.shutdown()
+        raise
+
+
+def _validate_connector_kv_cache_manager(
+        connector: KvCacheConnectorManager, *, enable_attention_dp: bool,
+        speculative_prefill_only: bool, max_beam_width: int,
+        capacity_scheduler_policy: CapacitySchedulerPolicy,
+        use_kv_cache_manager_v2: bool | str) -> None:
+    """Validate the KV cache manager a KV-moving connector needs, or shut it down and re-raise.
+
+    A capacity-only connector moves no KV and is not checked.
+
+    Args:
+        connector: The constructed connector manager.
+        enable_attention_dp: Whether attention DP is enabled.
+        speculative_prefill_only: Whether the connector runs in that mode.
+        max_beam_width: The configured beam width.
+        capacity_scheduler_policy: The configured capacity scheduler policy.
+        use_kv_cache_manager_v2: `kv_cache_config.use_kv_cache_manager_v2`.
+
+    Raises:
+        ValueError: Attention DP or speculative prefill would fall back to V1.
+        NotImplementedError: V1 with a policy other than GUARANTEED_NO_EVICT.
+    """
     if connector.capacity_only:
         return
-    if shrinks:
-        # Deltas only append pages. A completed transfer does not invalidate
-        # indices already published to the connector.
-        prefill_only = connector.context_only or connector.speculative_prefill_only
-        decode_only = False
-        if prefill_only and injected is None:
-            decode_only = config.algorithm == "triattention"
-        elif prefill_only and config is not None:
-            from ..kv_cache_compression.triattention.triattention import \
-                TriAttentionCompressionManager
-            decode_only = type(injected) is TriAttentionCompressionManager
-        if not decode_only:
+    try:
+        if enable_attention_dp or speculative_prefill_only:
+            incompatible = kv_cache_manager_v2_incompatible_features(
+                max_beam_width)
+            if incompatible:
+                raise ValueError(
+                    "KV connector attention-DP/speculative-prefill mode requires KVCacheManagerV2; "
+                    f"disable {', '.join(incompatible)} to prevent fallback to V1."
+                )
+        if (capacity_scheduler_policy
+                != CapacitySchedulerPolicy.GUARANTEED_NO_EVICT
+                and use_kv_cache_manager_v2 is False):
             raise NotImplementedError(
-                "KV compression can release pages still in use by the KV connector."
+                "KV connector in this configuration is only supported with the "
+                "GUARANTEED_NO_EVICT capacity scheduler policy. Set "
+                "kv_cache_config.use_kv_cache_manager_v2=True to use another policy."
             )
-    if connector.enable_attention_dp or connector.speculative_prefill_only:
-        incompatible = kv_cache_manager_v2_incompatible_features(
-            llm_args.max_beam_width)
-        if incompatible:
-            raise ValueError(
-                "KV connector attention-DP/speculative-prefill mode requires KVCacheManagerV2; "
-                f"disable {', '.join(incompatible)} to prevent fallback to V1.")
-    policy = llm_args.scheduler_config.capacity_scheduler_policy
-    if (policy != CapacitySchedulerPolicy.GUARANTEED_NO_EVICT
-            and llm_args.kv_cache_config.use_kv_cache_manager_v2 is False):
-        raise NotImplementedError(
-            "KV connector in this configuration is only supported with the "
-            "GUARANTEED_NO_EVICT capacity scheduler policy. Set "
-            "kv_cache_config.use_kv_cache_manager_v2=True to use another policy."
-        )
+    except (NotImplementedError, ValueError):
+        connector.shutdown()
+        raise
 
 
 def _validate_speculative_connector_role(
@@ -1749,15 +1624,112 @@ def _create_py_executor(
         with _startup_timer.phase("store_host_donor_startup"):
             _fleet_vote(dist, store_host_donor.wait_startup)
 
-    connector_rollback = None
     if kv_connector_config is not None:
         logger.info(
             f"Initializing kv connector with config: {kv_connector_config}")
 
-        connector_rollback = startup_cleanup.enter_context(ExitStack())
-        kv_connector_manager = _create_kv_connector_manager(
-            llm_args, mapping, spec_config, cache_transceiver_config,
-            model_engine, connector_rollback)
+        # Model loading has resolved "auto". Executor initialization checks
+        # the actual manager too, since incompatible features can select V1.
+        v2_selection = kv_cache_config.use_kv_cache_manager_v2
+
+        # V1 registers a single pool. V2 checks its resolved layer groups
+        # during executor initialization.
+        max_attention_window = kv_cache_config.max_attention_window
+        if (uses_vswa_kv_cache_layout(max_attention_window)
+                and v2_selection is False):
+            raise NotImplementedError(
+                "KV connector is not supported with VSWA (Variable Sliding Window Attention) "
+                "in this configuration. Use KVCacheManagerV2 with a connector "
+                "that implements the per-layer-group APIs, or use a single attention window."
+            )
+
+        if mapping.enable_attention_dp and v2_selection is False:
+            raise NotImplementedError(
+                "KV connector attention data parallelism requires KVCacheManagerV2. "
+                "Set kv_cache_config.use_kv_cache_manager_v2=True.")
+
+        module = importlib.import_module(kv_connector_config.connector_module)
+        worker_cls = getattr(module, kv_connector_config.connector_worker_class)
+        scheduler_cls = getattr(module,
+                                kv_connector_config.connector_scheduler_class)
+
+        if mapping.enable_attention_dp:
+            KvCacheConnectorManager.validate_attention_dp(
+                worker_cls,
+                scheduler_cls,
+                pp_size=mapping.pp_size,
+                cp_size=mapping.cp_size)
+
+        # The speculation refusal runs after construction, because
+        # `capacity_only` is a worker property.
+        speculative_prefill_only = _connector_runs_speculative_prefill_only(
+            spec_config, worker_cls, scheduler_cls, cache_transceiver_config,
+            v2_selection)
+
+        if (llm_args.kv_cache_compression_config is not None
+                or ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+                in llm_args.extra_resource_managers):
+            from ..kv_cache_compression.runtime import validate_connector
+            validate_connector(llm_args, worker_cls, speculative_prefill_only)
+
+        try:
+            rank = tensorrt_llm.mpi_rank()
+            # Some connector API implementations may need to establish out-of-band communication between the scheduler and workers.
+            # In this case, the worker may be dependent on the scheduler, or vice-versa.
+            # To deal with cases like this, we instantiate them both concurrently.
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                connector_worker_task = executor.submit(worker_cls, llm_args)
+
+                if scheduler_cls is not None and (rank == 0 or
+                                                  mapping.enable_attention_dp):
+                    connector_scheduler_task = executor.submit(
+                        scheduler_cls, llm_args)
+                    connector_scheduler = connector_scheduler_task.result()
+                else:
+                    connector_scheduler = None
+
+                connector_worker = connector_worker_task.result()
+
+            forward_pass_callable = connector_worker.register_forward_pass_callable(
+            )
+            if forward_pass_callable:
+                model_engine.register_forward_pass_callable(
+                    forward_pass_callable)
+
+            kv_connector_manager = KvCacheConnectorManager(
+                connector_worker,
+                connector_scheduler,
+                enable_attention_dp=mapping.enable_attention_dp,
+                context_only=kv_connector_config.context_only,
+                speculative_prefill_only=speculative_prefill_only)
+        except Exception as e:
+            logger.error(f"Error instantiating connector: {e}")
+            raise
+
+        _validate_speculative_connector(spec_config, v2_selection,
+                                        speculative_prefill_only,
+                                        kv_connector_manager)
+
+        _validate_connector_kv_cache_manager(
+            kv_connector_manager,
+            enable_attention_dp=mapping.enable_attention_dp,
+            speculative_prefill_only=speculative_prefill_only,
+            max_beam_width=llm_args.max_beam_width,
+            capacity_scheduler_policy=scheduler_config.
+            capacity_scheduler_policy,
+            use_kv_cache_manager_v2=v2_selection)
+
+        if uses_connector(kv_connector_config, "mooncake-store"):
+            # Imported here because `registry.py` leaves a connector package to
+            # the importlib call above, off every other deployment's path.
+            from .connectors.mooncake_store import settings as mooncake_settings
+
+            # `BaseLLM.__init__` settles these for the usage report and the
+            # ranks alike; this covers a caller that reached an executor
+            # without the constructor, and a role it could not resolve. The KV
+            # cache manager is built after this and reads the result.
+            mooncake_settings.apply_connector_overrides(kv_cache_config,
+                                                        kv_connector_manager)
     else:
         kv_connector_manager = None
 
@@ -1946,9 +1918,6 @@ def _create_py_executor(
                 max_num_sequences=max_num_seq_slots,
             )
 
-            if connector_rollback is not None and not estimating_kv_cache:
-                connector_rollback.pop_all()
-
             # Originally, peft_cache_config might be mutated inside
             # create_py_executor_instance. Restore it here.
             peft_cache_config = py_executor.peft_cache_config
@@ -2043,12 +2012,7 @@ def _create_py_executor(
                     dense_dwdp_manager=dense_dwdp_manager,
                     max_num_sequences=max_num_seq_slots,
                 )
-                try:
-                    py_executor.rebind_resources(execution_resources)
-                finally:
-                    # A failed rebind shuts down any connector it has taken over.
-                    if connector_rollback is not None and py_executor.kv_connector_manager is kv_connector_manager:
-                        connector_rollback.pop_all()
+                py_executor.rebind_resources(execution_resources)
         except BaseException as error:
             # Also past the final build, whose target manager's shutdown would withdraw the donation unmarked.
             kv_cache_creator.close_remote_donor(error)

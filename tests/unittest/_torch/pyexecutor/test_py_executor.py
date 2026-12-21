@@ -135,6 +135,7 @@ def _forward_step_executor(
         _stream_ordering_events=(Mock(), Mock()),
         _handle_errors=Mock(),
         _finish_inforward_snapshots=False,
+        _kv_connector_moves_kv=False,
         _on_context_chunk_end=None,
         _requires_lockstep_updates=False,
         kv_cache_manager=Mock(),
@@ -188,12 +189,7 @@ def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_gra
     executor.kv_connector_manager = None
     executor.model_engine = engine
     executor.draft_model_engine = None
-    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheCompressionManager
-
-    observer = Mock(spec=KVCacheCompressionManager)
-    executor.resource_manager = types.SimpleNamespace(
-        resource_managers={ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER: observer}
-    )
+    executor.resource_manager = types.SimpleNamespace(resource_managers={})
     executor.virtual_memory_pools = None
     executor.sampler = object()
     executor.dwdp_manager = None
@@ -203,11 +199,6 @@ def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_gra
     with patch("torch.cuda.is_available", return_value=False):
         getattr(executor, shutdown_method)()
 
-    if releases_model_owned_graphs:
-        observer.shutdown.assert_called_once()
-    else:
-        observer.unbind_kv_cache_managers.assert_called_once()
-        observer.shutdown.assert_not_called()
     executor.executor_request_queue.enqueue_shutdown_request.assert_called_once()
     executor._profile_manager.cleanup.assert_called_once()
     engine.release_executor_resources.assert_called_once_with(
@@ -372,180 +363,78 @@ def test_forward_step_finishes_inforward_snapshots_before_the_stream_handoff():
     assert calls == [("finish", batch), "handoff"]
 
 
-def test_context_chunk_end_observes_each_forward_before_stream_handoff():
-    calls = []
+@pytest.mark.parametrize(
+    "case", ["first", "last", "intermediate_pp", "last_pp", "dummy", "warmup", "failed"]
+)
+def test_context_chunk_end(case):
     engine = Mock(route_capture=None)
-    engine.forward.side_effect = lambda *a, **kw: calls.append("forward") or {}
+    pp = case.endswith("_pp")
+    engine.forward.return_value = None if pp else {}
+    if case == "failed":
+        engine.forward.side_effect = ValueError("model")
     executor = _forward_step_executor(engine)
-    executor._stream_ordering_events[1].record.side_effect = lambda stream: calls.append("handoff")
-
-    def record(batch, requests):
-        calls.append([(r.context_current_position, r.context_chunk_size) for r in requests])
-
-    executor._on_context_chunk_end = record
-    batch = ScheduledRequests()
-    req = types.SimpleNamespace(is_dummy=False, context_current_position=0, context_chunk_size=4)
-    batch.context_requests_chunking = [req]
-    batch.context_requests_last_chunk = [
-        types.SimpleNamespace(is_dummy=True, context_chunk_size=1),
-        types.SimpleNamespace(is_dummy=False, context_current_position=0, context_chunk_size=2),
-    ]
-    batch.generation_requests = [types.SimpleNamespace(is_dummy=False)]
-    assert _run_forward_step(executor, batch) == {}
-    # The next chunk reuses the same request before the previous batch is reconciled.
-    req.context_current_position, req.context_chunk_size = 4, 3
-    batch.context_requests_chunking = []
-    batch.context_requests_last_chunk = [req]
-    assert _run_forward_step(executor, batch) == {}
-    assert calls == ["forward", [(0, 4), (0, 2)], "handoff", "forward", [(4, 3)], "handoff"]
-
-
-@pytest.mark.parametrize("case", ["decode", "dummy", "warmup", "failure", "no_outputs"])
-def test_context_chunk_end_skips_unobserved_work(case):
-    engine = Mock(route_capture=None)
-    engine.forward.return_value = None if case == "no_outputs" else {}
-    if case == "failure":
-        engine.forward.side_effect = RuntimeError("decoder failure")
-    executor = _forward_step_executor(engine)
+    executor.dist = types.SimpleNamespace(is_last_pp_rank=case == "last_pp")
     executor.is_warmup = case == "warmup"
-    executor._on_context_chunk_end = Mock()
+    observer = executor._on_context_chunk_end = Mock()
     batch = ScheduledRequests()
-    if case == "decode":
-        batch.generation_requests = [types.SimpleNamespace(is_dummy=False)]
+    req = types.SimpleNamespace(is_dummy=case == "dummy", context_chunk_size=2)
+    if case == "first":
+        batch.context_requests_chunking = [req]
     else:
-        batch.context_requests_last_chunk = [
-            types.SimpleNamespace(is_dummy=case == "dummy", context_chunk_size=3)
-        ]
-    result = _run_forward_step(executor, batch)
+        batch.context_requests_last_chunk = [req]
+    _run_forward_step(executor, batch, microbatch_id=0 if pp else None)
     engine.forward.assert_called_once()
-    executor._on_context_chunk_end.assert_not_called()
-    if case == "failure":
-        assert result is None
-        executor._handle_errors.assert_called_once_with("decoder failure")
+    if case == "failed":
+        executor._handle_errors.assert_called_once_with("model")
     else:
-        assert result == engine.forward.return_value
         executor._handle_errors.assert_not_called()
-
-
-@pytest.mark.parametrize("last_stage", [False, True])
-def test_context_chunk_end_on_pipeline_stage_without_logits(last_stage):
-    engine = Mock(route_capture=None)
-    engine.forward.return_value = None
-    executor = _forward_step_executor(engine)
-    executor.dist = types.SimpleNamespace(is_last_pp_rank=last_stage)
-    executor._on_context_chunk_end = Mock()
-    batch = ScheduledRequests()
-    batch.context_requests_last_chunk = [
-        types.SimpleNamespace(is_dummy=False, context_chunk_size=2)
-    ]
-    assert _run_forward_step(executor, batch, microbatch_id=0) is None
-    engine.forward.assert_called_once()
-    executor._handle_errors.assert_not_called()
-    if last_stage:
-        executor._on_context_chunk_end.assert_not_called()
+    if case in ("first", "last", "intermediate_pp"):
+        observer.assert_called_once_with(batch, [req])
     else:
-        executor._on_context_chunk_end.assert_called_once_with(
-            batch, batch.context_requests_last_chunk
-        )
+        observer.assert_not_called()
 
 
-@pytest.mark.parametrize("attention_dp", [False, True])
-def test_failed_observer_releases_forward_outputs_without_cyclic_gc(attention_dp):
-    import gc
+@pytest.mark.parametrize("tp,pp,adp", [(1, 1, False), (2, 1, False), (1, 2, False), (2, 1, True)])
+def test_chunk_observer_failure(tp, pp, adp):
     import weakref
 
-    class Output(dict):
-        pass
-
-    refs = []
+    outputs = weakref.WeakSet()
 
     def forward(*args, **kwargs):
-        output = Output()
-        refs.append(weakref.ref(output))
-        return output
+        result = torch.empty(1)
+        outputs.add(result)
+        return result
 
-    def failed(batch, requests):
-        raise ValueError("failed observation")
+    def fail(*args):
+        raise RuntimeError("observer failed")
 
-    size = 2 if attention_dp else 1
-    mapping = Mapping(world_size=size, tp_size=size, enable_attention_dp=attention_dp)
-    executor = _forward_step_executor(Mock(route_capture=None, forward=forward, mapping=mapping))
-    executor.enable_attention_dp = attention_dp
-    executor._on_context_chunk_end = failed
+    mapping = Mapping(world_size=tp * pp, tp_size=tp, pp_size=pp, enable_attention_dp=adp)
+    ex = _forward_step_executor(Mock(route_capture=None, mapping=mapping, forward=forward))
+    ex._on_context_chunk_end = fail
+    if adp:
+        ex.enable_attention_dp = True
+        ex.kv_connector_manager = types.SimpleNamespace(capacity_only=True)
     batch = ScheduledRequests()
-    current = types.SimpleNamespace(is_dummy=False, context_chunk_size=2)
-    batch.context_requests_last_chunk = [current]
-    previous_only = object()
-    previous = ScheduledRequests()
-    previous.generation_requests = [current, previous_only]
-    executor.previous_batch = types.SimpleNamespace(scheduled_requests=previous)
-    executor.active_requests = [current, previous_only, object()]
-    was_enabled = gc.isenabled()
-    gc.disable()
-    try:
-        assert _run_forward_step(executor, batch) is None
-        executor._kv_connector_wait_for_save.assert_called_once()
-        assert refs[0]() is None
-        executor._handle_errors.assert_called_once_with(
-            "failed observation", requests=[current, previous_only]
-        )
-    finally:
-        if was_enabled:
-            gc.enable()
-
-
-@pytest.mark.parametrize("tp,pp,cp", [(2, 1, 1), (1, 2, 1), (1, 1, 2)])
-def test_local_observer_failure_after_shared_forward(tp, pp, cp):
-    engine = Mock(mapping=Mapping(world_size=2, tp_size=tp, pp_size=pp, cp_size=cp))
-    engine.forward.return_value = None if pp > 1 else {}
-    executor = _forward_step_executor(engine)
-    executor._route_cache_capacity = 0
-    executor.dist = types.SimpleNamespace(is_last_pp_rank=False)
-    error = torch.OutOfMemoryError("observer")
-    executor._on_context_chunk_end = Mock(side_effect=error)
-    batch = ScheduledRequests()
-    batch.context_requests_last_chunk = [
-        types.SimpleNamespace(is_dummy=False, context_chunk_size=4)
-    ]
-
-    with pytest.raises(torch.OutOfMemoryError) as caught:
-        _run_forward_step(executor, batch, microbatch_id=0 if pp > 1 else None)
-    assert caught.value is error
-    assert executor._requires_lockstep_updates
-    executor._handle_errors.assert_not_called()
-    engine.route_capture.abort_forward.assert_called_once()
-    executor._kv_connector_wait_for_save.assert_called_once()
-
-
-@pytest.mark.parametrize("failure", ["forward", "no_outputs", "observer"])
-def test_forward_cannot_skip_cross_rank_resource_updates(failure):
-    engine = Mock(route_capture=None, mapping=Mapping())
-    engine.forward.return_value = None if failure == "no_outputs" else {}
-    executor = _forward_step_executor(engine)
-    executor._requires_lockstep_updates = True
-    batch = ScheduledRequests()
-    batch.context_requests_last_chunk = [
-        types.SimpleNamespace(is_dummy=False, context_chunk_size=3)
-    ]
-    error = RuntimeError("rank-local failure")
-    if failure == "forward":
-        engine.forward.side_effect = error
-    elif failure == "observer":
-        executor._on_context_chunk_end = Mock(side_effect=error)
-
-    with pytest.raises(RuntimeError) as caught:
-        _run_forward_step(executor, batch)
-    if failure == "observer":
-        executor._stream_ordering_events[1].record.assert_called_once_with(
-            executor.execution_stream
-        )
-        executor._kv_connector_wait_for_save.assert_called_once()
-    if failure == "no_outputs":
-        assert "Missing forward output" in str(caught.value)
+    req = types.SimpleNamespace(is_dummy=False, context_chunk_size=2)
+    batch.context_requests_last_chunk = [req]
+    ex.previous_batch = None
+    ex.active_requests = [req, object()]
+    if tp * pp > 1 and not adp:
+        with pytest.raises(RuntimeError, match="observer failed"):
+            _run_forward_step(ex, batch)
+        assert ex._requires_lockstep_updates
+        ex._handle_errors.assert_not_called()
     else:
-        assert caught.value is error
-    engine.forward.assert_called_once()
-    executor._handle_errors.assert_not_called()
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            assert _run_forward_step(ex, batch) is None
+            assert not outputs
+        finally:
+            if enabled:
+                gc.enable()
+        ex._handle_errors.assert_called_once_with("observer failed", requests=[req])
+    ex._kv_connector_wait_for_save.assert_called_once()
 
 
 def test_forward_step_keeps_draft_len_when_forward_fails():
@@ -7592,7 +7481,7 @@ def test_non_last_pp_rank_drains_every_relay_send():
     assert waited == [0, 1, 2, 3]
 
 
-@pytest.mark.parametrize("loop", ["overlap", "pp", "pp_drain"])
+@pytest.mark.parametrize("loop", ["overlap", "pp"])
 def test_v2_generation_update_runs_before_cancel_and_responses(loop):
     executor = object.__new__(PyExecutor)
     executor.kv_connector_manager = None
@@ -7627,8 +7516,6 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
         executor._merge_pending_transfer_responses = Mock()
         executor._process_previous_batch()
     else:
-        executor._requires_lockstep_updates = True
-        executor._event_loop_completed = loop == "pp_drain"
         executor._update_requests = Mock()
         executor.speculation_gate = None
         executor._update_v2_context_resources = Mock()
@@ -7667,8 +7554,8 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
     assert events == ["target_update", "cancel", "responses", "other_updates"]
     executor.kv_cache_manager.update_resources.assert_called_once_with(batch, metadata, 2.0)
     expected = {"skip_kv_cache_manager": True}
-    if loop != "overlap":
-        expected["skip_kv_cache_compression"] = loop == "pp_drain"
+    if loop == "pp":
+        expected["skip_kv_cache_compression"] = False
     executor.resource_manager.update_resources.assert_called_once_with(
         batch, metadata, 2.0, **expected
     )

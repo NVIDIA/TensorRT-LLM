@@ -76,9 +76,7 @@ def test_disaggregated_target_builds_one_kv_cache(
     creator._sparse_attention_config = None
     creator._disable_overlap_scheduler = True
     creator._llm_args = SimpleNamespace(
-        kv_cache_config=creator._kv_cache_config,
-        kv_cache_compression_config=None,
-        disable_overlap_scheduler=True,
+        kv_cache_config=creator._kv_cache_config, disable_overlap_scheduler=True
     )
     creator._dummy_reqs = [SimpleNamespace(input_token_ids=range(127))]
     creator._max_gpu_total_bytes_in = None
@@ -92,6 +90,7 @@ def test_disaggregated_target_builds_one_kv_cache(
     monkeypatch.setattr(
         creator, "_warn_if_admitted_concurrency_outruns_graph_capture", lambda: None
     )
+    monkeypatch.setattr(creator, "_create_kv_cache_compression_manager", lambda *_: None)
     monkeypatch.setattr(creator, "_get_model_kv_cache_manager_cls", lambda *_: manager_cls)
     monkeypatch.setattr(creator, "_enable_kv_cache_stats", lambda: False)
     target = MagicMock(spec=manager_cls)
