@@ -234,12 +234,12 @@ class _SplitEncoder:
     text. It then encodes the text between them independently, so no merge
     crosses an added token. A cut right before such a token therefore keeps the
     ids of the whole text. This holds when no other added token can match across
-    a cut. The token itself must not strip the whitespace before it or match
-    single words only. The encoder finds occurrences left to right without
-    overlap, as the tokenizer matches them. Every piece but the last holds at
-    least 1/max_pieces of the text, because small pieces cost more per
-    character. One backend encode_batch call encodes the pieces in parallel
-    without the GIL.
+    a cut, and no added token strips whitespace or matches single words only,
+    since those look past the token's own text. The encoder finds occurrences
+    left to right without overlap, as the tokenizer matches them. Every piece
+    but the last holds at least 1/max_pieces of the text, because small pieces
+    cost more per character. One backend encode_batch call encodes the pieces
+    in parallel without the GIL.
     """
 
     def __init__(
@@ -312,14 +312,16 @@ class _SplitEncoder:
         match = [t for t in added if t.content == token]
         if not match:
             return f"{token!r} is not an added token"
-        if match[0].lstrip or match[0].single_word or match[0].normalized:
-            return f"{token!r} strips its left side, matches single words only, or is normalized"
+        if match[0].normalized:
+            return f"{token!r} is normalized"
         for t in added:
             content = t.content
+            # A cut replaces the text on one side of a piece's first and last
+            # added tokens with the start or end of the string.
+            if t.lstrip or t.rstrip or t.single_word:
+                return f"added token {content!r} strips whitespace or matches single words only"
             if content == token:
                 continue
-            if content.startswith(token) and (t.lstrip or t.single_word):
-                return f"added token {content!r} depends on the text before its cut"
             # An added token that can start before a cut and end after it.
             if token in content[1:] or any(
                 content.endswith(token[:k]) for k in range(1, len(token))

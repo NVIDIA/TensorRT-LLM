@@ -136,11 +136,11 @@ enable_tokenization_cache_split_encode: true
 The cache logs a warning and tokenizes whole texts when any of these holds:
 
 - the tokenizer has no fast backend, or no BOS token;
-- the BOS token is not an added token, is normalized, strips its left side or
-  matches single words only;
+- the BOS token is not an added token or is normalized;
+- any added token strips whitespace (`lstrip` or `rstrip`) or matches single
+  words only;
 - `split_special_tokens` is on;
-- another added token can match across a cut, or starts with the BOS token and
-  strips its left side or matches single words only;
+- another added token can match across a cut;
 - the tokenizer cannot be copied;
 - a probe string, cut before every BOS token, encodes differently in pieces
   than whole;

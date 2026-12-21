@@ -590,7 +590,10 @@ def test_qwen2vl_processor_skips_the_cache_for_special_token_tokenizers(
     assert processor._prefix_token_cache is None
 
 
-def _fast_tokenizer(bos_token: str | None = "<s>") -> PreTrainedTokenizerFast:
+def _fast_tokenizer(
+    bos_token: str | None = "<s>",
+    corpus: tuple[str, ...] | list[str] = ("the cat sat on the mat", "user assistant tool result"),
+) -> PreTrainedTokenizerFast:
     """A small byte-level BPE fast tokenizer, trained in process, with bos_token added."""
     tokenizers = pytest.importorskip("tokenizers")
     from transformers import PreTrainedTokenizerFast
@@ -602,9 +605,7 @@ def _fast_tokenizer(bos_token: str | None = "<s>") -> PreTrainedTokenizerFast:
         special_tokens=["[UNK]"],
         initial_alphabet=tokenizers.pre_tokenizers.ByteLevel.alphabet(),
     )
-    backend.train_from_iterator(
-        ["the cat sat on the mat", "user assistant tool result"] * 20, trainer
-    )
+    backend.train_from_iterator(list(corpus) * 20, trainer)
     return PreTrainedTokenizerFast(tokenizer_object=backend, bos_token=bos_token)
 
 
@@ -677,8 +678,19 @@ def test_split_encode_needs_a_bos_added_token() -> None:
         ("ab<", {}),
         ("<s>foo", {"lstrip": True}),
         ("<s>foo", {"single_word": True}),
+        ("foo", {"lstrip": True}),
+        ("foo", {"rstrip": True}),
+        ("foo", {"single_word": True}),
     ],
-    ids=["contains_bos", "ends_with_bos_start", "bos_prefix_lstrip", "bos_prefix_single_word"],
+    ids=[
+        "contains_bos",
+        "ends_with_bos_start",
+        "bos_prefix_lstrip",
+        "bos_prefix_single_word",
+        "lstrip",
+        "rstrip",
+        "single_word",
+    ],
 )
 def test_split_encode_refuses_an_added_token_that_spans_a_cut(
     added: str, flags: dict[str, bool]
@@ -701,6 +713,23 @@ def test_split_encode_probe_cuts_before_every_bos_token() -> None:
     tokenizer, cache = _fast_tokenizer(bos_token="BOS>"), _cache(min_chars=64)
     tokenizer.add_tokens([tokenizers.AddedToken("eot", single_word=True, normalized=False)])
     assert not cache.enable_split_encode(tokenizer)
+
+
+def test_split_encode_refuses_a_single_word_token_before_a_bos_cut() -> None:
+    tokenizers = pytest.importorskip("tokenizers")
+    # Whole, "!" is followed by "B" and is not a single word, so "?!" merges.
+    # In a piece that ends at "!", it is one.
+    tokenizer = _fast_tokenizer(bos_token="BOS>", corpus=["what?!", "the cat sat on the mat"])
+    tokenizer.add_tokens([tokenizers.AddedToken("!", single_word=True, normalized=False)])
+    cache = _cache(min_chars=64)
+    assert not cache.enable_split_encode(tokenizer)
+    preamble = "BOS>system the cat sat on the mat. " * 8
+    for prompt in (preamble + "BOS>user hi", preamble + "what?!BOS>tail"):
+        assert (
+            cache.encode(tokenizer, prompt)
+            == tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        )
+    assert cache.split_encodes == 0
 
 
 @pytest.mark.parametrize(
