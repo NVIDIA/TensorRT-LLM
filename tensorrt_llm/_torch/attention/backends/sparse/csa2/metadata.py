@@ -914,8 +914,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     max_positions if fixed else min(max_positions, (prefix + end - begin) // ratio)
                 )
                 step = min(chunk_size, tile_rows(widest))
-                # The fused selector tiles Q internally and never allocates [rows, width].
-                # Isolate its gather so another request cannot alias the runner's K storage.
+                # Keep eligible requests whole. Preserve packing when several requests fit one tile.
+                whole = None
                 if (
                     fuse
                     and is_prefill
@@ -923,8 +923,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     and widest >= FULL_PREFILL_MIN_KEYS
                     and widest == (prefix + end - begin) // ratio
                 ):
-                    raw.append((True, [(begin, end, widest, request)], (prefix, step)))
-                    continue
+                    whole = (prefix, step)
+                    step = end - begin
                 for start in range(begin, end, step):
                     stop = min(start + step, end)
                     width = (
@@ -933,19 +933,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                         else min(max_positions, (prefix + stop - begin) // ratio)
                     )
                     piece = (start, stop, width, request)
-                    phase, group, whole = raw[-1] if raw else (None, None, None)
-                    if (
-                        whole is None
-                        and not decoded
-                        and phase == is_prefill
-                        and width > 0
-                        and group[-1][2] > 0
-                    ):
+                    phase, group, _ = raw[-1] if raw else (None, None, None)
+                    if not decoded and phase == is_prefill and width > 0 and group[-1][2] > 0:
                         merged = max(width, *(block[2] for block in group))
                         if stop - group[0][0] <= min(chunk_size, tile_rows(merged)):
                             group.append(piece)
                             continue
-                    raw.append((is_prefill, [piece], None))
+                    raw.append((is_prefill, [piece], whole))
             groups = self.csa2_indexer_groups[owner] = []
             for is_prefill, pieces, whole in raw:
                 first, last = pieces[0][0], pieces[-1][1]
@@ -966,7 +960,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                         keys += piece_width
                         width = max(width, piece_width)
                 group = CSA2IndexerGroup(is_prefill, first, last, lo, hi, sizes, width, keys, None)
-                if whole is not None:
+                # Only a single request can own the runner's K storage.
+                if whole is not None and len(pieces) == 1:
                     prefix, step = whole
                     # Only local execution can depend on page residency or workspace capacity.
                     # All TP ranks must use the same group boundaries for the allgather.

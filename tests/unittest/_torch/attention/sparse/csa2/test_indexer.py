@@ -749,6 +749,18 @@ def test_sm103_full_prefill_throwaway(monkeypatch):
     assert torch.equal(masked, indexer(state, 0, rows))
     assert ((masked >= 0) & ((masked < 64) | (masked >= 128))).all()
 
+    # A short neighbor on either side can share the tile. Neither request owns the stage.
+    manager.throwaway_topk = runner
+    metadata.indexer_max_chunk_size = rows
+    metadata.csa2_num_context_requests = 2
+    for split in (1, rows - 1):
+        metadata.csa2_request_query_ranges = [(0, split), (split, rows)]
+        metadata.csa2_request_start_positions = [2 * width - split, 2 * width - (rows - split)]
+        _plan_indexer(metadata)
+        (packed,) = metadata.csa2_indexer_groups[0]
+        assert packed.keys == 2 * width
+        assert packed.throwaway_prefix is None and packed.fallback_rows is None
+
 
 class _TwoOwners:
     """Two GLOBAL owners (layers 0 and 1) with their own compression ratios and index pages."""
