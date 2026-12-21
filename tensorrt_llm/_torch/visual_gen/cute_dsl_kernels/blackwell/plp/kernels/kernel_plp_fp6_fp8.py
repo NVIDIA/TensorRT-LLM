@@ -142,17 +142,10 @@ def _mask_pair(pair: Int32, first_key: int, last_keys: Int32) -> Int32:
     return lo | hi
 
 
-def _max_f16x2(a: Int32, b: Int32) -> Int32:
+def max_packed_f16x2(a: Int32, b: Int32) -> Int32:
+    """The larger value of `a` and `b` in each half. Each argument holds two FP16 values."""
     return cute.arch.inline_ptx(
         "max.f16x2 {$w0}, {$r0}, {$r1};", write_only_types=[Int32], read_only_args=[a, b]
-    )
-
-
-def _max_three_f16x2(a, b, c):
-    return cute.arch.inline_ptx(
-        "{ .reg .b32 m; max.f16x2 m, {$r0}, {$r1}; max.f16x2 {$w0}, m, {$r2}; }",
-        write_only_types=[Int32],
-        read_only_args=[a, b, c],
     )
 
 
@@ -160,14 +153,15 @@ def thread_fmax_f16(pairs) -> Float32:
     """The largest of the FP16 values that one thread holds in registers, as FP32.
 
     `pairs` is a Python list of 32-bit register values. Each one holds two FP16 values. The
-    function emits a tree of three-input maximum instructions on the pairs.
+    function emits a tree that reduces three pairs to one in each step.
     """
     while len(pairs) > 2:
         groups = len(pairs) // 3
-        pairs = [_max_three_f16x2(*pairs[i * 3 : i * 3 + 3]) for i in range(groups)] + pairs[
-            groups * 3 :
-        ]
-    maximum = _max_f16x2(*pairs) if len(pairs) == 2 else pairs[0]
+        pairs = [
+            max_packed_f16x2(max_packed_f16x2(pairs[i * 3], pairs[i * 3 + 1]), pairs[i * 3 + 2])
+            for i in range(groups)
+        ] + pairs[groups * 3 :]
+    maximum = max_packed_f16x2(*pairs) if len(pairs) == 2 else pairs[0]
     return cute.arch.inline_ptx(
         "{ .reg .b16 l, h, m; mov.b32 {l, h}, {$r0}; max.f16 m, l, h; cvt.f32.f16 {$w0}, m; }",
         write_only_types=[Float32],
@@ -175,24 +169,22 @@ def thread_fmax_f16(pairs) -> Float32:
     )
 
 
-def _to_f16x2_down(x: Float32) -> Int32:
-    """x rounded toward minus infinity to FP16, in both halves."""
+def cvt_f32_to_f16x2(x: Float32, rnd: str) -> Int32:
+    """`x` converted to FP16, in the two halves of the result.
+
+    `rnd` is the rounding mode: "rn" rounds to the nearest value and "rm" rounds toward minus
+    infinity.
+    """
+    assert rnd in ("rn", "rm")
     return cute.arch.inline_ptx(
-        "{ .reg .b16 h; cvt.rm.f16.f32 h, {$r0}; mov.b32 {$w0}, {h, h}; }",
+        f"{{ .reg .b16 h; cvt.{rnd}.f16.f32 h, {{$r0}}; mov.b32 {{$w0}}, {{h, h}}; }}",
         write_only_types=[Int32],
         read_only_args=[x],
     )
 
 
-def _to_f16x2(x: Float32) -> Int32:
-    return cute.arch.inline_ptx(
-        "{ .reg .b16 h; cvt.rn.f16.f32 h, {$r0}; mov.b32 {$w0}, {h, h}; }",
-        write_only_types=[Int32],
-        read_only_args=[x],
-    )
-
-
-def _low_f16_to_f32(x: Int32) -> Float32:
+def cvt_f16x2_low_to_f32(x: Int32) -> Float32:
+    """The FP16 value in the low half of `x`, converted to FP32."""
     return cute.arch.inline_ptx(
         "{ .reg .b16 l, h; mov.b32 {l, h}, {$r0}; cvt.f32.f16 {$w0}, l; }",
         write_only_types=[Float32],
@@ -267,7 +259,6 @@ class _BlackwellRotatedAttention:
     registers_softmax = 192
     registers_mma = 72
     registers_correction = 56
-    fp8 = cutlass.Float8E4M3FN
     output_column = (240, 376)
 
     # A class for one format sets these.
@@ -395,8 +386,8 @@ class _BlackwellRotatedAttention:
 
         group = tcgen05.CtaGroup.ONE
         qk = sm100_utils.make_trivial_tiled_mma(
-            self.fp8,
-            self.fp8,
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E4M3FN,
             OperandMajorMode.K,
             OperandMajorMode.K,
             Float32,
@@ -405,7 +396,7 @@ class _BlackwellRotatedAttention:
         )
         pv = sm100_utils.make_trivial_tiled_mma(
             cutlass.Float8E5M2,
-            self.fp8,
+            cutlass.Float8E4M3FN,
             OperandMajorMode.K,
             OperandMajorMode.K,
             Float32,
@@ -413,7 +404,9 @@ class _BlackwellRotatedAttention:
             self.pv_tile[:2],
             tcgen05.OperandSource.TMEM,
         )
-        sw32 = tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW32, self.fp8)
+        sw32 = tcgen05.make_smem_layout_atom(
+            tcgen05.SmemLayoutAtomKind.K_SW32, cutlass.Float8E4M3FN
+        )
         q_shape = qk.partition_shape_A((TILE, TILE))
         q_layout = tcgen05.tile_to_mma_shape(
             sw32, cute.append(q_shape, self.query_stages), order=(1, 2, 3)
@@ -453,7 +446,9 @@ class _BlackwellRotatedAttention:
             output_stage: cute.struct.Align[
                 cute.struct.MemRange[cutlass.BFloat16, 4 * 32 * 64], 1024
             ]
-            q: cute.struct.Align[cute.struct.MemRange[self.fp8, cute.cosize(q_layout)], 1024]
+            q: cute.struct.Align[
+                cute.struct.MemRange[cutlass.Float8E4M3FN, cute.cosize(q_layout)], 1024
+            ]
             kv: cute.struct.Align[
                 cute.struct.MemRange[cutlass.Uint8, self.kv_stages * self.packed_kv_slot], 1024
             ]
@@ -632,7 +627,7 @@ class _BlackwellRotatedAttention:
         q_frag, k_frag = None, None
         if cutlass.const_expr(not self.fp16_scores):
             sk = cute.make_tensor(
-                cute.recast_ptr(kv_base, k_layout.inner, dtype=self.fp8), k_layout.outer
+                cute.recast_ptr(kv_base, k_layout.inner, dtype=cutlass.Float8E4M3FN), k_layout.outer
             )
         qk_thr = qk.get_slice(0)
         pv_thr = pv.get_slice(0)
@@ -942,12 +937,15 @@ class _BlackwellRotatedAttention:
         idesc = (1 << 4) | (1 << 7) | ((VALUE_ROWS >> 3) << 17) | ((TILE >> 4) << 24)
         # One block of V is VALUE_ROWS rows of 32 keys, K-major with 32-byte swizzle.
         block_layout = tcgen05.tile_to_mma_shape(
-            tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW32, self.fp8),
+            tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW32, cutlass.Float8E4M3FN),
             ((VALUE_ROWS, 32), 1, 1),
         )
-        v_start = cute.make_ptr(self.fp8, v_addr, cute.AddressSpace.smem, assumed_align=16)
+        v_start = cute.make_ptr(
+            cutlass.Float8E4M3FN, v_addr, cute.AddressSpace.smem, assumed_align=16
+        )
         first_block = cute.make_tensor(
-            cute.recast_ptr(v_start, block_layout.inner, dtype=self.fp8), block_layout.outer
+            cute.recast_ptr(v_start, block_layout.inner, dtype=cutlass.Float8E4M3FN),
+            block_layout.outer,
         )[(None, 0, 0)]
         v_desc = tcgen05.smem_descriptor_to_int(
             tcgen05.make_umma_smem_desc(first_block.iterator, first_block.layout, "k")
@@ -1184,8 +1182,8 @@ class _BlackwellRotatedAttention:
         if cutlass.const_expr(self.fp16_scores):
             scale2, scale = Int32(0), Float32(0)
             if cutlass.const_expr(not relative):
-                scale2 = _to_f16x2(to_code)
-                scale = _low_f16_to_f32(scale2)
+                scale2 = cvt_f32_to_f16x2(to_code, "rn")
+                scale = cvt_f16x2_low_to_f32(scale2)
         anchor, peak = -Float32.inf, -Float32.inf
         peek = pipelines[0].try_wait()
         if count > 1:
@@ -1327,8 +1325,8 @@ class _BlackwellRotatedAttention:
                 if refresh:
                     anchor = cute.arch.fmax(anchor, proposed)
             if cutlass.const_expr(self.fp16_scores):
-                offset2 = _to_f16x2_down(Float32(CODE_OFFSET + CODE_TOP) - anchor)
-                anchor = Float32(CODE_OFFSET + CODE_TOP) - _low_f16_to_f32(offset2)
+                offset2 = cvt_f32_to_f16x2(Float32(CODE_OFFSET + CODE_TOP) - anchor, "rm")
+                anchor = Float32(CODE_OFFSET + CODE_TOP) - cvt_f16x2_low_to_f32(offset2)
             else:
                 intercept = Float32(CODE_TOP) - anchor
 
