@@ -29,6 +29,7 @@ l0_b300:
   - unittest/_torch/modeling/test_deepseek_v41_encoder_replay.py
   - unittest/_torch/speculative/test_dspark_cute_dsl_attention.py
   - unittest/_torch/speculative/test_dspark_draft_step.py
+  - unittest/_torch/speculative/test_dspark_sm103.py
   - unittest/_torch/speculative/test_dspark_tp1_argmax.py
   - unittest/_torch/speculative/test_dspark_markov_chain.py::test_sm103_markov_hop_replay
   - unittest/_torch/speculative/test_dspark_markov_chain.py::test_sm103_markov_hop_compact_proposal

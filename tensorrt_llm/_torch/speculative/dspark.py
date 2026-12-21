@@ -1657,14 +1657,20 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         else:
             target_tokens = self._sample_tokens_for_batch(logits, spec_metadata, 0, num_gens)
             target_tokens = target_tokens.reshape(-1).contiguous()
-        params = _force_accept_params(self, K, spec_metadata, device)
+        # Compile the forced specialization during graph warmup, but still
+        # return natural counts and leave the first RNG draw for replay.
+        params = _force_accept_params(self, K, None, device)
         force_base, force_frac = None, 0.0
+        warmup_force = False
         if params is not None:
             force_base, _, force_frac = params
-            if force_frac > 0.0:
-                # Advance before acceptance, including graph replays with direct Markov inputs.
+            warmup_force = (
+                spec_metadata.is_cuda_graph and not torch.cuda.is_current_stream_capturing()
+            )
+            if force_frac > 0.0 and not warmup_force:
                 self._force_accept_rng_counter += 1
         force = dict(
+            warmup_force=warmup_force,
             force_base=force_base,
             force_frac=force_frac,
             real_draft_rows=_real_draft_rows(spec_metadata, num_gens),
