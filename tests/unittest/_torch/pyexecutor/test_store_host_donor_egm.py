@@ -285,6 +285,28 @@ def test_failed_lend_is_retried_from_the_kept_memory_then_spilled(logs):
     assert retry["kept"] == 110 * GIB and retry["kept_basis"] == "job_cgroup"
 
 
+def test_a_failure_keeps_only_what_left_its_node(logs):
+    # The failed 8 GiB setup keeps 1 GiB on node 0 while another process grows
+    # the job by 3 GiB. The retry asks node 0 for the 1 GiB it can hand back
+    # instead of 4 GiB; all 4 GiB still count against the plan, so node 1
+    # takes only the 4 GiB the plan has left.
+    node = Node()
+    driver = Driver(node, {0: GIB, 1: 300 * GIB})
+    real = driver.allocate
+
+    def allocate(numa, size):
+        status = real(numa, size)
+        if len(driver.calls) == 1:
+            node.usage += 3 * GIB
+        return status
+
+    driver.allocate = allocate
+    summary = make_donor([], node, driver)._lend_egm_locked("late", 0, 8 * GIB)
+    assert driver.calls == [(0, 8 * GIB), (0, GIB), (1, 4 * GIB)]
+    assert summary["lent"] == 5 * GIB and summary["failures"] == 1
+    assert node.usage - 100 * GIB == 8 * GIB  # the job grew by the plan, no more
+
+
 def test_home_that_keeps_failing_does_not_let_spill_exceed_the_plan(logs):
     # Home keeps 60 GiB on its first failure and fails every retry: the spill
     # may only add what keeps the job within the 100 GiB plan.

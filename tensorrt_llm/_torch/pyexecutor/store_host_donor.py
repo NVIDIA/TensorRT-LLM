@@ -2224,7 +2224,10 @@ class StoreHostDonor:
             summary = self._lend_egm_locked(reg.phase, reg.share.numa_node, reg.bytes, auto=fit)
         if summary["short"] >= EGM_ALIGN and self._egm_stop is None:
             kept = {int(n): b for n, b in summary["kept"].items()}
-            self._egm_late_short.append([reg.phase, reg.share.numa_node, summary["short"], kept])
+            reusable = {int(n): b for n, b in summary["kept_reusable"].items()}
+            self._egm_late_short.append(
+                [reg.phase, reg.share.numa_node, summary["short"], kept, reusable]
+            )
         return self._egm_stop is None
 
     def _egm_late_retry_loop(self) -> None:
@@ -2235,7 +2238,7 @@ class StoreHostDonor:
                 return
             with self._node_serialized():
                 for entry in self._egm_late_short:
-                    phase, home, short, kept = entry
+                    phase, home, short, kept, reusable = entry
                     if short < EGM_ALIGN or self._stop.is_set():
                         continue
                     summary = self._lend_egm_locked(
@@ -2243,10 +2246,12 @@ class StoreHostDonor:
                         home,
                         short,
                         carried=kept,
+                        carried_reusable=reusable,
                         auto=self.late_auto is not None,
                     )
                     entry[2] = short - summary["lent"]
                     entry[3] = {int(n): b for n, b in summary["kept"].items()}
+                    entry[4] = {int(n): b for n, b in summary["kept_reusable"].items()}
             if sum(entry[2] for entry in self._egm_late_short) < EGM_ALIGN:
                 break
         left = sum(entry[2] for entry in self._egm_late_short)
@@ -2331,6 +2336,7 @@ class StoreHostDonor:
         planned: int,
         carried: Optional[Mapping[int, int]] = None,
         auto: bool = False,
+        carried_reusable: Optional[Mapping[int, int]] = None,
     ) -> Dict[str, Any]:
         """Lend ``planned`` bytes of EGM, starting on NUMA node ``home``, as one
         or more segments. Call with the node lock held.
@@ -2345,14 +2351,15 @@ class StoreHostDonor:
 
         The job grows by at most ``planned``. Each setup asks for no more than
         the plan less what the job grew by since the call started, plus the
-        memory kept on its own node, which it reuses first. The growth counts
-        lent segments and kept memory, re-measured from the job cgroup after
-        each failure.
+        memory its own node can hand back, which it reuses first. The growth is
+        read from the job cgroup before each setup, so it also counts other
+        processes in the job; only memory that left the node is reused.
         ``carried`` is memory an earlier call for the same plan left kept, per
-        node: it counts as growth already made and may be reused on its node,
-        but it is never trusted to relax a room check, since another process
-        may have reused it since. ``auto`` segments keep the AUTO reserves
-        (see `_check_headroom`).
+        node: it counts as growth already made. ``carried_reusable`` is the part
+        of it that left its node, which alone may be reused there (all of
+        ``carried`` when not given). Neither is trusted to relax a room check,
+        since another process may have reused it since. ``auto`` segments keep
+        the AUTO reserves (see `_check_headroom`).
 
         Returns the summary that is also logged.
         """
@@ -2370,10 +2377,34 @@ class StoreHostDonor:
         lent, failures, carried_used = 0, 0, 0
         # Only this call's failures count: earlier kept memory may be reused since.
         self._egm_kept = {}
+        # Per node: the part of the kept memory that left that node, which is
+        # what the driver can hand back there (the rest still counts as growth).
+        on_node: Dict[int, int] = {}
         carry: Dict[int, int] = {int(n): max(0, int(b)) for n, b in (carried or {}).items()}
 
+        carried_initial = sum(carry.values())
+        carry_reuse: Dict[int, int] = {
+            n: min(
+                b, max(0, int((carry if carried_reusable is None else carried_reusable).get(n, 0)))
+            )
+            for n, b in carry.items()
+        }
+
         def grown() -> int:
-            return lent + sum(self._egm_kept.values()) + sum(carry.values())
+            """Growth toward the plan: the job's measured growth since the call
+            started, which counts every process in it, plus carried memory."""
+            job_now_info = self._job_memory()
+            job_now = job_now_info.get("nonfile")
+            if job_start is not None and (
+                job_now is None or job_now_info.get("path") != job_start_path
+            ):
+                # The reading went away or moved to another cgroup: the plan
+                # bound can no longer be checked, so lending stops.
+                self._egm_stop = "egm_unmeasured"
+                return planned + carried_initial
+            if job_start is None:
+                return lent + sum(self._egm_kept.values()) + sum(carry.values())
+            return max(0, job_now - job_start) + carried_initial
 
         segments: List[Dict[str, Any]] = []
         refused: List[Dict[str, Any]] = []
@@ -2388,10 +2419,14 @@ class StoreHostDonor:
                     break
                 remaining = planned - lent
                 kept = self._egm_kept.get(node, 0)
-                pooled = kept + carry.get(node, 0)
-                budget = planned - grown() + pooled
+                # What the driver can hand back on this node: only it is reused
+                # without growing the job, so only it is credited back.
+                reusable = on_node.get(node, 0) + carry_reuse.get(node, 0)
+                budget = planned - grown() + reusable
+                if self._egm_stop is not None:
+                    break
                 usable = self._egm_usable(node)
-                size = self._egm_next_size(remaining, pooled, usable, last_failed, failed_kept)
+                size = self._egm_next_size(remaining, reusable, usable, last_failed, failed_kept)
                 room = self._egm_room(node, auto)
                 if room is not None:
                     size = min(size, room)
@@ -2404,13 +2439,13 @@ class StoreHostDonor:
                 job_before_info = self._job_memory()
                 job_before = job_before_info.get("nonfile")
                 try:
-                    self._open_egm_client_locked(reg, kept=min(kept, size), auto=auto)
+                    self._open_egm_client_locked(reg, kept=min(reusable, size), auto=auto)
                 except EgmSetupError as error:
                     failures, fails, last_failed, failed_kept = (
                         failures + 1,
                         fails + 1,
                         size,
-                        pooled,
+                        reusable,
                     )
                     settled = self._egm_settle(node)
                     free_after = self._meminfo(node).get("MemFree")
@@ -2452,6 +2487,14 @@ class StoreHostDonor:
                         # be bounded (MemFree misses reclaimed page cache), so a
                         # retry or a spill could grow the job past the plan.
                         self._egm_stop = "egm_unmeasured"
+                    # The job can also grow from other processes in the window:
+                    # all of it counts against the plan, but the driver can
+                    # hand back only memory that left this node.
+                    node_loss = (
+                        taken
+                        if obtainable_before is None or obtainable_after is None
+                        else min(taken, obtainable_before - obtainable_after)
+                    )
                     kept += max(0, min(size, taken))
                     if job_start is not None and job_after is not None:
                         # Re-measure: all kept memory is job growth not lent.
@@ -2460,6 +2503,11 @@ class StoreHostDonor:
                         grew_by_lending = lent - carried_used
                         kept = max(0, min(kept, job_after - job_start - grew_by_lending - others))
                     self._egm_kept[node] = kept
+                    # Reusable only when this failure's job and node readings
+                    # both show it; not capped by the other nodes' estimates.
+                    # Memory that came back to the node (a negative loss) was
+                    # not kept, so it also shrinks the estimate.
+                    on_node[node] = max(0, on_node.get(node, 0) + min(size, node_loss))
                     record = {
                         "rank": self.rank,
                         "phase": phase,
@@ -2485,11 +2533,16 @@ class StoreHostDonor:
                 if reg not in self._registrations:
                     break
                 lent += reg.bytes
-                reused = min(carry.get(node, 0), reg.bytes)
+                reused = min(carry_reuse.get(node, 0), reg.bytes)
                 if reused:
                     carry[node] -= reused
+                    carry_reuse[node] -= reused
                     carried_used += reused
-                self._egm_kept[node] = max(0, kept - (reg.bytes - reused))
+                # The driver backs the segment from this node's kept memory first;
+                # kept growth that never left the node stays counted.
+                consumed = min(on_node.get(node, 0), reg.bytes - reused)
+                self._egm_kept[node] = max(0, kept - consumed)
+                on_node[node] = max(0, on_node.get(node, 0) - consumed)
                 segments.append(
                     {"numa_node": node, "bytes": reg.bytes, "segment": reg.segment_name}
                 )
@@ -2497,10 +2550,46 @@ class StoreHostDonor:
                 break
         job_end = self._job_memory().get("nonfile")
         growth = None if job_start is None or job_end is None else job_end - job_start
-        kept_by_node = {
-            str(n): self._egm_kept.get(n, 0) + carry.get(n, 0)
-            for n in set(self._egm_kept) | set(carry)
-            if self._egm_kept.get(n, 0) + carry.get(n, 0)
+        # Carried to a later retry: all kept memory counts as growth already
+        # made, and only what left its node may be reused there.
+        charged = {
+            n: self._egm_kept.get(n, 0) + carry.get(n, 0) for n in set(self._egm_kept) | set(carry)
+        }
+        job_end_info = self._job_memory()
+        if (
+            job_start is not None
+            and job_end_info.get("nonfile") is not None
+            and job_end_info.get("path") == job_start_path
+        ):
+            # Reconcile with the measured growth: whatever the job grew by
+            # and did not lend stays charged (on the home node when no node
+            # owns it), and growth released since is no longer charged.
+            target = max(0, job_end_info["nonfile"] - job_start + carried_initial - lent)
+            diff = target - sum(charged.values())
+            if diff > 0:
+                charged[home] = charged.get(home, 0) + diff
+            for n in sorted(charged, key=lambda n: n != home):
+                if diff >= 0:
+                    break
+                reusable_n = min(on_node.get(n, 0) + carry_reuse.get(n, 0), charged[n])
+                cut = min(-diff, charged[n] - reusable_n)
+                charged[n] -= cut
+                diff += cut
+            for n in charged:
+                if diff >= 0:
+                    break
+                cut = min(-diff, charged[n])
+                charged[n] -= cut
+                diff += cut
+        kept_by_node = {str(n): b for n, b in charged.items() if b}
+        reusable_by_node = {
+            str(n): b
+            for n in set(on_node) | set(carry_reuse)
+            if (
+                b := min(
+                    on_node.get(n, 0) + carry_reuse.get(n, 0), int(kept_by_node.get(str(n), 0))
+                )
+            )
         }
         summary = {
             "rank": self.rank,
@@ -2513,6 +2602,7 @@ class StoreHostDonor:
             "segments": segments,
             "refused": refused,
             "kept": kept_by_node,
+            "kept_reusable": reusable_by_node,
             "cgroup_growth": growth,
             "egm_stop": self._egm_stop,
         }
