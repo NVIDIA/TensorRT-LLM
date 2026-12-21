@@ -14,6 +14,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Wrap the script body in a brace group so Bash parses the full file before execution.
+# This prevents mid-script read errors if the shared filesystem changes while pytest runs.
+{
 # Set up error handling
 set -xEeuo pipefail
 trap 'rc=$?; echo "Error in file ${BASH_SOURCE[0]} on line $LINENO: $BASH_COMMAND (exit $rc)"; exit $rc' ERR
@@ -245,3 +248,4 @@ fi
 
 echo "Rank${SLURM_PROCID} Final Slurm run finished execution with exit code $pytest_exit_code"
 exit $pytest_exit_code
+}

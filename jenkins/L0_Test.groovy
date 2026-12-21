@@ -882,13 +882,18 @@ def deliverFatBuilderNetrc(pipeline, def remote, String netrcPathNode) {
 // Copies files into a Slurm job workspace on the frontend in one ssh round trip. Each entry is
 //   [local: <path on this node>, remote: <path inside the workspace>, mode: "755" | "644" | "600",
 //    atomic: <true to replace the file through a .tmp copy and a rename>,
+//    resendOnFailover: <true to resend a file that the job can delete>,
 //    label: <title under which the file is printed to the log>].
-// The files are staged with their final modes under umask 077 and unpacked with tar -p, so a
-// secret never exists on the frontend with a wider mode. The remote command has only words,
-// single quotes and &&, which every login shell parses the same way.
-def uploadToSlurmWorkspace(pipeline, def remote, String workspace, List files) {
+// Stage files with their final modes under umask 077 and unpack them with tar -p so secrets never
+// use wider permissions. On failover, upload only entries marked with resendOnFailover.
+// The remote command uses only words, single quotes, and && so every login shell parses it the same way.
+def uploadToSlurmWorkspace(pipeline, def remote, String workspace, List files, boolean failoverRerun = false) {
+    def entries = failoverRerun ? filterFailoverUploadFiles(files) : files
+    if (!entries) {
+        return
+    }
     def stageDir = "${pipeline.pwd(tmp: true)}/slurm-upload-${UUID.randomUUID().toString()}"
-    def scripts = slurmUploadScripts(stageDir, workspace, files)
+    def scripts = slurmUploadScripts(stageDir, workspace, entries)
     try {
         pipeline.sh(label: "Stage files for the Slurm job workspace", script: scripts.stage)
         LocalTimeout.convert("upload the SLURM workspace files") { Utils.exec(
@@ -899,6 +904,11 @@ def uploadToSlurmWorkspace(pipeline, def remote, String workspace, List files) {
     } finally {
         pipeline.sh(label: "Remove staged files", script: "rm -rf '${stageDir}' '${stageDir}.tar'")
     }
+}
+
+@NonCPS
+def filterFailoverUploadFiles(List files) {
+    return files.findAll { it.resendOnFailover }
 }
 
 // The local staging script and the remote unpack command of uploadToSlurmWorkspace.
@@ -2479,6 +2489,9 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
     // What submitFatBuilderEarly reported. It outlives a frontend failover, which reruns the
     // closure below, so that the rerun does not send a netrc to a builder that already has one.
     def fatEarlySubmit = [result: null]
+    // Track completed batches across frontend failovers. Replacing scripts on NFS can invalidate
+    // file handles that active jobs still use.
+    def uploadedBatches = [fatBuilder: false, job: false]
 
     try {
         // Run ssh command to start node in desired cluster via SLURM
@@ -2644,9 +2657,10 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     try {
                         if (!(fatEarlySubmit.result in ["submitted", "own"])) {
                             trtllm_utils.writeArtifactoryNetrc(fatNetrcPathLocal)
-                            fatBuilderFiles += [[local: fatNetrcPathLocal, remote: fatArtifactoryNetrcPathNode, mode: "600"]]
+                            fatBuilderFiles += [[local: fatNetrcPathLocal, remote: fatArtifactoryNetrcPathNode, mode: "600", resendOnFailover: true]]
                         }
-                        uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, fatBuilderFiles)
+                        uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, fatBuilderFiles, uploadedBatches.fatBuilder)
+                        uploadedBatches.fatBuilder = true
                     } finally {
                         sh(label: "Remove Artifactory netrc", script: "rm -f '${fatNetrcPathLocal}'")
                     }
@@ -2668,10 +2682,8 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     unsplitTestListLocal = testListPathLocal
                 }
                 def cppTestTarArtifactPath = cppTestArtifactPath(config, stageName)
-                // Replace the test lists atomically. A retry that reuses a still-active job
-                // uploads them again while that job may be reading them via --test-list; an
-                // overwrite in place could let it see a partial list and silently run a subset.
-                // A rename in the same directory lets a reader see the whole old or new file.
+                // Replace test lists atomically through a .tmp rename so a partial write never
+                // replaces the target file on retries.
                 jobFiles += [[local: testListPathLocal, remote: testListPathNode, mode: "644", atomic: true]]
                 if (fileExists("${testListPathLocal}.cbts")) {
                     jobFiles += [[local: "${testListPathLocal}.cbts", remote: "${testListPathNode}.cbts", mode: "644", atomic: true]]
@@ -3224,13 +3236,13 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // Slurm requeues, after the first run deleted it has no netrc, and its
                     // download fails.
                     trtllm_utils.writeArtifactoryNetrc(artifactoryNetrcPathLocal)
-                    jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600"]]
+                    jobFiles += [[local: artifactoryNetrcPathLocal, remote: artifactoryNetrcPathNode, mode: "600", resendOnFailover: true]]
                     // The early submit deleted the builder's netrc when it found another stage's
                     // builder or could not submit one. Prepare Container may still have to submit
                     // this stage's builder, which needs the netrc.
                     if (cluster.fatBuilderArgs != null && fatEarlySubmit.result in ["waiting", "failed"]) {
                         trtllm_utils.writeArtifactoryNetrc(fatNetrcResendPathLocal)
-                        jobFiles += [[local: fatNetrcResendPathLocal, remote: fatArtifactoryNetrcPathNode, mode: "600"]]
+                        jobFiles += [[local: fatNetrcResendPathLocal, remote: fatArtifactoryNetrcPathNode, mode: "600", resendOnFailover: true]]
                     }
                     if (ENABLE_UPLOAD_TEST_RESULTS) {
                         pipeline.writeFile(file: s3SecretKeyPathLocal, text: S3_SECRET_KEY)
@@ -3255,17 +3267,18 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                                 '''.replaceAll("\\n\\s*", "\n"))
                             }
                         }
-                        jobFiles += [[local: credsLocal, remote: "${enrootConfigDirNode}/.credentials", mode: "600"]]
+                        jobFiles += [[local: credsLocal, remote: "${enrootConfigDirNode}/.credentials", mode: "600", resendOnFailover: true]]
                         // The credential is valid on ARTIFACTORY_DOCKER_HOST only, and a registry that
                         // rejects the credentials it is sent fails the pull, even one that allows
                         // anonymous pulls. So the ModelExpress service images get it only when one of
                         // them is on that host; enroot pulls the others anonymously.
                         def mxImageHosts = [MODEL_EXPRESS_SERVER_IMAGE, MODEL_EXPRESS_REDIS_IMAGE].collect { it.toString().tokenize("/")[0] }
                         if (modelExpress && ARTIFACTORY_DOCKER_HOST in mxImageHosts) {
-                            jobFiles += [[local: credsLocal, remote: "${mxEnrootConfigDirNode}/.credentials", mode: "600"]]
+                            jobFiles += [[local: credsLocal, remote: "${mxEnrootConfigDirNode}/.credentials", mode: "600", resendOnFailover: true]]
                         }
                     }
-                    uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, jobFiles)
+                    uploadToSlurmWorkspace(pipeline, remote, jobWorkspace, jobFiles, uploadedBatches.job)
+                    uploadedBatches.job = true
                 } finally {
                     sh(
                         label: "Remove local secrets",
