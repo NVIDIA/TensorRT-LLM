@@ -81,36 +81,27 @@ def test_a_parked_slice_settles_once_it_ends_and_releases_its_stream_in_order():
     status = _Status()
     rec = _record(status)
     sender._park_send(rec)
+    failing = _Status(finish_ok=False)
+    failed_rec = _record(failing, rid=6)
+    sender._park_send(failed_rec)
+    failing.finish()
     queued = [SimpleNamespace(name="next0"), SimpleNamespace(name="next1")]
     sender._parked_blocked[0][(5, 1)].extend(queued)
 
     sender._poll_parked_sends(0)
-    assert settled == [] and dispatched == [] and rec.task._native_inflight == 1
+    # The failed write settles as a failure; the other stays parked.
+    assert settled == [(False, "failed")] and failed_rec.task._native_inflight == 0
+    assert dispatched == [] and rec.task._native_inflight == 1
     # The peer lease stays held while the write is in progress.
     rec.expired.cleanup.close.assert_not_called()
 
     status.finish()
     sender._poll_parked_sends(0)
-    assert settled == [(True, None)]
+    assert settled == [(False, "failed"), (True, None)]
     assert rec.task._native_inflight == 0
     rec.expired.cleanup.close.assert_called_once()
     assert dispatched == queued
     assert sender._parked_sends[0] == [] and sender._parked_blocked[0] == {}
-
-
-def test_a_parked_slice_that_fails_settles_as_a_failure():
-    sender = _sender(30_000)
-    settled = []
-    sender._settle_kv_submission = lambda *args: settled.append(args[-1])
-    status = _Status(finish_ok=False)
-    rec = _record(status)
-    sender._park_send(rec)
-    status.finish()
-
-    sender._poll_parked_sends(0)
-
-    assert settled == [(False, "failed")]
-    assert rec.task._native_inflight == 0
 
 
 class _RecordingStatus(_Status):

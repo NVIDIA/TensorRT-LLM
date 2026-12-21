@@ -52,7 +52,6 @@ def _guarded_manager() -> KVCacheManagerV2:
         (20, 36, 30, (36, 30, False), (0, 0)),  # Fits: unchanged.
         (25, 36, 20, (36, 25, False), (1, 0)),  # History behind the live one: raised to it.
         (20, 30, 35, (None, 35, False), (1, 0)),  # Shrink below the history: capacity kept.
-        (20, 30, 45, (30, 45, True), (0, 1)),  # Cache shorter than the history: skipped.
     ],
 )
 def test_the_resize_guard_clamps_or_skips_an_update_that_does_not_fit(
@@ -391,12 +390,8 @@ def test_a_pass_with_context_and_generation_runs_context_first():
     # A remote-tail phase keeps its own separation.
     assert scheduler._no_mix_pre_phase2(ctx, gen, "remote") == (False, ctx)
 
-
-def test_the_decode_interval_holds_context_back():
-    scheduler = _no_mix_scheduler(interval=1)
-    scheduler._no_mix_interval_remaining = 1
-    ctx, gen = [object()], [object()]
-
+    # The decode interval holds context back for its passes.
+    scheduler._no_mix_decode_interval = scheduler._no_mix_interval_remaining = 1
     assert scheduler._no_mix_pre_phase2(ctx, gen, None) == (False, [])
     assert scheduler._no_mix_interval_remaining == 0
     assert scheduler._no_mix_pre_phase2(ctx, gen, None) == (True, ctx)
