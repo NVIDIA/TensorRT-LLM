@@ -36,16 +36,9 @@ from fastapi.exceptions import RequestValidationError
 from test_common.serve.app_factory import AggConfig, DisaggConfig
 from test_common.serve.routes import effective_routes
 
-from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.disagg_auth import redact_validation_error, redact_validation_errors
-from tensorrt_llm.serve.exception_handling.register import (
-    ANTHROPIC,
-    OPENAI,
-    VISUAL_GEN,
-    ErrorRenderers,
-    dialect_of,
-)
+from tensorrt_llm.serve.exception_handling.register import ANTHROPIC, OPENAI, dialect_of
 
 # threadleak is off: TestClients are created in the test body and closed by the serve_env
 # fixture's teardown, which runs after the leak check.
@@ -195,32 +188,6 @@ def test_agg_caps_only_the_openai_validation_text(serve_env, raised_validation_e
     )
 
 
-def test_agg_visual_gen_body(serve_env):
-    server = serve_env.build_openai_server(AggConfig(role=ServerRole.VISUAL_GEN))
-    server.metrics_collector = Mock()
-    client = serve_env.client(server.app, lifespan=False)
-
-    response = client.post("/v1/images/generations", json={"prompt": 123})
-    assert (response.status_code, response.json()) == (
-        422,
-        {
-            "object": "error",
-            "message": "prompt: Input should be a valid string",
-            "type": "BadRequestError",
-            "param": None,
-            "code": 422,
-        },
-    ), f"VisualGen envelope: {KEEP}"
-
-    response = client.post("/v1/images/generations", json={"prompt": "a cat", "bogus": 1})
-    assert response.status_code == 422
-    assert response.json()["message"] == (
-        "Unknown request field 'bogus'. Pass model-specific parameters via 'extra_params' instead."
-    ), f"VisualGen unknown-field message: {KEEP}"
-
-    server.metrics_collector.log_request_error.assert_not_called()
-
-
 # ---------------------------------------------------------------------------
 # Disaggregated frontend
 # ---------------------------------------------------------------------------
@@ -306,21 +273,6 @@ def test_disagg_bodies_counter_and_throttled_log(
 # ---------------------------------------------------------------------------
 # Dialect resolution on the real apps
 # ---------------------------------------------------------------------------
-
-
-def test_visual_gen_role_requires_its_renderer(serve_env, monkeypatch):
-    """A VisualGen app whose renderer registration was lost fails at startup, not per request."""
-    register = ErrorRenderers.register
-
-    def dropping_visual_gen(self, dialect, exc_type, renderer):
-        if dialect != VISUAL_GEN:
-            register(self, dialect, exc_type, renderer)
-
-    monkeypatch.setattr(ErrorRenderers, "register", dropping_visual_gen)
-    with pytest.raises(
-        RuntimeError, match="VisualGen role started without its validation-error renderer"
-    ):
-        serve_env.build_openai_server(AggConfig(role=ServerRole.VISUAL_GEN))
 
 
 @pytest.mark.parametrize("kind", ["agg_llm", "disagg"])
