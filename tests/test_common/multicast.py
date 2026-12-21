@@ -18,8 +18,12 @@ def check_multicast(num_gpus: int | None, comm=None) -> None:
     reason = None
     error = None
     try:
-        check_result(driver.cuInit(0))
-        (device_count,) = check_result(driver.cuDeviceGetCount())
+        (init_status,) = driver.cuInit(0)
+        if init_status == driver.CUresult.CUDA_ERROR_NO_DEVICE:
+            device_count = 0
+        else:
+            check_result((init_status,))
+            (device_count,) = check_result(driver.cuDeviceGetCount())
         num_gpus = min(num_gpus, device_count) if num_gpus is not None else device_count
         if not device_count:
             reason = "Requires a local CUDA GPU for NVLink multicast"
@@ -30,12 +34,11 @@ def check_multicast(num_gpus: int | None, comm=None) -> None:
                     driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, handle
                 )
             )
-            if not supported:
+            if not supported and reason is None:
                 reason = (
                     f"CUDA device {device} does not support NVLink multicast. "
                     "These kernels require an NVSwitch system and cannot run on switchless NVL4."
                 )
-                break
     except (AttributeError, RuntimeError) as exc:
         error = exc
 
