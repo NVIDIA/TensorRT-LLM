@@ -91,6 +91,35 @@ def test_static_quantize_dispatch(triton_calls, rows, dtype, expect_triton):
     _assert_bitwise_equal(out, _cpp_quant(x, scale))
 
 
+def test_static_quantize_dispatch_under_dynamo(triton_calls, monkeypatch):
+    """The Triton kernel is reached eagerly, but Dynamo tracing takes the C++ op although
+    is_torch_compiling() (a runtime-dispatch flag) is false and the input qualifies for Triton."""
+    monkeypatch.setattr(linear_module, "_TRITON_STATIC_FP8_QUANT_MIN_NUMEL", 1)
+    assert not linear_module.is_torch_compiling()
+    x = torch.randn((8, 4096), dtype=torch.bfloat16, device="cuda")
+    scale = torch.tensor([0.0213], dtype=torch.float32, device="cuda")
+
+    linear_module._static_quantize_e4m3_per_tensor(x, scale)
+    assert triton_calls, "eager must reach the Triton kernel at this size"
+    triton_calls.clear()
+
+    graphs = []
+
+    def capture(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    traced = torch.compile(
+        linear_module._static_quantize_e4m3_per_tensor, backend=capture, fullgraph=True
+    )
+    out = traced(x, scale)
+
+    assert not triton_calls
+    targets = [node.target for node in graphs[0].graph.nodes if node.op == "call_function"]
+    assert torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor in targets
+    _assert_bitwise_equal(out, _cpp_quant(x, scale))
+
+
 def test_fp8_linear_output_unchanged_by_triton_quant(triton_calls, monkeypatch):
     torch.manual_seed(2)
     in_features = 4096
