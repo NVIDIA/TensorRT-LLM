@@ -141,6 +141,8 @@ from .error_classification import ErrorBudget
 from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
                                      ExecutorRequestQueue,
                                      RequestAdmissionState, RequestQueueItem)
+from .forward_hot_reload import (CONTROL_HANDLER,
+                                 initialize_worker_reload_control)
 from .gpu_keepalive import GpuKeepalive
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .handle_additional_outputs import HandleAdditionalOutputs
@@ -385,6 +387,7 @@ PROFILE_TRACE_ENV_VAR_NAME = "TLLM_TORCH_PROFILE_TRACE"
 # A failed backend may still hold raw DMA pointers. Outer worker shutdown drops
 # its engine reference and runs GC, so ownership must outlive that worker.
 _failed_kv_connector_executors: dict[int, "PyExecutor"] = {}
+_failed_forward_hot_reload_executors: dict[int, "PyExecutor"] = {}
 
 
 def _validate_connector_admission(connector: Optional[KvCacheConnectorManager],
@@ -2232,6 +2235,8 @@ class PyExecutor:
         # Serialize the group protocol independently of the local scheduler
         # boundary, which a checkpoint can retain across multiple RPC calls.
         self._sleep_wakeup_lock = threading.Lock()
+        self._forward_hot_reload = None
+        self._control_handlers: dict[str, Callable[[Optional[str]], None]] = {}
         self._control_action_lock = threading.Lock()
         self.checkpoint: Optional["NativeCheckpoint"] = None
 
@@ -2988,8 +2993,22 @@ class PyExecutor:
                 if not crashed:
                     # A rank whose loop ends without its own shutdown() -- a
                     # follower under the RPC orchestrator's rank-local
-                    # shutdown -- still leaves the monitor. A crashed rank is
-                    # about to be killed and skips it.
+                    # shutdown -- still leaves the monitor and hot-reload state.
+                    # A crashed rank is about to be killed and skips it.
+                    if getattr(getattr(self, "dist", None), "rank", 0) != 0:
+                        try:
+                            hot_reload = getattr(self, "_forward_hot_reload",
+                                                 None)
+                            if hot_reload is not None and getattr(
+                                    hot_reload, "can_close", lambda: True)():
+                                from tensorrt_llm._torch.custom_ops.torch_custom_ops import \
+                                    MoERunner
+                                MoERunner.clear_all_workspaces()
+                            self._close_forward_hot_reload()
+                        except BaseException as exc:
+                            logger.warning(
+                                f"Forward hot reload follower cleanup failed: {exc}"
+                            )
                     self._release_memory_monitor()
                 if crashed:
                     # Peers cannot make progress without this rank's loop:
@@ -3242,6 +3261,15 @@ class PyExecutor:
     def start_worker(self):
         with self.worker_lock:
             if not self.worker_started:
+                if not self.is_warmup:
+                    reload_comm = (mpi_comm() if self.dist.world_size > 1
+                                   and not self._disable_mpi else None)
+                    self._forward_hot_reload = initialize_worker_reload_control(
+                        self, reload_comm)
+                    if self._forward_hot_reload is not None:
+                        getattr(self, "_control_handlers",
+                                {})[CONTROL_HANDLER] = (
+                                    self._run_forward_hot_reload_safe_point)
                 if self.checkpoint is not None:
                     self.checkpoint.start()
                 # Model/KV-cache/transceiver construction can create threads
@@ -4031,6 +4059,13 @@ class PyExecutor:
             # synchronization and allocator teardown can touch DMA-owned memory
             # or hang on a failed device, so retain the whole execution state.
             return False
+        hot_reload = getattr(self, "_forward_hot_reload", None)
+        if hot_reload is not None and not getattr(hot_reload, "can_close",
+                                                  lambda: True)():
+            # An installation that failed mid-capture retains GPU state and
+            # refuses close(); fail before MoERunner.clear_all_workspaces() so
+            # workspaces referenced by live/retained graphs are not freed early.
+            self._close_forward_hot_reload()
         if release_model_owned_graphs:
             # The C++ MoE runners are cached for the whole process and keep
             # their GPU workspaces between calls, so a later executor in the
@@ -4041,6 +4076,8 @@ class PyExecutor:
             from tensorrt_llm._torch.custom_ops.torch_custom_ops import \
                 MoERunner
             MoERunner.clear_all_workspaces()
+        if getattr(self, "_forward_hot_reload", None) is not None:
+            self._close_forward_hot_reload()
         # Release CUDA graphs before resource managers free their GPU memory.
         # Resource managers (e.g. SuffixAutomatonManager) allocate GPU workspace
         # that is referenced by raw pointers inside captured CUDA graphs.  If
@@ -4115,6 +4152,26 @@ class PyExecutor:
             for manager_type in preserved_types
         ]
         self._shutdown_resource_managers(preserved)
+
+    def _close_forward_hot_reload(self) -> None:
+        """Close candidate owners before model graphs/cache managers are destroyed."""
+        control = getattr(self, "_forward_hot_reload", None)
+        if control is None:
+            return
+        try:
+            control.close()
+        except BaseException:
+            # Failed device work may still reference graph-backed resources.
+            _failed_forward_hot_reload_executors[id(self)] = self
+            raise
+        _failed_forward_hot_reload_executors.pop(id(self), None)
+        getattr(self, "_control_handlers", {}).pop(CONTROL_HANDLER, None)
+        self._forward_hot_reload = None
+
+    def _run_forward_hot_reload_safe_point(self,
+                                           control_id: Optional[str]) -> None:
+        self._synchronize_forward_hot_reload()
+        self._forward_hot_reload.execute_safe_point(control_id or "")
 
     @staticmethod
     def _shutdown_resource_managers(managers) -> None:
@@ -9473,7 +9530,11 @@ class PyExecutor:
             f"This may indicate a race condition or improper control request handling."
         )
 
+        from .forward_hot_reload_state import transfers_idle
+
         pending = self.control_requests[0]
+        strict_transfer_drain = bool(
+            getattr(pending, "control_strict_transfer_drain", False))
 
         # Under disaggregated serving a context-only request leaves both queues
         # the moment its forward ends: start_transfer() frees its scheduler slot
@@ -9495,6 +9556,8 @@ class PyExecutor:
         if pending.control_requires_drain:
             drained = self._control_drain_ready(transfers_in_flight,
                                                 connector_pending)
+            if strict_transfer_drain:
+                drained = drained and transfers_idle(self)
             if (self.enable_attention_dp and self.dist.world_size != 1
                     or self._dist_size(self.dist, "tp_size") > 1):
                 # Attention-DP ranks drain independently (per-rank queues). A
@@ -9525,6 +9588,17 @@ class PyExecutor:
         self._retire_inflight_batch_for_control()
         self.control_requests.pop(0)
         control_id = getattr(pending, "control_id", None)
+        handler_name = getattr(pending, "control_handler", None)
+        if handler_name is not None:
+            handler = getattr(self, "_control_handlers", {}).get(handler_name)
+            if handler is None:
+                raise RuntimeError(
+                    f"Unregistered control handler {handler_name!r} for "
+                    f"control request {control_id!r}")
+            detector = getattr(self, "hang_detector", None)
+            with detector.pause() if detector is not None else nullcontext():
+                handler(control_id)
+            return
         self._active_control_id = control_id
         pending_abort = self._pop_sleep_wakeup_abort(control_id,
                                                      acknowledge=True)
@@ -10077,6 +10151,15 @@ class PyExecutor:
             ValueError: If a timed control has no identity for late cancellation.
         """
 
+        # Never run while a forward hot reload is in flight or a PD transaction
+        # is held. BaseWorker sleep/wakeup reach here holding
+        # _sleep_wakeup_lock, which hot reload also takes, so the state cannot
+        # change between this check and the action.
+        reload_control = getattr(self, "_forward_hot_reload", None)
+        if (reload_control is not None
+                and reload_control.status()["state"] != "READY"):
+            raise RuntimeError("Forward hot reload is held or unavailable; "
+                               "control action rejected")
         if timeout is not None and control_id is None:
             raise ValueError("Timed scheduler control requires a control ID.")
         owner = checkpoint_owner is not None and checkpoint_owner is self.checkpoint
@@ -10121,6 +10204,11 @@ class PyExecutor:
                 self.control_action_done.set()
         finally:
             self._control_action_lock.release()
+
+    def _synchronize_forward_hot_reload(self):
+        """Wait for input copies and every device stream before graph/state changes."""
+        self._wait_for_model_engine_input_copy()
+        torch.cuda.synchronize()
 
     def _wait_for_model_engine_input_copy(self):
         self.model_engine.wait_for_input_copy()

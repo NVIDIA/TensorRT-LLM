@@ -387,19 +387,91 @@ def test_rejects_torch_compile_and_piecewise_prefill(
 
 
 def test_accepts_breakable_prefill() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
+        DecodeTarget,
+        PrefillTarget,
+    )
+
     cls = _route(None, 4, 2, prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE)
     assert cls.__module__.split(".")[-2] == "bf16__sm_10x__default"
+    nvfp4_mtp = _route(
+        QuantAlgo.MIXED_PRECISION,
+        4,
+        2,
+        state="float32",
+        kv_cache_quant_algo=QuantAlgo.NVFP4,
+        spec=_mtp(1),
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+    )
+    assert nvfp4_mtp.__module__.split(".")[-2] == "nvfp4__sm_10x__default"
+    vlm_text_only = _route(
+        None,
+        4,
+        2,
+        settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
+        disable_mm_encoder=True,
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+    )
+    assert vlm_text_only.__name__.endswith("ForConditionalGenerationV2")
+
     config = ModelConfig(pretrained_config=NemotronShortcutTextConfig())
     args = TorchLlmArgs(
         model="/tmp/dummy_model",
         prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
     )
-    # The shared resolver warns about eager prefill instead of declining the target.
-    refusals, warnings = AdvancedFeature.partition_gaps(cls, config, args)
-    assert refusals == []
-    assert warnings == [
-        f"{cls.__name__}'s PrefillTarget does not support prefill_cuda_graph_backend='breakable'"
-    ]
+    assert AdvancedFeature.partition_gaps(cls, config, args) == ([], [])
+    assert AdvancedFeature.partition_gaps(PrefillTarget, config, args) == ([], [])
+    assert AdvancedFeature.partition_gaps(DecodeTarget, config, args) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        (
+            {
+                "quant": QuantAlgo.MIXED_PRECISION,
+                "moe_tp": 1,
+                "moe_load_balancer": MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1),
+            },
+            "online expert placement",
+        ),
+        (
+            {"quant": None, "moe_tp": 2, "lora_config": LoraConfig(lora_target_modules=["attn_q"])},
+            "LoRA adapters",
+        ),
+        (
+            {
+                "quant": None,
+                "moe_tp": 2,
+                "settings": {"media_config": {"vision_config": {}, "image_token_id": 1}},
+            },
+            "enabled multimodal encoders",
+        ),
+        (
+            {
+                "quant": QuantAlgo.MIXED_PRECISION,
+                "moe_tp": 2,
+                "settings": {"media_config": {"vision_config": {}, "image_token_id": 1}},
+            },
+            "enabled multimodal encoders",
+        ),
+    ],
+)
+def test_rejects_incompatible_breakable_prefill_combinations(
+    overrides: dict[str, object],
+    match: str,
+) -> None:
+    opts = dict(overrides)
+    quant = opts.pop("quant")
+    moe_tp = opts.pop("moe_tp")
+    with pytest.raises(NoTarget, match=match):
+        _route(
+            quant,
+            4,
+            moe_tp,
+            prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+            **opts,
+        )
 
 
 @pytest.mark.parametrize(
@@ -1002,6 +1074,10 @@ def test_routed_v2_target_declares_multimodal_feature_gates() -> None:
         (
             {"moe_load_balancer": MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=0)},
             "replicated expert placement slots",
+        ),
+        (
+            {"prefill_cuda_graph_backend": PrefillCudaGraphBackend.BREAKABLE},
+            "does not support breakable prefill CUDA graphs",
         ),
     ],
 )

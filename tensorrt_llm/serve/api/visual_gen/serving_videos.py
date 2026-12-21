@@ -1,13 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Video-generation route handlers for the OpenAI-compatible server.
+"""VisualGen video-generation endpoints: ``VideoServing`` and its module helpers.
 
-Extracted from ``openai_server.py`` as a small mixin to keep that file
-under the project's per-file line budget. ``OpenAIServer`` consumes this
-mixin via subclassing; the handlers reach back into the server via
-``self`` (e.g. ``self.generator``, ``self.media_storage_path``,
-``self.create_error_response``, ``self.video_gen_tasks``), so behavior
-is strictly unchanged from the inlined version.
+Mounted by ``tensorrt_llm.serve.api.visual_gen.api_router`` on
+``app.state.visual_gen_serving_videos``.
 """
 
 from __future__ import annotations
@@ -30,18 +26,27 @@ from typing import TYPE_CHECKING, Callable, NoReturn, Optional, Union
 from fastapi import Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import ValidationError
+from typing_extensions import Unpack
 
 from tensorrt_llm import _visual_gen_work_log as work_log
 from tensorrt_llm.logger import logger
 from tensorrt_llm.media.encoding import _resolve_batch_paths, _video_container, resolve_video_format
 from tensorrt_llm.media.tensor_payload import is_tensor_format
-from tensorrt_llm.serve._visual_gen_errors import render_visual_gen_validation_error
-from tensorrt_llm.serve.openai_protocol import VideoGenerationRequest, VideoJob, VideoJobList
-from tensorrt_llm.serve.visual_gen_metrics import (
+from tensorrt_llm.serve.api.visual_gen.errors import render_visual_gen_validation_error
+from tensorrt_llm.serve.api.visual_gen.metrics import (
     build_visual_gen_server_timings,
     build_visual_gen_timing_headers,
 )
-from tensorrt_llm.serve.visual_gen_utils import VIDEO_STORE
+from tensorrt_llm.serve.api.visual_gen.protocol import (
+    VideoGenerationRequest,
+    VideoJob,
+    VideoJobList,
+)
+from tensorrt_llm.serve.api.visual_gen.serving_base import (
+    VisualGenBaseServing,
+    VisualGenServingArgs,
+)
+from tensorrt_llm.serve.api.visual_gen.utils import VIDEO_STORE
 
 if TYPE_CHECKING:
     # Type-only: importing tensorrt_llm.visual_gen at runtime would pull the
@@ -411,14 +416,12 @@ def _log_engine_request(video_id: str, handle: "VisualGenResult") -> None:
     )
 
 
-class _VideoRoutesMixin:
-    """Mixin providing the eight video-generation endpoints.
+class VideoServing(VisualGenBaseServing):
+    """Video generation endpoints (sync, async jobs, listing, metadata, content, delete)."""
 
-    Concrete subclasses (``OpenAIServer``) supply ``self.generator``,
-    ``self.media_storage_path``, ``self.video_gen_tasks``, ``self.model``,
-    ``self._adjusted_steady_clock``, ``self._parse_visual_gen_params``, and
-    ``self.create_error_response``.
-    """
+    def __init__(self, **kwargs: Unpack[VisualGenServingArgs]) -> None:
+        super().__init__(**kwargs)
+        self.video_gen_tasks: dict[str, asyncio.Task] = {}
 
     async def openai_video_generation_sync(self, raw_request: Request) -> Response:
         """Synchronous video generation endpoint.
@@ -454,9 +457,7 @@ class _VideoRoutesMixin:
                 sync_video_start = time.perf_counter()
                 # Awaited, not fire-and-forget: bad media / bad params must
                 # surface as a 400 rather than a failed job.
-                handle = await asyncio.to_thread(
-                    self.generator.generate_async, request.prompt, params
-                )
+                handle = await self._generate(request.prompt, params)
                 _log_engine_request(video_id, handle)
                 _release_references(params)
                 output = await handle.aresult()
@@ -697,7 +698,7 @@ class _VideoRoutesMixin:
 
             # Awaited before the 202, so bad media / unknown extra_params are a
             # 400 rather than a queued job that later fails.
-            handle = await asyncio.to_thread(self.generator.generate_async, request.prompt, params)
+            handle = await self._generate(request.prompt, params)
             _log_engine_request(video_id, handle)
             _release_references(params)
 
