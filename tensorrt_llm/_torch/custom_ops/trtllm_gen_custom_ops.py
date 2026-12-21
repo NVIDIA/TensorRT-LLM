@@ -2553,6 +2553,7 @@ def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
     ]
     op_name = "trtllm::mxe4m3_mxe2m1_block_scale_moe_runner"
     tiles = tuple(routing_tiles or ())
+    profile_kwargs: dict[str, bool] = {}
     if kernel_runner._draft_geometry() and (not do_finalize
                                             or tuner.is_tuning_mode):
         eligible = kernel_runner._supports_draft(
@@ -2581,10 +2582,11 @@ def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
                                  is_profiling=True)
             else:
                 tuning_config_with_hook = draft_config
+                profile_kwargs["is_profiling"] = True
     kernel_runner, best_tactic = tuner.choose_one(op_name, [kernel_runner],
                                                   tuning_config_with_hook,
                                                   input_tensors,
-                                                  is_profiling=True)
+                                                  **profile_kwargs)
     input_tensors[0] = routing_logits
     input_tensors[-2] = topk_weights
     input_tensors[-1] = topk_ids
