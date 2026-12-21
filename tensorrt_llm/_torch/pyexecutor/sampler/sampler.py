@@ -84,7 +84,7 @@ from .sampler_features import (
     scatter_new_tokens,
 )
 from .sampling_resolution import SamplingMode, SlotSamplingParams, request_row_params
-from .seed_manager import _SeedManager
+from .seed_manager import DEFAULT_SAMPLING_SEED, _SeedManager
 from .token_ban import OverlappedTokenBanHandler, SynchronousTokenBanHandler, TokenBanHandler
 from .top_p_decay import TopPDecayHandler
 from .watermark import WatermarkHandler
@@ -100,7 +100,7 @@ else:
 T = TypeVar("T")
 
 # Seed of every unseeded request, the same on every rank.
-_GLOBAL_SEED = 42
+_GLOBAL_SEED = DEFAULT_SAMPLING_SEED
 
 
 @dataclass(kw_only=True)
@@ -2283,35 +2283,49 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         batch_req_indices = batched_sampling_result.req_indices
         batch_next_tokens_cuda_int = batched_sampling_result.next_tokens_cuda_int
 
-        def _dims_canonically_ordered(t: torch.Tensor) -> bool:
-            return len(t.dim_order(ambiguity_check=[torch.contiguous_format])) == t.ndim
-
         # Assert destination tensor dimensions are canonically ordered ("row"-major); this
         # matters for element ordering in the .view(...).scatter_(...) calls below.
-        assert _dims_canonically_ordered(new_tokens_cuda)
+        assert new_tokens_cuda.is_contiguous()
 
-        # Construct index mapping from slice indices of computed tensors
-        # (packed request_idx and step dimensions) to linearized indices
-        # in (steps, seq_slot).
-        batch_destination_cuda_indexer = _UnpackedStepIndexer(
-            seq_slots=seq_slots[batch_req_indices],
-            num_steps=req_num_generated_tokens[batch_req_indices],
-            steps_dim_size=new_tokens_cuda.size(0),
-            slots_dim_size=new_tokens_cuda.size(1),
-            dim_order=_UnpackedStepIndexer.DimOrder.STEP_MAJOR,
-            index_dtype=torch.int64,  # enforced by Tensor.scatter_
-        )
+        # Fast path for single-step batches (e.g. beam search or non-spec decode):
+        # all requests have 1 step and each group writes one row per request in [0, N),
+        # so index_copy_ on dim 0 avoids building _UnpackedStepIndexer + expand + scatter_.
+        num_reqs = batch_req_indices.size(0)
+        if new_tokens_cuda.size(0) == 1 and batch_next_tokens_cuda_int.size(0) >= num_reqs:
+            if num_reqs == seq_slots_cuda.size(0) and batch_req_indices.equal(
+                torch.arange(num_reqs, dtype=batch_req_indices.dtype)
+            ):
+                dest_slots_cuda = seq_slots_cuda
+            else:
+                dest_slots_cuda = seq_slots[batch_req_indices].to(
+                    device=new_tokens_cuda.device, dtype=torch.int64, non_blocking=True
+                )
+            new_tokens_cuda[0].index_copy_(
+                0, dest_slots_cuda, batch_next_tokens_cuda_int[:num_reqs]
+            )
+        else:
+            # Construct index mapping from slice indices of computed tensors
+            # (packed request_idx and step dimensions) to linearized indices
+            # in (steps, seq_slot).
+            batch_destination_cuda_indexer = _UnpackedStepIndexer(
+                seq_slots=seq_slots[batch_req_indices],
+                num_steps=req_num_generated_tokens[batch_req_indices],
+                steps_dim_size=new_tokens_cuda.size(0),
+                slots_dim_size=new_tokens_cuda.size(1),
+                dim_order=_UnpackedStepIndexer.DimOrder.STEP_MAJOR,
+                index_dtype=torch.int64,  # enforced by Tensor.scatter_
+            )
 
-        # Batch update output tensors
-        batch_dest_indices_1d_cuda = (
-            batch_destination_cuda_indexer[:]
-            .to(new_tokens_cuda.device, non_blocking=True)
-            .unsqueeze(1)
-            .expand(-1, self.max_beam_width)
-        )
-        new_tokens_cuda.view(-1, *new_tokens_cuda.shape[2:]).scatter_(
-            0, batch_dest_indices_1d_cuda, batch_next_tokens_cuda_int
-        )
+            # Batch update output tensors
+            batch_dest_indices_1d_cuda = (
+                batch_destination_cuda_indexer[:]
+                .to(new_tokens_cuda.device, non_blocking=True)
+                .unsqueeze(1)
+                .expand(-1, self.max_beam_width)
+            )
+            new_tokens_cuda.view(-1, *new_tokens_cuda.shape[2:]).scatter_(
+                0, batch_dest_indices_1d_cuda, batch_next_tokens_cuda_int
+            )
         # Post-sample: decay the runtime top-p for any decay-active slots that were
         # sampled this iteration (must run after tokens land in new_tokens_cuda).
         # batch_req_indices is a permutation of all sampled requests, so the set of

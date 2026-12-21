@@ -795,6 +795,16 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
         SimpleNamespace(release_shared_activation_buffers=lambda: events.append(("shared_act",))),
     )
     live_executors = [False]
+    csa2_module_name = "tensorrt_llm._torch.attention.backends.sparse.csa2.module"
+    monkeypatch.setitem(
+        sys.modules,
+        csa2_module_name,
+        SimpleNamespace(
+            release_o_a_input_workspaces=lambda device_index=None,
+            *,
+            stream_handle=None: events.append(("o_a", device_index, stream_handle))
+        ),
+    )
     executor_cls = _extract_class(
         _TORCH_ROOT / "pyexecutor/py_executor.py",
         "PyExecutor",
@@ -836,6 +846,7 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
         ("finish", "first"),
         ("finish", "second"),
         ("cache", 3, 99),
+        ("o_a", 3, None),
         ("shared_act",),
     ]
     assert executor._terminal_model_engines == ()
@@ -844,7 +855,7 @@ def test_executor_terminal_cleanup_is_three_phase_and_stream_scoped(monkeypatch)
     events.clear()
     live_executors[0] = True
     executor.release_rank_local_caches()
-    assert events == [("cache", 3, 99)]
+    assert events == [("cache", 3, 99), ("o_a", 3, None)]
 
 
 def test_executor_terminal_cleanup_propagates_prepare_failure_to_all_managers(monkeypatch):
@@ -892,8 +903,14 @@ def test_executor_terminal_cleanup_propagates_prepare_failure_to_all_managers(mo
     assert len(executor._terminal_model_engines) == 2
 
 
-def test_pyexecutor_shutdown_tail_failure_is_retryable():
+def test_pyexecutor_shutdown_tail_failure_is_retryable(monkeypatch: pytest.MonkeyPatch):
     events = []
+    runner = SimpleNamespace(clear_all_workspaces=lambda: events.append("clear_workspaces"))
+    monkeypatch.setitem(
+        sys.modules,
+        "tensorrt_llm._torch.custom_ops.torch_custom_ops",
+        SimpleNamespace(MoERunner=runner),
+    )
 
     class AsyncWorkerMixin:
         pass
@@ -1028,6 +1045,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
         "listener_shutdown",
         "monitor_release",
         ("sampler_stop", 1),
+        "clear_workspaces",
         "release_graphs",
         "monitor_unregister",
         "resource_shutdown",
@@ -1890,7 +1908,7 @@ def test_executors_of_one_engine_share_the_execution_stream():
 
 @pytest.mark.parametrize("plan", [None, "plan"])
 def test_route_wait_occurs_after_independent_staging(plan):
-    source = _TORCH_ROOT / "moe/fused_moe/mega_moe/mega_moe_cute_dsl.py"
+    source = _TORCH_ROOT / "moe/core/mega_moe/cutedsl.py"
     trace = []
 
     def stage_routes(
@@ -1899,27 +1917,21 @@ def test_route_wait_occurs_after_independent_staging(plan):
         parts = "+".join(name for name, on in (("ids", live_ids), ("rest", rest)) if on)
         trace.append(f"stage_routes:{ids_out.name},{weights_out.name}:{parts}")
 
-    impl = _extract_class(
-        source,
-        "TrtllmCutedslMegaMoeNvfp4Impl",
-        {"_stage_inputs"},
-        {
-            "torch": SimpleNamespace(
-                uint8="uint8",
-                ops=SimpleNamespace(trtllm=SimpleNamespace(megamoe_stage_routes=stage_routes)),
-            )
-        },
-    )
-
-    owner = impl()
-    owner._wait_rebalance_routes = lambda replica_plan=None: trace.append("wait")
+    namespace = {
+        "torch": SimpleNamespace(
+            uint8="uint8",
+            ops=SimpleNamespace(trtllm=SimpleNamespace(megamoe_stage_routes=stage_routes)),
+        ),
+    }
+    _extract_function(source, "stage_megamoe_inputs", namespace)
     bufs = SimpleNamespace(
         **{
             key: _StageTensor(key, trace)
             for key in ("topk_idx_local", "activation", "activation_sf", "topk_weights")
         }
     )
-    owner._stage_inputs(
+    namespace["stage_megamoe_inputs"](
+        wait_rebalance_routes=lambda plan: trace.append("wait"),
         bufs=bufs,
         x=_StageTensor("x", trace),
         x_sf=_StageTensor("sf", trace),
@@ -1935,7 +1947,6 @@ def test_route_wait_occurs_after_independent_staging(plan):
         assert trace == [
             "copy:activation",
             "copy:activation_sf",
-            "wait",
             "stage_routes:topk_idx_local,topk_weights:ids+rest",
         ]
     else:
@@ -2069,7 +2080,7 @@ def test_megamoe_tuning_config_is_built_once_per_runner():
     runner_cls = _extract_class(
         _TORCH_ROOT / "moe/custom_ops/cute_dsl_megamoe_custom_op.py",
         "Sm100MegaMoENvfp4Runner",
-        {"get_tuning_config", "_autotuner_inputs_pre_hook"},
+        {"get_tuning_config", "_autotuner_inputs_pre_hook", "_prepare_return_profile"},
         {
             "TuningConfig": tuning_config,
             "DynamicTensorSpec": lambda *args: args,
@@ -2083,6 +2094,7 @@ def test_megamoe_tuning_config_is_built_once_per_runner():
     first, scalar, graph = runner_cls(), runner_cls(), runner_cls()
     first.max_tokens_per_rank = 8192
     first.helper_expert_count = 0
+    first.schedule_candidates = scalar.schedule_candidates = graph.schedule_candidates = None
     scalar.max_tokens_per_rank = 1024
     scalar.helper_expert_count = 3
     graph.max_tokens_per_rank = 8192
@@ -2098,7 +2110,14 @@ def test_megamoe_tuning_config_is_built_once_per_runner():
         assert halo_config.inputs_pre_hook.__self__ is runner
         assert halo_config.dynamic_tensor_specs == ((0, 0),)
         assert halo_config.tune_max_num_tokens == runner.max_tokens_per_rank
-    assert len(configs) == 3
+    combine = runner_cls()
+    combine.schedule_candidates = object()
+    bounded = combine.get_tuning_config()
+    assert not getattr(bounded, "dynamic_tensor_specs", ())
+    assert bounded.inputs_pre_hook == combine._prepare_return_profile
+    assert bounded.collective_graph and bounded.use_cuda_graph and not bounded.use_cold_l2_cache
+    assert not config.use_cuda_graph
+    assert len(configs) == 4
 
 
 def test_megamoe_runner_identity_is_built_once():
@@ -2139,6 +2158,8 @@ def _autotune_helpers(torch):
         "_megamoe_weight_evict_first",
         "_sm107_dsv4_pro_problem_key",
         "_sm107_default_combine_dedup",
+        "_sm103_flash",
+        "_sm103_schedules",
         "_with_combine_dedup",
         "_sm107_tactic_bucket",
         "_sm107_glm52_problem_key",

@@ -23,6 +23,8 @@ from typing import Literal, get_args
 import torch
 
 from .cutedsl import (
+    CUTEDSL_FUSED_FC12_NVFP4_ID,
+    CUTEDSL_GROUPED_GEMM_NVFP4_ID,
     _cutedsl_bf16,
     _cutedsl_mxfp8,
     _cutedsl_nvfp4,
@@ -202,8 +204,8 @@ MOE_IMPL_TO_NICKNAME: dict[str, MoELayoutNickname] = {
     "trtllm.triton.grouped_gemm.fp8_block_scales": "deepseek_fp8_block_scales",
     # CuTe DSL leaves
     "trtllm.cutedsl.grouped_gemm.none": "cutedsl_bf16",
-    "trtllm.cutedsl.grouped_gemm.nvfp4": "cutedsl_nvfp4",
-    "trtllm.cutedsl.fused_fc12.nvfp4": "cutedsl_nvfp4_sm107",
+    CUTEDSL_GROUPED_GEMM_NVFP4_ID: "cutedsl_nvfp4",
+    CUTEDSL_FUSED_FC12_NVFP4_ID: "cutedsl_nvfp4_sm107",
     "trtllm.cutedsl.grouped_gemm.nvfp4_plus": "cutedsl_nvfp4_plus",
     "flashinfer.cutedsl.b12x.nvfp4": "cutedsl_nvfp4_b12x",
     "flashinfer.cutedsl.b12x.w4a16_nvfp4": "cutedsl_w4a16_nvfp4_b12x",

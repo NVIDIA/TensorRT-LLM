@@ -60,13 +60,27 @@ def preparation_backend(monkeypatch: pytest.MonkeyPatch) -> mm.TrtllmCutedslMega
         _launch_buffers={},
         dtype=torch.bfloat16,
         hidden_size=64,
+        expert_size_per_partition=4,
+        intermediate_size_per_partition=32,
+        intermediate_size_expand_ratio=2,
         routing_method=SimpleNamespace(experts_per_token=2),
         fc31_input_scale=torch.ones(1),
         fc31_act_scale=None,
-        quant_method=object(),
+        quant_method=SimpleNamespace(cache_derived_state=lambda module: None),
         layer_load_balancer=None,
     ).items():
         setattr(backend, name, value)
+    for name, shape in (
+        ("mega_fc1_weight", (4, 64, 32)),
+        ("mega_fc2_weight", (4, 64, 16)),
+        ("mega_fc1_weight_sf", (4, 512)),
+        ("mega_fc2_weight_sf", (4, 512)),
+    ):
+        backend.register_parameter(
+            name, torch.nn.Parameter(torch.zeros(shape, dtype=torch.uint8), requires_grad=False)
+        )
+    for name in ("fc31_alpha", "fc2_alpha", "fc1_norm_const"):
+        backend.register_parameter(name, torch.nn.Parameter(torch.ones(4), requires_grad=False))
 
     def build(**kwargs):
         bucket, dtype = kwargs["launch_max_T"], kwargs["output_dtype"]
@@ -75,7 +89,7 @@ def preparation_backend(monkeypatch: pytest.MonkeyPatch) -> mm.TrtllmCutedslMega
             activation_sf=torch.zeros(bucket, 4, dtype=torch.uint8),
             topk_idx_local=torch.zeros(bucket, 2, dtype=torch.int64),
             topk_weights=torch.zeros(bucket, 2),
-            combine_output=torch.zeros(bucket, 64, dtype=dtype),
+            combine_output=torch.zeros(bucket, 1, 64, dtype=dtype),
             shared_workspace=torch.zeros(1),
             peer_offsets=(0, 0),
         )
@@ -85,7 +99,6 @@ def preparation_backend(monkeypatch: pytest.MonkeyPatch) -> mm.TrtllmCutedslMega
         return buffers
 
     backend._build_buffers = build
-    backend._build_weight_view = lambda: None
     backend._stage_inputs = lambda **kwargs: None
     backend._launch_megamoe_kernel = lambda **kwargs: kwargs["combine_output"]
     backend._acquire_buffers(

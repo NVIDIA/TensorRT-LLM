@@ -26,6 +26,7 @@ from tensorrt_llm._utils import (
 )
 from tensorrt_llm.math_utils import ceil_div
 
+from ..params import mqa_logits_tile_rows
 from . import host_prep
 from .block_select import PUBLISH_BLOCK, block_select_backend
 from .page_table_bounds import PageTableBounds
@@ -59,6 +60,8 @@ BLOCK_SELECT_FULL_MIN_ROWS = 256
 def _indexer_sm_version(device: torch.device | None) -> int:
     if device is None:
         return get_sm_version()
+    if device.type != "cuda":
+        return -1
     major, minor = torch.cuda.get_device_capability(device)
     return 10 * major + minor
 
@@ -97,13 +100,18 @@ def split_row_logits_heads(
     top_k: int,
     publish_k: int,
     device: torch.device | None = None,
+    *,
+    native_rows: bool = False,
 ) -> int:
     """Heads per query row for split-row logits on the input tensor's CUDA ``device``, else 0.
 
     A 6-query x 32-head request, passed as 3 rows of 64 heads, runs the CuTe DSL kernel in one
     pass over its KV (DeepGEMM takes two 3-row passes), with DeepGEMM's bits. Four-query requests
-    run it as two rows when the batch can block-select (``block_select_batch``), whose selection
-    reads the kernel's block maxima.
+    run it as two rows for block selection. SM103 also scores two queries as one packed
+    row and three queries as three native rows, using the same request-level schedule.
+    Only the native CSA2 indexer enables two and three queries. Both need a full
+    batch of split rows. A publishing source also needs a pair of queries and a
+    table wide enough to cover the publication.
     """
     if (
         heads != 32
@@ -111,9 +119,19 @@ def split_row_logits_heads(
         or not is_sm_100f(_indexer_sm_version(device))
     ):
         return 0
-    if next_n != 6 and not (
-        next_n == 4 and block_select_batch(requests * next_n, width, top_k, publish_k, device)
-    ):
+    from .sm103_support import is_sm103_device
+
+    rows = requests * next_n
+    if next_n in (2, 3):
+        # Small publishing batches lose more in selection than they save in scoring.
+        # Three-query publication also regresses at 384 rows with short live prefixes.
+        if not native_rows or not is_sm103_device(device) or rows < BLOCK_SELECT_FULL_MIN_ROWS:
+            return 0
+        if publish_k and (next_n == 3 or width < publish_k * PUBLISH_BLOCK):
+            return 0
+    elif next_n not in (4, 6):
+        return 0
+    if next_n != 6 and not block_select_batch(rows, width, top_k, publish_k, device):
         return 0
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
@@ -694,6 +712,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             metadata._bind_context_tile(context_lengths)
         return metadata
 
+    @property
+    def indexer_sm(self) -> int:
+        return _indexer_sm_version(self.csa2_token_requests.device)
+
     def _prepare_indexer_plans(self, copy) -> None:
         """Packed indexer groups and prefix-gather descriptors, uploaded with the metadata.
 
@@ -705,27 +727,30 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         so replays see newly published keys. Reindex layers gather each context
         request's prefix. All descriptors ride one upload.
         """
-        from tensorrt_llm._utils import get_sm_version
-
         from ..dsa.indexer import _INDEXER_MQA_LOGITS_ELEM_BUDGET, _split_prefill_queries
 
         layout = self.kv_cache_manager.layout
         ranges = self.csa2_request_query_ranges
         contexts = self.csa2_num_context_requests
         starts = self.csa2_request_start_positions
-        sm = get_sm_version()
+        sm = self.indexer_sm
         decoded = layout.index_head_dim != 128 or sm < 100
         native_decode = 100 <= sm < 110 and 1 <= layout.index_heads <= 64 and not decoded
         requests = contexts if native_decode else len(ranges)
         chunk_size = self.indexer_max_chunk_size
         # The decoded fallback materializes per-head dot products over all keys.
-        budget = _INDEXER_MQA_LOGITS_ELEM_BUDGET
+        budget = getattr(
+            self.kv_cache_manager, "indexer_logits_budget", _INDEXER_MQA_LOGITS_ELEM_BUDGET
+        )
         if decoded:
             budget = max(1, budget // layout.index_heads)
 
-        def columns(width: int) -> int:
-            # DeepGEMM pads each compressed logits row to 256 columns
-            return -(-width // 256) * 256
+        alignment = (
+            1 if decoded else max(1, 128 // max(8, 1 << (layout.index_heads - 1).bit_length()))
+        )
+
+        def tile_rows(width: int) -> int:
+            return mqa_logits_tile_rows(ceil_div(width, 256) * 256, budget, alignment)
 
         rows, slices = [], []
         modes = [layout.layer(index) for index in layout.index_source_layer_ids]
@@ -742,7 +767,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 widest = (
                     max_positions if fixed else min(max_positions, (prefix + end - begin) // ratio)
                 )
-                step = max(1, min(chunk_size, budget // max(1, columns(widest))))
+                step = min(chunk_size, tile_rows(widest))
                 for start in range(begin, end, step):
                     stop = min(start + step, end)
                     width = (
@@ -754,10 +779,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     phase, group = raw[-1] if raw else (None, None)
                     if not decoded and phase == is_prefill and width > 0 and group[-1][2] > 0:
                         merged = max(width, *(block[2] for block in group))
-                        if (
-                            stop - group[0][0] <= chunk_size
-                            and (stop - group[0][0]) * columns(merged) <= budget
-                        ):
+                        if stop - group[0][0] <= min(chunk_size, tile_rows(merged)):
                             group.append(piece)
                             continue
                     raw.append((is_prefill, [piece]))
@@ -3721,7 +3743,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             max_positions,
             layout.index_topk,
             layout.candidate_topk_blocks if publishes else 0,
-            device,
+            device=device,
+            native_rows=True,
         )
         request_context = scratch["request_context"][: count // next_n]
         # Owners of one compression ratio see identical decode context lengths,

@@ -502,6 +502,16 @@ class SampleStateSpec(SampleState):
     draft_lens: Optional[list[int]] = None
 
 
+@dataclass(frozen=True)
+class OneModelSamplingCapabilities:
+    """Report the sampling features that the active speculative deployment accepts."""
+
+    min_p: bool
+    logit_edits: bool
+    penalties: bool
+    raw_logprobs: bool
+
+
 class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
     """
     Sampler for all one-model speculative decoding modes.
@@ -894,6 +904,16 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         The check is called for each admitted request, so it should return a stored answer and hold no
         reference to the model."""
         self._model_logprobs_check = check
+
+    def sampling_capabilities(self) -> OneModelSamplingCapabilities:
+        """Use the same deployment checks as request validation."""
+        return OneModelSamplingCapabilities(
+            min_p=self._fused_sampling,
+            logit_edits=self._logit_edits_unsupported is None,
+            penalties=self._enable_penalty and self._penalty_unsupported_reason is None,
+            raw_logprobs=self._target_logprobs_unsupported is None
+            and self._model_logprobs_reason() is None,
+        )
 
     def _model_logprobs_reason(self) -> Optional[str]:
         return None if self._model_logprobs_check is None else self._model_logprobs_check()

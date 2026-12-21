@@ -12,7 +12,6 @@ import torch
 from tensorrt_llm.bindings.internal import thop
 from tensorrt_llm.visual_gen.args import QuantAttentionConfig
 
-from ....attention.backends.fmha.flashinfer_trtllm_gen import FlashInferTrtllmGenFmha
 from ....attention.backends.interface import PredefinedAttentionMask
 from ....flashinfer_utils import get_env_enable_pdl
 from ...cache import ForwardPlan, PagedKVTables
@@ -633,8 +632,8 @@ class FlashInferAttention(AttentionBackend):
         fp16 K/V, and have no kernels for head dims 72, 80 and 96."""
         return (
             self.support_kv_cache()
-            and tokens_per_page in FlashInferTrtllmGenFmha.SUPPORTED_TOKENS_PER_BLOCK
-            and self.head_dim not in FlashInferTrtllmGenFmha.UNSUPPORTED_HEAD_SIZES_CONTEXT
+            and tokens_per_page in (16, 32, 64)
+            and self.head_dim not in (72, 80, 96)
             and dtype in (None, torch.bfloat16, torch.float16)
         )
 

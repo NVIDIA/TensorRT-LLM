@@ -24,6 +24,7 @@ from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._torch.modeling_v2 import MODELING_V2_VALIDATE_ENV
 from tensorrt_llm.llmapi import KvCacheConfig, MoeConfig
 
+from .....conftest import llm_models_root
 from ....accuracy_core import GSM8K
 from ..._env import scoped_env_overrides
 from .._common import _SCORES_FILTER, _DeepseekV41Gate, skip_not_sm103
@@ -84,7 +85,11 @@ def _check_split_long_context(llm: LLM) -> None:
 
 
 class TestModelingV2DeepseekV41FlashNvfp4Sm103Cep2(_DeepseekV41Gate):
-    """DeepSeek-V4.1-Flash-NVFP4 / sm_103 / cep2: TP2-scheduled attention CP + MoE EP2 (ctx role)."""
+    """deepseek-v4.1-flash-nvfp4 / sm_103 / cep2: TP2-scheduled attention CP + MoE EP2 (ctx role)."""
+
+    # This gate loads the NVFP4 export with FP8 Engram tables. On the 1017 export (MXFP4 Engram
+    # tables), its GSM8K score is below the floor.
+    MODEL_PATH = f"{llm_models_root()}/DeepSeek-V4.1-Flash-NVFP4"
 
     @skip_not_sm103
     @pytest.mark.skip_less_device(2)

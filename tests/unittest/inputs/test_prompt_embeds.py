@@ -74,6 +74,18 @@ def test_build_positions(
         ([1, 2], _rows(2)[None], None, ValueError, "shape"),
         ([1, 2], [[0.0] * HIDDEN] * 2, None, TypeError, "torch.Tensor"),
         ([], torch.empty(0, HIDDEN), None, ValueError, "at least one row"),
+        # Views larger than their storage: rows expanded, the hidden axis
+        # expanded, overlapping rows with no stride 0, and one element over.
+        (None, _rows(1).expand(2, HIDDEN), None, ValueError, r"expand\(\).*\.contiguous\(\)"),
+        (None, _rows(1)[:, :1].clone().expand(1, HIDDEN), None, ValueError, "backing storage"),
+        (None, torch.ones(HIDDEN + 1).unfold(0, HIDDEN, 1), None, ValueError, "backing storage"),
+        (
+            None,
+            torch.ones(2 * HIDDEN - 1).as_strided((2, HIDDEN), (HIDDEN - 1, 1)),
+            None,
+            ValueError,
+            "backing storage",
+        ),
         (
             [1, 2],
             _rows(2).index_fill(1, torch.tensor([3]), float("nan")),
@@ -89,7 +101,11 @@ def test_rejects_malformed(
     mask: object,
     error: type[Exception],
     match: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if "storage" in match or "expand" in match:
+        # The size guard must reject the view before the snapshot copies it.
+        monkeypatch.setattr(torch.Tensor, "to", lambda *a, **k: pytest.fail("snapshot ran"))
     with pytest.raises(error, match=match):
         build_prompt_embeds(ids, embeds, mask)
 
@@ -120,6 +136,13 @@ def test_snapshot_of_strided_rows() -> None:
     rows = torch.ones(2, dtype=torch.float16).reshape(1, 2).t()
     _, pe = build_prompt_embeds(None, rows)
     assert pe.digest == build_prompt_embeds(None, torch.ones(2, 1, dtype=torch.float16))[1].digest
+    # build_prompt_embeds copies a row slice with a storage offset; it does not reject it.
+    _, sliced = build_prompt_embeds(None, _rows(6)[2:5])
+    assert torch.equal(sliced.embeds, _rows(6)[2:5])
+    # build_prompt_embeds copies a non-contiguous transpose and keeps its values.
+    transposed = torch.arange(16, dtype=torch.float16).reshape(8, 2).t()
+    _, pe_t = build_prompt_embeds(None, transposed)
+    assert torch.equal(pe_t.embeds, transposed)
 
 
 def test_digest_covers_values_positions_dtype_and_shape() -> None:
@@ -419,6 +442,74 @@ def test_generation_only_rows_must_match_the_context_identity(gen_rows: str) -> 
     assert submitted.digest == context.digest
     # Matching rows are not resent: the generation worker reads only the identity.
     assert submitted.embeds is None and not submitted.prefillable
+
+
+@pytest.mark.parametrize("entry", ["generate_async", "preprocess"])
+@pytest.mark.parametrize(
+    "processed_ids",
+    [[10, 11, 12], [11, 12], [10, 99, 12], "in_place", "expanded_in_place"],
+    ids=["unchanged", "truncated", "replaced", "truncated_in_place", "expanded_in_place"],
+)
+def test_rows_refused_when_processing_changes_the_ids(processed_ids: Any, entry: str) -> None:
+    """Rows index the submitted ids; processing may move them only through multimodal expansion."""
+    from unittest.mock import MagicMock, patch
+
+    from tensorrt_llm.llmapi.llm import BaseLLM, RequestOutput
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    llm = MagicMock(_encode_only=False)
+    llm._executor.is_shutdown.return_value = False
+    llm._prepare_sampling_params.return_value = SamplingParams(truncate_prompt_tokens=2)
+    llm._split_prompt_embeds.side_effect = _split_prompt_embeds
+    llm.args.return_perf_metrics = False
+    # Qwen4-Exp's processor truncates this way when the media dict is empty.
+    llm._preprocess.return_value = (processed_ids, None, None, None)
+    if processed_ids == "in_place":
+
+        def truncate_in_place(inputs: Dict[str, Any], *args: Any) -> tuple:
+            del inputs["prompt_token_ids"][0]
+            return inputs["prompt_token_ids"], None, None, None
+
+        llm._preprocess.side_effect = truncate_in_place
+    if processed_ids == "expanded_in_place":
+        # Image placeholder 11 expands to three rows in place.
+        image = SimpleNamespace(
+            multimodal_item_run_cu_offsets=None,
+            multimodal_run_positions=None,
+            multimodal_run_lengths=None,
+            multimodal_positions=[1],
+            multimodal_lengths=[3],
+        )
+
+        def expand_in_place(inputs: Dict[str, Any], *args: Any) -> tuple:
+            inputs["prompt_token_ids"][1:2] = [11, 11, 11]
+            media = SimpleNamespace(multimodal_input=image, multimodal_data=None)
+            return inputs["prompt_token_ids"], None, media, None
+
+        llm._preprocess.side_effect = expand_in_place
+    inputs = {
+        "prompt_token_ids": [10, 11, 12],
+        "prompt_embeds": _rows(1),
+        "prompt_embeds_mask": [False, False, True],
+        "multi_modal_data": {},
+    }
+
+    def submit() -> Any:
+        if entry == "preprocess":
+            return BaseLLM.preprocess(llm, inputs).prompt_embeds
+        with patch.object(RequestOutput, "_from_generation_result"):
+            BaseLLM.generate_async(llm, inputs)
+        llm._executor.generate_async.assert_called_once()
+        return llm._executor.generate_async.call_args.kwargs["prompt_embeds"]
+
+    if processed_ids == "expanded_in_place":
+        assert submit().positions.tolist() == [4]
+    elif processed_ids == inputs["prompt_token_ids"]:
+        assert submit().positions.tolist() == [2]
+    else:
+        with pytest.raises(ValueError, match="truncate_prompt_tokens"):
+            submit()
+        llm._executor.generate_async.assert_not_called()
 
 
 @pytest.mark.parametrize("field", ["prompt_embeds", "prompt_embeds_mask"])

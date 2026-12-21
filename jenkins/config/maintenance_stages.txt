@@ -28,6 +28,8 @@
 # H100_PCIe-*
 # DGX_H100-*
 
-Reason: AWS-PDX is unavailable for B300 tests during emergency maintenance. H100_PCIe-PyTorch-Perf-1 was retired from main.
+Reason: Limited GH200 capacity requires temporarily pausing the Python 3.12 DLFW and Python 3.14 Ubuntu 26.04 package sanity checks. AWS-PDX is unavailable for B300 tests during emergency maintenance. H100_PCIe-PyTorch-Perf-1 was retired from main.
 H100_PCIe-PyTorch-Perf-1
 DGX_B300-*
+GH200-PackageSanityCheck-PY312-DLFW
+GH200-PackageSanityCheck-PY314-UB2604
