@@ -871,6 +871,15 @@ complete forward, including repeated graph warmup calls.
 Set outer metadata's `is_cuda_graph` before warmup, and warm the standard
 forward before capture. Host prepare refreshes persistent device metadata
 before replay. Calls and replays sharing metadata must remain serialized.
+
+With block reuse off and `max_num_tokens <= 4096`, CSA2 eager and graph
+metadata can use the manager's SWA tables as `kv_cache_block_offsets` of
+shape `[local_layers, sequences, 1, blocks]` if all layers and rows fit.
+The largest configured decode graph bounds shared page tables, up to the
+request limit. Without a graph limit, the request limit applies.
+Shared token buffers, staging pools and scratch use this bound times the
+verification width, capped by the token budget. Larger shapes use separate storage.
+Serialize access to the manager and prepare each bucket immediately before its own replay.
 PrimTS plans live in each query tile's `fmha_plan_caches["csa2_prims_ts"]` and
 must be warmed before capture; a cold captured profile is rejected. The row
 count selects compile-time split-KV and reduction-topology kernel variants, so

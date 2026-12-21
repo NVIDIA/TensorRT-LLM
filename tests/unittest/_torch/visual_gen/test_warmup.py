@@ -248,8 +248,14 @@ def test_cleanup_releases_distinct_nccl_window_graph_owners_after_graph_reset(mo
         assert all(graph.was_reset for graph in graphs)
         assert len(released_pools) == 2
 
-    pipeline._ulysses_ce_context.close.side_effect = close_ce
-    pipeline.transformer.sharder.close.side_effect = close_ce
+    pipeline._clear_attention_metadata_caches = MagicMock(side_effect=close_ce)
+
+    def close_ce_after_metadata() -> None:
+        close_ce()
+        pipeline._clear_attention_metadata_caches.assert_called_once_with()
+
+    pipeline._ulysses_ce_context.close.side_effect = close_ce_after_metadata
+    pipeline.transformer.sharder.close.side_effect = close_ce_after_metadata
 
     def release_graph_pool(graph_pool):
         assert all(graph.was_reset for graph in graphs)
@@ -265,6 +271,7 @@ def test_cleanup_releases_distinct_nccl_window_graph_owners_after_graph_reset(mo
     pipeline.cleanup()
 
     pipeline._profiler.close_window.assert_called_once_with()
+    pipeline._clear_attention_metadata_caches.assert_called_once_with()
     assert set(released_pools) == {first_pool, second_pool}
     assert len(released_pools) == 2
     assert all(runner.memory_pool is None for runner in runners.values())
