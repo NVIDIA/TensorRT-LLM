@@ -202,7 +202,8 @@ class ModelLoader:
         if hf_quant_config.pop("kv_cache_quantized_layers", None) is not None:
             # The worker applies the recipe to the attention layers.
             hf_quant_config.pop("kv_cache_schema_version")
-            if hf_quant_algo is None:
+            if hf_quant_algo is None and hf_quant_config.get(
+                    "quantized_layers") is None:
                 return
         if hf_quant_algo is None:
             raise ModelLoadError(
@@ -288,7 +289,7 @@ class ModelLoader:
             "mixed_nvfp4_fp8": QuantAlgo.FP8,
         }.get(kv_cache_dtype)
         requires_global_quant_config_fallback = False
-        kv_only_sidecar = False
+        kv_sidecar = None
 
         hf_quant_config_path = f"{self._model_dir}/hf_quant_config.json"
         if os.path.exists(hf_quant_config_path):
@@ -321,14 +322,14 @@ class ModelLoader:
                 pass
             if normalized.get("quant_algo") is None:
                 if "kv_cache_quantized_layers" in normalized:
-                    kv_only_sidecar = True
-                elif normalized.get("quantized_layers") is not None:
+                    kv_sidecar = normalized
+                if normalized.get("quantized_layers") is not None:
                     requires_global_quant_config_fallback = True
                     logger.info(
                         "hf_quant_config.json does not set a global quant_algo; "
                         "falling back to config.json or model_kwargs for global "
                         "quantization.")
-                else:
+                elif kv_sidecar is None:
                     raise ModelLoadError(
                         "Pre-quantized checkpoint must have quant_algo.")
             else:
@@ -373,9 +374,8 @@ class ModelLoader:
 
         if hf_quant_config is not None:
             if is_modelopt_quant_config(hf_quant_config):
-                normalized = read_modelopt_quant_config(hf_quant_config)
-                if kv_only_sidecar:
-                    normalized.pop("kv_cache_quant_algo", None)
+                normalized = read_modelopt_quant_config(hf_quant_config,
+                                                        kv_sidecar=kv_sidecar)
                 self._apply_modelopt_quant_config(normalized,
                                                   explicit_kv_cache_quant_algo)
                 return True
@@ -449,7 +449,7 @@ class ModelLoader:
 
             return True
 
-        return kv_only_sidecar
+        return kv_sidecar is not None
 
     @staticmethod
     def load_hf_tokenizer(model_dir,
@@ -849,6 +849,21 @@ def _resolve_kv_cache_manager_v2_auto(llm_args: 'TorchLlmArgs',
         get_required = getattr(model_cls, 'requires_kv_cache_manager_v2', None)
         if get_required is not None:
             requires_v2 = bool(get_required(pretrained_config))
+    if not requires_v2 and pretrained_config is not None:
+        from types import SimpleNamespace
+
+        from tensorrt_llm._torch.models.modeling_utils import (
+            resolve_model_class, resolve_requires_kv_cache_manager_v2)
+
+        registered_cls = resolve_model_class(pretrained_config)
+        if registered_cls is None or (model_cls is not None
+                                      and model_cls is not registered_cls):
+            target = model_cls if model_cls is not registered_cls else None
+            requires_v2, declaring_cls = resolve_requires_kv_cache_manager_v2(
+                SimpleNamespace(pretrained_config=pretrained_config,
+                                modeling_v2_target=target))
+            if requires_v2 and declaring_cls is not None:
+                model_name = declaring_cls.__name__
 
     setting = llm_args.kv_cache_config.use_kv_cache_manager_v2
     if setting != "auto":

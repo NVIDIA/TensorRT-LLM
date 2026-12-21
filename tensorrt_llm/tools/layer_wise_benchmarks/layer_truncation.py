@@ -19,16 +19,19 @@ layers stored past the original count (MTP / next-n modules at ``L..L+k-1``) mov
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
 import re
 from typing import Any, List, Optional, Tuple
 
 _ORIGINAL_FIELDS_ATTR = "_lwb_original_fields"
+_BUILD_FIELDS_ATTR = "_lwb_build_fields"
 # Decoder layers sit under ``model.``, ``language_model.model.`` or ``model.language_model.``;
 # other towers (``vision_tower.encoder.layers.``) are left alone.
 _LAYER_KEY = re.compile(r"^((?:.*\b(?:language_)?model\.)?layers\.)(\d+)(\..*)$")
 _LAYER_IN_PATTERN = re.compile(r"(\blayers\.)(\d+)\b")
+_MODEL_LAYER_PREFIX = re.compile(r"(model\.layers\.|re:\^?model\\\.layers\\\.)(\d+)(?=\\?\.|\$?$)")
 _NESTED = ("text_config", "llm_config", "language_config")
 
 
@@ -76,19 +79,39 @@ def truncate_config(config: Any, n: int) -> List[str]:
     return cut
 
 
+class _BuildFields(dict[str, Any]):
+    """Only a benchmark retry can supply these fields. Ignore ordinary checkpoint metadata."""
+
+
+def build_config(config: Any) -> Any:
+    """Read a decoder config with its active layer count and schedules during a shape check."""
+    fields = getattr(config, _BUILD_FIELDS_ATTR, None)
+    if not isinstance(fields, _BuildFields):
+        return config
+    view = copy.copy(config)
+    for name, value in fields.items():
+        setattr(view, name, value)
+    return view
+
+
 @contextlib.contextmanager
 def untruncated(config: Any):
     """Show the fields ``truncate_config`` changed on ``config`` and its nested configs as they were."""
     swapped = []
-    for c in _with_nested(config):
-        original = getattr(c, _ORIGINAL_FIELDS_ATTR, None) or {}
-        swapped.append((c, {name: getattr(c, name) for name in original}))
-        for name, value in original.items():
-            setattr(c, name, value)
     try:
+        for c in _with_nested(config):
+            original = getattr(c, _ORIGINAL_FIELDS_ATTR, None)
+            if not original or hasattr(c, _BUILD_FIELDS_ATTR):
+                continue
+            truncated = _BuildFields((name, getattr(c, name)) for name in original)
+            setattr(c, _BUILD_FIELDS_ATTR, truncated)
+            swapped.append((c, truncated))
+            for name, value in original.items():
+                setattr(c, name, value)
         yield
     finally:
         for c, truncated in swapped:
+            delattr(c, _BUILD_FIELDS_ATTR)
             for name, value in truncated.items():
                 setattr(c, name, value)
 
@@ -109,13 +132,26 @@ def checkpoint_num_layers(checkpoint_dir: Optional[str]) -> Optional[int]:
 
 
 def renumber_layer_patterns(patterns: List[str], n: int, total: int) -> List[str]:
-    """Module-name patterns (``exclude_modules``) with layers past ``total - 1`` moved to ``n..``."""
+    """Move MTP exclusions with their weights. Ignore removed decoder rules at reused indices."""
 
-    def renumber(m: re.Match) -> str:
+    def renumber(m: re.Match[str]) -> str:
         i = int(m.group(2))
         return f"{m.group(1)}{i - total + n}" if i >= total else m.group(0)
 
-    return [_LAYER_IN_PATTERN.sub(renumber, p) for p in patterns]
+    result = []
+    for pattern in patterns:
+        # A prefix glob at the first MTP index may already cover the original layer.
+        if pattern == f"model.layers.{n}*" and not str(total).startswith(str(n)):
+            continue
+        # Drop only literal model.layers indices. Other patterns can match retained layers.
+        layer = _MODEL_LAYER_PREFIX.match(pattern)
+        if layer is None or "|" in pattern:
+            result.append(_LAYER_IN_PATTERN.sub(renumber, pattern))
+            continue
+        if n <= int(layer[2]) < total:
+            continue
+        result.append(renumber(layer) + pattern[layer.end() :])
+    return result
 
 
 def filter_layer_keys(entries: Any, n: int, total: int) -> Tuple[int, int]:

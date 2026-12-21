@@ -1233,6 +1233,22 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
     def requires_kv_cache_manager_v2(pretrained_config: Any = None) -> bool:
         return Glm5NextForCausalLM.requires_kv_cache_manager_v2(pretrained_config)
 
+    @staticmethod
+    def get_attention_backend_cls(
+        pretrained_config: Any,
+        attn_backend: str = "TRTLLM",
+    ) -> Optional[type]:
+        """Forward the workspace attention backend lookup to the text decoder.
+
+        Args:
+            pretrained_config: Loaded checkpoint configuration.
+            attn_backend: Configured attention backend name.
+
+        Returns:
+            The backend class that the text decoder's layers build, or ``None``.
+        """
+        return Glm5NextForCausalLM.get_attention_backend_cls(pretrained_config, attn_backend)
+
     @property
     def mamba_metadata_cls(self):
         # The engine resolves the Mamba metadata class from the top-level model.

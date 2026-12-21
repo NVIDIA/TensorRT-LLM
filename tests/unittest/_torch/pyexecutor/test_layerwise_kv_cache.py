@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 from weakref import ref
 
 import pytest
@@ -12,9 +13,9 @@ from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 
 from tensorrt_llm._errors import UnsupportedError
 from tensorrt_llm._torch.attention.attention import Attention
-from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
-    FlashInferTrtllmGenFmha,
-)
+from tensorrt_llm._torch.attention.backends.fmha import TrtllmGenFmha
+from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_utils import apply_layerwise_kv_cache_quant_config
 from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
@@ -25,7 +26,8 @@ from tensorrt_llm._torch.pyexecutor.model_loader import (
     validate_and_set_kv_cache_quant,
 )
 from tensorrt_llm.bindings import DataType
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig, NGramDecodingConfig
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.utils.fp4_utils import nvfp4_scaling_vector_size
 
@@ -51,17 +53,37 @@ def test_explicit_dtype_overrides_recipe():
     assert config.quant_config.kv_cache_quant_algo is None
 
 
-def _recipe_args(**cache_options) -> SimpleNamespace:
+def _recipe_args(*, speculative_config=None, **cache_options) -> SimpleNamespace:
     return SimpleNamespace(
         kv_cache_config=KvCacheConfig(dtype="auto", use_kv_cache_manager_v2=True, **cache_options),
         max_beam_width=1,
-        speculative_config=None,
+        speculative_config=speculative_config,
         sleep_config=None,
         kv_connector_config=None,
         kv_cache_compression_config=None,
         cache_transceiver_config=None,
         enable_locality_domains=False,
     )
+
+
+@pytest.mark.parametrize(
+    "options, sm, error",
+    [
+        ({"tokens_per_block": 16}, 100, "32 or 64 tokens"),
+        ({"host_cache_size": 8 << 20}, 100, "offload"),
+        ({"speculative_config": NGramDecodingConfig(max_draft_len=1)}, 100, "speculation"),
+        ({}, 90, "SM100 or SM103"),
+    ],
+)
+def test_recipe_rejects_unsupported_configuration(options, sm, error, monkeypatch):
+    config = ModelConfig(
+        pretrained_config=LlamaConfig(num_hidden_layers=1),
+        attn_backend="TRTLLM",
+        layerwise_kv_cache_quant_algos={"model.layers.0.self_attn": "NVFP4"},
+    )
+    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor.model_loader.get_sm_version", lambda: sm)
+    with pytest.raises(UnsupportedError, match=error):
+        _resolve_layerwise_kv_cache(config, _recipe_args(**options))
 
 
 def test_recipe_rejects_active_sliding_window():
@@ -88,6 +110,7 @@ def _attention(index: int, quant: QuantConfig, kv_heads: int = 2) -> Attention:
     layer.attention_chunk_size = None
     layer.head_dim = 128
     layer.has_quant_scale = False
+    layer._lora_enabled = False
     layer.quant_config = quant
     layer.qkv_proj = torch.nn.Module()
     layer.qkv_proj.quant_config = quant
@@ -100,6 +123,73 @@ def _creator(config: ModelConfig, layers: dict[str, Attention]) -> KvCacheCreato
     creator._model_engine = SimpleNamespace(model=SimpleNamespace(model_config=config))
     creator._kv_cache_manager_cls = KVCacheManagerV2
     return creator
+
+
+def _native_manager() -> FmhaManager:
+    manager = FmhaManager.__new__(FmhaManager)
+    manager.fmha_libs = [TrtllmGenFmha.__new__(TrtllmGenFmha)]
+    return manager
+
+
+def test_nvfp4_kv_checks_decode_with_fp8_output() -> None:
+    config = ModelConfig(
+        pretrained_config=LlamaConfig(num_hidden_layers=1, dtype=torch.float16),
+        attn_backend="TRTLLM",
+        layerwise_kv_cache_quant_algos={"model.layers.0.self_attn": "NVFP4"},
+    )
+    layer = _attention(0, QuantConfig(quant_algo="FP8", kv_cache_quant_algo="NVFP4"))
+    layer.qkv_proj.kv_scales = layer.qkv_proj.inv_kv_scales = torch.ones(3)
+    layer.o_proj = SimpleNamespace(has_nvfp4=False, force_dynamic_quantization=False)
+    layer.attn_output_gate = layer.is_marlin_enabled = False
+    attn = TrtllmAttention.__new__(TrtllmAttention)
+    attn._set_layer_quant_config(layer.quant_config)
+    attn._fmha_manager = _native_manager()
+    layer.attn = attn
+    layer.has_quant_scale = attn.has_fp8_qdq
+    assert layer._use_quantize_output()
+    assert attn.get_quantize_output_dtype(use_nvfp4_output=False) == torch.float8_e4m3fn
+
+    creator = _creator(config, {"0": layer})
+    creator._tokens_per_block = 64
+    specs = creator._build_layerwise_kv_cache_specs()
+    assert specs is not None and specs[0].dtype == DataType.NVFP4
+
+    layer._lora_enabled = True
+    with pytest.raises(ValueError, match="BF16 output"):
+        creator._build_layerwise_kv_cache_specs()
+    layer._lora_enabled = False
+    layer.num_heads = 64 * layer.num_key_value_heads
+    with pytest.raises(ValueError, match="32 query heads"):
+        creator._build_layerwise_kv_cache_specs()
+    layer.num_heads = 32 * layer.num_key_value_heads
+    attn._fmha_manager.fmha_libs.clear()
+    with pytest.raises(ValueError, match="needs trtllm_gen"):
+        creator._build_layerwise_kv_cache_specs()
+
+
+def test_peer_failure_stops_recipe_setup(monkeypatch) -> None:
+    config = ModelConfig(
+        pretrained_config=LlamaConfig(num_hidden_layers=1),
+        mapping=Mapping(world_size=2, tp_size=2),
+        attn_backend="TRTLLM",
+        layerwise_kv_cache_quant_algos={"model.layers.0.self_attn": "NVFP4"},
+    )
+    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor.model_loader.get_sm_version", lambda: 100)
+    dist = Mock()
+    dist.allreduce.return_value = 1
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.pyexecutor._util.Distributed.get", lambda mapping: dist
+    )
+    with pytest.raises(UnsupportedError, match="every rank"):
+        _resolve_layerwise_kv_cache(config, _recipe_args())
+
+    layer = _attention(0, QuantConfig(kv_cache_quant_algo="FP8"))
+    layer.attn = SimpleNamespace(quant_mode=layer.quant_config.layer_quant_mode)
+    config.layerwise_kv_cache_quant_algos["model.layers.0.self_attn"] = "FP8"
+    creator = _creator(config, {"0": layer})
+    with pytest.raises(RuntimeError, match="failed on another rank"):
+        creator._build_layerwise_kv_cache_specs()
+    assert [call.args[0] for call in dist.allreduce.call_args_list] == [0, 0]
 
 
 @pytest.mark.parametrize(
@@ -124,7 +214,8 @@ def test_layerwise_kv_data_and_scales(config_cls, kv_heads, sizes, monkeypatch):
         assert layer.quant_config.quant_algo == shared.quant_algo
         assert layer.quant_config.mamba_ssm_cache_dtype == torch.bfloat16
         assert nvfp4_scaling_vector_size(layer.qkv_proj.quant_config) == 16
-        layer.attn = SimpleNamespace(quant_mode=layer.quant_config.layer_quant_mode)
+        layer.attn = TrtllmAttention.__new__(TrtllmAttention)
+        layer.attn.quant_mode = layer.quant_config.layer_quant_mode
     assert shared.kv_cache_quant_algo is None
     config = ModelConfig(
         pretrained_config=config_cls(
@@ -148,6 +239,9 @@ def test_layerwise_kv_data_and_scales(config_cls, kv_heads, sizes, monkeypatch):
     with pytest.raises(ValueError, match="BF16 output and 32 tokens"):
         creator._build_layerwise_kv_cache_specs()
     creator._tokens_per_block = 32
+    attn = layers["model.layers.1.self_attn"].attn
+    assert isinstance(attn, TrtllmAttention)
+    attn._fmha_manager = _native_manager()
     specs = creator._build_layerwise_kv_cache_specs()
     assert specs is not None
     creator._layerwise_kv_specs = specs
@@ -169,11 +263,8 @@ def test_layerwise_kv_data_and_scales(config_cls, kv_heads, sizes, monkeypatch):
     manager.layer_specs = specs
     manager.layer_offsets = {s.global_layer_id: i for i, s in enumerate(specs)}
     manager.dtype = DataType.BF16
-    metadata = SimpleNamespace(kv_cache_manager=manager, is_cross=False)
-    fmha = SimpleNamespace(attn=SimpleNamespace(layer_idx=1))
-    assert FlashInferTrtllmGenFmha._get_kv_cache_dtype(fmha, metadata) == DataType.NVFP4
-    metadata.is_cross = True
-    assert FlashInferTrtllmGenFmha._get_kv_cache_dtype(fmha, metadata) == DataType.BF16
+    assert manager.has_per_layer_kv_dtype
+    assert manager.get_layer_dtype(1) == DataType.NVFP4
 
 
 def test_nemotron_recipe_uses_global_attention_ids():
@@ -184,6 +275,7 @@ def test_nemotron_recipe_uses_global_attention_ids():
     state = SimpleNamespace(attention_layer_mask=[False, False, True])
     config = SimpleNamespace(
         layerwise_kv_cache_quant_algos=recipe,
+        mapping=Mapping(),
         get_recurrent_state_spec=lambda: state,
         extra_attrs={"attn_layers": {"mixer": ref(layer)}},
     )

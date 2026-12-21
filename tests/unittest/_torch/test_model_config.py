@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from tensorrt_llm._errors import ModelLoadError, UnsupportedError
 from tensorrt_llm._torch.model_config import (
     _DEEPSEEK_V4_BLOCK_ROUTED_EXPERT_WEIGHT_TEMPLATE,
     ModelConfig,
@@ -18,11 +19,14 @@ from tensorrt_llm._torch.model_config import (
 )
 from tensorrt_llm._torch.moe.fused_moe.moe_resolution import moe_impl_request
 from tensorrt_llm._torch.pyexecutor.model_loader import (
+    _resolve_layerwise_kv_cache,
     validate_and_set_kv_cache_quant,
     validate_encoder_decoder_kv_cache_config,
 )
 from tensorrt_llm.llmapi.llm_args import (
     DeepSeekSparseAttentionConfig,
+    DeepSeekV4SparseAttentionConfig,
+    KvCacheConfig,
     MiniMaxM3SparseAttentionConfig,
     TorchLlmArgs,
 )
@@ -508,27 +512,53 @@ def test_modelopt_flat_kv_scheme_with_null_algo():
     assert read_modelopt_quant_config(config)["kv_cache_quant_algo"] == "FP8"
 
 
-@pytest.mark.parametrize("sidecar", [False, True], ids=["inline-kv-only", "sidecar-with-weights"])
-def test_modelopt_layerwise_kv_cache(tmp_path, sidecar):
-    """A recipe selects KV formats independently of the weight quantization."""
-    recipe = {
-        "kv_cache_schema_version": 1,
-        "kv_cache_quantized_layers": {"model.layers.0.self_attn": {"quant_algo": "FP8"}},
-    }
-    if sidecar:
-        recipe["kv_cache_quantized_layers"]["model.layers.1.self_attn"] = {"quant_algo": "NVFP4"}
-        recipe["kv_cache_quant_algo"] = "MIXED_PRECISION"
-        (tmp_path / "hf_quant_config.json").write_text(json.dumps({"quantization": recipe}))
-        inline = {"quant_algo": "FP8", "kv_cache_quant_algo": "NVFP4"}
-    else:
-        inline = {**recipe, "kv_cache_scheme": {"type": "float", "num_bits": 8}}
+def _write_modelopt_config(
+    tmp_path: Path, *, inline: dict | None = None, sidecar: dict | None = None
+) -> None:
     config = {
         "model_type": "qwen3",
         "architectures": ["Qwen3ForCausalLM"],
         "num_hidden_layers": 3,
-        "quantization_config": {"quant_method": "modelopt", **inline},
     }
+    if inline is not None:
+        config["quantization_config"] = {"quant_method": "modelopt", **inline}
+    if sidecar is not None:
+        (tmp_path / "hf_quant_config.json").write_text(json.dumps({"quantization": sidecar}))
     (tmp_path / "config.json").write_text(json.dumps(config))
+
+
+def _kv_recipe(algo: str = "FP8") -> dict:
+    return {
+        "kv_cache_schema_version": 1,
+        "kv_cache_quantized_layers": {"model.layers.0.self_attn": {"quant_algo": algo}},
+    }
+
+
+@pytest.mark.parametrize("sidecar", ["none", "weights", "kv", "kv-only"])
+def test_modelopt_layerwise_kv_cache(tmp_path: Path, sidecar: str) -> None:
+    """Select the source of weight metadata independently from the KV recipe."""
+    recipe = _kv_recipe()
+    if sidecar == "kv":
+        recipe["kv_cache_quantized_layers"]["model.layers.1.self_attn"] = {"quant_algo": "NVFP4"}
+        recipe["kv_cache_quant_algo"] = "MIXED_PRECISION"
+        inline = {
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {"proj": {"quant_algo": "FP8"}},
+            **_kv_recipe("FP8_K_NVFP4_V"),
+        }
+        _write_modelopt_config(tmp_path, inline=inline, sidecar=recipe)
+        expected = QuantAlgo.MIXED_PRECISION
+    elif sidecar == "kv-only":
+        _write_modelopt_config(
+            tmp_path, sidecar={**recipe, "quant_algo": None, "quantized_layers": {}}
+        )
+        expected = None
+    elif sidecar == "weights":
+        _write_modelopt_config(tmp_path, inline=recipe, sidecar={"quant_algo": "FP8"})
+        expected = QuantAlgo.FP8
+    else:
+        _write_modelopt_config(tmp_path, inline={**recipe, "kv_cache_scheme": "FP8"})
+        expected = None
 
     args = TorchLlmArgs(model=str(tmp_path))
     assert ModelLoader(args)._update_from_hf_quant_config()
@@ -537,8 +567,40 @@ def test_modelopt_layerwise_kv_cache(tmp_path, sidecar):
         name: entry["quant_algo"] for name, entry in recipe["kv_cache_quantized_layers"].items()
     }
     for quant in (model.quant_config, args.quant_config):
-        assert quant.quant_algo == (QuantAlgo.FP8 if sidecar else None)
+        assert quant.quant_algo == expected
         assert quant.kv_cache_quant_algo is None
+    if sidecar == "kv":
+        assert model.quant_config_dict["proj"].quant_algo == QuantAlgo.FP8
+        assert model.quant_config_dict["proj"].kv_cache_quant_algo is None
+
+
+@pytest.mark.parametrize("source", ["inline", "sidecar"])
+def test_modelopt_kv_recipe_needs_weight_fallback(tmp_path: Path, source: str) -> None:
+    config = {**_kv_recipe(), "quantized_layers": {"proj": {"quant_algo": "FP8"}}}
+    _write_modelopt_config(tmp_path, **{source: config})
+    with pytest.raises(ModelLoadError, match="quant_algo"):
+        ModelLoader(TorchLlmArgs(model=str(tmp_path)))._update_from_hf_quant_config()
+    with pytest.raises(ModelLoadError, match="quant_algo"):
+        ModelConfig.from_pretrained(str(tmp_path), moe_backend="CUTLASS")
+
+
+def test_modelopt_kv_recipe_cannot_replace_missing_weight_map(tmp_path: Path) -> None:
+    _write_modelopt_config(tmp_path, sidecar={**_kv_recipe(), "quant_algo": "MIXED_PRECISION"})
+    with pytest.raises(ModelLoadError, match="quantized_layers"):
+        ModelConfig.from_pretrained(str(tmp_path), moe_backend="CUTLASS")
+
+
+def test_modelopt_explicit_dtype_ignores_unsupported_kv_format(tmp_path: Path) -> None:
+    _write_modelopt_config(tmp_path, inline=_kv_recipe("FP8_K_NVFP4_V"))
+    args = TorchLlmArgs(model=str(tmp_path), kv_cache_config=KvCacheConfig(dtype="fp8"))
+    assert ModelLoader(args)._update_from_hf_quant_config()
+    model = ModelConfig.from_pretrained(str(tmp_path), moe_backend="CUTLASS")
+    resolved = _resolve_layerwise_kv_cache(model, args)
+    validate_and_set_kv_cache_quant(resolved, args.kv_cache_config.dtype)
+    assert resolved.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
+    assert not resolved.layerwise_kv_cache_quant_algos
+    with pytest.raises(UnsupportedError, match="FP8 or NVFP4"):
+        _resolve_layerwise_kv_cache(model, TorchLlmArgs(model=str(tmp_path)))
 
 
 @pytest.mark.parametrize(
@@ -546,7 +608,7 @@ def test_modelopt_layerwise_kv_cache(tmp_path, sidecar):
     [
         (True, {}, "kv_cache_schema_version"),
         (1, {}, "kv_cache_quantized_layers"),
-        (1, {"layer": {"quant_algo": "FP8_K_NVFP4_V"}}, "FP8 or NVFP4"),
+        (1, {"layer": {}}, "nonempty quant_algo"),
     ],
 )
 def test_modelopt_rejects_invalid_kv_recipe(version, layers, message):
@@ -1664,6 +1726,94 @@ def test_deepseek_v32_dsa_derivation_ignores_mistral_large4_keys(tmp_path):
     assert model_config.quant_config.kv_cache_quant_algo is None
 
 
+def test_dsa_indexer_config_property_derives_sparse_attention_config(tmp_path, monkeypatch):
+    """Any config exposing ``dsa_indexer_config`` derives ``DeepSeekSparseAttentionConfig``."""
+    import transformers
+
+    sub_cfg = types.SimpleNamespace(
+        index_n_heads=32,
+        index_head_dim=128,
+        index_topk=2048,
+        indexer_rope_interleave=True,
+    )
+    composite_cfg = types.SimpleNamespace(
+        architectures=["CustomDsaForCausalLM"],
+        model_type="custom_dsa",
+        num_hidden_layers=4,
+        dsa_indexer_config=sub_cfg,
+    )
+    monkeypatch.setattr(
+        transformers.AutoConfig, "from_pretrained", lambda *args, **kwargs: composite_cfg
+    )
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["CustomDsaForCausalLM"]}))
+
+    mc = ModelConfig.from_pretrained(str(tmp_path), moe_backend="CUTLASS")
+    assert type(mc.sparse_attention_config) is DeepSeekSparseAttentionConfig
+    assert mc.sparse_attention_config.index_n_heads == 32
+    assert mc.sparse_attention_config.index_head_dim == 128
+    assert mc.sparse_attention_config.index_topk == 2048
+    assert mc.sparse_attention_config.indexer_rope_interleave is True
+
+    # Explicitly passing index_topk=None falls back to dsa_config.index_topk,
+    # while explicitly overriding indexer_rope_interleave=False is preserved.
+    override = DeepSeekSparseAttentionConfig(index_topk=None, indexer_rope_interleave=False)
+    mc2 = ModelConfig.from_pretrained(
+        str(tmp_path), moe_backend="CUTLASS", sparse_attention_config=override
+    )
+    assert mc2.sparse_attention_config.index_topk == 2048
+    assert mc2.sparse_attention_config.indexer_rope_interleave is False
+
+    # Passing an override that omits indexer_rope_interleave keeps the checkpoint value,
+    # while honoring an explicit index_topk override.
+    mc3 = ModelConfig.from_pretrained(
+        str(tmp_path),
+        moe_backend="CUTLASS",
+        sparse_attention_config=DeepSeekSparseAttentionConfig(index_topk=256),
+    )
+    assert mc3.sparse_attention_config.index_topk == 256
+    assert mc3.sparse_attention_config.indexer_rope_interleave is True
+
+
+@pytest.mark.parametrize(
+    "sparse_override, expected_topk",
+    [
+        (DeepSeekV4SparseAttentionConfig(), 1024),
+        (DeepSeekV4SparseAttentionConfig(index_topk=None), 1024),
+        (DeepSeekV4SparseAttentionConfig(index_topk=256), 256),
+    ],
+)
+def test_deepseek_v4_index_topk_unset_none_and_explicit_int(
+    tmp_path, monkeypatch, sparse_override, expected_topk
+):
+    """DeepSeek-V4 keeps checkpoint ``index_topk`` when unset or ``None`` and honors explicit ints."""
+    import transformers
+
+    v4_cfg = types.SimpleNamespace(
+        architectures=["DeepseekV4ForCausalLM"],
+        model_type="deepseek_v4",
+        num_hidden_layers=4,
+        index_n_heads=32,
+        index_head_dim=128,
+        index_topk=1024,
+        window_size=128,
+        sliding_window=128,
+        compress_ratios=[1, 1, 1, 1],
+        dsa_indexer_config=types.SimpleNamespace(
+            index_n_heads=16,
+            index_head_dim=64,
+            index_topk=512,
+        ),
+    )
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *args, **kwargs: v4_cfg)
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["DeepseekV4ForCausalLM"]}))
+
+    mc = ModelConfig.from_pretrained(
+        str(tmp_path), moe_backend="CUTLASS", sparse_attention_config=sparse_override
+    )
+    assert isinstance(mc.sparse_attention_config, DeepSeekV4SparseAttentionConfig)
+    assert mc.sparse_attention_config.index_topk == expected_topk
+
+
 @pytest.fixture
 def isolated_hf_remote_code_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """Populate a temporary HF remote-code cache and simulate a stale negative import-cache entry."""
@@ -1858,3 +2008,93 @@ def test_hf_remote_code_lock_and_worker_init_tolerate_cache_permission_denial(
         for name in list(sys.modules):
             if name == "eacces_cached_pkg" or name.startswith("eacces_cached_pkg."):
                 sys.modules.pop(name, None)
+
+
+def _make_nemotron_h_config(
+    architecture: str, pattern: str = "M-M-*", **extra: object
+) -> types.SimpleNamespace:
+    cfg = make_pretrained_config(
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=64,
+        num_hidden_layers=len(pattern),
+    )
+    cfg.architectures = [architecture]
+    cfg.hybrid_override_pattern = pattern
+    cfg.ssm_state_size = 128
+    cfg.conv_kernel = 4
+    cfg.mamba_num_heads = 8
+    cfg.n_groups = 4
+    cfg.mamba_head_dim = 64
+    cfg.torch_dtype = torch.bfloat16
+    for key, value in extra.items():
+        setattr(cfg, key, value)
+    return cfg
+
+
+def _make_qwen3_next_config() -> types.SimpleNamespace:
+    layer_types = ["linear_attention", "full_attention", "linear_attention", "full_attention"]
+    cfg = make_pretrained_config(
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=64,
+        num_hidden_layers=len(layer_types),
+    )
+    cfg.architectures = ["Qwen3NextForCausalLM"]
+    cfg.layer_types = layer_types
+    cfg.linear_key_head_dim = 64
+    cfg.linear_conv_kernel_dim = 4
+    cfg.linear_num_value_heads = 8
+    cfg.linear_num_key_heads = 4
+    cfg.linear_value_head_dim = 64
+    cfg.torch_dtype = torch.bfloat16
+    return cfg
+
+
+@pytest.mark.parametrize(
+    ("pretrained_config", "expected_layers", "expected_attn_layers", "expected_pp2_rank1_first"),
+    [
+        (_make_nemotron_h_config("NemotronHForCausalLM", "M-M-*"), 5, 1, 3),
+        (_make_qwen3_next_config(), 4, 2, 2),
+        (make_pretrained_config(head_dim=64, num_hidden_layers=4), 4, 4, 2),
+    ],
+    ids=["nemotron_h", "qwen3_next", "pure_attention"],
+)
+def test_get_bindings_model_config_num_lora_layers_covers_hybrid_layers(
+    pretrained_config: types.SimpleNamespace,
+    expected_layers: int,
+    expected_attn_layers: int,
+    expected_pp2_rank1_first: int,
+) -> None:
+    model_config = ModelConfig(pretrained_config=pretrained_config)
+    bindings_cfg = model_config.get_bindings_model_config(tokens_per_block=32)
+
+    assert bindings_cfg.num_attention_layers(1) == expected_attn_layers
+    assert bindings_cfg.num_lora_layers(1, 0) == expected_layers
+    assert bindings_cfg.first_lora_layer(2, 1) == expected_pp2_rank1_first
+
+
+def test_get_bindings_model_config_num_lora_layers_shortcut_and_mtp() -> None:
+    from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutForCausalLM
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+
+    shortcut_cfg = NemotronShortcutTextConfig(
+        dtype=torch.bfloat16,
+        num_nextn_predict_layers=2,
+        mtp_use_repeated_layer=True,
+    )
+    plain = ModelConfig(pretrained_config=shortcut_cfg).get_bindings_model_config(
+        tokens_per_block=32
+    )
+    assert plain.num_attention_layers(1) == 1
+    assert plain.num_lora_layers(1, 0) == shortcut_cfg.num_hidden_layers
+
+    spec = MTPDecodingConfig(max_draft_len=2)
+    update_spec_config_from_model_config(spec, shortcut_cfg, ShortcutForCausalLM)
+    with_mtp = ModelConfig(
+        pretrained_config=shortcut_cfg, spec_config=spec
+    ).get_bindings_model_config(tokens_per_block=32)
+    assert with_mtp.num_attention_layers(1) == 2
+    assert with_mtp.num_lora_layers(1, 0) == shortcut_cfg.num_hidden_layers + 1

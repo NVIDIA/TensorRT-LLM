@@ -8,9 +8,7 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_fp8__sm_103__default import (
-    vision as _fp8_vision,
-)
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.common import vision as _fp8_vision
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen4_35b_a3b_fp8__sm_103__default import (
     weights as _fp8_weights,
 )
@@ -63,7 +61,7 @@ def test_claimed_deployments_and_profiles(ckpt, monkeypatch, case_id, member, en
         monkeypatch.setenv(name, value)
     claimed(TARGET, ckpt, member=member, options=options)
     if case_id.startswith("layout-"):
-        assert resolve(ckpt, None, member=member, options=options) is None
+        assert resolve(ckpt, None, member=member, options=options) is TARGET
 
 
 @pytest.mark.parametrize("draft", [1, 3, 7])
@@ -194,3 +192,16 @@ def test_block_major_decode_moe_condition():
     ):
         spec = None if draft is None else SimpleNamespace(max_draft_len=draft)
         assert moe_tpb_enabled(mapping(member), mbs, spec) is expected
+
+
+def test_set_guided_decoder_forwards_to_spec_worker():
+    """Guided decoding installs on the spec worker when MTP is enabled and returns False otherwise."""
+    shell = TARGET.__new__(TARGET)
+    shell.spec_worker = None
+    sentinel = object()
+    assert shell.set_guided_decoder(sentinel) is False
+
+    seen = []
+    shell.spec_worker = SimpleNamespace(set_guided_decoder=lambda gd: (seen.append(gd), True)[1])
+    assert shell.set_guided_decoder(sentinel) is True
+    assert seen == [sentinel]
