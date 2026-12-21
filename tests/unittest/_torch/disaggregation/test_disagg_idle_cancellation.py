@@ -10,11 +10,13 @@ native TRT-LLM runtime but do not qualify GPU/NIXL deployment or DMA fencing.
 
 import threading
 from contextlib import nullcontext
+from copy import deepcopy
 from datetime import timedelta
 from types import MethodType, SimpleNamespace
 from typing import Callable
 from unittest.mock import MagicMock, Mock
 
+import numpy as np
 import pytest
 import torch
 import zmq
@@ -44,6 +46,9 @@ from tensorrt_llm._torch.disaggregation.orchestration.cancellation import (
     ReceiveCancellationVote,
 )
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
+from tensorrt_llm._torch.disaggregation.orchestration.pp_termination import (
+    DisaggPPTerminationHandler,
+)
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm._torch.pyexecutor.disagg_adapter import (
     PyExecutorEffects,
@@ -60,7 +65,7 @@ from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmResponse, SamplingConfig
-from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
+from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, BatchStatePP, PyExecutor
 from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.response_utils import prepare_response
 from tensorrt_llm._torch.pyexecutor.sampler import (
@@ -452,13 +457,74 @@ class _ReachedIdleFetch(Exception):
     """Stop at the blocking queue boundary without waiting for more traffic."""
 
 
-@pytest.mark.parametrize("overlap", [False, True], ids=["normal", "overlap"])
+def _configure_adp_loop_stub(
+    executor: PyExecutor,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    loop_kind: str,
+    response_scope: str,
+) -> None:
+    """Wire an idle multi-rank ADP executor whose fetch stops at the queue boundary."""
+    executor.enable_attention_dp = True
+    executor.dist.tp_size = 2
+    executor.dist.pp_size = 2 if loop_kind == "pp" else 1
+    executor.dist.pp_rank = 0
+    executor.dist.is_first_pp_rank = True
+    executor.dist.is_last_pp_rank = loop_kind != "pp"
+    executor.dist.world_size = 4 if (loop_kind == "pp" or response_scope == "wider_world") else 2
+    executor.gather_all_responses = response_scope != "tp"
+    executor.disagg._enable_attention_dp = True
+    executor._fatal_error = None
+    executor.device_id = 0
+    executor._profiler = lambda: nullcontext(lambda: None)
+    executor.hang_detector = MagicMock()
+    executor.enable_iter_perf_stats = False
+    executor._resource_governor_enabled = False
+    executor._is_kv_manager_v2 = False
+    executor.is_benchmark_disagg = False
+    executor.control_requests = []
+    executor.request_accumulated = []
+    executor._disable_mpi = False
+    executor._pp_rebalance_drain_iters = None
+    executor.unhandled_batch_counter = 0
+    executor._release_unused_connector_reservations = Mock()
+    executor._poll_encoder_steps = Mock()
+    executor._fetch_and_activate_new_requests = lambda: executor._fetch_and_enqueue_requests(
+        executor.waiting_queue, len(executor.active_requests)
+    )
+    for target in ("torch.cuda.set_device", "cudart.cudaSetDevice", "CUASSERT"):
+        monkeypatch.setattr(f"tensorrt_llm._torch.pyexecutor.py_executor.{target}", Mock())
+
+
+@pytest.mark.parametrize(
+    ("loop_kind", "response_scope"),
+    [
+        ("normal", "tp"),
+        ("normal", "matching_world"),
+        ("normal", "wider_world"),
+        ("overlap", "tp"),
+        ("overlap", "matching_world"),
+        ("overlap", "wider_world"),
+        # TP2 x PP2 has world_size=4, so matching_world (tp_size == world_size) is invalid for PP.
+        ("pp", "tp"),
+        ("pp", "wider_world"),
+    ],
+    ids=[
+        "normal-tp",
+        "normal-matching_world",
+        "normal-wider_world",
+        "overlap-tp",
+        "overlap-matching_world",
+        "overlap-wider_world",
+        "pp-tp",
+        "pp-wider_world",
+    ],
+)
 @pytest.mark.parametrize("failure_rank", [0, 1, None], ids=["local", "peer", "healthy"])
-@pytest.mark.parametrize("response_scope", ["tp", "matching_world", "wider_world"])
 def test_preserved_failure_is_flushed_before_idle_fetch(
     executor: PyExecutor,
     monkeypatch: pytest.MonkeyPatch,
-    overlap: bool,
+    loop_kind: str,
     failure_rank: int | None,
     response_scope: str,
 ) -> None:
@@ -473,12 +539,10 @@ def test_preserved_failure_is_flushed_before_idle_fetch(
         assert request.state == LlmRequestState.DISAGG_TRANS_ERROR
 
     events = []
-    executor.enable_attention_dp = True
-    executor.dist.tp_size = 2
-    executor.dist.world_size = 4 if response_scope == "wider_world" else 2
-    executor.gather_all_responses = response_scope != "tp"
+    _configure_adp_loop_stub(
+        executor, monkeypatch, loop_kind=loop_kind, response_scope=response_scope
+    )
     should_flush = failure_rank is not None and response_scope != "wider_world"
-    executor.disagg._enable_attention_dp = True
     executor.dist.tp_allgather = Mock(
         side_effect=lambda vote: [
             vote,
@@ -507,24 +571,6 @@ def test_preserved_failure_is_flushed_before_idle_fetch(
     executor._wait_for_model_engine_input_copy = Mock(
         side_effect=lambda: events.append("copy_wait")
     )
-    executor._fatal_error = None
-    executor.device_id = 0
-    executor._profiler = lambda: nullcontext(lambda: None)
-    executor.hang_detector = MagicMock()
-    executor.enable_iter_perf_stats = False
-    executor._resource_governor_enabled = False
-    executor._is_kv_manager_v2 = False
-    executor.is_benchmark_disagg = False
-    executor.control_requests = []
-    executor.request_accumulated = []
-    executor._disable_mpi = False
-    executor._release_unused_connector_reservations = Mock()
-    executor._poll_encoder_steps = Mock()
-    executor._fetch_and_activate_new_requests = lambda: executor._fetch_and_enqueue_requests(
-        executor.waiting_queue, len(executor.active_requests)
-    )
-    for target in ("torch.cuda.set_device", "cudart.cudaSetDevice", "CUASSERT"):
-        monkeypatch.setattr(f"tensorrt_llm._torch.pyexecutor.py_executor.{target}", Mock())
 
     def stop_before_blocking(timeout: timedelta | None, *, wait_for_batch: bool) -> None:
         """Check publication and cleanup before the real fetch would wait forever."""
@@ -560,18 +606,258 @@ def test_preserved_failure_is_flushed_before_idle_fetch(
     monkeypatch.setattr(
         executor.executor_request_queue, "get_from_request_queue", stop_before_blocking
     )
-    loop = executor._executor_loop_overlap if overlap else executor._executor_loop
+    loop = {
+        "normal": executor._executor_loop,
+        "overlap": executor._executor_loop_overlap,
+        "pp": executor._executor_loop_pp,
+    }[loop_kind]
     with pytest.raises(_ReachedIdleFetch):
         loop()
 
     expected = ["copy_wait"] if failure_rank is not None else []
-    if overlap:
+    if loop_kind == "overlap":
         expected.append("copy_wait")
     if should_flush:
         expected.append("flush")
     if failure_rank == 0 and should_flush:
         expected.append("terminate")
     assert events == expected + ["fetch"]
+
+
+@pytest.mark.parametrize("failure_rank", [0, 1], ids=["local", "peer"])
+def test_pp_pending_termination_keeps_idle_fetch_bounded(
+    executor: PyExecutor,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_rank: int,
+) -> None:
+    """With KV block reuse on TP2 x PP2, idle fetches stay bounded until the PP ring retires both stages."""
+    mailboxes: list[list[dict]] = [[], []]
+
+    def wire_stage(
+        stage_ex: PyExecutor, *, pp_rank: int, global_rank: int
+    ) -> DisaggPPTerminationHandler:
+        _configure_adp_loop_stub(stage_ex, monkeypatch, loop_kind="pp", response_scope="tp")
+        stage_ex._pending_recompute_pause_ids = set()
+        stage_ex.dist.rank = global_rank
+        stage_ex.dist.pp_rank = pp_rank
+        stage_ex.dist.is_first_pp_rank = pp_rank == 0
+        stage_ex.dist.is_last_pp_rank = pp_rank == 1
+        stage_ex.dist.prev_pp_rank = 1 - pp_rank
+        stage_ex.dist.next_pp_rank = 1 - pp_rank
+        tp_start = pp_rank * 2
+        stage_ex.dist.mapping = SimpleNamespace(tp_group=[tp_start, tp_start + 1])
+
+        def isend_object(payload: dict, dest: int, tag: object) -> Mock:
+            mailboxes[dest].append(deepcopy(payload))
+            return Mock()
+
+        stage_ex.dist.isend_object = isend_object
+        stage_ex.dist.recv_object = lambda src, tag, _r=pp_rank: mailboxes[_r].pop(0)
+        stage_ex.kv_cache_transceiver.kv_transfer_poll_interval_ms = 250
+        stage_ex._wait_for_model_engine_input_copy = Mock()
+        handler = DisaggPPTerminationHandler(stage_ex.dist, stage_ex._on_disagg_pp_termination)
+        stage_ex._disagg_pp_termination_handler = handler
+        return handler
+
+    # Build the two stage-0 TP ranks (real FakeDistGroup rendezvous) plus the owning stage-1 peer
+    # on a TP2 x PP2 (world_size=4) layout.
+    stage0_tp_group = FakeDistGroup(world_size=2, tp_size=2)
+    stage0_owner = executor if failure_rank == 0 else _make_executor(monkeypatch)
+    stage1_owner = _make_executor(monkeypatch)
+    stage0_handler = wire_stage(stage0_owner, pp_rank=0, global_rank=failure_rank)
+    stage1_handler = wire_stage(stage1_owner, pp_rank=1, global_rank=2 + failure_rank)
+    if failure_rank == 0:
+        rank0 = stage0_owner
+        stage0_peer = _make_executor(monkeypatch)
+        wire_stage(stage0_peer, pp_rank=0, global_rank=1)
+    else:
+        rank0 = executor
+        wire_stage(rank0, pp_rank=0, global_rank=0)
+        stage0_peer = stage0_owner
+    stage0_ranks = [rank0, stage0_peer]
+    for tp_idx, stage0_ex in enumerate(stage0_ranks):
+        fake_rank = stage0_tp_group.rank(tp_idx)
+        stage0_ex.dist.tp_allreduce = fake_rank.tp_allreduce
+        stage0_ex.request_broadcaster = SimpleNamespace(broadcast=Mock(return_value=[]))
+
+    req0, req1 = _request(1), _request(1)
+    for stage_ex, req in ((stage0_owner, req0), (stage1_owner, req1)):
+        req.state = LlmRequestState.DISAGG_TRANS_ERROR
+        stage_ex.active_requests = [req]
+        stage_ex.dist.tp_allgather = Mock(
+            side_effect=lambda vote: [vote, {"error_ids": [], "blocked_ids": []}]
+        )
+        stage_ex.dist.tp_gather = Mock(side_effect=lambda responses: [responses, []])
+        assert stage_ex.disagg.handle_errors_synced() is True
+        stage_ex._flush_pending_transfer_responses()
+    assert 1 in stage0_handler._pending_termination
+    assert 1 in stage1_handler._pending_termination
+
+    observed_timeouts: list[timedelta | None] = []
+
+    def capture_fetch(timeout: timedelta | None, *, wait_for_batch: bool) -> list:
+        observed_timeouts.append(timeout)
+        return []
+
+    monkeypatch.setattr(rank0.executor_request_queue, "get_from_request_queue", capture_fetch)
+    for _ in range(4):
+        # Both stage-0 TP ranks enter _fetch_and_enqueue_requests together so the real
+        # _idle_kv_transfer_poll_timeout() tp_allreduce combines their actual local flags.
+        stage0_tp_group.run(
+            lambda idx: stage0_ranks[idx]._fetch_and_enqueue_requests(
+                stage0_ranks[idx].waiting_queue, 0
+            )
+        )
+        if observed_timeouts[-1] is None:
+            break
+        # Advance the real PP termination ring on both owning stages during the idle pass.
+        stage0_owner._progress_idle_pp_iteration(0, False)
+        stage1_owner._progress_idle_pp_iteration(0, False)
+
+    # Two bounded waits drive the two-stage ring to retire both replicas; the third wait is unbounded.
+    assert observed_timeouts == [timedelta(milliseconds=250), timedelta(milliseconds=250), None]
+    stage0_owner.resource_manager.free_resources.assert_called_once_with(req0)
+    stage1_owner.resource_manager.free_resources.assert_called_once_with(req1)
+    assert req0.py_request_terminated
+    assert req1.py_request_terminated
+    assert stage0_handler._pending_termination == {}
+    assert stage1_handler._pending_termination == {}
+
+
+@pytest.mark.parametrize("loop_kind", ["pp", "overlap"])
+@pytest.mark.parametrize("response_scope", ["tp", "wider_world"])
+def test_synced_timeout_from_handle_responses_is_flushed_before_idle_fetch(
+    executor: PyExecutor,
+    monkeypatch: pytest.MonkeyPatch,
+    loop_kind: str,
+    response_scope: str,
+) -> None:
+    """A timeout retired by _handle_responses flushes before the next idle fetch when TP-scoped."""
+    # Receive completed after its deadline: _handle_responses cancels it and calls fail_timed_out.
+    request = _request(1)
+    request.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+    request.py_kv_transfer_timed_out = True
+    executor.active_requests = [request]
+
+    _configure_adp_loop_stub(
+        executor, monkeypatch, loop_kind=loop_kind, response_scope=response_scope
+    )
+    should_flush = response_scope != "wider_world"
+    executor.dist.tp_allgather = Mock(
+        side_effect=lambda vote: [vote, {"error_ids": [], "blocked_ids": []}]
+    )
+    executor.dist.tp_allgather_int64 = Mock(
+        side_effect=lambda vals: np.array([list(vals), [0] * len(vals)], dtype=np.int64)
+    )
+    tp_gather = Mock(side_effect=lambda responses: [responses, []])
+    allgather = Mock(side_effect=lambda responses: [responses, [], [], []])
+    executor.dist.tp_gather = tp_gather
+    executor.dist.allgather = allgather
+    executor.kv_cache_transceiver._ever_had_send_session = False
+    executor.kv_cache_transceiver._ctx_need_tp_sync = False
+    executor.kv_cache_transceiver._ctx_need_pp_sync = False
+    executor._wait_for_model_engine_input_copy = Mock()
+    executor.enable_kv_cache_events = False
+    executor.enable_early_first_token_response = False
+    executor._packed_sync_enabled = False
+    executor._stage_timing = False
+    executor._executor_events = None
+    executor._defer_generation_only_release = False
+    executor._loop_on_execution_stream = False
+    executor._execution_stream_loop_armed = False
+    executor._postlaunch_build = False
+    executor._postlaunch_genprep = False
+    executor.client_io_during_gpu_wait = False
+    executor._intake_window = threading.Event()
+    executor.speculation_gate = None
+    executor.inflight_req_ids = set()
+    executor.iter_counter = 0
+    executor.perf_manager = Mock(enabled=False)
+    executor.perf_manager.get_timestamp.return_value = 0.0
+    executor.resource_manager = Mock(spec=["free_resources", "update_resources"])
+    executor.model_engine = SimpleNamespace(attn_metadata=None, kv_cache_dtype_byte_size=2.0)
+    executor._update_requests = Mock()
+    executor._handle_nonfinite_logits = Mock()
+    executor._handle_guided_decoder_errors = Mock()
+    executor._send_kv_async = Mock()
+    executor._commit_kv_cache_stats = Mock()
+    executor._flush_iter_stats_synced = Mock()
+    executor._remove_inflight_ids = Mock()
+
+    empty_batch = ScheduledRequests()
+
+    def assert_at_idle_fetch(timeout: timedelta | None, *, wait_for_batch: bool) -> None:
+        assert timeout is None
+        assert wait_for_batch
+        assert executor.active_requests == []
+        if should_flush:
+            assert executor._pending_transfer_responses == []
+            (response,) = executor._response_channel.responses[1]
+            assert response.error_msg == "Request timed out (KV transfer)"
+            executor.resource_manager.free_resources.assert_called_once_with(request)
+        else:
+            # Collective-safety control: TP-only timeout vote must not issue a world allgather.
+            assert executor._response_channel.responses == {}
+            (pending,) = executor._pending_transfer_responses
+            assert pending[0] == 1
+            assert pending[1].error_msg == "Request timed out (KV transfer)"
+            executor.resource_manager.free_resources.assert_not_called()
+        raise _ReachedIdleFetch
+
+    monkeypatch.setattr(
+        executor.executor_request_queue, "get_from_request_queue", assert_at_idle_fetch
+    )
+
+    if loop_kind == "pp":
+        executed_batch = BatchStatePP(
+            scheduled_requests=empty_batch,
+            sample_state=SampleStateTorch(requests=[]),
+            microbatch_id=0,
+            guided_decoder_failures=[],
+        )
+        # Drive real _handle_executed_batch -> real _handle_responses -> real handle_timeouts_synced.
+        executor._handle_executed_batch(executed_batch)
+        if not should_flush:
+            # Batch's own pre-response flush + _handle_responses gather ran, not a post-timeout flush.
+            assert allgather.call_count == 2
+        # Next iteration reaches the idle queue wait.
+        with pytest.raises(_ReachedIdleFetch):
+            executor._fetch_and_enqueue_requests(
+                executor.waiting_queue, len(executor.active_requests)
+            )
+    else:
+        executor.previous_batch = BatchState(
+            scheduled_requests=empty_batch,
+            sample_state=SampleStateTorch(requests=[]),
+        )
+        executor._check_benchmark_disagg_gate = Mock(return_value=(True, False))
+        executor._pause_requests = Mock()
+        executor._can_queue = Mock(return_value=(False, False))
+        executor._revert_unexecuted_alloc = Mock()
+        executor._finalize_adp_dummy_allocation = Mock()
+        executor._run_postlaunch_admission = Mock()
+        executor._process_close_out_iter_stats = Mock()
+        executor._maybe_emit_quiescent_stats = Mock()
+        executor._adp_clear_packed_sync_state = Mock()
+        executor._report_unprocessed_context = Mock()
+        executor.disagg.pace_idle = Mock()
+        pass_num = {"n": 0}
+
+        def prepare_and_schedule(defer_gen_receives: bool = False):
+            pass_num["n"] += 1
+            if pass_num["n"] == 1:
+                return empty_batch, None
+            executor._fetch_and_enqueue_requests(
+                executor.waiting_queue, len(executor.active_requests)
+            )
+            return None, None
+
+        executor._prepare_and_schedule_batch = prepare_and_schedule
+        with pytest.raises(_ReachedIdleFetch):
+            executor._executor_loop_overlap()
+        if not should_flush:
+            # Only the single pass's pre-batch flush + _handle_responses gather ran.
+            assert allgather.call_count == 2
 
 
 @pytest.mark.parametrize("context", [False, True])

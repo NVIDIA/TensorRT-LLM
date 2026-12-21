@@ -1785,14 +1785,18 @@ class DisaggTransferCoordinator:
                 f"Request {req.py_request_id} timed out", [req], charge_budget=False
             )
 
-    def handle_timeouts_synced(self) -> None:
+    def handle_timeouts_synced(self) -> bool:
         """ADP-safe drain of the KV-transfer-timeout consensus collective.
 
         Reached the same number of times on every rank per iteration; non-ADP
         runs failed timeouts inline and the buffer is empty here.
+
+        Returns:
+            Whether ADP peers must flush buffered timeout responses before an
+            idle request fetch. The decision is uniform across the TP group.
         """
         if not (self._enable_attention_dp and self._dist.world_size != 1):
-            return
+            return False
         timed_out = self._pending_timed_out_requests
         self._pending_timed_out_requests = []
         any_timed_out = bool(self._dist.tp_allgather_int64([bool(timed_out)]).any())
@@ -1800,6 +1804,7 @@ class DisaggTransferCoordinator:
             self._effects.fail_requests(
                 "Request timed out (KV transfer)", timed_out, charge_budget=False
             )
+        return any_timed_out
 
     def take_pending_timed_out(self) -> List[LlmRequest]:
         """Drain the ADP timeout buffer without voting.
@@ -2178,8 +2183,8 @@ class NoopDisaggCoordinator(DisaggTransferCoordinator):
         # Without a transceiver no request can time out on a KV transfer.
         return None
 
-    def handle_timeouts_synced(self) -> None:
-        return None
+    def handle_timeouts_synced(self) -> bool:
+        return False
 
     def take_pending_timed_out(self) -> List[LlmRequest]:
         return []
