@@ -404,6 +404,25 @@ def test_capacity_helpers() -> None:
         assert cap == exact
     assert k_lam._lmhead_argmax_max_words(4, 8192) == 4 * 1 * 8192 * 2
 
+    # Verify minimal per-split warmup row selection covers every reachable split without max_rows.
+    assert k_lam._lmhead_argmax_warm_rows(2, 768) == [1, 9, 17, 33]
+    assert k_lam._lmhead_argmax_warm_rows(4, 768) == [1, 5, 9, 17]
+    assert k_lam._lmhead_argmax_warm_rows(4, 6) == [1, 5]
+    assert k_lam._lmhead_argmax_warm_rows(2, 1) == [1]
+    for world, max_rows in ((2, 1), (2, 16), (2, 64), (4, 6), (4, 768)):
+        warm_rows = k_lam._lmhead_argmax_warm_rows(world, max_rows)
+        expected_splits = {
+            k_lam._lmhead_argmax_splits(world * m) for m in range(1, min(max_rows, 128) + 1)
+        }
+        assert {k_lam._lmhead_argmax_splits(world * m) for m in warm_rows} == expected_splits
+
+    # Verify PTXASError is captured by warmup consensus error handling when Triton exposes it.
+    ptxas_err = getattr(
+        getattr(getattr(k_lam.triton, "runtime", None), "errors", None), "PTXASError", None
+    )
+    if ptxas_err is not None:
+        assert ptxas_err in k_lam._WARMUP_PREP_ERRORS
+
     # Verify byte-range overlap detection for aliased out buffers.
     buf = torch.zeros((4, 8), dtype=torch.float32)
     assert k_lam._tensors_overlap(buf, buf[1, :4].view(torch.int32))
@@ -993,19 +1012,20 @@ def _run_mpi_worker() -> None:
     assert int(toks.cpu()[3].item()) == 64
 
     # Greedy-only LM-head handle (include_transpose=False) skips a2a allocation & warms SPLITS=1.
+    # Exercise m=64 per rank (128 total rows at DEP2, 256 at DEP4) across publish+consume argmax.
     lm_greedy = k_lam.build_dep_lmhead_lamport(
-        mapping, 128, 64, 4, 40, device, include_transpose=False
+        mapping, 128, 64, 4, 64, device, include_transpose=False
     )
     assert all(comm.allgather(lm_greedy is not None))
     assert lm_greedy is not None and lm_greedy.a2a is None
     with pytest.raises(AssertionError):
         dep_lmhead_alltoall_transpose.is_valid(logits, lm_greedy)
-    g40_logits = torch.randn((world * 40, 64), dtype=torch.float32, device=device)
-    g40_toks = dep_lmhead_argmax_exchange(g40_logits, lm_greedy)
-    all_g40 = comm.allgather(g40_logits.cpu())
+    g64_logits = torch.randn((world * 64, 64), dtype=torch.float32, device=device)
+    g64_toks = dep_lmhead_argmax_exchange(g64_logits, lm_greedy)
+    all_g64 = comm.allgather(g64_logits.cpu())
     torch.cuda.synchronize()
     comm.Barrier()
-    assert torch.equal(g40_toks.cpu(), dep_lmhead_argmax_exchange.reference(all_g40, rank))
+    assert torch.equal(g64_toks.cpu(), dep_lmhead_argmax_exchange.reference(all_g64, rank))
     lm_greedy.close(mapping)
 
     # FP32 LM-head ring with odd vocab_shard=3 skips BF16 transpose warmup and runs FP32 ops.
@@ -1054,7 +1074,7 @@ def _run_mpi_worker() -> None:
     mismatch_lm = k_lam.build_dep_lmhead_lamport(mapping, 128, 64, 4, bad_rows, device)
     assert all(comm.allgather(mismatch_lm is None))
 
-    # Verify builders switch current CUDA device to `device` even when caller leaves device 0 active.
+    # Verify builders and close() switch current CUDA device to `device` when device 0 is active.
     if rank == 1:
         torch.cuda.set_device(0)
     try:
@@ -1063,7 +1083,32 @@ def _run_mpi_worker() -> None:
         torch.cuda.set_device(rank)
     assert all(comm.allgather(devctx_lam is not None))
     assert devctx_lam is not None
-    devctx_lam.close(mapping)
+    orig_close_dev = cudart.cudaIpcCloseMemHandle
+    orig_free_dev = cudart.cudaFree
+    close_devices: list[int] = []
+    if rank == 1:
+
+        def _check_close_dev(ptr: int) -> Any:
+            close_devices.append(int(torch.cuda.current_device()))
+            return orig_close_dev(ptr)
+
+        def _check_free_dev(ptr: int) -> Any:
+            close_devices.append(int(torch.cuda.current_device()))
+            return orig_free_dev(ptr)
+
+        cudart.cudaIpcCloseMemHandle = _check_close_dev
+        cudart.cudaFree = _check_free_dev
+        torch.cuda.set_device(0)
+    try:
+        devctx_lam.close(mapping)
+    finally:
+        cudart.cudaIpcCloseMemHandle = orig_close_dev
+        cudart.cudaFree = orig_free_dev
+        torch.cuda.set_device(rank)
+    if rank == 1:
+        assert len(close_devices) >= 1 and all(d == rank for d in close_devices), (
+            f"close() must run on ring device {rank}, saw {close_devices}"
+        )
 
     orig_open = cudart.cudaIpcOpenMemHandle
     orig_close = cudart.cudaIpcCloseMemHandle
@@ -1141,6 +1186,33 @@ def _run_mpi_worker() -> None:
     finally:
         k_lam._launch_allgather = orig_launch_ag
     assert all(comm.allgather(failed_warm is None))
+
+    # Verify deferred CUDA module load errors (including PTXASError) trigger consensus fallback.
+    ptxas_cls = getattr(
+        getattr(getattr(k_lam.triton, "runtime", None), "errors", None), "PTXASError", None
+    )
+    load_exc: BaseException = (
+        ptxas_cls("injected PTXAS module load failure")
+        if ptxas_cls is not None
+        else RuntimeError("injected module load failure")
+    )
+    orig_ag_warmup = k_lam._dep_lamport_allgather_kernel.warmup
+    if rank == 1:
+
+        class _FailingCompiled:
+            @property
+            def run(self) -> Any:
+                raise load_exc
+
+        def _fail_module_load(*_args: Any, **_kwargs: Any) -> Any:
+            return _FailingCompiled()
+
+        k_lam._dep_lamport_allgather_kernel.warmup = _fail_module_load
+    try:
+        failed_load = k_lam.build_dep_lamport(mapping, lat, topk, max_rows, device)
+    finally:
+        k_lam._dep_lamport_allgather_kernel.warmup = orig_ag_warmup
+    assert all(comm.allgather(failed_load is None))
 
     lam.close(mapping)
     rlam.close(mapping)

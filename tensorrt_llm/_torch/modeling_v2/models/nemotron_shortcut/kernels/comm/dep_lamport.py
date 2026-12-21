@@ -129,17 +129,24 @@ _SM_COUNT_CACHE: dict[int, int] = {}
 
 _RING_INIT_ERRORS: tuple[type[BaseException], ...] = (RuntimeError, OSError, ImportError)
 _TRITON_RUNTIME_ERRORS = getattr(getattr(triton, "runtime", None), "errors", None)
+_TRITON_COMPILER_ERRORS = getattr(getattr(triton, "compiler", None), "errors", None)
 _WARMUP_PREP_ERRORS: tuple[type[BaseException], ...] = tuple(
-    exc
-    for exc in (
-        RuntimeError,
-        OSError,
-        ImportError,
-        getattr(triton, "CompilationError", None),
-        getattr(triton, "OutOfResources", None),
-        getattr(_TRITON_RUNTIME_ERRORS, "OutOfResources", None),
+    dict.fromkeys(
+        exc
+        for exc in (
+            RuntimeError,
+            OSError,
+            ImportError,
+            getattr(triton, "CompilationError", None),
+            getattr(triton, "OutOfResources", None),
+            getattr(triton, "PTXASError", None),
+            getattr(_TRITON_RUNTIME_ERRORS, "OutOfResources", None),
+            getattr(_TRITON_RUNTIME_ERRORS, "PTXASError", None),
+            getattr(_TRITON_RUNTIME_ERRORS, "TritonError", None),
+            getattr(_TRITON_COMPILER_ERRORS, "CompilationError", None),
+        )
+        if isinstance(exc, type) and issubclass(exc, BaseException)
     )
-    if isinstance(exc, type) and issubclass(exc, BaseException)
 )
 
 _WarmupSpec = tuple[Any, tuple[int, ...], tuple[Any, ...], dict[str, Any]]
@@ -185,6 +192,14 @@ def _lmhead_argmax_max_words(world: int, max_rows: int) -> int:
         if 1 <= m_cap <= max_rows:
             endpoints.add(m_cap)
     return max(world * _lmhead_argmax_splits(world * m) * m * 2 for m in endpoints)
+
+
+def _lmhead_argmax_warm_rows(world: int, max_rows: int) -> list[int]:
+    """Return the smallest local row count that selects each reachable split value."""
+    rows: dict[int, int] = {}
+    for m in range(1, min(max_rows, 65) + 1):
+        rows.setdefault(_lmhead_argmax_splits(world * m), m)
+    return sorted(rows.values())
 
 
 def _cuda_device_ctx(device: torch.device) -> contextlib.AbstractContextManager[Any]:
@@ -235,13 +250,19 @@ def _run_warmup_specs(
     label: str,
     prepare: Callable[[list[_WarmupSpec]], None],
 ) -> bool:
-    """Preallocate warmup tensors, precompile kernels, reach consensus, then launch."""
+    """Preallocate warmup tensors, compile and load CUDA modules, vote, then launch."""
     specs: list[_WarmupSpec] = []
     prep_ok = False
     try:
         prepare(specs)
         for kernel, grid, args, kwargs in specs:
-            kernel.warmup(*args, grid=grid, **kwargs)
+            compiled = kernel.warmup(*args, grid=grid, **kwargs)
+            if compiled is not None:
+                if getattr(compiled, "module", None) is None:
+                    init_handles = getattr(compiled, "_init_handles", None)
+                    if callable(init_handles):
+                        init_handles()
+                _ = getattr(compiled, "run", None)
         prep_ok = True
     except _WARMUP_PREP_ERRORS as error:
         logger.warning(f"{label} warmup disabled on rank {rank} ({type(error).__name__}: {error})")
@@ -366,23 +387,29 @@ class _Ring:
 
 
 def _close_rings(rings: tuple[_Ring | None, ...], mapping: Mapping | None = None) -> None:
-    """Synchronize, bracket ring drops with rank barriers when `mapping` is given, and release peer buffers.
+    """Synchronize on the ring device, bracket drops with rank barriers, and release peer buffers.
 
-    Two-phase remote-IPC-unmap before local-export-free ordering belongs in shared `PeerBuffers`.
+    In-process teardown uses shared `PeerBuffers` and `IpcMemory`, whose finalizer closes imports
+    and frees exports per rank until `IpcMemory` supports two-phase collective release.
     """
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-    dist = None
-    if mapping is not None:
-        from tensorrt_llm._torch.distributed.communicator import Distributed
+    owner_device = next((r.state.device for r in rings if r is not None), None)
+    ctx = _cuda_device_ctx(owner_device) if owner_device is not None else contextlib.nullcontext()
+    with ctx:
+        if owner_device is not None and owner_device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize(owner_device)
+        elif owner_device is None and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        dist = None
+        if mapping is not None:
+            from tensorrt_llm._torch.distributed.communicator import Distributed
 
-        dist = Distributed.get(mapping)
-        dist.tp_barrier()
-    for ring in rings:
-        if ring is not None:
-            ring._release()
-    if dist is not None:
-        dist.tp_barrier()
+            dist = Distributed.get(mapping)
+            dist.tp_barrier()
+        for ring in rings:
+            if ring is not None:
+                ring._release()
+        if dist is not None:
+            dist.tp_barrier()
 
 
 @dataclass(frozen=True)
@@ -405,7 +432,11 @@ class DepLamport:
         return 0 < rows <= self.max_rows
 
     def close(self, mapping: Mapping | None = None) -> None:
-        """Synchronize active GPU work and deterministically release `PeerBuffers` mappings."""
+        """Synchronize the ring device and release `PeerBuffers` mappings.
+
+        In-process teardown keeps `IpcMemory`'s per-rank close/free order until `IpcMemory`
+        supports two-phase collective unmap-before-free release.
+        """
         _close_rings((self.ag, self.rs), mapping=mapping)
 
 
@@ -662,12 +693,17 @@ def _dep_lamport_allgather_nvfp4_kernel(
     slot_words,
     L: tl.constexpr,
     L_PAD: tl.constexpr,
+    ROW_POLL: tl.constexpr,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
+    NUM_WARPS: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
+    tl.static_assert(BLOCK >= NUM_WARPS * 32)
+    tl.static_assert(ROW_POLL >= NUM_WARPS * 32)
     N_FP4_ROW: tl.constexpr = L // 8
     N_SF_ROW: tl.constexpr = L // 64
+    N_ROW_WORDS: tl.constexpr = N_FP4_ROW + N_SF_ROW
     Q_PAD: tl.constexpr = L_PAD // 8
     SF_PAD: tl.constexpr = L_PAD // 64
     N_BLK_PAD: tl.constexpr = L_PAD // 16
@@ -687,8 +723,6 @@ def _dep_lamport_allgather_nvfp4_kernel(
     n_fp4_64 = n_fp4.to(tl.int64)
     n_sf_64 = n_sf.to(tl.int64)
     n_kw_64 = n_kw.to(tl.int64)
-    n_fp4_sf = n_fp4 + n_sf
-    n_fp4_sf_kw = n_fp4_sf + n_kw
 
     gs = tl.load(gs_ptr)
     inv_gs = _rcp_approx(gs)
@@ -712,16 +746,15 @@ def _dep_lamport_allgather_nvfp4_kernel(
         sf_w = tl.where(sf_w == _SENTINEL_C, _FALLBACK_C, sf_w)
 
         dst_row = own_dst_base + row64
-        fp4_off = row64 * N_FP4_ROW + q_idx
-        sf_off = row64 * N_SF_ROW + sf_idx
+        row_peer_off = row64 * N_ROW_WORDS
         tl.store(dst_fp4 + dst_row * N_FP4_ROW + q_idx, q_w, mask=q_ok)
         tl.store(dst_sf + dst_row * N_SF_ROW + sf_idx, sf_w, mask=sf_ok)
         for q in tl.static_range(WORLD):
             if q != rank:
                 peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
-                pbase = peer + slot_off + own0
-                tl.store(pbase + fp4_off, q_w, mask=q_ok)
-                tl.store(pbase + n_fp4_64 + sf_off, sf_w, mask=sf_ok)
+                p_row = peer + slot_off + own0 + row_peer_off
+                tl.store(p_row + q_idx, q_w, mask=q_ok)
+                tl.store(p_row + N_FP4_ROW + sf_idx, sf_w, mask=sf_ok)
 
     # 1b. Push own ids and router weights to local output and peers' slots.
     own_ids_dst = dst_ids + rank.to(tl.int64) * n_kw_64
@@ -761,30 +794,45 @@ def _dep_lamport_allgather_nvfp4_kernel(
         tl.store(state + _STATE_PREV_SHARE_C, share)
         tl.store(state + _STATE_TICKET_C, 0)
 
-    # 3. Poll each peer's compact share (single while per loop) and unpack directly.
+    # 3a. Poll each peer's rows owned by this CTA (matches phase 1a CTA-to-row ownership).
+    row_t = tl.arange(0, ROW_POLL)
+    is_q_t = row_t < N_FP4_ROW
+    is_sf_t = (row_t >= N_FP4_ROW) & (row_t < N_ROW_WORDS)
+    row_ok = row_t < N_ROW_WORDS
     for q in tl.static_range(WORLD):
         if q != rank:
             q_base = local + slot_off + q * share.to(tl.int64)
             q_fp4_dst = dst_fp4 + q * n_fp4_64
             q_sf_dst = dst_sf + q * n_sf_64
+            for row in range(pid, m, nprog):
+                row64 = row.to(tl.int64)
+                row_ptr = q_base + row64 * N_ROW_WORDS + row_t
+                vr = tl.load(row_ptr, mask=row_ok, other=0, volatile=True)
+                while tl.sum(((vr == _SENTINEL_C) & row_ok).to(tl.int32), axis=0) > 0:
+                    vr = tl.load(row_ptr, mask=row_ok, other=0, volatile=True)
+                tl.store(q_fp4_dst + row64 * N_FP4_ROW + row_t, vr, mask=is_q_t)
+                tl.store(q_sf_dst + row64 * N_SF_ROW + (row_t - N_FP4_ROW), vr, mask=is_sf_t)
+
+    # 3b. Poll each peer's id and weight tiles owned by this CTA (matches phase 1b ownership).
+    for q in tl.static_range(WORLD):
+        if q != rank:
+            q_base = local + slot_off + q * share.to(tl.int64)
             q_ids_dst = dst_ids + q * n_kw_64
             q_w_dst = dst_w + q * n_kw_64
-            for start in range(pid * BLOCK, share, nprog * BLOCK):
+            for start in range(pid * BLOCK, n_kw, nprog * BLOCK):
                 w = start + offs
-                mw = w < share
-                v = tl.load(q_base + w, mask=mw, other=0, volatile=True)
-                pending = tl.sum(((v == _SENTINEL_C) & mw).to(tl.int32), axis=0)
-                while pending > 0:
-                    v = tl.load(q_base + w, mask=mw, other=0, volatile=True)
-                    pending = tl.sum(((v == _SENTINEL_C) & mw).to(tl.int32), axis=0)
-                m_fp4 = w < n_fp4
-                m_sf = (w >= n_fp4) & (w < n_fp4_sf)
-                m_ids = (w >= n_fp4_sf) & (w < n_fp4_sf_kw)
-                m_w = (w >= n_fp4_sf_kw) & mw
-                tl.store(q_fp4_dst + w, v, mask=m_fp4)
-                tl.store(q_sf_dst + (w - n_fp4), v, mask=m_sf)
-                tl.store(q_ids_dst + (w - n_fp4_sf), v, mask=m_ids)
-                tl.store(q_w_dst + (w - n_fp4_sf_kw), v, mask=m_w)
+                mw = w < n_kw
+                ids_ptr = q_base + n_fp4_64 + n_sf_64 + w
+                vi = tl.load(ids_ptr, mask=mw, other=0, volatile=True)
+                while tl.sum(((vi == _SENTINEL_C) & mw).to(tl.int32), axis=0) > 0:
+                    vi = tl.load(ids_ptr, mask=mw, other=0, volatile=True)
+                tl.store(q_ids_dst + w, vi, mask=mw)
+
+                w_ptr = q_base + n_fp4_64 + n_sf_64 + n_kw_64 + w
+                vw = tl.load(w_ptr, mask=mw, other=0, volatile=True)
+                while tl.sum(((vw == _SENTINEL_C) & mw).to(tl.int32), axis=0) > 0:
+                    vw = tl.load(w_ptr, mask=mw, other=0, volatile=True)
+                tl.store(q_w_dst + w, vw, mask=mw)
 
 
 def _launch_allgather_nvfp4(
@@ -815,7 +863,9 @@ def _launch_allgather_nvfp4(
     out_ids = torch.empty((total_rows, topk), dtype=torch.int32, device=dev)
     out_w = torch.empty((total_rows, topk), dtype=torch.float32, device=dev)
     l_pad = triton.next_power_of_2(lat)
-    # Clamp grid to device SM count so every CTA is simultaneously resident (single-launch safe).
+    num_warps = 8
+    row_poll = triton.next_power_of_2(max(32 * num_warps, lat // 8 + lat // 64))
+    # Clamp grid to device SM count; matching CTA ownership keeps polling deadlock-free at any cap.
     grid_ctas = max(1, min(_PROGRAMS, _device_sm_count(dev)))
     pdl = _ENABLE_PDL
     _dispatch_or_record(
@@ -843,10 +893,12 @@ def _launch_allgather_nvfp4(
         dict(
             L=lat,
             L_PAD=l_pad,
+            ROW_POLL=row_poll,
             WORLD=lam.world,
             BLOCK=_BLOCK,
+            NUM_WARPS=num_warps,
             USE_PDL=pdl,
-            num_warps=8,
+            num_warps=num_warps,
             launch_pdl=pdl,
         ),
         warmup_specs,
@@ -945,11 +997,16 @@ def _dep_lamport_reducescatter_rmsnorm_publish_kernel(
     slot_words,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     """Phase-1 publisher for uniform fused Lamport ReduceScatter + RMSNorm."""
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
+    if USE_PDL:
+        gdc_wait_with_memory_clobber()
     slot = tl.load(state + _STATE_SLOT_C)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
     offs = tl.arange(0, BLOCK)
     slot_off = slot.to(tl.int64) * slot_words
     share64 = share.to(tl.int64)
@@ -990,6 +1047,7 @@ def _dep_lamport_reducescatter_rmsnorm_consume_kernel(
     QUANT_NVFP4: tl.constexpr,
     QUANT_FP8: tl.constexpr,
     NUM_WARPS: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     """Phase-2 consumer for uniform fused Lamport ReduceScatter + BF16-rounded RMSNorm."""
     N_BLK: tl.constexpr = L // 16
@@ -998,8 +1056,12 @@ def _dep_lamport_reducescatter_rmsnorm_consume_kernel(
     HALF_L_PAD: tl.constexpr = L_PAD // 2
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
+    if USE_PDL:
+        gdc_wait_with_memory_clobber()
     slot = tl.load(state + _STATE_SLOT_C)
     prev_share = tl.load(state + _STATE_PREV_SHARE_C)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
     offs = tl.arange(0, BLOCK)
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
@@ -1140,10 +1202,14 @@ def _launch_reducescatter_rmsnorm(
     l_pad = triton.next_power_of_2(lat)
     n_warps = min(8, max(1, l_pad // 32))
     mixed_i32 = mixed.view(torch.int32)
-    # Two ordinary launches on the current stream (no PDL overlap) remove CTA residency dependence.
+    pub_block = 1024
+    pub_ctas = max(1, min(_PROGRAMS, triton.cdiv(share, pub_block)))
+    pdl = _ENABLE_PDL
+    # Publish never polls peers or consumer; consume reads ring state only after all publish CTAs
+    # exit (enforced by stream launch order without PDL, and gdc_wait_with_memory_clobber with PDL).
     _dispatch_or_record(
         _dep_lamport_reducescatter_rmsnorm_publish_kernel,
-        (_PROGRAMS,),
+        (pub_ctas,),
         (
             mixed_i32,
             lam.rs.args,
@@ -1154,9 +1220,10 @@ def _launch_reducescatter_rmsnorm(
         ),
         dict(
             WORLD=lam.world,
-            BLOCK=1024,
+            BLOCK=pub_block,
+            USE_PDL=pdl,
             num_warps=8,
-            launch_pdl=False,
+            launch_pdl=pdl,
         ),
         warmup_specs,
     )
@@ -1187,8 +1254,9 @@ def _launch_reducescatter_rmsnorm(
             QUANT_NVFP4=quant_nvfp4,
             QUANT_FP8=quant_fp8,
             NUM_WARPS=n_warps,
+            USE_PDL=pdl,
             num_warps=n_warps,
-            launch_pdl=False,
+            launch_pdl=pdl,
         ),
         warmup_specs,
     )
@@ -1314,7 +1382,11 @@ class DepLamportRagged:
         return max(sizes) <= self.max_rs_rank_rows
 
     def close(self, mapping: Mapping | None = None) -> None:
-        """Synchronize active GPU work and deterministically release `PeerBuffers` mappings."""
+        """Synchronize the ring device and release `PeerBuffers` mappings.
+
+        In-process teardown keeps `IpcMemory`'s per-rank close/free order until `IpcMemory`
+        supports two-phase collective unmap-before-free release.
+        """
         _close_rings((self.ag, self.rs), mapping=mapping)
 
 
@@ -2117,9 +2189,11 @@ def _dep_lamport_allgather_ragged_nvfp4_kernel(
     ROW_TILE: tl.constexpr,
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
+    NUM_WARPS: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
     """Ragged NVLink P2P fused BF16->NVFP4 quantize + packed AllGather(x_q, x_sf, ids, weights)."""
+    tl.static_assert(ROW_TILE >= NUM_WARPS * 32)
     Q_WORDS: tl.constexpr = L // 8
     SF_WORDS: tl.constexpr = L // 64
     Q_PAD: tl.constexpr = L_PAD // 8
@@ -2325,6 +2399,7 @@ def _launch_allgather_ragged_nvfp4(
             ROW_TILE=row_tile,
             WORLD=lam.world,
             BLOCK=1024,
+            NUM_WARPS=num_warps,
             USE_PDL=pdl,
             num_warps=num_warps,
             launch_pdl=pdl,
@@ -2402,8 +2477,10 @@ def build_dep_lamport_ragged(
         all_ok = all(dist.tp_allgather(alloc_ok))
         all_rs = all(dist.tp_allgather(rs is not None)) if all_ok else False
         if not all_ok or ag is None:
+            _close_rings((ag, rs), mapping=mapping)
             return None
         if not all_rs:
+            _close_rings((rs,), mapping=mapping)
             rs = None
         lam = DepLamportRagged(
             rank=rank,
@@ -2472,6 +2549,7 @@ def build_dep_lamport_ragged(
         if not _run_warmup_specs(
             dist, rank, "Nemotron Shortcut DEP Ragged Lamport", _prepare_warmup
         ):
+            _close_rings((ag, rs), mapping=mapping)
             return None
     mode = "packed AG/RS" if rs is not None else "packed AG-only"
     logger.info(
@@ -2519,6 +2597,7 @@ def build_dep_lamport(
                 f"Nemotron Shortcut DEP Lamport init disabled ({type(error).__name__}: {error})"
             )
         if not all(dist.tp_allgather(alloc_ok)) or ag is None or rs is None:
+            _close_rings((ag, rs), mapping=mapping)
             return None
         lam = DepLamport(
             rank=rank,
@@ -2551,6 +2630,7 @@ def build_dep_lamport(
                 )
 
         if not _run_warmup_specs(dist, rank, "Nemotron Shortcut DEP Lamport", _prepare_warmup):
+            _close_rings((ag, rs), mapping=mapping)
             return None
     logger.info(
         f"Nemotron Shortcut DEP{world} Lamport MoE comm active "
@@ -2581,7 +2661,11 @@ class DepLmHeadLamport:
         return 0 < rows <= self.max_rows and elem_bytes <= self.elem_bytes
 
     def close(self, mapping: Mapping | None = None) -> None:
-        """Synchronize active GPU work and deterministically release `PeerBuffers` mappings."""
+        """Synchronize the ring device and release `PeerBuffers` mappings.
+
+        In-process teardown keeps `IpcMemory`'s per-rank close/free order until `IpcMemory`
+        supports two-phase collective unmap-before-free release.
+        """
         _close_rings((self.ag, self.a2a, self.arg), mapping=mapping)
 
 
@@ -2870,9 +2954,8 @@ def dep_lmhead_alltoall_transpose(shard_out: torch.Tensor, lam: DepLmHeadLamport
 
 
 @triton.jit(do_not_specialize=["m", "v_shard", "rank", "slot_words"])
-def _dep_lmhead_argmax_exchange_kernel(
+def _dep_lmhead_argmax_publish_kernel(
     shard_ptr,
-    out_i32,
     args,
     state,
     m,
@@ -2884,15 +2967,15 @@ def _dep_lmhead_argmax_exchange_kernel(
     BLOCK: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
-    """Split-V local shard argmax + tiny NVLink P2P exchange + global 4-rank greedy argmax."""
+    """Phase-1 publisher for split-V local shard argmax candidates over NVLink P2P."""
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
     if USE_PDL:
         gdc_wait_with_memory_clobber()
     slot = tl.load(state + _STATE_SLOT_C)
-    prev_tot = tl.load(state + _STATE_PREV_SHARE_C)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
     offs = tl.arange(0, BLOCK)
-    local_addr = tl.load(args + rank)
     slot_off = slot.to(tl.int64) * slot_words
     share = m * 2
     share64 = share.to(tl.int64)
@@ -2902,7 +2985,6 @@ def _dep_lmhead_argmax_exchange_kernel(
     total_tasks = total_rows * SPLITS
     chunk_v = (v_shard + SPLITS - 1) // SPLITS
 
-    # 1. Each task computes (order-preserving key, global_idx) over 1/SPLITS of V_shard and pushes to owner.
     for task in range(pid, total_tasks, nprog):
         row_idx = task // SPLITS
         s_idx = task - row_idx * SPLITS
@@ -2951,7 +3033,34 @@ def _dep_lmhead_argmax_exchange_kernel(
         _st_release_sys_i32(dst_addr, best_key)
         _st_release_sys_i32(dst_addr + 4, best_gidx)
 
-    # 2. Clear previous slot back to out-of-domain argmax sentinel and advance slot state.
+
+@triton.jit(do_not_specialize=["m", "rank", "slot_words"])
+def _dep_lmhead_argmax_consume_kernel(
+    out_i32,
+    args,
+    state,
+    m,
+    rank,
+    slot_words,
+    WORLD: tl.constexpr,
+    SPLITS: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """Phase-2 consumer that clears the prior argmax slot, advances state, and reduces partials."""
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    if USE_PDL:
+        gdc_wait_with_memory_clobber()
+    slot = tl.load(state + _STATE_SLOT_C)
+    prev_tot = tl.load(state + _STATE_PREV_SHARE_C)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+    local_addr = tl.load(args + rank)
+    slot_off = slot.to(tl.int64) * slot_words
+    share = m * 2
+    share64 = share.to(tl.int64)
+
+    # 1. Clear previous slot back to out-of-domain argmax sentinel and advance slot state once.
     prev_off = ((slot + _PREV_SLOT_DELTA_C) % _SLOTS_C).to(tl.int64) * slot_words
     for w in range(pid, prev_tot, nprog):
         _st_relaxed_sys_i32(local_addr + (prev_off + w.to(tl.int64)) * 4, _ARGMAX_SENTINEL_I32_C)
@@ -2963,7 +3072,7 @@ def _dep_lmhead_argmax_exchange_kernel(
         tl.store(state + _STATE_PREV_SHARE_C, cur_tot)
         tl.store(state + _STATE_TICKET_C, 0)
 
-    # 3. For each own row r in [0..m), poll all WORLD*SPLITS partials and write global argmax.
+    # 2. For each own row r in [0..m), poll all WORLD*SPLITS partials and write global argmax.
     for r in range(pid, m, nprog):
         r2 = r.to(tl.int64) * 2
         best_pack = tl.full([], 0, tl.uint64)
@@ -2981,9 +3090,6 @@ def _dep_lmhead_argmax_exchange_kernel(
             best_pack = tl.maximum(best_pack, pack)
         final_idx = (0xFFFFFFFF - (best_pack & 0xFFFFFFFF).to(tl.uint32)).to(tl.int32)
         tl.store(out_i32 + r, final_idx)
-
-    if USE_PDL:
-        tl.extra.cuda.gdc_launch_dependents()
 
 
 def _launch_lmhead_argmax_exchange(
@@ -3011,14 +3117,16 @@ def _launch_lmhead_argmax_exchange(
     total_rows = lam.world * m
     splits = _lmhead_argmax_splits(total_rows)
     assert lam.world * splits * m * 2 <= lam.arg.max_words
-    nprog = min(_PROGRAMS, total_rows * splits)
+    pub_ctas = min(_PROGRAMS, total_rows * splits)
+    con_ctas = min(_PROGRAMS, max(m, 32))
     pdl = _ENABLE_PDL
+    # Publish finishes all local candidates before consume reads ring state or polls (stream order
+    # without PDL, gdc_wait_with_memory_clobber with PDL), avoiding cross-CTA residency deadlocks.
     _dispatch_or_record(
-        _dep_lmhead_argmax_exchange_kernel,
-        (nprog,),
+        _dep_lmhead_argmax_publish_kernel,
+        (pub_ctas,),
         (
             shard_out,
-            kernel_out,
             lam.arg.args,
             lam.arg.state,
             m,
@@ -3032,6 +3140,26 @@ def _launch_lmhead_argmax_exchange(
             BLOCK=2048,
             USE_PDL=pdl,
             num_warps=8,
+            launch_pdl=pdl,
+        ),
+        warmup_specs,
+    )
+    _dispatch_or_record(
+        _dep_lmhead_argmax_consume_kernel,
+        (con_ctas,),
+        (
+            kernel_out,
+            lam.arg.args,
+            lam.arg.state,
+            m,
+            lam.rank,
+            lam.arg.max_words,
+        ),
+        dict(
+            WORLD=lam.world,
+            SPLITS=splits,
+            USE_PDL=pdl,
+            num_warps=1,
             launch_pdl=pdl,
         ),
         warmup_specs,
@@ -3109,6 +3237,7 @@ def build_dep_lmhead_lamport(
             )
         a2a_ok = (a2a is not None) if include_transpose else True
         if not all(dist.tp_allgather(alloc_ok)) or ag is None or not a2a_ok or arg is None:
+            _close_rings((ag, a2a, arg), mapping=mapping)
             return None
         lam = DepLmHeadLamport(
             rank=rank,
@@ -3127,25 +3256,30 @@ def build_dep_lmhead_lamport(
             w_s = torch.ones((1,), dtype=torch.float32, device=device)
             _launch_lmhead_allgather_fp8(w_x, w_s, lam, warmup_specs=specs)
             out_dtype = torch.float32 if elem_bytes == 4 else torch.bfloat16
+            warm_rows = _lmhead_argmax_warm_rows(world, max_rows)
+            max_wm = warm_rows[-1]
+            # Share one zero-initialized scratch buffer across transpose and argmax warmup slices.
+            w_m_buf = torch.zeros((world * max_wm, vocab_shard), dtype=out_dtype, device=device)
+            w_m16_buf = (
+                w_m_buf.view(torch.bfloat16)
+                .reshape(-1)[: world * max_wm * vocab_shard]
+                .view(world * max_wm, vocab_shard)
+                if elem_bytes == 4
+                else None
+            )
             if include_transpose:
-                w_sh = torch.zeros((world, vocab_shard), dtype=out_dtype, device=device)
-                _launch_lmhead_alltoall_transpose(w_sh, lam, warmup_specs=specs)
-            for wm in sorted({1, 8, 16, 32, max_rows}):
-                if wm <= max_rows:
-                    w_m = torch.zeros((world * wm, vocab_shard), dtype=out_dtype, device=device)
-                    _launch_lmhead_argmax_exchange(w_m, lam, warmup_specs=specs)
-                    if elem_bytes == 4:
-                        w_m16 = torch.zeros(
-                            (world * wm, vocab_shard), dtype=torch.bfloat16, device=device
-                        )
-                        _launch_lmhead_argmax_exchange(w_m16, lam, warmup_specs=specs)
-            if include_transpose and elem_bytes == 4 and vocab_shard % 2 == 0:
-                w_sh16 = torch.zeros((world, vocab_shard), dtype=torch.bfloat16, device=device)
-                _launch_lmhead_alltoall_transpose(w_sh16, lam, warmup_specs=specs)
+                _launch_lmhead_alltoall_transpose(w_m_buf[:world], lam, warmup_specs=specs)
+            for wm in warm_rows:
+                _launch_lmhead_argmax_exchange(w_m_buf[: world * wm], lam, warmup_specs=specs)
+                if w_m16_buf is not None:
+                    _launch_lmhead_argmax_exchange(w_m16_buf[: world * wm], lam, warmup_specs=specs)
+            if include_transpose and w_m16_buf is not None and vocab_shard % 2 == 0:
+                _launch_lmhead_alltoall_transpose(w_m16_buf[:world], lam, warmup_specs=specs)
 
         if not _run_warmup_specs(
             dist, rank, "Nemotron Shortcut DEP Lamport LMHead", _prepare_warmup
         ):
+            _close_rings((ag, a2a, arg), mapping=mapping)
             return None
     logger.info(
         f"Nemotron Shortcut DEP{world} Lamport LMHead active "
