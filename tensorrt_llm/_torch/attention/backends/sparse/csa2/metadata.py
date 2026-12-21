@@ -39,6 +39,8 @@ from .params import (
 )
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.memory_buffer_utils import Buffers
+
     from .....pyexecutor.llm_request import LlmRequest
     from .cache_manager import CSA2CacheManager
     from .decoder_replay import DecoderReplayPlan
@@ -564,14 +566,17 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
     _csa2_alias: bool = False
     _csa2_share_graph: bool = False
 
-    def _shared_block_offsets(self) -> torch.Tensor | None:
+    def _allocate_kv_cache_block_offsets(self, buffers: Buffers | None) -> torch.Tensor:
+        """Borrow the manager's fixed-address SWA plane when eligible."""
         from .cache_manager import CSA2CacheManager
 
         manager = self.kv_cache_manager
-        if not isinstance(manager, CSA2CacheManager) or self.max_num_tokens > _MAX_SHARED_TOKENS:
-            return None
-        assert self.max_num_sequences is not None
-        return manager._csa2_block_offsets_view(self.max_num_sequences)
+        if isinstance(manager, CSA2CacheManager) and self.max_num_tokens <= _MAX_SHARED_TOKENS:
+            assert self.max_num_sequences is not None
+            offsets = manager._csa2_block_offsets_view(self.max_num_sequences)
+            if offsets is not None:
+                return offsets
+        return super()._allocate_kv_cache_block_offsets(buffers)
 
     def _graph_requests(self) -> int:
         """Limit shared arenas to the largest configured decode graph."""
