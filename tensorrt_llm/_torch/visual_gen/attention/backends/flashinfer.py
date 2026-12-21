@@ -159,10 +159,15 @@ class FlashInferAttention(AttentionBackend):
 
     @staticmethod
     def _evict_lru_uncaptured(
-        cache: dict[Any, Any], max_entries: int, captured_keys: set[Any]
+        cache: dict[Any, Any],
+        max_entries: int,
+        captured_keys: set[Any],
+        protected_key: Any = None,
     ) -> None:
         while len(cache) > max_entries:
-            evict_key = next((k for k in cache if k not in captured_keys), None)
+            evict_key = next(
+                (k for k in cache if k not in captured_keys and k != protected_key), None
+            )
             if evict_key is None:
                 break
             cache.pop(evict_key, None)
@@ -243,7 +248,9 @@ class FlashInferAttention(AttentionBackend):
                 "is_planned": False,
             }
             plan_cache[plan_key] = plan_entry
-            self._evict_lru_uncaptured(plan_cache, _MAX_PREFILL_PLAN_ENTRIES, captured_keys)
+            self._evict_lru_uncaptured(
+                plan_cache, _MAX_PREFILL_PLAN_ENTRIES, captured_keys, protected_key=plan_key
+            )
         elif isinstance(plan_cache, OrderedDict):
             plan_cache.move_to_end(plan_key)
         else:
@@ -433,7 +440,9 @@ class FlashInferAttention(AttentionBackend):
             )
             entry = (wrapper, query_indptr, key_value_indptr, custom_mask)
             plans[plan_key] = entry
-            self._evict_lru_uncaptured(plans, _MAX_IMMUTABLE_PREFILL_PLANS, captured_keys)
+            self._evict_lru_uncaptured(
+                plans, _MAX_IMMUTABLE_PREFILL_PLANS, captured_keys, protected_key=plan_key
+            )
         elif isinstance(plans, OrderedDict):
             plans.move_to_end(plan_key)
         else:

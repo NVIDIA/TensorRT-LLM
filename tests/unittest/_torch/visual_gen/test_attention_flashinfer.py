@@ -263,6 +263,19 @@ def test_flashinfer_mask_identity_uses_weakref_and_bounds_immutable_plans(
     cached_seqs = {key[2] for key in plans}
     assert cached_seqs == {4, 16}
 
+    # Even when all existing entries are captured at the cap, a newly warmed plan stays resident
+    # so the immediately following capture call does not miss and raise.
+    capturing_flag[0] = True
+    q_16 = torch.zeros((1, 16, 2, 64), dtype=torch.bfloat16)
+    attn._run_capture_safe_batch_prefill(q_16, q_16, q_16, is_causal=False, key_padding_mask=None)
+    capturing_flag[0] = False
+    q_20 = torch.zeros((1, 20, 2, 64), dtype=torch.bfloat16)
+    attn._run_capture_safe_batch_prefill(q_20, q_20, q_20, is_causal=False, key_padding_mask=None)
+    capturing_flag[0] = True
+    attn._run_capture_safe_batch_prefill(q_20, q_20, q_20, is_causal=False, key_padding_mask=None)
+    capturing_flag[0] = False
+    assert {key[2] for key in plans} == {4, 16, 20}
+
     FlashInferAttention.clear_metadata_state(state)
     assert len(plans) == 0
     assert len(state["flashinfer_captured_immutable_plan_keys"]) == 0

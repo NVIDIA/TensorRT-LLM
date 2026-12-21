@@ -280,6 +280,9 @@ class TrtllmAttentionMetadata:
         cache_key = (batch_size, tuple(int(x) for x in seq_lens_tensor.tolist()))
 
         capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        if capturing:
+            captured_keys = self._metadata_state.setdefault("_captured_metadata_cache_keys", set())
+            captured_keys.add(cache_key)
         cached = self._metadata_cache.get(cache_key)
         if cached is None:
             self._create_metadata(batch_size, max_seq_len)
@@ -293,10 +296,6 @@ class TrtllmAttentionMetadata:
         else:
             # Refresh LRU order so active shapes stay resident.
             self._metadata_cache[cache_key] = self._metadata_cache.pop(cache_key)
-
-        if capturing:
-            captured_keys = self._metadata_state.setdefault("_captured_metadata_cache_keys", set())
-            captured_keys.add(cache_key)
 
         self._select_cached_metadata(cached)
 

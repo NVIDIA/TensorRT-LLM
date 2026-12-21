@@ -208,20 +208,36 @@ def test_trtllm_attention_metadata_cache_is_lru_bounded_and_preserves_captured_k
         device=torch.device("cpu"), attention_metadata_state=state
     )
 
-    # Mark seq_len=64 as captured, then exercise distinct eager shapes.
-    capturing[0] = True
-    captured_meta = metadata.prepare(1, 64)
-    capturing[0] = False
-
+    # Verify eager LRU hit refreshes recency (distinguishing LRU from FIFO):
+    # cap=2: prepare 64, 96, hit 64, prepare 128 -> 64 stays resident, 96 evicted.
+    eager_meta_64 = metadata.prepare(1, 64)
     metadata.prepare(1, 96)
+    assert metadata.prepare(1, 64) is eager_meta_64
     metadata.prepare(1, 128)
-    metadata.prepare(1, 160)
-
     cache = state["metadata_cache"]
     assert len(cache) == 2
-    assert (1, (64,)) in cache and cache[(1, (64,))]["metadata"] is captured_meta
-    assert (1, (160,)) in cache
-    assert (1, (96,)) not in cache and (1, (128,)) not in cache
+    assert (1, (64,)) in cache and cache[(1, (64,))]["metadata"] is eager_meta_64
+    assert (1, (128,)) in cache and (1, (96,)) not in cache
+
+    # Mark seq_len=64, 128, and a new 160 as captured (exceeding cap=2): all captured
+    # keys must be recorded before eviction so none of them are evicted.
+    capturing[0] = True
+    captured_64 = metadata.prepare(1, 64)
+    captured_128 = metadata.prepare(1, 128)
+    captured_160 = metadata.prepare(1, 160)
+    capturing[0] = False
+
+    assert len(cache) == 3
+    assert cache[(1, (64,))]["metadata"] is captured_64
+    assert cache[(1, (128,))]["metadata"] is captured_128
+    assert cache[(1, (160,))]["metadata"] is captured_160
+
+    # Eager insertion when captured entries exceed cap does not evict captured entries
+    # (only uncaptured entries are evicted once present).
+    metadata.prepare(1, 192)
+    metadata.prepare(1, 224)
+    assert (1, (64,)) in cache and (1, (128,)) in cache and (1, (160,)) in cache
+    assert (1, (192,)) not in cache and (1, (224,)) not in cache
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
