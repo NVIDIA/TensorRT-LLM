@@ -141,6 +141,11 @@ def write_checkpoint(directory, config=None, quant=None) -> str:
     return str(directory)
 
 
+@pytest.fixture(autouse=True)
+def _no_inherited_scale_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(weights.KV_CACHE_SCALES_ENV, raising=False)
+
+
 @pytest.fixture(autouse=True, scope="module")
 def _checkpoint_files(tmp_path_factory):
     root = tmp_path_factory.mktemp("beam_checkpoint")
@@ -180,7 +185,7 @@ def _mapping(**overrides):
 def test_supported_routes(tmp_path, monkeypatch, fp8, dflash, tokens):
     if fp8:
         monkeypatch.setenv(
-            "TRTLLM_MODELING_V2_KV_CACHE_SCALES",
+            weights.KV_CACHE_SCALES_ENV,
             _scale_table(tmp_path / "scales.json"),
         )
     config, spec = _beam_config(), _dflash() if dflash else None
@@ -251,7 +256,6 @@ def test_engine_resolver_honors_effective_kv_format(
     monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: (10, 3))
     config = _resolver_config(checkpoint_kv)
     fp8 = checkpoint_kv == "FP8" or runtime_kv == "fp8"
-    monkeypatch.delenv(weights.KV_CACHE_SCALES_ENV, raising=False)
     args = TorchLlmArgs(
         model=_FILES["target"],
         modeling_v2="require",

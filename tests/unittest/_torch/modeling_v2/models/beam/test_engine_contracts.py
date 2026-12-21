@@ -17,6 +17,7 @@ from tensorrt_llm._torch.modeling_v2.models.beam import routing
 from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import (
     layout as nvfp4_layout,
 )
+from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4 import weights
 from tensorrt_llm._torch.modeling_v2.models.beam.full_model_nvfp4__sm_103__tp4.model import (
     MAX_NUM_TOKENS,
 )
@@ -77,6 +78,7 @@ def test_engine_reports_all_refusals_and_accepts_auto_enum():
 
 @pytest.fixture
 def route_setup(monkeypatch: pytest.MonkeyPatch) -> tuple[NS, NS, list]:
+    monkeypatch.delenv(weights.KV_CACHE_SCALES_ENV, raising=False)
     model_config = NS(
         extra_attrs={},
         pretrained_config=NS(
