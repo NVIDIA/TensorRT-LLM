@@ -538,7 +538,11 @@ class Glm4DecoderLayer(DecoderLayer):
 
         # FIXME: incompatible with mixed quantization mode
         quant_config = self._get_decoder_layer_quant_config(model_config, layer_idx)
-        self.is_nvfp4 = quant_config.layer_quant_mode.has_nvfp4()
+        # Four Over Six layers quantize their own input, so the fused NVFP4
+        # producer stays off.
+        self.is_nvfp4 = (
+            quant_config.layer_quant_mode.has_nvfp4() and not model_config.uses_activation_4over6
+        )
         assert quant_config.quant_algo is not QuantAlgo.MIXED_PRECISION, (
             "MIXED_PRECISION is ambiguous"
         )

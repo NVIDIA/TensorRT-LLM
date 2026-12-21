@@ -218,6 +218,34 @@ def test_activation_4over6_is_rejected(config: dict) -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "checkpoint",
+    [
+        {"quant_algo": "NVFP4", "activation_4over6": {}},
+        {
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "blocks.0.attn.to_q": {"quant_algo": "NVFP4", "activation_4over6": {}}
+            },
+        },
+    ],
+)
+def test_activation_4over6_from_checkpoint_is_rejected(checkpoint: dict) -> None:
+    """The checkpoint path drops unknown keys, so it must reject the recipe itself."""
+    with pytest.raises(ValueError, match="activation_4over6"):
+        DiffusionPipelineConfig.load_diffusion_quant_config(checkpoint)
+
+
+@pytest.mark.cpu_only
+def test_flux3_variant_rejects_activation_4over6() -> None:
+    from tensorrt_llm._torch.visual_gen.models.flux3.variants import variant_quantization_config
+
+    hf_quant_config = {"quantization": {"quant_algo": "NVFP4", "activation_4over6": {}}}
+    with pytest.raises(ValueError, match="activation_4over6"):
+        variant_quantization_config("nvfp4", hf_quant_config, [])
+
+
+@pytest.mark.cpu_only
 def test_activation_4over6_null_is_accepted() -> None:
     VisualGenArgs(
         quant_config={"quant_algo": "NVFP4", "activation_4over6": None},

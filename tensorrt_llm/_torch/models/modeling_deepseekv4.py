@@ -1296,6 +1296,12 @@ class DeepseekV4WeightLoader:
                     )
                     q_a_proj = q_a_proj_scale = q_a_proj_scale_2 = None
                     if nvfp4_fused_a:
+                        if getattr(module.quant_config, "activation_4over6", None) is not None:
+                            raise ValueError(
+                                "activation_4over6 is not supported on MLA "
+                                "models: the fused kv_a_proj_with_mqa loader "
+                                "sets its input scale directly."
+                            )
                         if allow_partial_loading:
                             req_nvfp4 = (
                                 kv_a_w_key,

@@ -79,7 +79,7 @@ from tensorrt_llm.llmapi.llm_args import (
     TorchLlmArgs,
 )
 from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.models.modeling_utils import NVFP4FourOverSixConfig, QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 pytestmark = pytest.mark.cpu_only
@@ -835,6 +835,28 @@ def test_a_moe_tactic_keeps_the_builtin_implementation():
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
     with pytest.raises(ValueError, match="moe_config.tactic='cutlass' pins a MoE implementation"):
         modeling_v2_resolve(config, _llm_args("require"))
+
+
+def test_activation_4over6_keeps_the_builtin_implementation():
+    """No target runs Four Over Six, so a checkpoint asking for it keeps the built-in model."""
+    config = _model_config(_gpt_oss_config())
+    four_six = NVFP4FourOverSixConfig()
+    global_cfg = replace(
+        config,
+        quant_config=config.quant_config.model_copy(update={"activation_4over6": four_six}),
+    )
+    per_layer = replace(
+        config,
+        quant_config_dict={
+            "model.layers.0.mlp.down_proj": QuantConfig(
+                quant_algo=QuantAlgo.NVFP4, activation_4over6=four_six
+            )
+        },
+    )
+    for cfg in (global_cfg, per_layer):
+        assert modeling_v2_resolve(cfg, _llm_args("auto")) is None
+        with pytest.raises(ValueError, match="does not support activation_4over6"):
+            modeling_v2_resolve(cfg, _llm_args("require"))
 
 
 def test_a_draft_moe_tactic_keeps_the_builtin_implementation():

@@ -686,6 +686,15 @@ def _normalize_qwen35_quant_config_dict(
         if set(projs) in ({"qkv", "z"}, {"q", "k", "v", "z"}) and (
             len({cfg.quant_algo for cfg in projs.values()}) == 1
         ):
+            # The fused projection takes one config, so the parts must agree on
+            # Four Over Six; otherwise the JSON order would pick the quantizer.
+            settings = [cfg.activation_4over6 for cfg in projs.values()]
+            if any(s != settings[0] for s in settings[1:]):
+                raise ValueError(
+                    f"{prefix}.in_proj_{'/'.join(sorted(projs))} load into "
+                    "in_proj_qkvz and need the same activation_4over6, got "
+                    f"{dict(zip(projs, settings))}."
+                )
             normalized[f"{prefix}.in_proj_qkvz"] = next(iter(projs.values()))
 
     qcd.clear()

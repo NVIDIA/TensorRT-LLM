@@ -137,7 +137,11 @@ numerics a checkpoint is served with. `route` keeps checking them.
 - Parallel layout: pipeline parallelism, context parallelism and helix,
   attention DP, `enable_lm_head_tp_in_adp`, MoE TP×EP.
 - Numerics: KV cache dtype, `mamba_ssm_cache_dtype`, model dtype, quantization
-  format, `sparse_attention_config`, `kv_cache_compression_config`.
+  format, `sparse_attention_config`, `kv_cache_compression_config`. One of
+  these is checked for every target in `_router_index.py` instead of in each
+  `route`: a checkpoint that sets `activation_4over6` (Four Over Six NVFP4
+  activations) declines every target that does not set
+  `supports_activation_4over6`. No target sets it today.
 - Router overrides: GLM-5.2 sm107 `high_throughput`, Kimi K3 sm107 `dep16` and
   MiniMax-M3.1 sm107 `dep` require the checkpoint router. They decline
   `ENABLE_PERFECT_ROUTER=1` and `expert_ids`, taking worker `env_overrides`

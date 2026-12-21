@@ -15,6 +15,7 @@ from torch import Tensor
 
 from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.visual_gen.args import reject_activation_4over6
 
 from .transformer_flux3 import (
     bfl_to_diffusers_module,
@@ -91,6 +92,7 @@ def variant_quantization_config(
     BFL excludes become transformer module names over the Linears among the BFL ``tensor_names``.
     """
     quantization = hf_quant_config.get("quantization") or {}
+    reject_activation_4over6(quantization)
     quant_algo = VARIANT_QUANT_ALGOS[variant]
     if quantization.get("quant_algo") != quant_algo:
         raise ValueError(

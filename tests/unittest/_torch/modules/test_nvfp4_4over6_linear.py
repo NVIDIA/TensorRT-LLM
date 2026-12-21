@@ -341,3 +341,85 @@ def test_cuda_graph_replay_matches_eager() -> None:
         graph.replay()
         torch.cuda.synchronize()
     assert torch.equal(static_out, eager)
+
+
+@skip_pre_blackwell
+def test_dynamic_quantization_matches_dequantized_reference() -> None:
+    """Without a calibrated scale, the global scale is e4m3_max * 6 / amax of the input."""
+    from flashinfer import fp4_quantize
+
+    k, n = 512, 256
+    x = _inputs("outliers", 37, k)
+    w = _weights(n, k)
+    linear, w_fp4, w_sf_linear, w_global = _build_linear(_quant_config(), x, w)
+    linear.force_dynamic_quantization = True
+    with torch.inference_mode():
+        out = linear(x)
+
+    g = (256.0 * 6.0 / x.abs().max().float()).reshape(1)
+    q, sf = fp4_quantize(x, g, SF_VEC, False, is_sf_swizzled_layout=False, nvfp4_4over6=_recipe())
+    ref = _decode(q, sf, g.item(), k) @ _decode(w_fp4, w_sf_linear, w_global, k).T
+    torch.testing.assert_close(
+        out.float().cpu(), ref, rtol=2e-2, atol=2e-2 * ref.abs().max().item()
+    )
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_pre_quant_scale_is_applied_before_quantizing(dynamic) -> None:
+    k, n = 512, 256
+    x = _inputs("normal", 16, k)
+    w = _weights(n, k)
+    gen = torch.Generator(device="cpu").manual_seed(3)
+    scale = (torch.rand(k, generator=gen) + 0.5).to(torch.bfloat16).cuda()
+    scaled, *_ = _build_linear(_quant_config(), x, w)
+    reference, *_ = _build_linear(_quant_config(), x, w)
+    scaled.pre_quant_scale = torch.nn.Parameter(scale, requires_grad=False)
+    scaled.force_dynamic_quantization = reference.force_dynamic_quantization = dynamic
+    with torch.inference_mode():
+        assert torch.equal(scaled(x), reference(x * scale))
+
+
+@skip_pre_blackwell
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_empty_input(dynamic) -> None:
+    k, n = 512, 256
+    x = _inputs("normal", 4, k)
+    linear, *_ = _build_linear(_quant_config(), x, _weights(n, k))
+    linear.force_dynamic_quantization = dynamic
+    with torch.inference_mode():
+        out = linear(x[:0])
+    assert out.shape == (0, n)
+
+
+@skip_pre_blackwell
+def test_one_row_transposed_view() -> None:
+    """A [1, K] view of a [K, 1] tensor has stride(-2) == 1, which FlashInfer
+    would read as column-major."""
+    k, n = 512, 256
+    column = _inputs("outliers", k, 1)
+    row = column.t()
+    assert row.is_contiguous() and row.stride(-2) == 1
+    linear, *_ = _build_linear(_quant_config(), column, _weights(n, k))
+    with torch.inference_mode():
+        out = linear(row)
+        ref = linear(row.flatten().unsqueeze(0))
+    assert torch.equal(out, ref)
+
+
+@skip_pre_blackwell
+def test_input_quantize_traces_with_torch_compile() -> None:
+    """The quantize step is a registered Torch op with a fake, so
+    torch.compile(fullgraph=True) traces it."""
+    x = _inputs("outliers", 64, 512)
+    linear, *_ = _build_linear(_quant_config(), x, _weights(256, 512))
+
+    def quantize(t):
+        return linear.quant_method._input_prepare(linear, t)
+
+    torch._dynamo.reset()
+    with torch.inference_mode():
+        eager = quantize(x)
+        compiled = torch.compile(quantize, fullgraph=True)(x)
+    for a, b in zip(eager, compiled):
+        assert torch.equal(a, b)

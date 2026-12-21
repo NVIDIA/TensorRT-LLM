@@ -257,6 +257,10 @@ block of `hf_quant_config.json`. An empty entry uses the defaults.
 | `input_scale_e4m3_max` | `448` | E4M3 maximum that the checkpoint `input_scale` uses. |
 | `search` | `true` | Set `false` to use the standard encoding on the same path. |
 
+Set `err_mode` and `e4m3_max` to the values the checkpoint was calibrated or
+trained with. If either one is missing, TensorRT LLM uses the default and logs a
+warning.
+
 The scale for 4 is 1.5 times the scale for 6. The default `e4m3_max` of 256
 keeps both scales below the E4M3 maximum of 448. ModelOpt writes
 `input_scale = amax / (6 * 448)`, and TensorRT LLM converts this value when it
@@ -265,8 +269,20 @@ loads the layer. If a checkpoint already stores `amax / (6 * 256)`, set
 
 Four Over Six applies to NVFP4 checkpoints and to the NVFP4 layers of
 `MIXED_PRECISION` checkpoints. A layer entry in `quantized_layers` overrides the
-checkpoint entry. The feature needs Blackwell GPUs and FP16 or BF16 activations.
-VisualGen does not support Four Over Six and rejects the `activation_4over6` field.
+checkpoint entry, and `"activation_4over6": null` keeps that layer on the
+standard encoding. Layers that load into one fused projection (Q, K and V;
+gate and up) must have the same setting. The feature needs Blackwell GPUs and
+FP16 or BF16 activations.
+
+Only the built-in PyTorch model implementation supports Four Over Six. Loading
+fails with an error when the checkpoint enables it for VisualGen or for an MLA
+model (DeepSeek-V3 and V4). Modeling V2 targets do not claim these checkpoints:
+with `modeling_v2="auto"` the built-in implementation runs, and with
+`"require"` loading fails. Other inference engines do not read this field, so a
+checkpoint that enables it runs standard NVFP4 activations there.
+
+This field covers activations only. Weights that ModelOpt quantized with its
+own Four Over Six option are standard NVFP4 weights and need no setting.
 Fused RMSNorm, SwiGLU and attention output kernels do not quantize the input of
 these layers. The layers quantize their own input, and the scale search adds work
 to each quantization. In a test with a 27B Qwen3.5 model on GB300 with MTP,

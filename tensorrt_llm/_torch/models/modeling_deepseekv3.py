@@ -548,6 +548,12 @@ class DeepseekV3WeightLoader:
                             f"{'.'.join(names[:-1])}.q_a_proj.weight"].dtype == fp4_utils.float4_e2m1x2
                     q_a_proj = q_a_proj_scale = q_a_proj_scale_2 = None
                     if nvfp4_fused_a:
+                        if getattr(module.quant_config, "activation_4over6",
+                                   None) is not None:
+                            raise ValueError(
+                                "activation_4over6 is not supported on MLA "
+                                "models: the fused kv_a_proj_with_mqa loader "
+                                "sets its input scale directly.")
                         ########### input_scale
                         kv_a_proj_with_mqa_input_scale = weights[
                             f"{'.'.join(names[:-1])}.kv_a_proj_with_mqa.input_scale"]

@@ -52,10 +52,21 @@ CacheBackendName = Literal["teacache", "cache_dit", "seacache"]
 DenoiseStep = Annotated[int, Field(ge=0, strict=True)]
 
 
-def _reject_activation_4over6(value: Any) -> Any:
-    """Reject Four Over Six activation quantization, which VisualGen does not support."""
+def reject_activation_4over6(value: Any) -> Any:
+    """Reject Four Over Six activation quantization, which VisualGen does not support.
+
+    ``value`` is a user quantization config or a checkpoint's quantization metadata;
+    per-layer entries under ``quantized_layers`` are checked too.
+    """
     if isinstance(value, dict):
-        enabled = value.get("activation_4over6") is not None
+        layers = value.get("quantized_layers")
+        enabled = value.get("activation_4over6") is not None or (
+            isinstance(layers, dict)
+            and any(
+                isinstance(layer, dict) and layer.get("activation_4over6") is not None
+                for layer in layers.values()
+            )
+        )
     else:
         enabled = getattr(value, "activation_4over6", None) is not None
     if enabled:
@@ -741,7 +752,7 @@ class VAEConfig(StrictBaseModel):
     @field_validator("quant_conv_config", mode="before")
     @classmethod
     def _validate_quant_conv_config(cls, value: Any) -> Any:
-        return _reject_activation_4over6(value)
+        return reject_activation_4over6(value)
 
 
 _HEAD_WIDTH = r"0*[1-9][0-9]*"
@@ -1433,7 +1444,7 @@ class VisualGenArgs(StrictBaseModel):
     @field_validator("quant_config", mode="before")
     @classmethod
     def _validate_quant_ignore_steps(cls, value: Any) -> Any:
-        _reject_activation_4over6(value)
+        reject_activation_4over6(value)
         if isinstance(value, dict) and "ignore_steps" in value:
             LinearQuantConfig(
                 quant_algo=value.get("quant_algo"), ignore_steps=value["ignore_steps"]

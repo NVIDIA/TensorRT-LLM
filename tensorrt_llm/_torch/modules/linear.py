@@ -6150,27 +6150,55 @@ class NVFP4FourOverSixLinearMethod(NVFP4LinearMethod):
 
     def create_weights(self, module: Linear, in_features: int,
                        out_features: int, bias: bool, dtype: torch.dtype):
-        from flashinfer.quantization.nvfp4_quantization_utils import \
-            NVFP44Over6Config
+        from flashinfer.quantization.nvfp4_quantization_utils import (
+            NVFP44Over6Config, nvfp4_4over6_code)
 
         config = self._config(module)
         super().create_weights(module, in_features, out_features, bias, dtype)
-        # An explicit None selects the standard encoding and ignores the
+        # Code 0 selects the standard encoding and ignores the
         # FLASHINFER_NVFP4_4OVER6* environment variables.
-        module.nvfp4_4over6_recipe = (NVFP44Over6Config(
-            e4m3_max=config.e4m3_max,
-            err_mode=config.err_mode,
-            err_use_fast_math=False) if config.search else None)
+        module.nvfp4_4over6_code = nvfp4_4over6_code(
+            NVFP44Over6Config(e4m3_max=config.e4m3_max,
+                              err_mode=config.err_mode,
+                              err_use_fast_math=False) if config.
+            search else None)
         module.nvfp4_4over6_e4m3_max = float(config.e4m3_max)
+
+    def apply(self, module: Linear, input: torch.Tensor,
+              bias: Optional[torch.Tensor]):
+        # The NVFP4 GEMM cannot run with no rows.
+        if isinstance(input, torch.Tensor) and input.numel() == 0:
+            return input.new_empty((*input.shape[:-1], module.out_features))
+        return super().apply(module, input, bias)
 
     def _input_prepare(self, module: Linear, input: torch.Tensor):
         if isinstance(input, (Fp4QuantizedTensor, tuple)):
-            raise RuntimeError("Four Over Six requires an unquantized input")
-        from flashinfer import fp4_quantize
+            raise RuntimeError(
+                "Four Over Six requires an unquantized input; a fused producer "
+                "quantized it before this layer")
+        # Registers torch.ops.flashinfer.fp4_quantize and its fake.
+        import flashinfer.quantization.fp4_quantization  # noqa: F401
 
         if module.pre_quant_scale is not None:
             assert input.dtype == module.pre_quant_scale.dtype, "Input dtype and pre_quant_scale dtype must match"
             input = input * module.pre_quant_scale
+
+        act_shape, sf_shape = fp4_utils.get_fp4_shape(
+            input.shape, module.scaling_vector_size, True)
+        if input.numel() == 0:
+            alpha = module.alpha if module.alpha is not None else module.weight_scale_2
+            return (input.new_empty(act_shape, dtype=torch.uint8),
+                    input.new_empty(sf_shape, dtype=torch.uint8), alpha)
+        # FlashInfer reads stride(-2) == 1 as column-major. A one-row view
+        # transposed from [K, 1] has that stride and still counts as
+        # contiguous, so copy it into standard strides.
+        if input.dim() >= 2 and (not input.is_contiguous()
+                                 or input.stride(-2) != input.shape[-1]):
+            standard = torch.empty(input.shape,
+                                   dtype=input.dtype,
+                                   device=input.device)
+            standard.copy_(input)
+            input = standard
 
         if module.input_scale is None or module.force_dynamic_quantization:
             E2M1_MAX = 6.0
@@ -6182,14 +6210,13 @@ class NVFP4FourOverSixLinearMethod(NVFP4LinearMethod):
             input_scale = module.input_scale
             alpha = module.alpha
 
-        act_fp4, act_sf = fp4_quantize(input,
-                                       input_scale,
-                                       sf_vec_size=module.scaling_vector_size,
-                                       sf_use_ue8m0=False,
-                                       is_sf_swizzled_layout=True,
-                                       nvfp4_4over6=module.nvfp4_4over6_recipe)
-        act_shape, sf_shape = fp4_utils.get_fp4_shape(
-            input.shape, module.scaling_vector_size, True)
+        act_fp4, act_sf = torch.ops.flashinfer.fp4_quantize(
+            input,
+            input_scale,
+            sf_vec_size=module.scaling_vector_size,
+            sf_use_ue8m0=False,
+            is_sf_swizzled_layout=True,
+            nvfp4_4over6_code=module.nvfp4_4over6_code)
         return (act_fp4.view(torch.uint8).reshape(act_shape),
                 act_sf.view(torch.uint8).reshape(sf_shape), alpha)
 

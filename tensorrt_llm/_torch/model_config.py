@@ -844,6 +844,17 @@ class ModelConfig(Generic[TConfig]):
                     return True
         return False
 
+    @property
+    def uses_activation_4over6(self) -> bool:
+        """Whether any layer quantizes its NVFP4 activations with Four Over Six.
+
+        Such a layer quantizes its own input, so a fused producer must not hand
+        it an NVFP4 tensor.
+        """
+        configs = [self.quant_config, *(self.quant_config_dict or {}).values()]
+        return any(
+            getattr(q, "activation_4over6", None) is not None for q in configs)
+
     def get_quant_config(self, name: Optional[str] = None) -> QuantConfig:
         if name is None or self.per_layer_quant_configs is None:
             return self.quant_config
@@ -1158,7 +1169,16 @@ class ModelConfig(Generic[TConfig]):
             return None
         if not isinstance(entry, dict):
             raise ValueError("activation_4over6 must be an object")
-        return NVFP4FourOverSixConfig(**entry)
+        config = NVFP4FourOverSixConfig(**entry)
+        if config.search:
+            for name in ("err_mode", "e4m3_max"):
+                if name not in config.model_fields_set:
+                    logger.warning_once(
+                        f"activation_4over6 has no {name}; using "
+                        f"{getattr(config, name)}. Set it to match how this "
+                        "checkpoint was calibrated.",
+                        key=f"activation_4over6_default_{name}")
+        return config
 
     @staticmethod
     def _validate_activation_4over6(quant_config: QuantConfig,
