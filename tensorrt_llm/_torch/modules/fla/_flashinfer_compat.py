@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Centralized compatibility adapter for FlashInfer GDN symbols.
 
 Isolates all FlashInfer GDN imports and internal/private symbol probes in one
@@ -7,18 +19,22 @@ module so FlashInfer upgrades only require changes here. Each shortcut verifies
 availability explicitly and degrades cleanly to a public API or Triton fallback.
 
 Tracked internal/private FlashInfer dependencies:
-  * Prefill direct launcher:
-      ``flashinfer.gdn_kernels.blackwell.gdn_prefill.chunk_gated_delta_rule_sm100``
+  * Prefill plain-kernel binding and direct launcher:
+      ``flashinfer.gdn_prefill`` plain bindings (``chunk_gated_delta_rule_sm90``,
+      ``chunk_gated_delta_rule_sm100``, ``chunk_gated_delta_rule_sm120``) and
+      ``flashinfer.gdn_kernels.blackwell.gdn_prefill.chunk_gated_delta_rule_sm100``.
       Fallback: public ``flashinfer.chunk_gated_delta_rule``, else Triton FLA.
   * Decode T=1 wide-vector fast path and compile-cache shortcut:
       ``flashinfer.gdn_kernels.gdn_decode_bf16_state`` attributes
       ``_select_wide_vec_tile_v``, ``gated_delta_rule_t1_wide_vec``,
-      ``_compiled_kernels_wide_vec``, ``_dtype_key``, ``_USE_PACKED_FMA``.
+      ``_compiled_kernels_wide_vec``, ``_dtype_key``, ``gdn_device_target``
+      (FlashInfer 0.7+) or ``_USE_PACKED_FMA`` (FlashInfer 0.6).
       Fallback: ``gated_delta_rule`` on ``gdn_decode_bf16_state``, else Triton.
   * Ring-buffer speculative replay strided-QKV flag and ring size check:
       ``flashinfer.gdn_kernels.gdn_decode_bf16_wy_ucache_flush`` attributes
-      ``_STRIDED_QKV`` (mutated to ``True`` on load) and ``RING_SLOTS == 32``.
-      Fallback: disable FlashInfer ring replay (use Triton cached replay).
+      ``_STRIDED_QKV`` (enabled lazily on the first strided launch) and
+      ``RING_SLOTS == 32``.
+      Fallback: disable FlashInfer ring replay.
 """
 
 from __future__ import annotations
@@ -30,9 +46,16 @@ from typing import Any, Callable, Optional
 
 import torch
 
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
 FLASHINFER_REPLAY_RING_SIZE = 32
+
+_PREFILL_PLAIN_KERNEL_BY_MAJOR = {
+    9: "chunk_gated_delta_rule_sm90",
+    10: "chunk_gated_delta_rule_sm100",
+    12: "chunk_gated_delta_rule_sm120",
+}
 
 
 @dataclass(frozen=True)
@@ -48,6 +71,7 @@ class FlashInferGdnDecodeCompat:
     wide_vec_compiled_cache: Optional[dict[Any, Any]] = None
     dtype_key: Optional[Callable[..., Any]] = None
     use_packed_fma: Optional[bool] = None
+    device_target_fn: Optional[Callable[[torch.device], Any]] = None
     cuda_driver: Optional[Any] = None
 
 
@@ -57,12 +81,29 @@ class FlashInferRingReplayCompat:
 
     available: bool
     ring_replay: Optional[Callable[..., Any]] = None
+    module: Optional[Any] = None
+
+    def enable_strided_qkv(self) -> None:
+        """Activate FlashInfer's strided-QKV mode when launching a strided ring call."""
+        if self.module is not None and not getattr(self.module, "_STRIDED_QKV", False):
+            self.module._STRIDED_QKV = True
 
 
 _bf16_state_decode_compat: Optional[FlashInferGdnDecodeCompat] = None
 _ring_replay_compat: Optional[FlashInferRingReplayCompat] = None
 _cu_streams: dict[int, Any] = {}
 _wide_vec_entries: dict[tuple[Any, ...], tuple[Any, torch.Tensor]] = {}
+
+
+def _cuda_major_version() -> Optional[int]:
+    """Return the CUDA toolkit major version from ``torch.version.cuda``, or ``None``."""
+    ver = torch.version.cuda
+    if not ver:
+        return None
+    try:
+        return int(ver.split(".", 1)[0])
+    except ValueError:
+        return None
 
 
 @functools.lru_cache(maxsize=1)
@@ -74,10 +115,35 @@ def get_flashinfer_module() -> Optional[Any]:
         return None
 
 
-def is_flashinfer_prefill_available() -> bool:
-    """Return whether public ``flashinfer.chunk_gated_delta_rule`` is importable."""
+@functools.lru_cache(maxsize=1)
+def _get_flashinfer_gdn_prefill_module() -> Optional[Any]:
+    """Import and cache ``flashinfer.gdn_prefill`` when present, or return ``None``."""
+    try:
+        return importlib.import_module("flashinfer.gdn_prefill")
+    except (ImportError, RuntimeError):
+        return None
+
+
+def is_flashinfer_prefill_available(sm_version: Optional[int] = None) -> bool:
+    """Return whether FlashInfer's plain GDN chunk-prefill entry can run on this GPU."""
     fi_mod = get_flashinfer_module()
-    return fi_mod is not None and callable(getattr(fi_mod, "chunk_gated_delta_rule", None))
+    if fi_mod is None or not callable(getattr(fi_mod, "chunk_gated_delta_rule", None)):
+        return False
+
+    arch_sm = get_sm_version() if sm_version is None else sm_version
+    arch_major = arch_sm // 10
+    if arch_major == 10:
+        cuda_major = _cuda_major_version()
+        if cuda_major is not None and cuda_major < 13:
+            return False
+
+    plain_sym = _PREFILL_PLAIN_KERNEL_BY_MAJOR.get(arch_major)
+    if plain_sym is not None:
+        prefill_mod = _get_flashinfer_gdn_prefill_module()
+        if prefill_mod is not None and hasattr(prefill_mod, plain_sym):
+            if not callable(getattr(prefill_mod, plain_sym)):
+                return False
+    return True
 
 
 @functools.lru_cache(maxsize=1)
@@ -117,20 +183,25 @@ def _load_bf16_state_decode_compat() -> FlashInferGdnDecodeCompat:
     wide_vec_compiled = getattr(mod, "_compiled_kernels_wide_vec", None)
     dtype_key = getattr(mod, "_dtype_key", None)
     use_packed_fma = getattr(mod, "_USE_PACKED_FMA", None)
+    device_target_fn = getattr(mod, "gdn_device_target", None)
+    if not callable(device_target_fn):
+        device_target_fn = None
     try:
         cuda_driver = importlib.import_module("cuda.bindings.driver")
     except (ImportError, RuntimeError):
         cuda_driver = None
 
+    has_fma_source = device_target_fn is not None or use_packed_fma is not None
     if not (
         isinstance(wide_vec_compiled, dict)
         and callable(dtype_key)
-        and use_packed_fma is not None
+        and has_fma_source
         and cuda_driver is not None
     ):
         wide_vec_compiled = None
         dtype_key = None
         use_packed_fma = None
+        device_target_fn = None
         cuda_driver = None
 
     return FlashInferGdnDecodeCompat(
@@ -143,6 +214,7 @@ def _load_bf16_state_decode_compat() -> FlashInferGdnDecodeCompat:
         wide_vec_compiled_cache=wide_vec_compiled,
         dtype_key=dtype_key,
         use_packed_fma=use_packed_fma,
+        device_target_fn=device_target_fn,
         cuda_driver=cuda_driver,
     )
 
@@ -187,7 +259,7 @@ def get_wide_vec_compiled_entry(
     if (
         compat.wide_vec_compiled_cache is None
         or compat.dtype_key is None
-        or compat.use_packed_fma is None
+        or (compat.device_target_fn is None and compat.use_packed_fma is None)
     ):
         return None
     key = (
@@ -208,26 +280,54 @@ def get_wide_vec_compiled_entry(
         return entry
     K = V = pool.shape[-1]
     contiguous = pool.is_contiguous()
-    cache_key = (
-        "v3_mtp_bf16_tiled_dynB",
-        1,
-        H,
-        HV,
-        K,
-        V,
-        -1 if contiguous else pool.shape[0],
-        (-1,) if contiguous else tuple(int(s) for s in pool.stride()),
-        tile_v,
-        False,
-        False,
-        True,
-        scale,
-        1.0,
-        20.0,
-        compat.use_packed_fma,
-        True,
-        compat.dtype_key(A_log, dt_bias, indices),
-    )
+    pool_size_key = -1 if contiguous else pool.shape[0]
+    pool_stride_key = (-1,) if contiguous else tuple(int(s) for s in pool.stride())
+    dkey = compat.dtype_key(A_log, dt_bias, indices)
+    if compat.device_target_fn is not None:
+        target = compat.device_target_fn(pool.device)
+        cache_key = (
+            "v3_mtp_bf16_tiled_dynB",
+            1,
+            1,
+            H,
+            HV,
+            K,
+            V,
+            pool_size_key,
+            pool_stride_key,
+            tile_v,
+            False,
+            False,
+            True,
+            scale,
+            1.0,
+            20.0,
+            target.use_packed_fma,
+            True,
+            dkey,
+            target.compile_key,
+        )
+    else:
+        cache_key = (
+            "v3_mtp_bf16_tiled_dynB",
+            1,
+            H,
+            HV,
+            K,
+            V,
+            pool_size_key,
+            pool_stride_key,
+            tile_v,
+            False,
+            False,
+            True,
+            scale,
+            1.0,
+            20.0,
+            compat.use_packed_fma,
+            True,
+            dkey,
+        )
     cache = compat.wide_vec_compiled_cache.get(cache_key)
     if not isinstance(cache, dict):
         return None
@@ -242,10 +342,42 @@ def get_wide_vec_compiled_entry(
     return entry
 
 
+def launch_wide_vec_compiled(
+    compiled: Any,
+    inter: torch.Tensor,
+    pool: torch.Tensor,
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    dt_bias: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    b: torch.Tensor,
+    output: torch.Tensor,
+    indices: torch.Tensor,
+) -> None:
+    """Invoke a compiled FlashInfer wide-vec T=1 kernel with its private ABI."""
+    compiled(
+        pool,
+        inter,
+        A_log,
+        a,
+        dt_bias,
+        q,
+        k,
+        v,
+        b,
+        output,
+        indices,
+        indices,
+        current_cu_stream(q.device.index),
+    )
+
+
 def _load_ring_replay_compat(
     expected_ring_slots: int = FLASHINFER_REPLAY_RING_SIZE,
 ) -> FlashInferRingReplayCompat:
-    """Probe FlashInfer's ring-buffer replay module and enable strided-QKV mode."""
+    """Probe FlashInfer's ring-buffer replay module without mutating global flags."""
     try:
         mod = importlib.import_module("flashinfer.gdn_kernels.gdn_decode_bf16_wy_ucache_flush")
     except (ImportError, RuntimeError):
@@ -258,14 +390,12 @@ def _load_ring_replay_compat(
     ):
         logger.warning_once(
             "FlashInfer ring replay private symbols are incompatible; "
-            "falling back to Triton cached replay",
+            "disabling FlashInfer ring replay",
             key="flashinfer_ring_replay_compat_fallback",
         )
         return FlashInferRingReplayCompat(available=False)
 
-    # Enable strided mode for block-strided state pools regardless of import order.
-    mod._STRIDED_QKV = True
-    return FlashInferRingReplayCompat(available=True, ring_replay=ring_replay)
+    return FlashInferRingReplayCompat(available=True, ring_replay=ring_replay, module=mod)
 
 
 def get_ring_replay_compat() -> FlashInferRingReplayCompat:
@@ -280,6 +410,7 @@ def clear_compat_caches() -> None:
     """Reset all cached FlashInfer probes and compiled-entry lookups."""
     global _bf16_state_decode_compat, _ring_replay_compat
     get_flashinfer_module.cache_clear()
+    _get_flashinfer_gdn_prefill_module.cache_clear()
     get_sm100_prefill_direct_launcher.cache_clear()
     _bf16_state_decode_compat = None
     _ring_replay_compat = None

@@ -14,10 +14,9 @@ two-buffer layout. Differences from the Triton path that callers must handle:
   * Block-strided state pools need FlashInfer's strided mode, which also
     requires q/k/v to be column slices of one packed buffer.
 
-FlashInfer 0.6.18 exposes no public argument for strided mode. This module
-sets the private module flag ``_STRIDED_QKV`` at import time, because its env
-var ``SGLANG_GDN_WY_STRIDED_QKV`` is only read when FlashInfer is imported.
-Recheck this on FlashInfer upgrades.
+FlashInfer exposes no public argument for strided mode. The compatibility
+adapter enables ``_STRIDED_QKV`` only when a strided ring launch executes,
+keeping availability probes read-only. Recheck this on FlashInfer upgrades.
 """
 
 from typing import Optional
@@ -92,11 +91,15 @@ def flashinfer_cached_replay_update(
     # a/b are column slices of in_proj_ba, so each token's values are 2*HV
     # apart. Strided mode (q/k/v sharing a token stride) reads them in place;
     # non-strided mode needs them tightly packed.
-    if not (q.stride(1) == k.stride(1) == v.stride(1)):
-        a, b = a.contiguous(), b.contiguous()
-    ring_replay = get_ring_replay_compat().ring_replay
+    compat = get_ring_replay_compat()
+    ring_replay = compat.ring_replay
     if ring_replay is None:
         raise RuntimeError("FlashInfer ring replay kernel is unavailable")
+    strided_qkv = q.stride(1) == k.stride(1) == v.stride(1)
+    if strided_qkv:
+        compat.enable_strided_qkv()
+    else:
+        a, b = a.contiguous(), b.contiguous()
     ring_replay(
         A_log=A_log,
         a=_align16(a),

@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Unit tests for GDNKernelDispatch and FlashInfer compatibility fallbacks."""
 
 from __future__ import annotations
@@ -17,10 +29,8 @@ from tensorrt_llm._torch.modules.fla import (
     fused_sigmoid_gating_recurrent,
     gdn_dispatch,
 )
-from tensorrt_llm._utils import (
-    is_flashinfer_gdn_decode_supported_arch,
-    is_flashinfer_gdn_prefill_supported_arch,
-)
+from tensorrt_llm._torch.modules.fla.chunk import chunk_gated_delta_rule as triton_chunk_fn
+from tensorrt_llm._utils import is_flashinfer_gdn_decode_supported_arch, is_sm_100f
 
 
 @pytest.fixture
@@ -63,6 +73,12 @@ def test_gdn_dispatch_single_point_env_resolution_and_gate_convention(monkeypatc
         ),
     )
 
+    # Unset prefill env defaults to FlashInfer when arch and availability pass.
+    monkeypatch.delenv("TLLM_USE_FLASHINFER_GDN_PREFILL", raising=False)
+    d_default = _make_dispatch()
+    assert d_default.prefill_chunk_fn is flashinfer_chunk.chunk_gated_delta_rule
+    assert d_default.prefill_g_is_linear is True
+
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
     monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
     monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "0")
@@ -73,6 +89,7 @@ def test_gdn_dispatch_single_point_env_resolution_and_gate_convention(monkeypatc
 
     d_fi = _make_dispatch()
     assert d_fi.use_flashinfer_prefill is True
+    assert d_fi.prefill_chunk_fn is flashinfer_chunk.chunk_gated_delta_rule
     assert d_fi.prefill_g_is_linear is True
     assert d_fi.prefill_graphable is True
     assert d_fi.prefill_needs_state_workspace is True
@@ -101,6 +118,7 @@ def test_gdn_dispatch_single_point_env_resolution_and_gate_convention(monkeypatc
     # A new dispatch instance reflects the updated env vars.
     d_triton = _make_dispatch()
     assert d_triton.use_flashinfer_prefill is False
+    assert d_triton.prefill_chunk_fn is triton_chunk_fn
     assert d_triton.prefill_g_is_linear is False
     assert d_triton.prefill_graphable is False
     assert d_triton.prefill_needs_state_workspace is False
@@ -394,19 +412,20 @@ def test_gdn_dispatch_decode_direct_launch_guards_multitoken_batches(monkeypatch
     mixed_qkv = torch.zeros(n_tokens, conv_dim, dtype=torch.bfloat16)
     a = torch.zeros(n_tokens, hv, dtype=torch.bfloat16)
     b = torch.zeros(n_tokens, hv, dtype=torch.bfloat16)
-    A_log = torch.zeros(hv)
+    a_log = torch.zeros(hv)
     dt_bias = torch.zeros(hv)
     ssm_states = torch.zeros(4, hv, dv, dk, dtype=torch.bfloat16)
     state_indices = torch.tensor([0, 1], dtype=torch.int32)
     output = torch.empty(1, n_tokens, hv, dv, dtype=torch.bfloat16)
     assert a.data_ptr() % 32 == 0 and b.data_ptr() % 32 == 0 and state_indices.data_ptr() % 32 == 0
 
-    for cu_seqlens_long in (torch.tensor([0, 2, 4], dtype=torch.int64), None):
+    offsets = torch.tensor([0, 2, 4], dtype=torch.int64)
+    for cu_seqlens_long in (offsets, None):
         out = dispatch.decode_recurrent(
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
-            A_log=A_log,
+            A_log=a_log,
             dt_bias=dt_bias,
             ssm_states=ssm_states,
             state_indices=state_indices,
@@ -416,45 +435,465 @@ def test_gdn_dispatch_decode_direct_launch_guards_multitoken_batches(monkeypatch
         )
         assert out is output
     assert len(triton_calls) == 2
+    assert triton_calls[0]["cu_seqlens"] is offsets
+    assert triton_calls[1]["cu_seqlens"] is None
 
 
 @pytest.mark.cpu_only
 @pytest.mark.usefixtures("_clean_compat_caches")
-def test_wide_vec_entry_cache_keys_by_pool_device(monkeypatch):
+@pytest.mark.parametrize(
+    "case",
+    ["missing_public_api", "missing_sm100_plain_binding", "cuda12_sm100", "rectangular_kv"],
+)
+def test_prefill_fallback_on_missing_api_plain_kernel_cuda_or_shape(monkeypatch, case):
+    """Incompatible FlashInfer prefill module, plain binding, CUDA version, or K!=V selects Triton."""
+    monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
+    monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "1")
+    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda: True)
+    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda: False)
+    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda: True)
+    monkeypatch.setattr(fi_compat, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(
+        fi_compat, "_cuda_major_version", lambda: 12 if case == "cuda12_sm100" else 13
+    )
+
+    if case == "missing_public_api":
+        fake_fi = types.SimpleNamespace()
+        fake_prefill = types.SimpleNamespace(chunk_gated_delta_rule_sm100=lambda *a, **k: None)
+    elif case == "missing_sm100_plain_binding":
+        fake_fi = types.SimpleNamespace(chunk_gated_delta_rule=lambda *a, **k: None)
+        fake_prefill = types.SimpleNamespace(chunk_gated_delta_rule_sm100=None)
+    else:
+        fake_fi = types.SimpleNamespace(chunk_gated_delta_rule=lambda *a, **k: None)
+        fake_prefill = types.SimpleNamespace(chunk_gated_delta_rule_sm100=lambda *a, **k: None)
+
+    def fake_import(name: str):
+        if name == "flashinfer":
+            return fake_fi
+        if name == "flashinfer.gdn_prefill":
+            return fake_prefill
+        raise ImportError(name)
+
+    monkeypatch.setattr(fi_compat.importlib, "import_module", fake_import)
+    dims = (
+        dict(head_k_dim=128, head_v_dim=64, conv_dim_per_tp=1536)
+        if case == "rectangular_kv"
+        else {}
+    )
+    dispatch = _make_dispatch(**dims)
+    assert dispatch.use_flashinfer_prefill is False
+    assert dispatch.prefill_chunk_fn is triton_chunk_fn
+    assert dispatch.prefill_g_is_linear is False
+    assert dispatch.prefill_needs_state_workspace is False
+    assert dispatch.prefill_graphable is False
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("_clean_compat_caches")
+@pytest.mark.parametrize("exc_cls", [ImportError, RuntimeError])
+def test_decode_fallback_when_compat_import_raises(monkeypatch, exc_cls):
+    """ImportError or RuntimeError loading FlashInfer BF16 decode degrades cleanly to Triton."""
+    monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "0")
+    monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "0")
+    monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN_VERIFY", "0")
+    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda: False)
+    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda: True)
+    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda: True)
+
+    def fake_import(name: str):
+        if name == "flashinfer.gdn_kernels.gdn_decode_bf16_state":
+            raise exc_cls("incompatible flashinfer decode build")
+        raise ImportError(name)
+
+    monkeypatch.setattr(fi_compat.importlib, "import_module", fake_import)
+    dispatch = _make_dispatch()
+    assert dispatch.flashinfer_decode_eligible is False
+    assert dispatch.flashinfer_verify_eligible is False
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("_clean_compat_caches")
+def test_indexed_state_io_override_beats_module_default(monkeypatch):
+    """Explicit indexed_state_io overrides _INDEXED_STATE_IO in both directions."""
+    direct_calls: list[dict[str, object]] = []
+    public_calls: list[dict[str, object]] = []
+    gather_calls: list[int] = []
+
+    def fake_direct(*args, **kwargs):
+        direct_calls.append(kwargs)
+
+    def fake_public(**kwargs):
+        public_calls.append(kwargs)
+        return kwargs["output"], kwargs["initial_state"]
+
+    monkeypatch.setattr(flashinfer_chunk, "is_sm_100f", lambda: True)
+    monkeypatch.setattr(flashinfer_chunk, "get_sm100_prefill_direct_launcher", lambda: fake_direct)
+    monkeypatch.setattr(
+        flashinfer_chunk,
+        "get_flashinfer_module",
+        lambda: types.SimpleNamespace(chunk_gated_delta_rule=fake_public),
+    )
+    monkeypatch.setattr(
+        flashinfer_chunk,
+        "gather_cast_vk_to_fp32_vk",
+        lambda pool, indices, **kw: (
+            gather_calls.append(len(indices)),
+            torch.zeros(len(indices), *pool.shape[1:], dtype=kw.get("out_dtype", torch.float32)),
+        )[1],
+    )
+    monkeypatch.setattr(
+        flashinfer_chunk, "cast_scatter_fp32_vk_to_vk", lambda *args, **kwargs: None
+    )
+
+    q = torch.zeros(1, 4, 2, 16, dtype=torch.bfloat16)
+    k = torch.zeros(1, 4, 2, 16, dtype=torch.bfloat16)
+    v = torch.zeros(1, 4, 4, 16, dtype=torch.bfloat16)
+    g = torch.ones(1, 4, 4, dtype=torch.float32)
+    beta = torch.ones(1, 4, 4, dtype=torch.float32)
+    cu = torch.tensor([0, 4], dtype=torch.int64)
+    pool = torch.zeros(4, 4, 16, 16, dtype=torch.bfloat16)
+    indices = torch.tensor([1], dtype=torch.int32)
+    out = torch.empty(1, 4, 4, 16, dtype=torch.bfloat16)
+
+    # Module default True overridden to False -> direct returns False, generic gathers/scatters.
+    monkeypatch.setattr(flashinfer_chunk, "_INDEXED_STATE_IO", True)
+    assert (
+        flashinfer_chunk.chunk_gated_delta_rule_indexed_direct(
+            q.squeeze(0),
+            k.squeeze(0),
+            v.squeeze(0),
+            g.squeeze(0),
+            beta.squeeze(0),
+            out.squeeze(0),
+            cu,
+            pool,
+            indices,
+            indexed_state_io=False,
+        )
+        is False
+    )
+    flashinfer_chunk.chunk_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=pool,
+        initial_state_indices=indices,
+        inplace_indexed_state_update=True,
+        output_final_state=False,
+        cu_seqlens=cu,
+        use_cp=False,
+        g_is_linear=True,
+        output=out,
+        indexed_state_io=False,
+    )
+    assert len(direct_calls) == 0
+    assert len(gather_calls) == 1
+    assert len(public_calls) == 1 and "state_indices" not in public_calls[0]
+
+    # Module default False overridden to True -> both direct and generic use indexed launch.
+    monkeypatch.setattr(flashinfer_chunk, "_INDEXED_STATE_IO", False)
+    assert (
+        flashinfer_chunk.chunk_gated_delta_rule_indexed_direct(
+            q.squeeze(0),
+            k.squeeze(0),
+            v.squeeze(0),
+            g.squeeze(0),
+            beta.squeeze(0),
+            out.squeeze(0),
+            cu,
+            pool,
+            indices,
+            indexed_state_io=True,
+        )
+        is True
+    )
+    flashinfer_chunk.chunk_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=pool,
+        initial_state_indices=indices,
+        inplace_indexed_state_update=True,
+        output_final_state=False,
+        cu_seqlens=cu,
+        use_cp=False,
+        g_is_linear=True,
+        output=out,
+        indexed_state_io=True,
+    )
+    assert len(direct_calls) == 2
+    assert len(gather_calls) == 1
+
+
+@pytest.mark.cpu_only
+def test_resident_fp8_unavailable_falls_through_to_next_verify_path(monkeypatch):
+    """When resident_fp8_gemm is unavailable, mixer verify falls through to the next path."""
+    from tensorrt_llm._torch.modules.linear import FP8QDQLinearMethod
+    from tensorrt_llm._torch.modules.mamba.gdn_mixer import FusedVerifyPlan, Qwen3NextGatedDeltaNet
+
+    layer = Qwen3NextGatedDeltaNet.__new__(Qwen3NextGatedDeltaNet)
+    torch.nn.Module.__init__(layer)
+    layer.resident_min_rows = 1
+    layer.in_proj_qkvz = SimpleNamespace(
+        quant_method=FP8QDQLinearMethod(),
+        bias=None,
+        weight=torch.empty(4, 4, dtype=torch.float8_e4m3fn),
+    )
+    layer.out_proj = lambda x, all_reduce_params=None: x + 1.0
+
+    plan = FusedVerifyPlan(
+        kv_cache_manager=object(),
+        num_decodes=1,
+        draft_token_num=2,
+        replay_metadata=object(),
+        layer_cache=object(),
+        state_indices=torch.zeros(1, dtype=torch.int32),
+        replay_indices=torch.zeros(1, dtype=torch.int32),
+        conv_weight=torch.zeros(4, 4),
+    )
+    expected_fused = torch.full((2, 4), 3.0)
+    monkeypatch.setattr(gdn_dispatch.GDNKernelDispatch, "get_resident_fp8_gemm_mod", lambda: None)
+    monkeypatch.setattr(layer, "_fused_verify_plan", lambda *a, **k: plan)
+    monkeypatch.setattr(layer, "_fused_verify_inproj", lambda *a, **k: expected_fused)
+
+    hidden = torch.zeros(2, 4, dtype=torch.bfloat16)
+    h_fp8 = torch.zeros(2, 4, dtype=torch.float8_e4m3fn)
+    out = layer.forward(hidden, attn_metadata=object(), mamba_metadata=object(), h_fp8=h_fp8)
+    assert torch.equal(out, expected_fused + 1.0)
+
+
+@pytest.mark.cpu_only
+def test_fp16_activation_with_bf16_state_falls_back_to_triton(monkeypatch):
+    """FP16 activations or outputs with a BF16 state pool route to Triton instead of FlashInfer."""
+    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda: False)
+    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_decode_supported_arch", lambda: True)
+    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda: True)
+    monkeypatch.setattr(
+        gdn_dispatch,
+        "get_bf16_state_decode_compat",
+        lambda: fi_compat.FlashInferGdnDecodeCompat(
+            available=True,
+            gated_delta_rule=lambda **k: None,
+            gated_delta_rule_mtp=lambda **k: None,
+        ),
+    )
+    monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "0")
+    monkeypatch.setenv("TRTLLM_FLA_DISABLE_FLASHINFER_GDN_VERIFY", "0")
+
+    hk, hv, dk, dv = 2, 4, 128, 128
+    conv_dim = 2 * hk * dk + hv * dv
+    dispatch = _make_dispatch(
+        head_k_dim=dk,
+        head_v_dim=dv,
+        num_k_heads_per_tp=hk,
+        num_v_heads_per_tp=hv,
+        conv_dim_per_tp=conv_dim,
+    )
+    monkeypatch.setattr(
+        gdn_dispatch,
+        "flashinfer_gdn_decode_t1",
+        lambda *a, **k: pytest.fail("FlashInfer BF16 direct decode must not run on FP16"),
+    )
+    monkeypatch.setattr(
+        gdn_dispatch,
+        "_flashinfer_gdn_decode",
+        lambda *a, **k: pytest.fail("FlashInfer BF16 decode must not run on FP16"),
+    )
+    triton_calls: list[torch.dtype] = []
+    monkeypatch.setattr(
+        gdn_dispatch,
+        "triton_fused_sigmoid_gating_delta_rule_update",
+        lambda **kw: (triton_calls.append(kw["output"].dtype), kw["output"])[1],
+    )
+
+    ssm_states = torch.zeros(4, hv, dv, dk, dtype=torch.bfloat16)
+    output_fp16 = torch.empty(1, 2, hv, dv, dtype=torch.float16)
+    dispatch.decode_recurrent(
+        mixed_qkv=torch.zeros(2, conv_dim, dtype=torch.float16),
+        a=torch.zeros(2, hv, dtype=torch.float16),
+        b=torch.zeros(2, hv, dtype=torch.float16),
+        A_log=torch.zeros(hv),
+        dt_bias=torch.zeros(hv),
+        ssm_states=ssm_states,
+        state_indices=torch.tensor([0, 1], dtype=torch.int32),
+        cu_seqlens_long=torch.tensor([0, 1, 2], dtype=torch.int64),
+        output=output_fp16,
+        prefer_direct_launch=True,
+    )
+    assert triton_calls == [torch.float16]
+    assert dispatch._can_use_flashinfer_verify(ssm_states, 2, input_dtype=torch.float16) is False
+    assert (
+        dispatch._can_use_flashinfer_verify(
+            ssm_states, 2, input_dtype=torch.bfloat16, output_dtype=torch.float16
+        )
+        is False
+    )
+    assert dispatch._can_use_flashinfer_verify(ssm_states, 2, input_dtype=torch.bfloat16) is True
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("_clean_compat_caches")
+def test_ring_replay_probe_is_readonly_until_strided_launch(monkeypatch):
+    """Probing ring replay availability does not mutate _STRIDED_QKV before a strided launch."""
+    calls: list[bool] = []
+    fake_mod = types.SimpleNamespace(
+        _STRIDED_QKV=False,
+        RING_SLOTS=fi_compat.FLASHINFER_REPLAY_RING_SIZE,
+        gated_delta_rule_mtp_ucache_flush=lambda **kw: calls.append(fake_mod._STRIDED_QKV),
+    )
+    monkeypatch.setattr(
+        fi_compat.importlib,
+        "import_module",
+        lambda name: fake_mod if name.endswith("gdn_decode_bf16_wy_ucache_flush") else None,
+    )
+    monkeypatch.setattr(
+        flashinfer_cached_replay, "is_flashinfer_gdn_decode_supported_arch", lambda: True
+    )
+
+    assert flashinfer_cached_replay.is_flashinfer_cached_replay_available() is True
+    assert fake_mod._STRIDED_QKV is False
+
+    # Shared-stride Q/K/V views activate _STRIDED_QKV on actual launch.
+    n, t, hk, hv, d = 2, 2, 2, 4, 8
+    conv_dim = (2 * hk + hv) * d
+    buf = torch.zeros(n, t, conv_dim, dtype=torch.bfloat16)
+    q = buf[..., : hk * d].view(n, t, hk, d)
+    k = buf[..., hk * d : 2 * hk * d].view(n, t, hk, d)
+    v = buf[..., 2 * hk * d :].view(n, t, hv, d)
+    flashinfer_cached_replay.flashinfer_cached_replay_update(
+        q=q,
+        k=k,
+        v=v,
+        a=torch.zeros(n, t, hv, dtype=torch.bfloat16),
+        b=torch.zeros(n, t, hv, dtype=torch.bfloat16),
+        A_log=torch.zeros(hv),
+        dt_bias=torch.zeros(hv),
+        ssm_states=torch.zeros(4, hv, d, d, dtype=torch.bfloat16),
+        state_indices=torch.tensor([0, 1], dtype=torch.int32),
+        k_ring=torch.zeros(4, hk, 32, d),
+        u_ring=torch.zeros(4, hv, 32, d),
+        g_ring=torch.zeros(4, hv, 32),
+        hist_len=torch.zeros(n, dtype=torch.int32),
+        cache_base=torch.zeros(n, dtype=torch.int32),
+        history_size=16,
+    )
+    assert fake_mod._STRIDED_QKV is True
+    assert calls == [True]
+
+
+@pytest.mark.cpu_only
+def test_prefill_graph_key_skips_batches_exceeding_state_workspace(monkeypatch):
+    """Multi-context batches exceeding workspace capacity stay eager instead of sharing one key."""
+    from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
+
+    layer = Qwen3NextGatedDeltaNet.__new__(Qwen3NextGatedDeltaNet)
+    torch.nn.Module.__init__(layer)
+    layer.layer_idx = 0
+    layer.prefill_graphable = True
+    layer._dispatch = SimpleNamespace(prefill_graphable=True, prefill_needs_state_workspace=True)
+    monkeypatch.setattr(
+        gdn_dispatch.GDNKernelDispatch,
+        "prefill_state_workspace_capacity",
+        staticmethod(lambda _tail: 1),
+    )
+
+    t = torch.zeros(2, dtype=torch.int32)
+    layer_cache = SimpleNamespace(conv=torch.zeros(4, 8, 3), temporal=torch.zeros(4, 4, 8, 8))
+    mamba_md = SimpleNamespace(
+        query_start_loc=t,
+        query_start_loc_long=t.long(),
+        state_indices=t,
+        has_initial_states=torch.zeros(2, dtype=torch.bool),
+        inforward_split=None,
+    )
+
+    def _attn(num_ctx: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            num_contexts=num_ctx,
+            seq_lens=torch.ones(num_ctx, dtype=torch.int32),
+            mamba_metadata=mamba_md,
+            kv_cache_manager=SimpleNamespace(mamba_layer_cache=lambda _idx: layer_cache),
+        )
+
+    assert layer.prefill_graph_key(_attn(1)) is not None
+    assert layer.prefill_graph_key(_attn(2)) is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("_clean_compat_caches")
+@pytest.mark.parametrize("fi07_target", [False, True], ids=["fi06_key18", "fi07_key20"])
+def test_wide_vec_entry_cache_keys_by_pool_device(monkeypatch, fi07_target):
     """Wide-vec cache keeps separate dummy intermediate tensors per CUDA device."""
     H, HV, K, V, tile_v = 2, 4, 128, 128, 64
     scale = K**-0.5
-    A_log = torch.zeros(HV, dtype=torch.float32)
+    a_log = torch.zeros(HV, dtype=torch.float32)
     dt_bias = torch.zeros(HV, dtype=torch.float32)
     indices = torch.zeros(2, dtype=torch.int32)
 
-    cache_key = (
-        "v3_mtp_bf16_tiled_dynB",
-        1,
-        H,
-        HV,
-        K,
-        V,
-        -1,
-        (-1,),
-        tile_v,
-        False,
-        False,
-        True,
-        scale,
-        1.0,
-        20.0,
-        True,
-        True,
-        ("fp32", "fp32", "i32"),
-    )
-    compat = fi_compat.FlashInferGdnDecodeCompat(
-        available=True,
-        wide_vec_available=True,
-        wide_vec_compiled_cache={cache_key: {"compiled": "compiled_kernel"}},
-        dtype_key=lambda *_args: ("fp32", "fp32", "i32"),
-        use_packed_fma=True,
-    )
+    if fi07_target:
+        cache_key = (
+            "v3_mtp_bf16_tiled_dynB",
+            1,
+            1,
+            H,
+            HV,
+            K,
+            V,
+            -1,
+            (-1,),
+            tile_v,
+            False,
+            False,
+            True,
+            scale,
+            1.0,
+            20.0,
+            True,
+            True,
+            ("fp32", "fp32", "i32"),
+            ("sm_100",),
+        )
+        compat = fi_compat.FlashInferGdnDecodeCompat(
+            available=True,
+            wide_vec_available=True,
+            wide_vec_compiled_cache={cache_key: {"compiled": "compiled_kernel"}},
+            dtype_key=lambda *_args: ("fp32", "fp32", "i32"),
+            device_target_fn=lambda _dev: SimpleNamespace(
+                use_packed_fma=True, compile_key=("sm_100",)
+            ),
+        )
+    else:
+        cache_key = (
+            "v3_mtp_bf16_tiled_dynB",
+            1,
+            H,
+            HV,
+            K,
+            V,
+            -1,
+            (-1,),
+            tile_v,
+            False,
+            False,
+            True,
+            scale,
+            1.0,
+            20.0,
+            True,
+            True,
+            ("fp32", "fp32", "i32"),
+        )
+        compat = fi_compat.FlashInferGdnDecodeCompat(
+            available=True,
+            wide_vec_available=True,
+            wide_vec_compiled_cache={cache_key: {"compiled": "compiled_kernel"}},
+            dtype_key=lambda *_args: ("fp32", "fp32", "i32"),
+            use_packed_fma=True,
+        )
     monkeypatch.setattr(fi_compat, "get_bf16_state_decode_compat", lambda: compat)
 
     class _FakePool:
@@ -475,10 +914,10 @@ def test_wide_vec_entry_cache_keys_by_pool_device(monkeypatch):
             return SimpleNamespace(clone=lambda: SimpleNamespace(device=dev))
 
     entry_dev0 = fi_compat.get_wide_vec_compiled_entry(
-        H, HV, _FakePool(torch.device("cuda", 0)), A_log, dt_bias, indices, scale, tile_v
+        H, HV, _FakePool(torch.device("cuda", 0)), a_log, dt_bias, indices, scale, tile_v
     )
     entry_dev1 = fi_compat.get_wide_vec_compiled_entry(
-        H, HV, _FakePool(torch.device("cuda", 1)), A_log, dt_bias, indices, scale, tile_v
+        H, HV, _FakePool(torch.device("cuda", 1)), a_log, dt_bias, indices, scale, tile_v
     )
     assert entry_dev0 is not None and entry_dev1 is not None
     assert entry_dev0[1].device == torch.device("cuda", 0)
@@ -538,13 +977,30 @@ def test_fused_sigmoid_gating_disable_flashinfer_override(monkeypatch):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_flashinfer_gdn_prefill_supported_arch(),
-    reason="Requires CUDA GPU supporting FlashInfer GDN prefill",
+    not torch.cuda.is_available() or not is_sm_100f(),
+    reason="Requires SM100-family CUDA GPU with FlashInfer direct prefill launcher",
 )
 def test_gpu_prefill_fallback_parity_when_private_launcher_missing(monkeypatch):
     """Mocking missing chunk_gated_delta_rule_sm100 matches direct launch numerically on GPU."""
-    if not fi_compat.is_flashinfer_prefill_available():
-        pytest.skip("FlashInfer prefill is not installed")
+    real_direct = fi_compat.get_sm100_prefill_direct_launcher()
+    real_fi = fi_compat.get_flashinfer_module()
+    if real_direct is None or not fi_compat.is_flashinfer_prefill_available() or real_fi is None:
+        pytest.skip("FlashInfer SM100 direct prefill launcher is not installed")
+
+    routes: list[str] = []
+
+    def _spy_direct(*args, **kwargs):
+        routes.append("private_direct")
+        return real_direct(*args, **kwargs)
+
+    real_public = real_fi.chunk_gated_delta_rule
+
+    def _spy_public(*args, **kwargs):
+        routes.append("public_wrapper")
+        return real_public(*args, **kwargs)
+
+    monkeypatch.setattr(flashinfer_chunk, "get_sm100_prefill_direct_launcher", lambda: _spy_direct)
+    monkeypatch.setattr(real_fi, "chunk_gated_delta_rule", _spy_public)
 
     torch.manual_seed(0)
     dev = "cuda"
@@ -571,6 +1027,7 @@ def test_gpu_prefill_fallback_parity_when_private_launcher_missing(monkeypatch):
         cu_seqlens=cu,
         use_qk_l2norm_in_kernel=True,
         use_cp=False,
+        indexed_state_io=True,
     )
 
     monkeypatch.setattr(flashinfer_chunk, "get_sm100_prefill_direct_launcher", lambda: None)
@@ -586,7 +1043,9 @@ def test_gpu_prefill_fallback_parity_when_private_launcher_missing(monkeypatch):
         cu_seqlens=cu,
         use_qk_l2norm_in_kernel=True,
         use_cp=False,
+        indexed_state_io=True,
     )
+    assert routes == ["private_direct", "public_wrapper"]
     torch.testing.assert_close(out_fb, out_ref, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(pool_fb, pool_ref, rtol=1e-2, atol=1e-2)
 
@@ -598,8 +1057,47 @@ def test_gpu_prefill_fallback_parity_when_private_launcher_missing(monkeypatch):
 def test_gpu_decode_fallback_parity_when_wide_vec_private_symbols_missing(monkeypatch):
     """Mocking missing wide-vec private symbols matches full FlashInfer decode numerically on GPU."""
     real_compat = fi_compat.get_bf16_state_decode_compat()
-    if not real_compat.available:
-        pytest.skip("FlashInfer BF16-state GDN decode is not installed")
+    if not (real_compat.available and real_compat.wide_vec_available):
+        pytest.skip("FlashInfer BF16-state GDN decode wide-vec symbols are not installed")
+
+    routes: list[str] = []
+    assert real_compat.gated_delta_rule_t1_wide_vec is not None
+    assert real_compat.gated_delta_rule is not None
+    real_wide_vec = real_compat.gated_delta_rule_t1_wide_vec
+    real_public_decode = real_compat.gated_delta_rule
+    real_launch_compiled = fused_sigmoid_gating_recurrent.launch_wide_vec_compiled
+
+    def _spy_wide_vec(*args, **kwargs):
+        routes.append("wide_vec")
+        return real_wide_vec(*args, **kwargs)
+
+    def _spy_launch_compiled(*args, **kwargs):
+        routes.append("wide_vec")
+        return real_launch_compiled(*args, **kwargs)
+
+    def _spy_public_decode(*args, **kwargs):
+        routes.append("public_decode")
+        return real_public_decode(*args, **kwargs)
+
+    spied_full = fi_compat.FlashInferGdnDecodeCompat(
+        available=real_compat.available,
+        gated_delta_rule=_spy_public_decode,
+        gated_delta_rule_mtp=real_compat.gated_delta_rule_mtp,
+        wide_vec_available=True,
+        select_wide_vec_tile_v=real_compat.select_wide_vec_tile_v,
+        gated_delta_rule_t1_wide_vec=_spy_wide_vec,
+        wide_vec_compiled_cache=real_compat.wide_vec_compiled_cache,
+        dtype_key=real_compat.dtype_key,
+        use_packed_fma=real_compat.use_packed_fma,
+        device_target_fn=real_compat.device_target_fn,
+        cuda_driver=real_compat.cuda_driver,
+    )
+    monkeypatch.setattr(
+        fused_sigmoid_gating_recurrent, "get_bf16_state_decode_compat", lambda: spied_full
+    )
+    monkeypatch.setattr(
+        fused_sigmoid_gating_recurrent, "launch_wide_vec_compiled", _spy_launch_compiled
+    )
 
     torch.manual_seed(1)
     dev = "cuda"
@@ -609,7 +1107,7 @@ def test_gpu_decode_fallback_parity_when_wide_vec_private_symbols_missing(monkey
     v = torch.randn(N, 1, HV, V, device=dev, dtype=torch.bfloat16) * 0.1
     a = torch.randn(N, 1, HV, device=dev, dtype=torch.bfloat16) * 0.1
     b = torch.randn(N, 1, HV, device=dev, dtype=torch.bfloat16) * 0.1
-    A_log = torch.empty(HV, device=dev).uniform_(0.5, 2.0).log()
+    a_log = torch.empty(HV, device=dev).uniform_(0.5, 2.0).log()
     dt_bias = torch.randn(HV, device=dev) * 0.1
     pool_ref = torch.randn(N + 2, HV, V, K, device=dev, dtype=torch.bfloat16) * 0.05
     pool_fb = pool_ref.clone()
@@ -618,12 +1116,12 @@ def test_gpu_decode_fallback_parity_when_wide_vec_private_symbols_missing(monkey
     out_fb = torch.empty_like(out_ref)
 
     fused_sigmoid_gating_recurrent.flashinfer_gdn_decode_t1(
-        A_log, dt_bias, q, k, v, a, b, pool_ref, indices, out_ref, K**-0.5
+        a_log, dt_bias, q, k, v, a, b, pool_ref, indices, out_ref, K**-0.5
     )
 
     degraded = fi_compat.FlashInferGdnDecodeCompat(
         available=True,
-        gated_delta_rule=real_compat.gated_delta_rule,
+        gated_delta_rule=_spy_public_decode,
         gated_delta_rule_mtp=real_compat.gated_delta_rule_mtp,
         wide_vec_available=False,
     )
@@ -631,8 +1129,9 @@ def test_gpu_decode_fallback_parity_when_wide_vec_private_symbols_missing(monkey
         fused_sigmoid_gating_recurrent, "get_bf16_state_decode_compat", lambda: degraded
     )
     fused_sigmoid_gating_recurrent.flashinfer_gdn_decode_t1(
-        A_log, dt_bias, q, k, v, a, b, pool_fb, indices, out_fb, K**-0.5
+        a_log, dt_bias, q, k, v, a, b, pool_fb, indices, out_fb, K**-0.5
     )
 
+    assert routes == ["wide_vec", "public_decode"]
     torch.testing.assert_close(out_fb, out_ref, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(pool_fb, pool_ref, rtol=1e-2, atol=1e-2)

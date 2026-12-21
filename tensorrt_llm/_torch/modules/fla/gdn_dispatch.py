@@ -1,5 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Kernel dispatch layer for Gated DeltaNet (GDN).
 
 Resolves all GDN backend capabilities and environment variables once at init,
@@ -286,9 +298,15 @@ class GDNKernelDispatch:
         decode_arch_ok = is_flashinfer_gdn_decode_supported_arch()
         sm100f = is_sm_100f()
         head_128 = head_k_dim == 128 and head_v_dim == 128
+        # FlashInfer chunk prefill assumes square head states (K == V) and requires
+        # head_dim == 128 on SM100-family Blackwell GPUs.
+        prefill_head_ok = head_k_dim == head_v_dim and (not sm100f or head_k_dim == 128)
 
         self.use_flashinfer_prefill = (
-            prefill_env and prefill_arch_ok and is_flashinfer_prefill_available()
+            prefill_env
+            and prefill_arch_ok
+            and prefill_head_ok
+            and is_flashinfer_prefill_available()
         )
         self.prefill_g_is_linear = self.use_flashinfer_prefill
         self.prefill_graphable = self.use_flashinfer_prefill
@@ -328,9 +346,9 @@ class GDNKernelDispatch:
             f"prefill={'flashinfer' if self.use_flashinfer_prefill else 'triton'} "
             f"(g_linear={self.prefill_g_is_linear}, indexed_io={self.prefill_indexed_state_io}, "
             f"workspace={self.prefill_needs_state_workspace}), "
-            f"decode={'flashinfer' if self.flashinfer_decode_eligible else 'triton'} "
+            f"decode_eligible={'flashinfer_bf16' if self.flashinfer_decode_eligible else 'triton'} "
             f"(wide_vec={fi_decode_compat.wide_vec_available if fi_decode_compat is not None else False}), "
-            f"verify_intermediate={'flashinfer' if self.flashinfer_verify_eligible else 'triton'}, "
+            f"verify_intermediate_eligible={'flashinfer_bf16' if self.flashinfer_verify_eligible else 'triton'}, "
             f"conv=(token_major={self.token_major_conv}, "
             f"fused_conv_post={self.fused_conv_post_conv}, "
             f"fused_prefill_conv={self.fused_prefill_conv}), "
@@ -339,7 +357,7 @@ class GDNKernelDispatch:
         )
 
     # ------------------------------------------------------------------
-    # Blackwell fusion module helpers (hoisted out of gdn_mixer hot paths)
+    # Optional Blackwell kernel module loaders
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -374,6 +392,12 @@ class GDNKernelDispatch:
     # Workspace helpers
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def prefill_state_workspace_capacity(state_tail_shape: tuple[int, ...]) -> int:
+        """Return max sequence states fitting in the bounded FP32 prefill workspace."""
+        state_bytes = math.prod(state_tail_shape) * torch.float32.itemsize
+        return max(1, _PREFILL_STATE_WORKSPACE_BYTES // state_bytes)
+
     def get_prefill_state_workspace(
         self, model_config: Any, attn_metadata: Any, ssm_states: torch.Tensor
     ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
@@ -383,11 +407,10 @@ class GDNKernelDispatch:
         key = (ssm_states.device, ssm_states.shape[1:])
         workspaces = model_config.extra_attrs.setdefault("gdn_state_workspaces", {})
         workspace = workspaces.get(key)
-        state_bytes = math.prod(ssm_states.shape[1:]) * torch.float32.itemsize
         capacity = min(
             attn_metadata.max_num_sequences or attn_metadata.max_num_requests,
             attn_metadata.max_num_tokens,
-            max(1, _PREFILL_STATE_WORKSPACE_BYTES // state_bytes),
+            self.prefill_state_workspace_capacity(tuple(ssm_states.shape[1:])),
         )
         if workspace is None or workspace[0].shape[0] < capacity:
             state_in = torch.empty(
@@ -801,10 +824,13 @@ class GDNKernelDispatch:
             self.num_v_heads_per_tp,
             self.head_v_dim,
         )
+        eff_dtype = output.dtype if output is not None else mixed_qkv.dtype
         fi_ready = (
             self.flashinfer_decode_eligible
             and ssm_states is not None
             and ssm_states.dtype == torch.bfloat16
+            and mixed_qkv.dtype == torch.bfloat16
+            and eff_dtype == torch.bfloat16
             and n > 0
             and cu_seqlens_long is not None
             and (len(cu_seqlens_long) - 1) == n
@@ -879,12 +905,19 @@ class GDNKernelDispatch:
     # ------------------------------------------------------------------
 
     def _can_use_flashinfer_verify(
-        self, ssm_states: Optional[torch.Tensor], draft_token_num: int
+        self,
+        ssm_states: Optional[torch.Tensor],
+        draft_token_num: int,
+        input_dtype: torch.dtype = torch.bfloat16,
+        output_dtype: Optional[torch.dtype] = None,
     ) -> bool:
+        eff_out_dtype = input_dtype if output_dtype is None else output_dtype
         return (
             self.flashinfer_verify_eligible
             and ssm_states is not None
             and ssm_states.dtype == torch.bfloat16
+            and input_dtype == torch.bfloat16
+            and eff_out_dtype == torch.bfloat16
             and 1 <= draft_token_num <= _FI_GDN_MAX_MTP_T
         )
 
@@ -1070,11 +1103,21 @@ class GDNKernelDispatch:
         Returns ``[1, num_decodes * draft_token_num, num_v_heads_per_tp, head_v_dim]``.
         """
         num_decode_tokens = num_decodes * draft_token_num
-        assert num_decodes > 0
-        assert mixed_qkv.shape[0] == num_decode_tokens
-        assert a.shape[0] == num_decode_tokens
-        assert b.shape[0] == num_decode_tokens
-        assert intermediate_conv_states is not None
+        assert num_decodes > 0, f"GDN verify requires num_decodes > 0, got {num_decodes}"
+        assert mixed_qkv.shape[0] == num_decode_tokens, (
+            f"GDN verify expected {num_decode_tokens} mixed_qkv rows "
+            f"(num_decodes={num_decodes}, draft_token_num={draft_token_num}), "
+            f"got {mixed_qkv.shape[0]}"
+        )
+        assert a.shape[0] == num_decode_tokens, (
+            f"GDN verify expected {num_decode_tokens} gate-a rows, got {a.shape[0]}"
+        )
+        assert b.shape[0] == num_decode_tokens, (
+            f"GDN verify expected {num_decode_tokens} gate-b rows, got {b.shape[0]}"
+        )
+        assert intermediate_conv_states is not None, (
+            "GDN verify requires intermediate_conv_states buffer"
+        )
 
         hk = self.num_k_heads_per_tp
         hv = self.num_v_heads_per_tp
@@ -1110,7 +1153,9 @@ class GDNKernelDispatch:
             GDNVerifyMode.CACHED_REPLAY,
             GDNVerifyMode.FLASHINFER_RING_REPLAY,
         )
-        state_idx = state_indices[:num_decodes]
+        state_idx = (
+            state_indices if state_indices.shape[0] == num_decodes else state_indices[:num_decodes]
+        )
         mixed_qkv_conv = causal_conv1d_update_triton(
             mixed_qkv.reshape(num_decodes, draft_token_num, -1).transpose(1, 2),
             conv_states,
@@ -1169,7 +1214,12 @@ class GDNKernelDispatch:
 
         # Mode 4: FlashInfer MTP bf16-state verify with intermediate states.
         assert intermediate_ssm_states is not None
-        if self._can_use_flashinfer_verify(ssm_states, draft_token_num):
+        if self._can_use_flashinfer_verify(
+            ssm_states,
+            draft_token_num,
+            input_dtype=query.dtype,
+            output_dtype=output_d.dtype if output_d is not None else None,
+        ):
             return _flashinfer_gdn_verify(
                 A_log=A_log,
                 a=a_bat,

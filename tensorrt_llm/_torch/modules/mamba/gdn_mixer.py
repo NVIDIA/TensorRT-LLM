@@ -106,9 +106,9 @@ class GdnIterationContext(NamedTuple):
 class FusedVerifyPlan(NamedTuple):
     """Per-call state of a fused target-verify step (Qwen3NextGatedDeltaNet._fused_verify_plan).
 
-    With fused_verify, a decode-only cached-replay MTP verify step runs the low-M in_proj with the
-    conv1d update in its epilogue, or the conv1d update kernel, then one fused replay + gated
-    RMSNorm launch (trtllm::gdn_verify or gdn_verify_tcgen05).
+    In fused-verify mode, a decode-only cached-replay MTP verify step fuses the conv1d update into
+    the low-M ``in_proj`` epilogue or runs the standalone conv1d update kernel. It then launches
+    one fused replay and gated RMSNorm kernel (``trtllm::gdn_verify`` or ``gdn_verify_tcgen05``).
     """
 
     kv_cache_manager: object
@@ -586,7 +586,13 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         hidden_states: torch.Tensor | Fp8PerTokenQuantizedTensor,
         h_fp8: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.cuda.Event]]:
-        """Project activations to ``(mixed_qkv, z, a, b, ba_ready)``."""
+        """Project activations to ``(mixed_qkv, z, a, b, ba_ready)``.
+
+        ``h_fp8`` carries the same activations quantized to E4M3 with ``in_proj_qkvz``'s static
+        input scale while ``in_proj_ba`` stays BF16. When ``in_proj_ba`` runs on the aux stream,
+        callers must wait on ``ba_ready`` before reading ``a`` or ``b``; otherwise ``ba_ready``
+        is ``None``.
+        """
         fused_weight = self._in_proj_fused_weight
         if fused_weight is not None:
             projected = torch.nn.functional.linear(hidden_states, fused_weight)
@@ -1030,11 +1036,13 @@ class Qwen3NextGatedDeltaNet(nn.Module):
 
         decode_recurrent: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
         prefill_inputs = None
+        conv_weight = self.conv1d.weight
+        conv_bias = self.conv1d.bias
 
         fused_conv = dispatch.can_use_fused_prefill_conv(
             num_decode_tokens=num_decode_tokens,
             mixed_qkv=mixed_qkv,
-            conv_weight=self.conv1d.weight,
+            conv_weight=conv_weight,
             conv_states=conv_states,
             query_start_loc=query_start_loc,
             cache_indices=cache_indices,
@@ -1059,6 +1067,22 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             mixed_qkv_d = mixed_qkv[num_prefill_tokens:]
             a_d = a[num_prefill_tokens:]
             b_d = b[num_prefill_tokens:]
+            expected_verify_tokens = num_decodes * draft_token_num
+            assert num_decodes > 0, f"GDN verify requires num_decodes > 0, got {num_decodes}"
+            assert mixed_qkv_d.shape[0] == expected_verify_tokens, (
+                f"GDN verify expected {expected_verify_tokens} mixed_qkv rows "
+                f"(num_decodes={num_decodes}, draft_token_num={draft_token_num}), "
+                f"got {mixed_qkv_d.shape[0]}"
+            )
+            assert a_d.shape[0] == expected_verify_tokens, (
+                f"GDN verify expected {expected_verify_tokens} gate-a rows, got {a_d.shape[0]}"
+            )
+            assert b_d.shape[0] == expected_verify_tokens, (
+                f"GDN verify expected {expected_verify_tokens} gate-b rows, got {b_d.shape[0]}"
+            )
+            assert intermediate_conv_states is not None, (
+                "GDN verify requires intermediate_conv_states buffer"
+            )
             query_start_loc_p = kwargs.get("query_start_loc_p")
             if query_start_loc_p is None:
                 query_start_loc_p = query_start_loc[: num_prefill + 1]
@@ -1070,8 +1094,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             if num_prefill_tokens > 0:
                 query_p, key_p, value_p, g_p, beta_p, _ = dispatch.conv_prefill(
                     mixed_qkv=mixed_qkv_p,
-                    conv_weight=self.conv1d.weight,
-                    conv_bias=self.conv1d.bias,
+                    conv_weight=conv_weight,
+                    conv_bias=conv_bias,
                     conv_states=conv_states,
                     has_initial_state=has_initial_states_p,
                     cache_indices=state_indices_p,
@@ -1111,8 +1135,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 mixed_qkv=mixed_qkv_d,
                 a=a_d,
                 b=b_d,
-                conv_weight=self.conv1d.weight,
-                conv_bias=self.conv1d.bias,
+                conv_weight=conv_weight,
+                conv_bias=conv_bias,
                 conv_states=conv_states,
                 ssm_states=ssm_states,
                 A_log=self.A_log,
@@ -1152,14 +1176,14 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             if has_initial_states_p is None:
                 has_initial_states_p = has_initial_states[:num_prefill]
             mixed_qkv_d = dispatch.conv_decode(
-                mixed_qkv_d, conv_states, self.conv1d.weight, self.conv1d.bias, state_indices_d
+                mixed_qkv_d, conv_states, conv_weight, conv_bias, state_indices_d
             )
             assert num_decode_tokens == num_decodes, "mixed decode rows are one token each"
             decode_recurrent = (mixed_qkv_d, a[num_prefill_tokens:], b[num_prefill_tokens:])
             prefill_inputs = dispatch.conv_prefill(
                 mixed_qkv=mixed_qkv_p,
-                conv_weight=self.conv1d.weight,
-                conv_bias=self.conv1d.bias,
+                conv_weight=conv_weight,
+                conv_bias=conv_bias,
                 conv_states=conv_states,
                 has_initial_state=has_initial_states_p,
                 cache_indices=state_indices_p,
@@ -1173,8 +1197,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         else:
             prefill_inputs = dispatch.conv_prefill(
                 mixed_qkv=mixed_qkv,
-                conv_weight=self.conv1d.weight,
-                conv_bias=self.conv1d.bias,
+                conv_weight=conv_weight,
+                conv_bias=conv_bias,
                 conv_states=conv_states,
                 has_initial_state=has_initial_states,
                 cache_indices=cache_indices,
@@ -1364,6 +1388,19 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             return None
         mamba_metadata = attn_metadata.mamba_metadata
         layer_cache = attn_metadata.kv_cache_manager.mamba_layer_cache(self.layer_idx)
+        split = mamba_metadata.inforward_split
+        # Grouped workspace prefill slices cu_seqlens on the host; when a multi-context
+        # batch exceeds the bounded state workspace, skip graph capture so different token
+        # splits within one token bucket cannot replay stale group slices.
+        if (
+            split is None
+            and self._dispatch.prefill_needs_state_workspace
+            and num_contexts
+            > GDNKernelDispatch.prefill_state_workspace_capacity(
+                tuple(layer_cache.temporal.shape[1:])
+            )
+        ):
+            return None
         key = (
             num_contexts,
             mamba_metadata.query_start_loc.data_ptr(),
@@ -1373,7 +1410,6 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             layer_cache.conv.data_ptr(),
             layer_cache.temporal.data_ptr(),
         )
-        split = mamba_metadata.inforward_split
         if split is not None:
             key += (split.k, split.num_tail_tokens, split.cu.data_ptr())
         return key

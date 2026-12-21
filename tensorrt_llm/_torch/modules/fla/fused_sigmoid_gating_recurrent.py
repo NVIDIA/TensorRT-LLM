@@ -10,8 +10,8 @@ import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.modules.fla._flashinfer_compat import (
-    current_cu_stream, get_bf16_state_decode_compat,
-    get_wide_vec_compiled_entry)
+    get_bf16_state_decode_compat, get_wide_vec_compiled_entry,
+    launch_wide_vec_compiled)
 from tensorrt_llm._torch.modules.fla.utils import custom_device_ctx
 from tensorrt_llm._utils import is_flashinfer_gdn_decode_supported_arch
 
@@ -202,6 +202,7 @@ def _can_use_flashinfer_gdn_decode(
     T: int,
     N: int,
     *,
+    output_dtype: Optional[torch.dtype] = None,
     disable_flashinfer: Optional[bool] = None,
 ) -> bool:
     """Check whether FlashInfer GDN bf16-state decode kernel can be used."""
@@ -219,6 +220,8 @@ def _can_use_flashinfer_gdn_decode(
     if initial_state_source is None:
         return False
     if initial_state_source.dtype != torch.bfloat16:
+        return False
+    if output_dtype is not None and output_dtype != torch.bfloat16:
         return False
     if K != 128 or V != 128:
         return False
@@ -337,8 +340,11 @@ def flashinfer_gdn_decode_t1(A_log: torch.Tensor, dt_bias: torch.Tensor,
                              scale: float) -> torch.Tensor:
     """One-token-per-sequence GDN decode into FlashInfer's bf16-state launchers.
 
-    Uses the private wide-vector fast path when available and falls back cleanly
-    to ``gated_delta_rule`` when private wide-vector symbols are absent.
+    Expects ``q``/``k`` ``[N, 1, H, K]``, ``v`` ``[N, 1, HV, V]``, ``a``/``b``
+    ``[N, 1, HV]`` with 32-byte aligned base pointers, contiguous int32
+    ``indices``, and bf16 ``output`` ``[N, 1, HV, V]``. Updates the rows of
+    ``pool`` addressed by ``indices`` in place. Uses the private wide-vector
+    fast path when available and falls back cleanly to ``gated_delta_rule``.
     """
     compat = get_bf16_state_decode_compat()
     if compat.wide_vec_available:
@@ -352,8 +358,8 @@ def flashinfer_gdn_decode_t1(A_log: torch.Tensor, dt_bias: torch.Tensor,
                                                 tile_v)
             if entry is not None:
                 compiled, inter = entry
-                compiled(pool, inter, A_log, a, dt_bias, q, k, v, b, output,
-                         indices, indices, current_cu_stream(q.device.index))
+                launch_wide_vec_compiled(compiled, inter, pool, A_log, a,
+                                         dt_bias, q, k, v, b, output, indices)
                 return output
             return compat.gated_delta_rule_t1_wide_vec(
                 A_log=A_log,
@@ -581,14 +587,17 @@ def fused_sigmoid_gating_delta_rule_update(
     else:
         assert scale > 0, "scale must be positive"
 
-    if (cu_seqlens is not None and _can_use_flashinfer_gdn_decode(
-            initial_state_source,
-            K,
-            V,
-            T,
-            N,
-            disable_flashinfer=disable_flashinfer,
-    )):
+    eff_dtype = output.dtype if output is not None else q.dtype
+    if (cu_seqlens is not None and q.dtype == torch.bfloat16
+            and _can_use_flashinfer_gdn_decode(
+                initial_state_source,
+                K,
+                V,
+                T,
+                N,
+                output_dtype=eff_dtype,
+                disable_flashinfer=disable_flashinfer,
+            )):
         return _flashinfer_gdn_decode(
             A_log=A_log,
             a=a,

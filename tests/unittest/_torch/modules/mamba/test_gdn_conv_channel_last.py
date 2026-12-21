@@ -71,7 +71,10 @@ class _CacheManager:
 @pytest.mark.skipif(not _sm100(), reason="FlashInfer GDN prefill + decode kernels (SM100/SM103)")
 @pytest.mark.parametrize("ctx_lens,n_dec", [([70, 45], 0), ([130], 5)])
 @torch.no_grad()
-def test_forward_core_channel_last_matches_channel_major(ctx_lens, n_dec):
+def test_forward_core_channel_last_matches_channel_major(monkeypatch, ctx_lens, n_dec):
+    from tensorrt_llm._torch.modules.fla import gdn_dispatch
+
+    monkeypatch.setenv("TRTLLM_GDN_FUSED_CONV", "0")
     dev = "cuda"
     mixer = _make_mixer()
     conv_dim = mixer.conv_dim_per_tp
@@ -87,7 +90,17 @@ def test_forward_core_channel_last_matches_channel_major(ctx_lens, n_dec):
         torch.randn(12, mixer.num_v_heads_per_tp, 128, 128, dtype=torch.bfloat16, device=dev) * 0.01
     )
 
+    real_conv_fn = gdn_dispatch.causal_conv1d_fn
+    seen_strides: list[tuple[int, int]] = []
+
+    def _spy_conv_fn(conv_in, *args, **kwargs):
+        seen_strides.append(tuple(conv_in.stride()))
+        return real_conv_fn(conv_in, *args, **kwargs)
+
+    monkeypatch.setattr(gdn_dispatch, "causal_conv1d_fn", _spy_conv_fn)
+
     def run(channel_last):
+        seen_strides.clear()
         mixer._dispatch.token_major_conv = channel_last
         conv, ssm = conv0.clone(), ssm0.clone()
         layer_cache = SimpleNamespace(
@@ -117,10 +130,13 @@ def test_forward_core_channel_last_matches_channel_major(ctx_lens, n_dec):
         mixed_qkv, z, a, b, _ = mixer._compute_tokenwise_inputs(x)
         out = mixer.forward_core(mixed_qkv, a, b, attn, md)
         torch.cuda.synchronize()
-        return out.float().clone(), conv, ssm
+        return out.float().clone(), conv, ssm, list(seen_strides)
 
-    out_ref, conv_ref, ssm_ref = run(False)
-    out_cl, conv_cl, ssm_cl = run(True)
+    out_ref, conv_ref, ssm_ref, strides_ref = run(False)
+    out_cl, conv_cl, ssm_cl, strides_cl = run(True)
+    # Channel-major passes [D, T] with stride (T, 1); channel-last passes [D, T] with stride (1, >=D).
+    assert len(strides_ref) == 1 and strides_ref[0][1] == 1 and strides_ref[0][0] == sum(ctx_lens)
+    assert len(strides_cl) == 1 and strides_cl[0][0] == 1 and strides_cl[0][1] >= conv_dim
     torch.testing.assert_close(out_cl, out_ref, atol=3e-2, rtol=3e-2)
     torch.testing.assert_close(conv_cl.float(), conv_ref.float(), atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(ssm_cl.float(), ssm_ref.float(), atol=2e-2, rtol=2e-2)

@@ -952,6 +952,55 @@ def test_gdn_replay_verify_dispatches_by_history_layout(monkeypatch, ring_mode):
         assert kwargs["hist_len"].tolist() == [13, 3, 7]  # gathered per row
         assert kwargs["cache_base"].tolist() == [30, 1, 5]
         assert kwargs["k_ring"] == "k_ring" and kwargs["history_size"] == 16
+
+        # Mixed-verify callers pass pack_decode_qkv=True; verify() must keep Q, K, and V
+        # as shared-stride views of the single conv output buffer for FlashInfer ring replay.
+        calls.clear()
+        num_decodes, draft_token_num = 3, 4
+        conv_dim = 64
+        conv_buf = torch.zeros(num_decodes, conv_dim, draft_token_num, dtype=torch.bfloat16)
+        monkeypatch.setattr(
+            gdn_dispatch,
+            "causal_conv1d_update_triton",
+            lambda *a, **kw: conv_buf,
+        )
+        monkeypatch.setattr(
+            gdn_dispatch,
+            "flashinfer_cached_replay_update",
+            lambda **kw: (
+                calls.setdefault("ring_verify", kw),
+                torch.zeros(num_decodes, draft_token_num, 4, 8, dtype=torch.bfloat16),
+            )[1],
+        )
+        dispatch.verify(
+            verify_mode=GDNVerifyMode.FLASHINFER_RING_REPLAY,
+            mixed_qkv=torch.zeros(num_decodes * draft_token_num, conv_dim, dtype=torch.bfloat16),
+            a=torch.zeros(num_decodes * draft_token_num, 4, dtype=torch.bfloat16),
+            b=torch.zeros(num_decodes * draft_token_num, 4, dtype=torch.bfloat16),
+            conv_weight=torch.zeros(conv_dim, 4, dtype=torch.bfloat16),
+            conv_bias=None,
+            conv_states=torch.zeros(6, conv_dim, 3, dtype=torch.bfloat16),
+            ssm_states="pool",
+            A_log=A_log,
+            dt_bias=dt_bias,
+            state_indices=torch.tensor([3, 1, 5, 0], dtype=torch.int32),
+            num_decodes=num_decodes,
+            draft_token_num=draft_token_num,
+            intermediate_conv_states=torch.zeros(3, draft_token_num, conv_dim, 3),
+            intermediate_ssm_states=None,
+            intermediate_state_indices=torch.tensor([0, 1, 2], dtype=torch.int32),
+            replay_metadata=ReplayStateUpdateMetadata(
+                prev_num_accepted_tokens, cache_buf_idx, draft_token_num, 16
+            ),
+            layer_cache=layer_cache,
+            replay_indices=torch.tensor([3, 1, 5, 0], dtype=torch.int32),
+            pack_decode_qkv=True,
+        )
+        ring_kw = calls["ring_verify"]
+        q_t, k_t, v_t = ring_kw["q"], ring_kw["k"], ring_kw["v"]
+        assert q_t.untyped_storage().data_ptr() == k_t.untyped_storage().data_ptr()
+        assert q_t.untyped_storage().data_ptr() == v_t.untyped_storage().data_ptr()
+        assert q_t.stride(1) == k_t.stride(1) == v_t.stride(1) == conv_dim
     else:
         assert set(calls) == {"triton"}
         kwargs = calls["triton"]

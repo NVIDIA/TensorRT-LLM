@@ -181,14 +181,17 @@ def test_preallocated_state_workspace(num_seqs, inplace):
 @pytest.mark.parametrize("invalid", ["capacity", "shape", "dtype", "device"])
 def test_state_workspace_rejects_invalid_buffer(monkeypatch, buffer_index, invalid):
     """Reject either invalid state buffer before launching a GPU kernel."""
-    import sys
     from types import SimpleNamespace
     from unittest.mock import Mock
 
     import tensorrt_llm._torch.modules.fla.flashinfer_chunk as adapter
 
     kernel = Mock(side_effect=RuntimeError("unexpected kernel launch"))
-    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(chunk_gated_delta_rule=kernel))
+    monkeypatch.setattr(
+        adapter,
+        "get_flashinfer_module",
+        lambda: SimpleNamespace(chunk_gated_delta_rule=kernel),
+    )
     monkeypatch.setattr(adapter, "is_sm_100f", lambda: False)
     monkeypatch.setattr(adapter, "gather_cast_vk_to_fp32_vk", kernel)
     q, k, v, g, beta, cu = _make_inputs(
@@ -855,48 +858,3 @@ def test_indexed_gather_inplace_scatter_matches_triton():
     )
     untouched = [i for i in range(pool_slots) if i not in cache_indices.tolist()]
     torch.testing.assert_close(pool_fi[untouched], pool_init[untouched], atol=0.0, rtol=0.0)
-
-
-# Env-flag routing test (no GPU required) ---------------------------------
-
-
-def test_gdn_mixer_resolve_chunk_gated_delta_rule(monkeypatch):
-    """GDNKernelDispatch resolves its prefill kernel and prefill_g_is_linear at init:
-    the FlashInfer wrapper when the env opt-in is set (default) *and* the arch is
-    supported (SM90/SM100/SM103/SM107/SM120/SM121), otherwise the vendored Triton kernel
-    (env opt-out, or an unsupported arch such as SM89).
-    """
-    import tensorrt_llm._torch.modules.fla.gdn_dispatch as gdn_dispatch
-    from tensorrt_llm._torch.modules.fla.chunk import chunk_gated_delta_rule as triton_fn
-    from tensorrt_llm._torch.modules.fla.flashinfer_chunk import (
-        chunk_gated_delta_rule as flashinfer_fn,
-    )
-
-    def resolve(env, arch_supported):
-        if env is None:
-            monkeypatch.delenv("TLLM_USE_FLASHINFER_GDN_PREFILL", raising=False)
-        else:
-            monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", env)
-        monkeypatch.setattr(
-            gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda: arch_supported
-        )
-        monkeypatch.setattr(gdn_dispatch, "is_flashinfer_prefill_available", lambda: True)
-        dispatch = gdn_dispatch.GDNKernelDispatch(
-            head_k_dim=128,
-            head_v_dim=128,
-            num_k_heads_per_tp=4,
-            num_v_heads_per_tp=8,
-            conv_dim_per_tp=2048,
-            conv_kernel_size=4,
-            activation="silu",
-        )
-        return dispatch.prefill_chunk_fn, dispatch.prefill_g_is_linear
-
-    # Default env + supported arch -> FlashInfer wrapper + linear gate.
-    assert resolve(None, True) == (flashinfer_fn, True)
-    # Explicit opt-in + supported arch -> FlashInfer wrapper + linear gate.
-    assert resolve("1", True) == (flashinfer_fn, True)
-    # Opt-out env -> Triton + log gate even on a supported arch.
-    assert resolve("0", True) == (triton_fn, False)
-    # Unsupported arch (e.g. SM89) -> Triton + log gate even with default opt-in.
-    assert resolve(None, False) == (triton_fn, False)
