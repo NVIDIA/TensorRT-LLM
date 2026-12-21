@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import ipaddress
 import os
 import socket
@@ -43,6 +44,26 @@ def _resolve_hostname_address() -> str:
         return "127.0.0.1"
 
 
+_IFF_RUNNING = 0x40
+_NCCL_MAX_IFS = 16
+
+
+class _SockAddr(ctypes.Structure):
+    _fields_ = [("sa_family", ctypes.c_ushort), ("sa_data", ctypes.c_ubyte * 14)]
+
+
+class _IfAddrs(ctypes.Structure):
+    pass
+
+
+_IfAddrs._fields_ = [
+    ("ifa_next", ctypes.POINTER(_IfAddrs)),
+    ("ifa_name", ctypes.c_char_p),
+    ("ifa_flags", ctypes.c_uint),
+    ("ifa_addr", ctypes.POINTER(_SockAddr)),
+]
+
+
 def _ipv4_of_interface(ifname: str) -> str | None:
     """Return the first IPv4 address bound to ``ifname``, or None."""
     try:
@@ -59,28 +80,47 @@ def _ipv4_of_interface(ifname: str) -> str | None:
         return None
 
 
+def _iter_running_ipv4_interfaces() -> list[tuple[str, str]]:
+    """Return ``(ifname, ipv4)`` pairs for running AF_INET records in ``getifaddrs()`` order.
+
+    Decodes raw Linux interface and address-label names (e.g. ``eth0:1``) via
+    ``os.fsdecode()`` so non-UTF-8 bytes in unrelated names never abort lookup.
+    """
+    try:
+        libc = ctypes.CDLL(None)
+        libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_IfAddrs))]
+        libc.getifaddrs.restype = ctypes.c_int
+        libc.freeifaddrs.argtypes = [ctypes.POINTER(_IfAddrs)]
+        libc.freeifaddrs.restype = None
+    except (AttributeError, OSError):
+        return []
+    head = ctypes.POINTER(_IfAddrs)()
+    if libc.getifaddrs(ctypes.byref(head)) != 0:
+        return []
+    result: list[tuple[str, str]] = []
+    try:
+        cur = head
+        while cur:
+            entry = cur.contents
+            if (
+                entry.ifa_name
+                and (entry.ifa_flags & _IFF_RUNNING)
+                and entry.ifa_addr
+                and entry.ifa_addr.contents.sa_family == socket.AF_INET
+            ):
+                addr = socket.inet_ntoa(bytes(entry.ifa_addr.contents.sa_data[2:6]))
+                result.append((os.fsdecode(entry.ifa_name), addr))
+            cur = entry.ifa_next
+    finally:
+        libc.freeifaddrs(head)
+    return result
+
+
 def _routable_ipv4_of_interface(ifname: str) -> str | None:
     """Return the bound IPv4 address of ``ifname`` when it is routable unicast, else None."""
     addr = _ipv4_of_interface(ifname)
     if addr is not None and _parse_routable_unicast_ip(addr) is not None:
         return addr
-    return None
-
-
-def _ipv4_of_interface_prefix(prefix: str) -> str | None:
-    """Return the first routable unicast IPv4 address on an interface matching ``prefix``."""
-    try:
-        if_addrs = psutil.net_if_addrs()
-    except OSError:
-        return None
-    for name in sorted(if_addrs):
-        if not name.startswith(prefix):
-            continue
-        for nic_addr in if_addrs[name]:
-            if nic_addr.family != socket.AF_INET:
-                continue
-            if _parse_routable_unicast_ip(nic_addr.address) is not None:
-                return nic_addr.address
     return None
 
 
@@ -109,27 +149,37 @@ def _pick_nccl_rendezvous_host(
 ) -> str:
     """Pick a routable IPv4 host for an NCCL-only rank-0 TCPStore without mutating env vars.
 
-    Values of at most one OS byte are skipped to match NCCL (``socket.cc``), and a
-    single leading ``=`` selects exact-name matching for the entire list while
-    preserving remaining token bytes verbatim (``os/linux.cc``, ``misc/utils.cc``).
+    Matches NCCL's interface scan (``os/linux.cc``, ``misc/socket.cc``,
+    ``misc/utils.cc``): skips IPv4 selection when ``NCCL_SOCKET_FAMILY=AF_INET6``,
+    skips values of at most one OS byte, consumes at most one leading ``=`` for
+    list-wide exact matching, strips optional ``:port`` qualifiers from selector
+    entries while preserving remaining token bytes verbatim, bounds the selector
+    to NCCL's 16-entry ``MAX_IFS`` limit,
+    scans running ``AF_INET`` address records (including address labels such as
+    ``eth0:1``) in kernel ``getifaddrs()`` order while preserving raw Linux name
+    bytes via surrogateescape, and matches against the full positive token list.
     As this TCPStore helper's policy, leading-``^`` exclusion lists are skipped
     because they do not name a positive interface to bind (NCCL applies exclusions).
     """
+    if os.environ.get("NCCL_SOCKET_FAMILY") == "AF_INET6":
+        return fallback()
     raw = os.environ.get("NCCL_SOCKET_IFNAME", "")
-    if raw and not raw.startswith("^") and len(os.fsencode(raw)) > 1:
-        exact = raw.startswith("=")
-        if exact:
-            raw = raw[1:]
-        for ifname in raw.split(","):
-            if not ifname:
-                continue
-            addr = _routable_ipv4_of_interface(ifname)
-            if addr is not None:
-                return addr
-            if not exact:
-                prefix_addr = _ipv4_of_interface_prefix(ifname)
-                if prefix_addr is not None:
-                    return prefix_addr
+    if not raw or raw.startswith("^") or len(os.fsencode(raw)) <= 1:
+        return fallback()
+    exact = raw.startswith("=")
+    if exact:
+        raw = raw[1:]
+    tokens = [name for tok in raw.split(",") if (name := tok.split(":", 1)[0])][:_NCCL_MAX_IFS]
+    if not tokens:
+        return fallback()
+    for name, addr in _iter_running_ipv4_interfaces():
+        matched = (
+            any(name == tok for tok in tokens)
+            if exact
+            else any(name.startswith(tok) for tok in tokens)
+        )
+        if matched and _parse_routable_unicast_ip(addr) is not None:
+            return addr
     return fallback()
 
 

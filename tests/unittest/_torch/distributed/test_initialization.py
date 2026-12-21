@@ -14,7 +14,7 @@ import psutil
 import pytest
 import torch
 import torch.distributed as dist
-from _torch.distributed._ioctl_stub import stub_interface_ioctl
+from _torch.distributed._ioctl_stub import stub_getifaddrs, stub_interface_ioctl
 from torch.distributed.constants import default_pg_timeout
 
 import tensorrt_llm._utils as utils
@@ -60,7 +60,7 @@ def _apply_env(monkeypatch: pytest.MonkeyPatch, env: dict[str, str | None]) -> N
 
 
 def _clear_socket_ifname_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for key in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME"):
+    for key in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME", "NCCL_SOCKET_FAMILY"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -659,8 +659,11 @@ def _setup_rank0_mpi_bootstrap(
     *,
     hostname_ip: str,
     ifaces: dict[bytes, str],
+    ifaddr_records: tuple[tuple[bytes, str | None], ...] | None = None,
+    down: tuple[bytes, ...] = (),
     gloo_ifname: bytes | None = None,
     nccl_ifname: bytes | None = None,
+    nccl_family: str | None = None,
     local_ip: str = "172.17.0.1",
 ):
     for key in ("MASTER_ADDR", "MASTER_PORT", "RANK", "WORLD_SIZE"):
@@ -670,15 +673,15 @@ def _setup_rank0_mpi_bootstrap(
         monkeypatch.setenv("GLOO_SOCKET_IFNAME", os.fsdecode(gloo_ifname))
     if nccl_ifname is not None:
         monkeypatch.setenv("NCCL_SOCKET_IFNAME", os.fsdecode(nccl_ifname))
+    if nccl_family is not None:
+        monkeypatch.setenv("NCCL_SOCKET_FAMILY", nccl_family)
     seen_ioctl = stub_interface_ioctl(monkeypatch, ifaces)
-    psutil_addrs = {
-        "lo": [SimpleNamespace(family=socket.AF_INET, address="127.0.0.1", broadcast=None)],
-        **{
-            os.fsdecode(name): [SimpleNamespace(family=socket.AF_INET, address=ip, broadcast=None)]
-            for name, ip in ifaces.items()
-        },
-    }
-    monkeypatch.setattr(psutil, "net_if_addrs", lambda: psutil_addrs)
+    records = (
+        ((b"lo", "127.0.0.1"), *ifaddr_records)
+        if ifaddr_records is not None
+        else ((b"lo", "127.0.0.1"), *ifaces.items())
+    )
+    stub_getifaddrs(monkeypatch, records, down=down)
     monkeypatch.setattr(socket, "gethostname", lambda: "node-0")
     monkeypatch.setattr(socket, "gethostbyname", lambda _name: hostname_ip)
     monkeypatch.setattr(native_utils, "get_local_ip", lambda: local_ip)
@@ -736,50 +739,126 @@ def test_nccl_mpi_bootstraps_use_nccl_socket_ifname_on_loopback_hosts(monkeypatc
 
 
 @pytest.mark.parametrize(
-    ("gloo_ifname", "nccl_ifname", "hostname_ip", "expected_host"),
+    (
+        "gloo_ifname",
+        "nccl_ifname",
+        "nccl_family",
+        "down",
+        "hostname_ip",
+        "expected_host",
+        "ifaddr_records",
+    ),
     [
-        (None, b"eth", "127.0.1.1", "10.0.0.42"),
-        (b"docker0", b"=missing,docker,eth0", "127.0.1.1", "10.0.0.42"),
-        (b"docker0", b"=missing,==docker0,eth0", "127.0.1.1", "10.0.0.42"),
-        (b"docker0", b"=missing, docker0,eth0", "127.0.1.1", "10.0.0.42"),
-        (None, b"eth0,\xff", "127.0.1.1", "10.0.0.42"),
-        (None, b"bad\xff,eth0", "127.0.1.1", "10.0.0.42"),
-        (None, b"=ifname15bytes00x", "10.20.30.40", "10.20.30.40"),
-        (b"docker0", b"=eth", "10.20.30.40", "10.20.30.40"),
-        (b"docker0", None, "10.20.30.40", "10.20.30.40"),
-        (None, b"d", "10.20.30.40", "10.20.30.40"),
-        (None, b"^\xff", "10.20.30.40", "10.20.30.40"),
-        (None, b"\xff", "10.20.30.40", "10.20.30.40"),
+        (None, b"eth", None, (), "127.0.1.1", "10.0.0.42", None),
+        (b"docker0", b"=missing,docker,eth0", None, (), "127.0.1.1", "10.0.0.42", None),
+        (b"docker0", b"=missing,==docker0,eth0", None, (), "127.0.1.1", "10.0.0.42", None),
+        (b"docker0", b"=missing, docker0,eth0", None, (), "127.0.1.1", "10.0.0.42", None),
+        (None, b"eth", None, (b"eth0",), "127.0.1.1", "10.0.0.45", None),
+        (None, b"=eth0,eth1", None, (b"eth0",), "127.0.1.1", "10.0.0.45", None),
+        (None, b"eth", None, (b"eth0", b"eth1"), "10.20.30.40", "10.20.30.40", None),
+        (None, b"eth0", "AF_INET6", (), "10.20.30.40", "10.20.30.40", None),
+        (None, b"fabric", None, (), "127.0.1.1", "10.0.0.46", None),
+        (None, b"=fabric0,fabric1", None, (), "127.0.1.1", "10.0.0.46", None),
+        (None, b"fabric0,fabric1", None, (), "127.0.1.1", "10.0.0.46", None),
+        (None, b"=eth0", None, (), "127.0.1.1", "10.0.0.42", None),
+        (
+            None,
+            b"eth",
+            None,
+            (),
+            "127.0.1.1",
+            "10.0.0.51",
+            ((b"eth0", None), (b"eth0:1", "10.0.0.51"), (b"eth1", "10.0.0.45")),
+        ),
+        (
+            None,
+            b"=eth0:1",
+            None,
+            (),
+            "127.0.1.1",
+            "10.0.0.42",
+            ((b"eth0", "10.0.0.42"), (b"eth0:1", "10.0.0.51")),
+        ),
+        (
+            None,
+            b"=" + b",".join(f"m{i}".encode() for i in range(15)) + b",eth0,docker0",
+            None,
+            (),
+            "127.0.1.1",
+            "10.0.0.42",
+            None,
+        ),
+        (None, b"missing,,eth0", None, (), "127.0.1.1", "10.0.0.42", None),
+        (None, b"bad\xff,eth0", None, (), "127.0.1.1", "10.0.0.42", None),
+        (None, b"=ifname15bytes00x", None, (), "10.20.30.40", "10.20.30.40", None),
+        (b"docker0", b"=eth", None, (), "10.20.30.40", "10.20.30.40", None),
+        (b"docker0", None, None, (), "10.20.30.40", "10.20.30.40", None),
+        (None, b"d", None, (), "10.20.30.40", "10.20.30.40", None),
+        (None, b"^lo,docker0", None, (), "10.20.30.40", "10.20.30.40", None),
+        (None, b"\xff", None, (), "10.20.30.40", "10.20.30.40", None),
     ],
     ids=[
         "nccl_prefix_match",
         "nccl_exact_list_later_entry",
         "nccl_exact_list_preserves_inner_equals",
         "nccl_exact_list_preserves_leading_space",
-        "valid_first_then_non_utf8",
+        "nccl_prefix_skips_non_running_first_match",
+        "nccl_exact_list_skips_non_running_first_match",
+        "nccl_all_down_falls_back_to_hostname",
+        "nccl_af_inet6_falls_back_to_hostname",
+        "nccl_prefix_preserves_enumeration_order",
+        "nccl_exact_list_preserves_enumeration_order",
+        "nccl_prefix_list_preserves_enumeration_order",
+        "nccl_exact_ignores_unrelated_non_utf8_iface",
+        "nccl_prefix_matches_labeled_ipv4_on_running_eth0",
+        "nccl_exact_strips_port_qualifier",
+        "nccl_selector_honors_16_entry_limit",
+        "nccl_skips_empty_entry_in_list",
         "non_utf8_first_then_valid",
         "overlong_ifname_no_truncation_control",
         "exact_only_no_prefix_control",
         "gloo_bridge_only_control",
         "one_byte_nccl_control",
-        "exclusion_non_utf8_control",
+        "exclusion_list_control",
         "single_non_utf8_byte_control",
     ],
 )
 def test_nccl_selector_parsing_and_os_bytes(
-    monkeypatch, gloo_ifname, nccl_ifname, hostname_ip, expected_host
+    monkeypatch,
+    gloo_ifname,
+    nccl_ifname,
+    nccl_family,
+    down,
+    hostname_ip,
+    expected_host,
+    ifaddr_records,
 ):
-    """Shared NCCL selector handles prefixes, single leading '=', OS bytes, and length bounds."""
-    comm, tcp_store, init_pg, seen_ioctl = _setup_rank0_mpi_bootstrap(
+    """Shared NCCL selector handles prefixes, IFF_RUNNING, AF_INET6, single '=', OS bytes, and length bounds."""
+    if nccl_ifname == b"=eth0":
+
+        def _fail_psutil_utf8():
+            raise UnicodeDecodeError("utf-8", b"other\xff", 5, 6, "invalid start byte")
+
+        monkeypatch.setattr(psutil, "net_if_addrs", _fail_psutil_utf8)
+
+    comm, tcp_store, init_pg, _seen_ioctl = _setup_rank0_mpi_bootstrap(
         monkeypatch,
         hostname_ip=hostname_ip,
         ifaces={
             b"docker0": "172.17.0.1",
+            b"other\xff": "10.0.0.49",
             b"eth0": "10.0.0.42",
+            b"eth1": "10.0.0.45",
             b"ifname15bytes00": "10.0.0.44",
+            b"fabric1": "10.0.0.46",
+            b"fabric0": "10.0.0.47",
+            b"fabric": "10.0.0.48",
         },
+        ifaddr_records=ifaddr_records,
+        down=down,
         gloo_ifname=gloo_ifname,
         nccl_ifname=nccl_ifname,
+        nccl_family=nccl_family,
     )
     if nccl_ifname is not None:
         assert os.environb[b"NCCL_SOCKET_IFNAME"] == nccl_ifname
@@ -790,8 +869,6 @@ def test_nccl_selector_parsing_and_os_bytes(
     tcp_store.assert_called_once()
     assert tcp_store.call_args.args == (expected_host, 0, 2)
     assert comm.bcast.call_args.args[0][0] == expected_host
-    if nccl_ifname == b"bad\xff,eth0":
-        assert b"bad\xff" in seen_ioctl and b"eth0" in seen_ioctl
     init_pg.assert_called_once()
 
 

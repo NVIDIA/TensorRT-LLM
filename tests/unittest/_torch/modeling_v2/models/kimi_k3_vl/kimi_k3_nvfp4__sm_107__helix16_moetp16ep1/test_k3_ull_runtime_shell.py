@@ -285,7 +285,9 @@ def test_native_process_group_uses_socket_ifname_on_loopback_hosts(
         monkeypatch.setenv("GLOO_SOCKET_IFNAME", gloo_ifname)
     if nccl_ifname:
         monkeypatch.setenv("NCCL_SOCKET_IFNAME", nccl_ifname)
-    stub_interface_ioctl(monkeypatch, {b"eth0": "10.0.0.42", b"a": "10.0.0.43"})
+    stub_interface_ioctl(
+        monkeypatch, {b"eth0": "10.0.0.42", b"docker0": "172.17.0.1", b"a": "10.0.0.43"}
+    )
 
     broadcast, created_stores, init_calls = [], [], []
 

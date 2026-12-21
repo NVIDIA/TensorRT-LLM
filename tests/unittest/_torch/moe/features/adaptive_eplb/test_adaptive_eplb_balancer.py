@@ -1906,14 +1906,20 @@ def test_a_runtime_that_cannot_start_on_one_rank_stops_every_rank(monkeypatch, f
     ("gloo_ifname", "nccl_ifname", "expect_ok"),
     [
         ("eth0", "", True),
+        ("missing,eth0", "", True),
+        (os.fsdecode(b"bad\xff,eth0"), "", True),
         ("eth0", "docker0", True),
+        ("ifname15bytes00x", "", False),
         ("", "eth0", False),
         ("^lo,docker0", "", False),
         ("a", "", False),
     ],
     ids=[
         "gloo_ifname",
+        "gloo_comma_list_fallback",
+        "gloo_non_utf8_then_valid",
         "gloo_ignores_nccl_bridge",
+        "gloo_overlong_ifname_no_truncation",
         "nccl_only_without_gloo_control",
         "exclusion_only_control",
         "one_byte_gloo_control",
@@ -1931,8 +1937,14 @@ def test_start_runtime_uses_socket_ifname_on_loopback_hosts(
         monkeypatch.setenv("GLOO_SOCKET_IFNAME", gloo_ifname)
     if nccl_ifname:
         monkeypatch.setenv("NCCL_SOCKET_IFNAME", nccl_ifname)
-    stub_interface_ioctl(
-        monkeypatch, {b"eth0": "10.0.0.42", b"docker0": "172.17.0.1", b"a": "10.0.0.43"}
+    seen_ioctl = stub_interface_ioctl(
+        monkeypatch,
+        {
+            b"eth0": "10.0.0.42",
+            b"docker0": "172.17.0.1",
+            b"a": "10.0.0.43",
+            b"ifname15bytes00": "10.0.0.44",
+        },
     )
     out = _run_two_rank_startup(monkeypatch)
     if expect_ok:
@@ -1940,6 +1952,8 @@ def test_start_runtime_uses_socket_ifname_on_loopback_hosts(
         assert out.listened == ["10.0.0.42"]
         assert out.dialed == [("10.0.0.42", 29577)]
         assert out.groups == [(0, 1), (0, 1)]
+        if gloo_ifname == os.fsdecode(b"bad\xff,eth0"):
+            assert b"bad\xff" in seen_ioctl and b"eth0" in seen_ioctl
     else:
         expected = (
             "RuntimeError: adaptive EPLB could not create its statistics group: "
