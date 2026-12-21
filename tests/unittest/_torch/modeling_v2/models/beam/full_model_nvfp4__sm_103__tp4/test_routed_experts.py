@@ -517,6 +517,21 @@ def test_provider_equals_the_reference_provider_where_silu_is_exact(
 
 
 @needs_sm103
+def test_provider_applies_silu_to_signed_gates(generated_layer):
+    """Check SiLU where replacing it with the identity changes the expert output."""
+    h, ids, weights = _case(tokens=1, pattern="random", seed=13)
+    _, _, gates = _reference(generated_layer, h, ids, weights)
+    assert ((-1 < gates) & (gates < 0)).any()
+    assert ((0 < gates) & (gates < 1)).any()
+
+    operands = generated_layer.operands
+    local = op(h, ids, weights, operands, tune_max_rows=8 * 1024)
+    expected = op.reference(h, ids, weights, operands, tune_max_rows=8 * 1024)
+    # SiLU rounding can change the FP4 input to FC2. Use the same BF16 limits as above.
+    assert_within_ulp(local, expected, element_ulp=4.0, rms_ulp=1.0)
+
+
+@needs_sm103
 def test_padding_and_slot_order_leave_real_rows_unchanged(generated_layer):
     h, ids, weights = _case(24, "random", seed=3)
     base = routed_experts.nvfp4_routed_experts(
