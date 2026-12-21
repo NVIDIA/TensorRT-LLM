@@ -2,11 +2,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
-from unittest.mock import patch, sentinel
+from unittest.mock import Mock, patch, sentinel
 
 import pytest
 
-from tensorrt_llm._torch.models.modeling_phi3 import Attention, Phi3Attention, RopeParams
+from tensorrt_llm._torch.models.modeling_phi3 import (
+    Attention,
+    Phi3Attention,
+    Phi3DecoderLayer,
+    RopeParams,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -39,14 +44,22 @@ def test_phi3_sliding_window(window, overrides, expected):
     ):
         attention = Phi3Attention(model_config, layer_idx=0)
 
-    with patch.object(Attention, "forward") as forward:
-        attention.forward(
-            position_ids=None,
-            hidden_states=object(),
-            attn_metadata=object(),
-            lora_params=sentinel.lora_params,
-            **overrides,
-        )
+    layer = SimpleNamespace(
+        input_layernorm=Mock(),
+        self_attn=Mock(attention_window_size=attention.attention_window_size),
+        post_attention_layernorm=Mock(return_value=(sentinel.normalized, sentinel.residual)),
+        mlp=Mock(),
+    )
+    Phi3DecoderLayer.forward(
+        layer,
+        position_ids=None,
+        hidden_states=sentinel.hidden_states,
+        attn_metadata=sentinel.attn_metadata,
+        residual=None,
+        lora_params=sentinel.lora_params,
+        **overrides,
+    )
 
-    assert forward.call_args.kwargs["attention_window_size"] == expected
-    assert forward.call_args.kwargs["lora_params"] is sentinel.lora_params
+    assert layer.self_attn.call_args.kwargs["attention_window_size"] == expected
+    assert layer.self_attn.call_args.kwargs["lora_params"] is sentinel.lora_params
+    assert "attention_window_size" not in layer.mlp.call_args.kwargs
