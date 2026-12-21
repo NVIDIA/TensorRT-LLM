@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.step_hooks import (
     SPEC_STEP_HOOKS,
     STEP_HOOKS,
@@ -82,6 +83,12 @@ def test_builtin_native_generation_admission_defaults_off(
 @pytest.mark.parametrize("spec", [False, True])
 def test_target_declares_the_builtin_hooks(name, spec):
     module, cls_name = _TARGETS[name]
+    if name == "tp4":
+        # The SM120 package loads native ops that single-architecture SM103 builds omit.
+        try:
+            importlib.import_module(f"{_PKG}.{module}")
+        except NoTarget as error:
+            pytest.skip(str(error))
     cls = getattr(importlib.import_module(f"{_PKG}.{module}.modeling"), cls_name)
     # The property reads only `spec_config`; a bare stand-in avoids building the model.
     stub = SimpleNamespace(spec_config=object() if spec else None)

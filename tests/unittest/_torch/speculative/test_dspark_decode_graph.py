@@ -9,6 +9,7 @@ import pytest
 import torch
 from triton.errors import TritonError
 
+from tensorrt_llm._torch.memory_buffer_utils import Buffers
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
@@ -486,7 +487,8 @@ def graph_runner():
         graph_metadata={},
         graph_outputs={},
         memory_pool=None,
-        forward_scratch_buffers=SimpleNamespace(buffers={}),
+        forward_scratch_buffers=Buffers(),
+        _drop_retired_block_offset_copies=CUDAGraphRunner._drop_retired_block_offset_copies,
         reset_padding_dummies=Mock(),
         _adp_replay_key=None,
         _pre_replay_hooks=[],
