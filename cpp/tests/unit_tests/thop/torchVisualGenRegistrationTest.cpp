@@ -19,21 +19,21 @@
 namespace
 {
 
-constexpr TorchRegistration kRegistrations[]
-    = {{"trtllm::dit_v_amax", c10::DispatchKey::CUDA, true}, {"trtllm::fmha_dense_fp8", c10::DispatchKey::CUDA, true},
-        {"trtllm::fmha_dense_fp8_is_supported", c10::DispatchKey::CompositeExplicitAutograd, true},
-        {"trtllm::fused_adaptive_layernorm", c10::DispatchKey::CUDA, true},
-        {"trtllm::fused_adaptive_layernorm_quant", c10::DispatchKey::CUDA, true},
-        {"trtllm::fused_dit_gate_resid_norm_shift_scale", c10::DispatchKey::CUDA, true},
-        {"trtllm::fused_dit_qk_norm_rope", c10::DispatchKey::CUDA, true},
-        {"trtllm::fused_dit_qk_norm_rope_fp8", c10::DispatchKey::CUDA, true},
-        {"trtllm::fused_dit_qk_norm_rope_fp8_supported", c10::DispatchKey::CompositeExplicitAutograd, true},
-        {"trtllm::fused_dit_qk_norm_rope_quant_fp8", c10::DispatchKey::CUDA, true},
-        {"trtllm::fused_dit_split_norm", c10::DispatchKey::CUDA, true},
-        {"trtllm::fused_dit_split_norm_rope", c10::DispatchKey::CUDA, true},
-        {"trtllm::fused_residual_norm_quant", c10::DispatchKey::CUDA, true},
-        {"trtllm::fused_residual_norm_quant_supported", c10::DispatchKey::CompositeExplicitAutograd, true},
-        {"trtllm::sage_quantize", c10::DispatchKey::CUDA, true}};
+constexpr TorchRegistration kRegistrations[] = {{"trtllm::dit_ada_modulate", c10::DispatchKey::CUDA, true},
+    {"trtllm::dit_v_amax", c10::DispatchKey::CUDA, true}, {"trtllm::fmha_dense_fp8", c10::DispatchKey::CUDA, true},
+    {"trtllm::fmha_dense_fp8_is_supported", c10::DispatchKey::CompositeExplicitAutograd, true},
+    {"trtllm::fused_adaptive_layernorm", c10::DispatchKey::CUDA, true},
+    {"trtllm::fused_adaptive_layernorm_quant", c10::DispatchKey::CUDA, true},
+    {"trtllm::fused_dit_gate_resid_norm_shift_scale", c10::DispatchKey::CUDA, true},
+    {"trtllm::fused_dit_qk_norm_rope", c10::DispatchKey::CUDA, true},
+    {"trtllm::fused_dit_qk_norm_rope_fp8", c10::DispatchKey::CUDA, true},
+    {"trtllm::fused_dit_qk_norm_rope_fp8_supported", c10::DispatchKey::CompositeExplicitAutograd, true},
+    {"trtllm::fused_dit_qk_norm_rope_quant_fp8", c10::DispatchKey::CUDA, true},
+    {"trtllm::fused_dit_split_norm", c10::DispatchKey::CUDA, true},
+    {"trtllm::fused_dit_split_norm_rope", c10::DispatchKey::CUDA, true},
+    {"trtllm::fused_residual_norm_quant", c10::DispatchKey::CUDA, true},
+    {"trtllm::fused_residual_norm_quant_supported", c10::DispatchKey::CompositeExplicitAutograd, true},
+    {"trtllm::sage_quantize", c10::DispatchKey::CUDA, true}};
 
 } // namespace
 
