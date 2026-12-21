@@ -1526,6 +1526,15 @@
               "properties": {
                 "activation_4over6": {
                   "type": "null"
+                },
+                "quantized_layers": {
+                  "additionalProperties": {
+                    "properties": {
+                      "activation_4over6": {
+                        "type": "null"
+                      }
+                    }
+                  }
                 }
               },
               "type": "object"
@@ -1913,6 +1922,15 @@
                 "type": "integer"
               },
               "type": "array"
+            },
+            "quantized_layers": {
+              "additionalProperties": {
+                "properties": {
+                  "activation_4over6": {
+                    "type": "null"
+                  }
+                }
+              }
             }
           },
           "type": "object"

@@ -441,7 +441,9 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         the caller and can disable checkpoint-driven quantization.
         """
         reject_activation_4over6(quant_config_dict)
-        if checkpoint_quant_config_dict is not None:
+        # The checkpoint settings apply only when the user dictionary inherits
+        # the checkpoint algorithm.
+        if checkpoint_quant_config_dict is not None and "quant_algo" not in quant_config_dict:
             reject_activation_4over6(checkpoint_quant_config_dict)
         has_shorthand = "dynamic" in quant_config_dict
         has_groups = "config_groups" in quant_config_dict
@@ -851,6 +853,9 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
             vae_conv_dynamic_weight_quant = None
             vae_conv_dynamic_activation_quant = None
         else:
+            # Without a user setting, the VAE loader follows the checkpoint.
+            if isinstance(checkpoint_vae_quant, dict):
+                reject_activation_4over6(checkpoint_vae_quant)
             vae_conv_quant_config = None
             vae_conv_dynamic_weight_quant = None
             vae_conv_dynamic_activation_quant = None

@@ -402,24 +402,6 @@ def engine_kv_cache_quant_algo(config: "ModelConfig", llm_args: "TorchLlmArgs"):
 ANY_MOE_IMPL = "*"
 
 
-def _refuse_activation_4over6(config: "ModelConfig", target: type) -> None:
-    """Raise ``NoTarget`` when the checkpoint asks for Four Over Six and ``target`` does not run it.
-
-    Four Over Six changes how NVFP4 activations are quantized, and only the built-in
-    ``Linear`` implements it. A target that quantizes activations itself would run the
-    standard encoding with no warning, so it declines unless it sets
-    ``supports_activation_4over6``: ``modeling_v2='auto'`` builds the built-in model and
-    ``'require'`` fails.
-    """
-    if getattr(target, "supports_activation_4over6", False):
-        return
-    if config.uses_activation_4over6:
-        raise NoTarget(
-            f"{target.__name__} does not support activation_4over6 (Four Over Six "
-            "NVFP4 activation quantization)"
-        )
-
-
 def _refuse_unhonored_moe_tactics(config: "ModelConfig", target: type, architecture: str) -> None:
     """Raise ``NoTarget`` unless ``target`` honors each MoE tactic the config sets.
 
@@ -629,7 +611,6 @@ def modeling_v2_resolve(config: "ModelConfig", llm_args: "TorchLlmArgs") -> Opti
             )
             return None
         if target is not None:
-            _refuse_activation_4over6(config, target)
             _refuse_unhonored_moe_tactics(config, target, arch)
             _check_encoder_features(config, target)
             if check_features:

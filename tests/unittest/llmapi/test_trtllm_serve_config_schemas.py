@@ -1050,6 +1050,46 @@ def test_visual_gen_block_and_step_modes_are_globally_exclusive(
             False,
         ),
         ({"vae_config": {"quant_conv_config": {"quant_algo": "FP8"}}}, True),
+        (
+            {
+                "quant_config": {
+                    "quant_algo": "MIXED_PRECISION",
+                    "quantized_layers": {"proj": {"quant_algo": "NVFP4", "activation_4over6": {}}},
+                }
+            },
+            False,
+        ),
+        (
+            {
+                "quant_config": {
+                    "quant_algo": "MIXED_PRECISION",
+                    "quantized_layers": {
+                        "proj": {"quant_algo": "NVFP4", "activation_4over6": None}
+                    },
+                }
+            },
+            True,
+        ),
+        (
+            {
+                "vae_config": {
+                    "quant_conv_config": {
+                        "quantized_layers": {
+                            "conv": {"quant_algo": "NVFP4", "activation_4over6": {}}
+                        }
+                    }
+                }
+            },
+            False,
+        ),
+        (
+            {
+                "vae_config": {
+                    "quant_conv_config": {"quantized_layers": {"conv": {"quant_algo": "NVFP4"}}}
+                }
+            },
+            True,
+        ),
     ],
 )
 def test_visual_gen_rejects_activation_4over6(schemas, config, valid) -> None:

@@ -330,16 +330,19 @@ def test_cuda_graph_replay_matches_eager() -> None:
     w = _weights(256, 512)
     linear, *_ = _build_linear(_quant_config(), x, w)
     static_x = x.clone()
+    # Replay on an input the graph was not captured with.
+    new_x = _inputs("outliers", 64, 512, seed=7)
     with torch.inference_mode():
-        eager = linear(x)
         for _ in range(2):  # warm up outside the graph
             linear(static_x)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             static_out = linear(static_x)
-        static_x.copy_(x)
+        static_x.copy_(new_x)
         graph.replay()
         torch.cuda.synchronize()
+        eager = linear(new_x)
+    assert not torch.equal(new_x, x)
     assert torch.equal(static_out, eager)
 
 
@@ -351,7 +354,8 @@ def test_dynamic_quantization_matches_dequantized_reference() -> None:
     k, n = 512, 256
     x = _inputs("outliers", 37, k)
     w = _weights(n, k)
-    linear, w_fp4, w_sf_linear, w_global = _build_linear(_quant_config(), x, w)
+    # Calibrate on a much larger range, so a calibrated scale would not match.
+    linear, w_fp4, w_sf_linear, w_global = _build_linear(_quant_config(), x * 8, w)
     linear.force_dynamic_quantization = True
     with torch.inference_mode():
         out = linear(x)
@@ -382,14 +386,16 @@ def test_pre_quant_scale_is_applied_before_quantizing(dynamic) -> None:
 
 @skip_pre_blackwell
 @pytest.mark.parametrize("dynamic", [False, True])
-def test_empty_input(dynamic) -> None:
+@pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float32])
+def test_empty_input(dynamic, input_dtype) -> None:
     k, n = 512, 256
     x = _inputs("normal", 4, k)
     linear, *_ = _build_linear(_quant_config(), x, _weights(n, k))
     linear.force_dynamic_quantization = dynamic
     with torch.inference_mode():
-        out = linear(x[:0])
+        out = linear(x[:0].to(input_dtype))
     assert out.shape == (0, n)
+    assert out.dtype == linear.dtype
 
 
 @skip_pre_blackwell

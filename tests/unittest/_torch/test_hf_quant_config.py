@@ -308,6 +308,31 @@ def test_fused_projection_rejects_mixed_activation_4over6(parts, prefix) -> None
     mixed = dict(same, **{f"{prefix}.{parts[-1]}": plain})
     with pytest.raises(ValueError, match="same activation_4over6"):
         _check_fused_activation_4over6(mixed, prefix, parts)
+    # Only the last part has an entry: the others cannot be checked.
+    partial = {f"{prefix}.{parts[-1]}": four_six}
+    with pytest.raises(ValueError, match="has no quantization entry"):
+        _check_fused_activation_4over6(partial, prefix, parts)
+    # A partial entry without Four Over Six keeps loading as before.
+    _check_fused_activation_4over6({f"{prefix}.{parts[-1]}": plain}, prefix, parts)
+
+
+@pytest.mark.parametrize("enabled_on", [None, "kv_a_proj_with_mqa", "q_a_proj"])
+def test_fused_mla_projection_rejects_activation_4over6(enabled_on) -> None:
+    from tensorrt_llm._torch.models.modeling_utils import reject_fused_mla_activation_4over6
+
+    four_six = QuantConfig(quant_algo=QuantAlgo.NVFP4, activation_4over6=NVFP4FourOverSixConfig())
+    plain = QuantConfig(quant_algo=QuantAlgo.NVFP4)
+    prefix = "model.layers.0.self_attn"
+    configs = {
+        part: four_six if part == enabled_on else plain
+        for part in ("q_a_proj", "kv_a_proj_with_mqa")
+    }
+    quant_config_dict = {f"{prefix}.{part}": q for part, q in configs.items()}
+    if enabled_on is None:
+        reject_fused_mla_activation_4over6(quant_config_dict, configs["kv_a_proj_with_mqa"], prefix)
+        return
+    with pytest.raises(ValueError, match="fused MLA projection"):
+        reject_fused_mla_activation_4over6(quant_config_dict, configs["kv_a_proj_with_mqa"], prefix)
 
 
 def test_qwen35_in_proj_qkvz_rejects_mixed_activation_4over6() -> None:

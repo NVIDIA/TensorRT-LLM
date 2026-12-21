@@ -895,7 +895,12 @@ def generate_visual_gen_schema() -> dict:
     for config in (schema["properties"]["quant_config"], quant_conv_config):
         for branch in config.get("anyOf", []):
             if branch.get("type") == "object" and branch.get("additionalProperties") is True:
-                branch.setdefault("properties", {})["activation_4over6"] = {"type": "null"}
+                properties = branch.setdefault("properties", {})
+                properties["activation_4over6"] = {"type": "null"}
+                # Per-layer entries of a ModelOpt dictionary are rejected the same way.
+                properties["quantized_layers"] = {
+                    "additionalProperties": {"properties": {"activation_4over6": {"type": "null"}}}
+                }
     # ModelOpt dictionaries remain extensible, but their diffusion step selector
     # has the same constraint as the typed LinearQuantConfig branch.
     quant_config = schema["properties"]["quant_config"]

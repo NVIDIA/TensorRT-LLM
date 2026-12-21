@@ -271,12 +271,14 @@ Four Over Six applies to NVFP4 checkpoints and to the NVFP4 layers of
 `MIXED_PRECISION` checkpoints. A layer entry in `quantized_layers` overrides the
 checkpoint entry, and `"activation_4over6": null` keeps that layer on the
 standard encoding. Layers that load into one fused projection (Q, K and V;
-gate and up) must have the same setting. The feature needs Blackwell GPUs and
+gate and up) must have the same setting, and each of them must have an entry
+when one of them enables Four Over Six. The feature needs Blackwell GPUs and
 FP16 or BF16 activations.
 
 Only the built-in PyTorch model implementation supports Four Over Six. Loading
-fails with an error when the checkpoint enables it for VisualGen or for an MLA
-model (DeepSeek-V3 and V4). Modeling V2 targets do not claim these checkpoints:
+fails with an error when the checkpoint enables it for VisualGen or for the
+fused MLA projection (`q_a_proj` and `kv_a_proj_with_mqa`) of DeepSeek-V3 and V4.
+Other layers of these models can use it. Modeling V2 targets do not claim these checkpoints:
 with `modeling_v2="auto"` the built-in implementation runs, and with
 `"require"` loading fails. Other inference engines do not read this field, so a
 checkpoint that enables it runs standard NVFP4 activations there.

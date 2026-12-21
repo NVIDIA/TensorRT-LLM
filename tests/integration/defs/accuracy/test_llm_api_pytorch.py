@@ -3776,6 +3776,7 @@ class TestQwen3_30B_A3B(LlmapiAccuracyTestHarness):
         kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.6)
         with LLM(str(model_dir), kv_cache_config=kv_cache_config) as llm:
             assert llm.args.quant_config.quant_algo == QuantAlgo.NVFP4
+            assert llm.args.quant_config.activation_4over6 is not None
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm, extra_acc_spec="activation_4over6")
 

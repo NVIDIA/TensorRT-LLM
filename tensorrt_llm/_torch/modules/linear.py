@@ -6168,7 +6168,8 @@ class NVFP4FourOverSixLinearMethod(NVFP4LinearMethod):
               bias: Optional[torch.Tensor]):
         # The NVFP4 GEMM cannot run with no rows.
         if isinstance(input, torch.Tensor) and input.numel() == 0:
-            return input.new_empty((*input.shape[:-1], module.out_features))
+            return input.new_empty((*input.shape[:-1], module.out_features),
+                                   dtype=module.dtype)
         return super().apply(module, input, bias)
 
     def _input_prepare(self, module: Linear, input: torch.Tensor):

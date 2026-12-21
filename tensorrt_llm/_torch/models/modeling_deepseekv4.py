@@ -116,6 +116,7 @@ from .modeling_utils import (
     filter_weights,
     layerwise_moe_quant_config,
     register_auto_model,
+    reject_fused_mla_activation_4over6,
 )
 
 
@@ -1296,12 +1297,11 @@ class DeepseekV4WeightLoader:
                     )
                     q_a_proj = q_a_proj_scale = q_a_proj_scale_2 = None
                     if nvfp4_fused_a:
-                        if getattr(module.quant_config, "activation_4over6", None) is not None:
-                            raise ValueError(
-                                "activation_4over6 is not supported on MLA "
-                                "models: the fused kv_a_proj_with_mqa loader "
-                                "sets its input scale directly."
-                            )
+                        reject_fused_mla_activation_4over6(
+                            self.model_config.quant_config_dict,
+                            module.quant_config,
+                            ".".join(names[:-1]),
+                        )
                         if allow_partial_loading:
                             req_nvfp4 = (
                                 kv_a_w_key,
