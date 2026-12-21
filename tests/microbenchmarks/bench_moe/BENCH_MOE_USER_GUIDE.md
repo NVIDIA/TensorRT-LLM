@@ -759,6 +759,7 @@ weights to sum to 3.16. FC1 applies `relu(16 * tanh(x / 16)) ** 2` before FP4
 quantization. The preset runs only `CUTEDSL` grouped GEMM with synthetic `NVFP4`
 weights. The checkpoint uses MXFP4. The benchmark skips other backends and
 precisions, and skips `DEEPEPLOWLATENCY` at this hidden size.
+With native routing, this preset does not support `--enable_perfect_router`.
 
 `mistral_large_4` uses FP32 softmax routing, normalized top-4 weights and
 plain SwiGLU. Its routed intermediate size is 6144; the dense MLP width
