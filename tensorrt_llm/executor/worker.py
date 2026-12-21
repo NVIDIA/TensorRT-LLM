@@ -540,6 +540,7 @@ def _incoming_requests(
 
 
 _AWAIT_RESPONSE_STOP_TIMEOUT_S = 60.0
+_RELAY_QUIT_SHUTDOWN_TIMEOUT_S = 5.0
 
 
 def _run_worker_pre_barrier_prelude(llm_args: Optional[BaseLlmArgs]) -> None:
@@ -1009,14 +1010,21 @@ def worker_main(
             _terminate_postproc_pools(relay_postproc_pools)
             relay_postproc_pools.clear()
             return
+        quit_deadline = time.monotonic() + _RELAY_QUIT_SHUTDOWN_TIMEOUT_S
         failed_wids: set[int] = set()
-        for wid in range(len(result_queues or ())):
+        num_queues = len(result_queues or ())
+        for wid in range(num_queues):
+            rem_s = quit_deadline - time.monotonic()
+            if rem_s <= 0.0:
+                failed_wids.update(range(wid, num_queues))
+                break
+            rem_ms = max(1, int(rem_s * 1000))
             try:
-                shm_relay.send_quit(wid)
+                shm_relay.send_quit(wid, timeout_ms=rem_ms)
             except (RuntimeError, OSError):
                 failed_wids.add(wid)
         unfinished_wids: set[int] = set(failed_wids)
-        if len(failed_wids) < len(result_queues or ()):
+        if len(failed_wids) < num_queues:
             # Active requests are aborted before shutdown; wait briefly for
             # healthy lanes to consume quit sentinels without hanging teardown.
             healthy_futs = [
@@ -1024,7 +1032,8 @@ def worker_main(
                 if idx not in failed_wids
             ]
             if healthy_futs:
-                _, not_done = wait_futures(healthy_futs, timeout=5.0)
+                rem_s = max(0.0, quit_deadline - time.monotonic())
+                _, not_done = wait_futures(healthy_futs, timeout=rem_s)
                 if not_done:
                     for idx, fut in enumerate(postprocess_worker_futures):
                         if fut in not_done:
@@ -1228,9 +1237,9 @@ def worker_main(
                                 name="worker_init_status_queue")))
                     delivered, reply = worker_init_status_queue.notify_with_retry_reply(
                         identities_msg,
-                        match=lambda ack: isinstance(ack, tuple) and len(
-                            ack) == 2 and ack[0] == "IDENTITIES_ACK" and
-                        isinstance(ack[1], tuple))
+                        match=lambda ack: isinstance(ack, tuple) and len(ack) ==
+                        2 and ack[0] == "IDENTITIES_ACK" and isinstance(
+                            ack[1], tuple))
                     if not delivered:
                         raise RuntimeError(
                             "Missing rank-zero owner credentials")
@@ -1243,14 +1252,14 @@ def worker_main(
                                      serve_engine_wire_strict=True)))
                     request_queue = resources.enter_context(
                         closing(
-                            IpcQueue(worker_queues.request_queue_addr,
-                                     is_server=True,
-                                     socket_type=zmq.PULL,
-                                     name="worker_request_queue",
-                                     serve_engine_wire_strict=True,
-                                     socket_options={
-                                         zmq.RCVHWM: supervised.rcvhwm
-                                     })))
+                            IpcQueue(
+                                worker_queues.request_queue_addr,
+                                is_server=True,
+                                socket_type=zmq.PULL,
+                                name="worker_request_queue",
+                                serve_engine_wire_strict=True,
+                                socket_options={zmq.RCVHWM:
+                                                supervised.rcvhwm})))
                     frontend_result_queues = [
                         resources.enter_context(
                             closing(
@@ -1512,9 +1521,8 @@ def worker_main(
         publisher_stopped = worker_publisher_stopped or (
             resp_thread is None or not resp_thread.is_alive())
         if is_leader and shm_relay is not None:
-            shm_relay.close(
-                close_error_queues=(resp_thread is None
-                                    or not resp_thread.is_alive()))
+            shm_relay.close(close_error_queues=(
+                resp_thread is None or not resp_thread.is_alive()))
             shm_relay = None
         if is_leader and relay_postproc_pools:
             postproc_shutting_down = True

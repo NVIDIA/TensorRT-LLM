@@ -145,7 +145,7 @@ public:
         mCreated = mIsWriter;
         auto fail = [this](std::string const& msg)
         {
-            closeRing(mCreated);
+            closeRingImpl(mCreated, false);
             throw std::runtime_error(msg);
         };
         struct stat st;
@@ -189,18 +189,28 @@ public:
         }
         mBase = static_cast<uint8_t*>(mapped);
         mData = mBase + kHeaderBytes;
-        mHdr = mIsWriter ? new (mBase) ShmHeader{} : reinterpret_cast<ShmHeader*>(mBase);
-        mCap = mIsWriter ? (mTotalSize - kHeaderBytes) : static_cast<size_t>(mHdr->dataCap);
         if (mIsWriter)
         {
+            mHdr = new (mBase) ShmHeader{};
+            mCap = mTotalSize - kHeaderBytes;
             mHdr->version = kShmVersion;
             mHdr->dataCap = mCap;
             mHdr->magic.store(kShmMagic, kRel);
         }
-        else if (mHdr->magic.load(kAcq) != kShmMagic || mHdr->version != kShmVersion || mCap < kMinCap
-            || mCap > mTotalSize - kHeaderBytes || (mCap & kAlignMask) != 0U)
+        else
         {
-            fail("ShmRing: invalid ring header");
+            mHdr = reinterpret_cast<ShmHeader*>(mBase);
+            if (mHdr->magic.load(kAcq) != kShmMagic)
+            {
+                fail("ShmRing: invalid ring header");
+            }
+            uint32_t const hdrVersion = mHdr->version;
+            mCap = static_cast<size_t>(mHdr->dataCap);
+            if (hdrVersion != kShmVersion || mCap < kMinCap || mCap > mTotalSize - kHeaderBytes
+                || (mCap & kAlignMask) != 0U)
+            {
+                fail("ShmRing: invalid ring header");
+            }
         }
     }
 
@@ -226,47 +236,7 @@ public:
     //! immediately without waiting for inherited parent operations or modifying shared atomics.
     void closeRing(bool unlinkFlag) noexcept
     {
-        mClosing.store(true, kRel);
-        bool const isOwner = (::getpid() == mOwnerPid);
-        if (mHdr != nullptr && isOwner)
-        {
-            futexOp(mHdr->notifySeq, FUTEX_WAKE, 1U);
-            futexOp(mHdr->spaceSeq, FUTEX_WAKE, 1U);
-        }
-        if (isOwner && mActiveOps.load(kAcq) > 0)
-        {
-            std::optional<nb::gil_scoped_release> nogil;
-            if (PyGILState_Check() != 0)
-            {
-                nogil.emplace();
-            }
-            while (mActiveOps.load(kAcq) > 0)
-            {
-                cpuRelax();
-            }
-        }
-        if (mHdr != nullptr && isOwner)
-        {
-            (mIsWriter ? mHdr->closed : mHdr->readerClosed).store(1U, kSeq);
-            futexOp(mHdr->notifySeq, FUTEX_WAKE, 1U);
-            futexOp(mHdr->spaceSeq, FUTEX_WAKE, 1U);
-        }
-        if (mBase != nullptr)
-        {
-            munmap(mBase, mTotalSize);
-            mBase = nullptr;
-            mData = nullptr;
-            mHdr = nullptr;
-        }
-        if (mFd >= 0)
-        {
-            ::close(mFd);
-            mFd = -1;
-        }
-        if (unlinkFlag && isOwner)
-        {
-            unlinkShm();
-        }
+        closeRingImpl(unlinkFlag, true);
     }
 
     //! Push one framed payload into the ring, waiting up to `timeoutMs` for space with the GIL released.
@@ -460,6 +430,51 @@ public:
 private:
     using OpGuard = std::unique_ptr<std::atomic<int>, void (*)(std::atomic<int>*)>;
 
+    void closeRingImpl(bool unlinkFlag, bool publishClose) noexcept
+    {
+        mClosing.store(true, kRel);
+        bool const isOwner = (::getpid() == mOwnerPid);
+        if (publishClose && mHdr != nullptr && isOwner)
+        {
+            futexOp(mHdr->notifySeq, FUTEX_WAKE, 1U);
+            futexOp(mHdr->spaceSeq, FUTEX_WAKE, 1U);
+        }
+        if (isOwner && mActiveOps.load(kAcq) > 0)
+        {
+            std::optional<nb::gil_scoped_release> nogil;
+            if (PyGILState_Check() != 0)
+            {
+                nogil.emplace();
+            }
+            while (mActiveOps.load(kAcq) > 0)
+            {
+                cpuRelax();
+            }
+        }
+        if (publishClose && mHdr != nullptr && isOwner)
+        {
+            (mIsWriter ? mHdr->closed : mHdr->readerClosed).store(1U, kSeq);
+            futexOp(mHdr->notifySeq, FUTEX_WAKE, 1U);
+            futexOp(mHdr->spaceSeq, FUTEX_WAKE, 1U);
+        }
+        if (mBase != nullptr)
+        {
+            munmap(mBase, mTotalSize);
+            mBase = nullptr;
+            mData = nullptr;
+            mHdr = nullptr;
+        }
+        if (mFd >= 0)
+        {
+            ::close(mFd);
+            mFd = -1;
+        }
+        if (unlinkFlag && isOwner)
+        {
+            unlinkShm();
+        }
+    }
+
     OpGuard enterOp() noexcept
     {
         mActiveOps.fetch_add(1, kSeq);
@@ -496,6 +511,9 @@ void initBindings(nb::module_& m)
         .def("close", &ShmRing::closeRing, nb::arg("unlink_shm") = false)
         .def("is_writer_waiting",
             [](ShmRing const& s) { return s.hdr() != nullptr && s.hdr()->writerWaiting.load(kAcq) != 0U; })
+        .def("is_reader_waiting",
+            [](ShmRing const& s) { return s.hdr() != nullptr && s.hdr()->readerWaiting.load(kAcq) != 0U; })
+        .def("is_writer_closed", [](ShmRing const& s) { return !s.hdr() || s.hdr()->closed.load(kAcq) != 0U; })
         .def("is_reader_closed", [](ShmRing const& s) { return !s.hdr() || s.hdr()->readerClosed.load(kAcq) != 0U; })
         .def("is_closed_and_empty",
             [](ShmRing const& s)

@@ -94,11 +94,19 @@ class RpcWorkerMixin:
         if os.environ.get("TRTLLM_SHM_POSTPROC_RELAY", "").strip():
             from .shm_postproc_relay import is_shm_postproc_relay_enabled
 
-            if is_shm_postproc_relay_enabled():
+            try:
+                relay_enabled = is_shm_postproc_relay_enabled()
+            except ValueError as err:
                 logger.warning(
-                    "TRTLLM_SHM_POSTPROC_RELAY is only supported on the MPI/IPC worker_main "
-                    "path and is ignored on RPC/Ray workers."
+                    f"Ignoring invalid TRTLLM_SHM_POSTPROC_RELAY on RPC/Ray worker ({err}); "
+                    "the SHM postproc relay is only supported on the MPI/IPC worker_main path."
                 )
+            else:
+                if relay_enabled:
+                    logger.warning(
+                        "TRTLLM_SHM_POSTPROC_RELAY is only supported on the MPI/IPC worker_main "
+                        "path and is ignored on RPC/Ray workers."
+                    )
         self._postproc_collector_stop.clear()
 
         self._postproc_input_queues = [

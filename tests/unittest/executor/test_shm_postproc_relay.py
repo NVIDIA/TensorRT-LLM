@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import collections
+import dataclasses
 import gc
 import multiprocessing
 import os
@@ -37,7 +38,7 @@ import zmq
 
 from tensorrt_llm.executor import shm_postproc_relay as relay_mod
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
-from tensorrt_llm.executor.ipc import ZeroMqQueue
+from tensorrt_llm.executor.ipc import FusedIpcQueue, ZeroMqQueue
 from tensorrt_llm.executor.shm_postproc_relay import (
     RelayFatalError,
     RelayLaneFaultError,
@@ -81,6 +82,12 @@ class _FakeFinalRsp:
 
     def has_error(self) -> bool:
         return False
+
+
+@dataclasses.dataclass
+class _MetaInput:
+    rsp: object
+    postproc_params: bytes | None = None
 
 
 def _make_res(*, params_transmitted: bool = True) -> SimpleNamespace:
@@ -171,12 +178,23 @@ def test_shm_ring_wrap_timeout_wakeup_fork_and_gc_unlink() -> None:
     with pytest.raises(ValueError, match="exceeds ring capacity"):
         w.push_frame(0, 1, b"x" * (cap - 55), 2, 100)
 
+    # Failed reader attach on invalid header must not write readerClosed or mutate shared bytes.
+    bad_shm = f"/trtllm_badhdr_{pid}_{secrets.token_hex(4)}"
+    bad_p = Path("/dev/shm") / bad_shm.lstrip("/")
+    bad_p.write_bytes(b"\x00" * (4096 + cap))
+    try:
+        with pytest.raises(RuntimeError, match="invalid ring header"):
+            ext.ShmRing(bad_shm, 0)
+        assert bad_p.read_bytes()[:4096] == b"\x00" * 4096
+    finally:
+        bad_p.unlink(missing_ok=True)
+
     # Reader parked in futex wait wakes promptly on push (well under the 5s timeout).
     wake_res: list[object] = []
     wake_t0 = time.monotonic()
     rt = threading.Thread(target=lambda: wake_res.extend(r.pop_batch(1, 5000)))
     rt.start()
-    time.sleep(0.03)
+    assert _wait_until(r.is_reader_waiting, timeout_s=2.0)
     assert w.push_frame(0, 1, b"wake", 3, 500)
     rt.join(timeout=2.0)
     assert not rt.is_alive() and (time.monotonic() - wake_t0) < 1.0
@@ -309,6 +327,23 @@ def test_shm_relay_e2e_split_and_boundary() -> None:
         for obj in (c0, c1, r1):
             obj.close()
     assert not ipc_dir.exists()
+
+    # Graceful close() must drain pending frames during _GRACEFUL_DRAIN_S instead of aborting on alive_fd EOF.
+    rg = ShmPostprocRelay(1, 1, socket_sndhwm=1, lane_stall_timeout_s=5.0)
+    rg_rx: ZeroMqQueue | None = None
+    try:
+        rg.proxy_queues[0].put(["drain_before_exit"])
+        closer = threading.Thread(target=lambda: rg.close(timeout_s=2.0))
+        closer.start()
+        time.sleep(0.08)
+        rg_rx = _open_rx(rg.proxy_queues[0].address, "graceful_drain")
+        assert _recv(rg_rx, lambda xs: len(xs) >= 1) == ["drain_before_exit"]
+        closer.join(timeout=3.0)
+        assert not closer.is_alive()
+    finally:
+        if rg_rx is not None:
+            rg_rx.close()
+        rg.close()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="POSIX SHM relay is Linux-only")
@@ -480,12 +515,13 @@ def test_shm_relay_stall_and_pending_cap_semantics() -> None:
         assert _recv(rx0, lambda xs: len(xs) >= 1) == [big_single]
         assert 0 not in rs.faulted_lanes
 
-        # 2. Once connected (ever_sent=True), closing the peer and pushing past HWM faults lane 0.
+        # 2. Once connected (ever_sent=True), closing the peer and pushing tiny payloads
+        # (well below the 16 KiB byte cap) past HWM faults lane 0 strictly via stall timeout.
         rx0.close()
         rx0 = None
-        for i in range(6):
+        for _ in range(6):
             try:
-                rs.proxy_queues[0].put([b"d" * (8 * 1024)])
+                rs.proxy_queues[0].put([b"d" * 256])
             except RelayLaneFaultError:
                 break
             if 0 in rs.faulted_lanes:
@@ -607,9 +643,58 @@ def test_shm_relay_oversize_split_retries_and_race_safety() -> None:
             assert cid_big in aborted_big and cid_big not in res_big
             assert cid_big not in w_big._refused_client_ids
             assert 0 not in r.faulted_lanes and len(sent_lane1) == 2
+
+            # 2b. Oversized metadata on a dataclass Input does not cause recursive retry, and
+            # an already-oversized ErrorResponse Input raises directly without re-entering send.
+            meta_big = _MetaInput(
+                rsp=_final_rsp(30, 330, b"ok"), postproc_params=b"m" * (1100 * 1024)
+            )
+            with pytest.raises(RelayOversizeFrameError) as meta_exc:
+                r.send_generic(0, [meta_big])
+            assert meta_exc.value.lane_routed_requests == ((30, 330),)
+            got_meta = _recv(rx0, lambda xs: len(xs) >= 1)
+            assert len(got_meta) == 1 and isinstance(got_meta[0].rsp, ErrorResponse)
+            assert got_meta[0].postproc_params is None
+
+            huge_err = _MetaInput(rsp=ErrorResponse(31, "e" * (1100 * 1024), 331))
+            with pytest.raises(RelayOversizeFrameError) as err_exc:
+                r.send_generic(0, [huge_err])
+            assert err_exc.value.failed_requests == ((31, 331),)
+            assert err_exc.value.lane_routed_requests == ()
+
+            # 2c. Multi-item split with an oversized non-response blob (empty failed & routed)
+            # still raises RelayOversizeFrameError instead of succeeding silently.
+            with pytest.raises(RelayOversizeFrameError) as blob_exc:
+                r.send_generic(0, [b"small_ok", b"b" * (1100 * 1024)])
+            assert blob_exc.value.failed_requests == ()
+            assert blob_exc.value.lane_routed_requests == ()
+            assert _recv(rx0, lambda xs: len(xs) >= 1) == [b"small_ok"]
         finally:
             r._queues = orig_queues
             rx0.close()
+
+        # 2d. Frontend error queue configures bounded SNDHWM/LINGER and sends non-blockingly.
+        err_q0 = r.get_error_queue(0)
+        assert err_q0 is not None
+        err_q0.queue.setup_lazily()
+        assert err_q0.queue.socket.getsockopt(zmq.SNDHWM) == relay_mod._ERROR_QUEUE_SNDHWM
+        assert err_q0.queue.socket.getsockopt(zmq.LINGER) == 0
+        nb_q = FusedIpcQueue(
+            (f"ipc://{ipc_dir}/unbound_err.ipc", b"k" * 32),
+            is_server=False,
+            fuse_message=False,
+            socket_type=zmq.PUSH,
+            name="test_nb_err",
+            socket_options={zmq.SNDHWM: 1, zmq.LINGER: 0},
+        )
+        try:
+            t_nb = time.monotonic()
+            with pytest.raises(zmq.Again):
+                for i in range(4):
+                    relay_mod._put_error_nonblocking(nb_q, [ErrorResponse(i, "e", i)])
+            assert (time.monotonic() - t_nb) < 1.0
+        finally:
+            nb_q.close()
 
         # 3. Transient frontend put failure retries without resending succeeded frontend #0.
         sent0, sent1, fail_once = [], [], [True]
@@ -671,8 +756,11 @@ def test_shm_relay_oversize_split_retries_and_race_safety() -> None:
         assert len(d0_sink) == 1 and len(d1_sink) == 1 and not r._pending_err_buckets
         assert isinstance(w_d._fatal_error, RuntimeError)
 
+        put_calls: list[list[int]] = []
+
         class _AlwaysFailQ:
-            def put(self, _items: object) -> None:
+            def put(self, items: object) -> None:
+                put_calls.append([e.client_id for e in items])  # type: ignore[union-attr]
                 raise RuntimeError("persistent frontend failure")
 
             def close(self) -> None:
@@ -684,8 +772,15 @@ def test_shm_relay_oversize_split_retries_and_race_safety() -> None:
         res_dup = {cc: _make_res()}
         w_dup = _make_worker(r.proxy_queues, res_dup, {cc: 416})
         AwaitResponseHelper(w_dup).handle_for_ipc_batched([_final_rsp(cc, 416, is_final=False)])
-        AwaitResponseHelper(w_dup).handle_for_ipc_batched([_final_rsp(cc, 416, is_final=False)])
+        calls_after_exhaust = len(put_calls)
+        assert calls_after_exhaust == 1 + relay_mod._MAX_ERR_PUT_RETRIES
+        assert cc not in res_dup and cc in r._exhausted_cids
         assert not r._pending_err_buckets and isinstance(w_dup._fatal_error, RuntimeError)
+        assert w_dup._error_queue.qsize() == 1
+        # Subsequent polls and responses must NOT reschedule or re-attempt exhausted client_id.
+        AwaitResponseHelper(w_dup).handle_for_ipc_batched([_final_rsp(cc, 416, is_final=False)])
+        AwaitResponseHelper(w_dup).handle_for_ipc_batched([])
+        assert len(put_calls) == calls_after_exhaust
         assert w_dup._error_queue.qsize() == 1
     finally:
         r.close()
@@ -748,7 +843,6 @@ def test_shm_relay_oversize_split_retries_and_race_safety() -> None:
     bw._client_id_to_request_id = {}
     bw._refused_client_ids = set()
     bw._wire_request_origins = None
-    bw._serve_engine_wire_state_key = None
     bw.proxy_holds_results = True
     bw.postproc_config = PostprocWorkerConfig(num_postprocess_workers=0)
     bw.postproc_queues = None
@@ -771,9 +865,18 @@ def test_shm_relay_oversize_split_retries_and_race_safety() -> None:
         set_id=lambda _i: None,
         sampling_params=SimpleNamespace(max_tokens=1, return_perf_metrics=False),
         disaggregated_params=None,
+        multimodal_params=None,
     )
     bw.submit(fake_req)
     assert aborted_rids == [7700]
+    assert 77 not in bw._results and 77 not in bw._client_id_to_request_id
+
+    # If abort_request raises during late cancellation cleanup, submit() still pops result entries.
+    bw._results.clear()
+    bw._client_id_to_request_id.clear()
+    bw._refused_client_ids.clear()
+    bw.abort_request = lambda _cid: (_ for _ in ()).throw(RuntimeError("already aborted"))
+    bw.submit(fake_req)
     assert 77 not in bw._results and 77 not in bw._client_id_to_request_id
 
 
@@ -835,6 +938,12 @@ def test_opt_in_env_validation_worker_lifecycle_and_warnings(
         monkeypatch.delenv(k, raising=False)
     assert not is_shm_postproc_relay_enabled() and get_shm_postproc_relay_capacity_mb() == 64
     assert validate_shm_postproc_relay_env({"TRTLLM_SHM_POSTPROC_RELAY": "yes"}) == (True, 64)
+    assert validate_shm_postproc_relay_env(
+        {
+            "TRTLLM_SHM_POSTPROC_RELAY": "0",
+            "TRTLLM_SHM_POSTPROC_RELAY_CAPACITY_MB": "invalid_when_off",
+        }
+    ) == (False, 64)
     monkeypatch.setenv("TRTLLM_SHM_POSTPROC_RELAY", "invalid_bool")
     with pytest.raises(ValueError, match="TRTLLM_SHM_POSTPROC_RELAY"):
         is_shm_postproc_relay_enabled()
@@ -865,7 +974,7 @@ def test_opt_in_env_validation_worker_lifecycle_and_warnings(
     ):
         pools_created: list[MagicMock] = []
 
-        def _make_pool(max_workers: int = 1, _list=pools_created):
+        def _make_pool(max_workers: int = 1, _list=pools_created, **_kw):
             pm = MagicMock()
             pm.max_workers = max_workers
             pm._processes = {0: _mock_proc()}
@@ -924,7 +1033,7 @@ def test_opt_in_env_validation_worker_lifecycle_and_warnings(
     # 2. Startup failure on worker_process_identities_signal cleans up relay and per-lane pools.
     pools_id: list[MagicMock] = []
 
-    def _make_pool_id(max_workers: int = 1):
+    def _make_pool_id(max_workers: int = 1, **_kw):
         pm = MagicMock()
         pm._processes = {0: _mock_proc()}
         pm.submit.return_value = Future()
@@ -997,7 +1106,7 @@ def test_opt_in_env_validation_worker_lifecycle_and_warnings(
         if mode == "all_ok_timeout":
             futs_n[0].set_result(None)
 
-        def _mk_pool_n(max_workers: int = 1, _ps=pools_n, _fs=futs_n, _m=mode):
+        def _mk_pool_n(max_workers: int = 1, _ps=pools_n, _fs=futs_n, _m=mode, **_kw):
             idx = len(_ps)
             pm = MagicMock()
             pm._processes = {0: _mock_proc(alive_after_term=(_m == "all_ok_timeout" and idx == 1))}
@@ -1006,10 +1115,14 @@ def test_opt_in_env_validation_worker_lifecycle_and_warnings(
             return pm
 
         quits: list[int] = []
+        quit_timeouts: list[int | None] = []
         waited: list[list[Future[object]]] = []
 
-        def _send_quit(wid: int, _q=quits, _m=mode) -> None:
+        def _send_quit(
+            wid: int, *, timeout_ms: int | None = None, _q=quits, _qt=quit_timeouts, _m=mode
+        ) -> None:
             _q.append(wid)
+            _qt.append(timeout_ms)
             if _m == "partial_fail" and wid == 0:
                 raise RelayLaneFaultError(0)
 
@@ -1073,6 +1186,59 @@ def test_opt_in_env_validation_worker_lifecycle_and_warnings(
             for pm in pools_n:
                 pm._processes[0].terminate.assert_called_once()
 
+    # Shared teardown budget caps cumulative send_quit + wait_futures to _RELAY_QUIT_SHUTDOWN_TIMEOUT_S.
+    clock = [100.0]
+    budget_quits: list[tuple[int, int | None]] = []
+    budget_pools = []
+    budget_futs = [Future(), Future(), Future()]
+    for _ in range(3):
+        pm = MagicMock()
+        pm._processes = {0: _mock_proc()}
+        pm.submit.return_value = budget_futs[len(budget_pools)]
+        budget_pools.append(pm)
+
+    def _slow_send_quit(wid: int, *, timeout_ms: int | None = None) -> None:
+        budget_quits.append((wid, timeout_ms))
+        clock[0] += 3.0
+
+    r_budget = SimpleNamespace(
+        shm_name="/fake_b",
+        proxy_queues=[SimpleNamespace(address=addr)] * 3,
+        send_quit=_slow_send_quit,
+        close=MagicMock(),
+        is_child_dead=MagicMock(return_value=None),
+        mark_lane_faulted=MagicMock(),
+    )
+    budget_wait_timeouts: list[float] = []
+
+    def _budget_wait(futs, timeout=None):
+        budget_wait_timeouts.append(timeout)
+        return set(), set(futs)
+
+    pool_iter = iter(budget_pools)
+    with monkeypatch.context() as mp:
+        mp.setenv("TRTLLM_SHM_POSTPROC_RELAY", "1")
+        mp.setattr(wm, "mpi_rank", lambda: 0)
+        mp.setattr(wm, "mpi_comm", lambda: comm)
+        mp.setattr(wm, "set_mpi_session_cpp", lambda _: None)
+        mp.setattr(relay_mod, "ShmPostprocRelay", MagicMock(return_value=r_budget))
+        mp.setattr(wm, "IpcQueue", lambda *_, **__: ipc)
+        mp.setattr(wm, "ProcessPoolExecutor", lambda max_workers=1, **_kw: next(pool_iter))
+        mp.setattr(wm, "get_zmq_wire_mode", lambda: "off")
+        mp.setattr(wm, "wait_futures", _budget_wait)
+        mp.setattr(wm.time, "monotonic", lambda: clock[0])
+        wm.worker_main(
+            worker_queues=WorkerCommIpcAddrs(addr, addr, addr),
+            log_level="info",
+            postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=3),
+            worker_cls=_DummyWorker,
+        )
+    # Lane 0 gets 5000ms, lane 1 gets 2000ms, lane 2 is skipped once deadline elapses.
+    assert budget_quits == [(0, 5000), (1, 2000)]
+    assert budget_wait_timeouts == [0.0]
+    for pm in budget_pools:
+        pm._processes[0].terminate.assert_called_once()
+
     # Default-OFF normal shutdown calls q.put(None) on FusedIpcQueue without relay.
     fused_off = [SimpleNamespace(address=addr, put=MagicMock(return_value=None)) for _ in range(2)]
     pool_off = MagicMock()
@@ -1127,18 +1293,71 @@ def test_opt_in_env_validation_worker_lifecycle_and_warnings(
             )
     assert submitted == []
 
-    # RPC/Ray worker warns when TRTLLM_SHM_POSTPROC_RELAY=1 is set.
-    warns: list[str] = []
+    # RPC/Ray worker warns (never crashes) when TRTLLM_SHM_POSTPROC_RELAY is enabled or malformed.
     from tensorrt_llm.executor import rpc_worker_mixin as rpc_m
 
-    with monkeypatch.context() as mp:
-        mp.setenv("TRTLLM_SHM_POSTPROC_RELAY", "1")
-        mp.setattr(rpc_m.logger, "warning", warns.append)
-        stub = object.__new__(RpcWorkerMixin)
-        stub.postproc_config = PostprocWorkerConfig(num_postprocess_workers=1)
-        stub._postproc_collector_stop = SimpleNamespace(
-            clear=lambda: (_ for _ in ()).throw(StopIteration("stop after warning"))
+    for raw_val in ("1", "invalid_rpc_val"):
+        warns: list[str] = []
+        with monkeypatch.context() as mp:
+            mp.setenv("TRTLLM_SHM_POSTPROC_RELAY", raw_val)
+            mp.setattr(rpc_m.logger, "warning", warns.append)
+            stub = SimpleNamespace(
+                postproc_config=PostprocWorkerConfig(num_postprocess_workers=1),
+                _postproc_collector_stop=SimpleNamespace(
+                    clear=lambda: (_ for _ in ()).throw(StopIteration("stop after warning"))
+                ),
+            )
+            with pytest.raises(StopIteration):
+                RpcWorkerMixin.init_postproc_workers(stub)  # type: ignore[arg-type]
+        assert any("TRTLLM_SHM_POSTPROC_RELAY" in m for m in warns)
+
+    # GenerationExecutorProxy ignores bad capacity when relay is OFF, validates when ON,
+    # and warns when relay is ON with TLLM_ENGINE_PROTO_MODE != 'off'.
+    from tensorrt_llm.llmapi.engine_client import proxy as proxy_m
+
+    def _run_proxy_init(env_overrides: dict[str, str], wire_mode: str) -> list[str]:
+        proxy_warns: list[str] = []
+        llm_args = SimpleNamespace(
+            env_overrides=env_overrides,
+            max_seq_len=None,
+            parallel_config=None,
+            enable_iter_perf_stats=False,
+            garbage_collection_gen0_threshold=None,
+            num_serve_frontends=1,
         )
-        with pytest.raises(StopIteration):
-            stub.init_postproc_workers()
-    assert any("TRTLLM_SHM_POSTPROC_RELAY" in m for m in warns)
+        with monkeypatch.context() as mp:
+            mp.delenv("TRTLLM_SHM_POSTPROC_RELAY", raising=False)
+            mp.delenv("TRTLLM_SHM_POSTPROC_RELAY_CAPACITY_MB", raising=False)
+            mp.setattr(proxy_m, "get_zmq_wire_mode", lambda: wire_mode)
+            mp.setattr(proxy_m.logger, "warning", proxy_warns.append)
+            mp.setattr(
+                proxy_m.GenerationExecutorProxy,
+                "_setup_queues",
+                lambda self: (_ for _ in ()).throw(StopIteration("past relay env check")),
+            )
+            with pytest.raises(StopIteration):
+                proxy_m.GenerationExecutorProxy(
+                    worker_kwargs={"llm_args": llm_args},
+                    model_world_size=1,
+                    mpi_session=SimpleNamespace(submit=MagicMock()),
+                    postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=1),
+                )
+        return proxy_warns
+
+    assert (
+        _run_proxy_init(
+            {"TRTLLM_SHM_POSTPROC_RELAY": "0", "TRTLLM_SHM_POSTPROC_RELAY_CAPACITY_MB": "bad"},
+            "off",
+        )
+        == []
+    )
+    with pytest.raises(ValueError, match="TRTLLM_SHM_POSTPROC_RELAY_CAPACITY_MB"):
+        _run_proxy_init(
+            {"TRTLLM_SHM_POSTPROC_RELAY": "1", "TRTLLM_SHM_POSTPROC_RELAY_CAPACITY_MB": "bad"},
+            "off",
+        )
+    wire_warns = _run_proxy_init(
+        {"TRTLLM_SHM_POSTPROC_RELAY": "1"},
+        "zmq_serve_engine",
+    )
+    assert any("TLLM_ENGINE_PROTO_MODE" in m for m in wire_warns)

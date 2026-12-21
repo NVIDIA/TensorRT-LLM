@@ -1089,8 +1089,13 @@ class BaseWorker(GenerationExecutor):
         with lock:
             if refused is not None and client_id in refused:
                 self._client_id_to_request_id[client_id] = request_id
-                self.abort_request(client_id)
-                self._pop_result(client_id)
+                try:
+                    self.abort_request(client_id)
+                except (RuntimeError, ValueError, OSError) as err:
+                    logger.warning(
+                        f"Failed aborting client_id {client_id}: {err}")
+                finally:
+                    self._pop_result(client_id)
             elif client_id in self._results:
                 self._client_id_to_request_id[client_id] = request_id
 
