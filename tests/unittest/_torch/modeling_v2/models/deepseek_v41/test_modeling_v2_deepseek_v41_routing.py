@@ -430,6 +430,7 @@ CASES = [
           model=_csa2(skip_indexer_for_short_seqs=False)),
     _case("tep8-q-split-threshold", "tep8", "q_split_threshold 4096", model=_csa2(q_split_threshold=4096)),
     _case("deterministic", "dep2", "FORCE_DETERMINISTIC=1", env={"FORCE_DETERMINISTIC": "1"}),
+    _case("deterministic-moe", "dep2", "FORCE_MOE_KERNEL", env={"FORCE_MOE_KERNEL_DETERMINISTIC": "1"}),
     _case("lora", "dep32", "LoRA", fields=dict(lora_config=object())),
     _case("bounded-replay-dep2-context", "dep2", target=_DEP2_TARGET,
           args=dict(bounded_replay_on_generation=True), env={"TRTLLM_DISAGG_ROLE": "context"}),
