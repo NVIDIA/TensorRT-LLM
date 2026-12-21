@@ -534,7 +534,7 @@ def _kv_recipe(algo: str = "FP8") -> dict:
     }
 
 
-@pytest.mark.parametrize("sidecar", ["none", "weights", "kv"])
+@pytest.mark.parametrize("sidecar", ["none", "weights", "kv", "kv-only"])
 def test_modelopt_layerwise_kv_cache(tmp_path: Path, sidecar: str) -> None:
     """Select the source of weight metadata independently from the KV recipe."""
     recipe = _kv_recipe()
@@ -548,6 +548,11 @@ def test_modelopt_layerwise_kv_cache(tmp_path: Path, sidecar: str) -> None:
         }
         _write_modelopt_config(tmp_path, inline=inline, sidecar=recipe)
         expected = QuantAlgo.MIXED_PRECISION
+    elif sidecar == "kv-only":
+        _write_modelopt_config(
+            tmp_path, sidecar={**recipe, "quant_algo": None, "quantized_layers": {}}
+        )
+        expected = None
     elif sidecar == "weights":
         _write_modelopt_config(tmp_path, inline=recipe, sidecar={"quant_algo": "FP8"})
         expected = QuantAlgo.FP8

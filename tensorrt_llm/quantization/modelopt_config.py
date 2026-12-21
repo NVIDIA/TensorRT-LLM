@@ -229,6 +229,9 @@ def read_modelopt_quant_config(
     elif parse_modelopt_layerwise_kv_cache(result):
         # A uniform recipe can still omit layers. Only the listed layers use its format.
         result.pop("kv_cache_quant_algo", None)
+    # KV-only exports can include an empty weight map in hf_quant_config.json.
+    if "kv_cache_quantized_layers" in result and result.get("quantized_layers") == {}:
+        result.pop("quantized_layers")
     return _canonicalize_algos(result)
 
 
