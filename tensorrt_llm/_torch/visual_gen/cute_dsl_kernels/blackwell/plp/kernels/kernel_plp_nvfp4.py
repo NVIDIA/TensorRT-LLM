@@ -121,7 +121,7 @@ from .common import (
     PARTIAL_ROW_PITCH,
     TILE,
     _copy_packed_kv,
-    _pack_fp8_linear_codes,
+    _pack_float8_codes,
     _select_f32,
     _select_i32,
     _tile_max_f32x3,
@@ -190,6 +190,16 @@ ROW_HEADROOM_OCTAVES = 2.75
 ROW_REFERENCE_PHASES = 8
 ROW_REFERENCE_MARGIN_SPLIT = ROW_HEADROOM_OCTAVES * 0.6931471805599453
 LOG2_P8_SCALE_SPLIT = 8.75
+# The kernel stores a probability as an E4M3 float: one sign bit, four exponent bits and three
+# mantissa bits. Its code is that bit pattern read as an integer. The lowest exponent bit has
+# the weight 8, thus the code increases by 8 each time the probability doubles:
+#   1.0 = 0 0111 000 = 56
+#   2.0 = 0 1000 000 = 64
+#   4.0 = 0 1001 000 = 72
+# The softmax path that writes the codes directly calculates the code as a linear function of
+# the score.
+PROBABILITY_EXPONENT_BIAS = 7.0
+PROBABILITY_CODES_PER_OCTAVE = 8.0
 # Added (negated) to a score to take it out of P; exp2 of it is 0 and it cannot be reached by
 # a finite score of the kernel's inputs.
 REMOVED_SCORE = 1.0e30
@@ -3762,14 +3772,19 @@ class BlackwellPlpAttentionForward:
             new_row_max = Float32(0.0)
         elif cutlass.const_expr(self.direct_p_bytes and not range_path):
             # The reference is the row's peak plus its headroom, in the units of the raw scores.
-            direct_mult = octave_mult * Float32(8.0)
+            direct_mult = octave_mult * Float32(PROBABILITY_CODES_PER_OCTAVE)
             if cutlass.const_expr(prepared_step == 0):
                 row_max = row_peak + raw_headroom
             else:
                 any_row_advanced = cute.arch.vote_ballot_sync(tile_max > row_max) != 0
                 if any_row_advanced:
                     row_max = cute.arch.fmax(row_max, row_peak + raw_headroom)
-            offset = Float32((LOG2_P8_SCALE_SPLIT + 7.0) * 8.0) - row_max * direct_mult
+            offset = (
+                Float32(
+                    (LOG2_P8_SCALE_SPLIT + PROBABILITY_EXPONENT_BIAS) * PROBABILITY_CODES_PER_OCTAVE
+                )
+                - row_max * direct_mult
+            )
             new_row_max = Float32(0.0)
         elif cutlass.const_expr(self.local_pv_carry and self.affine_p and range_path):
             delta_raw = row_peak - row_max
@@ -3919,7 +3934,7 @@ class BlackwellPlpAttentionForward:
                         (direct_mult, direct_mult),
                         (offset, offset),
                     )
-                    rP_i32[index // 4] = _pack_fp8_linear_codes(low, high)
+                    rP_i32[index // 4] = _pack_float8_codes(low, high)
             elif cutlass.const_expr(self.local_pv_carry and self.affine_p and range_path):
                 row_sum = self.pack_fp8(rS, minus_max, rP_i32, row_sum, code_mult, offset, True)
             else:

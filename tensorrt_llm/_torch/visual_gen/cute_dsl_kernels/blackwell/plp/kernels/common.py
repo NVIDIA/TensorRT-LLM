@@ -112,18 +112,34 @@ def _tile_max_f32x3(values) -> Float32:
     return cute.arch.fmax(*values) if len(values) == 2 else values[0]
 
 
-def _pack_fp8_linear_codes(low, high) -> Int32:
+def _pack_float8_codes(pair01, pair23) -> Int32:
+    """Four 8-bit float codes in one 32-bit word, from four FP32 numbers.
+
+    A code is the bit pattern of an 8-bit float, read as an integer. Each input is the code that
+    the caller wants, as a real number. The function rounds it to the nearest integer, limits it
+    to 0..255 and puts it in one byte. `pair01` holds inputs 0 and 1. `pair23` holds inputs 2
+    and 3. Input 0 goes to the lowest byte.
+
+    The code increases by a constant each time the value of the float doubles, because the
+    lowest exponent bit has that weight: 4 for E5M2, 8 for E4M3. Thus a code that is a linear
+    function of a score is a float that is an exponential function of the score. The softmax
+    uses this to make probabilities without an exponential instruction. The caller selects the
+    format with the slope and the offset of its linear function. Code 0 is the value 0.0.
+    """
     return cute.arch.inline_ptx(
         "{\n"
         "  .reg .s32 a, b, c, d;\n"
         "  .reg .b32 tail;\n"
+        # Round each input to the nearest integer.
         "  cvt.rni.s32.f32 a, {$r0}; cvt.rni.s32.f32 b, {$r1};\n"
         "  cvt.rni.s32.f32 c, {$r2}; cvt.rni.s32.f32 d, {$r3};\n"
+        # Limit c and d to 0..255 and put them in the two low bytes of `tail`.
         "  cvt.pack.sat.u8.s32.b32 tail, d, c, 0;\n"
+        # Limit a and b to 0..255. The result is the bytes a, b, c, d from the lowest byte.
         "  cvt.pack.sat.u8.s32.b32 {$w0}, b, a, tail;\n"
         "}",
         write_only_types=[Int32],
-        read_only_args=[*low, *high],
+        read_only_args=[*pair01, *pair23],
     )
 
 

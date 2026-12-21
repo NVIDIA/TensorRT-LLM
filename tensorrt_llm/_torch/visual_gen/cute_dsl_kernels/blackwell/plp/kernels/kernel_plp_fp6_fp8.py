@@ -52,7 +52,7 @@ from .common import (
     PARTIAL_ROW_PITCH,
     TILE,
     _copy_packed_kv,
-    _pack_fp8_linear_codes,
+    _pack_float8_codes,
     _select_f32,
     _select_i32,
     _tile_max_f32x3,
@@ -69,6 +69,13 @@ from .tail_plan import TailLimits
 VALUE_ROWS = 136
 SCORE_STEPS = 1024.0
 LOG2_P8_SCALE_SPLIT = 15.75
+# The kernel stores a probability as an E5M2 float: one sign bit, five exponent bits and two
+# mantissa bits. Its code is that bit pattern read as an integer. The lowest exponent bit has
+# the weight 4, thus the code increases by 4 each time the probability doubles:
+#   1.0 = 0 01111 00 = 60
+#   2.0 = 0 10000 00 = 64
+#   4.0 = 0 10001 00 = 68
+# The softmax calculates the code as a linear function of the score.
 PROBABILITY_EXPONENT_BIAS = 15.0
 PROBABILITY_CODES_PER_OCTAVE = 4.0
 ROW_HEADROOM_OCTAVES = 10.0
@@ -1325,7 +1332,7 @@ class _BlackwellRotatedAttention:
                     high = cute.arch.add_packed_f32x2(high, shift)
                 low = cute.arch.fma_packed_f32x2(low, (to_code, to_code), (intercept, intercept))
                 high = cute.arch.fma_packed_f32x2(high, (to_code, to_code), (intercept, intercept))
-                words[i // 4] = _pack_fp8_linear_codes(low, high)
+                words[i // 4] = _pack_float8_codes(low, high)
         else:
             for i in cutlass.range_constexpr(self.key_tile // 4):
                 words[i] = _codes_f16(pairs[2 * i], pairs[2 * i + 1], scale2, offset2)
