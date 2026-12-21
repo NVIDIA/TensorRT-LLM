@@ -517,6 +517,50 @@ def test_wan_teacache_timestep_embedding_matches_condition_embedder(
     assert relative_l2 <= 1e-2 and cosine >= 0.9999 and max_abs <= 1e-3, diagnostic
 
 
+@pytest.mark.parametrize("pipeline_name", ["t2v", "i2v"])
+@torch.no_grad()
+def test_wan_teacache_bf16_standard_embedding_matches_forward(pipeline_name: str) -> None:
+    """Both extractors return the same BF16-rounded embedding as the normal forward path."""
+    from tensorrt_llm._torch.visual_gen.models.wan.pipeline_wan import WanPipeline
+    from tensorrt_llm._torch.visual_gen.models.wan.pipeline_wan_i2v import WanImageToVideoPipeline
+    from tensorrt_llm._torch.visual_gen.models.wan.transformer_wan import WanTimeTextImageEmbedding
+
+    class BF16ModelConfig(DiffusionModelConfig):
+        @property
+        def torch_dtype(self) -> torch.dtype:
+            return torch.bfloat16
+
+    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+        torch.random.default_generator.manual_seed(123)
+        embedder = WanTimeTextImageEmbedding(
+            dim=8,
+            time_freq_dim=8,
+            time_proj_dim=48,
+            text_embed_dim=8,
+            model_config=BF16ModelConfig(device="cpu"),
+        ).eval()
+        assert all(p.dtype == torch.float32 for p in embedder.time_embedder.parameters())
+        embedder.text_embedder.to(torch.bfloat16)
+        torch.nn.init.normal_(embedder.time_proj.weight, std=0.1)
+        torch.nn.init.normal_(embedder.time_proj.bias, std=0.1)
+        encoder_hidden_states = torch.randn(2, 2, 8, dtype=torch.bfloat16)
+        raw_timestep = torch.tensor([750.0, 250.0], dtype=torch.float32)
+        expected = embedder(raw_timestep, encoder_hidden_states)[0].float()
+
+    pipeline = SimpleNamespace(
+        scheduler=SimpleNamespace(config=SimpleNamespace(num_train_timesteps=1000)),
+        pipeline_config=SimpleNamespace(teacache=TeaCacheConfig(use_ret_steps=False)),
+    )
+    pipeline_cls = {"t2v": WanPipeline, "i2v": WanImageToVideoPipeline}[pipeline_name]
+    actual = pipeline_cls._compute_wan_timestep_embedding(
+        pipeline,
+        SimpleNamespace(condition_embedder=embedder),
+        timestep=raw_timestep / 1000,
+        encoder_hidden_states=encoder_hidden_states,
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 class _TupleTransformer(torch.nn.Module):
     def forward(
         self,
