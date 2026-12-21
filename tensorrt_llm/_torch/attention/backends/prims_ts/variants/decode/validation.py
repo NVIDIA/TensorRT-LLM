@@ -87,13 +87,17 @@ def resolve_q_mode(
     qo_indptr: Optional[torch.Tensor],
     max_q_len: Optional[int],
     require_packed_max: bool,
+    packed_query: bool = False,
     validate: bool = True,
 ) -> tuple[bool, Optional[int]]:
-    """Resolve fixed versus packed Q without exposing an internal mode knob."""
+    """Resolve fixed versus packed Q mode and static Q bound."""
 
     if validate:
+        if not isinstance(packed_query, bool):
+            raise TypeError("packed_query must be a bool")
         seq_len_q = validate_seq_len_q(seq_len_q)
-    if qo_indptr is None:
+    is_packed = packed_query or qo_indptr is not None
+    if not is_packed:
         if max_q_len is not None:
             if validate:
                 max_q_len = validate_seq_len_q(max_q_len)
@@ -104,13 +108,12 @@ def resolve_q_mode(
                 )
         return False, seq_len_q
     if max_q_len is None and seq_len_q != 1:
-        # Preserve the legacy name as a packed static-bound alias.  The
-        # nullable qo_indptr alone still selects fixed versus packed storage.
+        # Preserve the legacy name as a packed static-bound alias.
         return True, seq_len_q
     if max_q_len is None:
         if require_packed_max:
             raise ValueError(
-                "max_q_len is required with qo_indptr for the standalone "
+                "max_q_len is required for packed Q in the standalone "
                 "workspace/JIT interface"
             )
         return True, None

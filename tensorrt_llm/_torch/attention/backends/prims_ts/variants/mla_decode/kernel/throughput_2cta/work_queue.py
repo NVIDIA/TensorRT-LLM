@@ -507,8 +507,12 @@ class MlaWorkQueue(WorkQueue):
             self.static_problem_shape_b,
             params.problem_shape_b_fdd,
         )
+        # Grid Z can name a Dv panel when there is only one KV split.
+        split_kv_idx = (
+            Int32(0) if cutlass.const_expr(self.cfg.split_dv) else block_idx[2]
+        )
         return self.make_work_tile_info(
-            (block_idx[0], s_idx, b_idx, block_idx[2]),
+            (block_idx[0], s_idx, b_idx, split_kv_idx),
             Boolean(True),
         )
 

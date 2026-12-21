@@ -15,12 +15,20 @@
 """Caller-owned byte workspaces carved into typed, aligned sections."""
 
 import math
+import threading
 from dataclasses import dataclass
 
 import torch
 
 WORKSPACE_ALIGNMENT = 256
 WORKSPACE_DTYPES = (torch.int8, torch.uint8)
+SIGNED_INT32_MAX = (1 << 31) - 1
+
+CONSTANT_TENSOR_LOCK = threading.Lock()
+CONSTANT_TENSOR_CACHE: dict[
+    tuple[int, torch.dtype, int | float, int], torch.Tensor
+] = {}
+STRIDED_OFFSET_CACHE: dict[tuple[int, int, int], torch.Tensor] = {}
 
 
 @dataclass(frozen=True)
@@ -91,6 +99,148 @@ def validate_workspace_buffer(
             "workspace_buffer is too small: requires at least "
             f"{required_bytes} bytes, got {available_bytes}"
         )
+
+
+def get_cached_constant_tensor(
+    device: torch.device,
+    *,
+    numel: int,
+    dtype: torch.dtype,
+    fill_value: int | float = 0,
+) -> torch.Tensor:
+    """Return a read-only process-lifetime contiguous 1-D constant tensor.
+
+    Backings are power-of-two bucketed per ``(device, dtype, fill_value)`` and
+    never evicted, so captured CUDA graphs referencing slices remain valid even
+    after the planning wrapper is dropped.
+    """
+    if numel <= 0:
+        raise ValueError(f"numel must be positive, got {numel}")
+    if device.type == "cuda":
+        device_index = (
+            torch.cuda.current_device() if device.index is None else device.index
+        )
+        alloc_device = torch.device("cuda", device_index)
+    else:
+        device_index = -1
+        alloc_device = device
+    capacity = 1 << (numel - 1).bit_length()
+    key = (device_index, dtype, fill_value, capacity)
+    with CONSTANT_TENSOR_LOCK:
+        backing = CONSTANT_TENSOR_CACHE.get(key)
+        if backing is None:
+            if device.type == "cuda":
+                with torch.cuda.device(device_index):
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError(
+                            "warm up outside CUDA Graph capture before allocating "
+                            "read-only constant buffers"
+                        )
+                    if fill_value == 0:
+                        backing = torch.zeros(
+                            (capacity,), dtype=dtype, device=alloc_device
+                        )
+                    else:
+                        backing = torch.full(
+                            (capacity,), fill_value, dtype=dtype, device=alloc_device
+                        )
+                    # Finish one-time initialization before publishing so any stream
+                    # on this device can safely read the slice without extra events.
+                    torch.cuda.current_stream(alloc_device).synchronize()
+            else:
+                if fill_value == 0:
+                    backing = torch.zeros((capacity,), dtype=dtype, device=alloc_device)
+                else:
+                    backing = torch.full(
+                        (capacity,), fill_value, dtype=dtype, device=alloc_device
+                    )
+            CONSTANT_TENSOR_CACHE[key] = backing
+    return backing[:numel]
+
+
+def get_cached_strided_offsets(
+    device: torch.device,
+    *,
+    count: int,
+    stride: int,
+) -> torch.Tensor:
+    """Return a read-only process-lifetime Int32 tensor ``[0, stride, ..., (count-1)*stride]``.
+
+    Never evicted, so captured CUDA graphs reading uniform route offsets remain
+    valid after the planning wrapper is dropped.
+    """
+    if count <= 0:
+        raise ValueError(f"count must be positive, got {count}")
+    if stride < 0:
+        raise ValueError(f"stride must be nonnegative, got {stride}")
+    if (count - 1) * stride > SIGNED_INT32_MAX:
+        raise OverflowError(
+            f"strided offsets exceed signed int32: count={count}, stride={stride}"
+        )
+    if device.type == "cuda":
+        device_index = (
+            torch.cuda.current_device() if device.index is None else device.index
+        )
+        alloc_device = torch.device("cuda", device_index)
+    else:
+        device_index = -1
+        alloc_device = device
+    capacity = 1 << (count - 1).bit_length()
+    if stride > 0 and (capacity - 1) * stride > SIGNED_INT32_MAX:
+        capacity = count
+    key = (device_index, stride, capacity)
+    with CONSTANT_TENSOR_LOCK:
+        backing = STRIDED_OFFSET_CACHE.get(key)
+        if backing is None:
+            for (
+                cached_dev,
+                cached_stride,
+                cached_cap,
+            ), cached in STRIDED_OFFSET_CACHE.items():
+                if (
+                    cached_dev == device_index
+                    and cached_stride == stride
+                    and cached_cap >= count
+                ):
+                    backing = cached
+                    break
+        if backing is None:
+            if device.type == "cuda":
+                with torch.cuda.device(device_index):
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError(
+                            "warm up outside CUDA Graph capture before allocating "
+                            "read-only route offset tables"
+                        )
+                    backing = (
+                        torch.arange(capacity, dtype=torch.int64, device=alloc_device)
+                        * int(stride)
+                    ).to(torch.int32)
+                    # Finish one-time initialization before publishing so any stream
+                    # on this device can safely read the slice without extra events.
+                    torch.cuda.current_stream(alloc_device).synchronize()
+            else:
+                backing = (
+                    torch.arange(capacity, dtype=torch.int64, device=alloc_device)
+                    * int(stride)
+                ).to(torch.int32)
+            STRIDED_OFFSET_CACHE[key] = backing
+    return backing[:count]
+
+
+def is_cuda_stream_capturing(device: torch.device | int | None = None) -> bool:
+    """Return whether ``device``'s current CUDA stream is capturing a graph."""
+    if not torch.cuda.is_initialized():
+        return False
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            return False
+        with torch.cuda.device(device):
+            return torch.cuda.is_current_stream_capturing()
+    if isinstance(device, int):
+        with torch.cuda.device(device):
+            return torch.cuda.is_current_stream_capturing()
+    return torch.cuda.is_current_stream_capturing()
 
 
 def workspace_section_view(

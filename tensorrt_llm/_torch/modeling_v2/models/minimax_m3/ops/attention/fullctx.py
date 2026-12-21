@@ -122,9 +122,7 @@ class FullCtxPlanBase:
         )
         self._workspace_buffer = torch.empty(layout.total_bytes, device=device, dtype=torch.int8)
         self.workspace = tsdec_launch.bind_decode_workspace(self._workspace_buffer, layout)
-        self.workspace.split_kv_counter.zero_()
-        self.workspace.cu_seqlens_q.zero_()
-        self.workspace.attention_sinks.zero_()
+        tsdec_launch.decode_workspace_state_slice(self._workspace_buffer, layout).zero_()
         rows = self.GEOMETRY.heads_per_kv * qlen
         if tuple(self.workspace.partial_o.shape) != (
             nreq,

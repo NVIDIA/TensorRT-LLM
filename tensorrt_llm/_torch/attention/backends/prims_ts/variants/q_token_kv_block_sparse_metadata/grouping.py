@@ -153,15 +153,19 @@ def resolve_decode_config(
 ) -> "FmhaDecodeConfig":
     """Resolve the private encoded-page QToken-KvBlock-Sparse-Attention profile without compiling it.
 
-    NVFP4 K/V is transformed into Q's compute dtype before MMA. The transform
-    targets TMEM on the SwapsMmaAb recipe, or SMEM K/V rings on the KeepsMmaAb
-    recipe where ``prefers_nvfp4_keeps`` selects it (from Q's dtype and the
-    group's size and rows). The cache layout (interleaved rows or separate
-    scale tensors) does not affect the choice.
+    Transform-KV storage dtypes are converted into Q's compute dtype before
+    MMA. NVFP4 K/V targets TMEM on the SwapsMmaAb recipe, or SMEM K/V rings on
+    the KeepsMmaAb recipe where ``prefers_nvfp4_keeps`` selects it (from Q's
+    dtype and the group's size and rows); the cache layout (interleaved rows
+    or separate scale tensors) does not affect the choice. FP8 E4M3 K/V with
+    BF16 Q always takes the KeepsMmaAb target, whose transform expands each
+    raw 128-channel E4M3 band into one BF16 D128-band ring stage; it is
+    admitted for fixed queries of at most 64 Q rows per KV head (one Q64
+    tile) at head_dim 256, the qualified geometry.
     """
 
     from ..decode.kernel.device.constants import MIN_LOOP_ITERS_PER_SPLIT
-    from ..decode.kernel.config import nvfp4_keeps_kv_profile
+    from ..decode.kernel.config import fp8_keeps_kv_profile, nvfp4_keeps_kv_profile
 
     heads_q_per_kv = num_qo_heads // num_kv_heads
     validate_group_capacity(
@@ -183,30 +187,55 @@ def resolve_decode_config(
             f"{'packed' if packed_query else 'fixed'} queries and {page_size}-token "
             "fragments"
         )
-    # This route has no QK-BF16/PV-FP8 kernel, so Q, K, and V must match,
-    # except NVFP4 K/V, which is transformed exactly to BF16 for BF16 Q.
+    # Q, K and V match, or K/V is a transform-KV storage dtype that a task
+    # expands exactly into Q's compute dtype before the MMAs: NVFP4 K/V for
+    # BF16 or FP8 Q, and FP8 E4M3 K/V for BF16 Q (every E4M3 value is a BF16
+    # value, so QK and PV run the BF16 route's math). This route has no
+    # QK-BF16/PV-FP8 (k_dtype != v_dtype) kernel.
+    transformed_kv_dtype_key = (
+        k_dtype_key
+        if k_dtype_key == v_dtype_key and k_dtype_key != q_dtype_key
+        else None
+    )
+    use_nvfp4_kv = transformed_kv_dtype_key == "float4_e2m1fn"
+    use_fp8_transform_kv = transformed_kv_dtype_key == "float8_e4m3fn"
     q_token_kv_block_sparse_dtype_supported = (
-        q_dtype_key == k_dtype_key == v_dtype_key
-        and (
-            q_dtype_key == out_dtype_key
-            and q_dtype_key in ("float16", "bfloat16")
-            or (
-                q_dtype_key == "float8_e4m3fn"
-                and out_dtype_key in ("float16", "bfloat16")
+        (
+            q_dtype_key == k_dtype_key == v_dtype_key
+            and (
+                q_dtype_key == out_dtype_key
+                and q_dtype_key in ("float16", "bfloat16")
+                or (
+                    q_dtype_key == "float8_e4m3fn"
+                    and out_dtype_key in ("float16", "bfloat16")
+                )
             )
         )
-    ) or (
-        k_dtype_key == v_dtype_key == "float4_e2m1fn"
-        and q_dtype_key in ("bfloat16", "float8_e4m3fn")
-        and out_dtype_key == "bfloat16"
+        or (
+            use_nvfp4_kv
+            and q_dtype_key in ("bfloat16", "float8_e4m3fn")
+            and out_dtype_key == "bfloat16"
+        )
+        or (
+            use_fp8_transform_kv
+            and q_dtype_key == "bfloat16"
+            and out_dtype_key == "bfloat16"
+        )
     )
-    use_nvfp4_kv = k_dtype_key == "float4_e2m1fn"
     if use_nvfp4_kv and head_dim != 256:
         # The NVFP4 transform stages two 128-channel halves of a 144-byte
         # interleaved row; other widths have no staging or 16-byte row layout.
         raise ValueError(
             "PrimTS QToken-KvBlock-Sparse-Attention supports NVFP4 K/V only "
             f"with head_dim=256; got head_dim={head_dim}"
+        )
+    if use_fp8_transform_kv and head_dim != 256:
+        # The E4M3 band transform is qualified on the D256 one-instance Keeps
+        # recipe (two 128-channel bands per KV128 tile); other widths stay
+        # unqualified.
+        raise ValueError(
+            "PrimTS QToken-KvBlock-Sparse-Attention supports FP8 E4M3 K/V with "
+            f"BF16 Q only with head_dim=256; got head_dim={head_dim}"
         )
     if not (
         page_size in SUPPORTED_PAGE_SIZES
@@ -217,9 +246,24 @@ def resolve_decode_config(
     ):
         raise ValueError(
             "PrimTS QToken-KvBlock-Sparse-Attention requires a supported sparse-fragment size, head_dim in {64,128,192,256}, "
-            "FP16/BF16 Q/K/V with matching output, FP8 Q/K/V with FP16/BF16 output "
-            "or BF16/FP8 Q with NVFP4 K/V and BF16 output, "
+            "FP16/BF16 Q/K/V with matching output, FP8 Q/K/V with FP16/BF16 output, "
+            "BF16/FP8 Q with NVFP4 K/V and BF16 output, "
+            "or BF16 Q with FP8 E4M3 K/V and BF16 output, "
             "and a causal non-windowed mask"
+        )
+    if use_fp8_transform_kv and (
+        packed_query
+        or group_size * heads_q_per_kv > sparse_selection.MAX_FP8_TRANSFORM_TILE_SIZE_Q
+    ):
+        # Packed queries and the Q128 tile have no qualified E4M3 band
+        # transform: the fixed-Q Q64 tile is the one measured and tested.
+        # ``suggest_group_size`` applies the same bounds to its suggestion.
+        raise ValueError(
+            "PrimTS QToken-KvBlock-Sparse-Attention supports FP8 E4M3 K/V with "
+            "BF16 Q only for fixed queries with at most "
+            f"{sparse_selection.MAX_FP8_TRANSFORM_TILE_SIZE_Q} Q rows per KV head "
+            f"(one Q64 KeepsMmaAb tile); got {'packed' if packed_query else 'fixed'} "
+            f"queries and {group_size * heads_q_per_kv} Q rows per KV head"
         )
 
     select_launch = functools.partial(
@@ -234,18 +278,29 @@ def resolve_decode_config(
         split_kv=split_kv,
         nvfp4_kv=use_nvfp4_kv,
     )
-    nvfp4_keeps = use_nvfp4_kv and sparse_selection.prefers_nvfp4_keeps(
-        q_dtype_key, group_size, heads_q_per_kv
+    # Transformed K/V takes the KeepsMmaAb target where the Q-dtype policy
+    # prefers it: always for BF16 Q (NVFP4 and E4M3 K/V), FP8 Q from five
+    # grouped tokens.
+    keeps_transform = (
+        transformed_kv_dtype_key is not None
+        and sparse_selection.prefers_nvfp4_keeps(
+            q_dtype_key, group_size, heads_q_per_kv
+        )
     )
-    if nvfp4_keeps:
+    if keeps_transform:
         # The Keeps target follows Q's dtype policy, preferring Keeps even
         # where Swaps would split KV (it splits with its own one-instance
         # fanout).
         launch = select_launch(q_dtype_key=q_dtype_key, prefer_keeps_mma_ab=True)
-        # The transform writes one D256 FP8 or BF16 stage per KV128 tile of
-        # the one-instance recipe; other launches take Swaps.
-        nvfp4_keeps = nvfp4_keeps_launch_supported(launch)
-    if not nvfp4_keeps:
+        # The NVFP4 transform writes one D256 FP8 or BF16 stage per KV128
+        # tile of the one-instance recipe, the E4M3 transform one BF16 D128
+        # band per raw band; other launches take Swaps.
+        keeps_transform = nvfp4_keeps_launch_supported(launch)
+    # BF16 Q over E4M3 K/V has no Swaps fallback: the policy always prefers
+    # Keeps for BF16 Q, and the admitted geometry (D256, at most 64 Q rows
+    # per KV head) always yields the one-instance KV128 Keeps launch.
+    assert keeps_transform or not use_fp8_transform_kv
+    if not keeps_transform:
         if (
             use_nvfp4_kv
             and group_size * heads_q_per_kv > sparse_selection.MAX_SWAPS_TILE_SIZE_Q
@@ -261,7 +316,7 @@ def resolve_decode_config(
             q_dtype_key="bfloat16" if use_nvfp4_kv else q_dtype_key,
             prefer_keeps_mma_ab=False,
         )
-    if use_nvfp4_kv and not nvfp4_keeps:
+    if use_nvfp4_kv and not keeps_transform:
         # The NVFP4 transform needs a complete warp group: each warp may only
         # address its own 32-lane TMEM quarter. One KV instance frees
         # Softmax1's group for it (interleaved rows move it to warps 16-23,
@@ -299,12 +354,14 @@ def resolve_decode_config(
     }
     if launch.use_keeps_mma_ab:
         q_token_kv_block_sparse_profile["o_stages"] = launch.o_stages
-    if nvfp4_keeps:
+    if keeps_transform:
         q_token_kv_block_sparse_profile.update(
             nvfp4_keeps_kv_profile(
                 tile_size_q=launch.tile_size_q,
                 q_dtype_bytes=1 if q_dtype_key == "float8_e4m3fn" else 2,
             )
+            if use_nvfp4_kv
+            else fp8_keeps_kv_profile(tile_size_q=launch.tile_size_q)
         )
     elif use_nvfp4_kv:
         # Softmax, transform and correction each own one warp group.
@@ -352,6 +409,7 @@ def suggest_group_size(
     seq_len_kv: Optional[int],
     packed_query: bool,
     nvfp4_interleaved_kv: bool = False,
+    kv_dtype: Optional[torch.dtype] = None,
 ) -> int:
     """Implementation of ``suggest_q_token_kv_block_sparse_group_size``."""
 
@@ -378,6 +436,30 @@ def suggest_group_size(
         raise TypeError("packed_query must be a bool")
     if not isinstance(nvfp4_interleaved_kv, bool):
         raise TypeError("nvfp4_interleaved_kv must be a bool")
+    use_fp8_transform_kv = kv_dtype == torch.float8_e4m3fn and q_dtype == torch.bfloat16
+    if kv_dtype is not None and nvfp4_kv:
+        raise ValueError(
+            "kv_dtype must be None with nvfp4_kv=True, which alone selects "
+            f"NVFP4 K/V; got kv_dtype={kv_dtype!r}"
+        )
+    if kv_dtype is not None and not (kv_dtype == q_dtype or use_fp8_transform_kv):
+        raise ValueError(
+            "kv_dtype must be None, q_dtype, or float8_e4m3fn with bfloat16 "
+            f"q_dtype; got kv_dtype={kv_dtype!r} with q_dtype={q_dtype}"
+        )
+    max_tile_size_q = sparse_selection.MAX_TILE_SIZE_Q
+    if use_fp8_transform_kv:
+        # The bounds ``resolve_decode_config`` enforces for this cache: a
+        # suggestion outside them would be refused by planning.
+        max_tile_size_q = sparse_selection.MAX_FP8_TRANSFORM_TILE_SIZE_Q
+        if head_dim != 256 or packed_query or heads_q_per_kv > max_tile_size_q:
+            raise ValueError(
+                "PrimTS QToken-KvBlock-Sparse-Attention supports FP8 E4M3 K/V with "
+                "BF16 Q only with head_dim=256, fixed queries and at most "
+                f"{max_tile_size_q} Q heads per KV head; got head_dim={head_dim}, "
+                f"{'packed' if packed_query else 'fixed'} queries and "
+                f"{heads_q_per_kv} Q heads per KV head"
+            )
     kv_tokens = (
         0 if seq_len_kv is None else validate_positive_int(seq_len_kv, "seq_len_kv")
     )
@@ -397,6 +479,7 @@ def suggest_group_size(
         kv_tokens=kv_tokens,
         packed_query=packed_query,
         nvfp4_interleaved_kv=nvfp4_interleaved_kv,
+        max_tile_size_q=max_tile_size_q,
     )
 
 

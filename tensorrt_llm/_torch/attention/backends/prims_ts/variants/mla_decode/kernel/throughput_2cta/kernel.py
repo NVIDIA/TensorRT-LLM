@@ -57,6 +57,7 @@ from .config import (
     REDUCTION_THREADS_PER_ROW,
     V_TMA_LATENT_ELEMENTS,
     MlaDecodeConfig,
+    SparseSchedule,
     make_mla_decode_config,
 )
 from ..device.constants import LOG2_E, TMEM_DEALLOC_MBAR_THREADS
@@ -85,6 +86,7 @@ from .work_queue import MlaWorkQueue
 from ..device.math import qkv_dtype, canonicalize_softmax_rescale_threshold_log2
 from .nvfp4_kv_load import nvfp4_kv_scratch_bytes
 from ..device.gather import make_sparse_rope_map
+from ..device.sparse_indices import SparseKVIndices
 from ..device.nvfp4_kv import nvfp4_row_bytes, Nvfp4KVConfig, make_whole_record_map
 from ..reduction_topology import (
     ParallelReductionTopology,
@@ -172,6 +174,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
         zero_empty_rows: bool = True,
         softmax_rescale_threshold_log2: float = 0.0,
         fixed_seqlen: bool = False,
+        sparse_schedule: SparseSchedule | None = None,
     ):
         """
         Parameters
@@ -225,6 +228,9 @@ class MlaDecodeTs(Nvfp4KVConfig):
         fixed_seqlen : bool, optional
             ``False`` (default) makes the query lengths runtime launch
             operands; ``True`` compiles for the exact static ``seq_len_q``.
+        sparse_schedule : SparseSchedule, optional
+            Sparse-plan loader, pipeline and epilogue choices (default: the
+            loaders' defaults).
         """
 
         if acc_dtype is None:
@@ -285,10 +291,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
         # Sparse attention binds separate source lists; dense attention uses
         # the ordinary page table. Both reuse the staged KV loaders.
         self.direct_sparse = False
-        self.sparse_gather_warps = 1
-        self.sparse_kv_stages = 0
-        self.sparse_uniform_pages = False
-        self.sparse_balanced_registers = False
+        self.sparse_schedule = sparse_schedule or SparseSchedule()
         self.kv_cache_format = "native"
         self.extra_kv_cache_format = "native"
         self.assume_valid_prefix = False
@@ -739,6 +742,10 @@ class MlaDecodeTs(Nvfp4KVConfig):
                 tile_sched_params, Int32(self.max_active_clusters)
             )
 
+        if cutlass.const_expr(cfg.split_dv):
+            # Each unsplit KV row has two independent D256 output owners.
+            grid = (grid[0], grid[1], 2)
+
         # Initialize workspace for split_kv > 1
         acc_o, acc_lse = self.initialize_workspace(
             Int32(physical_tile_rows),
@@ -1030,10 +1037,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
             self.direct_sparse,
             self.assume_valid_prefix,
             tuple(int(x > 0) for x in self.direct_sparse_capacities),
-            self.sparse_gather_warps,
-            self.sparse_kv_stages,
-            self.sparse_uniform_pages,
-            self.sparse_balanced_registers,
+            self.sparse_schedule,
             self.kv_cache_format,
             self.extra_kv_cache_format,
         )
@@ -1148,6 +1152,11 @@ class MlaDecodeTs(Nvfp4KVConfig):
 
     def make_config(self):
         """Share geometry and resource settings between launch and device code."""
+        if self.sparse_schedule.dv_panels != 1 and (
+            self.static_split_kv != 1 or self.is_var_split_kv
+        ):
+            # Grid Z names the Dv panel, so it cannot also index KV splits.
+            raise ValueError("Dv panels require static_split_kv == 1")
         cfg = make_mla_decode_config(
             mma_qk_tiler_mn=self.mma_qk_tiler_mn,
             mma_pv_tiler_mn=self.mma_pv_tiler_mn,
@@ -1163,10 +1172,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
             cp_world=self.cp_world,
             cp_interleave_size=self.cp_interleave_size,
             lse_base_on_e=self.lse_base_on_e,
-            sparse_gather_warps=self.sparse_gather_warps,
-            sparse_kv_stages=self.sparse_kv_stages,
-            cache_uniform_sparse_pages=self.sparse_uniform_pages,
-            balance_sparse_registers=self.sparse_balanced_registers,
+            sparse_schedule=self.sparse_schedule,
             fuse_output_quant=self.output_quant is not None
             and self.fuse_sparse_epilogue,
             softmax_rescale_threshold_log2=self.softmax_rescale_threshold_log2,
@@ -1178,7 +1184,10 @@ class MlaDecodeTs(Nvfp4KVConfig):
         # CTAs each stage 64 heads without row predicates. Warp 10 is otherwise
         # padding in the sparse FP8 schedule; using it for stores preserves
         # gather/MMA/softmax resources and overlaps output traffic with work.
-        # Split reductions and other geometries retain direct vector stores.
+        # Split reductions, other geometries and plans that store quantized
+        # rows from registers (short lists, >= 1024 rows, see
+        # sparse_selection.tune_native_fp8_2cta_schedule) retain
+        # direct vector stores.
         cfg.use_tma_output = bool(
             self.output_quant is not None
             and self.fuse_sparse_epilogue
@@ -1187,11 +1196,19 @@ class MlaDecodeTs(Nvfp4KVConfig):
             and self.num_heads == 128
             and self.seq_len_q == 1
             and cfg.mma_pv_tiler_mn == (128, 256)
+            and not self.sparse_schedule.quantized_output_from_registers
+        )
+        # Only the FP8 split schedule's slice epilogue applies the folded
+        # scales; the BF16-Q epilogue shares load_rotary_slice and must not fold.
+        cfg.fold_output_norm = bool(
+            self.output_quant is not None
+            and self.sparse_schedule.fold_output_norm
+            and cfg.use_fp8_split_mma_schedule
         )
         # The same whole-tile geometry stores BF16 rows from the correction
         # warps through 32 KiB of swizzled SMEM instead of 32-row strided
         # vector stores, which throttle the LSU that softmax also uses. A
-        # third V stage leaves no SMEM for the staging boxes (GB300 H128
+        # third V or K stage leaves no SMEM for the staging boxes (GB300 H128
         # top-k 512 prefill, 1024 rows: 77.8 -> 76.2 us).
         cfg.stage_bf16_output = bool(
             self.output_quant is None
@@ -1204,6 +1221,7 @@ class MlaDecodeTs(Nvfp4KVConfig):
             and self.num_heads == 128
             and self.seq_len_q == 1
             and cfg.mma_pv_tiler_mn == (128, 256)
+            and cfg.load_k_stage == 2
             and cfg.load_v_stage == 2
         )
         return cfg
@@ -2260,6 +2278,9 @@ def build_mla_decode_task_manager(
         name="smem_q",
     )
 
+    # SparseKVIndices tags every ring entry of a KV tile with the tile's source
+    # (see SmemKResource.tma_load_shared); plain index tensors do not.
+    tile_uniform_source = isinstance(page_offsets, SparseKVIndices)
     if cfg.use_fp8_split_mma_schedule:
         smem_k = SmemKResource(
             # NVFP4 loaders cache graph-live source lengths; dense page IDs
@@ -2274,6 +2295,7 @@ def build_mla_decode_task_manager(
             smem_raw=smem_raw_arr,
             raw_mbar=raw_mbar_arr,
             logical_seq_len_q=logical_seq_len_q,
+            tile_uniform_source=tile_uniform_source,
             cfg=cfg,
             pipeline_config=smem_k_pipeline_cfg,
             name="smem_k",
@@ -2288,6 +2310,7 @@ def build_mla_decode_task_manager(
             smem_raw=smem_raw_arr,
             raw_mbar=raw_mbar_arr,
             logical_seq_len_q=logical_seq_len_q,
+            tile_uniform_source=tile_uniform_source,
             cfg=cfg,
             pipeline_config=smem_v_pipeline_cfg,
             name="smem_v",

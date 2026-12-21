@@ -193,7 +193,7 @@ from ...sage.modes import SageKTransport
 from .tasks.common import PackedContextWorkQueue
 from .tasks.correction import create_correction_task
 from .tasks.epilogue import create_epilogue_task
-from .tasks.load import create_load_task
+from .tasks.load import create_kv_transform_task, create_load_task
 from .tasks.mma import create_mma_task
 from .tasks.scheduler import create_padding_task, create_scheduler_task
 from .tasks.page_offsets import create_page_offsets_task
@@ -239,6 +239,8 @@ class FmhaTs:
     in_qk_dtype : type, optional
         Input tensor dtype for Q and K (default: Float16). Float8E8M0FNU selects
         MXFP8 Q and K, E4M3 data with one E8M0 scale per 32 channels.
+    in_k_dtype : type, optional
+        Physical K input dtype. Defaults to the Q data dtype.
     in_pv_dtype : type, optional
         Input tensor dtype for V (default: Float16).
     out_dtype : type, optional
@@ -282,8 +284,8 @@ class FmhaTs:
         Issue the fp8 PV UMMAs with K=64 per instruction.
     two_cta_umma : bool, optional
         Issue the QK and PV UMMAs in ``cta_group::2`` across a 2-CTA cluster, each
-        CTA staging half of every K/V tile. Dense contiguous query-paired D128 with
-        bf16 or E4M3 QK, launched non-persistently.
+        CTA staging half of every K/V tile. Dense contiguous clusters pair Q-row
+        tiles. Paged mixed causal clusters pair Q heads in the same KV group.
     use_paged_kv : bool, optional
         Read K/V from a physical page pool through a fixed block table.
     num_tokens_per_page : int, optional
@@ -301,7 +303,7 @@ class FmhaTs:
     enable_pdl : bool, optional
         Launch with programmatic dependent launch (PDL): every CTA waits for
         the preceding grid before it reads global memory and releases the
-        dependent grid after its last global write (default: False).
+        dependent grid once its TMEM is deallocated (default: False).
     """
 
     def __init__(
@@ -323,6 +325,7 @@ class FmhaTs:
         h_r: int = 1,
         enable_skip_correction: bool = True,
         uses_ldtm_stat: bool = False,
+        in_k_dtype: type | None = None,
         fp8_psmem_early_token: bool = False,
         d192_p_in_smem: bool = False,
         kv_ring_stages: int = 0,
@@ -344,10 +347,26 @@ class FmhaTs:
         enable_pdl: bool = False,
     ) -> None:
         """Initialize mode-specific tiling, dtype, and schedule configuration."""
+        q_dtype = in_qk_dtype or cutlass.Float16
+        # MXFP8 Q/K names the E8M0 scale dtype. The operands are E4M3.
+        if in_qk_dtype == cutlass.Float8E8M0FNU:
+            q_dtype = cutlass.Float8E4M3FN
+
+        cfg = FmhaConfig(
+            q_dtype=q_dtype,
+            k_dtype=in_k_dtype or q_dtype,
+            v_dtype=in_pv_dtype or cutlass.Float16,
+        )
+        if cfg.k_dtype != cfg.q_dtype and not cfg.is_mixed_precision_kv:
+            raise ValueError(
+                "Unsupported input dtype combination for native context K/V conversion"
+            )
+        two_cta_mixed = two_cta_umma and cfg.is_mixed_precision_kv
         head_paired = resolve_head_paired_mode(
             head_paired=head_paired,
             is_causal=is_causal,
             window_size_left=window_size_left,
+            clusters_query_heads=two_cta_mixed,
         )
         if causal_single_kv_tile and (not is_causal or head_paired):
             raise ValueError(
@@ -387,13 +406,6 @@ class FmhaTs:
         self.exhaustive_deadlock_race_check = exhaustive_deadlock_race_check
         self.use_blackwell_tma_oob_workaround = use_blackwell_tma_oob_workaround
 
-        q_dtype = in_qk_dtype or cutlass.Float16
-        k_dtype = in_qk_dtype or cutlass.Float16
-        # MXFP8 Q/K names the E8M0 scale dtype. The operands are E4M3.
-        if in_qk_dtype == cutlass.Float8E8M0FNU:
-            q_dtype = k_dtype = cutlass.Float8E4M3FN
-        v_dtype = in_pv_dtype or cutlass.Float16
-
         o_dtype = out_dtype or cutlass.Float16
         # Reject unsupported (data, scale) pairs before choosing tiles.
         quant_output_format(o_dtype, out_sf_dtype)
@@ -409,36 +421,76 @@ class FmhaTs:
         # Round the MMA extent to the next power of two, with a 64-wide minimum.
         # Global Q/K rows stay compact; TMA zero-fills partial shared tiles.
         padded_d = 1 << (max(d, 64) - 1).bit_length()
-        cfg = FmhaConfig()
+        if cfg.is_fp8_q_nvfp4_kv and not (
+            use_paged_kv
+            and d == d_v
+            and mma_tiler_mn == (128, 128)
+            and (
+                (
+                    d == 128
+                    and not two_cta_umma
+                    and head_paired == (window_size_left > 0)
+                )
+                or (two_cta_mixed and not head_paired and d == 256)
+            )
+        ):
+            raise ValueError(
+                "NVFP4 context requires 128x128 tiles and a supported D128 or D256 conversion schedule"
+            )
+        v_dtype = cfg.v_mma_dtype
         cfg.logical_head_dim_qk = d
         cfg.out_sf_dtype = out_sf_dtype
         cfg.enable_pdl = enable_pdl
-        if two_cta_umma and (
+        if two_cta_umma and (use_paged_kv or cfg.is_mixed_precision_kv):
+            if not (
+                (cfg.is_bf16_q_fp8_kv or (cfg.is_fp8_q_nvfp4_kv and d == 256))
+                and (is_causal or not use_paged_kv or cfg.is_fp8_q_nvfp4_kv)
+                and (
+                    not is_persistent
+                    or (
+                        cfg.is_bf16_q_fp8_kv
+                        and use_paged_kv
+                        and window_size_left > 0
+                        and not is_clc_dynamic
+                    )
+                )
+                and not head_paired
+                and h_r % 2 == 0
+                and d == d_v
+                and d in (128, 256)
+                and mma_tiler_mn == (128, 128)
+                and (not use_paged_kv or 2 * num_tokens_per_page <= mma_tiler_mn[1])
+                and not has_variable_window
+            ):
+                raise ValueError(
+                    "Two-CTA mixed context requires 128x128 tiles and pairs of Q heads sharing one KV head; paged BF16 Q also requires causal masking"
+                )
+        elif two_cta_umma and (
             is_persistent
             or is_causal
             or has_variable_window
             or head_paired
-            or use_paged_kv
-            or d != 128
-            or d_v != 128
+            or d not in (128, 256)
+            or d_v != d
             or q_dtype.width not in (8, 16)
             or q_dtype == cutlass.Int8
         ):
             raise ValueError(
-                "two-CTA UMMA requires the non-persistent dense contiguous "
-                "query-paired D128 context kernel with 16-bit or E4M3 QK"
+                "two-CTA UMMA requires non-persistent dense contiguous query-paired context "
+                "with 16-bit or E4M3 QK"
             )
         cfg.two_cta_umma = two_cta_umma
         if two_cta_umma:
             cfg.cluster_shape_mn = (2, 1)
         cfg.vc_attention = vc_attention
-        cfg.fp8_psmem_early_token = fp8_psmem_early_token
         self.cfg = cfg
         self.runtime_dense_tail = False
         # Compact Q and staged O fit two resident query tiles plus the K/V
         # ring. Pairing overlaps the two softmax groups with MMA work.
         paired_mla = (d, d_v) == (192, 128) and not has_variable_window
-        if d > 128 and not paired_mla:
+        # A sliding-window cluster gives both CTAs the same 128-row Q tile
+        # origin for the first KV tile and the two-sided softmax mask.
+        if (d > 128 and not paired_mla) or (two_cta_mixed and window_size_left > 0):
             cfg.num_qkv_instances = 1
         cfg.use_paged_kv = use_paged_kv
         # Keep correction statistics disjoint from the S/P TMEM columns for
@@ -472,7 +524,7 @@ class FmhaTs:
         if enable_skip_correction and not cfg.vc_attention and v_dtype.width == 16:
             cfg.corr_skip_threshold_log2 = CORR_SKIP_THRESHOLD_LOG2
         cfg.uses_ldtm_stat = uses_ldtm_stat
-        cfg.fp8_psmem_early_token = fp8_psmem_early_token
+        cfg.fp8_psmem_early_token = fp8_psmem_early_token or cfg.is_fp8_q_nvfp4_kv
         cfg.d192_p_in_smem = d192_p_in_smem
         cfg.kv_ring_stages = kv_ring_stages
         cfg.umma_fp8_k64 = umma_fp8_k64
@@ -483,16 +535,15 @@ class FmhaTs:
         cfg.pv_acc_dtype = pv_acc_dtype or cutlass.Float32
 
         # Store dtypes as compile-time constants
-        cfg.q_dtype = q_dtype
-        cfg.k_dtype = k_dtype
-        cfg.v_dtype = v_dtype
         cfg.o_dtype = o_dtype
         cfg.head_paired = head_paired
         cfg.is_causal = is_causal
         cfg.h_r = h_r
         cfg.has_variable_window = has_variable_window
-        balance_causal_workload = balance_causal_workload or (
-            is_causal and is_clc_dynamic and not cfg.single_qkv_instance
+        balance_causal_workload = (
+            two_cta_mixed
+            or balance_causal_workload
+            or (is_causal and is_clc_dynamic and not cfg.single_qkv_instance)
         )
 
         if head_paired and cfg.vc_attention:
@@ -511,12 +562,14 @@ class FmhaTs:
             if cfg.single_qkv_instance:
                 configure_single_instance_tmem_layout(cfg)
                 configure_single_instance_warp_layout(cfg)
+            if cfg.has_kv_transform_warpgroup:
+                configure_kv_transform_warpgroup(cfg)
             configure_smem_shapes(cfg)
             validate_tmem_columns(cfg)
             configure_head_paired_tma_copy_metadata(
                 cfg,
                 q_dtype=q_dtype,
-                k_dtype=k_dtype,
+                k_dtype=q_dtype,
                 v_dtype=v_dtype,
                 o_dtype=o_dtype,
             )
@@ -551,6 +604,9 @@ class FmhaTs:
             configure_single_instance_tmem_layout(cfg)
             configure_single_instance_warp_layout(cfg)
 
+        if cfg.has_kv_transform_warpgroup:
+            configure_kv_transform_warpgroup(cfg)
+
         # Pipeline stages and SMEM shapes (stages, elements_per_stage)
         configure_smem_shapes(cfg)
         validate_tmem_columns(cfg)
@@ -582,7 +638,7 @@ class FmhaTs:
         cfg.tma_copy_kv_granu_elems = (
             cfg.tma_copy_kv_elements // cfg.tma_copy_kv_stage_iters
         )
-        cfg.tma_copy_kv_bytes = cfg.tma_copy_kv_elements * k_dtype.width // 8
+        cfg.tma_copy_kv_bytes = cfg.tma_copy_kv_elements * q_dtype.width // 8
 
         # TMA copy granularity for V
         v_inner_dim_size = cfg.smem_v_head_dim * v_dtype.width // 8
@@ -597,6 +653,10 @@ class FmhaTs:
             cfg.tma_copy_v_iters = 1
             cfg.tma_copy_v_granu_inner = cfg.pv_n_per_cta
             cfg.tma_copy_v_stage_iters = 1
+            if cfg.splits_v_by_tokens:
+                # Two 128-byte BF16 swizzle bands per CTA, over half the tokens.
+                cfg.tma_copy_v_granu_inner = 64
+                cfg.tma_copy_v_stage_iters = 2
         cfg.tma_copy_v_granu_elems = (
             cfg.tma_copy_kv_elements // cfg.tma_copy_v_stage_iters
         )
@@ -641,6 +701,7 @@ class FmhaTs:
         stream: cuda_drv.CUstream,
         q_scales: cute.Tensor | None = None,
         k_scales: cute.Tensor | None = None,
+        v_scales: cute.Tensor | None = None,
         cum_seqlen_q: cute.Tensor | None = None,
         cum_seqlen_k: cute.Tensor | None = None,
         max_seqlen_q: Int32 | None = None,
@@ -757,12 +818,18 @@ class FmhaTs:
             tma_v_swizzle = cuda.TensorMapSwizzle.s32b
 
         q_box_dims = (1, cfg.qk_mma_tiler[0], 1, cfg.tma_copy_q_granu_inner)
-        kv_box_dims = (1, cfg.kv_tile_rows_per_cta, 1, cfg.tma_copy_kv_granu_inner)
+        kv_pack = 2 if cfg.is_fp8_q_nvfp4_kv else 1
+        kv_box_dims = (
+            1,
+            cfg.kv_tile_rows_per_cta,
+            1,
+            cfg.tma_copy_kv_granu_inner // kv_pack,
+        )
         v_box_dims = (
             1,
             cfg.pv_mma_tiler[2],
             1,
-            cfg.tma_copy_v_granu_inner,
+            cfg.tma_copy_v_granu_inner // kv_pack,
         )
         o_box_dims = (1, cfg.epi_tile[0], 1, cfg.tma_copy_o_granu_inner)
         stride_order = (3, 2, 1, 0)
@@ -829,6 +896,10 @@ class FmhaTs:
                 l2_promotion=cuda.TensorMapL2Promotion.none,
             )
 
+        if cutlass.const_expr(cfg.is_mixed_precision_kv):
+            # The converter reads linear input packets and swizzles the MMA operands.
+            tma_qkv_swizzle = cuda.TensorMapSwizzle.none
+            tma_v_swizzle = cuda.TensorMapSwizzle.none
         if cutlass.const_expr(cfg.use_paged_kv):
             # Paged-KV path: K/V are compact pool tensors with shape
             # (total_pages, h_kv, num_tokens_per_page, d). The TMA box covers
@@ -846,13 +917,18 @@ class FmhaTs:
                 1,
                 1,
                 cfg.num_tokens_per_page,
-                cfg.tma_copy_kv_granu_inner,
+                cfg.tma_copy_kv_granu_inner // (2 if cfg.is_fp8_q_nvfp4_kv else 1),
             )
             paged_v_box_dims = (
                 1,
                 1,
                 cfg.num_tokens_per_page,
-                cfg.tma_copy_v_granu_inner,
+                (
+                    cfg.pv_n_per_cta
+                    if cfg.splits_v_by_tokens
+                    else cfg.tma_copy_v_granu_inner
+                )
+                // (2 if cfg.is_fp8_q_nvfp4_kv else 1),
             )
             tma_k_desc = cuda.create_tensor_map_tiled_from_view(
                 k_cute,
@@ -929,6 +1005,11 @@ class FmhaTs:
             )
         if cutlass.const_expr((cfg.quant_output is not None) != (o_sf is not None)):
             raise ValueError("o_sf is required only by a quantized-output kernel")
+
+        if cutlass.const_expr(
+            cfg.is_fp8_q_nvfp4_kv and (k_scales is None or v_scales is None)
+        ):
+            raise ValueError("NVFP4 context needs E4M3 block scales for K and V")
 
         # Compute tile scheduler and grid
         if cutlass.const_expr(cum_seqlen_q is None):
@@ -1042,6 +1123,7 @@ class FmhaTs:
                 vc_k_scale,
                 q_scales,
                 k_scales,
+                v_scales,
                 tile_sched_params,
                 softmax_scale_operand,
                 output_scale,
@@ -1102,6 +1184,7 @@ class FmhaTs:
         vc_k_scale: cute.Tensor | None,
         q_scales: cute.Tensor | None,
         k_scales: cute.Tensor | None,
+        v_scales: cute.Tensor | None,
         tile_sched_params: (
             utils.PersistentTileSchedulerParams
             | utils.ClcDynamicPersistentTileSchedulerParams
@@ -1194,6 +1277,7 @@ class FmhaTs:
             tma_o_desc=tma_o_desc.get_ptr(),
             q_scales=q_scales,
             k_scales=k_scales,
+            v_scales=v_scales,
             cum_seqlen_q=cum_seqlen_q,
             cum_seqlen_k=cum_seqlen_k,
             g_block_tables=block_tables,
@@ -1390,16 +1474,14 @@ class FmhaTs:
             tmem_alloc_cols = Int32(cfg.tmem_alloc_cols)
             tmem_ptr = prims.make_tmem_ptr(tmem_ptr_i32.load(), cutlass.Int8)
             prims.tcgen05_dealloc(tmem_ptr, tmem_alloc_cols, group=tmem_cta_group)
-
-        if cutlass.const_expr(cfg.enable_pdl):
-            # Every CTA, including one whose request is empty, releases the
-            # dependent grid once all of its warps have issued their last
-            # global write.
-            prims.barrier_cta_sync(
-                cfg.tmem_bar_id,
-                thread_count=cfg.block_warps * cute.arch.WARP_SIZE,
-            )
-            prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
+            if cutlass.const_expr(cfg.enable_pdl):
+                # Every CTA, including one whose request is empty, deallocates
+                # here; one thread then releases the dependent grid. No
+                # CTA-wide sync: a dependent's griddepcontrol.wait returns only
+                # after this whole grid has completed and its stores are
+                # visible.
+                if prims.elect_sync():
+                    prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
 
 
 def build_context_task_manager(
@@ -1419,6 +1501,7 @@ def build_context_task_manager(
     vc_k_scale: cute.Tensor | None = None,
     q_scales: cute.Tensor | None = None,
     k_scales: cute.Tensor | None = None,
+    v_scales: cute.Tensor | None = None,
     vc_repair_tiles: int = 0,
     cum_seqlen_q: cute.Tensor | None,
     cum_seqlen_k: cute.Tensor | None,
@@ -1709,9 +1792,10 @@ def build_context_task_manager(
     )
     tmem_p0_pipeline_cfg = PipelineConfig.create_async_umma_pipeline_cfg(
         num_stages=cfg.mma_softmax_stage,
-        producer_group=softmax_group,
+        producer_group=softmax_group_umma,
         consumer_group=umma_hw_group,
         cta_layout_vmnk=cluster_shape_vmnk,
+        **tma_umma_leader_kwargs,
     )
     tmem_o_pipeline_cfg = PipelineConfig.create_umma_async_pipeline_cfg(
         num_stages=cfg.mma_corr_stage,
@@ -1831,11 +1915,43 @@ def build_context_task_manager(
         page_offsets_v=smem_page_offsets_v,
         block_tables=g_block_tables,
     )
+    raw_kv = None
+    if cfg.is_mixed_precision_kv:
+        transform_group = pipeline.CooperativeGroup(Agent.Thread, 128)
+        # Raw TMA completion is CTA-local. Both converters must publish their
+        # halves to the leader before the cluster MMA can consume the operand.
+        raw_kv = SmemKVResource(
+            tma_k_desc=tma_k_desc,
+            tma_v_desc=tma_v_desc,
+            pipeline_config=PipelineConfig.create_tma_async_pipeline_cfg(
+                num_stages=cfg.raw_kv_stages,
+                num_bytes=cfg.raw_kv_stage_bytes,
+                producer_group=tma_producer_group,
+                consumer_group=transform_group,
+                cta_layout_vmnk=(1, 1, 1, 1),
+            ),
+            role="raw",
+            name="smem_raw_kv",
+            k_scales=k_scales,
+            v_scales=v_scales,
+            **kv_resource_kwargs,
+        )
+        smem_kv_pipeline_cfg = PipelineConfig.create_async_umma_pipeline_cfg(
+            num_stages=cfg.kv_stage_k,
+            producer_group=pipeline.CooperativeGroup(
+                Agent.Thread, 128 * cfg.cta_group_size
+            ),
+            consumer_group=umma_hw_group,
+            cta_layout_vmnk=cluster_shape_vmnk,
+            advance_on_wait=True,
+            **tma_umma_leader_kwargs,
+        )
     smem_kv = SmemKVResource(
         tma_k_desc=tma_k_desc,
         tma_v_desc=None if split_kv else tma_v_desc,
         pipeline_config=smem_kv_pipeline_cfg,
         k_scales=k_scales,
+        v_scales=v_scales,
         role="k" if split_kv else "kv",
         name="smem_k" if split_kv else "smem_kv",
         **kv_resource_kwargs,
@@ -2212,7 +2328,7 @@ def build_context_task_manager(
     load_task = create_load_task(
         gmem_qkv,
         smem_q,
-        smem_kv,
+        smem_kv if raw_kv is None else raw_kv,
         smem_v,
         work_queue,
         smem_page_offsets_kv=smem_page_offsets_kv,
@@ -2282,6 +2398,9 @@ def build_context_task_manager(
         tmem_stats_done_0,
         tmem_stats_done_1,
         work_queue,
+        nvfp4_operands=(gmem_qkv, raw_kv, smem_kv)
+        if cfg.is_fp8_q_nvfp4_kv and not cfg.has_kv_transform_warpgroup
+        else None,
         **domain_n_minus_1_kwargs,
     )
     epilogue_task: Task | None = None
@@ -2348,6 +2467,12 @@ def build_context_task_manager(
     if softmax1_task is not None:
         task_list.append(softmax1_task)
     task_list.extend([correction_task, mma_task, load_task])
+    if cfg.has_kv_transform_warpgroup:
+        task_list.append(
+            create_kv_transform_task(
+                gmem_qkv, raw_kv, smem_kv, work_queue, **domain_n_kwargs
+            )
+        )
     if epilogue_task is not None:
         task_list.append(epilogue_task)
     if freed_epilogue_task is not None:
@@ -2388,6 +2513,9 @@ def build_context_task_manager(
         smem_q: scheduler_deps(gmem_qkv),
         smem_kv: scheduler_deps(*smem_kv_deps),
     }
+    if raw_kv is not None:
+        resource_dependency_graph[raw_kv] = scheduler_deps(*smem_kv_deps)
+        resource_dependency_graph[smem_kv] = scheduler_deps(raw_kv, gmem_qkv)
     if cfg.split_kv_pipelines:
         smem_v_deps: list[MemoryResource] = [gmem_qkv]
         if smem_page_offsets_v is not None:
@@ -2456,6 +2584,7 @@ def build_context_task_manager(
 
     add_smem_resource(smem_q)
     add_smem_resource(smem_kv)
+    add_smem_resource(raw_kv)
     if cfg.split_kv_pipelines:
         add_smem_resource(smem_v)
     if smem_mu is not None:
@@ -2648,6 +2777,7 @@ def build_fmha_task_manager(
     num_kv_tiles: int | Int32,
     q_scales: cute.Tensor | None = None,
     k_scales: cute.Tensor | None = None,
+    v_scales: cute.Tensor | None = None,
     variable_window_token_starts: cute.Tensor | None = None,
     variable_window_token_ends: cute.Tensor | None = None,
     variable_window_cta_starts: cute.Tensor | None = None,
@@ -2755,6 +2885,7 @@ def build_fmha_task_manager(
         vc_k_scale=vc_k_scale,
         q_scales=q_scales,
         k_scales=k_scales,
+        v_scales=v_scales,
         vc_repair_tiles=vc_repair_tiles,
         cum_seqlen_q=cum_seqlen_q,
         cum_seqlen_k=cum_seqlen_k,
@@ -2890,7 +3021,7 @@ def configure_head_dim_staging(
         if not (
             cfg.logical_head_dim_qk == 192
             and cfg.single_qkv_instance
-            and cfg.q_dtype.width == cfg.v_dtype.width == 16
+            and cfg.q_dtype.width == cfg.v_mma_dtype.width == 16
         ):
             raise ValueError(
                 "Full D192 staging requires single-instance D192 with 16-bit Q/K/V"
@@ -3009,7 +3140,9 @@ def configure_kv_ring_depths(cfg: FmhaConfig, *, is_clc_dynamic: bool) -> None:
 
     MXFP8 Q/K also splits the rings, since only the K stages carry a scale atom
     and one ring has one transaction byte count."""
-    cfg.split_kv_pipelines = cfg.k_dtype.width != cfg.v_dtype.width or cfg.use_mxfp8_qk
+    cfg.split_kv_pipelines = (
+        cfg.q_dtype.width != cfg.v_mma_dtype.width or cfg.use_mxfp8_qk
+    )
     cfg.kv_stage_k = cfg.kv_stage
     cfg.kv_stage_v = cfg.kv_stage
     if not cfg.split_kv_pipelines:
@@ -3043,12 +3176,12 @@ def configure_kv_ring_depths(cfg: FmhaConfig, *, is_clc_dynamic: bool) -> None:
     )
     kv_rows_per_cta = cfg.qk_mma_tiler[1] // cfg.cta_group_size
     k_stage_footprint = (
-        kv_rows_per_cta * kv_head_dim * cfg.k_dtype.width // 8
+        kv_rows_per_cta * kv_head_dim * cfg.q_dtype.width // 8
         + (MX_SCALE_TILE_BYTES if cfg.use_mxfp8_qk else 0)
         + PIPELINE_BARRIER_BYTES_PER_STAGE
     )
     v_stage_footprint = (
-        kv_rows_per_cta * kv_head_dim * cfg.v_dtype.width // 8
+        kv_rows_per_cta * kv_head_dim * cfg.v_mma_dtype.width // 8
         + PIPELINE_BARRIER_BYTES_PER_STAGE
     )
     if cfg.vc_restores_means:
@@ -3114,6 +3247,15 @@ def configure_pipeline_stages(
             is_clc_dynamic=is_clc_dynamic,
         )
     configure_kv_ring_depths(cfg, is_clc_dynamic=is_clc_dynamic)
+    if cfg.is_mixed_precision_kv:
+        if cfg.clusters_query_heads:
+            # A fourth FP8 MMA operand fits in the space of the smaller NVFP4 raw ring.
+            cfg.kv_stage = 4 if cfg.is_fp8_q_nvfp4_kv else 3
+        elif cfg.is_fp8_q_nvfp4_kv:
+            cfg.kv_stage = 4  # Two K/V pairs shared across two Q tiles.
+        else:
+            cfg.kv_stage -= 1  # Reserve space for two half-width input stages.
+        cfg.kv_stage_k = cfg.kv_stage_v = cfg.kv_stage
 
 
 def configure_single_instance_tmem_layout(cfg: FmhaConfig) -> None:
@@ -3142,6 +3284,15 @@ def configure_single_instance_warp_layout(cfg: FmhaConfig) -> None:
     cfg.num_regs_softmax = 200
     cfg.num_regs_correction = 192
     cfg.num_regs_other = 112
+
+
+def configure_kv_transform_warpgroup(cfg: FmhaConfig) -> None:
+    """Append the converter after the MMA, load and scheduler warpgroup."""
+    cfg.block_warps += 4
+    # Leave register capacity for the additional converter warpgroup.
+    cfg.num_regs_softmax = 176 if cfg.single_qkv_instance else 144
+    cfg.num_regs_correction = 160 if cfg.single_qkv_instance else 96
+    cfg.num_regs_other = 64 if cfg.single_qkv_instance else 48
 
 
 def configure_smem_shapes(cfg: FmhaConfig) -> None:
@@ -3177,6 +3328,7 @@ def context_pipeline_stage_counts(
     counts = {
         "smem_q": cfg.q_stage,
         "smem_kv": kv_stages,
+        "smem_raw_kv": cfg.raw_kv_stages,
         "smem_page_offsets": (
             sum(cfg.page_offset_pipeline_stage_counts)
             if cfg.stages_page_offsets_in_smem
@@ -3219,7 +3371,7 @@ def infer_single_instance_kv_stages(
         is_clc_dynamic=is_clc_dynamic,
         page_table_window_entries=page_table_window_entries,
     )
-    kv_dtype_width = max(cfg.k_dtype.width, cfg.v_dtype.width)
+    kv_dtype_width = max(cfg.q_dtype.width, cfg.v_mma_dtype.width)
     kv_head_dim = (
         cfg.head_dim_per_stage_kv if cfg.stage_kv_by_head_dim else cfg.qk_mma_tiler[2]
     )
@@ -3345,12 +3497,16 @@ def resolve_head_paired_mode(
     head_paired: bool,
     is_causal: bool,
     window_size_left: int,
+    clusters_query_heads: bool = False,
 ) -> bool:
     """Return the effective head-paired mode for a mask/window configuration."""
     if window_size_left < 0:
         raise ValueError("window_size_left must be non-negative")
     if window_size_left > 0 and not is_causal:
         raise ValueError("window_size_left requires is_causal=True")
+    if clusters_query_heads:
+        # The two CTAs already pair Q heads on the same sequence tile.
+        return head_paired
     if window_size_left > 0 and not head_paired:
         warnings.warn(
             f"window_size_left={window_size_left} requires head_paired=True; "
@@ -3385,9 +3541,9 @@ def uses_smem_p(cfg: FmhaConfig, *, has_variable_window: bool) -> bool:
             cfg.logical_head_dim_qk == 128
             or (cfg.logical_head_dim_qk == 192 and cfg.d192_p_in_smem)
         )
-        and cfg.v_dtype.width == 8
+        and cfg.v_mma_dtype.width == 8
         and cfg.o_dtype.width == 16
-        and cfg.qk_mma_tiler[1] * cfg.v_dtype.width // 8 == 128
+        and cfg.qk_mma_tiler[1] * cfg.v_mma_dtype.width // 8 == 128
         and cfg.epi_tile[1] % 64 == 0
         and not has_variable_window
         and not cfg.causal_single_kv_tile

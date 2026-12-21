@@ -110,7 +110,12 @@ def create_load_k_task(
             smem_q.tma_load()
             smem_q.commit()
 
-            with domain_loop(loop_start, loop_end, loop_step):
+            # ptxas otherwise unrolls the sparse ring loop twice (~300 more
+            # instructions of hot loader code); the single copy was 3-8% faster on
+            # VR200 FP8. Dense paged inputs keep the compiler's choice (not
+            # measured).
+            unroll = 1 if page_offsets is not None else None
+            with domain_loop(loop_start, loop_end, loop_step, unroll=unroll):
                 if page_offsets is not None:
                     page_offsets.wait()
                     page_stage = page_offsets.sparse_stage()
