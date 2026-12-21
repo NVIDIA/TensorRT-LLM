@@ -15,6 +15,9 @@
 
 """Focused architecture tests for the MiniMax-H3 transformer."""
 
+import weakref
+from collections.abc import Callable
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -25,8 +28,10 @@ from diffusers.models.transformers.transformer_minimax_h3 import (
     MiniMaxH3Transformer3DModel as HFMiniMaxH3Transformer3DModel,
 )
 
+from tensorrt_llm._torch.visual_gen.cache.seacache import SeaCacheController
 from tensorrt_llm._torch.visual_gen.config import (
     DiffusionModelConfig,
+    DiffusionPipelineConfig,
     create_attention_metadata_state,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.catalog.attention import (
@@ -56,6 +61,9 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.att
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.ulysses_attention import (
     H3UlyssesAttention,
+)
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
+    MiniMaxH3Pipeline,
 )
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.ops import (
     ffn_swiglu as ffn_swiglu_module,
@@ -135,6 +143,41 @@ def _make_model_config(
         mapping=Mapping(),
         attention=AttentionConfig(backend="VANILLA"),
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("plan", [None, "auto"])
+def test_pipeline_passes_runtime_to_h3_attention_without_changing_metadata(
+    monkeypatch: pytest.MonkeyPatch, plan: str | None
+) -> None:
+    parallel = ParallelConfig(ulysses_size=2, ulysses_head_plan=plan)
+    model_config = _make_model_config(num_layers=1, num_refiner_layers=1)
+    model_config.parallel = parallel
+    model_config.attention_metadata_state = {"h3_ulysses_streams": {}}
+    pipeline_config = DiffusionPipelineConfig(
+        device="cpu",
+        cuda_graph={"enable": False},
+        parallel=parallel,
+        attention=model_config.attention,
+        model_configs={"transformer": model_config},
+    )
+    metadata = pipeline_config.primary_model_config.attention_metadata_state
+    runtimes = []
+
+    def capture_runtime(inner: object, **kwargs: object) -> object:
+        runtimes.append(kwargs["runtime"])
+        return inner
+
+    monkeypatch.setattr(attention_module, "wrap_parallel_attention", capture_runtime)
+    pipeline = MiniMaxH3Pipeline(pipeline_config)
+
+    assert len(runtimes) == 2  # Text refiner and trunk each construct one attention layer.
+    assert all(runtime is pipeline.attention_runtime for runtime in runtimes)
+    assert pipeline.attention_runtime.ulysses_ce_context is pipeline._ulysses_ce_context
+    assert (pipeline._ulysses_ce_context is not None) == (plan is not None)
+    assert pipeline.transformer.model_config.attention_metadata_state is metadata
+    assert pipeline.pipeline_config.primary_model_config.attention_metadata_state is metadata
+    assert metadata == {"h3_ulysses_streams": {}}
 
 
 def _make_dynamic_fp8_model_config(**overrides: object) -> DiffusionModelConfig:
@@ -1032,6 +1075,123 @@ def test_forward_builds_timestep_modality_adaln_indices() -> None:
 
 
 @requires_cuda
+def test_stack_cache_normalizes_reused_rows_for_video_and_audio() -> None:
+    model = h3.MiniMaxH3Transformer3DModel(_make_model_config(num_layers=2)).to("cuda")
+    _initialize_weights(model)
+    inputs = _model_inputs("cuda")
+    stack_input: weakref.ReferenceType[torch.Tensor] | None = None
+
+    def track_input(_block: nn.Module, args: tuple[torch.Tensor, ...]) -> None:
+        nonlocal stack_input
+        stack_input = weakref.ref(args[0])
+
+    def check_released(_block: nn.Module, _args: tuple[torch.Tensor, ...]) -> None:
+        assert stack_input is not None and stack_input() is None
+
+    with (
+        torch.inference_mode(),
+        model.transformer_blocks[0].register_forward_pre_hook(track_input),
+        model.transformer_blocks[1].register_forward_pre_hook(check_released),
+    ):
+        expected = model(**inputs)
+
+    cached_state: torch.Tensor | None = None
+    deferred_residual_seen = False
+
+    def observe_final_norm(
+        _norm: nn.Module, _args: tuple[object, ...], kwargs: dict[str, object]
+    ) -> None:
+        nonlocal deferred_residual_seen
+        deferred_residual_seen = kwargs.get("prev_residual_add") is not None
+
+    def compute_stack(
+        state: torch.Tensor, compute: Callable[[torch.Tensor], torch.Tensor]
+    ) -> torch.Tensor:
+        nonlocal cached_state
+        original_state = state.clone()
+        cached_state = compute(state)
+        torch.testing.assert_close(state, original_state, rtol=0, atol=0)
+        return cached_state
+
+    with model.norm_out.register_forward_pre_hook(observe_final_norm, with_kwargs=True):
+        computed = model(**inputs, stack_cache=compute_stack)
+    assert deferred_residual_seen
+
+    def reuse_stack(
+        state: torch.Tensor, compute: Callable[[torch.Tensor], torch.Tensor]
+    ) -> torch.Tensor:
+        del state, compute
+        assert cached_state is not None
+        return cached_state
+
+    def unexpected_block_call(*args: object) -> None:
+        pytest.fail("A cached step executed a transformer block")
+
+    norm_inputs: list[torch.Tensor] = []
+
+    def record_norm_input(_norm: nn.Module, args: tuple[torch.Tensor, ...]) -> None:
+        norm_inputs.append(args[0])
+
+    with (
+        model.transformer_blocks[0].register_forward_pre_hook(unexpected_block_call),
+        model.norm_out.register_forward_pre_hook(record_norm_input),
+    ):
+        reused = model(**inputs, stack_cache=reuse_stack)
+    assert len(norm_inputs) == 1 and norm_inputs[0] is cached_state
+
+    for actual in (computed, reused):
+        torch.testing.assert_close(actual.sample, expected.sample, rtol=0, atol=0)
+        torch.testing.assert_close(actual.audio_sample, expected.audio_sample, rtol=0, atol=0)
+
+
+@requires_cuda
+@torch.inference_mode()
+def test_seacache_dit_step_parity() -> None:
+    """Compare video and audio velocities on a lossy SeaCache hit with the uncached H3 DiT."""
+    model = h3.MiniMaxH3Transformer3DModel(_make_model_config(num_layers=2)).to("cuda").eval()
+    _initialize_weights(model)
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(42)
+        inputs = {key: value.cuda() for key, value in _model_inputs().items()}
+
+    cache = SeaCacheController(threshold=0.15, max_warmup_steps=2, max_continuous_cached_steps=1)
+    cache.reset(4)
+
+    def run_step(step: int):
+        sigma = 0.25 - 0.01 * step
+        inputs["timestep"].fill_(sigma)
+        inputs["conditioning_timesteps"][1] = 1 - sigma
+        video = inputs["hidden_states"].transpose(1, 2).reshape(1, 2, 2, 1, 1)
+        return model(**inputs, stack_cache=partial(cache.step, step, sigma, video))
+
+    for step in range(2):
+        run_step(step)
+        inputs["hidden_states"].add_(0.01)
+        inputs["audio_hidden_states"].sub_(0.01)
+
+    actual = run_step(2)
+    assert cache.cached_steps == [2]
+    reference = model(**inputs)
+    for stream in ("sample", "audio_sample"):
+        output = getattr(actual, stream)
+        expected = getattr(reference, stream)
+        assert output.shape == expected.shape
+        expected = expected.float().flatten()
+        observed = output.float().flatten()
+        norm = expected.norm()
+        assert norm > 0
+        delta = observed - expected
+        rel_l2 = (delta.norm() / norm).item()
+        cosine = F.cosine_similarity(observed, expected, dim=0).item()
+        stats = (
+            f"H3 SeaCache {stream} {output.dtype} {tuple(output.shape)}: "
+            f"{rel_l2=}, {cosine=}, max_abs={delta.abs().max().item()}"
+        )
+        print(stats)
+        assert rel_l2 < 0.01 and cosine > 0.9999, stats
+
+
+@requires_cuda
 def test_static_context_is_numerically_identical_to_uncached_path() -> None:
     model = h3.MiniMaxH3Transformer3DModel(_make_model_config()).to("cuda")
     _initialize_weights(model)
@@ -1560,9 +1720,11 @@ def test_pinned_diffusers_golden_matches_live_hf_reference() -> None:
 
 
 @requires_cuda
-def test_ref2va_bf16_matches_diffusers_rounding() -> None:
+def test_ref2va_bf16_matches_diffusers_rounding(monkeypatch: pytest.MonkeyPatch) -> None:
     from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
 
+    # Different audio projection row counts can cause different TF32 rounding.
+    monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", "ieee")
     config = _make_model_config(num_layers=1, num_refiner_layers=1)
     config.extra_attrs["workflow"] = "ref2va"
     target = h3.MiniMaxH3Transformer3DModel(config).to("cuda")
@@ -1928,6 +2090,32 @@ def _make_ulysses_config(async_ulysses: bool) -> DiffusionModelConfig:
     config.visual_gen_mapping = SimpleNamespace(ulysses_size=2, cp_size=1, ring_size=1, cfg_size=1)
     config.parallel = ParallelConfig(ulysses_size=2, async_ulysses=async_ulysses)
     return config
+
+
+@pytest.mark.parametrize("peer_write", [True, False, None])
+def test_attention_passes_ulysses_peer_write_to_the_wrapper(
+    monkeypatch: pytest.MonkeyPatch, peer_write: bool | None
+) -> None:
+    """pipeline_config["ulysses_peer_write"] reaches the Ulysses wrapper; unset means True."""
+    seen: list[bool] = []
+    monkeypatch.setattr(
+        attention_module,
+        "wrap_parallel_attention",
+        lambda attn, **kwargs: seen.append(kwargs["peer_write"]) or attn,
+    )
+    config = _make_ulysses_config(async_ulysses=False)
+    if peer_write is not None:
+        config.extra_attrs["ulysses_peer_write"] = peer_write
+    h3.MiniMaxH3Attention(
+        hidden_size=12,
+        num_attention_heads=2,
+        attention_head_dim=8,
+        qk_norm_eps=1e-5,
+        model_config=config,
+        layer_idx=0,
+        module_name="test.attn",
+    )
+    assert seen == [peer_write is not False]
 
 
 def test_attention_keeps_fused_qkv_without_async_ulysses() -> None:

@@ -196,6 +196,34 @@ def test_mcast_allreduce_counts_active_and_retired_workspaces(monkeypatch):
     retired["tp0"] = _RetiredWhileRead([_workspace(6 * MB)])
     assert workspaces({}, retired)[0].size_bytes == 6 * MB
 
+    # Fused residual-RMSNorm _SlotWorkspace multicast buffers held in fused_norm_kernels
+    # are counted alongside active/retired Lamport workspaces.
+    from types import SimpleNamespace
+
+    slot_uc = torch.empty((8 * MB) // 4, dtype=torch.float32)
+    slot_kernel = SimpleNamespace(slot=SimpleNamespace(_buffers=(slot_uc, slot_uc)))
+    monkeypatch.setattr(MNNVLAllReduce, "fused_norm_kernels", {("tp0", 4096): (slot_kernel, None)})
+    fused_entries = workspaces({"tp0": _workspace(12 * MB)}, {})
+    assert fused_entries[0].size_bytes == 20 * MB
+
+    # SymmMemProvider also counts SymmetricMemoryAllGather _SymmetricMemory handles
+    # (via buffer_ptrs[rank] / buffer_size) and deduplicates by base pointer.
+    class _WeakSymmHandle:
+        def __init__(self, rank: int, buffer_ptrs: list[int], buffer_size: int) -> None:
+            self.rank = rank
+            self.buffer_ptrs = buffer_ptrs
+            self.buffer_size = buffer_size
+
+    handle = _WeakSymmHandle(rank=1, buffer_ptrs=[0x1000, 0x2000], buffer_size=64 * MB)
+    dup_handle = _WeakSymmHandle(rank=1, buffer_ptrs=[0x1000, 0x2000], buffer_size=64 * MB)
+    other_handle = _WeakSymmHandle(rank=0, buffer_ptrs=[0x1000, 0x2000], buffer_size=16 * MB)
+    symm_provider = SymmMemProvider(0)
+    symm_provider.add(handle)
+    symm_provider.add(dup_handle)
+    symm_provider.add(other_handle)
+    (symm_entry,) = symm_provider.collect()
+    assert symm_entry.size_bytes == 80 * MB
+
 
 @pytest.mark.cpu_only
 def test_nccl_window_counts_pooled_buffers_whether_or_not_checked_out(monkeypatch):

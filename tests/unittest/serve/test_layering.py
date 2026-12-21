@@ -38,6 +38,28 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 CONTRACTS = (
     Contract(
+        name="reasoning parsers are shared by LLM and serving",
+        importers=("tensorrt_llm.llmapi.reasoning", "tensorrt_llm.llmapi._name_registry"),
+        forbidden=("tensorrt_llm.serve", "tensorrt_llm.commands"),
+        fix="Keep reasoning parsers independent of serving.",
+    ),
+    Contract(
+        name="protocol conversion receives the selected constraint builder",
+        importers=("tensorrt_llm.serve.openai_protocol",),
+        forbidden=("tensorrt_llm.llmapi.reasoning", "tensorrt_llm.serve.serving_extensions"),
+        fix="Resolve structured output in the serving layer.",
+    ),
+    Contract(
+        name="tool parsers do not depend on request handlers",
+        importers=("tensorrt_llm.serve.parsers",),
+        forbidden=(
+            "tensorrt_llm.serve.openai_server",
+            "tensorrt_llm.serve.postprocess_handlers",
+            "tensorrt_llm.serve.responses_utils",
+        ),
+        fix="Keep request handling outside the parser package.",
+    ),
+    Contract(
         name="render core has no HTTP or executor dependency",
         importers=(
             "tensorrt_llm.serve.render.chat",
@@ -174,7 +196,6 @@ CONTRACTS = (
             "tensorrt_llm.serve.openai_disagg_service",
             "tensorrt_llm.serve.openai_server",
             "tensorrt_llm.serve.openai_service",
-            "tensorrt_llm.serve.openai_video_routes",
             "tensorrt_llm.serve.perf_metrics",
         ),
         fix=(
@@ -521,12 +542,16 @@ def test_serve_base_contract_rejects_server_and_endpoint_imports(tmp_path):
         textwrap.dedent(
             """
             import tensorrt_llm.serve.coordinator_server
-            import tensorrt_llm.serve.openai_video_routes
+            import tensorrt_llm.serve.api.ops.system.serving
             import tensorrt_llm.serve.perf_metrics
             """
         )
     )
     edges = build_import_graph(tmp_path, "tensorrt_llm")
     problems = check_contracts(edges, CONTRACTS)
-    assert len(problems) == 3
-    assert all("serve/_base depends on no server or endpoint module" in p for p in problems)
+    base_problems = [
+        problem
+        for problem in problems
+        if "serve/_base depends on no server or endpoint module" in problem
+    ]
+    assert len(base_problems) == 3

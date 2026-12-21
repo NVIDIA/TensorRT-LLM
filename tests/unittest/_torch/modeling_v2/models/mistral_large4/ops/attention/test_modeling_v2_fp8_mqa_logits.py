@@ -213,7 +213,7 @@ def _schedule(spec, args):
 
 @pytest.mark.parametrize(
     "cell",
-    [pytest.param(c, marks=pytest.mark.large) if c.spec.get("large") else c for c in op.CELLS],
+    [pytest.param(c, marks=pytest.mark.post_merge) if c.spec.get("large") else c for c in op.CELLS],
     ids=[c.why[:44] for c in op.CELLS],
 )
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811

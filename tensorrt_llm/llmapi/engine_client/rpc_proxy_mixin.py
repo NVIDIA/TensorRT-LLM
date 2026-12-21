@@ -24,7 +24,7 @@ from ..._utils import nvtx_range_debug
 from ...executor.request import GenerationRequest
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import get_unique_ipc_addr
-from ...executor.utils import ErrorResponse, RequestError, is_llm_response
+from ...executor.utils import ErrorResponse, RequestRejectedError, is_llm_response
 from ...logger import logger
 from ..tracer import global_tracer
 from ..utils import _SyncQueue
@@ -98,7 +98,7 @@ class RpcExecutorMixin:
 
     def submit(self, request: GenerationRequest) -> GenerationResult:
         if request.prompt_adapter_request is not None:
-            raise RequestError("Prompt adapters are not supported by the PyTorch executor.")
+            raise RequestRejectedError("Prompt adapters are not supported by the PyTorch executor.")
         request.set_id(self._get_next_client_id())
         logprob_params = self._get_logprob_params(request)
 

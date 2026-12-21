@@ -1095,6 +1095,7 @@ class SwapABGatedActEpilogue(KernelComponent):
         self.mma_tiler_mnk = impl_desc["mma_tiler_mnk"]
         self.cluster_shape_mn = impl_desc["cluster_shape_mn"]
         self.use_2cta_instrs = impl_desc["use_2cta_instrs"]
+        self.mid_drain_opt = bool(impl_desc.get("mid_drain_opt", False))
         self.fc2_use_bulk = impl_desc["fc2_use_bulk"]
         # fc1/fc2 done flags published with red.async.release (default) instead of the blocking red.release (see flag_batch).
         self.epi_async_release = impl_desc.get("epi_async_release", True)
@@ -2730,9 +2731,10 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         else:
             alpha_val = None
         acc_ready = False
-        if not work_tile_info.peek_ready:
-            acc_ready = True
-            acc_pipeline.consumer_wait(acc_consumer_state)
+        if cutlass.const_expr(not self.base.mid_drain_opt):
+            if not work_tile_info.peek_ready:
+                acc_ready = True
+                acc_pipeline.consumer_wait(acc_consumer_state)
         fc2_output_router = self._make_output_router(work_tile_info)
         # (cta_tile_m, cta_tile_n) -> (epi_tile_m, epi_tile_n, iters)
         tmem_acc_tensor_tiled_by_epi_tile = cute.flat_divide(
