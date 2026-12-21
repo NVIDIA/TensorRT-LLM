@@ -628,8 +628,7 @@ class SuffixAutomatonManager(BaseResourceManager):
                 continue
             if req.is_first_context_chunk:
                 if req.request_id not in self._initialized_requests:
-                    # The whole prompt on a disaggregated Helix rank, not its slice.
-                    context_tokens = whole_token_history(req, 0)
+                    context_tokens = req.get_tokens(0)
                     self.add_request(req.request_id, context_tokens)
                     self._initialized_requests.add(req.request_id)
 

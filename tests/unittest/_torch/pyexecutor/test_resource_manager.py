@@ -1551,6 +1551,7 @@ class TestRequestBudget(unittest.TestCase):
         # Build a bare KVCacheManager without touching the GPU (mirrors
         # TestResolveWindowSize) so we can exercise the pure block math.
         mgr = manager_cls.__new__(manager_cls)
+        mgr.mapping = Mapping()
         mgr.tokens_per_block = cls.TOKENS_PER_BLOCK
         mgr.kv_cache_type = tensorrt_llm.bindings.internal.batch_manager.CacheType.SELF
         mgr.is_vswa = False

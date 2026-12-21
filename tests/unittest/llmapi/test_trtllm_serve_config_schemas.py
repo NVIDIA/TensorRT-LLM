@@ -17,6 +17,7 @@
 import ast
 import copy
 import importlib.util
+import itertools
 import json
 import runpy
 import subprocess
@@ -2339,6 +2340,267 @@ def test_encoder_parallel_launch_rules_match_runtime(
         if filename == generator.DISAGG_SCHEMA:
             for section in ("context_servers", "generation_servers"):
                 assert validator.is_valid({section: config}) == schema_valid, section
+
+
+_DISAGGREGATED_HELIX = {
+    "context_parallel_size": 2,
+    "cp_config": {"cp_type": "HELIX"},
+    "cache_transceiver_config": {"backend": "NIXL"},
+    "kv_cache_config": {"enable_block_reuse": False},
+}
+# KV cache options whose validators need block reuse.
+_DISK = {"disk_cache_size": 1 << 20, "disk_cache_path": "/tmp", "disk_io_threads": 1}
+_REUSE_OPTIONS = [
+    {"block_reuse_config": {"swa_endpoint_rewind_tokens": 32}},
+    {"block_reuse_config": {"enable_branch_snapshot": True}},
+    {"mamba_state_config": {"enable_branch_snapshot": True}},
+    {**_DISK, "disk_keep_copy_after_restore": True},
+    {**_DISK, "disk_write_through": True},
+]
+_HELIX_V1 = {
+    "context_parallel_size": 2,
+    "cp_config": {"cp_type": "HELIX"},
+    "kv_cache_config": {"use_kv_cache_manager_v2": False, "enable_block_reuse": False},
+}
+
+
+@pytest.mark.parametrize(
+    ("config", "runtime_only"),
+    [
+        (
+            {
+                **_DISAGGREGATED_HELIX,
+                "speculative_config": {"decoding_type": "SaveState", "output_directory": "/tmp/x"},
+            },
+            None,
+        ),
+        ({**_DISAGGREGATED_HELIX, "enable_return_routed_experts": True}, None),
+        ({**_DISAGGREGATED_HELIX, "kv_cache_config": {"enable_block_reuse": True}}, None),
+        ({**_DISAGGREGATED_HELIX, "kv_cache_config": {}}, None),
+        # KV cache manager V1 evicts a running request back to the prefill of a slice.
+        *(
+            (
+                {
+                    **_DISAGGREGATED_HELIX,
+                    "kv_cache_config": {"enable_block_reuse": False, **manager},
+                    "scheduler_config": {"capacity_scheduler_policy": policy},
+                },
+                None,
+            )
+            for manager in (
+                {"use_kv_cache_manager_v2": False},
+                {"use_kv_cache_manager_v2": True},
+                {"use_kv_cache_manager_v2": "auto"},
+                {},
+            )
+            for policy in ("MAX_UTILIZATION", "GUARANTEED_NO_EVICT")
+        ),
+        # Options that need reuse are refused with reuse unset. The last three are accepted with
+        # reuse off; the validators of the first two refuse that on every server.
+        *(({**_DISAGGREGATED_HELIX, "kv_cache_config": option}, None) for option in _REUSE_OPTIONS),
+        *(
+            (
+                {
+                    **_DISAGGREGATED_HELIX,
+                    "kv_cache_config": {"enable_block_reuse": False, **option},
+                },
+                None,
+            )
+            for option in _REUSE_OPTIONS[2:]
+        ),
+        (
+            {
+                **_DISAGGREGATED_HELIX,
+                "kv_connector_config": {
+                    "connector_module": "connector",
+                    "connector_scheduler_class": "Scheduler",
+                    "connector_worker_class": "Worker",
+                },
+            },
+            None,
+        ),
+        (_DISAGGREGATED_HELIX, None),
+        (
+            {
+                **_DISAGGREGATED_HELIX,
+                "speculative_config": {
+                    "decoding_type": "NGram",
+                    "max_draft_len": 3,
+                    "max_matching_ngram_size": 2,
+                    "max_concurrency": 1,
+                },
+            },
+            None,
+        ),
+        (
+            {
+                **_DISAGGREGATED_HELIX,
+                "speculative_config": {
+                    "decoding_type": "NGram",
+                    "max_draft_len": 3,
+                    "max_matching_ngram_size": 2,
+                    "draft_len_schedule": {4: 3, 8: 0},
+                },
+            },
+            None,
+        ),
+        (
+            {
+                **_DISAGGREGATED_HELIX,
+                "speculative_config": {
+                    "decoding_type": "NGram",
+                    "max_draft_len": 3,
+                    "max_matching_ngram_size": 2,
+                    "acceptance_rate_window_size": 4,
+                    "acceptance_rate_threshold": 0.5,
+                },
+            },
+            None,
+        ),
+        (
+            {
+                **_DISAGGREGATED_HELIX,
+                "speculative_config": {
+                    "decoding_type": "NGram",
+                    "max_draft_len": 3,
+                    "max_matching_ngram_size": 2,
+                    "acceptance_rate_window_size": 0,
+                    "acceptance_rate_threshold": 0.5,
+                },
+            },
+            None,
+        ),
+        (
+            {
+                **_DISAGGREGATED_HELIX,
+                "context_parallel_size": 1,
+                "enable_return_routed_experts": True,
+            },
+            None,
+        ),
+        (
+            {
+                **_DISAGGREGATED_HELIX,
+                "cache_transceiver_config": {"backend": None},
+                "enable_return_routed_experts": True,
+            },
+            None,
+        ),
+        (
+            {
+                **_DISAGGREGATED_HELIX,
+                "cp_config": {"cp_type": "ULYSSES"},
+                "enable_return_routed_experts": True,
+            },
+            None,
+        ),
+        ({**_HELIX_V1, "speculative_config": {"decoding_type": "SA", "max_draft_len": 3}}, None),
+        ({**_HELIX_V1, "speculative_config": {"decoding_type": "AUTO"}}, None),
+        (
+            {
+                **_HELIX_V1,
+                "speculative_config": {
+                    "decoding_type": "NGram",
+                    "max_draft_len": 3,
+                    "max_matching_ngram_size": 2,
+                },
+            },
+            None,
+        ),
+        (
+            {
+                **_HELIX_V1,
+                "speculative_config": {"decoding_type": "MTP", "num_nextn_predict_layers": 1},
+            },
+            None,
+        ),
+        (
+            {
+                **_DISAGGREGATED_HELIX,
+                "kv_cache_config": {"use_kv_cache_manager_v2": False, "enable_block_reuse": False},
+                "speculative_config": {"decoding_type": "MTP", "num_nextn_predict_layers": 1},
+            },
+            None,
+        ),
+        (
+            {
+                **_DISAGGREGATED_HELIX,
+                "kv_cache_config": {"use_kv_cache_manager_v2": True, "enable_block_reuse": False},
+                "speculative_config": {"decoding_type": "MTP", "num_nextn_predict_layers": 1},
+            },
+            None,
+        ),
+        (
+            {
+                **_HELIX_V1,
+                "speculative_config": {
+                    "decoding_type": "MTP",
+                    "num_nextn_predict_layers": 1,
+                    "sa_config": {},
+                },
+            },
+            None,
+        ),
+        (
+            {
+                **_HELIX_V1,
+                "kv_cache_config": {"use_kv_cache_manager_v2": True, "enable_block_reuse": False},
+                "speculative_config": {"decoding_type": "SA", "max_draft_len": 3},
+            },
+            None,
+        ),
+        (
+            {
+                **_HELIX_V1,
+                "cp_config": {"cp_type": "ULYSSES"},
+                "speculative_config": {"decoding_type": "SA", "max_draft_len": 3},
+            },
+            None,
+        ),
+    ],
+)
+def test_helix_launch_rules_match_runtime(
+    schemas: dict[str, dict], tmp_path: Path, config: dict, runtime_only: str | None
+) -> None:
+    """Both schemas reject a Helix config as the runtime does, where they can tell.
+
+    The disaggregated schema does so wherever the root and a server section split its settings.
+    """
+    from tensorrt_llm._torch.speculative.utils import check_speculation_kv_cache_manager
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+    from tensorrt_llm.mapping import Mapping
+
+    try:
+        args = TorchLlmArgs(model=tmp_path, **copy.deepcopy(config))
+        if args.speculative_config is not None:
+            # The executor refuses every speculative mode on a Helix rank of KV cache manager V1.
+            check_speculation_kv_cache_manager(
+                Mapping(
+                    world_size=args.context_parallel_size,
+                    cp_size=args.context_parallel_size,
+                    cp_config={"cp_type": args.cp_config.cp_type},
+                ),
+                kv_cache_v2=args.kv_cache_config.use_kv_cache_manager_v2 is not False,
+            )
+    except ValueError:
+        valid = False
+    else:
+        valid = True
+    schema_valid = _schema_verdict(valid, runtime_only)
+
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        assert validator.is_valid(config) == schema_valid, filename
+        if filename == generator.DISAGG_SCHEMA:
+            # A server section inherits each top-level setting it does not set itself.
+            for section in ("context_servers", "generation_servers"):
+                for count in range(len(config) + 1):
+                    for root_keys in itertools.combinations(config, count):
+                        split = {key: config[key] for key in root_keys}
+                        split[section] = {
+                            key: value for key, value in config.items() if key not in root_keys
+                        }
+                        assert validator.is_valid(split) == schema_valid, (section, root_keys)
 
 
 _PROMPT_TAIL = {

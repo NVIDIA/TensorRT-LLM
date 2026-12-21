@@ -3158,8 +3158,7 @@ class PyExecutor:
                                _should_exclude_last_generation_logits(),
                                is_disagg=self.kv_cache_transceiver is not None,
                                track_unique_tokens=self.track_unique_tokens,
-                               vocab_size=self._num_embeddings,
-                               **self._helix_prompt_readers())
+                               vocab_size=self._num_embeddings)
         activity = getattr(self, "_conversation_activity", None)
         if activity is not None and built:
             now = time.monotonic()

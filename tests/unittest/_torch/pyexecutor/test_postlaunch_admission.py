@@ -17,7 +17,6 @@ from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm.bindings import LlmRequestState
 from tensorrt_llm.bindings.executor import RequestType
-from tensorrt_llm.mapping import CpType
 
 pytestmark = pytest.mark.cpu_only
 
@@ -88,7 +87,6 @@ def _executor(*, build=True, genprep=True, in_loop=True, rank=0):
     ex._disagg_coordinator = Mock()
     ex.kv_cache_transceiver = None
     ex.model_engine = Mock()
-    ex.llm_args = types.SimpleNamespace(watermark_config=Mock(), speculative_config=None)
     return ex
 
 
@@ -132,7 +130,6 @@ def test_init_gating(kwargs, build, genprep):
 
 def test_postlaunch_builds_then_waits_then_prepares_without_collectives(monkeypatch):
     ex = _executor()
-    ex.dist.__dict__["cp_config"] = {"cp_type": CpType.HELIX, "tokens_per_block": 2}
     order = []
     ex.model_engine.wait_for_input_copy = Mock(side_effect=lambda: order.append("wait"))
     ex.disagg.receive_gen_init = Mock(side_effect=lambda reqs: order.append("prep"))
@@ -149,9 +146,6 @@ def test_postlaunch_builds_then_waits_then_prepares_without_collectives(monkeypa
 
     def merge_spy(items, **kwargs):
         order.append("build")
-        # The engine features that read the whole prompt reach the Helix merge.
-        assert kwargs["watermark_config"] is ex.llm_args.watermark_config
-        assert kwargs["drafter_reads_prompt"] is False
         return [_Built(i) for i in items]
 
     monkeypatch.setattr(py_executor_module, "merge_requests", merge_spy)

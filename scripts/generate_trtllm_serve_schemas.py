@@ -22,7 +22,7 @@ import json
 import runpy
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     from pydantic.json_schema import JsonSchemaValue
@@ -286,10 +286,127 @@ def _encoder_parallel_launch_rules() -> list[dict]:
     ]
 
 
-def _launch_rules() -> list[dict]:
-    """Top-level ``if``/``then`` rules: DWDP, encoder parallelism and deferred release.
+def _helix_launch_rules(setting: Callable[[str, dict], dict] = _is_set_to) -> list[dict]:
+    """Rules mirroring the Helix refusals of prompt readers.
 
-    ``_dwdp_launch_rules()``, ``_encoder_parallel_launch_rules()``, plus
+    ``TorchLlmArgs.reject_prompt_readers_on_disaggregated_helix()`` refuses them on a CP server
+    with Helix and a cache transceiver backend, and its speculation-switch twin refuses the
+    settings that turn speculation off within a request there. The executor refuses every speculative mode with
+    Helix on KV cache manager V1.
+    ``setting(name, schema)`` holds when the server's ``name`` matches ``schema``. The validator
+    turns off an unset ``enable_block_reuse`` and refuses only an explicit ``true``, and with it unset
+    refuses the KV cache options that need reuse. As elsewhere,
+    values the YAML does not set, such as an ``"auto"`` KV cache manager, are left to runtime
+    validation.
+    """
+    helix = [
+        setting("context_parallel_size", {"minimum": 2}),
+        setting("cp_config", {"type": "object", **_is_set_to("cp_type", {"const": "HELIX"})}),
+    ]
+    disaggregated = setting(
+        "cache_transceiver_config", {"type": "object", **_is_set_to("backend", {"type": "string"})}
+    )
+    kv_v1 = setting(
+        "kv_cache_config",
+        {"type": "object", **_is_set_to("use_kv_cache_manager_v2", {"const": False})},
+    )
+
+    def decoding(*decoding_types: str) -> dict:
+        return {"type": "object", **_is_set_to("decoding_type", {"enum": list(decoding_types)})}
+
+    prompt_readers = [
+        setting("speculative_config", decoding("SaveState")),
+        setting("enable_return_routed_experts", {"const": True}),
+        setting(
+            "kv_cache_config",
+            {"type": "object", **_is_set_to("enable_block_reuse", {"const": True})},
+        ),
+        setting("kv_connector_config", {"type": "object"}),
+        # V1 evicts a running request back to the prefill of the rank's slice.
+        {
+            "allOf": [
+                kv_v1,
+                setting(
+                    "scheduler_config",
+                    {
+                        "type": "object",
+                        **_is_set_to("capacity_scheduler_policy", {"const": "MAX_UTILIZATION"}),
+                    },
+                ),
+            ]
+        },
+    ]
+    # Options whose KvCacheConfig validators need reuse, refused unless reuse is set to false.
+    reuse_options = setting(
+        "kv_cache_config",
+        {
+            "type": "object",
+            "not": _is_set_to("enable_block_reuse", {"const": False}),
+            "anyOf": [
+                _is_set_to(
+                    "block_reuse_config",
+                    _is_set_to("swa_endpoint_rewind_tokens", {"minimum": 1}),
+                ),
+                _is_set_to(
+                    "block_reuse_config", _is_set_to("enable_branch_snapshot", {"const": True})
+                ),
+                _is_set_to(
+                    "mamba_state_config", _is_set_to("enable_branch_snapshot", {"const": True})
+                ),
+                _is_set_to("disk_keep_copy_after_restore", {"const": True}),
+                _is_set_to("disk_write_through", {"const": True}),
+            ],
+        },
+    )
+    # TorchLlmArgs.reject_speculation_switches_on_disaggregated_helix().
+    speculation_switches = [
+        setting("speculative_config", {"type": "object", **_is_set_to(name, {"type": kind})})
+        for name, kind in (("max_concurrency", "integer"), ("draft_len_schedule", "object"))
+    ] + [
+        setting(
+            "speculative_config",
+            {
+                "type": "object",
+                "properties": {
+                    "acceptance_rate_window_size": {"minimum": 1},
+                    "acceptance_rate_threshold": {"type": "number"},
+                },
+                "required": ["acceptance_rate_window_size", "acceptance_rate_threshold"],
+            },
+        )
+    ]
+    return [
+        {"not": {"allOf": [*helix, disaggregated, {"anyOf": speculation_switches}]}},
+        {"not": {"allOf": [*helix, disaggregated, {"anyOf": [*prompt_readers, reuse_options]}]}},
+        # A rank that holds no KV for a decode step still rewinds its rejected drafts on V1.
+        {"not": {"allOf": [*helix, kv_v1, setting("speculative_config", {"type": "object"})]}},
+    ]
+
+
+def _inherited_setting(section: str) -> Callable[[str, dict], dict]:
+    """``setting`` for ``_helix_launch_rules()`` on a disaggregated config's root, for ``section``.
+
+    ``extract_disagg_cfg()`` gives a server section each top-level key it does not set itself.
+    """
+
+    def setting(name: str, schema: dict) -> dict:
+        in_section = {
+            "properties": {section: {"type": "object", **_is_set_to(name, schema)}},
+            "required": [section],
+        }
+        inherited = {
+            "properties": {name: schema, section: {"not": {"type": "object", "required": [name]}}},
+            "required": [name],
+        }
+        return {"anyOf": [in_section, inherited]}
+
+    return setting
+
+
+def _launch_rules() -> list[dict]:
+    """Top-level ``if``/``then`` rules: DWDP, encoder parallelism, Helix and deferred release.
+
+    ``_dwdp_launch_rules()``, ``_encoder_parallel_launch_rules()``, ``_helix_launch_rules()``, plus
     ``TorchLlmArgs.validate_defer_generation_only_release()`` (the overlap loop without pipeline
     parallelism). As there, values the YAML does not set are left to runtime validation.
     """
@@ -297,6 +414,7 @@ def _launch_rules() -> list[dict]:
     return [
         *_dwdp_launch_rules(),
         *_encoder_parallel_launch_rules(),
+        *_helix_launch_rules(),
         {
             "if": _is_set_to("kv_cache_config", defer),
             "then": {
@@ -927,6 +1045,9 @@ def generate_disagg_schema() -> dict:
             "then": {"properties": {"schedule_style": {"not": {"const": "generation_first"}}}},
         }
     )
+    # Servers inherit top-level settings, so Helix refusals also span the root and a section.
+    for section in ("context_servers", "generation_servers"):
+        schema["allOf"].extend(_helix_launch_rules(_inherited_setting(section)))
     _cross_field_rules(schema["$defs"])
     return schema
 

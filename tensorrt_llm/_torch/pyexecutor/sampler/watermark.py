@@ -67,10 +67,12 @@ from ..llm_request import LlmRequest, whole_token_history
 from .sampler_common import request_random_seed, slot_owner_ref
 
 if TYPE_CHECKING:
+    from tensorrt_llm.mapping import Mapping
     from tensorrt_llm.watermark.config import WatermarkConfig
 
 __all__ = [
     "WatermarkHandler",
+    "watermark_history_len",
     "WatermarkRows",
     "WatermarkSpecState",
     "request_carries_watermark",
@@ -157,6 +159,20 @@ def _route_stream(request: LlmRequest, seed: Optional[int]) -> int:
     if getattr(request, "is_child", False):
         return request.py_request_id - request.parent_request_id
     return 0
+
+
+def watermark_history_len(max_seq_len: int, mapping: Optional["Mapping"], is_disagg: bool) -> int:
+    """The longest sequence a slot's repeat history covers.
+
+    A disaggregated Helix rank holds only its slice of each prompt, and KV cache manager V1
+    bounds that slice by ``max_seq_len``, so a whole sequence there reaches
+    ``cp_size * max_seq_len`` tokens. The one-model speculative watermark keeps
+    ``max_seq_len``, as speculation runs on such a rank only with V2, which bounds the whole
+    sequence.
+    """
+    if mapping is not None and mapping.has_cp_helix() and is_disagg:
+        return max_seq_len * mapping.cp_size
+    return max_seq_len
 
 
 class WatermarkHandler:

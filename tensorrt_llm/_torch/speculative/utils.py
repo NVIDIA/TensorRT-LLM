@@ -568,20 +568,21 @@ def suffix_automaton_max_seq_len(max_seq_len: int, max_draft_len: int) -> int:
     return max_seq_len + 2 * (max_draft_len + 1)
 
 
-def check_suffix_automaton_kv_cache_manager(mapping: "Mapping",
-                                            kv_cache_v2: bool) -> None:
-    """Reject the suffix automaton on a Helix rank of KV cache manager V1.
+def check_speculation_kv_cache_manager(mapping: "Mapping",
+                                       kv_cache_v2: bool) -> None:
+    """Reject speculative decoding on a Helix rank of KV cache manager V1.
 
-    There max_seq_len bounds only the largest prompt slice a rank holds plus the
-    generated tokens, while the automaton holds the whole history, up to
-    cp_size * max_seq_len tokens.
+    There a rank that holds no KV for a decode step allocates nothing for it,
+    yet still rewinds the step's rejected draft tokens, which removes KV it
+    holds.
     """
     if mapping.has_cp_helix() and not kv_cache_v2:
         raise ValueError(
-            "The suffix automaton (SA drafter or SA enhancer) is not supported "
-            "with Helix context parallelism on KV cache manager V1. Set "
-            "kv_cache_config.use_kv_cache_manager_v2=True or drop the suffix "
-            "automaton.")
+            "Speculative decoding on KV cache manager V1 (speculative_config) "
+            "is not supported with Helix context parallelism, where a CP rank "
+            "that holds no KV for a decode step still rewinds its rejected "
+            "draft tokens. Set kv_cache_config.use_kv_cache_manager_v2=True "
+            "or drop speculative_config.")
 
 
 def get_spec_resource_manager(
@@ -601,10 +602,10 @@ def get_spec_resource_manager(
     num_seq_slots = seat_pool_or_none(model_engine)
     spec_dec_mode = spec_config.spec_dec_mode
 
+    check_speculation_kv_cache_manager(
+        model_engine.mapping, isinstance(kv_cache_manager, KVCacheManagerV2))
+
     def sa_max_seq_len() -> int:
-        check_suffix_automaton_kv_cache_manager(
-            model_engine.mapping, isinstance(kv_cache_manager,
-                                             KVCacheManagerV2))
         return suffix_automaton_max_seq_len(max_seq_len,
                                             spec_config.max_draft_len)
 

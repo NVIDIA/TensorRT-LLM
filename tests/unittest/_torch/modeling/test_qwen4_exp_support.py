@@ -1804,12 +1804,15 @@ def test_dynamic_tree_resource_uses_full_qwen_hc_width(
             ),
         )
         model = SimpleNamespace(config=model_config)
+    from tensorrt_llm.mapping import Mapping
+
     model_engine = SimpleNamespace(
         spec_config=spec_config,
         model=model,
         batch_size=16,
         max_seq_len=1024,
         max_num_tokens=256,
+        mapping=Mapping(),
     )
 
     assert utils.get_spec_resource_manager(model_engine) is captured

@@ -630,6 +630,9 @@ def test_disaggregated_helix_ranks_ban_what_the_whole_prompt_bans(feature: str) 
             input_token_ids=prompt,
             max_tokens=8,
             sampling_config=sampling._get_sampling_config(),
+            # The generation server admits only generation-only requests.
+            type=tllme.RequestType.REQUEST_TYPE_GENERATION_ONLY,
+            context_phase_params=tllme.ContextPhaseParams(generated[:1], 1, None, None, None, None),
             **extra,
         ),
         child_req_ids=[2],

@@ -50,7 +50,8 @@ from ..inputs.prompt_embeds import (plain_cache_salt, prompt_embeds_cache_salt,
 from ..llmapi.engine_client.executor import GenerationExecutor
 from ..llmapi.engine_client.postproc_worker import PostprocWorker
 from ..llmapi.engine_client.result import GenerationResult
-from ..llmapi.llm_args import BaseLlmArgs, ExecutorMemoryType
+from ..llmapi.llm_args import (BaseLlmArgs, ExecutorMemoryType,
+                               UserProvidedDecodingConfig)
 from ..llmapi.tokenizer import TokenizerBase
 from ..llmapi.tracer import global_tracer
 from ..llmapi.utils import _SyncQueue, configure_cpu_affinity, logger_debug
@@ -519,6 +520,43 @@ class BaseWorker(GenerationExecutor):
                 "generation worker. Use schedule_style context_first, or drop logprobs."
             )
 
+    def _check_disaggregated_helix_generation(
+            self, request: GenerationRequest) -> None:
+        """Reject what a disaggregated Helix generation server serves wrongly.
+
+        The executor slices the prompt of every request there across the CP ranks
+        (``helix_shards_prompt``). A prefill on that slice runs at the wrong
+        positions, and these features read the whole prompt or its length.
+        """
+        mapping = getattr(self, "mapping", None)
+        from .._torch.pyexecutor.request_utils import helix_shards_prompt
+        if mapping is None or not helix_shards_prompt(
+                mapping.cp_config or {},
+                getattr(self.engine, "kv_cache_transceiver", None) is not None):
+            return
+        params = request.disaggregated_params
+        if params is None or params.request_type != "generation_only":
+            raise RequestRejectedError(
+                "A disaggregated Helix server serves only generation_only "
+                "requests, because each CP rank holds only a slice of the "
+                "prompt. Route the prefill to a context server.")
+        sampling = request.sampling_params
+        if (sampling.logits_processor is not None
+                or sampling.apply_batched_logits_processor):
+            feature = "Logits post-processors are"
+        elif not sampling.exclude_input_from_output:
+            feature = "exclude_input_from_output=False is"
+        elif sampling._get_sampling_config().beam_width > 1:
+            feature = "Beam search is"
+        elif isinstance(getattr(self.llm_args, "speculative_config", None),
+                        UserProvidedDecodingConfig):
+            feature = "A user-provided drafter is"
+        else:
+            return
+        raise RequestRejectedError(
+            f"{feature} not supported on a disaggregated Helix generation "
+            "server, where each CP rank holds only a slice of the prompt.")
+
     def _check_prompt_embeds(self, request: GenerationRequest) -> None:
         """Reject prompt embeddings this engine cannot place correctly."""
         prompt_embeds = request.prompt_embeds
@@ -719,6 +757,18 @@ class BaseWorker(GenerationExecutor):
                 # max_seq_len bounds the share of the prompt one CP rank holds.
                 budgeted_prompt_len = int(prompt_len / cp_size)
                 max_context_length = max_seq_len * cp_size
+                tokens_per_block = (
+                    self.mapping.cp_config
+                    or {}).get("tokens_per_block") if cp_size > 1 else None
+                if tokens_per_block and self.mapping.has_cp_helix():
+                    # Helix hands out whole blocks, so a rank can hold more than
+                    # its share. Each rank stops when its slice plus the generated
+                    # tokens reaches max_seq_len; budgeting the largest slice has
+                    # every rank stop together, within its KV cache.
+                    from .._torch.pyexecutor.request_utils import \
+                        helix_max_slice_len
+                    budgeted_prompt_len = helix_max_slice_len(
+                        prompt_len, cp_size, tokens_per_block)
             if not self.engine.is_generation_model:
                 # The prompt runs in one forward and nothing is generated, so
                 # it may fill max_seq_len; max_tokens=1 has the request
@@ -755,6 +805,9 @@ class BaseWorker(GenerationExecutor):
                 return max_tokens
 
         try:
+            # Inside the boundary: building the native sampling config raises
+            # RuntimeError for sampling values it rejects.
+            self._check_disaggregated_helix_generation(request)
             context_phase_params = None
             request_type = tllm.RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION
             disagg_request_id = 0

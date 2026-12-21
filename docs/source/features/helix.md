@@ -118,6 +118,51 @@ pressure and resume later. Set `kv_cache_config.host_cache_size: 0` for a
 GPU-only pool, where recompute pause reclaims pages instead. Suspension and
 resume under KV pressure are validated at TP4 x CP2 with block reuse off.
 
+## Disaggregated Helix
+
+With a cache transceiver, each CP rank of the server holds only its slice of the
+prompt of every request. The server therefore admits only `generation_only`
+requests and rejects the others, so a prefill goes to a context server. It also
+rejects a request that uses any of these:
+
+- Logits post-processors (`logits_processor` or `apply_batched_logits_processor`).
+- `exclude_input_from_output=False`.
+- Beam search.
+- A user-provided drafter (`UserProvidedDecodingConfig`).
+
+`/health_generate` on such a server fails by design, because it sends an
+ordinary request. Probe the server with `GET /health`, or probe generation
+through the disaggregated frontend.
+
+On KVCacheManagerV1, `max_tokens` is capped at `max_seq_len` less the largest
+prompt slice a CP rank holds, and every rank sizes the KV cache a request needs
+on arrival by that slice. Blocks go to the ranks whole, so that slice can be
+larger than the prompt length divided by `context_parallel_size`.
+
+A disaggregated Helix server fails at startup with any of these, which read
+the prompt of a request in a way a CP rank cannot rebuild from its slice:
+
+- Saving hidden states (`SaveHiddenStatesDecodingConfig`).
+- Routed-expert capture (`enable_return_routed_experts`).
+- KV cache block reuse set to `true` (`kv_cache_config.enable_block_reuse`).
+- A KV cache connector (`kv_connector_config`).
+- A hybrid Mamba or linear-attention model on KVCacheManagerV1.
+- `scheduler_config.capacity_scheduler_policy: MAX_UTILIZATION` on KVCacheManagerV1, which
+  evicts a request back to the prefill of a rank's slice.
+
+When the deployment leaves `enable_block_reuse` unset, such a server turns block
+reuse off with a warning. Options that need block reuse then fail at startup
+instead, such as branch snapshots, SWA endpoint rewind and the disk copy options.
+
+Such a server also refuses the speculative settings that turn speculation off
+within a request: `max_concurrency`, `draft_len_schedule` and the acceptance-rate
+gate. `AUTO` there keeps speculation on at every batch size.
+
+Helix on KVCacheManagerV1 does not support speculative decoding, and the server
+fails at startup with any `speculative_config`. A rank that holds no KV for a
+decode step still rewinds the rejected draft tokens of that step there. Set
+`kv_cache_config.use_kv_cache_manager_v2: true` to use speculation.
+
 ## Testing Helix with TensorRT-LLM
 
 ### Unit Test: MLA Module Correctness
