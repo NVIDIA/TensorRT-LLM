@@ -1791,7 +1791,8 @@
         "mistral_large_4",
         "musespark",
         "nemotron-v3",
-        "qwen4"
+        "qwen4",
+        "ergo"
       ],
       "capture_policy": "allowlist|none",
       "kind": "categorical",

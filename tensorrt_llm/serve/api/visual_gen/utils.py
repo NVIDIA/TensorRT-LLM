@@ -16,7 +16,7 @@ from PIL import Image, UnidentifiedImageError
 from tensorrt_llm.inputs.media_io import read_allowed_local_media, sniff_media_kind
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve import envs
-from tensorrt_llm.serve.openai_protocol import (
+from tensorrt_llm.serve.api.visual_gen.protocol import (
     ImageEditRequest,
     ImageGenerationRequest,
     VideoGenerationRequest,
@@ -597,10 +597,10 @@ def parse_visual_gen_params(
     return params
 
 
-_Item = TypeVar("_Item")
+_StoreValue = TypeVar("_StoreValue")
 
 
-class AsyncDictStore(Generic[_Item]):
+class AsyncDictStore(Generic[_StoreValue]):
     """A small async-safe in-memory key-value store.
 
     This encapsulates the usual pattern of a module-level dict guarded by
@@ -609,26 +609,35 @@ class AsyncDictStore(Generic[_Item]):
     """
 
     def __init__(self) -> None:
-        self._items: Dict[str, _Item] = {}
+        self._items: Dict[str, _StoreValue] = {}
         self._lock = asyncio.Lock()
 
-    async def upsert(self, key: str, value: _Item) -> None:
+    async def upsert(self, key: str, value: _StoreValue) -> None:
         async with self._lock:
             self._items[key] = value
 
-    async def get(self, key: str) -> Optional[_Item]:
+    async def update_fields(
+        self: "AsyncDictStore[Dict[str, Any]]", key: str, updates: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        async with self._lock:
+            item = self._items.get(key)
+            if item is None:
+                return None
+            item.update(updates)
+            return item
+
+    async def get(self, key: str) -> Optional[_StoreValue]:
         async with self._lock:
             return self._items.get(key)
 
-    async def pop(self, key: str) -> Optional[_Item]:
+    async def pop(self, key: str) -> Optional[_StoreValue]:
         async with self._lock:
             return self._items.pop(key, None)
 
-    async def list_values(self) -> List[_Item]:
+    async def list_values(self) -> List[_StoreValue]:
         async with self._lock:
             return list(self._items.values())
 
 
-# Global stores shared by OpenAI entrypoints
-# [video_id, VideoJob]
-VIDEO_STORE: AsyncDictStore[VideoJob] = AsyncDictStore()
+# Video jobs shared by the OpenAI video endpoints.
+VIDEO_STORE = AsyncDictStore[VideoJob]()
