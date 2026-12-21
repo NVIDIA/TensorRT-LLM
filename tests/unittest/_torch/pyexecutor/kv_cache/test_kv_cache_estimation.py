@@ -3119,6 +3119,7 @@ def test_cache_estimation_uses_fraction_only_for_active_disagg_helix(
     model_engine.model.model_config.attn_backend = "TRTLLM"
     model_engine.model.model_config.is_encoder_decoder = False
     model_engine.model.model_config.quant_config = None
+    model_engine.model.model_config.pretrained_config.architectures = None
     model_engine.attn_runtime_features = AttentionRuntimeFeatures(chunked_prefill=True)
     model_engine.mm_encoder_output_budget_bytes = None
     model_engine.mm_encoder_cache = None

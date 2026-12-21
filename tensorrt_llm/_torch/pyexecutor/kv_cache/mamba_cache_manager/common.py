@@ -19,7 +19,7 @@ import math
 import os
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any, List, Literal, Optional, Protocol, Tuple
 
@@ -1081,6 +1081,8 @@ def _estimate_mamba_hybrid_cache_cost(
     include_explicit_snapshots: bool,
     cap_partial_attention_snapshots: bool,
     extra_state_bytes_per_rank: int = 0,
+    states_bytes_per_layer: Callable[[RecurrentStateSpec | MambaKVCacheParams], int | None]
+    | None = None,
     is_draft: bool = False,
     use_separate_draft_kv_cache: bool = False,
     attention_slope_override: int | None = None,
@@ -1093,6 +1095,8 @@ def _estimate_mamba_hybrid_cache_cost(
     ``draft_scratch_tokens`` is the capacity each request holds beyond its
     history for a drafter whose layers share the manager; it is charged to the
     attention layers here, and the caller charges the draft layers.
+    ``states_bytes_per_layer`` gives one layer's state bytes when the manager
+    stores them differently from the model's recurrent state declaration.
     """
     spec_config = kwargs.get("spec_config")
     source, local_mamba_layers, local_attention_layers = _get_local_mamba_cache_layout(
@@ -1115,12 +1119,14 @@ def _estimate_mamba_hybrid_cache_cost(
             else 0
         )
     if local_mamba_layers > 0:
-        if isinstance(source, RecurrentStateSpec):
-            bytes_per_layer = resolve_mamba_base_geometry(
-                source, mapping
-            ).base_state_bytes_per_layer
-        else:
-            bytes_per_layer = source.get_states_bytes_per_layer(mapping)
+        bytes_per_layer = states_bytes_per_layer(source) if states_bytes_per_layer else None
+        if bytes_per_layer is None:
+            if isinstance(source, RecurrentStateSpec):
+                bytes_per_layer = resolve_mamba_base_geometry(
+                    source, mapping
+                ).base_state_bytes_per_layer
+            else:
+                bytes_per_layer = source.get_states_bytes_per_layer(mapping)
         state_bytes_per_rank = local_mamba_layers * bytes_per_layer
     else:
         state_bytes_per_rank = 0
