@@ -399,3 +399,87 @@ def test_cudnn_graph_cache_evicts_lru_beyond_cap(monkeypatch: pytest.MonkeyPatch
         assert built == ["s1", "s2", "s3", "s4", "s5", "s6"]
     finally:
         CuDNNAttention.clear_graph_cache()
+
+
+def test_cudnn_fp8_attention_static_fp8_io():
+    """A pre-quantized e4m3 Q with a static descale, and an e4m3 output for a static-FP8 consumer."""
+    _require_cudnn("fp8")
+    device = torch.device("cuda")
+    batch, num_heads, seq_q, seq_kv, head_dim = 2, 8, 1024, 512, 128
+    q, k, v = _make_qkv(batch, num_heads, num_heads, seq_q, seq_kv, head_dim, device)
+    attention = CuDNNAttention(
+        num_heads=num_heads,
+        head_dim=head_dim,
+        dtype=torch.bfloat16,
+        quant_attention_config=QUANT_CONFIGS["fp8"],
+    )
+    assert attention.accepts_static_fp8_io()
+    ref, _ = _reference(q, k, v, is_causal=False)
+    out_bf16 = attention.forward(q, k, v)
+
+    # Static Q scale: twice the |Q| maximum, as a calibrated or bounded scale would leave headroom.
+    q_descale = (2.0 * q.float().abs().amax() / 448.0).reshape(1)
+    q8 = (q.float() / q_descale).to(torch.float8_e4m3fn)
+    out_static_q = attention.forward(q8, k, v, q_descale=q_descale)
+    assert out_static_q.dtype == torch.bfloat16
+    assert F.cosine_similarity(out_static_q.float().flatten(), ref.float().flatten(), dim=0) > 0.995
+
+    out_inv_scale = torch.full((1,), 100.0, device=device)
+    out_fp8 = attention.forward(q, k, v, out_inv_scale=out_inv_scale)
+    assert out_fp8.dtype == torch.float8_e4m3fn and out_fp8.shape == out_bf16.shape
+    expected = (out_bf16.float() * out_inv_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+    # One rounding instead of BF16 then FP8: rare one-step differences only.
+    same = (out_fp8.view(torch.uint8) == expected.view(torch.uint8)).float().mean().item()
+    assert same > 0.95, f"only {same:.4f} of FP8 bytes match"
+    cosine = F.cosine_similarity(out_fp8.float().flatten(), expected.float().flatten(), dim=0)
+    assert cosine > 0.9999
+
+    # Both together, as the cross-attention with a static-FP8 to_out runs it.
+    out_both = attention.forward(q8, k, v, q_descale=q_descale, out_inv_scale=out_inv_scale)
+    expected = (out_static_q.float() * out_inv_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+    assert out_both.dtype == torch.float8_e4m3fn
+    same = (out_both.view(torch.uint8) == expected.view(torch.uint8)).float().mean().item()
+    assert same > 0.95, f"only {same:.4f} of FP8 bytes match"
+
+
+@pytest.mark.parametrize(
+    "quant_dtype, case, error, match",
+    [
+        ("fp8", "bf16_q_with_descale", ValueError, "e4m3 q"),
+        ("fp8", "descale_two_elements", ValueError, "single-element"),
+        ("fp8", "out_scale_on_cpu", ValueError, "single-element"),
+        ("fp8", "out_scale_with_lse", ValueError, "LSE"),
+        ("fp8", "static_scale_with_kv_cache", NotImplementedError, "K/V cache"),
+        (None, "unquantized", ValueError, "FP8 attention"),
+        ("mxfp8", "mxfp8", ValueError, "FP8 attention"),
+    ],
+)
+def test_cudnn_static_fp8_io_rejections(quant_dtype, case, error, match):
+    """Static Q / output scales are rejected before any graph is built, in every unsupported setup."""
+    _require_cudnn(quant_dtype)
+    device = torch.device("cuda")
+    q, k, v = _make_qkv(1, 8, 8, 256, 256, 128, device)
+    attention = CuDNNAttention(
+        num_heads=8,
+        head_dim=128,
+        dtype=torch.bfloat16,
+        quant_attention_config=QUANT_CONFIGS[quant_dtype] if quant_dtype else None,
+    )
+    scale = torch.ones(1, device=device)
+    q8 = q.to(torch.float8_e4m3fn)
+    kwargs = dict(q=q8, q_descale=scale)
+    if case == "bf16_q_with_descale":
+        kwargs = dict(q=q, q_descale=scale)
+    elif case == "descale_two_elements":
+        kwargs = dict(q=q8, q_descale=torch.ones(2, device=device))
+    elif case == "out_scale_on_cpu":
+        kwargs = dict(q=q, out_inv_scale=torch.ones(1))
+    elif case == "out_scale_with_lse":
+        kwargs = dict(q=q, out_inv_scale=scale)
+    elif case == "static_scale_with_kv_cache":
+        kwargs["kv"] = object()
+    with pytest.raises(error, match=match):
+        if case == "out_scale_with_lse":
+            attention.forward_with_lse(kwargs.pop("q"), k, v, **kwargs)
+        else:
+            attention.forward(kwargs.pop("q"), k, v, **kwargs)
