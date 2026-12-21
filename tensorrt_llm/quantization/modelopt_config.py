@@ -153,12 +153,15 @@ def _kv_cache_scheme_to_algo(scheme: Any) -> Optional[str]:
     return None
 
 
-def parse_modelopt_layerwise_kv_cache(config: Dict[str, Any]) -> dict[str, str]:
-    """Read the schema-v1 KV recipe independently of weight quantization."""
+def parse_modelopt_layerwise_kv_cache(config: dict[str, Any]) -> dict[str, str]:
+    """Read the schema-v1 KV recipe. The worker checks support after any dtype override."""
+    config = config.get("quantization", config)
+    if not isinstance(config, dict):
+        raise ValueError("'quantization' must be a dict.")
     if (
-        config.get("kv_cache_quant_algo") != "MIXED_PRECISION"
-        and "kv_cache_quantized_layers" not in config
+        "kv_cache_quantized_layers" not in config
         and "kv_cache_schema_version" not in config
+        and config.get("kv_cache_quant_algo") != "MIXED_PRECISION"
     ):
         return {}
     version = config.get("kv_cache_schema_version")
@@ -166,17 +169,14 @@ def parse_modelopt_layerwise_kv_cache(config: Dict[str, Any]) -> dict[str, str]:
         raise ValueError("ModelOpt layer-wise KV cache requires kv_cache_schema_version=1.")
     layers = config.get("kv_cache_quantized_layers")
     if not isinstance(layers, dict) or not layers:
-        raise ValueError(
-            "ModelOpt layer-wise KV cache requires a nonempty kv_cache_quantized_layers."
-        )
+        raise ValueError("ModelOpt requires nonempty kv_cache_quantized_layers.")
     recipe = {}
     for name, entry in layers.items():
+        algo = entry.get("quant_algo") if isinstance(entry, dict) else None
         if not isinstance(name, str) or not name.strip():
             raise ValueError("KV-cache layer names must be nonempty strings.")
-        algo = entry.get("quant_algo") if isinstance(entry, dict) else None
         if not isinstance(algo, str) or not algo.strip():
             raise ValueError(f"KV-cache layer {name!r} requires a nonempty quant_algo.")
-        # The worker checks format support after it resolves the explicit KV dtype.
         recipe[name] = algo.upper()
     return recipe
 
@@ -186,6 +186,7 @@ def read_modelopt_quant_config(
 ) -> Dict[str, Any]:
     """Normalize either modelopt shape into the legacy ``quantization`` inner dict.
 
+    Normalize ``kv_cache_quantized_layers`` to a layer name to algorithm map.
     Pass the normalized ``kv_sidecar`` to use only the weights from the inline fallback.
     Raises ``ValueError`` if ``raw`` is not a recognized modelopt config.
     """
@@ -218,20 +219,17 @@ def read_modelopt_quant_config(
             f"quant_method={raw.get('quant_method')!r})"
         )
     if kv_sidecar is not None:
+        recipe = kv_sidecar["kv_cache_quantized_layers"]
+        if layers := kv_sidecar.get("quantized_layers"):
+            result["quantized_layers"] = {**(result.get("quantized_layers") or {}), **layers}
+    else:
+        recipe = parse_modelopt_layerwise_kv_cache(result)
+    if recipe:
+        result.pop("kv_cache_schema_version", None)
         result.pop("kv_cache_quant_algo", None)
-        for key in ("kv_cache_schema_version", "kv_cache_quantized_layers"):
-            result[key] = kv_sidecar[key]
-        if kv_sidecar.get("quantized_layers") is not None:
-            result["quantized_layers"] = {
-                **(result.get("quantized_layers") or {}),
-                **kv_sidecar["quantized_layers"],
-            }
-    elif parse_modelopt_layerwise_kv_cache(result):
-        # A uniform recipe can still omit layers. Only the listed layers use its format.
-        result.pop("kv_cache_quant_algo", None)
-    # KV-only exports can include an empty weight map in hf_quant_config.json.
-    if "kv_cache_quantized_layers" in result and result.get("quantized_layers") == {}:
-        result.pop("quantized_layers")
+        result["kv_cache_quantized_layers"] = recipe
+        if result.get("quantized_layers") == {}:
+            result.pop("quantized_layers")
     return _canonicalize_algos(result)
 
 

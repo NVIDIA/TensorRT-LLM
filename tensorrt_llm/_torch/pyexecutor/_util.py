@@ -1609,94 +1609,82 @@ class KvCacheCreator:
 
     def _build_layerwise_kv_cache_specs(
             self) -> Optional[tuple[KVCacheLayerSpec, ...]]:
-        model = self._model_engine.model
-        if model is None:
-            return None
-        model_config = model.model_config
-        recipe = getattr(model_config, "layerwise_kv_cache_quant_algos", None)
+        config = getattr(self._model_engine.model, "model_config", None)
+        recipe = getattr(config, "layerwise_kv_cache_quant_algos", None)
         if not isinstance(recipe, dict) or not recipe:
             return None
         # All ranks must finish validation before entering the cache quota collectives.
-        specs = None
-        error = None
+        specs = error = None
         try:
-            specs = self._local_layerwise_kv_cache_specs(model_config)
+            specs = self._local_layerwise_kv_cache_specs(config)
         except ValueError as exc:
             error = exc
         _raise_on_every_rank(error, self._mapping, "Layer-wise KV cache setup")
         return specs
 
     def _local_layerwise_kv_cache_specs(
-            self, model_config: ModelConfig) -> tuple[KVCacheLayerSpec, ...]:
+            self, config: ModelConfig) -> tuple[KVCacheLayerSpec, ...]:
+        from ..attention.backends.fmha import TrtllmGenFmha
+
         hybrid = issubclass(self._kv_cache_manager_cls,
                             MambaHybridCacheManagerV2)
         if self._kv_cache_manager_cls is not KVCacheManagerV2 and not hybrid:
-            raise ValueError(
-                "Layer-wise KV cache cannot fall back from KVCacheManagerV2.")
-
+            raise ValueError("Layer-wise KV cache requires KVCacheManagerV2.")
         if any(spec.attention_window is not None
-               for spec in _get_kv_cache_layer_specs(model_config) or ()):
+               for spec in _get_kv_cache_layer_specs(config) or ()):
             raise ValueError(
                 "Layer-wise KV cache requires full-context attention.")
 
-        from ..attention.backends.fmha import TrtllmGenFmha
-
+        # Use the actual head counts after tensor-parallel partitioning.
         specs = {}
-        for layer_ref in model_config.extra_attrs.get("attn_layers",
-                                                      {}).values():
+        for layer_ref in config.extra_attrs.get("attn_layers", {}).values():
             layer = layer_ref()
             if layer is None or layer.layer_idx in specs:
                 raise ValueError(
-                    "Could not uniquely identify all layer-wise KV-cache layers."
-                )
-            # Attention resolves the head dimension and partitions heads across TP ranks.
-            if (layer.head_dim != 128 or layer.num_heads <= 0
-                    or layer.num_key_value_heads <= 0
-                    or layer.num_heads % layer.num_key_value_heads
+                    "Missing or duplicate KV-cache attention layer.")
+            idx = layer.layer_idx
+            kv_heads = layer.num_key_value_heads
+            if (layer.head_dim != 128 or kv_heads <= 0 or layer.num_heads <= 0
+                    or layer.num_heads % kv_heads
                     or layer.attention_chunk_size is not None):
                 raise ValueError(
-                    f"Layer {layer.layer_idx} requires full-context attention with "
-                    "head dimension 128 and evenly grouped query heads per KV head."
-                )
-            quant_mode = layer.attn.quant_mode
-            if quant_mode.has_fp4_kv_cache():
+                    f"Layer {idx} requires full attention with head dimension 128 "
+                    "and evenly grouped query heads.")
+            mode = layer.attn.quant_mode
+            if mode.has_fp4_kv_cache():
+                dtype = tensorrt_llm.bindings.DataType.NVFP4
                 if (getattr(layer.qkv_proj, "kv_scales", None) is None or
                         getattr(layer.qkv_proj, "inv_kv_scales", None) is None):
+                    raise ValueError(f"Layer {idx} has no NVFP4 KV scales.")
+                if layer.num_heads > 32 * kv_heads:
                     raise ValueError(
-                        f"Layer {layer.layer_idx} has no NVFP4 KV scales. "
-                        "Use a QKV projection that supports NVFP4 KV cache.")
-                if layer.num_heads > 32 * layer.num_key_value_heads:
-                    raise ValueError(
-                        f"Layer {layer.layer_idx} exceeds 32 query heads per KV head "
-                        "for trtllm_gen NVFP4 KV decode.")
-                # A LoRA request bypasses attention output quantization.
-                if (not layer._use_quantize_output() or layer._lora_enabled
-                    ) and (model_config.torch_dtype != torch.bfloat16
+                        f"Layer {idx} exceeds 32 query heads per NVFP4 KV head."
+                    )
+                # LoRA can bypass attention output quantization.
+                if (layer._lora_enabled or not layer._use_quantize_output()
+                    ) and (config.torch_dtype != torch.bfloat16
                            or self._tokens_per_block != 32):
                     raise ValueError(
-                        f"Layer {layer.layer_idx} needs BF16 output and 32 tokens "
-                        "per block for NVFP4 KV decode without output quantization."
-                    )
+                        f"Layer {idx} needs BF16 output and 32 tokens per block "
+                        "for NVFP4 KV decode without output quantization.")
                 if not layer.attn._has_fmha_lib(TrtllmGenFmha):
                     raise ValueError(
-                        f"Layer {layer.layer_idx} needs trtllm_gen for NVFP4 "
-                        "KV decode. Check TLLM_FMHA_LIBS.")
-                dtype = tensorrt_llm.bindings.DataType.NVFP4
-            elif quant_mode.has_fp8_kv_cache():
+                        f"Layer {idx} needs trtllm_gen for NVFP4 KV decode.")
+            elif mode.has_fp8_kv_cache():
                 dtype = tensorrt_llm.bindings.DataType.FP8
             else:
                 dtype = str_dtype_to_binding(
-                    torch_dtype_to_str(model_config.torch_dtype))
-            specs[layer.layer_idx] = KVCacheLayerSpec(
-                global_layer_id=layer.layer_idx,
+                    torch_dtype_to_str(config.torch_dtype))
+            specs[idx] = KVCacheLayerSpec(
+                global_layer_id=idx,
                 owner=KVCacheLayerOwner.TARGET,
                 dtype=dtype,
-                num_kv_heads=layer.num_key_value_heads,
+                num_kv_heads=kv_heads,
                 head_dim=layer.head_dim,
                 buffer_roles=self._layer_spec_roles(dtype, k_only=False),
             )
         if hybrid:
-            state = model_config.get_recurrent_state_spec()
+            state = config.get_recurrent_state_spec()
             if state is None:
                 raise ValueError(
                     "Missing recurrent state spec for hybrid KV cache.")
@@ -1705,16 +1693,11 @@ class KvCacheCreator:
                 if present
             ]
         else:
-            if model_config.pretrained_config is None:
-                raise ValueError(
-                    "Missing decoder configuration for layer-wise KV cache.")
-            config = model_config.pretrained_config.get_text_config()
-            expected = list(range(config.num_hidden_layers))
-        if sorted(specs) != expected:
-            raise ValueError(
-                "Layer-wise KV cache requires one spec per attention layer.")
-        logger.info("Layer-wise KV cache: %s",
-                    ", ".join(f"{i}={specs[i].dtype.name}" for i in expected))
+            assert config.pretrained_config is not None
+            expected = range(
+                config.pretrained_config.get_text_config().num_hidden_layers)
+        if specs.keys() != set(expected):
+            raise ValueError("Expected one KV cache spec per attention layer.")
         return tuple(specs[i] for i in expected)
 
     def _layerwise_kv_cache_kwargs(self) -> dict:

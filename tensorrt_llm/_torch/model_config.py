@@ -2453,7 +2453,6 @@ class ModelConfig(Generic[TConfig]):
         quant_config = QuantConfig()
         layer_quant_config = None
         normalized: dict[str, Any] = {}
-        layerwise_kv = {}
         require_deepseek_v4_routed_moe_layout = False
         requested_moe_backend = kwargs.get('moe_backend', 'AUTO')
         moe_tactic = kwargs.get('moe_tactic')
@@ -2503,25 +2502,18 @@ class ModelConfig(Generic[TConfig]):
                 hf_quant_config,
                 source_file="hf_quant_config.json",
             )
-            # A sidecar can supply just the weights or just the KV recipe.
-            if hf_quant_config is not None and is_modelopt_quant_config(
-                    hf_quant_config):
+            # Resolve the weight and KV policies independently.
+            if is_modelopt_quant_config(hf_quant_config):
                 if ("kv_cache_quantized_layers" not in normalized
                         and normalized.get("kv_cache_quant_algo") is None):
-                    inline = hf_quant_config.get("quantization",
-                                                 hf_quant_config)
-                    if isinstance(
-                            inline,
-                            dict) and parse_modelopt_layerwise_kv_cache(inline):
-                        for key in ("kv_cache_schema_version",
-                                    "kv_cache_quantized_layers"):
-                            normalized[key] = inline[key]
+                    recipe = parse_modelopt_layerwise_kv_cache(hf_quant_config)
+                    if recipe:
+                        normalized["kv_cache_quantized_layers"] = recipe
                 if ("kv_cache_quantized_layers" in normalized
                         and normalized.get("quant_algo") is None):
                     normalized = read_modelopt_quant_config(
                         hf_quant_config, kv_sidecar=normalized)
                     hf_quant_config = None
-            layerwise_kv = parse_modelopt_layerwise_kv_cache(normalized)
             if architecture in _DEEPSEEK_V4_ARCHITECTURES:
                 require_deepseek_v4_routed_moe_layout = (
                     cls._has_deepseek_v4_layer_only_modelopt_quant_config(
@@ -2554,7 +2546,6 @@ class ModelConfig(Generic[TConfig]):
                             }
         elif is_modelopt_quant_config(hf_quant_config):
             normalized = read_modelopt_quant_config(hf_quant_config)
-            layerwise_kv = parse_modelopt_layerwise_kv_cache(normalized)
             quant_config, layer_quant_config = cls._build_modelopt_quant_config(
                 normalized,
                 checkpoint_dir,
@@ -2579,6 +2570,7 @@ class ModelConfig(Generic[TConfig]):
             quant_config, layer_quant_config = cls._load_quant_config_from_dtypes_json(
                 quant_config_file, parse_request)
 
+        layerwise_kv = normalized.get("kv_cache_quantized_layers", {})
         if (layerwise_kv and quant_config.quant_algo is None
                 and normalized.get("quantized_layers") is not None):
             raise ModelLoadError(

@@ -624,7 +624,7 @@ class PrimsTSFmha(PhasedFmha):
         manager = meta.kv_cache_manager
         cache_dtype = (
             manager.get_layer_dtype(attn.layer_idx)
-            if isinstance(manager, KVCacheManagerV2) and manager.has_per_layer_kv_dtype
+            if isinstance(manager, KVCacheManagerV2)
             else manager.dtype
         )
         expected_dtype = torch.float8_e4m3fn if is_fp8_kv else q.dtype

@@ -3552,7 +3552,6 @@ def test_v2_nemotron_layerwise_kv_reuses_attention_and_recurrent_prefix() -> Non
     probe = _make_v2_prompt_request(2, list(range(prompt_tokens + 1)))
     try:
         assert mgr.pp_layers == [0, 1, 3]
-        assert mgr.has_per_layer_kv_dtype
         assert mgr._attention_cache_bytes_per_token() == 800
         assert mgr._use_per_layer_page_tables
         assert mgr.get_layer_dtype(1) == DataType.FP8

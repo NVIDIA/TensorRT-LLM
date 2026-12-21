@@ -199,12 +199,10 @@ class ModelLoader:
         """
         quant_config = self.llm_args.quant_config
         hf_quant_algo = hf_quant_config.pop("quant_algo", None)
-        if hf_quant_config.pop("kv_cache_quantized_layers", None) is not None:
-            # The worker applies the recipe to the attention layers.
-            hf_quant_config.pop("kv_cache_schema_version")
-            if hf_quant_algo is None and hf_quant_config.get(
-                    "quantized_layers") is None:
-                return
+        if (hf_quant_config.pop("kv_cache_quantized_layers", None)
+                and hf_quant_algo is None
+                and hf_quant_config.get("quantized_layers") is None):
+            return
         if hf_quant_algo is None:
             raise ModelLoadError(
                 "Pre-quantized checkpoint must have quant_algo.")
