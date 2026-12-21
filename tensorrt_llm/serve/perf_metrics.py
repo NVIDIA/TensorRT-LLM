@@ -694,9 +694,7 @@ def _parse_clock_sync_timestamps(
     if not all(math.isfinite(timestamp) for timestamp in values):
         logger.warning("Ignoring non-finite clock sync header: %s", value)
         return None
-    client_elapsed = destination_time - originate_time
-    server_dwell = transmit_time - receive_time
-    if client_elapsed < 0.0 or server_dwell < 0.0 or server_dwell > client_elapsed:
+    if destination_time < originate_time or transmit_time < receive_time:
         logger.warning("Ignoring inconsistent clock sync header: %s", value)
         return None
     return (receive_time, transmit_time)
@@ -707,14 +705,20 @@ def clock_sync_error_bound_from_headers(
     originate_time: float,
     destination_time: float,
 ) -> Optional[float]:
-    """Compute the worst-case asymmetric-delay bound (seconds) from ``X-TRTLLM-Clock-Sync``."""
+    """Compute the worst-case asymmetric-delay bound (seconds) from ``X-TRTLLM-Clock-Sync``.
+
+    Assumes equal steady-clock rates across the orchestrator and worker. Returns
+    ``None`` when the worker dwell exceeds the client elapsed time (indicating
+    differing clock rates or a worker clock-offset step during the request).
+    """
     parsed = _parse_clock_sync_timestamps(headers, originate_time, destination_time)
     if parsed is None:
         return None
     receive_time, transmit_time = parsed
-    client_elapsed = destination_time - originate_time
-    server_dwell = transmit_time - receive_time
-    return (client_elapsed - server_dwell) / 2.0
+    excess = (destination_time - originate_time) - (transmit_time - receive_time)
+    if excess < 0.0:
+        return None
+    return excess / 2.0
 
 
 def build_clock_sync_header(receive_time: float, transmit_time: float) -> str:

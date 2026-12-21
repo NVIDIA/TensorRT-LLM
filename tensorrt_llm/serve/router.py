@@ -502,23 +502,26 @@ class Router(ABC):
     async def _prepare_server(self, server: str):
         if server in self._prepared_ready_servers:
             return
-        self._next_server_reg_token += 1
-        token = self._next_server_reg_token
-        self._server_reg_tokens[server] = token
+        token = self._server_reg_tokens.get(server)
+        if token is None:
+            # Overlapping prepares of one registration share its token;
+            # only the removal paths drop it.
+            self._next_server_reg_token += 1
+            token = self._next_server_reg_token
+            self._server_reg_tokens[server] = token
         try:
             if self._server_preparation_func:
                 await self._server_preparation_func(server)
             server_info = await self._fetch_server_info(
                 server, self._health_check_timeout)
-            if self._server_reg_tokens.get(server) != token:
+            if (self._server_reg_tokens.get(server) != token
+                    or server in self._prepared_ready_servers):
                 return
             self._server_info[server] = server_info
             logger.info(
                 f"server is ready with info: {self._server_info[server]}")
             self._prepared_ready_servers.add(server)
         except RuntimeError as e:
-            if self._server_reg_tokens.get(server) == token:
-                self._server_reg_tokens.pop(server, None)
             # swallow the error, if the server becomes ready or is added later, it will be prepared again
             logger.warning(f"Error preparing server {server}: {e}")
 

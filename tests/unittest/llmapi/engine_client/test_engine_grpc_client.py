@@ -265,11 +265,23 @@ def test_package_lazy_exports_and_error_mappings() -> None:
     assert client_err.http_status == HTTPStatus.BAD_REQUEST
     assert client_err.category == PublicErrorCategory.CLIENT_FAULT
     assert client_err.field == "sampling.temperature"
+    assert client_err.accepted is True
     assert client_err.engine_message == error_code_to_public_message(
         pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
     )
     assert "127.0.0.1" not in str(client_err)
     assert "/run/private/engine.sock" not in str(client_err)
+
+    unaccepted_err = error_info_to_exception(
+        pb.common_pb2.ErrorInfo(
+            code=pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG,
+            message="prompt too long",
+        ),
+        target="127.0.0.1:9999",
+        accepted=False,
+    )
+    assert unaccepted_err.accepted is False
+    assert unaccepted_err.code == int(pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG)
 
     internal_err = error_info_to_exception(
         pb.common_pb2.ErrorInfo(
@@ -3586,7 +3598,7 @@ def test_grpc_proxy_shutdown_from_finalizer(held_lock: str) -> None:
     with pytest.raises(EngineDeadError):
         pending.result(timeout=2.0)
     (sweeper,) = writers
-    if held_lock in ("none", "pool"):
+    if held_lock == "none":
         assert sweeper is caller
     else:
         sweeper.join(timeout=2.0)

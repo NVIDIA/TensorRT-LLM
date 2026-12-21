@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import types
@@ -608,3 +609,65 @@ def test_custom_router_plugin_rejects_dunder_and_skips_builtin_server_defaults()
     )
     assert disagg_cfg.ctx_router_config is not None
     assert disagg_cfg.ctx_router_config.args == {"custom_flag": True}
+
+
+@pytest.mark.asyncio
+async def test_router_overlapping_prepare_preserves_success_when_later_attempt_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router = RoundRobinRouter(ServerRole.CONTEXT, ["http://ctx0:8000"])
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    calls = 0
+
+    async def _fetch(server: str, timeout: float | None = None) -> dict[str, object]:
+        nonlocal calls
+        del timeout
+        calls += 1
+        if calls == 1:
+            first_started.set()
+            await release_first.wait()
+            return {"disaggregated_params": {"ctx_info_endpoint": "nvlink://r0", "ticket": "t1"}}
+        raise RuntimeError(f"transient failure for {server}")
+
+    monkeypatch.setattr(router, "_fetch_server_info", _fetch)
+    task1 = asyncio.create_task(router._prepare_server("http://ctx0:8000"))
+    await first_started.wait()
+    task2 = asyncio.create_task(router._prepare_server("http://ctx0:8000"))
+    await task2
+    release_first.set()
+    await task1
+
+    assert "http://ctx0:8000" in router.prepared_servers
+    assert router._server_info["http://ctx0:8000"] == {
+        "disaggregated_params": {"ctx_info_endpoint": "nvlink://r0", "ticket": "t1"}
+    }
+
+    # A slower overlapping prepare must not overwrite server_info populated by an earlier completion.
+    router2 = RoundRobinRouter(ServerRole.CONTEXT, ["http://ctx1:8000"])
+    slow_started = asyncio.Event()
+    release_slow = asyncio.Event()
+    calls2 = 0
+
+    async def _fetch2(server: str, timeout: float | None = None) -> dict[str, object]:
+        nonlocal calls2
+        del server, timeout
+        calls2 += 1
+        if calls2 == 1:
+            slow_started.set()
+            await release_slow.wait()
+            return {"disaggregated_params": {}}
+        return {"disaggregated_params": {"ctx_info_endpoint": "nvlink://r1", "ticket": "fresh"}}
+
+    monkeypatch.setattr(router2, "_fetch_server_info", _fetch2)
+    slow_task = asyncio.create_task(router2._prepare_server("http://ctx1:8000"))
+    await slow_started.wait()
+    fast_task = asyncio.create_task(router2._prepare_server("http://ctx1:8000"))
+    await fast_task
+    release_slow.set()
+    await slow_task
+
+    assert "http://ctx1:8000" in router2.prepared_servers
+    assert router2._server_info["http://ctx1:8000"] == {
+        "disaggregated_params": {"ctx_info_endpoint": "nvlink://r1", "ticket": "fresh"}
+    }

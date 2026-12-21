@@ -277,17 +277,17 @@ class FrontendPostprocPool:
             logger.debug(f"Event loop closed for postprocessed request {result.request_id}")
 
     @staticmethod
-    def _abort_result_best_effort(
-        result: GenerationResult,
-        *,
-        stop_string_matched: bool = False,
-    ) -> None:
+    def _mark_stop_string_matched(result: GenerationResult) -> None:
         if result._aborted:
             return
-        if stop_string_matched:
-            str_stopped = result.__dict__.get("_str_stopped_outputs")
-            if isinstance(str_stopped, dict):
-                str_stopped[0] = True
+        str_stopped = result.__dict__.get("_str_stopped_outputs")
+        if isinstance(str_stopped, dict):
+            str_stopped[0] = True
+
+    @staticmethod
+    def _abort_result_best_effort(result: GenerationResult) -> None:
+        if result._aborted:
+            return
         try:
             result.abort()
         except (OSError, StrictProtoWireError, zmq.ZMQError) as exc:
@@ -556,7 +556,9 @@ class FrontendPostprocPool:
                     end_reason = self._finished.get(result, "shutdown")
             if retire is not None:
                 if abort:
-                    self._abort_result_best_effort(result, stop_string_matched=stop_matched)
+                    if stop_matched:
+                        self._mark_stop_string_matched(result)
+                    self._abort_result_best_effort(result)
                 if abort and result._aborted and isinstance(output, PostprocWorker.Output):
                     output = output._replace(abort_sent=True)
                 self._publish_terminal(result, output, retire)
@@ -564,7 +566,9 @@ class FrontendPostprocPool:
             with self._lock:
                 pending = result in self._pending
             if abort and pending:
-                self._abort_result_best_effort(result, stop_string_matched=stop_matched)
+                if stop_matched:
+                    self._mark_stop_string_matched(result)
+                self._abort_result_best_effort(result)
             if abort and result._aborted and isinstance(output, PostprocWorker.Output):
                 output = output._replace(abort_sent=True)
             with self._lock:

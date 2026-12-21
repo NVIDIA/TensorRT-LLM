@@ -235,6 +235,7 @@ if TYPE_CHECKING:
         row_flags: int
         output_token_ids: Sequence[Sequence[int]]
         finish_reasons: Sequence[ZmqFinishReason] | None
+        request_perf_metrics: object
 
 
 _DEFAULT_MAX_QUEUED_RESPONSES = 16384
@@ -1067,6 +1068,13 @@ def _put_front(queue: object, item: object) -> None:
         put(item)
 
 
+def _mark_postproc_terminal_published(result: GenerationResult) -> None:
+    """Signal ``result._postproc_terminal_published`` when present."""
+    published = getattr(result, "_postproc_terminal_published", None)
+    if published is not None:
+        published.set()
+
+
 _FRAME_ROW_VALUES = operator.attrgetter(
     *(field.name for field in dataclasses.fields(wire_codec.FrameRow) if field.init)
 )
@@ -1215,6 +1223,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._is_launcher = True
         self._multi_frontend_ipc_dir: str | None = None
         self._frontend_postproc_pool: FrontendPostprocPool | None = None
+        self._frontend_postproc_pool_closer: threading.Thread | None = None
         self._on_release_handoff: Callable[[str, int], None] | None = None
         self.doing_shutdown = False
         self._fatal_error: BaseException | None = None
@@ -1888,24 +1897,23 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         *,
         blocking: bool = True,
         disconnect_error: tuple[int, str] | None = None,
+        postproc_pool: FrontendPostprocPool | None = None,
+        shutdown: bool = False,
     ) -> bool:
         """Fail all pending results. Return False if a lock prevents an immediate sweep."""
         async_queues_by_loop: dict[asyncio.AbstractEventLoop, list[_SyncQueue]] = {}
         postproc_failures: list[tuple[GenerationResult, EngineDeadError | ErrorResponse]] = []
-        pool = getattr(self, "_frontend_postproc_pool", None)
+        pool = postproc_pool or getattr(self, "_frontend_postproc_pool", None)
         if not self._results_lock.acquire(blocking=blocking):
             return False
         try:
-            # A GC finalizer can run while the caller holds a result queue's mutex.
-            if (
-                not blocking
-                and pool is None
-                and any(
+            # A GC finalizer can run while the caller holds pool._lock or a result queue's mutex.
+            if not blocking and self._results:
+                if (pool is not None and pool._lock.locked()) or any(
                     isinstance(result.queue, stdlib_queue.Queue) and result.queue.mutex.locked()
                     for result in self._results.values()
-                )
-            ):
-                return False
+                ):
+                    return False
             pending = list(self._results.items())
             pending_phases, pending_handoffs = self._handoff_tracker().clear_for_sweep(
                 disconnect=disconnect_error is not None
@@ -1966,12 +1974,15 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                         f"Failed to enqueue terminal error for request {client_id} "
                         f"(ignored): {queue_exc!r}"
                     )
+                finally:
+                    _mark_postproc_terminal_published(result)
         finally:
             self._results_lock.release()
 
+        fail_reason = "shutdown" if shutdown else "error"
         for result, item in postproc_failures:
             assert pool is not None
-            pool.fail(result, item, self._retire_postprocessed_result)
+            pool.fail(result, item, self._retire_postprocessed_result, reason=fail_reason)
 
         for ho_key in pending_handoffs:
             self._schedule_handoff_release(ho_key)
@@ -2457,20 +2468,24 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                     else:
                         # The request is failed, so deliver the error ahead of the backlog.
                         _put_front(queue, overflow_err)
+                        _mark_postproc_terminal_published(result)
                         if isinstance(queue, _SyncQueue):
                             async_queues_by_loop.setdefault(queue.loop, []).append(queue)
                     continue
 
-                if is_terminal:
+                if is_terminal and (pool is None or not self._closing):
                     self._clear_client_state_locked(client_id)
 
                 if pool is not None:
                     postproc_submits.append((res, result))
-                elif isinstance(queue, _SyncQueue):
-                    queue.put_nowait(res)
-                    async_queues_by_loop.setdefault(queue.loop, []).append(queue)
                 else:
-                    queue.put(res)
+                    if isinstance(queue, _SyncQueue):
+                        queue.put_nowait(res)
+                        async_queues_by_loop.setdefault(queue.loop, []).append(queue)
+                    else:
+                        queue.put(res)
+                    if is_terminal:
+                        _mark_postproc_terminal_published(result)
 
         for result, overflow_err in postproc_failures:
             assert pool is not None
@@ -3375,6 +3390,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         # abort_request() to distinguish frontend stop-string aborts from client disconnects.
         result.__dict__.setdefault("_str_stopped_outputs", {})
         result.__dict__["_grpc_submit_time_s"] = get_steady_clock_now_in_seconds()
+        pool = getattr(self, "_frontend_postproc_pool", None)
+        if pool is not None:
+            result._postproc_terminal_published = threading.Event()
         with self._results_lock:
             if self._engine_dead or self._fatal_error is not None:
                 raise EngineDeadError(self._fatal_error)
@@ -3391,6 +3409,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             with self._results_lock:
                 ho_key = self._handoff_tracker().claim_release(client_id, disconnect=True)
                 orphaned = self._clear_client_state_locked(client_id)
+            if pool is not None:
+                pool.discard(result, self._retire_postprocessed_result)
             if orphaned is not None and ho_key is not None:
                 self._schedule_handoff_release(ho_key)
             if orphaned is not None:
@@ -4282,11 +4302,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
     def shutdown(self) -> None:
         """Close the session/channel, stop the event-loop thread, and fail pending results.
 
-        Safe to call repeatedly once teardown succeeds. When both ``_results_lock`` and
-        every pending result queue mutex are free, pending results are failed inline before
-        returning; if either lock is held concurrently (for example during a GC finalizer
-        or an active consumer ``Queue.get``), the sweep is handed off to a daemon thread
-        and may complete shortly after ``shutdown()`` returns.
+        Safe to call repeatedly once teardown succeeds. When ``_results_lock``, the
+        postprocessing pool lock, and every pending result queue mutex are free, pending
+        results are failed inline before returning; if any lock is held concurrently
+        (for example during a GC finalizer or an active consumer ``Queue.get``), the
+        sweep is handed off to a daemon thread and may complete shortly after
+        ``shutdown()`` returns.
 
         Raises:
             RuntimeError: If a lock prevents an inline sweep and starting the background
@@ -4388,37 +4409,56 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         try:
             with self._shutdown_lock:
                 pool = getattr(self, "_frontend_postproc_pool", None)
-                self._frontend_postproc_pool = None
-            if pool is not None:
-                pool_closer = threading.Thread(
-                    target=pool.shutdown,
-                    kwargs={
-                        "timeout": self._FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S,
-                        "error": shutdown_err,
-                    },
-                    name="grpc_proxy_postproc_shutdown",
-                    daemon=True,
+                pool_closer = (
+                    getattr(self, "_frontend_postproc_pool_closer", None)
+                    if pool is not None
+                    else None
                 )
-                try:
-                    pool_closer.start()
-                except RuntimeError:
-                    with self._shutdown_lock:
-                        self._frontend_postproc_pool = pool
+                if pool is not None and pool_closer is None:
+                    closer = threading.Thread(
+                        target=pool.shutdown,
+                        kwargs={
+                            "timeout": self._FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S,
+                            "error": shutdown_err,
+                        },
+                        name="grpc_proxy_postproc_shutdown",
+                        daemon=True,
+                    )
+                    try:
+                        closer.start()
+                    except RuntimeError:
                         self._retry_shutdown_sweep = True
-                    raise
+                        raise
+                    self._frontend_postproc_pool_closer = pool_closer = closer
+            if pool_closer is not None:
+                assert pool is not None
                 if not reentrant and not pool.is_shard_thread():
                     pool_closer.join(timeout=self._FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S)
-            self._fail_pending_on_shutdown(shutdown_err)
+            swept = self._fail_pending_on_shutdown(shutdown_err, postproc_pool=pool)
+            if pool_closer is not None and swept and not pool_closer.is_alive():
+                with self._shutdown_lock:
+                    if getattr(self, "_frontend_postproc_pool", None) is pool:
+                        self._frontend_postproc_pool = None
+                    if getattr(self, "_frontend_postproc_pool_closer", None) is pool_closer:
+                        self._frontend_postproc_pool_closer = None
         finally:
             self._cleanup_multi_frontend_ipc_dir()
 
-    def _fail_pending_on_shutdown(self, error: EngineDeadError) -> None:
-        """Sweep inline when both locks are free, or defer to a daemon thread if busy."""
-        if self._fail_all_pending_results(error, blocking=False):
-            return
+    def _fail_pending_on_shutdown(
+        self,
+        error: EngineDeadError,
+        *,
+        postproc_pool: FrontendPostprocPool | None = None,
+    ) -> bool:
+        """Sweep inline when locks are free, or defer to a daemon thread if busy."""
+        if self._fail_all_pending_results(
+            error, blocking=False, postproc_pool=postproc_pool, shutdown=True
+        ):
+            return True
         sweeper = threading.Thread(
             target=self._fail_all_pending_results,
             args=(error,),
+            kwargs={"postproc_pool": postproc_pool, "shutdown": True},
             name="grpc_proxy_shutdown_sweep",
             daemon=True,
         )
@@ -4427,10 +4467,14 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         except RuntimeError:
             # Never wait on a lock the finalizer may hold. Explicit shutdown() callers
             # can retry after releasing the lock; __del__ suppresses this exception.
-            if not self._fail_all_pending_results(error, blocking=False):
-                with self._shutdown_lock:
-                    self._retry_shutdown_sweep = True
-                raise
+            if self._fail_all_pending_results(
+                error, blocking=False, postproc_pool=postproc_pool, shutdown=True
+            ):
+                return True
+            with self._shutdown_lock:
+                self._retry_shutdown_sweep = True
+            raise
+        return False
 
     def __del__(self) -> None:
         try:

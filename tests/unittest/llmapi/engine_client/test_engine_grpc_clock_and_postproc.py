@@ -672,14 +672,14 @@ def test_cross_host_two_hop_no_double_shift_and_indeterminable_ordering() -> Non
     assert no_http_sync["http_calibrated"] is False
     assert no_http_sync["http_error_bound_ms"] is None
 
-    # Reversed intervals or server dwell exceeding client elapsed return None (not 0.0)
-    # and leave adjusted_clock_from_headers unadjusted (zero offset).
-    dwell_exceeds_headers = {CLOCK_SYNC_HEADER: build_clock_sync_header(200.0, 201.01)}
-    assert clock_sync_error_bound_from_headers(dwell_exceeds_headers, 100.0, 100.02) is None
-    assert (
-        adjusted_clock_from_headers(dwell_exceeds_headers, 100.0, 100.02).to_reference_time(10.0)
-        == 10.0
-    )
+    # When worker dwell slightly exceeds client elapsed (e.g., 10 ppm clock-rate drift
+    # over a 60 s non-streaming leg), the error bound is unknown (None) while
+    # adjusted_clock_from_headers still applies the midpoint offset.
+    drift_headers = {CLOCK_SYNC_HEADER: build_clock_sync_header(200.0, 260.000005)}
+    assert clock_sync_error_bound_from_headers(drift_headers, 100.0, 160.0) is None
+    drift_clock = adjusted_clock_from_headers(drift_headers, 100.0, 160.0)
+    assert drift_clock.to_reference_time(210.0) == pytest.approx(109.9999975, abs=1e-6)
+    # Reversed intervals return None and leave adjusted_clock_from_headers unadjusted.
     reversed_server_headers = {CLOCK_SYNC_HEADER: build_clock_sync_header(201.0, 200.0)}
     assert clock_sync_error_bound_from_headers(reversed_server_headers, 100.0, 102.0) is None
     assert (
@@ -862,3 +862,67 @@ def test_postproc_processor_prefers_explicit_tokenizer_and_perf_metrics_clamps_e
     assert rec is not None
     assert rec["metrics_headers"][ENGINE_CLOCK_SYNC_HEADER] == "calibrated=0"
     assert rec["phases"]["ctx"]["clock_sync"]["calibrated"] is False
+
+
+def test_grpc_proxy_postproc_terminal_published_barrier_and_single_shutdown_error() -> None:
+    from queue import Empty
+
+    from tensorrt_llm.executor.utils import EngineDeadError
+
+    st = _MockEngineState(caps=_base_caps(), tokens_to_emit=(10, 11))
+    tok = _MockTok()
+    with _running_engine(st) as srv:
+        proxy = GenerationExecutorGrpcProxy(
+            srv.endpoint,
+            tokenizer=tok,
+            is_llm_executor=True,
+            postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=1),
+            check_tokenizer_fingerprint=False,
+            start_health_watcher=False,
+        )
+        try:
+            # 1. submit() pre-seeds _postproc_terminal_published so wait_first_completed()
+            # waits until the shard actually enqueues the terminal output.
+            req = GenerationRequest(
+                prompt_token_ids=[10],
+                sampling_params=SamplingParams(max_tokens=4, temperature=0.0, end_id=2),
+                streaming=False,
+            )
+            gen_res = proxy.submit(req)
+            published = getattr(gen_res, "_postproc_terminal_published", None)
+            assert published is not None
+            completed = list(proxy.wait_first_completed([gen_res]))
+            assert completed == [gen_res]
+            assert published.is_set()
+            gen_res.result(timeout=5.0)
+            assert gen_res.finished is True
+
+            # 2. shutdown() delivers exactly one EngineDeadError to an in-flight postprocessed
+            # streaming request instead of duplicating it across pool.shutdown() and sweep.
+            st.omit_final_row = True
+            stream_req = GenerationRequest(
+                prompt_token_ids=[10],
+                sampling_params=SamplingParams(max_tokens=8, temperature=0.0, end_id=2),
+                streaming=True,
+            )
+            stream_res = proxy.submit(stream_req)
+            deadline = time.monotonic() + 5.0
+            while stream_res.queue.empty() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert not stream_res.queue.empty()
+            # Drain non-final chunks so we count only terminal errors injected by shutdown().
+            while True:
+                try:
+                    stream_res.queue.get_nowait()
+                except Empty:
+                    break
+            proxy.shutdown()
+            errors: list[object] = []
+            while True:
+                try:
+                    errors.append(stream_res.queue.get_nowait())
+                except Empty:
+                    break
+            assert len(errors) == 1 and isinstance(errors[0], EngineDeadError)
+        finally:
+            proxy.shutdown()

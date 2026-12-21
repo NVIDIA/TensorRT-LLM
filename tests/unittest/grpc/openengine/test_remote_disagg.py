@@ -129,7 +129,8 @@ class _FakeRemoteLlm:
     def check_health(self) -> bool:
         return True
 
-    def generate_async(self, **kwargs: object) -> _FakeResultHandle:
+    def generate_async(self, *args: object, **kwargs: object) -> _FakeResultHandle:
+        del args
         self.generate_kwargs = dict(kwargs)
         if self._submit_error is not None:
             raise self._submit_error
@@ -291,6 +292,10 @@ async def test_remote_openengine_server_info_health_and_load_for_dsv4_disagg() -
         lifecycle_pb2.HealthRequest(include_inference_probe=True), FakeServicerContext()
     )
     assert bad_health.state == lifecycle_pb2.HEALTH_STATE_DEGRADED
+    assert bad_disagg_llm.generate_kwargs is not None
+    probe_checks = [c for c in bad_health.checks if c.name == "inference_probe"]
+    assert len(probe_checks) == 1
+    assert "no backend" in probe_checks[0].message
 
 
 @pytest.mark.asyncio
@@ -445,7 +450,7 @@ async def test_remote_openengine_rejects_mismatched_phase_and_non_disagg() -> No
             grpc.StatusCode.UNIMPLEMENTED,
         ),
         (EngineUnavailableError("engine down"), grpc.StatusCode.UNAVAILABLE),
-        (EngineDeadError(RuntimeError("engine died")), grpc.StatusCode.UNAVAILABLE),
+        (EngineDeadError(RuntimeError("engine died")), grpc.StatusCode.INTERNAL),
         (
             EngineRequestError(int(_C.ERROR_CODE_HANDOFF_INVALID), "bad handoff"),
             grpc.StatusCode.INVALID_ARGUMENT,
@@ -621,9 +626,11 @@ async def test_remote_openengine_aborts_unaccepted_submit_ack_rejections(
     )
     req = generation_pb2.GenerateRequest(request_id="unaccepted-1", model="m", prompt="hi")
     req.extra.update({"request_type": "context_only"})
+    responses: list[object] = []
     with pytest.raises(AbortError) as err:
-        async for _ in servicer.Generate(req, FakeServicerContext()):
-            pass
+        async for resp in servicer.Generate(req, FakeServicerContext()):
+            responses.append(resp)
+    assert responses == []
     assert err.value.code == expected_grpc_status
     assert outcomes == [("prefill", expected_outcome)]
 
