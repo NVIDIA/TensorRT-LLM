@@ -17,13 +17,14 @@
 import json
 import random
 import time
+from typing import Any
 
 import pytest
 
 from tensorrt_llm.llmapi.reasoning.musespark import MuseSparkReasoningParser
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam, FunctionDefinition
 from tensorrt_llm.serve.parsers.tool.core_types import StreamingParseResult
-from tensorrt_llm.serve.parsers.tool.musespark_parser import MuseSparkToolParser
+from tensorrt_llm.serve.parsers.tool.musespark_parser import MuseSparkToolParser, _BlockScan
 
 pytestmark = pytest.mark.cpu_only
 
@@ -43,20 +44,122 @@ MS_WEATHER = musespark_block(musespark_invoke("get_weather", city="Paris", days=
 MS_TIME = musespark_block(musespark_invoke("get_time", tz="UTC"))
 
 
-def musespark_strict_call(name, arguments):
+def musespark_strict_call(name: str, arguments: dict) -> str:
     """A call in the strict-tools form: a bare JSON body between `structure_info` begin and end."""
     info = MuseSparkToolParser().structure_info()(name)
     return f" to={name}{MS_M}{info.begin}{json.dumps(arguments)}{info.end}{MS_EOT}"
 
 
-# String arguments that quote the format's own markup.
-MS_MARKUP_VALUES = [
+MS_STRICT_WEATHER = MuseSparkToolParser().structure_info()("get_weather")
+MS_STRICT_TIME = MuseSparkToolParser().structure_info()("get_time")
+MS_DONE = f"{MS_EOM}{MS_S}assistant to=user{MS_M}Done.{MS_EOT}"
+
+# String arguments that quote the block markup.
+MS_BLOCK_MARKUP_VALUES = [
     "<atem:invoke name=example>",
     "x</atem:invoke>y",
     "a</atem:function_calls>b",
     'say "</atem:invoke>" and \\ </atem:function_calls>',
-    f"see to=self{MS_M}x{MS_EOM}y",
+    "<atem:parameter name=x>1</atem:parameter>",
 ]
+# A string argument that quotes the message framing. When the reasoning parser runs, it
+# reads the framing first, so this value reaches the tool parser only without it.
+MS_FRAMING_VALUE = f"see to=self{MS_M}x{MS_EOM}y"
+MS_MARKUP_VALUES = [*MS_BLOCK_MARKUP_VALUES, MS_FRAMING_VALUE]
+# An XML-parameter call whose value quotes the message framing.
+MS_FRAMING_IN_XML_TEXT = (
+    f" to=get_weather{MS_M}"
+    + musespark_block(musespark_invoke("get_weather", code=MS_FRAMING_VALUE))
+    + MS_EOT
+)
+
+# Strict-tools calls whose JSON string does not close, then the answer: (text, answer).
+MS_UNCLOSED_STRING_TEXTS = {
+    "raw_newline": (
+        f" to=get_weather{MS_M}{MS_STRICT_WEATHER.begin}"
+        + '{"code": "abc}'
+        + f"{MS_STRICT_WEATHER.end}{MS_DONE}",
+        "Done.",
+    ),
+    "escaped_newline": (
+        f" to=get_weather{MS_M}{MS_STRICT_WEATHER.begin}"
+        + '{"code": "abc\\'
+        + f"\n</atem:invoke></atem:function_calls>{MS_DONE}",
+        "Done.",
+    ),
+    "newline_in_answer": (
+        f" to=get_weather{MS_M}{MS_STRICT_WEATHER.begin}"
+        + '{"code": "abc</atem:invoke></atem:function_calls>'
+        + f"{MS_EOM}{MS_S}assistant to=user{MS_M}Done.\nBye.{MS_EOT}",
+        "Done.\nBye.",
+    ),
+}
+
+# A block that has no `</atem:function_calls>`, then a private message and the answer.
+_MS_OPEN_BLOCK = f" to=get_weather{MS_M}<atem:function_calls>\n" + musespark_invoke(
+    "get_weather", city="Paris"
+)
+_MS_SECRET = f"{MS_S}assistant to=self{MS_M}" + musespark_block(
+    musespark_invoke("secret", plan="x")
+)
+# The same block, with a value that quotes `</atem:invoke>`: the value ends there.
+_MS_OPEN_BLOCK_QUOTING_END = (
+    f' to=get_weather{MS_M}<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+    '<atem:parameter name="city">Paris</atem:parameter>\n'
+    '<atem:parameter name="code">a</atem:invoke>b</atem:parameter>\n</atem:invoke>\n'
+)
+MS_UNCLOSED_BLOCK_TEXTS = {
+    "eom": f"{_MS_OPEN_BLOCK}{MS_EOM}{_MS_SECRET}{MS_DONE}",
+    "no_eom": f"{_MS_OPEN_BLOCK}{_MS_SECRET}{MS_DONE}",
+    "quoted_closer": f"{_MS_OPEN_BLOCK}{MS_EOM}{MS_S}assistant to=self{MS_M}"
+    f"I keep </atem:function_calls> and secret plans{MS_DONE}",
+    "quoted_invoke_end": f"{_MS_OPEN_BLOCK_QUOTING_END}{MS_EOM}{_MS_SECRET}{MS_DONE}",
+}
+
+# Opening tags that a stream can split: (text, the text that the first delta ends with, calls).
+_MS_PARIS = '<atem:parameter name="city">Paris</atem:parameter>\n</atem:invoke>\n'
+MS_SPLIT_TAG_TEXTS = {
+    "name_not_arrived": (
+        f" to=get_weather{MS_M}<atem:function_calls>\n"
+        f'<atem:invoke name="get_weather">\n{_MS_PARIS}</atem:function_calls>{MS_EOT}',
+        "<atem:invoke na",
+        [(0, "get_weather", {"city": "Paris"})],
+    ),
+    "lt_in_attribute": (
+        f' to=get_weather{MS_M}<atem:function_calls>\n<atem:invoke name="get_weather"'
+        f' note="temp < 10">\n{_MS_PARIS}</atem:function_calls>{MS_EOT}',
+        "temp <",
+        [(0, "get_weather", {"city": "Paris"})],
+    ),
+    "opener_in_attribute": (
+        f' to=get_weather{MS_M}<atem:function_calls>\n<atem:invoke name="get_weather"'
+        f' note="see <atem:invoke">\n{_MS_PARIS}</atem:function_calls>{MS_EOT}',
+        "see <atem:invoke",
+        [(0, "get_weather", {"city": "Paris"})],
+    ),
+    "invoke_after_json_body": (
+        f" to=get_weather{MS_M}{MS_STRICT_WEATHER.begin}"
+        '{"days":2}<atem:invoke name="get_time"><atem:parameter name="tz">UTC</atem:parameter>'
+        f"</atem:invoke>\n</atem:function_calls>{MS_EOT}",
+        '{"days":2}<atem:invoke name="',
+        [(0, "get_weather", {"days": 2}), (1, "get_time", {"tz": "UTC"})],
+    ),
+}
+
+# An XML-parameter value that quotes `</atem:invoke>` and then the end of a message.
+MS_QUOTED_END_TEXT = (
+    f' to=get_weather{MS_M}<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+    '<atem:parameter name="city">Paris</atem:parameter>\n'
+    f'<atem:parameter name="code">a</atem:invoke>b{MS_EOM}c</atem:parameter>\n'
+    f"</atem:invoke>\n</atem:function_calls>{MS_DONE}"
+)
+
+# An XML-parameter call with an odd quote in a value, both closers on its line, then the answer.
+MS_ODD_QUOTE_TEXT = (
+    f' to=get_weather{MS_M}<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+    '<atem:parameter name="code">say "hi</atem:parameter></atem:invoke></atem:function_calls>'
+    f"{MS_DONE}"
+)
 
 
 @pytest.fixture
@@ -412,7 +515,9 @@ def test_musespark_bare_json_invoke_body_from_structural_tag(
 
 
 @pytest.mark.parametrize("value", MS_MARKUP_VALUES)
-def test_musespark_markup_in_a_json_argument_is_argument_text(value, musespark_sample_tools):
+def test_musespark_markup_in_a_json_argument_is_argument_text(
+    value: str, musespark_sample_tools: list[ChatCompletionToolsParam]
+) -> None:
     """Markup quoted in a JSON string argument neither ends nor opens a call."""
     text = musespark_strict_call("get_weather", {"code": value, "days": 2})
     expected = [(0, "get_weather", {"code": value, "days": 2})]
@@ -426,42 +531,154 @@ def test_musespark_markup_in_a_json_argument_is_argument_text(value, musespark_s
     assert normal == ""
 
 
-def test_musespark_long_json_argument_is_parsed_once(monkeypatch, musespark_sample_tools):
-    """A bare JSON body is parsed when it closes, not on every delta."""
+def test_musespark_long_json_argument_is_parsed_once(
+    monkeypatch: pytest.MonkeyPatch, musespark_sample_tools: list[ChatCompletionToolsParam]
+) -> None:
+    """A bare JSON body is parsed when it closes, not on every delta.
+
+    The XML parameters quoted in its strings are never parsed.
+    """
     parser = MuseSparkToolParser()
     parsed_lengths = []
+    parsed_params = []
     parse_invoke_content = parser._parse_invoke_content
+    parse_params = parser._parse_params
 
-    def recording_parse_invoke_content(content, *args):
+    def recording_parse_invoke_content(content: str, *args: Any) -> dict:
         parsed_lengths.append(len(content))
         return parse_invoke_content(content, *args)
 
+    def recording_parse_params(content: str, *args: Any) -> dict:
+        parsed_params.append(content)
+        return parse_params(content, *args)
+
     monkeypatch.setattr(parser, "_parse_invoke_content", recording_parse_invoke_content)
-    code = 'if a > b:\n    print("</atem:invoke>")\n' * 1500
+    monkeypatch.setattr(parser, "_parse_params", recording_parse_params)
+    code = (
+        'if a > b:\n    print("<atem:parameter name=x>1</atem:parameter></atem:invoke>")\n' * 1500
+    )
     text = musespark_strict_call("get_weather", {"code": code})
     _, calls = musespark_stream_chunks(parser, musespark_sample_tools, text, [4] * (len(text) // 4))
     assert [(i, n, json.loads(a)) for i, n, a in calls] == [(0, "get_weather", {"code": code})]
     assert len(parsed_lengths) == 1
+    assert parsed_params == []
 
 
-def test_musespark_self_span_in_a_parameter_value_is_argument_text(musespark_sample_tools):
+def test_musespark_self_span_in_a_parameter_value_is_argument_text(
+    musespark_sample_tools: list[ChatCompletionToolsParam],
+) -> None:
     """Inside a block only the block's own markup counts, in the one-shot path too."""
-    value = f"see to=self{MS_M}x{MS_EOM}y"
-    text = f" to=get_weather{MS_M}{musespark_block(musespark_invoke('get_weather', code=value))}{MS_EOT}"
+    r = MuseSparkToolParser().detect_and_parse(MS_FRAMING_IN_XML_TEXT, musespark_sample_tools)
+    assert musespark_calls_as_dicts(r.calls) == [(0, "get_weather", {"code": MS_FRAMING_VALUE})]
+
+
+@pytest.mark.parametrize(
+    "text, answer", list(MS_UNCLOSED_STRING_TEXTS.values()), ids=list(MS_UNCLOSED_STRING_TEXTS)
+)
+def test_musespark_unclosed_json_string_falls_back_to_plain_text(
+    text: str, answer: str, musespark_sample_tools: list[ChatCompletionToolsParam]
+) -> None:
+    """A JSON string cannot hold a raw control character, escaped or not.
+
+    After one, the body is not JSON, and the parser searches it again as plain
+    text. Thus the block ends where it should, and the answer stays content.
+    """
+    expected = [(0, "get_weather", {})]
     r = MuseSparkToolParser().detect_and_parse(text, musespark_sample_tools)
-    assert musespark_calls_as_dicts(r.calls) == [(0, "get_weather", {"code": value})]
-
-
-def test_musespark_unclosed_json_string_ends_at_its_line(musespark_sample_tools):
-    """A raw newline cannot be in a JSON string, so the block still ends where it should."""
-    info = MuseSparkToolParser().structure_info()("get_weather")
-    text = (
-        f" to=get_weather{MS_M}{info.begin}" + '{"code": "abc}' + f"{info.end}{MS_EOM}"
-        f"{MS_S}assistant to=user{MS_M}Done.{MS_EOT}"
+    assert musespark_calls_as_dicts(r.calls) == expected
+    assert r.normal_text == answer
+    normal, calls = musespark_stream_chunks(
+        MuseSparkToolParser(), musespark_sample_tools, text, [3] * (len(text) // 3)
     )
+    assert [(i, n, json.loads(a)) for i, n, a in calls] == expected
+    assert normal.strip() == answer
+
+
+@pytest.mark.parametrize(
+    "text", list(MS_UNCLOSED_BLOCK_TEXTS.values()), ids=list(MS_UNCLOSED_BLOCK_TEXTS)
+)
+def test_musespark_end_of_message_ends_a_block_without_closer(
+    text: str, musespark_sample_tools: list[ChatCompletionToolsParam]
+) -> None:
+    """Between invokes, the end of the message also ends the block.
+
+    The block in the private message that follows is not a call, and the
+    private text does not become content.
+    """
+    expected = [(0, "get_weather", {"city": "Paris"})]
     r = MuseSparkToolParser().detect_and_parse(text, musespark_sample_tools)
-    assert musespark_calls_as_dicts(r.calls) == [(0, "get_weather", {})]
+    assert musespark_calls_as_dicts(r.calls) == expected
     assert r.normal_text == "Done."
+    normal, calls = musespark_stream_chunks(
+        MuseSparkToolParser(), musespark_sample_tools, text, [3] * (len(text) // 3)
+    )
+    assert [(i, n, json.loads(a)) for i, n, a in calls] == expected
+    assert normal.strip() == "Done."
+
+
+def test_musespark_end_of_message_after_text_between_invokes_is_argument_text(
+    musespark_sample_tools: list[ChatCompletionToolsParam],
+) -> None:
+    """After text that follows an `</atem:invoke>`, the end of a message does not end the block.
+
+    That text means that a value quoted `</atem:invoke>` and goes on. The rest
+    of the value does not become content.
+    """
+    expected = [(0, "get_weather", {"city": "Paris"})]
+    r = MuseSparkToolParser().detect_and_parse(MS_QUOTED_END_TEXT, musespark_sample_tools)
+    assert musespark_calls_as_dicts(r.calls) == expected
+    assert r.normal_text == "Done."
+    normal, calls = musespark_stream_chunks(
+        MuseSparkToolParser(),
+        musespark_sample_tools,
+        MS_QUOTED_END_TEXT,
+        [3] * (len(MS_QUOTED_END_TEXT) // 3),
+    )
+    assert [(i, n, json.loads(a)) for i, n, a in calls] == expected
+    assert normal.strip() == "Done."
+
+
+@pytest.mark.parametrize(
+    "text, split_after, expected",
+    list(MS_SPLIT_TAG_TEXTS.values()),
+    ids=list(MS_SPLIT_TAG_TEXTS),
+)
+def test_musespark_split_opening_tag_opens_its_invoke(
+    text: str,
+    split_after: str,
+    expected: list,
+    musespark_sample_tools: list[ChatCompletionToolsParam],
+) -> None:
+    """A delta that ends inside an opening tag holds the tag until its `>` arrives.
+
+    A quote or a `<` in the attributes is not a marker of its own.
+    """
+    r = MuseSparkToolParser().detect_and_parse(text, musespark_sample_tools)
+    assert musespark_calls_as_dicts(r.calls) == expected
+    split = text.index(split_after) + len(split_after)
+    normal, calls = musespark_stream_chunks(
+        MuseSparkToolParser(), musespark_sample_tools, text, [split]
+    )
+    assert [(i, n, json.loads(a)) for i, n, a in calls] == expected
+    assert normal == ""
+
+
+def test_musespark_xml_value_with_an_odd_quote_is_plain_text(
+    musespark_sample_tools: list[ChatCompletionToolsParam],
+) -> None:
+    """The parser searches the XML-parameter form as plain text: a quote hides no markup."""
+    expected = [(0, "get_weather", {"code": 'say "hi'})]
+    r = MuseSparkToolParser().detect_and_parse(MS_ODD_QUOTE_TEXT, musespark_sample_tools)
+    assert musespark_calls_as_dicts(r.calls) == expected
+    assert r.normal_text == "Done."
+    normal, calls = musespark_stream_chunks(
+        MuseSparkToolParser(),
+        musespark_sample_tools,
+        MS_ODD_QUOTE_TEXT,
+        [3] * (len(MS_ODD_QUOTE_TEXT) // 3),
+    )
+    assert [(i, n, json.loads(a)) for i, n, a in calls] == expected
+    assert normal.strip() == "Done."
 
 
 def test_musespark_forced_call_prompt_opens_the_call_message(musespark_sample_tools):
@@ -756,6 +973,58 @@ def test_musespark_held_header_tail_is_linear_in_a_whitespace_run(
     assert max(scanned) > 100_000
 
 
+_BLOCK_SCAN_PATTERNS = ("_BETWEEN_RE", "_XML_RE", "_JSON_RE", "_STRING_RE", "_NON_SPACE_RE")
+
+
+def test_musespark_held_opening_tag_is_not_rescanned_per_delta(
+    monkeypatch: pytest.MonkeyPatch, musespark_sample_tools: list[ChatCompletionToolsParam]
+) -> None:
+    """The scan searches an opening tag whose `>` has not arrived again only when a `>` arrives."""
+    scanned = []
+    for name in _BLOCK_SCAN_PATTERNS:
+        monkeypatch.setattr(_BlockScan, name, _ScanRecorder(getattr(_BlockScan, name), scanned))
+    note = "a < b " * 700
+    text = (
+        f' to=get_weather{MS_M}<atem:function_calls>\n<atem:invoke name="get_weather"'
+        f' note="{note}">\n{_MS_PARIS}</atem:function_calls>{MS_EOT}'
+    )
+    deltas = len(text) // 4
+    normal, calls = musespark_stream_chunks(
+        MuseSparkToolParser(), musespark_sample_tools, text, [4] * deltas
+    )
+    assert [(i, n, json.loads(a)) for i, n, a in calls] == [(0, "get_weather", {"city": "Paris"})]
+    assert normal == ""
+    # A few searches in all, not one for each delta that arrives while the tag is held.
+    assert len(scanned) < deltas // 10
+
+
+def test_musespark_text_searched_again_is_not_read_as_json(
+    monkeypatch: pytest.MonkeyPatch, musespark_sample_tools: list[ChatCompletionToolsParam]
+) -> None:
+    """An invoke that opens in a body that the scan searches again as plain text is plain text too.
+
+    Read as JSON, each such invoke would search the text after it again, which
+    takes time quadratic in the number of invokes.
+    """
+    scanned = []
+    for name in _BLOCK_SCAN_PATTERNS:
+        monkeypatch.setattr(_BlockScan, name, _ScanRecorder(getattr(_BlockScan, name), scanned))
+    invokes = 500
+    text = (
+        f" to=get_weather{MS_M}{MS_STRICT_WEATHER.begin}"
+        + '{"code": "'
+        + '<atem:invoke name=x>{\\"' * invokes
+        + f"{MS_STRICT_WEATHER.end}{MS_EOT}"
+    )
+    MuseSparkToolParser().detect_and_parse(text, musespark_sample_tools)
+    assert len(scanned) <= 10 * invokes
+    scanned.clear()
+    musespark_stream_chunks(
+        MuseSparkToolParser(), musespark_sample_tools, text, [7] * (len(text) // 7)
+    )
+    assert len(scanned) <= 10 * invokes
+
+
 def _stream_through_reasoning_parser(tool_parser, tools, text, chunk=4):
     """Stream `text` as the server does: reasoning parser content into the tool parser."""
     rp = MuseSparkReasoningParser()
@@ -917,14 +1186,13 @@ EQUIV_TEXTS = [
     f" to=self{MS_M}Plan: {MS_WEATHER}{MS_EOM}{MS_S}assistant to=user{MS_M}Done.{MS_EOT}",
     f" to=self{MS_M}{MS_TIME}{MS_EOM}{MS_S}assistant to=get_weather{MS_M}{MS_WEATHER}{MS_EOT}",
     *(musespark_strict_call("get_weather", {"code": value}) for value in MS_MARKUP_VALUES),
-    f" to=get_weather{MS_M}"
-    + musespark_block(musespark_invoke("get_weather", code=f"see to=self{MS_M}x{MS_EOM}y"))
-    + MS_EOT,
-    f" to=get_weather{MS_M}"
-    + MuseSparkToolParser().structure_info()("get_weather").begin
-    + '{"code": "abc}'
-    + MuseSparkToolParser().structure_info()("get_weather").end
-    + f"{MS_EOM}{MS_S}assistant to=user{MS_M}Done.{MS_EOT}",
+    MS_FRAMING_IN_XML_TEXT,
+    *(text for text, _ in MS_UNCLOSED_STRING_TEXTS.values()),
+    *MS_UNCLOSED_BLOCK_TEXTS.values(),
+    *(text for text, _, _ in MS_SPLIT_TAG_TEXTS.values()),
+    MS_QUOTED_END_TEXT,
+    MS_ODD_QUOTE_TEXT,
+    f" to=get_time{MS_M}{MS_STRICT_TIME.begin}",
 ]
 
 
@@ -1014,3 +1282,40 @@ def test_musespark_reasoning_then_tool_parser_chain_streaming(seed, musespark_sa
     assert names == {0: "get_weather", 1: "get_time"}
     assert json.loads(args[0]) == {"city": "Paris", "days": 3, "metric": True}
     assert json.loads(args[1]) == {"tz": "UTC"}
+
+
+@pytest.mark.parametrize("value", MS_BLOCK_MARKUP_VALUES)
+def test_musespark_reasoning_then_tool_parser_chain_keeps_markup_in_json_strings(
+    value: str, musespark_sample_tools: list[ChatCompletionToolsParam]
+) -> None:
+    """The reasoning parser passes the block markup in a JSON string on to the tool parser.
+
+    The reasoning parser ends a tool message at the first `<|eom|>`, `<|eot|>`
+    or `<|start|>`, also in a JSON string. Thus only the block markup is safe
+    in a JSON string when both parsers run.
+    """
+    text = musespark_strict_call("get_weather", {"code": value, "days": 2})
+    expected = [(0, "get_weather", {"code": value, "days": 2})]
+    one_shot = MuseSparkToolParser().detect_and_parse(
+        MuseSparkReasoningParser().parse(text).content, musespark_sample_tools
+    )
+    assert musespark_calls_as_dicts(one_shot.calls) == expected
+    rp, tp = MuseSparkReasoningParser(), MuseSparkToolParser()
+    results = []
+    for pos in range(0, len(text), 3):
+        results.append(
+            tp.parse_streaming_increment(
+                rp.parse_delta(text[pos : pos + 3]).content or "", musespark_sample_tools
+            )
+        )
+    results.append(tp.parse_streaming_increment(rp.finish().content or "", musespark_sample_tools))
+    results.append(tp.finish(musespark_sample_tools))
+    names, args = {}, {}
+    for r in results:
+        for c in r.calls:
+            if c.name:
+                names[c.tool_index] = c.name
+            else:
+                args[c.tool_index] = args.get(c.tool_index, "") + c.parameters
+    assert [(i, names[i], json.loads(args[i])) for i in sorted(names)] == expected
+    assert "".join(r.normal_text for r in results) == ""
