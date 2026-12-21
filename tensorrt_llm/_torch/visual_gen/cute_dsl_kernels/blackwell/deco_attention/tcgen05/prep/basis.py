@@ -46,12 +46,14 @@ from cutlass import Float32, Int32, Int64, Uint16, Uint32
 from ...common.dsl import Tcgen05Fence, Tcgen05Wait, tcgen05_fence, tcgen05_wait
 from ...common.expmath import (
     RN,
+    centered_k_gram_scale,
     f2u,
-    halfwarp_sum,
     hash01,
     ht512_token,
     rcp_or_zero,
     safe_k_center,
+    smooth_pass1_row,
+    smooth_pass2_row,
     smoothing_factors,
     u2f,
     warp_sum,
@@ -69,7 +71,6 @@ from ...common.state import State
 from ...constants import (
     INV_SQRT_HEAD_DIM,
     MIN_GRAM_TRACE,
-    QK_SMOOTHING_MIN_RMS,
     QK_SMOOTHING_SAMPLE_ROWS,
     TRANSFORM_BYTES,
     TRANSFORM_CENTER,
@@ -274,9 +275,8 @@ def _smooth_ht512(
     nq_s = cutlass.min(nv_q, Int32(QK_SMOOTHING_SAMPLE_ROWS)) * live
     nk_s = cutlass.min(nv_k, Int32(QK_SMOOTHING_SAMPLE_ROWS)) * live
 
+    assert QK_SMOOTHING_SAMPLE_ROWS == 512  # staged in two 256-row chunks (zb and vh)
     zero = Float32(0.0)
-    eps = Float32(QK_SMOOTHING_MIN_RMS)
-    inv_d = Float32(1.0 / 128.0)
     s_q = cute.make_rmem_tensor((8,), Float32)
     k_sum = cute.make_rmem_tensor((8,), Float32)
     k_hi = cute.make_rmem_tensor((8,), Float32)
@@ -294,7 +294,7 @@ def _smooth_ht512(
     q_batch_base = Int64(batch) * Int64(SQ)
     k_batch_base = Int64(batch) * Int64(SK)
 
-    for ch in cutlass.range_constexpr(2):
+    for ch in cutlass.range_constexpr(QK_SMOOTHING_SAMPLE_ROWS // 256):
         k_smem = st.zbb if ch == 0 else st.vhb
         if st.tidx < 256:
             for j in cutlass.range_constexpr(16):
@@ -323,46 +323,9 @@ def _smooth_ht512(
                 r = 16 * j + tt0
                 sample = Int32(ch * 256) + r
                 off = (r * 16 + cc) * 16
-                q_ok = sample < nq_s
-                k_ok = sample < nk_s
                 qw = load_vector(sptr(Uint32, st.dmb + off, 16), 4)
                 kw = load_vector(sptr(Uint32, k_smem + off, 16), 4)
-                qa = cute.make_rmem_tensor((8,), Float32)
-                rsum = zero
-                for e in cutlass.range_constexpr(4):
-                    q0 = u2f(qw[e] << Uint32(16))
-                    q1 = u2f(qw[e] & Uint32(0xFFFF0000))
-                    a0 = cute.math.abs(Float32(cutlass.select_(q_ok & (q0 - q0 == zero), q0, zero)))
-                    a1 = cute.math.abs(Float32(cutlass.select_(q_ok & (q1 - q1 == zero), q1, zero)))
-                    qa[2 * e] = a0
-                    qa[2 * e + 1] = a1
-                    rsum = rsum + cute.math.sqrt(a0) + cute.math.sqrt(a1)
-                    v0 = u2f(kw[e] << Uint32(16))
-                    v1 = u2f(kw[e] & Uint32(0xFFFF0000))
-                    ok0 = k_ok & (v0 - v0 == zero)
-                    ok1 = k_ok & (v1 - v1 == zero)
-                    c0 = Float32(cutlass.select_(ok0, v0, zero))
-                    c1 = Float32(cutlass.select_(ok1, v1, zero))
-                    k_sum[2 * e] = k_sum[2 * e] + c0
-                    k_sum[2 * e + 1] = k_sum[2 * e + 1] + c1
-                    k_hi[2 * e] = Float32(
-                        cutlass.select_(ok0, cute.arch.fmax(k_hi[2 * e], c0), k_hi[2 * e])
-                    )
-                    k_hi[2 * e + 1] = Float32(
-                        cutlass.select_(ok1, cute.arch.fmax(k_hi[2 * e + 1], c1), k_hi[2 * e + 1])
-                    )
-                    k_lo[2 * e] = Float32(
-                        cutlass.select_(ok0, cute.arch.fmin(k_lo[2 * e], c0), k_lo[2 * e])
-                    )
-                    k_lo[2 * e + 1] = Float32(
-                        cutlass.select_(ok1, cute.arch.fmin(k_lo[2 * e + 1], c1), k_lo[2 * e + 1])
-                    )
-                rmean = halfwarp_sum(rsum) * inv_d
-                inv_rho = Float32(1.0) / (rmean * rmean + eps)
-                for e in cutlass.range_constexpr(8):
-                    s_q[e] = Float32(
-                        cutlass.select_(q_ok, cute.arch.fmax(s_q[e], qa[e] * inv_rho), s_q[e])
-                    )
+                smooth_pass1_row(qw, kw, sample < nq_s, sample < nk_s, s_q, k_sum, k_hi, k_lo)
         cute.arch.sync_threads()
 
     if st.tidx < 256:
@@ -408,34 +371,14 @@ def _smooth_ht512(
         for e in cutlass.range_constexpr(8):
             s_k[e] = zero
             m_loc[e] = sE[cc * 8 + e]
-        for ch in cutlass.range_constexpr(2):
+        for ch in cutlass.range_constexpr(QK_SMOOTHING_SAMPLE_ROWS // 256):
             k_smem = st.zbb if ch == 0 else st.vhb
             if ch * 256 < nk_s:
                 for j in cutlass.range_constexpr(16):
                     r = 16 * j + tt0
                     sample = Int32(ch * 256) + r
-                    k_ok = sample < nk_s
                     kw = load_vector(sptr(Uint32, k_smem + (r * 16 + cc) * 16, 16), 4)
-                    ka = cute.make_rmem_tensor((8,), Float32)
-                    rsum = zero
-                    for e in cutlass.range_constexpr(4):
-                        v0 = u2f(kw[e] << Uint32(16))
-                        v1 = u2f(kw[e] & Uint32(0xFFFF0000))
-                        ok0 = k_ok & (v0 - v0 == zero)
-                        ok1 = k_ok & (v1 - v1 == zero)
-                        a0 = Float32(cutlass.select_(ok0, cute.math.abs(v0 - m_loc[2 * e]), zero))
-                        a1 = Float32(
-                            cutlass.select_(ok1, cute.math.abs(v1 - m_loc[2 * e + 1]), zero)
-                        )
-                        ka[2 * e] = a0
-                        ka[2 * e + 1] = a1
-                        rsum = rsum + cute.math.sqrt(a0) + cute.math.sqrt(a1)
-                    rmean = halfwarp_sum(rsum) * inv_d
-                    inv_rho = Float32(1.0) / (rmean * rmean + eps)
-                    for e in cutlass.range_constexpr(8):
-                        s_k[e] = Float32(
-                            cutlass.select_(k_ok, cute.arch.fmax(s_k[e], ka[e] * inv_rho), s_k[e])
-                        )
+                    smooth_pass2_row(kw, sample < nk_s, m_loc, s_k)
         base = st.dmb + st.tidx * 32
         for e in cutlass.range_constexpr(0, 8, 4):
             store_vector(sptr(Float32, base + 4 * e, 16), tuple(s_k[e + i] for i in range(4)))
@@ -491,8 +434,7 @@ def _load_grams(st, grams, bh, gram_weight, k_mean=None):
             zero = Float32(0.0)
             s = Float32(cutlass.select_(s - s == zero, s, zero))
             d_i, d_k, m_i = sTau[st.tidx], sD[st.tidx], sE[st.tidx]
-            k_var = gk_diag - (s + s) * m_i + m_i * m_i
-            k_i = Float32(cutlass.select_(has_k & (k_var > gk_diag * Float32(1.0e-6)), d_k, zero))
+            k_var, k_i = centered_k_gram_scale(gk_diag, s, m_i, Float32(1.0), d_k, has_k)
             sD[st.tidx] = k_i
             sE2[st.tidx] = s
             qtrace = warp_sum(ga_diag * d_i * d_i)
@@ -709,8 +651,9 @@ def _gram(
         if cutlass.const_expr(smoothing):
             zero = Float32(0.0)
             d_i, d_k, m = sTau[st.tidx], sD[st.tidx], sE[st.tidx]
-            k_var = dgb - (k_sum + k_sum) * m + rows_k_count * m * m
-            k_i = Float32(cutlass.select_(k_var > dgb * Float32(1.0e-6), d_k, zero))
+            k_var, k_i = centered_k_gram_scale(
+                dgb, k_sum, m, rows_k_count, d_k, rows_k_count > zero
+            )
             sD[st.tidx] = k_i
             sE2[st.tidx] = k_sum
             dga = dga * d_i * d_i

@@ -611,6 +611,15 @@ class TestAttentionConfigQuantValidation:
                     qk_dtype="nvfp4",
                     q_channels=0,
                     k_channels=0,
+                    qk_smoothing=True,
+                ),
+                id="nvfp4_uncompensated_smoothing",
+            ),
+            pytest.param(
+                dict(
+                    qk_dtype="nvfp4",
+                    q_channels=0,
+                    k_channels=0,
                     qk_smoothing=False,
                 ),
                 id="nvfp4_uncompensated_no_smoothing",

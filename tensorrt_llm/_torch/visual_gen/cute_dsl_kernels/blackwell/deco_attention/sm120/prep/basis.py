@@ -40,11 +40,13 @@ from cutlass.utils import SmemAllocator
 
 from ...common.dsl import MMALayout, ldmatrix, nanosleep
 from ...common.expmath import (
+    centered_k_gram_scale,
     f2u,
-    halfwarp_sum,
     hash01,
     ht512_token,
     safe_k_center,
+    smooth_pass1_row,
+    smooth_pass2_row,
     smoothing_factors,
     u2f,
     warp_max,
@@ -56,7 +58,6 @@ from ...common.state import State
 from ...constants import (
     INV_SQRT_HEAD_DIM,
     MIN_GRAM_TRACE,
-    QK_SMOOTHING_MIN_RMS,
     QK_SMOOTHING_SAMPLE_ROWS,
     TRANSFORM_BYTES,
     TRANSFORM_CENTER,
@@ -103,7 +104,9 @@ SM_GSUM = 26112
 SM_GIDX = 91648
 SM_TOTAL = 93696
 # Fused Q/K smoothing scratch overlaid on the freed Gram round buffers after the last round: 512 partial K sums
-# (2 KB at SM_STAT), followed by six FP32 [128] per-channel arrays (Gk diag, d, 1/d, m, K sum, m/d).
+# (2 KB at SM_STAT), followed by six FP32 [128] per-channel arrays: FACT_KDIAG (Gk diag), FACT_D (s_Q during smoothing,
+# then d_q), FACT_INV_D (d_k, then k_gram), FACT_MEAN (m_safe), FACT_SUM (K sum for sampled rows or k_mean for supplied
+# Grams), and FACT_CENTER (m_safe * d_k).
 SM_STAT = 0
 FACT_KDIAG, FACT_D, FACT_INV_D, FACT_MEAN, FACT_SUM, FACT_CENTER = (
     2048 + 512 * i for i in range(6)
@@ -158,8 +161,9 @@ def _uhh_off(k: Int32) -> Int32:
 
 # ------------------------------------------------------------------------------------------------ eigensolver steps
 # The steps of _eig, in the order it runs them, on its thread state st and its register tensors part, acc, A, uu,
-# z, zn. No step contains a CTA barrier: _eig places them between the steps, and a step reads from shared memory
-# what the steps before the last barrier wrote.
+# z, zn. Except for smooth_ht512 (which must be called uniformly by all EIG_THREADS threads), no step contains a CTA
+# barrier: _eig places them between the steps, and a step reads from shared memory what the steps before the last
+# barrier wrote.
 @cute.jit
 def sampled_token(st, mat, sidx):
     """Return the token of sample sidx of q (mat 0) or k (mat 1) of this batch element.
@@ -355,7 +359,7 @@ def publish_diag_and_sum(st, acc, k_sum, has_rows: cutlass.Constexpr):
 def smooth_ht512(st, SQ: Int32, SK: Int32, record: Int64, write: Int32):
     """Compute safe K-centering and token-normalized peak equalization factors over deterministic stratified 512-row
     draws of Q and K, publish (d_q, d_k, m_safe, m_safe * d_k) into FACT_*, and write (d, 1/d) BF16 bits to `record`
-    when `write != 0`."""
+    when `write != 0`. Must be called uniformly by all EIG_THREADS threads."""
     nv_q = SQ
     nv_k = SK
     if cutlass.const_expr(st.lens is not None and st.lens.seq is None):
@@ -369,8 +373,6 @@ def smooth_ht512(st, SQ: Int32, SK: Int32, record: Int64, write: Int32):
     nk_s = cutlass.min(nv_k, Int32(QK_SMOOTHING_SAMPLE_ROWS)) * live
 
     zero = Float32(0.0)
-    eps = Float32(QK_SMOOTHING_MIN_RMS)
-    inv_d = Float32(1.0 / 128.0)
     s_q = cute.make_rmem_tensor((8,), Float32)
     k_sum = cute.make_rmem_tensor((8,), Float32)
     k_hi = cute.make_rmem_tensor((8,), Float32)
@@ -387,48 +389,11 @@ def smooth_ht512(st, SQ: Int32, SK: Int32, record: Int64, write: Int32):
     if st.tid < 256:
         for rb in cutlass.range(0, n_pass1, 16, unroll=1):
             sample = rb + tt0
-            q_ok = sample < nq_s
-            k_ok = sample < nk_s
             q_tok = ht512_token(sample, nv_q)
             k_tok = ht512_token(sample, nv_k)
             qw = load_vector(gptr(Uint32, chunk_src(st, 0, q_tok, cc), 16), 4)
             kw = load_vector(gptr(Uint32, chunk_src(st, 1, k_tok, cc), 16), 4)
-            qa = cute.make_rmem_tensor((8,), Float32)
-            rsum = zero
-            for e in cutlass.range_constexpr(4):
-                q0 = u2f(qw[e] << Uint32(16))
-                q1 = u2f(qw[e] & Uint32(0xFFFF0000))
-                a0 = cute.math.abs(Float32(cutlass.select_(q_ok & (q0 - q0 == zero), q0, zero)))
-                a1 = cute.math.abs(Float32(cutlass.select_(q_ok & (q1 - q1 == zero), q1, zero)))
-                qa[2 * e] = a0
-                qa[2 * e + 1] = a1
-                rsum = rsum + cute.math.sqrt(a0) + cute.math.sqrt(a1)
-                v0 = u2f(kw[e] << Uint32(16))
-                v1 = u2f(kw[e] & Uint32(0xFFFF0000))
-                ok0 = k_ok & (v0 - v0 == zero)
-                ok1 = k_ok & (v1 - v1 == zero)
-                c0 = Float32(cutlass.select_(ok0, v0, zero))
-                c1 = Float32(cutlass.select_(ok1, v1, zero))
-                k_sum[2 * e] = k_sum[2 * e] + c0
-                k_sum[2 * e + 1] = k_sum[2 * e + 1] + c1
-                k_hi[2 * e] = Float32(
-                    cutlass.select_(ok0, cute.arch.fmax(k_hi[2 * e], c0), k_hi[2 * e])
-                )
-                k_hi[2 * e + 1] = Float32(
-                    cutlass.select_(ok1, cute.arch.fmax(k_hi[2 * e + 1], c1), k_hi[2 * e + 1])
-                )
-                k_lo[2 * e] = Float32(
-                    cutlass.select_(ok0, cute.arch.fmin(k_lo[2 * e], c0), k_lo[2 * e])
-                )
-                k_lo[2 * e + 1] = Float32(
-                    cutlass.select_(ok1, cute.arch.fmin(k_lo[2 * e + 1], c1), k_lo[2 * e + 1])
-                )
-            rmean = halfwarp_sum(rsum) * inv_d
-            inv_rho = Float32(1.0) / (rmean * rmean + eps)
-            for e in cutlass.range_constexpr(8):
-                s_q[e] = Float32(
-                    cutlass.select_(q_ok, cute.arch.fmax(s_q[e], qa[e] * inv_rho), s_q[e])
-                )
+            smooth_pass1_row(qw, kw, sample < nq_s, sample < nk_s, s_q, k_sum, k_hi, k_lo)
         base = st.sb + SM_SMOOTH + st.tid * 32
         for e in cutlass.range_constexpr(0, 8, 4):
             store_vector(sptr(Float32, base + 4 * e, 16), tuple(s_q[e + i] for i in range(4)))
@@ -481,27 +446,9 @@ def smooth_ht512(st, SQ: Int32, SK: Int32, record: Int64, write: Int32):
             m_loc[e] = cute.arch.load(sptr(Float32, st.sb + FACT_MEAN + (cc * 8 + e) * 4), Float32)
         for rb in cutlass.range(0, nk_s, 16, unroll=1):
             sample = rb + tt0
-            k_ok = sample < nk_s
             k_tok = ht512_token(sample, nv_k)
             kw = load_vector(gptr(Uint32, chunk_src(st, 1, k_tok, cc), 16), 4)
-            ka = cute.make_rmem_tensor((8,), Float32)
-            rsum = zero
-            for e in cutlass.range_constexpr(4):
-                v0 = u2f(kw[e] << Uint32(16))
-                v1 = u2f(kw[e] & Uint32(0xFFFF0000))
-                ok0 = k_ok & (v0 - v0 == zero)
-                ok1 = k_ok & (v1 - v1 == zero)
-                a0 = Float32(cutlass.select_(ok0, cute.math.abs(v0 - m_loc[2 * e]), zero))
-                a1 = Float32(cutlass.select_(ok1, cute.math.abs(v1 - m_loc[2 * e + 1]), zero))
-                ka[2 * e] = a0
-                ka[2 * e + 1] = a1
-                rsum = rsum + cute.math.sqrt(a0) + cute.math.sqrt(a1)
-            rmean = halfwarp_sum(rsum) * inv_d
-            inv_rho = Float32(1.0) / (rmean * rmean + eps)
-            for e in cutlass.range_constexpr(8):
-                s_k[e] = Float32(
-                    cutlass.select_(k_ok, cute.arch.fmax(s_k[e], ka[e] * inv_rho), s_k[e])
-                )
+            smooth_pass2_row(kw, sample < nk_s, m_loc, s_k)
         base = st.sb + SM_SMOOTH + st.tid * 32
         for e in cutlass.range_constexpr(0, 8, 4):
             store_vector(sptr(Float32, base + 4 * e, 16), tuple(s_k[e + i] for i in range(4)))
@@ -551,8 +498,7 @@ def channel_gram_scales(st, has_rows: cutlass.Constexpr, k_mean_p, bh):
             sa = load_invariant(Float32, k_mean_p + Int64(bh * 128 + st.tid) * Int64(4))
             sa = Float32(cutlass.select_(sa - sa == zero, sa, zero))
             nk_f = Float32(1.0)
-        k_var = gk_diag - (sa + sa) * m + nk_f * m * m
-        k_gram = Float32(cutlass.select_(has_k & (k_var > gk_diag * Float32(1.0e-6)), d_k, zero))
+        _, k_gram = centered_k_gram_scale(gk_diag, sa, m, nk_f, d_k, has_k)
         cute.arch.store(sptr(Float32, fact + FACT_INV_D), k_gram)
         cute.arch.store(sptr(Float32, fact + FACT_SUM), sa)
 

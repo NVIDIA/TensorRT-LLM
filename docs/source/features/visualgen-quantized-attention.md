@@ -107,7 +107,7 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 | `q_channels` | int ≥ 0, multiple of 16, or `null` | `null` | Compensation channels for the Q-residual term (`null` selects the GPU/`qk_dtype` default; `0` drops the term). |
 | `k_channels` | int ≥ 0, multiple of 16, or `null` | `null` | Compensation channels for the K-residual term (`null` selects the GPU/`qk_dtype` default; `0` drops the term). |
 | `basis` | `"shared" \| "separate"` | `"shared"` | `shared`: one basis from the trace-normalized Q + K Gram sum; `separate`: the Q-residual basis from the K Gram matrix and the K-residual basis from the Q Gram matrix. |
-| `qk_smoothing` | bool | `True` | Fuse midrange-guarded safe K-centering and per-channel token-normalized peak Q/K equalization (clamped to `[1/32, 32]`) over a deterministic stratified 512-row draw before Hadamard rotation. |
+| `qk_smoothing` | bool | `True` | Center K by moving its sampled mean toward zero (at most to the sampled midrange, `0` on opposite signs) and equalize token-normalized Q/K peaks in `[1/32, 32]` over a 512-row draw. |
 | `q_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length used for the Q Gram sample budget. |
 | `k_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length used for the K Gram sample budget. |
 | `min_sample_rows` | int ≥ 1 | `1024` | Minimum sample budget per Gram matrix. |
@@ -361,7 +361,7 @@ attention_config:
 
 | Operand | Preparation |
 |---------|-------------|
-| Q, K | Smoothed by default (`qk_smoothing: true`: midrange-guarded safe K-centering followed by per-channel token-normalized peak Q/K equalization clamped to `[1/32, 32]` over a deterministic stratified 512-row draw), rotated with a fixed sign-randomized Hadamard matrix, and quantized to `nvfp4` (16-element UE4M3 blocks) or `mxfp8` (32-element UE8M0 blocks). Two compensation terms follow the 128 rotated channels: the Q-residual term on `q_channels` directions and the K-residual term on `k_channels` directions, estimated from sampled Q and K rows. BMM1 runs over 192 or 256 channels for `nvfp4`, and over 128, 160 (SM100/SM103) or 192 channels for `mxfp8`. |
+| Q, K | Smoothed by default (`qk_smoothing: true`), rotated with a fixed sign-randomized Hadamard matrix, and quantized to `nvfp4` (16-element UE4M3 blocks) or `mxfp8` (32-element UE8M0 blocks). Two compensation terms follow the 128 rotated channels: the Q-residual term on `q_channels` directions and the K-residual term on `k_channels` directions, estimated from sampled Q and K rows. BMM1 runs over 192 or 256 channels for `nvfp4`, and over 128, 160 (SM100/SM103) or 192 channels for `mxfp8`. |
 | V | Smoothed: the means of V over blocks of keys are subtracted before quantization and added back weighted by the attention weights. `v_dtype: fp8` stores E4M3 with 128-key blocks, `v_dtype: nvfp4` stores NVFP4 with 16-key blocks; BMM2 runs in the format of V. |
 
 **Requirements and behavior.**
@@ -393,8 +393,8 @@ The supported GPU, precision, and compensation-channel combinations are:
 Config validation runs before model construction without querying the GPU, so when only one of `q_channels` / `k_channels` is set, the unset term is checked against the widest GPU's default (`64` for `nvfp4`, `32` for `mxfp8`); set both counts explicitly for asymmetric pairs such as `qk_dtype: mxfp8, q_channels: 48, k_channels: 16`.
 
 - **Compensation channels and bases.** Each residual uses a multiple of 16 channels. Set either count to zero to drop that term. `basis: shared` (default) uses one eigendecomposition on the sum of the trace-normalized Q and K Gram matrices. `basis: separate` takes the Q-residual basis from the K Gram matrix and the K-residual basis from the Q Gram matrix, and two active terms take a second eigendecomposition.
-- **Q/K smoothing.** `DeCoQuantAttentionConfig` enables `qk_smoothing: true` by default. During preparation, each CTA draws up to 512 deterministic stratified rows and safely centers K by clamping its sampled mean to the midrange. It then equalizes the per-channel token-normalized peaks of Q and K within `[1/32, 32]`. This also runs for `(0, 0)` uncompensated ranks and adds no attention-kernel overhead. Set `qk_smoothing: false` to disable it.
-- **Sampling.** For a padded sequence of length `S`, the default budget is `min(S, max(1024, floor(S / 64)))`. For example, with 65,536 positions, 200 valid text or audio tokens and sufficient visual tokens, each Gram matrix uses 1,024 visual rows and all 200 text or audio rows. Padding is excluded from both groups.
+- **Q/K smoothing.** `DeCoQuantAttentionConfig` enables `qk_smoothing: true` by default. Each preparation CTA draws up to 512 stratified valid-prefix rows on chip, independent of `token_tags`. It moves the sampled K mean toward zero, at most to the sampled midrange, and uses zero when their signs differ. It then equalizes the per-channel token-normalized peaks of Q and K within `[1/32, 32]`. This also runs at `(0, 0)` uncompensated ranks (~90–140 µs per 40-head call in `prepare()` on B200, zero attention-kernel cost). Set `qk_smoothing: false` to disable it.
+- **Sampling.** `q_sample_rate`, `k_sample_rate` and `min_sample_rows` set the Gram sample budgets only. For a padded sequence of length `S`, the default budget is `min(S, max(1024, floor(S / 64)))`. For example, with 65,536 positions, 200 valid text or audio tokens and sufficient visual tokens, each Gram matrix uses 1,024 visual rows and all 200 text or audio rows. Padding is excluded from both groups.
 
 **Configuration.**
 
@@ -427,9 +427,9 @@ Start with the minimal YAML above and check that the target layer runs DeCo. Sel
 | Goal | What to change under `quant_attention_config` |
 |---|---|
 | Flexibly trade QK width vs fidelity | Tune `q_channels` and `k_channels` in multiples of 16 within the GPU/`qk_dtype` ceiling (NVFP4: up to 128 total on SM100/SM103/SM107 and 64 on SM120; MXFP8: up to 64 total on SM100/SM103/SM107). Even splits work well: for example, raise NVFP4 from `32/32` to `64/64` on SM100/SM103 for higher fidelity, lower NVFP4 from `64/64` to `32/32` on SM107 for lower latency, or switch to `qk_dtype: mxfp8` (`16/16`, `32/32`, or uncompensated `0/0`) when higher Q/K precision is needed. |
-| Mitigate channel outliers or large K offsets | Enabled by default (`qk_smoothing: true`): fuses safe K-centering and per-channel token-normalized peak Q/K equalization (clamped to `[1/32, 32]`) into preparation across both compensated and `(0, 0)` ranks with no attention-kernel overhead. |
+| Mitigate channel outliers or large K offsets | Enabled by default (`qk_smoothing: true`). Preparation centers K with a midrange-guarded sampled mean and equalizes token-normalized Q/K peaks in `[1/32, 32]` with no attention-kernel cost. |
 | Handle asymmetric Q/K distributions (e.g., multimodal sequences) | Set `basis: separate` so each residual term projects onto the leading eigenvectors of the other operand's Gram matrix. When K spans a wider or more diverse distribution than Q, also raise `k_sample_rate` (or `q_sample_rate` symmetrically) for denser Gram estimation. |
-| Reduce preparation time | Lower `q_sample_rate` and `k_sample_rate` together. With the default `min_sample_rows: 1024`, halving both rates from 1/64 to `0.0078125` (1/128) cuts each sample budget from 2,048 to 1,024 at a padded length of 131,072. At 65,536 both rates give 1,024, so a smaller budget also requires lowering `min_sample_rows`. |
+| Reduce preparation time | Set `qk_smoothing: false` on well-conditioned models (~90–140 µs saved per 40-head call on B200), or lower `q_sample_rate` and `k_sample_rate` together. With the default `min_sample_rows: 1024`, halving both rates from 1/64 to `0.0078125` (1/128) cuts each Gram budget from 2,048 to 1,024 at a padded length of 131,072. At 65,536 both rates give 1,024, so a smaller budget also requires lowering `min_sample_rows`. |
 | Prioritize throughput on RTX Blackwell (SM120) | Try `v_dtype: nvfp4`. Compare outputs per second at your production batch size and LPIPS against the `v_dtype: fp8` default. |
 
 ## Layer and step exclusions

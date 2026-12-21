@@ -165,6 +165,17 @@ def _relative_error(out: torch.Tensor, ref: torch.Tensor) -> float:
     return float((out.float() - ref).norm() / ref.norm())
 
 
+def _decode_transform_record(
+    tr_buf: torch.Tensor, rotation: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return `(d_q, d_k, m_safe)` in FP64 from a 1024-byte per-(batch, head) transform record."""
+    d_q = tr_buf[..., :256].view(torch.bfloat16).double()
+    d_k = tr_buf[..., 256:512].view(torch.bfloat16).double()
+    c_rot = tr_buf[..., 512:1024].view(torch.float32).double()
+    m_safe = ((c_rot @ rotation.double().mT) / 128.0) / d_k
+    return d_q, d_k, m_safe
+
+
 def _kernels(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, v_dtype: str = "fp8", **kwargs
 ) -> torch.Tensor:
@@ -763,6 +774,29 @@ def test_deco_zero_rank_skips_sampling(
     mask[:, 325:] = False
     graph.replay()
     assert torch.equal(captured, attn.forward(q, k, v, token_tags=tags, key_padding_mask=mask))
+
+    attn_off = _backend(2, DeCoQuantAttentionConfig(q_channels=0, k_channels=0, qk_smoothing=False))
+    graph_off = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph_off):
+        cap_off = attn_off.forward(q, k, v, token_tags=tags, key_padding_mask=mask)
+    mask[:, 280:] = False
+    graph_off.replay()
+    assert torch.equal(cap_off, attn_off.forward(q, k, v, token_tags=tags, key_padding_mask=mask))
+
+    ws = torch.empty(
+        deco_attention.workspace_size(1, 512, 2, device, "fp8", (0, 0), qk_smoothing=True),
+        dtype=torch.uint8,
+        device=device,
+    )
+    bad_rows = torch.arange(64, dtype=torch.int32, device=device)
+    bad_grams = torch.zeros((2, 1, 2, 128, 128), dtype=torch.float32, device=device)
+    bad_km = torch.zeros((1, 2, 128), dtype=torch.float32, device=device)
+    with pytest.raises(ValueError, match="no compensation channels and takes no rows"):
+        deco_attention.prepare(q, k, v, ws, "fp8", (0, 0), rows=bad_rows, qk_smoothing=True)
+    with pytest.raises(ValueError, match="grams requires compensation channels"):
+        deco_attention.prepare(
+            q, k, v, ws, "fp8", (0, 0), grams=bad_grams, qk_smoothing=True, k_mean=bad_km
+        )
 
 
 def test_deco_gram_priority_is_ready_across_streams(require_deco_kernels) -> None:
@@ -1783,12 +1817,17 @@ def test_deco_prefix_mask_attends_the_prefix(
     assert torch.equal(out[1], expected[1]) and not out[0, 500:].any()
     assert not torch.equal(out[0, :500], expected[0, :500])
 
+    attn_smooth = _backend(num_heads, DeCoQuantAttentionConfig(v_dtype=v_dtype, qk_smoothing=True))
+    prefix_smooth = attn_smooth.forward(q, k, v, key_padding_mask=prefix_mask)[:, :num_tokens]
     for padding in (0.0, 1e30, float("nan")):
         for tensor in (q, k, v):
             tensor[:, num_tokens:] = padding
         out = attn.forward(q, k, v, key_padding_mask=prefix_mask)
         assert torch.equal(out[:, :num_tokens], prefix)
         assert not out[:, num_tokens:].any()
+        out_smooth = attn_smooth.forward(q, k, v, key_padding_mask=prefix_mask)
+        assert torch.equal(out_smooth[:, :num_tokens], prefix_smooth)
+        assert not out_smooth[:, num_tokens:].any()
 
     # Standalone prepare maps its implicit draw from the padded sequence into each prefix.
     lens = torch.tensor([0, num_tokens], dtype=torch.int32, device=device)
@@ -2064,7 +2103,7 @@ def test_deco_key_padding_mask_attends_the_tokens(
     key_tags = (torch.arange(seq_len_kv, device=device) < 128).int()
     query_tags = (torch.arange(seq_len, device=device) % 7 == 0).int()
     # New layers: the delegated call above set the note of attn.
-    attn = _backend(num_heads, deco_recipe(v_dtype))
+    attn = _backend(num_heads, deco_recipe(v_dtype, qk_smoothing=False))
     smoothing = _backend(num_heads, deco_recipe(v_dtype, qk_smoothing=True))
     both_tags = {"token_tags": query_tags, "kv_token_tags": key_tags}
     for layer, kwargs in (
@@ -2246,7 +2285,7 @@ def test_deco_tagged_bases_against_fp64_grams(
         assert max(gaps) < 1e-5, gaps
 
     # Smoothed supplied Grams where modality-weighted s != m_safe, and empty supplied K selection (k_rows=0):
-    if visual_weight == 0.7:
+    if visual_weight in (0.25, 0.7):
         ws_sm = torch.empty(
             deco_attention.workspace_size(
                 batch_size, seq_len, num_heads, device, "fp8", rank, bases=bases, qk_smoothing=True
@@ -2276,11 +2315,7 @@ def test_deco_tagged_bases_against_fp64_grams(
             qk_smoothing=True,
             k_mean=km_sm,
         )
-        tr_buf = ops_sm.buffers["transform"]
-        d_q = tr_buf[..., :256].view(torch.bfloat16).double()
-        d_k = tr_buf[..., 256:512].view(torch.bfloat16).double()
-        c_rot = tr_buf[..., 512:1024].view(torch.float32).double()
-        m_safe = ((c_rot @ rotation.mT) / 128.0) / d_k
+        d_q, d_k, m_safe = _decode_transform_record(ops_sm.buffers["transform"], rotation)
         assert float((km_sm[0, :, :16].double() - m_safe[0, :, :16]).abs().max()) > 4.0
         # Construct exact FP64 centered-and-scaled reference Grams directly from token rows.
         k_centered = (k_sm.double() - m_safe[:, None]) * d_k[:, None]
@@ -2328,7 +2363,7 @@ def test_deco_tagged_bases_against_fp64_grams(
                 qk_smoothing=True,
                 k_mean=km_empty_k,
             )
-            d_q_z = ops_empty_k.buffers["transform"][..., :256].view(torch.bfloat16).double()
+            d_q_z, _, _ = _decode_transform_record(ops_empty_k.buffers["transform"], rotation)
             q_z = q.double() * d_q_z[:, None]
             exp_q_only = torch.stack(
                 [
@@ -2775,7 +2810,7 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
     assert abs(float(o_m6.float().mean()) - 1.0 / 257.0) < 1e-3
 
     # 6. Fused qk_smoothing + separate bases: both tagged (mixed-modality sample 1) and untagged
-    # (unequal Q/K sample rates via sampled rows, including rank (0, 0)), plus CUDA graph capture.
+    # (unequal Q/K Gram sample rates, plus uncompensated rank (0, 0)), including CUDA graph capture.
     q_out = q.clone()
     k_out = k.clone()
     q_out[..., 51] *= 0.02
@@ -2845,7 +2880,7 @@ def test_deco_mxfp8_qk_and_wide_nvfp4(require_deco_kernels) -> None:
             torch.cuda.synchronize()
             assert torch.equal(out_on, cap_sm)
 
-    # Untagged qk_smoothing with unequal Q/K sample rates (exercises sampled-row _chunk_k_sum & rank (0, 0)).
+    # Untagged qk_smoothing with unequal Q/K Gram sample rates at (16, 16) and uncompensated (0, 0).
     for rank in ((0, 0), (16, 16)):
         cfg_ut_off = DeCoQuantAttentionConfig(
             qk_dtype="mxfp8",
@@ -3042,11 +3077,12 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
     assert err_cx_on < 0.5 * err_cx_off and err_cx_on < 0.12, (err_cx_off, err_cx_on)
 
     # Direct deterministic checks of safe_k_center branches, dead-channel identity, and the 512/513 draw boundary:
+    had = hadamard(device)
     q_br = torch.ones((1, 513, 1, 128), device=device, dtype=torch.bfloat16)
     k_br = torch.ones((1, 513, 1, 128), device=device, dtype=torch.bfloat16)
     k_br[:, 1::2] = -1.0
     v_br = torch.zeros_like(q_br)
-    # Channel 0: positive mean (+510 - 10) / 512 > 0, negative midrange (1 - 10) / 2 = -4.5 -> m_safe == 0.
+    # Channel 0: positive mean (+511 - 10) / 512 > 0, negative midrange (1 - 10) / 2 = -4.5 -> m_safe == 0.
     k_br[:, :, 0, 0] = 1.0
     k_br[:, 0, 0, 0] = -10.0
     # Channel 1: positive mean (~9.98), smaller positive midrange (10 + 2) / 2 = 6.0 -> m_safe == 6.0.
@@ -3057,24 +3093,90 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
     k_br[:, :, 0, 2] = 0.0
     # Channel 3: spike placed only at token 447 (sampled at S=512, skipped by strided interior at S=513).
     k_br[:, 447, 0, 3] = 64.0
+    # Channel 4: repeating [-8, 16, 16, 16] has mean 10 but midrange 4 -> m_safe == 4 (mean would raise peak 16 -> 18).
+    k_br[:, :, 0, 4] = 16.0
+    k_br[:, ::4, 0, 4] = -8.0
     ws_br = torch.empty(
         deco_attention.workspace_size(1, 513, 1, device, "fp8", (0, 0), qk_smoothing=True),
         dtype=torch.uint8,
         device=device,
     )
     ops_513 = deco_attention.prepare(q_br, k_br, v_br, ws_br, "fp8", (0, 0), qk_smoothing=True)
-    tr_513 = ops_513.buffers["transform"][0, 0]
-    d_513 = tr_513[:256].view(torch.bfloat16).float()
-    inv_513 = tr_513[256:512].view(torch.bfloat16).float()
-    c_513 = tr_513[512:1024].view(torch.float32)
-    m_513 = ((c_513 @ hadamard(device).float().t()) / 128.0) / inv_513
+    d_513, inv_513, m_513 = (
+        x[0, 0].float() for x in _decode_transform_record(ops_513.buffers["transform"], had)
+    )
     assert abs(float(m_513[0])) < 1e-4, float(m_513[0])
     assert abs(float(m_513[1]) - 6.0) < 0.05, float(m_513[1])
     assert float(d_513[2]) == 1.0 and float(inv_513[2]) == 1.0 and abs(float(m_513[2])) < 1e-5
     assert abs(float(d_513[3]) - 1.0) < 0.05, float(d_513[3])
+    assert abs(float(m_513[4]) - 4.0) < 0.05, float(m_513[4])
 
     ops_512 = deco_attention.prepare(
         q_br[:, :512], k_br[:, :512], v_br[:, :512], ws_br, "fp8", (0, 0), qk_smoothing=True
     )
-    d_512 = ops_512.buffers["transform"][0, 0, :256].view(torch.bfloat16).float()
-    assert float(d_512[3]) > 4.0, float(d_512[3])
+    d_512, _, _ = _decode_transform_record(ops_512.buffers["transform"], had)
+    assert float(d_512[0, 0, 3]) > 4.0, float(d_512[0, 0, 3])
+
+    # Independent PyTorch reference check of transform record (d, 1/d, rotated center) at B=2, H=4, Hkv=2, SQ!=SK:
+    q_ref, k_ref, v_ref = _random_qkv(2, 300, 4, device, seq_len_kv=600, seed=29)
+    k_ref = (
+        k_ref[:, :, ::2] + torch.linspace(-5.0, 9.0, 128, device=device, dtype=torch.bfloat16)
+    ).contiguous()
+    v_ref = v_ref[:, :, ::2].contiguous()
+    vq_lens = torch.tensor([260, 180], dtype=torch.int32, device=device)
+    vk_lens = torch.tensor([580, 420], dtype=torch.int32, device=device)
+    ws_ref = torch.empty(
+        deco_attention.workspace_size(
+            2, 300, 4, device, "fp8", (16, 16), qk_smoothing=True, seq_len_kv=600
+        ),
+        dtype=torch.uint8,
+        device=device,
+    )
+    ops_ref = deco_attention.prepare(
+        q_ref,
+        k_ref,
+        v_ref,
+        ws_ref,
+        "fp8",
+        (16, 16),
+        qk_smoothing=True,
+        valid_q_lens=vq_lens,
+        valid_kv_lens=vk_lens,
+    )
+    d_act, inv_act, _ = _decode_transform_record(ops_ref.buffers["transform"], had)
+    c_act = ops_ref.buffers["transform"][..., 512:1024].view(torch.float32)
+    k_rep = k_ref.repeat_interleave(2, dim=2)
+    for b_i, (nq_v, nk_v) in enumerate(zip(vq_lens.tolist(), vk_lens.tolist())):
+        iq = torch.arange(nq_v, device=device)
+        ik = (
+            torch.arange(nk_v, device=device)
+            if nk_v <= 512
+            else torch.cat(
+                (
+                    torch.arange(64, device=device),
+                    64 + (torch.arange(384, device=device) * (nk_v - 129)) // 383,
+                    (nk_v - 64) + torch.arange(64, device=device),
+                )
+            )
+        )
+        qf = q_ref[b_i, iq].float()
+        kf = k_rep[b_i, ik].float()
+        mu, hi, lo = kf.mean(0), kf.amax(0), kf.amin(0)
+        mid = 0.5 * (hi + lo)
+        m_exp = torch.where((mu * mid) > 0, mu.sign() * torch.minimum(mu.abs(), mid.abs()), 0.0)
+        kc = kf - m_exp[None]
+        eps = 1e-6
+        sq = (qf.abs() / (qf.abs().sqrt().mean(-1, keepdim=True).square() + eps)).amax(0)
+        sk = (kc.abs() / (kc.abs().sqrt().mean(-1, keepdim=True).square() + eps)).amax(0)
+        d_exp = ((sk + eps) / (sq + eps)).sqrt().clamp(1.0 / 32.0, 32.0).bfloat16()
+        inv_exp = (1.0 / d_exp.float()).bfloat16()
+        c_exp = (m_exp * inv_exp.float()) @ had.float()
+        assert (
+            int((d_act[b_i].bfloat16().view(torch.int16) - d_exp.view(torch.int16)).abs().max())
+            <= 1
+        )
+        assert (
+            int((inv_act[b_i].bfloat16().view(torch.int16) - inv_exp.view(torch.int16)).abs().max())
+            <= 1
+        )
+        torch.testing.assert_close(c_act[b_i], c_exp, rtol=2e-3, atol=2e-3)
