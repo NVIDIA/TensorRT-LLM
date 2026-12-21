@@ -86,7 +86,8 @@ Examples include compatible Llama, Qwen3 and Qwen3 MoE configurations.
 Each attention layer must use head dimension 128. Use 32 or 64 tokens per block.
 NVFP4 requires SM100 or SM103. Use one pipeline stage without speculative decoding or external cache transfer.
 
-Set `kv_cache_config.host_cache_size` in bytes to enable built-in host offload.
+Set `kv_cache_config.host_cache_size` to a positive number of bytes to enable built-in host offload.
+Omitting the budget or setting it to zero keeps the cache on the GPU.
 The cache manager copies KV data, NVFP4 block scales and recurrent snapshots in their original formats.
 Layer-wise recipes do not support disk or remote cache tiers.
 

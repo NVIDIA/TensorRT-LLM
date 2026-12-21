@@ -320,6 +320,9 @@ def _resolve_layerwise_kv_cache(model_config: ModelConfig,
         raise UnsupportedError(
             "Layer-wise KV cache requires KVCacheManagerV2 and 32 or 64 tokens per block."
         )
+    if cache.host_cache_size is not None and cache.host_cache_size < 0:
+        raise UnsupportedError(
+            "Layer-wise KV cache requires a nonnegative host_cache_size.")
     if (mapping.pp_size != 1 or mapping.cp_size != 1
             or mapping.enable_attention_dp or llm_args.max_beam_width != 1
             or llm_args.speculative_config is not None
