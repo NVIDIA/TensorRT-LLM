@@ -259,14 +259,25 @@ def _slot_memory_logic(rank: int, world_size: int):
     assert recorded() == (count + 3, size + 6 * small)
     big = torch.randn(B, 2 * S_local, H, D, dtype=torch.bfloat16, device=device)
     large = big.numel() * big.element_size()
-    # The first slot's handle is kept for barriers, so its receive buffer stays
-    # mapped after the resize: only the send buffer is released, and the
-    # receive buffer is still a live allocation next to the resized slot.
+    # Resizing the first slot refreshes mCanonicalHandle to the new handle, so
+    # both buffers of the replaced slot are released rather than leaking the
+    # old symmetric receive buffer.
     prepare(big)
-    assert recorded() == (count + 4, size + 5 * small + 2 * large)
-    # Any other slot releases both of its buffers.
+    assert recorded() == (count + 3, size + 4 * small + 2 * large)
+    # Any other slot also releases both of its buffers on resize.
     prepare(big)
-    assert recorded() == (count + 4, size + 3 * small + 4 * large)
+    assert recorded() == (count + 3, size + 2 * small + 4 * large)
+    # Explicit release frees every cached slot and returns the ledger to baseline.
+    torch.ops.trtllm.ulysses_a2a_async_release(pg.boxed())
+    assert recorded() == (count, size)
+    # Releasing an already-released group is idempotent, and subsequent calls
+    # re-allocate cleanly.
+    torch.ops.trtllm.ulysses_a2a_async_release(pg.boxed())
+    assert recorded() == (count, size)
+    prepare(x)
+    assert recorded() == (count + 1, size + 2 * small)
+    torch.ops.trtllm.ulysses_a2a_async_release(pg.boxed())
+    assert recorded() == (count, size)
 
 
 def _worker_report_logic(rank: int, world_size: int):
