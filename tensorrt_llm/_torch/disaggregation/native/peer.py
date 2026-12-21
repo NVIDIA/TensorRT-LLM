@@ -26,9 +26,15 @@ from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import Atte
 from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
 from tensorrt_llm._torch.disaggregation.native.rank_info import RankInfo, validate_protocol_version
 from tensorrt_llm._torch.disaggregation.resource.kv_extractor import KVRegionExtractorV1
-from tensorrt_llm._torch.disaggregation.resource.page import CacheKind, MapperKind, PoolView
+from tensorrt_llm._torch.disaggregation.resource.page import (
+    CacheKind,
+    KVCachePageTable,
+    MapperKind,
+    PoolView,
+)
 from tensorrt_llm._torch.disaggregation.resource.utils import (
     find_rank_overlap,
+    get_global_layer_ids,
     get_layer_byte_ranges,
     get_layer_to_layer_group,
     get_pool_view_global_layer_ids,
@@ -37,6 +43,17 @@ from tensorrt_llm._torch.disaggregation.resource.utils import (
 
 # Type alias for (lg_idx, pool_idx) pair
 LGPoolKey = Tuple[int, int]
+
+
+def _standalone_draft_layer_ids(table: KVCachePageTable | None) -> set[int]:
+    if table is None:
+        return set()
+    return {
+        layer_id
+        for group in table.layer_groups
+        if is_standalone_draft_group(group)
+        for layer_id in get_global_layer_ids(group)
+    }
 
 
 @dataclass
@@ -308,6 +325,15 @@ class PeerRegistrar:
             getattr(peer_ri.attention, "tokens_per_block", None),
         )
         self.validate_draft_layers_compatible(peer_ri)
+        # Only single-stage peers expose the complete set of draft layers on each rank.
+        if self._ri.pp_size == peer_ri.pp_size == 1:
+            local_ids = _standalone_draft_layer_ids(self_page_table)
+            peer_ids = _standalone_draft_layer_ids(peer_ri.page_table)
+            if local_ids != peer_ids:
+                raise ValueError(
+                    "Standalone draft layer IDs differ "
+                    f"(local={sorted(local_ids)}, peer={sorted(peer_ids)})"
+                )
         self.validate_view_head_geometry(peer_ri)
         self.validate_replicated_region_sizes(peer_ri)
 

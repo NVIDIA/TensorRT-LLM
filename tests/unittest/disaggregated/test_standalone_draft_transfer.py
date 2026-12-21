@@ -156,10 +156,12 @@ def _rank_info(
     )
 
 
-def _transfer_table(width, *, cp=1):
+def _transfer_table(width, *, cp=1, draft_layer_id=1):
     # The target stripes pages across ranks. Each draft head keeps all positions.
     heads = DRAFT_HEADS // width
-    draft = _group(cp_as_tp=True, heads=heads, bytes_per_layer=BYTES_PER_HEAD * heads)
+    draft = _group(
+        cp_as_tp=True, heads=heads, bytes_per_layer=BYTES_PER_HEAD * heads, layer_id=draft_layer_id
+    )
     table = _page_table(draft, tokens_per_block=32 * cp)
     target = _group(cp_as_tp=False, layer_id=0)
     target.pool_group_idx = 1
@@ -247,6 +249,33 @@ def test_request_group_receives_target_pages_draft_heads_and_aux(ctx_size, dp, c
                 assert sender.should_send_pool(overlap, peer, 0, plane) == bool(shared)
                 if shared:
                     _check_draft_copy(sender, peer, plane, shared)
+
+
+def test_registration_rejects_different_standalone_draft_layer_ids() -> None:
+    ctx = _rank_info(tp=2, head_tp=(2, 0), page_table=_transfer_table(2))
+    ctx.dkv_size = 2
+    gen = _rank_info(cp=2, head_tp=(2, 0), page_table=_transfer_table(2, cp=2, draft_layer_id=2))
+    ctx.num_draft_layers = gen.num_draft_layers = 1
+
+    for local, peer in ((ctx, gen), (gen, ctx)):
+        registrar = PeerRegistrar(local, KVRegionExtractorV1(local.page_table))
+        with pytest.raises(ValueError, match="Standalone draft layer IDs differ"):
+            registrar.register(peer.instance_name, peer.instance_rank, peer)
+
+
+def test_pipeline_stage_can_receive_only_its_target_layer() -> None:
+    ctx = _rank_info(head_tp=(1, 0), page_table=_transfer_table(1))
+    # The first pipeline stage owns the target. The other stage owns the draft.
+    stage = _transfer_table(1)
+    stage.layer_groups.pop(0)
+    gen = _rank_info(page_table=stage)
+    gen.instance_name = "gen"
+    gen.pp_size = 2
+    gen.layer_num_per_pp = [1, 1]
+
+    registrar = PeerRegistrar(ctx, KVRegionExtractorV1(ctx.page_table))
+    registrar.register(gen.instance_name, gen.instance_rank, gen)
+    assert registrar.get_pool_mapping(gen) == {(1, 0): (0, 0), (1, 1): (0, 1)}
 
 
 def test_helix_receives_one_target_page_and_both_draft_positions() -> None:

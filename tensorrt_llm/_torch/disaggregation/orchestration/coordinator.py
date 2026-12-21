@@ -906,7 +906,7 @@ class DisaggTransferCoordinator:
             # prepared request is left in DISAGG_GENERATION_INIT.
             for req in admitted:
                 self._transceiver.request_and_receive_sync(req)
-            self._align_sync_receive_failures_across_cp(admitted)
+            self._align_sync_receive_failures(admitted)
             for req in admitted:
                 if req.state == LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE:
                     self._record_transfer_outcome(req, "success")
@@ -991,25 +991,13 @@ class DisaggTransferCoordinator:
         self._stamp_gen_transfer_start(admitted)
         self.reap_gen_receives(0)
 
-    def _align_sync_receive_failures_across_cp(self, admitted: List[LlmRequest]) -> None:
-        """Fail on this CP rank every request whose blocking receive failed on any CP rank.
+    def _align_sync_receive_failures(self, admitted: List[LlmRequest]) -> None:
+        """Share blocking receive failures across the ranks of a CP generation batch.
 
-        This is a CP collective. A blocking receive settles each request on its
-        own rank, with no cross-rank consensus like the one ``reap_gen_receives``
-        runs on the asynchronous path. If one CP rank fails a request and its
-        peer receives it, the peer decodes it alone and the helix all-to-all sees
-        different batches. TP ranks are not aligned here: without attention DP a
-        request can still fail on one TP rank and survive on another, as it can
-        without CP.
-
-        Every CP rank reaches the gather with the same ``admitted`` requests: the
-        pp=1 loops align them with ``align_gen_admission_across_cp``, and the PP
-        loop broadcasts CP rank 0's schedule to its peers. The exception is the PP
-        loop under attention DP with tp_size > 1, where each first-stage rank
-        schedules on its own (``PyExecutor._pp_schedule_and_propagate``), so the
-        gather is skipped there. KvCacheTransceiverV2 and KVCacheManagerV2 reject
-        that layout under helix. The C++ transceiver with KV cache manager V1
-        accepts it, so there a sync failure can still split the CP ranks.
+        Without attention DP, every TP and CP rank must agree before decode.
+        Attention DP groups schedule independently, so each group gathers only across CP.
+        Skip the gather if independent first-stage schedulers can admit different requests
+        across CP ranks in the pipeline loop.
         """
         if self._dist.cp_size == 1 or (
             self._enable_attention_dp and self._dist.tp_size > 1 and self._dist.pp_size > 1
@@ -1027,7 +1015,12 @@ class DisaggTransferCoordinator:
                 or getattr(req, "kv_cache_transfer_timed_out", False) is True
             )
         ]
-        outcomes = self._dist.cp_allgather((local_failed_ids, local_timeouts), small_payload=True)
+        gather = (
+            self._dist.tp_cp_allgather
+            if not self._enable_attention_dp and self._dist.tp_size > 1
+            else self._dist.cp_allgather
+        )
+        outcomes = gather((local_failed_ids, local_timeouts), small_payload=True)
         failed_ids = {rid for peer_failed, _ in outcomes for rid in peer_failed}
         timed_out_ids = {rid for _, peer_timed_out in outcomes for rid in peer_timed_out}
         for req in admitted:
@@ -1040,7 +1033,7 @@ class DisaggTransferCoordinator:
         ]
         if failed_on_a_peer_only:
             logger.warning(
-                "Failing generation requests whose KV receive failed on a peer CP rank: "
+                "Failing generation requests whose KV receive failed on a peer rank: "
                 f"{[req.py_request_id for req in failed_on_a_peer_only]}"
             )
         for req in failed_on_a_peer_only:
