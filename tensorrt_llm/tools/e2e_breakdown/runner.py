@@ -19,7 +19,11 @@ The probes time each decoder layer, and the modules of a few layers of each laye
 (``cases.module_layers``). A probed graph runs the kernels of its reference graph and the probes.
 On some rank, the reference replays of a decode case can take longer than its probed replays.
 Then the tool times the reference again, on graphs that it captures again with the start and end
-probes. It does this a maximum of two times.
+probes. It does this a maximum of two times and keeps the timing that took less time.
+
+A pass of the kernel's memory compaction moves pages of the host memory for some seconds, and the
+forwards during the pass can take longer. Thus each timing of an input set starts when the
+compaction counter of each host is still, and repeats if the counter rose (``_Compaction``).
 
 Each timed forward starts after a barrier across the GPUs of the ranks (``_StartBarrier``). Thus
 the segments of a rank do not hold most of its wait for a rank that started later. A prefill
@@ -72,7 +76,7 @@ import time
 import zlib
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, TypeVar
 
 import torch
 from cuda.bindings import driver
@@ -478,6 +482,19 @@ _HOLD_TIMEOUT_S = 10.0
 #: forwards (``BreakdownRunner.measure``).
 _REFERENCE_RETRIES = 2
 
+#: The ``/proc/vmstat`` counter of the pages that the kernel's memory compaction isolated.
+_COMPACTION_COUNTER = "compact_isolated"
+#: How long the counter must stay the same before the tool times an input set (``_Compaction``).
+_COMPACTION_STILL_S = 1.0
+#: How long a rank waits for the counter to stay the same before the ranks stop the waits.
+_COMPACTION_WAIT_S = 60.0
+#: How often a waiting rank reads the counter.
+_COMPACTION_POLL_S = 0.05
+#: How many more times the tool times an input set if compaction isolated pages during its timing.
+_COMPACTION_RETRIES = 2
+
+_T = TypeVar("_T")
+
 #: The step between the seeds of two input sets of a case. Set 0 has the seeds of the tool's seed.
 _SET_SEED_STEP = 1 << 16
 #: The offset of the seeds of the prompts that the model prefills for the decode cases.
@@ -706,6 +723,126 @@ def _slower_references(
     return [case for case in cases if any(rank[case.name] for rank in gathered)]
 
 
+def _faster(forwards: List[Forward], than: List[Forward]) -> bool:
+    """Whether ``forwards`` took less time than ``than`` on the slowest rank.
+
+    A collective that every rank calls: the ranks decide together.
+    """
+    gathered = _gather_ranks(
+        {"forwards": _mean_forward_ms(forwards), "than": _mean_forward_ms(than)}
+    )
+    return max(rank["forwards"] for rank in gathered) < max(rank["than"] for rank in gathered)
+
+
+def _compacted_pages() -> Optional[int]:
+    """The pages that memory compaction isolated since boot; None without the counter."""
+    try:
+        with open("/proc/vmstat", encoding="ascii") as stats:
+            for line in stats:
+                name, _, value = line.partition(" ")
+                if name == _COMPACTION_COUNTER:
+                    return int(value)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+class _Compaction:
+    """Times each input set while the kernel's memory compaction isolates no pages on the hosts.
+
+    A pass of the compaction moves pages of the memory of a host for some seconds. The forwards
+    that run during the pass can take longer, on the host and on the GPU. Linux counts the pages
+    that the compaction isolates (``_COMPACTION_COUNTER``). Before each timing of an input set,
+    each rank waits until the counter of its host stays the same for ``_COMPACTION_STILL_S``. If
+    the counter of a rank changed during the timed forwards, the ranks time the set again. They do
+    this a maximum of ``_COMPACTION_RETRIES`` times and keep the timing with the fewest isolated
+    pages. If a host has no counter, the ranks time each set one time. After a wait of more than
+    ``_COMPACTION_WAIT_S`` on a rank, they also stop the waits. Each method but ``read`` is a
+    collective that every rank calls.
+    """
+
+    def __init__(self) -> None:
+        self._count = _compacted_pages()
+        # The time since which the counter of this host has had the value ``_count``.
+        self._still_since = time.monotonic()
+        counted = _gather_ranks({"counted": self._count is not None})
+        self.enabled = all(rank["counted"] for rank in counted)
+        if not self.enabled:
+            logger.info(
+                f"E2E breakdown: a host has no {_COMPACTION_COUNTER} in /proc/vmstat; the tool "
+                "times each input set one time, without a wait for memory compaction"
+            )
+        self.waited_s = 0.0
+        self.timed_again = 0
+
+    def read(self) -> Optional[int]:
+        """The counter of this host; a changed value starts a new still time."""
+        count = _compacted_pages()
+        if count != self._count:
+            self._count, self._still_since = count, time.monotonic()
+        return count
+
+    def _wait(self) -> None:
+        """Wait until the counter of each host stays the same for ``_COMPACTION_STILL_S``."""
+        start = time.monotonic()
+        late = False
+        self.read()
+        while time.monotonic() - self._still_since < _COMPACTION_STILL_S:
+            if time.monotonic() - start > _COMPACTION_WAIT_S:
+                late = True
+                break
+            time.sleep(_COMPACTION_POLL_S)
+            self.read()
+        gathered = _gather_ranks({"late": late, "waited_s": time.monotonic() - start})
+        waited = max(rank["waited_s"] for rank in gathered)
+        self.waited_s += waited
+        late_ranks = [rank for rank, value in enumerate(gathered) if value["late"]]
+        if late_ranks:
+            self.enabled = False
+            logger.warning(
+                f"E2E breakdown: on ranks {late_ranks}, memory compaction isolated pages for more "
+                f"than {_COMPACTION_WAIT_S:.0f} s; the tool times the next input sets without a "
+                "wait"
+            )
+        elif waited > _COMPACTION_POLL_S:
+            logger.info(f"E2E breakdown: waited {waited:.1f} s for memory compaction to stop")
+
+    def timed(self, what: str, timing: Callable[[bool], Tuple[_T, Optional[int]]]) -> _T:
+        """The result of a ``timing`` with no isolated pages, or else of the one with the fewest.
+
+        ``timing(first)`` times the input set one time. It gives its result and the counter of this
+        host (``read``) at the start of its timed forwards. ``first`` is False when ``timing`` times
+        the set again.
+        """
+        if not self.enabled:
+            return timing(True)[0]
+        best: Optional[Tuple[int, _T]] = None
+        for attempt in range(1 + _COMPACTION_RETRIES):
+            self._wait()
+            if not self.enabled:
+                return best[1] if best is not None else timing(True)[0]
+            result, start = timing(attempt == 0)
+            end = self.read()
+            risen = end - start if end is not None and start is not None else 0
+            most = max(rank["risen"] for rank in _gather_ranks({"risen": risen}))
+            if best is None or most < best[0]:
+                best = (most, result)
+            if most == 0:
+                return result
+            if attempt < _COMPACTION_RETRIES:
+                self.timed_again += 1
+                logger.info(
+                    f"E2E breakdown: {what}: memory compaction isolated {most} pages of a host "
+                    "during the timed forwards; timing them again"
+                )
+        assert best is not None
+        logger.warning(
+            f"E2E breakdown: {what}: memory compaction isolated pages during each of "
+            f"{1 + _COMPACTION_RETRIES} timings; the tool keeps the timing with {best[0]} pages"
+        )
+        return best[1]
+
+
 def _raise_on_every_rank(error: Optional[RuntimeError]) -> None:
     """Raise on every rank if a rank's checks raised ``error``: a collective that every rank calls.
 
@@ -820,6 +957,7 @@ class BreakdownRunner:
         )
         mapping = self.model_engine.mapping
         self._start_barrier = _StartBarrier(mapping)
+        self._compaction = _Compaction()
         # An attention-DP rank's own requests: the seed of its token ids is its own.
         self._attention_dp = bool(mapping.enable_attention_dp)
         self._ids_seed = seed + (mapping.tp_rank if self._attention_dp else 0)
@@ -907,18 +1045,22 @@ class BreakdownRunner:
 
         On some rank, the reference forwards of a decode case can take longer than its probed
         forwards. Then the tool times the reference forwards again, on new bracket graphs. It does
-        this a maximum of ``_REFERENCE_RETRIES`` times. Each value is the value of one timed
-        iteration. The values of the input sets of a case follow each other, the same number for
-        each set. The result is ``{case: {"samples": n, "forward_ms": [...], "probed_forward_ms":
-        [...], "segments": [{"name", "layer", "ms": [...]}]}}``. Under one-engine speculative
-        decoding, a decode case also has ``"tokens_per_step": [...]``: the mean tokens that its
-        requests emitted in each step without probes. A case of ``cache_fill: prefill`` also has
-        ``"cache_fill_s"``: the time of its model fills on this rank.
+        this a maximum of ``_REFERENCE_RETRIES`` times and keeps the timing that took less time on
+        the slowest rank. Each timing of an input set waits for the kernel's memory compaction to
+        stop, and repeats if the compaction isolated pages (``_Compaction``). Each value is the
+        value of one timed iteration. The values of the input sets of a case follow each other, the
+        same number for each set. The result is ``{case: {"samples": n, "forward_ms": [...],
+        "probed_forward_ms": [...], "segments": [{"name", "layer", "ms": [...]}]}}``. Under
+        one-engine speculative decoding, a decode case also has ``"tokens_per_step": [...]``: the
+        mean tokens that its requests emitted in each step without probes. A case of
+        ``cache_fill: prefill`` also has ``"cache_fill_s"``: the time of its model fills on this
+        rank.
         """
         self._check_model_data(cases, warmup)
         self.warm_up(cases)
         # The time of the model fills of the timed input sets, without those of the warmup.
         self._fill_seconds.clear()
+        self._compaction.waited_s, self._compaction.timed_again = 0.0, 0
         start = time.perf_counter()
         reference: Dict[str, List[Forward]] = {}
         probed: Dict[str, List[Forward]] = {}
@@ -971,7 +1113,9 @@ class BreakdownRunner:
                     recording = self._capture_decode_graphs(bracket=True)
                     for case in slower:
                         logger.info(f"E2E breakdown: {case.name}, unprobed graph replays again")
-                        reference[case.name], tokens[case.name] = replays(case, recording)
+                        again, again_tokens = replays(case, recording)
+                        if _faster(again, reference[case.name]):
+                            reference[case.name], tokens[case.name] = again, again_tokens
                     slower = _slower_references(slower, reference, probed)
                 if slower:
                     logger.warning(
@@ -979,7 +1123,11 @@ class BreakdownRunner:
                         f"{', '.join(case.name for case in slower)} still took longer than their "
                         f"probed replays after {_REFERENCE_RETRIES} more timings"
                     )
-        logger.info(f"E2E breakdown: measured the cases in {time.perf_counter() - start:.1f} s")
+        logger.info(
+            f"E2E breakdown: measured the cases in {time.perf_counter() - start:.1f} s; waited "
+            f"{self._compaction.waited_s:.1f} s for memory compaction to stop, and timed input "
+            f"sets {self._compaction.timed_again} more times because of it"
+        )
         return {
             case.name: _case_result(
                 case.samples,
@@ -1107,19 +1255,25 @@ class BreakdownRunner:
         The result is the segments and the tokens per step of each timed replay. The GPUs of the
         ranks start every replay together (``_HeldStart``, then ``_StartBarrier``). The tokens per
         step (``_tokens_per_step``) are those of one-engine speculative decoding, and none without
-        it.
+        it. If the replays repeat for memory compaction (``_Compaction``), they replay the tokens of
+        the first timed replays again, with the warmup replays before them.
         """
         batch, fed_ids = self._decode_batch(case, sample)
         expected = (case.batch_size, 0, case.num_tokens(self.tokens_per_decode_step))
         # With the model's decode tokens, each warmup replay feeds the tokens it made to the next.
         # The input files replace these tokens.
         feeds = case.decode_inputs == MODEL_INPUTS and self._data.inputs is None
-        check_inputs = True
-        try:
+
+        def timing(first: bool) -> Tuple[Tuple[List[Forward], List[float]], Optional[int]]:
+            nonlocal fed_ids
+            check_inputs = first
             forwards: List[Forward] = []
             tokens: List[float] = []
             expired = 0
+            compacted: Optional[int] = None
             for iteration in range(warmup + iterations):
+                if iteration == warmup:
+                    compacted = self._compaction.read()
                 self._held_start.hold()
                 try:
                     with torch.cuda.stream(self.executor.execution_stream):
@@ -1145,7 +1299,7 @@ class BreakdownRunner:
                 except RuntimeError as failure:
                     error = failure
                 _raise_on_every_rank(error)
-                check_inputs = feeds and iteration < warmup
+                check_inputs = first and feeds and iteration < warmup
                 if check_inputs:
                     fed_ids = self._feed_model_tokens(
                         case, batch.generation_requests, outputs, sample, iteration == warmup - 1
@@ -1166,7 +1320,10 @@ class BreakdownRunner:
                     "together: the replay waited for the held GPU, or a rank reached the barrier "
                     "that late"
                 )
-            return forwards, tokens
+            return (forwards, tokens), compacted
+
+        try:
+            return self._compaction.timed(f"{case.name}, input set {sample}, graph replays", timing)
         finally:
             self.release_batch()
 
@@ -1314,14 +1471,17 @@ class BreakdownRunner:
         """
         batch, fed_ids = self._prefill_batch(case, sample)
         try:
-            bracketed = self._timed_forwards(case, batch, fed_ids, True, iterations, warmup)
-            return bracketed, self._timed_forwards(case, batch, fed_ids, False, iterations, warmup)
+            bracketed = self._timed_forwards(case, sample, batch, fed_ids, True, iterations, warmup)
+            return bracketed, self._timed_forwards(
+                case, sample, batch, fed_ids, False, iterations, warmup
+            )
         finally:
             self.release_batch()
 
     def _timed_forwards(
         self,
         case: BreakdownCase,
+        sample: int,
         batch: ScheduledRequests,
         fed_ids: torch.Tensor,
         bracket: bool,
@@ -1330,46 +1490,58 @@ class BreakdownRunner:
     ) -> List[Forward]:
         """Run the prefill ``batch`` of ``case`` eagerly; the segments of each timed forward.
 
-        The timed forwards must not make the caching allocator release memory or retry.
+        The timed forwards must not make the caching allocator release memory or retry. If they
+        repeat for memory compaction (``_Compaction``), the warmup forwards run before them again.
         """
         # The chunks of the input files can differ from the input_len of the case.
         expected = (case.batch_size, case.batch_size, fed_ids.numel())
-        forwards = []
-        releases: Mapping[str, int] = {}
-        for iteration in range(warmup + iterations):
-            if iteration == warmup:
-                releases = allocator_releases()
-            # On the forward's stream, which then clears the timestamp slots before its probes.
-            with (
-                torch.cuda.stream(self.executor.execution_stream),
-                instrument(
-                    self.model_engine.model,
-                    self.spec,
-                    captured=False,
-                    bracket=bracket,
-                    module_layers=self.module_layers,
-                    start_barrier=self._start_barrier,
-                ) as recording,
-            ):
-                # Aligned once the calls are wrapped, so that no rank starts its forward late.
-                _align_ranks()
-                self._forward(batch)
-            ran = recording.forwards()
-            error: Optional[RuntimeError] = None
-            try:
-                if len(ran) != 1:
-                    raise RuntimeError(
-                        f"case {case.name}: {len(ran)} eager forwards recorded, not one; a "
-                        "prefill case runs without CUDA graphs"
+
+        def timing(first: bool) -> Tuple[List[Forward], Optional[int]]:
+            forwards = []
+            releases: Mapping[str, int] = {}
+            compacted: Optional[int] = None
+            for iteration in range(warmup + iterations):
+                if iteration == warmup:
+                    releases = allocator_releases()
+                    compacted = self._compaction.read()
+                # On the forward's stream, which then clears the timestamp slots before its probes.
+                with (
+                    torch.cuda.stream(self.executor.execution_stream),
+                    instrument(
+                        self.model_engine.model,
+                        self.spec,
+                        captured=False,
+                        bracket=bracket,
+                        module_layers=self.module_layers,
+                        start_barrier=self._start_barrier,
+                    ) as recording,
+                ):
+                    # Aligned once the calls are wrapped, so that no rank starts its forward late.
+                    _align_ranks()
+                    self._forward(batch)
+                ran = recording.forwards()
+                error: Optional[RuntimeError] = None
+                try:
+                    if len(ran) != 1:
+                        raise RuntimeError(
+                            f"case {case.name}: {len(ran)} eager forwards recorded, not one; a "
+                            "prefill case runs without CUDA graphs"
+                        )
+                    self._check(
+                        case, ran[0], expected, recording, fed_ids, first and iteration == 0
                     )
-                self._check(case, ran[0], expected, recording, fed_ids, iteration == 0)
-            except RuntimeError as failure:
-                error = failure
-            _raise_on_every_rank(error)
-            if iteration >= warmup:
-                forwards.append(recording.segments(ran[0]))
-        check_no_allocator_release(case.name, releases)
-        return forwards
+                except RuntimeError as failure:
+                    error = failure
+                _raise_on_every_rank(error)
+                if iteration >= warmup:
+                    forwards.append(recording.segments(ran[0]))
+            check_no_allocator_release(case.name, releases)
+            return forwards, compacted
+
+        probes = "bracket" if bracket else "module"
+        return self._compaction.timed(
+            f"{case.name}, input set {sample}, eager forwards with the {probes} probes", timing
+        )
 
     def _check(
         self,
