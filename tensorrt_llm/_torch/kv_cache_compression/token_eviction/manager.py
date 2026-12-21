@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
 
 from ...pyexecutor.llm_request import LlmRequestState
-from ...pyexecutor.resource_manager import CompressionStage, KVCacheCompressionManager
+from ...pyexecutor.resource_manager import KVCacheCompressionManager
 
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
@@ -49,6 +49,7 @@ class EvictionRequest(NamedTuple):
         return self.source_length + int(self.request.py_num_compressed_tokens)
 
 
+EvictionStage = Literal["input", "scoring"]
 Parallelism = Literal["tp", "attention_dp", "pp", "cp"]
 KVLayoutKind = Literal["dense_kv", "mla", "sparse_mla"]
 
@@ -105,6 +106,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
     """Validate cache support and expose the written range of each candidate."""
 
     capabilities = EvictionCapabilities()
+    cross_rank_stages: tuple[EvictionStage, ...] = ()
     supported_speculative_modes: tuple[SpeculativeDecodingMode, ...] = ()
     # Target and draft slots that KVCM could not reclaim while a request was suspended.
     _unreclaimed_slots: dict[int, tuple[int, int]] | None = None
@@ -122,7 +124,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
             has_independent_draft_kv_cache=draft_kv_cache_manager is not None,
         )
         if self.cross_rank_stages:
-            unknown = set(self.cross_rank_stages).difference(get_args(CompressionStage))
+            unknown = set(self.cross_rank_stages).difference(get_args(EvictionStage))
             if unknown:
                 raise ValueError(f"Unknown token eviction stages: {sorted(unknown)}")
         for role, cache in (("target", kv_cache_manager), ("draft", draft_kv_cache_manager)):

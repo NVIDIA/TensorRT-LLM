@@ -579,7 +579,8 @@ def test_binding_preserves_observer_identity_and_votes_on_all_stages(fake_kv_cac
         def bind_kv_cache_managers(self, target, draft=None):
             super().bind_kv_cache_managers(target, draft)
             self.pool = target
-            self.on_context_chunk_end = self.observe
+            if rank >= 2:  # Only the last pipeline stage observes chunks.
+                self.on_context_chunk_end = self.observe
 
         def observe(self, requests):
             assert self is manager and self.pool is fake_kv_cache_manager
@@ -588,12 +589,13 @@ def test_binding_preserves_observer_identity_and_votes_on_all_stages(fake_kv_cac
         dist.return_value.allreduce.return_value = 0
         for rank in range(4):
             manager = Observer(_compression_config())
-            manager.cross_rank_stages = ("input",) if rank >= 2 else ()
             bind_compression_manager(
                 manager, SimpleNamespace(world_size=4), fake_kv_cache_manager, None
             )
             assert manager.pool is fake_kv_cache_manager
-            manager.on_context_chunk_end([])
+            if rank >= 2:
+                assert manager.on_context_chunk_end is not None
+                manager.on_context_chunk_end([])
             assert dist.return_value.allreduce.call_count == rank + 1
 
 

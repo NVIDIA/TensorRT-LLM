@@ -3075,8 +3075,6 @@ class BlockManager:
 # KV-cache compression framework (BaseResourceManager-based)             #
 # --------------------------------------------------------------------- #
 
-CompressionStage = Literal["input", "scoring"]
-
 
 class KVCacheCompressionManager(BaseResourceManager):
     """Framework base for KV-cache compression methods in PyExecutor.
@@ -3087,8 +3085,6 @@ class KVCacheCompressionManager(BaseResourceManager):
     mappings, or migration lifecycle.
     """
 
-    # The method owns the data exchange at each declared stage.
-    cross_rank_stages: Tuple[CompressionStage, ...] = ()
     on_context_chunk_end: Optional[Callable[[List["LlmRequest"]], None]] = None
     uses_iteration_lifecycle = True
     provides_cold_page_codec = False
