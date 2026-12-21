@@ -774,7 +774,7 @@ class BindKvCacheTransceiver(KvCacheTransceiver):
              cache_transceiver_config.nixl_progress_thread_delay_us is not None)
         ]
         # resolve_direct_peer_copy turns it on for the C++ transceiver only for `enable: true`.
-        if cache_transceiver_config.direct_peer_copy is not None:
+        if cache_transceiver_config._direct_peer_copy_settings is not None:
             ignored_fields.append("direct_peer_copy")
         if ignored_fields:
             logger.warning(

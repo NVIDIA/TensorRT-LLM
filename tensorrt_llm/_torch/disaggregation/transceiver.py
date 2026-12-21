@@ -587,7 +587,7 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 ),
                 agent_num_workers=cache_transceiver_config.nixl_num_workers,
                 agent_enable_numa_affinity=cache_transceiver_config.enable_nixl_numa_affinity,
-                direct_peer_copy=cache_transceiver_config.direct_peer_copy,
+                direct_peer_copy=cache_transceiver_config._direct_peer_copy_settings,
                 rank_info_auth_key=cache_transceiver_config._rank_info_auth_key,
                 recovery_fatal_callback=(
                     self._fail_unproven_transfer if recovery_enabled else None
@@ -1689,7 +1689,13 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         )
 
     def _close_session_or_raise(self, session: object, rid: int, outcome: str) -> None:
-        """Close one terminal session or fail-stop instead of diverging locally."""
+        """Close one terminal session or fail-stop instead of diverging locally.
+
+        Without physical ownership, a failed send session does not close while a write that it
+        admitted before the failure still reads its pages. The close then waits for the write, for
+        at most kv_transfer_timeout_ms. The ranks agreed to retire the session in this step, so the
+        close cannot move to a later step.
+        """
         recovery_enabled = getattr(self, "_agent_recovery", False)
         if (
             outcome == "shutdown"
@@ -1722,10 +1728,34 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
                 f"refusing to retire {outcome} KV transfer rid={rid}: "
                 "physical resources remain active"
             )
-        if session.close() is False:
-            raise RuntimeError(
-                f"refusing to retire {outcome} KV transfer rid={rid}: session close refused"
-            )
+        deadline = None
+        while session.close() is False:
+            if not self._close_can_wait_for_a_write(session):
+                raise RuntimeError(
+                    f"refusing to retire {outcome} KV transfer rid={rid}: session close refused"
+                )
+            if deadline is None:
+                deadline = time.monotonic() + self.kv_transfer_timeout_ms / 1000.0
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(
+                    f"refusing to retire {outcome} KV transfer rid={rid}: a write of the failed "
+                    f"session did not end in kv_transfer_timeout_ms={self.kv_transfer_timeout_ms}"
+                )
+            time.sleep(min(0.01, remaining))
+
+    @staticmethod
+    def _close_can_wait_for_a_write(session: object) -> bool:
+        """Whether a refused close of ``session`` can wait for a write that ends by itself.
+
+        A failed send session without physical ownership takes no new write. Thus its writes in
+        flight end, and a later close succeeds.
+        """
+        return (
+            isinstance(session, TxSession)
+            and not getattr(session, "_enforce_physical_ownership", False)
+            and session.has_failed()
+        )
 
     def _emit_transfer_settled(
         self,

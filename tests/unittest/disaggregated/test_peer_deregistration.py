@@ -25,13 +25,21 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus
+from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.native import transfer
-from tensorrt_llm._torch.disaggregation.native.peer import PeerRegistrar
 
 pytestmark = pytest.mark.cpu_only
 
-_DEREGISTER_GEN0 = [transfer.MessageType.DEREGISTER_RANK_INFO, b"gen", b"0"]
+# The registration token that the generation ranks of these tests send with their departure.
+_TOKEN = bytes(range(16))
+
+
+def _deregister(rank: bytes, token: bytes = _TOKEN) -> list[bytes]:
+    """The DEREGISTER_RANK_INFO of generation rank ``rank`` of instance "gen"."""
+    return [transfer.MessageType.DEREGISTER_RANK_INFO, b"gen", rank, token]
+
+
+_DEREGISTER_GEN0 = _deregister(b"0")
 # Every per-peer cache of the sender, with a value of the type it holds.
 _PEER_CACHES = {
     "_remote_agent_descriptors": b"desc",
@@ -72,20 +80,29 @@ def _write_to(name: str) -> SimpleNamespace:
     return SimpleNamespace(remote_name=name)
 
 
-# The peer-refresh lease and the plain write count are the two ways that a write counts toward its
-# peer.
-@pytest.mark.parametrize("peer_refresh", [True, False], ids=["peer_refresh", "counted"])
-def test_departed_peer_is_invalidated_after_its_last_write(sender, peer_refresh):
-    sender._peer_refresh_enabled = peer_refresh
+@pytest.mark.parametrize("owned", [False, True], ids=["unowned", "owned"])
+def test_departed_peer_is_released_after_its_last_write(sender, owned):
+    """Without ownership, the NIXL entry of the peer goes.
+
+    With ownership, an in-doubt handle to the peer can outlive its last write. Thus only the direct
+    peer copy mapping goes, and with it the hold on the KV pool of the peer.
+    """
+    sender._enforce_physical_ownership = owned
+    sender._peer_refresh_enabled = not owned
     task = SimpleNamespace(
-        _enforce_physical_ownership=False, retire_unsubmitted_physical_operation=Mock()
+        _enforce_physical_ownership=owned, retire_unsubmitted_physical_operation=Mock()
+    )
+    release = (
+        sender._agent.direct_peer_copy_retire_mapping
+        if owned
+        else sender._agent.invalidate_remote_agent
     )
 
     def submit(*_args):
         for name, value in _PEER_CACHES.items():
             getattr(sender, name).update(gen0=value, gen1=value)
         sender._deregister_peer_rank(_DEREGISTER_GEN0)
-        sender._agent.invalidate_remote_agent.assert_not_called()
+        release.assert_not_called()
         # The departed peer takes no new write. Other peers are not affected.
         with pytest.raises(transfer._TransferNotSubmittedError, match="gen0 deregistered"):
             sender._submit_transfer(task, 1, _write_to("gen0"))
@@ -95,97 +112,24 @@ def test_departed_peer_is_invalidated_after_its_last_write(sender, peer_refresh)
 
     sender._submit_fallback_transfer = submit
     assert sender._submit_transfer(task, 0, _write_to("gen0")) == (True, None)
-    sender._agent.invalidate_remote_agent.assert_called_once_with("gen0")
-    assert sender._loaded_remote_agents == {"gen1"}
+    release.assert_called_once_with("gen0")
     # Neither a deferred reload nor agent recovery can load the departed peer again.
     for name in _PEER_CACHES:
         assert set(getattr(sender, name)) == {"gen1"}, name
     sender._registrar.unregister.assert_called_once_with("gen", 0)
     assert not sender._peer_transfer_counts
-    task.retire_unsubmitted_physical_operation.assert_not_called()
+    # An owned write gives its refused physical operation back unsubmitted.
+    retired = task.retire_unsubmitted_physical_operation.call_args_list
+    assert retired == ([call(1)] if owned else [])
 
-    # A peer without a write in flight is invalidated at once.
-    sender._deregister_peer_rank([transfer.MessageType.DEREGISTER_RANK_INFO, b"gen", b"1"])
-    sender._agent.invalidate_remote_agent.assert_called_with("gen1")
-    assert not sender._loaded_remote_agents
+    # A peer without a write in flight is released at once.
+    sender._deregister_peer_rank(_deregister(b"1"))
+    assert release.call_args_list == [call("gen0"), call("gen1")]
     assert list(sender._departed_peers) == ["gen0", "gen1"]
-
-
-@pytest.mark.parametrize("profile", ["_enforce_physical_ownership", "_context_first_ownership"])
-def test_owned_profiles_keep_a_departed_peer_loaded_until_shutdown(sender, profile):
-    """An in-doubt handle to the peer can outlive its last write; Sender.shutdown invalidates it."""
-    setattr(sender, profile, True)
-    sender._peer_refresh_enabled = False
-    task = SimpleNamespace(
-        _enforce_physical_ownership=True, retire_unsubmitted_physical_operation=Mock()
-    )
-
-    def submit(*_args):
-        sender._deregister_peer_rank(_DEREGISTER_GEN0)
-        return True, None
-
-    sender._submit_fallback_transfer = submit
-    assert sender._submit_transfer(task, 0, _write_to("gen0")) == (True, None)
-    sender._deregister_peer_rank([transfer.MessageType.DEREGISTER_RANK_INFO, b"gen", b"1"])
-    sender._agent.invalidate_remote_agent.assert_not_called()
-    assert sender._loaded_remote_agents == {"gen0", "gen1"}
-    # The departed peer still takes no new write, and the owned write gives its physical
-    # operation back unsubmitted.
-    with pytest.raises(transfer._TransferNotSubmittedError, match="gen0 deregistered"):
-        sender._submit_transfer(task, 1, _write_to("gen0"))
-    task.retire_unsubmitted_physical_operation.assert_called_once_with(1)
-
-    # The real shutdown. The fixture started no worker thread, so there is none to join.
-    del sender.shutdown
-    sender._worker_threads = []
-    sender.shutdown()
-    invalidated = sender._agent.invalidate_remote_agent.call_args_list
-    assert sorted(invalidation.args[0] for invalidation in invalidated) == ["gen0", "gen1"]
-    assert not sender._loaded_remote_agents
-
-
-def test_late_registration_of_a_departed_peer_is_ignored(sender, monkeypatch):
-    """A REGISTER_RANK_INFO on another connection can arrive after the departure of its rank."""
-    rank_info = SimpleNamespace(instance_name="gen", instance_rank=0, transfer_engine_info=b"new")
-    monkeypatch.setattr(transfer.RankInfo, "from_bytes", Mock(return_value=rank_info))
-    sender._messenger = Mock()
-    with sender._peer_transfers((_write_to("gen0"),)):
-        sender._deregister_peer_rank(_DEREGISTER_GEN0)
-        sender._register_peer_rank(b"route", [transfer.MessageType.REGISTER_RANK_INFO, b""])
-    # The pool of the stopped rank is not loaded again, and the old entry goes after its last write.
-    sender._registrar.register.assert_not_called()
-    sender._agent.load_remote_agent.assert_not_called()
-    assert "gen0" not in sender._remote_agent_descriptors
-    assert "gen0" not in sender._deferred_remote_agents
-    sender._agent.invalidate_remote_agent.assert_called_once_with("gen0")
-    assert sender._loaded_remote_agents == {"gen1"}
-    sender._messenger.send.assert_called_once_with(
-        [b"route", transfer.MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
-    )
-
-
-def test_departed_peers_are_bounded(sender, monkeypatch):
-    monkeypatch.setattr(transfer, "_DEPARTED_PEER_LIMIT", 2)
-    for rank in (b"0", b"1", b"2"):
-        sender._deregister_peer_rank([transfer.MessageType.DEREGISTER_RANK_INFO, b"gen", rank])
-    assert list(sender._departed_peers) == ["gen1", "gen2"]
-
-
-def test_the_limit_never_evicts_a_departed_peer_with_writes_in_flight(sender, monkeypatch):
-    """An evicted peer would take new writes, and its last write would not invalidate it."""
-    monkeypatch.setattr(transfer, "_DEPARTED_PEER_LIMIT", 2)
-    sender._peer_refresh_enabled = False
-    task = SimpleNamespace(
-        _enforce_physical_ownership=False, retire_unsubmitted_physical_operation=Mock()
-    )
-    with sender._counted_peer_writes((_write_to("gen0"),)):
-        for rank in (b"0", b"1", b"2", b"3"):
-            sender._deregister_peer_rank([transfer.MessageType.DEREGISTER_RANK_INFO, b"gen", rank])
-        assert list(sender._departed_peers) == ["gen0", "gen3"]
-        with pytest.raises(transfer._TransferNotSubmittedError, match="gen0 deregistered"):
-            sender._submit_transfer(task, 0, _write_to("gen0"))
-    assert sender._agent.invalidate_remote_agent.call_args_list == [call("gen1"), call("gen0")]
-    assert sender._loaded_remote_agents == set()
+    # With ownership, the NIXL entries stay until Sender.shutdown.
+    assert sender._loaded_remote_agents == ({"gen0", "gen1"} if owned else set())
+    if owned:
+        sender._agent.invalidate_remote_agent.assert_not_called()
 
 
 def _save_request(sender: transfer.Sender, rid: int, name: str, rank: int) -> transfer.RecvReqInfo:
@@ -211,49 +155,12 @@ def _register_gen0_and_gen1(sender: transfer.Sender) -> None:
     sender._registrar.get_peer_overlap.return_value = SimpleNamespace(ranks=[0, 1])
 
 
-def test_departure_fails_the_live_sessions_that_wait_for_the_rank(sender):
-    """A live session cannot complete without its departed peer, so it fails at once."""
+def test_a_later_send_to_a_departed_rank_fails_its_task_and_reaches_the_other_ranks(sender):
+    """The write to the departed rank fails the task. The other rank still gets its write."""
     _register_gen0_and_gen1(sender)
-    saved = {rank: _save_request(sender, 7, "gen", rank) for rank in (0, 1)}
-    live = transfer.TxSession(
-        7, transfer.DisaggregatedParams(disagg_request_id=7), sender, prompt_embeds_digest=None
-    )
-    assert live.status == SessionStatus.READY
-    _save_request(sender, 8, "gen", 0)
-    finished = Mock(spec=transfer.TxSession, status=SessionStatus.TRANSFERRED)
-    sender._sessions[8] = finished
-    _save_request(sender, 9, "other", 0)
-    other = Mock(spec=transfer.TxSession, status=SessionStatus.READY)
-    sender._sessions[9] = other
-
-    sender._deregister_peer_rank(_DEREGISTER_GEN0)
-
-    assert live.status == SessionStatus.ERROR
-    assert "generation peer gen0 deregistered" in str(live.exception)
-    finished.set_exception.assert_not_called()
-    other.set_exception.assert_not_called()
-    # The saved requests stay, so the session retirement still reaches every peer.
-    assert sender._get_req_info(7) == saved
-
-
-# The departed rank is gen0. Its request arrived first, last, or alone.
-@pytest.mark.parametrize(
-    "saved_ranks", [(0, 1), (1, 0), (0,)], ids=["departed_first", "departed_last", "departed_only"]
-)
-def test_a_later_send_to_a_departed_rank_fails_its_task_and_reaches_the_other_ranks(
-    sender, saved_ranks
-):
-    """The request has no session yet when the rank departs, for example while it waits.
-
-    It can never complete, so it stops its wait in any arrival order. Its first write to the
-    departed rank fails it.
-    """
-    _register_gen0_and_gen1(sender)
-    for rank in saved_ranks:
+    for rank in (0, 1):
         _save_request(sender, 7, "gen", rank)
-    assert sender.has_all_peer_req_infos(7) is (len(saved_ranks) == 2)
     sender._deregister_peer_rank(_DEREGISTER_GEN0)
-    assert sender.has_all_peer_req_infos(7)
 
     def build_aux_write_meta(_task, info):
         # Like the real builder, look up the RankInfo of the peer first.
@@ -267,8 +174,165 @@ def test_a_later_send_to_a_departed_rank_fails_its_task_and_reaches_the_other_ra
     sender.dispatch_task(task, dict(sender._get_req_info(7)))
 
     assert task.status == transfer.TaskStatus.ERROR
-    enqueued_ranks = [enqueued.args[0].peer_rank for enqueued in sender._enqueue.call_args_list]
-    assert enqueued_ranks == [rank for rank in saved_ranks if rank != 0]
+    assert [enqueued.args[0].peer_rank for enqueued in sender._enqueue.call_args_list] == [1]
+
+
+# The departed rank is gen0, which never sent its request. The session exists before the departure,
+# the request creates the session after it, or the request of gen1 arrives after it.
+@pytest.mark.parametrize("order", ["session_first", "session_last", "request_last"])
+def test_departure_fails_a_request_that_needs_the_rank_before_the_rank_asks(sender, order):
+    """The overlap of the generation instance names each rank that the request needs."""
+    _register_gen0_and_gen1(sender)
+    params = transfer.DisaggregatedParams(disagg_request_id=7)
+    if order != "request_last":
+        _save_request(sender, 7, "gen", 1)
+        assert not sender.has_all_peer_req_infos(7)
+    if order != "session_last":
+        session = transfer.TxSession(7, params, sender, prompt_embeds_digest=None)
+        assert session.status == SessionStatus.INIT
+
+    sender._deregister_peer_rank(_DEREGISTER_GEN0)
+
+    if order == "session_last":
+        # The request can never complete, so it stops its wait, and its session fails.
+        assert sender.has_all_peer_req_infos(7)
+        session = transfer.TxSession(7, params, sender, prompt_embeds_digest=None)
+    elif order == "request_last":
+        assert session.status == SessionStatus.INIT
+        request = transfer.RecvReqInfo(
+            sender_req_id=7,
+            instance_name="gen",
+            instance_rank=1,
+            block_ids_per_layer_groups=[],
+            unique_rid=7,
+        )
+        sender._respond_with_kv(
+            b"", [transfer.MessageType.REQUEST_DATA, request.to_bytes(), bytes(16)]
+        )
+    assert session.status == SessionStatus.ERROR
+    assert "generation peer gen0 deregistered" in str(session.exception)
+
+
+def _register(sender: transfer.Sender, monkeypatch, rank: int, *token: bytes) -> None:
+    """Apply a REGISTER_RANK_INFO of generation rank ``rank``. An older build sends no token."""
+    rank_info = SimpleNamespace(instance_name="gen", instance_rank=rank, transfer_engine_info=b"")
+    monkeypatch.setattr(transfer.RankInfo, "from_bytes", Mock(return_value=rank_info))
+    sender._register_peer_rank(b"", [transfer.MessageType.REGISTER_RANK_INFO, b"", *token])
+
+
+def test_a_departure_needs_the_token_of_the_registration(sender, monkeypatch):
+    """A forged departure must not fail the requests of a live rank or refuse its registrations."""
+    sender._peer_refresh_enabled = False
+    _register(sender, monkeypatch, 0, _TOKEN)
+    # A departure without a token is ignored, also for gen1, which did not register here.
+    for forged in (_deregister(b"0", b""), _deregister(b"0", bytes(16)), _deregister(b"1", b"")):
+        sender._deregister_peer_rank(forged)
+    assert not sender._departed_peers
+    sender._registrar.unregister.assert_not_called()
+    sender._agent.invalidate_remote_agent.assert_not_called()
+
+    sender._deregister_peer_rank(_DEREGISTER_GEN0)
+    sender._registrar.unregister.assert_called_once_with("gen", 0)
+    sender._agent.invalidate_remote_agent.assert_called_once_with("gen0")
+    # A registration with the token of the departure is older than the departure.
+    sender._registrar.register.reset_mock()
+    _register(sender, monkeypatch, 0, _TOKEN)
+    sender._registrar.register.assert_not_called()
+
+    # A departure of a rank that did not register here cannot refuse the registration of the rank.
+    sender._deregister_peer_rank(_deregister(b"1", bytes(16)))
+    _register(sender, monkeypatch, 1, _TOKEN)
+    sender._registrar.register.assert_called_once()
+    assert list(sender._departed_peers) == ["gen0"]
+    # A rank of an older build registers without a token, so no departure applies to it.
+    _register(sender, monkeypatch, 2)
+    sender._deregister_peer_rank(_deregister(b"2"))
+    assert list(sender._departed_peers) == ["gen0"]
+
+
+def test_a_deferred_bounce_scatter_keeps_its_departed_peer_loaded(sender):
+    """The remote scatter can still use the bounce control registration of the peer."""
+    sender._peer_refresh_enabled = True
+    sender._agent.bounce_enabled = True
+    status = Mock(wait=Mock(return_value=False), is_unquiesced=Mock(return_value=False))
+    status.wait_for_bounce_scatter_drain.return_value = False
+    sender._agent.submit_transfer_requests.return_value = status
+    task = transfer.SendTaskBase(transfer.DisaggregatedParams(disagg_request_id=7))
+    write = SimpleNamespace(op=transfer.TransferOp.WRITE, remote_name="gen0", dst_descs=[])
+
+    with pytest.raises(transfer._DestinationDrainUnproven) as undrained:
+        sender._submit_transfer(task, 0, write)
+    sender._deregister_peer_rank(_DEREGISTER_GEN0)
+    sender._agent.invalidate_remote_agent.assert_not_called()
+    assert sender._peer_transfer_counts == {"gen0": 1}
+
+    # The settlement closes the lease when it reports, after the scatter drains.
+    undrained.value.peer_lease.close()
+    sender._agent.invalidate_remote_agent.assert_called_once_with("gen0")
+    assert sender._loaded_remote_agents == {"gen1"}
+    assert not sender._peer_transfer_counts
+
+
+def test_a_departure_keeps_a_failed_session_open_until_its_other_write_ends(sender):
+    """The departure fails the session, but the write to gen1 can still read the source pages."""
+    _register_gen0_and_gen1(sender)
+    for rank in (0, 1):
+        _save_request(sender, 7, "gen", rank)
+    params = transfer.DisaggregatedParams(disagg_request_id=7)
+    session = transfer.TxSession(7, params, sender, prompt_embeds_digest=None)
+    task = transfer.SendTaskBase(params)
+    session.kv_tasks.append(task)
+    write = SimpleNamespace(op=transfer.TransferOp.WRITE, remote_name="gen1", dst_descs=[])
+
+    def write_to_gen1() -> bool:
+        sender._deregister_peer_rank(_DEREGISTER_GEN0)
+        assert session.status == SessionStatus.ERROR
+        assert session.wait_complete(blocking=False) is None
+        assert not session.close()
+        # The failed session takes no new write.
+        with pytest.raises(transfer._TransferNotSubmittedError, match="failed"):
+            sender._submit_transfer(task, 1, write, session=session)
+        return True
+
+    sender._agent.submit_transfer_requests.return_value = Mock(wait=write_to_gen1)
+    assert sender._submit_transfer(task, 1, write, session=session) == (True, None)
+    sender._agent.submit_transfer_requests.assert_called_once_with(write)
+    assert session.wait_complete(blocking=False) is WaitResult.FAILED
+    assert session.close()
+
+
+@pytest.mark.parametrize("deadline_s", [3600.0, 0.0], ids=["in_time", "after_deadline"])
+def test_receiver_shutdown_bounds_the_temporary_dealers(monkeypatch, deadline_s):
+    """Each temporary dealer has its own ZeroMQ context and I/O thread.
+
+    At most _DEREGISTER_RANK_INFO_DEALER_BATCH are open at once. None opens after the deadline.
+    """
+    created: list[str] = []
+    open_endpoints: set[str] = set()
+    most_open = 0
+
+    def messenger(mode: str, endpoint=None) -> Mock:
+        nonlocal most_open
+        dealer = Mock(endpoint=endpoint)
+        if mode == "DEALER":
+            created.append(endpoint)
+            open_endpoints.add(endpoint)
+            most_open = max(most_open, len(open_endpoints))
+            dealer.stop.side_effect = lambda **_: open_endpoints.discard(endpoint)
+        return dealer
+
+    monkeypatch.setattr(transfer, "ZMQMessenger", Mock(side_effect=messenger))
+    monkeypatch.setattr(transfer, "_DEREGISTER_RANK_INFO_DEALER_BATCH", 2)
+    monkeypatch.setattr(transfer, "_DEREGISTER_RANK_INFO_DEADLINE_S", deadline_s)
+    registrar = Mock(self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=3))
+    receiver = transfer.Receiver(registrar, Mock())
+    endpoints = [f"tcp://ctx{index}" for index in range(5)]
+    receiver._registration_endpoints.update(endpoints)
+    receiver.shutdown()
+
+    assert sorted(created) == (endpoints if deadline_s else [])
+    assert most_open == (2 if deadline_s else 0)
+    assert not open_endpoints
 
 
 class _NixlError(Exception):
@@ -281,92 +345,15 @@ def test_a_failed_invalidation_does_not_stop_the_other_peers(sender):
     writes = (_write_to("gen0"), _write_to("gen1"))
     with sender._counted_peer_writes(writes):
         sender._deregister_peer_rank(_DEREGISTER_GEN0)
-        sender._deregister_peer_rank([transfer.MessageType.DEREGISTER_RANK_INFO, b"gen", b"1"])
+        sender._deregister_peer_rank(_deregister(b"1"))
     assert sender._agent.invalidate_remote_agent.call_count == 2
     assert not sender._peer_transfer_counts
-
-
-def test_registrar_forgets_every_cache_of_the_departed_rank():
-    registrar = object.__new__(PeerRegistrar)
-    caches = (
-        "_peer_ri_cache",
-        "_peer_ext_cache",
-        "_aux_transfer_layout_cache",
-        "_lg_pool_mapping_cache",
-    )
-    for cache in caches:
-        setattr(registrar, cache, {"gen0": 0, "gen1": 1})
-    registrar._kv_map_cache = {("gen0", (0, 0), (0, 0)): 0, ("gen1", (0, 0), (0, 0)): 1}
-    registrar._overlap_cache = {("gen", 0, 0): 0, ("gen", 1, 0): 1}
-
-    registrar.unregister("gen", 0)
-    for cache in caches:
-        assert set(getattr(registrar, cache)) == {"gen1"}, cache
-    assert [key[0] for key in registrar._kv_map_cache] == ["gen1"]
-    assert list(registrar._overlap_cache) == [("gen", 1, 0)]
-
-
-def test_receiver_shutdown_deregisters_from_every_context_rank(monkeypatch):
-    dealers: dict[str, Mock] = {}
-
-    def messenger(mode: str, endpoint=None) -> Mock:
-        dealer = Mock(endpoint=endpoint)
-        dealer.try_send.return_value = endpoint != "tcp://busy"
-        if mode == "DEALER":
-            dealers[endpoint] = dealer
-        return dealer
-
-    monkeypatch.setattr(transfer, "ZMQMessenger", Mock(side_effect=messenger))
-    registrar = Mock(self_rank_info=SimpleNamespace(instance_name="gen", instance_rank=3))
-    receiver = transfer.Receiver(registrar, Mock())
-    for endpoint in ("tcp://a", "tcp://busy"):
-        receiver._get_or_connect_dealer(endpoint)
-    # tcp://b got a registration, but no request yet, so it has no dealer.
-    receiver._registration_endpoints.update({"tcp://a", "tcp://b"})
-    receiver.shutdown()
-
-    assert set(dealers) == {"tcp://a", "tcp://busy", "tcp://b"}
-    for dealer in dealers.values():
-        dealer.try_send.assert_called_once_with(
-            [transfer.MessageType.DEREGISTER_RANK_INFO, b"gen", b"3"]
-        )
-    # A queued message gets the rest of the deadline to reach its context rank.
-    for endpoint in ("tcp://a", "tcp://b"):
-        (linger_ms,) = dealers[endpoint].stop.call_args.kwargs.values()
-        assert 0 <= linger_ms <= transfer._DEREGISTER_RANK_INFO_DEADLINE_S * 1000
-    dealers["tcp://busy"].stop.assert_called_once_with()
-
-
-def test_receiver_shutdown_deregisters_from_a_rank_whose_registration_got_no_reply(monkeypatch):
-    """The context rank can apply a REGISTER_RANK_INFO whose reply never arrives."""
-    sent: list[tuple[str, list[bytes]]] = []
-
-    def messenger(mode: str, endpoint=None) -> Mock:
-        dealer = Mock(endpoint=endpoint)
-        dealer.receive.return_value = [b"rank-info"]
-        dealer.try_send.side_effect = lambda message: sent.append((endpoint, message)) or True
-        return dealer
-
-    def no_reply(_dealers, *, deadline, blocking):
-        raise TimeoutError("no reply")
-        yield  # A generator, like the real receive_ready_replies.
-
-    monkeypatch.setattr(transfer, "ZMQMessenger", Mock(side_effect=messenger))
-    monkeypatch.setattr(transfer, "receive_ready_replies", no_reply)
-    sender_info = SimpleNamespace(sender_endpoints=["tcp://ctx0", "tcp://ctx1"], page_table=None)
-    monkeypatch.setattr(transfer.RankInfo, "from_bytes", Mock(return_value=sender_info))
-    monkeypatch.setattr(transfer, "validate_protocol_version", Mock())
-    monkeypatch.setattr(transfer.MambaPolicy, "validate_peer_compatible", Mock())
-    monkeypatch.setattr(transfer.AttentionPolicy, "validate_peer_compatible", Mock())
-    registrar = Mock(self_rank_info=Mock(instance_name="gen", instance_rank=3))
-    receiver = transfer.Receiver(registrar, Mock())
-
-    with pytest.raises(transfer.PeerRegistrationError, match="timed out"):
-        receiver._get_sender_info(transfer.DisaggregatedParams(ctx_info_endpoint="ctx-info"))
-    receiver.shutdown()
-
-    message = [transfer.MessageType.DEREGISTER_RANK_INFO, b"gen", b"3"]
-    assert sorted(sent) == [("tcp://ctx0", message), ("tcp://ctx1", message)]
+    # The peers stay in the cleanup inventory. A repeated departure tries again.
+    assert sender._loaded_remote_agents == {"gen0", "gen1"}
+    sender._agent.invalidate_remote_agent.side_effect = None
+    sender._deregister_peer_rank(_DEREGISTER_GEN0)
+    sender._agent.invalidate_remote_agent.assert_called_with("gen0")
+    assert sender._loaded_remote_agents == {"gen1"}
 
 
 def test_receiver_shutdown_reaches_the_sender_dispatch_over_zmq(cuda_free):

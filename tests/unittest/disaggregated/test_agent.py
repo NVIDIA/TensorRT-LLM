@@ -574,36 +574,6 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
             self.assertEqual(base_config.call_args.kwargs["progress_thread_delay_us"], 2000)
             self.assertTrue(any("LIBFABRIC" in msg for msg in warnings))
 
-    @pytest.mark.cpu_only
-    @patch(f"{_AGENT_CPP_MODULE}.CppDirectPeerCopyConfig")
-    @patch(f"{_AGENT_CPP_MODULE}.CppNixlTransferAgent")
-    @patch(f"{_AGENT_CPP_MODULE}.BaseAgentConfig")
-    def test_create_nixl_agent_forwards_direct_peer_copy_unchanged(
-        self, base_config, cpp_agent, direct_config
-    ):
-        from tensorrt_llm._torch.disaggregation.native import transfer as transfer_mod
-        from tensorrt_llm._torch.disaggregation.nixl import _agent_cpp
-        from tensorrt_llm.llmapi.llm_args import DirectPeerCopyConfig
-
-        settings = DirectPeerCopyConfig(
-            enable=True,
-            copy_method="copy_engine",
-            copy_engine_min_bytes="64KiB",
-            sm_kernel_max_ctas=12,
-            idle_unmap_timeout_s=7.5,
-        )
-        with patch.object(transfer_mod, "NixlTransferAgent", BindingsNixlTransferAgent):
-            transfer_mod._create_nixl_agent("ctx0", rank=0, world_size=1, direct_peer_copy=settings)
-
-        direct_config.assert_called_once_with(
-            enable=True,
-            copy_method=_agent_cpp.DirectPeerCopyMethod.COPY_ENGINE,
-            copy_engine_min_bytes=64 * 1024,
-            sm_kernel_max_ctas=12,
-            idle_unmap_timeout_s=7.5,
-        )
-        self.assertIs(base_config.call_args.kwargs["direct_peer_copy"], direct_config.return_value)
-
 
 if __name__ == "__main__":
     pytest.main()

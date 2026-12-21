@@ -1770,6 +1770,7 @@ def test_kv_payload_snapshot_is_shared_and_survives_same_peer_redispatch(
         lock=threading.Lock(),
         status=SessionStatus.READY,
         set_exception=Mock(),
+        has_failed=Mock(return_value=False),
         transfer_end_time=None,
     )
     sender._sessions = {rid: session}
@@ -2562,7 +2563,11 @@ def test_bounce_sender_reports_physical_failure_only_after_drain(monkeypatch, sc
         task = transfer_mod.KVSendTask(_sole_piece(), params, slice_id=0)
         task._enforce_physical_ownership = False
         sender._sessions[rid] = SimpleNamespace(
-            kv_tasks=[task], lock=threading.Lock(), status=SessionStatus.READY, set_exception=Mock()
+            kv_tasks=[task],
+            lock=threading.Lock(),
+            status=SessionStatus.READY,
+            set_exception=Mock(),
+            has_failed=Mock(return_value=False),
         )
         return transfer_mod.WriteMeta(
             task=task,
@@ -2584,6 +2589,8 @@ def test_bounce_sender_reports_physical_failure_only_after_drain(monkeypatch, sc
 
     # The worker only probes the drain ACK; it never waits on it.
     status.wait_for_bounce_scatter_drain.assert_called_once_with(0)
+    # The scatter can still use the peer, so a departure or a reload must not replace it.
+    assert sender._peer_transfer_counts == ({} if scatter_drained else {"gen2": 1})
     dealer.send.assert_called_once()
     failure = dealer.send.call_args.args[0]
     expected = AgentResult.FAILED_QUIESCED if scatter_drained else AgentResult.FAILED
@@ -2600,11 +2607,16 @@ def test_bounce_sender_reports_physical_failure_only_after_drain(monkeypatch, sc
         sender._poll_in_doubt_transfers(thread)
         assert dealer.send.call_count == 2
         assert KvCacheTransceiverV2._retirement_blocked(gen_session)
+        assert sender._peer_transfer_counts == {"gen2": 1}
+        # Keep the settlement alive, so that only the drain poll can release the peer.
+        (pending,) = sender._pending_settlements[thread].values()
         status.wait_for_bounce_scatter_drain.return_value = True
         sender._poll_in_doubt_transfers(thread)
         settlement = dealer.send.call_args.args[0]
         assert _kv_result_code(settlement) is AgentResult.FAILED_QUIESCED
         assert not sender._pending_settlements[thread]
+        assert not sender._peer_transfer_counts
+        del pending
         Receiver._process_kv_agent_result(receiver, b"", settlement)
         assert not KvCacheTransceiverV2._retirement_blocked(gen_session)
     assert all(probe.args == (0,) for probe in status.wait_for_bounce_scatter_drain.call_args_list)
@@ -2706,20 +2718,41 @@ def test_mixed_bounce_rank_receives_proof_for_fenced_first_publication(
     assert 1 not in (sender._get_req_info(rid) or {})
 
 
-@pytest.mark.cpu_only
-def test_shutdown_waits_for_routed_legacy_write_without_agent_recovery(monkeypatch) -> None:
+def _legacy_session_with_write_in_flight(
+    rid: int, failure: str
+) -> tuple[transfer_mod.TxSession, transfer_mod.SendTaskBase, KvCacheTransceiverV2]:
+    """A failed or cancelled TxSession without ownership, whose write to one peer is in flight.
+
+    The write is in ``status.wait()``, so it still reads the source pages. Without a routed
+    cancellation or agent recovery, the session does not require a destination drain.
+    """
     sender = _make_owned_sender()
     sender._enforce_physical_ownership = False
-    params = DisaggregatedParams(disagg_request_id=113)
-    session = transfer_mod.TxSession(113, params, sender, prompt_embeds_digest=None)
+    params = DisaggregatedParams(disagg_request_id=rid)
+    session = transfer_mod.TxSession(rid, params, sender, prompt_embeds_digest=None)
     task = transfer_mod.SendTaskBase(params)
     session.kv_tasks.append(task)
     task._native_inflight = 1
-    session.cancel_local(by_peer=True, report_unsubmitted_aux=False, routed=True)
+    if failure == "routed_cancel":
+        session.cancel_local(by_peer=True, report_unsubmitted_aux=False, routed=True)
+    elif failure == "set_exception":
+        session.set_exception("generation peer gen1 deregistered")
+    else:
+        # Another worker fails its task without the session lock.
+        task.fail(RuntimeError("write to gen1 failed"))
     transceiver = object.__new__(KvCacheTransceiverV2)
     transceiver._agent_recovery = False
     transceiver._transfer_worker = SimpleNamespace(_sender=sender)
     transceiver.kv_transfer_timeout_ms = 1000
+    return session, task, transceiver
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failure", ["routed_cancel", "set_exception"])
+def test_shutdown_waits_for_legacy_write_without_agent_recovery(monkeypatch, failure) -> None:
+    """The shutdown does not release the pages that the write reads, and it does not raise."""
+    session, task, transceiver = _legacy_session_with_write_in_flight(113, failure)
+    sender = transceiver._transfer_worker._sender
 
     def complete_write(_delay):
         assert sender._get_session(113) is session
@@ -2731,6 +2764,42 @@ def test_shutdown_waits_for_routed_legacy_write_without_agent_recovery(monkeypat
 
     sleep.assert_called_once()
     assert sender._get_session(113) is None
+
+
+@pytest.mark.cpu_only
+def test_agreed_failure_waits_for_a_write_admitted_before_the_local_failure(monkeypatch) -> None:
+    """The ranks agreed on the failure and the quiescence before the write was admitted.
+
+    The write was admitted before a sibling task failed. Every rank retires the request in this
+    step, so this rank waits for the write instead of raising from check_context_transfer_status.
+    """
+    session, task, transceiver = _legacy_session_with_write_in_flight(114, "task_fail")
+    request = SimpleNamespace(py_kv_transfer_committed_cause=None)
+    sessions, requests = {114: session}, {114: request}
+
+    def complete_write(_delay):
+        assert sessions == {114: session}
+        task._native_inflight = 0
+
+    sleep = Mock(side_effect=complete_write)
+    monkeypatch.setattr(transceiver_mod.time, "sleep", sleep)
+    transceiver._close_failed_sessions(sessions, requests, [114], mark_retired=True)
+
+    sleep.assert_called_once()
+    assert sessions == {} and requests == {}
+    assert request.py_kv_transfer_committed_cause == "error"
+    assert transceiver._transfer_worker._sender._get_session(114) is None
+
+
+@pytest.mark.cpu_only
+def test_failed_session_close_waits_at_most_the_transfer_timeout() -> None:
+    session, _task, transceiver = _legacy_session_with_write_in_flight(115, "set_exception")
+    transceiver.kv_transfer_timeout_ms = 1
+
+    with pytest.raises(RuntimeError, match="did not end in kv_transfer_timeout_ms=1"):
+        transceiver._close_session_or_raise(session, 115, "shutdown")
+    # The pages stay with the session, because the write can still read them.
+    assert transceiver._transfer_worker._sender._get_session(115) is session
 
 
 @pytest.mark.cpu_only
@@ -3044,6 +3113,7 @@ def _make_sender_with_cleared_session(rid: int) -> transfer_mod.Sender:
     sender._pre_cancelled_rids = {}
     sender._peer_requests_lock = threading.Lock()
     sender._peer_requests, sender._peer_requests_timestamps = {}, {}
+    sender._departed_peers = {}
     sender._save_peer_req_info = Mock()
     sender._send_failed_result_to_receiver = Mock()
     sender.clear_session(rid)
@@ -4088,6 +4158,7 @@ def test_send_session_publishes_peer_ready_time_before_receiver_ready(
     sender._sessions_lock = threading.Lock()
     sender._peer_requests_lock = threading.Lock()
     sender._peer_requests, sender._peer_requests_timestamps = {}, {}
+    sender._departed_peers = {}
     sender._shutdown_requested = False
     sender._retired_rids, sender._pre_cancelled_rids, sender._sessions = {}, {}, {}
     sender._enforce_physical_ownership = True
@@ -5333,6 +5404,48 @@ def test_retiring_a_failed_bounce_session_settles_a_peer_whose_write_is_still_qu
     assert _closes_reusably(session, rid)
 
 
+def _undrained_bounce_write(sender: transfer_mod.Sender, while_writing=lambda: None):
+    """A _submit_transfer whose bounce write fails before its remote scatter drains.
+
+    The error holds the write count of the peer, as the real submission does.
+    """
+
+    def submit(_task, peer_rank, *_args, **_kwargs):
+        error = transfer_mod._DestinationDrainUnproven("scatter not drained", Mock())
+        peer = SimpleNamespace(remote_name=f"gen{peer_rank}")
+        error.peer_lease.enter_context(sender._counted_peer_writes((peer,)))
+        while_writing()
+        raise error
+
+    return submit
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("aux", [False, True], ids=["kv_without_destination_drain", "aux_reported"])
+def test_undrained_bounce_write_that_no_settlement_waits_for_releases_its_peer(monkeypatch, aux):
+    """The KV receiver does not wait for the scatter, or another path reported the aux peer."""
+    rid = 402
+    sender, ctx = _make_bounce_ctx(rid, aux=aux)
+    sender._agent = SimpleNamespace(name="ctx", bounce_enabled=True)
+    dealer = _capture_bounce_results(sender, monkeypatch)
+    if aux:
+        aux_task = ctx.send_aux()
+        sender._submit_transfer = _undrained_bounce_write(
+            sender, lambda: ctx._claim_aux_terminal_result(0)
+        )
+        sender._deliver_aux_to_agent(_bounce_aux_write_meta(aux_task, rid))
+        dealer.send.assert_not_called()
+    else:
+        ctx.send(_sole_piece())
+        sender._submit_transfer = _undrained_bounce_write(sender)
+        meta = _bounce_kv_write_meta(ctx, rid, 0)
+        meta.requires_destination_drain = False
+        sender._deliver_kv_to_agent(meta)
+        assert _kv_result_code(dealer.send.call_args.args[0]) is AgentResult.FAILED
+    assert not sender._peer_transfer_counts
+    assert not any(sender._pending_settlements)
+
+
 @pytest.mark.cpu_only
 def test_kv_no_submission_also_settles_the_peers_unstarted_aux(monkeypatch):
     rid = 401
@@ -5499,6 +5612,7 @@ def test_registration_raced_by_agent_recovery(monkeypatch, recovery_at: str) -> 
     receiver._registrations = {}
     receiver._rank_info_auth_key = None
     receiver._rank_info_timeout_s = 60.0
+    receiver._registration_token = bytes(16)
     sender_info = SimpleNamespace(sender_endpoints=["ctx0", "ctx1"], page_table=None)
     registrations = {"ctx0": [], "ctx1": []}
 

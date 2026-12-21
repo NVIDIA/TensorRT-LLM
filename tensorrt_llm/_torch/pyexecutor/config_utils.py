@@ -104,16 +104,17 @@ _REMOVED_KV_FABRIC_WRITE_ENV_PREFIX = "TRTLLM_KV_FABRIC_WRITE"
 
 def resolve_direct_peer_copy(cache_transceiver_config: CacheTransceiverConfig,
                              model_default: bool) -> None:
-    """Decide in place whether direct peer copy is on.
+    """Decide whether direct peer copy is on, and keep the decision in the config.
 
     An unset ``enable`` takes ``model_default`` (``RuntimeHooks.kv_direct_peer_copy``)
     with the Python transceiver. The C++ transceiver has no direct peer copy, so
-    there an unset ``enable`` is off. Afterwards, ``direct_peer_copy`` is None
-    when direct peer copy is off, and a config with ``enable=True`` when it is
-    on. Call it once for each executor.
-    A second call applies the model default to a block that the first call
-    removed. A set ``TRTLLM_KV_FABRIC_WRITE*`` variable has no effect and gets
-    one warning.
+    there an unset ``enable`` is off. The transceivers read the decision from
+    ``_direct_peer_copy_settings``: None when direct peer copy is off, and a
+    copy of the requested settings with ``enable=True`` when it is on. Call it
+    once for each executor. The requested ``direct_peer_copy`` does not change,
+    so each call decides from the request, also after a copy or a
+    serialization of the config. A set ``TRTLLM_KV_FABRIC_WRITE*`` variable has
+    no effect and gets one warning.
 
     Args:
         cache_transceiver_config: The transceiver configuration of a
@@ -130,20 +131,18 @@ def resolve_direct_peer_copy(cache_transceiver_config: CacheTransceiverConfig,
             "TRTLLM_KV_FABRIC_WRITE=0 does not turn direct peer copy off; set "
             "direct_peer_copy.enable: false.",
             key="removed_kv_fabric_write_env")
-    config = cache_transceiver_config.direct_peer_copy
-    explicit = None if config is None else config.enable
+    requested = cache_transceiver_config.direct_peer_copy
+    explicit = None if requested is None else requested.enable
     if explicit is None:
         enable = (model_default
                   and cache_transceiver_config.transceiver_runtime == "PYTHON")
     else:
         enable = explicit
-    if not enable:
-        cache_transceiver_config.direct_peer_copy = None
-    elif config is None:
-        cache_transceiver_config.direct_peer_copy = DirectPeerCopyConfig(
-            enable=True)
-    else:
-        config.enable = True
+    settings = None
+    if enable:
+        settings = (requested or DirectPeerCopyConfig()).model_copy(
+            update={"enable": True})
+    cache_transceiver_config._direct_peer_copy_settings = settings
 
 
 def uses_vswa_kv_cache_layout(

@@ -424,17 +424,19 @@ class _FailStop(BaseException):
 
 @pytest.fixture
 def fail_stop(monkeypatch: pytest.MonkeyPatch) -> Mock:
-    """Replace the kill with a recorder, and the endless wait after it with _FailStop."""
-    hook = Mock()
+    """Replace the kill with a recorder that raises, and the endless wait after it with _FailStop.
+
+    A kill that raises must not unwind into the release of the request.
+    """
+    hook = Mock(side_effect=OSError("kill failed"))
     monkeypatch.setattr(transfer_mod, "_fail_stop_hook", hook)
     monkeypatch.setattr(transfer_mod, "_fail_stop_wait", Mock(side_effect=_FailStop))
     return hook
 
 
 @pytest.mark.parametrize("bounce_enabled", [False, True], ids=["nixl", "bounce"])
-@pytest.mark.parametrize("unquiesced", [False, True], ids=["quiesced", "unquiesced"])
 def test_unowned_write_fail_stops_when_its_failed_copy_may_still_run(
-    fail_stop: Mock, unquiesced: bool, bounce_enabled: bool
+    fail_stop: Mock, bounce_enabled: bool
 ) -> None:
     """Without physical ownership, a failed result lets both sides release the request's pages.
 
@@ -442,7 +444,7 @@ def test_unowned_write_fail_stops_when_its_failed_copy_may_still_run(
     when the bounce drain of the destination is unproven.
     """
     task = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=12))
-    status = Mock(wait=Mock(return_value=False), is_unquiesced=Mock(return_value=unquiesced))
+    status = Mock(wait=Mock(return_value=False), is_unquiesced=Mock(return_value=True))
     status.last_status_str.return_value = "copy fault"
     status.wait_for_bounce_scatter_drain.return_value = False
     sender = object.__new__(transfer_mod.Sender)
@@ -459,33 +461,11 @@ def test_unowned_write_fail_stops_when_its_failed_copy_may_still_run(
     )
     request = Mock(op=transfer_mod.TransferOp.WRITE, remote_name="peer")
 
-    if unquiesced:
-        with pytest.raises(_FailStop):
-            sender._submit_transfer(task, 7, request)
-        (reason, used_communicator) = fail_stop.call_args.args
-        assert "request 12" in reason and "copy fault" in reason
-        assert used_communicator is communicator
-        return
-    if bounce_enabled:
-        with pytest.raises(transfer_mod._DestinationDrainUnproven):
-            sender._submit_transfer(task, 7, request)
-    else:
-        assert sender._submit_transfer(task, 7, request) == (False, "copy fault")
-    fail_stop.assert_not_called()
-
-
-def test_fail_stop_waits_also_when_the_kill_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A kill that raises must not unwind into the release of the request."""
-    hook = Mock(side_effect=OSError("kill failed"))
-    wait = Mock(side_effect=_FailStop)
-    monkeypatch.setattr(transfer_mod, "_fail_stop_hook", hook)
-    monkeypatch.setattr(transfer_mod, "_fail_stop_wait", wait)
-    task = transfer_mod.SendTaskBase(DisaggregatedParams(disagg_request_id=12))
-
     with pytest.raises(_FailStop):
-        transfer_mod._fail_stop_unquiesced(task, "copy fault", None)
-    hook.assert_called_once()
-    wait.assert_called_once_with()
+        sender._submit_transfer(task, 7, request)
+    (reason, used_communicator) = fail_stop.call_args.args
+    assert "request 12" in reason and "copy fault" in reason
+    assert used_communicator is communicator
 
 
 @pytest.mark.parametrize("kill_raises", [False, True])

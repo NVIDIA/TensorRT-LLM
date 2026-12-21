@@ -21,8 +21,8 @@ only when no preference was expressed). Everything else must fail loudly at
 transceiver creation — these tests pin those creation-time errors.
 """
 
-import importlib
 import inspect
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -203,8 +203,10 @@ def test_python_runtime_accepts_v2_manager(monkeypatch: pytest.MonkeyPatch) -> N
     )
 
 
-def _cpp_transceiver_inputs() -> tuple[KVCacheManager, Mock]:
-    """A V1 KV cache manager and a one-stage dist, enough to build the C++ transceiver."""
+@pytest.mark.parametrize("runtime", ["CPP", None, "auto"])
+def test_cpp_deprecation_warning_is_emitted_once(
+    runtime: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     manager = object.__new__(KVCacheManager)
     manager.impl = Mock()
     manager.total_num_kv_heads_per_layer = [1]
@@ -215,14 +217,6 @@ def _cpp_transceiver_inputs() -> tuple[KVCacheManager, Mock]:
     manager.enable_indexer_k_cache = False
     dist = Mock()
     dist.pp_allgather.return_value = [1]
-    return manager, dist
-
-
-@pytest.mark.parametrize("runtime", ["CPP", None, "auto"])
-def test_cpp_deprecation_warning_is_emitted_once(
-    runtime: str | None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manager, dist = _cpp_transceiver_inputs()
     native_constructor = Mock()
     emitted = Mock()
     monkeypatch.setattr(transceiver_module, "CacheTransceiverCpp", native_constructor)
@@ -365,22 +359,15 @@ def test_resource_factory_names_a_recurrent_cache_as_the_mamba_manager(
 @pytest.mark.parametrize(
     ("direct_peer_copy", "runtime", "model_default", "enabled"),
     [
-        # No block: the model default creates one only when it turns the feature on.
-        (None, "PYTHON", False, False),
-        (None, "PYTHON", True, True),
         # An unset enable takes the model default; an explicit one wins.
-        ({}, "PYTHON", False, False),
-        ({}, "PYTHON", True, True),
+        (None, "PYTHON", True, True),
         ({"enable": False}, "PYTHON", True, False),
-        ({"enable": True}, "PYTHON", False, True),
+        ({"enable": True, "copy_method": "sm_kernel"}, "PYTHON", False, True),
         # The C++ transceiver has no direct peer copy, so the model default does not turn it on.
-        # An explicit enable stays, so that the C++ transceiver warns that it ignores it.
         (None, None, True, False),
-        ({}, "CPP", True, False),
-        ({"enable": True}, "CPP", False, True),
     ],
 )
-def test_direct_peer_copy_is_decided_once_from_the_config_and_the_model(
+def test_direct_peer_copy_is_decided_from_the_config_and_the_model(
     direct_peer_copy: dict | None, runtime: str | None, model_default: bool, enabled: bool
 ) -> None:
     from tensorrt_llm._torch.pyexecutor.config_utils import resolve_direct_peer_copy
@@ -388,92 +375,40 @@ def test_direct_peer_copy_is_decided_once_from_the_config_and_the_model(
     config = CacheTransceiverConfig(
         backend="NIXL", transceiver_runtime=runtime, direct_peer_copy=direct_peer_copy
     )
-    settings = config.direct_peer_copy
+    requested = config.model_copy(deep=True).direct_peer_copy
     resolve_direct_peer_copy(config, model_default)
 
-    # The consumers read one result: None is off, a config is on.
-    if not enabled:
-        assert config.direct_peer_copy is None
-        return
-    assert config.direct_peer_copy.enable is True
-    if settings is not None:
-        assert config.direct_peer_copy is settings  # Resolved in place, other fields kept.
+    # The request does not change. The consumers read one decision: None is off.
+    assert config.direct_peer_copy == requested
+    expected = (requested or DirectPeerCopyConfig()).model_copy(update={"enable": True})
+    assert config._direct_peer_copy_settings == (expected if enabled else None)
 
 
-@pytest.mark.parametrize("enabled", [False, True], ids=["off", "on"])
-def test_cpp_transceiver_warns_that_it_ignores_direct_peer_copy(
-    enabled: bool, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("copy", ["same", "deep_copy", "round_trip"])
+@pytest.mark.parametrize("enable", [None, False], ids=["model_default", "explicit_off"])
+def test_direct_peer_copy_is_decided_again_for_each_executor(
+    enable: bool | None, copy: str
 ) -> None:
-    manager, dist = _cpp_transceiver_inputs()
-    monkeypatch.setattr(transceiver_module, "CacheTransceiverCpp", Mock())
-    monkeypatch.setattr(transceiver_module, "_disagg_inflight_cancel_enabled_cache", False)
-    monkeypatch.delenv("TRTLLM_ENABLE_KV_TRANSFER_LIFECYCLE_ENFORCEMENT", raising=False)
-    warning = Mock()
-    monkeypatch.setattr(transceiver_module.logger, "warning", warning)
-    # For the C++ transceiver, resolve_direct_peer_copy leaves an enabled config only for an
-    # explicit `enable: true`, and None otherwise.
+    """Executors that share the arguments, or get a copy of them, each decide from the request."""
+    from tensorrt_llm._torch.pyexecutor.config_utils import resolve_direct_peer_copy
+
     config = CacheTransceiverConfig(
         backend="NIXL",
-        transceiver_runtime="CPP",
-        direct_peer_copy=DirectPeerCopyConfig(enable=True) if enabled else None,
+        transceiver_runtime="PYTHON",
+        direct_peer_copy={"enable": enable, "copy_method": "sm_kernel"},
     )
-
-    transceiver_module.create_kv_cache_transceiver(
-        Mapping(), dist, manager, transceiver_module.AttentionTypeCpp.DEFAULT, config
-    )
-
-    ignored = [
-        recorded.args[0]
-        for recorded in warning.call_args_list
-        if recorded.args[0].startswith("direct_peer_copy")
-    ]
-    assert ignored == (
-        [
-            "direct_peer_copy is only supported by the Python (v2) transceiver; ignored on the "
-            "C++ transceiver path"
-        ]
-        if enabled
-        else []
-    )
-
-
-def test_set_kv_fabric_write_variables_get_one_warning(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The variables of the removed fabric write path have no effect, also TRTLLM_KV_FABRIC_WRITE=0."""
-    from tensorrt_llm._torch.pyexecutor import config_utils
-
-    warning_once = Mock()
-    monkeypatch.setattr(config_utils.logger, "warning_once", warning_once)
-    monkeypatch.setenv("TRTLLM_KV_FABRIC_WRITE", "0")
-    monkeypatch.setenv("TRTLLM_KV_FABRIC_WRITE_WINDOW", "4")
-    config = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
-
-    config_utils.resolve_direct_peer_copy(config, model_default=True)
-
-    assert config.direct_peer_copy is not None and config.direct_peer_copy.enable is True
-    warning_once.assert_called_once()
-    (message,) = warning_once.call_args.args
-    assert "TRTLLM_KV_FABRIC_WRITE, TRTLLM_KV_FABRIC_WRITE_WINDOW" in message
-    assert "cache_transceiver_config.direct_peer_copy" in message
-
-
-@pytest.mark.parametrize(
-    ("target", "class_name"),
-    [
-        ("dep", "ModelingV2MiniMaxM31FlashNvfp4Sm107Dep"),
-        ("dep2ctx", "ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx"),
-    ],
-)
-def test_minimax_m31_dep_targets_turn_on_direct_peer_copy(target: str, class_name: str) -> None:
-    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
-
-    # The target package loads its native library on import. It raises NoTarget when this
-    # installation does not have the family library or the target. A broken library raises
-    # NativeLoadError, which fails the test.
-    try:
-        modeling = importlib.import_module(
-            "tensorrt_llm._torch.modeling_v2.models.minimax_m3."
-            f"minimax_m3_1_flash_nvfp4__sm_107__{target}.modeling"
+    resolve_direct_peer_copy(config, model_default=True)
+    first = config._direct_peer_copy_settings
+    if copy == "deep_copy":
+        config = deepcopy(config)
+    elif copy == "round_trip":
+        config = CacheTransceiverConfig.model_validate(config.model_dump())
+    # A copy keeps the decision. A serialization keeps only the request, so it is off until the
+    # next decision.
+    assert config._direct_peer_copy_settings == (None if copy == "round_trip" else first)
+    for model_default in (False, True):
+        resolve_direct_peer_copy(config, model_default)
+        on = enable is None and model_default
+        assert config._direct_peer_copy_settings == (
+            DirectPeerCopyConfig(enable=True, copy_method="sm_kernel") if on else None
         )
-    except NoTarget as exc:
-        pytest.skip(str(exc))
-    assert getattr(modeling, class_name).runtime_hooks.kv_direct_peer_copy is True

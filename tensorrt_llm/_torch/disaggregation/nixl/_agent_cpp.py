@@ -389,6 +389,14 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         """
         return self._cpp_agent.direct_peer_copy_stop()
 
+    def direct_peer_copy_retire_mapping(self, name: str) -> None:
+        """Retire the direct peer copy mapping of remote agent ``name``, and keep its NIXL entry.
+
+        Later writes to ``name`` use bounce or NIXL until ``load_remote_agent`` loads it again.
+        The agent unmaps the peer memory after the copies in flight complete.
+        """
+        self._cpp_agent.direct_peer_copy_retire_mapping(name)
+
     @property
     def progress_thread_delay_us(self) -> int:
         """Configured NIXL progress thread event-wait delay in microseconds."""

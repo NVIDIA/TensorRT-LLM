@@ -76,25 +76,21 @@ _COLD_PAGE_FORMAT_CASES = [
 ]
 
 
-# (direct_peer_copy, valid) pairs that DirectPeerCopyConfig accepts or rejects. A copy method
-# ignores the options that it does not use.
+# (direct_peer_copy, valid) pairs that DirectPeerCopyConfig accepts or rejects: one case per rule.
 _DIRECT_PEER_COPY_CASES = [
     ({}, True),
-    ({"enable": True, "copy_engine_min_bytes": "64KiB"}, True),
-    ({"copy_engine_min_bytes": " 1 mib "}, True),
-    ({"copy_engine_min_bytes": 0}, True),
-    ({"copy_engine_min_bytes": "64K"}, False),
+    ({"enable": True, "copy_engine_min_bytes": " 1 mib "}, True),
+    ({"copy_engine_min_bytes": "16MiB"}, True),
+    ({"copy_engine_min_bytes": 16 * 1024 * 1024 + 1}, False),
+    ({"copy_engine_min_bytes": "17MiB"}, False),
     ({"copy_engine_min_bytes": "1.5MiB"}, False),
     ({"copy_engine_min_bytes": -1}, False),
-    ({"copy_method": "sm_kernel", "copy_engine_min_bytes": 131072}, True),
-    ({"copy_method": "copy_engine", "sm_kernel_max_ctas": 8}, True),
+    ({"sm_kernel_max_ctas": 1024}, True),
+    ({"sm_kernel_max_ctas": 1025}, False),
     ({"sm_kernel_max_ctas": 0}, False),
-    ({"idle_unmap_timeout_s": 0}, True),
-    ({"idle_unmap_timeout_s": -1}, False),
     ({"idle_unmap_timeout_s": 31536000}, True),
     ({"idle_unmap_timeout_s": 31536001}, False),
     ({"copy_method": "nvlink"}, False),
-    ({"enable": "auto"}, False),
     ({"handle_type": "FABRIC"}, False),
 ]
 

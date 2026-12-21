@@ -8351,6 +8351,11 @@ _CACHE_TRANSCEIVER_BACKEND_ENV_VARS = (
     ("TRTLLM_USE_MPI_KVCACHE", "MPI"),
 )
 
+# A merged copy holds at most 16 MiB, so a larger copy_engine_min_bytes acts the same.
+_DIRECT_PEER_COPY_MAX_MIN_BYTES = 16 << 20
+# At most two CTAs share an SM, so 1024 CTAs exceed what any current GPU runs at once.
+_DIRECT_PEER_COPY_MAX_CTAS = 1024
+
 
 class DirectPeerCopyConfig(StrictBaseModel):
     """Direct peer copy of KV cache in the C++ NIXL transfer agent.
@@ -8384,14 +8389,17 @@ class DirectPeerCopyConfig(StrictBaseModel):
 
     copy_engine_min_bytes: NonNegativeInt = Field(
         default=131_072,  # 128 KiB.
+        le=_DIRECT_PEER_COPY_MAX_MIN_BYTES,
         description=
         "With copy_method 'auto', the smallest average descriptor size, after "
         "merge, that uses the copy engine. An integer byte count or a string "
         "with a binary unit, such as '64KiB' or '1MiB' (KB and KiB both mean "
-        "1024 bytes). The other copy methods ignore it.")
+        "1024 bytes). The largest value is 16 MiB, the size limit of a merged "
+        "copy. The other copy methods ignore it.")
 
     sm_kernel_max_ctas: PositiveInt = Field(
         default=8,
+        le=_DIRECT_PEER_COPY_MAX_CTAS,
         description=
         "The maximum number of CTAs that the SM kernel of a transfer agent "
         "uses at a time. Each rank has one transfer agent. Each CTA runs on "
@@ -8400,7 +8408,8 @@ class DirectPeerCopyConfig(StrictBaseModel):
         "on older GPUs. On GB300, 8 CTAs write about 410 GB/s alone. Beside "
         "a large GEMM, they write 163-208 GB/s and slow the GEMM by about 2 "
         "to 3%. Set a larger value for more bandwidth at a larger cost to "
-        "compute. copy_method 'copy_engine' ignores it.")
+        "compute. The largest value is 1024. copy_method 'copy_engine' "
+        "ignores it.")
 
     idle_unmap_timeout_s: NonNegativeFloat = Field(
         default=300.0,
@@ -8423,6 +8432,10 @@ class CacheTransceiverConfig(StrictBaseModel, PybindMirror):
     """Configuration for the cache transceiver."""
 
     _rank_info_auth_key: Optional[bytes] = PrivateAttr(default=None)
+    # The decision of resolve_direct_peer_copy(): the settings with enable=True when direct peer
+    # copy is on, None when it is off. direct_peer_copy keeps the request.
+    _direct_peer_copy_settings: Optional[DirectPeerCopyConfig] = PrivateAttr(
+        default=None)
 
     backend: Optional[Literal[
         "DEFAULT", "UCX", "NIXL", "MOONCAKE", "MPI"]] = Field(

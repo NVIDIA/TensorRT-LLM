@@ -795,7 +795,7 @@ def test_receiver_rejects_view_mismatch_before_registration(
         assert sender_info.instance_name == good_ri.instance_name
         assert registrar.get_pool_mapping(sender_info) == {(0, 0): (0, 0), (0, 1): (0, 1)}
         messengers["tcp://good-sender"].send.assert_called_once_with(
-            [MessageType.REGISTER_RANK_INFO, local_ri.to_bytes()]
+            [MessageType.REGISTER_RANK_INFO, local_ri.to_bytes(), receiver._registration_token]
         )
         assert receiver._get_sender_info(good_params) is sender_info
         assert messenger_factory.call_count == 4  # One more info lookup and one sender dealer.
@@ -935,7 +935,11 @@ def test_receiver_revalidates_endpoint_after_protocol_rollback(
         assert receiver._get_sender_info(params) is restored
         assert messenger_factory.call_count == 4  # Rediscovery and registration.
         messengers["tcp://sender"].send.assert_called_once_with(
-            [transfer_module.MessageType.REGISTER_RANK_INFO, local_ri.to_bytes()]
+            [
+                transfer_module.MessageType.REGISTER_RANK_INFO,
+                local_ri.to_bytes(),
+                receiver._registration_token,
+            ]
         )
     finally:
         receiver.shutdown()
@@ -1511,7 +1515,7 @@ def test_gen_admits_healthy_peer_while_another_registration_waits(
             with ThreadPoolExecutor(max_workers=ranks) as pool:
                 futures = [pool.submit(run_gen, rank) for rank in range(ranks)]
                 for _ in range(ranks):
-                    route, _, descriptor = fast.receive(timeout_ms=5000)
+                    route, _, descriptor, _ = fast.receive(timeout_ms=5000)
                     reply = (
                         MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR
                         if RankInfo.from_bytes(descriptor).instance_rank == 0
@@ -1559,7 +1563,7 @@ def test_receiver_registers_with_sender_lacking_layers(monkeypatch: pytest.Monke
         assert sender_info.layer_num_per_pp == [2]
         assert receiver._incompatible_peers == {}
         messengers["tcp://sender"].send.assert_called_once_with(
-            [MessageType.REGISTER_RANK_INFO, local_ri.to_bytes()]
+            [MessageType.REGISTER_RANK_INFO, local_ri.to_bytes(), receiver._registration_token]
         )
     finally:
         receiver.shutdown()

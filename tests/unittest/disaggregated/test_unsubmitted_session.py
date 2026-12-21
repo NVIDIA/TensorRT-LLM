@@ -59,6 +59,7 @@ def _sender(*, ownership: bool = True) -> transfer_mod.Sender:
     sender._retired_rids = {}
     sender._peer_requests_lock = threading.Lock()
     sender._peer_requests, sender._peer_requests_timestamps = {}, {}
+    sender._departed_peers = {}
     sender._shutdown, sender._shutdown_requested = True, False
     sender._retirement_watchdog = None
     sender._instance_rank = 7

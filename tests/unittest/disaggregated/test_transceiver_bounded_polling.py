@@ -978,7 +978,7 @@ def _make_cache_config(**overrides) -> SimpleNamespace:
         nixl_num_workers=None,
         enable_nixl_numa_affinity=True,
         enable_pipelined_transfer=False,
-        direct_peer_copy=None,
+        _direct_peer_copy_settings=None,
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -1214,10 +1214,15 @@ def test_transceiver_routes_direct_peer_copy_to_worker_config(monkeypatch) -> No
     from tensorrt_llm.llmapi.llm_args import DirectPeerCopyConfig
 
     assert _construct_worker_config(monkeypatch, _make_cache_config()).direct_peer_copy is None
-    # The config layer decided on or off before; the transceiver passes that result on.
+    # The config layer decided on or off before; the transceiver passes that decision on, not the
+    # request.
     direct_peer_copy = DirectPeerCopyConfig(enable=True, copy_method="sm_kernel")
     worker_config = _construct_worker_config(
-        monkeypatch, _make_cache_config(direct_peer_copy=direct_peer_copy)
+        monkeypatch,
+        _make_cache_config(
+            direct_peer_copy=DirectPeerCopyConfig(enable=False),
+            _direct_peer_copy_settings=direct_peer_copy,
+        ),
     )
     assert worker_config.direct_peer_copy is direct_peer_copy
 

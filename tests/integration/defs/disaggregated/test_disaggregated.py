@@ -1841,6 +1841,7 @@ _DIRECT_PEER_COPY_SUBMITTED = re.compile(
     r"direct_peer_copy_stats=\{[^}]*'(?:sm_kernel|copy_engine)_submits': [1-9]")
 
 
+@pytest.mark.skip_less_device(2)
 @pytest.mark.skip_device_not_contain(["GB200", "GB300"])
 @pytest.mark.parametrize("copy_method", ["auto"])
 def test_disaggregated_python_direct_peer_copy(disaggregated_test_root,

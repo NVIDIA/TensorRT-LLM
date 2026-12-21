@@ -2392,16 +2392,17 @@
         "copy_engine_min_bytes": {
           "anyOf": [
             {
+              "maximum": 16777216,
               "minimum": 0,
               "type": "integer"
             },
             {
-              "pattern": "^[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*[0-9]+[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*([kKmMgGtT][iI]?[bB]|[bB])?[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*$",
+              "pattern": "^[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(0*([0-9]{1,7}|1[0-5][0-9]{6}|16[0-6][0-9]{5}|167[0-6][0-9]{4}|1677[0-6][0-9]{3}|16777[0-1][0-9]{2}|1677720[0-9]{1}|1677721[0-5]|16777216)[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*([bB])?|0*([0-9]{1,4}|1[0-5][0-9]{3}|16[0-2][0-9]{2}|163[0-7][0-9]{1}|1638[0-3]|16384)[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*[kK][iI]?[bB]|0*([0-9]{1,1}|1[0-5]|16)[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*[mM][iI]?[bB]|0*(0)[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*[gG][iI]?[bB]|0*(0)[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*[tT][iI]?[bB])[\\u0009\\u000a\\u000b\\u000c\\u000d\\u001c\\u001d\\u001e\\u001f\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*$",
               "type": "string"
             }
           ],
           "default": 131072,
-          "description": "With copy_method 'auto', the smallest average descriptor size, after merge, that uses the copy engine. An integer byte count or a string with a binary unit, such as '64KiB' or '1MiB' (KB and KiB both mean 1024 bytes). The other copy methods ignore it.",
+          "description": "With copy_method 'auto', the smallest average descriptor size, after merge, that uses the copy engine. An integer byte count or a string with a binary unit, such as '64KiB' or '1MiB' (KB and KiB both mean 1024 bytes). The largest value is 16 MiB, the size limit of a merged copy. The other copy methods ignore it.",
           "title": "Copy Engine Min Bytes"
         },
         "copy_method": {
@@ -2438,8 +2439,9 @@
         },
         "sm_kernel_max_ctas": {
           "default": 8,
-          "description": "The maximum number of CTAs that the SM kernel of a transfer agent uses at a time. Each rank has one transfer agent. Each CTA runs on one SM, and at most two CTAs share an SM. The SM kernel uses TMA loads on compute capability 9.0 and newer and a register copy loop on older GPUs. On GB300, 8 CTAs write about 410 GB/s alone. Beside a large GEMM, they write 163-208 GB/s and slow the GEMM by about 2 to 3%. Set a larger value for more bandwidth at a larger cost to compute. copy_method 'copy_engine' ignores it.",
+          "description": "The maximum number of CTAs that the SM kernel of a transfer agent uses at a time. Each rank has one transfer agent. Each CTA runs on one SM, and at most two CTAs share an SM. The SM kernel uses TMA loads on compute capability 9.0 and newer and a register copy loop on older GPUs. On GB300, 8 CTAs write about 410 GB/s alone. Beside a large GEMM, they write 163-208 GB/s and slow the GEMM by about 2 to 3%. Set a larger value for more bandwidth at a larger cost to compute. The largest value is 1024. copy_method 'copy_engine' ignores it.",
           "exclusiveMinimum": 0,
+          "maximum": 1024,
           "title": "Sm Kernel Max Ctas",
           "type": "integer"
         }

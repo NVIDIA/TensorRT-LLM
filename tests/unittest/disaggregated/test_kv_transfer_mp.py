@@ -231,8 +231,9 @@ def worker_fn(
     is_ctx = rank < ctx_instance_num
     local_rank = rank if is_ctx else rank - ctx_instance_num
 
-    # Set GPU device
-    device_id = rank % torch.cuda.device_count()
+    # Set GPU device. Direct peer copy maps the KV pool of a peer on the same GPU in every topology.
+    # Two GPUs need NVLink or an IMEX channel.
+    device_id = 0 if direct_peer_copy else rank % torch.cuda.device_count()
     torch.cuda.set_device(device_id)
 
     # Create process groups

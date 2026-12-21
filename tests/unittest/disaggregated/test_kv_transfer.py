@@ -40,7 +40,7 @@ os.environ["UCX_TLS"] = "^ib,gdr_copy"
 os.environ["TRTLLM_NIXL_NUM_THREADS"] = "1"
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 import numpy as np
 import pytest
@@ -779,15 +779,28 @@ def _shutdown_transfer_worker_setup(setup: dict) -> None:
 
     The generation workers stop first, so that live context workers receive their
     DEREGISTER_RANK_INFO. A stopped context worker makes each generation shutdown wait the full
-    deregistration deadline.
+    deregistration deadline. Each worker and manager stops also when an earlier one raises; the
+    first error is raised at the end. A leaked worker keeps its NIXL agent name and fails later
+    tests.
     """
+    first_error: Optional[Exception] = None
+
+    def stop(shutdown: Callable[[], None]) -> None:
+        nonlocal first_error
+        try:
+            shutdown()
+        except Exception as error:
+            first_error = first_error or error
+
     for side in ("gen", "ctx"):
         for worker in setup[f"{side}_transfer_workers"]:
-            worker.shutdown()
+            stop(worker.shutdown)
     torch.cuda.set_device(setup["device_id"])
     for side in ("ctx", "gen"):
         for manager in setup[f"{side}_kv_cache_managers"]:
-            manager.shutdown()
+            stop(manager.shutdown)
+    if first_error is not None:
+        raise first_error
 
 
 def get_block_data(

@@ -5,7 +5,7 @@
 import threading
 from collections.abc import Iterator
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -144,37 +144,60 @@ def test_receiver_refusal_retries_after_real_sender_shutdown(worker: TransferWor
     agent.deregister_memory.assert_not_called()
 
 
-@pytest.mark.parametrize("stopped", [True, False])
-def test_worker_drain_stops_direct_peer_copy_before_pool_release(
-    worker: TransferWorker, monkeypatch: pytest.MonkeyPatch, stopped: bool
-) -> None:
+class _FailStop(BaseException):
+    """Raised in place of the endless wait after the process kill."""
+
+
+@pytest.fixture
+def fail_stop(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Replace the kill with a recorder, and the endless wait after it with _FailStop."""
     from tensorrt_llm._torch.disaggregation.native import transfer
 
+    hook = Mock()
+    monkeypatch.setattr(transfer, "_fail_stop_hook", hook)
+    monkeypatch.setattr(transfer, "_fail_stop_wait", Mock(side_effect=_FailStop))
+    return hook
+
+
+def test_worker_drain_stops_direct_peer_copy_before_pool_release(
+    worker: TransferWorker, fail_stop: Mock
+) -> None:
+    """A copy that can still access the KV pool stops the process before the pool is released."""
     agent = worker._agent
     agent.direct_peer_copy_enabled = True
-    agent.direct_peer_copy_stats.return_value = {"copy_engine_submits": 2}
+    worker._config = SimpleNamespace(fail_stop_mpi_comm=Mock())
     calls: list[str] = []
     worker._sender.shutdown.side_effect = lambda: calls.append("sender")
     worker._receiver.shutdown.side_effect = lambda: calls.append("receiver")
+    agent.direct_peer_copy_stop.side_effect = lambda: calls.append("stop") or False
 
-    def stop() -> bool:
-        calls.append("stop")
-        return stopped
-
-    agent.direct_peer_copy_stop.side_effect = stop
-    errors: list[str] = []
-    infos: list[str] = []
-    monkeypatch.setattr(transfer.logger, "error", lambda *msg: errors.append(" ".join(msg)))
-    monkeypatch.setattr(transfer.logger, "info", lambda *msg: infos.append(" ".join(msg)))
-
-    worker.prepare_shutdown()
-    # Copies end (or the wait times out) after the sender stops submitting and before the
-    # caller releases the KV pool; registrations stay until shutdown.
+    with pytest.raises(_FailStop):
+        worker.prepare_shutdown()
+    # The copies stop after the sender stops submitting.
     assert calls == ["sender", "receiver", "stop"]
-    agent.direct_peer_copy_stop.assert_called_once_with()
-    assert len(errors) == (0 if stopped else 1)
+    (reason, communicator) = fail_stop.call_args.args
+    assert "not proven complete" in reason
+    assert communicator is worker._config.fail_stop_mpi_comm
+    assert not getattr(worker, "_shutdown_prepared", False)
     agent.deregister_memory.assert_not_called()
+    agent.shutdown.assert_not_called()
+    agent.direct_peer_copy_stop.side_effect = None  # Let the fixture shut down.
 
-    worker.shutdown()
-    assert any("direct_peer_copy_stats" in msg and "copy_engine_submits" in msg for msg in infos)
-    agent.direct_peer_copy_stop.assert_called_once()
+
+def test_worker_drain_stops_direct_peer_copy_before_it_shuts_down_the_agent(
+    worker: TransferWorker, fail_stop: Mock
+) -> None:
+    """With unreleased statuses, the drain shuts the agent down early, also its copies."""
+    agent = worker._agent
+    agent.direct_peer_copy_stop.return_value = False
+    worker._config = SimpleNamespace(fail_stop_mpi_comm=None)
+    worker._sender = MagicMock(_recover_agent=None, _unreleased_statuses=[object()])
+
+    with pytest.raises(_FailStop):
+        worker.prepare_shutdown()
+    fail_stop.assert_called_once()
+    agent.shutdown.assert_not_called()
+    worker._sender._retire_unreleased_statuses.assert_not_called()
+    assert worker._agent is agent
+
+    agent.direct_peer_copy_stop.return_value = True  # Let the fixture shut down.
