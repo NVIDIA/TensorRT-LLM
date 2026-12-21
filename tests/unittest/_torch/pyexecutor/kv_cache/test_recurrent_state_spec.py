@@ -21,6 +21,7 @@ from tensorrt_llm._torch.models.modeling_utils import (
     MODEL_CLASS_MAPPING,
     declares_recurrent_state,
     get_model_config_recurrent_state_spec,
+    resolve_model_class,
     resolve_recurrent_kv_cache_manager_cls,
     resolve_recurrent_state_spec,
 )
@@ -49,7 +50,6 @@ from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
 from tensorrt_llm._torch.pyexecutor._util import _create_kv_cache_manager, get_kv_cache_manager_cls
 from tensorrt_llm._torch.pyexecutor.config_utils import (
     extract_mamba_kv_cache_params,
-    is_hybrid_linear,
     mamba_effective_tp_size,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
@@ -71,6 +71,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import (
     RoleLayoutV2,
     Sectioned,
 )
+from tensorrt_llm._torch.pyexecutor.model_loader import _validate_and_adjust_mamba_snapshot_config
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
 from tensorrt_llm._torch.recurrent_state_spec import (
     LayerKind,
@@ -81,11 +82,19 @@ from tensorrt_llm._torch.recurrent_state_spec import (
     mamba_params_from_recurrent_state_spec,
     recurrent_state_spec_from_mamba_params,
 )
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import BlockReuseConfig, KvCacheConfig, TorchLlmArgs
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 skip_no_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+
+
+@pytest.fixture
+def clear_mamba_manager_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clear env vars that override recurrent KV cache manager selection."""
+    monkeypatch.delenv("TRTLLM_USE_PY_MAMBA", raising=False)
+    monkeypatch.delenv("TLLM_MAMBA_MANAGER_PREFERENCE", raising=False)
+
 
 # Family -> (architecture, model_type) of its four-layer text config.
 _TEXT_MODELS = {
@@ -175,6 +184,7 @@ _WRAPPERS = {
         "qwen4_exp",
     ),
     "KimiK3ForConditionalGeneration": ("kimi", "KimiLinearForCausalLM", "text_config", "kimi_k3"),
+    "KimiK31ForConditionalGeneration": ("kimi", "KimiLinearForCausalLM", "text_config", "kimi_k31"),
     "Glm5NextForConditionalGeneration": (
         "glm",
         "Glm5NextForCausalLM",
@@ -189,18 +199,6 @@ _WRAPPER_CASES = [
     for architecture, (_, _, field, _) in sorted(_WRAPPERS.items())
     for mirrored in ((False, True) if field == "text_config" else (False,))
 ]
-
-# Wrappers that declare state while `is_hybrid_linear` does not recognise their composite config.
-_PREDICATE_BLIND_WRAPPERS = frozenset(
-    {
-        "NemotronH_Nano_VL_V2",
-        "NemotronH_Nano_Omni_Reasoning_V3",
-        "NemotronH_Omni_Reasoning_V3",
-        "Qwen3_5MoeForConditionalGeneration",
-        "Qwen3_5ForConditionalGeneration",
-        "MiniCPMV4_6ForConditionalGeneration",
-    }
-)
 
 # Family -> (conv dtype, SSM dtype, {ranks sharing a request: (conv shape, conv sections, SSM
 # shape)}) of the state buffers the V2 managers allocate for `_text_config(family)`.
@@ -493,7 +491,6 @@ def test_declaration_matches_cache_params_and_state_budget(
 
     spec = resolve_recurrent_state_spec(config, quant_config=quant_config)
 
-    assert is_hybrid_linear(config)
     assert declares_recurrent_state(config)
     assert list(spec.recurrent_layer_mask) == params.mamba_layer_mask
     assert list(spec.attention_layer_mask) == params.target_full_attention_layer_mask
@@ -586,7 +583,9 @@ def test_qwen4_exp_declares_ple_state_on_its_ple_layer():
 
 
 @pytest.mark.parametrize("architecture, mirrored", _WRAPPER_CASES)
-def test_wrapper_declares_the_state_of_its_language_model(architecture, mirrored):
+def test_wrapper_declares_the_state_of_its_language_model(
+    clear_mamba_manager_env: None, architecture: str, mirrored: bool
+) -> None:
     config = _wrapper_config(architecture, mirrored=mirrored)
     text_config = getattr(config, _WRAPPERS[architecture][2])
 
@@ -594,13 +593,150 @@ def test_wrapper_declares_the_state_of_its_language_model(architecture, mirrored
 
     assert spec is not None
     assert declares_recurrent_state(config)
-    # A reader that moves from the predicate to the declaration changes its answer for the
-    # composite configs the predicate does not recognise.
-    assert is_hybrid_linear(config) == (architecture not in _PREDICATE_BLIND_WRAPPERS)
     assert spec == resolve_recurrent_state_spec(text_config, quant_config=QuantConfig())
-    assert ModelConfig(pretrained_config=config).get_num_mamba_layers() == 2
+    model_config = ModelConfig(pretrained_config=config)
+    assert model_config.get_num_mamba_layers() == 2
     family = _WRAPPERS[architecture][0]
     assert resolve_recurrent_kv_cache_manager_cls(config) is _FAMILY_MANAGERS[family]
+    assert (
+        get_kv_cache_manager_cls(
+            model_config, KvCacheConfig(use_kv_cache_manager_v2=True, enable_block_reuse=False)
+        )
+        is _FAMILY_MANAGERS[family]
+    )
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "NemotronH_Nano_VL_V2",
+        "NemotronH_Nano_Omni_Reasoning_V3",
+        "NemotronH_Omni_Reasoning_V3",
+        "Qwen3_5MoeForConditionalGeneration",
+        "Qwen3_5ForConditionalGeneration",
+        "MiniCPMV4_6ForConditionalGeneration",
+        "KimiK31ForConditionalGeneration",
+    ],
+)
+def test_snapshot_config_validation_covers_vlm_composite_configs(architecture: str) -> None:
+    """Composite VLM wrappers with recurrent text backbones enforce snapshot-reuse rules."""
+    model_config = ModelConfig(pretrained_config=_wrapper_config(architecture, mirrored=False))
+    no_policy = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=KvCacheConfig(enable_block_reuse=True, use_kv_cache_manager_v2=True),
+    )
+    _validate_and_adjust_mamba_snapshot_config(model_config, no_policy)
+    assert no_policy.kv_cache_config.enable_block_reuse is False
+
+
+def test_vlm_branch_snapshot_preserves_block_reuse_and_minicpm_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """VLM snapshot policies preserve reuse, and MiniCPM-V 4.6 avoids default rebuilds."""
+    from collections import defaultdict
+
+    from tensorrt_llm._torch.pyexecutor import model_loader as model_loader_mod
+    from tensorrt_llm._torch.virtual_memory import RestoreMode
+    from tensorrt_llm.llmapi import llm_args as llm_args_mod
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, MambaStateConfig, SleepConfig
+
+    qwen35_vl = ModelConfig(
+        pretrained_config=_wrapper_config("Qwen3_5ForConditionalGeneration", mirrored=False)
+    )
+    branch_args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=KvCacheConfig(
+            enable_block_reuse=True,
+            block_reuse_config=BlockReuseConfig(enable_branch_snapshot=True),
+            use_kv_cache_manager_v2=True,
+        ),
+    )
+    _validate_and_adjust_mamba_snapshot_config(qwen35_vl, branch_args)
+    assert branch_args.kv_cache_config.enable_block_reuse is True
+
+    minicpm_vl = ModelConfig(
+        pretrained_config=_wrapper_config("MiniCPMV4_6ForConditionalGeneration", mirrored=False)
+    )
+    checkpoint_loader = SimpleNamespace(load_config=lambda *args, **kwargs: minicpm_vl)
+    warnings_seen: list[str] = []
+    monkeypatch.setattr(
+        model_loader_mod.logger,
+        "warning",
+        lambda msg, *args: warnings_seen.append(msg % args if args else msg),
+    )
+    monkeypatch.setattr(llm_args_mod, "prefer_pinned", lambda: True)
+
+    def _reuse_warnings() -> list[str]:
+        return [
+            msg
+            for msg in warnings_seen
+            if any(term in msg.lower() for term in ("block reuse", "snapshot", "rewind"))
+        ]
+
+    sleep_config = SleepConfig(
+        restore_modes=defaultdict(
+            lambda: RestoreMode.CPU,
+            {ExecutorMemoryType.KV_CACHE: RestoreMode.NONE},
+        )
+    )
+    default_kv = KvCacheConfig()
+    default_args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=default_kv,
+        sleep_config=sleep_config,
+    )
+    model_loader_mod.ModelLoader.load_config_and_apply_defaults(
+        "/tmp/dummy_model", default_args, checkpoint_loader
+    )
+    assert default_args.kv_cache_config.enable_block_reuse is False
+    assert default_kv.enable_block_reuse is True
+    assert _reuse_warnings() == []
+    assert default_args.sleep_config is not None
+    assert default_args.sleep_config.restore_modes[ExecutorMemoryType.KV_CACHE] == RestoreMode.NONE
+    assert (
+        default_args.sleep_config.restore_modes[ExecutorMemoryType.MODEL_WEIGHTS_MAIN]
+        == RestoreMode.CPU
+    )
+
+    warnings_seen.clear()
+    original_block_reuse = BlockReuseConfig(policy="all_reusable", swa_endpoint_rewind_tokens=32)
+    original_kv = KvCacheConfig(
+        block_reuse_config=original_block_reuse,
+        use_kv_cache_manager_v2=True,
+    )
+    rewind_args = TorchLlmArgs(model="/tmp/dummy_model", kv_cache_config=original_kv)
+    model_loader_mod.ModelLoader.load_config_and_apply_defaults(
+        "/tmp/dummy_model", rewind_args, checkpoint_loader
+    )
+    assert rewind_args.kv_cache_config.enable_block_reuse is False
+    assert rewind_args.kv_cache_config.block_reuse_config.swa_endpoint_rewind_tokens == 0
+    assert rewind_args.kv_cache_config is not original_kv
+    assert rewind_args.kv_cache_config.block_reuse_config is not original_block_reuse
+    assert original_kv.enable_block_reuse is True
+    assert original_block_reuse.swa_endpoint_rewind_tokens == 32
+    assert any("swa_endpoint_rewind_tokens=32" in msg for msg in warnings_seen)
+
+    for kv_cfg in (
+        KvCacheConfig(
+            block_reuse_config=BlockReuseConfig(enable_branch_snapshot=True),
+            use_kv_cache_manager_v2=True,
+        ),
+        KvCacheConfig(
+            mamba_state_config=MambaStateConfig(periodic_snapshot_interval=64),
+            use_kv_cache_manager_v2=True,
+        ),
+        KvCacheConfig(
+            mamba_state_config=MambaStateConfig(additional_snapshot_offsets_from_end=[0]),
+            use_kv_cache_manager_v2=True,
+        ),
+    ):
+        warnings_seen.clear()
+        policy_args = TorchLlmArgs(model="/tmp/dummy_model", kv_cache_config=kv_cfg)
+        model_loader_mod.ModelLoader.load_config_and_apply_defaults(
+            "/tmp/dummy_model", policy_args, checkpoint_loader
+        )
+        assert policy_args.kv_cache_config.enable_block_reuse is True
+        assert _reuse_warnings() == []
 
 
 @pytest.mark.parametrize(
@@ -626,30 +762,28 @@ class _ManagerOnlyModel:
         return NemotronHybridCacheManager
 
 
+class _SpecOnlyModel:
+    """A model class that declares recurrent state and names no recurrent cache manager."""
+
+    @staticmethod
+    def get_recurrent_state_spec(
+        pretrained_config: object, *, quant_config: object = None
+    ) -> RecurrentStateSpec:
+        return RecurrentStateSpec(layers=(LayerStateSpec(kind=LayerKind.RECURRENT),))
+
+
 @pytest.mark.parametrize(
-    "architectures, params_message, selection_message",
+    "architectures, params_message",
     [
-        (None, "No model class is registered", "No model class is registered"),
-        (
-            ["NoSuchArchitectureForCausalLM"],
-            "No model class is registered",
-            "No model class is registered",
-        ),
-        (
-            ["LlamaForCausalLM"],
-            "not a supported hybrid",
-            "LlamaForCausalLM declares no recurrent cache manager",
-        ),
-        (
-            ["ManagerOnlyForCausalLM"],
-            "not a supported hybrid",
-            "NemotronHybridCacheManager is declared .* its model class declares no recurrent state",
-        ),
+        (None, "No model class is registered"),
+        (["NoSuchArchitectureForCausalLM"], "No model class is registered"),
+        (["LlamaForCausalLM"], "not a supported hybrid"),
+        (["ManagerOnlyForCausalLM"], "not a supported hybrid"),
     ],
     ids=["architectures_none", "unregistered", "no_declaration", "manager_only"],
 )
 def test_hybrid_config_without_a_declaring_model_class_is_rejected(
-    monkeypatch, architectures, params_message, selection_message
+    monkeypatch, architectures, params_message
 ):
     monkeypatch.setitem(MODEL_CLASS_MAPPING, "ManagerOnlyForCausalLM", _ManagerOnlyModel)
     config = _text_config("nemotron")
@@ -657,13 +791,197 @@ def test_hybrid_config_without_a_declaring_model_class_is_rejected(
 
     with pytest.raises(ValueError, match=params_message):
         extract_mamba_kv_cache_params(config)
-    with pytest.raises(ValueError, match=selection_message):
+
+
+@pytest.mark.parametrize(
+    "architectures",
+    [None, ["NoSuchArchitectureForCausalLM"], ["LlamaForCausalLM"]],
+    ids=["architectures_none", "unregistered", "non_recurrent"],
+)
+def test_kv_cache_manager_selection_treats_undeclared_config_as_non_hybrid(
+    architectures: list[str] | None,
+) -> None:
+    """Without a recurrent declaration on the model class, selection takes the non-hybrid route."""
+    config = _text_config("nemotron")
+    config.architectures = architectures
+    model_config = SimpleNamespace(
+        pretrained_config=config,
+        sparse_attention_config=None,
+        get_num_mamba_layers=lambda: 0,
+    )
+
+    assert get_kv_cache_manager_cls(model_config, KvCacheConfig(use_kv_cache_manager_v2=True)) is (
+        KVCacheManagerV2
+    )
+
+
+class _TargetWithSpecAndManager(_SpecOnlyModel, _ManagerOnlyModel):
+    """A modeling_v2 target declaring both recurrent state and its V2 cache manager."""
+
+
+def test_modeling_v2_target_recurrent_manager_declaration(
+    clear_mamba_manager_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A modeling_v2_target's manager declaration wins and enforces V2-only selection."""
+    llama_config = SimpleNamespace(architectures=["LlamaForCausalLM"], model_type="llama")
+    model_config = SimpleNamespace(
+        pretrained_config=llama_config,
+        modeling_v2_target=_TargetWithSpecAndManager,
+        sparse_attention_config=None,
+        mapping=None,
+        spec_config=None,
+        get_num_mamba_layers=lambda: 1,
+    )
+
+    assert resolve_recurrent_kv_cache_manager_cls(model_config) is NemotronHybridCacheManager
+    assert (
+        get_kv_cache_manager_cls(model_config, KvCacheConfig(use_kv_cache_manager_v2=True))
+        is NemotronHybridCacheManager
+    )
+    with pytest.raises(ValueError, match="_TargetWithSpecAndManager requires KV cache manager V2"):
+        get_kv_cache_manager_cls(model_config, KvCacheConfig(use_kv_cache_manager_v2=False))
+    monkeypatch.setenv("TRTLLM_USE_PY_MAMBA", "1")
+    with pytest.raises(
+        ValueError, match="_TargetWithSpecAndManager supports only KV cache manager V2"
+    ):
+        get_kv_cache_manager_cls(model_config, KvCacheConfig(use_kv_cache_manager_v2=True))
+
+
+def test_modeling_v2_target_auto_resolves_kv_cache_manager_v2(
+    clear_mamba_manager_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Auto V2 resolution agrees with V2-only selection for a target-declared recurrent manager."""
+    from tensorrt_llm._torch.pyexecutor import model_loader as model_loader_mod
+
+    arch = "TargetOnlyRecurrentForCausalLM"
+    pretrained = SimpleNamespace(architectures=[arch], hybrid_override_pattern=None)
+    loaded_config = SimpleNamespace(
+        pretrained_config=pretrained,
+        quant_config=QuantConfig(),
+        modeling_v2_target=_TargetWithSpecAndManager,
+        sparse_attention_config=None,
+        mapping=None,
+        spec_config=None,
+        get_num_mamba_layers=lambda: 1,
+    )
+    checkpoint_loader = SimpleNamespace(load_config=lambda *args, **kwargs: loaded_config)
+    monkeypatch.setattr(
+        model_loader_mod.AutoModelForCausalLM, "_resolve_class", staticmethod(lambda config: None)
+    )
+    monkeypatch.setattr(model_loader_mod, "get_registered_model_class", lambda name: None)
+    monkeypatch.setattr(
+        model_loader_mod, "modeling_v2_resolve", lambda config, llm_args: _TargetWithSpecAndManager
+    )
+
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=KvCacheConfig(use_kv_cache_manager_v2="auto", enable_block_reuse=False),
+    )
+    model_loader_mod.ModelLoader.load_config_and_apply_defaults(
+        "/tmp/dummy_model", args, checkpoint_loader
+    )
+    assert args.kv_cache_config.use_kv_cache_manager_v2 is True
+    assert (
+        get_kv_cache_manager_cls(loaded_config, args.kv_cache_config) is NemotronHybridCacheManager
+    )
+
+
+def test_kv_cache_manager_selection_rejects_half_declared_recurrent_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Declaring only a recurrent manager or only a recurrent state spec fails at selection."""
+    from tensorrt_llm._torch.modeling_v2 import _router_index
+
+    monkeypatch.setitem(MODEL_CLASS_MAPPING, "ManagerOnlyForCausalLM", _ManagerOnlyModel)
+    monkeypatch.setitem(MODEL_CLASS_MAPPING, "SpecOnlyForCausalLM", _SpecOnlyModel)
+
+    manager_only_config = _text_config("nemotron")
+    manager_only_config.architectures = ["ManagerOnlyForCausalLM"]
+    with pytest.raises(
+        ValueError,
+        match=(
+            "NemotronHybridCacheManager is declared by _ManagerOnlyModel .* "
+            "_ManagerOnlyModel declares no recurrent state"
+        ),
+    ):
         get_kv_cache_manager_cls(
             SimpleNamespace(
-                pretrained_config=config,
+                pretrained_config=manager_only_config,
                 sparse_attention_config=None,
-                # What `ModelConfig` counts for a class without a declaration.
                 get_num_mamba_layers=lambda: 0,
+            ),
+            KvCacheConfig(),
+        )
+
+    target_manager_only_config = _text_config("nemotron")
+    target_manager_only_config.architectures = ["LlamaForCausalLM"]
+    with pytest.raises(
+        ValueError,
+        match=(
+            "NemotronHybridCacheManager is declared by _ManagerOnlyModel .* "
+            "_ManagerOnlyModel declares no recurrent state"
+        ),
+    ):
+        get_kv_cache_manager_cls(
+            SimpleNamespace(
+                pretrained_config=target_manager_only_config,
+                sparse_attention_config=None,
+                modeling_v2_target=_ManagerOnlyModel,
+                get_num_mamba_layers=lambda: 0,
+            ),
+            KvCacheConfig(),
+        )
+
+    spec_only_config = _text_config("nemotron")
+    spec_only_config.architectures = ["SpecOnlyForCausalLM"]
+    with pytest.raises(
+        ValueError,
+        match="_SpecOnlyModel declares recurrent state .* declares no recurrent cache manager",
+    ):
+        get_kv_cache_manager_cls(
+            SimpleNamespace(
+                pretrained_config=spec_only_config,
+                sparse_attention_config=None,
+                get_num_mamba_layers=lambda: 1,
+            ),
+            KvCacheConfig(),
+        )
+
+    # A modeling_v2_target declaring only recurrent state is blamed directly, even when the
+    # underlying architecture resolves to a registered non-recurrent class.
+    for arch in ("LlamaForCausalLM", "UnregisteredTargetSpecOnlyForCausalLM"):
+        target_spec_only_config = _text_config("nemotron")
+        target_spec_only_config.architectures = [arch]
+        with pytest.raises(
+            ValueError,
+            match="_SpecOnlyModel declares recurrent state .* declares no recurrent cache manager",
+        ):
+            get_kv_cache_manager_cls(
+                SimpleNamespace(
+                    pretrained_config=target_spec_only_config,
+                    sparse_attention_config=None,
+                    modeling_v2_target=_SpecOnlyModel,
+                    get_num_mamba_layers=lambda: 1,
+                ),
+                KvCacheConfig(),
+            )
+
+    monkeypatch.setitem(
+        _router_index._RECURRENT_STATE_SPECS,
+        "RoutedSpecOnlyForCausalLM",
+        _SpecOnlyModel.get_recurrent_state_spec,
+    )
+    routed_spec_only_config = _text_config("nemotron")
+    routed_spec_only_config.architectures = ["RoutedSpecOnlyForCausalLM"]
+    with pytest.raises(
+        ValueError,
+        match="Recurrent state is declared .* @recurrent_kv_cache_managers beside @recurrent_state_specs",
+    ):
+        get_kv_cache_manager_cls(
+            SimpleNamespace(
+                pretrained_config=routed_spec_only_config,
+                sparse_attention_config=None,
+                get_num_mamba_layers=lambda: 1,
             ),
             KvCacheConfig(),
         )
@@ -671,10 +989,8 @@ def test_hybrid_config_without_a_declaring_model_class_is_rejected(
 
 @pytest.mark.parametrize("family, architecture", _TEXT_ARCHITECTURES)
 def test_v2_selection_returns_the_cache_manager_the_model_class_declares(
-    monkeypatch, family, architecture
-):
-    monkeypatch.delenv("TRTLLM_USE_PY_MAMBA", raising=False)
-    monkeypatch.delenv("TLLM_MAMBA_MANAGER_PREFERENCE", raising=False)
+    clear_mamba_manager_env: None, family: str, architecture: str
+) -> None:
     config = _text_config(family, architecture=architecture)
 
     manager_cls = resolve_recurrent_kv_cache_manager_cls(config)
@@ -765,9 +1081,9 @@ def _expected_role_layout_from_state_plane(plane: StatePlaneSpec, num_shards: in
 @pytest.mark.parametrize(
     "mapping_kwargs", [{}, {"world_size": 2, "tp_size": 2}], ids=["tp1", "tp2"]
 )
-def test_manager_state_buffers_match_declaration(monkeypatch, family, mapping_kwargs):
-    monkeypatch.delenv("TRTLLM_USE_PY_MAMBA", raising=False)
-    monkeypatch.delenv("TLLM_MAMBA_MANAGER_PREFERENCE", raising=False)
+def test_manager_state_buffers_match_declaration(
+    clear_mamba_manager_env: None, family: str, mapping_kwargs: dict[str, int]
+) -> None:
     config = _text_config(family)
     mapping = Mapping(**mapping_kwargs)
     model_config = ModelConfig(
@@ -1629,6 +1945,7 @@ def test_target_encoded_plane_flows_through_spec_geometry_and_estimation():
         ("qwen4", torch.bfloat16),
         ("kimi", torch.float32),
         ("glm", torch.float32),
+        ("shortcut", torch.float32),
     ],
 )
 def test_validate_and_set_mamba_ssm_cache_dtype_auto_across_families(family, expected_auto_dtype):
@@ -1647,11 +1964,314 @@ def test_validate_and_set_mamba_ssm_cache_dtype_auto_across_families(family, exp
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("requested_dtype", ["bfloat16", "float16"])
-def test_glm5_next_legacy_ssm_cache_dtype_resolves_to_float32(requested_dtype):
+def test_registered_model_keeps_checkpoint_policy_without_a_dtype_override(monkeypatch):
+    from tensorrt_llm._torch.models.modeling_glm5_next import Glm5NextForCausalLM
+    from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
     from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
 
-    model_config = ModelConfig(pretrained_config=_text_config("glm"), quant_config=QuantConfig())
+    class CustomGlm(DecoderModelForCausalLM):
+        get_recurrent_state_spec = staticmethod(Glm5NextForCausalLM.get_recurrent_state_spec)
+
+    monkeypatch.setitem(MODEL_CLASS_MAPPING, "CustomGlm", CustomGlm)
+    config = _text_config("glm", architecture="CustomGlm")
+    model = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    validate_and_set_mamba_ssm_cache_dtype(model, "float16")
+    assert model.quant_config.mamba_ssm_cache_dtype == torch.float32
+    with pytest.raises(ValueError, match="GLM5-next KDA recurrent-state cache supports float32"):
+        validate_and_set_mamba_ssm_cache_dtype(model, "int8")
+    assert model.quant_config.mamba_ssm_cache_dtype == torch.float32
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("quant_cls", [QuantConfig, SimpleNamespace])
+def test_recurrent_cache_policy_receives_rounding_during_plane_validation(monkeypatch, quant_cls):
+    from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextForCausalLM
+    from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
+
+    class RoundedGdn(Qwen3NextForCausalLM):
+        @staticmethod
+        def get_recurrent_state_dtype(
+            pretrained_config: object,
+            requested_dtype: torch.dtype | None,
+            stochastic_rounding: bool,
+        ) -> torch.dtype | None:
+            if requested_dtype == torch.float16 and not stochastic_rounding:
+                raise ValueError("FP16 state requires stochastic rounding")
+            return None  # Validate the request without choosing a dtype.
+
+    monkeypatch.setitem(MODEL_CLASS_MAPPING, "RoundedGdn", RoundedGdn)
+    config = _text_config("gdn", architecture="RoundedGdn")
+    quant = quant_cls(mamba_ssm_cache_dtype=None, mamba_ssm_stochastic_rounding=False)
+    model = ModelConfig(pretrained_config=config, quant_config=quant)
+    validate_and_set_mamba_ssm_cache_dtype(model, "float16", mamba_ssm_stochastic_rounding=True)
+    assert quant.mamba_ssm_cache_dtype == torch.float16
+    spec = model.get_recurrent_state_spec()
+    assert spec is not None
+    assert _base_planes(spec.layers[0])[1].dtype == torch.float16
+    assert quant.mamba_ssm_stochastic_rounding is True
+    quant.mamba_ssm_stochastic_rounding = False
+    with pytest.raises(ValueError, match="FP16 state requires stochastic rounding"):
+        model.get_recurrent_state_spec()
+
+
+def _default_fp32(
+    pretrained_config: object, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype:
+    return requested_dtype or torch.float32
+
+
+def _register_fp32_decoder(monkeypatch: pytest.MonkeyPatch, text: SimpleNamespace) -> None:
+    decoder = resolve_model_class(text)
+    assert decoder is not None
+    custom = type(
+        "CustomDecoder", (decoder,), {"get_recurrent_state_dtype": staticmethod(_default_fp32)}
+    )
+    monkeypatch.setitem(MODEL_CLASS_MAPPING, text.architectures[0], custom)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "MiniCPMV4_6ForConditionalGeneration",
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration",
+        "NemotronH_Nano_VL_V2",
+    ],
+)
+def test_wrapper_uses_the_selected_text_models_cache_dtype(monkeypatch, architecture):
+    from tensorrt_llm._torch.pyexecutor.config_utils import resolve_auto_ssm_cache_dtype
+    from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
+
+    config = _wrapper_config(architecture, mirrored=False)
+    text = getattr(config, _WRAPPERS[architecture][2])
+    config.mamba_ssm_cache_dtype = "float16"
+    text.mamba_ssm_cache_dtype = "bfloat16"
+    assert resolve_auto_ssm_cache_dtype(config, torch.bfloat16) == torch.float16
+    del config.mamba_ssm_cache_dtype
+    _register_fp32_decoder(monkeypatch, text)
+    model = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    validate_and_set_mamba_ssm_cache_dtype(model, "auto")
+    assert model.quant_config.mamba_ssm_cache_dtype == torch.float32
+    spec = model.get_recurrent_state_spec()
+    assert spec is not None
+    assert resolve_mamba_base_geometry(spec, model.mapping).ssm_state_dtype == torch.float32
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "architecture", ["Qwen3_5ForConditionalGeneration", "NemotronH_Nano_VL_V2"]
+)
+@pytest.mark.parametrize(
+    "outer_cache, inner_cache, inner_dtype, requested, expected",
+    [
+        ("auto", "float32", torch.bfloat16, "auto", torch.float32),
+        ("bfloat16", "float32", torch.float32, "auto", torch.bfloat16),
+        (None, "auto", torch.bfloat16, "auto", torch.bfloat16),
+        (None, None, None, "auto", torch.float16),
+        ("float32", "float16", torch.float32, "bfloat16", torch.bfloat16),
+    ],
+)
+def test_wrapper_cache_dtype_follows_the_selected_decoder(
+    architecture: str,
+    outer_cache: str | None,
+    inner_cache: str | None,
+    inner_dtype: torch.dtype | None,
+    requested: str,
+    expected: torch.dtype,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.model_loader import (
+        effective_mamba_ssm_cache_dtype,
+        validate_and_set_mamba_ssm_cache_dtype,
+    )
+
+    config = _wrapper_config(architecture, mirrored=False)
+    text = getattr(config, _WRAPPERS[architecture][2])
+    if architecture == "NemotronH_Nano_VL_V2":
+        config.text_config = SimpleNamespace(mamba_ssm_cache_dtype="float32")
+    config.dtype = config.torch_dtype = torch.float16
+    text.dtype = text.torch_dtype = inner_dtype
+    config.mamba_ssm_cache_dtype = outer_cache
+    text.mamba_ssm_cache_dtype = inner_cache
+    model = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    assert effective_mamba_ssm_cache_dtype(model, requested) == expected
+    validate_and_set_mamba_ssm_cache_dtype(model, requested)
+    assert model.quant_config.mamba_ssm_cache_dtype == expected
+    spec = model.get_recurrent_state_spec()
+    assert spec is not None
+    conv, ssm = _base_planes(spec.layers[0])
+    assert ssm.dtype == expected
+    assert conv.dtype == (inner_dtype or torch.bfloat16)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("registration", ["model", "text_config", "llm_config", "routing"])
+def test_recurrent_spec_refreshes_after_dtype_policy_registration(monkeypatch, registration):
+    from tensorrt_llm._torch.modeling_v2 import _router_index
+
+    if registration == "text_config":
+        config = _wrapper_config("Qwen3_5ForConditionalGeneration", mirrored=False)
+    elif registration == "llm_config":
+        config = _wrapper_config("NemotronH_Nano_VL_V2", mirrored=False)
+    else:
+        config = _text_config("gdn", architecture="Qwen3NextForCausalLM")
+    text = getattr(config, registration, config)
+    if registration == "routing":
+        text.model_type = "late_registered_dtype"
+    model = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    before = model.get_recurrent_state_spec()
+    assert before is not None
+    assert _base_planes(before.layers[0])[1].dtype == torch.bfloat16
+
+    if registration == "routing":
+        monkeypatch.setattr(
+            _router_index, "_RECURRENT_STATE_DTYPES", _router_index._RECURRENT_STATE_DTYPES.copy()
+        )
+        _router_index.recurrent_state_dtypes(text.model_type)(_default_fp32)
+    else:
+        _register_fp32_decoder(monkeypatch, text)
+    fresh = ModelConfig(
+        pretrained_config=config, quant_config=QuantConfig()
+    ).get_recurrent_state_spec()
+    assert fresh is not None
+    assert _base_planes(fresh.layers[0])[1].dtype == torch.float32
+    assert model.get_recurrent_state_spec() == fresh
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("wrapper", [False, True])
+def test_glm_cache_policy_accepts_model_hook_keywords(wrapper):
+    config = (
+        _wrapper_config("Glm5NextForConditionalGeneration", mirrored=False)
+        if wrapper
+        else _text_config("glm")
+    )
+    model_cls = resolve_model_class(config)
+    assert model_cls is not None
+    assert (
+        model_cls.get_recurrent_state_dtype(
+            pretrained_config=config, requested_dtype=None, stochastic_rounding=False
+        )
+        == torch.float32
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("model_type", ["kimi_k3", "kimi_k31", None])
+def test_kimi_wrapper_rejects_stochastic_rounding_before_updating_the_cache(
+    model_type: str | None,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
+
+    config = _wrapper_config("KimiK3ForConditionalGeneration", mirrored=False)
+    if model_type != "kimi_k3":
+        config.architectures = ["KimiK31ForConditionalGeneration"]
+        if model_type is None:
+            del config.model_type
+            del config.text_config.model_type
+        else:
+            config.model_type = model_type
+    config.text_config.mamba_ssm_cache_dtype = "bfloat16"
+    model_config = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    validate_and_set_mamba_ssm_cache_dtype(model_config, "auto")
+    assert model_config.quant_config.mamba_ssm_cache_dtype == torch.float32
+
+    with pytest.raises(ValueError, match="mamba_ssm_stochastic_rounding is not supported"):
+        validate_and_set_mamba_ssm_cache_dtype(model_config, "bfloat16", True)
+    assert model_config.quant_config.mamba_ssm_cache_dtype == torch.float32
+
+    validate_and_set_mamba_ssm_cache_dtype(model_config, "bfloat16")
+    assert model_config.quant_config.mamba_ssm_cache_dtype == torch.bfloat16
+    if model_type == "kimi_k3":
+        spec = model_config.get_recurrent_state_spec()
+        assert spec is not None
+        assert (
+            resolve_mamba_base_geometry(spec, model_config.mapping).ssm_state_dtype
+            == torch.bfloat16
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "backbone, expected",
+    [("attention_only", torch.bfloat16), ("other_model", torch.bfloat16), ("flat", torch.float32)],
+)
+def test_untyped_kimi_k31_requires_a_kda_backbone(backbone: str, expected: torch.dtype) -> None:
+    from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
+
+    text = _text_config("kimi", recurrent=backbone != "attention_only")
+    if backbone == "other_model":
+        text.model_type = "other_model"
+    if backbone == "flat":
+        del text.model_type
+        config = text
+    else:
+        config = SimpleNamespace(text_config=text, torch_dtype=torch.bfloat16)
+    config.architectures = ["KimiK31ForConditionalGeneration"]
+    model = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    validate_and_set_mamba_ssm_cache_dtype(model, "auto")
+    assert model.quant_config.mamba_ssm_cache_dtype == expected
+
+
+@pytest.mark.cpu_only
+def test_shortcut_architecture_supplies_a_policy_only_without_model_type() -> None:
+    from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_mamba_ssm_cache_dtype
+
+    config = _text_config("shortcut")
+    config.model_type = "other_model"
+    model = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    initial = model.get_recurrent_state_spec()
+    assert initial is not None
+    assert _base_planes(initial.layers[0])[1].dtype == torch.bfloat16
+    del config.model_type
+    refreshed = model.get_recurrent_state_spec()
+    assert refreshed is not None
+    assert _base_planes(refreshed.layers[0])[1].dtype == torch.float32
+    validate_and_set_mamba_ssm_cache_dtype(model, "auto")
+    assert model.quant_config.mamba_ssm_cache_dtype == torch.float32
+    config.mamba_ssm_cache_dtype = "bfloat16"
+    validate_and_set_mamba_ssm_cache_dtype(model, "auto")
+    assert model.quant_config.mamba_ssm_cache_dtype == torch.bfloat16
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("family", ["kimi", "glm", "shortcut"])
+def test_recurrent_dtype_before_architecture_resolution(family: str) -> None:
+    from tensorrt_llm._torch.modeling_v2._router_index import get_recurrent_state_dtype_policy
+    from tensorrt_llm._torch.pyexecutor.config_utils import resolve_auto_ssm_cache_dtype
+
+    config = _text_config(family)
+    config.architectures = None
+    assert resolve_auto_ssm_cache_dtype(config, torch.float16) == torch.float32
+    policy = get_recurrent_state_dtype_policy(pretrained_config=config)
+    assert policy is not None
+    assert (
+        policy(pretrained_config=config, requested_dtype=None, stochastic_rounding=False)
+        == torch.float32
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "wrapper, requested_dtype", [(False, "bfloat16"), (False, "float16"), (True, "float16")]
+)
+def test_glm5_next_legacy_ssm_cache_dtype_resolves_to_float32(
+    wrapper: bool, requested_dtype: str
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.model_loader import (
+        effective_mamba_ssm_cache_dtype,
+        validate_and_set_mamba_ssm_cache_dtype,
+    )
+
+    config = (
+        _wrapper_config("Glm5NextForConditionalGeneration", mirrored=False)
+        if wrapper
+        else _text_config("glm")
+    )
+    model_config = ModelConfig(pretrained_config=config, quant_config=QuantConfig())
+    assert effective_mamba_ssm_cache_dtype(model_config, requested_dtype) == getattr(
+        torch, requested_dtype
+    )
     validate_and_set_mamba_ssm_cache_dtype(model_config, requested_dtype)
     assert model_config.quant_config.mamba_ssm_cache_dtype == torch.float32
 

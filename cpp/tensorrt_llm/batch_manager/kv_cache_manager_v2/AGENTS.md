@@ -507,11 +507,22 @@ host memory other processes donate (`tensorrt_llm/_torch/pyexecutor/kv_cache/rem
 - `storage/remoteTransfer.h`: the backend interface; `remoteTransferAgent.*`
   (NIXL, one-sided RDMA concluded on the host) and `remoteTransferFabric.*`
   (fabric memory mapped into this process, copied on the caller's stream).
-- Pages move through the pinned page staging ring. A host-concluded transfer
+- The default codec copies hot pools directly to and from mapped fabric chunks.
+  Encoded cold pages can also move directly within one mapped client or between
+  that client and the host tier. Distinct clients use separate staged reads and
+  writes for failure isolation. NIXL and custom codecs also need the pinned
+  page staging ring. Other fabric managers can have a null `mPageStagingManager`.
+- A host-concluded transfer
   that misses its deadline fails the level, and its staging lease stays out of
-  use (`mUnquiescedRemoteTransfers`) until `quiesced()`; `destroy()` gives it one
-  more timeout, then leaks the lease, the claims and the backend
-  (`RemoteMemClient::abandon`).
+  use (`mUnquiescedRemoteTransfers`) until `quiesced()`. The extra timeouts in
+  `destroy()` share a start time. If a transfer still runs, the manager abandons
+  its lease, claims and backend (`RemoteMemClient::abandon`).
+- With NIXL I/O threads, each manager checks the shared pinned completion ring
+  before starting workers. Pinning OOM selects synchronous I/O for that manager.
+  Migration streams must run outside CUDA graph capture. `cuStreamAddCallback`
+  delivers the stream status even after a device error. Workers publish every
+  admitted ticket. Wait for all legs and release staging guards before reporting
+  CUDA errors on the caller thread. Device errors do not fail the donor.
 - A failed client fails its levels for good: they take no pages and give none
   back. `dropPagesOfFailedRemoteLevels()` drops their evictable pages,
   `KvCacheManager::_unlinkPagesOfFailedRemoteLevels()` unlinks the held ones from
@@ -575,9 +586,7 @@ unlink their pages before matching.
 
 The host-drop ring adds a third: `StorageManager::mHostDropMutex` guards its
 state. `drain_host_drops`, `release_host_drop_slots` and `host_drop_stats` take
-only that mutex, since a lossless eviction holds the API lock while it waits
-for released slots, so a consumer must not take the API lock between a drain
-and its release.
+only that mutex, so a consumer thread never waits for the API lock.
 
 **What the lock does and does not cover.** It protects state *shared between*
 `KvCache`s, not the fields of an individual one, and it is a guarantee about the
@@ -770,12 +779,11 @@ readers a separate index rather than making the lock finer-grained.
   creating an `nb::object`, or changing Python reference counts.
 - **Every binding that can block on the API lock must release the GIL first.**
   This is a correctness requirement, not a throughput one. `KvCacheManager` calls
-  back into Python while holding the lock (the priority callback, the event
-  sink and the host-drop hook all do `nb::gil_scoped_acquire`), so a thread
-  that waits for the lock *while holding the GIL* deadlocks against a lock
-  holder that is waiting for the GIL. A binding that blocks with the GIL held
-  also stops every other Python thread for the duration of a `resize`, which is
-  the opposite of the point.
+  back into Python while holding the lock (the priority callback and the event
+  sink both do `nb::gil_scoped_acquire`), so a thread that waits for the lock
+  *while holding the GIL* deadlocks against a lock holder that is waiting for the
+  GIL. A binding that blocks with the GIL held also stops every other Python
+  thread for the duration of a `resize`, which is the opposite of the point.
 - Prefer `nb::call_guard<nb::gil_scoped_release>()` and bind the C++ method
   directly. The guard wraps only the registered function: nanobind converts the
   arguments before constructing it and the return value after destroying it, so

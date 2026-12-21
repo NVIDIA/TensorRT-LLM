@@ -250,9 +250,33 @@ class FallbackFmha(NativeFmha):
             raise RuntimeError("FallbackFmha.attention requires workspace.")
         if output is None:
             raise RuntimeError("FallbackFmha.attention requires output.")
-        if not update_kv_cache and not is_cross:
+        # A Q-only self-attention input reads K/V that are already in the paged cache, through
+        # the paged-context FMHA, and leaves the cache as it is.
+        q_only_self_attention = (
+            not is_cross
+            and not is_mla_enable
+            and not is_fused_qkv
+            and k is None
+            and v is None
+            and q.size(-1) == num_heads * head_size
+        )
+        if q_only_self_attention and update_kv_cache:
+            raise RuntimeError("Q-only self-attention cannot update the K/V cache.")
+        if (
+            not update_kv_cache
+            and not is_cross
+            and not (
+                q_only_self_attention
+                and use_paged_context_fmha
+                and attention_input_type == AttentionInputType.context_only
+                and kv_cache_block_offsets is not None
+                and host_kv_cache_pool_pointers is not None
+                and host_kv_cache_pool_mapping is not None
+            )
+        ):
             raise RuntimeError(
-                "KV cache update cannot be disabled now (except for cross attention)."
+                "KV cache update can be disabled only for cross attention, or for a Q-only "
+                "self-attention input with a paged cache and paged-context FMHA in the context phase."
             )
 
         num_tokens = q.size(0)
@@ -296,6 +320,8 @@ class FallbackFmha(NativeFmha):
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
             head_dim=head_size,
+            context_fmha_head_dim_per_stage_kv=0,
+            context_last_rows_only=False,
             is_mla_enable=is_mla_enable,
             v_head_dim=v_head_dim if v_head_dim is not None else head_size,
             rope_params=RopeParams(
@@ -342,7 +368,6 @@ class FallbackFmha(NativeFmha):
             trtllm_gen_jit_warmup=trtllm_gen_jit_warmup,
             helix_position_offsets=helix_position_offsets,
             helix_spec_tokens_valid=False,
-            uses_trtllm_gen_only_page_size=False,
             helix_is_inactive_rank=helix_is_inactive_rank,
             kv_cache_block_offsets=kv_cache_block_offsets,
             block_ids_per_seq=block_ids_per_seq,
@@ -359,6 +384,8 @@ class FallbackFmha(NativeFmha):
         )
         fwd = _legacy_forward_args(
             arguments,
+            bmm1_scale=mla_bmm1_scale,
+            bmm2_scale=mla_bmm2_scale,
             chunked_prefill_buffer_batch_size=chunked_prefill_buffer_batch_size or 1,
         )
 

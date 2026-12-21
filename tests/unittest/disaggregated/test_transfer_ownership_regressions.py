@@ -19,7 +19,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from types import SimpleNamespace
 from unittest.mock import DEFAULT, Mock
 
@@ -32,6 +32,7 @@ from tensorrt_llm import DisaggregatedParams
 from tensorrt_llm._torch.disaggregation.base import CacheKind, TokenRange
 from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
 from tensorrt_llm._torch.disaggregation.native.extent import CacheExtent, Chunk
+from tensorrt_llm._torch.disaggregation.native.messenger import ZMQMessenger
 from tensorrt_llm._torch.disaggregation.native.transfer import (
     AgentResult,
     KVRecvTask,
@@ -5478,7 +5479,10 @@ def test_peer_load_failures_wait_for_receives_before_rebuilding_the_agent(monkey
 
 
 @pytest.mark.cpu_only
-def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monkeypatch):
+@pytest.mark.parametrize(
+    "recovery_at", ["send", "poll", "cancel", "idle", "last_reply", "deadline"]
+)
+def test_registration_raced_by_agent_recovery(monkeypatch, recovery_at: str) -> None:
     sender = SimpleNamespace(_agent_generation=0)
     rank_info = SimpleNamespace(transfer_engine_info=b"agent-0")
     rank_info.to_bytes = lambda: rank_info.transfer_engine_info
@@ -5487,6 +5491,7 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
     receiver._registrar = Mock(self_rank_info=rank_info)
     receiver._incompatible_peers = {}
     receiver._sender_ep_instance_map = {}
+    receiver._registrations = {}
     receiver._rank_info_auth_key = None
     receiver._rank_info_timeout_s = 60.0
     sender_info = SimpleNamespace(sender_endpoints=["ctx0", "ctx1"], page_table=None)
@@ -5506,26 +5511,84 @@ def test_registration_raced_by_agent_recovery_publishes_the_new_descriptor(monke
 
         def send(message):
             registrations[endpoint].append(message[1])
-            if registrations == {"ctx0": [b"agent-0"], "ctx1": []}:
+            if recovery_at == "send" and registrations == {"ctx0": [b"agent-0"], "ctx1": []}:
                 recover()
 
         return SimpleNamespace(
+            endpoint=endpoint,
             send=send,
             receive=lambda timeout_ms=None: [transfer_mod.MessageType.REGISTER_RANK_INFO_ACK],
             stop=lambda: None,
         )
 
     monkeypatch.setattr(transfer_mod, "ZMQMessenger", make_messenger)
+
+    def receive_replies(
+        dealers: Iterable[ZMQMessenger], *, deadline: float, blocking: Callable[[], bool]
+    ) -> Iterator[tuple[str, list[bytes]] | None]:
+        if sender._agent_generation == 0:
+            yield "ctx0", [MessageType.REGISTER_RANK_INFO_RETRYABLE_ERROR]
+            if recovery_at in ("poll", "cancel", "idle"):
+                yield None
+                yield None
+                yield "ctx1", [MessageType.REGISTER_RANK_INFO_ERROR]
+            else:
+                yield "ctx1", [MessageType.REGISTER_RANK_INFO_ACK]
+                recover()
+                if recovery_at == "deadline":
+                    monkeypatch.setattr(transfer_mod, "time", Mock(monotonic=lambda: deadline))
+            return
+        for dealer in dealers:
+            yield dealer.endpoint, dealer.receive()
+
+    monkeypatch.setattr(transfer_mod, "receive_ready_replies", receive_replies)
     monkeypatch.setattr(transfer_mod.RankInfo, "from_bytes", Mock(return_value=sender_info))
     monkeypatch.setattr(transfer_mod, "validate_protocol_version", Mock())
     monkeypatch.setattr(transfer_mod.MambaPolicy, "validate_peer_compatible", Mock())
     monkeypatch.setattr(transfer_mod.AttentionPolicy, "validate_peer_compatible", Mock())
     params = DisaggregatedParams(ctx_info_endpoint="ctx-info")
 
-    assert receiver._get_sender_info(params) is sender_info
+    if recovery_at in ("poll", "cancel", "idle"):
+        registration = receiver.begin_rank_info(params)
+        assert registration is not None
+        assert not registration.poll()
+        assert registration.error is not None
+        if recovery_at != "poll":
+            registration.release()
+        recover()
+        if recovery_at == "idle":
+            receiver.drain_rank_info_replies()
+            receiver.drain_rank_info_replies()
+            assert not receiver._registrations
+            assert not receiver._sender_ep_instance_map
+            assert registrations == {"ctx0": [b"agent-0"], "ctx1": [b"agent-0"]}
+            assert receiver._get_sender_info(params) is sender_info
+        else:
+            if recovery_at == "cancel":
+                registration = receiver.begin_rank_info(params)
+                assert registration is not None
+            try:
+                # CTX still owes one old reply. The replacement must not overtake it.
+                assert not registration.poll()
+                assert registration.error is None
+                assert registrations == {"ctx0": [b"agent-0"], "ctx1": [b"agent-0"]}
+                assert not receiver._sender_ep_instance_map
+                assert registration.poll()
+                assert registration.error is None
+            finally:
+                registration.release()
+    elif recovery_at == "deadline":
+        with pytest.raises(transfer_mod.PeerRegistrationError, match="timed out"):
+            receiver._get_sender_info(params)
+        assert registrations == {"ctx0": [b"agent-0"], "ctx1": [b"agent-0"]}
+        assert not receiver._sender_ep_instance_map
+        return
+    else:
+        assert receiver._get_sender_info(params) is sender_info
     # Both context ranks hold the recovered descriptor before any write is requested.
     assert registrations == {"ctx0": [b"agent-0", b"agent-1"], "ctx1": [b"agent-0", b"agent-1"]}
-    assert not receiver._should_register_peer(params)
+    assert receiver._sender_ep_instance_map["ctx-info"] is sender_info
+    assert not receiver._incompatible_peers
 
 
 @pytest.mark.cpu_only

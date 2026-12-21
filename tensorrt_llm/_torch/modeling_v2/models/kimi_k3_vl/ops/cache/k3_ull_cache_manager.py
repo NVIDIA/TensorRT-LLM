@@ -75,7 +75,7 @@ the count buffer) that ``update_mamba_states`` / a fused accept tail writes as
 override ``update_mamba_states``.
 
 ``manager.mamba_layer_cache(layer_idx)`` returns a :class:`K3UllKdaLayerCache`
-(``has_kda_checkpoints`` True, ``has_kda_replay_caches`` False) with the typed per-slot views
+(``has_kda_checkpoints`` True, ``kda_verify_mode`` ``KDAVerifyMode.CHECKPOINT``) with the typed per-slot views
 ``kda_ckpt`` [slots, 1 + num_spec, H, V, K] and ``kda_vconv`` [slots, conv_dim, W - 1 +
 num_spec], ``kda_ckpt_kernel_caches`` (= ``kda_kernel_caches``), ``commit_conv_window`` (seed
 one layer after it advanced the pools) and ``load_checkpoints`` (commit one layer before a step
@@ -89,7 +89,7 @@ records the acceptance itself must accept a ``KDAReplayState`` subclass.
 from __future__ import annotations
 
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import torch
@@ -97,6 +97,7 @@ import torch
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     KDAReplayLayerCache,
     KDAReplayState,
+    KDAVerifyMode,
     KimiK3HybridCacheManager,
     # The engine's disaggregated-role predicate: the parent manager's __init__ sets
     # kda_context_only with it, so the estimate below and the manager agree by construction.
@@ -105,6 +106,7 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaRole,
     MambaStateLayout,
+    _host_slots_to_device,
     _stack_state_views,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
@@ -138,15 +140,6 @@ ReplayLayout = dict[DataRole, tuple[torch.dtype, list[int]]]
 
 # The runtime's per-slot accepted-draft count role (``KDAReplayState.prev_num_accepted_tokens``).
 _COUNT_ROLE = "prev_num_accepted_tokens"
-
-
-def _host_slots_to_device(slots: list[int], device: torch.device) -> torch.Tensor:
-    """int64 slot ids on ``device``; a non-blocking copy from fresh pinned memory on CUDA."""
-    from tensorrt_llm._utils import prefer_pinned
-
-    return torch.tensor(
-        slots, dtype=torch.long, pin_memory=device.type == "cuda" and prefer_pinned()
-    ).to(device, non_blocking=True)
 
 
 def _stack_layers(views: list[torch.Tensor]) -> torch.Tensor | None:
@@ -236,12 +229,30 @@ def estimate_kda_checkpoint_bytes_per_slot(model_config, mapping: Mapping, **kwa
 class K3UllKdaLayerCache(KDAReplayLayerCache):
     """One KDA layer's checkpoint views (see the module docstring)."""
 
+    verify_mode: KDAVerifyMode = field(
+        default=KDAVerifyMode.CHECKPOINT,
+        metadata={"slot_shared": True},
+    )
     # [slots, 1 + num_spec, H, V, K] recurrent states in the SSM state dtype.
     kda_ckpt: torch.Tensor | None = None
     # [slots, conv_dim, W - 1 + num_spec] BF16 raw convolution inputs, dimension-first.
     kda_vconv: torch.Tensor | None = None
     # ``[conv_flat, state_flat]``: the ULL decode kernel views of the same storage.
     kda_ckpt_kernel_caches: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    @property
+    @override
+    def kda_verify_mode(self) -> KDAVerifyMode:
+        if self.kda_ckpt is None:
+            return KDAVerifyMode.INTERMEDIATE
+        return self.verify_mode
+
+    @property
+    @override
+    def uniform_verify_steps(self) -> int:
+        if self.kda_ckpt is not None:
+            return self.kda_ckpt.shape[1]
+        return super().uniform_verify_steps
 
     @property
     def has_kda_checkpoints(self) -> bool:
@@ -275,6 +286,8 @@ class K3UllKdaCheckpointState(KDAReplayState):
     ``prev_num_accepted_tokens`` (the slot's accepted drafts of the last verify, int32) and
     ``update`` / ``record_acceptance`` / ``reset_slots`` are the base class's.
     """
+
+    verify_mode = KDAVerifyMode.CHECKPOINT
 
     def __init__(self, num_speculative_tokens: int) -> None:
         super().__init__(num_speculative_tokens)
@@ -434,7 +447,10 @@ class K3UllKdaCheckpointState(KDAReplayState):
         self, layer_offset: int, conv: torch.Tensor, temporal: torch.Tensor
     ) -> K3UllKdaLayerCache:
         return K3UllKdaLayerCache(
-            conv=conv, temporal=temporal, **self._layer_cache_fields(layer_offset)
+            conv=conv,
+            temporal=temporal,
+            verify_mode=self.verify_mode,
+            **self._layer_cache_fields(layer_offset),
         )
 
     @torch.inference_mode()

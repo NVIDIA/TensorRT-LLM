@@ -826,12 +826,16 @@ def test_a_failed_copy_through_another_view_invalidates_the_old_record(copier, m
 def test_capture_always_copies_and_drops_the_record(copier):
     dst = _zeros(4)
     values = _host([4, 3, 2, 1])
+    slots = device_copy.DeviceCopyBuffer(_zeros(4), site=_Site.H2D)
+    slots.update(values)
+    assert slots.holds_last_upload(values)
     assert _skip_copy(dst, values) is True
     torch.cuda.synchronize()
 
     graph = torch.cuda.CUDAGraph()
     results = []
     with torch.cuda.graph(graph):
+        assert not slots.holds_last_upload(values)
         results.append(_skip_copy(dst, values))
     assert results == [True]
 

@@ -16,6 +16,7 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_gate_conv_inject_norm import (  # noqa: E501
     CKPT_CLAMP_MIN,
     CKPT_DILATION,
@@ -29,6 +30,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ple.ple_gate_conv_inje
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import (  # noqa: E402,F401 — path above; fixture by name
     assert_within_ulp,
     certifying,
@@ -81,6 +83,24 @@ ROW_ULP, RMS_ULP, STATE_ULP = 2.0, 0.1, 2.0
 #: (measured).
 CONTEXT_ROWS, CONTEXT_ROW_ULP = 1024, 4.0
 
+#: The Qwen4 ModelCores' PLE block at prefill, every layout (each rank holds the whole
+#: 4 x 2048 stream and conv state): one fresh 8192-token context, the dilation-3 conv over
+#: 8192 channels.
+_QWEN4_CELLS = (
+    Cell(
+        why="Qwen4 prefill 8192 rows, fresh: 4 x 2048, every layout",
+        spec=dict(lengths=(8192,), carries=(False,), hidden=2048),
+    ),
+)
+
+#: The shapes each ModelCore calls this entry with beyond its own cells, by ModelCore directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
 
 def _compare(out, ref) -> None:
     row_ulp = CONTEXT_ROW_ULP if out[0].shape[0] > CONTEXT_ROWS else ROW_ULP
@@ -99,7 +119,7 @@ def _build(spec, seed):
     g = torch.Generator(device=DEV).manual_seed(seed)
     gc = torch.Generator().manual_seed(seed)
     lengths = spec["lengths"]
-    c, d, dtype = CKPT_HC_COUNT, CKPT_HIDDEN, torch.bfloat16
+    c, d, dtype = CKPT_HC_COUNT, spec.get("hidden", CKPT_HIDDEN), torch.bfloat16
     w = c * d
     rows = sum(lengths)
     num_seqs = len(lengths)
@@ -151,7 +171,7 @@ def _assert_staged_conv_input(xc, conv_states, slots, lengths) -> None:
     )
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
     certifying(op)
     args = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))

@@ -13,11 +13,13 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.cu_seqlens_from_seq_lens import (  # noqa: E501
     cu_seqlens_from_seq_lens as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401 — path above; fixture by name
 
 assert torch.cuda.is_available(), "cu_seqlens_from_seq_lens requires a CUDA device"
@@ -50,7 +52,27 @@ def _build(spec):
     return _seq_lens(lengths, dtype)
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+#: The Qwen4 ModelCores' calls: the PLE segmentation of an MTP3 step (4 rows a request), from a
+#: prefix of `seq_lens_cuda`, at the fewest and the most requests a step holds (rank-invariant,
+#: so the same at every layout; the FP8 and the BF16 ModelCore make the same calls).
+_QWEN4_CELLS = tuple(
+    Cell(
+        why=f"Qwen4 every layout, MTP3 step, {n} requests x 4 rows: prefix int32->int64",
+        spec=dict(lengths=(4,) * n, in_dtype=torch.int32, out_dtype=torch.int64, layout="prefix"),
+    )
+    for n in (2, 16)
+)
+
+#: The shapes each ModelCore calls this entry with beyond its own cells, by ModelCore directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
+
+
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — pytest resolves the fixture by this name
     certifying(op)
     spec = cell.spec

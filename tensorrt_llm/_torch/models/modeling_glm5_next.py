@@ -49,6 +49,7 @@ from ..attention.backends.sparse.glm_kpool import (
     glm_kpool_cache_row_dim,
 )
 from ..attention.backends.utils import create_attention
+from ..configs.glm5_next import get_glm5_next_state_dtype
 from ..distributed import AllReduceStrategy
 from ..model_config import ModelConfig
 from ..modules.decoder_layer import DecoderLayer
@@ -614,6 +615,8 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
         """Use Python NIXL to transfer the hybrid cache, including recurrent state."""
         return "PYTHON"
 
+    get_recurrent_state_dtype = staticmethod(get_glm5_next_state_dtype)
+
     @staticmethod
     def get_recurrent_state_spec(
         pretrained_config: Any,
@@ -637,6 +640,27 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
     def requires_kv_cache_manager_v2(pretrained_config: Any = None) -> bool:
         """The indexer state of the sparse layers is an extra buffer of the V2 manager."""
         return True
+
+    @staticmethod
+    def get_attention_backend_cls(
+        pretrained_config: Any,
+        attn_backend: str = "TRTLLM",
+    ) -> type | None:
+        """Resolve the glm_kpool backend that GLM-5.3-Flash sparse-MLA layers build.
+
+        Args:
+            pretrained_config: Loaded checkpoint configuration.
+            attn_backend: Configured attention backend name.
+
+        Returns:
+            The backend class resolved from the sparse registry for ``TRTLLM``,
+            or ``None`` for other backends.
+        """
+        if (attn_backend or "").upper() != "TRTLLM":
+            return None
+        from ..attention.backends.utils import get_attention_backend
+
+        return get_attention_backend("TRTLLM", sparse_params=GlmKpoolSparseParams())
 
     # -- whole-model materialization --------------------------------------
 

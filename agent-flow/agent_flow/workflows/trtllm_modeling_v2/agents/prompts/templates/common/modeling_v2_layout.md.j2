@@ -44,18 +44,17 @@ GPU. The tests under `{{ CATALOG_TESTS_DIR }}/test_modeling_v2_*.py` also includ
 kernel and model tests that require a GPU; do not treat that glob as a CPU-only
 test suite.
 
-**A target's own tests stay reviewable: 10-15 test modules, 20 at most**,
-counting everything under its tests directory
-(`{{ CATALOG_TESTS_DIR }}/models/<family>/<target>/`). Consolidate them by
-domain (weights and loading, routing, the forward, each feature) and extend
-the module that fits before adding one. Keep one copy of each helper, in a
+Group a target's tests by domain under
+`{{ CATALOG_TESTS_DIR }}/models/<family>/<target>/`. Extend an existing
+module when it fits and your task owns it. Keep one copy of each helper, in a
 `_`-prefixed module beside the tests that use it, and import it; never paste
 it into each module. Keep unit tests on ops, routing and weights: no
 whole-model engine runs, and at most one CUDA graph test per independently
-captured part. Each local entry or variant brings a test module of its
-own, named by it (delivery looks for it there), so add one only for cells the
-shared entry and the variants the target already has cannot hold. Delivery
-states the count and warns past 20.
+captured part. A local entry's or variant's tests may sit in the module of
+their domain: delivery runs every test under the target's tests directory and
+only reports an entry with no module named by it. A shared catalog entry, and
+a family's, keeps its own test module named by it. Delivery states the count
+and warns past 20.
 
 The existing targets (`{{ MODELING_V2_PACKAGE }}/models/`, one directory per
 family) are tested exemplars, and reading them is part of the work. Find the

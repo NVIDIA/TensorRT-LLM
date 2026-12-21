@@ -22,8 +22,8 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict, defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import (TYPE_CHECKING, Callable, Dict, Iterable, List, Literal,
-                    NamedTuple, Optional, Sequence, Set, Tuple, Union, overload)
+from typing import (TYPE_CHECKING, Callable, Dict, List, Literal, NamedTuple,
+                    Optional, Sequence, Set, Tuple, Union, overload)
 
 import torch
 
@@ -51,7 +51,8 @@ from tensorrt_llm.sampling_params import SamplingParams
 from ..._utils import binding_to_torch_dtype, mpi_rank, nvtx_range
 from ...logger import logger
 from ...mapping import Mapping
-from .config_utils import uses_vswa_kv_cache_layout
+from .config_utils import (kv_cache_head_widths, kv_cache_tp_size,
+                           uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .llm_request import LlmRequest, LlmRequestState, get_draft_token_length
 from .scheduler import ScheduledRequests
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
 
     from tensorrt_llm._torch.attention.backends.interface import \
         AttentionMetadata
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                               KvCacheCompressionConfig)
 
@@ -265,6 +267,10 @@ class BaseResourceManager(ABC):
     # ``has_state_layers()`` for this rank's layout (see
     # ``cache_keeps_recurrent_state``).
     keeps_recurrent_state: bool = False
+    # A cache whose decode path needs state that a request's prefill sets up
+    # first overrides this, so the decoder runner never runs a final-context
+    # row as a decode row of a CUDA graph.
+    promotes_final_contexts: bool = True
 
     @abstractmethod
     def get_max_resource_count(self) -> int:
@@ -318,6 +324,11 @@ class BaseResourceManager(ABC):
 
     def update_resources(self, scheduled_batch: ScheduledRequests):
         pass
+
+    @property
+    def commits_every_generation_step(self) -> bool:
+        """Whether to commit base state after sampling even on steps without drafts."""
+        return False
 
     def on_speculative_acceptance(self, acceptance: SpeculativeAcceptance,
                                   phase: SpeculativeAcceptancePhase) -> None:
@@ -381,6 +392,16 @@ def get_pp_layers(
         # Don't support empty KV cache for now, provide at least 1 layer
         pp_layers.append(0)
     return pp_layers, total_num_layers
+
+
+def get_cache_layer_ids(model_config: "ModelConfig", mapping: Mapping,
+                        num_layers: Optional[int]) -> list[int]:
+    """Return the layer IDs for this stage. An explicit count describes a local pool."""
+    if num_layers is not None:
+        return list(range(max(num_layers, 1)))
+    local_layer_ids, _ = get_pp_layers(model_config.get_num_attention_layers(),
+                                       mapping)
+    return local_layer_ids
 
 
 def request_context(is_draft: bool, scheduled_requests: ScheduledRequests):
@@ -586,9 +607,7 @@ class KVCacheManager(BaseResourceManager):
         # cross-cache manager can still prepare its own copy.
         self._preprepared_dummy_request_ids: set[int] = set()
 
-        tp_size = mapping.tp_size
-        if mapping.enable_attention_dp:
-            tp_size = 1
+        tp_size = kv_cache_tp_size(mapping)
 
         if isinstance(num_kv_heads, int):
             self.num_kv_heads_per_layer = [
@@ -1837,7 +1856,7 @@ class KVCacheManager(BaseResourceManager):
 
     @staticmethod
     def _resolve_num_attention_layers(
-        model_config: ModelConfigPython,
+        model_config: "ModelConfig",
         mapping: Mapping,
         num_layers: Optional[int] = None,
     ) -> int:
@@ -1849,45 +1868,31 @@ class KVCacheManager(BaseResourceManager):
         the model config and distributed evenly across PP ranks via
         `mapping.pp_layers`.
         """
-        if num_layers is not None:
-            return max(num_layers, 1)
-        return max(
-            len(mapping.pp_layers(model_config.get_num_attention_layers())), 1)
+        return len(get_cache_layer_ids(model_config, mapping, num_layers))
 
     # TODO: refactor get_cache_size_per_token and get_cache_bytes_per_token to use the same logic
     @staticmethod
-    def get_cache_size_per_token(model_config: ModelConfigPython,
+    def get_cache_size_per_token(model_config: "ModelConfig",
                                  mapping: Mapping,
                                  num_layers: Optional[int] = None,
                                  **kwargs):
 
-        # get num key value heads
+        local_layer_ids = get_cache_layer_ids(model_config, mapping, num_layers)
         config = model_config.pretrained_config
-        # assert not is_hybrid_linear(config)
-        num_key_value_heads = getattr(config, 'num_key_value_heads',
-                                      config.num_attention_heads)
-        if isinstance(num_key_value_heads, Iterable):
-            num_key_value_heads = sum(num_key_value_heads) / len(
-                num_key_value_heads)
-
-        # get head dim
         mla = hasattr(config,
                       "kv_lora_rank") and config.kv_lora_rank is not None
         if mla:
             head_dim = config.kv_lora_rank + config.qk_rope_head_dim
-            kv_factor = 1
+            mem_per_token = len(local_layer_ids) * head_dim
         else:
-            tp_size = 1 if mapping.enable_attention_dp else mapping.tp_size
+            num_key_value_heads = getattr(config, 'num_key_value_heads',
+                                          config.num_attention_heads)
             head_dim = getattr(config, "head_dim", None)
             if not isinstance(head_dim, int):
                 head_dim = config.hidden_size // config.num_attention_heads
-            head_dim = head_dim * num_key_value_heads // tp_size
-            kv_factor = 2
-
-        num_attention_layers = KVCacheManager._resolve_num_attention_layers(
-            model_config, mapping, num_layers)
-        # K and V
-        mem_per_token = kv_factor * num_attention_layers * head_dim
+            widths = kv_cache_head_widths(mapping, head_dim,
+                                          num_key_value_heads, local_layer_ids)
+            mem_per_token = 2 * sum(widths)  # K and V
         # The data type bytes.
         quant_config = model_config.quant_config
         if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache(
