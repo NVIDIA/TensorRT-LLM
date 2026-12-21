@@ -107,11 +107,11 @@ def kv_layout_kind(manager: KVCacheManagerV2) -> KVLayoutKind:
 class TokenEvictionManager(KVCacheCompressionManager):
     """Coordinate requests and rank participation for token eviction."""
 
+    _uses_context_for_eviction = True
     capabilities = EvictionCapabilities()
     supported_speculative_modes: tuple[SpeculativeDecodingMode, ...] = ()
     # Target and draft slots that KVCM could not reclaim while a request was suspended.
     _unreclaimed_slots: dict[int, tuple[int, int]] | None = None
-    _deferred_evictions: set[int] | None = None
 
     def bind_kv_cache_managers(
         self,
@@ -147,8 +147,6 @@ class TokenEvictionManager(KVCacheCompressionManager):
         self._clear_eviction_state(request.py_request_id)
 
     def _clear_eviction_state(self, rid: int) -> None:
-        if self._deferred_evictions:
-            self._deferred_evictions.discard(rid)
         if self._unreclaimed_slots:
             self._unreclaimed_slots.pop(rid, None)
 
@@ -179,10 +177,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
         group = self.stage_group("scoring")
         if missing is not None:
             group = group or self.stage_group("input")
-            missing = self._missing_context_inputs()
-        retained = manager._retained_generation_allocations
-        draft_retained = draft._retained_generation_allocations if draft is not None else None
-        deferred = self._deferred_evictions
+            missing = self._missing_context_inputs(missing)
         candidates = []
         try:
             for request in requests:
@@ -195,12 +190,7 @@ class TokenEvictionManager(KVCacheCompressionManager):
                 ):
                     continue
                 rid = request.py_request_id
-                if (missing and rid in missing) or (deferred and rid in deferred):
-                    continue
-                # A skipped forward keeps its pages for retry, even with zero draft tokens.
-                if rid in retained or (draft_retained and rid in draft_retained):
-                    if deferred is not None:
-                        deferred.add(rid)
+                if missing and rid in missing:
                     continue
                 target_cache = manager.kv_cache_map.get(rid)
                 if target_cache is None:

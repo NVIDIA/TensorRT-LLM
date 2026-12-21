@@ -61,7 +61,7 @@ from ..attention.backends.sparse.params import \
     get_indexer_mqa_logits_workspace_bytes
 from ..disaggregation.kv_cache_transceiver import (AttentionTypeCpp,
                                                    create_kv_cache_transceiver)
-from ..distributed.communicator import Distributed, ReduceOp
+from ..distributed.communicator import Distributed, ReduceOp, TorchDist
 from ..hostfunc import set_low_latency_dispatch
 from ..memory.monitor import names as monitor_names
 from ..memory.monitor import providers as monitor_providers
@@ -108,7 +108,6 @@ from .kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
 from .kv_cache.kv_cache_manager_v2 import (DRAFT_KV_OPT_IN_KWARGS,
                                            KVCacheLayerOwner, KVCacheLayerSpec,
                                            KVCacheManagerV2, Role,
-                                           _raise_on_every_rank,
                                            _resolve_v2_max_attention_window_vec)
 from .kv_cache.mamba_cache_manager import (CppMambaHybridCacheManager,
                                            MambaHybridCacheManagerV2,
@@ -6090,6 +6089,31 @@ def _disagg_role(llm_args: Optional[TorchLlmArgs]) -> str:
         role) == "context" else "generation"
 
 
+@contextmanager
+def _coordinate_compression_startup(mapping: Mapping,
+                                    phase: str) -> Iterator[None]:
+    """Fail before warmup on every rank, even if one GPU cannot allocate a scalar."""
+    if mapping.world_size == 1:
+        yield
+        return
+    group = Distributed.get(mapping)
+
+    def vote(failed: int):
+        # TorchDist routes Python scalars to CUDA. A CPU tensor selects Gloo.
+        if isinstance(group, TorchDist):
+            return group.allreduce(torch.tensor(failed, device="cpu"),
+                                   op=ReduceOp.MAX)
+        return group.allreduce(failed, op=ReduceOp.MAX)
+
+    try:
+        yield
+    except BaseException:
+        vote(1)
+        raise
+    if vote(0):
+        raise RuntimeError(f"{phase} failed on another rank")
+
+
 def create_py_executor_resources(
     *,
     dist,
@@ -6303,16 +6327,11 @@ def create_py_executor_resources(
     compression_manager = resources.get(
         ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
     if compression_manager is not None:
-        # A rank-local layout error must reach all ranks before the warmup barrier.
-        bind_error = None
-        try:
+        with _coordinate_compression_startup(mapping, "KV compression binding"):
             compression_manager.bind_kv_cache_managers(
                 resources[ResourceManagerType.KV_CACHE_MANAGER],
                 resources.get(ResourceManagerType.DRAFT_KV_CACHE_MANAGER),
             )
-        except Exception as error:
-            bind_error = error
-        _raise_on_every_rank(bind_error, mapping, "KV compression binding")
     resource_manager = ResourceManager(resources)
 
     # KV cache manager runs last (others may depend on it), except the

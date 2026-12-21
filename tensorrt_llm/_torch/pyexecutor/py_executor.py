@@ -1037,7 +1037,8 @@ class PyExecutor:
     # True while the overlap loop runs with the execution stream current
     # (_overlap_loop_stream_scope).
     _loop_on_execution_stream = False
-    _on_context_chunk_end: Optional[Callable[[List[LlmRequest]], None]] = None
+    _on_context_chunk_end: Optional[Callable[
+        [ScheduledRequests, List[LlmRequest]], None]] = None
     _requires_lockstep_updates = False
     # Whether the model opted into running the overlap loop on the execution
     # stream (RuntimeHooks.loop_on_execution_stream); read once at construction.
@@ -14763,8 +14764,8 @@ class PyExecutor:
                 if isinstance(outputs, dict):
                     self.runtime_draft_len = outputs.pop(
                         "runtime_draft_len", self.runtime_draft_len)
-                elif (outputs is None and microbatch_id is None
-                      and self._requires_lockstep_updates):
+                elif (outputs is None and self._requires_lockstep_updates
+                      and (microbatch_id is None or self.dist.is_last_pp_rank)):
                     # Intermediate pipeline stages can legitimately have no local output.
                     raise RuntimeError(
                         "Missing forward output before a cross-rank resource update"
@@ -14788,14 +14789,18 @@ class PyExecutor:
             # observer must still hand off the successful forward on the caller stream.
             try:
                 if (num_ctx_tokens and self._on_context_chunk_end is not None
-                        and not self.is_warmup and outputs is not None):
+                        and not self.is_warmup
+                        and (outputs is not None or
+                             (microbatch_id is not None
+                              and not self.dist.is_last_pp_rank))):
                     chunks = [
                         req for req in context_requests
                         if not req.is_dummy and req.context_chunk_size > 0
                     ]
                     if chunks:
                         with CudaStreamScope(self.execution_stream):
-                            self._on_context_chunk_end(chunks)
+                            self._on_context_chunk_end(scheduled_requests,
+                                                       chunks)
             finally:
                 if not self._loop_on_execution_stream:
                     self._stream_ordering_events[1].record(

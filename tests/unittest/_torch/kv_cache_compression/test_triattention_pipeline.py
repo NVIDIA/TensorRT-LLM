@@ -174,6 +174,34 @@ class TestConfigAndFactory:
             create_kv_cache_compression_manager(config, model_engine=engine, kv_cache_config=kv)
             load.assert_called_once_with()
 
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("rank,window,valid", [(0, 4, True), (2, None, True), (0, None, False)])
+    def test_pp_checks_replicated_heads_only_on_local_scored_layers(self, rank, window, valid):
+        config = _make_hf_config(num_hidden_layers=4, num_key_value_heads=[1, 2, 2, 2])
+        engine = _factory_model_engine(config)
+        cache = _make_fake_v2()
+        cache.mapping = Mapping(world_size=4, rank=rank, pp_size=2, tp_size=2)
+        cache.pp_layers = [rank, rank + 1]
+        cache.layer_offsets = {rank: 0, rank + 1: 1}
+        cache.layer_to_pool_mapping_dict = {0: 0, 1: 0}
+        if window:
+            engine.model.model_config.extra_attrs = {
+                "attn_layers": {"0": lambda: SimpleNamespace(layer_idx=0, sliding_window=window)}
+            }
+        with mock.patch.object(TriAttentionCompressionManager, "_initialize_dense_kv"):
+            manager = TriAttentionCompressionManager(
+                _make_tri_config(eviction_mode="per_layer_perhead"),
+                model=engine.model,
+                mapping=cache.mapping,
+                pretrained_config=config,
+            )
+            if valid:
+                manager.bind_kv_cache_managers(cache)
+            else:
+                with pytest.raises(ValueError, match="replicated KV heads"):
+                    manager.bind_kv_cache_managers(cache)
+            assert cache.kv_compression_manages_history is valid
+
     def test_factory_allows_block_reuse_and_propagates_config_fields(self) -> None:
         # The factory contract is independent of GPU-owned persistent buffers.
         fake_v2 = _make_fake_v2(enable_block_reuse=True)

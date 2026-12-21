@@ -123,6 +123,8 @@ def _req(rid, first_chunk=True):
     r = MagicMock(name=f"req{rid}")
     r.py_request_id = rid
     r.is_first_context_chunk = first_chunk
+    r.is_dummy = False
+    r.is_last_context_chunk = True
     return r
 
 
@@ -298,8 +300,53 @@ class TestResourceManagerAPI:
         resources.register_resource_manager(key, Observer(fake_kv_cache_manager, calls))
         callback = resources.context_chunk_callback
         assert callback is not None
-        callback([_req(1)])
+        callback(_batch(), [_req(1)])
         assert calls == ["m:chunk[1]"]
+
+    def test_local_observer_needs_no_tp_agreement(self, fake_kv_cache_manager):
+        class Observer(_RecordingMixin, KVCacheCompressionManager):
+            def on_context_chunk_end(self, requests):
+                return [requests[0].py_request_id]
+
+        fake_kv_cache_manager.mapping.tp_size = 2
+        manager = Observer(fake_kv_cache_manager, [])
+        resources = ResourceManager({ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER: manager})
+        assert not resources.requires_lockstep_updates
+        batch = _batch(last_chunk=[_req(1)])
+        with patch.object(util_mod.Distributed, "get") as group:
+            resources.context_chunk_callback(batch, batch.context_requests_last_chunk)
+            manager.update_resources(batch)
+            group.assert_not_called()
+
+    def test_observer_only_finishes_live_chunks_of_the_same_forward(self, fake_kv_cache_manager):
+        class Observer(_MockCompressionManager):
+            def on_context_chunk_end(self, requests):
+                return None
+
+        manager = Observer(fake_kv_cache_manager, [])
+        manager.on_context_step_end = MagicMock()
+        manager.on_generation_step_end = MagicMock()
+        resources = ResourceManager({ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER: manager})
+        live, released, replay, saving, skipped = [_req(i) for i in range(5)]
+        requests = [live, released, replay, saving, skipped]
+        batch = _batch(context=requests, last_chunk=requests)
+        manager.prepare_resources(batch)
+        for req in batch.context_requests_last_chunk:
+            req.is_finished = False
+        observe = resources.context_chunk_callback
+        observe(batch, [live, released, replay, saving])
+        manager.free_resources(released)
+        manager.free_resources(replay)
+        saving.is_finished = True
+        retry = _batch(context=[replay], last_chunk=[replay])
+        manager.prepare_resources(retry)
+        observe(retry, [replay])
+        manager.update_resources(batch)
+        manager.on_context_step_end.assert_called_once_with([live])
+        assert manager._missing_context_ids == {skipped.py_request_id}
+        manager.on_generation_step_end.assert_called_once_with(batch)
+        manager.update_resources(retry)
+        manager.on_context_step_end.assert_called_with([replay])
 
     def test_prepare_fires_init_on_first_chunk_only(self, fake_kv_cache_manager):
         rec = []
@@ -478,7 +525,10 @@ class TestKvCacheCreatorLifecycle:
 
 
 @pytest.mark.parametrize("failure", [None, "local", "peer"])
-def test_executor_binds_iteration_manager_after_extra_resource_registration(failure) -> None:
+@pytest.mark.parametrize("torch_dist", [True, False])
+def test_executor_binds_iteration_manager_after_extra_resource_registration(
+    failure, torch_dist
+) -> None:
     class _StopAfterBind(Exception):
         pass
 
@@ -508,6 +558,8 @@ def test_executor_binds_iteration_manager_after_extra_resource_registration(fail
         patch.object(util_mod, "ResourceManager", side_effect=_StopAfterBind),
         pytest.raises(expected[failure]) as raised,
     ):
+        if torch_dist:
+            group.return_value = MagicMock(spec=util_mod.TorchDist)
         group.return_value.allreduce.return_value = int(failure is not None)
         util_mod.create_py_executor_instance(
             dist=None,
@@ -525,6 +577,12 @@ def test_executor_binds_iteration_manager_after_extra_resource_registration(fail
     if failure:
         assert ("writer layout" if failure == "local" else "another rank") in str(raised.value)
     group.return_value.allreduce.assert_called_once()
+    flag = group.return_value.allreduce.call_args.args[0]
+    if torch_dist:
+        assert flag.device.type == "cpu"
+    else:
+        assert isinstance(flag, int)
+    assert int(flag) == int(failure == "local")
     compression_manager.bind_kv_cache_managers.assert_called_once_with(
         target_manager, draft_manager
     )

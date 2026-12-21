@@ -73,11 +73,12 @@ def test_eviction_hands_back_to_target_when_metadata_upload_fails():
         with pytest.raises(ValueError):
             moves.prepare_inputs(item, compute_stream, ranges)
     for cache in (item[0].target_cache, item[0].draft_cache):
-        cache.history_length = 7
+        cache.history_length = 2  # The retained length fits, but the first write does not.
         with pytest.raises(ValueError, match="committed history"):
             moves.prepare_inputs(item, compute_stream, [range(1, 5)])
         cache.history_length = 0
     manager.index_mapper.gather_k_block_offsets.assert_not_called()
+    draft_manager.index_mapper.gather_k_block_offsets.assert_not_called()
     with (
         mock.patch.object(dense_kv, "copy_base_page_rows_to_device") as copy_rows,
         mock.patch.object(dense_kv, "copy_batch_block_offsets_to_device") as expand,
@@ -359,12 +360,15 @@ def test_batch_scores_reuse_allocator_and_report_oom():
                 torch.OutOfMemoryError,
                 torch.OutOfMemoryError,
                 torch.OutOfMemoryError,
+                torch.OutOfMemoryError,
+                score_buffer,
+                torch.OutOfMemoryError,
                 RuntimeError("unexpected allocation error"),
             ],
         ) as allocate,
         mock.patch.object(Buffers, "_evict_unreserved", return_value=128) as reclaim,
         mock.patch.object(
-            torch.cuda, "is_current_stream_capturing", side_effect=[False, False, True]
+            torch.cuda, "is_current_stream_capturing", side_effect=[False, False, False, True]
         ),
         mock.patch.object(logger, "warning_once") as warning,
     ):
@@ -375,6 +379,10 @@ def test_batch_scores_reuse_allocator_and_report_oom():
         assert manager._batch_score_buffer(2) is None
         assert reclaim.call_count == 2
         assert allocate.call_count == 5
+        assert manager._batch_score_buffer(2).data_ptr() == score_buffer.data_ptr()
+        assert reclaim.call_count == 3
+        assert manager._batch_score_buffer(2) is None  # capture
+        assert reclaim.call_count == 3
         assert "required bytes: 128" in warning.call_args.args[0]
         with pytest.raises(RuntimeError, match="unexpected allocation error"):
             manager._batch_score_buffer(2)

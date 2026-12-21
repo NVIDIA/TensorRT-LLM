@@ -3085,7 +3085,10 @@ class KVCacheCompressionManager(BaseResourceManager):
 
     # Declare the stages that exchange data on this deployment before the executor starts.
     cross_rank_stages: Tuple[CompressionStage, ...] = ()
+    _uses_context_for_eviction = False
     _missing_context_ids: Optional[Set[int]] = None
+    _context_batches: Dict[int, "ScheduledRequests"]
+    _agreed_missing_ids: Optional[Set[int]] = None
     uses_iteration_lifecycle = True
     provides_cold_page_codec = False
     #: Version of the page format this method's cold-page codec writes. A
@@ -3101,8 +3104,12 @@ class KVCacheCompressionManager(BaseResourceManager):
         pretrained_config: Optional["PretrainedConfig"] = None,
     ) -> None:
         hook = type(self).on_context_chunk_end
-        if hook is not KVCacheCompressionManager.on_context_chunk_end:
+        if hook is not KVCacheCompressionManager.on_context_chunk_end and (
+                self._uses_context_for_eviction
+                or type(self).on_context_step_end
+                is not KVCacheCompressionManager.on_context_step_end):
             self._missing_context_ids = set()
+            self._context_batches = {}
         self.config = config
         self.pretrained_config = pretrained_config
         self.kv_cache_manager: Optional["KVCacheManagerV2"] = None
@@ -3241,16 +3248,16 @@ class KVCacheCompressionManager(BaseResourceManager):
         caches here: the executor has yet to reconcile this forward's KV.
         """
 
-    def _missing_context_inputs(self) -> Set[int]:
-        """Combine already allocated ID sets only for the current decision."""
-        missing = self._missing_context_ids
-        assert missing is not None
+    def _missing_context_inputs(self, missing: Set[int]) -> Set[int]:
+        """Share exclusions once per update, including empty local contributions."""
+        if self._agreed_missing_ids is not None:
+            return self._agreed_missing_ids
         mapping = self.kv_cache_manager.mapping
         if not mapping.tp_group_shares_requests or mapping.tp_size == 1:
             return missing
         group = Distributed.get(mapping)
         # All ranks participate with their local set, even when it is empty.
-        peers = group.tp_allgather(missing, small_payload=True)
+        peers = group.tp_allgather(missing, small_payload=True, prefer_cpu=True)
         return set().union(*peers) if any(peers) else missing
 
     def on_context_step_end(self, requests: List["LlmRequest"],
@@ -3306,11 +3313,17 @@ class KVCacheCompressionManager(BaseResourceManager):
         chunk -- the same ``is_first_context_chunk`` gate ``KVCacheManager``
         uses, so no manager-side dedup bookkeeping is needed.
         """
+        missing = self._missing_context_ids
         for req in scheduled_batch.context_requests:
             if req.is_first_context_chunk:
-                if self._missing_context_ids:
-                    self._missing_context_ids.discard(req.py_request_id)
+                if missing is not None:
+                    missing.discard(req.py_request_id)
                 self.on_request_init(req)
+            # A skipped observer must not look like a successful chunk. Only the
+            # matching forward may clear this mark, never a later chunk or replay.
+            if missing is not None and not req.is_dummy and req.py_request_id not in missing:
+                self._context_batches[req.py_request_id] = scheduled_batch
+                missing.add(req.py_request_id)
         self.on_generation_step_begin(scheduled_batch)
 
     def update_resources(
@@ -3322,31 +3335,41 @@ class KVCacheCompressionManager(BaseResourceManager):
         """Fire :meth:`on_context_step_end` with the requests whose final
         prefill chunk ran this iteration, then :meth:`on_generation_step_end`.
 
-        Uses the scheduler's ``context_requests_last_chunk`` split (computed at
-        schedule time from ``is_last_context_chunk``) rather than tracking
-        request-state transitions: it is iteration-exact and immune to a
-        short-output request going straight to ``GENERATION_TO_COMPLETE``
-        (which, under the overlap scheduler, never passes through
-        ``GENERATION_IN_PROGRESS``). Signature matches the other resource
-        managers so PyExecutor passes ``attn_metadata`` /
-        ``kv_cache_dtype_byte_size`` through transparently.
+        A short request may already have released its KV. A replay of the
+        same request ID belongs to a different forward.
         """
         completed = scheduled_batch.context_requests_last_chunk
-        if (self._missing_context_ids is not None
-                and type(self).on_context_step_end
-                is not KVCacheCompressionManager.on_context_step_end):
-            if missing := self._missing_context_inputs():
+        missing = self._missing_context_ids
+        if missing is not None:
+            if completed:
+                missing = missing.copy()
+                for req in completed:
+                    rid = req.py_request_id
+                    if self._context_batches.get(rid) is not scheduled_batch:
+                        missing.add(rid)
+                        continue
+                    del self._context_batches[rid]
+                    if req.is_finished:
+                        missing.add(rid)
+            self._agreed_missing_ids = self._missing_context_inputs(missing)
+            if completed and self._agreed_missing_ids:
                 completed = [
-                    r for r in completed if r.py_request_id not in missing
+                    r for r in completed
+                    if r.py_request_id not in self._agreed_missing_ids
                 ]
-        if completed:
-            self.on_context_step_end(completed)
-        self.on_generation_step_end(scheduled_batch)
+        try:
+            if completed:
+                self.on_context_step_end(completed)
+            self.on_generation_step_end(scheduled_batch)
+        finally:
+            if missing is not None:
+                self._agreed_missing_ids = None
 
     def free_resources(self, request: "LlmRequest") -> None:
         """Fire :meth:`on_request_finish`."""
         self.on_request_finish(request)
-        if self._missing_context_ids:
+        if self._missing_context_ids is not None:
+            self._context_batches.pop(request.py_request_id, None)
             self._missing_context_ids.discard(request.py_request_id)
 
 
@@ -3395,19 +3418,31 @@ class ResourceManager:
 
     @property
     def context_chunk_callback(
-            self) -> Optional[Callable[[List[LlmRequest]], None]]:
+        self
+    ) -> Optional[Callable[["ScheduledRequests", List[LlmRequest]], None]]:
         """Bind only an implemented hook before the executor enters its forward loop."""
         manager = self.resource_managers.get(
             ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
         if not isinstance(manager, KVCacheCompressionManager):
             return None
-        missing = manager._missing_context_ids
-        if missing is None:
+        if type(
+                manager
+        ).on_context_chunk_end is KVCacheCompressionManager.on_context_chunk_end:
             return None
 
-        def observe(requests: List[LlmRequest]) -> None:
-            if unavailable := manager.on_context_chunk_end(requests):
-                missing.update(unavailable)
+        def observe(batch: "ScheduledRequests",
+                    requests: List[LlmRequest]) -> None:
+            unavailable = manager.on_context_chunk_end(requests)
+            missing = manager._missing_context_ids
+            if missing is not None:
+                for req in requests:
+                    rid = req.py_request_id
+                    if manager._context_batches.get(rid) is batch:
+                        missing.discard(rid)
+                        if not req.is_last_context_chunk:
+                            del manager._context_batches[rid]
+                if unavailable:
+                    missing.update(unavailable)
 
         return observe
 

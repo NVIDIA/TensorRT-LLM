@@ -164,9 +164,11 @@ before the previous iteration's resource update. Keep the callback local
 and read-only with respect to KV pages. Ranks without prefill work skip it.
 The existing `on_context_step_end` still receives only completed prompts.
 Return the IDs of requests with missing observations from `on_context_chunk_end`.
-The observer retains local misses until release or replay. Ranks sharing
-requests exchange these IDs before final-context compression and before
-evaluating eviction predicates. Peer-only misses apply to the current decision.
+A local observer alone requires no rank coordination. When a final-context
+hook or an eviction policy consumes observations, ranks sharing requests
+exchange missing IDs on the CPU once per update. Local misses persist until
+release or replay. Peer misses apply only to that update. The final-context
+hook only sees live requests observed in the same forward.
 A callback must not raise for missing data. Unexpected errors propagate after
 the forward stream handoff.
 
@@ -232,9 +234,14 @@ layers on EXAONE are unsupported because its full-attention keys skip RoPE.
 
 The dense mover requires one beam and compatible HND strides for each
 writer. TriAttention supports pipeline parallelism for `per_layer_perhead`.
-With request-sharing TP, replicated KV heads require `union`. The
-`mooncake-store` connector rejects compression that changes physical KV
-length because shrinking and regrowing a cache can invalidate page indices.
+With request-sharing TP, replicated KV heads require `union`.
+
+KV connectors publish appended pages. After a shrink, a connector can
+retain an index for a page that now belongs to another request. Length-changing
+compression therefore requires a capacity-only connector or no connector.
+TriAttention also works with a connector restricted to context-only or
+speculative-prefill-only requests because it only shrinks KV during decode.
+`mooncake-store` rejects length-changing compression in every role.
 
 #### Handle failures across ranks
 

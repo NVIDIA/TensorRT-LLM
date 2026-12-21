@@ -140,7 +140,7 @@ def _forward_step_executor(
     )
 
 
-def _run_forward_step(executor, batch, new_tensors=None):
+def _run_forward_step(executor, batch, new_tensors=None, *, microbatch_id=None):
     with (
         patch(
             "tensorrt_llm._torch.pyexecutor.py_executor.current_cuda_stream", return_value=Mock()
@@ -150,7 +150,7 @@ def _run_forward_step(executor, batch, new_tensors=None):
         ),
         patch("tensorrt_llm._torch.pyexecutor.py_executor.ExpertStatistic.set_iter"),
     ):
-        return PyExecutor._forward_step(executor, batch, new_tensors)
+        return PyExecutor._forward_step(executor, batch, new_tensors, microbatch_id=microbatch_id)
 
 
 @pytest.mark.parametrize(
@@ -368,7 +368,7 @@ def test_context_chunk_end_observes_each_forward_before_stream_handoff():
     executor = _forward_step_executor(engine)
     executor._stream_ordering_events[1].record.side_effect = lambda stream: calls.append("handoff")
 
-    def record(requests):
+    def record(batch, requests):
         calls.append([(r.context_current_position, r.context_chunk_size) for r in requests])
 
     executor._on_context_chunk_end = record
@@ -416,7 +416,28 @@ def test_context_chunk_end_skips_unobserved_work(case):
         executor._handle_errors.assert_not_called()
 
 
+@pytest.mark.parametrize("last_stage", [False, True])
+def test_context_chunk_end_on_pipeline_stage_without_logits(last_stage):
+    engine = Mock(route_capture=None)
+    engine.forward.return_value = None
+    executor = _forward_step_executor(engine)
+    executor.dist = types.SimpleNamespace(is_last_pp_rank=last_stage)
+    executor._on_context_chunk_end = Mock()
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [
+        types.SimpleNamespace(is_dummy=False, context_chunk_size=2)
+    ]
+    assert _run_forward_step(executor, batch, microbatch_id=0) is None
+    if last_stage:
+        executor._on_context_chunk_end.assert_not_called()
+    else:
+        executor._on_context_chunk_end.assert_called_once_with(
+            batch, batch.context_requests_last_chunk
+        )
+
+
 def test_failed_observer_releases_forward_outputs_without_cyclic_gc():
+    import gc
     import weakref
 
     class Output(dict):
@@ -429,7 +450,7 @@ def test_failed_observer_releases_forward_outputs_without_cyclic_gc():
         refs.append(weakref.ref(output))
         return output
 
-    def failed(requests):
+    def failed(batch, requests):
         raise ValueError("failed observation")
 
     executor = _forward_step_executor(Mock(route_capture=None, forward=forward))
@@ -438,9 +459,15 @@ def test_failed_observer_releases_forward_outputs_without_cyclic_gc():
     batch.context_requests_last_chunk = [
         types.SimpleNamespace(is_dummy=False, context_chunk_size=2)
     ]
-    assert _run_forward_step(executor, batch) is None
-    executor._kv_connector_wait_for_save.assert_called_once()
-    assert refs[0]() is None
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        assert _run_forward_step(executor, batch) is None
+        executor._kv_connector_wait_for_save.assert_called_once()
+        assert refs[0]() is None
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 @pytest.mark.parametrize("failure", ["forward", "no_outputs", "observer"])

@@ -137,6 +137,8 @@ def _attention_metadata(model, text_config):
 class TriAttentionCompressionManager(TokenEvictionManager):
     """KV-cache compression manager for periodic TriAttention eviction."""
 
+    _failed_reclaim_batch_size = 0
+
     capabilities = EvictionCapabilities(
         kv_layouts=("dense_kv",),
         parallelism=("tp", "attention_dp", "pp"),
@@ -185,7 +187,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             heads = [spec.num_kv_heads for spec in specs]
             for layer, spec in enumerate(specs):
                 self._attention_windows.setdefault(layer, spec.attention_window)
-        if isinstance(heads, (tuple, list)):
+        if isinstance(heads, (tuple, list)) and mapping is not None and mapping.pp_size == 1:
             scored = []
             for i, count in enumerate(heads):
                 if i not in self._attention_windows:
@@ -207,7 +209,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self.calibration_path = config.calibration_path
         self._load_calibration()
 
-    def _validate_parallelism(self, mapping: "Mapping") -> None:
+    def _validate_parallelism(self, mapping: "Mapping", layout: KVLayout | None = None) -> None:
         """Require all layers and query heads that contribute to each decision."""
         if mapping.pp_size > 1 and self.eviction_mode != "per_layer_perhead":
             raise ValueError(
@@ -218,6 +220,14 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         if not shared_tp or self.eviction_mode == "union":
             return
         heads = self._global_kv_heads
+        if isinstance(heads, (tuple, list)):
+            # PP peers only know their own writers' windows. Check the resolved local layout
+            # during the coordinated bind, before taking ownership of KV history.
+            if layout is None:
+                return
+            heads = min(
+                (heads[layout.global_layer_ids[i]] for i in layout.dense_layers), default=None
+            )
         if heads is None or mapping.tp_size > heads:
             raise ValueError(
                 f"TriAttention {self.eviction_mode} cannot score replicated KV heads. "
@@ -232,7 +242,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
     ) -> None:
         """Finalize state whose geometry is owned by the constructed KVCMs."""
         mapping = kv_cache_manager.mapping
-        self._validate_parallelism(mapping)
         draft_layers = kv_cache_manager.draft_layer_ids
         if self.eviction_mode != "union" and (draft_kv_cache_manager is not None or draft_layers):
             raise ValueError("TriAttention requires eviction_mode='union' to compact draft KV")
@@ -257,6 +266,7 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             attention_windows=self._attention_windows,
             writers=self._target_writers,
         )
+        self._validate_parallelism(mapping, layout)
         longest_window = max(layout.sliding_layers, default=0)
         if self.budget < longest_window:
             raise ValueError(f"budget={self.budget} must cover sliding window {longest_window}")
@@ -266,9 +276,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
             else None
         )
         super().bind_kv_cache_managers(kv_cache_manager, draft_kv_cache_manager)
-        connector = kv_cache_manager.kv_connector_manager
-        if connector and not connector.capacity_only and not mapping.tp_group_shares_requests:
-            self._deferred_evictions = set()
         self._request_capacity = kv_cache_manager.max_batch_size
         self._initialize_dense_kv(layout, draft_layout)
 
@@ -368,25 +375,6 @@ class TriAttentionCompressionManager(TokenEvictionManager):
 
     def on_generation_step_begin(self, scheduled_batch: "ScheduledRequests", **kwargs) -> None:
         self._prepared_generation_batch = scheduled_batch
-        # A control action can retire the previous step while the connector holds
-        # the next allocation. Catch up before publishing the retry's page table.
-        deferred = self._deferred_evictions
-        if not deferred:
-            return
-        cache = self.kv_cache_manager
-        ready = {
-            req.py_request_id: req
-            for req in scheduled_batch.generation_requests
-            if req.py_request_id in deferred
-            and len(cache._inflight_draft_lens.get(req.py_request_id, ())) == 1
-            and not cache.kv_connector_manager.has_pending_transfers(req.request_id)
-        }
-        if ready:
-            deferred.difference_update(ready)
-            stream = torch.cuda.current_stream(cache._stream.device)
-            if stream != cache._stream:
-                stream.wait_stream(cache._stream)
-            self.evict(ready.values(), reserved_ids=ready)
 
     def on_generation_step_end(self, scheduled_batch: "ScheduledRequests", **kwargs) -> None:
         # Overlap can reserve the next batch before the previous batch commits.
@@ -462,13 +450,19 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         if count > self._request_capacity:
             raise ValueError("TriAttention request count exceeds batch capacity")
         scores = self._single_request_scores
-        # Keep the allocation round-local. Reclaim only on the first OOM, outside capture.
+        # Always try the raw allocation. Avoid evicting unrelated buffers on consecutive
+        # failures of the same size.
+        skip_reclaim = self._failed_reclaim_batch_size == count
+        self._failed_reclaim_batch_size = 0
         with torch.cuda.device_of(scores):
             for attempt in range(2):
                 try:
                     return Buffers._allocate_raw(scores.nbytes * count).view(scores.dtype)
                 except torch.OutOfMemoryError:
-                    if attempt or torch.cuda.is_current_stream_capturing():
+                    if attempt:
+                        self._failed_reclaim_batch_size = count
+                        break
+                    if skip_reclaim or torch.cuda.is_current_stream_capturing():
                         break
                     if not get_memory_buffers()._evict_unreserved(device_index=scores.get_device()):
                         break

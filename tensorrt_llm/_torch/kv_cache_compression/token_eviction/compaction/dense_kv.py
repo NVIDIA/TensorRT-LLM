@@ -305,12 +305,12 @@ class DenseKVCompaction:
                 )
             if count > self.position_capacity:
                 raise ValueError(f"Selection of {count} exceeds row width {self.position_capacity}")
-            # KVCM cannot shrink a cache below its committed history.
-            if end + item.target_tail_length < item.target_cache.history_length or (
-                item.draft_cache is not None
-                and end + item.draft_tail_length < item.draft_cache.history_length
+            # The first write, including any moved tail, must follow committed history.
+            history = item.target_cache.history_length
+            if start < history or (
+                item.draft_cache is not None and start < item.draft_cache.history_length
             ):
-                raise ValueError("KV compaction would truncate committed history")
+                raise ValueError("KV compaction would overwrite committed history")
             ids.append(item.request.py_request_id)
             logical[i] = item.logical_length
             sources[i], prefixes[i], counts[i] = item.source_length, start, count
@@ -318,8 +318,8 @@ class DenseKVCompaction:
             tail_total += item.target_tail_length
             dense_offsets[i + 1] = selected_total + tail_total
             for group, window in enumerate(self.swa_windows):
-                if end < window:
-                    raise ValueError("Retained length must cover the sliding window")
+                if end - window < history:
+                    raise ValueError("Sliding window would overwrite committed history")
                 swa_offsets[group, i + 1] = (i + 1) * window + tail_total
                 swa_starts[group, i] = end - window
             if item.draft_cache is not None:

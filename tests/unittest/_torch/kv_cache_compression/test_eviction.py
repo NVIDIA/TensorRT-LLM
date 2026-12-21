@@ -63,7 +63,7 @@ class _FixedPositions(TokenEvictionManager):
         self.evict([request])
 
 
-def _fixed_policy(pools, pages, caches, *, window=None, extra_tokens=0):
+def _fixed_policy(pools, pages, caches, *, window=None, extra_tokens=0, device_staging=True):
     cache = make_fake_v2()
     cache.pp_layers = list(range(len(pools)))
     cache.layer_offsets = {i: i for i in cache.pp_layers}
@@ -72,7 +72,7 @@ def _fixed_policy(pools, pages, caches, *, window=None, extra_tokens=0):
     cache.tokens_per_block = pools[0].shape[-2]
     cache.num_extra_kv_tokens = extra_tokens
     cache._generation_kv_capacity_headroom = extra_tokens + 1
-    cache._page_table_materializer.uses_device_staging = True
+    cache._page_table_materializer.uses_device_staging = device_staging
     cache.get_buffers = lambda layer, kv_layout: pools[layer]
     cache._stream = torch.cuda.current_stream()
     cache.kv_cache_map = caches
@@ -121,18 +121,33 @@ def test_direct_positions_compact_two_rounds() -> None:
     assert cache.resize.call_args_list == [mock.call(8, None)] * 2
 
 
-def test_direct_positions_can_evict_prompt_tokens() -> None:
-    (pool,) = make_ramp_pools(1, pages=1, device="cuda")
+@pytest.mark.parametrize("device_staging", [False, True])
+def test_direct_positions_use_prompt_page_snapshot(device_staging) -> None:
+    (pool,) = make_ramp_pools(1, pages=2, device="cuda")
     cache = SimpleNamespace(
         is_active=True, capacity=7, history_length=0, resize=mock.Mock(return_value=True)
     )
-    policy = _fixed_policy([pool], [[0, 0, 0, 0]], {7: cache})
+    policy = _fixed_policy([pool], [[0, 0, 0, 0]], {7: cache}, device_staging=device_staging)
+    manager, moves = policy.kv_cache_manager, policy.compaction
+    assert manager.uses_device_page_table is device_staging
+    assert moves.page_tables[0].base_rows.is_cuda is device_staging
+
+    def gather(live, snapshot, ids, width):
+        snapshot[0, 0, 0].copy_(live[0, ids[0], 0, :width])
+
+    manager.index_mapper.gather_k_block_offsets.side_effect = gather
+    manager.host_kv_cache_block_offsets[0, 7, 0, 0] = 1
     policy.destinations = {7: range(3)}
     policy.positions.copy_(torch.tensor([[0, 3, 6]], dtype=torch.int32, device=pool.device))
-    expected = pool[0, :, :, [0, 3, 6]].clone()
+    expected = pool[1, :, :, [0, 3, 6]].clone()
     request = make_request(7, py_prompt_len=7)
-    policy.evict([request])
-    assert torch.equal(pool[0, :, :, :3], expected)
+    batch = policy.collect_eviction_requests([request])
+    with use_buffers(moves.last_use) as stream:
+        moves.prepare_inputs(batch, stream, [range(3)])
+        manager.host_kv_cache_block_offsets[0, 7, 0, 0] = 0
+        moves.compact(1)
+    update_cache_lengths(batch, [range(3)])
+    assert torch.equal(pool[1, :, :, :3], expected)
     assert request.py_num_compressed_tokens == 4
     cache.resize.assert_called_once_with(3, None)
 
@@ -155,8 +170,14 @@ def test_direct_positions_batch_compacts_sliding_layers_without_scoring(window):
     policy.positions.copy_(
         torch.tensor([[4, 6, 8], [5, 7, -1]], dtype=torch.int32, device=dense.device)
     )
-    policy.evict(requests, reserved_ids={0, 1})
     gather = policy.kv_cache_manager.index_mapper.gather_k_block_offsets
+    if window == 3:
+        # Request 1 would write [3, 6), but position 3 is still committed.
+        with pytest.raises(ValueError, match="committed history"):
+            policy.evict(requests, reserved_ids={0, 1})
+        gather.assert_not_called()
+        caches[1].history_length = 3
+    policy.evict(requests, reserved_ids={0, 1})
     gather.assert_called_once()
     assert gather.call_args.args[2] == [0, 1]
     for i, req in enumerate(requests):
@@ -176,7 +197,6 @@ def test_explicit_eviction_skips_missing_or_short_caches() -> None:
     method = _FixedPositions(config=SimpleNamespace())
     method.kv_cache_manager = SimpleNamespace(
         num_extra_kv_tokens=1,
-        _retained_generation_allocations={},
         kv_cache_map={
             1: SimpleNamespace(is_active=False),
             2: SimpleNamespace(is_active=True, capacity=8, history_length=4),
@@ -186,113 +206,6 @@ def test_explicit_eviction_skips_missing_or_short_caches() -> None:
     assert not method.collect_eviction_requests(
         [make_request(i, py_prompt_len=4) for i in range(3)]
     )
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("width", [0, 2])
-def test_eviction_waits_for_retained_generation_allocation(width):
-    """Retire the older batch while a connector keeps the next allocation for retry."""
-    from tensorrt_llm.bindings.internal.batch_manager import CacheType
-
-    method = make_triattention(budget=32, beta=8)
-    target = method.kv_cache_manager
-    target.kv_cache_type = CacheType.SELF
-    request = make_request(
-        7,
-        py_beam_width=1,
-        py_num_accepted_draft_tokens=width,
-        py_num_accepted_draft_tokens_indices=[],
-        py_rewind_len=0,
-    )
-    other = make_request(8)
-    cache = SimpleNamespace(
-        is_active=True,
-        capacity=39 + 1 + width,
-        history_length=0,
-        beam_width=1,
-        resize=mock.Mock(return_value=True),
-    )
-    target.kv_cache_map[7] = cache
-    target.kv_cache_map[8] = SimpleNamespace(
-        is_active=True, capacity=40, history_length=0, resize=mock.Mock(return_value=True)
-    )
-    target._allocated_draft_lens = {7: width}
-    target._inflight_draft_lens[7] = [width]
-    target._generation_draft_slots = mock.Mock(return_value=width)
-    with mocked_eviction_gpu(method) as stage:
-        for batch in ([request, other], [request]):
-            target.keep_generation_allocation(request)
-            method.evict(batch)
-            stage.assert_called_once()
-            assert stage.call_args.args[0][0].request is other
-            assert request.py_num_compressed_tokens == 0
-            assert target.try_allocate_generation(request)
-            cache.resize.assert_not_called()
-        # The retry wrote the retained slot and accepted every draft token.
-        retry = SimpleNamespace(generation_requests=[request])
-        target.update_resources(retry)
-        cache.resize.assert_called_once_with(40 + width, None)
-        cache.resize.reset_mock()
-        method.on_generation_step_end(retry)
-        (item,) = stage.call_args.args[0]
-        assert item.request is request
-        assert item.source_length == 40 + width
-        cache.resize.assert_called_once_with(32, None)
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("prepared", [False, True])
-def test_retry_compacts_before_next_forward_after_control(prepared):
-    """Three distinct successful retries used to grow 254 to 257 past width 256."""
-    from tensorrt_llm.bindings.internal.batch_manager import CacheType
-
-    mapping = Mapping(world_size=2, tp_size=2, enable_attention_dp=True)
-    policy = make_triattention(budget=128, beta=127, mapping=mapping)
-    target = policy.kv_cache_manager
-    target.kv_cache_type = CacheType.SELF
-    target.kv_connector_manager = mock.Mock(capacity_only=False)
-    busy = target.kv_connector_manager.has_pending_transfers
-    target._generation_draft_slots = lambda _: 0
-    target._allocated_draft_lens = {7: 0}
-    with mock.patch.object(policy, "_initialize_dense_kv"):
-        policy.bind_kv_cache_managers(target)
-    cache = target.kv_cache_map[7] = SimpleNamespace(
-        is_active=True, capacity=254, history_length=0, beam_width=1
-    )
-    cache.resize = lambda size, history: setattr(cache, "capacity", size) or True
-    req = make_request(7, py_beam_width=1, py_rewind_len=0)
-    req.request_id = 7
-    previous = SimpleNamespace(generation_requests=[req])
-    with (
-        mocked_eviction_gpu(policy) as stage,
-        mock.patch.object(torch.cuda, "current_stream", return_value=target._stream),
-    ):
-        for _ in range(3):
-            retry = SimpleNamespace(generation_requests=[req])
-            target._inflight_draft_lens[7] = [0, 0]
-            target._allocated_draft_lens[7] = 0
-            cache.capacity += 1
-            if prepared:
-                policy.on_generation_step_begin(retry)
-            target.keep_generation_allocation(req)
-            target.update_resources(previous)
-            policy.on_generation_step_end(previous)
-            assert target.try_allocate_generation(req)
-            busy.return_value = True
-            before = cache.capacity
-            policy.on_generation_step_begin(retry)
-            assert cache.capacity == before
-            assert not policy.collect_eviction_requests([req], reserved_ids={7})
-            busy.return_value = False
-            policy.on_generation_step_begin(retry)
-            previous = retry
-        target.update_resources(previous)
-        policy.on_generation_step_end(previous)
-        stage.assert_called_once()
-        (item,) = stage.call_args.args[0]
-        assert (item.source_length, item.target_tail_length) == (254, 1)
-        assert cache.capacity == 131
-        assert cache.capacity + req.py_num_compressed_tokens == 257
 
 
 @pytest.mark.parametrize("rows,limit,width", [(1, 4095, 128), (4, 4096, 132)])
@@ -450,10 +363,17 @@ def test_missing_context_skips_only_that_request_on_every_rank(missing_on):
         capabilities = EvictionCapabilities(kv_layouts=("dense_kv",), parallelism=("tp",))
 
         def on_context_chunk_end(self, requests):
-            return [requests[0].py_request_id] if missing_on == "local" else None
+            return (
+                [requests[0].py_request_id]
+                if missing_on == "local" and len(requests) == 2
+                else None
+            )
 
         def on_context_step_end(self, requests):
             self.completed = requests
+
+        def on_generation_step_end(self, batch):
+            self.candidates = self.collect_eviction_requests(batch.generation_requests)
 
         def should_evict(self, request, source_length):
             assert request.py_request_id not in self._missing_context_ids
@@ -466,7 +386,10 @@ def test_missing_context_skips_only_that_request_on_every_rank(missing_on):
     resources = ResourceManager({ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER: method})
     observe = resources.context_chunk_callback
     assert observe is not None
-    first, second = make_request(2**64 - 1), make_request(8)
+    first, second = [
+        make_request(i, is_first_context_chunk=True, is_last_context_chunk=True, is_finished=False)
+        for i in (2**64 - 1, 8)
+    ]
     requests = [first, second]
     cache.kv_cache_map = {
         req.py_request_id: SimpleNamespace(is_active=True, capacity=8, history_length=0)
@@ -474,22 +397,32 @@ def test_missing_context_skips_only_that_request_on_every_rank(missing_on):
     }
 
     with mock.patch.object(Distributed, "get") as group:
-        observe(requests)
+        batch = SimpleNamespace(
+            context_requests=requests,
+            context_requests_last_chunk=requests,
+            generation_requests=requests,
+        )
+        method.prepare_resources(batch)
+        observe(batch, requests)
         group.assert_not_called()
         peer = {first.py_request_id} if missing_on == "peer" else set()
         comm = group.return_value
         comm.tp_allgather.side_effect = lambda ids, **kw: [ids, peer]
         comm.tp_allgather_int64.side_effect = lambda rows, **kw: np.stack((rows, rows))
-        method.update_resources(SimpleNamespace(context_requests_last_chunk=requests))
+        method.update_resources(batch)
+        assert comm.tp_allgather.call_count == 1
+        assert comm.tp_allgather.call_args.kwargs["prefer_cpu"]
         assert method.completed == [second]
-        (item,) = method.collect_eviction_requests(requests)
+        (item,) = method.candidates
         assert item.request is second
         assert comm.tp_allgather_int64.call_count == 2
         assert bool(method._missing_context_ids) == (missing_on == "local")
         assert not method.collect_eviction_requests([])
         peer.clear()
         first.is_first_context_chunk = True
-        method.prepare_resources(SimpleNamespace(context_requests=[first]))
+        retry = SimpleNamespace(context_requests=[first])
+        method.prepare_resources(retry)
+        observe(retry, [first])
         assert [r.request for r in method.collect_eviction_requests(requests)] == requests
 
 

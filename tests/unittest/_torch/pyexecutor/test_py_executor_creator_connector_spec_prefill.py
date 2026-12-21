@@ -22,7 +22,7 @@ the connector shipped with such declarations.
 
 from collections.abc import Callable
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -44,6 +44,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.worker import (
 from tensorrt_llm._torch.pyexecutor.py_executor import _validate_connector_admission
 from tensorrt_llm._torch.pyexecutor.py_executor_creator import (
     _connector_runs_speculative_prefill_only,
+    _create_kv_connector_manager,
     _refuse_speculation_next_to_connector,
     _validate_speculative_connector_role,
 )
@@ -277,3 +278,90 @@ def test_a_context_only_connector_exempts_only_dspark(
             _refuse_speculation_next_to_connector(make_spec_config(), True, False, connector)
     else:
         _refuse_speculation_next_to_connector(make_spec_config(), True, False, connector)
+
+
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("moving", NotImplementedError),
+        ("injected", NotImplementedError),
+        ("undeclared", NotImplementedError),
+        ("mooncake_capacity", NotImplementedError),
+        ("mooncake_context", NotImplementedError),
+        ("capacity_only", None),
+        ("context_only", None),
+        ("speculative_prefill", None),
+        ("cold_pages", None),
+        ("peer_error", RuntimeError),
+        ("worker_error", ValueError),
+        ("scheduler_error", ValueError),
+    ],
+)
+def test_compression_connector_admission(case, error):
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.pyexecutor import py_executor_creator as creator
+    from tensorrt_llm._torch.pyexecutor.connectors.registry import CONNECTOR_REGISTRY
+    from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
+
+    config = SimpleNamespace(
+        algorithm="triattention", changes_physical_kv_length=case != "cold_pages"
+    )
+    module_name = "test_connector"
+    if case.startswith("mooncake"):
+        module_name = CONNECTOR_REGISTRY["mooncake-store"]["connector_module"]
+    args = SimpleNamespace(
+        kv_cache_compression_config=config,
+        kv_cache_config=SimpleNamespace(use_kv_cache_manager_v2=True, max_attention_window=None),
+        kv_connector_config=SimpleNamespace(
+            connector_module=module_name,
+            connector_worker_class="Worker",
+            connector_scheduler_class="Scheduler",
+            context_only=case in ("context_only", "mooncake_context"),
+        ),
+        extra_resource_managers={},
+        max_beam_width=1,
+        scheduler_config=Mock(),
+    )
+    if case in ("injected", "undeclared"):
+        injected = SimpleNamespace(config=config if case == "injected" else None)
+        args.extra_resource_managers[ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER] = injected
+        args.kv_cache_compression_config = None
+    mapping = SimpleNamespace(world_size=2, enable_attention_dp=False)
+    module = Mock()
+    worker = module.Worker.return_value
+    worker.capacity_only = case in ("capacity_only", "mooncake_capacity", "peer_error")
+    if case == "worker_error":
+        module.Worker.side_effect = ValueError(case)
+    if case == "scheduler_error":
+        module.Scheduler.side_effect = ValueError(case)
+    with (
+        patch.object(Distributed, "get") as group,
+        patch.object(creator.tensorrt_llm, "mpi_rank", return_value=0),
+        patch.object(
+            creator,
+            "_connector_runs_speculative_prefill_only",
+            return_value=case == "speculative_prefill",
+        ),
+        patch.object(creator, "_validate_speculative_connector_role"),
+        patch.object(creator, "KvCacheConnectorManager") as manager,
+        patch.object(creator.importlib, "import_module", return_value=module),
+    ):
+        manager.return_value = SimpleNamespace(
+            capacity_only=worker.capacity_only,
+            enable_attention_dp=False,
+            context_only=args.kv_connector_config.context_only,
+            speculative_prefill_only=case == "speculative_prefill",
+            shutdown=worker.shutdown,
+        )
+        vote = group.return_value.allreduce
+        vote.side_effect = lambda failed, **kw: failed or case == "peer_error"
+        if error:
+            with pytest.raises(error):
+                _create_kv_connector_manager(args, mapping, None, None)
+            assert worker.shutdown.call_count == int(case != "worker_error")
+        else:
+            assert _create_kv_connector_manager(args, mapping, None, None) is manager.return_value
+            worker.shutdown.assert_not_called()
+        vote.assert_called_once()
+        assert vote.call_args.args[0] == int(error is not None and case != "peer_error")
+        worker.register_forward_pass_callable.assert_not_called()
