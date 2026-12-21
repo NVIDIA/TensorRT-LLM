@@ -266,6 +266,71 @@ def _bind_listening_socket(
     raise last_err
 
 
+# AF_UNIX sun_path byte limit excluding trailing NUL (108-1 on Linux, 104-1 on BSD/macOS).
+_UNIX_SOCKET_PATH_MAX = 107 if sys.platform.startswith("linux") else 103
+
+
+def _unix_socket_dir_fits(directory: str, filenames: tuple[str, ...]) -> bool:
+    """Return True if every socket filename under ``directory`` fits within AF_UNIX limits."""
+    return all(
+        len(os.fsencode(os.path.join(directory, name))) <= _UNIX_SOCKET_PATH_MAX
+        for name in filenames
+    )
+
+
+def _allocate_unix_socket_path(
+    base_dir: str,
+    filename: str = "launcher.sock",
+    *,
+    num_frontends: int = 1,
+) -> tuple[str, str | None]:
+    """Return ``(socket_path, owned_temp_dir)`` within the platform AF_UNIX path limit.
+
+    Checks both ``filename`` and the longest sibling tokenization socket
+    (``tokenize-<max_frontend_id>.sock``) that frontends create in ``os.path.dirname(socket_path)``.
+    """
+    max_fe_id = max(0, int(num_frontends) - 1)
+    sibling_name = f"tokenize-{max_fe_id}.sock"
+    base_names = (filename, sibling_name)
+    if _unix_socket_dir_fits(base_dir, base_names):
+        return os.path.join(base_dir, filename), None
+
+    parent_candidates: list[str] = []
+    for p in (tempfile.gettempdir(), "/tmp"):
+        if p and p not in parent_candidates:
+            parent_candidates.append(p)
+
+    fallback_name = "l.sock"
+    fallback_names = (fallback_name, sibling_name)
+    last_err: OSError | None = None
+    for parent_dir in parent_candidates:
+        if not os.path.isdir(parent_dir):
+            continue
+        short_dir: str | None = None
+        try:
+            short_dir = tempfile.mkdtemp(prefix="tllm_u_", dir=parent_dir)
+            if not _unix_socket_dir_fits(short_dir, fallback_names):
+                with contextlib.suppress(OSError):
+                    os.rmdir(short_dir)
+                continue
+            os.chmod(short_dir, 0o700)
+            return os.path.join(short_dir, fallback_name), short_dir
+        except OSError as exc:
+            last_err = exc
+            if short_dir is not None:
+                with contextlib.suppress(OSError):
+                    os.rmdir(short_dir)
+            continue
+
+    msg = (
+        f"Unable to allocate AF_UNIX socket pathname within {_UNIX_SOCKET_PATH_MAX} bytes "
+        f"(base_dir={base_dir!r}, num_frontends={num_frontends})"
+    )
+    if last_err is not None:
+        raise OSError(msg) from last_err
+    raise OSError(msg)
+
+
 def _bind_unix_listening_socket(path: str, *, backlog: int = 256) -> socket.socket:
     if os.path.exists(path):
         with contextlib.suppress(OSError):
@@ -643,6 +708,7 @@ class ProcManager:
         self._affinity_sockets: list[socket.socket] = []
         self._launcher_uds_socket: socket.socket | None = None
         self._launcher_uds_path: str | None = None
+        self._launcher_uds_dir: str | None = None
         self._prom_multiproc_dir: str | None = None
         self._bound_port: int = spec.port
         self._frontends: list[_FrontendSlot] = []
@@ -773,7 +839,9 @@ class ProcManager:
                 base_dir = self._extra_temp_dir
             self._prom_multiproc_dir = os.path.join(base_dir, "prom")
             os.makedirs(self._prom_multiproc_dir, mode=0o700, exist_ok=True)
-            self._launcher_uds_path = os.path.join(base_dir, "launcher.sock")
+            self._launcher_uds_path, self._launcher_uds_dir = _allocate_unix_socket_path(
+                base_dir, "launcher.sock", num_frontends=self.spec.num_frontends
+            )
             self._launcher_uds_socket = _bind_unix_listening_socket(self._launcher_uds_path)
 
     def _spawn_engine(self) -> None:
@@ -1429,6 +1497,10 @@ class ProcManager:
                 "could not be confirmed"
             )
 
+        self._launcher_uds_path = None
+        if self._launcher_uds_dir and os.path.isdir(self._launcher_uds_dir):
+            shutil.rmtree(self._launcher_uds_dir, ignore_errors=True)
+        self._launcher_uds_dir = None
         if self._ipc_dir and os.path.isdir(self._ipc_dir):
             shutil.rmtree(self._ipc_dir, ignore_errors=True)
         if self._extra_temp_dir and os.path.isdir(self._extra_temp_dir):

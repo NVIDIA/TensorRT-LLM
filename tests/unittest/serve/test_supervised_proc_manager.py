@@ -22,11 +22,13 @@ import json
 import os
 import secrets
 import select
+import shutil
 import signal
 import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -2828,3 +2830,248 @@ def test_engine_main_start_shutdown_handoff_no_shutdown_before_start() -> None:
             mon.register_callback(tool_id, mon.events.INSTRUCTION, None)
             mon.free_tool_id(tool_id)
             parent_ch2.close()
+
+
+def test_allocate_unix_socket_path_boundaries_siblings_and_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify exact AF_UNIX byte limits, sibling tokenization socket headroom, and error fallbacks."""
+    from tensorrt_llm.serve._supervised import proc_manager as pm_mod
+    from tensorrt_llm.serve._supervised.proc_manager import (
+        _UNIX_SOCKET_PATH_MAX,
+        _allocate_unix_socket_path,
+    )
+
+    # 1 & 2. Short base_dir, exact boundary, and +1 byte sibling overflow under a guaranteed-short /tmp root.
+    with tempfile.TemporaryDirectory(prefix="tb_", dir="/tmp") as tb:
+        short_root = Path(tb)
+        short_base = short_root / "s"
+        short_base.mkdir(mode=0o700)
+        sock_path, owned_dir = _allocate_unix_socket_path(str(short_base), num_frontends=2)
+        assert owned_dir is None
+        assert sock_path == os.path.join(str(short_base), "launcher.sock")
+
+        # For num_frontends=100, sibling "tokenize-99.sock" (16B) is longer than "launcher.sock" (13B).
+        sibling = "tokenize-99.sock"
+        exact_dir_len = _UNIX_SOCKET_PATH_MAX - 1 - len(sibling)
+        base_prefix = str(short_root) + "/"
+        pad_exact = exact_dir_len - len(os.fsencode(base_prefix))
+        assert pad_exact > 0
+        exact_dir = short_root / ("a" * pad_exact)
+        exact_dir.mkdir(mode=0o700)
+        assert len(os.fsencode(os.path.join(str(exact_dir), sibling))) == _UNIX_SOCKET_PATH_MAX
+        p_exact, d_exact = _allocate_unix_socket_path(str(exact_dir), num_frontends=100)
+        assert d_exact is None
+        assert p_exact == os.path.join(str(exact_dir), "launcher.sock")
+
+        # +1 byte: launcher.sock still <= MAX (by 2 bytes), but tokenize-99.sock is MAX+1 -> fallback!
+        over_dir = short_root / ("a" * (pad_exact + 1))
+        over_dir.mkdir(mode=0o700)
+        assert (
+            len(os.fsencode(os.path.join(str(over_dir), "launcher.sock"))) <= _UNIX_SOCKET_PATH_MAX
+        )
+        assert len(os.fsencode(os.path.join(str(over_dir), sibling))) == _UNIX_SOCKET_PATH_MAX + 1
+        p_over, d_over = _allocate_unix_socket_path(str(over_dir), num_frontends=100)
+        try:
+            assert d_over is not None and os.path.isdir(d_over)
+            assert len(os.fsencode(p_over)) <= _UNIX_SOCKET_PATH_MAX
+            assert len(os.fsencode(os.path.join(d_over, sibling))) <= _UNIX_SOCKET_PATH_MAX
+        finally:
+            if d_over:
+                shutil.rmtree(d_over, ignore_errors=True)
+
+    # 3. Multibyte UTF-8 directory exceeding byte limit while character length stays <= limit
+    #    for both launcher.sock and the longest sibling socket (tokenize-1.sock).
+    utf8_root = Path(tempfile.mkdtemp(prefix="tu_", dir="/tmp"))
+    try:
+        sibling_u = "tokenize-1.sock"
+        prefix_bytes = len(os.fsencode(str(utf8_root) + "/"))
+        # Each "é" is 1 char / 2 UTF-8 bytes; choose count so bytes > MAX while chars <= MAX.
+        min_chars = (_UNIX_SOCKET_PATH_MAX - prefix_bytes - 1 - len("launcher.sock")) // 2 + 1
+        max_chars = _UNIX_SOCKET_PATH_MAX - len(str(utf8_root) + "/") - 1 - len(sibling_u)
+        assert min_chars <= max_chars
+        utf8_dir = utf8_root / ("é" * min_chars)
+        utf8_dir.mkdir(mode=0o700)
+        utf8_launcher = os.path.join(str(utf8_dir), "launcher.sock")
+        utf8_sibling = os.path.join(str(utf8_dir), sibling_u)
+        assert len(utf8_launcher) <= _UNIX_SOCKET_PATH_MAX
+        assert len(utf8_sibling) <= _UNIX_SOCKET_PATH_MAX
+        assert len(os.fsencode(utf8_launcher)) > _UNIX_SOCKET_PATH_MAX
+        p_utf8, d_utf8 = _allocate_unix_socket_path(str(utf8_dir), num_frontends=2)
+        try:
+            assert d_utf8 is not None and os.path.isdir(d_utf8)
+            assert len(os.fsencode(p_utf8)) <= _UNIX_SOCKET_PATH_MAX
+            assert len(os.fsencode(os.path.join(d_utf8, sibling_u))) <= _UNIX_SOCKET_PATH_MAX
+        finally:
+            if d_utf8:
+                shutil.rmtree(d_utf8, ignore_errors=True)
+    finally:
+        shutil.rmtree(utf8_root, ignore_errors=True)
+
+    # 4. Injected chmod failure on a guaranteed-short first candidate cleans up and falls back to /tmp.
+    first_tmp = Path(tempfile.mkdtemp(prefix="t1_", dir="/tmp"))
+    try:
+        long_base = tmp_path / ("x" * 95) / "ipc_dir"
+        long_base.mkdir(parents=True, mode=0o700)
+        monkeypatch.setenv("TMPDIR", str(first_tmp))
+        monkeypatch.setattr(tempfile, "tempdir", None)
+        real_chmod = os.chmod
+        chmod_failures = 0
+
+        def _fail_first_chmod(path: str, mode: int) -> None:
+            nonlocal chmod_failures
+            if os.path.dirname(path) == str(first_tmp):
+                chmod_failures += 1
+                raise PermissionError("injected chmod failure")
+            real_chmod(path, mode)
+
+        monkeypatch.setattr(pm_mod.os, "chmod", _fail_first_chmod)
+        p_fb, d_fb = _allocate_unix_socket_path(str(long_base), num_frontends=2)
+        try:
+            assert chmod_failures == 1
+            assert d_fb is not None and os.path.dirname(d_fb) == "/tmp"
+            assert os.listdir(first_tmp) == []
+            assert stat.S_IMODE(os.stat(d_fb).st_mode) == 0o700
+        finally:
+            if d_fb:
+                shutil.rmtree(d_fb, ignore_errors=True)
+
+        # 5. Injected mkdtemp failure on first candidate also falls back to /tmp.
+        monkeypatch.setattr(pm_mod.os, "chmod", real_chmod)
+        real_mkdtemp = tempfile.mkdtemp
+        mkdtemp_failures = 0
+
+        def _fail_first_mkdtemp(*args: object, **kwargs: object) -> str:
+            nonlocal mkdtemp_failures
+            if kwargs.get("dir") == str(first_tmp):
+                mkdtemp_failures += 1
+                raise PermissionError("injected mkdtemp failure")
+            return real_mkdtemp(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(pm_mod.tempfile, "mkdtemp", _fail_first_mkdtemp)
+        p_fb2, d_fb2 = _allocate_unix_socket_path(str(long_base), num_frontends=2)
+        try:
+            assert mkdtemp_failures == 1
+            assert d_fb2 is not None and os.path.dirname(d_fb2) == "/tmp"
+        finally:
+            if d_fb2:
+                shutil.rmtree(d_fb2, ignore_errors=True)
+    finally:
+        shutil.rmtree(first_tmp, ignore_errors=True)
+
+
+def test_launcher_uds_long_ipc_dir_uses_short_private_dir_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When ipc_dir/launcher.sock exceeds AF_UNIX limit, supervisor uses a short 0o700 dir and removes it."""
+    from tensorrt_llm.serve._supervised import proc_manager as pm_mod
+    from tensorrt_llm.serve._supervised.proc_manager import (
+        _UNIX_SOCKET_PATH_MAX,
+        _allocate_unix_socket_path,
+    )
+
+    long_base = tmp_path / ("x" * 95) / "ipc_dir"
+    long_base.mkdir(parents=True, mode=0o700)
+    assert len(os.fsencode(os.path.join(str(long_base), "launcher.sock"))) > _UNIX_SOCKET_PATH_MAX
+
+    # Even if TMPDIR itself is too long, fallback to /tmp still produces a bindable path.
+    long_tmpdir = tmp_path / ("t" * 95)
+    long_tmpdir.mkdir(mode=0o700)
+    monkeypatch.setenv("TMPDIR", str(long_tmpdir))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    sock_path, owned_dir = _allocate_unix_socket_path(
+        str(long_base), "launcher.sock", num_frontends=2
+    )
+    try:
+        assert owned_dir is not None and os.path.isdir(owned_dir)
+        assert stat.S_IMODE(os.stat(owned_dir).st_mode) == 0o700
+        assert len(os.fsencode(sock_path)) <= _UNIX_SOCKET_PATH_MAX
+        assert len(os.fsencode(os.path.join(owned_dir, "tokenize-1.sock"))) <= _UNIX_SOCKET_PATH_MAX
+    finally:
+        if owned_dir:
+            shutil.rmtree(owned_dir, ignore_errors=True)
+
+    # Partial bind failure cleans up owned short dir via _cleanup_resources() and is idempotent.
+    bind_fail_ipc = tmp_path / ("b" * 95) / "ipc"
+    bind_fail_ipc.mkdir(parents=True, mode=0o700)
+    pm_fail = ProcManager(
+        SupervisorSpec(
+            instance_id="long-uds-bind-fail",
+            mode="local_mpi",
+            frontend_kind="python",
+            frontend_cmd=[sys.executable, "-c", "pass"],
+            num_frontends=2,
+            host="127.0.0.1",
+            port=0,
+            engine_config={"ipc_dir": str(bind_fail_ipc)},
+            frontend_config={"host": "127.0.0.1"},
+        )
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            pm_mod,
+            "_bind_unix_listening_socket",
+            lambda _path: (_ for _ in ()).throw(OSError("injected bind failure")),
+        )
+        with pytest.raises(OSError, match="injected bind failure"):
+            pm_fail._bind_sockets()
+    leaked_dir = pm_fail._launcher_uds_dir
+    assert leaked_dir is not None and os.path.isdir(leaked_dir)
+    pm_fail._cleanup_resources()
+    assert not os.path.exists(leaked_dir)
+    assert pm_fail._launcher_uds_dir is None
+    assert pm_fail._launcher_uds_path is None
+    pm_fail._cleanup_resources()
+
+    # Full 2-frontend ProcManager lifecycle with an oversized ipc_dir path.
+    marker_dir = tmp_path / "long_uds_markers"
+    marker_dir.mkdir()
+    report_addr = tmp_path / "long_uds.addr"
+    engine_script = _write_fake_engine_script(tmp_path)
+    fe_script = _write_fake_python_frontend_script(tmp_path)
+    eng_cfg = _make_engine_cfg(
+        long_base,
+        engine_script,
+        num_lanes=2,
+        behavior={"mode": "normal", "marker_dir": str(marker_dir)},
+    )
+    assert (
+        len(os.fsencode(os.path.join(eng_cfg["ipc_dir"], "launcher.sock"))) > _UNIX_SOCKET_PATH_MAX
+    )
+    pm = ProcManager(
+        SupervisorSpec(
+            instance_id="long-uds-test",
+            mode="local_mpi",
+            frontend_kind="python",
+            frontend_cmd=[sys.executable, str(fe_script)],
+            num_frontends=2,
+            host="127.0.0.1",
+            port=0,
+            report_addr=str(report_addr),
+            engine_config=eng_cfg,
+            frontend_config={"host": "127.0.0.1", "marker_dir": str(marker_dir)},
+            drain_timeout_ms=2000,
+        )
+    )
+    rc_box: list[int] = []
+    t = threading.Thread(target=lambda: rc_box.append(pm.run()))
+    t.start()
+    uds_dir_seen: str | None = None
+    try:
+        _wait_until(lambda: pm.phase == "SERVING", timeout=30.0)
+        uds_dir_seen = pm._launcher_uds_dir
+        assert uds_dir_seen is not None and os.path.isdir(uds_dir_seen)
+        assert stat.S_IMODE(os.stat(uds_dir_seen).st_mode) == 0o700
+        assert pm._launcher_uds_path is not None
+        assert len(os.fsencode(pm._launcher_uds_path)) <= _UNIX_SOCKET_PATH_MAX
+        pm.request_stop()
+        t.join(timeout=30.0)
+        assert not t.is_alive()
+        assert rc_box == [0]
+        assert not os.path.exists(uds_dir_seen)
+        assert not Path(eng_cfg["ipc_dir"]).exists()
+    finally:
+        pm.request_stop()
+        t.join(timeout=5.0)
+        if uds_dir_seen and os.path.exists(uds_dir_seen):
+            shutil.rmtree(uds_dir_seen, ignore_errors=True)
