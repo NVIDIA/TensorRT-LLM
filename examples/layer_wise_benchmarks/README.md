@@ -188,7 +188,7 @@ A modeling_v2 target (Kimi K3.1 on SM107, for example) runs its layers as one fo
 - **Layers:** `layer_indices` must be `0..N-1`. The config, the checkpoint and the ModelOpt per-layer quantization config are cut to the first N layers while the model loads, and nothing else is built. A window `[a, b)` is the difference of two runs.
 - **Serving settings:** the executor is built from `TorchLlmArgs` derived from the options above (parallelism, `max_batch_size`, `max_seq_len`, `kv_cache_dtype`, …) and merged with `llm_args` (a mapping in the config file, or `--llm-args <yaml>`). Speculative decoding, sparse attention and MoE backend come from there, as in serving.
 - **CUDA graphs:** with `use_cuda_graph` the executor captures `batch_size` during its warmup. Each measured step must replay a captured graph, or the run stops: an eager step runs other kernels.
-- **Shapes:** In GEN, every request has `seq_len_kv_cache` cached tokens and `seq_len_q` tokens per step (1 + the draft length the speculative config sets). In CTX, every request is a fresh prompt of `seq_len_q` tokens. Use eager execution, `seq_len_kv_cache: 0`, no drafter and enough sequence capacity for one output token.
+- **Shapes:** In GEN, every request has `seq_len_kv_cache` cached tokens and `seq_len_q` tokens per step (1 + the draft length the speculative config sets). In CTX, every request is a fresh prompt of `seq_len_q` tokens. Disable decode and prefill graphs (`prefill_cuda_graph_backend: disabled`). Use `seq_len_kv_cache: 0`, no drafter and enough sequence capacity for one output token.
 - **Data:** every cache pool (KV, indexer, recurrent state) is refilled with the same seeded random bytes before each problem size, and input token ids are seeded random. Use `--align-kv-pages` for repeatable logical history on supported models. A physical pool seed alone does not account for page rotation.
 - **Timing:** with graphs, the reported time runs from just before the CUDA graph replay to the end of the step; a second line reports the step including the engine's host-side input preparation. Eager timing spans the engine forward including input preparation.
 - **Startup:** the executor's warmup JIT-compiles kernels, autotunes and captures graphs before the first step. Keep `max_num_tokens` at its default (`max(batch_size) * max(seq_len_q)`): the autotuner tunes every bucket up to it, and a serving-sized 8192 adds minutes. Put several `batch_size` / `seq_len_kv_cache` values in one run instead of one run per shape; the graph of each batch size is captured once at startup. To reuse work across runs, point `TLLM_AUTOTUNER_CACHE_PATH` at a file (a per-rank cache is loaded at startup and saved at exit) and keep the JIT caches (`TRTLLM_CACHE_DIR`, `TRITON_CACHE_DIR`, `CUTE_DSL_CACHE_DIR`, a per-rank `DG_JIT_CACHE_DIR`) on persistent storage instead of node-local `/tmp`.
@@ -216,8 +216,9 @@ The initial verification tokens and KV contents are synthetic. The check
 validates proposal shape and vocabulary bounds. A step does not measure an
 acceptance rate, generated-token throughput or service latency.
 
-Use `--align-kv-pages` with the engine backend to seed active pages in logical
-request order when the physical page assignments change. This option requires
+Use `--align-kv-pages` with the engine backend to seed each buffer by global layer,
+cache role, request ID and logical block. The same history is generated for shared
+layers even if the prefix changes pool packing or physical slots rotate. This option requires
 GEN, GPU-only KV manager V2 pools, no recurrent state and block reuse disabled.
 For speculative decoding it supports the embedded V4.1 DSpark worker with shared
 KV, fixed draft width, attention TP and overlap scheduling disabled. Each

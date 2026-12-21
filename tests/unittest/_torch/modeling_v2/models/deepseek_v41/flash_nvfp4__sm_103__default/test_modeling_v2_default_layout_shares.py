@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from _v41_util import check_prefix_owner_plan
 
 from tensorrt_llm.mapping import Mapping
 
@@ -19,6 +20,7 @@ pytestmark = pytest.mark.skipif(
 
 _PKG = "tensorrt_llm._torch.modeling_v2.models.deepseek_v41"
 _CFG = SimpleNamespace(
+    num_hidden_layers=40,
     hidden_size=5120, head_dim=512, qk_rope_head_dim=64, num_attention_heads=64, q_lora_rank=1280, o_lora_rank=1024,
     o_groups=8, sliding_window=128, compress_ratios=[0, 0] + [2] * 18 + [1] * 20, kv_source_layer_ids=[2, 8, 14, 20],
     index_source_layer_ids=[2, 8, 14, 20, 24, 28, 32, 36], candidate_source_layer_id=20, candidate_block_size=8,
@@ -115,3 +117,11 @@ def test_each_rank_holds_its_piece(layout):
     # every (expert window, intermediate slice) is held by exactly world / (moe_tp * moe_ep) = 1 rank
     assert len(experts) == world == moe_tp * moe_ep
     assert sorted(heads) == ([0] * world if adp else list(range(world)))
+
+
+@pytest.mark.parametrize("kind", ["dp", "tp"])
+def test_prefix_owner_plan(kind: str) -> None:
+    module = importlib.import_module(
+        f"{_PKG}.flash_nvfp4__sm_103__default.attention_{kind}.attention"
+    )
+    check_prefix_owner_plan(module, _CFG)

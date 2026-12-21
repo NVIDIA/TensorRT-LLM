@@ -18,6 +18,7 @@ cheaper than in serving.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import inspect
 import json
 import os
@@ -33,7 +34,7 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.speculative.utils import get_draft_kv_cache_manager
 from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
-from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig, PrefillCudaGraphBackend, TorchLlmArgs
 from tensorrt_llm.logger import logger
 
 from . import layer_truncation
@@ -117,46 +118,42 @@ def fill_random_(regions: list[torch.Tensor], seed: int) -> None:
     2 and FP8 E4M3 never hits its NaN codes, so the pools stay readable whatever format a layer
     stores.
     """
-    generator = torch.Generator(device="cuda").manual_seed(seed)
+    if not regions:
+        return
+    generator = torch.Generator(device=regions[0].device).manual_seed(seed)
     for region in regions:
         region.random_(0, 64, generator=generator)
 
 
-def _fill_slots(
-    views: list[tuple[int, torch.Tensor]], slots: list[int], generator: torch.Generator
-) -> None:
-    """Seed live pages in request order. Never index across unmapped address ranges."""
-    for slot in slots:
-        for first, data in views:
-            if first <= slot < first + len(data):
-                data[slot - first].random_(0, 64, generator=generator)
-                break
-        else:
-            raise RuntimeError(f"KV slot {slot} outside mapped memory")
+def _slot_view(views: list[tuple[int, torch.Tensor]], slot: int) -> torch.Tensor:
+    """Select one physical slot without crossing unmapped address ranges."""
+    for first, data in views:
+        if first <= slot < first + len(data):
+            return data[slot - first]
+    raise RuntimeError(f"KV slot {slot} outside mapped memory")
 
 
 def _fill_logical_pages_(
     manager, batch: ScheduledRequests, regions: list[torch.Tensor], seed: int
 ) -> None:
-    """Make the generated history repeatable as KV manager V2 rotates physical slots."""
+    """Keep live history stable across page rotation and changes to the layer prefix."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.sharing._layout import global_layer_ids
     from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX, CacheTier
 
+    if not regions:
+        raise RuntimeError("logical KV fill requires mapped GPU memory")
     mapped = {region.data_ptr(): region for region in regions}
-    generator = torch.Generator(device="cuda").manual_seed(seed)
-    caches = [manager.kv_cache_map[r.py_request_id] for r in batch.generation_requests]
-    if any(not c.is_active or c.has_scratch_slots for c in caches):
+    generator = torch.Generator(device=regions[0].device)
+    internal = [int(i) for group_ids in manager.impl.layer_grouping for i in group_ids]
+    layers = dict(zip(internal, global_layer_ids(manager, internal), strict=True))
+    caches = [
+        (r.py_request_id, manager.kv_cache_map[r.py_request_id]) for r in batch.generation_requests
+    ]
+    if any(not c.is_active or c.has_scratch_slots for _, c in caches):
         raise RuntimeError("expected active, committed history without scratch slots")
-    for group in sorted(manager.impl.pool_group_descs, key=lambda g: int(g.pool_group_index)):
-        slots = []
-        for layer in sorted(int(v.layer_group_id) for v in group.slot_desc.variants):
-            for cache in caches:
-                pages = cache.get_base_page_indices(layer)[: cache.num_blocks]
-                # Old SWA blocks can have no backing page. The same logical
-                # positions are absent at every replay of this shape.
-                slots.extend(int(page) for page in pages if page != BAD_PAGE_INDEX)
-        if not slots or len(set(slots)) != len(slots):
-            raise RuntimeError("logical KV fill requires distinct live slots")
-        for pool in sorted(group.pools, key=lambda p: int(p.pool_index)):
+    for group in manager.impl.pool_group_descs:
+        pools = {}
+        for pool in group.pools:
             if pool.storage_medium != CacheTier.GPU_MEM:
                 raise RuntimeError("logical KV fill requires GPU pools")
             stride = int(pool.slot_bytes)
@@ -170,7 +167,36 @@ def _fill_logical_pages_(
                 if data is None or data.numel() != end - start or start % stride or end % stride:
                     raise RuntimeError("incomplete physical KV slot mapping")
                 views.append((start // stride, data.view(-1, stride)))
-            _fill_slots(views, slots, generator)
+            pools[int(pool.pool_index)] = views
+
+        seen = set()
+        for variant in group.slot_desc.variants:
+            live = []
+            for request_id, cache in caches:
+                pages = cache.get_base_page_indices(variant.layer_group_id)[: cache.num_blocks]
+                for block, page in enumerate(pages):
+                    if page == BAD_PAGE_INDEX:
+                        continue
+                    slot = int(page)
+                    if slot in seen:
+                        raise RuntimeError("logical KV fill requires distinct live slots")
+                    seen.add(slot)
+                    live.append((request_id, block, slot))
+
+            # A physical slot can pack several layers and roles in a depth-dependent order.
+            for index, buffer in enumerate(variant.coalesced_buffers):
+                width = int(buffer.single_buffer_size)
+                views = pools[index]
+                for request_id, block, slot in live:
+                    data = _slot_view(views, slot)
+                    for offset, key in enumerate(buffer.buffer_ids):
+                        layer = layers[int(key.layer_id)]
+                        identity = f"{seed}:{layer}:{request_id}:{block}:{key.role}".encode()
+                        digest = hashlib.blake2b(identity, digest_size=8).digest()
+                        generator.manual_seed(int.from_bytes(digest, "little"))
+                        data.narrow(0, offset * width, width).random_(0, 64, generator=generator)
+        if not seen:
+            raise RuntimeError("logical KV fill requires distinct live slots")
 
 
 def prefix_num_layers(layer_indices: list[int]) -> int:
@@ -301,7 +327,8 @@ class EngineRunner:
                 raise ValueError("logical KV alignment only supports V4.1 DSpark or no drafter")
             return None
         if (
-            not spec.draft_is_embedded_in_target
+            not isinstance(spec, DSparkDecodingConfig)
+            or not spec.draft_is_embedded_in_target
             or spec.enable_confidence_scheduling
             or worker._context_kv_only
             or worker._draft_kv_manager is not self.kv_cache_manager
@@ -469,10 +496,12 @@ class EngineRunner:
             0, vocab_size, (batch_size, seq_len_q), dtype=torch.int32, generator=generator
         )
         if run_type == "CTX":
+            prefill_backend = self.model_engine.llm_args.prefill_cuda_graph_backend
             if (
                 request_id_begin
                 or seq_len_kv_cache
                 or expect_graph
+                or prefill_backend != PrefillCudaGraphBackend.DISABLED
                 or self.model_engine.spec_config is not None
             ):
                 raise ValueError(
