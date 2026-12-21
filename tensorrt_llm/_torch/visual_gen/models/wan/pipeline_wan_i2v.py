@@ -124,7 +124,9 @@ class WanImageToVideoPipeline(BasePipeline):
 
         super().__init__(pipeline_config)
 
-    def _compute_wan_timestep_embedding(self, module, timestep=None, **kwargs):
+    def _compute_wan_timestep_embedding(
+        self, module, timestep=None, encoder_hidden_states=None, **kwargs
+    ):
         """Compute timestep embedding for Wan I2V transformer.
 
         Returns timestep_proj when use_ret_steps=True (matches ret_steps coefficient
@@ -141,7 +143,7 @@ class WanImageToVideoPipeline(BasePipeline):
         if t_freq.dtype != te_dtype and te_dtype != torch.int8:
             t_freq = t_freq.to(te_dtype)
 
-        t_emb = ce.time_embedder(t_freq)
+        t_emb = ce.time_embedder(t_freq).type_as(encoder_hidden_states)
 
         teacache = self.pipeline_config.teacache
         if teacache is not None and teacache.use_ret_steps:

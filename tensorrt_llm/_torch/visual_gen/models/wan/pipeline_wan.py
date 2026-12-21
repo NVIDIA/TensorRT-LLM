@@ -159,7 +159,9 @@ class WanPipeline(BasePipeline):
         super().cleanup()
         self._vsa_metadata_builder.clear()
 
-    def _compute_wan_timestep_embedding(self, module, timestep=None, **kwargs):
+    def _compute_wan_timestep_embedding(
+        self, module, timestep=None, encoder_hidden_states=None, **kwargs
+    ):
         """Compute timestep embedding for WAN transformer.
 
         WAN uses a condition_embedder with timesteps_proj and time_embedder layers.
@@ -184,7 +186,7 @@ class WanPipeline(BasePipeline):
         if t_freq.dtype != te_dtype and te_dtype != torch.int8:
             t_freq = t_freq.to(te_dtype)
 
-        t_emb = ce.time_embedder(t_freq)
+        t_emb = ce.time_embedder(t_freq).type_as(encoder_hidden_states)
 
         teacache = self.pipeline_config.teacache
         if teacache is not None and teacache.use_ret_steps:
