@@ -66,6 +66,13 @@ QA_PERF_HARNESS_SOURCES = {
 }
 QA_PERF_FUNCTIONAL_TEST = "unittest/others/test_perf_qa_functional.py"
 
+# List a shared MoE helper only if each consumer is a test module with a direct, static import.
+_MOE_SHARED_TEST_HELPERS = {
+    "tests/unittest/_torch/moe/megamoe_ugpu_test_utils.py",
+    "tests/unittest/_torch/moe/megamoe_staging_test_utils.py",
+    "tests/unittest/_torch/moe/megamoe_live_rows_test_utils.py",
+}
+
 M3_UNIT_DIR = "unittest/_torch/modeling_v2/models/minimax_m3"
 _M3_SM107_TARGETS = {tp: f"{M3_UNIT_DIR}/minimax_m3_nvfp4__sm_107__tp{tp}" for tp in (2, 4, 8)}
 _M3_SM107_ROUTER_TESTS = {
@@ -425,6 +432,21 @@ class TestsDefRule(Rule):
         accuracy/references/*.yaml diffs are refined to per-test-class
         anchors via the model-name mapping.
         """
+        if git_path in _MOE_SHARED_TEST_HELPERS:
+            # Keep directory coverage if a helper disappears or another helper imports it.
+            if not (self._repo_root / git_path).is_file():
+                return [yaml_path]
+            anchors = []
+            for path in sorted(self._test_module_references.static_importer_paths(git_path)):
+                if not path.startswith("tests/unittest/") or not Path(path).name.startswith(
+                    "test_"
+                ):
+                    return [yaml_path]
+                key = self.yaml_index.git_path_to_yaml_key(path)
+                if not key or not self.yaml_index.find_match_for_path(key):
+                    return [yaml_path]
+                anchors.append(key)
+            return anchors or [yaml_path]
         if git_path in MODELING_V2_TEST_GROUPS and not Path(git_path).name.startswith("test_"):
             return [yaml_path]
         import_consumers = _direct_test_importers(
@@ -766,18 +788,18 @@ class TestsDefRule(Rule):
                     if yaml_path is not None
                     else []
                 )
-                whole_file = anchors == [yaml_path]
+                include_group = anchors == [yaml_path] or git_path in _MOE_SHARED_TEST_HELPERS
                 # Package-file anchors keep directory scopes at their own level.
                 group_anchors = [
                     path if path.endswith(".py") else f"{path}/__init__.py"
                     for path in MODELING_V2_TEST_GROUPS.get(git_path, ())
                 ]
-                if whole_file:
+                if include_group:
                     anchors = list(dict.fromkeys([*anchors, *group_anchors]))
                 file_bf, _ = lookup_paths_into_block_filters(
                     self.yaml_index, [*anchors, *importer_anchors]
                 )
-                if group_anchors and not whole_file:
+                if group_anchors and not include_group:
                     group_bf, _ = lookup_paths_into_block_filters(self.yaml_index, group_anchors)
                     for key, prefixes in group_bf.items():
                         # A scoped anchor still runs a whole registered directory. Keep

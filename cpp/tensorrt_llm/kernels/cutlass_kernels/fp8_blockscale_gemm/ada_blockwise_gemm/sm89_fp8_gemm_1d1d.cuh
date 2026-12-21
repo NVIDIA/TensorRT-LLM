@@ -55,6 +55,21 @@ struct AdaBlockwiseGemmKernel
     using ElementOutput = typename KT::ElementOutput;
     using ElementBlockScale = typename KT::ElementBlockScale;
 
+    CUTLASS_DEVICE AdaBlockwiseGemmKernel()
+        : mTileM(blockIdx.x)
+        , mTileN(blockIdx.y)
+    {
+    }
+
+    CUTLASS_DEVICE AdaBlockwiseGemmKernel(uint32_t tileM, uint32_t tileN)
+        : mTileM(tileM)
+        , mTileN(tileN)
+    {
+    }
+
+    uint32_t mTileM;
+    uint32_t mTileN;
+
     // Factory invocation
     CUTLASS_DEVICE
     void invoke(uint32_t shape_m, uint32_t shape_n, uint32_t shape_k, void const* A, void const* B, void* D,
@@ -91,7 +106,7 @@ struct AdaBlockwiseGemmKernel
         auto mSFB_nk = cute::make_tensor(
             cute::make_gmem_ptr(ptr_scale_b), cute::make_shape(ScaleN, ScaleK), cute::make_stride(ScaleK, cute::_1{}));
 
-        auto cta_coord = cute::make_coord(blockIdx.x, blockIdx.y, cute::_);                          // (m,n,k)
+        auto cta_coord = cute::make_coord(mTileM, mTileN, cute::_);                                  // (m,n,k)
         auto gA
             = cute::local_tile(mA_mk, typename KT::TileShape{}, cta_coord, cute::Step<_1, X, _1>{}); // (BLK_M,BLK_K,k)
         auto gB
@@ -142,15 +157,15 @@ struct AdaBlockwiseGemmKernel
 
         // copy rf -> gmem
         auto mO = cute::make_tensor(cute::make_gmem_ptr(o), cute::make_shape(M, N), cute::make_stride(N, cute::_1{}));
-        auto cta_coord = cute::make_coord(blockIdx.x, blockIdx.y, cute::_);
+        auto cta_coord = cute::make_coord(mTileM, mTileN, cute::_);
         auto gO = cute::local_tile(mO, typename KT::TileShape{}, cta_coord, cute::Step<cute::_1, cute::_1, X>{});
         auto cO = cute::make_identity_tensor(cute::make_shape(cute::Int<KT::kTileM>{}, cute::Int<KT::kTileN>{}));
         auto tRG_rO = thr_copy_S2G.retile_S(tSR_rO);
         auto tRG_gO = thr_copy_S2G.partition_D(gO);
         auto tRG_cO = thr_copy_S2G.partition_D(cO);
 
-        int residue_m = M - KT::kTileM * blockIdx.x;
-        int residue_n = N - KT::kTileN * blockIdx.y;
+        int residue_m = M - KT::kTileM * mTileM;
+        int residue_n = N - KT::kTileN * mTileN;
         CUTE_UNROLL
         for (int m = 0; m < cute::size<1>(tRG_gO); ++m)
         {
@@ -231,8 +246,8 @@ struct AdaBlockwiseGemmKernel
         auto cSFA = cute::make_identity_tensor(typename KT::GmemTiledCopySFA::Tiler_MN{});
         auto tAcSFA = g2s_thr_copy_SFA.partition_S(cSFA);
 
-        int residue_m = M - KT::kTileM * blockIdx.x;
-        int residue_n = N - KT::kTileN * blockIdx.y;
+        int residue_m = M - KT::kTileM * mTileM;
+        int residue_n = N - KT::kTileN * mTileN;
         residue_m = residue_m > KT::kTileM ? KT::kTileM : residue_m;
         residue_n = residue_n > KT::kTileN ? KT::kTileN : residue_n;
 

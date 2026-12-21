@@ -26,7 +26,7 @@ from tensorrt_llm.deep_gemm import get_paged_mqa_logits_metadata
 __extra_import_path__ = ["../../../..", ".", "../.."]
 import _k31_dsa_inputs as inputs  # noqa: E402
 from _k31_utils import sample_cells  # noqa: E402
-from _validating import certifying  # noqa: E402,F401
+from _validating import certifying, validating  # noqa: E402,F401
 
 pytestmark = inputs.on_sm103
 
@@ -131,3 +131,33 @@ def test_native_tile_scores_every_row_over_all_the_request_keys(next_n, certifyi
     torch.cuda.synchronize()
     covered = torch.isfinite(ref)
     assert torch.equal(out[covered], ref[covered])
+
+
+@pytest.mark.parametrize(("batch", "next_n"), [(1, 8), (4, 6)])
+def test_sharded_score_release_preserves_all_rows(batch, next_n):
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("requires SM103")
+    spec = dict(
+        pdl_op.CELLS[0].spec,
+        batch=batch,
+        next_n=next_n,
+        context_lens=(4097, 4097),
+        max_context_len=4224,
+    )
+    args = _build(spec, 17818)
+    output = _out(batch * next_n, spec["max_context_len"])
+    pdl_op(**args)
+    baseline = args["out"].clone()
+    candidate = {**args, "out": output}
+    with validating(pdl_op):
+        pdl_op(**candidate, release_for_key_shard=True, two_stage_kv=next_n == 6)
+    valid = torch.isfinite(pdl_op.reference(**args))
+    assert torch.equal(output[valid], baseline[valid])
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        pdl_op(**candidate, release_for_key_shard=True, two_stage_kv=next_n == 6)
+    args["q"].view(torch.uint8).bitwise_xor_(128)
+    pdl_op(**args)
+    graph.replay()
+    assert torch.equal(output[valid], args["out"][valid])

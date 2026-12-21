@@ -1331,12 +1331,16 @@ def test_mm_admission_passes_malformed_metadata_to_validation():
 
 
 def test_mm_admission_respects_encoder_batch_size():
-    waiting = FCFSWaitingQueue([_waiting_item(1, [1, 1]), _waiting_item(2, [1])])
+    generation = _waiting_item(3, [1], request_type=RequestType.REQUEST_TYPE_GENERATION_ONLY)
+    waiting = FCFSWaitingQueue([generation, _waiting_item(1, [1, 1]), _waiting_item(2, [1])])
     executor = _executor_for_mm_admission([], max_batch_size=1)
+    executor._mm_encoder_work_possible = False
+    executor._open_mm_encoder_step_for([generation])
+    assert not executor._mm_encoder_work_possible
 
     admitted, _ = executor._pop_from_waiting_queue(waiting, 0)
 
-    assert [item.id for item in admitted] == [1]
+    assert [item.id for item in admitted] == [3, 1]
     assert [item.id for item in waiting] == [2]
 
 
@@ -1651,7 +1655,10 @@ def _make_v2_multimodal_scheduler(
 ) -> tuple[MultimodalScheduler, dict[int, int]]:
     kv_allocated = {}
     manager = Mock(spec=KVCacheManagerV2)
+    manager.dkv = None
     manager.kv_connector_manager = None
+    manager.completion_admission_blocked.return_value = False
+    manager.reserve_context_completion.return_value = True
     manager.context_replay_tokens.return_value = None
     manager.can_share_inflight_prefix = False
     manager.tokens_per_block = 10
