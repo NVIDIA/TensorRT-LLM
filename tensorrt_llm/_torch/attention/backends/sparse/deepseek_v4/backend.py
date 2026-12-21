@@ -216,7 +216,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             start_idx = 0
             end_idx = metadata.num_tokens
 
-        sparse_args = replace(forward_args.sparse_runtime_params)
+        sparse_args = forward_args.sparse_runtime_params
         sparse_args.sparse_attn_kv_lens = metadata.sparse_mla_topk_lens[self.compress_ratio][
             start_idx:end_idx
         ]
@@ -234,7 +234,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             self.sparse_attention_config.window_size
             + metadata.max_compressed_indices[self.compress_ratio]
         )
-        return replace(forward_args, sparse_runtime_params=sparse_args)
+        return forward_args
 
     def forward(
         self,
@@ -247,9 +247,8 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
     ):
         forward_args = merge_attention_forward_args(forward_args, kwargs)
         attn_sink = getattr(self, "attn_sink", None)
-        if attn_sink is not None:
-            if forward_args.attention_sinks is None:
-                forward_args = replace(forward_args, attention_sinks=attn_sink.data)
+        if attn_sink is not None and forward_args.attention_sinks is None:
+            forward_args.attention_sinks = attn_sink.data
 
         forward_args = self._prepare_sparse_forward_args(metadata, forward_args)
         return super().forward(q, k, v, metadata, forward_args=forward_args)
@@ -380,13 +379,13 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             attention_input_type == AttentionInputType.generation_only
             and has_fp8_kv_cache
             and forward_args.fmha_scheduler_counter is not None
-            and forward_args.mla_bmm1_scale is not None
-            and forward_args.mla_bmm2_scale is not None
+            and forward_args.bmm1_scale is not None
+            and forward_args.bmm2_scale is not None
         ):
             sched_kwargs = dict(
                 fmha_tile_counter=forward_args.fmha_scheduler_counter,
-                bmm1_scale=forward_args.mla_bmm1_scale,
-                bmm2_scale=forward_args.mla_bmm2_scale,
+                bmm1_scale=forward_args.bmm1_scale,
+                bmm2_scale=forward_args.bmm2_scale,
                 # Mirrors attentionOp.cpp: quant_scale_o is the attention-output
                 # quant scale, and both dequant scales are the KV cache scale.
                 # The Triton kernel always dereferences quant_scale_o, so an absent

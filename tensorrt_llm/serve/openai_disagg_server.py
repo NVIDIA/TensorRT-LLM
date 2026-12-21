@@ -35,6 +35,7 @@ from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
                                          is_context_length_exceeded_message)
 from tensorrt_llm.inputs.chat_template_guard import \
     UnusedChatTemplateKwargsError
+from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.llmapi import tracing
 from tensorrt_llm.llmapi.disagg_utils import (DisaggServerConfig,
                                               MetadataServerConfig, ServerRole)
@@ -52,7 +53,7 @@ from tensorrt_llm.serve.anthropic_adapter import (AnthropicRequestError,
                                                   reframe_openai_stream)
 from tensorrt_llm.serve.anthropic_protocol import (AnthropicCountTokensRequest,
                                                    AnthropicMessagesRequest)
-from tensorrt_llm.serve.chat_utils import mm_embeds_max_bytes
+from tensorrt_llm.serve.chat_utils import MM_EMBEDS_MAX_BYTES_ENV
 from tensorrt_llm.serve.cluster_storage import (
     PUBLIC_STORAGE_HEADER, HttpClusterStorageServer, create_cluster_storage,
     read_body_within, validate_http_cluster_storage_scope)
@@ -81,7 +82,8 @@ from tensorrt_llm.serve.openai_protocol import (
 from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
                                              PerfMetricsJsonlWriter,
                                              combine_disagg_metrics)
-from tensorrt_llm.serve.prompt_embeds import (has_prompt_embeds_parts,
+from tensorrt_llm.serve.prompt_embeds import (byte_limit_from_env,
+                                              has_prompt_embeds_parts,
                                               raw_body_has_prompt_embeds)
 from tensorrt_llm.serve.responses_utils import (UCompletionResponseOrGenerator,
                                                 get_steady_clock_now_in_seconds,
@@ -351,8 +353,11 @@ class OpenAIDisaggServer:
         self.app.router.route_class = KvHintsRoute
 
         # Disaggregated serving refuses prompt_embeds, so only the multimodal
-        # embeddings limit counts, as on a worker without prompt_embeds.
-        max_request_body_bytes = request_body_limit(mm_embeds_max_bytes())
+        # embeddings limit counts, read as a worker started by trtllm-serve reads it.
+        max_request_body_bytes = request_body_limit(
+            byte_limit_from_env(envs.TRTLLM_MM_EMBEDS_MAX_BYTES,
+                                MM_EMBEDS_MAX_BYTES_ENV,
+                                MultimodalServerConfig.embeds_max_bytes))
         if self._collect_perf_metrics:
             register_middlewares(self.app,
                                  max_request_body_bytes=max_request_body_bytes,

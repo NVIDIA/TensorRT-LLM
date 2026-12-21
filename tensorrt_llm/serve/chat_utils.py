@@ -20,18 +20,17 @@ from transformers import AutoConfig
 from typing_extensions import Required
 
 from tensorrt_llm.inputs import (ContentFormat, ConversationMessage,
-                                 MultimodalData, MultimodalDataTracker,
-                                 async_load_base64_tensor)
+                                 MultimodalData, MultimodalDataTracker)
 from tensorrt_llm.inputs.media_io import (MEDIA_IO_REGISTRY, BaseMediaIO,
                                           is_local_media_url)
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
+from tensorrt_llm.inputs.tensor_payload import async_load_base64_tensor_sized
 from tensorrt_llm.inputs.utils import (NATIVE_MISTRAL_MODEL_TYPES,
                                        apply_mm_placeholders,
                                        close_pending_loads)
 from tensorrt_llm.logger import logger
-from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.prompt_embeds import (PROMPT_EMBEDS_PART_TYPE,
                                               ChatPromptEmbedsPart,
                                               new_chat_part)
@@ -111,7 +110,6 @@ VALID_MESSAGE_CONTENT_MM_PART_TYPES = frozenset([
 ])
 
 MM_EMBEDS_MAX_BYTES_ENV = "TRTLLM_MM_EMBEDS_MAX_BYTES"
-DEFAULT_MM_EMBEDS_MAX_BYTES = 256 * 1024 * 1024
 # Rejects malformed tensors while leaving room for real projector outputs,
 # deepstack levels included, and keeps their sums far inside float16's range.
 # It does not make untrusted embeddings safe: rows crafted within it can still
@@ -153,32 +151,16 @@ MM_PARSER_MAP: dict[str, Callable[[ChatCompletionContentPartParam], Union[
     }
 
 
-def mm_embeds_max_bytes() -> int:
-    """Return the per-request limit on decoded image/video embedding bytes."""
-    value = envs.TRTLLM_MM_EMBEDS_MAX_BYTES
-    if value is None:
-        return DEFAULT_MM_EMBEDS_MAX_BYTES
-    try:
-        limit = int(value)
-    except ValueError:
-        limit = 0
-    if limit <= 0:
-        raise ValueError(
-            f"{MM_EMBEDS_MAX_BYTES_ENV} must be a positive integer byte count, "
-            f"got {value!r}")
-    return limit
-
-
 def _parse_embeds_part(
         part_type: str, content: Any,
         mm_data_tracker: MultimodalDataTracker) -> Coroutine[Any, Any, Any]:
     """Validate an embeddings part and return the coroutine that decodes it.
 
-    The base64 length of every embeddings part in the request, at least
-    64 KiB a part, is charged against `mm_embeds_max_bytes()` before anything
-    is decoded, and decoding runs off the event loop, at most 8 parts of a
-    request at once; the decoder returns no tensor larger than its
-    archive, so this bounds the decoded tensors too. A part with metadata
+    Every embeddings part in the request is charged against the server's
+    `embeds_max_bytes`, at least 64 KiB a part. Its base64 length, less line
+    breaks, is an estimate checked before decoding. Its decoded archive is
+    then charged. Decoding runs off the event loop, at most 8 parts
+    of a request at once. A part with metadata
     yields the `{"mm_embeddings": tensor, **metadata}` item the LLM API takes
     in `multi_modal_embeddings`; a part without metadata yields the tensor.
     """
@@ -199,7 +181,7 @@ def _parse_embeds_part(
         key: value
         for key, value in content.items() if key != "data" and value is not None
     }
-    max_bytes = mm_embeds_max_bytes()
+    max_bytes = mm_data_tracker.multimodal_server_config.embeds_max_bytes
     mm_data_tracker.charge_embedding_payload(
         len(data),
         max_bytes,
@@ -209,9 +191,15 @@ def _parse_embeds_part(
 
     async def decode() -> Any:
         async with slots:
-            tensor = await async_load_base64_tensor(data,
-                                                    max_bytes=max_bytes,
-                                                    max_abs=_MM_EMBEDS_MAX_ABS)
+            tensor, archive_bytes = await async_load_base64_tensor_sized(
+                data, max_bytes=max_bytes, max_abs=_MM_EMBEDS_MAX_ABS)
+        # The whole decoded archive, which holds the whole storage even under
+        # a smaller view of it.
+        mm_data_tracker.charge_decoded_embedding(
+            archive_bytes,
+            max_bytes,
+            setting=MM_EMBEDS_MAX_BYTES_ENV,
+            min_part_bytes=_MM_EMBEDS_MIN_PART_BYTES)
         if not metadata:
             return tensor
         return {"mm_embeddings": tensor, **metadata}
@@ -646,8 +634,9 @@ def parse_chat_messages_coroutines(
         messages: Chat messages with text or multimodal parts.
         model_config: HF `AutoConfig`; selects the model's placeholder
             strategy via `MULTIMODAL_PLACEHOLDER_REGISTRY`.
-        multimodal_server_config: Server-level multimodal config
-            (e.g. `--media_io_kwargs`); defaults to empty.
+        multimodal_server_config: Server-level multimodal config: the
+            `--media_io_kwargs` decode options and the embeddings byte limit.
+            None means no decode options and the default 256 MiB limit.
         request_media_io_kwargs: Per-request override merged per
             modality with the server default via `BaseMediaIO.create`.
         model_type_override: The model type to parse for, for a caller that

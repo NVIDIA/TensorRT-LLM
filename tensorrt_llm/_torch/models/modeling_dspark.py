@@ -2879,9 +2879,6 @@ class DSv4DSparkDraftModel(nn.Module):
     def _stage0_coefficients(self, stage: DSv4DSparkBlock, residual: torch.Tensor) -> tuple:
         """Stage 0's entry coefficients on the coefficient stream, as ``split_hc_lagged`` computes
         them: ``(pre, post, comb, done event)``."""
-        from ..modules.mhc.hyper_connection import _join_sinkhorn
-
-        _join_sinkhorn()
         fork, done = stage._mhc_attn_events
         fork.record()
         with torch.cuda.stream(stage._mhc_coeff_stream):
@@ -3723,12 +3720,15 @@ class DSv4DSparkDraftModel(nn.Module):
                 residual = entry_residual.view(T, block, -1, hidden)
             layer_input = layer_input.view(T, block, hidden)
         else:
-            attn_pre, post_mix, comb_mix, layer_input = stage.hc_attn.pre_mapping_lagged(
+            boundary = stage.hc_attn.pre_mapping_lagged(
                 residual,
                 pre_mix,
                 norm_weight=stage.input_layernorm.weight,
                 norm_eps=stage.input_layernorm.variance_epsilon,
+                sinkhorn_stream=getattr(stage, "_mhc_coeff_stream", None),
+                return_coeff_event=True,
             )
+            attn_pre, post_mix, comb_mix, layer_input, attn_coeff_event = boundary
         # Rolling-window cache: persist through the worker-owned ``stage_window``
         # for cross-step decode, else a fresh zero window for a single block.
         persist = stage_window is not None
@@ -3808,9 +3808,9 @@ class DSv4DSparkDraftModel(nn.Module):
                 **stage._dspark_attn,
                 **self._attn_params,
             )
+        if attn_coeff_event is not None:
+            torch.cuda.current_stream().wait_event(attn_coeff_event)
         if split:
-            if attn_coeff_event is not None:
-                torch.cuda.current_stream().wait_event(attn_coeff_event)
             residual, ffn_pre, post_mix, comb_mix, layer_input, ffn_coeff_event = (
                 stage.hc_ffn.split_hc_lagged(
                     attn,
@@ -3827,8 +3827,8 @@ class DSv4DSparkDraftModel(nn.Module):
             )
             residual = residual.view(T, block, -1, hidden)
             layer_input = layer_input.view(T, block, hidden)
-        elif pre_mix is not None:
-            residual, ffn_pre, post_mix, comb_mix, layer_input = stage.hc_ffn.fused_hc_lagged(
+        elif attn_pre is not None:
+            boundary = stage.hc_ffn.fused_hc_lagged(
                 attn,
                 residual,
                 post_mix,
@@ -3836,7 +3836,10 @@ class DSv4DSparkDraftModel(nn.Module):
                 attn_pre,
                 norm_weight=stage.post_attention_layernorm.weight,
                 norm_eps=stage.post_attention_layernorm.variance_epsilon,
+                sinkhorn_stream=getattr(stage, "_mhc_coeff_stream", None),
+                return_coeff_event=True,
             )
+            residual, ffn_pre, post_mix, comb_mix, layer_input, ffn_coeff_event = boundary
         elif stage.enable_fused_hc:
             residual, post_mix, comb_mix, layer_input = stage.hc_ffn.fused_hc(
                 x_prev=attn,
@@ -5014,8 +5017,7 @@ _DSPARK_HEAD_WEIGHT_ALIASES = {
     "confidence_proj.bias": ("confidence_head.proj.bias", "confidence_proj.bias"),
 }
 
-# flashinfer sizes its own scratch from this; the MLA decode path is the only
-# consumer here and 256 MiB is what the DFlash TRTLLM buffers already reserve.
+# Reserve the same initial workspace as DFlash for paged MLA decode.
 _MLA_DECODE_WORKSPACE_BYTES = 256 * 1024 * 1024
 
 
@@ -5626,32 +5628,9 @@ class MLADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
         """No shared RoPE cache: the MLA path rotates only the rope slice."""
         self._rope_initialized = True
 
-    @staticmethod
-    @lru_cache(maxsize=1)
-    def _mla_decode_op():
-        """flashinfer's absorbed-MLA paged decode, or None when unavailable.
-
-        Loaded lazily so a build without flashinfer still runs the eager path.
-        """
-        try:
-            import flashinfer
-
-            return flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla
-        except (ImportError, AttributeError):
-            return None
-
     @classmethod
     def _attention_backend_unavailability_reason(cls, backend: str) -> Optional[str]:
-        """Probe THIS family's kernels, not the base's GQA op set.
-
-        ``_uses_worker_attention_backend`` is False here, so neither worker op
-        set is ever loaded and the base's trtllm-gen probe would answer about
-        kernels this drafter does not call.
-        """
-        if backend == "TRTLLM":
-            if cls._mla_decode_op() is None:
-                return "flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla is not importable"
-            return None
+        """Only the CuTe DSL backend depends on an optional MLA kernel."""
         if backend == "CUTEDSL":
             return cute_dsl_mla_decode_unavailability_reason()
         return None
@@ -5666,7 +5645,7 @@ class MLADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
             return "eager"
         if self.dflash_attention_backend == "CUTEDSL":
             return "cute_dsl"
-        return "trtllm_gen" if self._mla_decode_op() is not None else "eager"
+        return "trtllm_gen"
 
     def _mla_decode_workspace(self, device, min_bytes: int = 0):
         want = max(_MLA_DECODE_WORKSPACE_BYTES, int(min_bytes))
@@ -5805,7 +5784,6 @@ class MLADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
 
         Returns the latent-space output ``[B, block, heads, kv_lora_rank]``.
         """
-        decode = self._mla_decode_op()
         batch, _, num_heads, _ = query.shape
         device = query.device
 
@@ -5820,6 +5798,8 @@ class MLADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
         if self._mla_block_decode_variant(paged=True) == "cute_dsl":
             return self._cute_dsl_block_decode(query, layer_cache, fixup, block_size)
 
+        from ..attention.backends.fmha.trtllm_gen_prepared_decode import trtllm_gen_mla_decode
+
         out_lower = torch.empty(
             batch,
             block_size,
@@ -5829,7 +5809,7 @@ class MLADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
             device=device,
         )
         lse_lower = torch.empty(batch * block_size, num_heads, dtype=torch.float32, device=device)
-        decode(
+        trtllm_gen_mla_decode(
             query,
             layer_cache[:, 0],  # [pages, 1, page, head_dim]
             self._mla_decode_workspace(device),
@@ -5839,16 +5819,8 @@ class MLADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
             fixup.page_tables_i32,
             fixup.seq_lens_i32,
             max_kv_len,
-            0,
-            out_lower,
-            self.softmax_scale,
-            1.0,
-            None,
-            None,
-            None,
-            backend="trtllm-gen",
-            is_var_seq=True,
-            uses_shared_paged_kv_idx=True,
+            out=out_lower,
+            bmm1_scale=self.softmax_scale,
             lse=lse_lower,
             return_lse=True,
         )
@@ -6053,9 +6025,7 @@ class MLADSparkForCausalLM(_DSparkHeadMixin, DFlashForCausalLM):
             + {
                 "trtllm_gen": "trtllm-gen paged kernel, block in pool + upper-triangle fixup",
                 "cute_dsl": "one cute-dsl pass over context and block, no fixup",
-                "eager": f"eager (backend={self.dflash_attention_backend!r}, "
-                f"paged={paged}, "
-                f"flashinfer={self._mla_decode_op() is not None})",
+                "eager": f"eager (backend={self.dflash_attention_backend!r}, paged={paged})",
             }[variant],
             key="mla_dspark_block_decode_variant",
         )

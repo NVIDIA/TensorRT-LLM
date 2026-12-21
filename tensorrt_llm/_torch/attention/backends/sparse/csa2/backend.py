@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
@@ -25,6 +26,7 @@ from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, is_sm_1
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ..params import csa2_indexer_logits_budget
 from .compute import CSA2ComputeCapabilities
 from .indexer import CSA2Indexer
 from .metadata import CSA2TrtllmMetadata
@@ -56,15 +58,6 @@ _CSA2_FP8_KV_CACHE_DTYPES = ("fp8", "fp8_ds_mla")
 # decode (GB300, independent or shared selections); ratio-1 groups are slower at any row count.
 _GEN_FMHA_MIN_ROWS = 1024  # 1K rows per rank
 _GEN_FMHA_COMPRESS_RATIO = 2
-
-
-def _fresh_forward_args(args: AttentionForwardArgs) -> AttentionForwardArgs:
-    """``dataclasses.replace(args)`` without re-running its init: every field of the slots
-    dataclass is an init field, so copying the slots is the same shallow copy."""
-    fresh = object.__new__(AttentionForwardArgs)
-    for name in AttentionForwardArgs.__slots__:
-        setattr(fresh, name, getattr(args, name))
-    return fresh
 
 
 @functools.cache
@@ -218,19 +211,28 @@ class CSA2TrtllmAttention(TrtllmAttention):
         if enable_cuda_graph:
             reserve += arena_bytes(query_capacity, pages)
         if layout.index_head_dim == 128:
-            from ..dsa.indexer import _INDEXER_MQA_LOGITS_ELEM_BUDGET
-
-            # Eager prefill holds one indexer group's FP32 logits at a time, plus
-            # the candidate source's block maxima. A group spans at most the
-            # step's query rows and the MQA logits element budget (or one row).
             columns = -(-max_positions // 256) * 256
-            elements = min(max(_INDEXER_MQA_LOGITS_ELEM_BUDGET, columns), max_num_tokens * columns)
-            reserve += 4 * (elements + -(-elements // layout.candidate_block_size))
+            rows = -(-max_num_tokens // 16) * 16
+            prefill = min(
+                max(csa2_indexer_logits_budget(model_config), 16 * columns), rows * columns
+            )
+            block = layout.candidate_block_size
+            reserve += 4 * (prefill + -(-prefill // block))
+            # Pruned caches reject generation and skip decode warmup.
+            pruned = getattr(model_config, "extra_attrs", {}).get("csa2_context_swa_layer_limit")
+            full_width_decode = pruned is None and (
+                enable_cuda_graph
+                or getattr(model_config, "modeling_v2_target", None) is not None
+                or os.environ.get("TRTLLM_DISAGG_ROLE") != "context"
+            )
+            if full_width_decode and 1 <= layout.index_heads <= 64:
+                # The private prefill pool can stay resident during paged decode.
+                decode = min(max_num_tokens, query_capacity) * columns
+                reserve += 4 * (decode + -(-decode // min(block, 32)))
             candidate = layout.candidate_source_layer_id
             if candidate is not None:
                 # The candidate source publishes, for each of up to max_num_tokens decoder rows,
                 # its candidate positions, selected blocks and sparse blocks for its consumers.
-                block = layout.candidate_block_size
                 sparse = next((b for b in (16, 8) if block % b == 0), 0)
                 positions = max(1, max_seq_len // layout.compress_ratios[candidate])
                 width = min(layout.candidate_topk_blocks, -(-positions // block)) * block
@@ -448,12 +450,11 @@ class CSA2TrtllmAttention(TrtllmAttention):
         if self.gen_fmha_applies(q, metadata, args):
             return self._forward_gen_fmha(q, metadata, args)
         if args.attention_input_type == AttentionInputType.context_only:
+            # Each FP8 context call needs a fresh AttentionForwardArgs: the sparse
+            # hook writes quant_scale_qkv (and optional quant_q_buffer) in place,
+            # so reusing the same carrier hits the check below.
             if args.quant_scale_qkv is not None or args.quant_q_buffer is not None:
                 raise ValueError("CSA2 FP8 context expects unquantized BF16 Q")
-            # The sparse hook derives the live Q/KV scale and resolves an
-            # optional projection epilogue's FP8 Q after parent admission.
-            # A fresh carrier keeps repeated caller args safe, including errors.
-            args = _fresh_forward_args(args)
             if self.runs_fused_context(metadata):
                 return self.forward_fused_context(q, metadata, args)
         return super().forward(q, k, v, metadata, forward_args=args)
@@ -1097,9 +1098,12 @@ class CSA2TrtllmAttention(TrtllmAttention):
             # scales serve Q: the staging KV scale is derived here instead, since
             # a unit one clamps every channel the packed pools decode above 448.
             context = forward_args.attention_input_type == AttentionInputType.context_only
-            # Repeating a forward on one carrier is fine: it hands back the very
-            # buffers derived below. Any other scale describes a KV cache this path
-            # never reads, so it could only contradict the staging pool.
+            # Generation forwards may reuse a carrier because they hand back the
+            # metadata-owned staging buffers derived below (FP8 context calls need
+            # a fresh AttentionForwardArgs because this hook sets quant_scale_qkv
+            # in place, which forward() rejects on entry). Any other scale describes
+            # a KV cache this path never reads, so it could only contradict the
+            # staging pool.
             owned = metadata.stage_kv_scales
             for scale in (forward_args.kv_scale_orig_quant, forward_args.kv_scale_quant_orig):
                 if scale is not None and not any(scale is buffer for buffer in owned):
@@ -1198,8 +1202,8 @@ class CSA2TrtllmAttention(TrtllmAttention):
             if side is not None:
                 torch.cuda.current_stream().wait_stream(side)
             if generation:
-                forward_args.mla_bmm1_scale = metadata.mla_bmm1_scale
-                forward_args.mla_bmm2_scale = metadata.mla_bmm2_scale
+                forward_args.bmm1_scale = metadata.mla_bmm1_scale
+                forward_args.bmm2_scale = metadata.mla_bmm2_scale
             elif forward_args.attention_input_type == AttentionInputType.context_only:
                 forward_args.quant_scale_qkv = forward_args.kv_scale_orig_quant
                 if inputs.projected_quant_q is not None:

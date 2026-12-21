@@ -574,6 +574,19 @@ class DSparkConfidenceMixin:
         if self._confidence_logits is not None:
             self._confidence_logits[slot].fill_(_NEUTRAL_CONFIDENCE_LOGIT)
 
+    def _reset_confidence_for_forward_hot_reload(self) -> None:
+        """Make every confidence row neutral and forget staged snapshots, in place.
+
+        Captured graphs hold the confidence and stamp addresses. The draft
+        sequence counter stays monotonic, so zeroed stamps read as stale and
+        fall back to neutral.
+        """
+        if self._confidence_logits is not None:
+            self._confidence_logits.fill_(_NEUTRAL_CONFIDENCE_LOGIT)
+            self._confidence_stamp.zero_()
+        if self.verify_planner is not None:
+            self.verify_planner.reset_forward_hot_reload_state()
+
     def _snapshot_confidence(self) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
         """Copy of the confidence state, so a warmup forward's scores never reach the planner."""
         if self._confidence_logits is None:
@@ -798,6 +811,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         # Whether this replicated BF16 head can capture the temperature-only Gumbel-Max graph.
         self._supports_fused_target_gumbel: bool = False
         # Instance-owned key workspace for fused target verification (isolated from other streams).
+        self._sm103_argmax_rows = 0
         self._fused_target_keys: Optional[torch.Tensor] = None
         self._retired_fused_target_keys: list[torch.Tensor] = []
         # The draft model of the last forward, boxed so it is not registered as a submodule, and the
@@ -822,6 +836,33 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
 
     def _batch_slot_buffer(self) -> Optional[torch.Tensor]:
         return self._batch_to_slot
+
+    def reset_forward_hot_reload_state(self) -> None:
+        """Drop every request's rolling window for a drained forward hot reload.
+
+        Clears in place: captured graphs hold the window, slot-map and
+        confidence tensor addresses. Called by the forward hot reload adapter
+        (``pyexecutor/forward_hot_reload.py``) at a drained, synchronized boundary.
+        """
+        self._prep_fork = None
+        self._fused_target_tokens = None
+        draft_ref = getattr(self, "_draft_model_ref", None)
+        draft_model = draft_ref() if draft_ref is not None else None
+        take_next = getattr(draft_model, "take_next_new_tokens", None)
+        if callable(take_next):
+            take_next()
+        if not self._win_inited:
+            return
+        self._req_to_slot.clear()
+        self._free_slots = deque(range(self._scratch_slot))
+        self._host_batch_to_slot = []
+        self._batch_to_slot.fill_(self._scratch_slot)
+        if self._kv_windows is not None:
+            self._kv_windows.zero_()
+        self._ctx_len.zero_()
+        self._valid_len.zero_()
+        self._position_initialized.zero_()
+        self._reset_confidence_for_forward_hot_reload()
 
     @property
     def max_draft_len(self) -> int:
@@ -870,7 +911,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 # rank keeps its draft length: the acceptance-rate gate can stop one rank alone. The
                 # group head computes BF16 logits, so a head with another output dtype stays replicated.
                 if not (
-                    spec.use_rejection_sampling
+                    group_size not in (2, 4, 8)
+                    or spec.use_rejection_sampling
                     or spec.enable_penalty
                     or (
                         spec.acceptance_rate_window_size
@@ -990,7 +1032,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         self, lm_head: nn.Module, attn_metadata: Any, spec_metadata: SpecMetadata
     ) -> bool:
         """Whether this replicated BF16 verify step skips logits materialization via fused
-        CuTe-DSL argmax (greedy) or exact Block-32/64 Gumbel-Max (temperature-only)."""
+        BF16 argmax (greedy) or exact Block-32/64 Gumbel-Max (temperature-only)."""
         self._fused_target_tokens = None
         if not self._supports_replicated_bf16_head(lm_head):
             return False
@@ -1031,8 +1073,11 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 self._fused_target_keys is None
                 or self._fused_target_keys.device != weight.device
                 or self._fused_target_keys.numel() < rows
-                or not is_bf16_argmax_ready(
-                    rows, lm_head.num_embeddings, weight.device, gumbel=is_temp_only
+                or (
+                    (is_temp_only or rows > self._sm103_argmax_rows)
+                    and not is_bf16_argmax_ready(
+                        rows, lm_head.num_embeddings, weight.device, gumbel=is_temp_only
+                    )
                 )
             ):
                 return False
@@ -1178,6 +1223,16 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     valid_n=valid_n,
                     keys=key_buf,
                 )
+            elif rows <= self._sm103_argmax_rows:
+                from ..kernels.blackwell.argmax_epilogue import (
+                    _ensure_bf16_aligned,
+                    argmax_tokens_from_keys,
+                )
+
+                torch.ops.trtllm.bf16_head_argmax_keys_sm103(
+                    _ensure_bf16_aligned(normalized), lm_head.weight, valid_n, 0, key_buf
+                )
+                tokens = argmax_tokens_from_keys(key_buf[:rows])
             else:
                 tokens = bf16_head_argmax(normalized, lm_head.weight, valid_n=valid_n, keys=key_buf)
             self._fused_target_tokens = tokens

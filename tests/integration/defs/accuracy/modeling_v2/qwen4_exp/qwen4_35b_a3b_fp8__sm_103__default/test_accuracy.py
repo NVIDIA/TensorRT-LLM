@@ -21,23 +21,23 @@ every check that deployment carries on it (``.._qwen4_35b_a3b``).
 
 import pytest
 
-from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.llmapi import MTPDecodingConfig, SamplingParams
 from tensorrt_llm.quantization import QuantAlgo
 
-from ....accuracy_core import LlmapiAccuracyTestHarness
+from ....accuracy_core import GSM8K, LlmapiAccuracyTestHarness
 from ....test_disaggregated_serving import launch_disaggregated_llm, run_accuracy_test
 from .._qwen4_35b_a3b import (
     FP8_PATH,
+    GSM8K_EVALUATOR_KWARGS,
+    GSM8K_MAX_OUTPUT_LEN,
     MODEL_NAME,
+    assert_resend_reuses_conversation,
     curated_config,
     curated_engine,
     deferred_checks,
     gsm8k,
     launch,
     mmmu,
-    passkey_max_tokens,
-    passkey_prompts,
     passkeys,
     skip_unless_sm_103,
     video,
@@ -45,26 +45,6 @@ from .._qwen4_35b_a3b import (
 
 # What every rank of both disaggregated engines prints once it has bound its pools.
 _RANK_LOG = "modeling_v2 qwen4_exp qwen4_35b_a3b_fp8__sm_103__default: rank"
-
-
-def _assert_resend_reuses_the_conversation(llm) -> None:
-    """One pass-key prompt of about 6k tokens sent twice as two turns of one conversation.
-
-    The second turn must reuse the first turn's KV blocks, from the recurrent-state snapshot two
-    tokens before the prompt's end, and still state the pass key.
-    """
-    max_tokens = passkey_max_tokens()
-    prompt, key = passkey_prompts(llm.tokenizer, (6000,))[1]
-    params = SamplingParams(max_tokens=max_tokens, temperature=0, return_perf_metrics=True)
-    conversation = ConversationParams(conversation_id="qwen4-high-throughput")
-    turns = [
-        llm.generate([prompt], params, conversation_params=conversation, use_tqdm=False)[0]
-        for _ in range(2)
-    ]
-    texts = [turn.outputs[0].text for turn in turns]
-    assert all(key in text[:max_tokens] for text in texts), (key, texts)
-    reused = turns[1].outputs[0].request_perf_metrics.kv_cache_metrics.num_reused_blocks
-    assert reused > 0, "the second turn reused no KV block of the first"
 
 
 @skip_unless_sm_103
@@ -135,7 +115,10 @@ class TestModelingV2Qwen435bA3bFp8Sm103Default(LlmapiAccuracyTestHarness):
             assert llm.args.quant_config.kv_cache_quant_algo == QuantAlgo.NVFP4
             gsm8k(check, llm, "fp8 tp1 nvfp4 kv", self.ACCEPTANCE_TP1_NVFP4_KV)
             check(
-                "fp8 tp1 nvfp4 kv conversation reuse", _assert_resend_reuses_the_conversation, llm
+                "fp8 tp1 nvfp4 kv conversation reuse",
+                assert_resend_reuses_conversation,
+                llm,
+                "qwen4-high-throughput",
             )
 
     @pytest.mark.timeout(5400)
@@ -171,4 +154,11 @@ class TestModelingV2Qwen435bA3bFp8Sm103Default(LlmapiAccuracyTestHarness):
             # off the checkpoint.
             llm.args.quant_config.quant_algo = QuantAlgo.FP8_BLOCK_SCALES
             llm.args.speculative_config = MTPDecodingConfig(max_draft_len=3)
-            run_accuracy_test(llm, MODEL_NAME, ["GSM8K"], timeout=3000)
+            run_accuracy_test(
+                llm,
+                MODEL_NAME,
+                ["GSM8K"],
+                extra_evaluator_kwargs={GSM8K: GSM8K_EVALUATOR_KWARGS},
+                sampling_params=SamplingParams(max_tokens=GSM8K_MAX_OUTPUT_LEN),
+                timeout=3000,
+            )
