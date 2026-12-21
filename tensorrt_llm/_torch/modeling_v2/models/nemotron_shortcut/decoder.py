@@ -18,7 +18,11 @@ if TYPE_CHECKING:
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm._torch.distributed.allreduce_helper import force_all_reduce_deterministic
-from tensorrt_llm._torch.distributed.communicator import pp_recv_tensors, pp_send_tensors
+from tensorrt_llm._torch.distributed.communicator import (
+    Distributed,
+    pp_recv_tensors,
+    pp_send_tensors,
+)
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer, PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allgather import allgather
@@ -978,8 +982,6 @@ class ShortcutDecoder(DecoderModel):
                     f"Nemotron Shortcut MNNVL AllReduce init disabled "
                     f"({type(error).__name__}: {error})"
                 )
-            from tensorrt_llm._torch.distributed.communicator import Distributed
-
             ok = mnnvl_ar is not None
             if all(Distributed.get(self._mapping).tp_allgather(ok)) and mnnvl_ar is not None:
                 self._mnnvl_ar = mnnvl_ar
@@ -1612,16 +1614,6 @@ class ShortcutDecoder(DecoderModel):
         outs = [read_streams(streams, factors, weight) for factors, weight in reads]
         return (streams if keep else None), outs, [None] * len(outs)
 
-    def _norm_reads(
-        self,
-        streams: torch.Tensor,
-        pending: tuple[Any, torch.Tensor, torch.Tensor] | None,
-        reads: Sequence[tuple[torch.Tensor, torch.Tensor]],
-        read_streams: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
-    ) -> tuple[torch.Tensor | None, list[torch.Tensor]]:
-        out_streams, outs, _ = self._norm_reads_q(streams, pending, tuple(reads), read_streams)
-        return out_streams, outs
-
     def forward(
         self,
         attn_metadata: Any,
@@ -2227,15 +2219,11 @@ class DepShardedLmHead(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
-        from tensorrt_llm._torch.distributed.ops import alltoall_helix
-
         m = x.shape[0]
         if torch.cuda.is_current_stream_capturing():
             max_m = m
         elif self._mapping is not None:
             # Exchange row count on CPU (MPI) so eager/mixed steps avoid a GPU stream sync.
-            from tensorrt_llm._torch.distributed.communicator import Distributed
-
             max_m = max(Distributed.get(self._mapping).tp_allgather(m))
         else:
             counts = allgather(
@@ -2272,6 +2260,8 @@ class DepShardedLmHead(nn.Module):
             )
             out = dep_lmhead_alltoall_transpose(shard_out, self._lam)
             return out if m == max_m else out[:m]
+        from tensorrt_llm._torch.distributed.ops import alltoall_helix
+
         x_all = allgather(x_in, None, self._tp_group, self._pg)
         shard_out = self._head(x_all)
         chunks = [c.contiguous() for c in shard_out.view(self._dp, max_m, self._shard).unbind(0)]

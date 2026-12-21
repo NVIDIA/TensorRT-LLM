@@ -38,7 +38,6 @@ __all__ = [
     "MergedOutput",
     "make_merged_fp8_outputs",
     "fused_nvfp4_experts",
-    "grouped_experts",
     "grouped_quantized_experts",
     "nvfp4_low_m_available",
     "warm_nvfp4_relu2_table",
@@ -203,36 +202,6 @@ def _nvfp4_preq_low_m(
     )
 
 
-def grouped_experts(
-    x: torch.Tensor,
-    expert_ids: torch.Tensor,
-    scores: torch.Tensor,
-    up: Nvfp4Projection,
-    down: Nvfp4Projection,
-    ep_rank: int,
-    clamp: float,
-    *,
-    num_slots: int | None = None,
-    x_fp4: tuple[torch.Tensor, torch.Tensor] | None = None,
-    batch_invariant: bool = False,
-) -> torch.Tensor:
-    """Compute the rank's FP32 routed-expert partial via SmallM, fused NVFP4, or masked GEMM."""
-    if num_slots is not None and up.uniform_input_scale and down.uniform_input_scale:
-        return fused_nvfp4_experts(
-            x,
-            expert_ids,
-            scores,
-            up,
-            down,
-            ep_rank,
-            clamp,
-            num_slots=num_slots,
-            x_fp4=x_fp4,
-            batch_invariant=batch_invariant,
-        )
-    return grouped_quantized_experts(x, expert_ids, scores, up, down, ep_rank, clamp)
-
-
 @dataclass
 class Fp8Projection:
     weight: torch.Tensor
@@ -330,42 +299,33 @@ class Nvfp4Projection:
             return empty if relu2_clamp is None else (empty, None)
         x = x.contiguous()
         want_plan = plan is not None and plan.wants(x.shape[0])
+        fuse_clamp = relu2_clamp if (relu2_clamp is not None and not want_plan) else None
+        out = None
         if quantized is not None:
             packed, scales = quantized
             if self.low_m and x.dtype == torch.bfloat16:
-                fuse_clamp = relu2_clamp if (relu2_clamp is not None and not want_plan) else None
                 out = _nvfp4_preq_low_m(self, packed, scales, fuse_clamp)
-                if out is not None:
-                    out = out[:, : self.out_features]
-                    if relu2_clamp is None:
-                        return out
-                    if fuse_clamp is not None:
-                        return out, None
-                    return clamped_relu2_q(out, relu2_clamp, plan)
         else:
             if self.low_m:
-                fuse_clamp = relu2_clamp if (relu2_clamp is not None and not want_plan) else None
                 out = _nvfp4_low_m(self, x, fuse_clamp)
-                if out is not None:
-                    out = out[:, : self.out_features]
-                    if relu2_clamp is None:
-                        return out
-                    if fuse_clamp is not None:
-                        return out, None
-                    return clamped_relu2_q(out, relu2_clamp, plan)
-            packed, scales = fp4_quantize(x, self.inverse_input_scale, 16)
-        out = _nvfp4_gemm_dispatch(
-            packed,
-            self.weight,
-            scales,
-            self.block_scales,
-            self.alpha,
-            x.dtype,
-            deterministic=self.deterministic,
-        )
+            if out is None:
+                packed, scales = fp4_quantize(x, self.inverse_input_scale, 16)
+        fused = out is not None and fuse_clamp is not None
+        if out is None:
+            out = _nvfp4_gemm_dispatch(
+                packed,
+                self.weight,
+                scales,
+                self.block_scales,
+                self.alpha,
+                x.dtype,
+                deterministic=self.deterministic,
+            )
         out = out[:, : self.out_features]
         if relu2_clamp is None:
             return out
+        if fused:
+            return out, None
         return clamped_relu2_q(out, relu2_clamp, plan)
 
     def apply_experts(
