@@ -156,9 +156,9 @@ def test_ci_submit_selects_same_least_duration_shard_as_pytest_split(
 ) -> None:
     test_lines = [
         "perf/test_perf_sanity.py::test_e2e[disagg_upload-gen_only-gb300_deepseek-r1] TIMEOUT (90)",
-        "perf/test_perf_sanity.py::test_e2e[disagg_upload-gen_only-gb300_kimi-k25] TIMEOUT (90)",
+        "perf/test_perf_sanity.py::test_e2e[disagg_upload-gen_only-gb300_deepseek-v32] TIMEOUT (90)",
         "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-r1] TIMEOUT (90)",
-        "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_kimi-k25] TIMEOUT (90)",
+        "perf/test_perf_sanity.py::test_e2e[disagg_upload-e2e-gb300_deepseek-v32] TIMEOUT (90)",
     ]
     test_list_path = tmp_path / "test_list.txt"
     test_list_path.write_text("\n".join(test_lines), encoding="utf-8")
