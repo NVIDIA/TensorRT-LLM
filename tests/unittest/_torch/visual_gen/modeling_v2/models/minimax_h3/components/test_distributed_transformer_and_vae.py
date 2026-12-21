@@ -279,19 +279,28 @@ def _logic_h3_ulysses_and_parallel_vae(
                     assert q.shape == (1, 8194, local_heads, 128) and kwargs["rows"] is None
                     assert args[4] == (16, deco_attention.default_rank())
                     grams = kwargs["grams"]
+                    k_mean = kwargs["k_mean"]
                     assert (
                         grams.shape == (2, 1, local_heads, 128, 128)
                         and grams.dtype == torch.float32
+                        and k_mean is not None
+                        and k_mean.shape == (1, local_heads, 128)
+                        and k_mean.dtype == torch.float32
                     )
-                    calls.append((kwargs["valid_seq_lens"], torch.isfinite(grams).all()))
+                    calls.append(
+                        (
+                            kwargs["valid_seq_lens"],
+                            bool(torch.isfinite(grams).all() and torch.isfinite(k_mean).all()),
+                        )
+                    )
                     return prepare(q, *args, **kwargs)
 
                 with (
                     patch.object(deco_attention, "prepare", recording),
                     patch.object(
                         deco_attention.inputs,
-                        "modality_grams",
-                        wraps=deco_attention.modality_grams,
+                        "modality_grams_and_k_mean",
+                        wraps=deco_attention.inputs.modality_grams_and_k_mean,
                     ) as build_grams,
                 ):
                     actual = candidate(**inputs)

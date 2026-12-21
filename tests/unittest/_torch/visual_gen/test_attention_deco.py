@@ -752,6 +752,7 @@ def test_deco_zero_rank_skips_sampling(
     monkeypatch.setattr(deco_attention.inputs, "sample_rows", unexpected_draw)
     monkeypatch.setattr(deco_attention.api, "sample_rows", unexpected_draw)
     monkeypatch.setattr(deco_attention.inputs, "modality_grams", unexpected_draw)
+    monkeypatch.setattr(deco_attention.inputs, "modality_grams_and_k_mean", unexpected_draw)
     eager = attn.forward(q, k, v, token_tags=tags, key_padding_mask=mask)
     rows, lengths, grams = kernel_inputs[-1]
     assert rows is None and grams is None and lengths.tolist() == [400]
@@ -2244,6 +2245,105 @@ def test_deco_tagged_bases_against_fp64_grams(
         gaps = _basis_gaps_from_grams(list(rotated / traces), tuple(x[:2] for x in basis), terms)
         assert max(gaps) < 1e-5, gaps
 
+    # Smoothed supplied Grams where modality-weighted s != m_safe, and empty supplied K selection (k_rows=0):
+    if visual_weight == 0.7:
+        ws_sm = torch.empty(
+            deco_attention.workspace_size(
+                batch_size, seq_len, num_heads, device, "fp8", rank, bases=bases, qk_smoothing=True
+            ),
+            dtype=torch.uint8,
+            device=device,
+        )
+        k_sm = k.clone()
+        ch_off = torch.arange(1, 9, device=device, dtype=torch.bfloat16) * 5.0
+        k_sm[:, :64, :, :8] += ch_off
+        k_sm[:, 64:, :, :8] += 2.0
+        k_sm[:, :8, :, 8:16] += 80.0
+        k_sm[:, 8:, :, 8:16] -= 12.0
+        grams_sm, km_sm = deco_attention.modality_grams_and_k_mean(
+            q, k_sm, tags, mask, q_rows=seq_len, k_rows=seq_len, visual_weight=visual_weight
+        )
+        ops_sm = deco_attention.prepare(
+            q,
+            k_sm,
+            v,
+            ws_sm,
+            "fp8",
+            rank,
+            grams=grams_sm,
+            valid_seq_lens=valid_lengths,
+            bases=bases,
+            qk_smoothing=True,
+            k_mean=km_sm,
+        )
+        tr_buf = ops_sm.buffers["transform"]
+        d_q = tr_buf[..., :256].view(torch.bfloat16).double()
+        d_k = tr_buf[..., 256:512].view(torch.bfloat16).double()
+        c_rot = tr_buf[..., 512:1024].view(torch.float32).double()
+        m_safe = ((c_rot @ rotation.mT) / 128.0) / d_k
+        assert float((km_sm[0, :, :16].double() - m_safe[0, :, :16]).abs().max()) > 4.0
+        # Construct exact FP64 centered-and-scaled reference Grams directly from token rows.
+        k_centered = (k_sm.double() - m_safe[:, None]) * d_k[:, None]
+        q_scaled = q.double() * d_q[:, None]
+        exp_sm = torch.zeros_like(expected[:, :2])
+        for b_idx in range(2):
+            valid_b = mask[b_idx]
+            vis_b = valid_b & (tags == 0)
+            txt_b = valid_b & (tags > 0)
+            for op_idx, x_op in enumerate((q_scaled[b_idx], k_centered[b_idx])):
+                if int(vis_b.sum()) and int(txt_b.sum()):
+                    gv = torch.einsum("shc,shd->hcd", x_op[vis_b], x_op[vis_b]) / int(vis_b.sum())
+                    gt = torch.einsum("shc,shd->hcd", x_op[txt_b], x_op[txt_b]) / int(txt_b.sum())
+                    exp_sm[op_idx, b_idx] = visual_weight * gv + (1.0 - visual_weight) * gt
+                else:
+                    exp_sm[op_idx, b_idx] = torch.einsum(
+                        "shc,shd->hcd", x_op[valid_b], x_op[valid_b]
+                    ) / int(valid_b.sum())
+        rot_sm = rotation.mT @ exp_sm @ rotation
+        tr_sm = rot_sm.diagonal(dim1=-2, dim2=-1).sum(-1)[..., None, None]
+        basis_sm = ops_sm.basis if isinstance(ops_sm.basis, tuple) else (ops_sm.basis,)
+        gaps_sm = _basis_gaps_from_grams(
+            list(rot_sm / tr_sm), tuple(x[:2] for x in basis_sm), terms
+        )
+        assert max(gaps_sm) < 2e-4, gaps_sm
+
+        # Empty supplied K selection (all-visual tags with k_rows=0) on nonzero constant K must keep Gk == 0.
+        if bases == "shared":
+            all_vis = torch.zeros_like(tags)
+            k_const = torch.full_like(k, 5.0)
+            k_const[..., 0] = 17.0
+            grams_empty_k, km_empty_k = deco_attention.modality_grams_and_k_mean(
+                q, k_const, all_vis, mask, q_rows=seq_len, k_rows=0, visual_weight=visual_weight
+            )
+            ops_empty_k = deco_attention.prepare(
+                q,
+                k_const,
+                v,
+                ws_sm,
+                "fp8",
+                rank,
+                grams=grams_empty_k,
+                valid_seq_lens=valid_lengths,
+                bases="shared",
+                qk_smoothing=True,
+                k_mean=km_empty_k,
+            )
+            d_q_z = ops_empty_k.buffers["transform"][..., :256].view(torch.bfloat16).double()
+            q_z = q.double() * d_q_z[:, None]
+            exp_q_only = torch.stack(
+                [
+                    torch.einsum("shc,shd->hcd", q_z[b_idx, mask[b_idx]], q_z[b_idx, mask[b_idx]])
+                    / int(mask[b_idx].sum())
+                    for b_idx in range(2)
+                ]
+            )
+            rot_q = rotation.mT @ exp_q_only @ rotation
+            tr_q = rot_q.diagonal(dim1=-2, dim2=-1).sum(-1)[..., None, None]
+            gaps_z = _basis_gaps_from_grams(
+                [rot_q / tr_q, torch.zeros_like(rot_q)], (ops_empty_k.basis[:2],), [(1.0, rank)]
+            )
+            assert max(gaps_z) < 2e-4, gaps_z
+
 
 def test_deco_key_tags_of_another_length(require_deco_kernels) -> None:
     """kv_token_tags give the keys of another length tags and a draw of their own: with budgets that
@@ -2940,3 +3040,41 @@ def test_deco_qk_smoothing_and_separate_bases_all_gpus(require_deco_kernels) -> 
     err_cx_off = _relative_error(out_cx_off, ref_cx)
     err_cx_on = _relative_error(out_cx_on, ref_cx)
     assert err_cx_on < 0.5 * err_cx_off and err_cx_on < 0.12, (err_cx_off, err_cx_on)
+
+    # Direct deterministic checks of safe_k_center branches, dead-channel identity, and the 512/513 draw boundary:
+    q_br = torch.ones((1, 513, 1, 128), device=device, dtype=torch.bfloat16)
+    k_br = torch.ones((1, 513, 1, 128), device=device, dtype=torch.bfloat16)
+    k_br[:, 1::2] = -1.0
+    v_br = torch.zeros_like(q_br)
+    # Channel 0: positive mean (+510 - 10) / 512 > 0, negative midrange (1 - 10) / 2 = -4.5 -> m_safe == 0.
+    k_br[:, :, 0, 0] = 1.0
+    k_br[:, 0, 0, 0] = -10.0
+    # Channel 1: positive mean (~9.98), smaller positive midrange (10 + 2) / 2 = 6.0 -> m_safe == 6.0.
+    k_br[:, :, 0, 1] = 10.0
+    k_br[:, 0, 0, 1] = 2.0
+    # Channel 2: dead Q and dead K -> d == 1, inv_d == 1, m_safe == 0.
+    q_br[:, :, 0, 2] = 0.0
+    k_br[:, :, 0, 2] = 0.0
+    # Channel 3: spike placed only at token 447 (sampled at S=512, skipped by strided interior at S=513).
+    k_br[:, 447, 0, 3] = 64.0
+    ws_br = torch.empty(
+        deco_attention.workspace_size(1, 513, 1, device, "fp8", (0, 0), qk_smoothing=True),
+        dtype=torch.uint8,
+        device=device,
+    )
+    ops_513 = deco_attention.prepare(q_br, k_br, v_br, ws_br, "fp8", (0, 0), qk_smoothing=True)
+    tr_513 = ops_513.buffers["transform"][0, 0]
+    d_513 = tr_513[:256].view(torch.bfloat16).float()
+    inv_513 = tr_513[256:512].view(torch.bfloat16).float()
+    c_513 = tr_513[512:1024].view(torch.float32)
+    m_513 = ((c_513 @ hadamard(device).float().t()) / 128.0) / inv_513
+    assert abs(float(m_513[0])) < 1e-4, float(m_513[0])
+    assert abs(float(m_513[1]) - 6.0) < 0.05, float(m_513[1])
+    assert float(d_513[2]) == 1.0 and float(inv_513[2]) == 1.0 and abs(float(m_513[2])) < 1e-5
+    assert abs(float(d_513[3]) - 1.0) < 0.05, float(d_513[3])
+
+    ops_512 = deco_attention.prepare(
+        q_br[:, :512], k_br[:, :512], v_br[:, :512], ws_br, "fp8", (0, 0), qk_smoothing=True
+    )
+    d_512 = ops_512.buffers["transform"][0, 0, :256].view(torch.bfloat16).float()
+    assert float(d_512[3]) > 4.0, float(d_512[3])

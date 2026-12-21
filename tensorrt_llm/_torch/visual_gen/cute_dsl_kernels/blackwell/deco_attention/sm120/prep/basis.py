@@ -103,10 +103,10 @@ SM_GSUM = 26112
 SM_GIDX = 91648
 SM_TOTAL = 93696
 # Fused Q/K smoothing scratch overlaid on the freed Gram round buffers after the last round: 512 partial K sums
-# (2 KB at SM_STAT), followed by seven FP32 [128] per-channel arrays (Gq diag, Gk diag, d, 1/d, m, K sum, m/d).
+# (2 KB at SM_STAT), followed by six FP32 [128] per-channel arrays (Gk diag, d, 1/d, m, K sum, m/d).
 SM_STAT = 0
-FACT_QDIAG, FACT_KDIAG, FACT_D, FACT_INV_D, FACT_MEAN, FACT_SUM, FACT_CENTER = (
-    2048 + 512 * i for i in range(7)
+FACT_KDIAG, FACT_D, FACT_INV_D, FACT_MEAN, FACT_SUM, FACT_CENTER = (
+    2048 + 512 * i for i in range(6)
 )
 SM_SMOOTH = (
     6144  # 16 KB scratch (two [256 * 8] FP32 reductions) inside the freed 26 KB Gram buffers
@@ -335,18 +335,15 @@ def round_k_sum(st, buf, rd):
 
 
 @cute.jit
-def publish_diag_and_sum(st, acc, gq, k_sum, has_rows: cutlass.Constexpr):
-    """Publish the 128 diagonal entries of Gq (the thread's entries gq[0:32]) and Gk (acc[32:64]) into
-    FACT_QDIAG/FACT_KDIAG, and (for sampled rows) each thread's partial K sum into SM_STAT."""
+def publish_diag_and_sum(st, acc, k_sum, has_rows: cutlass.Constexpr):
+    """Publish the 128 diagonal entries of Gk (acc[32:64]) into FACT_KDIAG, and (for sampled rows) each thread's
+    partial K sum into SM_STAT."""
     for n in cutlass.range_constexpr(8):
         for hh2 in cutlass.range_constexpr(2):
             for e in cutlass.range_constexpr(2):
                 row = 16 * st.mi + st.g + 8 * hh2
                 col = 8 * (st.nb + n) + 2 * st.t + e
                 if row == col:
-                    cute.arch.store(
-                        sptr(Float32, st.sb + FACT_QDIAG + row * 4), gq[n * 4 + 2 * hh2 + e]
-                    )
                     cute.arch.store(
                         sptr(Float32, st.sb + FACT_KDIAG + row * 4), acc[32 + n * 4 + 2 * hh2 + e]
                     )
@@ -546,12 +543,16 @@ def channel_gram_scales(st, has_rows: cutlass.Constexpr, k_mean_p, bh):
                     sptr(Float32, st.sb + SM_STAT + (st.tid + 128 * j) * 4), Float32
                 )
             nk_f = Float32(cutlass.max(st.count[1], Int32(1)))
+            has_k = st.count[1] > Int32(0)
         else:
+            kd4 = load_vector(sptr(Float32, st.sb + FACT_KDIAG + (st.tid & 31) * 16, 16), 4)
+            raw_ktrace = warp_sum((kd4[0] + kd4[1]) + (kd4[2] + kd4[3]))
+            has_k = raw_ktrace >= Float32(MIN_GRAM_TRACE)
             sa = load_invariant(Float32, k_mean_p + Int64(bh * 128 + st.tid) * Int64(4))
             sa = Float32(cutlass.select_(sa - sa == zero, sa, zero))
             nk_f = Float32(1.0)
         k_var = gk_diag - (sa + sa) * m + nk_f * m * m
-        k_gram = Float32(cutlass.select_(k_var > gk_diag * Float32(1.0e-6), d_k, zero))
+        k_gram = Float32(cutlass.select_(has_k & (k_var > gk_diag * Float32(1.0e-6)), d_k, zero))
         cute.arch.store(sptr(Float32, fact + FACT_INV_D), k_gram)
         cute.arch.store(sptr(Float32, fact + FACT_SUM), sa)
 
@@ -559,7 +560,7 @@ def channel_gram_scales(st, has_rows: cutlass.Constexpr, k_mean_p, bh):
 @cute.jit
 def transform_gram(st, acc, gq, has_rows: cutlass.Constexpr):
     """Transform gq[0:32] (Gq) into acc[0:32] and acc[32:64] (Gk) in place into the smoothed/equalized frame:
-    D Gq D and D^-1 (Gk - s m^T - m s^T + nk m m^T) D^-1 (for mean-outer-product grams: s = m, nk = 1)."""
+    D Gq D and D^-1 (Gk - s m^T - m s^T + nk m m^T) D^-1 (for supplied mean-outer-product Grams: s = k_mean, nk = 1)."""
     rows = [st.sb + (16 * st.mi + st.g + 8 * hh) * 4 for hh in range(2)]
     row_d = [cute.arch.load(sptr(Float32, r + FACT_D), Float32) for r in rows]
     row_i = [cute.arch.load(sptr(Float32, r + FACT_INV_D), Float32) for r in rows]
@@ -585,8 +586,8 @@ def transform_gram(st, acc, gq, has_rows: cutlass.Constexpr):
                     cutlass.select_(row_idx == col_idx, cute.arch.fmax(gk_c, zero), gk_c)
                 )
                 gk = gk_c * (row_i[hh] * col_i[e])
-                acc[i] = Float32(cutlass.select_(st.weighted[0] != 0, gq_t, zero))
-                acc[32 + i] = Float32(cutlass.select_(st.weighted[1] != 0, gk, zero))
+                acc[i] = Float32(cutlass.select_(st.used[0] != 0, gq_t, zero))
+                acc[32 + i] = Float32(cutlass.select_(st.used[1] != 0, gk, zero))
 
 
 @cute.jit
@@ -1173,10 +1174,6 @@ def _eig(
     st.weights = weights
     # the tokens of an operand without weight are not copied (staged_chunk); its rows are still preloaded
     st.used = (Int32(weights[0] != Float32(0.0)), Int32(weights[1] != Float32(0.0)))
-    if cutlass.const_expr(qk_smoothing):
-        # smoothing needs both Gq and Gk diagonals in every problem
-        st.weighted = st.used
-        st.used = (Int32(1), Int32(1))
     b = bh // H
     st.h = bh - b * H  # head, of batch b
     st.hk = st.h // head_groups  # its head of k
@@ -1265,7 +1262,7 @@ def _eig(
         if first_problem != 0:
             rotated_center(st, had_p, record)
         if cutlass.const_expr(directions > 0):
-            publish_diag_and_sum(st, acc, gq, k_sum, has_rows)
+            publish_diag_and_sum(st, acc, k_sum, has_rows)
             cute.arch.sync_threads()
             channel_gram_scales(st, has_rows, k_mean_p, bh)
             cute.arch.sync_threads()

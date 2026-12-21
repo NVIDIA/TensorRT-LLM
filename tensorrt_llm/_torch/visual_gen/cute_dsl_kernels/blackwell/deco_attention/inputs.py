@@ -50,8 +50,8 @@ class Compensation(NamedTuple):
                   basis of the other operand)
     gram_weight   internal Q contribution for the eigensolver, as determined by the rank and basis kind
     rows_q, rows_k    int32 [m] or [B, m]: the tokens that the Gram matrices of Q and of K are taken over, the same
-                  tensor when one set serves both; None with caller-supplied grams or basis, or with zero channels
-                  and qk_smoothing off
+                  tensor when one set serves both; None with caller-supplied grams or basis, or when rank == (0, 0)
+                  and the caller passed no rows
     map_rows      with valid lengths: the rows are the default draw over the padded sequence, which the eigensolver
                   maps into each valid prefix (row r stands for token floor(r n / S) of n valid tokens of S);
                   otherwise they are taken as given (a row at or past a length stands for the last valid token)

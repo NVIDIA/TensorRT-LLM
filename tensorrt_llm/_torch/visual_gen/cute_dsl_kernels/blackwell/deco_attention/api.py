@@ -330,7 +330,8 @@ def prepare(
         rank, bases: the compensation channels and their bases (module docstring).
         rows: int32 [m] on that device at a 16-byte aligned address, not empty: the tokens the Gram matrices of Q and
             of K are estimated on; a pair (rows of Q, rows of K) gives each operand its own.
-            * None selects the default draw, sample_rows(seq_len, device, rank=rank), when grams and basis are absent.
+            * None selects the default draw, sample_rows(seq_len, device, rank=rank), when rank != (0, 0) and grams
+              and basis are absent. Without compensation channels, rows is unused.
             * A caller's draw should hold at least twice the channels of the larger term where the sequence has that
               many tokens, as the default draw does; the kernels clamp a row outside [0, SQ) to the sequence.
             * Cross-attention draws the rows of Q over SQ and the rows of K over SK by default. The kernels clamp a
@@ -338,7 +339,8 @@ def prepare(
         grams: FP32 [2, B, H, 128, 128] on the input device. The matrices of Q and K, in that order, are read in
             place before trace normalization and must lie outside the workspace. When qk_smoothing is True, grams must
             be mean outer products matching the sample weights of k_mean (as modality_grams and modality_k_mean
-            produce). Mutually exclusive with rows and basis.
+            produce); a supplied K Gram whose uncentered trace is below MIN_GRAM_TRACE counts as zero. Unused when
+            rank == (0, 0). Mutually exclusive with rows and basis.
         basis: None, or Operands.basis of an earlier call of this batch, heads, rank and bases: the preparation then
             runs no eigensolver and reads the tensors in place, and rows is not used.
             * Operands.basis of a call that computed its basis is a view into the workspace. A later call on that
@@ -354,6 +356,7 @@ def prepare(
             quantization. Mutually exclusive with basis.
         k_mean: required when both qk_smoothing and grams are given: contiguous FP32 [B, H, 128] weighted mean of K
             on the input device, outside the workspace, matching the sample weights of grams (e.g. modality_k_mean).
+            Unused when rank == (0, 0).
         valid_seq_lens: None (every batch element is full), or int32 [B] on that device at a 16-byte aligned address.
             * A call with valid_seq_lens is self-attention. Its q, k and v have one sequence length.
             * Batch element b has valid tokens on its first n = clamp(valid_seq_lens[b], 0, SQ) positions: it attends

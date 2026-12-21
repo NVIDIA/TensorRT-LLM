@@ -474,16 +474,25 @@ def _load_grams(st, grams, bh, gram_weight, k_mean=None):
     kbase = qbase + Int64(grams.shape[1]) * Int64(grams.shape[2]) * matrix_bytes
     sTau, sD, sE, sE2, sRed = st.sTau, st.sD, st.sE, st.sE2, st.sRed
     if cutlass.const_expr(k_mean is not None):
+        ga_diag = Float32(0.0)
+        gk_diag = Float32(0.0)
         if st.tidx < 128:
             diag = Int64(st.tidx * (128 + 1) * 4)
             ga_diag = load_invariant(Float32, qbase + diag)
             gk_diag = load_invariant(Float32, kbase + diag)
+            raw_k_part = warp_sum(gk_diag)
+            if st.lane == 0:
+                sRed[16 + st.warp] = raw_k_part
+        cute.arch.sync_threads()
+        if st.tidx < 128:
+            raw_ktrace = (sRed[16] + sRed[17]) + (sRed[18] + sRed[19])
+            has_k = raw_ktrace >= Float32(MIN_GRAM_TRACE)
             s = load_invariant(Float32, k_mean + Int64(bh * 128 + st.tidx) * Int64(4))
             zero = Float32(0.0)
             s = Float32(cutlass.select_(s - s == zero, s, zero))
             d_i, d_k, m_i = sTau[st.tidx], sD[st.tidx], sE[st.tidx]
             k_var = gk_diag - (s + s) * m_i + m_i * m_i
-            k_i = Float32(cutlass.select_(k_var > gk_diag * Float32(1.0e-6), d_k, zero))
+            k_i = Float32(cutlass.select_(has_k & (k_var > gk_diag * Float32(1.0e-6)), d_k, zero))
             sD[st.tidx] = k_i
             sE2[st.tidx] = s
             qtrace = warp_sum(ga_diag * d_i * d_i)

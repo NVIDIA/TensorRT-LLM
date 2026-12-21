@@ -48,10 +48,10 @@ COMP_CHANNELS = 64
 MXFP8_COMP_CHANNELS = 64
 # Fused Q/K smoothing (prepare: qk_smoothing=True): over a deterministic stratified draw of up to
 # QK_SMOOTHING_SAMPLE_ROWS tokens (QK_SMOOTHING_EDGE_ROWS leading, strided interior, and QK_SMOOTHING_EDGE_ROWS
-# trailing tokens), K is safely centered by m_safe (mean bounded by the midrange toward zero so peak magnitude never
-# increases), then Q and centered K undergo token-normalized peak equalization: each token row is normalized by its
-# square-mean-root scale (mean_d sqrt(|x_{i,d}|))^2, per-channel peaks s_Q(c) and s_K(c) are taken across sampled
-# tokens, and channel c of Q is multiplied and (K - m_safe) divided by
+# trailing tokens), K is safely centered by m_safe (mean bounded by the midrange toward zero so peak magnitude over the
+# sampled draw never increases), then Q and centered K undergo token-normalized peak equalization: each token row is
+# normalized by its square-mean-root scale (mean_d sqrt(|x_{i,d}|))^2, per-channel peaks s_Q(c) and s_K(c) are taken
+# across sampled tokens, and channel c of Q is multiplied and (K - m_safe) divided by
 # d_c = clamp(sqrt((s_K(c) + eps) / (s_Q(c) + eps)), 1 / MAX_FACTOR, MAX_FACTOR). Dead channels keep d_c = 1.
 QK_SMOOTHING_SAMPLE_ROWS = 512
 QK_SMOOTHING_EDGE_ROWS = 64

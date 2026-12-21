@@ -165,10 +165,10 @@ class DeCoAttention(OpWrapper):
 
     ``key_padding_mask`` ``[B, S]`` is read as each sample's count of leading tokens; padded rows
     get no attention weight and return zero. With ``token_tags`` ``[S]`` (0 video, positive text
-    or audio, negative padding), the compensation bases and the K mean of ``recipe.qk_smoothing``
-    are estimated from sampled video rows and all valid text and audio rows. Video gets weight 0.7
-    when both groups are present. ``recipe`` gives the compensation channels, the shared or
-    separate bases, the Q/K smoothing switch and the sampling budgets.
+    or audio, negative padding), the compensation Gram statistics and their weighted K mean for
+    ``recipe.qk_smoothing`` are estimated from sampled video rows and all valid text and audio
+    rows. Video gets weight 0.7 when both groups are present. ``recipe`` gives the compensation
+    channels, the shared or separate bases, the Q/K smoothing switch and the sampling budgets.
     A self-attention call the kernels do not take (``deco_attention_ineligible_reason``) runs
     unquantized with the same padding semantics.
     """
