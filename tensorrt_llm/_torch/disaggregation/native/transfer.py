@@ -144,7 +144,9 @@ KV_TRANSFER_NUM_THREADS = int(os.environ.get("TRTLLM_KV_TRANSFER_NUM_THREADS", "
 # normal delivery once the agent reports a terminal state; items of its stream wait behind it, so result order is
 # kept. Only a single unowned write through the agent's fallback path, whose status reports in_progress, can be
 # parked. An unparkable write (direct, owned, fabric or grouped) or a backpressured result socket can still delay
-# the items held behind a parked write on its worker, including a request's own AUX write.
+# the items held behind a parked write on its worker, including a request's own AUX write. A parked write's own
+# result can wait up to one deadline for each write its worker starts, or until an owned or fabric write on that
+# worker ends, and a worker with _SEND_PARK_MAX parked writes waits for each new write as without a deadline.
 
 _model_send_slice_deadline_s: Optional[float] = None
 # Writes a worker parks at most; past that it waits as without a deadline.
@@ -258,6 +260,11 @@ class _TransferDeadlineExpired(Exception):
         self.op = op
         self.submitted_at = submitted_at
         self.cleanup: Optional[ExitStack] = None
+
+
+def _transfer_finished(transfer_result) -> bool:
+    """Whether a `_submit_transfer` outcome is a finished write."""
+    return isinstance(transfer_result, tuple) and transfer_result[0] is True
 
 
 @dataclass
@@ -2573,12 +2580,16 @@ class Sender(SenderBase):
                     rec.write_meta, rec.session, task, rec.timer, False, transfer_result
                 )
             else:
+                # Release the transfer descriptors of a finished write before the result report.
+                request, rec.request = rec.request, None
+                if _transfer_finished(transfer_result):
+                    request = None
                 self._settle_kv_submission(
                     rec.write_meta,
                     rec.session,
                     task,
                     rec.timer,
-                    rec.request,
+                    request,
                     rec.owned,
                     rec.requires_drain,
                     rec.settles_unsubmitted,
@@ -2927,6 +2938,9 @@ class Sender(SenderBase):
                     )
                 )
                 return
+            if _transfer_finished(transfer_result):
+                # Release the transfer descriptors before the result report.
+                request = None
             self._settle_kv_submission(
                 write_meta,
                 session,
@@ -3005,7 +3019,6 @@ class Sender(SenderBase):
             transfer_finished, last_status = transfer_result
             if transfer_finished:
                 submitted_and_completed = True
-                del request
             else:
                 agent_result = AgentResult.IN_DOUBT if owned else drained_failure
                 agent_name = getattr(self._agent, "name", "<?>")
