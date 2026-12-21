@@ -106,6 +106,10 @@ class _LTX23CUDAGraphRunner(_LTX2CUDAGraphRunner):
         # Outputs of distinct mask/shape graphs must not alias freed storage.
         self._graph_output_refs[key] = outputs[0]
 
+    def clear(self):
+        super().clear()
+        self._mask_fingerprints.clear()
+
     @staticmethod
     def _clone_value(value):
         cloned = _LTX2CUDAGraphRunner._clone_value(value)

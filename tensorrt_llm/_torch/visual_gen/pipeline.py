@@ -2424,6 +2424,57 @@ class BasePipeline(nn.Module):
 
         return (latents, extra_stream_latents) if has_extra_streams else latents
 
+    def _iter_attention_metadata_states(self) -> Iterator[Dict[str, Any]]:
+        """Yield distinct component attention_metadata_state dicts owned by this pipeline."""
+        seen: Set[int] = set()
+        candidates: List[Any] = []
+        pipeline_config = getattr(self, "pipeline_config", None)
+        model_configs = getattr(pipeline_config, "model_configs", None)
+        if isinstance(model_configs, dict):
+            for cfg in model_configs.values():
+                candidates.append(getattr(cfg, "attention_metadata_state", None))
+        dispatchers = getattr(self, "_transformer_quant_dispatchers", None)
+        if dispatchers is not None and hasattr(dispatchers, "values"):
+            for dispatcher in dispatchers.values():
+                for _, model in dispatcher.models():
+                    candidates.append(
+                        getattr(
+                            getattr(model, "model_config", None), "attention_metadata_state", None
+                        )
+                    )
+        for name in getattr(self, "transformer_components", ("transformer",)):
+            model = getattr(self, name, None)
+            candidates.append(
+                getattr(getattr(model, "model_config", None), "attention_metadata_state", None)
+            )
+        for state in candidates:
+            if not isinstance(state, dict) or id(state) in seen:
+                continue
+            seen.add(id(state))
+            yield state
+            bf16_state = state.get("bf16_attention_metadata_state")
+            if isinstance(bf16_state, dict) and id(bf16_state) not in seen:
+                seen.add(id(bf16_state))
+                yield bf16_state
+
+    def _clear_attention_metadata_caches(self) -> None:
+        """Clear TRTLLM and FlashInfer plan/metadata caches after graph teardown."""
+        for state in self._iter_attention_metadata_states():
+            for key in (
+                "metadata_cache",
+                "_captured_metadata_cache_keys",
+                "flashinfer_workspace_cache",
+                "flashinfer_prefill_plan_cache",
+                "flashinfer_captured_prefill_plan_keys",
+                "flashinfer_mask_identities",
+                "flashinfer_immutable_prefill_plans",
+                "flashinfer_captured_immutable_plan_keys",
+                "flashinfer_immutable_workspaces",
+            ):
+                container = state.get(key)
+                if isinstance(container, (dict, set)):
+                    container.clear()
+
     def cleanup(self):
         """Call before dist.destroy_process_group()."""
         self._profiler.close_window()
@@ -2440,6 +2491,7 @@ class BasePipeline(nn.Module):
             runner.clear()
         for graph_pool in graph_pools:
             release_nccl_window_graph_owner(graph_pool)
+        self._clear_attention_metadata_caches()
         # Captured graphs hold addresses inside the CE pool until their runners clear.
         context = getattr(self, "_ulysses_ce_context", None)
         if context is not None:

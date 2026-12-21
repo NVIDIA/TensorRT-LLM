@@ -169,6 +169,8 @@ class TrtllmAttentionMetadata:
             attention layers in one model instance.
     """
 
+    _MAX_METADATA_CACHE_ENTRIES: ClassVar[int] = 64
+
     def __init__(
         self,
         device: Optional[torch.device] = None,
@@ -192,6 +194,16 @@ class TrtllmAttentionMetadata:
         # Track prepared state
         self._cached_seq_lens: Optional[torch.Tensor] = None
         self._prepared = False
+
+    def _evict_uncaptured_metadata(self) -> None:
+        if len(self._metadata_cache) <= self._MAX_METADATA_CACHE_ENTRIES:
+            return
+        captured_keys = self._metadata_state.get("_captured_metadata_cache_keys") or ()
+        while len(self._metadata_cache) > self._MAX_METADATA_CACHE_ENTRIES:
+            evict_key = next((k for k in self._metadata_cache if k not in captured_keys), None)
+            if evict_key is None:
+                break
+            self._metadata_cache.pop(evict_key, None)
 
     def _needs_prepare(self, batch_size: int, seq_lens: torch.Tensor) -> bool:
         """Check if we need to call prepare() (current request seq_lens or shared metadata object seq_lens changed).
@@ -267,6 +279,7 @@ class TrtllmAttentionMetadata:
         # Keep CUDA graph-captured metadata buffers stable per batch/seq-lens shape.
         cache_key = (batch_size, tuple(int(x) for x in seq_lens_tensor.tolist()))
 
+        capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         cached = self._metadata_cache.get(cache_key)
         if cached is None:
             self._create_metadata(batch_size, max_seq_len)
@@ -276,6 +289,14 @@ class TrtllmAttentionMetadata:
                 "seq_lens": None,
             }
             self._metadata_cache[cache_key] = cached
+            self._evict_uncaptured_metadata()
+        else:
+            # Refresh LRU order so active shapes stay resident.
+            self._metadata_cache[cache_key] = self._metadata_cache.pop(cache_key)
+
+        if capturing:
+            captured_keys = self._metadata_state.setdefault("_captured_metadata_cache_keys", set())
+            captured_keys.add(cache_key)
 
         self._select_cached_metadata(cached)
 

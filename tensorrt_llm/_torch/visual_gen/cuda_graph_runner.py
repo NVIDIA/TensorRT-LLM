@@ -105,6 +105,9 @@ class ExtraKeyFn(Protocol):
     def __call__(self, *args: Any, **kwargs: Any) -> Optional[Hashable]: ...
 
 
+DEFAULT_MAX_CACHED_GRAPHS = 16
+
+
 @dataclass
 class CUDAGraphRunnerConfig:
     """Configuration for the CUDAGraphRunner."""
@@ -118,6 +121,11 @@ class CUDAGraphRunnerConfig:
     3. True, eligible   → capture (if new) or replay
     """
     cuda_graph_mem_pool: Any = None
+    max_graphs: Optional[int] = DEFAULT_MAX_CACHED_GRAPHS
+
+    def __post_init__(self) -> None:
+        if self.max_graphs is not None and self.max_graphs < 1:
+            raise ValueError("CUDA graph runner max_graphs must be positive or None")
 
 
 class SharedGraphPool:
@@ -238,6 +246,9 @@ class CUDAGraphRunner:
     def _within_capture_limits(self, key: KeyType) -> bool:
         # Keep captured outputs alive: callers may still hold a CFG branch's
         # weak output reference while invoking the other branch with a new key.
+        max_graphs = self.config.max_graphs
+        if max_graphs is not None and len(self.graphs) >= max_graphs:
+            return False
         names = {name for name, _ in key}
         for name, limit in self._extra_key_capture_limits.items():
             if (

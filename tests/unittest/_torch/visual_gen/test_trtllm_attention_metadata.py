@@ -193,6 +193,37 @@ def test_trtllm_attention_layers_share_metadata_and_its_plan_cache(monkeypatch):
     assert set(state) == {"metadata_cache"}
 
 
+@pytest.mark.cpu_only
+def test_trtllm_attention_metadata_cache_is_lru_bounded_and_preserves_captured_keys(monkeypatch):
+    monkeypatch.setattr(
+        visual_trtllm, "BaseTrtllmAttentionMetadata", _FakeBaseTrtllmAttentionMetadata
+    )
+    monkeypatch.setattr(visual_trtllm.TrtllmAttentionMetadata, "_MAX_METADATA_CACHE_ENTRIES", 2)
+    capturing = [False]
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
+
+    state = create_attention_metadata_state()
+    metadata = visual_trtllm.TrtllmAttentionMetadata(
+        device=torch.device("cpu"), attention_metadata_state=state
+    )
+
+    # Mark seq_len=64 as captured, then exercise distinct eager shapes.
+    capturing[0] = True
+    captured_meta = metadata.prepare(1, 64)
+    capturing[0] = False
+
+    metadata.prepare(1, 96)
+    metadata.prepare(1, 128)
+    metadata.prepare(1, 160)
+
+    cache = state["metadata_cache"]
+    assert len(cache) == 2
+    assert (1, (64,)) in cache and cache[(1, (64,))]["metadata"] is captured_meta
+    assert (1, (160,)) in cache
+    assert (1, (96,)) not in cache and (1, (128,)) not in cache
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_cuda_graph_metadata_plans_its_own_wrappers():
     metadata = visual_trtllm.TrtllmAttentionMetadata(

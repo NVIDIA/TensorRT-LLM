@@ -198,6 +198,77 @@ def test_flashinfer_attention_matches_sdpa(
 
 
 @pytest.mark.cpu_only
+def test_flashinfer_mask_identity_uses_weakref_and_bounds_immutable_plans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+    import weakref
+
+    import tensorrt_llm._torch.visual_gen.attention.backends.flashinfer as fi_mod
+
+    state: dict = {"_ltx23_static_global_scale": 1.0}
+    attn = FlashInferAttention(num_heads=2, head_dim=64, attention_metadata_state=state)
+
+    mask = torch.tensor([[True, False, True, True]], dtype=torch.bool)
+    mask_ref = weakref.ref(mask)
+    digest = attn._prefill_mask_digest(mask, capturing=False)
+    assert isinstance(digest, str)
+    # While mask is alive, capture-mode lookup succeeds.
+    assert attn._prefill_mask_digest(mask, capturing=True) == digest
+    # Dropping the caller's reference lets the mask be garbage-collected and auto-evicted.
+    del mask
+    gc.collect()
+    assert mask_ref() is None
+    assert len(state["flashinfer_mask_identities"]) == 0
+
+    # Verify bounded LRU eviction preserves captured plans while evicting uncaptured ones.
+    monkeypatch.setattr(fi_mod, "_MAX_IMMUTABLE_PREFILL_PLANS", 2)
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda _dev=None: Mock(synchronize=Mock(), cuda_stream=0)
+    )
+    capturing_flag = [False]
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing_flag[0])
+    monkeypatch.setattr(
+        fi_mod.torch,
+        "empty",
+        lambda shape, dtype=None, device=None: torch.zeros(1, dtype=torch.uint8),
+    )
+
+    class _FakeWrapper:
+        def __init__(self, workspace, layout):
+            self.workspace = workspace
+
+        def plan(self, *args, **kwargs):
+            pass
+
+        def run(self, q, k, v, return_lse=True):
+            return q, torch.zeros((q.shape[0], q.shape[1]), dtype=torch.float32)
+
+    attn._batch_prefill_cls = _FakeWrapper
+
+    # Warm & capture plan A, then run eager plans B, C, D.
+    q_a = torch.zeros((1, 4, 2, 64), dtype=torch.bfloat16)
+    attn._run_capture_safe_batch_prefill(q_a, q_a, q_a, is_causal=False, key_padding_mask=None)
+    capturing_flag[0] = True
+    attn._run_capture_safe_batch_prefill(q_a, q_a, q_a, is_causal=False, key_padding_mask=None)
+    capturing_flag[0] = False
+
+    for seq in (8, 12, 16):
+        q = torch.zeros((1, seq, 2, 64), dtype=torch.bfloat16)
+        attn._run_capture_safe_batch_prefill(q, q, q, is_causal=False, key_padding_mask=None)
+
+    plans = state["flashinfer_immutable_prefill_plans"]
+    assert len(plans) == 2
+    # Captured plan A (seq=4) must stay resident alongside the most recent eager plan (seq=16).
+    cached_seqs = {key[2] for key in plans}
+    assert cached_seqs == {4, 16}
+
+    FlashInferAttention.clear_metadata_state(state)
+    assert len(plans) == 0
+    assert len(state["flashinfer_captured_immutable_plan_keys"]) == 0
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("capability", "expected_runner"),
     (
