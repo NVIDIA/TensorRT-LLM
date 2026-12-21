@@ -350,6 +350,27 @@ def test_mixed_representations_are_refused_before_encoding(
 
 
 @pytest.mark.parametrize(
+    "options",
+    [
+        {"truncation": True, "max_length": 64},
+        {"text_kwargs": {"add_special_tokens": False}},
+        {"common_kwargs": {"padding": "max_length"}},
+    ],
+    ids=["top_level", "text_kwargs", "common_kwargs"],
+)
+def test_text_options_are_refused_before_encoding(
+    monkeypatch: pytest.MonkeyPatch, options: Dict[str, Any]
+) -> None:
+    """The LLM tokenizes its own prompt, so an option that changes token ids cannot apply."""
+    engine = _Encoder()
+
+    with pytest.raises(ValueError, match="does not take text options"):
+        _encoder_llm(engine, monkeypatch).encode_media({"image": ["i0"]}, options)
+
+    assert engine.requests == []
+
+
+@pytest.mark.parametrize(
     "videos, metadata",
     [(["v0", "v1"], [{"fps": 1.0}, {"fps": 2.0}]), (["v0"], {"fps": 1.0})],
     ids=["one_record_per_video", "single_record"],

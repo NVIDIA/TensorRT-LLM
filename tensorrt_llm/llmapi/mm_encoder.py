@@ -31,6 +31,15 @@ from .utils import set_api_status
 # Items `encode_media` keeps in flight.
 _MAX_ITEMS_IN_FLIGHT = 8
 
+# HF processor text options that change the prompt's token ids. Attaching the
+# rows tokenizes the LLM's prompt without them, so encode_media refuses them.
+_TEXT_OPTIONS = frozenset({
+    "add_special_tokens", "is_split_into_words", "max_length",
+    "pad_to_multiple_of", "padding", "padding_side",
+    "return_overflowing_tokens", "stride", "text_pair", "text_pair_target",
+    "text_target", "truncation"
+})
+
 
 class MultimodalEncoder(_TorchLLM):
     """MultimodalEncoder class is the main class for running a multimodal encoder model using PyTorch backend."""
@@ -181,7 +190,8 @@ class MultimodalEncoder(_TorchLLM):
                 as `multi_modal_data` of a request takes them, for example
                 `{"video": [VideoData, ...], "image": [PIL.Image, ...]}`.
             mm_processor_kwargs (Dict[str, Any], optional): Processor options
-                applied to every item, as in a request. Defaults to None.
+                applied to every item, as in a request, except text options.
+                Defaults to None.
 
         Returns:
             Dict[str, List[Dict[str, Any]]]: Per modality, one dict per item in
@@ -197,8 +207,9 @@ class MultimodalEncoder(_TorchLLM):
             ValueError: For a model whose processor does not export verified
                 item metadata. Qwen2.5-VL, Qwen3-VL and Qwen3.5 export it.
                 Also with `video_pruning_rate` set, with the encoder worker in
-                this process, and for mixed float and byte media within one
-                modality.
+                this process, for mixed float and byte media within one
+                modality, and for processor options that change token ids,
+                such as `truncation` or `max_length`.
         """
         # Only base multimodal processors set the flags checked below.
         processor = cast(BaseMultimodalInputProcessor, self.input_processor)
@@ -223,6 +234,16 @@ class MultimodalEncoder(_TorchLLM):
         # One request with every item would check each modality's items together.
         for modality, items in media.items():
             validate_media_representations(modality, items)
+        given = dict(mm_processor_kwargs or {})
+        text_options = sorted(key for scope in (given, given.get("text_kwargs"),
+                                                given.get("common_kwargs"))
+                              if isinstance(scope, Mapping) for key in scope
+                              if key in _TEXT_OPTIONS)
+        if text_options:
+            raise ValueError(
+                "encode_media does not take text options "
+                f"({', '.join(text_options)}): the LLM that the items are "
+                "attached to tokenizes its prompt without them")
         options = processor.item_processor_kwargs(media, mm_processor_kwargs)
         # Built before any item is encoded, so bad options fail first.
         queued: List[Tuple[str, Dict[str, Any]]] = []

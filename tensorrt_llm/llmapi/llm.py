@@ -434,17 +434,21 @@ class PreprocessedInputs:
 def _encoder_identity_stamps(
         inputs: object,
         disaggregated_params: Optional[DisaggregatedParams]) -> List[object]:
-    """The identities a request's attached items or encoder handoff carry."""
+    """The identities the items prefill uses carry.
+
+    With an encoder handoff, prefill takes its items from the handoff and
+    ignores attached ones, so only the handoff's identities count.
+    """
+    handles = (disaggregated_params.multimodal_embedding_handles
+               if disaggregated_params is not None else None)
     attached = inputs.get("multi_modal_embeddings") if isinstance(
-        inputs, dict) else None
+        inputs, dict) and handles is None else None
     items = [
         item
         for value in (attached.values() if isinstance(attached, dict) else [])
         for item in (value if isinstance(value, (list, tuple)) else [value])
     ]
-    handles = (disaggregated_params.multimodal_embedding_handles
-               if disaggregated_params is not None else None) or []
-    items += [handle.get("metadata") for handle in handles]
+    items += [handle.get("metadata") for handle in handles or []]
     return [
         item[ENCODER_IDENTITY_KEY] for item in items
         if isinstance(item, dict) and ENCODER_IDENTITY_KEY in item

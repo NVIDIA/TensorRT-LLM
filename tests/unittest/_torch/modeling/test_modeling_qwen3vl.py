@@ -1953,16 +1953,16 @@ def test_qwen3_mixed_video_timestamps_use_explicit_source_indices(
             None,
             [0, 3],
         ),
-        # The frame rate follows from a NumPy duration.
+        # The frame rate follows from a NumPy duration, which float32 holds inexactly.
         (
             "qwen2.5",
             {
                 "total_num_frames": 90,
-                "duration": np.float64(3.0),
+                "duration": np.float32(2.9),
                 "frames_indices": [0, 30, 59, 89],
             },
             None,
-            [0, 3],
+            [0, 2],
         ),
         # 0.08 s per grid has no exact float32; HF's raw tensor is float32 too.
         (
@@ -1984,13 +1984,29 @@ def test_exported_timing_of_a_numpy_clock_reproduces_the_raw_video(
     if tokens_per_second is not None:
         processor.config.vision_config.tokens_per_second = tokens_per_second
     video = VideoData(np.zeros((4, 32, 32, 3), dtype=np.uint8), {})
-    options = {"videos_kwargs": {"video_metadata": [record], "do_resize": False}}
+    prompt = "<|vision_start|><|video_pad|><|vision_end|>"
+
+    def exported(record: dict) -> dict:
+        options = {"videos_kwargs": {"video_metadata": [record], "do_resize": False}}
+        (timing,) = processor._video_embedding_timing(
+            processor._preprocess(prompt, {"video": [video]}, options)
+        )
+        return timing
+
     tokenizer = processor.processor.tokenizer
     with patch.object(type(tokenizer), "__call__", wraps=tokenizer.__call__) as tokenize:
         result = processor._preprocess(
-            "<|vision_start|><|video_pad|><|vision_end|>", {"video": [video]}, options
+            prompt,
+            {"video": [video]},
+            {"videos_kwargs": {"video_metadata": [record], "do_resize": False}},
         )
     (timing,) = processor._video_embedding_timing(result)
+    # The record with Python floats exports exactly the same timing.
+    plain = {
+        key: value.item() if isinstance(value, np.generic) else value
+        for key, value in record.items()
+    }
+    assert exported(plain) == timing
     if model == "qwen3":
         (prompt,) = tokenize.call_args.args[0]
         grid = tuple(result.video_grid_thw[0].tolist())
@@ -2377,15 +2393,19 @@ def default_dtype(request: pytest.FixtureRequest) -> Generator[torch.dtype, None
         torch.set_default_dtype(previous)
 
 
+_CLIP_52_AT_25_FPS = {"total_num_frames": 52, "fps": 25.0, "frames_indices": list(range(52))}
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "clock,seconds,tokens_per_second,default_dtype",
+    "clock,seconds,tokens_per_second,export_dtype,default_dtype",
     [
         # A complete clip of a 0.5 fps source gives each temporal patch 4 s, so time is scaled.
         (
             {"total_num_frames": 4, "fps": 0.5, "frames_indices": [0, 1, 2, 3]},
             4.0,
             None,
+            torch.float32,
             torch.float32,
         ),
         # Both groups show one source instant: zero seconds per grid.
@@ -2394,23 +2414,36 @@ def default_dtype(request: pytest.FixtureRequest) -> Generator[torch.dtype, None
             0.0,
             None,
             torch.float32,
+            torch.float32,
         ),
         # HF builds the raw timing in the default dtype; at float64, 0.08 s per grid
         # reaches temporal patch 25 as 8 positions, and as 7 in float32.
-        (
-            {"total_num_frames": 52, "fps": 25.0, "frames_indices": list(range(52))},
-            0.08,
-            4,
-            torch.float64,
-        ),
+        (_CLIP_52_AT_25_FPS, 0.08, 4, torch.float64, torch.float64),
+        # Encoded under one default and attached under another: at float64 with
+        # tokens_per_second=2, temporal patch 25 is at 4, and at 3 from float32's 0.08.
+        (_CLIP_52_AT_25_FPS, 0.08, 2, torch.float32, torch.float64),
+        (_CLIP_52_AT_25_FPS, 0.08, 2, torch.float64, torch.float32),
     ],
-    ids=["complete", "one-instant", "float64-default"],
+    ids=[
+        "complete",
+        "one-instant",
+        "float64-default",
+        "float32-export-float64-attach",
+        "float64-export-float32-attach",
+    ],
     indirect=["default_dtype"],
 )
 def test_qwen2_5_image_and_video_embeddings_match_processor_path(
-    clock: dict, seconds: float, tokens_per_second: int | None, default_dtype: torch.dtype
+    clock: dict,
+    seconds: float,
+    tokens_per_second: int | None,
+    export_dtype: torch.dtype,
+    default_dtype: torch.dtype,
 ) -> None:
-    """An image then a video in one Qwen2.5-VL prompt match the raw-media ids and mRoPE."""
+    """An image then a video in one Qwen2.5-VL prompt match the raw-media ids and mRoPE.
+
+    The video's timing is exported under `export_dtype` and attached under `default_dtype`.
+    """
     from tensorrt_llm.inputs.multimodal_data import VideoData
 
     processor = _make_qwen_media_processor("qwen2.5")
@@ -2434,15 +2467,19 @@ def test_qwen2_5_image_and_video_embeddings_match_processor_path(
     # The clock comes from the source: fps in mm_processor_kwargs selects frames instead.
     media = {"image": [Image.fromarray(frames[0])], "video": [VideoData(frames, clock)]}
     options = {}
-    hf = processor._preprocess(prompt, media, options)
+    torch.set_default_dtype(export_dtype)
+    try:
+        hf = processor._preprocess(prompt, media, options)
+        (timing,) = processor._video_embedding_timing(hf)
+    finally:
+        torch.set_default_dtype(default_dtype)
     ref_ids, ref = processor.call_with_text_prompt(
         {"prompt": prompt, "multi_modal_data": media, "mm_processor_kwargs": options},
         SamplingParams(),
     )
     width = processor.config.text_config.hidden_size
     image_grid, video_grid = hf["image_grid_thw"][0], hf["video_grid_thw"][0]
-    second_per_grid = float(hf["second_per_grid_ts"][0])
-    assert second_per_grid == pytest.approx(seconds)
+    assert timing["second_per_grid_ts"] == pytest.approx(seconds)
     ids, extra = processor.attach_multimodal_embeddings(
         {"prompt": prompt},
         {
@@ -2456,7 +2493,7 @@ def test_qwen2_5_image_and_video_embeddings_match_processor_path(
                 {
                     "mm_embeddings": torch.zeros(int(video_grid.prod()) // 4, width),
                     "video_grid_thw": video_grid,
-                    "second_per_grid_ts": second_per_grid,
+                    **timing,
                 }
             ],
         },
@@ -2670,6 +2707,8 @@ def _item(identity: Optional[str]) -> dict:
         ({"image": [_item(None), _item(None)]}, None, None),
         (None, [{}, {"encoder_identity": "v1:a"}], "v1:a"),
         (None, [{}, {}], None),
+        # Prefill takes the handoff's items and ignores attached ones.
+        ({"image": [_item("v1:b")]}, [{}], None),
         (None, None, None),
     ],
     ids=[
@@ -2679,6 +2718,7 @@ def _item(identity: Optional[str]) -> dict:
         "unstamped_items",
         "second_handle_stamped",
         "unstamped_handoff",
+        "unstamped_handoff_with_stamped_attachment",
         "raw",
     ],
 )
@@ -2723,10 +2763,13 @@ def test_llm_without_identity_requires_the_items_to_agree(second: str, handoff: 
     inputs = {"prompt": "p", "multi_modal_embeddings": {"image": [_item("v1:a")]}}
     params = None
     if handoff:
+        # Prefill ignores the attached item, which names a third encoder.
+        inputs["multi_modal_embeddings"]["image"] = [_item("v1:c")]
         params = DisaggregatedParams(
             request_type="context_and_generation",
             multimodal_embedding_handles=[
-                {"tensor_size": [4, 8], "metadata": {"encoder_identity": second}}
+                {"tensor_size": [4, 8], "metadata": {"encoder_identity": identity}}
+                for identity in ("v1:a", second)
             ],
         )
     else:

@@ -71,6 +71,7 @@ except ImportError:
     _flash_attn_apply_rotary = None
 
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
+from transformers.video_utils import VideoMetadata
 
 from ..attention.rotary_embedding import MRotaryEmbedding, RotaryEmbedding
 from ..modules.gated_mlp import GatedMLP
@@ -92,6 +93,9 @@ from .modeling_utils import (ModelConfig, QuantConfig, _load_weights_impl,
                              register_auto_model, register_vision_encoder)
 
 PAD_INDEX = -100  # NOTE: refer to https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen2_5_vl/modular_qwen2_5_vl.py#L269
+# Processed-input key of `second_per_grid_ts` as Python floats, before HF
+# rounds them to the default dtype.
+_SECONDS_PER_GRID = "_second_per_grid_seconds"
 
 if TYPE_CHECKING:
     from ..pyexecutor.llm_request import LlmRequest
@@ -455,7 +459,10 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
 
         Qwen2.5-VL scales the mRoPE time axis by `second_per_grid_ts`.
         """
-        seconds = processed.get("second_per_grid_ts")
+        # Unrounded, so an LLM under another default dtype rounds them as its
+        # own raw request does.
+        seconds = processed.get(_SECONDS_PER_GRID,
+                                processed.get("second_per_grid_ts"))
         if seconds is None:
             return [{} for _ in processed["video_grid_thw"]]
         return [{"second_per_grid_ts": float(value)} for value in seconds]
@@ -1617,6 +1624,13 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         if videos and "second_per_grid_ts" in processed:
             records = proc_kwargs.get("videos_kwargs",
                                       proc_kwargs)["video_metadata"]
+            patch_size = processor.video_processor.temporal_patch_size
+            # HF's values, from the records it was given (frames are not
+            # sampled again), before it rounds them to the default dtype.
+            seconds = [
+                patch_size / VideoMetadata(**record).sampled_fps
+                for record in records
+            ]
             # HF averages over the full source duration. For an incomplete
             # span, use the observed interval between delivered source frames.
             for i, record in enumerate(records):
@@ -1625,17 +1639,18 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                 distinct = list(dict.fromkeys(indices))
                 if len(distinct) == 1:
                     # Every temporal group shows the same source instant.
-                    processed["second_per_grid_ts"][i] = 0.0
+                    seconds[i] = 0.0
                 elif all(b >= a for a, b in zip(indices, indices[1:])):
                     span = distinct[-1] - distinct[0]
                     step = span / (len(distinct) - 1)
                     total = record["total_num_frames"]
                     if record.get("fps") and span + 2 * step <= total:
-                        patch_size = processor.video_processor.temporal_patch_size
                         # HF's frames / duration, over the span the frames cover.
-                        processed["second_per_grid_ts"][i] = (
-                            patch_size * (span + step) /
-                            (len(indices) * record["fps"]))
+                        seconds[i] = (patch_size * (span + step) /
+                                      (len(indices) * record["fps"]))
+            for i, value in enumerate(seconds):
+                processed["second_per_grid_ts"][i] = value
+            processed[_SECONDS_PER_GRID] = seconds
         return processed
 
     def _postprocess(self, input_ids: torch.IntTensor) -> torch.IntTensor:
