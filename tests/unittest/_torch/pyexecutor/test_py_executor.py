@@ -1737,27 +1737,43 @@ def test_nonfinite_logits_fail_only_the_flagged_request() -> None:
     executor._error_budget.consume.assert_not_called()
 
 
-@pytest.mark.parametrize("failed_step", [0, 4])
+@pytest.mark.parametrize("failed_step", [0, 4, 7])
 def test_multistep_nonfinite_logits_fail_before_response(failed_step):
+    from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateSpec, SpecSampler
+
     request = _sequence(4)
+    request.is_dummy = False
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
     executor, responses = _nonfinite_logits_executor([request])
     executor.sampler = Mock()
     executor._accumulate_spec_dec_stats = Mock()
     executor.kv_cache_manager = Mock()
+    first = SampleStateSpec(
+        requests=[request],
+        device=Mock(),
+        host=Mock(new_tokens_lens=[1], nonfinite_request_flags=torch.tensor([failed_step == 0])),
+        runtime_draft_len=5,
+    )
+    # Each packed follow-up ends with the flag from that verify step.
+    rows = torch.zeros((7, 13), dtype=torch.int32)
+    rows[:, 6] = 1
+    if failed_step:
+        rows[failed_step - 1, -1] = 1
+    executor.sampler.spec_step_fold = None
+    executor.sampler._store_copies_done = None
+    executor.sampler.fail_nonfinite_logits = True
+    executor.sampler._copy_to_host.side_effect = torch.clone
     states = [
-        SampleState(
-            requests=[request],
-            host=Mock(new_tokens_lens=[1]),
-            runtime_draft_len=5,
-        )
-        for _ in range(8)
+        first,
+        *SpecSampler.multistep_samples(
+            executor.sampler, first, rows, {"new_tokens_lens": torch.tensor([1])}, torch.tensor([8])
+        ),
     ]
 
-    def report_failure(state, resource_manager):
-        if state is states[failed_step]:
-            state.nonfinite_requests.append(request)
+    def record_flags(state, resource_manager):
+        SpecSampler._record_nonfinite_requests(executor.sampler, state)
 
-    executor.sampler.update_requests.side_effect = report_failure
+    executor.sampler.update_requests.side_effect = record_flags
     batch = Mock(multistep_prefix=states[:-1], sample_state=states[-1])
     executor.previous_batch = batch
     executor.model_engine = Mock()

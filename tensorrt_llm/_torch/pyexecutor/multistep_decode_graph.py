@@ -37,22 +37,34 @@ class DecodeGraphOutputs:
     next_tokens: torch.Tensor
     draft_tokens: torch.Tensor
     accepted: torch.Tensor
+    nonfinite: torch.Tensor | None = None
 
     @property
     def row_width(self) -> int:
-        return self.tokens.numel() + self.accepted.numel() + self.draft_tokens.numel()
+        return (
+            self.tokens.numel()
+            + self.accepted.numel()
+            + self.draft_tokens.numel()
+            + int(self.nonfinite is not None)
+        )
 
     @staticmethod
-    def unpack(row: torch.Tensor, width: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Read one transition snapshot in token, count and draft order."""
+    def unpack(
+        row: torch.Tensor, width: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """View the host row without reading it before the sampler event completes."""
+        end = 2 * width  # width tokens, one count and width - 1 drafts
         return (
             row[:width].view(width, 1, 1),
             row[width : width + 1],
-            row[width + 1 :].view(1, width - 1),
+            row[width + 1 : end].view(1, width - 1),
+            row[end:].view(1) if row.numel() > end else None,
         )
 
 
-@triton.jit
+# A packed flag can change the row alignment between replays. Reuse the
+# variant warmed outside capture for every snapshot in the chain.
+@triton.jit(do_not_specialize_on_alignment=["row"])
 def _decode_transition(
     input_ids,
     input_drafts,
@@ -62,6 +74,7 @@ def _decode_transition(
     next_tokens,
     next_drafts,
     accepted,
+    nonfinite,
     row,
     accepted_total,
     WIDTH: tl.constexpr,
@@ -78,6 +91,9 @@ def _decode_transition(
         tl.store(row + index, tokens, index < WIDTH)
         tl.store(row + WIDTH, count)
         tl.store(row + WIDTH + 1 + index, drafts, index < DRAFTS)
+        if nonfinite is not None:
+            # The next child replay overwrites this step's verify flag.
+            tl.store(row + WIDTH + 1 + DRAFTS, tl.load(nonfinite).to(tl.int32))
         count_before = tl.load(accepted_total)
         tl.store(accepted_total, count_before + count)
     else:
@@ -110,6 +126,7 @@ def _launch_transition(
         outputs.next_tokens,
         outputs.draft_tokens,
         outputs.accepted,
+        outputs.nonfinite,
         row,
         accepted_total,
         width,
@@ -124,6 +141,11 @@ def _launch_transition(
 def _can_fuse_transition(inputs: DecodeGraphInputs, outputs: DecodeGraphOutputs) -> bool:
     width = outputs.tokens.numel()
     drafts = outputs.draft_tokens.numel()
+    flags = outputs.nonfinite
+    if flags is not None and (
+        flags.device != outputs.tokens.device or flags.dtype != torch.bool or flags.shape != (1,)
+    ):
+        return False
     tensors = (
         (inputs.input_ids, width),
         (inputs.draft_tokens, drafts),
@@ -134,13 +156,17 @@ def _can_fuse_transition(inputs: DecodeGraphInputs, outputs: DecodeGraphOutputs)
         (outputs.draft_tokens, drafts),
         (outputs.accepted, 1),
     )
-    return 0 < drafts < width <= 32 and all(
-        tensor.device == outputs.tokens.device
-        and tensor.is_cuda
-        and tensor.shape == (size,)
-        and tensor.is_contiguous()
-        and tensor.dtype in (torch.int32, torch.int64)
-        for tensor, size in tensors
+    return (
+        1 < width <= 32
+        and drafts == width - 1
+        and all(
+            tensor.device == outputs.tokens.device
+            and tensor.is_cuda
+            and tensor.shape == (size,)
+            and tensor.is_contiguous()
+            and tensor.dtype in (torch.int32, torch.int64)
+            for tensor, size in tensors
+        )
     )
 
 

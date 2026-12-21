@@ -3,7 +3,7 @@
 
 from types import MethodType, SimpleNamespace
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -21,6 +21,7 @@ from tensorrt_llm._torch.pyexecutor.multistep_decode_graph import (
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler, ScheduleAction
+from tensorrt_llm._torch.speculative.interface import NONFINITE_REQUEST_FLAGS_KEY
 from tensorrt_llm._torch.speculative.spec_sampler_base import SampleStateSpec, SpecSampler
 
 
@@ -112,6 +113,36 @@ def test_multistep_skips_votes_for_ineligible_previous_request(can_queue, field)
     assert policy.admit(cast(PyExecutor, engine), Mock(), can_queue) == (can_queue, 0)
     policy.reserve.assert_not_called()
     assert not policy.retry_pending
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("pending", [False, True])
+def test_multistep_launch_orders_store_wait_replay_and_sampling(monkeypatch, pending):
+    engine = _engine()
+    engine.max_draft_len = 5
+    engine.canceled_req_ids = set()
+    engine.dist.tp_allgather_int64 = Mock(return_value=torch.tensor([[1], [1]]))
+    trace = Mock()
+    stream = Mock(wait_event=trace.wait_event)
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock(return_value=stream))
+    chain = Mock(replay=trace.replay)
+    engine.model_engine.prepare_multistep_decode = Mock(return_value=chain)
+    engine.sampler.multistep_samples = trace.multistep_samples
+    samples = [Mock() for _ in range(MultistepDecode.FOLLOWUPS)]
+    trace.multistep_samples.return_value = samples
+    event = object() if pending else None
+    first = Mock(spec=SampleStateSpec, runtime_draft_len=5, device=Mock(stores_ready=event))
+    outputs = {"new_tokens": object()}
+
+    result = MultistepDecode.launch(cast(PyExecutor, engine), _request(), outputs, first, 42)
+
+    engine.dist.tp_allgather_int64.assert_called_once_with([1], prefer_cpu=True)
+    assert result is samples
+    assert trace.mock_calls == [
+        *([call.wait_event(event)] if pending else []),
+        call.replay(),
+        call.multistep_samples(first, chain.rows, outputs, chain.accepted_total),
+    ]
 
 
 @pytest.mark.cpu_only
@@ -356,7 +387,8 @@ def test_multistep_kv_reservation_and_release():
     assert manager._inflight_draft_lens == {4: [5]}
 
 
-def test_multistep_sampler_keeps_snapshots_and_stages_group_count(monkeypatch):
+@pytest.mark.parametrize("check,has_flags", [(True, False), (False, True), (True, True)])
+def test_multistep_sampler_keeps_snapshots_and_stages_group_count(monkeypatch, check, has_flags):
     store = SpecSampler.Store.allocate(num_slots=1, accepted_len=3, draft_len=2, beam_width=1)
     store.new_tokens_lens.fill_(2)
     first = Mock(
@@ -368,6 +400,7 @@ def test_multistep_sampler_keeps_snapshots_and_stages_group_count(monkeypatch):
         store=store,
         spec_step_fold=None,
         _store_copies_done=object(),
+        fail_nonfinite_logits=check,
         _copy_to_host=lambda rows: rows.cpu(),
         _record_sampler_event=Mock(),
         static_slot_ids=False,
@@ -379,13 +412,17 @@ def test_multistep_sampler_keeps_snapshots_and_stages_group_count(monkeypatch):
     monkeypatch.setattr(spec_sampler_base, "current_cuda_stream", lambda: trace)
     trace.scatter.side_effect = MethodType(SpecSampler._scatter_to_stores, sampler)
     sampler._scatter_to_stores = trace.scatter
-    rows = torch.arange(42, device="cuda", dtype=torch.int32).view(7, 6)
+    columns = 7 if has_flags else 6
+    rows = torch.arange(7 * columns, device="cuda", dtype=torch.int32).view(7, columns)
+    if has_flags:
+        rows[:, -1] = 0
+        rows[3, -1] = 1
     rows[:, 3] = torch.tensor([1, 3, 2, 1, 3, 2, 1], device="cuda")
     outputs = {
         "new_tokens": rows[-1:, :3],
         "next_new_tokens": rows[-1:, :3] + 10,
         "new_tokens_lens": rows[-1:, 3],
-        "next_draft_tokens": rows[-1:, 4:],
+        "next_draft_tokens": rows[-1:, 4:6],
     }
     total = torch.tensor([15], dtype=torch.int32, device="cuda")
     states = SpecSampler.multistep_samples(cast(SpecSampler, sampler), first, rows, outputs, total)
@@ -393,12 +430,16 @@ def test_multistep_sampler_keeps_snapshots_and_stages_group_count(monkeypatch):
     assert [call[0] for call in trace.mock_calls] == ["wait_event", "scatter"]
     assert first.host.new_tokens_lens.item() == 2
     for state, row in zip(states, rows.cpu(), strict=True):
+        if check and has_flags:
+            assert torch.equal(state.host.nonfinite_request_flags, row[-1:])
+        else:
+            assert state.host.nonfinite_request_flags is None
         assert torch.equal(state.host.new_tokens.flatten(), row[:3])
         assert torch.equal(state.host.new_tokens_lens, row[3:4])
-        assert torch.equal(state.host.next_draft_tokens.flatten(), row[4:])
+        assert torch.equal(state.host.next_draft_tokens.flatten(), row[4:6])
     assert store.new_tokens_lens.item() == 15
     assert torch.equal(store.next_new_tokens.flatten(), rows[-1, :3] + 10)
-    assert torch.equal(store.next_draft_tokens.flatten(), rows[-1, 4:])
+    assert torch.equal(store.next_draft_tokens.flatten(), rows[-1, 4:6])
 
 
 @pytest.mark.cpu_only
@@ -636,8 +677,10 @@ def test_multistep_capture_only_caches_success_and_bounds_retries(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
-@pytest.mark.parametrize("token_dtype", [torch.int32, torch.int64])
-def test_dspark_decode_graph_advances_and_snapshots_each_step(token_dtype):
+@pytest.mark.parametrize(
+    "token_dtype,failed_step", [(torch.int32, None), (torch.int32, 4), (torch.int64, 7)]
+)
+def test_dspark_decode_graph_advances_and_snapshots_each_step(token_dtype, failed_step):
     ids = torch.tensor([4, 5, 6], dtype=torch.int32, device="cuda")
     drafts = torch.zeros(2, dtype=torch.int32, device="cuda")
     positions = torch.zeros_like(ids)
@@ -650,6 +693,7 @@ def test_dspark_decode_graph_advances_and_snapshots_each_step(token_dtype):
         next_tokens=torch.empty_like(ids, dtype=token_dtype),
         draft_tokens=torch.empty_like(drafts, dtype=token_dtype),
         accepted=torch.empty_like(kv_len),
+        nonfinite=torch.empty_like(kv_len, dtype=torch.bool) if failed_step is not None else None,
     )
     key = Mock(draft_len=2)
     graphs = SimpleNamespace(
@@ -672,6 +716,8 @@ def test_dspark_decode_graph_advances_and_snapshots_each_step(token_dtype):
         "next_draft_tokens": result.draft_tokens,
         "new_tokens_lens": result.accepted,
     }
+    if result.nonfinite is not None:
+        outputs[NONFINITE_REQUEST_FLAGS_KEY] = result.nonfinite
     prepare = MethodType(DecoderRunner.prepare_multistep_decode, runner)
     assert prepare(Mock(py_request_id=5), outputs, 7) is None
     assert prepare(Mock(py_request_id=4), dict(outputs, new_tokens=result.tokens[:2]), 7) is None
@@ -691,6 +737,8 @@ def test_dspark_decode_graph_advances_and_snapshots_each_step(token_dtype):
         torch.add(ids[:2], 20, out=result.draft_tokens)
         torch.remainder(ids[:1], 2, out=result.accepted)
         result.accepted.add_(1)
+        if result.nonfinite is not None:
+            torch.eq(ids[:1], 4 + failed_step, out=result.nonfinite)
 
     # Warm the CUDA operators before capturing, then launch the regular first step.
     warmup = torch.cuda.Stream()
@@ -711,6 +759,9 @@ def test_dspark_decode_graph_advances_and_snapshots_each_step(token_dtype):
             [14 + step, 15 + step, 16 + step, 1 + step % 2, 24 + step, 25 + step]
             for step in range(1, 8)
         ]
+        if failed_step is not None:
+            for step, row in enumerate(expected, start=1):
+                row.append(int(step == failed_step))
         assert chain.rows.dtype == token_dtype
         assert chain.rows.tolist() == expected
         assert chain.accepted_total is not None

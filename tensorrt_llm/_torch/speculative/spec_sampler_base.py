@@ -1426,12 +1426,13 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
                     new_tokens=tokens,
                     new_tokens_lens=counts_row,
                     next_draft_tokens=drafts,
+                    nonfinite_request_flags=flags if self.fail_nonfinite_logits else None,
                 ),
                 sampler_event=event,
                 runtime_draft_len=first.runtime_draft_len,
                 draft_lens=[first.runtime_draft_len],
             )
-            for tokens, counts_row, drafts in (
+            for tokens, counts_row, drafts, flags in (
                 DecodeGraphOutputs.unpack(row, width) for row in host_rows.unbind()
             )
         ]

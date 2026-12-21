@@ -79,7 +79,10 @@ from tensorrt_llm._torch.pyexecutor.warmup_timer import _WarmupTimer
 from tensorrt_llm._torch.pyexecutor.workspace import EagerWorkspaceReclaimer
 from tensorrt_llm._torch.speculative import SpecMetadata, get_draft_kv_cache_manager
 from tensorrt_llm._torch.speculative.dspark import DSparkSpecMetadata
-from tensorrt_llm._torch.speculative.interface import one_model_sampling_mode
+from tensorrt_llm._torch.speculative.interface import (
+    NONFINITE_REQUEST_FLAGS_KEY,
+    one_model_sampling_mode,
+)
 from tensorrt_llm._torch.utils import (
     get_per_request_prefill_cuda_graph_flag,
     with_model_extra_attrs,
@@ -1702,6 +1705,7 @@ class DecoderRunner(ScheduledModelRunner):
             next_tokens=outputs["next_new_tokens"].view(-1),
             draft_tokens=outputs["next_draft_tokens"].view(-1),
             accepted=outputs["new_tokens_lens"].view(-1),
+            nonfinite=outputs.get(NONFINITE_REQUEST_FLAGS_KEY),
         )
         if (
             result.tokens.numel() != width
@@ -1731,6 +1735,8 @@ class DecoderRunner(ScheduledModelRunner):
             result.draft_tokens,
             result.accepted,
         )
+        if result.nonfinite is not None:
+            tensors += (result.nonfinite,)
         return graphs.prepare_multistep_chain(bindings, result, tensors, followups)
 
     @property
