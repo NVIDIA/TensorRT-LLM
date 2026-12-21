@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-from typing import Callable, Optional
+import os
+from typing import TYPE_CHECKING, Callable, Optional
 
 import numpy as np
 import torch
@@ -255,6 +256,14 @@ class CSA2Indexer(Indexer):
                 and self.index_topk in (512, 1024, 2048)
             ):
                 decode = TopKImplementation.CUTE_DSL_GVR
+        prefill_topk = os.getenv("TLLM_CSA2_PREFILL_TOPK")
+        if prefill_topk not in (None, "GVR_V2_Fused"):
+            raise ValueError("TLLM_CSA2_PREFILL_TOPK must be unset or GVR_V2_Fused")
+        self._use_fused_prefill = (
+            prefill_topk == "GVR_V2_Fused"
+            and layer.mode == CSA2Mode.FULL
+            and (heads, head_dim, self.index_topk) == (32, 128, 512)
+        )
         self.top_k.prefill_implementation = prefill
         self.top_k.decode_implementation = decode
         self.top_k.gvr_self_sampling = self.options.use_self_sampling_topk
@@ -510,6 +519,31 @@ class CSA2Indexer(Indexer):
             )
         return schedule
 
+    def _fused_prefill_applies(
+        self, metadata: CSA2TrtllmMetadata, group: CSA2IndexerGroup, valid: torch.Tensor
+    ) -> bool:
+        """Check that one eager request can share a dense prefix across its local queries."""
+        return (
+            group.is_prefill
+            and not (torch.compiler.is_compiling() or is_torch_compiling())
+            and not metadata.is_cuda_graph
+            and metadata.indexer_sm == 100
+            and not torch.cuda.is_current_stream_capturing()
+            and self.top_k.prefill_implementation == TopKImplementation.CUTE_DSL_GVR
+            and self.top_k.gvr_self_sampling
+            and not self.top_k.gvr_deterministic
+            and metadata.csa2_num_context_requests == 1
+            and len(metadata.csa2_request_query_ranges) == 1
+            and 1 <= group.hi - group.lo <= 65536
+            and _SELF_SAMPLING_PREFILL_MIN_COLUMNS <= group.width <= 524288
+            # A single piece starts at key zero. Its row ends are the visible lengths.
+            and group.descriptors is not None
+            and group.descriptors.shape[0] == 1
+            and group.keys == group.width
+            # Synchronize only on this opt-in path. Holes require masking before selection.
+            and bool(valid.all().item())
+        )
+
     def _run_packed_group(
         self,
         metadata: CSA2TrtllmMetadata,
@@ -544,47 +578,80 @@ class CSA2Indexer(Indexer):
                 metadata, kv_source, group.descriptors, group.keys, hi - lo, visible
             )
             row_starts, row_ends, row_lengths, row_widths, zeros = rows.unbind(0)
-            logits = self._call_mqa_logits(
-                q_data[lo:hi],
-                keys,
-                scales,
-                weights[lo:hi],
-                row_starts,
-                row_ends,
-                q_scale[lo:hi],
-                clean_logits=False,
-                max_seqlen_k=-(-group.width // 8) * 8,
-                schedule_meta=self._packed_group_schedule(
-                    metadata, kv_source, group, visible, row_starts, row_ends, q_data.shape[1]
-                ),
-            )
-            mask_packed_logits_(logits, valid, row_starts, row_lengths)
-            if publish is not None:
-                publish(logits, valid, 0, lo, row_starts, row_ends, row_widths)
-            if group.is_prefill:
-                self.select_prepared_scores(logits, output[lo:hi], zeros, row_lengths)
+            if (
+                self._use_fused_prefill
+                and publish is None
+                and not sharded
+                and self._fused_prefill_applies(metadata, group, valid)
+            ):
+                if TYPE_CHECKING:
+                    from experimental.gvr_v2_fused.prefill import prefill_topk
+                else:
+                    try:
+                        from tllm_gvr_v2_fused import prefill_topk
+                    except ModuleNotFoundError as error:
+                        if error.name != "tllm_gvr_v2_fused":
+                            raise
+                        raise RuntimeError(
+                            "Build GVR_V2_Fused with experimental/gvr_v2_fused/build.py "
+                            "and add the output directory to PYTHONPATH on each worker."
+                        ) from error
+
+                selected = prefill_topk(
+                    q_data[lo:hi].contiguous(),
+                    q_scale[lo:hi].contiguous().view(torch.int32).reshape(hi - lo, self.n_heads),
+                    weights[lo:hi].contiguous(),
+                    keys,
+                    scales,
+                    row_ends,
+                )
+                if selected.shape != output[lo:hi].shape or selected.dtype != torch.int32:
+                    raise RuntimeError("GVR_V2_Fused must return int32 indices [rows, 512]")
+                output[lo:hi].copy_(selected)
+                width = group.width
             else:
-                local_prior = (
-                    prior[lo - prior_start : hi - prior_start] if prior is not None else None
+                logits = self._call_mqa_logits(
+                    q_data[lo:hi],
+                    keys,
+                    scales,
+                    weights[lo:hi],
+                    row_starts,
+                    row_ends,
+                    q_scale[lo:hi],
+                    clean_logits=False,
+                    max_seqlen_k=-(-group.width // 8) * 8,
+                    schedule_meta=self._packed_group_schedule(
+                        metadata, kv_source, group, visible, row_starts, row_ends, q_data.shape[1]
+                    ),
                 )
-                if local_prior is not None:
-                    safe = local_prior.long().clamp(0, logits.shape[1] - 1)
-                    backed = (local_prior >= 0) & (local_prior < row_lengths[:, None])
-                    backed &= logits.gather(1, safe) > -torch.inf
-                    local_prior = torch.where(backed, local_prior, -1)
-                self.select_prepared_scores(
-                    logits,
-                    output[lo:hi],
-                    None,
-                    row_lengths,
-                    is_prefill=False,
-                    radix_aux_indices=radix[0][lo:hi],
-                    radix_aux_logits=radix[1][lo:hi],
-                    gvr_prior_indices=local_prior,
-                )
+                mask_packed_logits_(logits, valid, row_starts, row_lengths)
+                if publish is not None:
+                    publish(logits, valid, 0, lo, row_starts, row_ends, row_widths)
+                if group.is_prefill:
+                    self.select_prepared_scores(logits, output[lo:hi], zeros, row_lengths)
+                else:
+                    local_prior = (
+                        prior[lo - prior_start : hi - prior_start] if prior is not None else None
+                    )
+                    if local_prior is not None:
+                        safe = local_prior.long().clamp(0, logits.shape[1] - 1)
+                        backed = (local_prior >= 0) & (local_prior < row_lengths[:, None])
+                        backed &= logits.gather(1, safe) > -torch.inf
+                        local_prior = torch.where(backed, local_prior, -1)
+                    self.select_prepared_scores(
+                        logits,
+                        output[lo:hi],
+                        None,
+                        row_lengths,
+                        is_prefill=False,
+                        radix_aux_indices=radix[0][lo:hi],
+                        radix_aux_logits=radix[1][lo:hi],
+                        gvr_prior_indices=local_prior,
+                    )
+                width = logits.shape[1]
             finalize_selection_(
                 output[lo:hi],
-                logits.shape[1],
+                width,
                 valid=valid,
                 row_starts=row_starts,
                 row_lengths=row_lengths,

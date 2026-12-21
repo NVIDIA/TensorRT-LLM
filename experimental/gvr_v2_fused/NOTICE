@@ -1,0 +1,19 @@
+Fused GVR V2 prefill kernels
+Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+
+FlashInfer
+Copyright 2025-2026 NVIDIA
+Copyright 2023-2026 FlashInfer community (https://flashinfer.ai/)
+Copyright (c) 2026 by FlashInfer team.
+
+The prefill patch adapts FlashInfer code under the Apache License, Version 2.0.
+See the repository LICENSE file for the license terms.
+
+Source
+https://github.com/flashinfer-ai/flashinfer/tree/204990ef9d824df47e6772bbfacf822d604f56d5/flashinfer/experimental/attn_scores/kernels/selective_topk
+
+The build copies common helpers and the standard MXFP4 recovery path unchanged.
+Both schedules adapt prefill/ratchet.py, fp4_safe_filter.py and qsa_publish.py.
+The stream schedule also adapts fp4_queue_recovery.py and queue_recovery_compile.py.
+The changes partition work by key range and specialize candidate publication
+and recovery for shared keys and causal prefixes.

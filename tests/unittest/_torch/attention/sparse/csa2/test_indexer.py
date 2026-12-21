@@ -3,18 +3,25 @@
 """CSA2 indexer contracts, candidate selection, native kernels and runtime workflows."""
 
 import dataclasses
+import sys
 from collections.abc import Callable
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import indexer as csa2_indexer
 from tensorrt_llm._torch.attention.backends.sparse.csa2.compressor import CSA2CompressionBatch
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import (
     _HAS_SPARSE_MQA_LOGITS,
     CSA2Indexer,
 )
-from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
+from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import (
+    CSA2IndexerGroup,
+    CSA2TrtllmMetadata,
+)
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
     CSA2ForwardState,
     CSA2Layout,
@@ -109,6 +116,121 @@ def _canonical(indices):
     sentinel = torch.iinfo(torch.int32).max
     ordered = torch.where(indices < 0, sentinel, indices).sort(-1).values
     return torch.where(ordered == sentinel, -1, ordered)
+
+
+@pytest.mark.cpu_only
+def test_fused_prefill_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TLLM_CSA2_PREFILL_TOPK", raising=False)
+    assert not _prepared_indexer(topk=512)._use_fused_prefill
+    monkeypatch.setenv("TLLM_CSA2_PREFILL_TOPK", "unknown")
+    with pytest.raises(ValueError, match="TLLM_CSA2_PREFILL_TOPK"):
+        _prepared_indexer(topk=512)
+    monkeypatch.setenv("TLLM_CSA2_PREFILL_TOPK", "GVR_V2_Fused")
+    assert _prepared_indexer(topk=512)._use_fused_prefill
+    assert not _prepared_indexer(topk=1024)._use_fused_prefill
+    assert not _prepared_indexer(heads=16, topk=512)._use_fused_prefill
+
+
+@pytest.mark.cpu_only
+def test_fused_prefill_packed_group(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check local TP inputs, shared finalization and fallback without loading the extension."""
+    monkeypatch.setenv("TLLM_CSA2_PREFILL_TOPK", "GVR_V2_Fused")
+    indexer = _prepared_indexer(topk=512)
+    indexer.top_k.prefill_implementation = TopKImplementation.CUTE_DSL_GVR
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(csa2_indexer, "is_torch_compiling", lambda: False)
+    metadata = Mock(
+        spec=CSA2TrtllmMetadata,
+        indexer_sm=100,
+        is_cuda_graph=False,
+        csa2_num_context_requests=1,
+        csa2_request_query_ranges=[(0, 2)],
+        mapping=Mapping(),
+    )
+    n = 8192
+    group = CSA2IndexerGroup(True, 0, 2, 1, 2, [1, 1], n, n, torch.zeros(1, 5, dtype=torch.int32))
+    valid = torch.ones(n, dtype=torch.bool)
+    applies = indexer._fused_prefill_applies
+    assert applies(metadata, group, valid)
+    for change in (
+        {"is_prefill": False},
+        {"width": n - 1, "keys": n - 1},
+        {"width": 524289, "keys": 524289},
+        {"hi": 1},
+        {"hi": 65538},
+        {"descriptors": torch.zeros(2, 5, dtype=torch.int32)},
+    ):
+        assert not applies(metadata, dataclasses.replace(group, **change), valid)
+    for obj, field, value in (
+        (metadata, "is_cuda_graph", True),
+        (metadata, "indexer_sm", 103),
+        (metadata, "csa2_request_query_ranges", [(0, 1), (1, 2)]),
+        (indexer.top_k, "prefill_implementation", TopKImplementation.CUTE_DSL_RADIX),
+        (indexer.top_k, "gvr_deterministic", True),
+        (indexer.top_k, "gvr_self_sampling", False),
+        (torch.cuda, "is_current_stream_capturing", lambda: True),
+        (csa2_indexer, "is_torch_compiling", lambda: True),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, field, value)
+            assert not applies(metadata, group, valid)
+
+    q = torch.zeros(2, 32, 64, dtype=torch.int8)
+    qs = torch.arange(64, dtype=torch.int32).reshape(2, 32)
+    weights = torch.ones(2, 32)
+    k = torch.empty(n, 64, dtype=torch.int8)
+    ks = torch.empty(n, dtype=torch.int32)
+    rows = torch.tensor([[0], [n], [n], [n], [0]], dtype=torch.int32)
+    output = torch.full((2, 512), -1, dtype=torch.int32)
+    selected = torch.arange(512, dtype=torch.int32).reshape(1, 512)
+    fused = Mock(return_value=selected)
+    monkeypatch.setitem(sys.modules, "tllm_gvr_v2_fused", SimpleNamespace(prefill_topk=fused))
+    monkeypatch.setattr(indexer, "_gather_prefix", Mock(return_value=(k, ks, valid, rows)))
+    finalize = Mock()
+    gather = Mock(side_effect=lambda tensors, *args, **kwargs: [tensors[0].repeat(2, 1)])
+    monkeypatch.setattr(csa2_indexer, "finalize_selection_", finalize)
+    monkeypatch.setattr(csa2_indexer, "allgather", gather)
+    native = Mock(return_value=torch.empty(1, n))
+    mask = Mock()
+    monkeypatch.setattr(indexer, "_call_mqa_logits", native)
+    monkeypatch.setattr(csa2_indexer, "mask_packed_logits_", mask)
+    monkeypatch.setattr(indexer, "select_prepared_scores", Mock())
+
+    def run(publish: Mock | None = None) -> None:
+        indexer._run_packed_group(
+            metadata,
+            0,
+            group,
+            q,
+            weights,
+            qs.view(torch.uint8),
+            rows[1],
+            output,
+            publish,
+            (),
+            None,
+            None,
+            0,
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "tllm_gvr_v2_fused", None)
+        with pytest.raises(RuntimeError, match="Build GVR_V2_Fused"):
+            run()
+    run()
+    native.assert_not_called()
+    fused.assert_called_once()
+    actual = fused.call_args.args
+    torch.testing.assert_close(actual, (q[1:], qs[1:], weights[1:], k, ks, rows[1]))
+    finalize.assert_called_once()
+    gather.assert_called_once()
+    assert gather.call_args.kwargs == dict(dim=0, sizes=[1, 1])
+    torch.testing.assert_close(output, selected.expand(2, -1))
+    run(Mock())  # The candidate source must publish the logits.
+    valid[3] = False
+    run()  # An unallocated page must be masked before Top-K.
+    assert native.call_count == mask.call_count == 2
+    fused.assert_called_once()
 
 
 @pytest.mark.cpu_only
