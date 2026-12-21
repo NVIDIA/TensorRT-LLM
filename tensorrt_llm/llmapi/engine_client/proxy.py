@@ -2497,13 +2497,24 @@ class GenerationExecutorProxy(GenerationExecutor):
                                     CancellingRequest(client_id)) is not False
                             except EngineDeadError as dead_exc:
                                 dead_continuation_error = dead_exc
+                            except RequestSendCancelled as cancel_exc:
+                                if not (getattr(self, "doing_shutdown", False)
+                                        or getattr(self, "_engine_dead", False)
+                                        or getattr(self,
+                                                   "_request_transport_closed",
+                                                   False)):
+                                    dead_continuation_error = EngineDeadError(
+                                        self._fatal_error or cancel_exc)
                             except (OSError, StrictProtoWireError,
                                     zmq.ZMQError) as exc:
                                 cancel_error = str(exc)
                             if (dead_continuation_error is None
                                     and not cancel_sent):
-                                if (getattr(self, "doing_shutdown", False) or
-                                        getattr(self, "_engine_dead", False)):
+                                if (getattr(self, "doing_shutdown", False)
+                                        or getattr(self, "_engine_dead", False)
+                                        or getattr(self,
+                                                   "_request_transport_closed",
+                                                   False)):
                                     release_undelivered_response(res)
                                     return
                                 release_undelivered_response(res)
@@ -2532,6 +2543,18 @@ class GenerationExecutorProxy(GenerationExecutor):
                                 self._results.pop(next_id, None)
                                 thinking.pop(next_id, None)
                                 dead_continuation_error = dead_exc
+                            except RequestSendCancelled as cancel_exc:
+                                self._results.pop(next_id, None)
+                                thinking.pop(next_id, None)
+                                if (getattr(self, "doing_shutdown", False)
+                                        or getattr(self, "_engine_dead", False)
+                                        or getattr(self,
+                                                   "_request_transport_closed",
+                                                   False)):
+                                    release_undelivered_response(res)
+                                    return
+                                dead_continuation_error = EngineDeadError(
+                                    self._fatal_error or cancel_exc)
                             except (OSError, StrictProtoWireError,
                                     zmq.ZMQError):
                                 self._results.pop(next_id, None)

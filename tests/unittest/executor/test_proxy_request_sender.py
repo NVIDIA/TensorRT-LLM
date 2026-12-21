@@ -8584,3 +8584,121 @@ def test_supervised_attached_frontend_shutdown_preserves_first_error_when_result
     # Subsequent shutdown is an idempotent no-op.
     frontend.shutdown()
     assert result_close_calls == 2
+
+
+@pytest.mark.cpu_only
+def test_dispatch_result_task_thinking_cancel_send_cancelled_on_engine_death(monkeypatch):
+    """Thinking-budget cancel raising RequestSendCancelled must not escape dispatch."""
+    from tensorrt_llm.executor.ipc import RequestSendCancelled
+    from tensorrt_llm.llmapi.engine_client import proxy as proxy_mod
+
+    released: list[object] = []
+    monkeypatch.setattr(proxy_mod, "release_undelivered_response", released.append)
+
+    proxy = _bare_proxy()
+    proxy._request_sender = object()
+    proxy._serve_engine_wire_mode = "off"
+    proxy._frontend_postproc_pool = None
+    proxy._wire_decode_logged_handles = set()
+    proxy._engine_dead = False
+    proxy._fatal_error = None
+    proxy.doing_shutdown = False
+
+    delivered: list[object] = []
+
+    class _FakeQueue:
+        def put(self, item):
+            delivered.append(item)
+
+    result1 = SimpleNamespace(request_id=1, queue=_FakeQueue())
+    result2 = SimpleNamespace(request_id=2, queue=_FakeQueue())
+
+    class _FakeRes:
+        def __init__(self, client_id: int) -> None:
+            self.client_id = client_id
+            self.result = SimpleNamespace(is_final=False)
+
+        def has_error(self) -> bool:
+            return False
+
+    res1 = _FakeRes(1)
+    res2 = _FakeRes(2)
+
+    class _FakeBudget:
+        def consume(self, res):
+            proxy._engine_dead = True
+            return res, True, None
+
+    budget = _FakeBudget()
+    proxy._results = {1: result1, 2: result2}
+    proxy._thinking_requests = {1: {1: budget}}
+    proxy.result_queue = SimpleNamespace(get=lambda: [res1, res2])
+    proxy._send_request = lambda _req: (_ for _ in ()).throw(
+        RequestSendCancelled("cancelled during engine death")
+    )
+
+    assert proxy.dispatch_result_task() is True
+    assert released == [res1]
+    assert delivered == [res2]
+    assert 1 in proxy._results
+    assert 1 in proxy._thinking_requests[1]
+
+
+@pytest.mark.cpu_only
+def test_dispatch_result_task_thinking_continuation_send_cancelled_rolls_back(monkeypatch):
+    """Thinking-budget continuation raising RequestSendCancelled must roll back next_id."""
+    from tensorrt_llm.executor.ipc import RequestSendCancelled
+    from tensorrt_llm.llmapi.engine_client import proxy as proxy_mod
+
+    released: list[object] = []
+    monkeypatch.setattr(proxy_mod, "release_undelivered_response", released.append)
+
+    proxy = _bare_proxy()
+    proxy._request_sender = object()
+    proxy._serve_engine_wire_mode = "off"
+    proxy._frontend_postproc_pool = None
+    proxy._wire_decode_logged_handles = set()
+    proxy._engine_dead = False
+    proxy._fatal_error = RuntimeError("worker died")
+    proxy.doing_shutdown = False
+
+    fatal_calls: list[tuple[BaseException, bool]] = []
+    proxy._check_supervised_engine_dead_marker = lambda: None
+    proxy._set_fatal_error = lambda exc, *, unlink_pending_shm=True: fatal_calls.append(
+        (exc, unlink_pending_shm)
+    )
+
+    class _FakeContinuation:
+        def __init__(self) -> None:
+            self.id = None
+
+        def set_id(self, next_id: int) -> None:
+            self.id = next_id
+
+    result1 = SimpleNamespace(request_id=1, queue=SimpleNamespace(put=lambda _x: None))
+    res1 = SimpleNamespace(
+        client_id=1,
+        result=SimpleNamespace(is_final=False),
+        has_error=lambda: False,
+    )
+
+    class _FakeBudget:
+        def consume(self, res):
+            return res, False, _FakeContinuation()
+
+    budget = _FakeBudget()
+    proxy._results = {1: result1}
+    proxy._thinking_requests = {1: {1: budget}}
+    proxy._get_next_client_id = lambda: 2
+    proxy.result_queue = SimpleNamespace(get=lambda: res1)
+    proxy._send_request = lambda _req: (_ for _ in ()).throw(
+        RequestSendCancelled("continuation send cancelled")
+    )
+
+    assert proxy.dispatch_result_task() is True
+    assert released == [res1]
+    assert list(proxy._results.keys()) == [1]
+    assert list(proxy._thinking_requests[1].keys()) == [1]
+    assert len(fatal_calls) == 1
+    assert fatal_calls[0][0] is proxy._fatal_error
+    assert fatal_calls[0][1] is False
