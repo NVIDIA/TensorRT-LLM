@@ -659,7 +659,7 @@ class RuntimeHooks:
     allreduce_size_heuristic: bool = False
     # Never mix context chunks and generation rows in one step: a step that would carry both runs the context chunks
     # alone (with the whole token budget) and the generation rows run in the next step, which is decode-only. Passed
-    # to the KV cache manager V2 scheduler.
+    # to the KV cache manager V2 scheduler. Refused with a KV cache connector that moves KV under attention DP.
     # MV2-EXCEPTION(modelcore): engine scheduler - no_mix_steps: context-only and decode-only steps; step composition
     # is the scheduler's.
     no_mix_steps: bool = False

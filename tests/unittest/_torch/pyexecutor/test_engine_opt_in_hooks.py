@@ -12,6 +12,7 @@ import torch
 
 from tensorrt_llm._torch.distributed import ops as distributed_ops
 from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_module
+from tensorrt_llm._torch.pyexecutor._util import validate_no_mix_steps
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
     check_adp_group_sampling_agreement,
 )
@@ -409,6 +410,28 @@ def test_the_generation_rows_of_a_context_step_give_back_their_growth():
     # The batch indices stay until the executor harvests the previous step's samples, so a vetoed
     # context step leaves the rows reading their pending samples.
     assert [row.py_batch_idx for row in rows] == [0, 1]
+
+
+@pytest.mark.parametrize(
+    "no_mix, attention_dp, connector, refused",
+    [
+        (True, True, SimpleNamespace(capacity_only=False), True),
+        (True, True, SimpleNamespace(capacity_only=True), False),
+        (True, True, None, False),
+        (True, False, SimpleNamespace(capacity_only=False), False),
+        (False, True, SimpleNamespace(capacity_only=False), False),
+    ],
+    ids=["kv_moving_connector_adp", "capacity_only", "no_connector", "no_adp", "no_mix_off"],
+)
+def test_no_mix_steps_are_refused_with_a_kv_moving_connector_under_attention_dp(
+    no_mix, attention_dp, connector, refused
+):
+    mapping = SimpleNamespace(enable_attention_dp=attention_dp)
+    if refused:
+        with pytest.raises(ValueError, match="no_mix_steps"):
+            validate_no_mix_steps(no_mix, mapping, connector)
+    else:
+        validate_no_mix_steps(no_mix, mapping, connector)
 
 
 # ---- compute-probs override ----------------------------------------------------------------------
