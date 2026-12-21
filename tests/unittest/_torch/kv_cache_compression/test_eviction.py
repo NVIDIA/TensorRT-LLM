@@ -365,7 +365,7 @@ def test_missing_context_skips_only_that_request_on_every_rank(missing_on):
         def on_context_chunk_end(self, requests):
             return (
                 [requests[0].py_request_id]
-                if missing_on == "local" and len(requests) == 2
+                if missing_on == "local" and not requests[0].is_last_context_chunk
                 else None
             )
 
@@ -387,7 +387,7 @@ def test_missing_context_skips_only_that_request_on_every_rank(missing_on):
     observe = resources.context_chunk_callback
     assert observe is not None
     first, second = [
-        make_request(i, is_first_context_chunk=True, is_last_context_chunk=True, is_finished=False)
+        make_request(i, is_first_context_chunk=True, is_last_context_chunk=False, is_finished=False)
         for i in (2**64 - 1, 8)
     ]
     requests = [first, second]
@@ -397,6 +397,15 @@ def test_missing_context_skips_only_that_request_on_every_rank(missing_on):
     }
 
     with mock.patch.object(Distributed, "get") as group:
+        first_chunk = SimpleNamespace(context_requests=requests)
+        method.prepare_resources(first_chunk)
+        observe(first_chunk, requests)
+        # The second chunk is vetoed after preparation. Only its pending marks expire.
+        for req in requests:
+            req.is_first_context_chunk, req.is_last_context_chunk = False, True
+        vetoed = SimpleNamespace(context_requests=requests)
+        method.prepare_resources(vetoed)
+        observe(vetoed, None)
         batch = SimpleNamespace(
             context_requests=requests,
             context_requests_last_chunk=requests,

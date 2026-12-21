@@ -3423,7 +3423,8 @@ class ResourceManager:
     @property
     def context_chunk_callback(
         self
-    ) -> Optional[Callable[["ScheduledRequests", List[LlmRequest]], None]]:
+    ) -> Optional[Callable[["ScheduledRequests", Optional[List[LlmRequest]]],
+                           None]]:
         """Bind only an implemented hook before the executor enters its forward loop."""
         manager = self.resource_managers.get(
             ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
@@ -3435,15 +3436,20 @@ class ResourceManager:
             return None
 
         def observe(batch: "ScheduledRequests",
-                    requests: List[LlmRequest]) -> None:
-            unavailable = manager.on_context_chunk_end(requests)
+                    executed: Optional[List[LlmRequest]]) -> None:
+            # A veto rolls back this batch without invoking the policy.
+            if executed is None:
+                requests, unavailable = batch.context_requests, None
+            else:
+                requests = executed
+                unavailable = manager.on_context_chunk_end(requests)
             missing = manager._missing_context_ids
             if missing is not None:
                 for req in requests:
                     rid = req.py_request_id
                     if manager._context_batches.get(rid) is batch:
                         missing.discard(rid)
-                        if not req.is_last_context_chunk:
+                        if executed is None or not req.is_last_context_chunk:
                             del manager._context_batches[rid]
                 if unavailable:
                     missing.update(unavailable)

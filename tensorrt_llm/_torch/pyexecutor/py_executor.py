@@ -1056,7 +1056,7 @@ class PyExecutor:
     # (_overlap_loop_stream_scope).
     _loop_on_execution_stream = False
     _on_context_chunk_end: Optional[Callable[
-        [ScheduledRequests, List[LlmRequest]], None]] = None
+        [ScheduledRequests, Optional[List[LlmRequest]]], None]] = None
     _requires_lockstep_updates = False
     # Whether the model opted into running the overlap loop on the execution
     # stream (RuntimeHooks.loop_on_execution_stream); read once at construction.
@@ -7443,6 +7443,8 @@ class PyExecutor:
                 torch.cuda.current_stream())
         if not self._is_kv_manager_v2:
             return
+        if self._on_context_chunk_end is not None:
+            self._on_context_chunk_end(scheduled_batch, None)
         managers = [self.kv_cache_manager]
         if self.enable_joint_kv_cache_reuse:
             managers.append(self.draft_kv_cache_manager)
