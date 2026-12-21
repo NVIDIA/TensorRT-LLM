@@ -84,6 +84,7 @@ Welcome to TensorRT LLM's Documentation!
    features/paged-attention-ifb-scheduler.md
    features/parallel-strategy.md
    features/quantization.md
+   features/kda-2fp4-replay.md
    features/sampling.md
    features/sampling-shared-prefix-attention.md
    features/watermarking.md
@@ -97,6 +98,7 @@ Welcome to TensorRT LLM's Documentation!
    features/checkpoint-lifecycle.md
    features/model-express.md
    features/sleep-wakeup.md
+   features/forward-hot-reload.md
    features/memory-monitor.md
    features/ray-orchestrator.md
    features/torch_compile_and_piecewise_cuda_graph.md

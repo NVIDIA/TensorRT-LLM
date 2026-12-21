@@ -31,6 +31,7 @@ l0_h100:
   - unittest/_torch/attention --ignore=unittest/_torch/attention/multi_gpu
   - unittest/_torch/compilation
   - unittest/_torch/pyexecutor
+  - unittest/_torch/test_forward_hot_reload_cuda.py
   - unittest/_torch/disaggregation
   - unittest/_torch/peft
   - unittest/others/test_import_cuda_context.py
@@ -59,6 +60,10 @@ l0_h100:
   - unittest/_torch/modules/kimi_kda/test_kda_mixed_batch_core_layout.py
   - unittest/_torch/modules/kimi_kda/test_kimi_k3_mamba_metadata.py
   - unittest/_torch/modeling/test_glm5_next_contracts.py
+  # Nemotron Shortcut Modeling V2 unit tests on Hopper (SM90): skip the SM10x-only MXFP8
+  # swizzle loader check (covered on Blackwell). Large (>2^31-byte, 47 GB) NVFP4 KV-store
+  # cells carry pytest.mark.post_merge and run in the post-merge entry below.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut --ignore=unittest/_torch/modeling_v2/models/nemotron_shortcut/test_mxfp8_weights.py
   # ------------- MoE components tests ---------------
   # Pre-merge runs the SM-agnostic load balancer and fused DeepGEMM helper tests on B200
   # (l0_b200), and post-merge here.
@@ -116,14 +121,9 @@ l0_h100:
   - unittest/disaggregated/test_cache_transceiver_single_process.py
   - unittest/disaggregated/test_cache_transceiver_harness.py
   - unittest/disaggregated/test_cache_transceiver_precheck_e2e.py
-  - unittest/llmapi/test_llm_kv_cache_events.py::test_kv_cache_event_data_serialization
-  - unittest/llmapi/test_llm_kv_cache_events.py::test_mm_keys_in_stored_events
-  - unittest/llmapi/test_llm_kv_cache_events.py::test_cache_salt_in_stored_events
-  - unittest/llmapi/test_llm_kv_cache_events.py::test_non_ascii_cache_salt_in_stored_events
-  - unittest/llmapi/test_llm_kv_cache_events.py::test_expected_kv_cache_events
-  - unittest/llmapi/test_llm_kv_cache_events.py::test_expected_v2_kv_cache_events
-  - unittest/llmapi/test_llm_kv_cache_events.py::test_kv_cache_event_async_api
-  - unittest/llmapi/test_llm_kv_cache_events.py::test_llm_kv_events_api
+  # One -k entry runs the single-GPU KV cache event cases in one inner pytest session.
+  # The cases share one MPI worker, and CBTS tracks each listed name.
+  - unittest/llmapi/test_llm_kv_cache_events.py -k "test_kv_cache_event_data_serialization or test_mm_keys_in_stored_events or test_cache_salt_in_stored_events or test_non_ascii_cache_salt_in_stored_events or test_expected_kv_cache_events or test_expected_v2_kv_cache_events or test_kv_cache_event_async_api or test_llm_kv_events_api"
   - unittest/llmapi/test_return_routed_experts.py
   - unittest/llmapi/test_lm_head_dtype.py
   - unittest/scaffolding
@@ -142,21 +142,16 @@ l0_h100:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_cuda_graph_padding[mtp_nextn=2]
   - accuracy/test_llm_api_pytorch.py::TestLagunaXS_2_1::test_fp8_dflash
   - accuracy/test_llm_api_pytorch.py::TestQwen4_35B_A3B::test_fp8_mtp3 TIMEOUT (60)
-  - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_tp1_single_gpu[DeepSeek-V3-Lite-fp8]
   - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_tp1_two_mtp[DeepSeek-V3-Lite-fp8]
   - disaggregated/test_disaggregated.py::test_disaggregated_load_balance
   - disaggregated/test_disaggregated.py::test_disaggregated_qwen3_multi_orchestrator
-  - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_deepseek[False-False-DeepSeek-V3-Lite-fp8/fp8]
-  - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_deepseek[True-True-DeepSeek-V3-Lite-fp8/fp8] TIMEOUT (90)
   - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_llama_context_capacity[False-False-DeepSeek-V3-Lite-fp8/fp8]
   - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_gen_preemption_greedy_parity[False]
   - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_gen_preemption_greedy_parity[True]
   - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_speculative_prefill_reuse[eagle3]
   - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_cancel_gen_requests[Qwen3-0.6B]
-  - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logits[False-Qwen3-0.6B]
-  - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logits[True-Qwen3-0.6B]
-  - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logprobs[False-Qwen3-0.6B]
-  - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logprobs[True-Qwen3-0.6B]
+  - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logits_and_logprobs[False-Qwen3-0.6B]
+  - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logits_and_logprobs[True-Qwen3-0.6B]
   # Encoder-decoder Hopper smoke: CUDA-graph beam/greedy, kv-v2, overlap.
   # The primary pre-merge set runs on L40S (l0_l40s.yml); the full
   # dtype/model-size matrix runs post-merge below.
@@ -184,15 +179,14 @@ l0_h100:
   - kv_cache/test_final_single_token_context_cuda_graph.py::test_context_logits_after_final_token_reuse[v2]
   - kv_cache/test_final_single_token_context_cuda_graph.py::test_guided_decoding_after_final_token_reuse[v2]
   # ------------- Prefix-aware scheduling E2E tests ---------------
+  # Keep the representative pre-merge configs here (smoke, max-util, non-chunked,
+  # SWA, no-overlap, offload-chunked); run the remaining sweep configs post-merge.
   - kv_cache/test_prefix_aware_scheduling.py::TestServePrefixAwareScheduling::test_multi_round_qa_shared_prefix_smoke
-  - kv_cache/test_prefix_aware_scheduling.py::TestServePrefixAwareScheduling::test_multi_round_qa_shared_prefix[guaranteed-chunked]
   - kv_cache/test_prefix_aware_scheduling.py::TestServePrefixAwareScheduling::test_multi_round_qa_shared_prefix[guaranteed-no-chunked]
   - kv_cache/test_prefix_aware_scheduling.py::TestServePrefixAwareScheduling::test_multi_round_qa_shared_prefix[max-util-chunked]
-  - kv_cache/test_prefix_aware_scheduling.py::TestServePrefixAwareScheduling::test_multi_round_qa_shared_prefix[python-scheduler]
   - kv_cache/test_prefix_aware_scheduling.py::TestServePrefixAwareScheduling::test_multi_round_qa_shared_prefix[swa-chunked]
   - kv_cache/test_prefix_aware_scheduling.py::TestServePrefixAwareScheduling::test_multi_round_qa_shared_prefix[no-overlap-chunked]
   - kv_cache/test_prefix_aware_scheduling.py::TestServePrefixAwareScheduling::test_multi_round_qa_shared_prefix[offload-chunked]
-  - kv_cache/test_prefix_aware_scheduling.py::TestServePrefixAwareScheduling::test_multi_round_qa_shared_prefix[offload-no-chunked]
 - condition:
     ranges:
       system_gpu_count:
@@ -209,10 +203,8 @@ l0_h100:
   tests:
     - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales[mtp=disable-fp8kv=True-attention_dp=False-cuda_graph=True-overlap_scheduler=True-torch_compile=True]
     - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_deepseek[False-False-DeepSeek-V3-Lite-fp8/fp8]
-    - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logits[False-Qwen3-0.6B]
-    - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logits[True-Qwen3-0.6B]
-    - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logprobs[False-Qwen3-0.6B]
-    - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logprobs[True-Qwen3-0.6B]
+    - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logits_and_logprobs[False-Qwen3-0.6B]
+    - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_logits_and_logprobs[True-Qwen3-0.6B]
     - unittest/executor/test_ray_sleep_state.py
     - unittest/executor/test_ray_sleep_process.py
     - unittest/executor/test_proxy_profile_sync.py -k ray_executor
@@ -262,6 +254,9 @@ l0_h100:
   - unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py::test_triton_mxfp4_matches_kernel_layouts[hopper-w8-cuda]
   # Qwen3.5-35B-A3B MoE watermarking (68 GB checkpoint); the 4B dense variant runs pre-merge.
   - unittest/_torch/sampler/test_watermark_qwen35.py::test_qwen35_watermark_detected_and_not_degraded[moe]
+  - disaggregated/test_disaggregated.py::test_disaggregated_deepseek_v3_lite_fp8_tp1_single_gpu[DeepSeek-V3-Lite-fp8]
+  - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_deepseek[False-False-DeepSeek-V3-Lite-fp8/fp8]
+  - disaggregated/test_disaggregated_single_gpu.py::test_disaggregated_simple_deepseek[True-True-DeepSeek-V3-Lite-fp8/fp8] TIMEOUT (90)
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_single_gpu -k "(trtllm.cutlass.grouped_gemm. or deepgemm.cuda.hopper_grouped_gemm. or trtllm.triton.fp8_act_grouped_gemm. or trtllm.triton.grouped_gemm.) and not None"
   # Encoder-decoder full matrix (dtype, model-size, kv-v2, overlap variants);
   # the representative pre-merge subset runs on L40S (l0_l40s.yml).
@@ -303,6 +298,10 @@ l0_h100:
   - examples/test_gpt.py::test_gpt_oss_20b_lora_torch[gpt-oss-20b-lora-adapter_NIM_r8-gpt-oss-20b]
   - unittest/bindings # 8 mins on H100
   - unittest/kv_cache_manager_v2_tests
+  # ------------- Prefix-aware scheduling E2E tests (post-merge) ---------------
+  - kv_cache/test_prefix_aware_scheduling.py::TestServePrefixAwareScheduling::test_multi_round_qa_shared_prefix[guaranteed-chunked]
+  - kv_cache/test_prefix_aware_scheduling.py::TestServePrefixAwareScheduling::test_multi_round_qa_shared_prefix[python-scheduler]
+  - kv_cache/test_prefix_aware_scheduling.py::TestServePrefixAwareScheduling::test_multi_round_qa_shared_prefix[offload-no-chunked]
   # ------------- KV Cache Iteration Stats ---------------
   - kv_cache/test_kv_cache_iteration_stats.py::TestKvCacheIterationStats::test_cold_start
   - kv_cache/test_kv_cache_iteration_stats.py::TestKvCacheIterationStats::test_partial_block_reuse
@@ -375,6 +374,9 @@ l0_h100:
   # kernels/parallel pre_merge entry. test_indexer_topk.py needs no entry: its other cases
   # skip on SM90.
   - unittest/_torch/kernels/parallel/test_gvr_selfsampling_topk.py -m post_merge TIMEOUT (90)
+  # High-memory (>2^31-byte, 47 GB) NVFP4 KV-store cells for Nemotron Shortcut on SM90
+  # (marked post_merge; regular cells run in the pre-merge entry above).
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut --ignore=unittest/_torch/modeling_v2/models/nemotron_shortcut/test_mxfp8_weights.py -m post_merge TIMEOUT (30)
   # Documentation link validation (CPU-only, no GPU needed)
   - test_doc.py::test_http_url_validity
   - test_doc.py::test_relative_path_validity
