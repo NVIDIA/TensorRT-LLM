@@ -207,7 +207,11 @@ port, since the follower's socket has none yet, so a refusal there is not final
 (the leader logs it, and the follower still opens its listener): before it
 dials, the leader looks up the route again with the port the follower's
 listener took, so a rule that selects by port applies too, and that lookup
-decides. A kernel before Linux 4.17 cannot look up a route by protocol and
+decides. Neither lookup carries the source port, which a connection takes only
+at connect: where an IPv4 policy rule selects by source port, NIQL's lookup
+fails, so the path is refused, and the log names that cause. Where NIQL cannot
+read the rules, the path is refused too. Rules that select by firewall mark are
+not read. A kernel before Linux 4.17 cannot look up a route by protocol and
 port; NIQL then answers as for a UDP socket connected to the follower, and the
 first such answer is logged. A plain connection after a pinned one fails at
 setup binds no source address outside a VRF, so it takes that route; inside a

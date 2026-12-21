@@ -244,7 +244,9 @@ def egress_address(
 
     Raises:
         OSError: The helper cannot be loaded (:func:`remote_library`), ``oif``
-            is not a network device (``ENODEV``), or no route reaches ``peer``.
+            is not a network device (``ENODEV``), a policy rule selects by
+            source port (``EOPNOTSUPP``: the connection takes its port at
+            connect, after the lookup), or no route reaches ``peer``.
     """
     lib = remote_library()
     out = _Egress(size=ctypes.sizeof(_Egress))
@@ -327,7 +329,9 @@ def refused_egress(
     address is judged as in :func:`refused_path`, and so is the device the
     route leaves through where it is another one (:func:`netdev_rules`): a
     refusal of either refuses, naming its device. A peer this host has no path
-    to is refused as ``no path to <peer> (<errno text>)``.
+    to is refused as ``no path to <peer> (<errno text>)``, and a route that a
+    policy rule may change by the connection's source port as ``a policy rule
+    selects by source port, which a connection takes only at connect``.
 
     Args:
         oif: The device the socket binds: a pin's device, with the address the
@@ -349,6 +353,8 @@ def refused_egress(
     except OSError as error:
         if error.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH):
             return f"no path to {peer} ({os.strerror(error.errno)})"
+        if error.errno == errno.EOPNOTSUPP:
+            return "a policy rule selects by source port, which a connection takes only at connect"
         return _unscreened(error)
     try:
         netdev, rules = path_rules(source, sys_root)

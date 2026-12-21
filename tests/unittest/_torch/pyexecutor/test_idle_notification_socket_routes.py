@@ -974,6 +974,9 @@ def test_a_bound_connections_route_query_carries_its_source(monkeypatch) -> None
     _remote_wake.path_rules.assert_called_once_with("10.0.0.7", None)
 
 
+_SOURCE_PORT_RULE = "a policy rule selects by source port, which a connection takes only at connect"
+
+
 @pytest.mark.parametrize(
     "code, refused",
     [
@@ -983,13 +986,16 @@ def test_a_bound_connections_route_query_carries_its_source(monkeypatch) -> None
             errno.EINVAL,
             f"not screened (niql_remote_egress_route_from: {os.strerror(errno.EINVAL)})",
         ),
+        (errno.EOPNOTSUPP, _SOURCE_PORT_RULE),
     ],
-    ids=["no_route", "not_a_device", "no_answer"],
+    ids=["no_route", "not_a_device", "no_answer", "source_port_rule"],
 )
 def test_a_bound_connections_failed_route_query_refuses_it(monkeypatch, code, refused) -> None:
     """The route query of a connection bound inside its VRF fails: the screen refuses the
     connection as it refuses an unbound one's, and an unscreened answer names the query with the
-    source. Fail-before: the bound connection's route was asked without its source."""
+    source; a policy rule that selects by source port is named as for an unbound one.
+    Fail-before: the bound connection's route was asked without its source; a source-port rule
+    was "not screened" (no name)."""
     lib = _EgressLib(result=-code)
     monkeypatch.setattr(_remote_wake, "remote_library", lambda: lib)
     assert _REFUSED_EGRESS("10.70.0.5", "172.16.1.5", oif="vrf_r1") == refused
@@ -1128,18 +1134,39 @@ def _unscreened_answer(code: int) -> str:
         (errno.ENODEV, "rail9", "no network device holds or routes it"),
         (errno.EADDRNOTAVAIL, None, _unscreened_answer(errno.EADDRNOTAVAIL)),
         (errno.EPROTO, None, _unscreened_answer(errno.EPROTO)),
+        (errno.EOPNOTSUPP, None, _SOURCE_PORT_RULE),
     ],
-    ids=["no_route", "not_a_device", "no_source_address", "no_answer"],
+    ids=["no_route", "not_a_device", "no_source_address", "no_answer", "source_port_rule"],
 )
 def test_a_failed_route_query_refuses_the_connection(monkeypatch, code, oif, refused) -> None:
     """NIQL's TCP route query fails: the screen refuses the connection as before. A peer without
-    a route is named; a device that is not one, a route without a source address and a reply
-    that is not an answer are unscreened. Fail-before: the screen took no device and asked
-    NIQL's UDP query."""
+    a route is named, and so is a policy rule that selects by source port (NIQL's -EOPNOTSUPP),
+    which the connection meets only at connect; a device that is not one, a route without a
+    source address and a reply that is not an answer are unscreened. Fail-before: the screen took
+    no device and asked NIQL's UDP query; a source-port rule was "not screened" (no name)."""
     lib = _EgressLib(result=-code)
     monkeypatch.setattr(_remote_wake, "remote_library", lambda: lib)
     assert _REFUSED_EGRESS("10.70.0.5", oif=oif) == refused
     assert lib.queries == [(b"10.70.0.5", 0, None if oif is None else oif.encode())]
+
+
+def test_only_the_route_query_names_a_source_port_rule(monkeypatch) -> None:
+    """EOPNOTSUPP from another NIQL call, the card rules of the source address's device, names no
+    source-port rule: that address stays unscreened. Fail-before (the name taken for every NIQL
+    call): the source-port name."""
+    code = errno.EOPNOTSUPP
+    refused = f"not screened (niql_remote_path_rules: {os.strerror(code)})"
+
+    def path_rules(address, sys_root=None):
+        raise OSError(code, f"niql_remote_path_rules: {os.strerror(code)}")
+
+    monkeypatch.setattr(_remote_wake, "path_rules", path_rules)
+    assert _REFUSED_PATH("10.0.0.7") == refused
+
+    def route(peer, **query):
+        return "10.0.0.7", "rail0"
+
+    assert _REFUSED_EGRESS("10.70.0.5", egress=route) == refused
 
 
 def test_what_niql_cannot_judge_is_refused(niql_path_rules, tmp_path, monkeypatch) -> None:
