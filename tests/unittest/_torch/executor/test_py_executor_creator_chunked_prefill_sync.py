@@ -361,6 +361,7 @@ def test_runtime_metadata_shares_deadline_across_fallback(
     common_pb2 = SimpleNamespace(ERROR_CODE_UNSUPPORTED=1)
 
     def _control_call(method: Any, request: Any, timeout: Any = None) -> Any:
+        assert timeout == ENGINE_CONFIG_RPC_TIMEOUT_S
         clock[0] += 20.0
         raise TimeoutError("control lookup timed out")
 
