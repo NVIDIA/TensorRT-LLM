@@ -26,6 +26,7 @@ import importlib
 import inspect
 import socket
 import time
+from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from http import HTTPStatus
@@ -176,11 +177,23 @@ class VisualGenServer:
         generator: "VisualGen",
         model: str,
         *,
-        metadata_server_cfg: Any = None,
+        metadata_server_cfg: Optional[object] = None,
         media_load_workers: int = 8,
         runtime_control_api_key: Optional[str] = None,
         graceful_shutdown_timeout: Optional[int] = None,
     ) -> None:
+        """Initialize the standalone VisualGen FastAPI server.
+
+        Args:
+            generator: Initialized ``VisualGen`` engine instance.
+            model: Served model name or local checkpoint directory path.
+            metadata_server_cfg: Unsupported for standalone VisualGen serving;
+                must be ``None`` or ``ValueError`` is raised.
+            media_load_workers: Thread pool size for loading uploaded and local media.
+            runtime_control_api_key: Optional HMAC key enabling ``GET /memory_report``.
+            graceful_shutdown_timeout: Optional positive Uvicorn graceful shutdown timeout
+                in seconds.
+        """
         if metadata_server_cfg is not None:
             raise ValueError("metadata_server_cfg is not supported for standalone VisualGenServer.")
         if graceful_shutdown_timeout is not None and graceful_shutdown_timeout <= 0:
@@ -193,17 +206,12 @@ class VisualGenServer:
 
         self.generator = generator
         self.graceful_shutdown_timeout = graceful_shutdown_timeout
-        self.metadata_server_cfg = metadata_server_cfg
 
         model_dir = Path(model)
         if model_dir.exists() and model_dir.is_dir():
             self.model = model_dir.name
         else:
             self.model = model
-
-        self.binding_addr: Optional[str] = None
-        self.host: Optional[str] = None
-        self.port: Optional[int] = None
 
         self._runtime_control_api_key = runtime_control_api_key
         self._runtime_control_replay_cache = VisualGenReplayCache()
@@ -219,7 +227,7 @@ class VisualGenServer:
             log_allowed_local_media_path()
 
             @asynccontextmanager
-            async def lifespan(app: FastAPI):
+            async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 yield
                 try:
                     images = app.state.visual_gen_serving_images
@@ -351,7 +359,7 @@ class VisualGenServer:
     async def memory_report(self) -> JSONResponse:
         """Return GPU memory reports, coalescing concurrent requests."""
 
-        async def _gather():
+        async def _gather() -> object:
             operation = getattr(self.generator, "get_memory_report")
             return await asyncio.to_thread(operation)
 
@@ -380,9 +388,6 @@ class VisualGenServer:
         port: int,
         sockets: list[socket.socket] | None = None,
     ) -> None:
-        self.binding_addr = f"http://{host}:{port}"
-        self.host = host
-        self.port = port
         config_kwargs: dict[str, Any] = {}
         if self.graceful_shutdown_timeout is not None:
             config_kwargs["timeout_graceful_shutdown"] = self.graceful_shutdown_timeout

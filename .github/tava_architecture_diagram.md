@@ -4,14 +4,16 @@ graph TB
         CLI["trtllm-serve / CLI tools"]
         PythonAPI["Python API"]
         OpenAIServer["OpenAI HTTP Server"]
+        VisualGenServer["VisualGen HTTP Server"]
         LLMAPI["LLM API"]
         VisualGenAPI["VisualGen API"]
 
         CLI --> OpenAIServer
+        CLI --> VisualGenServer
         PythonAPI --> LLMAPI
         PythonAPI --> VisualGenAPI
         OpenAIServer -->|LLM model| LLMAPI
-        OpenAIServer -->|Visual generation model| VisualGenAPI
+        VisualGenServer -->|Visual generation model| VisualGenAPI
     end
 
     subgraph "Experimental Resident Lifecycle"
@@ -130,7 +132,7 @@ graph TB
     classDef result fill:#fbb,stroke:#333,stroke-width:2px;
 
     class CLI,PythonAPI entry;
-    class OpenAIServer,LLMAPI,VisualGenAPI api;
+    class OpenAIServer,VisualGenServer,LLMAPI,VisualGenAPI api;
     class Checkpoint checkpoint;
     class GenerationExecutor,Orchestration,PyExecutor,EncoderExecutor,ModelEngine,ModelRunners llm;
     class RequestScheduler,Sampler,ResourceManager,KVCache,KVTransfer,TorchModels llm;

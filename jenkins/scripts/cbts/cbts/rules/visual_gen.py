@@ -36,10 +36,11 @@ schema, lazy-import, or serving validation keeps the baseline fallback.
 
 Internal serving package:
 `tensorrt_llm/serve/api/visual_gen/` is a standalone HTTP server package
-(`VisualGenServer`), not shared with LLM serving: no module outside it imports
-it except the VisualGen launcher in `tensorrt_llm/commands/serve.py`, the lazy
-re-export in `tensorrt_llm.serve.openai_protocol` and the VisualGen benchmark
-client, so a change under it narrows like the other internal VG paths.
+(`VisualGenServer`), not shared with LLM serving. Outside callers are limited to
+the VisualGen launcher in `tensorrt_llm/commands/serve.py`, the lazy re-export
+in `tensorrt_llm.serve.openai_protocol`, and the VisualGen benchmark client.
+Because of this isolation, changes under the package narrow like other internal
+VisualGen paths.
 `tests/unittest/llmapi/apps/visual_gen/test_visual_gen_import_isolation.py`
 asserts this; if it fails, claiming this prefix is no longer safe.
 """

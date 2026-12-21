@@ -27,7 +27,6 @@ from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 from fastapi import APIRouter, FastAPI, Request, Response
 
-from tensorrt_llm.serve.api.visual_gen.errors import render_visual_gen_validation_error
 from tensorrt_llm.serve.api.visual_gen.media import _resolve_media_dir
 from tensorrt_llm.serve.api.visual_gen.protocol import ImageGenerationRequest
 from tensorrt_llm.serve.api.visual_gen.serving_images import ImageServing
@@ -43,7 +42,6 @@ __all__ = [
     "APP_STATE_KEYS",
     "attach_router",
     "init_serving_state",
-    "render_visual_gen_validation_error",
     "router",
 ]
 
@@ -147,9 +145,9 @@ def attach_router(app: FastAPI) -> None:
     for key in APP_STATE_KEYS:
         if not hasattr(app.state, key):
             raise RuntimeError(
-                f"app.state.{key} is not set: call init_serving_state(app.state, ...) for the "
-                "VISUAL_GEN role before attaching tensorrt_llm.serve.api.visual_gen.api_router "
-                "(the composition root sets up the serving state first)."
+                f"app.state.{key} is not set: call init_serving_state(app.state, ...) before "
+                "attaching tensorrt_llm.serve.api.visual_gen.api_router; VisualGenServer.__init__ "
+                "does both."
             )
     app.include_router(router)
 

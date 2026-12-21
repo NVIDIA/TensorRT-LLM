@@ -220,6 +220,7 @@ def _preprocess_in_conversation(
     with tokenization_routing_key(routing_id):
         return preprocess_fn()
 
+
 def _prompt_token_count(promise: Any) -> int:
     """Return prompt token count without materializing a Python int list from an int32 buffer."""
     gen_req = getattr(promise, "_generation_request", None)

@@ -1642,7 +1642,7 @@ def _validate_parser_choice(value: str, choices: list[str],
     default=None,
     help="Server role for disaggregated serving. "
     "CONTEXT=prefill (prompt processing), GENERATION=decode (token generation), "
-    "MM_ENCODER=multimodal encoder, VISUAL_GEN=visual generation. "
+    "MM_ENCODER=multimodal encoder. "
     "Required when using service registry.",
     status="prototype")
 @stability_option("--otlp_traces_endpoint",
@@ -2350,11 +2350,20 @@ def serve(
                 server_role is not None
             ), "server_role is required when metadata_server_cfg or disagg_cluster_config is provided"
         if server_role is not None:
+            valid_roles = [
+                role.name for role in ServerRole
+                if role is not ServerRole.VISUAL_GEN
+            ]
             try:
                 server_role = ServerRole[server_role.upper()]
             except KeyError:
-                raise ValueError(f"Invalid server role: {server_role}. " \
-                                f"Must be one of: {', '.join([role.name for role in ServerRole])}")
+                raise ValueError(f"Invalid server role: {server_role}. "
+                                 f"Must be one of: {', '.join(valid_roles)}")
+            if server_role is ServerRole.VISUAL_GEN:
+                raise ValueError(
+                    "ServerRole.VISUAL_GEN is served by VisualGenServer; omit "
+                    "--server_role VISUAL_GEN when serving an LLM or launch a "
+                    "VisualGen model.")
         _apply_default_checkpoint_page_cache_release(llm_args,
                                                      default_value="auto")
         if grpc:

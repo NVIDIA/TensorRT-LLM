@@ -92,7 +92,12 @@ OPENAI_PROTOCOL_MODULE = "tensorrt_llm.serve.openai_protocol"
 # Every reference the scans below look for contains one of these substrings: the
 # package's dotted and slashed names, the role, or a VisualGen model's name. A file
 # without any of them is skipped before parsing.
-_SCAN_NEEDLES = ("visual_gen", "VISUAL_GEN", *sorted(VISUAL_GEN_PROTOCOL_MODELS))
+_SCAN_NEEDLES = (
+    "visual_gen",
+    "VISUAL_GEN",
+    "VisualGenConfig",
+    *sorted(VISUAL_GEN_PROTOCOL_MODELS),
+)
 
 EdgeKey = Tuple[str, str, str, str]  # (file, scope, kind, target)
 
@@ -161,7 +166,7 @@ ALLOWED_NON_VG_TESTS: Dict[str, str] = {
         "VisualGen serving"
     ),
     "tests/unittest/serve/_base/test_routing.py": (
-        "checks that role_group_of maps ServerRole.VISUAL_GEN to its role group; starts no "
+        "checks that role_group_of rejects ServerRole.VISUAL_GEN for OpenAIServer; starts no "
         "VisualGen serving"
     ),
 }
@@ -351,7 +356,8 @@ def _unexpected_edge(edge: Edge) -> str:
         f"{edge.file}:{edge.lineno} ({edge.scope}) {verb} `{edge.target}`. Code outside "
         f"{PACKAGE_DIR}/ must not import VisualGen serving: CBTS runs only VisualGen tests for "
         "changes under that package, so an LLM, embedding or disaggregated path that imports it "
-        "would lose its tests. Reach VisualGen through the composition root's role-gated load. "
+        "would lose its tests. Load VisualGen serving only from launch_visual_gen_server in "
+        "tensorrt_llm/commands/serve.py. "
         f"If this edge is needed, add it to ALLOWED_EDGES in {THIS_FILE} with a reason; the "
         "runtime team and the owners of jenkins/scripts/cbts review that change."
     )
@@ -556,8 +562,8 @@ def _runtime_problem(step: str, module: str) -> str:
         f"load. CBTS runs only VisualGen tests for changes under {PACKAGE_DIR}/, so this path "
         "would no longer be tested by them. Find the import with "
         "test_no_module_outside_the_package_imports_visual_gen_serving (this file) or "
-        "`python -X importtime`, and load VisualGen code only from the composition root's "
-        "VISUAL_GEN branch."
+        "`python -X importtime`, and load VisualGen serving only from launch_visual_gen_server "
+        "in tensorrt_llm/commands/serve.py, or add an ALLOWED_EDGES entry."
     )
 
 
@@ -689,6 +695,8 @@ def visual_gen_serving_criteria(source: str) -> List[Match]:
                     and alias.name == "launch_visual_gen_server"
                 ):
                     matches.append(Match(node.lineno, "imports launch_visual_gen_server"))
+                elif alias.name in ("VisualGenConfig", "build_visual_gen_server"):
+                    matches.append(Match(node.lineno, f"imports {alias.name}"))
         elif isinstance(node, ast.Constant):
             if id(node) in skip or not isinstance(node.value, str):
                 continue
@@ -697,10 +705,18 @@ def visual_gen_serving_criteria(source: str) -> List[Match]:
         elif isinstance(node, ast.Attribute):
             if node.attr == "VISUAL_GEN" and _last_name(node.value) == "ServerRole":
                 matches.append(Match(node.lineno, "uses ServerRole.VISUAL_GEN"))
-            elif node.attr == "launch_visual_gen_server":
-                matches.append(Match(node.lineno, "uses launch_visual_gen_server"))
-        elif isinstance(node, ast.Name) and node.id == "launch_visual_gen_server":
-            matches.append(Match(node.lineno, "uses launch_visual_gen_server"))
+            elif node.attr in (
+                "launch_visual_gen_server",
+                "VisualGenConfig",
+                "build_visual_gen_server",
+            ):
+                matches.append(Match(node.lineno, f"uses {node.attr}"))
+        elif isinstance(node, ast.Name) and node.id in (
+            "launch_visual_gen_server",
+            "VisualGenConfig",
+            "build_visual_gen_server",
+        ):
+            matches.append(Match(node.lineno, f"uses {node.id}"))
     return sorted(set(matches), key=lambda match: (match.lineno, match.criterion))
 
 
@@ -848,3 +864,12 @@ def test_scanner_detects_aliased_protocol_model_and_renamed_launcher() -> None:
     )
     matches = visual_gen_serving_criteria(renamed_launcher)
     assert any("launch_visual_gen_server" in m.criterion for m in matches)
+
+    factory_helper = (
+        "from test_common.serve.app_factory import VisualGenConfig\n"
+        "def test_vg(serve_env):\n"
+        "    serve_env.build_visual_gen_server(VisualGenConfig())\n"
+    )
+    factory_matches = visual_gen_serving_criteria(factory_helper)
+    assert any("VisualGenConfig" in m.criterion for m in factory_matches)
+    assert any("build_visual_gen_server" in m.criterion for m in factory_matches)
