@@ -301,6 +301,7 @@ def _slot_memory_logic(rank: int, world_size: int):
     # larger eager call resizes them, the old generation stays retired until
     # release so replaying the captured graph still produces exact output.
     pg_cap = dist.new_group(ranks=list(range(world_size)))
+    assert isinstance(pg_cap, dist.ProcessGroup)
     pg_cap_boxed = pg_cap.boxed()
     cap_count, cap_size = recorded()
     for _ in range(3):
