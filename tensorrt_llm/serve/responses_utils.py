@@ -1096,6 +1096,23 @@ async def _create_input_messages(
     return chat_messages_from_responses_input(request, prev_msgs)
 
 
+def _turn_history_to_store(
+    request: ResponsesRequest,
+    messages: list[ChatCompletionMessageParam],
+) -> list[ChatCompletionMessageParam]:
+    """The history a stored turn keeps: its chat messages without its instructions.
+
+    A request's ``instructions`` apply to that response only. The Responses API
+    does not carry them over to a follow-up through ``previous_response_id``,
+    which sends its own. A system or developer message sent in ``input`` is part
+    of the conversation and is kept. ``messages`` is the list
+    `chat_messages_from_responses_input` built, which puts the instructions first.
+    """
+    if request.instructions:
+        return messages[1:]
+    return messages
+
+
 def chat_messages_from_responses_input(
     request: ResponsesRequest,
     prev_msgs: list[ChatCompletionMessageParam],
@@ -1522,7 +1539,7 @@ async def _render_input_tokens(
     )
 
     if enable_store and request.store:
-        request._messages_to_store = messages
+        request._messages_to_store = _turn_history_to_store(request, messages)
 
     model_type = resolve_top_level_model_type(model_config)
     # Same pipeline as the chat route: the server template and the model
@@ -1717,8 +1734,9 @@ async def request_preprocess(
                                                 prev_response,
                                                 prev_msgs=prev_msgs))
             else:
-                request._messages_to_store = chat_messages_from_responses_input(
-                    request, prev_msgs)
+                request._messages_to_store = _turn_history_to_store(
+                    request,
+                    chat_messages_from_responses_input(request, prev_msgs))
     elif use_harmony:
         input_tokens = await _create_input_tokens_harmony(
             request=request,
