@@ -1966,6 +1966,10 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             # gathered from real slot indices.
             recurrent_state_source = ssm_states[cache_indices[:num_decodes]]
             recurrent_state_indices = kwargs["intermediate_state_indices"]
+            # The intermediate buffer keeps its allocated row width for every step.
+            cache_steps = (
+                intermediate_ssm_states.shape[1] if intermediate_ssm_states is not None else None
+            )
 
             output_d = None
             if output is not None:
@@ -1987,7 +1991,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 use_qk_l2norm_in_kernel=True,
                 disable_state_update=True,
                 intermediate_states_buffer=intermediate_ssm_states,
-                cache_steps=draft_token_num,
+                cache_steps=cache_steps,
                 output=output_d,
             )
             return attn_out.view(
@@ -2396,6 +2400,11 @@ class Qwen3NextGatedDeltaNet(nn.Module):
 
                 recurrent_state_source = ssm_states[state_indices_d]
                 recurrent_state_indices = kwargs["intermediate_state_indices"]
+                cache_steps = (
+                    intermediate_ssm_states.shape[1]
+                    if intermediate_ssm_states is not None
+                    else None
+                )
 
                 attn_out_decode = fused_recurrent_gated_delta_rule_update(
                     q=query_d,
@@ -2408,7 +2417,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                     use_qk_l2norm_in_kernel=True,
                     disable_state_update=True,
                     intermediate_states_buffer=intermediate_ssm_states,
-                    cache_steps=draft_token_num,
+                    cache_steps=cache_steps,
                     output=output_d,
                 ).view(1, num_decode_tokens, out_v_heads, self.head_v_dim)
 
