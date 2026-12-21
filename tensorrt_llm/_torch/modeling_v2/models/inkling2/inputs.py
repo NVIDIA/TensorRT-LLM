@@ -11,7 +11,8 @@ An image is never resized. It is padded at the bottom and right to whole tiles w
 0-255 scale, then normalized to [-1, 1] as `(x - 127.5) / 127.5`. An image that reaches the
 processor with transparency is first composited onto a checkerboard of 8-pixel squares, grays 204
 and 153. transformers 5.23's `Inkling2ImageProcessor` and `Inkling2Processor` do the same; the
-pinned transformers has neither.
+pinned transformers has neither. This processor also refuses an image with a side over
+`MAX_IMAGE_SIDE` pixels, which transformers' processor takes.
 
 Only an LLM API caller can hand over an image with transparency, as a PIL image or an array with
 an alpha channel. `trtllm-serve` loads each image through the shared loader
@@ -47,6 +48,8 @@ from tensorrt_llm.inputs.registry import (
 from tensorrt_llm.inputs.tokenization import tokenize_prompt
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.tokenizer import TransformersTokenizer
+
+from .config import MAX_IMAGE_SIDE
 
 ARCHITECTURE = "Inkling2ForConditionalGeneration"
 MODEL_TYPE = "inkling2"
@@ -162,6 +165,13 @@ def image_tiles(rgb: torch.Tensor) -> torch.Tensor:
     pixels = (padded - NORM) / NORM
     tiles = pixels.reshape(channels, rows, TILE, cols, TILE).permute(1, 3, 2, 4, 0)
     return tiles.reshape(rows * cols, TILE, TILE, channels).to(torch.bfloat16)
+
+
+def _has_image_dims(image: Any) -> bool:
+    """True for a value with a type and a number of dimensions that `to_rgb` takes."""
+    if isinstance(image, (np.ndarray, torch.Tensor)):
+        return image.ndim == 3
+    return isinstance(image, Image.Image)
 
 
 def _image_size(image: Any) -> tuple[int, int]:
@@ -334,7 +344,16 @@ class Inkling2InputProcessor(BaseMultimodalInputProcessor):
                 )
             return token_ids, None
         tiles, grids = [], []
-        for image in images:
+        for item, image in enumerate(images):
+            # Before the conversion, so an image over the limit costs no work on its pixels.
+            # `to_rgb` refuses a value of another type or number of dimensions.
+            if _has_image_dims(image):
+                height, width = _image_size(image)
+                if max(height, width) > MAX_IMAGE_SIDE:
+                    raise ValueError(
+                        f"Inkling2: image {item} is {width}x{height} pixels; an image's side is "
+                        f"at most {MAX_IMAGE_SIDE} pixels, so send it at a lower resolution"
+                    )
             rgb = to_rgb(image)
             tiles.append(image_tiles(rgb))
             grids.append(image_grid(rgb.shape[1], rgb.shape[2]))

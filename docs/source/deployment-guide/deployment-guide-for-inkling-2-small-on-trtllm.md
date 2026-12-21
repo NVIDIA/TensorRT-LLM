@@ -373,7 +373,7 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 }' -w "\n"
 ```
 
-The image is not resized: it is padded to whole tiles of 40x40 pixels, and each tile becomes one prompt token, so a 1920x1080 image costs 1,296 tokens and a 4K image about 5,200. Budget `max_seq_len` for them, and downscale large images on the client when the detail is not needed. The vision tower runs on every GPU of the tray, in BF16; it takes about 0.6 GiB of each GPU's memory. A deployment that never receives images can set `disable_mm_encoder: true` in the YAML file to skip it, and then refuses requests with images.
+The image is not resized: it is padded to whole tiles of 40x40 pixels, and each tile becomes one prompt token, so a 1920x1080 image costs 1,296 tokens and a 4K image about 5,200. Budget `max_seq_len` for them, and downscale large images on the client when the detail is not needed. An image's side is at most 4,096 pixels, the top of the range the model card gives for a side. The server refuses a larger image, so downscale it on the client. The vision tower runs on every GPU of the tray, in BF16; it takes about 0.6 GiB of each GPU's memory. A deployment that never receives images can set `disable_mm_encoder: true` in the YAML file to skip it, and then refuses requests with images.
 
 The server pastes an image with transparency (for example a PNG with an alpha channel) onto a white background before the model reads it. The LLM API does not: it composites a PIL image that has an alpha channel onto a gray checkerboard, as the model's transformers processor does. Remove the transparency on the client if both paths must read the same pixels.
 
@@ -423,6 +423,7 @@ GSM8K under the InferenceX protocol scores 97.80 through the LLM API with decode
 * **`content` is empty and `finish_reason` is `length`:** the reasoning used up `max_tokens`. Raise `max_tokens` or lower the reasoning effort.
 * **A request with images fails with `the prompt holds N image placeholders (<|unused_200054|>) for M images`:** through the LLM API, the prompt needs one placeholder per image in `multi_modal_data`; the chat template writes them for chat requests.
 * **A request with images fails with `are an image as [H, W, C] and as [C, H, W]`:** through the LLM API, uint8 pixels of that shape can be read in two layouts. Send the image as a PIL image.
+* **A request with images fails with `an image's side is at most 4096 pixels`:** downscale the image on the client until neither side is over 4,096 pixels.
 * **A request with images fails with `This worker runs no multimodal encoder (disable_mm_encoder=True)`:** the server runs with `disable_mm_encoder: true`, so the model has no vision tower.
 * **Tool calls or reasoning content not parsed:** pass `--tool_parser inkling` and `--reasoning_parser inkling` on the `trtllm-serve` command line; `auto` resolves to `inkling` only for a local checkpoint directory.
 * **CUDA out-of-memory errors:** reduce `kv_cache_config.free_gpu_memory_fraction`, `max_batch_size`, or `max_seq_len`, or capture fewer `cuda_graph_config.batch_sizes`.

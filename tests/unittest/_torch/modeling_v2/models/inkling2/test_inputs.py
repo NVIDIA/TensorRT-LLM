@@ -5,6 +5,7 @@ cuts an image into, and the placeholders it expands."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -199,6 +200,7 @@ def test_tokens_per_image(processor):
 
 
 _IMG, _ONE = inputs.IMAGE_PLACEHOLDER, {"image": [_image(8, 8)]}
+_SIDE = inputs.MAX_IMAGE_SIDE
 
 
 @pytest.mark.parametrize(
@@ -210,12 +212,53 @@ _IMG, _ONE = inputs.IMAGE_PLACEHOLDER, {"image": [_image(8, 8)]}
         ("x", {"video": [_image(8, 8)]}, None, "images only"),
         (_IMG, _ONE, {"max_pixels": 1}, "no image processor"),
         (_IMG, {"image": [torch.zeros(3, 0, 8, dtype=torch.uint8)]}, None, "at least one pixel"),
+        (_IMG, {"image": [_image(8, _SIDE + 1)]}, None, f"image 0 is {_SIDE + 1}x8 pixels"),
+        (_IMG * 2, {"image": [_image(8, 8), _image(_SIDE + 1, 8)]}, None, "at most 4096 pixels"),
     ],
-    ids=["too_many_images", "no_placeholder", "no_image", "video", "processor_kwargs", "no_pixel"],
+    ids=[
+        "too_many_images",
+        "no_placeholder",
+        "no_image",
+        "video",
+        "processor_kwargs",
+        "no_pixel",
+        "too_wide",
+        "too_tall",
+    ],
 )
 def test_requests_it_refuses(processor, prompt, mm_data, kwargs, error):
     request = TextPrompt(prompt=prompt, multi_modal_data=mm_data, mm_processor_kwargs=kwargs)
     with pytest.raises(ValueError, match=error):
+        processor(request, SamplingParams())
+
+
+def test_an_image_of_the_largest_side_is_taken(processor: inputs.Inkling2InputProcessor) -> None:
+    request = TextPrompt(prompt=_IMG, multi_modal_data={"image": [_image(_SIDE, 8)]})
+    ids, extra = processor(request, SamplingParams())
+    assert extra["multimodal_data"]["image"]["image_grid_thw"].tolist() == [[1, 103, 1]]
+    assert ids == [IMAGE_ID] * 103
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        _image(8, _SIDE + 1),
+        np.zeros((8, _SIDE + 1, 3), dtype=np.uint8),
+        torch.zeros(3, 8, _SIDE + 1),
+    ],
+    ids=["pil", "array", "tensor"],
+)
+def test_an_image_over_the_limit_is_refused_before_its_conversion(
+    processor: inputs.Inkling2InputProcessor, monkeypatch: pytest.MonkeyPatch, image: Any
+) -> None:
+    """Each form holds its height and width at other places."""
+
+    def to_rgb(image: Any) -> torch.Tensor:
+        raise AssertionError("the processor converted an image over the limit")
+
+    monkeypatch.setattr(inputs, "to_rgb", to_rgb)
+    request = TextPrompt(prompt=_IMG, multi_modal_data={"image": [image]})
+    with pytest.raises(ValueError, match=f"image 0 is {_SIDE + 1}x8 pixels"):
         processor(request, SamplingParams())
 
 
