@@ -212,6 +212,9 @@ l0_gb300:
   # native DSpark (GSM8K + AL), MMMU, and multimodal panel with block reuse on one engine
   # (~12-15m on 4xGB300). dep4/tp4/llguidance run post-merge (l0_gb300_multi_gpus).
   - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_103__tep/test_accuracy.py::TestModelingV2MistralLarge4Nvfp4Sm103Tep::test_accuracy[tep4-quick]
+  # Unified default target pre-merge flagship 4-GPU e2e gate (tep4, generate + GSM8K);
+  # dep4, tp4, and dep4 lm_head TP fallback run post-merge (l0_gb300_multi_gpus).
+  - accuracy/modeling_v2/mistral_large4/mistral_large_4_nvfp4__sm_10x__default/test_e2e.py::TestModelingV2MistralLarge4Nvfp4Sm10xDefault::test_e2e[core-e2e-tep4]
 
 # K3 collectives, decode-path exchanges and the dep16 MegaMoE at EP4, four ranks in one
 # NVLink domain.

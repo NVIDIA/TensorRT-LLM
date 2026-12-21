@@ -1,0 +1,202 @@
+# Generated and maintained by the trtllm_modeling_v2 agent flow from its spec (`verification`) during a run.
+# Once delivered into the tree, maintain as ordinary test data. Read by test_e2e.py beside it
+# (tests/integration/defs/accuracy/modeling_v2/_e2e.py).
+version: 1
+model_name: mistralai/Mistral-Large-4-1T-A52B
+model_dir: ${LLM_MODELS_ROOT}/Mistral-Large-4-1T-A52B-NVFP4
+cases:
+- id: core-e2e-tep4
+  feature: core
+  test: e2e
+  member: tep4
+  devices: 4
+  llm:
+    checkpoint_format: mistral
+    enable_chunked_prefill: false
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 16
+    kv_cache_config:
+      dtype: auto
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.85
+    max_seq_len: 32768
+    max_batch_size: 16
+    max_num_tokens: 32768
+    disable_overlap_scheduler: false
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 1
+    moe_expert_parallel_size: 4
+    enable_attention_dp: false
+    speculative_config: null
+    modeling_v2: require
+  sampling:
+    temperature: 0.0
+    top_k: 1
+  datasets:
+  - name: generate
+    kind: generate
+    prompts:
+    - The capital of France is
+    - 'Question: Natalia sold clips to 48 of her friends in April, and then she sold half as many clips
+      to her friends in May. How many clips did Natalia sell altogether in April and May?
+
+      Answer:'
+    max_tokens: 64
+    apply_chat_template: false
+    chunk_probe_tokens: null
+    reuse_probe: false
+  - name: gsm8k
+    kind: benchmark
+    task: GSM8K
+    extra_acc_spec: null
+    evaluator_kwargs:
+      reasoning_parser: mistral_large_4
+  env:
+    TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET: '1'
+- id: core-e2e-dep4
+  feature: core
+  test: e2e
+  member: dep4
+  devices: 4
+  llm:
+    checkpoint_format: mistral
+    enable_chunked_prefill: false
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 4
+    kv_cache_config:
+      dtype: auto
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.85
+    max_seq_len: 32768
+    max_batch_size: 4
+    max_num_tokens: 32768
+    disable_overlap_scheduler: false
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 1
+    moe_expert_parallel_size: 4
+    enable_attention_dp: true
+    speculative_config: null
+    modeling_v2: require
+  sampling:
+    temperature: 0.0
+    top_k: 1
+  datasets:
+  - name: generate
+    kind: generate
+    prompts:
+    - The capital of France is
+    - 'Question: Natalia sold clips to 48 of her friends in April, and then she sold half as many clips
+      to her friends in May. How many clips did Natalia sell altogether in April and May?
+
+      Answer:'
+    max_tokens: 64
+    apply_chat_template: false
+    chunk_probe_tokens: null
+    reuse_probe: false
+  - name: gsm8k
+    kind: benchmark
+    task: GSM8K
+    extra_acc_spec: null
+    evaluator_kwargs:
+      reasoning_parser: mistral_large_4
+  env:
+    TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET: '1'
+- id: core-e2e-tp4
+  feature: core
+  test: e2e
+  member: tp4
+  devices: 4
+  llm:
+    checkpoint_format: mistral
+    enable_chunked_prefill: false
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 16
+    kv_cache_config:
+      dtype: auto
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.85
+    max_seq_len: 32768
+    max_batch_size: 16
+    max_num_tokens: 32768
+    disable_overlap_scheduler: false
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 1
+    moe_expert_parallel_size: 1
+    enable_attention_dp: false
+    speculative_config: null
+    modeling_v2: require
+  sampling:
+    temperature: 0.0
+    top_k: 1
+  datasets:
+  - name: generate
+    kind: generate
+    prompts:
+    - The capital of France is
+    - 'Question: Natalia sold clips to 48 of her friends in April, and then she sold half as many clips
+      to her friends in May. How many clips did Natalia sell altogether in April and May?
+
+      Answer:'
+    max_tokens: 64
+    apply_chat_template: false
+    chunk_probe_tokens: null
+    reuse_probe: false
+  - name: gsm8k
+    kind: benchmark
+    task: GSM8K
+    extra_acc_spec: null
+    evaluator_kwargs:
+      reasoning_parser: mistral_large_4
+  env:
+    TRTLLM_MISTRAL_LARGE4_DEFAULT_TARGET: '1'
+- id: core-fallback_dep4_lm_head_tp-dep4
+  feature: core
+  test: fallback_dep4_lm_head_tp
+  member: dep4
+  devices: 4
+  llm:
+    checkpoint_format: mistral
+    enable_chunked_prefill: false
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 4
+    kv_cache_config:
+      dtype: auto
+      enable_block_reuse: false
+      free_gpu_memory_fraction: 0.85
+    max_seq_len: 32768
+    max_batch_size: 4
+    max_num_tokens: 32768
+    disable_overlap_scheduler: false
+    tensor_parallel_size: 4
+    pipeline_parallel_size: 1
+    moe_expert_parallel_size: 4
+    enable_attention_dp: true
+    speculative_config: null
+    enable_lm_head_tp_in_adp: true
+    modeling_v2: require
+  sampling:
+    temperature: 0.0
+    top_k: 1
+  datasets:
+  - name: generate
+    kind: generate
+    prompts:
+    - The capital of France is
+    - 'Question: Natalia sold clips to 48 of her friends in April, and then she sold half as many clips
+      to her friends in May. How many clips did Natalia sell altogether in April and May?
+
+      Answer:'
+    max_tokens: 64
+    apply_chat_template: false
+    chunk_probe_tokens: null
+    reuse_probe: false
+  - name: gsm8k
+    kind: benchmark
+    task: GSM8K
+    extra_acc_spec: null
+    evaluator_kwargs:
+      reasoning_parser: mistral_large_4
