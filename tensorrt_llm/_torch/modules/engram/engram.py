@@ -1585,6 +1585,10 @@ def _host_bytes(host: object, nbytes: int) -> torch.Tensor:
     return torch.frombuffer(raw, dtype=torch.uint8)
 
 
+# Bound staging memory when context workers compare a shard against the checkpoint.
+_FABRIC_VERIFY_CHUNK_BYTES = 16 << 20
+
+
 # A node's workers reach a table seconds apart; one off the home node waits for home owners this long
 # in all, so a node without one costs the wait once per process.
 _OFF_HOME_CLAIM_WAIT_S = 120  # 2 min
@@ -2109,8 +2113,8 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         self._share_spec = ""
         # The owner of a node-shared table serves it while this module lives.
         self._share: Optional[NodeShare] = None
-        # An importer's checkpoint rows until its owner marks the table ready.
-        self._share_source: Optional[Dict] = None
+        # Keep the original share geometry in case this peer must take over publication.
+        self._share_source: tuple[Dict, FabricShard | None] | None = None
         if os.environ.get("TRTLLM_ENGRAM_DISABLE_NODE_SHARE", "0") == "1":
             share_key = None
         if share_key is not None:
@@ -2341,7 +2345,7 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
             self.register_parameter(name, nn.Parameter(view, requires_grad=False))
         if received is not None:
             # Checked against this process's checkpoint once the owner marks the table ready.
-            self._share_source = weights
+            self._share_source = weights, export
             return True
         try:
             if export is None:
@@ -2381,7 +2385,8 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
                 return
             self._load_local(weights)
         while self._share_source is not None:
-            weights, self._share_source = self._share_source, None
+            weights, export = self._share_source
+            self._share_source = None
             try:
                 ready = self._share.wait_ready()
             except TimeoutError as error:
@@ -2407,7 +2412,10 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
                         "filling it; electing again"
                     )
                     self._release_shared()
-                    if self._load_node_shared(weights):
+                    if self._load_node_shared(weights, export):
+                        continue
+                    if export is not None:
+                        self._load_local(weights)
                         continue
             self._release_shared()
             self._materialize_pinned()
@@ -2440,15 +2448,19 @@ class ShardedFp8MultiHeadEmbedding(nn.Module):
         )
 
     def _rows_match(self, views: Tuple[torch.Tensor, torch.Tensor], weights: Dict) -> bool:
-        """Check every fabric row. Preserve the local-only path's 64-row check."""
+        """Verify the full context shard even on POSIX fallback. Other peers sample 64 rows."""
         start = self.vocab_start_idx
         count = self.vocab_end_idx - start
-        if self._fabric is not None:
+        if (
+            self._fabric is not None
+            and self._fabric_config is not None
+            and self._fabric_config.role == "ctx_import"
+        ):
             # File names and sizes only identify candidates. Bound verification scratch
             # space even when the checkpoint is a lazy safetensors slice.
             for name, view in zip(("weight", "scale"), views):
                 device_view = view if view.is_cuda else _uva_device_view(view)
-                rows = max(1, (16 << 20) // view.stride(0))
+                rows = max(1, _FABRIC_VERIFY_CHUNK_BYTES // view.stride(0))
                 for offset in range(0, count, rows):
                     end = min(count, offset + rows)
                     source = weights[name][start + offset : start + end]

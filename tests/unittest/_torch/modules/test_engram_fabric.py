@@ -20,9 +20,9 @@ import os
 import stat
 import threading
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -229,6 +229,22 @@ def test_fabric_cleanup(monkeypatch: pytest.MonkeyPatch, failure: str | None) ->
     assert events == expected
 
 
+@pytest.mark.cpu_only
+def test_fabric_oom_skips_eviction(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRTLLM_ENGRAM_EVICT_PAGE_CACHE", "1")
+    allocate = Mock(side_effect=_host_memory.HostNumaOutOfMemoryError("group too large"))
+    evict = Mock(return_value=False)
+    monkeypatch.setattr(_host_memory, "HostNumaMem", allocate)
+    monkeypatch.setattr(_host_memory, "_eviction_lock", lambda mode: nullcontext((7, False)))
+    monkeypatch.setattr(_host_memory, "evict_numa_node_page_cache", evict)
+    with pytest.raises(_host_memory.HostNumaOutOfMemoryError):
+        _host_memory.host_numa_mem(4096, 0, 1, shareable=True, fabric=True)
+    evict.assert_not_called()
+    with pytest.raises(_host_memory.HostNumaOutOfMemoryError):
+        _host_memory.host_numa_mem(2048, 0, 1, shareable=True)
+    evict.assert_called_once_with(1, 7)
+
+
 def _table(directory: Path, role: str | None, rank: int = 0) -> module.ShardedFp8MultiHeadEmbedding:
     config = None
     if role is not None:
@@ -250,6 +266,8 @@ def _table(directory: Path, role: str | None, rank: int = 0) -> module.ShardedFp
 def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A two-rank generation group shares one POSIX allocation and one context GPU reads it."""
     monkeypatch.setattr(module, "_OFF_HOME_CLAIM_WAIT_S", 0)
+    # Four weight rows or 64 scale rows per chunk. The last scale chunk is short.
+    monkeypatch.setattr(module, "_FABRIC_VERIFY_CHUNK_BYTES", 256)
     gen = torch.Generator().manual_seed(17)
     weights = {
         "weight": torch.randint(256, (556, 64), dtype=torch.uint8, generator=gen),
@@ -273,11 +291,27 @@ def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
         with torch.cuda.device(0):
             owner = table("gen_export")
-            owner.load_weights([weights])
+            departing = table("gen_export", 1)
+
+            def fail_after_join(*args):
+                # The POSIX descriptor is live, but the group has no fabric handle yet.
+                owner.load_weights([weights])
+                assert owner._share_source is not None
+                raise RuntimeError("owner stopped")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(departing, "_load_rows", fail_after_join)
+                with pytest.raises(RuntimeError, match="owner stopped"):
+                    departing.load_weights([weights])
+            owner.post_load_weights()
+            assert len(list(tmp_path.glob("*.fabric"))) == 1
             peer = table("gen_export", 1)
-            peer.load_weights([weights])
+            source = MagicMock()
+            source.__getitem__.side_effect = weights["weight"].__getitem__
+            peer.load_weights([{**weights, "weight": source}])
             assert peer._share_source is not None
             peer.post_load_weights()
+            assert source.__getitem__.call_count == 64
             assert torch.equal(peer.weight, weights["weight"][131:268])
             assert owner._share is not None and peer._share is not None
         with torch.cuda.device(1):
@@ -332,8 +366,8 @@ def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                             Mock(return_value=(cuda.CUresult.CUDA_ERROR_NOT_PERMITTED,)),
                         )
                     if failure in ("weight", "scale"):
-                        # Row 1 is outside the 64 evenly spaced rows in a 268-row shard.
-                        getattr(owner, failure).view(torch.uint8)[1, 0] ^= 1
+                        # Row 129 is beyond the first chunk and outside the 64 sampled rows.
+                        getattr(owner, failure).view(torch.uint8)[129, 0] ^= 1
                     if failure == "timeout":
                         for path in tmp_path.glob("*.fabric"):
                             path.unlink()
@@ -342,4 +376,10 @@ def test_engram_fabric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                     assert ctx.weight.is_pinned() and ctx._fabric_views is None
                     assert torch.equal(ctx(ids).view(torch.uint8), local(ids).view(torch.uint8))
                     if failure in ("weight", "scale"):
-                        getattr(owner, failure).view(torch.uint8)[1, 0] ^= 1
+                        getattr(owner, failure).view(torch.uint8)[129, 0] ^= 1
+            # The context worker must also reject an unsampled mismatch on POSIX fallback.
+            local.weight[129, 0] ^= 1
+            ctx.load_weights([weights])
+            ctx.post_load_weights()
+            assert ctx._share is None and ctx._fabric_views is None
+            assert torch.equal(ctx.weight, weights["weight"][:268])

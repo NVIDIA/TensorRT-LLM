@@ -256,7 +256,7 @@ def _eviction_lock(mode: int):
 def host_numa_mem(
     size: int, device: int, numa_node: int, shareable: bool = False, *, fabric: bool = False
 ) -> HostNumaMem:
-    """``HostNumaMem``, retried after evicting the node's page cache if the node is out of memory,
+    """Only local allocations may evict the node's page cache and retry on OOM,
     unless ``TRTLLM_ENGRAM_EVICT_PAGE_CACHE=0``."""
 
     def allocate() -> HostNumaMem:
@@ -269,6 +269,9 @@ def host_numa_mem(
         with _eviction_lock(fcntl.LOCK_SH):
             return allocate()
     except HostNumaOutOfMemoryError as error:
+        # Try the smaller per-rank allocation before considering page-cache eviction.
+        if fabric:
+            raise
         # cuMemCreate needs 2 MiB blocks, which a node full of page cache often cannot provide.
         with _eviction_lock(fcntl.LOCK_EX) as taken:
             if taken is None:
