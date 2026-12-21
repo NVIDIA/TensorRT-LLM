@@ -634,3 +634,35 @@ async def test_chat_cached_tokens_stream(async_client: openai.AsyncOpenAI,
                                             chunk.usage.completion_tokens)
         assert chunk.usage.prompt_tokens_details is not None
         assert chunk.usage.prompt_tokens_details.cached_tokens == expected_cached_tokens
+
+
+@pytest.mark.asyncio(loop_scope="module")
+async def test_chat_completion_top5_logprobs(async_client: openai.AsyncOpenAI,
+                                             model_name: str):
+    messages = [{
+        "role": "system",
+        "content": "You are a helpful assistant."
+    }, {
+        "role": "user",
+        "content": "What is the capital of France?"
+    }]
+
+    chat_completion = await async_client.chat.completions.create(
+        model=model_name,
+        messages=messages,  # type: ignore[arg-type]
+        max_completion_tokens=10,
+        temperature=0.0,
+        logprobs=True,
+        top_logprobs=5,
+        extra_body={
+            "ignore_eos": True,
+        })
+    logprobs = chat_completion.choices[0].logprobs
+    assert logprobs is not None and logprobs.content is not None
+    assert len(logprobs.content) == 10
+    for logprob_content in logprobs.content:
+        assert logprob_content.token is not None
+        assert logprob_content.logprob is not None
+        assert logprob_content.bytes is not None
+        assert logprob_content.top_logprobs is not None
+        assert len(logprob_content.top_logprobs) == 5

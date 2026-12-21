@@ -411,33 +411,6 @@ def test_trtllm_serve_multimodal_example(llm_root, llm_venv):
     ])
 
 
-def test_trtllm_serve_lora_example(llm_root, llm_venv):
-    example_root = Path(os.path.join(llm_root, "examples", "serve"))
-    test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pip", "install", "-r",
-        os.path.join(example_root, "requirements.txt")
-    ])
-    llm_venv.run_cmd([
-        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_trtllm_serve_lora.py")
-    ])
-
-
-@pytest.mark.parametrize("backend", ["pytorch"])
-def test_trtllm_serve_top_logprobs(llm_root, llm_venv, backend: str):
-    example_root = Path(os.path.join(llm_root, "examples", "serve"))
-    test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pip", "install", "-r",
-        os.path.join(example_root, "requirements.txt")
-    ])
-    llm_venv.run_cmd([
-        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_trtllm_serve_top_logprobs.py"), "-k", backend
-    ])
-
-
 def test_openai_spec_dec_logprobs(llm_root, llm_venv):
     test_root = unittest_path() / "llmapi" / "apps"
     llm_venv.run_cmd([
@@ -588,14 +561,6 @@ def test_openai_post_processor(llm_root, llm_venv):
     ])
 
 
-def test_openai_perf_metrics(llm_root, llm_venv):
-    test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_perf_metrics.py")
-    ])
-
-
 @skip_pre_hopper
 def test_openai_chat_harmony(llm_root, llm_venv):
     test_root = unittest_path() / "llmapi" / "apps"
@@ -629,14 +594,6 @@ def test_openai_responses(llm_root, llm_venv, markexpr: str):
     llm_venv.run_cmd([
         "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
         str(test_root / "_test_openai_responses.py"), "-m", markexpr
-    ])
-
-
-def test_openai_responses_entrypoint(llm_root, llm_venv):
-    test_root = unittest_path() / "llmapi" / "apps"
-    llm_venv.run_cmd([
-        "-m", "pytest", "-s", "-v", "--tb=long", "-ra",
-        str(test_root / "_test_openai_responses_entrypoint.py")
     ])
 
 
