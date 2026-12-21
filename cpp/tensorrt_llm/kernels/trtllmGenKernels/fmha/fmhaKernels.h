@@ -821,7 +821,7 @@ public:
                 int64_t const strideElements = params.mVTokenStrideInBytes * 8 / elementBits;
                 vTokenStrideElements = static_cast<int32_t>(strideElements);
             }
-            KernelParams kernelParams = fmha::KernelParamsSetup::setKernelParams(options, grid[0], grid[1], grid[2],
+            KernelParams kernelParams = makeKernelParams(params.mPackedFp8KNvFp4V, options, grid[0], grid[1], grid[2],
                 fmhaData.mMetaData.cumSeqLensQPtrD, fmhaData.mMetaData.cumSeqLensKvPtrD, fmhaData.mMetaData.seqLensKvD,
                 fmhaData.mInputBuffers.qBasePtr, fmhaData.mInputBuffers.kBasePtr, fmhaData.mInputBuffers.vBasePtr,
                 fmhaData.mScales.kSfBasePtr, fmhaData.mScales.vSfBasePtr,
@@ -850,6 +850,45 @@ public:
     }
 
 private:
+    // The exported setup templates find these stride helpers by argument-dependent lookup.
+    // Only the compact layout uses this type; standard and staged KV use the original options.
+    struct PackedKvOptions : FmhaOptions
+    {
+#ifdef TLLM_ENABLE_CUDA
+        int32_t pageBytes() const
+        {
+            return mNumTokensPerPage * mNumHeadsKv * (mHeadDimQk + mHeadDimV / 2 + mHeadDimV / 16);
+        }
+
+        friend auto makeStrideKv(PackedKvOptions const& options, bool isK, int32_t = 0)
+        {
+            // The descriptor builder expects element strides, including two FP4 values per byte.
+            auto const dim = isK ? options.mHeadDimQk : options.mHeadDimV;
+            return std::make_tuple(dim, options.mNumTokensPerPage * dim, options.pageBytes() * (isK ? 1 : 2));
+        }
+
+        friend auto makeTmaShapeStrideKvSf(PackedKvOptions const& options, fmha::KernelTraits const& traits,
+            KernelParams const& params, bool isK, int reshapeFactor)
+        {
+            auto [shape, stride]
+                = fmha::KernelParamsSetup::makeTmaShapeStrideKvSf(options, traits, params, isK, reshapeFactor);
+            // V scales occupy one byte per group, but the next page starts after all three planes.
+            stride.back() = options.pageBytes();
+            return std::make_tuple(std::move(shape), std::move(stride));
+        }
+#endif
+    };
+
+    template <typename... Args>
+    static KernelParams makeKernelParams(bool packed, FmhaOptions const& options, Args const&... args)
+    {
+        if (packed)
+        {
+            return fmha::KernelParamsSetup::setKernelParams(PackedKvOptions{options}, args...);
+        }
+        return fmha::KernelParamsSetup::setKernelParams(options, args...);
+    }
+
     // The options NVRTC compiles with; shared by run() and warmupOneKernel() so both produce the same kernel.
     FmhaOptions nvrtcCompileOptions(FmhaOptions const& options) const
     {

@@ -347,16 +347,6 @@ static auto makeStrideKv(FmhaOptions const& options, bool isK, int32_t vTokenStr
   int32_t strideHeads{};
   int32_t strideBatch{};
 
-  if (options.mIsTrtllmLayout && isPagedKv(options.mQkvLayout) &&
-      options.mUsesSharedPagedKvIdx && isFp8KNvFp4V(options)) {
-    // Each shared page contains dense HND planes [K | packed V | V scales].
-    // makeTmaShapeStrideKv converts the V strides from FP4 elements to bytes.
-    int32_t const rows = options.mNumTokensPerPage * options.mNumHeadsKv;
-    int32_t const pageBytes = rows * (headDimQk + headDimV / 2 + headDimV / 16);
-    int32_t const dim = isK ? headDimQk : headDimV;
-    return std::make_tuple(dim, options.mNumTokensPerPage * dim, pageBytes * (isK ? 1 : 2));
-  }
-
   if (options.mIsTrtllmLayout) {
     // TRT-LLM KV cache layout: K/V token strides differ; context MLA uses non-contiguous V layout.
     int32_t const hiddenDimK{options.mNumHeadsKv * headDimQk};
@@ -524,14 +514,10 @@ static auto makeTmaShapeStrideKvSf(FmhaOptions const& options,
                                      static_cast<uint64_t>(numKeys / reshapeFactor),
                                      static_cast<uint64_t>(options.mNumHeadsKv),
                                      static_cast<uint64_t>(batchSize)};
-  // A packed V scale plane advances by the full page, not by one scale per
-  // sixteen elements of the enclosing K + V + scales allocation.
-  bool const packedV = !isK && options.mIsTrtllmLayout && options.mUsesSharedPagedKvIdx &&
-                       isFp8KNvFp4V(options);
   auto stride = std::vector<uint64_t>{1,
                                       static_cast<uint64_t>(headDim / NumEltsPerSf * reshapeFactor),
                                       static_cast<uint64_t>(strideHeads / NumEltsPerSf),
-                                      static_cast<uint64_t>(strideBatch / (packedV ? 2 : NumEltsPerSf))};
+                                      static_cast<uint64_t>(strideBatch / NumEltsPerSf)};
 
   return std::make_tuple(shape, stride);
 }
