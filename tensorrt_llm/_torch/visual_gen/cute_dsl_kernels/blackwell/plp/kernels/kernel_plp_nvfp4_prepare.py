@@ -86,20 +86,6 @@ def _sync_warps(barrier, *, loc=None, ip=None):
     )
 
 
-def _bits(x: Float32) -> Int32:
-    """Bit pattern of an FP32 value."""
-    return cute.arch.inline_ptx(
-        "mov.b32 {$w0}, {$r0};", write_only_types=[Int32], read_only_args=[x]
-    )
-
-
-def _float(bits: Int32) -> Float32:
-    """FP32 value of a bit pattern."""
-    return cute.arch.inline_ptx(
-        "mov.b32 {$w0}, {$r0};", write_only_types=[Float32], read_only_args=[Int32(bits)]
-    )
-
-
 def _sqrt(x: Float32) -> Float32:
     return cute.arch.inline_ptx(
         "sqrt.rn.f32 {$w0}, {$r0};", write_only_types=[Float32], read_only_args=[x]
@@ -258,7 +244,7 @@ class _HeadStatistics:
         for g in range(1, group):
             largest = cute.arch.fmax(largest, query_max[kv_head * group + g])
         steps = Float32(self.steps_unit) * cute.arch.fmax(largest, Float32(1e-30)) * key_factor
-        out = ROW_MULT_BITS - (((_bits(steps) >> 23) & 0xFF) - 127)
+        out = ROW_MULT_BITS - (((steps.bitcast(Int32) >> 23) & 0xFF) - 127)
         out = cutlass.select_(out < 0, Int32(0), out)
         out = cutlass.select_(out > 60, Int32(60), out)
         return out >> 1
@@ -397,9 +383,9 @@ class PlpPrepareBalancedQueries(_HeadStatistics):
         kv_head = head // self.group
         first, second = _pair_rows(smem, basis, kv_head, 0)
         cute.arch.sync_threads()
-        key_factor = _float(
+        key_factor = Int32(
             (127 + _pow2_ceil_exponent(cute.arch.fmax(k_max[kv_head], Float32(1e-30)))) << 23
-        )
+        ).bitcast(Float32)
         keys_take = self.keys_take(q_max, key_factor, kv_head, self.group)
 
         # A row past the last one packs the last row and stores only zero scales.
@@ -415,12 +401,12 @@ class PlpPrepareBalancedQueries(_HeadStatistics):
         rotated = _hadamard_row_part(centered, part)
         factor = cute.arch.fmax(_row_max(_max_abs(rotated)), Float32(1e-30))
         steps = Float32(self.steps_unit) * factor * key_factor
-        exponent = ((_bits(steps) >> 23) & 0xFF) - 127
+        exponent = ((steps.bitcast(Int32) >> 23) & 0xFF) - 127
         out = ROW_MULT_BITS - exponent
         out = cutlass.select_(out < 0, Int32(0), out)
         out = cutlass.select_(out > 60, Int32(60), out)
-        fold = _float((127 + keys_take - out) << 23)
-        steps = steps * _float((127 + out) << 23)
+        fold = Int32((127 + keys_take - out) << 23).bitcast(Float32)
+        steps = steps * Int32((127 + out) << 23).bitcast(Float32)
         to_operand = fold / factor
         # After the balanced reordering block 2 * part + k holds slots k, k + 2, ..., k + 30.
         codes0, codes1, scales0, scales1 = [], [], [], []
@@ -544,7 +530,7 @@ def _store_words(pointer, words):
 
 def _pow2_ceil_exponent(x: Float32) -> Int32:
     """Exponent of the smallest power of two that is not below the positive value x."""
-    bits = _bits(x)
+    bits = x.bitcast(Int32)
     exponent = ((bits >> 23) & 0xFF) - 127
     return exponent + cutlass.select_((bits & 0x7FFFFF) != 0, Int32(1), Int32(0))
 
@@ -843,8 +829,8 @@ def _split_words(v0: Float32, v1: Float32, splits: int):
     for _ in range(splits):
         word = _bf16x2(v1, v0)
         words.append(word)
-        v0 = v0 - _float(word << 16)
-        v1 = v1 - _float(word & Int32(-65536))
+        v0 = v0 - Int32(word << 16).bitcast(Float32)
+        v1 = v1 - Int32(word & Int32(-65536)).bitcast(Float32)
     return words
 
 
@@ -994,7 +980,7 @@ class _RotatedStatisticsMMA:
                 sign = cutlass.select_(flip, Float32(-1.0), Float32(1.0))
                 parts = _split_words(sign * coef[2 * w], sign * coef[2 * w + 1], self.splits)
                 for sp in cutlass.range_constexpr(self.splits):
-                    frags[sp][w] = _float(parts[sp])
+                    frags[sp][w] = Int32(parts[sp]).bitcast(Float32)
             for sp in cutlass.range_constexpr(self.splits):
                 cute.copy(st_copy, frags[sp], dst[(None, None, None, 0, 2 * sp + h)])
             cute.arch.fence_view_async_tmem_store()
@@ -2016,9 +2002,9 @@ class PlpPrepareQueriesMMA(_HeadStatistics):
             )
             # Loads of one NVFP4 block: wider ones cost more in registers than they save.
             block_copy, block_src, block_shape, in_tile = self.tmem_chunks(accs, tid, SF_VEC)
-            key_factor = _float(
+            key_factor = Int32(
                 (127 + _pow2_ceil_exponent(cute.arch.fmax(k_max[kv_head], Float32(1e-30)))) << 23
-            )
+            ).bitcast(Float32)
             keys_take = self.keys_take(q_max, key_factor, kv_head, group)
             for skipped in cutlass.range_constexpr(1, self.packers):
                 if packer >= skipped:
@@ -2043,12 +2029,12 @@ class PlpPrepareQueriesMMA(_HeadStatistics):
                     top = cute.arch.fmax(top, peak)
                 factor = cute.arch.fmax(top, Float32(1e-30))
                 steps = Float32(self.steps_unit) * factor * key_factor
-                exponent = ((_bits(steps) >> 23) & 0xFF) - 127
+                exponent = ((steps.bitcast(Int32) >> 23) & 0xFF) - 127
                 out = ROW_MULT_BITS - exponent
                 out = cutlass.select_(out < 0, Int32(0), out)
                 out = cutlass.select_(out > 60, Int32(60), out)
-                fold = _float((127 + keys_take - out) << 23)
-                steps = steps * _float((127 + out) << 23)
+                fold = Int32((127 + keys_take - out) << 23).bitcast(Float32)
+                steps = steps * Int32((127 + out) << 23).bitcast(Float32)
                 to_operand = fold / factor
                 out_row = destination_word + in_tile * (HEAD_DIM // 4)
                 scales0 = Int32(0)
@@ -2420,7 +2406,9 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
         scale_table[(1, lane)] = table_scale * Float32(1.0 / SF_UNIT)
         cute.arch.sync_threads()
         factor_exponent = _pow2_ceil_exponent(cute.arch.fmax(k_max[head], Float32(1e-30)))
-        keys_take = self.keys_take(q_max, _float((127 + factor_exponent) << 23), head, self.group)
+        keys_take = self.keys_take(
+            q_max, Int32((127 + factor_exponent) << 23).bitcast(Float32), head, self.group
+        )
 
         source_row = cutlass.select_(valid, row, num_rows - 1)
         if cutlass.const_expr(self.packed):
@@ -2441,8 +2429,8 @@ class PlpPrepareBalancedKeys(_HeadStatistics):
         first_peaks = tuple(_max_abs(rotated[j::2]) for j in range(2))
         row_peak = _row_max(cute.arch.fmax(first_peaks[0], first_peaks[1]))
         row_exponent = _pow2_ceil_exponent(cute.arch.fmax(row_peak, Float32(1e-30)))
-        to_operand = _float((127 - row_exponent - keys_take - 1) << 23)
-        to_stored = _float((127 + row_exponent - factor_exponent) << 23)
+        to_operand = Int32((127 - row_exponent - keys_take - 1) << 23).bitcast(Float32)
+        to_stored = Int32((127 + row_exponent - factor_exponent) << 23).bitcast(Float32)
         operand = _times(rotated, to_operand)
         codes0, codes1, bytes0, bytes1 = [], [], [], []
         # After the balanced reordering block 2 * part + j holds slots j, j + 2, ..., j + 30.
@@ -2921,7 +2909,10 @@ class _ValueTileStorage:
 
 def _bf16_pair_values(packed):
     """The two BF16 values of a 32-bit word as FP32, the low one first."""
-    return (_float(Int32(packed << 16)), _float(Int32(packed & Uint32(0xFFFF0000))))
+    return (
+        Int32(packed << 16).bitcast(Float32),
+        Int32(packed & Uint32(0xFFFF0000)).bitcast(Float32),
+    )
 
 
 def _zero_e4m3_nans(word):

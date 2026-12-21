@@ -65,8 +65,8 @@ ROTATION = 16
 ROW_THREADS = DIM // ROTATION
 
 
-def rotate_channels(row):
-    """Transform a 16-channel Walsh group before applying its normalization in the packing scales."""
+def thread_hadamard16_r2r(row):
+    """Unnormalized Walsh-Hadamard transform of the 16 values that one thread holds in registers."""
     values = []
     for quad in range(0, ROTATION, 4):
         a, b, c, d = (row[quad + j] for j in range(4))
@@ -90,8 +90,9 @@ def rotate_channels(row):
     return values
 
 
-def encode_rotation(dst, values, gain):
-    """One 16-channel group as E4M3."""
+def store_group_e4m3_r2g(dst, values, gain):
+    """Multiply the 16 values of one group in registers by `gain`, round them to E4M3 and store
+    the 16 bytes at `dst` in global memory."""
     words = cute.make_rmem_tensor(ROTATION // 4, Int32)
     for word in range(ROTATION // 4):
         i = 4 * word
@@ -132,8 +133,10 @@ def _compact_fp6(w0, w1, w2, w3):
     )
 
 
-def encode_rotation_fp6(dst, values, gain, fmt):
-    """One 16-channel group as E2M3 in the tensor-core 6-bit layout: 12 packed bytes, 4 zero bytes."""
+def store_group_e2m3_r2g(dst, values, gain, fmt):
+    """Multiply the 16 values of one group in registers by `gain`, round them to the 6-bit format
+    `fmt` and store them at `dst` in global memory. The 16 bytes are the tensor-core 6-bit
+    layout: 12 packed bytes, then 4 zero bytes."""
     padded = []
     for word in range(ROTATION // 4):
         i = 4 * word
@@ -146,9 +149,10 @@ def encode_rotation_fp6(dst, values, gain, fmt):
     vector(dst, ROTATION // 4).store(words.load())
 
 
-def rotate_across_threads(values, group):
-    """Complete a 128-channel Walsh transform: butterflies between the 8 threads of a row
-    (consecutive lanes), each holding one 16-channel group already transformed in place."""
+def group_hadamard_r2r(values, group):
+    """The last three stages of a 128-channel Walsh-Hadamard transform, between the 8 threads of
+    a row (consecutive lanes). Each thread holds one 16-channel group, which `thread_hadamard16_r2r`
+    transformed already."""
     return _lane_butterflies(values, group, 3)
 
 
@@ -263,20 +267,9 @@ def compute_centers(
         peaks_out[2 * head + 1] = Int32(0)
 
 
-def _float_bits(x):
-    return cute.arch.inline_ptx(
-        "mov.b32 {$w0}, {$r0};", write_only_types=[Int32], read_only_args=[x]
-    )
-
-
-def _bits_float(x):
-    return cute.arch.inline_ptx(
-        "mov.b32 {$w0}, {$r0};", write_only_types=[Float32], read_only_args=[x]
-    )
-
-
-def rotate_row_of_16_lanes(values, lane):
-    """Unnormalized 128-channel Walsh transform of a row held as 8 channels per lane on 16 lanes."""
+def two_group_hadamard_r2r(values, lane):
+    """Unnormalized 128-channel Walsh-Hadamard transform of a row that 16 lanes hold as 8 channels
+    each: three stages in the thread, then four stages between the lanes."""
     for span in (1, 2, 4):
         nxt = list(values)
         for start in range(0, 8, 2 * span):
@@ -319,7 +312,7 @@ def scan_peaks(
             values = vector(v.iterator + cute.assume(at, divby=8), 8).load().to(Float32)
             # The keys are scaled by their largest element after the same 128-channel Walsh
             # transform the packing applies (8 channels per lane, 16 lanes per row).
-            rotated = rotate_row_of_16_lanes([keys[c] - kc[c] for c in range(8)], tid % 16)
+            rotated = two_group_hadamard_r2r([keys[c] - kc[c] for c in range(8)], tid % 16)
             top = Float32(0.0)
             for c in cutlass.range_constexpr(8):
                 top = cute.arch.fmax(top, abs(rotated[c]))
@@ -341,13 +334,16 @@ def scan_peaks(
         # Non-negative FP32 values order like their bit patterns.
         cute.arch.inline_ptx(
             "red.global.max.s32 [{$r0}], {$r1};",
-            read_only_args=[Int64((peaks_out.iterator + 2 * head).toint()), _float_bits(key_peak)],
+            read_only_args=[
+                Int64((peaks_out.iterator + 2 * head).toint()),
+                key_peak.bitcast(Int32),
+            ],
         )
         cute.arch.inline_ptx(
             "red.global.max.s32 [{$r0}], {$r1};",
             read_only_args=[
                 Int64((peaks_out.iterator + 2 * head + 1).toint()),
-                _float_bits(value_peak),
+                value_peak.bitcast(Int32),
             ],
         )
 
@@ -357,10 +353,10 @@ def widen_extents(k_extent, v_extent, peaks_out, fp6: cutlass.Constexpr[bool]):
     head, _, _ = cute.arch.thread_idx()
     if cutlass.const_expr(fp6):
         # Keys are packed against their largest rotated element (scanned), not a bound.
-        k_extent[head] = cute.arch.fmax(_bits_float(peaks_out[2 * head]), Float32(1e-30))
+        k_extent[head] = cute.arch.fmax(Int32(peaks_out[2 * head]).bitcast(Float32), Float32(1e-30))
     else:
-        k_extent[head] = cute.arch.fmax(k_extent[head], _bits_float(peaks_out[2 * head]))
-    v_extent[head] = cute.arch.fmax(v_extent[head], _bits_float(peaks_out[2 * head + 1]))
+        k_extent[head] = cute.arch.fmax(k_extent[head], Int32(peaks_out[2 * head]).bitcast(Float32))
+    v_extent[head] = cute.arch.fmax(v_extent[head], Int32(peaks_out[2 * head + 1]).bitcast(Float32))
 
 
 @cute.jit
@@ -406,20 +402,22 @@ def pack_query(
         offset = row_head * DIM + group * ROTATION
         vals = vector(q.iterator + cute.assume(offset, divby=8), ROTATION).load().to(Float32)
         if cutlass.const_expr(fp6):
-            rotated = rotate_across_threads(rotate_channels(vals), group)
+            rotated = group_hadamard_r2r(thread_hadamard16_r2r(vals), group)
         else:
-            rotated = rotate_channels(vals)
+            rotated = thread_hadamard16_r2r(vals)
         top = fragment_max(rotated)
         for shift in cutlass.range_constexpr(3):
             top = cute.arch.fmax(top, cute.arch.shuffle_sync_bfly(top, offset=1 << shift))
         top = cute.arch.fmax(top, Float32(4e-30))
         to_code = Float32(fmt.q_max) / top
         if cutlass.const_expr(fp6):
-            encode_rotation_fp6(
+            store_group_e2m3_r2g(
                 codes.iterator + cute.assume(offset // 4, divby=4), rotated, to_code, fmt.q_format
             )
         else:
-            encode_rotation(codes.iterator + cute.assume(offset // 4, divby=4), rotated, to_code)
+            store_group_e4m3_r2g(
+                codes.iterator + cute.assume(offset // 4, divby=4), rotated, to_code
+            )
         if group == 0:
             scales[row_head] = top * Float32(LOG2_SCORE_STEPS / (fmt.q_max * fmt.q_norm))
 
@@ -613,7 +611,7 @@ def _rotated_key_group(raw_keys, band, k_zero):
         .load()
         .to(Float32)
     )
-    return rotate_channels([x[i] - k_zero[i] for i in range(ROTATION)])
+    return thread_hadamard16_r2r([x[i] - k_zero[i] for i in range(ROTATION)])
 
 
 @cute.jit
@@ -668,7 +666,7 @@ def _pack_key_value(
         if cutlass.const_expr(fp6):
             # Every lane takes part in the cross-thread butterflies; rows past the end are not
             # stored.
-            across = rotate_across_threads(
+            across = group_hadamard_r2r(
                 _rotated_key_group(raw_keys, band, k_zero), thread % ROW_THREADS
             )
         if row < rows:
@@ -679,9 +677,9 @@ def _pack_key_value(
             if cutlass.const_expr(check_range):
                 key_overflow = key_overflow | (fragment_max(values) * k_gain > Float32(448.0))
             if cutlass.const_expr(fp6):
-                encode_rotation_fp6(target, values, k_gain, fmt.k_format)
+                store_group_e2m3_r2g(target, values, k_gain, fmt.k_format)
             else:
-                encode_rotation(target, values, k_gain)
+                store_group_e4m3_r2g(target, values, k_gain)
         else:
             for w in cutlass.range_constexpr(ROTATION // 4):
                 target[w] = Int32(0)
