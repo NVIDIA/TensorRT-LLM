@@ -105,7 +105,7 @@ l0_dgx_b300:
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu[parallel=DEP-comm=IGNORE-e8_k1_h512_i512-seq=8-dtype=torch.bfloat16-impl=trtllm.cutedsl.mega_moe.nvfp4-quant=NVFP4-routing=DeepSeekV3]
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu_eplb[parallel=DEP-comm=NVLINK_ONE_SIDED-e8_k2_h512_i512-slots=16-dtype=torch.bfloat16-impl=trtllm.trtllm_gen.fused_moe.w4a16_mxfp4-quant=W4A16_MXFP4-routing=Renormalize]
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu_eplb[parallel=DEP-comm=NVLINK_ONE_SIDED-e8_k2_h512_i512-slots=16-dtype=torch.bfloat16-impl=trtllm.cutlass.grouped_gemm.nvfp4-quant=NVFP4-routing=Renormalize]
-  - unittest/_torch/moe/test_deepseek_v41_shared_moe.py
+  - unittest/_torch/moe/models/deepseek_v41/test_parallel_moe.py::test_deepseek_v41_shared_moe
   # The MTP3 gate: gsm8k and acceptance length at three drafts.
   - accuracy/modeling_v2/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/test_accuracy.py::TestModelingV2Glm52Nvfp4Sm103Tep4::test_mtp3_gsm8k_and_acceptance TIMEOUT (30)
   # GLM-5.3-Flash FP8 modeling_v2 target on sm_103, the whole model: GSM8K without speculation, and with MTP-3
@@ -113,6 +113,8 @@ l0_dgx_b300:
   - accuracy/modeling_v2/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/test_accuracy.py::TestModelingV2Glm53FlashFp8Sm10xTp4::test_gsm8k
   - accuracy/modeling_v2/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/test_accuracy.py::TestModelingV2Glm53FlashFp8Sm10xTp4::test_gsm8k_mtp3
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Flash::test_nvfp4_kv
+  # Synthetic weights cover Engram head/row shards.
+  - unittest/_torch/multi_gpu/test_engram_sharding.py::test_engram_shard_roundtrip -k "world:4"
 - condition:
     ranges:
       system_gpu_count:
@@ -128,8 +130,6 @@ l0_dgx_b300:
       stage: pre_merge
       backend: pytorch
   tests:
-  # Synthetic weights cover Engram head/row shards.
-  - unittest/_torch/multi_gpu/test_engram_sharding.py::test_engram_shard_roundtrip -k "world:4"
   # Helix zero-local-KV coverage needs two GPUs, Blackwell for most cases, and must run
   # before merge.
   - unittest/_torch/attention/multi_gpu/test_helix_zero_kv.py TIMEOUT (30)

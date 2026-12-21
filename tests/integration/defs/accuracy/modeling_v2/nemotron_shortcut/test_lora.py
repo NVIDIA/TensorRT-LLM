@@ -13,7 +13,7 @@ from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm.executor.request import LoRARequest
 from tensorrt_llm.llmapi import KvCacheConfig
 
-from ._engine import shortcut_text_engine
+from ._engine import shared_precision_params, shortcut_text_engine
 
 
 def _write_adapter(directory, text_config, adapter_id):
@@ -52,15 +52,17 @@ def _write_adapter(directory, text_config, adapter_id):
     return LoRARequest(directory.name, adapter_id, str(directory))
 
 
-@pytest.mark.skip_less_device(4)
-@pytest.mark.parametrize("checkpoint", ["nvfp4"], indirect=True)
-def test_multi_adapter_generation(checkpoint, tmp_path):
+@pytest.mark.parametrize("precision_tp", shared_precision_params("nvfp4"))
+def test_multi_adapter_generation(model_root, precision_tp, tmp_path):
+    precision, tp = precision_tp
+    checkpoint = model_root / precision
     if not checkpoint.is_dir():
         pytest.skip(f"Checkpoint unavailable: {checkpoint}")
     cfg = json.loads((checkpoint / "config.json").read_text())["text_config"]
     a = _write_adapter(tmp_path / "adapter_a", cfg, 1)
     b = _write_adapter(tmp_path / "adapter_b", cfg, 2)
     options = dict(
+        tp=tp,
         max_batch_size=3,
         batch_wait_timeout_ms=100,
         enable_iter_perf_stats=True,

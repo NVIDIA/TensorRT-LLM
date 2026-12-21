@@ -334,6 +334,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             f"KVCacheV2Scheduler requires KVCacheManagerV2, got {type(kv_cache_manager).__name__}"
         )
         self.kv_cache_manager = kv_cache_manager
+        if kv_cache_manager.dkv is not None:
+            if (
+                draft_kv_cache_manager is not None
+                and draft_kv_cache_manager is not kv_cache_manager
+            ):
+                raise ValueError("DKV does not support a separate draft manager")
+            # Losing one shard invalidates the logical block for every rank.
+            recover_lost_kv_per_rank = False
         self.draft_kv_cache_manager = draft_kv_cache_manager
         self.enable_joint_kv_cache_reuse = kv_cache_manager.enable_joint_kv_cache_reuse
         # The draft pool to keep in lockstep with the target, or None when
@@ -1005,6 +1013,25 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Sort by LoRA task ID
         scheduled_encoder.sort(key=_get_lora_task_id)
         self._sort_requests(scheduled_ctx, scheduled_gen, has_chunking)
+
+        # A rank can skip a request before it reaches a cache claim.
+        # Compare complete schedules once, including empty batches.
+        dkv = self.kv_cache_manager.dkv
+        if dkv is not None:
+            decision = (
+                [r.py_request_id for r in scheduled_encoder],
+                [
+                    (r.py_request_id, r.context_current_position, r.context_chunk_size)
+                    for r in scheduled_ctx
+                ],
+                [r.py_request_id for r in scheduled_gen],
+                [r.py_request_id for r in evicted],
+                [r.py_request_id for r in recompute_paused],
+                [r.py_request_id for r in self._failed_requests],
+            )
+            decisions = dkv.all_gather(decision)
+            if any(other != decision for other in decisions):
+                raise RuntimeError(f"DKV ranks disagree on the schedule: {decisions}")
 
         return SchedulerOutput(
             encoder_requests=scheduled_encoder,
