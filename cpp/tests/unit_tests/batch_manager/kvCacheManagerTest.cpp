@@ -9400,6 +9400,7 @@ TEST_F(KVCacheManagerTest, TruePriorityEvictionQueueIntegrityAfterChainEviction)
     EXPECT_EQ(kvCacheManager->getNumFreeBlocks(), 3);
     EXPECT_TRUE(blockManager.verifyQueueIntegrity(maxAttentionWindow));
 
+    tensorrt_llm::testing::KvCacheManagerTestUtil::simulatePrefillCompletion(*llmRequestY);
     (void) kvCacheManager->removeSequence(2, llmRequestY);
     EXPECT_EQ(kvCacheManager->getNumFreeBlocks(), blocksInPrimaryPool);
     EXPECT_TRUE(blockManager.verifyQueueIntegrity(maxAttentionWindow));
@@ -9688,6 +9689,7 @@ TEST_F(KVCacheManagerTest, VSWAStolenOOWBlockNoCorruption)
     // because B0 was detached from trie when seq1's getFreeBlock claimed it.
     // The missing anchor is not restored under seq0's key.
     EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(0, llmRequest0)));
+    tensorrt_llm::testing::KvCacheManagerTestUtil::simulatePrefillCompletion(*llmRequest1);
     EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(1, llmRequest1)));
 
     // All blocks must be free after both sequences are released.
@@ -9752,6 +9754,7 @@ TEST_F(KVCacheManagerTest, VSWAStolenAndReleasedOOWBlockIsInLookupTreeProtection
 
     // removeSequence(1) FIRST: seq1's storeBlocks stores B0 (now holding seq1's tokens) in
     // the trie under seq1's key.  B0 is no longer in the trie at seq0's key.
+    tensorrt_llm::testing::KvCacheManagerTestUtil::simulatePrefillCompletion(*llmRequest1);
     EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(1, llmRequest1)));
     EXPECT_EQ(blockManager.getNumFreeBlocks(), 1); // B0 freed into free queue
 
@@ -10141,22 +10144,160 @@ TEST_F(KVCacheManagerTest, VSWAStoreBlocksSkipsOccupiedSlotsAndContinues)
     EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(1, req1)));
     // Trie: B0 at K0, B1_A at K1_A and B1_B at K1_B (both children of B0).
 
-    // Seq 2: same prefix as seq 0 ([K0, K1_A, ...]) → reuses B0 and B1_A.
+    // Seq 2: same prefix as seq 0 ([K0, K1_A, ...]) → reuses B0 and B1_A (8 tokens).
     auto tokens2 = std::make_shared<VecTokens>(*tokens0);
     auto req2 = std::make_shared<LlmRequest>(2, kVSWA_MAX_NEW_TOKENS, tokens2, samplingConfig, kVSWA_IS_STREAMING);
     addSequenceForTest(*kvCacheManager, 2, 9, kVSWA_BEAM_WIDTH, req2);
-    EXPECT_GT(req2->getContextCurrentPosition(), 0);
+    EXPECT_EQ(req2->getContextCurrentPosition(), 2 * kVSWA_TOKENS_PER_BLOCK);
 
-    // storeBlocks for seq 2: K0 and K1_A are both occupied → skips both without crash.
+    // storeBlocks for seq 2: K0 and K1_A are both occupied → skips both without crash or demotion.
     EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(2, req2)));
     EXPECT_EQ(blockManager.getNumFreeBlocks(), blocksInPrimaryPool);
 
-    // Seq 3: same tokens as seq 2 → B0 and B1_A must still be reusable (trie intact).
+    // Seq 3: same tokens as seq 2 → both B0 and B1_A (8 tokens) must still be reusable.
     auto tokens3 = std::make_shared<VecTokens>(*tokens0);
     auto req3 = std::make_shared<LlmRequest>(3, kVSWA_MAX_NEW_TOKENS, tokens3, samplingConfig, kVSWA_IS_STREAMING);
     addSequenceForTest(*kvCacheManager, 3, 9, kVSWA_BEAM_WIDTH, req3);
-    EXPECT_GT(req3->getContextCurrentPosition(), 0);
+    EXPECT_EQ(req3->getContextCurrentPosition(), 2 * kVSWA_TOKENS_PER_BLOCK);
     EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(3, req3)));
+    EXPECT_EQ(blockManager.getNumFreeBlocks(), blocksInPrimaryPool);
+}
+
+TEST_F(KVCacheManagerTest, CancelBeforePrefillDoesNotStoreUncomputedBlocksOrDemotePrepopulated)
+{
+    auto constexpr blocksInPrimaryPool = 8;
+    auto const stream = std::make_shared<tr::CudaStream>();
+    tle::SamplingConfig const samplingConfig{kVSWA_BEAM_WIDTH};
+    auto kvCacheManager = makeVSWAManager(blocksInPrimaryPool, /*enableBlockReuse=*/true, stream);
+    auto const& blockManager = kvCacheManager->getBlockManager();
+
+    // 1. Cold request cancelled before its first prefill chunk (contextCurrentPosition == 0).
+    // Must NOT publish uncomputed KV blocks into the radix cache.
+    auto coldTokens = std::make_shared<VecTokens>(9);
+    std::iota(coldTokens->begin(), coldTokens->end(), kVSWA_FIRST_TOKEN);
+    auto coldReq
+        = std::make_shared<LlmRequest>(10, kVSWA_MAX_NEW_TOKENS, coldTokens, samplingConfig, kVSWA_IS_STREAMING);
+    addSequenceForTest(*kvCacheManager, 10, 9, kVSWA_BEAM_WIDTH, coldReq);
+    ASSERT_EQ(coldReq->getPrepopulatedPromptLen(), 0);
+    ASSERT_EQ(coldReq->getContextCurrentPosition(), 0);
+    ASSERT_GT(coldReq->getContextRemainingLength(), 0);
+    EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(10, coldReq)));
+    EXPECT_EQ(blockManager.getNumFreeBlocks(), blocksInPrimaryPool);
+
+    auto checkColdTokens = std::make_shared<VecTokens>(*coldTokens);
+    auto checkColdReq
+        = std::make_shared<LlmRequest>(11, kVSWA_MAX_NEW_TOKENS, checkColdTokens, samplingConfig, kVSWA_IS_STREAMING);
+    addSequenceForTest(*kvCacheManager, 11, 9, kVSWA_BEAM_WIDTH, checkColdReq);
+    EXPECT_EQ(checkColdReq->getPrepopulatedPromptLen(), 0);
+    tensorrt_llm::testing::KvCacheManagerTestUtil::simulatePrefillCompletion(*checkColdReq);
+    kvCacheManager->storeContextBlocks(*checkColdReq);
+    EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(11, checkColdReq)));
+
+    // 2. Warm request matching both full blocks (8 tokens) cancelled before prefill advances.
+    // Must leave both B0 and B1 intact as full cached blocks (not demote B1 to a 3-token partial).
+    auto warmTokens = std::make_shared<VecTokens>(*coldTokens);
+    auto warmReq
+        = std::make_shared<LlmRequest>(12, kVSWA_MAX_NEW_TOKENS, warmTokens, samplingConfig, kVSWA_IS_STREAMING);
+    addSequenceForTest(*kvCacheManager, 12, 9, kVSWA_BEAM_WIDTH, warmReq);
+    ASSERT_EQ(warmReq->getPrepopulatedPromptLen(), 2 * kVSWA_TOKENS_PER_BLOCK);
+    ASSERT_EQ(warmReq->getContextCurrentPosition(), 2 * kVSWA_TOKENS_PER_BLOCK);
+    EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(12, warmReq)));
+
+    auto verifyWarmTokens = std::make_shared<VecTokens>(*coldTokens);
+    auto verifyWarmReq
+        = std::make_shared<LlmRequest>(13, kVSWA_MAX_NEW_TOKENS, verifyWarmTokens, samplingConfig, kVSWA_IS_STREAMING);
+    addSequenceForTest(*kvCacheManager, 13, 9, kVSWA_BEAM_WIDTH, verifyWarmReq);
+    EXPECT_EQ(verifyWarmReq->getPrepopulatedPromptLen(), 2 * kVSWA_TOKENS_PER_BLOCK);
+    // Verify storeBlocksForReuse(..., pinBlocks=true) still pins both reused full blocks.
+    auto const pinnedIds = kvCacheManager->storeBlocksForReuse(verifyWarmReq->mRequestId, verifyWarmReq, true);
+    EXPECT_EQ(pinnedIds.size(), 2u);
+    kvCacheManager->unpinBlocksById(pinnedIds);
+    EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(13, verifyWarmReq)));
+    EXPECT_EQ(blockManager.getNumFreeBlocks(), blocksInPrimaryPool);
+}
+
+TEST_F(KVCacheManagerTest, IncompletePrefillPartialPositionDoesNotDemoteAttachedFullBlock)
+{
+    auto constexpr blocksInPrimaryPool = 10;
+    auto const stream = std::make_shared<tr::CudaStream>();
+    tle::SamplingConfig const samplingConfig{kVSWA_BEAM_WIDTH};
+    auto kvCacheManager = makeVSWAManager(blocksInPrimaryPool, /*enableBlockReuse=*/true, stream);
+    auto const& blockManager = kvCacheManager->getBlockManager();
+
+    // Populate two full blocks B0=[0..3], B1=[4..7] from a 9-token prompt.
+    auto tokens0 = std::make_shared<VecTokens>(9);
+    std::iota(tokens0->begin(), tokens0->end(), kVSWA_FIRST_TOKEN);
+    auto req0 = std::make_shared<LlmRequest>(30, kVSWA_MAX_NEW_TOKENS, tokens0, samplingConfig, kVSWA_IS_STREAMING);
+    addSequenceForTest(*kvCacheManager, 30, 9, kVSWA_BEAM_WIDTH, req0);
+    tensorrt_llm::testing::KvCacheManagerTestUtil::simulatePrefillCompletion(*req0);
+    kvCacheManager->storeContextBlocks(*req0);
+    EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(30, req0)));
+
+    // Req 1 matches B0 and B1 (both attached as full blocks), then simulates an incomplete
+    // multi-window VSWA position stopping at 7 (so B1's blockKey has size 3 < tokensPerBlock).
+    // storeBlocks must preserve already-attached full block B1 instead of demoting it to partial.
+    auto tokens1 = std::make_shared<VecTokens>(12);
+    std::iota(tokens1->begin(), tokens1->end(), kVSWA_FIRST_TOKEN);
+    (*tokens1)[8] = 777;
+    auto req1 = std::make_shared<LlmRequest>(31, kVSWA_MAX_NEW_TOKENS, tokens1, samplingConfig, kVSWA_IS_STREAMING);
+    addSequenceForTest(*kvCacheManager, 31, 12, kVSWA_BEAM_WIDTH, req1);
+    ASSERT_EQ(req1->getPrepopulatedPromptLen(), 2 * kVSWA_TOKENS_PER_BLOCK);
+    req1->setContextCurrentPosition(2 * kVSWA_TOKENS_PER_BLOCK - 1);
+    EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(31, req1)));
+
+    // Follow-up request must still reuse both full blocks (8 tokens).
+    auto tokens2 = std::make_shared<VecTokens>(*tokens1);
+    (*tokens2)[8] = 888;
+    auto req2 = std::make_shared<LlmRequest>(32, kVSWA_MAX_NEW_TOKENS, tokens2, samplingConfig, kVSWA_IS_STREAMING);
+    addSequenceForTest(*kvCacheManager, 32, 12, kVSWA_BEAM_WIDTH, req2);
+    EXPECT_EQ(req2->getPrepopulatedPromptLen(), 2 * kVSWA_TOKENS_PER_BLOCK);
+    EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(32, req2)));
+    EXPECT_EQ(blockManager.getNumFreeBlocks(), blocksInPrimaryPool);
+}
+
+TEST_F(KVCacheManagerTest, DisaggGenerationOnlyReusesOnlyAfterTransmissionCompletes)
+{
+    auto constexpr blocksInPrimaryPool = 8;
+    auto const stream = std::make_shared<tr::CudaStream>();
+    tle::SamplingConfig const samplingConfig{kVSWA_BEAM_WIDTH};
+    auto kvCacheManager = makeVSWAManager(blocksInPrimaryPool, /*enableBlockReuse=*/true, stream);
+    auto const& blockManager = kvCacheManager->getBlockManager();
+
+    VecTokens tokens(9);
+    std::iota(tokens.begin(), tokens.end(), kVSWA_FIRST_TOKEN);
+
+    // 1. Disagg generation-only cancelled BEFORE KV transfer completes (kDISAGG_GENERATION_INIT):
+    // must NOT store un-transferred garbage blocks.
+    tle::Request execReqInit(tokens, kVSWA_MAX_NEW_TOKENS, kVSWA_IS_STREAMING, samplingConfig);
+    execReqInit.setRequestType(tle::RequestType::REQUEST_TYPE_GENERATION_ONLY);
+    auto reqInit = std::make_shared<LlmRequest>(40, execReqInit);
+    ASSERT_TRUE(reqInit->isGenerationOnlyRequest());
+    ASSERT_TRUE(reqInit->isDisaggGenerationInitState());
+    addSequenceForTest(*kvCacheManager, 40, 9, kVSWA_BEAM_WIDTH, reqInit);
+    ASSERT_EQ(reqInit->getContextCurrentPosition(), 0);
+    EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(40, reqInit)));
+
+    auto probe1 = std::make_shared<LlmRequest>(
+        41, kVSWA_MAX_NEW_TOKENS, std::make_shared<VecTokens>(tokens), samplingConfig, kVSWA_IS_STREAMING);
+    addSequenceForTest(*kvCacheManager, 41, 9, kVSWA_BEAM_WIDTH, probe1);
+    EXPECT_EQ(probe1->getPrepopulatedPromptLen(), 0);
+    EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(41, probe1)));
+
+    // 2. Disagg generation-only AFTER KV transfer completes (kGENERATION_COMPLETE, ctxPos still 0):
+    // MUST still store all 8 reusable prompt tokens into the radix cache.
+    tle::Request execReqGen(tokens, kVSWA_MAX_NEW_TOKENS, kVSWA_IS_STREAMING, samplingConfig);
+    execReqGen.setRequestType(tle::RequestType::REQUEST_TYPE_GENERATION_ONLY);
+    auto reqGen = std::make_shared<LlmRequest>(42, execReqGen);
+    addSequenceForTest(*kvCacheManager, 42, 9, kVSWA_BEAM_WIDTH, reqGen);
+    reqGen->setState(LlmRequestState::kGENERATION_COMPLETE);
+    ASSERT_EQ(reqGen->getContextCurrentPosition(), 0);
+    EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(42, reqGen)));
+
+    auto probe2 = std::make_shared<LlmRequest>(
+        43, kVSWA_MAX_NEW_TOKENS, std::make_shared<VecTokens>(tokens), samplingConfig, kVSWA_IS_STREAMING);
+    addSequenceForTest(*kvCacheManager, 43, 9, kVSWA_BEAM_WIDTH, probe2);
+    EXPECT_EQ(probe2->getPrepopulatedPromptLen(), 2 * kVSWA_TOKENS_PER_BLOCK);
+    EXPECT_NO_THROW(static_cast<void>(kvCacheManager->removeSequence(43, probe2)));
     EXPECT_EQ(blockManager.getNumFreeBlocks(), blocksInPrimaryPool);
 }
 
