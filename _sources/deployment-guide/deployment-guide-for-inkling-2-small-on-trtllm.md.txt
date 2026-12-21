@@ -53,7 +53,7 @@ docker run --rm -it \
 -p 8000:8000 \
 -v ~/.cache:/root/.cache:rw \
 --name tensorrt_llm \
-nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc7 \
+nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8 \
 /bin/bash
 ```
 
@@ -210,20 +210,20 @@ With `"stream": true`, the reasoning arrives first, in `delta.reasoning_content`
 
 The chat template inserts a thinking-effort level into every conversation. It takes `reasoning_effort` as a number from 0 to 0.99 or as a name: `none` (0), `minimal` (0.1), `low` (0.2), `medium` (0.7), `high` (0.9), `xhigh` or `max` (0.99). The default is 0.9. Reasoning tokens count toward `max_tokens`, so at a high effort a small `max_tokens` can be spent on reasoning and leave `content` empty, with `finish_reason` `length`.
 
-Pass the level through `chat_template_kwargs`:
+Pass a name in the request-level `reasoning_effort` field, as OpenAI-compatible clients do:
 
 ```shell
 curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" -d '{
     "model": "thinkingmachines/Inkling-2-Small",
     "messages": [{"role": "user", "content": "What is the capital of France? Answer in one sentence."}],
     "max_tokens": 1024,
-    "chat_template_kwargs": {"reasoning_effort": "none"}
+    "reasoning_effort": "none"
 }' -w "\n"
 ```
 
-At `none`, the model answers without reasoning, and `reasoning_content` is empty. The OpenAI API's request-level `reasoning_effort` field is accepted but does not reach this model's chat template; use `chat_template_kwargs`.
+At `none`, the model answers without reasoning, and `reasoning_content` is empty. The field takes the names above; for a number, pass `"chat_template_kwargs": {"reasoning_effort": 0.5}` instead, which wins over the field when both are set. On the Responses API, `reasoning.effort` takes the same names, except `none`: there it only turns off a `thinking` flag this template does not read. To turn reasoning off on that API, pass `"chat_template_kwargs": {"reasoning_effort": "none"}`, or use `minimal` for the least reasoning.
 
-A thinking budget is not supported: a request that sets `thinking_token_budget`, or an Anthropic Messages request with `thinking.budget_tokens`, is rejected, because a tool call can follow the thought where a budget expects the answer. Anthropic clients send `thinking` as `adaptive` or set the effort in `output_config`; `disabled` changes nothing, since the chat template reads only the reasoning effort.
+A thinking budget is not supported: a request that sets `thinking_token_budget`, or an Anthropic Messages request with `thinking.budget_tokens`, is rejected, because a tool call can follow the thought where a budget expects the answer. Anthropic clients send `thinking` as `adaptive` or `disabled`, or set the effort in `output_config`. `disabled` selects effort `none`, also when `output_config` sets an effort.
 
 Structured output needs `guided_decoding_backend: xgrammar` in the YAML file and is untested with this model (the feature matrix lists guided decoding as untested). Without it, a `response_format`, a Responses `text.format` or an Anthropic `output_config.format` is accepted but not enforced. With it, such a constraint (other than a structural tag) applies to the answer, which follows a thinking block, so the request opens with one even at reasoning effort `none`.
 
@@ -305,7 +305,6 @@ The InferenceX protocol sends each problem through the chat template at the defa
 * **The unmet condition is `KV cache manager V2 (use_kv_cache_manager_v2 true, not auto)`:** the YAML file sets `kv_cache_config.use_kv_cache_manager_v2` to `auto` or `false`. Remove it, or set it to `true`.
 * **A request fails with `The prompt length (...) should not exceed max_num_tokens (...)`:** raise `max_num_tokens`, and `max_seq_len` with it, since the prompt and its output must also fit in `max_seq_len`; chunked prefill is not available.
 * **`content` is empty and `finish_reason` is `length`:** the reasoning used up `max_tokens`. Raise `max_tokens` or lower the reasoning effort.
-* **Reasoning effort has no effect:** pass it as `chat_template_kwargs.reasoning_effort`. The request-level `reasoning_effort` field is accepted but does not reach this model's chat template.
 * **A request with an image fails with `Unknown modality: image` (HTTP 400):** this deployment takes text input only. The LLM API does not reject images: it drops a prompt's `multi_modal_data` and runs the request on its text alone.
 * **Tool calls or reasoning content not parsed:** pass `--tool_parser inkling` and `--reasoning_parser inkling` on the `trtllm-serve` command line; `auto` resolves to `inkling` only for a local checkpoint directory.
 * **CUDA out-of-memory errors:** reduce `kv_cache_config.free_gpu_memory_fraction`, `max_batch_size`, or `max_seq_len`.

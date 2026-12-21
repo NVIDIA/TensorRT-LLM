@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -709,8 +710,8 @@
 <div id="searchbox"></div>
                 <article class="bd-article">
                   
-  <section class="tex2jax_ignore mathjax_ignore" id="moe-perf-guide">
-<span id="moe-performance-guide"></span><h1>MoE Performance Guide<a class="headerlink" href="#moe-perf-guide" title="Link to this heading">#</a></h1>
+  <section class="tex2jax_ignore mathjax_ignore" id="moe-performance-guide">
+<span id="moe-perf-guide"></span><h1>MoE Performance Guide<a class="headerlink" href="#moe-performance-guide" title="Link to this heading">#</a></h1>
 <section id="moe-architecture">
 <h2>MoE Architecture<a class="headerlink" href="#moe-architecture" title="Link to this heading">#</a></h2>
 <p>An MoE module contains <code class="docutils literal notranslate"><span class="pre">num_experts</span></code> experts and a router that selects <code class="docutils literal notranslate"><span class="pre">top_k</span></code> of them for each token. To accelerate LLM execution, a multi-GPU deployment usually partitions these experts across ranks, which makes each rank hold only part of them. The module therefore additionally pays for a <strong>dispatch</strong> (send each token to the rank that owns its target expert) and a <strong>combine</strong> (bring the results back).</p>
@@ -899,8 +900,22 @@
 </div>
 <p>The value must be one of the strategy names in the table above.</p>
 </section>
+<section id="opt-in-prefill-reducescatter-tuning">
+<h5>Opt-in prefill ReduceScatter tuning<a class="headerlink" href="#opt-in-prefill-reducescatter-tuning" title="Link to this heading">#</a></h5>
+<p>The MPI-based NCCL ReduceScatter operators can use a separate communicator with a minimum of 64 CTAs for equal-split BF16 outputs from 2 to 16 MiB on SM103 groups of exactly eight ranks with NVLS disabled. Selection depends on dtype and output size, not the prefill/decode phase: in-window decode messages can use it, and out-of-window prefill messages do not. This tuning is disabled by default. To enable it, set these variables consistently on every rank before starting the workers:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">TRTLLM_ENABLE_PREFILL_REDUCESCATTER</span><span class="o">=</span><span class="m">1</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">NCCL_LAUNCH_ORDER_IMPLICIT</span><span class="o">=</span><span class="m">1</span>
+</pre></div>
+</div>
+<p>Only the value <code class="docutils literal notranslate"><span class="pre">1</span></code> enables <code class="docutils literal notranslate"><span class="pre">TRTLLM_ENABLE_PREFILL_REDUCESCATTER</span></code>; leaving it unset or setting it to <code class="docutils literal notranslate"><span class="pre">0</span></code> keeps the base communicator without the extra allocation or eligibility vote. The vote also requires implicit launch ordering (<code class="docutils literal notranslate"><span class="pre">NCCL_LAUNCH_ORDER_IMPLICIT=1</span></code>) and NCCL NVLS off on every rank. TRT-LLM sets <code class="docutils literal notranslate"><span class="pre">NCCL_NVLS_ENABLE=0</span></code> when the variable is unset and its NVLS fabric probe fails; otherwise, NVLS must already be off for another reason.</p>
+<p>Where TRT-LLM leaves NCCL NVLS on, for example on IMEX-provisioned GB300 NVL72, do not set <code class="docutils literal notranslate"><span class="pre">NCCL_NVLS_ENABLE=0</span></code> just to enable this tuning. It turns NVLS off for every NCCL collective in the process, and that configuration has not been measured against the NVLS-on default. The vote reads the environment, not NCCL’s active transport state; if another component initializes NCCL first, do not infer that NVLS is off from TRT-LLM’s later environment update.</p>
+<p><code class="docutils literal notranslate"><span class="pre">NCCL_LAUNCH_ORDER_IMPLICIT=1</span></code> orders launches across communicators, including the AllGather and ReduceScatter operations that chunked MoE schedules on different streams. It affects every NCCL user in the process, not just this operator. Unless every rank logs <code class="docutils literal notranslate"><span class="pre">ReduceScatter</span> <span class="pre">tuning</span> <span class="pre">enabled</span></code> (an INFO line, normally during warmup; set <code class="docutils literal notranslate"><span class="pre">TLLM_LOG_LEVEL=INFO</span></code> if your log level hides it), unset both variables in the recipe, because implicit ordering otherwise adds process-wide launch ordering without enabling the tuning. Benchmark the representative workload before opting in.</p>
+<p>The tuned communicator is created at the first eager ReduceScatter of each eligible group, regardless of that message’s dtype or size, and stays allocated when later messages bypass it. KV-cache sizing accounts for it only when that allocation occurs in the KV-cache estimation run. If estimation is skipped (<code class="docutils literal notranslate"><span class="pre">TRTLLM_SKIP_KV_CACHE_ESTIMATION=1</span></code>, or the startup log says KV-cache estimation is disabled), it instead consumes memory left free after the KV cache is sized. Leave room in whichever limit controls the cache (<code class="docutils literal notranslate"><span class="pre">free_gpu_memory_fraction</span></code>, <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code>, or <code class="docutils literal notranslate"><span class="pre">max_gpu_total_bytes</span></code>); there is no separate serve/API warm-up step before final sizing. Compare the memory monitor’s <code class="docutils literal notranslate"><span class="pre">NCCL</span> <span class="pre">communicators</span></code> item with the option off and on (<code class="docutils literal notranslate"><span class="pre">TLLM_MEM_MONITOR=1</span></code>), using <code class="docutils literal notranslate"><span class="pre">TLLM_MEM_MONITOR_INTERVAL</span></code> for later reports if the first eager ReduceScatter happens after startup.</p>
+<p><code class="docutils literal notranslate"><span class="pre">NCCL_MIN_CTAS</span></code> and the deprecated <code class="docutils literal notranslate"><span class="pre">NCCL_MIN_NCHANNELS</span></code> override communicator-level CTA hints. With either set, this option cannot establish a higher channel floor than the base communicator and can add memory without that benefit. Avoid the extra communicator in that configuration. Reported latency and memory measurements use a single eight-B300 node with NVLS disabled; they do not establish results for NVLS-enabled, larger, or multi-node groups.</p>
+<p>Runtime eligibility is limited to NCCL versions greater than or equal to 2.31.0 and less than 2.32.7. The upper bound is the first unverified release, not a release known to fix the upstream regression. Ragged reductions, other dtypes, outputs outside the size window, and groups that fail eligibility retain the base path. The setting is ignored when MPI is disabled (<code class="docutils literal notranslate"><span class="pre">TLLM_DISABLE_MPI=1</span></code>, including the Ray executor), where the frontend uses process-group operators instead.</p>
+</section>
 <section id="nvlink-one-sided-how-arrival-is-detected">
-<span id="nvlink_one_sided-how-arrival-is-detected"></span><h5><code class="docutils literal notranslate"><span class="pre">NVLINK_ONE_SIDED</span></code>: how arrival is detected<a class="headerlink" href="#nvlink-one-sided-how-arrival-is-detected" title="Link to this heading">#</a></h5>
+<h5><code class="docutils literal notranslate"><span class="pre">NVLINK_ONE_SIDED</span></code>: how arrival is detected<a class="headerlink" href="#nvlink-one-sided-how-arrival-is-detected" title="Link to this heading">#</a></h5>
 <p><code class="docutils literal notranslate"><span class="pre">NVLINK_ONE_SIDED</span></code> has two ways for a rank to learn that a step’s rows have arrived, selected per step:</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
@@ -1693,7 +1708,7 @@ mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>--overs
 </ul>
 </section>
 <section id="how-a-pareto-point-is-compared-to-bench-moe-microbenchmark">
-<span id="how-a-pareto-point-is-compared-to-bench_moe-microbenchmark"></span><h4>How a Pareto point is compared to <code class="docutils literal notranslate"><span class="pre">bench_moe</span></code> microbenchmark?<a class="headerlink" href="#how-a-pareto-point-is-compared-to-bench-moe-microbenchmark" title="Link to this heading">#</a></h4>
+<h4>How a Pareto point is compared to <code class="docutils literal notranslate"><span class="pre">bench_moe</span></code> microbenchmark?<a class="headerlink" href="#how-a-pareto-point-is-compared-to-bench-moe-microbenchmark" title="Link to this heading">#</a></h4>
 <p>Each serving case <code class="docutils literal notranslate"><span class="pre">(ISL,</span> <span class="pre">OSL,</span> <span class="pre">instance</span> <span class="pre">layout,</span> <span class="pre">batch,</span> <span class="pre">MTP,</span> <span class="pre">concurrency)</span></code> is mapped to a <code class="docutils literal notranslate"><span class="pre">bench_moe</span></code> shape: the same model configuration, quantization, hardware, world size, <code class="docutils literal notranslate"><span class="pre">num_tokens</span></code> of the MoE forward, and CUDA Graph on or off. Candidates with the same deployed attention parallelism (DP or TP) are then ranked by module latency (<code class="docutils literal notranslate"><span class="pre">score_ms</span></code>, lower is better).</p>
 <p>The deployed MoE config is compared with that best <code class="docutils literal notranslate"><span class="pre">bench_moe</span></code> candidate and labeled <strong>Match</strong> if they are the same, <strong>Mismatch</strong> otherwise. Each Mismatch is evaluated in disaggregated serving with both the Pareto-curve configuration and the <code class="docutils literal notranslate"><span class="pre">bench_moe</span></code> candidate, and compared on <code class="docutils literal notranslate"><span class="pre">tps_per_user</span></code> (tokens per second per user).</p>
 <ul class="simple">
@@ -1833,6 +1848,7 @@ mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>--overs
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#parallelism">Parallelism</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#communication">Communication</a><ul class="nav section-nav flex-column">
 <li class="toc-h5 nav-item toc-entry"><a class="reference internal nav-link" href="#how-to-assign-a-communication-strategy">How to assign a communication strategy?</a></li>
+<li class="toc-h5 nav-item toc-entry"><a class="reference internal nav-link" href="#opt-in-prefill-reducescatter-tuning">Opt-in prefill ReduceScatter tuning</a></li>
 <li class="toc-h5 nav-item toc-entry"><a class="reference internal nav-link" href="#nvlink-one-sided-how-arrival-is-detected"><code class="docutils literal notranslate"><span class="pre">NVLINK_ONE_SIDED</span></code>: how arrival is detected</a></li>
 </ul>
 </li>
@@ -1972,9 +1988,9 @@ mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>--overs
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

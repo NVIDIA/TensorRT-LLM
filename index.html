@@ -64,7 +64,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -80,7 +80,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="_static/searchtools.js"></script>
@@ -416,7 +416,7 @@
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -606,6 +606,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -699,7 +700,7 @@
 </li>
 <li class="toctree-l1"><a class="reference internal" href="quick-start-guide.html">Quick Start Guide</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="quick-start-guide.html#install-tensorrt-llm">Install TensorRT LLM</a></li>
-<li class="toctree-l2"><a class="reference internal" href="quick-start-guide.html#deploy-with-trtllm-serve">Deploy Online Serving with trtllm-serve</a></li>
+<li class="toctree-l2"><a class="reference internal" href="quick-start-guide.html#deploy-online-serving-with-trtllm-serve">Deploy Online Serving with trtllm-serve</a></li>
 <li class="toctree-l2"><a class="reference internal" href="quick-start-guide.html#run-offline-inference-with-llm-api">Run Offline Inference with LLM API</a></li>
 <li class="toctree-l2"><a class="reference internal" href="quick-start-guide.html#run-offline-inference-with-visualgen-api">Run Offline Inference with VisualGen API</a></li>
 <li class="toctree-l2"><a class="reference internal" href="quick-start-guide.html#next-steps">Next Steps</a></li>
@@ -767,7 +768,7 @@
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="models/supported-models.html#visual-generation-models">Visual Generation Models</a><ul>
-<li class="toctree-l2"><a class="reference internal" href="models/supported-models.html#id83">Supported Models</a></li>
+<li class="toctree-l2"><a class="reference internal" href="models/supported-models.html#id107">Supported Models</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="models/visual-generation.html">Visual Generation (Beta)</a><ul>
@@ -846,6 +847,7 @@
 </li>
 <li class="toctree-l1"><a class="reference internal" href="features/subagent-routing.html">Sub-agent Routing</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="features/subagent-routing.html#configuration">Configuration</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/subagent-routing.html#active-kv-placement">Active KV placement</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/subagent-routing.html#request-headers">Request headers</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/subagent-routing.html#routing-scope">Routing scope</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/subagent-routing.html#gateway-trust-boundary">Gateway trust boundary</a></li>
@@ -929,6 +931,7 @@
 </li>
 <li class="toctree-l1"><a class="reference internal" href="features/prompt-embeds.html">Prompt Embeddings</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="features/prompt-embeds.html#usage">Usage</a></li>
+<li class="toctree-l2"><a class="reference internal" href="features/prompt-embeds.html#precomputed-image-and-video-embeddings">Precomputed image and video embeddings</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/prompt-embeds.html#supported-models">Supported models</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/prompt-embeds.html#behaviour">Behaviour</a></li>
 <li class="toctree-l2"><a class="reference internal" href="features/prompt-embeds.html#limitations">Limitations</a></li>
@@ -1137,6 +1140,7 @@
 <li class="toctree-l2"><a class="reference internal" href="developer-guide/multimodal.html#process-boundaries-and-ownership">Process Boundaries and Ownership</a></li>
 <li class="toctree-l2"><a class="reference internal" href="developer-guide/multimodal.html#item-metadata-and-selection">Item Metadata and Selection</a></li>
 <li class="toctree-l2"><a class="reference internal" href="developer-guide/multimodal.html#processor-hooks">Processor Hooks</a></li>
+<li class="toctree-l2"><a class="reference internal" href="developer-guide/multimodal.html#video-frame-selection">Video frame selection</a></li>
 <li class="toctree-l2"><a class="reference internal" href="developer-guide/multimodal.html#onboarding-a-model">Onboarding a Model</a></li>
 <li class="toctree-l2"><a class="reference internal" href="developer-guide/multimodal.html#encoder-prefill-handoff">Encoder/Prefill Handoff</a></li>
 </ul>
@@ -1155,6 +1159,7 @@
 <li class="toctree-l2"><a class="reference internal" href="developer-guide/profiler-metadata.html#trtllm1-envelope">TRTLLM1 envelope</a></li>
 <li class="toctree-l2"><a class="reference internal" href="developer-guide/profiler-metadata.html#scope-and-ownership-behavior">Scope and ownership behavior</a></li>
 <li class="toctree-l2"><a class="reference internal" href="developer-guide/profiler-metadata.html#mpi-operations">MPI operations</a></li>
+<li class="toctree-l2"><a class="reference internal" href="developer-guide/profiler-metadata.html#nanobind-binding-coverage-and-compatibility">Nanobind binding coverage and compatibility</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="developer-guide/workflow-profiler-regions.html">PyTorch inference workflow regions</a><ul>
@@ -1280,6 +1285,18 @@
 <div class="toctree-wrapper compound">
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul>
+<li class="toctree-l1"><a class="reference internal" href="blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html#abstract">Abstract</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html#contents">Contents</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html#motivation-and-decoder-architecture">Motivation and decoder architecture</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html#methodology">Methodology</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html#results">Results</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html#benchmark-and-measurement-notes">Benchmark and measurement notes</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html#conclusions">Conclusions</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html#appendix">Appendix</a></li>
+<li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html#references">References</a></li>
+</ul>
+</li>
 <li class="toctree-l1"><a class="reference internal" href="blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html#introduction">Introduction</a></li>
 <li class="toctree-l2"><a class="reference internal" href="blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html#background">Background</a></li>
@@ -1872,9 +1889,9 @@
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

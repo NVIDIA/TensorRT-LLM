@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -72,14 +72,14 @@
 
     <link rel="index" title="Index" href="../genindex.html" />
     <link rel="search" title="Search" href="../search.html" />
-    <link rel="next" title="Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware" href="deployment-guide-for-qwen3.8-flash-next-on-trtllm.html" />
+    <link rel="next" title="Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware" href="deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html" />
     <link rel="prev" title="Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware" href="deployment-guide-for-qwen3-on-trtllm.html" />
 
 
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2 current active"><a aria-current="page" class="current reference internal" href="#">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -717,7 +718,7 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 <section class="tex2jax_ignore mathjax_ignore" id="deployment-guide-for-qwen3-8-moe-and-qwen3-5-moe-on-tensorrt-llm-blackwell-hardware">
-<span id="deployment-guide-for-qwen38-moe-and-qwen35-moe-on-tensorrt-llm---blackwell-hardware"></span><h1>Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware<a class="headerlink" href="#deployment-guide-for-qwen3-8-moe-and-qwen3-5-moe-on-tensorrt-llm-blackwell-hardware" title="Link to this heading">#</a></h1>
+<h1>Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware<a class="headerlink" href="#deployment-guide-for-qwen3-8-moe-and-qwen3-5-moe-on-tensorrt-llm-blackwell-hardware" title="Link to this heading">#</a></h1>
 <section id="introduction">
 <h2>Introduction<a class="headerlink" href="#introduction" title="Link to this heading">#</a></h2>
 <p>This guide describes how to serve the Qwen3.8 MoE and Qwen3.5 MoE hybrid models with the TensorRT LLM PyTorch backend. It covers the following checkpoints:</p>
@@ -946,7 +947,7 @@ SPDX-License-Identifier: Apache-2.0
 -p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span><span class="se">\</span>
 -v<span class="w"> </span>~/.cache:/root/.cache:rw<span class="w"> </span><span class="se">\</span>
 --name<span class="w"> </span>tensorrt_llm<span class="w"> </span><span class="se">\</span>
-nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc7<span class="w"> </span><span class="se">\</span>
+nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8<span class="w"> </span><span class="se">\</span>
 /bin/bash
 </pre></div>
 </div>
@@ -1039,7 +1040,7 @@ nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc7<span class="w"> </span><span class=
 </section>
 </section>
 <section id="qwen3-8-27b-nvfp4-on-rtx-pro-6000-blackwell">
-<span id="qwen38-27b-nvfp4-on-rtx-pro-6000-blackwell"></span><h2>Qwen3.8-27B NVFP4 on RTX PRO 6000 Blackwell<a class="headerlink" href="#qwen3-8-27b-nvfp4-on-rtx-pro-6000-blackwell" title="Link to this heading">#</a></h2>
+<h2>Qwen3.8-27B NVFP4 on RTX PRO 6000 Blackwell<a class="headerlink" href="#qwen3-8-27b-nvfp4-on-rtx-pro-6000-blackwell" title="Link to this heading">#</a></h2>
 <p>On one RTX PRO 6000 Blackwell (SM120), Qwen3.8-27B NVFP4 can run on an experimental modeling_v2 target instead of the built-in implementation. The target is used when <code class="docutils literal notranslate"><span class="pre">modeling_v2</span></code> is <code class="docutils literal notranslate"><span class="pre">auto</span></code> (the default) or <code class="docutils literal notranslate"><span class="pre">require</span></code> and all of the following hold:</p>
 <ul class="simple">
 <li><p>The checkpoint is the ModelOpt <code class="docutils literal notranslate"><span class="pre">MIXED_PRECISION</span></code> export of Qwen3.8-27B: FP8 attention and GDN projections, NVFP4 MLP and LM head (for example, RadixArk/Qwen3.8-27B-NVFP4).</p></li>
@@ -1080,7 +1081,7 @@ nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc7<span class="w"> </span><span class=
 <p>Set <code class="docutils literal notranslate"><span class="pre">modeling_v2:</span> <span class="pre">off</span></code> to keep the built-in numerics. Because <code class="docutils literal notranslate"><span class="pre">int8</span></code> recurrent state is only accepted by the target, also set <code class="docutils literal notranslate"><span class="pre">mamba_ssm_cache_dtype</span></code> to another value in that case.</p>
 </section>
 <section id="qwen3-5-gb300-nvl72-agentic-disaggregated-serving">
-<span id="qwen35-gb300-nvl72-agentic-disaggregated-serving"></span><h2>Qwen3.5 GB300 NVL72 Agentic Disaggregated Serving<a class="headerlink" href="#qwen3-5-gb300-nvl72-agentic-disaggregated-serving" title="Link to this heading">#</a></h2>
+<h2>Qwen3.5 GB300 NVL72 Agentic Disaggregated Serving<a class="headerlink" href="#qwen3-5-gb300-nvl72-agentic-disaggregated-serving" title="Link to this heading">#</a></h2>
 <p>Use this profile for long, multi-turn <strong>text</strong> conversations with
 <code class="docutils literal notranslate"><span class="pre">nvidia/Qwen3.5-397B-A17B-NVFP4-V2</span></code> on GB300 NVL72. It separates prefill and
 decode, enables MTP with six draft tokens on decode, and offloads the KV cache
@@ -1451,7 +1452,7 @@ these production serving commands.</p>
 </section>
 </section>
 <section id="qwen3-5-gb300-nvl72-agentx-disaggregated-serving-with-remote-kv-cache">
-<span id="qwen35-gb300-nvl72-agentx-disaggregated-serving-with-remote-kv-cache"></span><h2>Qwen3.5 GB300 NVL72 AgentX Disaggregated Serving with Remote KV Cache<a class="headerlink" href="#qwen3-5-gb300-nvl72-agentx-disaggregated-serving-with-remote-kv-cache" title="Link to this heading">#</a></h2>
+<h2>Qwen3.5 GB300 NVL72 AgentX Disaggregated Serving with Remote KV Cache<a class="headerlink" href="#qwen3-5-gb300-nvl72-agentx-disaggregated-serving-with-remote-kv-cache" title="Link to this heading">#</a></h2>
 <p>Use these profiles for long, multi-turn agentic <strong>text</strong> conversations with
 <code class="docutils literal notranslate"><span class="pre">nvidia/Qwen3.5-397B-A17B-NVFP4-V2</span></code> on GB300 NVL72 with TensorRT LLM 1.4 and
 Dynamo 1.8. Every profile runs TEP2 prefill workers with MTP1 and decode workers
@@ -2036,51 +2037,51 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
 <h2>Key Configuration Options<a class="headerlink" href="#key-configuration-options" title="Link to this heading">#</a></h2>
 <p>These options control TensorRT LLM behavior and are set in the YAML file passed to <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> with the <code class="docutils literal notranslate"><span class="pre">--config</span></code> argument.</p>
 <section id="tensor-parallel-size">
-<span id="tensor_parallel_size"></span><h3><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code><a class="headerlink" href="#tensor-parallel-size" title="Link to this heading">#</a></h3>
+<h3><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code><a class="headerlink" href="#tensor-parallel-size" title="Link to this heading">#</a></h3>
 <p>Sets the tensor-parallel size. This should typically match the number of GPUs used by one model instance.</p>
 </section>
 <section id="moe-expert-parallel-size">
-<span id="moe_expert_parallel_size"></span><h3><code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code><a class="headerlink" href="#moe-expert-parallel-size" title="Link to this heading">#</a></h3>
+<h3><code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code><a class="headerlink" href="#moe-expert-parallel-size" title="Link to this heading">#</a></h3>
 <p>Sets the expert-parallel size for MoE layers. It can differ from the attention tensor-parallel behavior when attention data parallelism is enabled.</p>
 </section>
 <section id="enable-attention-dp">
-<span id="enable_attention_dp"></span><h3><code class="docutils literal notranslate"><span class="pre">enable_attention_dp</span></code><a class="headerlink" href="#enable-attention-dp" title="Link to this heading">#</a></h3>
+<h3><code class="docutils literal notranslate"><span class="pre">enable_attention_dp</span></code><a class="headerlink" href="#enable-attention-dp" title="Link to this heading">#</a></h3>
 <p>Enables data parallelism for attention and linear-attention layers while keeping the MoE layers expert-parallel. This is primarily a throughput-oriented configuration.</p>
 </section>
 <section id="kv-cache-config-free-gpu-memory-fraction">
-<span id="kv_cache_configfree_gpu_memory_fraction"></span><h3><code class="docutils literal notranslate"><span class="pre">kv_cache_config.free_gpu_memory_fraction</span></code><a class="headerlink" href="#kv-cache-config-free-gpu-memory-fraction" title="Link to this heading">#</a></h3>
+<h3><code class="docutils literal notranslate"><span class="pre">kv_cache_config.free_gpu_memory_fraction</span></code><a class="headerlink" href="#kv-cache-config-free-gpu-memory-fraction" title="Link to this heading">#</a></h3>
 <p>Specifies the fraction of free GPU memory reserved for the KV cache after the model is loaded. Reduce this value if initialization reports an out-of-memory error.</p>
 </section>
 <section id="kv-cache-config-use-kv-cache-manager-v2">
-<span id="kv_cache_configuse_kv_cache_manager_v2"></span><h3><code class="docutils literal notranslate"><span class="pre">kv_cache_config.use_kv_cache_manager_v2</span></code><a class="headerlink" href="#kv-cache-config-use-kv-cache-manager-v2" title="Link to this heading">#</a></h3>
+<h3><code class="docutils literal notranslate"><span class="pre">kv_cache_config.use_kv_cache_manager_v2</span></code><a class="headerlink" href="#kv-cache-config-use-kv-cache-manager-v2" title="Link to this heading">#</a></h3>
 <p>Selects KV cache manager V2 when set to <code class="docutils literal notranslate"><span class="pre">true</span></code>. Preserve the value in the curated profile unless the alternative cache-management path has been qualified with the selected topology and MTP mode.</p>
 </section>
 <section id="kv-cache-config-avg-seq-len">
-<span id="kv_cache_configavg_seq_len"></span><h3><code class="docutils literal notranslate"><span class="pre">kv_cache_config.avg_seq_len</span></code><a class="headerlink" href="#kv-cache-config-avg-seq-len" title="Link to this heading">#</a></h3>
+<h3><code class="docutils literal notranslate"><span class="pre">kv_cache_config.avg_seq_len</span></code><a class="headerlink" href="#kv-cache-config-avg-seq-len" title="Link to this heading">#</a></h3>
 <p>Helps KV cache manager V2 divide memory between attention KV blocks and recurrent GDN state. Set it to the expected average total sequence length for throughput deployments.</p>
 </section>
 <section id="kv-cache-config-mamba-ssm-cache-dtype">
-<span id="kv_cache_configmamba_ssm_cache_dtype"></span><h3><code class="docutils literal notranslate"><span class="pre">kv_cache_config.mamba_ssm_cache_dtype</span></code><a class="headerlink" href="#kv-cache-config-mamba-ssm-cache-dtype" title="Link to this heading">#</a></h3>
+<h3><code class="docutils literal notranslate"><span class="pre">kv_cache_config.mamba_ssm_cache_dtype</span></code><a class="headerlink" href="#kv-cache-config-mamba-ssm-cache-dtype" title="Link to this heading">#</a></h3>
 <p>Selects the GDN recurrent-state dtype independently of the attention KV-cache dtype. Supported values are <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">float16</span></code>, <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code>, <code class="docutils literal notranslate"><span class="pre">float32</span></code>, and <code class="docutils literal notranslate"><span class="pre">int8</span></code>. <code class="docutils literal notranslate"><span class="pre">int8</span></code> is accepted only when a modeling_v2 target claims the model, as described in the Qwen3.8-27B NVFP4 on RTX PRO 6000 Blackwell section; otherwise initialization fails with an error.</p>
 </section>
 <section id="max-batch-size">
-<span id="max_batch_size"></span><h3><code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code><a class="headerlink" href="#max-batch-size" title="Link to this heading">#</a></h3>
+<h3><code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code><a class="headerlink" href="#max-batch-size" title="Link to this heading">#</a></h3>
 <p>Sets the maximum number of requests that can be grouped into one scheduled batch. The achievable batch size also depends on the total input and output sequence lengths.</p>
 </section>
 <section id="max-num-tokens">
-<span id="max_num_tokens"></span><h3><code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code><a class="headerlink" href="#max-num-tokens" title="Link to this heading">#</a></h3>
+<h3><code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code><a class="headerlink" href="#max-num-tokens" title="Link to this heading">#</a></h3>
 <p>Sets the maximum total number of tokens across all requests in one scheduled batch.</p>
 </section>
 <section id="max-seq-len">
-<span id="max_seq_len"></span><h3><code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code><a class="headerlink" href="#max-seq-len" title="Link to this heading">#</a></h3>
+<h3><code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code><a class="headerlink" href="#max-seq-len" title="Link to this heading">#</a></h3>
 <p>Sets the maximum sequence length for one request, including input and generated tokens.</p>
 </section>
 <section id="trust-remote-code">
-<span id="trust_remote_code"></span><h3><code class="docutils literal notranslate"><span class="pre">trust_remote_code</span></code><a class="headerlink" href="#trust-remote-code" title="Link to this heading">#</a></h3>
+<h3><code class="docutils literal notranslate"><span class="pre">trust_remote_code</span></code><a class="headerlink" href="#trust-remote-code" title="Link to this heading">#</a></h3>
 <p>Allows Hugging Face to load custom model and tokenizer code from the model repository. Enable it only for trusted model sources.</p>
 </section>
 <section id="cuda-graph-config">
-<span id="cuda_graph_config"></span><h3><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code><a class="headerlink" href="#cuda-graph-config" title="Link to this heading">#</a></h3>
+<h3><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code><a class="headerlink" href="#cuda-graph-config" title="Link to this heading">#</a></h3>
 <p>Controls CUDA graph capture and padding:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">enable_padding</span></code>: Pads input batches to a captured CUDA graph batch size.</p></li>
@@ -2088,7 +2089,7 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
 </ul>
 </section>
 <section id="moe-config">
-<span id="moe_config"></span><h3><code class="docutils literal notranslate"><span class="pre">moe_config</span></code><a class="headerlink" href="#moe-config" title="Link to this heading">#</a></h3>
+<h3><code class="docutils literal notranslate"><span class="pre">moe_config</span></code><a class="headerlink" href="#moe-config" title="Link to this heading">#</a></h3>
 <p>Controls MoE execution:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">backend</span></code>: Selects the MoE backend.</p></li>
@@ -2097,7 +2098,7 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
 </ul>
 </section>
 <section id="speculative-config-max-draft-len">
-<span id="speculative_configmax_draft_len"></span><h3><code class="docutils literal notranslate"><span class="pre">speculative_config.max_draft_len</span></code><a class="headerlink" href="#speculative-config-max-draft-len" title="Link to this heading">#</a></h3>
+<h3><code class="docutils literal notranslate"><span class="pre">speculative_config.max_draft_len</span></code><a class="headerlink" href="#speculative-config-max-draft-len" title="Link to this heading">#</a></h3>
 <p>Sets the MTP draft length. Tune it for the deployment objective; the MTP3 profiles set it to 3.</p>
 <p>See the <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.TorchLlmArgs"><code class="docutils literal notranslate"><span class="pre">TorchLlmArgs</span></code> API reference</a> for the complete configuration schema, <a class="reference internal" href="../features/kvcache.html"><span class="std std-doc">KV cache documentation</span></a> for hybrid-state cache settings, and <a class="reference internal" href="../features/speculative-decoding.html"><span class="std std-doc">speculative decoding documentation</span></a> for MTP details.</p>
 </section>
@@ -2138,11 +2139,11 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
       </div>
     </a>
     <a class="right-next"
-       href="deployment-guide-for-qwen3.8-flash-next-on-trtllm.html"
+       href="deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html"
        title="next page">
       <div class="prev-next-info">
         <p class="prev-next-subtitle">next</p>
-        <p class="prev-next-title">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</p>
+        <p class="prev-next-title">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</p>
       </div>
       <i class="fa-solid fa-angle-right"></i>
     </a>
@@ -2314,9 +2315,9 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

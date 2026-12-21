@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -735,7 +736,7 @@ connector callback.</p>
 <h3>API Reference<a class="headerlink" href="#api-reference" title="Link to this heading">#</a></h3>
 <p>To implement a custom connector, you must subclass <code class="docutils literal notranslate"><span class="pre">KvCacheConnectorScheduler</span></code> and <code class="docutils literal notranslate"><span class="pre">KvCacheConnectorWorker</span></code>.</p>
 <section id="scheduler-leader-interface-kvcacheconnectorscheduler">
-<span id="1-scheduler-leader-interface-kvcacheconnectorscheduler"></span><h4>1. Scheduler (Leader) Interface (<code class="docutils literal notranslate"><span class="pre">KvCacheConnectorScheduler</span></code>)<a class="headerlink" href="#scheduler-leader-interface-kvcacheconnectorscheduler" title="Link to this heading">#</a></h4>
+<h4>1. Scheduler (Leader) Interface (<code class="docutils literal notranslate"><span class="pre">KvCacheConnectorScheduler</span></code>)<a class="headerlink" href="#scheduler-leader-interface-kvcacheconnectorscheduler" title="Link to this heading">#</a></h4>
 <p>These methods drive the connector’s behavior. Without attention DP, they run
 on the leader process; with attention DP, they run on each owning rank.</p>
 <ul>
@@ -1047,11 +1048,16 @@ each context chunk before they are computed.</p></li>
 <li><p>Loads and saves cover every layer group, including the draft layers. Per-layer hooks run only
 on <code class="docutils literal notranslate"><span class="pre">DecoderLayer</span></code> modules and may run several times per layer in one forward, once per draft step.</p></li>
 </ul>
-<p>The runtime applies the native lookahead backoff to every offer and recomputes the tail. A request
+<p>The runtime applies the native lookahead backoff to every offer and recomputes the tail, unless
+the worker declares <code class="docutils literal notranslate"><span class="pre">drops_reuse_match_backoff</span></code>. Dropping it can lower draft acceptance: strict
+acceptance preserves greedy output, but relaxed acceptance and seeded sampling can produce
+different text. A request
 that is not context-only gets an error response at admission. A generation server should use a
 <code class="docutils literal notranslate"><span class="pre">capacity_only</span></code> role; a KV-moving one is rejected at startup when <code class="docutils literal notranslate"><span class="pre">TRTLLM_DISAGG_ROLE=generation</span></code>.
 With <a class="reference internal" href="#attention-data-parallelism">attention data parallelism</a>, both classes must also declare
 <code class="docutils literal notranslate"><span class="pre">supports_attention_dp</span></code>.</p>
+<p>The <a class="reference internal" href="#mooncake-store"><code class="docutils literal notranslate"><span class="pre">mooncake-store</span></code></a> connector declares the mode; see
+<a class="reference internal" href="#attention-data-parallelism-and-speculative-prefill">its notes</a>.</p>
 </section>
 <section id="requestdata-fields-that-may-not-be-populated">
 <h5><code class="docutils literal notranslate"><span class="pre">RequestData</span></code> fields that may not be populated<a class="headerlink" href="#requestdata-fields-that-may-not-be-populated" title="Link to this heading">#</a></h5>
@@ -1208,9 +1214,66 @@ Restarting a request whose prefix load failed (<code class="docutils literal not
 this path.</p>
 <p><strong>Deployment note.</strong> Under a connector, a workload that was token-bound becomes KV-bound: the connector removes forward-pass tokens but its prefix still occupies GPU pages. Lowering <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> to hand memory back to the KV pool is usually the right adjustment, the opposite of the guidance for a connector-free deployment.</p>
 </section>
+<section id="completion-headroom-on-disaggregated-servers">
+<h5>Completion headroom on disaggregated servers<a class="headerlink" href="#completion-headroom-on-disaggregated-servers" title="Link to this heading">#</a></h5>
+<p>A disaggregated server with KV cache manager V2 can reserve logical GPU-page headroom for each
+admitted request to finish; it does not allocate those pages early. The reservation is opt-in: a
+server qualifies only when no tier sits below GPU and either its connector’s worker declares
+<a class="reference internal" href="#worker-interface-kvcacheconnectorworker"><code class="docutils literal notranslate"><span class="pre">requires_completion_reservation</span></code></a> or its
+<code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_disagg_completion_reservation</span></code> (prototype, <code class="docutils literal notranslate"><span class="pre">False</span></code> by default) is set. A
+connector that transfers KV leaves no such tier, because the host tier is dropped automatically and
+the others are refused at bring-up (see
+<a class="reference internal" href="#kv-cache-tiers-are-gpu-only-under-a-connector">KV cache tiers</a>), so its declaration is enough. A
+server with neither keeps its existing admission, <code class="docutils literal notranslate"><span class="pre">host_cache_size=0</span></code> included, whether it has no
+connector, a capacity-only one, or one that does not declare it. The Mooncake store connector
+declares it. The reservation covers
+full-attention models only, without beam search or pipeline
+parallelism. Recurrent layers and attention windows smaller than the maximum sequence
+length, including mixed-precision tail windows, disable this policy.</p>
+<p>A disaggregated generation server without a connector opts in through the configuration. Without a
+connector the host tier is provisioned automatically, so set <code class="docutils literal notranslate"><span class="pre">host_cache_size:</span> <span class="pre">0</span></code> and configure no
+disk tier. Explicit host/disk tiers and an explicit V1 selection are rejected at configuration
+validation. Model-dependent incompatibilities produce a warning identifying the failed condition.
+Every admitted request on an eligible server is bounded, including local full requests routed
+there by conditional disaggregation.</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">kv_cache_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">host_cache_size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0</span>
+<span class="w">  </span><span class="nt">enable_disagg_completion_reservation</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</pre></div>
+</div>
+<ul class="simple">
+<li><p><strong>Decode.</strong> Disaggregated generation admission reserves pages through each request’s output
+limit, including speculative padding, and never less than its first decode step needs. The
+last sampled token is never written to the cache, so it is not charged, except where
+speculation under the overlap scheduler, or pipeline parallelism, can schedule a step past it. A
+beam-one request limited to one new token is the exception where the server closes it out on
+the transferred first token (a cache transceiver and no connector that moves KV): it reserves
+only its prompt and speculative padding. Incoming transfers may overlap decoding, but cannot
+consume the pages reserved for admitted requests to finish.</p></li>
+<li><p><strong>Context admission.</strong> Context-only requests reserve their remaining prompt, plus one decode
+step when they allow more than one new token and the overlap scheduler or pipeline parallelism
+can schedule it before their KV is handed off; other requests also reserve decode growth, with
+or without a connector. Before allocating the first chunk,
+the scheduler reserves the request’s completion headroom; chunk
+allocation stays incremental. A new request waits for headroom instead of preempting an
+admitted one, so other requests’ small chunks cannot consume the pages needed to restore its
+matching prefix after the final-batch query.</p></li>
+</ul>
+<p>A reservation is released when the request finishes or is cancelled, when an unconsumed first
+chunk returns to the queue, when a generation-init admission is reverted before its transfer, and
+on shutdown. The check counts free and evictable GPU pages, so droppable reusable pages do not
+block admission. Conservative padding and copy-on-write bounds are capped at idle pool capacity
+after subtracting live CUDA-graph padding allocations, including dummies created or resized
+after warmup. Requests whose completion cannot fit that capacity fail admission individually
+without consuming the executor error budget. A cancelled incoming transfer returns its unused
+headroom at once; the pages it already holds stay reserved until the transfer is safely retired. Once a bounded
+request waits for capacity, later newcomers wait behind it while admitted decoding and chunked
+prefill continue. Cancellation releases this fairness gate.
+This GPU admission budget is separate from any store capacity behind the connector.</p>
+</section>
 </section>
 <section id="worker-interface-kvcacheconnectorworker">
-<span id="2-worker-interface-kvcacheconnectorworker"></span><h4>2. Worker Interface (<code class="docutils literal notranslate"><span class="pre">KvCacheConnectorWorker</span></code>)<a class="headerlink" href="#worker-interface-kvcacheconnectorworker" title="Link to this heading">#</a></h4>
+<h4>2. Worker Interface (<code class="docutils literal notranslate"><span class="pre">KvCacheConnectorWorker</span></code>)<a class="headerlink" href="#worker-interface-kvcacheconnectorworker" title="Link to this heading">#</a></h4>
 <p>These methods run on all workers (GPU processes) and interact with the actual GPU data.</p>
 <ul class="simple">
 <li><p><strong><code class="docutils literal notranslate"><span class="pre">register_kv_caches(self,</span> <span class="pre">kv_cache_tensor:</span> <span class="pre">torch.Tensor)</span></code></strong></p>
@@ -1299,11 +1362,23 @@ this path.</p>
 <li><p><strong>Description</strong>: Optional, <code class="docutils literal notranslate"><span class="pre">False</span></code> by default; may be set per instance. Declares a connector that serves whole blocks from the local prefix match. <code class="docutils literal notranslate"><span class="pre">KVCacheManagerV2</span></code> then aligns every local match down to a block boundary, which a draft’s lookahead backoff or a sliding window can otherwise leave mid-block, and disables partial reuse.</p></li>
 </ul>
 </li>
+<li><p><strong><code class="docutils literal notranslate"><span class="pre">drops_reuse_match_backoff:</span> <span class="pre">bool</span></code></strong> (class attribute)</p>
+<ul>
+<li><p><strong>Description</strong>: Optional, <code class="docutils literal notranslate"><span class="pre">False</span></code> by default; only an explicit <code class="docutils literal notranslate"><span class="pre">True</span></code> counts. Declares a connector that prefers whole local matches to backed-off ones: the target <code class="docutils literal notranslate"><span class="pre">KVCacheManagerV2</span></code> drops the one-model draft’s reuse backoff, so a local match of whole blocks is used whole and needs no alignment. The draft KV at the tail of a reused block may then belong to a different next token, which can lower draft acceptance. Strict acceptance preserves greedy output, but relaxed acceptance and seeded sampling can produce different text. A draft pool never drops its own backoff.</p></li>
+</ul>
+</li>
+<li><p><strong><code class="docutils literal notranslate"><span class="pre">requires_completion_reservation:</span> <span class="pre">bool</span></code></strong> (class attribute)</p>
+<ul>
+<li><p><strong>Description</strong>: Optional, <code class="docutils literal notranslate"><span class="pre">False</span></code> by default; only an explicit <code class="docutils literal notranslate"><span class="pre">True</span></code> counts. Turns on the completion reservation of a disaggregated server with no tier below GPU (see <a class="reference internal" href="#completion-headroom-on-disaggregated-servers">Completion headroom on disaggregated servers</a>): <code class="docutils literal notranslate"><span class="pre">KVCacheManagerV2</span></code> then admits a decode or a connector first chunk only while the pages every admitted request needs to finish still fit. Declare it when the connector restores a prefix only after the final batch is chosen, so other requests’ chunks must not take the pages that restore needs. Read from the worker, which every rank holds, once when the cache manager is built after the connector, so a worker may set it per instance in <code class="docutils literal notranslate"><span class="pre">__init__</span></code>. Must be the same on every rank. A <code class="docutils literal notranslate"><span class="pre">capacity_only</span></code> worker’s declaration is ignored.</p></li>
+</ul>
+</li>
 </ul>
 <p>Only an explicit <code class="docutils literal notranslate"><span class="pre">True</span></code> counts for these declarations, and a <code class="docutils literal notranslate"><span class="pre">capacity_only</span></code> worker’s are ignored.
 Under tensor parallelism, startup rejects ranks that disagree on <code class="docutils literal notranslate"><span class="pre">capacity_only</span></code>,
-<code class="docutils literal notranslate"><span class="pre">requires_block_aligned_reuse</span></code> or <code class="docutils literal notranslate"><span class="pre">reports_failed_loads</span></code>; attention-DP owners are not checked
-against each other.</p>
+<code class="docutils literal notranslate"><span class="pre">requires_block_aligned_reuse</span></code>, <code class="docutils literal notranslate"><span class="pre">drops_reuse_match_backoff</span></code>, <code class="docutils literal notranslate"><span class="pre">requires_completion_reservation</span></code> or
+<code class="docutils literal notranslate"><span class="pre">reports_failed_loads</span></code>; attention-DP owners are not checked against each other. If both reuse
+declarations are true, <code class="docutils literal notranslate"><span class="pre">drops_reuse_match_backoff</span></code> takes precedence: whole local blocks need no
+additional alignment. The block-aligned declaration still disables partial reuse.</p>
 </section>
 </section>
 </section>
@@ -1404,7 +1479,9 @@ or disk tiers and Mamba/hybrid state remain unsupported. Speculative decoding
 is supported only in the
 <a class="reference internal" href="#speculative-decoding-on-a-disaggregated-context-server">speculative-prefill-only mode</a>,
 for which both classes declare <code class="docutils literal notranslate"><span class="pre">supports_speculative_prefill</span></code> as well.
-This change adds no Mooncake backend, deployment configuration or capacity tuning.</p>
+The <a class="reference internal" href="#mooncake-store"><code class="docutils literal notranslate"><span class="pre">mooncake-store</span></code></a> connector declares <code class="docutils literal notranslate"><span class="pre">supports_attention_dp</span></code> and
+<code class="docutils literal notranslate"><span class="pre">supports_speculative_prefill</span></code>; see
+<a class="reference internal" href="#attention-data-parallelism-and-speculative-prefill">its notes on attention data parallelism and speculative prefill</a>.</p>
 <p>Select a connector through <code class="docutils literal notranslate"><span class="pre">connector_module</span></code>, <code class="docutils literal notranslate"><span class="pre">connector_scheduler_class</span></code>,
 and <code class="docutils literal notranslate"><span class="pre">connector_worker_class</span></code> as usual. Both classes must opt in; enabling ADP
 does not make an existing third-party connector owner-local automatically.
@@ -1453,7 +1530,7 @@ production transfer performance.</p>
 </ul>
 </section>
 <section id="limitations-patterns">
-<span id="limitations--patterns"></span><h3>Limitations &amp; Patterns<a class="headerlink" href="#limitations-patterns" title="Link to this heading">#</a></h3>
+<h3>Limitations &amp; Patterns<a class="headerlink" href="#limitations-patterns" title="Link to this heading">#</a></h3>
 <p>This example illustrates the API mechanics but has several limitations that make it unsuitable for high-performance production use without modification:</p>
 <ol class="arabic simple">
 <li><p><strong>Blocking I/O</strong>: The example uses <code class="docutils literal notranslate"><span class="pre">torch.load</span></code> and <code class="docutils literal notranslate"><span class="pre">torch.save</span></code> synchronously. In a real implementation, these should be offloaded to a background thread or asynchronous I/O handler to avoid stalling the GPU.</p></li>
@@ -1486,6 +1563,9 @@ prefix computed by one engine is therefore replayable by another, which block re
 because it never leaves the instance that computed it.</p>
 <p>The Python bindings it needs come from <code class="docutils literal notranslate"><span class="pre">mooncake-transfer-engine-cuda13</span></code>, pinned in
 <code class="docutils literal notranslate"><span class="pre">requirements.txt</span></code> and installed with TensorRT-LLM.</p>
+<p>Stored keys carry a key format version (<code class="docutils literal notranslate"><span class="pre">/k2/</span></code> after the model key). Pages written by an older
+version, which could publish uncomputed pages, keep the unversioned keys, so this version never
+reads them: the pool starts cold after the upgrade and the old pages age out under eviction.</p>
 <section id="starting-the-pool">
 <h3>Starting the pool<a class="headerlink" href="#starting-the-pool" title="Link to this heading">#</a></h3>
 <p>The pool’s own settings — its master’s address, the transport, the key namespace — are properties of
@@ -1521,9 +1601,15 @@ that variable instead, and an inherited value wins over the <code class="docutil
 <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span> <span class="pre">--extra_llm_api_options</span></code>. <code class="docutils literal notranslate"><span class="pre">KvCacheConnectorConfig.mooncake_store</span></code> documents every
 field; two are worth calling out. <code class="docutils literal notranslate"><span class="pre">model_key</span></code> has no default, because two engines that disagree
 about it read each other’s pages as their own and a model path is a poor identity — <code class="docutils literal notranslate"><span class="pre">org-a/model</span></code>
-and <code class="docutils literal notranslate"><span class="pre">org-b/model</span></code> share a directory name while meaning different weights. <code class="docutils literal notranslate"><span class="pre">segment_size</span></code> is per
+and <code class="docutils literal notranslate"><span class="pre">org-b/model</span></code> share a directory name while meaning different weights. A one-model MTP or EAGLE3
+server stores its draft layers’ KV in the same pages, so its <code class="docutils literal notranslate"><span class="pre">model_key</span></code> must name the draft
+weights too: keys separate speculative servers by lookahead only, and two draft heads under one
+<code class="docutils literal notranslate"><span class="pre">model_key</span></code> read each other’s draft KV. <code class="docutils literal notranslate"><span class="pre">segment_size</span></code> is per
 rank against a per-node memory limit, so a node’s demand is <code class="docutils literal notranslate"><span class="pre">ranks_on_node</span> <span class="pre">×</span> <span class="pre">segment_size</span></code> and is
 checked against available memory at startup.</p>
+<p>A server publishes a block only once the forward pass that computes its last token has been queued
+for saving, so pages it allocates ahead of computation, such as those of a context chunk trimmed to
+the token budget, never reach the pool.</p>
 </section>
 <section id="roles">
 <h3>Roles<a class="headerlink" href="#roles" title="Link to this heading">#</a></h3>
@@ -1569,6 +1655,38 @@ keeps its own host and disk cache tiers, including the host tier
 <a class="reference internal" href="#kv-cache-tiers-are-gpu-only-under-a-connector"><code class="docutils literal notranslate"><span class="pre">MAX_UTILIZATION</span></code> suspends pages into</a>, and pays
 no per-request or per-layer connector cost.</p>
 </section>
+<section id="pool-eviction">
+<h3>Pool eviction<a class="headerlink" href="#pool-eviction" title="Link to this heading">#</a></h3>
+<p>A full pool evicts on the master, and two settings shape what it evicts. Both apply only to a role
+that writes the pool (<code class="docutils literal notranslate"><span class="pre">both</span></code> or <code class="docutils literal notranslate"><span class="pre">producer</span></code>), both need <code class="docutils literal notranslate"><span class="pre">mooncake-transfer-engine-cuda13</span></code> 0.3.13 or
+newer, and both are off by default.</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">kv_connector_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">connector</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">mooncake-store</span>
+<span class="w">  </span><span class="nt">mooncake_store</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">pool</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">file:///shared/pool.json</span>
+<span class="w">    </span><span class="nt">model_key</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">qwen2-1.5b-instruct</span>
+<span class="w">    </span><span class="nt">soft_pin_ttl_ms</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">86400000</span><span class="w">   </span><span class="c1"># 24 h, the master's default ceiling</span>
+<span class="w">    </span><span class="nt">group_blocks</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</pre></div>
+</div>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">soft_pin_ttl_ms</span></code> soft-pins every page the server writes for that many milliseconds. Mooncake
+0.3.13’s first eviction pass makes up a shortfall from the shard-ordered rest of the pool when
+lookups re-lease part of its oldest frontier mid-eviction, which leaves holes in prefixes still in
+use: a prefix is replayed only up to its first missing block, so every stored block behind a hole
+is recomputed. Soft-pinned pages are evicted only by the second, age-ordered pass. The TTL must not
+exceed the master’s <code class="docutils literal notranslate"><span class="pre">--max_kv_soft_pin_ttl</span></code> (24 h by default), or the master refuses every put,
+which the server logs once; and the master must allow evicting soft-pinned objects, which is
+Mooncake’s default.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">group_blocks</span></code> puts every page a hit on a block needs (all its layer groups and tensor-parallel
+shards) into one eviction group, <code class="docutils literal notranslate"><span class="pre">&lt;namespace&gt;/&lt;model_key&gt;/w&lt;world&gt;/&lt;block</span> <span class="pre">hash&gt;</span></code>, so the master
+evicts a block whole and never keeps a shard that holds space but can no longer hit. It matters
+most under tensor parallelism, where a block has one page per rank.</p></li>
+</ul>
+<p>Both are per-server settings like <code class="docutils literal notranslate"><span class="pre">transfer_batch_size</span></code>, rendered into the client config and read
+back from an inherited <code class="docutils literal notranslate"><span class="pre">MOONCAKE_CONFIG_PATH</span></code>. Servers sharing a pool should agree on
+<code class="docutils literal notranslate"><span class="pre">soft_pin_ttl_ms</span></code>, since the master evicts unpinned pages first.</p>
+</section>
 <section id="settings-this-connector-overrides">
 <h3>Settings this connector overrides<a class="headerlink" href="#settings-this-connector-overrides" title="Link to this heading">#</a></h3>
 <p>For a role that transfers KV, the pool <em>is</em> the deployment’s offload tier, so the server’s own
@@ -1597,6 +1715,104 @@ naming each, rather than rejected:</p>
 <p>Both are settled in the <code class="docutils literal notranslate"><span class="pre">LLM</span></code> constructor, before the ranks are spawned and before the usage report
 reads the arguments, so <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code>, <code class="docutils literal notranslate"><span class="pre">trtllm-bench</span></code> and a direct <code class="docutils literal notranslate"><span class="pre">LLM(...)</span></code> all see the same
 settings. A <code class="docutils literal notranslate"><span class="pre">capacity</span></code> server keeps both as configured.</p>
+</section>
+<section id="attention-data-parallelism-and-speculative-prefill">
+<h3>Attention data parallelism and speculative prefill<a class="headerlink" href="#attention-data-parallelism-and-speculative-prefill" title="Link to this heading">#</a></h3>
+<p>Both classes declare <code class="docutils literal notranslate"><span class="pre">supports_attention_dp</span></code>, so <code class="docutils literal notranslate"><span class="pre">enable_attention_dp=True</span></code> runs a scheduler
+adapter and a worker on every owner, each deciding and moving pages for its own requests only.</p>
+<ul class="simple">
+<li><p>A stored page is one attention shard’s KV. Under tensor parallelism each rank keys its own shard
+and a prefix is a hit only once every shard of it is in the pool. Every attention-DP owner holds
+all heads, so all owners key their pages as shard 0 of 1 (<code class="docutils literal notranslate"><span class="pre">w1r0</span></code> in the key): a prefix one owner
+saved is a hit for every other owner, and for a single-rank server with the same <code class="docutils literal notranslate"><span class="pre">model_key</span></code>,
+<code class="docutils literal notranslate"><span class="pre">tokens_per_block</span></code>, page size, and resolved KV cache dtype and byte layout. Matching page sizes
+do not establish compatibility, since BF16 and FP16 pages are the same size, so deployments that
+differ in any of these must use distinct namespaces. Tensor-parallel keys are unchanged.</p></li>
+<li><p>Under attention DP a save in flight counts against <code class="docutils literal notranslate"><span class="pre">kv_connector_config.transfer_timeout_sec</span></code>
+(see <a class="reference internal" href="#attention-data-parallelism">Attention data parallelism</a>); size it for the save backlog a
+congested fabric can build up.</p></li>
+<li><p>A page that is gone between lookup and load restarts only the affected request, on its owner,
+as on a single-rank server; see <a class="reference internal" href="#restrictions">Restrictions</a>.</p></li>
+<li><p>A <code class="docutils literal notranslate"><span class="pre">role:</span> <span class="pre">capacity</span></code> server may run with attention DP; it transfers nothing either way.</p></li>
+</ul>
+<p>Both classes also declare <code class="docutils literal notranslate"><span class="pre">supports_speculative_prefill</span></code>, so a disaggregated context server can run
+one-model MTP or EAGLE3 next to this connector in the
+<a class="reference internal" href="#speculative-decoding-on-a-disaggregated-context-server">speculative-prefill-only mode</a>, with or
+without attention DP.</p>
+<ul class="simple">
+<li><p>A block’s key also covers the prompt tokens the draft reads past the block: one for MTP-Eagle and
+EAGLE3, <code class="docutils literal notranslate"><span class="pre">max_draft_len</span></code> for vanilla MTP. Pages a speculative server writes are therefore never
+shared with a server without a draft or with a different lookahead, and the keys of a server
+without a draft are unchanged. Nothing in the key names the draft weights, so <code class="docutils literal notranslate"><span class="pre">model_key</span></code> must;
+see <a class="reference internal" href="#configuring-a-server">Configuring a server</a>. A block whose lookahead runs past the prompt
+is neither offered nor saved.</p></li>
+<li><p>Only the blocks a pass has computed are saved, although one-model speculation allocates pages
+past every context chunk. A prefix matched in the local KV cache is never written back, whether
+or not the pool offered anything.</p></li>
+<li><p>Vanilla MTP gets no prompt lookahead at the end of a non-final context chunk, so the draft KV of
+that chunk’s last <code class="docutils literal notranslate"><span class="pre">max_draft_len</span></code> positions follows a sampled token. The blocks holding them are
+never saved; the remaining eligible blocks are.</p></li>
+<li><p>A role that saves rejects a dynamic draft length (<code class="docutils literal notranslate"><span class="pre">draft_len_schedule</span></code> or <code class="docutils literal notranslate"><span class="pre">max_concurrency</span></code>) and
+the acceptance-rate speculation gate: a pass without a draft forward would publish blocks without
+their draft KV.</p></li>
+<li><p>Loads and saves move whole pages of every layer group, which includes the draft layers sharing
+the target KV cache. Any other drafter, and draft layers in a separate KV cache, are refused at
+startup, since their KV would be missing or stale after a restored prefix. A <code class="docutils literal notranslate"><span class="pre">role:</span> <span class="pre">capacity</span></code>
+server is exempt, since it addresses no page.</p></li>
+<li><p>A disaggregated generation server should run <code class="docutils literal notranslate"><span class="pre">role:</span> <span class="pre">capacity</span></code>, which may itself run one-model MTP
+or EAGLE3, with or without attention DP. A generation server whose role transfers KV refuses
+every generation-only request in this mode.</p></li>
+</ul>
+<p><code class="docutils literal notranslate"><span class="pre">mooncake_store.local_reuse_backoff</span></code> sets how a server that reads the pool (<code class="docutils literal notranslate"><span class="pre">role:</span> <span class="pre">both</span></code> or
+<code class="docutils literal notranslate"><span class="pre">consumer</span></code>) treats its local prefix match under one-model speculative decoding. The draft backs
+every local match off by its prompt lookahead, which leaves a match of whole blocks short of the
+block boundary the pool serves from.</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">off</span></code>, the default, has the worker declare
+<a class="reference internal" href="#worker-interface-kvcacheconnectorworker"><code class="docutils literal notranslate"><span class="pre">drops_reuse_match_backoff</span></code></a>: local hits are used
+whole. The draft KV at the tail of a reused block may belong to a different next token, which can
+lower draft acceptance. Strict acceptance preserves greedy output, but relaxed acceptance and
+seeded sampling can produce different text.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">align</span></code> keeps the backoff, and <code class="docutils literal notranslate"><span class="pre">KVCacheManagerV2</span></code> aligns the match down to a block instead
+(<code class="docutils literal notranslate"><span class="pre">requires_block_aligned_reuse</span></code>, which a role that reads the pool always declares). The pool then
+serves the trimmed block along with the rest of the prefix, at the cost of that block’s transfer.</p></li>
+</ul>
+<p><code class="docutils literal notranslate"><span class="pre">off</span></code> is the default because it keeps the whole local hit without an extra transfer, and under
+strict acceptance, the default, it can change only draft acceptance, never greedy output. Seeded
+sampling can still produce different text, since a different acceptance pattern draws a different
+random sequence. Choose <code class="docutils literal notranslate"><span class="pre">align</span></code> when a deployment uses relaxed acceptance or seeded sampling and
+needs output that does not depend on which server’s KV it reused.</p>
+<p>It is an engine setting read from the <code class="docutils literal notranslate"><span class="pre">mooncake_store</span></code> block on every rank rather than part of the
+rendered client config, so a deployment that inherits <code class="docutils literal notranslate"><span class="pre">MOONCAKE_CONFIG_PATH</span></code> without the block gets
+<code class="docutils literal notranslate"><span class="pre">off</span></code>. A <code class="docutils literal notranslate"><span class="pre">producer</span></code> or <code class="docutils literal notranslate"><span class="pre">capacity</span></code> server keeps the cache manager’s own reuse either way, and a
+server without a one-model draft has no backoff for the setting to act on.</p>
+</section>
+<section id="diagnostics">
+<h3>Diagnostics<a class="headerlink" href="#diagnostics" title="Link to this heading">#</a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">mooncake_store.stats_interval:</span> <span class="pre">60</span></code> has every rank of a server that reads the pool (<code class="docutils literal notranslate"><span class="pre">role:</span> <span class="pre">both</span></code> or
+<code class="docutils literal notranslate"><span class="pre">consumer</span></code>) log two info-level lines at most once per 60 seconds, each covering the interval since
+its last line and skipped when there is nothing to report:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">mooncake-store</span> <span class="pre">prefix-hole</span> <span class="pre">stats</span></code> counts lookups (<code class="docutils literal notranslate"><span class="pre">lookups</span></code>, <code class="docutils literal notranslate"><span class="pre">lookup_blocks</span></code>, <code class="docutils literal notranslate"><span class="pre">hit_blocks</span></code>) and
+the holes they stopped at. A hole is a missing block followed by still-stored blocks of the same
+chain, which the pool evicted from the middle of a prefix it otherwise holds: <code class="docutils literal notranslate"><span class="pre">holes</span></code> counts the
+lookups that met one, <code class="docutils literal notranslate"><span class="pre">hole_blocks</span></code> the missing blocks inside them, and <code class="docutils literal notranslate"><span class="pre">holed_tokens</span></code> and
+<code class="docutils literal notranslate"><span class="pre">max_holed_tokens</span></code> the stored tokens behind a hole that are recomputed anyway. They come from the
+lookup’s own existence probe, so they cost no extra store call. Only a rank that looks prefixes
+up reports them: rank 0 under tensor parallelism, every owner under attention DP. Frequent holes
+are what <a class="reference internal" href="#pool-eviction"><code class="docutils literal notranslate"><span class="pre">soft_pin_ttl_ms</span></code> and <code class="docutils literal notranslate"><span class="pre">group_blocks</span></code></a> address.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">mooncake-store</span> <span class="pre">load</span> <span class="pre">stats</span></code> counts loads (<code class="docutils literal notranslate"><span class="pre">start_load_kv</span></code> passes that moved pages, or with
+<a class="reference internal" href="#asynchronous-loads"><code class="docutils literal notranslate"><span class="pre">async_load</span></code></a> each parked request’s load), their <code class="docutils literal notranslate"><span class="pre">pages</span></code>, store calls
+(<code class="docutils literal notranslate"><span class="pre">batches</span></code>), <code class="docutils literal notranslate"><span class="pre">loaded_gib</span></code> and <code class="docutils literal notranslate"><span class="pre">failed_pages</span></code>, the transfer time from the destinations being ready
+to the last page landing (<code class="docutils literal notranslate"><span class="pre">transfer_ms</span></code>), and each load’s mean wall and CPU milliseconds for
+<code class="docutils literal notranslate"><span class="pre">fence</span></code>, <code class="docutils literal notranslate"><span class="pre">resolve</span></code>, <code class="docutils literal notranslate"><span class="pre">describe</span></code>, <code class="docutils literal notranslate"><span class="pre">get</span></code>, <code class="docutils literal notranslate"><span class="pre">unstage</span></code> and <code class="docutils literal notranslate"><span class="pre">sync</span></code>. With <code class="docutils literal notranslate"><span class="pre">async_load</span></code> it also reports
+the time a load waited for a load thread and the allocation fence (<code class="docutils literal notranslate"><span class="pre">wait_ms</span></code>), and, at the time
+of the line, the load threads (<code class="docutils literal notranslate"><span class="pre">workers</span></code>) and the loads waiting for one (<code class="docutils literal notranslate"><span class="pre">queue</span></code>) or running
+(<code class="docutils literal notranslate"><span class="pre">active</span></code>); a line is then logged while loads are waiting even if none finished.</p></li>
+</ul>
+<p>Both are flushed at shutdown. Unset, the default, counts nothing and costs nothing. The lines are
+logged at info level, so a log level above info hides them. Like the eviction settings, the
+interval is rendered into the client config and read back from an inherited <code class="docutils literal notranslate"><span class="pre">MOONCAKE_CONFIG_PATH</span></code>.</p>
 </section>
 <section id="compressed-pages">
 <h3>Compressed pages<a class="headerlink" href="#compressed-pages" title="Link to this heading">#</a></h3>
@@ -1634,10 +1850,16 @@ RDMA, and <code class="docutils literal notranslate"><span class="pre">stage_thr
 calibration scales), the KV element type, the physical K/V row order (<code class="docutils literal notranslate"><span class="pre">HND</span></code> or <code class="docutils literal notranslate"><span class="pre">NHD</span></code>), and both
 page sizes, so servers whose encodings or layouts differ, or that store raw pages, share nothing
 rather than misread each other’s pages.</p></li>
-<li><p>The staging takes at most 1 GiB of pinned memory per direction per rank, the ceiling of
-<code class="docutils literal notranslate"><span class="pre">stage_through_host</span></code>’s buffers, and the node memory check counts it whenever
+<li><p>The staging takes <code class="docutils literal notranslate"><span class="pre">staging_buffer_bytes</span></code> (1 GiB by default) of pinned memory per direction per
+rank, the budget <code class="docutils literal notranslate"><span class="pre">stage_through_host</span></code>’s pools would take, raised to one encoded page per arena
+half when a page is larger. The node memory check counts it whenever
 <code class="docutils literal notranslate"><span class="pre">kv_cache_compression_config</span></code> may supply a cold-page codec (skipped for <code class="docutils literal notranslate"><span class="pre">triattention</span></code> and when
-NVFP4 cold-page quantization is configured on an active NVFP4 KV cache).</p></li>
+NVFP4 cold-page quantization is configured on an active NVFP4 KV cache), and checks the arenas’
+real size again before pinning them.</p></li>
+<li><p>A page missing at load time restarts only its request, as for raw pages (see
+<a class="reference internal" href="#restrictions">Restrictions</a>); any other failed read fails the server, and one that may still
+be writing the arena keeps it, and the store, through shutdown. <code class="docutils literal notranslate"><span class="pre">async_load</span></code> is refused at
+startup, since its load threads move only raw pages.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">mixed_precision_first_n</span></code> and <code class="docutils literal notranslate"><span class="pre">mixed_precision_last_n</span></code> stay rejected with any connector.</p></li>
 </ul>
 </section>
@@ -1645,12 +1867,33 @@ NVFP4 cold-page quantization is configured on an active NVFP4 KV cache).</p></li
 <h3>Restrictions<a class="headerlink" href="#restrictions" title="Link to this heading">#</a></h3>
 <p>Checked at startup, before any request is admitted, because each one’s failure mode is KV replayed
 without all of the state it was computed with — a wrong answer rather than a slow one.</p>
-<p>Beam search and Mamba/hybrid models are rejected for every connector. Attention data parallelism
-and speculative prefill require the declarations and restrictions described above.
-This connector also rejects KV cache manager V1, context parallelism, pipeline parallelism,
-sliding-window attention, and <code class="docutils literal notranslate"><span class="pre">sparse_attention_config</span></code> with an index-V cache unless
-<code class="docutils literal notranslate"><span class="pre">sparse_disable_index_value=True</span></code>; it bypasses individual requests that carry a LoRA adapter or
-multimodal content without hashes, leaving the rest of the deployment served.</p>
+<p>Beyond beam search, Mamba/hybrid models and speculative decoding outside the
+<a class="reference internal" href="#speculative-decoding-on-a-disaggregated-context-server">speculative-prefill-only mode</a>, which are
+rejected for <a class="reference internal" href="#a-page-slot-must-not-be-reassigned-underneath-the-connector">every connector</a>,
+this one also rejects KV cache manager V1, context parallelism, pipeline parallelism,
+sliding-window attention, <code class="docutils literal notranslate"><span class="pre">sparse_attention_config</span></code> with an index-V cache unless
+<code class="docutils literal notranslate"><span class="pre">sparse_disable_index_value=True</span></code>, and, in a role that transfers KV, any drafter other than
+one-model MTP or EAGLE3 sharing the target KV cache; it bypasses individual requests that carry a
+LoRA adapter or multimodal content without hashes, leaving the rest of the deployment served.</p>
+<p>A page offered at lookup can still be gone at load time, evicted from a full pool or left behind by
+a put that never completed, whether the load runs synchronously or on a
+<a class="reference internal" href="#asynchronous-loads">load thread</a>. The worker declares
+<a class="reference internal" href="#worker-interface-kvcacheconnectorworker"><code class="docutils literal notranslate"><span class="pre">reports_failed_loads</span></code></a>, so on a single-rank server or
+an attention-DP owner only the affected request restarts, without the offered prefix, and the rest
+of its batch runs. Under tensor parallelism every rank holds a shard of the same page and cannot
+restart the request alone, so a missing page fails the executor there.</p>
+<p>Only a miss Mooncake reports before it submits a transfer (<code class="docutils literal notranslate"><span class="pre">OBJECT_NOT_FOUND</span></code> or
+<code class="docutils literal notranslate"><span class="pre">INVALID_REPLICA</span></code>) restarts a request. Any other failed read, or an answer that does not cover
+every page, fails the executor in every layout: Mooncake can report such a failure before the
+transfer stops writing, and a restart would recompute into pages that write may still reach.</p>
+<p>Aggregated serving under attention data parallelism rejects saving roles (<code class="docutils literal notranslate"><span class="pre">producer</span></code>, <code class="docutils literal notranslate"><span class="pre">both</span></code>)
+at startup. When the attention-DP gate skips a forward pass after the batch was prepared, the
+executor shrinks each generation request’s KV capacity again, and a page the connector was already
+told about can go to another request without the connector hearing of it; a later save could then
+publish that request’s bytes under this one’s key. A disaggregated server is accepted, but under
+attention DP it saves only context-only requests, which hand off their KV instead of decoding
+there: conditional disaggregation can still send it a full request, which is not saved. A role
+that saves nothing (<code class="docutils literal notranslate"><span class="pre">consumer</span></code>, <code class="docutils literal notranslate"><span class="pre">capacity</span></code>) is unaffected.</p>
 </section>
 <section id="gpudirect-rdma">
 <h3>GPUDirect RDMA<a class="headerlink" href="#gpudirect-rdma" title="Link to this heading">#</a></h3>
@@ -1710,6 +1953,58 @@ selects on its own where it can. When neither path is available, set <code class
 copy pages through a pinned host buffer instead, at the cost of a copy each way. A <code class="docutils literal notranslate"><span class="pre">capacity</span></code> server
 needs neither, since it registers no pages, and nor does a server whose pages go through a cold-page
 codec (see <a class="reference internal" href="#compressed-pages">Compressed pages</a>).</p>
+<p>Each direction a role drives (loads, saves) pins <code class="docutils literal notranslate"><span class="pre">staging_buffer_bytes</span></code> of host memory per rank,
+1 GiB by default, given as a binary size (<code class="docutils literal notranslate"><span class="pre">512MiB</span></code>) or a byte count. It bounds how many pages one
+store call stages, not how large a page may be: a budget below one page still pins one page, with
+a warning. The startup node memory check counts it per rank and direction, next to
+<code class="docutils literal notranslate"><span class="pre">segment_size</span></code>. A server whose pages go through a cold-page codec pins its encoded arenas from the
+same budget instead (see <a class="reference internal" href="#compressed-pages">Compressed pages</a>).</p>
+</section>
+<section id="asynchronous-loads">
+<h3>Asynchronous loads<a class="headerlink" href="#asynchronous-loads" title="Link to this heading">#</a></h3>
+<p>By default a prefix the pool serves is loaded inside the executor iteration that schedules the
+request, before its forward pass. With <code class="docutils literal notranslate"><span class="pre">async_load:</span> <span class="pre">true</span></code>, a server that reads the pool
+(<code class="docutils literal notranslate"><span class="pre">role:</span> <span class="pre">both</span></code> or <code class="docutils literal notranslate"><span class="pre">consumer</span></code>) parks such a request outside the batch instead, and
+<code class="docutils literal notranslate"><span class="pre">async_load_workers</span></code> background threads per rank (default 1) load its pages while other requests
+keep computing. The request rejoins the batch once every rank holds its pages. Every hit is
+offered this way, including a one-block offer under <code class="docutils literal notranslate"><span class="pre">local_reuse_backoff:</span> <span class="pre">align</span></code>, and parking a
+request costs it at least one iteration.</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">kv_connector_config</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">connector</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">mooncake-store</span>
+<span class="w">  </span><span class="nt">mooncake_store</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">pool</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">file:///shared/pool.json</span>
+<span class="w">    </span><span class="nt">model_key</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">qwen2-1.5b-instruct</span>
+<span class="w">    </span><span class="nt">async_load</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+<span class="w">    </span><span class="nt">async_load_workers</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2</span>
+<span class="nt">disable_overlap_scheduler</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">true</span>
+</pre></div>
+</div>
+<div class="pst-scrollable-table-container"><table class="table">
+<thead>
+<tr class="row-odd"><th class="head"><p>Path</p></th>
+<th class="head"><p>How a load thread fills the pages</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Zero copy (default)</p></td>
+<td><p>The NIC writes into the registered KV pools, from the load thread.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">stage_through_host</span></code></p></td>
+<td><p>Each load thread has its own CUDA stream and <code class="docutils literal notranslate"><span class="pre">staging_buffer_bytes</span> <span class="pre">/</span> <span class="pre">async_load_workers</span></code> of pinned slots, and scatters each batch on that stream. That share is a target: each thread pins at least one page, so with a share below one page the load threads together pin more than <code class="docutils literal notranslate"><span class="pre">staging_buffer_bytes</span></code>. No separate synchronous load buffer is pinned.</p></td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>A load thread first waits for the KV cache manager’s allocation fence for the request’s pages,
+so the executor never blocks on it. A page that is gone by load time restarts only that request,
+without the offered prefix, on a single-rank server or an attention-DP owner, and fails the
+server under tensor parallelism, as for synchronous loads; any other failed read fails the
+server (see <a class="reference internal" href="#restrictions">Restrictions</a>). An exception raised by Mooncake on a
+load thread always fails the server, at the next executor call. Under attention DP a parked load
+counts toward <code class="docutils literal notranslate"><span class="pre">kv_connector_config.transfer_timeout_sec</span></code> (see
+<a class="reference internal" href="#attention-data-parallelism">Attention data parallelism</a>). Asynchronous loads are tested only
+with <code class="docutils literal notranslate"><span class="pre">disable_overlap_scheduler:</span> <span class="pre">true</span></code>. Running them under the overlap scheduler, the default, is
+untested, and the worker logs a warning at startup when it does.</p>
 </section>
 </section>
 </section>
@@ -1779,6 +2074,7 @@ codec (see <a class="reference internal" href="#compressed-pages">Compressed pag
 <li class="toc-h5 nav-item toc-entry"><a class="reference internal nav-link" href="#serving-a-prefix">Serving a prefix</a></li>
 <li class="toc-h5 nav-item toc-entry"><a class="reference internal nav-link" href="#reserving-a-prefix-during-admission">Reserving a prefix during admission</a></li>
 <li class="toc-h5 nav-item toc-entry"><a class="reference internal nav-link" href="#legacy-final-batch-queries">Legacy final-batch queries</a></li>
+<li class="toc-h5 nav-item toc-entry"><a class="reference internal nav-link" href="#completion-headroom-on-disaggregated-servers">Completion headroom on disaggregated servers</a></li>
 </ul>
 </li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#worker-interface-kvcacheconnectorworker">2. Worker Interface (<code class="docutils literal notranslate"><span class="pre">KvCacheConnectorWorker</span></code>)</a></li>
@@ -1798,11 +2094,15 @@ codec (see <a class="reference internal" href="#compressed-pages">Compressed pag
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#starting-the-pool">Starting the pool</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#configuring-a-server">Configuring a server</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#roles">Roles</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pool-eviction">Pool eviction</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#settings-this-connector-overrides">Settings this connector overrides</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#attention-data-parallelism-and-speculative-prefill">Attention data parallelism and speculative prefill</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#diagnostics">Diagnostics</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#compressed-pages">Compressed pages</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#restrictions">Restrictions</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gpudirect-rdma">GPUDirect RDMA</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#without-gpudirect-rdma">Without GPUDirect RDMA</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#asynchronous-loads">Asynchronous loads</a></li>
 </ul>
 </li>
 </ul>
@@ -1896,9 +2196,9 @@ codec (see <a class="reference internal" href="#compressed-pages">Compressed pag
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

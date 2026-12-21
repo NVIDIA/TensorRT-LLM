@@ -109,6 +109,54 @@
       "scenario": "General deployment (MTP3)"
     },
     {
+      "command": "trtllm-serve Qwen/Qwen4-35B-A3B --config ${TRTLLM_DIR}/examples/configs/curated/qwen4-35b-a3b-bf16.yaml",
+      "config_filename": "qwen4-35b-a3b-bf16.yaml",
+      "config_github_url": "https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/qwen4-35b-a3b-bf16.yaml",
+      "config_path": "examples/configs/curated/qwen4-35b-a3b-bf16.yaml",
+      "config_raw_url": "https://raw.githubusercontent.com/NVIDIA/TensorRT-LLM/main/examples/configs/curated/qwen4-35b-a3b-bf16.yaml",
+      "gpu_compatibility": "B300, GB300",
+      "model": "Qwen/Qwen4-35B-A3B",
+      "model_display_name": "Qwen/Qwen4-35B-A3B",
+      "model_url": "",
+      "scenario": "General deployment (MTP3)"
+    },
+    {
+      "command": "trtllm-serve Qwen/Qwen4-35B-A3B-FP8 --config ${TRTLLM_DIR}/examples/configs/curated/qwen4-35b-a3b-fp8.yaml",
+      "config_filename": "qwen4-35b-a3b-fp8.yaml",
+      "config_github_url": "https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/qwen4-35b-a3b-fp8.yaml",
+      "config_path": "examples/configs/curated/qwen4-35b-a3b-fp8.yaml",
+      "config_raw_url": "https://raw.githubusercontent.com/NVIDIA/TensorRT-LLM/main/examples/configs/curated/qwen4-35b-a3b-fp8.yaml",
+      "gpu_compatibility": "B300, GB300",
+      "model": "Qwen/Qwen4-35B-A3B-FP8",
+      "model_display_name": "Qwen/Qwen4-35B-A3B-FP8",
+      "model_url": "",
+      "scenario": "General deployment (MTP3, chunked prefill, block reuse)"
+    },
+    {
+      "command": "trtllm-serve Qwen/Qwen4-35B-A3B-FP8 --config ${TRTLLM_DIR}/examples/configs/curated/qwen4-35b-a3b-fp8-tp4-low-latency.yaml",
+      "config_filename": "qwen4-35b-a3b-fp8-tp4-low-latency.yaml",
+      "config_github_url": "https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/qwen4-35b-a3b-fp8-tp4-low-latency.yaml",
+      "config_path": "examples/configs/curated/qwen4-35b-a3b-fp8-tp4-low-latency.yaml",
+      "config_raw_url": "https://raw.githubusercontent.com/NVIDIA/TensorRT-LLM/main/examples/configs/curated/qwen4-35b-a3b-fp8-tp4-low-latency.yaml",
+      "gpu_compatibility": "B300, GB300",
+      "model": "Qwen/Qwen4-35B-A3B-FP8",
+      "model_display_name": "Qwen/Qwen4-35B-A3B-FP8",
+      "model_url": "",
+      "scenario": "Low latency, TP4 (MTP3, block-major decode MoE)"
+    },
+    {
+      "command": "trtllm-serve Qwen/Qwen4-35B-A3B-FP8 --config ${TRTLLM_DIR}/examples/configs/curated/qwen4-35b-a3b-fp8-high-throughput.yaml",
+      "config_filename": "qwen4-35b-a3b-fp8-high-throughput.yaml",
+      "config_github_url": "https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/qwen4-35b-a3b-fp8-high-throughput.yaml",
+      "config_path": "examples/configs/curated/qwen4-35b-a3b-fp8-high-throughput.yaml",
+      "config_raw_url": "https://raw.githubusercontent.com/NVIDIA/TensorRT-LLM/main/examples/configs/curated/qwen4-35b-a3b-fp8-high-throughput.yaml",
+      "gpu_compatibility": "B300, GB300",
+      "model": "Qwen/Qwen4-35B-A3B-FP8",
+      "model_display_name": "Qwen/Qwen4-35B-A3B-FP8",
+      "model_url": "",
+      "scenario": "High throughput, long multi-turn agentic traffic (MTP3, NVFP4 KV, 128 GiB host KV tier)"
+    },
+    {
       "command": "trtllm-serve Qwen/Qwen4-35B-A3B --config ${TRTLLM_DIR}/examples/configs/curated/qwen4-35b-a3b-bf16-rtx-pro-6000.yaml",
       "config_filename": "qwen4-35b-a3b-bf16-rtx-pro-6000.yaml",
       "config_github_url": "https://github.com/NVIDIA/TensorRT-LLM/blob/main/examples/configs/curated/qwen4-35b-a3b-bf16-rtx-pro-6000.yaml",

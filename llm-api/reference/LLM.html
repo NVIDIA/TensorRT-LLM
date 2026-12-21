@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -851,13 +852,13 @@ If checkpoint_format and checkpoint_loader are both provided, checkpoint_loader 
 <li><p><strong>checkpoint_format</strong> (<em>Union</em><em>[</em><a class="reference internal" href="CheckpointFormat.html#tensorrt_llm.llmapi.CheckpointFormat" title="tensorrt_llm.checkpoint_format.CheckpointFormat"><em>tensorrt_llm.checkpoint_format.CheckpointFormat</em></a><em>, </em><em>str</em><em>, </em><em>NoneType</em><em>]</em>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> The checkpoint loader format to use. Built-in formats use CheckpointFormat; custom registered formats accept strings. <cite>MX</cite> selects ModelExpress as an opportunistic P2P loading path and falls back to loading the provided Hugging Face checkpoint; it does not require converting that checkpoint to an MX-specific format. You may use a custom checkpoint format by subclassing <cite>BaseCheckpointLoader</cite> and registering it with <cite>register_checkpoint_loader</cite>.
 If neither checkpoint_format nor checkpoint_loader are provided, checkpoint_format will be set to HF and the default HfCheckpointLoader will be used.
 If checkpoint_format and checkpoint_loader are both provided, checkpoint_loader will be ignored. Defaults to None.</p></li>
-<li><p><strong>checkpoint_io_policy</strong> (<a class="reference internal" href="CheckpointIOPolicy.html#tensorrt_llm.llmapi.CheckpointIOPolicy" title="tensorrt_llm.llmapi.CheckpointIOPolicy"><em>CheckpointIOPolicy</em></a>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Controls checkpoint storage I/O independently of checkpoint format. ‘auto’ selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. ‘native’ preserves the existing loader. ‘rank_striped_read_ahead’ lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. Incompatible configurations select native I/O before optimized reader or collective setup. Runtime-ineligible loads fall back to native before model mutation. Defaults to auto.</p></li>
+<li><p><strong>checkpoint_io_policy</strong> (<a class="reference internal" href="CheckpointIOPolicy.html#tensorrt_llm.llmapi.CheckpointIOPolicy" title="tensorrt_llm.llmapi.CheckpointIOPolicy"><em>CheckpointIOPolicy</em></a>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Controls checkpoint storage I/O independently of checkpoint format. ‘auto’ selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. ‘native’ preserves the existing loader. ‘rank_striped_read_ahead’ lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. For ‘auto’ and ‘rank_striped_read_ahead’, incompatible configurations select native I/O before optimized reader or collective setup, and runtime-ineligible loads fall back to native before model mutation. ‘model_streamer’ streams the SafeTensors tensors that each node needs to GPU with Run:ai Model Streamer. It requires a model that implements plan_model_streamer_load(), load_format=’AUTO’, the built-in HF checkpoint loader, and runai-model-streamer&gt;=0.18.0, which TensorRT-LLM does not install. It never falls back: an unsupported configuration raises an error. Defaults to auto.</p></li>
 <li><p><strong>mx_config</strong> (<em>tensorrt_llm.llmapi.llm_args.ModelExpressConfig</em>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> ModelExpress (MX) P2P checkpoint loading config. Defaults to None.</p></li>
 <li><p><strong>gms_config</strong> (<em>tensorrt_llm.llmapi.llm_args.GmsConfig</em>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> GPU Memory Service (GMS) weight sharing config. Defaults to None.</p></li>
 <li><p><strong>kv_connector_config</strong> (<em>Optional</em><em>[</em><em>tensorrt_llm.llmapi.llm_args.KvCacheConnectorConfig</em><em>]</em>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> The config for KV cache connector. Defaults to None.</p></li>
 <li><p><strong>store_host_donor</strong> (<em>Optional</em><em>[</em><em>tensorrt_llm.llmapi.llm_args.StoreHostDonorConfig</em><em>]</em>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Host memory this server lends to a Mooncake store pool, registered by the worker itself; needs no KV connector. Defaults to None.</p></li>
 <li><p><strong>mm_encoder_only</strong> (<em>bool</em>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Only load/execute the vision encoder part of the full model. Defaults to False. Defaults to False.</p></li>
-<li><p><strong>disable_mm_encoder</strong> (<em>bool</em>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Skip instantiating and loading the multimodal (e.g. vision) encoder of a multimodal checkpoint and serve it text-only. Saves the encoder’s GPU memory (enlarging the KV cache pool) for workloads that never send image/video/audio inputs; such requests are rejected. Only takes effect for model implementations that support it (currently Mistral3 and the Qwen3-VL / Qwen3.5-VL family); a no-op otherwise. Defaults to False. Defaults to False.</p></li>
+<li><p><strong>disable_mm_encoder</strong> (<em>bool</em>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Run no multimodal (e.g. vision) encoder on this worker. Prefill requests with raw image, video or audio input are rejected; attached embeddings are accepted when the model supports them. Many multimodal models also skip building and loading the encoder, which saves its GPU memory for the KV cache pool. TLLM_MULTIMODAL_DISAGGREGATED=1 sets this on every worker except the encoder worker (mm_encoder_only). Defaults to False. Defaults to False.</p></li>
 <li><p><strong>encode_only</strong> (<em>bool</em>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Set to True to use the batch-forward encode() path, which runs a single forward pass and returns the model output directly, bypassing the scheduler and autoregressive loop. Works for encoder-only models (BERT, RoBERTa, reward models) and decoder models used in single-prefill mode (e.g., extracting embeddings). When False (default), uses the standard generate() path. Defaults to False.</p></li>
 <li><p><strong>ray_worker_extension_cls</strong> (<em>Optional</em><em>[</em><em>str</em><em>]</em>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> The full worker extension class name including module path. Allows users to extend the functions of the RayGPUWorker class. Defaults to None.</p></li>
 <li><p><strong>ray_placement_config</strong> (<em>Optional</em><em>[</em><em>tensorrt_llm.llmapi.llm_args.RayPlacementConfig</em><em>]</em>) – <code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Placement config for RayGPUWorker. Only used with AsyncLLM and orchestrator_type=’ray’. Defaults to None.</p></li>
@@ -921,6 +922,50 @@ If checkpoint_format and checkpoint_loader are both provided, checkpoint_loader 
 </dl>
 </dd></dl>
 
+<dl class="py attribute">
+<dt class="sig sig-object py" id="tensorrt_llm.llmapi.LLM.fatal_error">
+<span class="sig-name descname"><span class="pre">fatal_error</span></span><a class="headerlink" href="#tensorrt_llm.llmapi.LLM.fatal_error" title="Link to this definition">#</a></dt>
+<dd><p>The unrecoverable engine error the executor recorded, or None.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>BaseException, optional</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="tensorrt_llm.llmapi.LLM.shutdown_started">
+<span class="sig-name descname"><span class="pre">shutdown_started</span></span><a class="headerlink" href="#tensorrt_llm.llmapi.LLM.shutdown_started" title="Link to this definition">#</a></dt>
+<dd><p>Whether shutdown of the generation executor has begun.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>bool</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="tensorrt_llm.llmapi.LLM.engine_dead">
+<span class="sig-name descname"><span class="pre">engine_dead</span></span><a class="headerlink" href="#tensorrt_llm.llmapi.LLM.engine_dead" title="Link to this definition">#</a></dt>
+<dd><p>Whether the engine is known dead (a worker died or a fatal error was recorded).</p>
+<dl class="field-list simple">
+<dt class="field-odd">Type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>bool</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="tensorrt_llm.llmapi.LLM.executor_available">
+<span class="sig-name descname"><span class="pre">executor_available</span></span><a class="headerlink" href="#tensorrt_llm.llmapi.LLM.executor_available" title="Link to this definition">#</a></dt>
+<dd><p>Whether a generation executor is currently attached to this LLM.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>bool</p>
+</dd>
+</dl>
+</dd></dl>
+
 <dl class="py method">
 <dt class="sig sig-object py" id="tensorrt_llm.llmapi.LLM.__init__">
 <span class="sig-name descname"><span class="pre">__init__</span></span><span class="sig-paren">(</span>
@@ -940,6 +985,27 @@ If checkpoint_format and checkpoint_loader are both provided, checkpoint_loader 
 
 <span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="reference internal" href="../../_modules/tensorrt_llm/llmapi/llm.html#LLM.__init__"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#tensorrt_llm.llmapi.LLM.__init__" title="Link to this definition">#</a></dt>
 <dd></dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="tensorrt_llm.llmapi.LLM.check_health">
+<span class="sig-name descname"><span class="pre">check_health</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">bool</span></span></span><a class="headerlink" href="#tensorrt_llm.llmapi.LLM.check_health" title="Link to this definition">#</a></dt>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Check whether the LLM can serve requests.</p>
+<p>For <code class="docutils literal notranslate"><span class="pre">encode_only=True</span></code> the LLM is healthy while its encoder executor
+exists. Otherwise this delegates to the generation executor’s
+<code class="docutils literal notranslate"><span class="pre">check_health()</span></code>, which drains queued background errors (a fatal one
+is recorded, see <code class="docutils literal notranslate"><span class="pre">fatal_error</span></code>, and starts executor shutdown) and,
+for the multi-process proxy, polls worker liveness. Without a
+generation executor (never built, or after <code class="docutils literal notranslate"><span class="pre">shutdown()</span></code>) the LLM is
+unhealthy.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Returns<span class="colon">:</span></dt>
+<dd class="field-odd"><p>True if the LLM is healthy, False otherwise.</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>bool</p>
+</dd>
+</dl>
+</dd></dl>
 
 <dl class="py method">
 <dt class="sig sig-object py" id="tensorrt_llm.llmapi.LLM.encode">
@@ -1064,7 +1130,7 @@ Asynchronous generation accepts single prompt only.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>inputs</strong> (<em>Union</em><em>[</em><em>tensorrt_llm.inputs.data.GenerationInputs</em><em>, </em><em>tensorrt_llm.llmapi.llm.PreprocessedInputs</em><em>]</em>) – The prompt text, token ids or prompt embeddings, or a <cite>PreprocessedInputs</cite> returned by <cite>preprocess</cite>. If the latter, preprocessing will be skipped by this method.</p></li>
+<li><p><strong>inputs</strong> (<em>Union</em><em>[</em><em>tensorrt_llm.inputs.data.GenerationInputs</em><em>, </em><em>tensorrt_llm.llmapi.llm.PreprocessedInputs</em><em>]</em>) – The prompt text, token ids or prompt embeddings, or a <cite>PreprocessedInputs</cite> returned by <cite>preprocess</cite>. If the latter, tokenization and multimodal processing are skipped; prompt_embeds rows it carries are copied and hashed again.</p></li>
 <li><p><strong>sampling_params</strong> (<a class="reference internal" href="SamplingParams.html#tensorrt_llm.llmapi.SamplingParams" title="tensorrt_llm.sampling_params.SamplingParams"><em>tensorrt_llm.sampling_params.SamplingParams</em></a><em>, </em><em>optional</em>) – The sampling params for the generation. Defaults to None.
 A default one will be used if not provided.</p></li>
 <li><p><strong>lora_request</strong> (<a class="reference internal" href="LoRARequest.html#tensorrt_llm.llmapi.LoRARequest" title="tensorrt_llm.executor.request.LoRARequest"><em>tensorrt_llm.executor.request.LoRARequest</em></a><em>, </em><em>optional</em>) – LoRA request to use for generation, if any. Defaults to None.</p></li>
@@ -1087,6 +1153,12 @@ A default one will be used if not provided.</p></li>
 <dd class="field-odd"><p><a class="reference internal" href="RequestOutput.html#tensorrt_llm.llmapi.RequestOutput" title="tensorrt_llm.llmapi.llm.RequestOutput">tensorrt_llm.llmapi.llm.RequestOutput</a></p>
 </dd>
 </dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>If this call raises during frontend setup before submitting to the executor,
+the multimodal exports carried by <code class="docutils literal notranslate"><span class="pre">disaggregated_params</span></code> (or
+<code class="docutils literal notranslate"><span class="pre">inputs.multimodal_params</span></code>) are released; do not resubmit or release them.</p>
+</div>
 </dd></dl>
 
 <dl class="py method">
@@ -1294,17 +1366,17 @@ after prompts have been submitted.</p>
 <span class="sig-name descname"><span class="pre">preprocess</span></span><span class="sig-paren">(</span>
 
 <dl>
-<dd><em class="sig-param"><span class="n"><span class="pre">inputs</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">List</span><span class="p"><span class="pre">[</span></span><span class="pre">int</span><span class="p"><span class="pre">]</span></span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">TextPrompt</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">TokensPrompt</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">inputs</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">List</span><span class="p"><span class="pre">[</span></span><span class="pre">int</span><span class="p"><span class="pre">]</span></span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">TextPrompt</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">TokensPrompt</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">EmbedsPrompt</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">sampling_params</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference internal" href="SamplingParams.html#tensorrt_llm.llmapi.SamplingParams" title="tensorrt_llm.sampling_params.SamplingParams"><span class="pre">SamplingParams</span></a><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">disaggregated_params</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference internal" href="DisaggregatedParams.html#tensorrt_llm.llmapi.DisaggregatedParams" title="tensorrt_llm.disaggregated_params.DisaggregatedParams"><span class="pre">DisaggregatedParams</span></a><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
 </dl>
 
 <span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">PreprocessedInputs</span></span></span><a class="headerlink" href="#tensorrt_llm.llmapi.LLM.preprocess" title="Link to this definition">#</a></dt>
-<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Preprocess raw prompts into token IDs and multimodal params.</p>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Preprocess raw prompts into token IDs, multimodal params and placed prompt_embeds rows.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>inputs</strong> (<em>tensorrt_llm.inputs.data.PromptInputs</em>) – The prompt text or token ids; it must be single prompt.</p></li>
+<li><p><strong>inputs</strong> (<em>tensorrt_llm.inputs.data.GenerationInputs</em>) – The prompt text, token ids or prompt embeddings; it must be single prompt.</p></li>
 <li><p><strong>sampling_params</strong> (<a class="reference internal" href="SamplingParams.html#tensorrt_llm.llmapi.SamplingParams" title="tensorrt_llm.sampling_params.SamplingParams"><em>tensorrt_llm.sampling_params.SamplingParams</em></a><em>, </em><em>optional</em>) – The sampling params for the generation. Defaults to None.
 A default one will be used if not provided.</p></li>
 <li><p><strong>disaggregated_params</strong> (<a class="reference internal" href="DisaggregatedParams.html#tensorrt_llm.llmapi.DisaggregatedParams" title="tensorrt_llm.disaggregated_params.DisaggregatedParams"><em>tensorrt_llm.disaggregated_params.DisaggregatedParams</em></a><em>, </em><em>optional</em>) – Disaggregated parameters. Defaults to None.</p></li>
@@ -1321,6 +1393,11 @@ A default one will be used if not provided.</p></li>
 <dd class="field-odd"><p>tensorrt_llm.llmapi.llm.PreprocessedInputs</p>
 </dd>
 </dl>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>If this call raises, the multimodal exports carried by
+<code class="docutils literal notranslate"><span class="pre">disaggregated_params</span></code> are released; do not resubmit or release them.</p>
+</div>
 </dd></dl>
 
 <dl class="py method">
@@ -1386,6 +1463,11 @@ parked memory type.</p>
 <dd><em class="sig-param"><span class="n"><span class="pre">num_steps</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">start_step</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">0</span></span></em>,</dd>
 <dd><em class="sig-param"><span class="n"><span class="pre">activities</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">List</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">]</span></span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="o"><span class="pre">*</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">with_stack</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">record_shapes</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">True</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">profile_memory</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">bool</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">profile_prefix</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
 </dl>
 
 <span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#tensorrt_llm.llmapi.LLM.start_profile" title="Link to this definition">#</a></dt>
@@ -1393,27 +1475,38 @@ parked memory type.</p>
 <p>Mirrors the <code class="docutils literal notranslate"><span class="pre">TLLM_PROFILE_START_STOP</span></code> / <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILE_TRACE</span></code>
 environment-variable behaviour but can be triggered at runtime (for
 example via the <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> <code class="docutils literal notranslate"><span class="pre">/start_profile</span></code> HTTP endpoint).</p>
-<p>See <code class="docutils literal notranslate"><span class="pre">PyExecutor.start_profile</span></code> for full argument semantics.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>output_dir</strong> (<em>str</em><em>, </em><em>optional</em>) – Directory where chrome traces are
-written. If <code class="docutils literal notranslate"><span class="pre">None</span></code>, falls back to the
+<li><p><strong>output_dir</strong> (<em>str</em><em>, </em><em>optional</em>) – Directory where chrome traces
+are written on every rank (also accepts <code class="docutils literal notranslate"><span class="pre">os.PathLike</span></code> at
+runtime). If <code class="docutils literal notranslate"><span class="pre">None</span></code>, falls back to the
 <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code> environment variable and finally
-to a temporary directory. Defaults to None.</p></li>
+to a temporary directory created by rank 0 (peers reuse it
+when accessible and safe, or fall back to a local temporary
+directory). For a multi-node job, pass a shared directory
+visible to all ranks.</p></li>
 <li><p><strong>num_steps</strong> (<em>int</em><em>, </em><em>optional</em>) – Number of engine iterations to
 capture. When set, the engine stops the window automatically
 and <code class="docutils literal notranslate"><span class="pre">stop_profile</span></code> does not need to be called. When
 <code class="docutils literal notranslate"><span class="pre">None</span></code>, profiling runs until <code class="docutils literal notranslate"><span class="pre">stop_profile</span></code> is called.
 Defaults to None.</p></li>
-<li><p><strong>start_step</strong> (<em>int</em>) – Additional iterations to skip before profiling actually begins, relative to the current iteration counter. Defaults to 0.</p></li>
-<li><p><strong>activities</strong> (<em>List</em><em>[</em><em>str</em><em>]</em><em>, </em><em>optional</em>) – Subset of
-<code class="docutils literal notranslate"><span class="pre">[&quot;CPU&quot;,</span> <span class="pre">&quot;GPU&quot;,</span> <span class="pre">&quot;CUDA_PROFILER&quot;]</span></code> selecting which profiler
-activities to record. When <code class="docutils literal notranslate"><span class="pre">CUDA_PROFILER</span></code> is the only
-entry, <code class="docutils literal notranslate"><span class="pre">torch.profiler</span></code> is not started so only
-<code class="docutils literal notranslate"><span class="pre">cudaProfilerStart</span></code>/<code class="docutils literal notranslate"><span class="pre">cudaProfilerStop</span></code> brackets run,
-which is suitable for nsys capture. Defaults to None, which
-resolves to <code class="docutils literal notranslate"><span class="pre">[&quot;CPU&quot;,</span> <span class="pre">&quot;GPU&quot;]</span></code>.</p></li>
+<li><p><strong>start_step</strong> (<em>int</em>) – Iterations to skip before profiling. Defaults to 0.</p></li>
+<li><p><strong>activities</strong> (<em>List</em><em>[</em><em>str</em><em>]</em><em>, </em><em>optional</em>) – Case-insensitive activity names
+from CPU, GPU (alias CUDA), XPU, MEM, and CUDA_PROFILER.
+Defaults to CPU and GPU. Mixed XPU/non-XPU rank groups are
+unsupported. MEM enables memory profiling and selects CPU and
+GPU if no torch activity is specified. CUDA_PROFILER by itself
+uses only CUDA profiler start and stop markers for capture
+tools such as Nsight Systems.</p></li>
+<li><p><strong>with_stack</strong> (<em>bool</em>) – Record source stack traces. Defaults to False.</p></li>
+<li><p><strong>record_shapes</strong> (<em>bool</em>) – Record operator input shapes. Defaults to True.</p></li>
+<li><p><strong>profile_memory</strong> (<em>bool</em>) – Track tensor memory allocations. Defaults to False.
+Requires a torch activity or MEM.</p></li>
+<li><p><strong>profile_prefix</strong> (<em>str</em><em>, </em><em>optional</em>) – Prefix for each trace filename.
+Must be non-empty and contain no path separators, <code class="docutils literal notranslate"><span class="pre">..</span></code>, or NUL bytes.
+The trace basename must fit within 240 UTF-8 bytes and the
+target filesystem’s <code class="docutils literal notranslate"><span class="pre">NAME_MAX</span></code>.</p></li>
 </ul>
 </dd>
 </dl>
@@ -1422,7 +1515,12 @@ resolves to <code class="docutils literal notranslate"><span class="pre">[&quot;
 <dl class="py method">
 <dt class="sig sig-object py" id="tensorrt_llm.llmapi.LLM.stop_profile">
 <span class="sig-name descname"><span class="pre">stop_profile</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#tensorrt_llm.llmapi.LLM.stop_profile" title="Link to this definition">#</a></dt>
-<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Stop any in-progress runtime profiling.</p>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Cancel a scheduled profile or stop an active profile and flush its traces.</p>
+<p>For runtime windows, waits for all ranks to finish flushing and raises
+on timeout or export failure. For environment-var driven windows
+(<code class="docutils literal notranslate"><span class="pre">TLLM_PROFILE_START_STOP</span></code>), broadcasts the stop to all ranks and
+waits for rank 0’s local window to finish (peer env windows stop at the
+same iteration without being awaited).</p>
 </dd></dl>
 
 <dl class="py property">
@@ -1433,13 +1531,52 @@ resolves to <code class="docutils literal notranslate"><span class="pre">[&quot;
 
 <dl class="py property">
 <dt class="sig sig-object py" id="id3">
-<em class="property"><span class="pre">property</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">llm_id</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">str</span></em><a class="headerlink" href="#id3" title="Link to this definition">#</a></dt>
-<dd><p><code class="tag beta docutils literal notranslate"><span class="pre">beta</span></code> None</p>
+<em class="property"><span class="pre">property</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">engine_dead</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">bool</span></em><a class="headerlink" href="#id3" title="Link to this definition">#</a></dt>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Whether the engine is known dead (a worker died or a fatal error was recorded).</p>
+<p>False when the LLM has no generation executor (<code class="docutils literal notranslate"><span class="pre">encode_only=True</span></code>,
+or after <code class="docutils literal notranslate"><span class="pre">shutdown()</span></code>).</p>
 </dd></dl>
 
 <dl class="py property">
 <dt class="sig sig-object py" id="id4">
-<em class="property"><span class="pre">property</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">startup_metrics</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">dict</span></em><a class="headerlink" href="#id4" title="Link to this definition">#</a></dt>
+<em class="property"><span class="pre">property</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">executor_available</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">bool</span></em><a class="headerlink" href="#id4" title="Link to this definition">#</a></dt>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Whether a generation executor is currently attached to this LLM.</p>
+<p>False for <code class="docutils literal notranslate"><span class="pre">encode_only=True</span></code>, before executor creation, or after
+<code class="docutils literal notranslate"><span class="pre">shutdown()</span></code> has released the executor. Remains True while the
+executor is still attached during graceful shutdown.</p>
+</dd></dl>
+
+<dl class="py property">
+<dt class="sig sig-object py" id="id5">
+<em class="property"><span class="pre">property</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">fatal_error</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">BaseException</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></em><a class="headerlink" href="#id5" title="Link to this definition">#</a></dt>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> The unrecoverable engine error the executor recorded, if any.</p>
+<p>None when no fatal error was recorded or the LLM has no generation
+executor (<code class="docutils literal notranslate"><span class="pre">encode_only=True</span></code>, or after <code class="docutils literal notranslate"><span class="pre">shutdown()</span></code>).</p>
+</dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="tensorrt_llm.llmapi.LLM.input_processor">
+<span class="sig-name descname"><span class="pre">input_processor</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">InputProcessor</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">BaseMultimodalInputProcessor</span></em><a class="headerlink" href="#tensorrt_llm.llmapi.LLM.input_processor" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+<dl class="py property">
+<dt class="sig sig-object py" id="id6">
+<em class="property"><span class="pre">property</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">llm_id</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">str</span></em><a class="headerlink" href="#id6" title="Link to this definition">#</a></dt>
+<dd><p><code class="tag beta docutils literal notranslate"><span class="pre">beta</span></code> None</p>
+</dd></dl>
+
+<dl class="py property">
+<dt class="sig sig-object py" id="id7">
+<em class="property"><span class="pre">property</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">shutdown_started</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">bool</span></em><a class="headerlink" href="#id7" title="Link to this definition">#</a></dt>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Whether shutdown of the generation executor has begun.</p>
+<p>True once <code class="docutils literal notranslate"><span class="pre">shutdown()</span></code> was called or the executor started shutting
+down after a fatal error. False for <code class="docutils literal notranslate"><span class="pre">encode_only=True</span></code>, which has no
+generation executor.</p>
+</dd></dl>
+
+<dl class="py property">
+<dt class="sig sig-object py" id="id8">
+<em class="property"><span class="pre">property</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">startup_metrics</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">dict</span></em><a class="headerlink" href="#id8" title="Link to this definition">#</a></dt>
 <dd><p><code class="tag beta docutils literal notranslate"><span class="pre">beta</span></code> Cache and return rank-0 startup metrics.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Returns<span class="colon">:</span></dt>
@@ -1452,8 +1589,8 @@ resolves to <code class="docutils literal notranslate"><span class="pre">[&quot;
 </dd></dl>
 
 <dl class="py property">
-<dt class="sig sig-object py" id="id5">
-<em class="property"><span class="pre">property</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">tokenizer</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">TokenizerBase</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></em><a class="headerlink" href="#id5" title="Link to this definition">#</a></dt>
+<dt class="sig sig-object py" id="id9">
+<em class="property"><span class="pre">property</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">tokenizer</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">TokenizerBase</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></em><a class="headerlink" href="#id9" title="Link to this definition">#</a></dt>
 <dd></dd></dl>
 
 </dd></dl>
@@ -1514,7 +1651,12 @@ resolves to <code class="docutils literal notranslate"><span class="pre">[&quot;
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.LLM.llm_id"><code class="docutils literal notranslate"><span class="pre">llm_id</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.LLM.disaggregated_params"><code class="docutils literal notranslate"><span class="pre">disaggregated_params</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.LLM.startup_metrics"><code class="docutils literal notranslate"><span class="pre">startup_metrics</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.LLM.fatal_error"><code class="docutils literal notranslate"><span class="pre">fatal_error</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.LLM.shutdown_started"><code class="docutils literal notranslate"><span class="pre">shutdown_started</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.LLM.engine_dead"><code class="docutils literal notranslate"><span class="pre">engine_dead</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.LLM.executor_available"><code class="docutils literal notranslate"><span class="pre">executor_available</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.LLM.__init__"><code class="docutils literal notranslate"><span class="pre">__init__()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.LLM.check_health"><code class="docutils literal notranslate"><span class="pre">check_health()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.LLM.encode"><code class="docutils literal notranslate"><span class="pre">encode()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.LLM.generate"><code class="docutils literal notranslate"><span class="pre">generate()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.LLM.generate_async"><code class="docutils literal notranslate"><span class="pre">generate_async()</span></code></a></li>
@@ -1533,9 +1675,14 @@ resolves to <code class="docutils literal notranslate"><span class="pre">[&quot;
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.LLM.start_profile"><code class="docutils literal notranslate"><span class="pre">start_profile()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.LLM.stop_profile"><code class="docutils literal notranslate"><span class="pre">stop_profile()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id0"><code class="docutils literal notranslate"><span class="pre">disaggregated_params</span></code></a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id3"><code class="docutils literal notranslate"><span class="pre">llm_id</span></code></a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id4"><code class="docutils literal notranslate"><span class="pre">startup_metrics</span></code></a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id5"><code class="docutils literal notranslate"><span class="pre">tokenizer</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id3"><code class="docutils literal notranslate"><span class="pre">engine_dead</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id4"><code class="docutils literal notranslate"><span class="pre">executor_available</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id5"><code class="docutils literal notranslate"><span class="pre">fatal_error</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.LLM.input_processor"><code class="docutils literal notranslate"><span class="pre">input_processor</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id6"><code class="docutils literal notranslate"><span class="pre">llm_id</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id7"><code class="docutils literal notranslate"><span class="pre">shutdown_started</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id8"><code class="docutils literal notranslate"><span class="pre">startup_metrics</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id9"><code class="docutils literal notranslate"><span class="pre">tokenizer</span></code></a></li>
 </ul>
 </li>
 </ul>
@@ -1629,9 +1776,9 @@ resolves to <code class="docutils literal notranslate"><span class="pre">[&quot;
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

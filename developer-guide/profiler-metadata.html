@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -746,11 +747,18 @@ not reconfigure either language. Native applications call
 at their startup boundary. Native initialization is thread safe; probes remain
 inactive until initialization. Do not initialize from a collective, profiler
 callback, ABI entry point or shared-library static initializer.</p>
-<p>Native NCCL metadata scopes require <code class="docutils literal notranslate"><span class="pre">ENABLE_NCCL_PROFILING</span></code>, which defaults
-to OFF. Runtime selection cannot enable instrumentation omitted at build time.
-The capability is exposed by <code class="docutils literal notranslate"><span class="pre">tensorrt_llm.bindings.BuildInfo.ENABLE_NCCL_PROFILING</span></code>.
-Native nanobind metadata scopes are not yet instrumented in this layer; the
-<code class="docutils literal notranslate"><span class="pre">nanobind</span></code> selector token is reserved.</p>
+<p><code class="docutils literal notranslate"><span class="pre">ENABLE_NCCL_PROFILING</span></code> and <code class="docutils literal notranslate"><span class="pre">ENABLE_NANOBIND_PROFILING</span></code> default to OFF.
+Runtime selection cannot enable instrumentation omitted at build time. Build
+capabilities are exposed by <code class="docutils literal notranslate"><span class="pre">tensorrt_llm.bindings.BuildInfo</span></code>.</p>
+<p>To compile the profiling-enabled nanobind dispatcher and adapter on Linux, run
+the native profiler tests from the repository root in a TRT-LLM build environment.
+This builds the <code class="docutils literal notranslate"><span class="pre">profilerTest</span></code> target and its dependencies without packaging a wheel.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python3<span class="w"> </span>scripts/build_wheel.py<span class="w"> </span>--configure-only<span class="w"> </span>-b<span class="w"> </span>Release<span class="w"> </span>--build_dir<span class="w"> </span>cpp/build-profiler<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>-D<span class="w"> </span><span class="nv">ENABLE_NANOBIND_PROFILING</span><span class="o">=</span>ON
+cmake<span class="w"> </span>--build<span class="w"> </span>cpp/build-profiler<span class="w"> </span>--target<span class="w"> </span>profilerTest<span class="w"> </span>-j<span class="w"> </span><span class="m">4</span>
+ctest<span class="w"> </span>--test-dir<span class="w"> </span>cpp/build-profiler<span class="w"> </span>-R<span class="w"> </span><span class="s1">'^Profiler'</span><span class="w"> </span>--output-on-failure<span class="w"> </span>--no-tests<span class="o">=</span>error
+</pre></div>
+</div>
 </section>
 <section id="capture-prerequisites-and-output-formats">
 <h2>Capture prerequisites and output formats<a class="headerlink" href="#capture-prerequisites-and-output-formats" title="Link to this heading">#</a></h2>
@@ -888,6 +896,38 @@ communication completion. Profiling introduces scope and metadata overhead.</p>
 not covered by <code class="docutils literal notranslate"><span class="pre">MPIDist</span></code> annotations. A missing scope cannot establish that no
 communication occurred.</p>
 </section>
+<section id="nanobind-binding-coverage-and-compatibility">
+<h2>Nanobind binding coverage and compatibility<a class="headerlink" href="#nanobind-binding-coverage-and-compatibility" title="Link to this heading">#</a></h2>
+<p>Build with <code class="docutils literal notranslate"><span class="pre">ENABLE_NANOBIND_PROFILING=ON</span></code>; no NCCL profiling dependency is
+required. <code class="docutils literal notranslate"><span class="pre">tensorrt_llm.bindings.BuildInfo.ENABLE_NANOBIND_PROFILING</span></code> is a Python
+bool in both configurations. OFF builds retain the upstream dispatch paths.
+ON scopes are named <code class="docutils literal notranslate"><span class="pre">trtllm::nanobind::&lt;module&gt;.&lt;qualname&gt;</span></code>. All four pinned
+function vectorcall paths are covered, including rejected arguments and
+exceptions. Bound methods and constructors delegate to those paths without
+adding a second scope. Native startup and probes use the existing native
+shared-core implementation, not a second embedded selector.</p>
+<p>Names are extracted only for active callbacks. Direct Tensor positional and
+keyword arguments are inspected only when callbacks request inputs; nested
+containers are not traversed. Metadata uses region <code class="docutils literal notranslate"><span class="pre">nanobind</span></code> and the fields
+<code class="docutils literal notranslate"><span class="pre">nanobind.tensor_count</span></code> (int64) and <code class="docutils literal notranslate"><span class="pre">nanobind.tensor.&lt;index&gt;.shape</span></code> (int64 list),
+<code class="docutils literal notranslate"><span class="pre">.stride</span></code> (int64 list for strided tensors), <code class="docutils literal notranslate"><span class="pre">.dtype</span></code> and <code class="docutils literal notranslate"><span class="pre">.device</span></code> (strings).
+Indices follow positional arguments then keyword values, including self when
+it is a Tensor. Tensor handles are copied without reading data or synchronizing
+devices; Python Tensor subclasses are recognized by their concrete C subtype.
+Symbolic shape/stride failures can omit the observational scope, never the call.</p>
+<p>The private Tensor adapter requires PyTorch 2.14 or newer and the full, GIL-enabled
+CPython API. The pinned nanobind version is recorded in
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/blob/main/3rdparty/fetch_content.json"><code class="docutils literal notranslate"><span class="pre">3rdparty/fetch_content.json</span></code></a>.
+Validation currently covers PyTorch 2.14; newer minors still need compatibility
+validation. Stable Python ABI and free-threaded Python are unsupported. Revalidate private headers and adapter/vectorcall
+behavior when updating either dependency. OFF builds do not include the private
+adapter. Source overrides must include the checked-in dispatcher patch; configure
+time checks reject incompatible overrides when profiling is enabled.</p>
+<p>Setup and cleanup preserve the current Python error type, value and traceback.
+Name extraction, metadata and profiler failures remain observational. The scopes
+cover host binding dispatch, not GPU execution or graph replay, and do not replace
+executor-thread profiler start/stop.</p>
+</section>
 </section>
 
 
@@ -944,6 +984,7 @@ communication occurred.</p>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#trtllm1-envelope">TRTLLM1 envelope</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#scope-and-ownership-behavior">Scope and ownership behavior</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mpi-operations">MPI operations</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#nanobind-binding-coverage-and-compatibility">Nanobind binding coverage and compatibility</a></li>
 </ul>
   </nav></div>
 
@@ -1035,9 +1076,9 @@ communication occurred.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

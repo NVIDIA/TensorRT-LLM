@@ -64,7 +64,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -81,7 +81,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -417,7 +417,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -607,6 +607,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="current nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -789,20 +790,23 @@
 <section id="quantized-attention">
 <h3>Quantized Attention<a class="headerlink" href="#quantized-attention" title="Link to this heading">#</a></h3>
 <p>An attention OP performs two matrix multiplications around softmax: <code class="docutils literal notranslate"><span class="pre">QKᵀ</span></code> produces attention scores, and <code class="docutils literal notranslate"><span class="pre">PV</span></code> linearly combines the V vectors with weights given by the softmax probabilities P. SAGE Attention quantizes the operands of both operations, allowing <code class="docutils literal notranslate"><span class="pre">QKᵀ</span></code> and <code class="docutils literal notranslate"><span class="pre">PV</span></code> to use 8-bit paths. <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> SAGE recipe follows the <a class="reference external" href="https://arxiv.org/abs/2411.10958">SageAttention2</a> line of work, using INT8 or FP8 for <code class="docutils literal notranslate"><span class="pre">QKᵀ</span></code> and FP8 for <code class="docutils literal notranslate"><span class="pre">PV</span></code>.</p>
-<p>A quantization block is a group of values that shares one scale. The five fields in <code class="docutils literal notranslate"><span class="pre">quant_attention_config</span></code> define the low-precision formats and scaling granularity used by SAGE Attention:</p>
+<p>A quantization block is a group of values that shares one scale. The SAGE Attention recipe uses the following formats and scaling granularities:</p>
 <ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">sage_attention</span></code> selects SAGE Attention. Omitting <code class="docutils literal notranslate"><span class="pre">algorithm</span></code> selects the default recipe, which uses per-tensor scales on <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> and accepts no block-size fields.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">qk_dtype</span></code> selects the low-precision format for <code class="docutils literal notranslate"><span class="pre">QKᵀ</span></code>. The <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> SAGE attention kernels support <code class="docutils literal notranslate"><span class="pre">int8</span></code> and <code class="docutils literal notranslate"><span class="pre">fp8</span></code>; this post uses <code class="docutils literal notranslate"><span class="pre">int8</span></code>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">v_dtype</span></code> selects the low-precision format for <code class="docutils literal notranslate"><span class="pre">PV</span></code>. The <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> SAGE attention kernels currently only support <code class="docutils literal notranslate"><span class="pre">fp8</span></code> (E4M3).</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">q_block_size</span></code> is the number of consecutive query tokens that share a Q scale. A value of <code class="docutils literal notranslate"><span class="pre">1</span></code> gives each query token its own scale.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">k_block_size</span></code> is the number of consecutive key tokens that share a K scale. A value of <code class="docutils literal notranslate"><span class="pre">16</span></code> shares one scale across 16 key tokens.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">v_block_size</span></code> controls scaling along the hidden dimension of V. The value <code class="docutils literal notranslate"><span class="pre">1</span></code> gives each V channel within an attention head its own scale, computed across the tokens.</p></li>
+<li><p>V uses one scale per channel within each attention head, computed across the tokens. TensorRT LLM releases from 1.3.0rc26 through 1.4.0rc5 use <code class="docutils literal notranslate"><span class="pre">v_block_size:</span> <span class="pre">1</span></code> to select this granularity.</p></li>
 </ul>
 </section>
 <section id="sparse-attention-with-skip-softmax">
 <h3>Sparse Attention with Skip Softmax<a class="headerlink" href="#sparse-attention-with-skip-softmax" title="Link to this heading">#</a></h3>
 <p><a class="reference internal" href="blog16_Accelerating_Long_Context_Inference_with_Skip_Softmax_Attention.html"><span class="std std-doc">Skip Softmax Attention</span></a>, also known as <a class="reference external" href="https://arxiv.org/abs/2512.12087">BLASST</a>, keeps the <code class="docutils literal notranslate"><span class="pre">QKᵀ</span></code> calculation but rejects score blocks that fall sufficiently below the running maximum. For query row <span class="math notranslate nohighlight">\(i\)</span> and KV block <span class="math notranslate nohighlight">\(j\)</span>, the block is negligible when</p>
 <div class="math notranslate nohighlight">
-\[\exp(\tilde{m}_i^{(j)} - m_i^{(j)}) &lt; \lambda,\]</div>
+\[
+\exp(\tilde{m}_i^{(j)} - m_i^{(j)}) &lt; \lambda,
+\]</div>
 <p>where <span class="math notranslate nohighlight">\(\tilde{m}_i^{(j)}\)</span> is the maximum score in the current block, <span class="math notranslate nohighlight">\(m_i^{(j)}\)</span> is the running maximum, and <span class="math notranslate nohighlight">\(\lambda\)</span> is the threshold. A larger <span class="math notranslate nohighlight">\(\lambda\)</span> rejects more blocks. Rejected blocks skip exponentiation and the corresponding <code class="docutils literal notranslate"><span class="pre">PV</span></code> accumulation.</p>
 <p>Because the score distribution depends on the input, a fixed threshold <span class="math notranslate nohighlight">\(\lambda\)</span> does not guarantee fixed sparsity. To make sparsity easier to control, NVIDIA ModelOpt can calibrate a formula that maps a desired <code class="docutils literal notranslate"><span class="pre">target_sparsity</span></code> to the threshold and store it in the checkpoint configuration. See the <a class="reference external" href="https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/diffusers/sparsity">ModelOpt Wan 2.2 Skip Softmax example</a> for the calibration workflow. With this metadata, two controls shape the quality-speed tradeoff:</p>
 <ul class="simple">
@@ -838,7 +842,7 @@
 <td class="text-left"><p>40 steps; guidance 4.0 for the high-noise expert and 3.0 for the low-noise expert</p></td>
 </tr>
 <tr class="row-even"><td class="text-left"><p>Attention paths</p></td>
-<td class="text-left"><p>Dense, or SAGE with INT8 <code class="docutils literal notranslate"><span class="pre">QKᵀ</span></code>, FP8 <code class="docutils literal notranslate"><span class="pre">PV</span></code>, and Q/K/V block sizes of 1/16/1</p></td>
+<td class="text-left"><p>Dense, or SAGE with INT8 <code class="docutils literal notranslate"><span class="pre">QKᵀ</span></code>, FP8 <code class="docutils literal notranslate"><span class="pre">PV</span></code>, and Q/K block sizes of 1/16 with per-channel V scales</p></td>
 </tr>
 </tbody>
 </table>
@@ -998,18 +1002,18 @@
 </section>
 <section id="reproduction">
 <h2>Reproduction<a class="headerlink" href="#reproduction" title="Link to this heading">#</a></h2>
-<p>The commands below target TensorRT LLM 1.3.0rc26. The ModelOpt <a class="reference external" href="https://huggingface.co/nvidia/Wan2.2-T2V-A14B-Diffusers-FP8">static FP8 per-tensor checkpoint</a> or the <a class="reference external" href="https://huggingface.co/nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4">static NVFP4 checkpoint</a> has contained the Skip Softmax calibration config, and you may need to manually copy the configs into the official BF16 checkpoint for reproduction.</p>
+<p>The measurements use TensorRT LLM 1.3.0rc26. The ModelOpt <a class="reference external" href="https://huggingface.co/nvidia/Wan2.2-T2V-A14B-Diffusers-FP8">static FP8 per-tensor checkpoint</a> or the <a class="reference external" href="https://huggingface.co/nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4">static NVFP4 checkpoint</a> has contained the Skip Softmax calibration config, and you may need to manually copy the configs into the official BF16 checkpoint for reproduction.</p>
 <section id="visualgen-configuration">
 <h3>VisualGen configuration<a class="headerlink" href="#visualgen-configuration" title="Link to this heading">#</a></h3>
-<p>Save the following configuration as <code class="docutils literal notranslate"><span class="pre">visual_gen.yaml</span></code>. It enables SAGE and the conservative Skip Softmax setting used by the stars in Figure 2:</p>
+<p>For TensorRT LLM builds that include the quantized attention format introduced in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/pull/23019">PR #23019</a> after 1.4.0rc5, save the following configuration as <code class="docutils literal notranslate"><span class="pre">visual_gen.yaml</span></code>. It enables SAGE and the conservative Skip Softmax setting used by the stars in Figure 2:</p>
 <div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">attention_config</span><span class="p">:</span>
 <span class="w">  </span><span class="nt">backend</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">TRTLLM</span>
 <span class="w">  </span><span class="nt">quant_attention_config</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">algorithm</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">sage_attention</span>
 <span class="w">    </span><span class="nt">qk_dtype</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">int8</span>
 <span class="w">    </span><span class="nt">v_dtype</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">fp8</span>
 <span class="w">    </span><span class="nt">q_block_size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1</span>
 <span class="w">    </span><span class="nt">k_block_size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">16</span>
-<span class="w">    </span><span class="nt">v_block_size</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1</span>
 <span class="w">  </span><span class="nt">sparse_attention_config</span><span class="p">:</span>
 <span class="w">    </span><span class="nt">algorithm</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">skip_softmax</span>
 <span class="w">    </span><span class="nt">target_sparsity</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">0.75</span>
@@ -1020,6 +1024,7 @@
 <span class="w">  </span><span class="nt">enable_autotune</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span>
 </pre></div>
 </div>
+<p>For TensorRT LLM releases from 1.3.0rc26 through 1.4.0rc5, remove <code class="docutils literal notranslate"><span class="pre">algorithm:</span> <span class="pre">sage_attention</span></code> and add <code class="docutils literal notranslate"><span class="pre">v_block_size:</span> <span class="pre">1</span></code> under <code class="docutils literal notranslate"><span class="pre">quant_attention_config</span></code>. The <a class="reference internal" href="../../features/visualgen-quantized-attention.html"><span class="std std-doc">VisualGen Quantized Attention guide</span></a> describes the current configuration fields.</p>
 <p>SAGE Attention and Skip Softmax can be disabled independently by removing the <code class="docutils literal notranslate"><span class="pre">quant_attention_config</span></code> and <code class="docutils literal notranslate"><span class="pre">sparse_attention_config</span></code> blocks, respectively. See <a class="reference internal" href="#attention-optimizations">Attention Optimizations</a> for the meaning of each option.</p>
 <p>For a model that does not yet have a prequantized checkpoint, dynamic quantization can be applied to its BF16 checkpoint by adding a top-level <code class="docutils literal notranslate"><span class="pre">quant_config</span></code> block:</p>
 <div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">quant_config</span><span class="p">:</span>
@@ -1284,9 +1289,9 @@ trtllm-serve<span class="w"> </span><span class="s2">"</span><span class="nv">$M
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

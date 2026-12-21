@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -716,7 +717,7 @@
 <h2>Quick Start<a class="headerlink" href="#quick-start" title="Link to this heading">#</a></h2>
 <p>The maximum draft length is controlled by <code class="docutils literal notranslate"><span class="pre">max_draft_len</span></code>. EAGLE 3 and single-layer MTP-Eagle (<code class="docutils literal notranslate"><span class="pre">use_mtp_vanilla=False</span></code>) can optionally generate a <a class="reference internal" href="#dynamic-tree-mode">dynamic draft tree</a> with <code class="docutils literal notranslate"><span class="pre">use_dynamic_tree=True</span></code>. For supported linear drafting modes, advanced runtime controls can adjust draft length or disable speculation as the batch size or acceptance rate changes. See <a class="reference internal" href="#advanced-runtime-controls">Advanced runtime controls</a> for supported modes, examples, and current limitations.</p>
 <section id="draft-target">
-<span id="drafttarget"></span><h3>Draft/Target<a class="headerlink" href="#draft-target" title="Link to this heading">#</a></h3>
+<h3>Draft/Target<a class="headerlink" href="#draft-target" title="Link to this heading">#</a></h3>
 <p>Draft/target is the simplest form of speculative decoding. In this approach, an arbitrary draft model is used to produce draft tokens. It is important to make sure that the draft and target models were trained with the same tokenizer, else the acceptance rate is extremely low and performance is regressed.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.llmapi</span><span class="w"> </span><span class="kn">import</span> <span class="n">DraftTargetDecodingConfig</span>
 
@@ -884,6 +885,25 @@ default.</p>
 <span class="n">llm</span> <span class="o">=</span> <span class="n">LLM</span><span class="p">(</span><span class="s2">"/path/to/target_model"</span><span class="p">,</span> <span class="n">speculative_config</span><span class="o">=</span><span class="n">speculative_config</span><span class="p">)</span>
 </pre></div>
 </div>
+<section id="dflash-drafts-of-another-width">
+<h4>DFlash drafts of another width<a class="headerlink" href="#dflash-drafts-of-another-width" title="Link to this heading">#</a></h4>
+<p>A DFlash draft can have a hidden size other than its target’s, usually a smaller
+one, as trained and exported by Model Optimizer or SpecForge. Its config sets
+<code class="docutils literal notranslate"><span class="pre">target_hidden_size</span></code> to the target’s hidden size, and its checkpoint has these
+weights:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">input_adapter.weight</span></code> with shape <code class="docutils literal notranslate"><span class="pre">[hidden_size,</span> <span class="pre">target_hidden_size]</span></code>, which
+maps the target’s token embeddings to the draft’s width.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">output_adapter.weight</span></code> with shape <code class="docutils literal notranslate"><span class="pre">[target_hidden_size,</span> <span class="pre">hidden_size]</span></code>, which
+maps the draft’s output back to the width of the target’s LM head.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">fc.weight</span></code> with shape <code class="docutils literal notranslate"><span class="pre">[hidden_size,</span> <span class="pre">len(target_layer_ids)</span> <span class="pre">*</span> <span class="pre">target_hidden_size]</span></code>,
+as for any DFlash draft.</p></li>
+</ul>
+<p>Both adapters are bias-free. A checkpoint that misses one of these fails at
+startup or at load time with an error that names it. Only plain DFlash drafts
+can differ in width from the target. DFlash 2, LiLiCorr, DSpark and Laguna
+drafts reject such a config.</p>
+</section>
 <section id="dflash-draft-kv-cache">
 <h4>DFlash draft KV cache<a class="headerlink" href="#dflash-draft-kv-cache" title="Link to this heading">#</a></h4>
 <p>With <code class="docutils literal notranslate"><span class="pre">attention_backend=&quot;TRTLLM&quot;</span></code>, TRTLLM target attention, and the default
@@ -931,7 +951,7 @@ worker log reports <code class="docutils literal notranslate"><span class="pre">
 startup.</p>
 </section>
 <section id="prefix-cache-hits-context-recompute-tail">
-<span id="prefix-cache-hits-context_recompute_tail"></span><h4>Prefix-cache hits (<code class="docutils literal notranslate"><span class="pre">context_recompute_tail</span></code>)<a class="headerlink" href="#prefix-cache-hits-context-recompute-tail" title="Link to this heading">#</a></h4>
+<h4>Prefix-cache hits (<code class="docutils literal notranslate"><span class="pre">context_recompute_tail</span></code>)<a class="headerlink" href="#prefix-cache-hits-context-recompute-tail" title="Link to this heading">#</a></h4>
 <p>DFlash and standalone DSpark drafters attend to K/V projected from target hidden states, and
 the target only produces hidden states for tokens it runs a forward on. With KV-cache block
 reuse on, a request that hits a cached prefix skips those tokens, so the drafter sees only the
@@ -1227,6 +1247,17 @@ use the checkpoint’s MXFP8 attention and capture projections. Set <code class=
 disable these attention-DP MXFP8 projections. The sharded attention-TP fast
 path uses the attention modules’ native FP8 weights separately.</p>
 </section>
+<section id="dspark-draft-attention-on-gb300">
+<h3>DSpark draft attention on GB300<a class="headerlink" href="#dspark-draft-attention-on-gb300" title="Link to this heading">#</a></h3>
+<p>The native BF16 operator on GB300 (SM103) accepts eligible eight-head calls
+at per-rank batch sizes 1–4 and 8 or larger. DeepSeek-V4.1 attention TP also
+limits its fused caller to <code class="docutils literal notranslate"><span class="pre">batch</span> <span class="pre">×</span> <span class="pre">draft</span> <span class="pre">tokens</span> <span class="pre">&lt;=</span> <span class="pre">64</span></code>. To use CuTe DSL, set
+<code class="docutils literal notranslate"><span class="pre">TRTLLM_ENABLE_DSPARK_SM103_H8=0</span></code> before engine creation. The default enables
+the native kernel, as do <code class="docutils literal notranslate"><span class="pre">1</span></code> and <code class="docutils literal notranslate"><span class="pre">true</span></code>. CuTe-eligible calls use CuTe DSL if
+the native operator is unavailable or declines the call. The engine requires
+a build that supports its GPU. CUDA Graph replay keeps the path selected at
+capture time.</p>
+</section>
 <section id="dspark-stage-0-token-table">
 <h3>DSpark stage-0 token table<a class="headerlink" href="#dspark-stage-0-token-table" title="Link to this heading">#</a></h3>
 <p>Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_DSPARK_STAGE0_TABLE=1</span></code> to enable the optional DeepSeek-V4.1 stage-0
@@ -1245,6 +1276,18 @@ the table.</p>
 one-generation speculative CUDA graphs that might read it. Those captures
 run eagerly for the rest of the process. Leave the table disabled to retain
 batch-one graph replay across refits.</p>
+</section>
+<section id="dspark-markov-chain-on-sm103-b300-and-gb300">
+<h3>DSpark Markov chain on SM103 (B300 and GB300)<a class="headerlink" href="#dspark-markov-chain-on-sm103-b300-and-gb300" title="Link to this heading">#</a></h3>
+<p>DeepSeek-V4.1 uses the native Markov hop for eligible batch-one greedy drafts
+on SM103. The path was tuned and validated on GB300 for a local full-vocabulary
+head, a Markov projection width of 256, 2–8 draft positions, and 4096 to 131072
+vocabulary entries. It uses the existing BF16 projection and FP32 score
+addition. Each hop also writes the embedding for the following hop. When the
+worker requests next-step inputs, the chain writes the bonus and draft tokens
+in the same order as the standard preparation path.</p>
+<p>Other architectures and shapes, vocabulary-sharded heads, attention-DP
+group-split heads, and builds that enable <code class="docutils literal notranslate"><span class="pre">FAST_MATH</span></code> use their existing paths.</p>
 </section>
 <section id="packed-fp4-mla-wave-planning">
 <h3>Packed FP4 MLA wave planning<a class="headerlink" href="#packed-fp4-mla-wave-planning" title="Link to this heading">#</a></h3>
@@ -1266,6 +1309,28 @@ parallelism, and MTP-Eagle does not pick them on the spec-decode fast paths.
 are numerically equivalent to the full layer’s but not bitwise identical for
 MoE draft layers, whose kernels may round differently at another row count, so
 an occasional draft token can differ.</p>
+</section>
+<section id="native-host-loop-acceleration-opt-in">
+<h3>Native host loop acceleration (opt-in)<a class="headerlink" href="#native-host-loop-acceleration-opt-in" title="Link to this heading">#</a></h3>
+<p>The one-model speculative sampler and <code class="docutils literal notranslate"><span class="pre">PyExecutor._accumulate_spec_dec_stats</span></code>
+include optional C++20 nanobind host loops (<code class="docutils literal notranslate"><span class="pre">tensorrt_llm.bindings.internal.spec_host</span></code>)
+preserving bitwise identical behavior for standard integer or unset <code class="docutils literal notranslate"><span class="pre">py_end_id</span></code>. All
+paths default to <strong>OFF</strong>. Switches accept
+<code class="docutils literal notranslate"><span class="pre">1</span></code>/<code class="docutils literal notranslate"><span class="pre">true</span></code>/<code class="docutils literal notranslate"><span class="pre">yes</span></code>/<code class="docutils literal notranslate"><span class="pre">on</span></code> to enable and <code class="docutils literal notranslate"><span class="pre">0</span></code>/<code class="docutils literal notranslate"><span class="pre">false</span></code>/<code class="docutils literal notranslate"><span class="pre">no</span></code>/<code class="docutils literal notranslate"><span class="pre">off</span></code> to disable; empty values
+are treated as unset (inheriting <code class="docutils literal notranslate"><span class="pre">TLLM_SPEC_HOST_ACCEL</span></code>), and unrecognized values log
+a one-time warning and are ignored:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">TLLM_SPEC_HOST_ACCEL</span></code>: Master opt-in switch (default <code class="docutils literal notranslate"><span class="pre">0</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TLLM_SPEC_HOST_FUSED_UPDATE</span></code>: Per-loop override for <code class="docutils literal notranslate"><span class="pre">SpecSampler.update_requests</span></code>
+(<code class="docutils literal notranslate"><span class="pre">fused_update</span></code>). Declines and falls back to Python on non-CPU/non-<code class="docutils literal notranslate"><span class="pre">int32</span></code>/non-contiguous
+host snapshots, ragged <code class="docutils literal notranslate"><span class="pre">verify_lens</span></code> steps, target-logprob steps, or non-plain request subclasses
+(<code class="docutils literal notranslate"><span class="pre">__setattr__</span></code>/<code class="docutils literal notranslate"><span class="pre">__getattr__</span></code>/<code class="docutils literal notranslate"><span class="pre">__slots__</span></code>/MRO descriptors).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TLLM_SPEC_HOST_SCAN_SAMPLE</span></code>: Per-loop override for <code class="docutils literal notranslate"><span class="pre">SpecSampler.sample_async</span></code>
+(<code class="docutils literal notranslate"><span class="pre">scan_sample2</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TLLM_SPEC_HOST_ACCUMULATE_STATS</span></code>: Per-loop override for
+<code class="docutils literal notranslate"><span class="pre">PyExecutor._accumulate_spec_dec_stats</span></code> (a no-op on requests with no verified
+draft tokens, including non-speculative models).</p></li>
+</ul>
 </section>
 </section>
 </section>
@@ -1329,6 +1394,7 @@ an occasional draft token can differ.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mtp">MTP</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#pard">PARD</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dflash">DFlash</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#dflash-drafts-of-another-width">DFlash drafts of another width</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#dflash-draft-kv-cache">DFlash draft KV cache</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#prefix-cache-hits-context-recompute-tail">Prefix-cache hits (<code class="docutils literal notranslate"><span class="pre">context_recompute_tail</span></code>)</a></li>
 </ul>
@@ -1345,9 +1411,12 @@ an occasional draft token can differ.</p>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#usage-with-trtllm-bench-and-trtllm-serve">Usage with <code class="docutils literal notranslate"><span class="pre">trtllm-bench</span></code> and <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code></a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#cuda-graph-sampling-variants">CUDA graph sampling variants</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dspark-attention-projection-precision">DSpark attention projection precision</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dspark-draft-attention-on-gb300">DSpark draft attention on GB300</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dspark-stage-0-token-table">DSpark stage-0 token table</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#dspark-markov-chain-on-sm103-b300-and-gb300">DSpark Markov chain on SM103 (B300 and GB300)</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#packed-fp4-mla-wave-planning">Packed FP4 MLA wave planning</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#draft-layer-row-picking">Draft layer row picking</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#native-host-loop-acceleration-opt-in">Native host loop acceleration (opt-in)</a></li>
 </ul>
 </li>
 </ul>
@@ -1441,9 +1510,9 @@ an occasional draft token can differ.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

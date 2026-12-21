@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -717,7 +718,7 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 <section class="tex2jax_ignore mathjax_ignore" id="deployment-guide-for-inkling-2-small-on-tensorrt-llm-blackwell">
-<span id="deployment-guide-for-inkling-2-small-on-tensorrt-llm---blackwell"></span><h1>Deployment Guide for Inkling-2-Small on TensorRT LLM - Blackwell<a class="headerlink" href="#deployment-guide-for-inkling-2-small-on-tensorrt-llm-blackwell" title="Link to this heading">#</a></h1>
+<h1>Deployment Guide for Inkling-2-Small on TensorRT LLM - Blackwell<a class="headerlink" href="#deployment-guide-for-inkling-2-small-on-tensorrt-llm-blackwell" title="Link to this heading">#</a></h1>
 <section id="introduction">
 <h2>Introduction<a class="headerlink" href="#introduction" title="Link to this heading">#</a></h2>
 <p>This deployment guide provides step-by-step instructions for running Thinking Machines’ Inkling-2-Small model with TensorRT LLM on NVIDIA GB300 GPUs. It covers the validated deployment on one 4-GPU GB300 tray: preparing the configuration, launching the server, and checking reasoning and tool-call output.</p>
@@ -769,7 +770,7 @@ SPDX-License-Identifier: Apache-2.0
 -p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span><span class="se">\</span>
 -v<span class="w"> </span>~/.cache:/root/.cache:rw<span class="w"> </span><span class="se">\</span>
 --name<span class="w"> </span>tensorrt_llm<span class="w"> </span><span class="se">\</span>
-nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc7<span class="w"> </span><span class="se">\</span>
+nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8<span class="w"> </span><span class="se">\</span>
 /bin/bash
 </pre></div>
 </div>
@@ -828,19 +829,19 @@ cat<span class="w"> </span><span class="s">&lt;&lt; EOF &gt; ${EXTRA_LLM_API_FIL
 <h3>Key YAML Options<a class="headerlink" href="#key-yaml-options" title="Link to this heading">#</a></h3>
 <p>These options are set within the YAML file passed to <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> via the <code class="docutils literal notranslate"><span class="pre">--config</span></code> argument; see the <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.TorchLlmArgs"><code class="docutils literal notranslate"><span class="pre">TorchLlmArgs</span></code> class</a> for the full reference.</p>
 <section id="tensor-parallel-size-moe-expert-parallel-size">
-<span id="tensor_parallel_size--moe_expert_parallel_size"></span><h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code> / <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code><a class="headerlink" href="#tensor-parallel-size-moe-expert-parallel-size" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code> / <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code><a class="headerlink" href="#tensor-parallel-size-moe-expert-parallel-size" title="Link to this heading">#</a></h4>
 <p>Both must be 4. Each GPU runs 12 query and 2 KV heads of every attention layer and 96 of the 384 experts of every MoE layer.</p>
 </section>
 <section id="max-seq-len-max-num-tokens">
-<span id="max_seq_len--max_num_tokens"></span><h4><code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> / <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code><a class="headerlink" href="#max-seq-len-max-num-tokens" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> / <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code><a class="headerlink" href="#max-seq-len-max-num-tokens" title="Link to this heading">#</a></h4>
 <p><code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> must be set explicitly, at most 262,144; it bounds the prompt plus the generated tokens, including reasoning. Chunked prefill is not available, so <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> must cover the longest prompt you serve. A longer prompt is rejected with <code class="docutils literal notranslate"><span class="pre">The</span> <span class="pre">prompt</span> <span class="pre">length</span> <span class="pre">(...)</span> <span class="pre">should</span> <span class="pre">not</span> <span class="pre">exceed</span> <span class="pre">max_num_tokens</span> <span class="pre">(...)</span></code>.</p>
 </section>
 <section id="cuda-graph-config-disable-overlap-scheduler-enable-chunked-prefill">
-<span id="cuda_graph_config--disable_overlap_scheduler--enable_chunked_prefill"></span><h4><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code> / <code class="docutils literal notranslate"><span class="pre">disable_overlap_scheduler</span></code> / <code class="docutils literal notranslate"><span class="pre">enable_chunked_prefill</span></code><a class="headerlink" href="#cuda-graph-config-disable-overlap-scheduler-enable-chunked-prefill" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code> / <code class="docutils literal notranslate"><span class="pre">disable_overlap_scheduler</span></code> / <code class="docutils literal notranslate"><span class="pre">enable_chunked_prefill</span></code><a class="headerlink" href="#cuda-graph-config-disable-overlap-scheduler-enable-chunked-prefill" title="Link to this heading">#</a></h4>
 <p>Required as shown: the forward runs eagerly, without CUDA graphs, the overlap scheduler or chunked prefill.</p>
 </section>
 <section id="kv-cache-config">
-<span id="kv_cache_config"></span><h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h4>
 <p><code class="docutils literal notranslate"><span class="pre">enable_block_reuse:</span> <span class="pre">false</span></code> is required: besides the KV cache, each request carries the windows of its short convolutions, which block reuse does not restore. Lower <code class="docutils literal notranslate"><span class="pre">free_gpu_memory_fraction</span></code> (default 0.9) if other processes share the GPUs.</p>
 </section>
 </section>
@@ -915,17 +916,17 @@ cat<span class="w"> </span><span class="s">&lt;&lt; EOF &gt; ${EXTRA_LLM_API_FIL
 <section id="reasoning-effort">
 <h3>Reasoning Effort<a class="headerlink" href="#reasoning-effort" title="Link to this heading">#</a></h3>
 <p>The chat template inserts a thinking-effort level into every conversation. It takes <code class="docutils literal notranslate"><span class="pre">reasoning_effort</span></code> as a number from 0 to 0.99 or as a name: <code class="docutils literal notranslate"><span class="pre">none</span></code> (0), <code class="docutils literal notranslate"><span class="pre">minimal</span></code> (0.1), <code class="docutils literal notranslate"><span class="pre">low</span></code> (0.2), <code class="docutils literal notranslate"><span class="pre">medium</span></code> (0.7), <code class="docutils literal notranslate"><span class="pre">high</span></code> (0.9), <code class="docutils literal notranslate"><span class="pre">xhigh</span></code> or <code class="docutils literal notranslate"><span class="pre">max</span></code> (0.99). The default is 0.9. Reasoning tokens count toward <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code>, so at a high effort a small <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code> can be spent on reasoning and leave <code class="docutils literal notranslate"><span class="pre">content</span></code> empty, with <code class="docutils literal notranslate"><span class="pre">finish_reason</span></code> <code class="docutils literal notranslate"><span class="pre">length</span></code>.</p>
-<p>Pass the level through <code class="docutils literal notranslate"><span class="pre">chat_template_kwargs</span></code>:</p>
+<p>Pass a name in the request-level <code class="docutils literal notranslate"><span class="pre">reasoning_effort</span></code> field, as OpenAI-compatible clients do:</p>
 <div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>curl<span class="w"> </span>http://localhost:8000/v1/chat/completions<span class="w"> </span>-H<span class="w"> </span><span class="s2">"Content-Type: application/json"</span><span class="w"> </span>-d<span class="w"> </span><span class="s1">'{</span>
 <span class="s1">    "model": "thinkingmachines/Inkling-2-Small",</span>
 <span class="s1">    "messages": [{"role": "user", "content": "What is the capital of France? Answer in one sentence."}],</span>
 <span class="s1">    "max_tokens": 1024,</span>
-<span class="s1">    "chat_template_kwargs": {"reasoning_effort": "none"}</span>
+<span class="s1">    "reasoning_effort": "none"</span>
 <span class="s1">}'</span><span class="w"> </span>-w<span class="w"> </span><span class="s2">"\n"</span>
 </pre></div>
 </div>
-<p>At <code class="docutils literal notranslate"><span class="pre">none</span></code>, the model answers without reasoning, and <code class="docutils literal notranslate"><span class="pre">reasoning_content</span></code> is empty. The OpenAI API’s request-level <code class="docutils literal notranslate"><span class="pre">reasoning_effort</span></code> field is accepted but does not reach this model’s chat template; use <code class="docutils literal notranslate"><span class="pre">chat_template_kwargs</span></code>.</p>
-<p>A thinking budget is not supported: a request that sets <code class="docutils literal notranslate"><span class="pre">thinking_token_budget</span></code>, or an Anthropic Messages request with <code class="docutils literal notranslate"><span class="pre">thinking.budget_tokens</span></code>, is rejected, because a tool call can follow the thought where a budget expects the answer. Anthropic clients send <code class="docutils literal notranslate"><span class="pre">thinking</span></code> as <code class="docutils literal notranslate"><span class="pre">adaptive</span></code> or set the effort in <code class="docutils literal notranslate"><span class="pre">output_config</span></code>; <code class="docutils literal notranslate"><span class="pre">disabled</span></code> changes nothing, since the chat template reads only the reasoning effort.</p>
+<p>At <code class="docutils literal notranslate"><span class="pre">none</span></code>, the model answers without reasoning, and <code class="docutils literal notranslate"><span class="pre">reasoning_content</span></code> is empty. The field takes the names above; for a number, pass <code class="docutils literal notranslate"><span class="pre">&quot;chat_template_kwargs&quot;:</span> <span class="pre">{&quot;reasoning_effort&quot;:</span> <span class="pre">0.5}</span></code> instead, which wins over the field when both are set. On the Responses API, <code class="docutils literal notranslate"><span class="pre">reasoning.effort</span></code> takes the same names, except <code class="docutils literal notranslate"><span class="pre">none</span></code>: there it only turns off a <code class="docutils literal notranslate"><span class="pre">thinking</span></code> flag this template does not read. To turn reasoning off on that API, pass <code class="docutils literal notranslate"><span class="pre">&quot;chat_template_kwargs&quot;:</span> <span class="pre">{&quot;reasoning_effort&quot;:</span> <span class="pre">&quot;none&quot;}</span></code>, or use <code class="docutils literal notranslate"><span class="pre">minimal</span></code> for the least reasoning.</p>
+<p>A thinking budget is not supported: a request that sets <code class="docutils literal notranslate"><span class="pre">thinking_token_budget</span></code>, or an Anthropic Messages request with <code class="docutils literal notranslate"><span class="pre">thinking.budget_tokens</span></code>, is rejected, because a tool call can follow the thought where a budget expects the answer. Anthropic clients send <code class="docutils literal notranslate"><span class="pre">thinking</span></code> as <code class="docutils literal notranslate"><span class="pre">adaptive</span></code> or <code class="docutils literal notranslate"><span class="pre">disabled</span></code>, or set the effort in <code class="docutils literal notranslate"><span class="pre">output_config</span></code>. <code class="docutils literal notranslate"><span class="pre">disabled</span></code> selects effort <code class="docutils literal notranslate"><span class="pre">none</span></code>, also when <code class="docutils literal notranslate"><span class="pre">output_config</span></code> sets an effort.</p>
 <p>Structured output needs <code class="docutils literal notranslate"><span class="pre">guided_decoding_backend:</span> <span class="pre">xgrammar</span></code> in the YAML file and is untested with this model (the feature matrix lists guided decoding as untested). Without it, a <code class="docutils literal notranslate"><span class="pre">response_format</span></code>, a Responses <code class="docutils literal notranslate"><span class="pre">text.format</span></code> or an Anthropic <code class="docutils literal notranslate"><span class="pre">output_config.format</span></code> is accepted but not enforced. With it, such a constraint (other than a structural tag) applies to the answer, which follows a thinking block, so the request opens with one even at reasoning effort <code class="docutils literal notranslate"><span class="pre">none</span></code>.</p>
 </section>
 <section id="tool-calling-test">
@@ -1017,7 +1018,6 @@ cat<span class="w"> </span><span class="s">&lt;&lt; EOF &gt; ${EXTRA_LLM_API_FIL
 <li><p><strong>The unmet condition is <code class="docutils literal notranslate"><span class="pre">KV</span> <span class="pre">cache</span> <span class="pre">manager</span> <span class="pre">V2</span> <span class="pre">(use_kv_cache_manager_v2</span> <span class="pre">true,</span> <span class="pre">not</span> <span class="pre">auto)</span></code>:</strong> the YAML file sets <code class="docutils literal notranslate"><span class="pre">kv_cache_config.use_kv_cache_manager_v2</span></code> to <code class="docutils literal notranslate"><span class="pre">auto</span></code> or <code class="docutils literal notranslate"><span class="pre">false</span></code>. Remove it, or set it to <code class="docutils literal notranslate"><span class="pre">true</span></code>.</p></li>
 <li><p><strong>A request fails with <code class="docutils literal notranslate"><span class="pre">The</span> <span class="pre">prompt</span> <span class="pre">length</span> <span class="pre">(...)</span> <span class="pre">should</span> <span class="pre">not</span> <span class="pre">exceed</span> <span class="pre">max_num_tokens</span> <span class="pre">(...)</span></code>:</strong> raise <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code>, and <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> with it, since the prompt and its output must also fit in <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>; chunked prefill is not available.</p></li>
 <li><p><strong><code class="docutils literal notranslate"><span class="pre">content</span></code> is empty and <code class="docutils literal notranslate"><span class="pre">finish_reason</span></code> is <code class="docutils literal notranslate"><span class="pre">length</span></code>:</strong> the reasoning used up <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code>. Raise <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code> or lower the reasoning effort.</p></li>
-<li><p><strong>Reasoning effort has no effect:</strong> pass it as <code class="docutils literal notranslate"><span class="pre">chat_template_kwargs.reasoning_effort</span></code>. The request-level <code class="docutils literal notranslate"><span class="pre">reasoning_effort</span></code> field is accepted but does not reach this model’s chat template.</p></li>
 <li><p><strong>A request with an image fails with <code class="docutils literal notranslate"><span class="pre">Unknown</span> <span class="pre">modality:</span> <span class="pre">image</span></code> (HTTP 400):</strong> this deployment takes text input only. The LLM API does not reject images: it drops a prompt’s <code class="docutils literal notranslate"><span class="pre">multi_modal_data</span></code> and runs the request on its text alone.</p></li>
 <li><p><strong>Tool calls or reasoning content not parsed:</strong> pass <code class="docutils literal notranslate"><span class="pre">--tool_parser</span> <span class="pre">inkling</span></code> and <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span> <span class="pre">inkling</span></code> on the <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> command line; <code class="docutils literal notranslate"><span class="pre">auto</span></code> resolves to <code class="docutils literal notranslate"><span class="pre">inkling</span></code> only for a local checkpoint directory.</p></li>
 <li><p><strong>CUDA out-of-memory errors:</strong> reduce <code class="docutils literal notranslate"><span class="pre">kv_cache_config.free_gpu_memory_fraction</span></code>, <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>, or <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>.</p></li>
@@ -1192,9 +1192,9 @@ cat<span class="w"> </span><span class="s">&lt;&lt; EOF &gt; ${EXTRA_LLM_API_FIL
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

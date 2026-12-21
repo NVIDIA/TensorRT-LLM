@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -773,7 +774,7 @@ assistant tool calls:</p>
 <p>Among these Nemotron models, <code class="docutils literal notranslate"><span class="pre">--tool_parser</span> <span class="pre">auto</span></code> selects <code class="docutils literal notranslate"><span class="pre">qwen3_coder</span></code> only
 for Nemotron 3.5 Super VL (<code class="docutils literal notranslate"><span class="pre">nemotron_h_omni</span></code>). For Nemotron 3 Nano, Super, and
 Ultra (<code class="docutils literal notranslate"><span class="pre">nemotron_h</span></code>), specify <code class="docutils literal notranslate"><span class="pre">--tool_parser</span> <span class="pre">qwen3_coder</span></code> explicitly.</p>
-<p>The module <code class="docutils literal notranslate"><span class="pre">tensorrt_llm/serve/tool_parser/qwen3_coder_parser.py</span></code> implements this
+<p>The module <code class="docutils literal notranslate"><span class="pre">tensorrt_llm/serve/parsers/tool/qwen3_coder_parser.py</span></code> implements this
 shared format. <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span></code> separately controls reasoning extraction;
 <code class="docutils literal notranslate"><span class="pre">nemotron-v3</span></code> and <code class="docutils literal notranslate"><span class="pre">nano-v3</span></code> are aliases for the same Nemotron reasoning parser.</p>
 </section>
@@ -1334,13 +1335,21 @@ per request. Both take float16, bfloat16 or float32
 tensors; cast float64 embeddings before sending them. Tensors holding NaN,
 Inf or values outside +-1024 are rejected. The bound catches malformed
 input; it does not make embeddings from untrusted clients safe. On a model
-served in float16, rows crafted within the bound can still overflow, and
-the NaN logits of a sampled request can then fail the sampler’s device-side
-assert, which ends every in-flight request until the server is restarted.
-Until that is fixed, keep <code class="docutils literal notranslate"><span class="pre">image_embeds</span></code> and <code class="docutils literal notranslate"><span class="pre">video_embeds</span></code> parts from
-untrusted clients away from a model served in float16, for example with a
-gateway that drops them, or with <code class="docutils literal notranslate"><span class="pre">TRTLLM_MM_EMBEDS_MAX_BYTES=1</span></code> on every
-server of the deployment, which refuses every embeddings part with a 400.</p>
+served in float16, rows crafted within the bound can still overflow. The
+server then fails that request with a non-finite logits error, and the
+other requests continue. Completions and non-streaming chat return the
+error; a streamed chat request ends without an error event.
+GLM-5.3-Flash-NVFP4 with MTP is an exception when the server logs that
+the glm5_next tp4 target does not run the deployment: the overflow also
+reaches the other prompts prefilled in the same step, so those requests
+fail too. Under one-model speculative decoding, the server checks the
+final hidden states instead of the logits. It does not see an overflow
+that starts later, in the LM head or in a final norm or collapse (for
+example in DeepSeek-V4, Qwen4-Exp and Step3.7). Such a request can return
+incorrect text without an error. To refuse embeddings parts from
+untrusted clients, drop them at a gateway, or set
+<code class="docutils literal notranslate"><span class="pre">TRTLLM_MM_EMBEDS_MAX_BYTES=1</span></code> on every server of the deployment, which
+refuses every embeddings part with a 400.</p>
 </div>
 <p><strong>Audio</strong></p>
 <ul>
@@ -1597,7 +1606,8 @@ therefore describe rank 0’s requests.</p>
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">output_dir</span></code></p></td>
 <td><p>string</p></td>
-<td><p>Directory where chrome traces are written. Defaults to <code class="docutils literal notranslate"><span class="pre">$TLLM_TORCH_PROFILER_DIR</span></code> if set, otherwise a temporary directory. One trace file per rank is written as <code class="docutils literal notranslate"><span class="pre">trtllm-trace-&lt;profile_id&gt;-rank-&lt;N&gt;.json</span></code>; <code class="docutils literal notranslate"><span class="pre">&lt;profile_id&gt;</span></code> is a timestamp + short uuid so successive cycles don’t collide.</p></td>
+<td><p>Directory where chrome traces are written. Defaults to <code class="docutils literal notranslate"><span class="pre">$TLLM_TORCH_PROFILER_DIR</span></code> if set, otherwise a temporary directory. One trace file per rank is written as <code class="docutils literal notranslate"><span class="pre">trtllm-trace-&lt;profile_id&gt;-rank-&lt;N&gt;.json</span></code>; <code class="docutils literal notranslate"><span class="pre">&lt;profile_id&gt;</span></code> is a timestamp + short uuid so successive cycles don’t collide.
+Without runtime-control request signing, an explicit path requires a nonempty <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code>, must be written under <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code> or its real path, and must resolve within it (relative paths resolve from <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code>; the server forwards the configured-root spelling so each rank resolves <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code> through its own mounts). Signed requests may specify any server-side path (signed relative paths resolve from the worker’s current working directory).</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">num_steps</span></code></p></td>
 <td><p>int</p></td>
@@ -1609,23 +1619,40 @@ therefore describe rank 0’s requests.</p>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">activities</span></code></p></td>
 <td><p>list of string</p></td>
-<td><p>Subset of <code class="docutils literal notranslate"><span class="pre">[&quot;CPU&quot;,</span> <span class="pre">&quot;GPU&quot;,</span> <span class="pre">&quot;CUDA_PROFILER&quot;]</span></code> (default <code class="docutils literal notranslate"><span class="pre">[&quot;CPU&quot;,</span> <span class="pre">&quot;GPU&quot;]</span></code>). When <code class="docutils literal notranslate"><span class="pre">[&quot;CUDA_PROFILER&quot;]</span></code> is specified, <code class="docutils literal notranslate"><span class="pre">torch.profiler</span></code> is not started and only <code class="docutils literal notranslate"><span class="pre">cudaProfilerStart</span></code> / <code class="docutils literal notranslate"><span class="pre">cudaProfilerStop</span></code> are called — this composes cleanly with <code class="docutils literal notranslate"><span class="pre">nsys</span> <span class="pre">profile</span> <span class="pre">-c</span> <span class="pre">cudaProfilerApi</span></code>.</p></td>
+<td><p>Non-empty subset of <code class="docutils literal notranslate"><span class="pre">[&quot;CPU&quot;,</span> <span class="pre">&quot;GPU&quot;,</span> <span class="pre">&quot;CUDA&quot;,</span> <span class="pre">&quot;MEM&quot;,</span> <span class="pre">&quot;CUDA_PROFILER&quot;]</span></code> (case-insensitive, default <code class="docutils literal notranslate"><span class="pre">[&quot;CPU&quot;,</span> <span class="pre">&quot;GPU&quot;]</span></code>). <code class="docutils literal notranslate"><span class="pre">MEM</span></code> enables memory profiling and defaults to <code class="docutils literal notranslate"><span class="pre">CPU</span></code> and <code class="docutils literal notranslate"><span class="pre">GPU</span></code> when no torch activity is selected. When <code class="docutils literal notranslate"><span class="pre">[&quot;CUDA_PROFILER&quot;]</span></code> is specified by itself, <code class="docutils literal notranslate"><span class="pre">torch.profiler</span></code> is not started and only <code class="docutils literal notranslate"><span class="pre">cudaProfilerStart</span></code> / <code class="docutils literal notranslate"><span class="pre">cudaProfilerStop</span></code> are called — this composes cleanly with <code class="docutils literal notranslate"><span class="pre">nsys</span> <span class="pre">profile</span> <span class="pre">-c</span> <span class="pre">cudaProfilerApi</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">with_stack</span></code></p></td>
+<td><p>bool (default <code class="docutils literal notranslate"><span class="pre">false</span></code>)</p></td>
+<td><p>Record source stack traces.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">record_shapes</span></code></p></td>
+<td><p>bool (default <code class="docutils literal notranslate"><span class="pre">true</span></code>)</p></td>
+<td><p>Record operator input shapes.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">profile_memory</span></code></p></td>
+<td><p>bool (default <code class="docutils literal notranslate"><span class="pre">false</span></code>)</p></td>
+<td><p>Track tensor memory allocations.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">profile_prefix</span></code></p></td>
+<td><p>string (optional)</p></td>
+<td><p>Prefix prepended to each trace filename (<code class="docutils literal notranslate"><span class="pre">&lt;profile_prefix&gt;-trtllm-trace-&lt;profile_id&gt;-rank-&lt;N&gt;.json</span></code>). Must be non-empty without path separators (<code class="docutils literal notranslate"><span class="pre">/</span></code>, <code class="docutils literal notranslate"><span class="pre">\</span></code>), <code class="docutils literal notranslate"><span class="pre">..</span></code>, or NUL bytes, and the trace basename must fit within 240 UTF-8 bytes.</p></td>
 </tr>
 </tbody>
 </table>
 </div>
-<p>Response: <code class="docutils literal notranslate"><span class="pre">200</span></code> with <code class="docutils literal notranslate"><span class="pre">{&quot;message&quot;:</span> <span class="pre">&quot;Profiling</span> <span class="pre">started&quot;}</span></code> on success. <code class="docutils literal notranslate"><span class="pre">409</span></code> with <code class="docutils literal notranslate"><span class="pre">{&quot;success&quot;:</span> <span class="pre">false,</span> <span class="pre">&quot;message&quot;:</span> <span class="pre">...}</span></code> if a profile window is already active or pending (the backend does not silently queue a second window).</p>
+<p>Response: <code class="docutils literal notranslate"><span class="pre">200</span></code> with <code class="docutils literal notranslate"><span class="pre">{&quot;message&quot;:</span> <span class="pre">&quot;Profiling</span> <span class="pre">started&quot;}</span></code> on success. Invalid parameters or an unsigned request with an explicit <code class="docutils literal notranslate"><span class="pre">output_dir</span></code> outside the configured root (or without a configured root) return <code class="docutils literal notranslate"><span class="pre">400</span></code>. <code class="docutils literal notranslate"><span class="pre">409</span></code> with <code class="docutils literal notranslate"><span class="pre">{&quot;success&quot;:</span> <span class="pre">false,</span> <span class="pre">&quot;message&quot;:</span> <span class="pre">...}</span></code> if a profile window is already active or pending (the backend does not silently queue a second window). <code class="docutils literal notranslate"><span class="pre">501</span></code> when the frontend or executor explicitly rejects profiling as unsupported (for example, an external <code class="docutils literal notranslate"><span class="pre">trtllm.engine.v1</span></code> gRPC frontend), <code class="docutils literal notranslate"><span class="pre">504</span></code> if waiting for the worker acknowledgment times out, and <code class="docutils literal notranslate"><span class="pre">500</span></code> on other backend failures.</p>
 </section>
 <section id="post-stop-profile">
 <h3>POST /stop_profile<a class="headerlink" href="#post-stop-profile" title="Link to this heading">#</a></h3>
-<p>Stop an in-progress profile window and flush the chrome trace to disk. Takes no body. The call blocks until <code class="docutils literal notranslate"><span class="pre">export_chrome_trace()</span></code> has run on the backend thread, so by the time the handler returns the file is on disk. Call this only if <code class="docutils literal notranslate"><span class="pre">/start_profile</span></code> was invoked without <code class="docutils literal notranslate"><span class="pre">num_steps</span></code>; otherwise the window self-terminates.</p>
+<p>Stop an in-progress or pending profile window. Takes no body. When stopping an active <code class="docutils literal notranslate"><span class="pre">torch.profiler</span></code> window, the call blocks until <code class="docutils literal notranslate"><span class="pre">export_chrome_trace()</span></code> finishes on the backend thread so the chrome trace is on disk when <code class="docutils literal notranslate"><span class="pre">200</span></code> returns (cancelling a pending window before <code class="docutils literal notranslate"><span class="pre">start_step</span></code> or stopping a <code class="docutils literal notranslate"><span class="pre">CUDA_PROFILER</span></code>-only window also returns <code class="docutils literal notranslate"><span class="pre">200</span></code> without writing a chrome trace). Call this only if <code class="docutils literal notranslate"><span class="pre">/start_profile</span></code> was invoked without <code class="docutils literal notranslate"><span class="pre">num_steps</span></code>; otherwise the window self-terminates.</p>
+<p>Response: <code class="docutils literal notranslate"><span class="pre">200</span></code> with <code class="docutils literal notranslate"><span class="pre">{&quot;message&quot;:</span> <span class="pre">&quot;Profiling</span> <span class="pre">stopped&quot;}</span></code> on success. Returns <code class="docutils literal notranslate"><span class="pre">400</span></code> with <code class="docutils literal notranslate"><span class="pre">{&quot;error&quot;:</span> <span class="pre">...}</span></code> on invalid request, <code class="docutils literal notranslate"><span class="pre">501</span></code> when the frontend or executor explicitly rejects profiling as unsupported (for example, an external <code class="docutils literal notranslate"><span class="pre">trtllm.engine.v1</span></code> gRPC frontend), <code class="docutils literal notranslate"><span class="pre">504</span></code> with <code class="docutils literal notranslate"><span class="pre">{&quot;error&quot;:</span> <span class="pre">...}</span></code> if the profile window does not finish before the stop timeout (the trace may still be written), and <code class="docutils literal notranslate"><span class="pre">500</span></code> with <code class="docutils literal notranslate"><span class="pre">{&quot;error&quot;:</span> <span class="pre">...}</span></code> on backend or trace export failures.</p>
 </section>
 <section id="example">
 <h3>Example<a class="headerlink" href="#example" title="Link to this heading">#</a></h3>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Start a 30-iteration profile window into /tmp/traces.</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Start a 30-iteration window on a server launched with TLLM_TORCH_PROFILER_DIR=/tmp/traces.</span>
 curl<span class="w"> </span>-s<span class="w"> </span>-X<span class="w"> </span>POST<span class="w"> </span>http://127.0.0.1:8000/start_profile<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>-H<span class="w"> </span><span class="s2">"Content-Type: application/json"</span><span class="w"> </span><span class="se">\</span>
-<span class="w">    </span>-d<span class="w"> </span><span class="s1">'{"output_dir": "/tmp/traces", "num_steps": 30}'</span>
+<span class="w">    </span>-d<span class="w"> </span><span class="s1">'{"num_steps": 30}'</span>
 
 <span class="c1"># ... drive load via /v1/completions or /v1/chat/completions ...</span>
 
@@ -2650,7 +2677,7 @@ wrote them.</p>
 <dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Specify the parser for reasoning models. Use ‘auto’ to automatically select based on the model.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Options<span class="colon">:</span></dt>
-<dd class="field-odd"><p>auto | minimax_m2_append_think | minimax_m2 | qwen3 | deepseek-r1 | glm_moe_dsa | glm47 | glm45 | glm | qwen4 | qwen3_5 | deepseek_v4 | deepseek_v41 | poolside_v1 | laguna | minimax_m3 | k-exaone | nano-v3 | nemotron-v3 | gemma4 | kimi_k25 | kimi_k2 | kimi_k3 | beam_harmony_text | kimi_k31 | musespark | mistral_large_4 | inkling</p>
+<dd class="field-odd"><p>auto | minimax_m2_append_think | minimax_m2 | qwen3 | deepseek-r1 | glm_moe_dsa | glm47 | glm45 | glm | qwen4 | qwen3_5 | deepseek_v4 | deepseek_v41 | poolside_v1 | laguna | minimax_m3 | k-exaone | nano-v3 | nemotron-v3 | gemma4 | kimi_k25 | kimi_k2 | kimi_k3 | beam_harmony_text | kimi_k31 | mistral_large_4 | musespark | inkling</p>
 </dd>
 </dl>
 </dd></dl>
@@ -2717,7 +2744,7 @@ wrote them.</p>
 <dl class="std option">
 <dt class="sig sig-object std" id="cmdoption-trtllm-serve-serve-media_io_kwargs">
 <span class="sig-name descname"><span class="pre">--media_io_kwargs</span></span><span class="sig-prename descclassname"> <span class="pre">&lt;media_io_kwargs&gt;</span></span><a class="headerlink" href="#cmdoption-trtllm-serve-serve-media_io_kwargs" title="Link to this definition">#</a></dt>
-<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Keyword arguments for media I/O as a JSON string. Keys are modality names (“video”, “image”, “audio”) whose values are dicts of keyword arguments forwarded to the corresponding loader. The keys format and device are unsupported. Example: ‘{“video”: {“extract_audio”: true, “num_frames”: 16}}’ to enable audio extraction from video files.</p>
+<dd><p><code class="tag prototype docutils literal notranslate"><span class="pre">prototype</span></code> Keyword arguments for media I/O as a JSON string. Keys are modality names (“video”, “image”, “audio”) whose values are dicts of keyword arguments forwarded to the corresponding loader. The keys format and device are unsupported. Example: ‘{“video”: {“extract_audio”: true, “num_frames”: 16}}’ to enable audio extraction from video files. Video key enable_fast_seek (default false): jump to the keyframe before each sampled frame instead of decoding every frame. Faster when a long video is sampled sparsely. Enable only for trusted inputs: a crafted file can make each jump decode most of the file again. A seek does not see a parameter-set change in a sample that is not a keyframe, so such a stream can return other pixels than an in-order decode. Requests cannot set it. A server keys the KV cache and encoder outputs it computes from frames decoded through fast seek apart from those of an in-order decode. A generation-first disaggregated deployment stores context KV under the generation server’s key, so its context and generation servers must decode videos alike: the same enable_fast_seek and OPENCV_FFMPEG_CAPTURE_OPTIONS and one OpenCV build. To change the setting, restart the context servers first and the generation servers last.</p>
 </dd></dl>
 
 <dl class="std option">
@@ -3038,9 +3065,9 @@ Please refer to <cite>Performance Benchmarking with `trtllm-serve</cite> &lt;<a 
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

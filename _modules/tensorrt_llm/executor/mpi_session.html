@@ -419,7 +419,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -434,7 +434,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -766,7 +766,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -956,6 +956,7 @@ window.runMermaid = runMermaid;</script>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -1084,7 +1085,8 @@ window.runMermaid = runMermaid;</script>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">zmq</span>
 
-<span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._bootstrap</span><span class="w"> </span><span class="kn">import</span> <span class="n">_UNIFIED_CACHE_ENV_VARS</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._bootstrap</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">_UNIFIED_CACHE_ENV_VARS</span><span class="p">,</span>
+                                     <span class="n">_clear_inherited_flashinfer_ccache</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.bindings.BuildInfo</span><span class="w"> </span><span class="kn">import</span> <span class="n">ENABLE_MULTI_DEVICE</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.logger</span><span class="w"> </span><span class="kn">import</span> <span class="n">logger</span>
 
@@ -1107,14 +1109,23 @@ window.runMermaid = runMermaid;</script>
 <span class="n">T</span> <span class="o">=</span> <span class="n">TypeVar</span><span class="p">(</span><span class="s2">"T"</span><span class="p">)</span>
 
 <span class="c1"># Environment that MpiPoolSession forwards from the parent to its workers.</span>
-<span class="n">_FORWARDED_ENV_PREFIXES</span> <span class="o">=</span> <span class="p">(</span><span class="s2">"TRTLLM"</span><span class="p">,</span> <span class="s2">"TLLM"</span><span class="p">)</span>
+<span class="n">_NVCC_ENV_NAMES</span> <span class="o">=</span> <span class="p">(</span>
+    <span class="s2">"FLASHINFER_NVCC_LAUNCHER"</span><span class="p">,</span>
+    <span class="s2">"FLASHINFER_EXTRA_CUDAFLAGS"</span><span class="p">,</span>
+    <span class="s2">"NVCC_PREPEND_FLAGS"</span><span class="p">,</span>
+    <span class="s2">"NVCC_APPEND_FLAGS"</span><span class="p">,</span>
+    <span class="s2">"NVCC_CCBIN"</span><span class="p">,</span>
+<span class="p">)</span>
+<span class="n">_FORWARDED_ENV_PREFIXES</span> <span class="o">=</span> <span class="p">(</span><span class="s2">"TRTLLM"</span><span class="p">,</span> <span class="s2">"TLLM"</span><span class="p">,</span> <span class="s2">"CCACHE_"</span><span class="p">)</span>
 <span class="n">_FORWARDED_ENV_NAMES</span> <span class="o">=</span> <span class="p">(</span>
     <span class="o">*</span><span class="n">_UNIFIED_CACHE_ENV_VARS</span><span class="p">,</span>
     <span class="s2">"FLASHINFER_CUBIN_DIR"</span><span class="p">,</span>
+    <span class="o">*</span><span class="n">_NVCC_ENV_NAMES</span><span class="p">,</span>
     <span class="s2">"MASTER_ADDR"</span><span class="p">,</span>
     <span class="s2">"MASTER_PORT"</span><span class="p">,</span>
     <span class="c1"># MPI may use an environment snapshot from MPI_Init.</span>
-    <span class="s2">"CUDA_SCALE_LAUNCH_QUEUES"</span><span class="p">)</span>
+    <span class="s2">"CUDA_SCALE_LAUNCH_QUEUES"</span><span class="p">,</span>
+    <span class="s2">"OVERRIDE_QUANT_ALGO"</span><span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_is_forwarded_env</span><span class="p">(</span><span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
@@ -1602,6 +1613,8 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">            mpi_info: MPI info for spawning the workers, as ``MPIPoolExecutor``</span>
 <span class="sd">                takes it (an ``MPI.Info`` or a mapping), e.g. to allow</span>
 <span class="sd">                oversubscription. ``None`` spawns with mpi4py's defaults.</span>
+<span class="sd">                Open MPI cache and NVCC environment hints override forwarded</span>
+<span class="sd">                parent settings. ``env_overrides`` takes precedence over both.</span>
 <span class="sd">        """</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">n_workers</span> <span class="o">=</span> <span class="n">n_workers</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_wait_shutdown</span> <span class="o">=</span> <span class="n">wait_shutdown</span>
@@ -1767,6 +1780,17 @@ window.runMermaid = runMermaid;</script>
             <span class="k">for</span> <span class="n">key</span><span class="p">,</span> <span class="n">value</span> <span class="ow">in</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="n">_is_forwarded_env</span><span class="p">(</span><span class="n">key</span><span class="p">)</span>
         <span class="p">}</span>
         <span class="n">workspace_managed</span> <span class="o">=</span> <span class="n">env</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">_FLASHINFER_WORKSPACE_MANAGED_ENV</span><span class="p">)</span> <span class="o">==</span> <span class="s2">"1"</span>
+        <span class="c1"># Apply explicit worker overrides after removing the parent's generated settings.</span>
+        <span class="n">_clear_inherited_flashinfer_ccache</span><span class="p">(</span><span class="n">env</span><span class="p">)</span>
+        <span class="c1"># Worker bootstrap clears these variables even when Open MPI supplied</span>
+        <span class="c1"># them explicitly. Restore only hints for the current spawn.</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_mpi_info</span><span class="p">:</span>
+            <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"env"</span><span class="p">,</span> <span class="s2">"PMIX_ENVAR"</span><span class="p">):</span>
+                <span class="k">for</span> <span class="n">entry</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_mpi_info</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">key</span><span class="p">,</span> <span class="s2">""</span><span class="p">)</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">"</span><span class="se">\n</span><span class="s2">"</span><span class="p">):</span>
+                    <span class="n">name</span><span class="p">,</span> <span class="n">sep</span><span class="p">,</span> <span class="n">value</span> <span class="o">=</span> <span class="n">entry</span><span class="o">.</span><span class="n">partition</span><span class="p">(</span><span class="s2">"="</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="n">sep</span> <span class="ow">and</span> <span class="p">(</span><span class="n">name</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"CCACHE_"</span><span class="p">)</span>
+                                <span class="ow">or</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">_NVCC_ENV_NAMES</span><span class="p">):</span>
+                        <span class="n">env</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="n">value</span>
         <span class="n">env</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_env_overrides</span><span class="p">)</span>
         <span class="n">explicit_workspace_override</span> <span class="o">=</span> <span class="p">(</span><span class="n">_FLASHINFER_WORKSPACE_ENV</span>
                                        <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_env_overrides</span><span class="p">)</span>
@@ -2010,6 +2034,8 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">    """</span>
     <span class="n">_global_instance</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="n">_global_instance_lock</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">()</span>
+    <span class="n">_worker_death</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">RemoteWorkerDeath</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">_worker_death_unreported</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__new__</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">addr</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">hmac_key</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">):</span>
         <span class="c1"># Implement singleton pattern to reuse the same client connection</span>
@@ -2020,8 +2046,9 @@ window.runMermaid = runMermaid;</script>
                     <span class="sa">f</span><span class="s2">"Creating new global RemoteMpiCommSessionClient for </span><span class="si">{</span><span class="n">addr</span><span class="si">}</span><span class="se">\n</span><span class="s2">"</span><span class="p">,</span>
                     <span class="s2">"yellow"</span><span class="p">)</span>
                 <span class="n">instance</span> <span class="o">=</span> <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__new__</span><span class="p">(</span><span class="bp">cls</span><span class="p">)</span>
-                <span class="bp">cls</span><span class="o">.</span><span class="n">_global_instance</span> <span class="o">=</span> <span class="n">instance</span>
+                <span class="n">instance</span><span class="o">.</span><span class="n">addr</span> <span class="o">=</span> <span class="n">addr</span>
                 <span class="n">instance</span><span class="o">.</span><span class="n">_initialized</span> <span class="o">=</span> <span class="kc">False</span>
+                <span class="bp">cls</span><span class="o">.</span><span class="n">_global_instance</span> <span class="o">=</span> <span class="n">instance</span>
             <span class="k">else</span><span class="p">:</span>
                 <span class="n">logger_debug</span><span class="p">(</span>
                     <span class="sa">f</span><span class="s2">"Reusing existing global RemoteMpiCommSessionClient for </span><span class="si">{</span><span class="n">addr</span><span class="si">}</span><span class="se">\n</span><span class="s2">"</span><span class="p">,</span>
@@ -2029,24 +2056,33 @@ window.runMermaid = runMermaid;</script>
             <span class="k">return</span> <span class="bp">cls</span><span class="o">.</span><span class="n">_global_instance</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">addr</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">hmac_key</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">):</span>
-        <span class="c1"># Only initialize once</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_initialized</span><span class="p">:</span>
-            <span class="k">return</span>
+        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_global_instance_lock</span><span class="p">:</span>
+            <span class="c1"># Only initialize once</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_initialized</span><span class="p">:</span>
+                <span class="k">return</span>
 
-        <span class="c1"># FIXME: this is a hack to avoid circular import, resolve later</span>
-        <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.executor.ipc</span><span class="w"> </span><span class="kn">import</span> <span class="n">ZeroMqQueue</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">addr</span> <span class="o">=</span> <span class="n">addr</span>
-        <span class="n">logger_debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"RemoteMpiCommSessionClient connecting to </span><span class="si">{</span><span class="n">addr</span><span class="si">}</span><span class="se">\n</span><span class="s2">"</span><span class="p">,</span>
-                     <span class="s2">"yellow"</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">queue</span> <span class="o">=</span> <span class="n">ZeroMqQueue</span><span class="p">((</span><span class="n">addr</span><span class="p">,</span> <span class="n">hmac_key</span><span class="p">),</span>
-                                 <span class="n">is_server</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
-                                 <span class="n">socket_type</span><span class="o">=</span><span class="n">zmq</span><span class="o">.</span><span class="n">PAIR</span><span class="p">,</span>
-                                 <span class="n">use_hmac_encryption</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_is_shutdown</span> <span class="o">=</span> <span class="kc">False</span>
-        <span class="c1"># Non-error messages consumed by check_worker_error() while scanning</span>
-        <span class="c1"># for RemoteWorkerDeath are buffered here for poll() (submit_sync).</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_pending_responses</span><span class="p">:</span> <span class="nb">list</span> <span class="o">=</span> <span class="p">[]</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_initialized</span> <span class="o">=</span> <span class="kc">True</span>
+            <span class="c1"># FIXME: this is a hack to avoid circular import, resolve later</span>
+            <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.executor.ipc</span><span class="w"> </span><span class="kn">import</span> <span class="n">ZeroMqQueue</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">addr</span> <span class="o">=</span> <span class="n">addr</span>
+            <span class="n">logger_debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"RemoteMpiCommSessionClient connecting to </span><span class="si">{</span><span class="n">addr</span><span class="si">}</span><span class="se">\n</span><span class="s2">"</span><span class="p">,</span>
+                         <span class="s2">"yellow"</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">queue</span> <span class="o">=</span> <span class="n">ZeroMqQueue</span><span class="p">((</span><span class="n">addr</span><span class="p">,</span> <span class="n">hmac_key</span><span class="p">),</span>
+                                     <span class="n">is_server</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+                                     <span class="n">socket_type</span><span class="o">=</span><span class="n">zmq</span><span class="o">.</span><span class="n">PAIR</span><span class="p">,</span>
+                                     <span class="n">use_hmac_encryption</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_is_shutdown</span> <span class="o">=</span> <span class="kc">False</span>
+            <span class="c1"># Non-error messages consumed by check_worker_error() while scanning</span>
+            <span class="c1"># for RemoteWorkerDeath are buffered here for poll() (submit_sync).</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_pending_responses</span><span class="p">:</span> <span class="nb">list</span> <span class="o">=</span> <span class="p">[]</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_worker_death</span> <span class="o">=</span> <span class="kc">None</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_worker_death_unreported</span> <span class="o">=</span> <span class="kc">False</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_io_lock</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">Lock</span><span class="p">()</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_initialized</span> <span class="o">=</span> <span class="kc">True</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_record_worker_death_locked</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">death</span><span class="p">:</span> <span class="n">RemoteWorkerDeath</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_worker_death</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_worker_death</span> <span class="o">=</span> <span class="n">death</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_worker_death_unreported</span> <span class="o">=</span> <span class="kc">True</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">submit</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span>
                <span class="n">task</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="n">T</span><span class="p">],</span>
@@ -2075,8 +2111,19 @@ window.runMermaid = runMermaid;</script>
         <span class="n">client_sys_path</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span>
             <span class="n">path</span> <span class="k">if</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">isabs</span><span class="p">(</span><span class="n">path</span><span class="p">)</span> <span class="k">else</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">abspath</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
             <span class="k">for</span> <span class="n">path</span> <span class="ow">in</span> <span class="n">sys</span><span class="o">.</span><span class="n">path</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">queue</span><span class="o">.</span><span class="n">put</span><span class="p">(</span>
-            <span class="n">RemoteTask</span><span class="p">(</span><span class="n">task</span><span class="p">,</span> <span class="n">args</span><span class="p">,</span> <span class="n">kwargs</span><span class="p">,</span> <span class="n">sync</span><span class="o">=</span><span class="n">sync</span><span class="p">,</span> <span class="n">sys_path</span><span class="o">=</span><span class="n">client_sys_path</span><span class="p">))</span>
+        <span class="n">remote_task</span> <span class="o">=</span> <span class="n">RemoteTask</span><span class="p">(</span><span class="n">task</span><span class="p">,</span>
+                                 <span class="n">args</span><span class="p">,</span>
+                                 <span class="n">kwargs</span><span class="p">,</span>
+                                 <span class="n">sync</span><span class="o">=</span><span class="n">sync</span><span class="p">,</span>
+                                 <span class="n">sys_path</span><span class="o">=</span><span class="n">client_sys_path</span><span class="p">)</span>
+        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_io_lock</span><span class="p">:</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_worker_death</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="bp">self</span><span class="o">.</span><span class="n">_worker_death</span><span class="o">.</span><span class="n">to_exception</span><span class="p">()</span>
+        <span class="n">frame</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">queue</span><span class="o">.</span><span class="n">_prepare_data</span><span class="p">(</span><span class="n">remote_task</span><span class="p">)</span>
+        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_io_lock</span><span class="p">:</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_worker_death</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="bp">self</span><span class="o">.</span><span class="n">_worker_death</span><span class="o">.</span><span class="n">to_exception</span><span class="p">()</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">queue</span><span class="o">.</span><span class="n">send_raw</span><span class="p">(</span><span class="n">frame</span><span class="p">)</span>
         <span class="k">return</span> <span class="p">[]</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">submit_sync</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">task</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">List</span><span class="p">[</span><span class="n">T</span><span class="p">]:</span>
@@ -2100,20 +2147,27 @@ window.runMermaid = runMermaid;</script>
                 <span class="s2">"RemoteMpiCommSessionClient received unexpected response"</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">res</span>
 
-    <span class="k">def</span><span class="w"> </span><span class="nf">poll</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">poll</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Any</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Poll the queue for a response.</span>
 
 <span class="sd">        Returns:</span>
-<span class="sd">            True if a response is received, False otherwise.</span>
+<span class="sd">            The next buffered or received response, or ``False`` if none is</span>
+<span class="sd">            ready before the poll interval expires.</span>
 <span class="sd">        """</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_shutdown</span><span class="p">:</span>
             <span class="k">return</span> <span class="kc">False</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_pending_responses</span><span class="p">:</span>
-            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_pending_responses</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
-        <span class="n">response</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">queue</span><span class="o">.</span><span class="n">poll</span><span class="p">(</span><span class="mf">0.1</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">response</span><span class="p">:</span>
-            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">queue</span><span class="o">.</span><span class="n">get</span><span class="p">()</span>  <span class="c1"># should get a True if success</span>
-        <span class="k">return</span> <span class="kc">False</span>
+        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_io_lock</span><span class="p">:</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_pending_responses</span><span class="p">:</span>
+                <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_pending_responses</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_worker_death</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="bp">self</span><span class="o">.</span><span class="n">_worker_death</span><span class="o">.</span><span class="n">to_exception</span><span class="p">()</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">queue</span><span class="o">.</span><span class="n">poll</span><span class="p">(</span><span class="mf">0.1</span><span class="p">):</span>
+                <span class="k">return</span> <span class="kc">False</span>
+            <span class="n">msg</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">queue</span><span class="o">.</span><span class="n">get</span><span class="p">()</span>
+            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">msg</span><span class="p">,</span> <span class="n">RemoteWorkerDeath</span><span class="p">):</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_record_worker_death_locked</span><span class="p">(</span><span class="n">msg</span><span class="p">)</span>
+                <span class="k">raise</span> <span class="bp">self</span><span class="o">.</span><span class="n">_worker_death</span><span class="o">.</span><span class="n">to_exception</span><span class="p">()</span>
+            <span class="k">return</span> <span class="n">msg</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">check_worker_error</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Optional</span><span class="p">[</span><span class="ne">BaseException</span><span class="p">]:</span>
 <span class="w">        </span><span class="sd">"""Non-blockingly fetch a worker-death notification, if any.</span>
@@ -2125,14 +2179,23 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        """</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_shutdown</span><span class="p">:</span>
             <span class="k">return</span> <span class="kc">None</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">_io_lock</span><span class="o">.</span><span class="n">acquire</span><span class="p">(</span><span class="n">blocking</span><span class="o">=</span><span class="kc">False</span><span class="p">):</span>
+            <span class="k">return</span> <span class="kc">None</span>
         <span class="k">try</span><span class="p">:</span>
-            <span class="k">while</span> <span class="bp">self</span><span class="o">.</span><span class="n">queue</span><span class="o">.</span><span class="n">poll</span><span class="p">(</span><span class="mi">0</span><span class="p">):</span>
-                <span class="n">msg</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">queue</span><span class="o">.</span><span class="n">get</span><span class="p">()</span>
-                <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">msg</span><span class="p">,</span> <span class="n">RemoteWorkerDeath</span><span class="p">):</span>
-                    <span class="k">return</span> <span class="n">msg</span><span class="o">.</span><span class="n">to_exception</span><span class="p">()</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">_pending_responses</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">msg</span><span class="p">)</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_worker_death</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">while</span> <span class="bp">self</span><span class="o">.</span><span class="n">queue</span><span class="o">.</span><span class="n">poll</span><span class="p">(</span><span class="mi">0</span><span class="p">):</span>
+                    <span class="n">msg</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">queue</span><span class="o">.</span><span class="n">get</span><span class="p">()</span>
+                    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">msg</span><span class="p">,</span> <span class="n">RemoteWorkerDeath</span><span class="p">):</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">_record_worker_death_locked</span><span class="p">(</span><span class="n">msg</span><span class="p">)</span>
+                        <span class="k">break</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_pending_responses</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">msg</span><span class="p">)</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_worker_death_unreported</span><span class="p">:</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_worker_death_unreported</span> <span class="o">=</span> <span class="kc">False</span>
+                <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_worker_death</span><span class="o">.</span><span class="n">to_exception</span><span class="p">()</span>
         <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>
             <span class="n">logger_debug</span><span class="p">(</span><span class="sa">f</span><span class="s2">"check_worker_error poll failed: </span><span class="si">{</span><span class="n">e</span><span class="si">}</span><span class="se">\n</span><span class="s2">"</span><span class="p">,</span> <span class="s2">"grey"</span><span class="p">)</span>
+        <span class="k">finally</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_io_lock</span><span class="o">.</span><span class="n">release</span><span class="p">()</span>
         <span class="k">return</span> <span class="kc">None</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">abort</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
@@ -2611,9 +2674,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

@@ -419,7 +419,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -434,7 +434,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -766,7 +766,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -956,6 +956,7 @@ window.runMermaid = runMermaid;</script>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -4210,6 +4211,19 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"kv_cache_routing_conversation_affinity, or with "</span>
         <span class="s2">"enable_kv_cache_aware_routing when KV cache block reuse is enabled."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
+    <span class="n">enable_cuda_graph_bucket_routing</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Place a new request without an attention_dp_rank first on the "</span>
+        <span class="s2">"attention-DP ranks whose next captured decode CUDA graph batch size "</span>
+        <span class="s2">"is smallest, then by token load. Requires "</span>
+        <span class="s2">"cuda_graph_config.enable_padding. Has no effect on requests placed "</span>
+        <span class="s2">"by enable_kv_balanced_admission, on rounds with context-only or "</span>
+        <span class="s2">"multi-return (child) requests, with "</span>
+        <span class="s2">"kv_cache_routing_conversation_affinity, or when "</span>
+        <span class="s2">"enable_kv_cache_aware_routing uses the KV cache-aware router (KV "</span>
+        <span class="s2">"cache block reuse on, no helix context parallelism)."</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
     <span class="n">enable_kv_cache_aware_routing</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
         <span class="n">description</span><span class="o">=</span><span class="s2">"Enable internal KV cache-aware routing for attention DP. "</span>
@@ -4991,7 +5005,65 @@ window.runMermaid = runMermaid;</script>
         <span class="n">description</span><span class="o">=</span><span class="s2">"Copy pages through a pinned host buffer instead of "</span>
         <span class="s2">"registering the KV pools with Mooncake. For a host whose HCA cannot "</span>
         <span class="s2">"pin GPU pages; costs a copy each way. Ignored when role is "</span>
-        <span class="s2">"'capacity'."</span><span class="p">)</span>
+        <span class="s2">"'capacity'. Pinned memory per direction is staging_buffer_bytes."</span><span class="p">)</span>
+    <span class="n">staging_buffer_bytes</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="s2">"1GiB"</span><span class="p">,</span>
+        <span class="n">telemetry</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Pinned host memory per transfer direction when "</span>
+        <span class="s2">"stage_through_host is set, as a binary size ('512MiB') or a byte "</span>
+        <span class="s2">"count; ambiguous units such as 'GB' are refused. It bounds how many "</span>
+        <span class="s2">"pages one store call stages, not how large a page may be. With "</span>
+        <span class="s2">"async_load the load direction's share is split evenly across "</span>
+        <span class="s2">"async_load_workers. Counted per rank in the node memory check. "</span>
+        <span class="s2">"Ignored without stage_through_host."</span><span class="p">)</span>
+    <span class="n">async_load</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="kc">False</span><span class="p">,</span>
+        <span class="n">telemetry</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Load a prefix the pool serves on background threads "</span>
+        <span class="s2">"while the request waits outside the batch, instead of inside the "</span>
+        <span class="s2">"executor iteration, so other requests keep computing during the "</span>
+        <span class="s2">"transfer. A page that is gone by load time restarts only that "</span>
+        <span class="s2">"request on a single rank or an attention-DP owner, and fails the "</span>
+        <span class="s2">"server under tensor parallelism. Validated with "</span>
+        <span class="s2">"disable_overlap_scheduler. Ignored unless role reads the pool "</span>
+        <span class="s2">"('both' or 'consumer')."</span><span class="p">)</span>
+    <span class="n">async_load_workers</span><span class="p">:</span> <span class="n">PositiveInt</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="mi">1</span><span class="p">,</span>
+        <span class="n">telemetry</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Background load threads per rank when async_load is "</span>
+        <span class="s2">"set. Each has its own CUDA stream and, under stage_through_host, an "</span>
+        <span class="s2">"equal share of staging_buffer_bytes."</span><span class="p">)</span>
+    <span class="n">soft_pin_ttl_ms</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">PositiveInt</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="kc">None</span><span class="p">,</span>
+        <span class="n">telemetry</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Soft-pin every page this server writes for this many "</span>
+        <span class="s2">"milliseconds, so the master evicts the pool by age instead of "</span>
+        <span class="s2">"refilling an eviction shortfall in shard order, which punches holes "</span>
+        <span class="s2">"into prefixes still in use. Must not exceed the master's "</span>
+        <span class="s2">"--max_kv_soft_pin_ttl (24 h by default), or every put is refused, "</span>
+        <span class="s2">"and the master must allow evicting soft-pinned objects (Mooncake's "</span>
+        <span class="s2">"default). Ignored unless the role writes; needs Mooncake 0.3.13 or "</span>
+        <span class="s2">"newer."</span><span class="p">)</span>
+    <span class="n">group_blocks</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="kc">False</span><span class="p">,</span>
+        <span class="n">telemetry</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Put every page of a block (all layer groups and "</span>
+        <span class="s2">"tensor-parallel shards) into one Mooncake eviction group, so the "</span>
+        <span class="s2">"master evicts a block whole rather than leaving pages that hold "</span>
+        <span class="s2">"space but can never hit. Mostly matters under tensor parallelism. "</span>
+        <span class="s2">"Ignored unless the role writes; needs Mooncake 0.3.13 or newer."</span><span class="p">)</span>
+    <span class="n">stats_interval</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="kc">None</span><span class="p">,</span>
+        <span class="n">gt</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
+        <span class="n">allow_inf_nan</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">telemetry</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Seconds between per-rank info-level log lines counting "</span>
+        <span class="s2">"prefix lookups stopped by a hole the pool evicted from a prefix it "</span>
+        <span class="s2">"otherwise still holds, and timing each phase of a prefix load. "</span>
+        <span class="s2">"Only a role that reads the pool counts anything. None disables the "</span>
+        <span class="s2">"counters at no cost."</span><span class="p">)</span>
     <span class="n">local_hostname</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="kc">None</span><span class="p">,</span>
         <span class="n">telemetry</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
@@ -5014,20 +5086,66 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"master to accept connections. Raise it when the wait spans a "</span>
         <span class="s2">"container start on another node. Expiring fails the server at "</span>
         <span class="s2">"startup."</span><span class="p">)</span>
+    <span class="n">host_tier_chain</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="kc">False</span><span class="p">,</span>
+        <span class="n">telemetry</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Put the pool behind this server's host cache tier: "</span>
+        <span class="s2">"nothing is written to the pool on compute, and a page the host tier "</span>
+        <span class="s2">"drops is put to the pool instead. Covers prompt blocks only. Needs a "</span>
+        <span class="s2">"host tier with no tier below it, a role that writes to the pool, and "</span>
+        <span class="s2">"no cold-page codec. Multimodal requests are not put."</span><span class="p">)</span>
+    <span class="n">exclusive_pool</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="kc">False</span><span class="p">,</span>
+        <span class="n">telemetry</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"With host_tier_chain, keep each block in one tier: a "</span>
+        <span class="s2">"pool hit loaded into GPU pages has its pool copy removed 12 s after "</span>
+        <span class="s2">"the load, retried until 16.5 s. A server that finds a block relies on "</span>
+        <span class="s2">"the read lease its lookup takes (the master's --default_kv_lease_ttl, "</span>
+        <span class="s2">"10 s by default) to keep the block until it loads, and a removal the "</span>
+        <span class="s2">"lease still refuses keeps the copy, so the lease must outlast that "</span>
+        <span class="s2">"lookup-to-load gap and stay below 16.5 s."</span><span class="p">)</span>
 
-    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"segment_size"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+    <span class="n">local_reuse_backoff</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"off"</span><span class="p">,</span> <span class="s2">"align"</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="s2">"off"</span><span class="p">,</span>
+        <span class="n">telemetry</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"How a local prefix match is handled under one-model "</span>
+        <span class="s2">"speculative decoding, whose draft reads prompt tokens past each "</span>
+        <span class="s2">"position and so backs every local reuse match off by that lookahead. "</span>
+        <span class="s2">"'off' drops the backoff: local hits are used whole, and the draft KV "</span>
+        <span class="s2">"at the tail of a reused block may belong to a different next token, "</span>
+        <span class="s2">"which can lower draft acceptance. Strict acceptance preserves greedy "</span>
+        <span class="s2">"output, but relaxed acceptance and seeded sampling can produce "</span>
+        <span class="s2">"different text. "</span>
+        <span class="s2">"'align' keeps the backoff and aligns the match down to a block "</span>
+        <span class="s2">"boundary, so the pool serves the trimmed block (a transfer) along "</span>
+        <span class="s2">"with the rest of the prefix. Has no effect without one-model "</span>
+        <span class="s2">"speculative decoding or for a role that does not read the pool."</span><span class="p">)</span>
+
+    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_check_host_tier_chain</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"MooncakeStoreConfig"</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""An exclusive pool removes the copies of what the chain puts back."""</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">exclusive_pool</span> <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">host_tier_chain</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"mooncake_store.exclusive_pool needs host_tier_chain: true"</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span>
+
+    <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"segment_size"</span><span class="p">,</span> <span class="s2">"staging_buffer_bytes"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
     <span class="nd">@classmethod</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">_check_segment_size</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">value</span><span class="p">):</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_check_sizes</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">value</span><span class="p">,</span> <span class="n">info</span><span class="p">:</span> <span class="n">ValidationInfo</span><span class="p">):</span>
 <span class="w">        </span><span class="sd">"""Reject a bad size here rather than in every rank after bringup."""</span>
         <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.config</span><span class="w"> </span><span class="kn">import</span> \
             <span class="n">parse_size</span>
+        <span class="n">name</span> <span class="o">=</span> <span class="n">info</span><span class="o">.</span><span class="n">field_name</span>
         <span class="k">try</span><span class="p">:</span>
             <span class="n">parsed</span> <span class="o">=</span> <span class="n">parse_size</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">strict_units</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
         <span class="k">except</span> <span class="ne">ValueError</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"mooncake_store.segment_size: </span><span class="si">{</span><span class="n">exc</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">parsed</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"mooncake_store.</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="n">exc</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"segment_size"</span> <span class="ow">and</span> <span class="n">parsed</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"mooncake_store.segment_size: </span><span class="si">{</span><span class="n">value</span><span class="si">!r}</span><span class="s2"> is "</span>
                              <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">parsed</span><span class="si">}</span><span class="s2"> bytes; it cannot be negative."</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">name</span> <span class="o">==</span> <span class="s2">"staging_buffer_bytes"</span> <span class="ow">and</span> <span class="n">parsed</span> <span class="o">&lt;=</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"mooncake_store.staging_buffer_bytes: </span><span class="si">{</span><span class="n">value</span><span class="si">!r}</span><span class="s2"> "</span>
+                             <span class="sa">f</span><span class="s2">"is </span><span class="si">{</span><span class="n">parsed</span><span class="si">}</span><span class="s2"> bytes; it must be positive."</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">value</span>
 
 
@@ -6093,6 +6211,24 @@ window.runMermaid = runMermaid;</script>
             <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">config_dict</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"transformer_layer_config"</span><span class="p">),</span> <span class="nb">dict</span><span class="p">))</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_resolve_speculators_dspark_layer_types</span><span class="p">(</span><span class="n">layer</span><span class="p">:</span> <span class="nb">dict</span><span class="p">,</span> <span class="n">num_layers</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
+                                            <span class="n">causal_swa</span><span class="p">:</span> <span class="nb">bool</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Derive per-layer attention types for a translated speculators DSpark config."""</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">causal_swa</span><span class="p">:</span>
+        <span class="k">return</span> <span class="p">[</span><span class="s2">"full_attention"</span><span class="p">]</span> <span class="o">*</span> <span class="n">num_layers</span>
+    <span class="n">explicit</span> <span class="o">=</span> <span class="n">layer</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"layer_types"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">explicit</span><span class="p">:</span>
+        <span class="k">return</span> <span class="nb">list</span><span class="p">(</span><span class="n">explicit</span><span class="p">)</span>
+    <span class="n">max_window_layers</span> <span class="o">=</span> <span class="n">layer</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"max_window_layers"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">max_window_layers</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">boundary</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">max_window_layers</span><span class="p">)</span>
+        <span class="k">return</span> <span class="p">[</span>
+            <span class="s2">"full_attention"</span> <span class="k">if</span> <span class="n">i</span> <span class="o">&lt;</span> <span class="n">boundary</span> <span class="k">else</span> <span class="s2">"sliding_attention"</span>
+            <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_layers</span><span class="p">)</span>
+        <span class="p">]</span>
+    <span class="k">return</span> <span class="p">[</span><span class="s2">"sliding_attention"</span><span class="p">]</span> <span class="o">*</span> <span class="n">num_layers</span>
+
+
 <span class="k">def</span><span class="w"> </span><span class="nf">translate_speculators_dspark_config</span><span class="p">(</span><span class="n">config_dict</span><span class="p">:</span> <span class="nb">dict</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Translate a speculators-format DSpark ``config.json`` for TRT-LLM.</span>
 
@@ -6103,9 +6239,12 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">    - ``aux_hidden_state_layer_ids`` name the layer whose input is captured;</span>
 <span class="sd">      ``target_layer_ids`` name the 0-indexed layer whose output is, so each id</span>
 <span class="sd">      is one less.</span>
-<span class="sd">    - The sliding window is dropped, because the drafter attention backends</span>
-<span class="sd">      reject non-causal windows. That is exact while the context fits in the</span>
-<span class="sd">      trained window (2048 tokens for the Kimi K3 drafter).</span>
+<span class="sd">    - Non-causal sliding windows are dropped (the drafter attention backends</span>
+<span class="sd">      reject them); causal windows (explicit ``is_causal=True``, or</span>
+<span class="sd">      ``sliding_window_non_causal is False`` when ``is_causal`` is not set,</span>
+<span class="sd">      with ``use_sliding_window`` and ``sliding_window``) are preserved.</span>
+<span class="sd">      An explicit ``is_causal`` takes precedence over ``sliding_window_non_causal``</span>
+<span class="sd">      and is forwarded on the translated config.</span>
 <span class="sd">    - The checkpoint's ``block_size`` is not carried over: the runtime block</span>
 <span class="sd">      follows ``max_draft_len``.</span>
 
@@ -6139,18 +6278,36 @@ window.runMermaid = runMermaid;</script>
         <span class="n">key</span><span class="p">:</span> <span class="n">layer</span><span class="p">[</span><span class="n">key</span><span class="p">]</span>
         <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">_SPECULATORS_BACKBONE_KEYS</span> <span class="k">if</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">layer</span>
     <span class="p">}</span>
+    <span class="n">explicit_is_causal</span> <span class="o">=</span> <span class="n">config_dict</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"is_causal"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">explicit_is_causal</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">explicit_is_causal</span> <span class="o">=</span> <span class="n">layer</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"is_causal"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">explicit_is_causal</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">declares_causal_window</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">(</span><span class="n">explicit_is_causal</span><span class="p">)</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="n">declares_causal_window</span> <span class="o">=</span> <span class="p">(</span><span class="n">config_dict</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"sliding_window_non_causal"</span><span class="p">)</span>
+                                  <span class="ow">is</span> <span class="kc">False</span><span class="p">)</span>
+    <span class="n">causal_swa</span> <span class="o">=</span> <span class="p">(</span><span class="n">declares_causal_window</span>
+                  <span class="ow">and</span> <span class="nb">bool</span><span class="p">(</span><span class="n">layer</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"use_sliding_window"</span><span class="p">))</span>
+                  <span class="ow">and</span> <span class="n">layer</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"sliding_window"</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">)</span>
     <span class="n">translated</span><span class="o">.</span><span class="n">update</span><span class="p">(</span>
         <span class="n">architectures</span><span class="o">=</span><span class="p">[</span><span class="s2">"Qwen3ForCausalLM"</span><span class="p">],</span>
         <span class="n">model_type</span><span class="o">=</span><span class="s2">"qwen3"</span><span class="p">,</span>
         <span class="n">tie_word_embeddings</span><span class="o">=</span><span class="nb">bool</span><span class="p">(</span><span class="n">config_dict</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"tie_word_embeddings"</span><span class="p">,</span> <span class="kc">False</span><span class="p">)),</span>
         <span class="n">torch_dtype</span><span class="o">=</span><span class="p">(</span><span class="n">config_dict</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"dtype"</span><span class="p">)</span> <span class="ow">or</span> <span class="n">config_dict</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"torch_dtype"</span><span class="p">)</span>
                      <span class="ow">or</span> <span class="s2">"bfloat16"</span><span class="p">),</span>
-        <span class="n">use_sliding_window</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
-        <span class="n">sliding_window</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
-        <span class="n">max_window_layers</span><span class="o">=</span><span class="n">num_layers</span><span class="p">,</span>
-        <span class="n">layer_types</span><span class="o">=</span><span class="p">[</span><span class="s2">"full_attention"</span><span class="p">]</span> <span class="o">*</span> <span class="n">num_layers</span><span class="p">,</span>
+        <span class="n">use_sliding_window</span><span class="o">=</span><span class="n">causal_swa</span><span class="p">,</span>
+        <span class="n">sliding_window</span><span class="o">=</span><span class="nb">int</span><span class="p">(</span><span class="n">layer</span><span class="p">[</span><span class="s2">"sliding_window"</span><span class="p">])</span> <span class="k">if</span> <span class="n">causal_swa</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">max_window_layers</span><span class="o">=</span><span class="p">(</span><span class="nb">int</span><span class="p">(</span><span class="n">layer</span><span class="p">[</span><span class="s2">"max_window_layers"</span><span class="p">])</span> <span class="k">if</span> <span class="n">causal_swa</span>
+                           <span class="ow">and</span> <span class="n">layer</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"max_window_layers"</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span>
+                           <span class="n">num_layers</span><span class="p">),</span>
+        <span class="n">layer_types</span><span class="o">=</span><span class="n">_resolve_speculators_dspark_layer_types</span><span class="p">(</span>
+            <span class="n">layer</span><span class="p">,</span> <span class="n">num_layers</span><span class="p">,</span> <span class="n">causal_swa</span><span class="p">),</span>
         <span class="n">dflash_config</span><span class="o">=</span><span class="n">dflash_config</span><span class="p">,</span>
     <span class="p">)</span>
+    <span class="k">if</span> <span class="n">explicit_is_causal</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">translated</span><span class="p">[</span><span class="s2">"is_causal"</span><span class="p">]</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">(</span><span class="n">explicit_is_causal</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">causal_swa</span><span class="p">:</span>
+        <span class="n">translated</span><span class="p">[</span><span class="s2">"sliding_window_non_causal"</span><span class="p">]</span> <span class="o">=</span> <span class="kc">False</span>
     <span class="n">rope_theta</span> <span class="o">=</span> <span class="p">(</span><span class="n">layer</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"rope_parameters"</span><span class="p">)</span> <span class="ow">or</span> <span class="p">{})</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"rope_theta"</span><span class="p">)</span>
     <span class="k">if</span> <span class="n">rope_theta</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
         <span class="n">translated</span><span class="p">[</span><span class="s2">"rope_theta"</span><span class="p">]</span> <span class="o">=</span> <span class="n">rope_theta</span>
@@ -6591,6 +6748,22 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"decode pass over context and block, on SM100/SM103/SM107. Which "</span>
         <span class="s2">"kernel each name selects: MLADSparkForCausalLM."</span><span class="p">)</span>
 
+    <span class="n">context_kv_only</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"On a disaggregated context server, fold the standalone DSpark "</span>
+        <span class="s2">"drafter's projection into target hidden-state capture during prefill. "</span>
+        <span class="s2">"Requires a target that declares support for projected capture and "</span>
+        <span class="s2">"draft KV transfer. Leave disabled on generation servers."</span><span class="p">)</span>
+
+    <span class="n">context_kv_dtype</span><span class="p">:</span> <span class="n">Literal</span><span class="p">[</span><span class="s2">"auto"</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="s2">"auto"</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Use the standalone DSpark drafter's native context KV storage dtype. "</span>
+        <span class="s2">"Only 'auto' is supported."</span><span class="p">)</span>
+
     <span class="c1"># Checkpoint adapters own the model-specific draft metadata. These runtime</span>
     <span class="c1"># attributes travel with the resolved config but are not public arguments.</span>
     <span class="n">_draft_model_config</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">dict</span><span class="p">]</span> <span class="o">=</span> <span class="n">PrivateAttr</span><span class="p">(</span><span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span>
@@ -6736,6 +6909,9 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        """</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">speculative_model</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">return</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">context_kv_only</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">draft_is_embedded_in_target</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"context_kv_only requires a standalone DSpark drafter."</span><span class="p">)</span>
         <span class="c1"># Several checkpoint spellings are in the wild for the same knobs</span>
         <span class="c1"># and all are accepted here, because a key the reader misses is</span>
         <span class="c1"># not an error -- it silently falls back to a default and the</span>
@@ -8292,8 +8468,7 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"'per_request' commits them only after the final context chunk; "</span>
         <span class="s2">"'per_conversation' uses 'per_request' commits and retains committed "</span>
         <span class="s2">"SWA-window blocks and Mamba stable-boundary state for up to "</span>
-        <span class="s2">"`max_num_turns` completed turns. Periodic Mamba state snapshots "</span>
-        <span class="s2">"are disabled with 'per_conversation'. All reusable blocks remain "</span>
+        <span class="s2">"`max_num_turns` completed turns. All reusable blocks remain "</span>
         <span class="s2">"subject to normal cache eviction. "</span>
         <span class="s2">"Requests without conversation params use 'per_request' behavior. When "</span>
         <span class="s2">"'all_reusable' and SWA scratch reuse are both enabled, only non-scratch "</span>
@@ -8470,6 +8645,15 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"Seconds one batch of page transfers of a remote level may take before "</span>
         <span class="s2">"the level fails, e.g. on a donor that died. At most 1e6."</span><span class="p">)</span>
 
+    <span class="n">num_workers</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">PositiveInt</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
+        <span class="n">le</span><span class="o">=</span><span class="mi">64</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Optional worker thread count passed to the remote level's NIXL "</span>
+        <span class="s2">"transfer agent (`backend_params['num_workers']`). None keeps NIXL's "</span>
+        <span class="s2">"default (1)."</span><span class="p">)</span>
+
 
 <span class="k">class</span><span class="w"> </span><span class="nc">RemoteFabricTransportConfig</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""Remote cache transport over CUDA fabric memory.</span>
@@ -8571,6 +8755,71 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"publish while their own servers start, so this bounds the job's "</span>
         <span class="s2">"startup skew per wait, not in total. At most 1e6."</span><span class="p">)</span>
 
+    <span class="n">io_threads</span><span class="p">:</span> <span class="n">NonNegativeInt</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
+        <span class="n">le</span><span class="o">=</span><span class="mi">256</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Worker threads for asynchronous host-concluded (NIXL) remote cache "</span>
+        <span class="s2">"I/O (0 to 256). 0 keeps NIXL transfers synchronous on the caller "</span>
+        <span class="s2">"thread; values &gt; 0 run a per-manager background worker pool with "</span>
+        <span class="s2">"reads prioritized ahead of required writes and write-through. Only "</span>
+        <span class="s2">"supported with the `nixl` transport. Operates independently of "</span>
+        <span class="s2">"`write_through` and `keep_copy_after_restore`."</span><span class="p">)</span>
+
+    <span class="n">keep_copy_after_restore</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Keep a committed page's remote copy after restoring it, so its next "</span>
+        <span class="s2">"eviction back to the remote level reuses the slot without writing. "</span>
+        <span class="s2">"Keep False (exclusive mode) for capacity-constrained or peer-donated "</span>
+        <span class="s2">"RAM remote tiers comparable in size to local host memory: retained "</span>
+        <span class="s2">"copies duplicate pages still resident in upper tiers and displace "</span>
+        <span class="s2">"unique remote-only pages, reducing effective total capacity, prefix "</span>
+        <span class="s2">"reuse, and throughput. Intended for oversized remote tiers (much "</span>
+        <span class="s2">"larger than host memory) or write-bandwidth-limited backends."</span><span class="p">)</span>
+
+    <span class="n">write_through</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Copy pages evicted GPU -&gt; host to free remote slots in the "</span>
+        <span class="s2">"background, behind restores and required writes. Requires the `nixl` "</span>
+        <span class="s2">"transport and `io_threads &gt; 0`; logs a warning and disables itself "</span>
+        <span class="s2">"if there is no host cache tier right above this remote level. Keep "</span>
+        <span class="s2">"False (exclusive mode) for capacity-constrained or peer-donated RAM "</span>
+        <span class="s2">"remote tiers comparable in size to local host memory: duplicate "</span>
+        <span class="s2">"copies consume remote slots up to `protected_copy_fraction` and "</span>
+        <span class="s2">"reduce usable capacity and prefix reuse. Only enable when remote "</span>
+        <span class="s2">"capacity greatly exceeds host memory and write bandwidth limits "</span>
+        <span class="s2">"eviction; asynchronous NIXL I/O (`io_threads &gt; 0`) works with "</span>
+        <span class="s2">"`write_through=False`."</span><span class="p">)</span>
+
+    <span class="n">protected_copy_fraction</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mf">1.0</span><span class="p">,</span>
+        <span class="n">ge</span><span class="o">=</span><span class="mf">0.0</span><span class="p">,</span>
+        <span class="n">le</span><span class="o">=</span><span class="mf">1.0</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Share of this remote level's slots (0 to 1) that retained copies "</span>
+        <span class="s2">"(from `keep_copy_after_restore` or `write_through`) may hold ahead "</span>
+        <span class="s2">"of pages whose only copy is in the remote level. When full, copies "</span>
+        <span class="s2">"beyond this share are dropped before unique remote-only pages, and "</span>
+        <span class="s2">"write-through makes no copy beyond it. 1.0 protects copies ahead of "</span>
+        <span class="s2">"all unique remote-only pages (which can fill a RAM-sized remote tier "</span>
+        <span class="s2">"with duplicates of host memory); use lower values — or keep both "</span>
+        <span class="s2">"retention options False — when remote capacity, not write bandwidth, "</span>
+        <span class="s2">"limits reuse."</span><span class="p">)</span>
+
+    <span class="n">staging_buffer_size</span><span class="p">:</span> <span class="n">NonNegativeInt</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Pinned host staging buffer size in bytes for remote page transfers. "</span>
+        <span class="s2">"0 uses the default (64 MiB). Larger sizes let more asynchronous NIXL "</span>
+        <span class="s2">"batches stay in flight concurrently without stalling on staging "</span>
+        <span class="s2">"reclamation."</span><span class="p">)</span>
+
 
 <span class="k">class</span><span class="w"> </span><span class="nc">RemoteCacheConfig</span><span class="p">(</span><span class="n">StrictBaseModel</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""KV cache manager v2 remote cache level in host memory that other ranks donate.</span>
@@ -8611,6 +8860,16 @@ window.runMermaid = runMermaid;</script>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">donor</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">level</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="s2">"remote_cache_config needs a `donor`, a `level`, or both"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">level</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">level</span><span class="o">.</span><span class="n">io_threads</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">transport</span><span class="o">.</span><span class="n">kind</span> <span class="o">!=</span> <span class="s2">"nixl"</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"remote_cache_config.level.io_threads &gt; 0 is only "</span>
+                    <span class="s2">"supported with the `nixl` transport"</span><span class="p">)</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">level</span><span class="o">.</span><span class="n">write_through</span> <span class="ow">and</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">transport</span><span class="o">.</span><span class="n">kind</span> <span class="o">!=</span> <span class="s2">"nixl"</span>
+                                             <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">level</span><span class="o">.</span><span class="n">io_threads</span> <span class="o">==</span> <span class="mi">0</span><span class="p">):</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"remote_cache_config.level.write_through requires the "</span>
+                    <span class="s2">"`nixl` transport with `io_threads &gt; 0`"</span><span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span>
 
 
@@ -9011,6 +9270,43 @@ window.runMermaid = runMermaid;</script>
         <span class="n">description</span><span class="o">=</span><span class="s2">"KV cache manager v2 configuration for block reuse policies."</span>
     <span class="p">)</span>
 
+    <span class="c1"># This is a pure python field, not a pybind field. It is only for the Pytorch backend.</span>
+    <span class="n">enable_disagg_completion_reservation</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span>
+        <span class="s2">"Reserve logical GPU KV capacity for completion on a disaggregated "</span>
+        <span class="s2">"server using KV cache manager v2, no host or disk tier, beam width 1, "</span>
+        <span class="s2">"one pipeline stage, and full attention on every layer. Explicit V1 "</span>
+        <span class="s2">"or offload configurations are rejected; other unmet conditions are "</span>
+        <span class="s2">"logged and disable reservation. Context-only requests reserve their "</span>
+        <span class="s2">"remaining prompt; every decoding request also reserves output growth, "</span>
+        <span class="s2">"including local full requests. Bounds are capped at idle pool capacity. "</span>
+        <span class="s2">"A deferred request holds back later admissions while admitted work "</span>
+        <span class="s2">"continues. No pages are allocated early. A connector can enable this "</span>
+        <span class="s2">"policy through requires_completion_reservation."</span><span class="p">)</span>
+
+<div class="viewcode-block" id="KvCacheConfig.validate_disagg_completion_reservation">
+<a class="viewcode-back" href="../../../llm-api/reference/KvCacheConfig.html#tensorrt_llm.llmapi.KvCacheConfig.validate_disagg_completion_reservation">[docs]</a>
+    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s1">'after'</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">validate_disagg_completion_reservation</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s1">'KvCacheConfig'</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Reject configuration-only incompatibilities before loading the model."""</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">enable_disagg_completion_reservation</span><span class="p">:</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">use_kv_cache_manager_v2</span> <span class="ow">is</span> <span class="kc">False</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"enable_disagg_completion_reservation requires use_kv_cache_manager_v2=True"</span>
+                <span class="p">)</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">host_cache_size</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">host_cache_size</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"enable_disagg_completion_reservation requires host_cache_size=0"</span>
+                <span class="p">)</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">disk_cache_size</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s2">"enable_disagg_completion_reservation requires no disk cache tier"</span>
+                <span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span></div>
+
+
     <span class="k">def</span><span class="w"> </span><span class="nf">_to_pybind</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
         <span class="n">config</span> <span class="o">=</span> <span class="n">_KvCacheConfig</span><span class="p">(</span>
             <span class="n">enable_block_reuse</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">enable_block_reuse</span><span class="p">,</span>
@@ -9216,25 +9512,6 @@ window.runMermaid = runMermaid;</script>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                     <span class="s2">"block_reuse_config.enable_branch_snapshot requires "</span>
                     <span class="s2">"kv_cache_config.use_kv_cache_manager_v2=True."</span><span class="p">)</span>
-        <span class="k">return</span> <span class="bp">self</span></div>
-
-
-<div class="viewcode-block" id="KvCacheConfig.disable_periodic_mamba_snapshots_for_conversations">
-<a class="viewcode-back" href="../../../llm-api/reference/KvCacheConfig.html#tensorrt_llm.llmapi.KvCacheConfig.disable_periodic_mamba_snapshots_for_conversations">[docs]</a>
-    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s1">'after'</span><span class="p">)</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">disable_periodic_mamba_snapshots_for_conversations</span><span class="p">(</span>
-            <span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s1">'KvCacheConfig'</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Use only explicit stable boundaries for conversation reuse."""</span>
-        <span class="k">if</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">block_reuse_config</span><span class="o">.</span><span class="n">policy</span> <span class="o">==</span> <span class="s2">"per_conversation"</span>
-                <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">mamba_state_config</span><span class="o">.</span><span class="n">periodic_snapshot_interval</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">):</span>
-            <span class="n">interval</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">mamba_state_config</span><span class="o">.</span><span class="n">periodic_snapshot_interval</span>
-            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"'kv_cache_config.mamba_state_config.periodic_snapshot_interval=</span><span class="si">{</span><span class="n">interval</span><span class="si">}</span><span class="s2">' "</span>
-                <span class="s2">"is ignored because "</span>
-                <span class="s2">"'kv_cache_config.block_reuse_config.policy=per_conversation' disables "</span>
-                <span class="s2">"periodic Mamba snapshots; setting it to 0."</span><span class="p">)</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">mamba_state_config</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">mamba_state_config</span><span class="o">.</span><span class="n">model_copy</span><span class="p">(</span>
-                <span class="n">update</span><span class="o">=</span><span class="p">{</span><span class="s2">"periodic_snapshot_interval"</span><span class="p">:</span> <span class="mi">0</span><span class="p">})</span>
         <span class="k">return</span> <span class="bp">self</span></div>
 
 
@@ -10264,12 +10541,14 @@ window.runMermaid = runMermaid;</script>
         <span class="n">default</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
         <span class="n">description</span><span class="o">=</span><span class="s2">"The parser to separate reasoning content from output."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
-        <span class="n">telemetry</span><span class="o">=</span><span class="n">TelemetryField</span><span class="o">.</span><span class="n">categorical</span><span class="p">(</span><span class="s1">'auto'</span><span class="p">,</span> <span class="s1">'deepseek-r1'</span><span class="p">,</span>
-                                             <span class="s1">'poolside_v1'</span><span class="p">,</span> <span class="s1">'laguna'</span><span class="p">,</span> <span class="s1">'qwen3'</span><span class="p">,</span>
-                                             <span class="s1">'qwen3_5'</span><span class="p">,</span> <span class="s1">'minimax_m2'</span><span class="p">,</span>
-                                             <span class="s1">'minimax_m2_append_think'</span><span class="p">,</span>
-                                             <span class="s1">'nano-v3'</span><span class="p">,</span> <span class="s1">'gemma4'</span><span class="p">,</span> <span class="s1">'kimi_k2'</span><span class="p">,</span>
-                                             <span class="s1">'kimi_k25'</span><span class="p">,</span> <span class="s1">'k-exaone'</span><span class="p">))</span>
+        <span class="c1"># Plugins can register arbitrary names. Only report explicitly reviewed keys.</span>
+        <span class="n">telemetry</span><span class="o">=</span><span class="n">TelemetryField</span><span class="o">.</span><span class="n">categorical</span><span class="p">(</span>
+            <span class="s1">'auto'</span><span class="p">,</span> <span class="s1">'deepseek-r1'</span><span class="p">,</span> <span class="s1">'poolside_v1'</span><span class="p">,</span> <span class="s1">'laguna'</span><span class="p">,</span> <span class="s1">'qwen3'</span><span class="p">,</span> <span class="s1">'qwen3_5'</span><span class="p">,</span>
+            <span class="s1">'minimax_m2'</span><span class="p">,</span> <span class="s1">'minimax_m2_append_think'</span><span class="p">,</span> <span class="s1">'nano-v3'</span><span class="p">,</span> <span class="s1">'gemma4'</span><span class="p">,</span>
+            <span class="s1">'kimi_k2'</span><span class="p">,</span> <span class="s1">'kimi_k25'</span><span class="p">,</span> <span class="s1">'k-exaone'</span><span class="p">,</span> <span class="s1">'beam_harmony_text'</span><span class="p">,</span>
+            <span class="s1">'deepseek_v4'</span><span class="p">,</span> <span class="s1">'deepseek_v41'</span><span class="p">,</span> <span class="s1">'glm'</span><span class="p">,</span> <span class="s1">'glm45'</span><span class="p">,</span> <span class="s1">'glm47'</span><span class="p">,</span>
+            <span class="s1">'glm_moe_dsa'</span><span class="p">,</span> <span class="s1">'inkling'</span><span class="p">,</span> <span class="s1">'kimi_k3'</span><span class="p">,</span> <span class="s1">'kimi_k31'</span><span class="p">,</span> <span class="s1">'minimax_m3'</span><span class="p">,</span>
+            <span class="s1">'mistral_large_4'</span><span class="p">,</span> <span class="s1">'musespark'</span><span class="p">,</span> <span class="s1">'nemotron-v3'</span><span class="p">,</span> <span class="s1">'qwen4'</span><span class="p">))</span>
 
     <span class="c1"># TODO[Superjomn]: To deprecate this config.</span>
     <span class="n">decoding_config</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">object</span><span class="p">]</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
@@ -10563,7 +10842,8 @@ window.runMermaid = runMermaid;</script>
 
     <span class="n">AUTO</span> <span class="o">=</span> <span class="s2">"auto"</span>
     <span class="n">NATIVE</span> <span class="o">=</span> <span class="s2">"native"</span>
-    <span class="n">RANK_STRIPED_READ_AHEAD</span> <span class="o">=</span> <span class="s2">"rank_striped_read_ahead"</span></div>
+    <span class="n">RANK_STRIPED_READ_AHEAD</span> <span class="o">=</span> <span class="s2">"rank_striped_read_ahead"</span>
+    <span class="n">MODEL_STREAMER</span> <span class="o">=</span> <span class="s2">"model_streamer"</span></div>
 
 
 
@@ -10788,6 +11068,43 @@ window.runMermaid = runMermaid;</script>
 <span class="p">}</span>
 
 <span class="n">TORCH_LLMARGS_REMOVED_ARGS</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">(</span><span class="n">_TORCH_LLMARGS_REMOVED_ARG_CHECKS</span><span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">generation_prompt_readers</span><span class="p">(</span>
+        <span class="n">args</span><span class="p">:</span> <span class="s1">'TorchLlmArgs'</span><span class="p">,</span>
+        <span class="o">*</span><span class="p">,</span>
+        <span class="n">allow_context_parallelism</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""List engine features that need full prompt IDs during generation.</span>
+
+<span class="sd">    Only the Helix broadcaster can reconstruct positions for a split prompt.</span>
+<span class="sd">    """</span>
+    <span class="n">spec</span> <span class="o">=</span> <span class="n">args</span><span class="o">.</span><span class="n">speculative_config</span>
+    <span class="n">transceiver</span> <span class="o">=</span> <span class="n">args</span><span class="o">.</span><span class="n">cache_transceiver_config</span>
+    <span class="n">full_prompt_readers</span> <span class="o">=</span> <span class="p">{</span>
+        <span class="s2">"KV cache block reuse"</span><span class="p">:</span>
+        <span class="n">args</span><span class="o">.</span><span class="n">kv_cache_config</span><span class="o">.</span><span class="n">enable_block_reuse</span><span class="p">,</span>
+        <span class="s2">"KV cache events"</span><span class="p">:</span>
+        <span class="n">args</span><span class="o">.</span><span class="n">kv_cache_config</span><span class="o">.</span><span class="n">event_buffer_max_size</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">,</span>
+        <span class="s2">"a KV cache connector"</span><span class="p">:</span>
+        <span class="n">args</span><span class="o">.</span><span class="n">kv_connector_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="s2">"routed-expert capture"</span><span class="p">:</span>
+        <span class="n">args</span><span class="o">.</span><span class="n">enable_return_routed_experts</span><span class="p">,</span>
+        <span class="s2">"context parallelism"</span><span class="p">:</span>
+        <span class="ow">not</span> <span class="n">allow_context_parallelism</span> <span class="ow">and</span> <span class="n">args</span><span class="o">.</span><span class="n">context_parallel_size</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">,</span>
+        <span class="c1"># AUTO resolves to the SA drafter when the executor is created.</span>
+        <span class="s2">"the SA / NGram / AUTO drafters"</span><span class="p">:</span>
+        <span class="nb">isinstance</span><span class="p">(</span><span class="n">spec</span><span class="p">,</span> <span class="p">(</span><span class="n">SADecodingConfig</span><span class="p">,</span> <span class="n">NGramDecodingConfig</span><span class="p">,</span>
+                          <span class="n">SaveHiddenStatesDecodingConfig</span><span class="p">,</span> <span class="n">AutoDecodingConfig</span><span class="p">))</span>
+        <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">spec</span><span class="p">,</span> <span class="s2">"sa_config"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="c1"># V1 can replay a paused request's prefill from its prompt ids.</span>
+        <span class="s2">"KV cache manager V1"</span><span class="p">:</span>
+        <span class="n">args</span><span class="o">.</span><span class="n">kv_cache_config</span><span class="o">.</span><span class="n">use_kv_cache_manager_v2</span> <span class="ow">is</span> <span class="kc">False</span><span class="p">,</span>
+        <span class="c1"># The C++ transceiver keys KV transfers on the prompt ids.</span>
+        <span class="s2">"a cache transceiver runtime other than PYTHON"</span><span class="p">:</span>
+        <span class="n">transceiver</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">transceiver</span><span class="o">.</span><span class="n">backend</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="ow">and</span> <span class="n">transceiver</span><span class="o">.</span><span class="n">transceiver_runtime</span> <span class="o">!=</span> <span class="s2">"PYTHON"</span><span class="p">,</span>
+    <span class="p">}</span>
+    <span class="k">return</span> <span class="p">[</span><span class="n">name</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">on</span> <span class="ow">in</span> <span class="n">full_prompt_readers</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="n">on</span><span class="p">]</span>
 
 
 <div class="viewcode-block" id="TorchLlmArgs">
@@ -11360,9 +11677,15 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"'native' preserves the existing loader. "</span>
         <span class="s2">"'rank_striped_read_ahead' lets node-local ranks read disjoint "</span>
         <span class="s2">"SafeTensors extents while native mapping, materialization, and H2D "</span>
-        <span class="s2">"continue. Incompatible configurations select native I/O before "</span>
-        <span class="s2">"optimized reader or collective setup. Runtime-ineligible loads fall "</span>
-        <span class="s2">"back to native before model mutation."</span><span class="p">,</span>
+        <span class="s2">"continue. For 'auto' and 'rank_striped_read_ahead', incompatible "</span>
+        <span class="s2">"configurations select native I/O before optimized reader or "</span>
+        <span class="s2">"collective setup, and runtime-ineligible loads fall back to native "</span>
+        <span class="s2">"before model mutation. 'model_streamer' streams the SafeTensors "</span>
+        <span class="s2">"tensors that each node needs to GPU with Run:ai Model Streamer. It "</span>
+        <span class="s2">"requires a model that implements plan_model_streamer_load(), "</span>
+        <span class="s2">"load_format='AUTO', the built-in HF checkpoint loader, and "</span>
+        <span class="s2">"runai-model-streamer&gt;=0.18.0, which TensorRT-LLM does not install. It "</span>
+        <span class="s2">"never falls back: an unsupported configuration raises an error."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">,</span>
     <span class="p">)</span>
 
@@ -11407,14 +11730,13 @@ window.runMermaid = runMermaid;</script>
     <span class="n">disable_mm_encoder</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
         <span class="n">default</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
         <span class="n">description</span><span class="o">=</span>
-        <span class="s2">"Skip instantiating and loading the multimodal (e.g. vision) encoder "</span>
-        <span class="s2">"of a multimodal checkpoint and serve it text-only. Saves the "</span>
-        <span class="s2">"encoder's GPU memory (enlarging the KV cache pool) for workloads "</span>
-        <span class="s2">"that never send image/video/audio inputs; such requests are "</span>
-        <span class="s2">"rejected. Only takes effect for model implementations that support "</span>
-        <span class="s2">"it (currently Mistral3 and the Qwen3-VL / Qwen3.5-VL family); a "</span>
-        <span class="s2">"no-op otherwise. "</span>
-        <span class="s2">"Defaults to False."</span><span class="p">,</span>
+        <span class="s2">"Run no multimodal (e.g. vision) encoder on this worker. Prefill "</span>
+        <span class="s2">"requests with raw image, video or audio input are rejected; "</span>
+        <span class="s2">"attached embeddings are accepted when the model supports them. "</span>
+        <span class="s2">"Many multimodal models also skip building and loading the encoder, "</span>
+        <span class="s2">"which saves its GPU memory for the KV cache pool. "</span>
+        <span class="s2">"TLLM_MULTIMODAL_DISAGGREGATED=1 sets this on every worker except "</span>
+        <span class="s2">"the encoder worker (mm_encoder_only). Defaults to False."</span><span class="p">,</span>
         <span class="n">status</span><span class="o">=</span><span class="s2">"prototype"</span><span class="p">)</span>
 
     <span class="n">encode_only</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
@@ -11673,34 +11995,7 @@ window.runMermaid = runMermaid;</script>
 <span class="w">        </span><span class="sd">"""Prompt-tail transport needs an engine that reads no full prompt."""</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">gen_prompt_tail_tokens</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">return</span> <span class="bp">self</span>
-        <span class="n">spec</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span>
-        <span class="n">transceiver</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">cache_transceiver_config</span>
-        <span class="n">full_prompt_readers</span> <span class="o">=</span> <span class="p">{</span>
-            <span class="s2">"KV cache block reuse"</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_config</span><span class="o">.</span><span class="n">enable_block_reuse</span><span class="p">,</span>
-            <span class="s2">"KV cache events"</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_config</span><span class="o">.</span><span class="n">event_buffer_max_size</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">,</span>
-            <span class="s2">"a KV cache connector"</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">kv_connector_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">,</span>
-            <span class="s2">"routed-expert capture"</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">enable_return_routed_experts</span><span class="p">,</span>
-            <span class="s2">"context parallelism"</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">context_parallel_size</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">,</span>
-            <span class="c1"># AUTO resolves to the SA drafter when the executor is created.</span>
-            <span class="s2">"the SA / NGram / AUTO drafters"</span><span class="p">:</span>
-            <span class="nb">isinstance</span><span class="p">(</span><span class="n">spec</span><span class="p">,</span>
-                       <span class="p">(</span><span class="n">SADecodingConfig</span><span class="p">,</span> <span class="n">NGramDecodingConfig</span><span class="p">,</span>
-                        <span class="n">SaveHiddenStatesDecodingConfig</span><span class="p">,</span> <span class="n">AutoDecodingConfig</span><span class="p">))</span>
-            <span class="ow">or</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">spec</span><span class="p">,</span> <span class="s2">"sa_config"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">,</span>
-            <span class="c1"># V1 can replay a paused request's prefill from its prompt ids.</span>
-            <span class="s2">"KV cache manager V1"</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">kv_cache_config</span><span class="o">.</span><span class="n">use_kv_cache_manager_v2</span> <span class="ow">is</span> <span class="kc">False</span><span class="p">,</span>
-            <span class="c1"># The C++ transceiver keys KV transfers on the prompt ids.</span>
-            <span class="s2">"a cache transceiver runtime other than PYTHON"</span><span class="p">:</span>
-            <span class="n">transceiver</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">transceiver</span><span class="o">.</span><span class="n">backend</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-            <span class="ow">and</span> <span class="n">transceiver</span><span class="o">.</span><span class="n">transceiver_runtime</span> <span class="o">!=</span> <span class="s2">"PYTHON"</span><span class="p">,</span>
-        <span class="p">}</span>
-        <span class="n">enabled</span> <span class="o">=</span> <span class="p">[</span><span class="n">name</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">on</span> <span class="ow">in</span> <span class="n">full_prompt_readers</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="n">on</span><span class="p">]</span>
+        <span class="n">enabled</span> <span class="o">=</span> <span class="n">generation_prompt_readers</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">enabled</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="s2">"gen_prompt_tail_tokens sends generation workers only the "</span>
@@ -11765,6 +12060,12 @@ window.runMermaid = runMermaid;</script>
                 <span class="s2">"disable_mm_encoder and mm_encoder_only are mutually "</span>
                 <span class="s2">"exclusive: one skips the multimodal encoder, the other runs "</span>
                 <span class="s2">"only the multimodal encoder."</span><span class="p">)</span>
+        <span class="c1"># Encoder/prefill disaggregation: only the encoder worker encodes media.</span>
+        <span class="k">if</span> <span class="p">(</span><span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">mm_encoder_only</span> <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">disable_mm_encoder</span>
+                <span class="ow">and</span> <span class="n">os</span><span class="o">.</span><span class="n">getenv</span><span class="p">(</span><span class="s2">"TLLM_MULTIMODAL_DISAGGREGATED"</span><span class="p">,</span> <span class="s2">"0"</span><span class="p">)</span> <span class="o">==</span> <span class="s2">"1"</span><span class="p">):</span>
+            <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="s2">"Setting disable_mm_encoder=True because "</span>
+                        <span class="s2">"TLLM_MULTIMODAL_DISAGGREGATED=1."</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">disable_mm_encoder</span> <span class="o">=</span> <span class="kc">True</span>
         <span class="k">return</span> <span class="bp">self</span></div>
 
 
@@ -12147,7 +12448,7 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        Mirrors the config-time-knowable conditions of</span>
 <span class="sd">        ``KvCacheCreator.try_prepare_estimation``: the</span>
 <span class="sd">        ``TRTLLM_SKIP_KV_CACHE_ESTIMATION`` env var, a VANILLA target</span>
-<span class="sd">        attention backend, and context parallelism other than aggregated</span>
+<span class="sd">        attention backend, and context parallelism other than Ulysses or aggregated</span>
 <span class="sd">        Helix all skip estimation.</span>
 <span class="sd">        Encoder-decoder targets also skip it but are only known from the</span>
 <span class="sd">        model config at load time; they are treated as estimating here,</span>
@@ -12158,6 +12459,8 @@ window.runMermaid = runMermaid;</script>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">attn_backend</span> <span class="o">==</span> <span class="s2">"VANILLA"</span><span class="p">:</span>
             <span class="k">return</span> <span class="kc">False</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">context_parallel_size</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span><span class="o">.</span><span class="n">cp_type</span> <span class="o">==</span> <span class="n">CpType</span><span class="o">.</span><span class="n">ULYSSES</span><span class="p">:</span>
+                <span class="k">return</span> <span class="kc">True</span>
             <span class="c1"># Estimation profiles aggregated Helix only; disaggregated Helix</span>
             <span class="c1"># sizes the pool by fraction.</span>
             <span class="n">is_disagg</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">cache_transceiver_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
@@ -12175,25 +12478,48 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">_validate_dflash_target</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">config</span><span class="p">:</span> <span class="s2">"ModelConfig"</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Check sampling and the drafter's context budget after the target is resolved."""</span>
         <span class="n">spec</span> <span class="o">=</span> <span class="n">config</span><span class="o">.</span><span class="n">spec_config</span>
-        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">spec</span><span class="p">,</span> <span class="n">DFlashDecodingConfig</span><span class="p">):</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">spec</span><span class="p">,</span> <span class="p">(</span><span class="n">DFlashDecodingConfig</span><span class="p">,</span> <span class="n">DSparkDecodingConfig</span><span class="p">)):</span>
             <span class="k">return</span>
 
         <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._torch.pyexecutor.runtime_hooks</span><span class="w"> </span><span class="kn">import</span> \
-            <span class="n">runtime_hooks_of</span>
+            <span class="n">class_runtime_hooks</span>
 
-        <span class="n">mla</span> <span class="o">=</span> <span class="n">_is_mla_dflash_drafter</span><span class="p">(</span>
-            <span class="n">_draft_checkpoint_config</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">speculative_model</span><span class="p">))</span>
-        <span class="n">standalone_mla</span> <span class="o">=</span> <span class="n">mla</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">spec</span><span class="o">.</span><span class="n">_use_shared_kv_cache</span>
-        <span class="n">dflash_policy</span> <span class="o">=</span> <span class="n">runtime_hooks_of</span><span class="p">(</span>
-            <span class="n">config</span><span class="o">.</span><span class="n">modeling_v2_target</span><span class="p">)</span><span class="o">.</span><span class="n">dflash_policy</span>
+        <span class="n">target</span> <span class="o">=</span> <span class="n">config</span><span class="o">.</span><span class="n">modeling_v2_target</span>
+        <span class="n">dflash_policy</span> <span class="o">=</span> <span class="n">class_runtime_hooks</span><span class="p">(</span><span class="n">target</span><span class="p">)</span><span class="o">.</span><span class="n">dflash_policy</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">spec</span><span class="p">,</span> <span class="n">DSparkDecodingConfig</span><span class="p">):</span>
+            <span class="k">if</span> <span class="n">spec</span><span class="o">.</span><span class="n">context_kv_only</span><span class="p">:</span>
+                <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm._torch.pyexecutor._util</span><span class="w"> </span><span class="kn">import</span> <span class="n">_disagg_role</span>
 
-        <span class="k">if</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">context_parallel_size</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">spec</span><span class="o">.</span><span class="n">use_rejection_sampling</span> <span class="ow">and</span>
-                <span class="ow">not</span> <span class="p">(</span><span class="n">standalone_mla</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dflash_helix_sampling_layout</span><span class="p">()</span>
-                     <span class="ow">and</span> <span class="n">dflash_policy</span><span class="o">.</span><span class="n">supports_helix_rejection_sampling</span><span class="p">)):</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">dflash_policy</span><span class="o">.</span><span class="n">supports_context_kv_only</span><span class="p">:</span>
+                    <span class="n">name</span> <span class="o">=</span> <span class="n">target</span><span class="o">.</span><span class="vm">__name__</span> <span class="k">if</span> <span class="n">target</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="s2">"the default target"</span>
+                    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                        <span class="sa">f</span><span class="s2">"DSpark context_kv_only is not supported by </span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">. "</span>
+                        <span class="s2">"Unset speculative_config.context_kv_only."</span><span class="p">)</span>
+                <span class="k">if</span> <span class="n">_disagg_role</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">!=</span> <span class="s2">"context"</span><span class="p">:</span>
+                    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                        <span class="s2">"DSpark context_kv_only requires a disaggregated context server. "</span>
+                        <span class="s2">"Unset speculative_config.context_kv_only on generation servers."</span>
+                    <span class="p">)</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">context_parallel_size</span> <span class="o">&lt;=</span> <span class="mi">1</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">spec</span><span class="o">.</span><span class="n">use_rejection_sampling</span><span class="p">:</span>
+                <span class="k">return</span>
+            <span class="n">mla</span> <span class="o">=</span> <span class="n">standalone_mla</span> <span class="o">=</span> <span class="kc">False</span>
+            <span class="n">sampled_helix</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                             <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span><span class="o">.</span><span class="n">cp_type</span> <span class="o">==</span> <span class="n">CpType</span><span class="o">.</span><span class="n">HELIX</span>
+                             <span class="ow">and</span> <span class="ow">not</span> <span class="n">spec</span><span class="o">.</span><span class="n">draft_is_embedded_in_target</span><span class="p">)</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">mla</span> <span class="o">=</span> <span class="n">_is_mla_dflash_drafter</span><span class="p">(</span>
+                <span class="n">_draft_checkpoint_config</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">speculative_model</span><span class="p">))</span>
+            <span class="n">standalone_mla</span> <span class="o">=</span> <span class="n">mla</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">spec</span><span class="o">.</span><span class="n">_use_shared_kv_cache</span>
+            <span class="n">sampled_helix</span> <span class="o">=</span> <span class="n">standalone_mla</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dflash_helix_sampling_layout</span><span class="p">(</span>
+            <span class="p">)</span>
+
+        <span class="k">if</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">context_parallel_size</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">spec</span><span class="o">.</span><span class="n">use_rejection_sampling</span>
+                <span class="ow">and</span> <span class="ow">not</span> <span class="p">(</span><span class="n">sampled_helix</span>
+                         <span class="ow">and</span> <span class="n">dflash_policy</span><span class="o">.</span><span class="n">supports_helix_rejection_sampling</span><span class="p">)):</span>
             <span class="k">if</span> <span class="s2">"use_rejection_sampling"</span> <span class="ow">in</span> <span class="n">spec</span><span class="o">.</span><span class="n">model_fields_set</span><span class="p">:</span>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                     <span class="s2">"use_rejection_sampling=True is not supported for this configuration: "</span>
-                    <span class="s2">"context parallelism is active and the target does not support sampled DFlash."</span>
+                    <span class="sa">f</span><span class="s2">"context parallelism is active and the target does not support sampled </span><span class="si">{</span><span class="n">spec</span><span class="o">.</span><span class="n">decoding_type</span><span class="si">}</span><span class="s2">."</span>
                 <span class="p">)</span>
             <span class="n">spec</span><span class="o">.</span><span class="n">use_rejection_sampling</span> <span class="o">=</span> <span class="kc">False</span>
 
@@ -12355,6 +12681,26 @@ window.runMermaid = runMermaid;</script>
                     <span class="n">exclude</span><span class="o">=</span><span class="p">{</span><span class="s2">"decoding_type"</span><span class="p">})</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span> <span class="o">=</span> <span class="n">Eagle3DecodingConfig</span><span class="p">(</span><span class="o">**</span><span class="n">eagle_data</span><span class="p">)</span>
 
+            <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span><span class="p">,</span> <span class="n">DSparkDecodingConfig</span><span class="p">):</span>
+                <span class="n">spec_cfg</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span>
+                <span class="k">if</span> <span class="ow">not</span> <span class="n">spec_cfg</span><span class="o">.</span><span class="n">max_draft_len</span><span class="p">:</span>
+                    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"DSpark max_draft_len must be &gt; 0; got "</span>
+                                     <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">spec_cfg</span><span class="o">.</span><span class="n">max_draft_len</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+                <span class="kn">from</span><span class="w"> </span><span class="nn">.._torch.models.checkpoints.dspark_config</span><span class="w"> </span><span class="kn">import</span> \
+                    <span class="n">resolve_dspark_checkpoint</span>
+                <span class="n">resolve_dspark_checkpoint</span><span class="p">(</span><span class="n">spec_cfg</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">)</span>
+                <span class="c1"># Helix needs the resolved checkpoint before it reads the</span>
+                <span class="c1"># cached draft type. An implicit draft uses the target's mtp.* weights.</span>
+                <span class="k">if</span> <span class="n">spec_cfg</span><span class="o">.</span><span class="n">speculative_model</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                    <span class="n">spec_cfg</span><span class="o">.</span><span class="n">speculative_model</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span>
+                    <span class="k">if</span> <span class="ow">not</span> <span class="n">spec_cfg</span><span class="o">.</span><span class="n">draft_is_embedded_in_target</span><span class="p">:</span>
+                        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                            <span class="s2">"speculative_config.speculative_model is unset, "</span>
+                            <span class="s2">"which means 'load the draft from the target "</span>
+                            <span class="s2">"checkpoint', but the target has no mtp.* draft "</span>
+                            <span class="s2">"weights. Point speculative_model at a standalone "</span>
+                            <span class="s2">"DSpark drafter checkpoint directory."</span><span class="p">)</span>
+
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span><span class="o">.</span><span class="n">use_rejection_sampling</span><span class="p">:</span>
                 <span class="c1"># Supported paths: Eagle3 one-model, MTP-Eagle one-model,</span>
                 <span class="c1"># vanilla MTP, PARD, DFlash, DraftTarget one-model. Classify by</span>
@@ -12398,15 +12744,20 @@ window.runMermaid = runMermaid;</script>
                 <span class="c1"># group-synchronized so the LM-head-TP group's collectives stay</span>
                 <span class="c1"># uniform -- see SpecMetadata.group_all_greedy_sample). Only</span>
                 <span class="c1"># context parallelism remains gated.</span>
-                <span class="c1"># For DFlash on Helix, the resolved target decides whether its</span>
-                <span class="c1"># worker can sample over the full vocabulary. A hub checkpoint</span>
-                <span class="c1"># may still be unresolved here.</span>
+                <span class="c1"># The resolved Helix target decides whether its standalone DFlash/DSpark</span>
+                <span class="c1"># worker can verify vocabulary shards. A hub drafter may still be unresolved.</span>
                 <span class="n">defer_helix</span> <span class="o">=</span> <span class="kc">False</span>
                 <span class="k">if</span> <span class="n">spec_mode</span><span class="o">.</span><span class="n">is_dflash</span><span class="p">()</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_dflash_helix_sampling_layout</span><span class="p">(</span>
                 <span class="p">):</span>
                     <span class="n">draft</span> <span class="o">=</span> <span class="n">_draft_checkpoint_config</span><span class="p">(</span>
                         <span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span><span class="o">.</span><span class="n">speculative_model</span><span class="p">)</span>
                     <span class="n">defer_helix</span> <span class="o">=</span> <span class="n">draft</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">_is_mla_dflash_drafter</span><span class="p">(</span><span class="n">draft</span><span class="p">)</span>
+                <span class="k">elif</span> <span class="p">(</span><span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span><span class="p">,</span> <span class="n">DSparkDecodingConfig</span><span class="p">)</span>
+                      <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">modeling_v2</span> <span class="o">!=</span> <span class="s2">"off"</span>
+                      <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">context_parallel_size</span> <span class="o">&gt;</span> <span class="mi">1</span>
+                      <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                      <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span><span class="o">.</span><span class="n">cp_type</span> <span class="o">==</span> <span class="n">CpType</span><span class="o">.</span><span class="n">HELIX</span><span class="p">):</span>
+                    <span class="n">defer_helix</span> <span class="o">=</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span><span class="o">.</span><span class="n">draft_is_embedded_in_target</span>
                 <span class="n">rs_parallel_active</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">context_parallel_size</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">defer_helix</span>
                 <span class="c1"># Guided decoding is allowed with rejection sampling for DSpark</span>
                 <span class="c1"># only. Its verification runs against the grammar-masked target,</span>
@@ -12524,28 +12875,6 @@ window.runMermaid = runMermaid;</script>
 
             <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span><span class="p">,</span> <span class="n">DSparkDecodingConfig</span><span class="p">):</span>
                 <span class="n">spec_cfg</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">speculative_config</span>
-                <span class="k">if</span> <span class="ow">not</span> <span class="n">spec_cfg</span><span class="o">.</span><span class="n">max_draft_len</span><span class="p">:</span>
-                    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"DSpark max_draft_len must be &gt; 0; got "</span>
-                                     <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">spec_cfg</span><span class="o">.</span><span class="n">max_draft_len</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
-                <span class="kn">from</span><span class="w"> </span><span class="nn">.._torch.models.checkpoints.dspark_config</span><span class="w"> </span><span class="kn">import</span> \
-                    <span class="n">resolve_dspark_checkpoint</span>
-                <span class="n">resolve_dspark_checkpoint</span><span class="p">(</span><span class="n">spec_cfg</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">)</span>
-                <span class="c1"># Same convention as MTP (see resolve_mtp_checkpoint_source):</span>
-                <span class="c1"># an unset speculative_model means "the draft lives in the</span>
-                <span class="c1"># target checkpoint". For DSpark that is the embedded</span>
-                <span class="c1"># DeepSeek-V4-Pro flavour, whose draft is the target's mtp.*</span>
-                <span class="c1"># namespace. Defaulting rather than rejecting keeps the</span>
-                <span class="c1"># spec-dec API consistent across algorithms; pointing</span>
-                <span class="c1"># speculative_model at the target explicitly is equivalent.</span>
-                <span class="k">if</span> <span class="n">spec_cfg</span><span class="o">.</span><span class="n">speculative_model</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-                    <span class="n">spec_cfg</span><span class="o">.</span><span class="n">speculative_model</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span>
-                    <span class="k">if</span> <span class="ow">not</span> <span class="n">spec_cfg</span><span class="o">.</span><span class="n">draft_is_embedded_in_target</span><span class="p">:</span>
-                        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                            <span class="s2">"speculative_config.speculative_model is unset, "</span>
-                            <span class="s2">"which means 'load the draft from the target "</span>
-                            <span class="s2">"checkpoint', but the target has no mtp.* draft "</span>
-                            <span class="s2">"weights. Point speculative_model at a standalone "</span>
-                            <span class="s2">"DSpark drafter checkpoint directory."</span><span class="p">)</span>
                 <span class="c1"># Warm the embedded-vs-standalone probe here, while we are in</span>
                 <span class="c1"># the main process and the checkpoint path is known local. The</span>
                 <span class="c1"># flag then travels with the config, so no rank repeats the</span>
@@ -12732,6 +13061,30 @@ window.runMermaid = runMermaid;</script>
         <span class="k">if</span> <span class="n">beam_loader</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">modeling_v2</span> <span class="o">!=</span> <span class="s2">"require"</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="s2">"Beam NVFP4 checkpoint loading requires modeling_v2='require'"</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span></div>
+
+
+    <span class="c1"># NOTE: `validate_checkpoint_format()` must be placed before this function, as this</span>
+    <span class="c1"># function depends on the default checkpoint_format that it resolves.</span>
+    <span class="c1"># The order is enforced when Pydantic runs after-validators.</span>
+<div class="viewcode-block" id="TorchLlmArgs.validate_model_streamer_config">
+<a class="viewcode-back" href="../../../llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.validate_model_streamer_config">[docs]</a>
+    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">validate_model_streamer_config</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s1">'TorchLlmArgs'</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_io_policy</span> <span class="o">!=</span> <span class="n">CheckpointIOPolicy</span><span class="o">.</span><span class="n">MODEL_STREAMER</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">self</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">load_format</span> <span class="o">!=</span> <span class="n">LoadFormat</span><span class="o">.</span><span class="n">AUTO</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"checkpoint_io_policy='model_streamer' requires load_format='AUTO'"</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_loader</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_format</span> <span class="o">!=</span> <span class="n">CheckpointFormat</span><span class="o">.</span><span class="n">HF</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"checkpoint_io_policy='model_streamer' requires the built-in HF "</span>
+                <span class="s2">"checkpoint loader (checkpoint_format='HF')"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_partial_model_loading</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"checkpoint_io_policy='model_streamer' does not support partial model loading"</span>
+            <span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span></div>
 
 
@@ -12937,24 +13290,15 @@ window.runMermaid = runMermaid;</script>
 <a class="viewcode-back" href="../../../llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.validate_cp_type_with_context_parallelism">[docs]</a>
     <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s1">'after'</span><span class="p">)</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">validate_cp_type_with_context_parallelism</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s1">'TorchLlmArgs'</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Require a HELIX cp_config when context parallelism is on.</span>
-
-<span class="sd">        The PyTorch executor implements context parallelism only with HELIX:</span>
-<span class="sd">        with context_parallel_size &gt; 1, the attention modules and the request</span>
-<span class="sd">        path reject any other cp_type, and a missing cp_config.</span>
-<span class="sd">        """</span>
+<span class="w">        </span><span class="sd">"""Check the CP layout. Model selection determines which models implement Ulysses."""</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">context_parallel_size</span> <span class="o">&lt;=</span> <span class="mi">1</span><span class="p">:</span>
             <span class="k">return</span> <span class="bp">self</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">got</span> <span class="o">=</span> <span class="s2">"no cp_config"</span>
-        <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span><span class="o">.</span><span class="n">cp_type</span> <span class="o">!=</span> <span class="n">CpType</span><span class="o">.</span><span class="n">HELIX</span><span class="p">:</span>
-            <span class="n">got</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"cp_config.cp_type </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span><span class="o">.</span><span class="n">cp_type</span><span class="o">.</span><span class="n">name</span><span class="si">}</span><span class="s2">"</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="k">return</span> <span class="bp">self</span>
-        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-            <span class="sa">f</span><span class="s2">"context_parallel_size </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">context_parallel_size</span><span class="si">}</span><span class="s2"> requires "</span>
-            <span class="sa">f</span><span class="s2">"cp_config.cp_type HELIX, got </span><span class="si">{</span><span class="n">got</span><span class="si">}</span><span class="s2">: the PyTorch backend "</span>
-            <span class="s2">"supports context parallelism only with cp_type HELIX."</span><span class="p">)</span></div>
+        <span class="n">cp_type</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span><span class="o">.</span><span class="n">cp_type</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="k">if</span> <span class="n">cp_type</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="n">CpType</span><span class="o">.</span><span class="n">HELIX</span><span class="p">,</span> <span class="n">CpType</span><span class="o">.</span><span class="n">ULYSSES</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"context_parallel_size </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">context_parallel_size</span><span class="si">}</span><span class="s2"> requires "</span>
+                <span class="sa">f</span><span class="s2">"cp_config.cp_type HELIX or ULYSSES, got </span><span class="si">{</span><span class="n">cp_type</span><span class="si">!r}</span><span class="s2">."</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span></div>
 
 
 <div class="viewcode-block" id="TorchLlmArgs.warn_on_unstable_feature_usage">
@@ -13338,9 +13682,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

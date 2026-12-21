@@ -32,13 +32,14 @@ unset or when the safety sanitizer rejects the runtime value.
 
 ### `TorchLlmArgs`
 
-437 captured fields.
+447 captured fields.
 
 | Captured key | Capture policy | Kind | Categorical domain |
 |--------------|----------------|------|--------------------|
 | `allreduce_strategy` | `literal\|none` | `categorical` | `AUTO`, `NCCL`, `UB`, `MINLATENCY`, `ONESHOT`, `TWOSHOT`, `LOWPRECISION`, `MNNVL`, `NCCL_SYMMETRIC` |
 | `attention_dp_config.batching_wait_iters` | `int` | `value` |  |
 | `attention_dp_config.enable_balance` | `bool` | `value` |  |
+| `attention_dp_config.enable_cuda_graph_bucket_routing` | `bool` | `value` |  |
 | `attention_dp_config.enable_kv_balanced_admission` | `bool` | `value` |  |
 | `attention_dp_config.enable_kv_cache_aware_routing` | `bool` | `value` |  |
 | `attention_dp_config.enable_packed_sync` | `bool` | `value` |  |
@@ -72,7 +73,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `cache_transceiver_config.nixl_num_workers` | `int\|none` | `value` |  |
 | `cache_transceiver_config.nixl_progress_thread_delay_us` | `int\|none` | `value` |  |
 | `cache_transceiver_config.transceiver_runtime` | `literal\|none` | `categorical` | `CPP`, `PYTHON`, `auto` |
-| `checkpoint_io_policy` | `enum[CheckpointIOPolicy]` | `categorical` | `auto`, `native`, `rank_striped_read_ahead` |
+| `checkpoint_io_policy` | `enum[CheckpointIOPolicy]` | `categorical` | `auto`, `native`, `rank_striped_read_ahead`, `model_streamer` |
 | `context_parallel_size` | `int` | `value` |  |
 | `cp_config.cp_type` | `enum[CpType]` | `categorical` | `ULYSSES`, `RING`, `HELIX` |
 | `cp_config.fifo_version` | `int\|none` | `value` |  |
@@ -175,6 +176,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.disk_write_through` | `bool` | `value` |  |
 | `kv_cache_config.dtype` | `allowlist` | `categorical` | `auto`, `float16`, `bfloat16`, `float32`, `fp8`, `fp8_ds_mla`, `nvfp4`, `mixed_nvfp4_fp8`, `mixed_nvfp4_float16`, `mixed_nvfp4_bfloat16` |
 | `kv_cache_config.enable_block_reuse` | `bool` | `value` |  |
+| `kv_cache_config.enable_disagg_completion_reservation` | `bool` | `value` |  |
 | `kv_cache_config.enable_kv_pool_rebalance` | `bool` | `value` |  |
 | `kv_cache_config.enable_partial_reuse` | `bool` | `value` |  |
 | `kv_cache_config.enable_swa_scratch_reuse` | `bool` | `value` |  |
@@ -212,11 +214,17 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.remote_cache_config.level.donor_wait_timeout_s` | `float` | `value` |  |
 | `kv_cache_config.remote_cache_config.level.expected.claim_size` | `int` | `value` |  |
 | `kv_cache_config.remote_cache_config.level.expected.num_donors` | `int` | `value` |  |
+| `kv_cache_config.remote_cache_config.level.io_threads` | `int` | `value` |  |
+| `kv_cache_config.remote_cache_config.level.keep_copy_after_restore` | `bool` | `value` |  |
 | `kv_cache_config.remote_cache_config.level.pool_ratio` | `list[float]\|none` | `value` |  |
+| `kv_cache_config.remote_cache_config.level.protected_copy_fraction` | `float` | `value` |  |
 | `kv_cache_config.remote_cache_config.level.size` | `int` | `value` |  |
+| `kv_cache_config.remote_cache_config.level.staging_buffer_size` | `int` | `value` |  |
+| `kv_cache_config.remote_cache_config.level.write_through` | `bool` | `value` |  |
 | `kv_cache_config.remote_cache_config.transport.compact_host_memory` | `bool` | `value` |  |
 | `kv_cache_config.remote_cache_config.transport.donor_reserve_size` | `int` | `value` |  |
 | `kv_cache_config.remote_cache_config.transport.kind` | `literal` | `categorical` | `fabric`, `nixl` |
+| `kv_cache_config.remote_cache_config.transport.num_workers` | `int\|none` | `value` |  |
 | `kv_cache_config.remote_cache_config.transport.transfer_timeout_s` | `float` | `value` |  |
 | `kv_cache_config.sink_token_length` | `int\|none` | `value` |  |
 | `kv_cache_config.tokens_per_block` | `int` | `value` |  |
@@ -326,7 +334,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `ray_placement_config.defer_workers_init` | `bool` | `value` |  |
 | `ray_placement_config.per_worker_gpu_share` | `float\|none` | `value` |  |
 | `ray_placement_config.placement_bundle_indices` | `list[list[int]]\|none` | `value` |  |
-| `reasoning_parser` | `allowlist\|none` | `categorical` | `auto`, `deepseek-r1`, `poolside_v1`, `laguna`, `qwen3`, `qwen3_5`, `minimax_m2`, `minimax_m2_append_think`, `nano-v3`, `gemma4`, `kimi_k2`, `kimi_k25`, `k-exaone` |
+| `reasoning_parser` | `allowlist\|none` | `categorical` | `auto`, `deepseek-r1`, `poolside_v1`, `laguna`, `qwen3`, `qwen3_5`, `minimax_m2`, `minimax_m2_append_think`, `nano-v3`, `gemma4`, `kimi_k2`, `kimi_k25`, `k-exaone`, `beam_harmony_text`, `deepseek_v4`, `deepseek_v41`, `glm`, `glm45`, `glm47`, `glm_moe_dsa`, `inkling`, `kimi_k3`, `kimi_k31`, `minimax_m3`, `mistral_large_4`, `musespark`, `nemotron-v3`, `qwen4` |
 | `reorder_policy_config.policy_args.agent_inflight_seq_num` | `int` | `value` |  |
 | `reorder_policy_config.policy_args.agent_percentage` | `float` | `value` |  |
 | `reorder_policy_config.policy_name` | `literal\|none` | `categorical` | `AgentTree` |
@@ -407,6 +415,8 @@ unset or when the safety sanitizer rejects the runtime value.
 | `speculative_config.begin_thinking_phase_token` | `int` | `value` |  |
 | `speculative_config.block_size` | `int\|none` | `value` |  |
 | `speculative_config.confidence_min_predicted_gain` | `float` | `value` |  |
+| `speculative_config.context_kv_dtype` | `literal` | `categorical` | `auto` |
+| `speculative_config.context_kv_only` | `bool` | `value` |  |
 | `speculative_config.context_recompute_tail` | `int\|none` | `value` |  |
 | `speculative_config.decoding_type` | `literal` | `categorical` | `AUTO`, `DFlash`, `DSpark`, `Draft_Target`, `Eagle3`, `Eagle`, `MTP`, `NGram`, `PARD`, `SA`, `SaveState`, `User_Provided` |
 | `speculative_config.draft_lm_head_dtype` | `literal` | `categorical` | `auto`, `mxfp8` |

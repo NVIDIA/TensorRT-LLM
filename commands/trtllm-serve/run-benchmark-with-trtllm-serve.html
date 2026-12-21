@@ -64,7 +64,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -81,7 +81,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -417,7 +417,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -607,6 +607,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -796,7 +797,7 @@ A complete reference for the API is available in the <a class="reference externa
 <h3><a class="toc-backref" href="#id4" role="doc-backlink">Launch the NGC container</a><a class="headerlink" href="#launch-the-ngc-container" title="Link to this heading">#</a></h3>
 <p>TensorRT LLM distributes the pre-built container on <a class="reference external" href="https://catalog.ngc.nvidia.com/orgs/nvidia/teams/tensorrt-llm/containers/release/tags">NGC Catalog</a>.</p>
 <p>You can launch the container using the following command:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>docker<span class="w"> </span>run<span class="w"> </span>--rm<span class="w"> </span>-it<span class="w"> </span>--ipc<span class="w"> </span>host<span class="w"> </span>-p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span>--gpus<span class="w"> </span>all<span class="w"> </span>--ulimit<span class="w"> </span><span class="nv">memlock</span><span class="o">=</span>-1<span class="w"> </span>--ulimit<span class="w"> </span><span class="nv">stack</span><span class="o">=</span><span class="m">67108864</span><span class="w"> </span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc7
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>docker<span class="w"> </span>run<span class="w"> </span>--rm<span class="w"> </span>-it<span class="w"> </span>--ipc<span class="w"> </span>host<span class="w"> </span>-p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span>--gpus<span class="w"> </span>all<span class="w"> </span>--ulimit<span class="w"> </span><span class="nv">memlock</span><span class="o">=</span>-1<span class="w"> </span>--ulimit<span class="w"> </span><span class="nv">stack</span><span class="o">=</span><span class="m">67108864</span><span class="w"> </span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8
 </pre></div>
 </div>
 </section>
@@ -857,7 +858,7 @@ INFO:<span class="w">     </span>Uvicorn<span class="w"> </span>running<span cla
 </section>
 </section>
 <section id="benchmark-using-tensorrt-llm-serve-scripts-benchmark-serving">
-<span id="benchmark-using-tensorrt_llmservescriptsbenchmark_serving"></span><h2><a class="toc-backref" href="#id6" role="doc-backlink">Benchmark using <code class="docutils literal notranslate"><span class="pre">tensorrt_llm.serve.scripts.benchmark_serving</span></code></a><a class="headerlink" href="#benchmark-using-tensorrt-llm-serve-scripts-benchmark-serving" title="Link to this heading">#</a></h2>
+<h2><a class="toc-backref" href="#id6" role="doc-backlink">Benchmark using <code class="docutils literal notranslate"><span class="pre">tensorrt_llm.serve.scripts.benchmark_serving</span></code></a><a class="headerlink" href="#benchmark-using-tensorrt-llm-serve-scripts-benchmark-serving" title="Link to this heading">#</a></h2>
 <p>Similar to starting <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code>, create a script to execute the benchmark using the following code and name it bench.sh.</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nv">concurrency_list</span><span class="o">=</span><span class="s2">"1 2 4 8 16 32 64 128 256"</span>
 <span class="nv">multi_round</span><span class="o">=</span><span class="m">5</span>
@@ -937,13 +938,19 @@ INFO:<span class="w">     </span>Uvicorn<span class="w"> </span>running<span cla
 </ul>
 <p>For a successful streaming request with a measured TTFT and more than one output token, the benchmark computes:</p>
 <div class="math notranslate nohighlight">
-\[\text{TPOT (1 request)} = \frac{\text{E2E latency} - \text{TTFT}}{\text{Num Output Tokens} - 1}\]</div>
+\[
+\text{TPOT (1 request)} = \frac{\text{E2E latency} - \text{TTFT}}{\text{Num Output Tokens} - 1}
+\]</div>
 <p>TPOT equals Avg(ITL) only when there is one recorded interval per output token after the first, with matching measurement endpoints. Grouped tokens, empty content chunks, and the timing of final metadata events can break this equality.</p>
 <p>Across requests, <strong>average TPOT</strong> weights each request with a measured TPOT equally, while <strong>average ITL</strong> weights each recorded interval equally, so requests with more intervals count more:</p>
 <div class="math notranslate nohighlight">
-\[\text{Avg TPOT (N requests)} = \frac{\text{TPOT}_1 + \text{TPOT}_2 + \cdots + \text{TPOT}_N}{N}\]</div>
+\[
+\text{Avg TPOT (N requests)} = \frac{\text{TPOT}_1 + \text{TPOT}_2 + \cdots + \text{TPOT}_N}{N}
+\]</div>
 <div class="math notranslate nohighlight">
-\[\text{Avg ITL (N requests)} = \frac{\text{Sum of all recorded ITLs across requests}}{\text{Num recorded intervals}}\]</div>
+\[
+\text{Avg ITL (N requests)} = \frac{\text{Sum of all recorded ITLs across requests}}{\text{Num recorded intervals}}
+\]</div>
 <p>Requests without a measured TTFT, including <code class="docutils literal notranslate"><span class="pre">--non-streaming</span></code> requests, have no TPOT statistic and report <code class="docutils literal notranslate"><span class="pre">N/A</span></code>. Requests with at most one output token are also excluded from TPOT statistics. When there are no recorded intervals, ITL statistics are unavailable.</p>
 </section>
 <section id="end-to-end-e2e-latency">
@@ -958,7 +965,9 @@ INFO:<span class="w">     </span>Uvicorn<span class="w"> </span>running<span cla
 <li><p>The combined rate at which the system processes both input (prompt) tokens and output (generated) tokens.</p></li>
 </ul>
 <div class="math notranslate nohighlight">
-\[\text{Total TPS} = \frac{\text{Num Input Tokens}+\text{Num Output Tokens}}{T_{last} - T_{first}}\]</div>
+\[
+\text{Total TPS} = \frac{\text{Num Input Tokens}+\text{Num Output Tokens}}{T_{last} - T_{first}}
+\]</div>
 </section>
 <section id="tokens-per-second-tps-or-output-token-throughput">
 <h4><a class="toc-backref" href="#id12" role="doc-backlink">Tokens Per Second (TPS) or Output Token Throughput</a><a class="headerlink" href="#tokens-per-second-tps-or-output-token-throughput" title="Link to this heading">#</a></h4>
@@ -966,7 +975,9 @@ INFO:<span class="w">     </span>Uvicorn<span class="w"> </span>running<span cla
 <li><p>how many output tokens the system generates each second.</p></li>
 </ul>
 <div class="math notranslate nohighlight">
-\[\text{TPS} = \frac{\text{Num Output Tokens}}{T_{last} - T_{first}}\]</div>
+\[
+\text{TPS} = \frac{\text{Num Output Tokens}}{T_{last} - T_{first}}
+\]</div>
 </section>
 </section>
 <section id="request-time-breakdown">
@@ -979,7 +990,7 @@ INFO:<span class="w">     </span>Uvicorn<span class="w"> </span>running<span cla
 <blockquote>
 <div><p><strong>Beta.</strong> Applies to the PyTorch executor (<code class="docutils literal notranslate"><span class="pre">PyExecutor</span></code>).</p>
 </div></blockquote>
-<p><code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> exposes two HTTP endpoints that control iteration-scoped profiling of the backend engine at runtime — no restart and no env vars required:</p>
+<p><code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> exposes two HTTP endpoints that control iteration-scoped profiling of the backend engine at runtime without restarting the server (set <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code>, or enable runtime-control request signing, when passing an explicit <code class="docutils literal notranslate"><span class="pre">output_dir</span></code>):</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">POST</span> <span class="pre">/start_profile</span></code> — start a window, optionally bounded by <code class="docutils literal notranslate"><span class="pre">num_steps</span></code>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">POST</span> <span class="pre">/stop_profile</span></code> — flush the window. Only needed if <code class="docutils literal notranslate"><span class="pre">/start_profile</span></code> was called without <code class="docutils literal notranslate"><span class="pre">num_steps</span></code>.</p></li>
@@ -989,7 +1000,7 @@ INFO:<span class="w">     </span>Uvicorn<span class="w"> </span>running<span cla
 <section id="typical-workflow-capture-steady-state-decode">
 <h3><a class="toc-backref" href="#id15" role="doc-backlink">Typical workflow: capture steady-state decode</a><a class="headerlink" href="#typical-workflow-capture-steady-state-decode" title="Link to this heading">#</a></h3>
 <ol class="arabic">
-<li><p><strong>Start the server</strong> as usual (e.g. <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span> <span class="pre">$MODEL</span> <span class="pre">--tp_size</span> <span class="pre">2</span> <span class="pre">...</span></code>). The endpoints are registered automatically.</p></li>
+<li><p><strong>Start the server</strong> with <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR=/tmp/traces</span> <span class="pre">trtllm-serve</span> <span class="pre">$MODEL</span> <span class="pre">--tp_size</span> <span class="pre">2</span> <span class="pre">...</span></code> to use <code class="docutils literal notranslate"><span class="pre">/tmp/traces</span></code> as the default trace directory. The endpoints are registered automatically.</p></li>
 <li><p><strong>Warm up and ramp to steady state</strong> — send enough concurrent requests that the engine is consistently at or near <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>. A short burst from <code class="docutils literal notranslate"><span class="pre">benchmark_serving.py</span></code> works well:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>-m<span class="w"> </span>tensorrt_llm.serve.scripts.benchmark_serving<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--model<span class="w"> </span><span class="nv">$MODEL</span><span class="w"> </span>--host<span class="w"> </span><span class="m">127</span>.0.0.1<span class="w"> </span>--port<span class="w"> </span><span class="m">8000</span><span class="w"> </span><span class="se">\</span>
@@ -1049,6 +1060,9 @@ curl<span class="w"> </span>-s<span class="w"> </span>-X<span class="w"> </span>
 </section>
 <section id="troubleshooting">
 <h3><a class="toc-backref" href="#id18" role="doc-backlink">Troubleshooting</a><a class="headerlink" href="#troubleshooting" title="Link to this heading">#</a></h3>
+<blockquote>
+<div><p><code class="docutils literal notranslate"><span class="pre">output_dir</span></code> is a server-side filesystem path created and written by every rank. For multi-node jobs, use a shared directory visible to all ranks. Without runtime-control request signing, an explicit <code class="docutils literal notranslate"><span class="pre">output_dir</span></code> requires a nonempty <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code>, must be written under <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code> or its real path, and must resolve within it (relative paths resolve from <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code>; the server forwards the configured-root spelling so each rank resolves <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code> through its own mounts). If you omit <code class="docutils literal notranslate"><span class="pre">output_dir</span></code>, the server uses <code class="docutils literal notranslate"><span class="pre">TLLM_TORCH_PROFILER_DIR</span></code> when configured. Otherwise rank 0 creates a temporary directory, and peers use a local temporary directory if the rank 0 path is inaccessible. When <code class="docutils literal notranslate"><span class="pre">TRTLLM_RUNTIME_CONTROL_API_KEY</span></code> (or the server’s <code class="docutils literal notranslate"><span class="pre">runtime_control_api_key</span></code>) is configured, both profiling endpoints require signed requests, and <code class="docutils literal notranslate"><span class="pre">/start_profile</span></code> may specify any server-side path (signed relative paths resolve from the worker’s current working directory).</p>
+</div></blockquote>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Symptom</p></th>
@@ -1059,8 +1073,8 @@ curl<span class="w"> </span>-s<span class="w"> </span>-X<span class="w"> </span>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">/start_profile</span></code> returns <strong>409</strong></p></td>
 <td><p>A profile window is already active or pending. Call <code class="docutils literal notranslate"><span class="pre">/stop_profile</span></code> first or wait for <code class="docutils literal notranslate"><span class="pre">num_steps</span></code> to elapse.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">/stop_profile</span></code> returns 200 but takes up to ~30 s</p></td>
-<td><p>The engine was idle and the wake had to cycle the executor loop to reach the flush point. Send any small completion to keep the loop warm, or pass <code class="docutils literal notranslate"><span class="pre">num_steps</span></code> so the engine self-terminates.</p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">/stop_profile</span></code> returns <strong>504</strong></p></td>
+<td><p>The profile window did not finish flushing within the 30 s budget (for example, an idle engine or a large <code class="docutils literal notranslate"><span class="pre">with_stack</span></code>/<code class="docutils literal notranslate"><span class="pre">profile_memory</span></code> trace). Traces may still finish writing on disk; retry <code class="docutils literal notranslate"><span class="pre">/stop_profile</span></code>, and consider passing a smaller <code class="docutils literal notranslate"><span class="pre">num_steps</span></code> for subsequent captures.</p></td>
 </tr>
 <tr class="row-even"><td><p>Trace file missing on non-zero ranks</p></td>
 <td><p>The engine is not running the PyTorch backend, or you built the server with <code class="docutils literal notranslate"><span class="pre">--disable-overlap-scheduler</span></code> against an older code path that lacks the broadcast plumbing. Verify with <code class="docutils literal notranslate"><span class="pre">POST</span> <span class="pre">/version</span></code> and with the server log line <code class="docutils literal notranslate"><span class="pre">_apply_profile_start_config[rank=N]:</span></code> appearing on every rank when <code class="docutils literal notranslate"><span class="pre">TLLM_LOG_LEVEL=info</span></code>.</p></td>
@@ -1071,7 +1085,7 @@ curl<span class="w"> </span>-s<span class="w"> </span>-X<span class="w"> </span>
 </section>
 </section>
 <section id="about-config">
-<span id="about---config"></span><h2><a class="toc-backref" href="#id19" role="doc-backlink">About <code class="docutils literal notranslate"><span class="pre">--config</span></code></a><a class="headerlink" href="#about-config" title="Link to this heading">#</a></h2>
+<h2><a class="toc-backref" href="#id19" role="doc-backlink">About <code class="docutils literal notranslate"><span class="pre">--config</span></code></a><a class="headerlink" href="#about-config" title="Link to this heading">#</a></h2>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p><strong>Non-breaking</strong>: <code class="docutils literal notranslate"><span class="pre">--config</span> <span class="pre">&lt;file.yaml&gt;</span></code> is the preferred flag for passing a <a class="reference internal" href="trtllm-serve.html#configuring-with-yaml-files"><span class="std std-ref">YAML configuration file</span></a>.
@@ -1095,14 +1109,14 @@ Generally, we create a YAML file that contains various performance switches. For
 </div>
 <p>The following is a list of common performance switches.</p>
 <section id="kv-cache-config">
-<span id="kv_cache_config"></span><h3><a class="toc-backref" href="#id20" role="doc-backlink"><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code></a><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h3>
+<h3><a class="toc-backref" href="#id20" role="doc-backlink"><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code></a><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h3>
 <p> <strong>Description</strong>: A section for configuring the Key-Value (KV) cache.</p>
 <p> <strong>Options</strong>:</p>
 <p>  dtype: Sets the data type for the KV cache.</p>
 <p>  <strong>Default</strong>: auto (uses the data type specified in the model checkpoint).</p>
 </section>
 <section id="cuda-graph-config">
-<span id="cuda_graph_config"></span><h3><a class="toc-backref" href="#id21" role="doc-backlink"><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code></a><a class="headerlink" href="#cuda-graph-config" title="Link to this heading">#</a></h3>
+<h3><a class="toc-backref" href="#id21" role="doc-backlink"><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code></a><a class="headerlink" href="#cuda-graph-config" title="Link to this heading">#</a></h3>
 <p> <strong>Description</strong>: A section for configuring CUDA graphs to optimize performance.</p>
 <p> <strong>Options</strong>:</p>
 <p>  enable_padding: If true, input batches are padded to the nearest cuda_graph_batch_size. This can significantly improve performance.</p>
@@ -1114,14 +1128,14 @@ Generally, we create a YAML file that contains various performance switches. For
 <p>  <strong>Default</strong>: None</p>
 </section>
 <section id="moe-config">
-<span id="moe_config"></span><h3><a class="toc-backref" href="#id22" role="doc-backlink"><code class="docutils literal notranslate"><span class="pre">moe_config</span></code></a><a class="headerlink" href="#moe-config" title="Link to this heading">#</a></h3>
+<h3><a class="toc-backref" href="#id22" role="doc-backlink"><code class="docutils literal notranslate"><span class="pre">moe_config</span></code></a><a class="headerlink" href="#moe-config" title="Link to this heading">#</a></h3>
 <p> <strong>Description</strong>: Configuration for Mixture-of-Experts (MoE) models.</p>
 <p> <strong>Options</strong>:</p>
 <p>  backend: The backend to use for MoE operations.</p>
 <p>  <strong>Default</strong>: CUTLASS</p>
 </section>
 <section id="attn-backend">
-<span id="attn_backend"></span><h3><a class="toc-backref" href="#id23" role="doc-backlink"><code class="docutils literal notranslate"><span class="pre">attn_backend</span></code></a><a class="headerlink" href="#attn-backend" title="Link to this heading">#</a></h3>
+<h3><a class="toc-backref" href="#id23" role="doc-backlink"><code class="docutils literal notranslate"><span class="pre">attn_backend</span></code></a><a class="headerlink" href="#attn-backend" title="Link to this heading">#</a></h3>
 <p> <strong>Description</strong>: The backend to use for attention calculations.</p>
 <p> <strong>Default</strong>: TRTLLM</p>
 <p>See the <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.TorchLlmArgs">TorchLlmArgs class</a> for the full list of options which can be used in the <code class="docutils literal notranslate"><span class="pre">--config</span></code>.</p>
@@ -1460,9 +1474,9 @@ the profile command in AIPerf.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

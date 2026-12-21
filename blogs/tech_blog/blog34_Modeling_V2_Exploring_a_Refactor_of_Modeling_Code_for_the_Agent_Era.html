@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="current nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -1022,7 +1023,7 @@ SPDX-License-Identifier: Apache-2.0
 <p>We describe three models below. Each one reached Modeling V2 in a different way.</p>
 </section>
 <section id="kimi-k3-1-moving-a-heavily-optimized-model-to-modeling-v2">
-<span id="kimi-k31-moving-a-heavily-optimized-model-to-modeling-v2"></span><h3>Kimi K3.1: moving a heavily optimized model to Modeling V2<a class="headerlink" href="#kimi-k3-1-moving-a-heavily-optimized-model-to-modeling-v2" title="Link to this heading">#</a></h3>
+<h3>Kimi K3.1: moving a heavily optimized model to Modeling V2<a class="headerlink" href="#kimi-k3-1-moving-a-heavily-optimized-model-to-modeling-v2" title="Link to this heading">#</a></h3>
 <p>Kimi K3 was optimized in Modeling V1 for months. Its Modeling V1 implementation includes:</p>
 <ul class="simple">
 <li><p>fused MoE front-end kernels;</p></li>
@@ -1043,7 +1044,7 @@ SPDX-License-Identifier: Apache-2.0
 <p align="center"><sub><em>Figure 2: Kimi K3.1 Pro on GB300 with disaggregated serving. The Day 0 line runs K3.1 on the Modeling V1 Kimi K3 implementation with the K3 drafter. The Modeling V2 line runs the K3.1 ModelCores with the DFlash2 drafter. Each marker is one measured configuration, labeled by concurrency.</em></sub></p>
 </section>
 <section id="minimax-m3-1-built-on-modeling-v2-from-the-start">
-<span id="minimax-m31-built-on-modeling-v2-from-the-start"></span><h3>MiniMax M3.1: built on Modeling V2 from the start<a class="headerlink" href="#minimax-m3-1-built-on-modeling-v2-from-the-start" title="Link to this heading">#</a></h3>
+<h3>MiniMax M3.1: built on Modeling V2 from the start<a class="headerlink" href="#minimax-m3-1-built-on-modeling-v2-from-the-start" title="Link to this heading">#</a></h3>
 <p>MiniMax M3.1 was optimized on Modeling V2 from its first day. Its ModelCores split by deployment: TP2, TP4 and TP8 low-latency generation, disaggregated context servers, and a high-throughput DEP server. Each ModelCore changes only its own directory, so each change needs only that ModelCore’s tests and that ModelCore’s owners. This lets the team land optimizations as fast as the agents produce them.</p>
 <p>Figure 3 shows how fast the Pareto frontier moved on VR200. In one week, from 10/23 to 10/30, peak interactivity rose from 415 to 1,227 tok/s/user. By 11/10, it reached 1,341 tok/s/user (3.2×), and peak throughput reached 271.8k tokens/s per GPU (2.1×). Part of the 11/10 gain comes from disaggregated serving, not only from the modeling code.</p>
 <div align="center">
@@ -1062,7 +1063,7 @@ SPDX-License-Identifier: Apache-2.0
 <p>It saves 5.6–6.5 µs per layer, and its output is bitwise identical to the kernels it replaces. In Modeling V1, a kernel like this would have to cut through the shared MoE, all-reduce and attention modules. In Modeling V2, it is one more op in the ModelCore. It declares the row range it covers, outside which the step falls back to the generic kernels. It has a reference implementation to test against, and an environment switch turns it off.</p>
 </section>
 <section id="glm-5-3-flash-porting-optimizations-from-outside-tensorrt-llm">
-<span id="glm-53-flash-porting-optimizations-from-outside-tensorrt-llm"></span><h3>GLM-5.3-Flash: porting optimizations from outside TensorRT LLM<a class="headerlink" href="#glm-5-3-flash-porting-optimizations-from-outside-tensorrt-llm" title="Link to this heading">#</a></h3>
+<h3>GLM-5.3-Flash: porting optimizations from outside TensorRT LLM<a class="headerlink" href="#glm-5-3-flash-porting-optimizations-from-outside-tensorrt-llm" title="Link to this heading">#</a></h3>
 <p>GLM-5.3-Flash already had a Modeling V1 implementation. We wanted to know how fast coding agents could make it if no framework stood in their way. So we had them write a standalone inference engine for the model from scratch, outside TensorRT LLM. There, the agents were free to change anything, from the kernels to the step loop, and the engine reached strong performance.</p>
 <p>We then ported the optimizations that the standalone engine found back into TensorRT LLM as Modeling V2 ModelCores. The port went smoothly, and the ModelCores match the standalone engine’s performance. A ModelCore is a flat, self-contained implementation with a thin contract to the runtime. The port therefore moved kernels and step logic largely as they were, instead of redesigning them around shared modules.</p>
 <p>The deepest change is speculative decoding. In the GLM-5.3-Flash ModelCores, MTP runs inside the model’s own forward:</p>
@@ -1288,9 +1289,9 @@ SPDX-License-Identifier: Apache-2.0
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

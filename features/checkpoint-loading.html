@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -1121,7 +1122,7 @@ For MX service details, see <a class="reference internal" href="model-express.ht
 </section>
 </section>
 <section id="checkpoint-i-o-policies">
-<span id="checkpoint-io-policies"></span><h2>Checkpoint I/O Policies<a class="headerlink" href="#checkpoint-i-o-policies" title="Link to this heading">#</a></h2>
+<h2>Checkpoint I/O Policies<a class="headerlink" href="#checkpoint-i-o-policies" title="Link to this heading">#</a></h2>
 <p>The experimental <code class="docutils literal notranslate"><span class="pre">checkpoint_io_policy</span></code> option controls how the built-in HF
 loader reads SafeTensors files from storage into GPU memory. It provides
 options to speed up weight loading via efficient streaming from storage.</p>
@@ -1143,6 +1144,10 @@ On cgroup v2, page cache that a child of a limited cgroup protects with
 reclaim for the limit keeps it or takes it last.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">auto</span></code> (default): use <code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code> when the load supports it,
 and <code class="docutils literal notranslate"><span class="pre">native</span></code> I/O otherwise.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">model_streamer</span></code> (prototype): It streams the SafeTensors files that each
+node needs to GPU using NVIDIA DSX AI Factory
+<a class="reference external" href="https://github.com/dsx-ai-factory/model-streamer">Model Streamer</a>. See
+<a class="reference internal" href="#model-streamer">Model Streamer</a> for more details.</p></li>
 </ul>
 <p>Apart from built-in HF checkpoint and built-in checkpoint loader, to enable
 non-native I/O policy, the following must all be true:</p>
@@ -1152,7 +1157,7 @@ non-native I/O policy, the following must all be true:</p>
 <li><p>The checkpoint uses SafeTensors files.</p></li>
 </ul>
 <section id="re-reads-in-rank-striped-read-ahead">
-<span id="re-reads-in-rank_striped_read_ahead"></span><h3>Re-reads in <code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code><a class="headerlink" href="#re-reads-in-rank-striped-read-ahead" title="Link to this heading">#</a></h3>
+<h3>Re-reads in <code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code><a class="headerlink" href="#re-reads-in-rank-striped-read-ahead" title="Link to this heading">#</a></h3>
 <p>The OS can drop read-ahead pages from the page cache before their tensors are
 copied to GPU, for example when a Lustre client cancels its aged DLM locks.
 When the node then takes major page faults while copying tensors to GPU, the
@@ -1179,6 +1184,24 @@ page cache.</p></li>
 <li><p>Tensor copies to GPU continue while a refresh waits.</p></li>
 </ul>
 </section>
+<section id="model-streamer">
+<h3>Model Streamer<a class="headerlink" href="#model-streamer" title="Link to this heading">#</a></h3>
+<p>With <code class="docutils literal notranslate"><span class="pre">checkpoint_io_policy=model_streamer</span></code>, NVIDIA DSX AI Factory Model
+Streamer is used to stream weights directly from SafeTensors files to each node.
+This is usually faster than the above I/O policies. It requires Model Streamer
+0.18.0 or later, via <code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">&quot;tensorrt-llm[model-streamer]&quot;</span></code>.
+Support for this policy among the existing LLM models is limited. We are in the
+process of expanding it.</p>
+<p>Two modes of Model Streamer are supported:</p>
+<ul class="simple">
+<li><p>Non-distributed mode: set the environment variable <code class="docutils literal notranslate"><span class="pre">RUNAI_STREAMER_DIST=0</span></code>,
+and it streams the tensor weights to each GPU independently.</p></li>
+<li><p>Intra-node distributed mode (the default): the GPUs of a node collaborate on
+weight streaming via a <code class="docutils literal notranslate"><span class="pre">torch.distributed</span></code> group.</p></li>
+</ul>
+<p><code class="docutils literal notranslate"><span class="pre">model_streamer</span></code> does not fall back to <code class="docutils literal notranslate"><span class="pre">native</span></code> or <code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code>
+if the policy fails due to an unsupported configuration or an I/O error.</p>
+</section>
 <section id="logs">
 <h3>Logs<a class="headerlink" href="#logs" title="Link to this heading">#</a></h3>
 <p>Each rank logs one line per checkpoint read (draft checkpoint loading has
@@ -1196,12 +1219,23 @@ started.</p></li>
 like communication error, it could fall back to <code class="docutils literal notranslate"><span class="pre">native</span></code>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">fallback_reason</span></code>: why loading switched to native I/O.</p></li>
 </ul>
-<p>The <code class="docutils literal notranslate"><span class="pre">/server_info</span></code> response also reports these five fields in
-<code class="docutils literal notranslate"><span class="pre">startup_metrics.model_loader</span></code>: <code class="docutils literal notranslate"><span class="pre">checkpoint_io_policy</span></code> for the target
+<p>Prototype use of Model Streamer has its own logs for debugging:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>Model Streamer metrics for rank &lt;rank&gt;: model_streamer_seconds=&lt;seconds&gt;, model_streamer_node_tensors=&lt;count&gt;, model_streamer_node_bytes=&lt;bytes&gt;, model_streamer_batches=&lt;count&gt;, model_streamer_rank_tensors=&lt;count&gt;
+</pre></div>
+</div>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">model_streamer_seconds</span></code>: the time to stream all batches.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">model_streamer_node_tensors</span></code> and <code class="docutils literal notranslate"><span class="pre">model_streamer_node_bytes</span></code>: what the node
+streamed for all its ranks.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">model_streamer_batches</span></code>: the number of batches that the model’s plan asked for.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">model_streamer_rank_tensors</span></code>: the tensors that this rank loads.</p></li>
+</ul>
+<p>The <code class="docutils literal notranslate"><span class="pre">/server_info</span></code> response also reports the five checkpoint I/O policy fields
+in <code class="docutils literal notranslate"><span class="pre">startup_metrics.model_loader</span></code>: <code class="docutils literal notranslate"><span class="pre">checkpoint_io_policy</span></code> for the target
 checkpoint read, and <code class="docutils literal notranslate"><span class="pre">draft_checkpoint_io_policy</span></code> for a separate draft
-checkpoint read. The value is <code class="docutils literal notranslate"><span class="pre">null</span></code> when the built-in HF weight loader did not
-read the checkpoint from storage, for example with preloaded weights, a custom
-weight loader, or a GMS reader.</p>
+checkpoint read. The value can be <code class="docutils literal notranslate"><span class="pre">null</span></code> when the built-in HF weight loader did not
+read the checkpoint from storage, for example with <code class="docutils literal notranslate"><span class="pre">model_streamer</span></code>, preloaded
+weights, a custom weight loader, or a GMS reader.</p>
 </section>
 </section>
 <section id="releasing-the-page-cache-after-loading">
@@ -1212,8 +1246,16 @@ drops a file’s cached pages once its lock has been idle for
 <code class="docutils literal notranslate"><span class="pre">ldlm.namespaces.*.lru_max_age</span></code>. When that is 10 minutes, the drop of a few
 hundred GB, and the kernel’s compaction of the freed memory, can land about 10
 minutes into serving, where host threads that touch pages under migration stall.</p>
-<p><code class="docutils literal notranslate"><span class="pre">TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=1</span></code> (default: off) moves both into startup.
-Once every rank of the server on a node has finished loading, rank 0 of the node
+<p><code class="docutils literal notranslate"><span class="pre">TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE</span></code> moves both into startup:</p>
+<ul class="simple">
+<li><p>unset or <code class="docutils literal notranslate"><span class="pre">0</span></code> (the <code class="docutils literal notranslate"><span class="pre">ModelLoader</span></code> default, preserving host page cache for
+non-serving <code class="docutils literal notranslate"><span class="pre">LLM(...)</span></code> runs): off.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">1</span></code>: always drop after loading.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">auto</span></code>: drop Lustre-backed checkpoint files (resolving symlinks) when this node’s Lustre
+client expires idle locks within 10 minutes (<code class="docutils literal notranslate"><span class="pre">lru_max_age</span> <span class="pre">&lt;=</span> <span class="pre">600000</span></code> ms, the
+default of Lustre 2.16 and later clients).</p></li>
+</ul>
+<p>Once every rank of the server on a node has finished loading, rank 0 of the node
 advises the kernel to drop (<code class="docutils literal notranslate"><span class="pre">POSIX_FADV_DONTNEED</span></code>) the page cache of the
 top-level files of every directory the load read checkpoint files from: the
 checkpoint (or a multimodal model’s LLM checkpoint) and a separate draft model.
@@ -1227,12 +1269,33 @@ nothing. The time spent is reported as the
 <li><p>Other servers on the node that read the same files are not coordinated with.</p></li>
 <li><p>The setting is ignored when MPI is disabled (<code class="docutils literal notranslate"><span class="pre">TLLM_DISABLE_MPI=1</span></code>, as under Ray).</p></li>
 </ul>
-<p>Perf-sanity turns it on for its GB300 servers on nodes whose Lustre client ages
-idle locks out within 10 minutes (<code class="docutils literal notranslate"><span class="pre">lru_max_age</span></code> of at most 600000 ms), as on
-oci-jhb and oci-aga. It sets it through <code class="docutils literal notranslate"><span class="pre">env_overrides</span></code> in the generated server
-config, which every rank applies before loading, and leaves DWDP context
-instances out. A server’s YAML <code class="docutils literal notranslate"><span class="pre">env_vars</span></code>, then the job’s environment, take
+<p>PyTorch <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span> <span class="pre">&lt;model&gt;</span></code> (HTTP and <code class="docutils literal notranslate"><span class="pre">--grpc</span></code>) and <code class="docutils literal notranslate"><span class="pre">disaggregated_mpi_worker</span></code>
+propagate the effective <code class="docutils literal notranslate"><span class="pre">TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE</span></code> setting through
+<code class="docutils literal notranslate"><span class="pre">env_overrides</span></code> so existing MPI workers see the same mode as rank 0: an explicit
+server YAML <code class="docutils literal notranslate"><span class="pre">env_overrides</span></code> value takes precedence, then the CLI process
+environment, then the default (<code class="docutils literal notranslate"><span class="pre">auto</span></code>, or <code class="docutils literal notranslate"><span class="pre">0</span></code> when <code class="docutils literal notranslate"><span class="pre">disaggregated_mpi_worker</span></code>
+hosts multiple server instances on the same physical node). Encoder subcommands
+(<code class="docutils literal notranslate"><span class="pre">embeddings</span></code>, <code class="docutils literal notranslate"><span class="pre">rerank</span></code>, and <code class="docutils literal notranslate"><span class="pre">mm_embedding_serve</span></code>) keep <code class="docutils literal notranslate"><span class="pre">ModelLoader</span></code>’s default
+of <code class="docutils literal notranslate"><span class="pre">0</span></code>. If you launch multiple
+separate <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> processes on one physical host (for example, single-node
+disaggregated serving with separate processes or multiple replicas sharing a
+checkpoint), setting <code class="docutils literal notranslate"><span class="pre">TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE=0</span></code> prevents one
+server from dropping pages another is still reading (at the risk of a
+lock-expiry drop ~10 minutes into serving on short-lock Lustre), whereas <code class="docutils literal notranslate"><span class="pre">1</span></code> or
+<code class="docutils literal notranslate"><span class="pre">auto</span></code> moves the drop into startup for co-launched servers at the cost of a
+re-read by the slower loader (a server started while another is already serving
+runs its release during that peer’s serving). Perf-sanity sets <code class="docutils literal notranslate"><span class="pre">1</span></code> for its GB300
+servers on short-lock Lustre nodes (<code class="docutils literal notranslate"><span class="pre">lru_max_age</span> <span class="pre">&lt;=</span> <span class="pre">600000</span></code> ms), defaults DWDP
+context instances to <code class="docutils literal notranslate"><span class="pre">0</span></code> unless the job’s environment sets
+<code class="docutils literal notranslate"><span class="pre">TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE</span></code>, and gives single-node disaggregated
+(<code class="docutils literal notranslate"><span class="pre">hardware.single_node:</span> <span class="pre">true</span></code>) servers the job’s value if exported, else <code class="docutils literal notranslate"><span class="pre">1</span></code> on
+short-lock GB300 nodes, else <code class="docutils literal notranslate"><span class="pre">0</span></code>. A
+server’s YAML <code class="docutils literal notranslate"><span class="pre">env_vars</span></code> / <code class="docutils literal notranslate"><span class="pre">env_overrides</span></code>, then the job’s environment, take
 precedence.</p>
+<p><code class="docutils literal notranslate"><span class="pre">trtllm-bench</span></code> sets it to <code class="docutils literal notranslate"><span class="pre">1</span></code> through <code class="docutils literal notranslate"><span class="pre">env_overrides</span></code>, so that a later drop of
+the checkpoint’s pages does not land in its measurement. A value in the
+environment or in the <code class="docutils literal notranslate"><span class="pre">--config</span></code> file’s <code class="docutils literal notranslate"><span class="pre">env_overrides</span></code> takes precedence; <code class="docutils literal notranslate"><span class="pre">0</span></code>
+keeps the page cache.</p>
 </section>
 <section id="startup-telemetry">
 <h2>Startup Telemetry<a class="headerlink" href="#startup-telemetry" title="Link to this heading">#</a></h2>
@@ -1365,6 +1428,7 @@ separate follow-ups.</p>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#checkpoint-i-o-policies">Checkpoint I/O Policies</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#re-reads-in-rank-striped-read-ahead">Re-reads in <code class="docutils literal notranslate"><span class="pre">rank_striped_read_ahead</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#model-streamer">Model Streamer</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#logs">Logs</a></li>
 </ul>
 </li>
@@ -1461,9 +1525,9 @@ separate follow-ups.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

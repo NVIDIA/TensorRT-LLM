@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -744,7 +745,7 @@ limitations under the License.
 </section>
 <section id="ci-pipelines">
 <h2>CI pipelines<a class="headerlink" href="#ci-pipelines" title="Link to this heading">#</a></h2>
-<p>Pull requests do not start testing by themselves. Developers trigger the CI by commenting <code class="docutils literal notranslate"><span class="pre">/bot</span> <span class="pre">run</span></code> (optionally with arguments) on the pull request (see <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d/.github/pull_request_template.md">Pull Request Template</a> for more details). That kicks off the <strong>merge-request pipeline</strong> (defined in <code class="docutils literal notranslate"><span class="pre">jenkins/L0_MergeRequest.groovy</span></code>), which runs unit tests and integration tests whose YAML entries specify <code class="docutils literal notranslate"><span class="pre">stage:</span> <span class="pre">pre_merge</span></code>. Once a pull request is merged, the <strong>post-merge pipeline</strong> runs the same <code class="docutils literal notranslate"><span class="pre">jenkins/L0_MergeRequest.groovy</span></code> as a separate Jenkins job. It runs the pre-merge stages plus the multi-GPU stages and every stage with <code class="docutils literal notranslate"><span class="pre">Post-Merge</span></code> in its name, except that a stage whose name ends in <code class="docutils literal notranslate"><span class="pre">-k_of_N</span></code> runs only on the post-merge builds whose <code class="docutils literal notranslate"><span class="pre">BUILD_NUMBER</span> <span class="pre">%</span> <span class="pre">N</span> <span class="pre">==</span> <span class="pre">k</span> <span class="pre">%</span> <span class="pre">N</span></code>. In both pipelines, the test stages run in child jobs defined by <code class="docutils literal notranslate"><span class="pre">jenkins/L0_Test.groovy</span></code>, which maps each stage name to a test list: a top-level key of a test-db YAML file (usually the file’s own name; a file may hold several lists).</p>
+<p>Pull requests do not start testing by themselves. Developers trigger the CI by commenting <code class="docutils literal notranslate"><span class="pre">/bot</span> <span class="pre">run</span></code> (optionally with arguments) on the pull request (see <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a/.github/pull_request_template.md">Pull Request Template</a> for more details). That kicks off the <strong>merge-request pipeline</strong> (defined in <code class="docutils literal notranslate"><span class="pre">jenkins/L0_MergeRequest.groovy</span></code>), which runs unit tests and integration tests whose YAML entries specify <code class="docutils literal notranslate"><span class="pre">stage:</span> <span class="pre">pre_merge</span></code>. Once a pull request is merged, the <strong>post-merge pipeline</strong> runs the same <code class="docutils literal notranslate"><span class="pre">jenkins/L0_MergeRequest.groovy</span></code> as a separate Jenkins job. It runs the pre-merge stages plus the multi-GPU stages and every stage with <code class="docutils literal notranslate"><span class="pre">Post-Merge</span></code> in its name, except that a stage whose name ends in <code class="docutils literal notranslate"><span class="pre">-k_of_N</span></code> runs only on the post-merge builds whose <code class="docutils literal notranslate"><span class="pre">BUILD_NUMBER</span> <span class="pre">%</span> <span class="pre">N</span> <span class="pre">==</span> <span class="pre">k</span> <span class="pre">%</span> <span class="pre">N</span></code>. In both pipelines, the test stages run in child jobs defined by <code class="docutils literal notranslate"><span class="pre">jenkins/L0_Test.groovy</span></code>, which maps each stage name to a test list: a top-level key of a test-db YAML file (usually the file’s own name; a file may hold several lists).</p>
 <p><code class="docutils literal notranslate"><span class="pre">stage</span></code> tags live in the YAML files under <code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/test-db/</span></code>. Searching those files for <code class="docutils literal notranslate"><span class="pre">stage:</span> <span class="pre">pre_merge</span></code> shows exactly which tests the merge-request pipeline covers.</p>
 <section id="c-license-checks">
 <h3>C++ license checks<a class="headerlink" href="#c-license-checks" title="Link to this heading">#</a></h3>
@@ -812,7 +813,7 @@ workflow does not change the bot’s skip behavior.</p>
 <li><p>The resulting stage name(s) are what you pass to Jenkins via the <code class="docutils literal notranslate"><span class="pre">stage_list</span></code> parameter when triggering a job.</p></li>
 </ol>
 <section id="using-test-to-stage-mapping-py">
-<span id="using-test_to_stage_mappingpy"></span><h3>Using <code class="docutils literal notranslate"><span class="pre">test_to_stage_mapping.py</span></code><a class="headerlink" href="#using-test-to-stage-mapping-py" title="Link to this heading">#</a></h3>
+<h3>Using <code class="docutils literal notranslate"><span class="pre">test_to_stage_mapping.py</span></code><a class="headerlink" href="#using-test-to-stage-mapping-py" title="Link to this heading">#</a></h3>
 <p>Manually searching YAML and Groovy files can be tedious.  The helper script
 <code class="docutils literal notranslate"><span class="pre">scripts/test_to_stage_mapping.py</span></code> automates the lookup:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>scripts/test_to_stage_mapping.py<span class="w"> </span>--tests<span class="w"> </span><span class="s2">"unittest/_torch/sampler/test_beam_search.py"</span>
@@ -846,9 +847,9 @@ a temporary whole-entry or multi-platform waive. Tests deliberately retired for
 low value or redundant coverage should be removed with their registrations and
 obsolete waives, rather than waived indefinitely.</p>
 <p>For matching rules, platform/SM prefixes, and troubleshooting, see
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d/tests/integration/test_lists/README.md"><code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/README.md</span></code></a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a/tests/integration/test_lists/README.md"><code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/README.md</span></code></a>
 (routine edit rules live in
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d/tests/integration/test_lists/AGENTS.md"><code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/AGENTS.md</span></code></a>).</p>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a/tests/integration/test_lists/AGENTS.md"><code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/AGENTS.md</span></code></a>).</p>
 </section>
 <section id="multi-gpu-tests">
 <h2>Multi-GPU Tests<a class="headerlink" href="#multi-gpu-tests" title="Link to this heading">#</a></h2>
@@ -896,6 +897,8 @@ default pre-merge set:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>/bot<span class="w"> </span>run<span class="w"> </span>--extra-stage<span class="w"> </span><span class="s2">"stage-A,stage-B"</span>
 </pre></div>
 </div>
+<p>Stages matched by <code class="docutils literal notranslate"><span class="pre">--extra-stage</span></code> use their original test lists and shard
+assignments. CBTS still applies to the other eligible stages.</p>
 <p>Both options accept stage names and wildcard patterns defined in
 <code class="docutils literal notranslate"><span class="pre">jenkins/L0_Test.groovy</span></code>. Explicit Post-merge stage test doesn’t need
 <code class="docutils literal notranslate"><span class="pre">ci:</span> <span class="pre">post-merge</span> <span class="pre">approved</span></code> PR label to run. However, the <code class="docutils literal notranslate"><span class="pre">&quot;*&quot;</span></code>,
@@ -907,7 +910,7 @@ behavior.</p>
 <p>Being selective keeps CI turnaround fast and conserves hardware resources.</p>
 </section>
 <section id="avoiding-unnecessary-disable-fail-fast-usage">
-<span id="avoiding-unnecessary---disable-fail-fast-usage"></span><h3>Avoiding unnecessary <code class="docutils literal notranslate"><span class="pre">--disable-fail-fast</span></code> usage<a class="headerlink" href="#avoiding-unnecessary-disable-fail-fast-usage" title="Link to this heading">#</a></h3>
+<h3>Avoiding unnecessary <code class="docutils literal notranslate"><span class="pre">--disable-fail-fast</span></code> usage<a class="headerlink" href="#avoiding-unnecessary-disable-fail-fast-usage" title="Link to this heading">#</a></h3>
 <p>Avoid habitually using <code class="docutils literal notranslate"><span class="pre">--disable-fail-fast</span></code> as it wastes scarce hardware resources. The CI system automatically reuses successful test stages when commits remain unchanged, and subsequent <code class="docutils literal notranslate"><span class="pre">/bot</span> <span class="pre">run</span></code> commands only retry failed stages. Overusing <code class="docutils literal notranslate"><span class="pre">--disable-fail-fast</span></code> keeps failed pipelines consuming resources (like DGX-H100s), increasing queue backlogs and reducing team efficiency.</p>
 </section>
 </section>
@@ -1117,9 +1120,9 @@ already covered by the <code class="docutils literal notranslate"><span class="p
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

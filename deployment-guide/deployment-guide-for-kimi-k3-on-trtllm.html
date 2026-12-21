@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -73,13 +73,13 @@
     <link rel="index" title="Index" href="../genindex.html" />
     <link rel="search" title="Search" href="../search.html" />
     <link rel="next" title="Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)" href="deployment-guide-for-kimi-k3.1-pro-on-trtllm.html" />
-    <link rel="prev" title="Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware" href="deployment-guide-for-qwen3.8-flash-next-on-trtllm.html" />
+    <link rel="prev" title="Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware" href="deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html" />
 
 
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2 current active"><a aria-current="page" class="current reference internal" href="#">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -713,7 +714,7 @@
                 <article class="bd-article">
                   
   <section class="tex2jax_ignore mathjax_ignore" id="deployment-guide-for-kimi-k3-on-tensorrt-llm-blackwell">
-<span id="deployment-guide-for-kimi-k3-on-tensorrt-llm---blackwell"></span><h1>Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell<a class="headerlink" href="#deployment-guide-for-kimi-k3-on-tensorrt-llm-blackwell" title="Link to this heading">#</a></h1>
+<h1>Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell<a class="headerlink" href="#deployment-guide-for-kimi-k3-on-tensorrt-llm-blackwell" title="Link to this heading">#</a></h1>
 <section id="introduction">
 <h2>Introduction<a class="headerlink" href="#introduction" title="Link to this heading">#</a></h2>
 <p>This deployment guide provides step-by-step instructions for running the Kimi K3 model using TensorRT LLM on NVIDIA Blackwell GPUs. The deployment configurations and results in this guide were validated on NVIDIA GB300 NVL GPUs. It covers the complete setup required; from preparing the model weights and building the software environment to configuring TensorRT LLM parameters, launching the multi-node server, and validating inference output and accuracy.</p>
@@ -893,37 +894,37 @@ INFO:     Uvicorn running on http://localhost:8000 (Press CTRL+C to quit)
 <h3>Key YAML Options<a class="headerlink" href="#key-yaml-options" title="Link to this heading">#</a></h3>
 <p>These options are set within the YAML file passed to <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> via the <code class="docutils literal notranslate"><span class="pre">--config</span></code> argument. Only the Kimi-K3-relevant knobs are described here; see the <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.TorchLlmArgs"><code class="docutils literal notranslate"><span class="pre">TorchLlmArgs</span></code> class</a> for the full reference.</p>
 <section id="tensor-parallel-size">
-<span id="tensor_parallel_size"></span><h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code><a class="headerlink" href="#tensor-parallel-size" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code><a class="headerlink" href="#tensor-parallel-size" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> The width of the parallel group. Set it to <code class="docutils literal notranslate"><span class="pre">16</span></code> for DEP16 and TEP16, or <code class="docutils literal notranslate"><span class="pre">8</span></code> for TEP8.</p></li>
 </ul>
 </section>
 <section id="enable-attention-dp">
-<span id="enable_attention_dp"></span><h4><code class="docutils literal notranslate"><span class="pre">enable_attention_dp</span></code><a class="headerlink" href="#enable-attention-dp" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">enable_attention_dp</span></code><a class="headerlink" href="#enable-attention-dp" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> Set it to <code class="docutils literal notranslate"><span class="pre">true</span></code> for the DEP16 high-throughput deployment. The TEP16 low-latency and TEP8 8-GPU deployments set it to <code class="docutils literal notranslate"><span class="pre">false</span></code>.</p></li>
 </ul>
 </section>
 <section id="moe-expert-parallel-size">
-<span id="moe_expert_parallel_size"></span><h4><code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code><a class="headerlink" href="#moe-expert-parallel-size" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code><a class="headerlink" href="#moe-expert-parallel-size" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> The expert-parallel width for the MoE layers. Set it to <code class="docutils literal notranslate"><span class="pre">16</span></code> for DEP16 and TEP16, or <code class="docutils literal notranslate"><span class="pre">8</span></code> for TEP8.</p></li>
 </ul>
 </section>
 <section id="cuda-graph-config">
-<span id="cuda_graph_config"></span><h4><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code><a class="headerlink" href="#cuda-graph-config" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code><a class="headerlink" href="#cuda-graph-config" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> The standard DEP16, TEP16, and TEP8 performance recipes enable CUDA graphs. DEP16 also sets <code class="docutils literal notranslate"><span class="pre">enable_padding:</span> <span class="pre">true</span></code>, which pads generation batches to a captured size. Set the CUDA-graph <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> to the same value as the top-level <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>.</p></li>
 </ul>
 </section>
 <section id="disable-overlap-scheduler">
-<span id="disable_overlap_scheduler"></span><h4><code class="docutils literal notranslate"><span class="pre">disable_overlap_scheduler</span></code><a class="headerlink" href="#disable-overlap-scheduler" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">disable_overlap_scheduler</span></code><a class="headerlink" href="#disable-overlap-scheduler" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> Set it to <code class="docutils literal notranslate"><span class="pre">false</span></code> to enable the overlap scheduler, as used by the standard DEP16, TEP16, and TEP8 performance recipes.</p></li>
 </ul>
 </section>
 <section id="moe-config">
-<span id="moe_config"></span><h4><code class="docutils literal notranslate"><span class="pre">moe_config</span></code><a class="headerlink" href="#moe-config" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">moe_config</span></code><a class="headerlink" href="#moe-config" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Options:</strong></p>
 <ul>
@@ -934,13 +935,13 @@ INFO:     Uvicorn running on http://localhost:8000 (Press CTRL+C to quit)
 </ul>
 </section>
 <section id="enable-chunked-prefill">
-<span id="enable_chunked_prefill"></span><h4><code class="docutils literal notranslate"><span class="pre">enable_chunked_prefill</span></code><a class="headerlink" href="#enable-chunked-prefill" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">enable_chunked_prefill</span></code><a class="headerlink" href="#enable-chunked-prefill" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> The recommended DEP16 configuration sets this option to <code class="docutils literal notranslate"><span class="pre">true</span></code>. Prompts longer than <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> are then scheduled across multiple prefill steps; this is verified on 16-GPU DEP16 at GSM8K parity with the unchunked baseline.</p></li>
 </ul>
 </section>
 <section id="kv-cache-config">
-<span id="kv_cache_config"></span><h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Options:</strong></p>
 <ul>
@@ -953,7 +954,7 @@ INFO:     Uvicorn running on http://localhost:8000 (Press CTRL+C to quit)
 </ul>
 </section>
 <section id="trust-remote-code">
-<span id="trust_remote_code"></span><h4><code class="docutils literal notranslate"><span class="pre">trust_remote_code</span></code><a class="headerlink" href="#trust-remote-code" title="Link to this heading">#</a></h4>
+<h4><code class="docutils literal notranslate"><span class="pre">trust_remote_code</span></code><a class="headerlink" href="#trust-remote-code" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> Required to load the Kimi K3 configuration and tokenizer code shipped with the checkpoint.</p></li>
 </ul>
@@ -970,7 +971,7 @@ INFO:     Uvicorn running on http://localhost:8000 (Press CTRL+C to quit)
 <li><p><strong><code class="docutils literal notranslate"><span class="pre">TLLM_KIMI_K3_FP8_KV_LAYERS</span></code></strong> (NVFP4 KV cache only): comma-separated zero-based global MLA layer IDs to keep in an FP8 KV cache instead of the default last two MLA layers; an empty value keeps every MLA layer in NVFP4. The previous <code class="docutils literal notranslate"><span class="pre">TLLM_KIMI_K3_BF16_KV_LAYERS</span></code> is deprecated: it is still honored as this list, with a warning, when <code class="docutils literal notranslate"><span class="pre">TLLM_KIMI_K3_FP8_KV_LAYERS</span></code> is unset.</p></li>
 <li><p><strong><code class="docutils literal notranslate"><span class="pre">KIMI_K3_FP8_WEIGHT_READ_MOE_MLP</span></code></strong> (default <code class="docutils literal notranslate"><span class="pre">0</span></code>): when set to <code class="docutils literal notranslate"><span class="pre">1</span></code>, converts the shared/latent MLP projections to lossy FP8 weights.</p></li>
 <li><p><strong><code class="docutils literal notranslate"><span class="pre">KIMI_K3_MXFP8_SHARED_EXPERT</span></code></strong> (default <code class="docutils literal notranslate"><span class="pre">0</span></code>; SM107 with the CuTe DSL Rubin package, attention DP only): when set to <code class="docutils literal notranslate"><span class="pre">1</span></code>, runs the shared experts on lossy MXFP8 weights, through a fused FC1 + SiTU + FC2 kernel for large eager batches and two MXFP8 GEMMs otherwise. Without attention DP (TEP8, TEP16) the shared experts keep their BF16 path. It has no end-to-end accuracy or performance measurement yet, and weight reloading is not supported with it.</p></li>
-<li><p><strong><code class="docutils literal notranslate"><span class="pre">TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR</span></code></strong> (default <code class="docutils literal notranslate"><span class="pre">0</span></code>): opt-in constrained decoding for tools with <code class="docutils literal notranslate"><span class="pre">strict:</span> <span class="pre">true</span></code> (requires <code class="docutils literal notranslate"><span class="pre">guided_decoding_backend:</span> <span class="pre">xgrammar</span></code>). Disabled by default pending the investigation of a device-side assert observed under sustained concurrent guided load; strict tools otherwise fall back to warn-and-continue.</p></li>
+<li><p><strong><code class="docutils literal notranslate"><span class="pre">TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR</span></code></strong> (default <code class="docutils literal notranslate"><span class="pre">0</span></code>): when set to <code class="docutils literal notranslate"><span class="pre">1</span></code>, enables tool-argument schema constraints on <code class="docutils literal notranslate"><span class="pre">guided_decoding_backend:</span> <span class="pre">xgrammar</span></code> and defaults omitted or null tool <code class="docutils literal notranslate"><span class="pre">strict</span></code> fields to <code class="docutils literal notranslate"><span class="pre">true</span></code> (so clients such as KVV need not send <code class="docutils literal notranslate"><span class="pre">tools[].function.strict:</span> <span class="pre">true</span></code>; an explicit <code class="docutils literal notranslate"><span class="pre">strict:</span> <span class="pre">false</span></code> opts a tool out, and omitted-<code class="docutils literal notranslate"><span class="pre">strict</span></code> tools whose schema xgrammar rejects fall back to unconstrained <code class="docutils literal notranslate"><span class="pre">any_text</span></code> rather than failing the request). Applies to request-level and message-level tools on <code class="docutils literal notranslate"><span class="pre">/v1/chat/completions</span></code> and <code class="docutils literal notranslate"><span class="pre">/v1/messages</span></code> for <code class="docutils literal notranslate"><span class="pre">tool_choice:</span> <span class="pre">&quot;auto&quot;</span></code>, Kimi K3 <code class="docutils literal notranslate"><span class="pre">tool_choice:</span> <span class="pre">&quot;required&quot;</span></code>, and Kimi K3.1’s template fallback (not <code class="docutils literal notranslate"><span class="pre">/v1/responses</span></code>, requests with <code class="docutils literal notranslate"><span class="pre">response_format</span></code>, or Kimi K3.1’s native required-tool grammar, which checks explicit <code class="docutils literal notranslate"><span class="pre">strict:</span> <span class="pre">true</span></code>). Disabled by default pending the investigation of a device-side assert observed under sustained concurrent guided load; strict tools otherwise fall back to warn-and-continue.</p></li>
 </ul>
 </section>
 </section>
@@ -1238,12 +1239,12 @@ mkdir<span class="w"> </span>-p<span class="w"> </span><span class="s2">"</span>
                   
 <div class="prev-next-area">
     <a class="left-prev"
-       href="deployment-guide-for-qwen3.8-flash-next-on-trtllm.html"
+       href="deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html"
        title="previous page">
       <i class="fa-solid fa-angle-left"></i>
       <div class="prev-next-info">
         <p class="prev-next-subtitle">previous</p>
-        <p class="prev-next-title">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</p>
+        <p class="prev-next-title">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</p>
       </div>
     </a>
     <a class="right-next"
@@ -1414,9 +1415,9 @@ mkdir<span class="w"> </span>-p<span class="w"> </span><span class="s2">"</span>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       

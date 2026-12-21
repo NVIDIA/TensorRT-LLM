@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc7';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc7" />
+  <meta name="docsearch:version" content="1.4.0rc8" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -415,7 +415,7 @@
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-musespark-open-speculative-decoding-on-trtllm.html">Deployment Guide for Muse Spark Open Suffix-Automaton Speculative Decoding on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3-on-trtllm.html">Deployment Guide for Qwen3 on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.html">Deployment Guide for Qwen3.8 MoE and Qwen3.5 MoE on TensorRT LLM - Blackwell Hardware</a></li>
-<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen3.8-Flash-Next on TensorRT LLM - Blackwell Hardware</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.html">Deployment Guide for Qwen4-35B-A3B and Qwen3.8-Flash-Next on TensorRT LLM - Blackwell &amp; Hopper Hardware</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3-on-trtllm.html">Deployment Guide for Kimi K3 on TensorRT LLM - Blackwell</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-kimi-k3.1-pro-on-trtllm.html">Deployment Guide for Kimi K3.1 Pro on TensorRT LLM - Blackwell (GB300)</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../deployment-guide/deployment-guide-for-glm-5-on-trtllm.html">Deployment Guide for GLM-5 on TensorRT LLM - Blackwell Hardware</a></li>
@@ -605,6 +605,7 @@
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Blogs</span></p>
 <ul class="nav bd-sidenav">
+<li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog38_WinoVAE_Faster_Video_Encoding_and_Decoding_in_TensorRT-LLM.html">WinoVAE: Faster Video Encoding and Decoding in TensorRT LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog37_DeCo_Attention_Accurate_and_Fast_4bit_Attention_for_Video_Generation_in_TensorRT-LLM.html">DeCo-Attention: Accurate and Fast 4-Bit Attention for Video Generation in TensorRT-LLM</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin.html">TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../blogs/tech_blog/blog35_KVCacheManagerV2_Redesigning_KV_Cache_Management_in_TensorRT-LLM.html">KVCacheManagerV2: Redesigning KV Cache Management in TensorRT LLM</a></li>
@@ -752,13 +753,13 @@
 <span class="linenos">33</span>    <span class="n">main</span><span class="p">()</span>
 </pre></div>
 </div>
-<p>For more advanced usage including distributed inference, multimodal, and speculative decoding, please refer to this <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d/examples/llm-api/README.md">README</a>.</p>
+<p>For more advanced usage including distributed inference, multimodal, and speculative decoding, please refer to this <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a/examples/llm-api/README.md">README</a>.</p>
 </section>
 <section id="model-input">
 <h2>Model Input<a class="headerlink" href="#model-input" title="Link to this heading">#</a></h2>
 <p>The <code class="docutils literal notranslate"><span class="pre">LLM()</span></code> constructor accepts either a Hugging Face model ID or a local model path as input.</p>
 <section id="using-a-model-from-the-hugging-face-hub">
-<span id="1-using-a-model-from-the-hugging-face-hub"></span><h3>1. Using a Model from the Hugging Face Hub<a class="headerlink" href="#using-a-model-from-the-hugging-face-hub" title="Link to this heading">#</a></h3>
+<h3>1. Using a Model from the Hugging Face Hub<a class="headerlink" href="#using-a-model-from-the-hugging-face-hub" title="Link to this heading">#</a></h3>
 <p>To load a model directly from the <a class="reference external" href="https://huggingface.co/">Hugging Face Model Hub</a>, simply pass its model ID (i.e., repository name) to the LLM constructor. The model will be automatically downloaded:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">llm</span> <span class="o">=</span> <span class="n">LLM</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="s2">"TinyLlama/TinyLlama-1.1B-Chat-v1.0"</span><span class="p">)</span>
 </pre></div>
@@ -766,7 +767,7 @@
 <p>You can also use <a class="reference external" href="https://huggingface.co/collections/nvidia/model-optimizer-66aa84f7966b3150262481a4">quantized checkpoints</a> (FP4, FP8, etc) of popular models provided by NVIDIA in the same way.</p>
 </section>
 <section id="using-a-local-hugging-face-model">
-<span id="2-using-a-local-hugging-face-model"></span><h3>2. Using a Local Hugging Face Model<a class="headerlink" href="#using-a-local-hugging-face-model" title="Link to this heading">#</a></h3>
+<h3>2. Using a Local Hugging Face Model<a class="headerlink" href="#using-a-local-hugging-face-model" title="Link to this heading">#</a></h3>
 <p>To use a model from local storage, first download it manually:</p>
 <div class="highlight-console notranslate"><div class="highlight"><pre><span></span><span class="go">git lfs install</span>
 <span class="go">git clone https://huggingface.co/meta-llama/Meta-Llama-3.1-8B</span>
@@ -976,10 +977,10 @@ The <code class="docutils literal notranslate"><span class="pre">py_executor.mod
 </thead>
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">checkpoint_preparation_seconds</span></code></p></td>
-<td><p>Time spent warming up, parsing and preparing checkpoint tensors for the model. Some checkpoint formats can populate model storage directly during this phase.</p></td>
+<td><p>Time spent warming up, parsing and preparing checkpoint tensors for the model. Checkpoint format <code class="docutils literal notranslate"><span class="pre">MX</span></code> can populate model storage directly during this phase.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">weight_population_seconds</span></code></p></td>
-<td><p>Time spent copying prepared checkpoint tensors into model parameters on GPUs. This metric can be absent for formats that populate weights directly during the above checkpoint preparation phase.</p></td>
+<td><p>Time spent copying prepared checkpoint tensors into model parameters on GPUs. It can be absent with checkpoint format <code class="docutils literal notranslate"><span class="pre">MX</span></code>, which populates the weights during the checkpoint preparation phase.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">checkpoint_finalization_seconds</span></code></p></td>
 <td><p>Time spent finalizing the checkpoint session after weight population. This includes loader-specific synchronization and cleanup.</p></td>
@@ -1002,6 +1003,7 @@ The <code class="docutils literal notranslate"><span class="pre">py_executor.mod
 </tbody>
 </table>
 </div>
+<p>For the prototype checkpoint I/O policy <code class="docutils literal notranslate"><span class="pre">model_streamer</span></code>, the weights are streamed from storage to GPU directly via <a class="reference external" href="https://github.com/dsx-ai-factory/model-streamer">Model Streamer</a>. We use <code class="docutils literal notranslate"><span class="pre">weight_population_seconds</span></code> to cover the total streaming time and set <code class="docutils literal notranslate"><span class="pre">checkpoint_preparation_seconds</span></code> and <code class="docutils literal notranslate"><span class="pre">checkpoint_finalization_seconds</span></code> to 0.</p>
 <p><code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> exposes the same rank-0 payload in the <code class="docutils literal notranslate"><span class="pre">startup_metrics</span></code> field of the
 <code class="docutils literal notranslate"><span class="pre">GET</span> <span class="pre">/server_info</span></code> response:</p>
 <div class="highlight-console notranslate"><div class="highlight"><pre><span></span><span class="go">curl http://localhost:8000/server_info</span>
@@ -1045,7 +1047,7 @@ then covers only a fallback’s warmup-only pass.</p></li>
 </ul>
 </section>
 <section id="skipping-the-capture-pass-s-eager-forwards-prototype">
-<span id="skipping-the-capture-passs-eager-forwards-prototype"></span><h3>Skipping the Capture Pass’s Eager Forwards (Prototype)<a class="headerlink" href="#skipping-the-capture-pass-s-eager-forwards-prototype" title="Link to this heading">#</a></h3>
+<h3>Skipping the Capture Pass’s Eager Forwards (Prototype)<a class="headerlink" href="#skipping-the-capture-pass-s-eager-forwards-prototype" title="Link to this heading">#</a></h3>
 <p>Setting <code class="docutils literal notranslate"><span class="pre">TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1</span></code> keeps both passes but drops the eager
 forward that the capture pass runs right before each shape’s capture, in the KV cache estimation
 executor and the final one alike, since the warmup-only pass already ran every shape. A capture
@@ -1160,7 +1162,7 @@ configured values are forwarded to dynamically spawned MPI workers.</p>
 <code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code>, also defaults <code class="docutils literal notranslate"><span class="pre">TRTLLM_DG_JIT_DUMP_CUBIN</span></code> to <code class="docutils literal notranslate"><span class="pre">1</span></code> so its
 NVRTC-generated cubins are persisted. An explicitly configured dump setting
 still takes precedence. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d/examples/models/core/deepseek_v3/README.md">DeepGEMM environment variables</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a/examples/models/core/deepseek_v3/README.md">DeepGEMM environment variables</a>
 for details.</p>
 <p>Set <code class="docutils literal notranslate"><span class="pre">TLLM_JIT_SHARE_DIR</span></code> to a directory that every process of a launch can see
 (on a multi-node launch, a shared file system; use a fresh directory per
@@ -1305,10 +1307,9 @@ artifacts stay warm across launches. Set
 <code class="docutils literal notranslate"><span class="pre">TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0</span></code> before invoking the launcher or
 creating the LLM instance to disable this behavior.</p>
 <p>Workspaces outside these slots, such as FlashInfer’s default
-<code class="docutils literal notranslate"><span class="pre">~/.cache/flashinfer</span></code>, are not reused. The first launch, and each additional
-slot that concurrent jobs claim, downloads and compiles FlashInfer artifacts
-again. On a host without network access, pre-populate an explicit
-<code class="docutils literal notranslate"><span class="pre">FLASHINFER_CUBIN_DIR</span></code> and set <code class="docutils literal notranslate"><span class="pre">FLASHINFER_NO_DOWNLOAD=1</span></code> as described below,
+<code class="docutils literal notranslate"><span class="pre">~/.cache/flashinfer</span></code>, are not reused. By default, each new slot downloads
+and compiles FlashInfer artifacts again. On a host without network access,
+pre-populate <code class="docutils literal notranslate"><span class="pre">FLASHINFER_CUBIN_DIR</span></code> and set <code class="docutils literal notranslate"><span class="pre">FLASHINFER_NO_DOWNLOAD=1</span></code>,
 or set <code class="docutils literal notranslate"><span class="pre">TRTLLM_FLASHINFER_WORKSPACE_PER_PROCESS=0</span></code> to keep using the shared
 workspace.</p>
 <p>Downloaded TRTLLM-Gen FMHA kernel cubins are the exception: FlashInfer only
@@ -1333,6 +1334,23 @@ ranks; populate it before the multi-rank launch, either by installing the
 <code class="docutils literal notranslate"><span class="pre">flashinfer-cubin</span></code> package matching <code class="docutils literal notranslate"><span class="pre">flashinfer-python</span></code> or with a single-rank
 warm-up run, and set <code class="docutils literal notranslate"><span class="pre">FLASHINFER_NO_DOWNLOAD=1</span></code> so a missing artifact fails
 instead of being downloaded concurrently into the shared directory.</p>
+<section id="reusing-compiled-objects-across-slots">
+<h4>Reusing compiled objects across slots<a class="headerlink" href="#reusing-compiled-objects-across-slots" title="Link to this heading">#</a></h4>
+<p>Set <code class="docutils literal notranslate"><span class="pre">TRTLLM_FLASHINFER_CCACHE=1</span></code> before importing TensorRT-LLM, then warm up
+FlashInfer if needed. Reuse requires ccache 4.8 or later on an absolute <code class="docutils literal notranslate"><span class="pre">PATH</span></code>
+entry and a writable cache. Each slot still links its own library.</p>
+<p>Setting <code class="docutils literal notranslate"><span class="pre">CCACHE_DISABLE</span></code> or <code class="docutils literal notranslate"><span class="pre">FLASHINFER_NVCC_LAUNCHER</span></code> disables automatic reuse.
+TensorRT-LLM also skips reuse for debug builds, line info, unknown flags or
+nonempty <code class="docutils literal notranslate"><span class="pre">NVCC_PREPEND_FLAGS</span></code>, <code class="docutils literal notranslate"><span class="pre">NVCC_APPEND_FLAGS</span></code> or <code class="docutils literal notranslate"><span class="pre">NVCC_CCBIN</span></code>.</p>
+<p>The object cache is <code class="docutils literal notranslate"><span class="pre">$TRTLLM_CACHE_DIR/flashinfer_ccache</span></code> (default
+<code class="docutils literal notranslate"><span class="pre">~/.cache/tensorrt_llm/flashinfer_ccache</span></code>). Restrict write access to trusted
+users for the cache, its parent directories and any configured remote storage.</p>
+<p>For read-only access, use an explicit ccache launcher with <code class="docutils literal notranslate"><span class="pre">CCACHE_READONLY=1</span></code>
+and a writable <code class="docutils literal notranslate"><span class="pre">CCACHE_TEMPDIR</span></code>. Have a trusted writer warm each module with
+the same compiler, flags, namespace and backend.</p>
+<p>For a clean build, start a new process with <code class="docutils literal notranslate"><span class="pre">TRTLLM_FLASHINFER_CCACHE=0</span></code>,
+an empty <code class="docutils literal notranslate"><span class="pre">FLASHINFER_WORKSPACE_BASE</span></code> directory, no launcher and no prebuilt module.</p>
+</section>
 </section>
 </section>
 <section id="tips-and-troubleshooting">
@@ -1349,7 +1367,7 @@ instead of being downloaded concurrently into the shared directory.</p>
 <p>For example, try <code class="docutils literal notranslate"><span class="pre">mpirun</span> <span class="pre">-n</span> <span class="pre">1</span> <span class="pre">--oversubscribe</span> <span class="pre">--allow-run-as-root</span> <span class="pre">python</span> <span class="pre">llm_inference_distributed.py</span></code>.</p>
 </section>
 <section id="mpi-abort-was-invoked-on-rank-1-in-communicator-mpi-comm-world-with-errorcode-1">
-<span id="mpi_abort-was-invoked-on-rank-1-in-communicator-mpi_comm_world-with-errorcode-1"></span><h3>MPI_ABORT was invoked on rank 1 in communicator MPI_COMM_WORLD with errorcode 1.<a class="headerlink" href="#mpi-abort-was-invoked-on-rank-1-in-communicator-mpi-comm-world-with-errorcode-1" title="Link to this heading">#</a></h3>
+<h3>MPI_ABORT was invoked on rank 1 in communicator MPI_COMM_WORLD with errorcode 1.<a class="headerlink" href="#mpi-abort-was-invoked-on-rank-1-in-communicator-mpi-comm-world-with-errorcode-1" title="Link to this heading">#</a></h3>
 <p>Because the LLM API relies on the <code class="docutils literal notranslate"><span class="pre">mpi4py</span></code> library, put the LLM class in a function and protect the main entrypoint to the program under the <code class="docutils literal notranslate"><span class="pre">__main__</span></code> namespace to avoid a <a class="reference external" href="https://mpi4py.readthedocs.io/en/stable/mpi4py.futures.html#mpipoolexecutor">recursive spawn</a> process in <code class="docutils literal notranslate"><span class="pre">mpi4py</span></code>.</p>
 <p>This limitation is applicable for multi-GPU inference only.</p>
 </section>
@@ -1386,7 +1404,7 @@ shutdown timeouts retain the supervisor behavior described above. The module
 stop command uses the same acknowledged protocol and unacknowledged exit code.</p>
 </section>
 <section id="single-node-hanging-when-using-docker-run-net-host">
-<span id="single-node-hanging-when-using-docker-run---nethost"></span><h3>Single node hanging when using <code class="docutils literal notranslate"><span class="pre">docker</span> <span class="pre">run</span> <span class="pre">--net=host</span></code><a class="headerlink" href="#single-node-hanging-when-using-docker-run-net-host" title="Link to this heading">#</a></h3>
+<h3>Single node hanging when using <code class="docutils literal notranslate"><span class="pre">docker</span> <span class="pre">run</span> <span class="pre">--net=host</span></code><a class="headerlink" href="#single-node-hanging-when-using-docker-run-net-host" title="Link to this heading">#</a></h3>
 <p>The root cause may be related to <code class="docutils literal notranslate"><span class="pre">mpi4py</span></code>. There is a <a class="reference external" href="https://github.com/mpi4py/mpi4py/discussions/491#discussioncomment-12660609">workaround</a> suggesting a change from <code class="docutils literal notranslate"><span class="pre">--net=host</span></code> to <code class="docutils literal notranslate"><span class="pre">--ipc=host</span></code>, or setting the following environment variables:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">OMPI_MCA_btl_tcp_if_include</span><span class="o">=</span>lo
 <span class="nb">export</span><span class="w"> </span><span class="nv">OMPI_MCA_oob_tcp_if_include</span><span class="o">=</span>lo
@@ -1486,7 +1504,10 @@ stop command uses the same acknowledged protocol and unacknowledged exit code.</
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#remote-mpi-shutdown-timeouts">Remote MPI shutdown timeouts</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#remote-mpi-batch-ordering">Remote MPI batch ordering</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#disaggregated-mpi-leader-failures">Disaggregated MPI leader failures</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flashinfer-jit-workspaces-for-mpi-workers">FlashInfer JIT workspaces for MPI workers</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#flashinfer-jit-workspaces-for-mpi-workers">FlashInfer JIT workspaces for MPI workers</a><ul class="nav section-nav flex-column">
+<li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#reusing-compiled-objects-across-slots">Reusing compiled objects across slots</a></li>
+</ul>
+</li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#tips-and-troubleshooting">Tips and Troubleshooting</a><ul class="nav section-nav flex-column">
@@ -1590,9 +1611,9 @@ stop command uses the same acknowledged protocol and unacknowledged exit code.</
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 13, 2026.</p>
+  <p>Last updated on December 20, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/d420e3d">d420e3d</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/6ba5e9a">6ba5e9a</a>.</p>
   
 </div></div>
       
