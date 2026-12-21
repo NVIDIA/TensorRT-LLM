@@ -967,6 +967,21 @@ def _sync_kv_cache_manager_init_status(
     return local_status
 
 
+def _effective_disk_write_behind_bytes(kv_cache_config: KvCacheConfig) -> int:
+    """Effective process-wide write-behind staging bytes when this manager has a disk tier."""
+    disk_cache_size = kv_cache_config.disk_cache_size
+    if disk_cache_size is None or disk_cache_size <= 0:
+        return 0
+    configured = int(kv_cache_config.disk_write_behind_mib) << 20
+    try:
+        from tensorrt_llm.runtime.kv_cache_manager_v2._introspection import disk_write_behind_bytes
+
+        inherited = disk_write_behind_bytes()
+    except (AttributeError, RuntimeError):
+        inherited = 0
+    return max(configured, inherited)
+
+
 def _raise_on_every_rank(error: Optional[Exception], mapping: Mapping, what: str) -> None:
     """Raise on every rank if a check failed on any rank, and on none otherwise.
 
@@ -3662,6 +3677,9 @@ class KVCacheManagerV2(BaseResourceManager):
                     self._report_unstarted_donation(remote_init_error)
                 else:
                     mem_available -= donated
+            write_behind_bytes = _effective_disk_write_behind_bytes(kv_cache_config)
+            if write_behind_bytes > 0 and mem_available != float("inf"):
+                mem_available = max(0.0, mem_available - local_ranks * write_behind_bytes)
             host_quota = _compute_auto_host_tier_quota(
                 quota,
                 local_ranks,
@@ -3669,7 +3687,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 memlock_limit,
                 shares_device_memory=is_device_integrated(),
                 pins_offloaded_history=(
-                    self._sparse_kv_offload is not None or connector_pinned_bytes > 0
+                    self._sparse_kv_offload is not None
+                    or connector_pinned_bytes > 0
+                    or write_behind_bytes > 0
                 ),
             )
             history_sized_automatically = (
@@ -3732,6 +3752,7 @@ class KVCacheManagerV2(BaseResourceManager):
                     keep_copy_after_restore=kv_cache_config.disk_keep_copy_after_restore,
                     write_through=kv_cache_config.disk_write_through,
                     protected_copy_fraction=kv_cache_config.disk_protected_copy_fraction,
+                    write_behind_bytes=kv_cache_config.disk_write_behind_mib << 20,
                 )
             )
             logger.info(
@@ -3739,7 +3760,8 @@ class KVCacheManagerV2(BaseResourceManager):
                 f"at {disk_cache_path} (io_threads={kv_cache_config.disk_io_threads}, "
                 f"keep_copy_after_restore={kv_cache_config.disk_keep_copy_after_restore}, "
                 f"write_through={kv_cache_config.disk_write_through}, "
-                f"protected_copy_fraction={kv_cache_config.disk_protected_copy_fraction})"
+                f"protected_copy_fraction={kv_cache_config.disk_protected_copy_fraction}, "
+                f"write_behind_mib={kv_cache_config.disk_write_behind_mib})"
             )
         if kv_cache_config.remote_cache_config is not None and remote_init_error is None:
             try:
@@ -6065,6 +6087,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 # still returns 0 instead of falling back to gpu_quota).
                 shares_device = is_device_integrated()
                 effective_mem_available = mem_available
+                write_behind_bytes = _effective_disk_write_behind_bytes(kv_cache_config)
                 if effective_mem_available != float("inf"):
                     effective_mem_available += local_ranks * current_host_quota
                     if shares_device:
@@ -6072,13 +6095,17 @@ class KVCacheManagerV2(BaseResourceManager):
                         # _compute_auto_host_tier_quota because the GPU pool is
                         # already resized in mem_available.
                         effective_mem_available += gpu_quota
+                    if write_behind_bytes > 0:
+                        effective_mem_available = max(
+                            0.0, effective_mem_available - local_ranks * write_behind_bytes
+                        )
                 target_host_quota = _compute_auto_host_tier_quota(
                     gpu_quota,
                     local_ranks,
                     effective_mem_available,
                     memlock_limit,
                     shares_device_memory=shares_device,
-                    pins_offloaded_history=False,
+                    pins_offloaded_history=write_behind_bytes > 0,
                 )
                 target_host_quota = _sync_host_tier_quota(target_host_quota, self.mapping)
             # On integrated GPUs a 0 target means no headroom remains beyond the

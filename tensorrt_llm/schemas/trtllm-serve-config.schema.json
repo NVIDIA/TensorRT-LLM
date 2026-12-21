@@ -3935,6 +3935,45 @@
         {
           "if": {
             "properties": {
+              "disk_write_behind_mib": {
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "disk_write_behind_mib"
+            ]
+          },
+          "then": {
+            "properties": {
+              "disk_cache_size": {
+                "exclusiveMinimum": 0,
+                "type": "integer"
+              },
+              "disk_io_threads": {
+                "minimum": 1,
+                "type": "integer"
+              },
+              "host_cache_size": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
+                }
+              }
+            },
+            "required": [
+              "disk_cache_size",
+              "disk_io_threads",
+              "host_cache_size"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
               "remote_cache_config": {
                 "properties": {
                   "level": {
@@ -4096,7 +4135,7 @@
         },
         "disk_io_threads": {
           "default": 0,
-          "description": "Worker threads for asynchronous disk KV cache I/O. The pool is process-wide: the first KV cache manager that sets a nonzero value starts it for the life of the process, and later values, including 0, do not change it. Without a pool, each disk transfer is a blocking read/write loop in a CUDA host callback, and CUDA may run host callbacks one at a time, so disk transfers can serialize. Only used by KV cache manager v2 with a disk cache.",
+          "description": "Worker threads for asynchronous disk KV cache I/O. The pool is process-wide: the first KV cache manager that sets a nonzero value starts it for the life of the process, and later values, including 0, do not change it. Without a pool, each disk transfer is a blocking read/write loop in a CUDA host callback, and CUDA may run host callbacks one at a time, so disk transfers can serialize. Only used by KV cache manager v2 with a disk cache. Workers prioritize required staging copies before reads, then required writes and background copies. Aging promotes overdue writes.",
           "maximum": 256,
           "minimum": 0,
           "status": "prototype",
@@ -4125,6 +4164,15 @@
           "status": "prototype",
           "title": "Disk Protected Copy Fraction",
           "type": "number"
+        },
+        "disk_write_behind_mib": {
+          "default": 0,
+          "description": "Host memory, in MiB, for write-behind of required host-to-disk KV cache eviction writes (0: off, at most 1048576 MiB). A block's write completes once its bytes are copied there, so the host memory it came from can be reused without waiting for the disk; a disk I/O thread writes the file afterwards, and reads of the block are served from that memory until then. Writes that do not fit, and background write-through copies, bypass staging and write directly. Workers stage required writes ahead of reads, then flush at required-write priority. Requires `disk_io_threads` > 0 and an explicit `host_cache_size` (0 disables the host tier). Process-wide, like the disk I/O pool: the first nonzero value sets it for the life of the process. Only used by KV cache manager v2 with a disk cache.",
+          "maximum": 1048576,
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Disk Write Behind Mib",
+          "type": "integer"
         },
         "disk_write_through": {
           "default": false,

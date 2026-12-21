@@ -3592,3 +3592,59 @@ def test_dwdp_launch_rules_leave_unset_fields_to_runtime(
         TorchLlmArgs(model="/tmp/dummy_model", skip_tokenizer_init=True, **launch)
     for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
         assert Draft202012Validator(schemas[filename]).is_valid(launch), filename
+
+
+@pytest.mark.parametrize(
+    ("write_behind_mib", "disk_io_threads", "host_cache_size", "disk", "v2", "valid"),
+    [
+        # disk_write_behind_mib > 0 needs positive disk_io_threads, explicit host_cache_size >= 0,
+        # and a disk tier on V2.
+        (64, None, None, False, None, False),
+        (64, 0, 4096, True, True, False),
+        (64, 4, None, True, True, False),
+        (64, 4, -1, True, True, False),
+        (64, 4, 4096, False, True, False),
+        (64, 4, 4096, True, False, False),
+        (64, 4, 4096, True, True, True),
+        (64, 4, 0, True, None, True),
+        (0, None, None, False, None, True),
+        (0, None, None, False, False, True),
+    ],
+)
+def test_disk_write_behind_rule_matches_runtime(
+    schemas: dict[str, dict],
+    tmp_path,
+    write_behind_mib: int,
+    disk_io_threads,
+    host_cache_size,
+    disk: bool,
+    v2,
+    valid: bool,
+) -> None:
+    """Both schemas refuse disk_write_behind_mib > 0 where KvCacheConfig does."""
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+
+    kv_cache_config: dict = {"disk_write_behind_mib": write_behind_mib}
+    if disk_io_threads is not None:
+        kv_cache_config["disk_io_threads"] = disk_io_threads
+    if host_cache_size is not None:
+        kv_cache_config["host_cache_size"] = host_cache_size
+    if v2 is not None:
+        kv_cache_config["use_kv_cache_manager_v2"] = v2
+    if disk:
+        kv_cache_config.update(disk_cache_size=2048, disk_cache_path=str(tmp_path))
+    try:
+        KvCacheConfig(**kv_cache_config)
+        runtime_accepts = True
+    except ValidationError:
+        runtime_accepts = False
+    assert runtime_accepts == valid
+    config = {"kv_cache_config": kv_cache_config}
+    for filename in (generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA):
+        validator = Draft202012Validator(schemas[filename])
+        assert validator.is_valid(config) == valid, filename
+        if filename == generator.DISAGG_SCHEMA:
+            for section in ("context_servers", "generation_servers"):
+                assert validator.is_valid({section: config}) == valid, section
