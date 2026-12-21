@@ -78,7 +78,7 @@ Among these Nemotron models, ``--tool_parser auto`` selects ``qwen3_coder`` only
 for Nemotron 3.5 Super VL (``nemotron_h_omni``). For Nemotron 3 Nano, Super, and
 Ultra (``nemotron_h``), specify ``--tool_parser qwen3_coder`` explicitly.
 
-The module ``tensorrt_llm/serve/tool_parser/qwen3_coder_parser.py`` implements this
+The module ``tensorrt_llm/serve/parsers/tool/qwen3_coder_parser.py`` implements this
 shared format. ``--reasoning_parser`` separately controls reasoning extraction;
 ``nemotron-v3`` and ``nano-v3`` are aliases for the same Nemotron reasoning parser.
 
@@ -383,13 +383,21 @@ the video's grid and timing.
    tensors; cast float64 embeddings before sending them. Tensors holding NaN,
    Inf or values outside +-1024 are rejected. The bound catches malformed
    input; it does not make embeddings from untrusted clients safe. On a model
-   served in float16, rows crafted within the bound can still overflow, and
-   the NaN logits of a sampled request can then fail the sampler's device-side
-   assert, which ends every in-flight request until the server is restarted.
-   Until that is fixed, keep ``image_embeds`` and ``video_embeds`` parts from
-   untrusted clients away from a model served in float16, for example with a
-   gateway that drops them, or with ``TRTLLM_MM_EMBEDS_MAX_BYTES=1`` on every
-   server of the deployment, which refuses every embeddings part with a 400.
+   served in float16, rows crafted within the bound can still overflow. The
+   server then fails that request with a non-finite logits error, and the
+   other requests continue. Completions and non-streaming chat return the
+   error; a streamed chat request ends without an error event.
+   GLM-5.3-Flash-NVFP4 with MTP is an exception when the server logs that
+   the glm5_next tp4 target does not run the deployment: the overflow also
+   reaches the other prompts prefilled in the same step, so those requests
+   fail too. Under one-model speculative decoding, the server checks the
+   final hidden states instead of the logits. It does not see an overflow
+   that starts later, in the LM head or in a final norm or collapse (for
+   example in DeepSeek-V4, Qwen4-Exp and Step3.7). Such a request can return
+   incorrect text without an error. To refuse embeddings parts from
+   untrusted clients, drop them at a gateway, or set
+   ``TRTLLM_MM_EMBEDS_MAX_BYTES=1`` on every server of the deployment, which
+   refuses every embeddings part with a 400.
 
 **Audio**
 

@@ -23,13 +23,23 @@ class NoauxTcOp(OpWrapper):
     int32)`, both newly allocated and contiguous.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
 
-    # deepseek-r1's router is the only caller: 256 experts in 8 groups, 4 groups
-    # kept, 8 experts per token, scaled by 2.5. The token counts are the ones
-    # the target produces -- one per decode step, and the chunk it splits a
-    # prefill into.
+    # Grouped routing selects experts after pruning groups. With one group
+    # the kernel selects directly over all experts.
     CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="ungrouped FP32 routing across all 256 experts",
+            spec=dict(
+                tokens=64,
+                experts=256,
+                n_group=1,
+                topk_group=1,
+                topk=8,
+                scale=2.5,
+                logits_dtype=torch.float32,
+            ),
+        ),
         Cell(
             why="decode: one token through the full 256-expert router",
             spec=dict(tokens=1, experts=256, n_group=8, topk_group=4, topk=8, scale=2.5),

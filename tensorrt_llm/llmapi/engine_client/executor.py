@@ -26,7 +26,7 @@ from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.logger import logger, set_level
 
 from ..._errors import ConfigInputError
-from ..._utils import mpi_world_size
+from ..._utils import mpi_world_size, normalize_disagg_role
 from ...conversation_params import ConversationParams
 from ...disaggregated_params import DisaggregatedParams
 from ...executor.mpi_session import (MpiSession, external_mpi_comm_available,
@@ -352,6 +352,16 @@ class GenerationExecutor(ABC):
         """Return True if the executor is shutting down or fatally errored."""
         return self.doing_shutdown or self._fatal_error is not None
 
+    @property
+    def fatal_error(self) -> Optional[BaseException]:
+        """The unrecoverable engine error recorded by ``_set_fatal_error``, or None."""
+        return self._fatal_error
+
+    @property
+    def engine_dead(self) -> bool:
+        """Whether the engine is known dead (an unrecoverable error was recorded)."""
+        return self._fatal_error is not None
+
     def check_health(self) -> bool:
         """Check whether the executor is healthy and able to process requests.
 
@@ -503,6 +513,11 @@ class GenerationExecutor(ABC):
         self._iter_kv_events_result.set_timeout(timeout)
         return self._iter_kv_events_result
 
+    @property
+    def disagg_transfer_backend(self) -> str:
+        """Return the remote KV transfer backend name, or ``""`` when unavailable."""
+        return ""
+
     def get_disaggregated_params(self) -> dict:
         return {}
 
@@ -612,6 +627,18 @@ class GenerationExecutor(ABC):
         # world_size against model_world_size.
         attach_env = os.getenv("TLLM_EXECUTOR_ATTACH_INFO")
         engine_endpoint = os.getenv("TLLM_ENGINE_ENDPOINT")
+        supervised = args.pop("_supervised_attach_info", None)
+        if supervised is not None:
+            if attach_env or engine_endpoint is not None or supervised.get(
+                    "mode") != "supervised":
+                raise ValueError(
+                    "Invalid or conflicting supervised attach settings")
+            from .proxy import GenerationExecutorFrontendProxy
+            return GenerationExecutorFrontendProxy(
+                supervised,
+                frontend_id=supervised["lane_id"],
+                postproc_worker_config=postproc_worker_config,
+                is_llm_executor=is_llm_executor)
         if attach_env and engine_endpoint is not None:
             raise ValueError(
                 "TLLM_EXECUTOR_ATTACH_INFO and TLLM_ENGINE_ENDPOINT cannot be "
@@ -690,6 +717,18 @@ class GenerationExecutor(ABC):
                         f"Tokenizer source {source!r} could not be resolved to local files. "
                         "The fingerprint check compares vocab size and special token ids only."
                     )
+            raw_role = os.getenv("TRTLLM_DISAGG_ROLE")
+            resolved_role = normalize_disagg_role(None if raw_role is
+                                                  None else raw_role.strip())
+
+            raw_fe_id = os.getenv("TLLM_EXECUTOR_FRONTEND_ID", "0")
+            try:
+                frontend_id = int(raw_fe_id)
+            except ValueError as exc:
+                raise ValueError(
+                    f"TLLM_EXECUTOR_FRONTEND_ID must be an integer, got {raw_fe_id!r}"
+                ) from exc
+
             logger.info(
                 f"Connecting to external trtllm.engine.v1 server at {engine_endpoint!r}"
             )
@@ -705,7 +744,9 @@ class GenerationExecutor(ABC):
                 want_iteration_stats=bool(
                     getattr(llm_args, "enable_iter_perf_stats", False)),
                 postproc_worker_config=postproc_worker_config,
-                is_llm_executor=is_llm_executor)
+                is_llm_executor=is_llm_executor,
+                server_role=resolved_role,
+                frontend_id=frontend_id)
 
         if world_size == 0:
             world_size = mpi_world_size()

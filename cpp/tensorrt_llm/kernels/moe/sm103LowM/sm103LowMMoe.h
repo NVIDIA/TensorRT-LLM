@@ -33,8 +33,9 @@ constexpr int kMaxTile8Experts = 512;
 constexpr int kMaxTile8Routes = 1024;
 constexpr int kMaxRouteQuantExperts = 1024;
 constexpr int kMaxRouteQuantTopK = 32;
-constexpr int kFastSharedFc1Hidden = 5120;
+constexpr int kFastSharedHidden = 5120;
 constexpr int kFastSharedFc1MaxTokens = 8;
+constexpr int kFastSharedFc2MaxTokens = 48;
 
 //! Variants for the SM103 packed-sSFB 64-col TMEM FC2 kernel.
 enum class LowMFc2Variant : int
@@ -147,14 +148,28 @@ struct LowMRouteQuantParams
 //! Parameters for the SM103 swap-AB FP8 shared-expert FC1+SwiGLU kernel.
 struct FastSharedFc1Params
 {
-    int32_t numTokens{0};        //!< In [1, 8].
-    int32_t halfN{0};            //!< Intermediate shard width, multiple of 8.
-    void const* xBf16{nullptr};  //!< [numTokens, 5120] contiguous BF16 activations.
-    uint8_t const* w13{nullptr}; //!< [2 * halfN, 5120] contiguous E4M3 gate|up weights.
-    uint8_t const* s13{nullptr}; //!< [2 * halfN, 160] contiguous UE8M0 linear scales.
-    float swigluLimit{0.0F};     //!< Positive BF16-representable clamp limit.
-    void* outBf16{nullptr};      //!< [numTokens, halfN] contiguous BF16 output.
+    int32_t numTokens{0};          //!< In [1, 8].
+    int32_t halfN{0};              //!< Intermediate shard width, multiple of 8.
+    void const* xBf16{nullptr};    //!< [numTokens, 5120] contiguous BF16 activations.
+    uint8_t const* w13{nullptr};   //!< [2 * halfN, 5120] contiguous E4M3 gate|up weights.
+    uint8_t const* s13{nullptr};   //!< [2 * halfN, 160] contiguous UE8M0 linear scales.
+    float swigluLimit{0.0F};       //!< Positive BF16-representable clamp limit.
+    void* outBf16{nullptr};        //!< [numTokens, halfN] contiguous BF16 output.
     bool enablePdl{true};
+    bool releaseBeforeWait{false}; //!< Release FC2 weight loads before waiting for the input.
+};
+
+//! SM103 shared-expert down projection with contiguous, linearly scaled E4M3 weights.
+struct FastSharedFc2Params
+{
+    int32_t numTokens{0};            //!< Number of input rows.
+    int32_t k{0};                    //!< Padded width of the local shared expert.
+    int32_t ctas{0};                 //!< Number of CTAs in the grid.
+    void const* hidden{nullptr};     //!< [numTokens, k], BF16.
+    uint8_t const* weights{nullptr}; //!< [5120, k], E4M3.
+    uint8_t const* scales{nullptr};  //!< [5120, k / 32], UE8M0.
+    void* out{nullptr};              //!< [numTokens, 5120], BF16.
+    bool enablePdl{true};            //!< Wait for FC1 before reading hidden.
 };
 
 //! Returns true if the current device is SM103 and this binary includes the SM103 Low-M MoE kernels.
@@ -174,6 +189,9 @@ void runLowMRouteQuant(LowMRouteQuantParams const& params, cudaStream_t stream);
 
 //! Launches the SM103 swap-AB FP8 shared-expert FC1+SwiGLU kernel.
 void runFastSharedFc1(FastSharedFc1Params const& params, cudaStream_t stream);
+
+//! Launches the SM103 swap-AB FP8 shared-expert FC2 kernel.
+void runFastSharedFc2(FastSharedFc2Params const& params, cudaStream_t stream);
 
 } // namespace kernels::sm103LowMMoe
 

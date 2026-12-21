@@ -20,7 +20,7 @@ Defines shared types, enums, and the abstract base class for attention backends.
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
@@ -112,7 +112,8 @@ class AttentionBackend(ABC):
         * ``key_padding_mask``: a bool tensor ``[B, S_kv]``, True where a key row holds a
           token; the other keys get no attention weight. Honoured by backends whose
           ``support_key_padding_mask()`` is true; one whose ``requires_trailing_padding()``
-          is true reads it as one valid prefix per sample.
+          is true reads it as one valid prefix per sample. Explicit DeCo cross-attention
+          layers preserve arbitrary key masks on VANILLA. They keep all queries valid.
         * ``valid_seq_len``: a host integer, the number of leading rows that hold tokens.
           Backends whose ``support_valid_seq_len()`` is true attend the keys of that prefix
           only and return zeros in the rows after it; TRTLLM does so on calls that also
@@ -122,6 +123,10 @@ class AttentionBackend(ABC):
           positive text or audio, negative a row that holds a token in no sample. A row
           that ``key_padding_mask`` or ``valid_seq_len`` excludes is padding whatever its
           tag. Advisory: a backend that samples tokens by modality reads it.
+        * ``kv_token_tags``: an integer tensor ``[S_kv]`` for keys in the same format.
+          Packed self-attention shares ``token_tags`` and padding across Q and K.
+          In cross-attention or with ``kv_token_tags``, ``token_tags`` labels only Q
+          and ``key_padding_mask`` marks only keys. DeCo samples each untagged side uniformly.
         * ``kv``: a ``ForwardPlan`` from a ``RolloutKVCacheInterface``; only backends
           whose ``support_kv_cache()`` is true accept it. ``k``/``v`` are then this
           call's new tokens, staged into the cache and attended together with what the
@@ -140,6 +145,12 @@ class AttentionBackend(ABC):
     @property
     @abstractmethod
     def preferred_layout(self) -> AttentionTensorLayout: ...
+
+    def forward_head_group(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any
+    ) -> torch.Tensor:
+        """Run dense attention on a subset of local heads in this backend's preferred layout."""
+        return self.forward(q=q, k=k, v=v, **kwargs)
 
     def forward_with_lse(
         self,

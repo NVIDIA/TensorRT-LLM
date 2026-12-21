@@ -242,7 +242,6 @@ def test_mpi_pool_session_forwards_current_rendezvous(monkeypatch):
             ]
 
 
-_STALE_SPAWN_ENV = "TLLM_TEST_STALE_SPAWN_ENV"
 _STALE_SPAWN_SCRIPT = """
 import json
 import os
@@ -251,24 +250,23 @@ from pathlib import Path
 
 from tensorrt_llm.executor.mpi_session import MpiPoolSession
 
-env_name = sys.argv[2]
-first_value = sys.argv[3]
-second_value = sys.argv[4]
+first, second = json.loads(sys.argv[2])
 
 
 def spawn_and_read():
     session = MpiPoolSession(n_workers=1)
     try:
-        return session.submit_sync(os.getenv, env_name)[0]
+        return {name: session.submit_sync(os.getenv, name)[0] for name in first}
     finally:
         session.shutdown()
 
 
-os.environ[env_name] = first_value
+os.environ.update(first)
 while_set = spawn_and_read()
-del os.environ[env_name]
+for name in first:
+    del os.environ[name]
 after_unset = spawn_and_read()
-os.environ[env_name] = second_value
+os.environ.update(second)
 after_reset = spawn_and_read()
 Path(sys.argv[1]).write_text(json.dumps([while_set, after_unset, after_reset]))
 """
@@ -276,21 +274,25 @@ Path(sys.argv[1]).write_text(json.dumps([while_set, after_unset, after_reset]))
 
 @pytest.mark.cpu_only
 @pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device required")
-@pytest.mark.parametrize(
-    "env_name, first_value, second_value",
-    [
-        (_STALE_SPAWN_ENV, "1", "2"),
-        ("OVERRIDE_QUANT_ALGO", "NVFP4_PLUS", "W4A8_MXFP4_MXFP8"),
-    ],
-)
 def test_mpi_pool_session_does_not_resurrect_unset_forwarded_env(
-        tmp_path: Path, env_name: str, first_value: str,
-        second_value: str) -> None:
+        tmp_path: Path) -> None:
+    # Exercise all settings in the same three spawns of one MPI runtime.
+    settings = {
+        "TLLM_TEST_STALE_SPAWN_ENV": ("1", "2"),
+        "OVERRIDE_QUANT_ALGO": ("NVFP4_PLUS", "W4A8_MXFP4_MXFP8"),
+        "CCACHE_REMOTE_STORAGE": ("file:///first", "file:///second"),
+        "NVCC_PREPEND_FLAGS": ("-DPRE=1", "-DPRE=2"),
+        "NVCC_APPEND_FLAGS": ("-DPOST=1", "-DPOST=2"),
+        "NVCC_CCBIN": ("/usr/bin/g++", "/usr/bin/gcc"),
+    }
+    first = {name: a for name, (a, _) in settings.items()}
+    second = {name: b for name, (_, b) in settings.items()}
     # A singleton's MPI runtime is forked at the process's first spawn and
     # launches every later worker with that environment, so a fresh process
-    # is needed to make the first spawn happen while the variable is set.
+    # is needed to make the first spawn happen while the variables are set.
     env, _ = split_mpi_env()
-    env.pop(env_name, None)
+    for name in settings:
+        env.pop(name, None)
     # Keep PMIX_HOSTNAME, which split_mpi_env() drops with the other PMIX_*
     # variables: it only overrides the hostname PMIx uses, and CI sets it on
     # pods whose names are too long for a singleton's MPI_Comm_spawn.
@@ -303,15 +305,13 @@ def test_mpi_pool_session_does_not_resurrect_unset_forwarded_env(
             "-c",
             _STALE_SPAWN_SCRIPT,
             str(worker_env),
-            env_name,
-            first_value,
-            second_value,
+            json.dumps([first, second]),
         ],
         timeout=300,
         env=env,
     )
-    assert json.loads(
-        worker_env.read_text()) == [first_value, None, second_value]
+    expected = [first, dict.fromkeys(settings), second]
+    assert json.loads(worker_env.read_text()) == expected
 
 
 def flashinfer_environment_probe():
@@ -1898,3 +1898,96 @@ def test_stop_cli_exit_code_reports_the_ack(monkeypatch, acknowledged,
                         lambda: acknowledged)
     result = CliRunner().invoke(mgmn_leader_node.main, ["--action", "stop"])
     assert result.exit_code == exit_code
+
+
+@pytest.mark.cpu_only
+def test_shutdown_owned_executor_invokes_wait_true_once() -> None:
+    session = object.__new__(MpiPoolSession)
+    session.mpi_pool = None
+    session._pool_dead = False
+    calls: list[bool] = []
+
+    class _Resource:
+
+        def shutdown(self, wait: bool = True) -> None:
+            calls.append(wait)
+
+    session._shutdown_owned_executor(_Resource(), wait=True)
+    assert calls == [True]
+
+    calls.clear()
+    session._shutdown_owned_executor(_Resource(), wait=False)
+    assert calls == [False]
+
+    calls.clear()
+    session._pool_dead = True
+    session._shutdown_owned_executor(_Resource(), wait=True)
+    assert calls == [False]
+
+    # When wait=True raises from shutdown(wait=True), do not issue a second shutdown(wait=False).
+    session._pool_dead = False
+    calls.clear()
+
+    class _FailingResource:
+
+        def shutdown(self, wait: bool = True) -> None:
+            calls.append(wait)
+            if wait:
+                raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        session._shutdown_owned_executor(_FailingResource(), wait=True)
+    assert calls == [True]
+
+    # When wait is interrupted after thread start but before _join runs, shutdown still runs once.
+    calls.clear()
+    gate = threading.Event()
+    orig_run = threading.Thread.run
+    join_threads: list[threading.Thread] = []
+
+    def _delayed_run(thread_self: threading.Thread) -> None:
+        if thread_self.name == "MpiSessionJoin":
+            join_threads.append(thread_self)
+            gate.wait(5)
+        orig_run(thread_self)
+
+    cond = session._get_abandon_cond()
+    orig_wait = cond.wait
+
+    def _interrupt_wait(*args, **kwargs):
+        raise KeyboardInterrupt()
+
+    try:
+        threading.Thread.run = _delayed_run  # type: ignore[method-assign]
+        cond.wait = _interrupt_wait  # type: ignore[method-assign]
+        with pytest.raises(KeyboardInterrupt):
+            session._shutdown_owned_executor(_Resource(), wait=True)
+    finally:
+        threading.Thread.run = orig_run  # type: ignore[method-assign]
+        cond.wait = orig_wait  # type: ignore[method-assign]
+        gate.set()
+        for t in join_threads:
+            t.join(timeout=5)
+    assert calls == [False]
+
+    # When abandon fires after thread start but before _join claims, shutdown(wait=False) runs before return.
+    calls.clear()
+    gate = threading.Event()
+    join_threads.clear()
+
+    def _abandon_wait(*args, **kwargs):
+        session._pool_dead = True
+        session._notify_abandoned()
+
+    try:
+        threading.Thread.run = _delayed_run  # type: ignore[method-assign]
+        cond.wait = _abandon_wait  # type: ignore[method-assign]
+        session._shutdown_owned_executor(_Resource(), wait=True)
+        assert calls == [False]
+    finally:
+        threading.Thread.run = orig_run  # type: ignore[method-assign]
+        cond.wait = orig_wait  # type: ignore[method-assign]
+        gate.set()
+        for t in join_threads:
+            t.join(timeout=5)
+    assert calls == [False]
