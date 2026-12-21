@@ -37,6 +37,30 @@ def _resolve_hostname_address() -> str:
         return "127.0.0.1"
 
 
+def _resolve_rendezvous_address() -> str:
+    """Prefer hostname resolution, then the local IPv4 address chosen by routing."""
+    addr = _resolve_hostname_address()
+    if _parse_routable_unicast_ip(addr) is not None:
+        return addr
+
+    # Some hosts map their own hostname to 127.0.1.1 in /etc/hosts. A UDP
+    # connect selects the source address without sending packets or requiring
+    # the destination to be reachable. Do not pick an arbitrary interface:
+    # docker/VM bridges can also have otherwise valid private IP addresses.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("8.8.8.8", 80))
+            routed_addr = sock.getsockname()[0]
+        if _parse_routable_unicast_ip(routed_addr) is not None:
+            return routed_addr
+    except OSError:
+        pass
+
+    # Preserve the single-host fallback and let the collective multi-host
+    # loopback check report failures identically on all participating ranks.
+    return addr
+
+
 def _is_loopback_address(addr: str) -> bool:
     """True when ``addr`` is a loopback IP literal or ``localhost``."""
     if addr.lower() == "localhost":
@@ -317,7 +341,9 @@ def ensure_cutedsl_torch_distributed(ep_size: int) -> None:
     # is unconditional and also carries rank 0's failure, so every rank
     # raises together instead of waiting for a store that never came up.
     comm = mpi_comm()
-    store, host, port = _create_mpi_tcp_store(comm, rank, world, tag="MegaMoECuteDsl")
+    store, host, port = _create_mpi_tcp_store(
+        comm, rank, world, tag="MegaMoECuteDsl", resolve_host=_resolve_rendezvous_address
+    )
     # The executor already bound this rank's device before the model was
     # built (base_worker: global_mpi_rank() % device_count). Re-deriving it
     # here could pick a different GPU (e.g. a disagg ctx/gen pair sharing a
