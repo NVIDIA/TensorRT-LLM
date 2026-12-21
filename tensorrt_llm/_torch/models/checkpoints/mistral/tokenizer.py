@@ -603,12 +603,17 @@ class MistralTokenizer(TransformersTokenizer):
             return self._encode_local(text, *args, **kwargs)
         return self.transformers_tokenizer.encode(text, *args, **kwargs)
 
-    def decode(
+    def _decode_local(
         self, token_ids: list[int] | int, skip_special_tokens: bool = True, *args, **kwargs
     ) -> str:
         return self.transformers_tokenizer.decode(
             token_ids, skip_special_tokens=skip_special_tokens
         )
+
+    def decode(self, token_ids: list[int] | int, *args, **kwargs) -> str:
+        if self._hub_reload_spec is None:
+            return self._decode_local(token_ids, *args, **kwargs)
+        return self.transformers_tokenizer.decode(token_ids, *args, **kwargs)
 
     def convert_ids_to_tokens(
         self,

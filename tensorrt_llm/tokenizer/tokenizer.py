@@ -420,6 +420,31 @@ def _resolve_offline_cached_tekken_snapshot(
     return snapshot_dir, commit_dir.name, rel_path, tekken_path
 
 
+def _keep_hub_id_for_remote_auto_map(snapshot_dir: Path,
+                                     code_revision: Any = None) -> bool:
+    """Return whether a trusted snapshot auto_map needs the Hub repo ID as load target."""
+    from transformers.models.auto.tokenization_auto import get_tokenizer_config
+
+    try:
+        tokenizer_config = get_tokenizer_config(str(snapshot_dir),
+                                                local_files_only=True)
+    except (OSError, ValueError):
+        return False
+    auto_map = tokenizer_config.get("auto_map")
+    if isinstance(auto_map, dict):
+        auto_map = auto_map.get("AutoTokenizer")
+    if not isinstance(auto_map, (tuple, list)) or not auto_map:
+        return False
+    class_ref = (auto_map[1] if len(auto_map) > 1 and auto_map[1] is not None
+                 else auto_map[0])
+    if not isinstance(class_ref, str) or not class_ref:
+        return False
+    if code_revision is not None or "--" in class_ref:
+        return True
+    module_file = f"{class_ref.split('.', 1)[0]}.py"
+    return not (snapshot_dir / module_file).is_file()
+
+
 class TransformersTokenizer(TokenizerBase):
     ''' A wrapper for the Transformers' tokenizer.
 
@@ -547,8 +572,14 @@ class TransformersTokenizer(TokenizerBase):
                                _resolve_offline_cached_tekken_snapshot(
                                    pretrained_model_dir, auto_kwargs))
             if tekken_snapshot is not None:
-                load_dir = str(tekken_snapshot[0])
-                auto_kwargs.pop('subfolder', None)
+                if (auto_kwargs.get('trust_remote_code')
+                        and _keep_hub_id_for_remote_auto_map(
+                            tekken_snapshot[0],
+                            code_revision=auto_kwargs.get('code_revision'))):
+                    tekken_snapshot = None
+                else:
+                    load_dir = str(tekken_snapshot[0])
+                    auto_kwargs.pop('subfolder', None)
             elif _has_hf_tokenizer_files(pretrained_model_dir,
                                          auto_kwargs,
                                          explicit_config=config is not None):

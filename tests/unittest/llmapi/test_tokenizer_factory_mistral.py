@@ -490,18 +490,20 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
         cache_name: str,
         target_repo: str = repo_id,
         *,
+        cache_root: Path | None = None,
+        ref: str = "main",
         commit_sha: str = orig_sha,
         subfolder: str | None = None,
         copy_names: tuple[str, ...] = (),
     ) -> tuple[Path, Path]:
-        cache_root = tmp_path_factory.mktemp(cache_name)
+        cache_root = cache_root or tmp_path_factory.mktemp(cache_name)
         repo_cache = cache_root / f"models--{target_repo.replace('/', '--')}"
-        (repo_cache / "refs").mkdir(parents=True)
-        (repo_cache / "refs" / "main").write_text(commit_sha)
+        (repo_cache / "refs").mkdir(parents=True, exist_ok=True)
+        (repo_cache / "refs" / ref).write_text(commit_sha)
         snap = repo_cache / "snapshots" / commit_sha
         if subfolder:
             snap = snap / subfolder
-        snap.mkdir(parents=True)
+        snap.mkdir(parents=True, exist_ok=True)
         for name in copy_names:
             shutil.copy(tokenizer_json_dir / name, snap / name)
         return cache_root, snap
@@ -512,6 +514,8 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
         assert local_mistral is not None
         assert local_mistral.encode(PROMPT, True, 3) == mistral_common_ids[:3]
         assert local_mistral.encode(PROMPT, add_special_tokens=None) == mistral_common_ids
+        assert local_mistral.decode(local_mistral.bos_token_id) == ""
+        assert local_mistral.decode(local_mistral.bos_token_id, skip_special_tokens=False) == "<s>"
 
         offline_hf_only = TransformersTokenizer.from_pretrained(
             repo_id, cache_dir=str(mistral_cache), config=MistralConfig(), local_files_only=True
@@ -592,6 +596,17 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
             == mistral_common_ids[1:]
         )
         assert adapter_tok.encode([3265, 8961]) == [1, 3265, 8961]
+        assert adapter_tok.decode(adapter_tok.bos_token_id) == "<s>"
+        assert adapter_tok.decode([adapter_tok.bos_token_id, 3]) == "<s>[INST]"
+        assert adapter_tok.decode([adapter_tok.bos_token_id, 3], skip_special_tokens=True) == ""
+        assert adapter_tok.decode([adapter_tok.bos_token_id, 3], True) == ""
+        assert adapter_tok.decode(
+            mistral_common_ids, clean_up_tokenization_spaces=True
+        ) == adapter_tok.transformers_tokenizer.decode(
+            mistral_common_ids, clean_up_tokenization_spaces=True
+        )
+        with pytest.raises(ValueError, match="unsupported_decode_kwarg"):
+            adapter_tok.decode(mistral_common_ids, unsupported_decode_kwarg=True)
         assert adapter_tok.batch_encode_plus([PROMPT])["input_ids"] == [mistral_common_ids]
         assert adapter_tok.num_special_tokens_to_add() >= 0
         export_dir = tmp_path_factory.mktemp("hf_mistral_export")
@@ -671,6 +686,7 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
                     "print(json.dumps({"
                     "'ids': tok.encode(sys.argv[2]), "
                     "'trunc': tok.encode(sys.argv[2], truncation=True), "
+                    "'bos': tok.decode(tok.bos_token_id), "
                     "'chat': tok.apply_chat_template("
                     "msgs, tokenize=True, add_generation_prompt=False, return_dict=False), "
                     "'name': tok.name_or_path}))"
@@ -688,6 +704,7 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
         worker_out = json.loads(worker_proc.stdout.strip().splitlines()[-1])
         assert worker_out["ids"] == expected_finetune_encode
         assert worker_out["trunc"] == expected_driver_trunc
+        assert worker_out["bos"] == "<s>"
         assert worker_out["chat"] == expected_finetune_ids
         assert worker_out["name"] == repo_id
 
@@ -800,6 +817,221 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
         finally:
             TOKENIZER_MAPPING._extra_content.pop(_StrictLegacyConfig, None)
             REGISTERED_TOKENIZER_CLASSES.pop("_StrictLegacyTokenizer", None)
+
+        # Pinned offline loads with trusted auto_map preserve revision for repo-qualified
+        # same-repo targets and repo-root bare modules under a subfolder, keep subfolder-
+        # colocated bare modules working, do not inherit revision for cross-repo targets,
+        # and still select Tekken when trust_remote_code=False.
+        custom_repo = "org/custom-auto-map"
+        other_repo = "org/other-auto-map"
+        code_tpl = (
+            "from transformers import PreTrainedTokenizerFast\n"
+            "class CustomRevTokenizer(PreTrainedTokenizerFast):\n"
+            "    REV_TAG = {tag!r}\n"
+        )
+        custom_cache, custom_main = _make_hub_snapshot(
+            "hf_custom_auto_map_cache",
+            target_repo=custom_repo,
+            commit_sha="4444444444444444444444444444444444444444",
+            copy_names=("tokenizer.json",),
+        )
+        (custom_main / "tokenization_custom_rev.py").write_text(code_tpl.format(tag="from-main"))
+        _, custom_pinned = _make_hub_snapshot(
+            "hf_custom_auto_map_cache",
+            target_repo=custom_repo,
+            cache_root=custom_cache,
+            ref="pinned",
+            commit_sha="5555555555555555555555555555555555555555",
+            copy_names=("tekken.json", "tokenizer.json"),
+        )
+        (custom_pinned / "tokenization_custom_rev.py").write_text(
+            code_tpl.format(tag="from-pinned")
+        )
+        (custom_pinned / "tokenizer_config.json").write_text(
+            json.dumps(
+                {
+                    "auto_map": {
+                        "AutoTokenizer": [
+                            f"{custom_repo}--tokenization_custom_rev.CustomRevTokenizer",
+                            None,
+                        ]
+                    }
+                }
+            )
+        )
+        _, other_snap = _make_hub_snapshot(
+            "hf_custom_auto_map_cache",
+            target_repo=other_repo,
+            cache_root=custom_cache,
+            commit_sha="6666666666666666666666666666666666666666",
+        )
+        (other_snap / "tokenization_other_rev.py").write_text(code_tpl.format(tag="from-other"))
+        _, custom_cross = _make_hub_snapshot(
+            "hf_custom_auto_map_cache",
+            target_repo=custom_repo,
+            cache_root=custom_cache,
+            ref="cross",
+            commit_sha="7777777777777777777777777777777777777777",
+            copy_names=("tekken.json", "tokenizer.json"),
+        )
+        (custom_cross / "tokenizer_config.json").write_text(
+            json.dumps(
+                {
+                    "auto_map": {
+                        "AutoTokenizer": [
+                            f"{other_repo}--tokenization_other_rev.CustomRevTokenizer",
+                            None,
+                        ]
+                    }
+                }
+            )
+        )
+        _, custom_sub_coloc = _make_hub_snapshot(
+            "hf_custom_auto_map_cache",
+            target_repo=custom_repo,
+            cache_root=custom_cache,
+            ref="sub_coloc",
+            commit_sha="8888888888888888888888888888888888888888",
+            subfolder="nested",
+            copy_names=("tekken.json", "tokenizer.json"),
+        )
+        (custom_sub_coloc / "tokenization_sub_coloc.py").write_text(
+            code_tpl.format(tag="from-sub-coloc")
+        )
+        (custom_sub_coloc / "tokenizer_config.json").write_text(
+            json.dumps(
+                {"auto_map": {"AutoTokenizer": ["tokenization_sub_coloc.CustomRevTokenizer", None]}}
+            )
+        )
+        _, custom_sub_root = _make_hub_snapshot(
+            "hf_custom_auto_map_cache",
+            target_repo=custom_repo,
+            cache_root=custom_cache,
+            ref="sub_root",
+            commit_sha="9999999999999999999999999999999999999999",
+            subfolder="nested",
+            copy_names=("tekken.json", "tokenizer.json"),
+        )
+        (custom_sub_root.parent / "tokenization_sub_root.py").write_text(
+            code_tpl.format(tag="from-sub-root")
+        )
+        (custom_sub_root / "tokenizer_config.json").write_text(
+            json.dumps(
+                {"auto_map": {"AutoTokenizer": ["tokenization_sub_root.CustomRevTokenizer", None]}}
+            )
+        )
+        _, custom_code_rev = _make_hub_snapshot(
+            "hf_custom_auto_map_cache",
+            target_repo=custom_repo,
+            cache_root=custom_cache,
+            ref="code_rev",
+            commit_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        (custom_code_rev / "tokenization_sub_coloc.py").write_text(
+            code_tpl.format(tag="from-code-rev")
+        )
+
+        @contextmanager
+        def _isolated_hf_modules_cache():
+            import importlib
+
+            import transformers.dynamic_module_utils as dyn_utils
+            import transformers.utils as tf_utils
+
+            from tensorrt_llm._torch import model_config as model_config_mod
+
+            cache_str = str(tmp_path_factory.mktemp("hf_modules_cache"))
+            orig_hf_cache = str(tf_utils.HF_MODULES_CACHE)
+            saved_modules = {
+                name: sys.modules.pop(name)
+                for name in list(sys.modules)
+                if name == "transformers_modules" or name.startswith("transformers_modules.")
+            }
+            was_registered = "transformers_modules" in cloudpickle.list_registry_pickle_by_value()
+            try:
+                with monkeypatch.context() as mp:
+                    mp.setattr(model_config_mod, "HF_MODULES_CACHE", cache_str)
+                    mp.setattr(tf_utils, "HF_MODULES_CACHE", cache_str)
+                    mp.setattr(dyn_utils, "HF_MODULES_CACHE", cache_str)
+                    mp.setattr(
+                        sys,
+                        "path",
+                        [
+                            cache_str,
+                            *[e for e in sys.path if e not in (cache_str, orig_hf_cache)],
+                        ],
+                    )
+                    mp.setattr(sys, "path_importer_cache", {})
+                    yield
+            finally:
+                if not was_registered and "transformers_modules" in sys.modules:
+                    try:
+                        cloudpickle.unregister_pickle_by_value(sys.modules["transformers_modules"])
+                    except ValueError:
+                        pass
+                for name in list(sys.modules):
+                    if name == "transformers_modules" or name.startswith("transformers_modules."):
+                        sys.modules.pop(name, None)
+                sys.modules.update(saved_modules)
+                importlib.invalidate_caches()
+
+        with _isolated_hf_modules_cache():
+            for rev, extra_kw, expected_tag in (
+                ("pinned", {}, "from-pinned"),
+                ("sub_coloc", {"subfolder": "nested"}, "from-sub-coloc"),
+                (
+                    "sub_coloc",
+                    {"subfolder": "nested", "code_revision": "code_rev"},
+                    "from-code-rev",
+                ),
+                ("sub_root", {"subfolder": "nested"}, "from-sub-root"),
+            ):
+                for loader in (
+                    TransformersTokenizer.from_pretrained,
+                    tokenizer_factory,
+                    load_hf_tokenizer,
+                ):
+                    loaded = loader(
+                        custom_repo,
+                        cache_dir=str(custom_cache),
+                        revision=rev,
+                        config=MistralConfig(),
+                        trust_remote_code=True,
+                        local_files_only=True,
+                        **extra_kw,
+                    )
+                    assert loaded is not None
+                    assert loaded.tokenizer.REV_TAG == expected_tag
+                    assert loaded.name_or_path == custom_repo
+            with pytest.raises(OSError):
+                TransformersTokenizer.from_pretrained(
+                    custom_repo,
+                    cache_dir=str(custom_cache),
+                    revision="sub_coloc",
+                    subfolder="nested",
+                    code_revision="missing_code_rev",
+                    config=MistralConfig(),
+                    trust_remote_code=True,
+                    local_files_only=True,
+                )
+            untrusted_tok = TransformersTokenizer.from_pretrained(
+                custom_repo,
+                cache_dir=str(custom_cache),
+                revision="pinned",
+                config=MistralConfig(),
+                trust_remote_code=False,
+                local_files_only=True,
+            )
+            assert untrusted_tok.encode(PROMPT) == mistral_common_ids
+            cross_tok = TransformersTokenizer.from_pretrained(
+                custom_repo,
+                cache_dir=str(custom_cache),
+                revision="cross",
+                config=MistralConfig(),
+                trust_remote_code=True,
+                local_files_only=True,
+            )
+            assert cross_tok.tokenizer.REV_TAG == "from-other"
 
         with pytest.raises(OSError, match="force_download"):
             TransformersTokenizer.from_pretrained(
