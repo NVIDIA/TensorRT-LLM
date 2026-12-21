@@ -1753,7 +1753,17 @@ def test_deeply_nested_decodable_json_and_msgpack_bodies_do_not_drop_lines(tmp_p
 
         return Response(content=deep_json_response, media_type="application/json")
 
+    decodable_deep_msgpack = b"\x91" * (trace_module._MAX_JSON_DEPTH + 64) + b"\x01"
+
     with TestClient(app) as client:
+        assert (
+            client.post(
+                CHAT,
+                content=decodable_deep_msgpack,
+                headers={"content-type": "application/json", "x-trtllm-msgpack": "1"},
+            ).status_code
+            == 200
+        )
         assert (
             client.post(
                 CHAT,
@@ -1779,10 +1789,11 @@ def test_deeply_nested_decodable_json_and_msgpack_bodies_do_not_drop_lines(tmp_p
         )
 
     reqs, resps = lines(tmp_path, "requests"), lines(tmp_path, "responses")
-    assert len(reqs) == len(resps) == 3
-    assert reqs[0]["body_parse_error"].startswith("ValueError:")
-    assert reqs[1]["body_parse_error"].startswith("RecursionError:")
-    assert resps[2]["response"]["kind"] == "text"
+    assert len(reqs) == len(resps) == 4
+    assert reqs[0]["body_parse_error"] == "ValueError: Non-JSON-compatible value in msgpack"
+    assert reqs[1]["body_parse_error"].startswith(("ValueError:", "RecursionError:"))
+    assert reqs[2]["body_parse_error"].startswith("RecursionError:")
+    assert resps[3]["response"]["kind"] == "text"
     assert trace.writer.dropped["unserializable"] == 0
 
 
