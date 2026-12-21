@@ -346,8 +346,8 @@ def test_a_rejection_without_a_deadline_keeps_its_two_field_record():
     assert sender._send_task_queues[0].get_nowait() == ("gen", ["FAILED"])
 
 
-def _quiescing_sender(deadline_ms):
-    sender = _sender(deadline_ms)
+def _quiescing_sender(deadline_ms, sender=None):
+    sender = _sender(deadline_ms) if sender is None else sender
     sender._num_threads = 1
     sender._sessions_lock = threading.Lock()
     sender._pre_cancelled_rids = {5}
@@ -383,6 +383,36 @@ def test_a_session_quiesced_ack_ignores_other_streams_and_senders_without_a_dead
     stock, stock_sent = _quiescing_sender(None)
     assert stock._send_session_quiesced(transfer._SessionQuiescence(5, 1, "gen"))
     assert len(sent) == len(stock_sent) == 1
+
+
+@pytest.mark.timeout(60)
+def test_a_stopping_worker_sends_a_session_ack_held_behind_a_parked_write(monkeypatch):
+    sender, sent = _quiescing_sender(30_000, _worker_sender(monkeypatch))
+    sender._settle_kv_submission = lambda *args: sent.append("slice result")
+    status = _Status()
+    sender._park_kv_send(_record(status))
+    # A cancel acknowledgment of the parked stream, then shutdown's stop sentinel.
+    sender._send_task_queues[0].put(transfer._SessionQuiescence(5, 1, "gen"))
+    sender._send_task_queues[0].put(None)
+    polls = []
+
+    def poll(timeout_ms=None):
+        polls.append(timeout_ms)
+        if len(polls) == 3:
+            assert sent == []
+            status.finish()
+        return _Status.wait(status, timeout_ms)
+
+    status.wait = poll
+
+    sender._process_task_queue(0)
+
+    assert [message if message == "slice result" else message[0] for message in sent] == [
+        "slice result",
+        transfer.MessageType.SESSION_QUIESCED,
+    ]
+    assert sender._parked_sends[0] == [] and sender._parked_blocked[0] == {}
+    assert sender._send_task_queues[0].empty()
 
 
 @pytest.mark.parametrize(

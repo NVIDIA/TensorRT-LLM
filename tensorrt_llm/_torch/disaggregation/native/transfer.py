@@ -1135,8 +1135,8 @@ class Sender(SenderBase):
             if _model_send_slice_deadline_s is None
             else max(1, int(_model_send_slice_deadline_s * 1000))
         )
-        # Per worker: the slices parked past the deadline, and the slices of their (request, peer) streams queued
-        # behind them, in order.
+        # Per worker: the slices parked past the deadline, and the slices, rejections and SESSION_QUIESCED markers
+        # of their (request, peer) streams queued behind them, in order.
         self._parked_sends: list[list[_ParkedKvSend]] = [[] for _ in range(self._num_threads)]
         self._parked_blocked: list[dict[tuple[int, int], list]] = [
             {} for _ in range(self._num_threads)
@@ -2318,13 +2318,13 @@ class Sender(SenderBase):
         held = self._parked_blocked[thread_idx] if parking else {}
         if parking:
             self._thread_local.worker_idx = thread_idx
-        # Set by the stop sentinel while slices are still parked: the worker settles them (and delivers the slices
+        # Set by the stop sentinel while slices are still parked: the worker settles them (and delivers the items
         # held behind them) before it exits, as a worker waiting for a slice would.
         stopping = False
         try:
             while True:
                 if parked or held:
-                    # Held slices may wait only for an IN_DOUBT report after the last parked slice settled.
+                    # Held items may wait only for an IN_DOUBT report after the last parked slice settled.
                     self._poll_parked_kv_sends(thread_idx)
                 if self._pending_settlements[thread_idx]:
                     self._poll_in_doubt_transfers(thread_idx)
@@ -2358,6 +2358,11 @@ class Sender(SenderBase):
                         continue
                     break
                 if isinstance(write_meta, _SessionQuiescence):
+                    key = (write_meta.unique_rid, write_meta.peer_rank)
+                    if key in held:
+                        # Its stream has a parked write: the acknowledgment goes out after that write's result.
+                        held[key].append(write_meta)
+                        continue
                     if not self._send_session_quiesced(write_meta):
                         task_queue.put(write_meta)
                         time.sleep(0.01)
@@ -2419,9 +2424,8 @@ class Sender(SenderBase):
         return idx is not None and len(self._parked_sends[idx]) < _SEND_PARK_MAX
 
     def _stream_has_parked_send(self, thread_idx: int, key: tuple[int, int]) -> bool:
-        """Whether worker `thread_idx` holds a parked slice of the (request, peer) stream `key`, or slices
-        held behind one."""
-        return key in self._parked_blocked[thread_idx] or any(
+        """Whether worker `thread_idx` holds a parked slice of the (request, peer) stream `key`."""
+        return any(
             (rec.write_meta.unique_rid, rec.write_meta.peer_rank) == key
             for rec in self._parked_sends[thread_idx]
         )
@@ -2480,7 +2484,7 @@ class Sender(SenderBase):
             self._settle_parked_kv_send(rec, completed)
 
     def _poll_parked_kv_sends(self, thread_idx: int) -> None:
-        """Settle parked slices whose transfer reached a terminal state, then deliver, in order, the slices held
+        """Settle parked slices whose transfer reached a terminal state, then deliver, in order, the items held
         behind streams that no longer have a parked slice, while the worker has room to park."""
         parked = self._parked_sends[thread_idx]
         held = self._parked_blocked[thread_idx]
@@ -2561,11 +2565,15 @@ class Sender(SenderBase):
         except Exception as e:
             logger.warning(f"failed to send transfer rejection: {e}")
 
-    def _dispatch_write_meta(self, write_meta: WriteMeta | tuple) -> None:
-        """Deliver a write meta, or a queued transfer rejection, released from behind a parked slice of its
-        stream."""
+    def _dispatch_write_meta(self, write_meta: WriteMeta | tuple | _SessionQuiescence) -> None:
+        """Deliver a write meta, a queued transfer rejection or a SESSION_QUIESCED marker, released from behind a
+        parked slice of its stream."""
         if isinstance(write_meta, tuple):
             self._send_rejection(write_meta)
+            return
+        if isinstance(write_meta, _SessionQuiescence):
+            if not self._send_session_quiesced(write_meta):
+                self._enqueue_session_quiescence(write_meta)
             return
         try:
             if write_meta.meta_type == WriteMetaType.AUX:
@@ -3900,7 +3908,8 @@ class Sender(SenderBase):
         ):
             return False
         if self._slice_deadline_ms is not None and self._stream_has_parked_send(thread_idx, key):
-            # A parked write of this stream may still access the destination.
+            # A parked write of this stream may still access the destination. The worker holds the marker behind
+            # that write, so this does not happen on its path.
             return False
         try:
             self._get_or_connect_thread_dealer(marker.endpoint).send(
