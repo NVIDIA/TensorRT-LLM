@@ -296,7 +296,7 @@ def _allocate_unix_socket_path(
         return os.path.join(base_dir, filename), None
 
     parent_candidates: list[str] = []
-    for p in (tempfile.gettempdir(), "/tmp"):
+    for p in (tempfile.gettempdir(), "/tmp"):  # nosec B108
         if p and p not in parent_candidates:
             parent_candidates.append(p)
 
