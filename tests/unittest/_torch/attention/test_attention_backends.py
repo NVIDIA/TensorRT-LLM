@@ -287,6 +287,21 @@ def _model_cases():
 
 MODEL_CASES = _model_cases()
 
+# KV cache manager V1 is deprecated, so its cases run only in post-merge CI.
+_POST_MERGE_CASE_NAMES = frozenset(
+    name for name, case in MODEL_CASES.items() if not case.use_kv_cache_manager_v2
+)
+
+
+def _case_params(cases: dict[str, BackendCase]) -> list:
+    """Return the case names, with the post-merge mark on V1 cases."""
+    return [
+        pytest.param(name, marks=pytest.mark.post_merge)
+        if not case.use_kv_cache_manager_v2
+        else name
+        for name, case in cases.items()
+    ]
+
 
 def _flashinfer_jit_specs() -> list:
     """The FlashInfer JIT modules that the tests in this file load on SM100 and SM103.
@@ -425,11 +440,11 @@ def _build_flashinfer_modules(specs: list, budget: int) -> None:
 
 
 def _selects_model_sweep(session: pytest.Session) -> bool:
-    """Whether ``session`` runs every case of test_attention_backend."""
+    """Whether ``session`` runs every pre-merge case of test_attention_backend."""
     selected = sum(
         getattr(item, "function", None) is test_attention_backend for item in session.items
     )
-    return selected == len(MODEL_CASES)
+    return selected >= len(MODEL_CASES) - len(_POST_MERGE_CASE_NAMES)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -505,7 +520,7 @@ def flashinfer_modules_prewarmed(request: pytest.FixtureRequest):
         )
 
 
-@pytest.mark.parametrize("name", list(MODEL_CASES), ids=lambda n: n)
+@pytest.mark.parametrize("name", _case_params(MODEL_CASES), ids=lambda n: n)
 def test_attention_backend(name):
     case = MODEL_CASES[name]
     if case.is_sparse and getSMVersion() < 100:
@@ -546,7 +561,7 @@ NVRTC_PAGE_CASES = _nvrtc_page_cases()
     not torch.cuda.is_available() or not 100 <= getSMVersion() < 110,
     reason="trtllm-gen kernels need an SM100-family GPU",
 )
-@pytest.mark.parametrize("name", list(NVRTC_PAGE_CASES), ids=lambda n: n)
+@pytest.mark.parametrize("name", _case_params(NVRTC_PAGE_CASES), ids=lambda n: n)
 def test_trtllm_native_page_sizes_outside_cubin_table(
     monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
