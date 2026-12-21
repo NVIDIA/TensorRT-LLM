@@ -1596,12 +1596,13 @@ def stage_rows(vr, vin, tid_h, tl, lens_p=None):
     hv = hh // vr.head_groups
     nk = valid_len(lens_p, bb, SK)
     t = vr.tile(bb, hv, tt)
+    part = tid_h & 15
+    # the address of part `part` of row 0 of (bb, hv); a row adds row * VP
+    base = tok_addr(vr.v_p, bb, 0, hv, SK, vr.VP) + Int64(part * 16)
     for it in range(8):
-        c = it * 256 + tid_h
-        key = c >> 4
-        part = c & 15
+        key = it * 16 + (tid_h >> 4)
         kg = tt * 128 + key
-        src = vr.addr(t, vr.row(t, key, cutlass.min(kg, SK - 1)), part)
+        src = base + Int64(vr.row(t, key, cutlass.min(kg, SK - 1))) * Int64(vr.VP)
         cp_async16(
             vin + key * 256 + ((part ^ (key >> 4)) & 15) * 16,
             src,
