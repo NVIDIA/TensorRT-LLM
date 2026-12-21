@@ -27,7 +27,8 @@ from tensorrt_llm.serve.parsers.tool.utils import infer_type_from_json_schema
 
 from .registry import register_tool_parser
 
-_NAME = r"[A-Za-z0-9_.\-]+"
+_NAME_CHAR = r"[A-Za-z0-9_.\-]"
+_NAME = _NAME_CHAR + "+"
 
 _START = "<|start|>"
 _MESSAGE = "<|message|>"
@@ -126,42 +127,45 @@ class _BlockScan:
 
     An opening tag marks each invoke, not a pair of tags. Thus a truncated
     generation still gives the call that it started. An invoke that does not
-    close runs to the next invoke or to the end of the body, and
+    close ends at the next invoke or where the block ends, and
     `_parse_invoke_content` keeps only the parameters that closed. An opening
     tag runs from its head to the next `>`, so its attributes can hold `<`.
 
     An invoke body that starts with `{` is a bare JSON object, the
     strict-tools form of guided decoding. Markup in its JSON strings is
-    argument text, so the scan looks for the invoke end, the next invoke and
-    the block end only outside strings. A JSON string cannot hold a raw
-    control character. If a string holds one, the body is not JSON, and the
-    scan searches the invoke again as plain text. Guided decoding always
-    closes its strings. A quote that does not close and has no control
+    argument text, so the scan looks for the invoke end, the next invoke, the
+    block end and the next message only outside strings. A JSON string cannot
+    hold a raw control character. If a string holds one, the body is not JSON,
+    and the scan searches the invoke again as plain text. Guided decoding
+    always closes its strings. A quote that does not close and has no control
     character after it hides all markup after it, to the end of the response.
     The scan searches the XML-parameter form as plain text.
 
-    This rule for JSON strings applies to the block markup only. The
-    `musespark` reasoning parser reads the message framing before this parser
-    does. It ends a tool message at the first `<|eom|>`, `<|eot|>`,
-    `<|end_of_text|>` or `<|start|>`, also in a JSON string.
+    This rule for JSON strings applies to this parser only. The `musespark`
+    reasoning parser reads the message framing before this parser does. It
+    ends a tool message at the first `<|eom|>`, `<|eot|>`, `<|end_of_text|>`
+    or `<|start|>`, also in a JSON string.
 
     The block ends at `</atem:function_calls>`. A block that has no closer
-    also ends at the end of a message (`<|eom|>`, `<|eot|>` or `<|start|>`)
-    outside an invoke. Only white space can stand between that end and the
-    last `</atem:invoke>`: other text there is the rest of a value that
-    quoted `</atem:invoke>`. When its last invoke also has no
-    `</atem:invoke>`, the block runs on into the next message.
+    ends where the next message starts, and so does an invoke that is still
+    open. The header of the next message shows where it starts:
+    `<|start|>assistant to=NAME<|message|>` or `<|start|>assistant<|message|>`.
+    The block ends before the header, or before an `<|eom|>` or `<|eot|>`
+    right before the header. Without a header after them, `<|eom|>`, `<|eot|>`
+    and `<|start|>` do not end the block, because a value can quote them.
 
     `scan` continues from where the previous call stopped, so it reads a
-    streamed body only once. The one-shot parse runs the same scan on the
-    whole body, so both paths split a block in the same way.
+    streamed body only once. Only the header of a next message, which is
+    short, is read again while it arrives. The one-shot parse runs the same
+    scan on the whole body, so both paths split a block in the same way.
     """
 
     MESSAGE_ENDS = (_EOM, _EOT, _START)
     # The head of an opening tag. The tag ends at the next `>`, which `str.find` finds: a
     # wildcard up to `>` would scan a long tag that has no `>` again on every search.
     _HEAD = r"<atem:invoke\s+name=(?:\"|')?(?P<name>" + _NAME + r")(?:\"|')?"
-    _BETWEEN_RE = re.compile(
+    # The markers outside a JSON body: between invokes and in an invoke with XML parameters.
+    _MARKER_RE = re.compile(
         "|".join(
             [
                 _HEAD,
@@ -171,11 +175,34 @@ class _BlockScan:
             ]
         )
     )
-    _XML_RE = re.compile("|".join([re.escape(_INVOKE_END), _HEAD, re.escape(_BLOCK_END)]))
-    _JSON_RE = re.compile("|".join(['"', re.escape(_INVOKE_END), _HEAD, re.escape(_BLOCK_END)]))
+    # The same markers and the quote that starts a string, in a JSON body outside its strings.
+    _JSON_RE = re.compile(
+        "|".join(
+            [
+                '"',
+                re.escape(_INVOKE_END),
+                _HEAD,
+                re.escape(_BLOCK_END),
+                *(re.escape(end) for end in MESSAGE_ENDS),
+            ]
+        )
+    )
     _STRING_RE = re.compile(r'["\\\x00-\x1f]')
     _NON_SPACE_RE = re.compile(r"\S")
     _MARKERS = (_BLOCK_END, _INVOKE_END, _INVOKE_OPEN, *MESSAGE_ENDS)
+    # The header of a next message. A longer recipient name does not make a header, so a
+    # header that the scan holds while it arrives stays short.
+    _MAX_RECIPIENT_LEN = 256
+    _HEADER_HEAD = _START + "assistant"
+    _RECIPIENT_RE = re.compile(f"(?: to={_NAME_CHAR}{{1,{_MAX_RECIPIENT_LEN}}})?")
+    _NEXT_HEADER_RE = re.compile(
+        re.escape(_HEADER_HEAD) + _RECIPIENT_RE.pattern + re.escape(_MESSAGE)
+    )
+    _NEXT_HEADER_MAX_LEN = len(_HEADER_HEAD) + len(" to=") + _MAX_RECIPIENT_LEN + len(_MESSAGE)
+    # A recipient that can still grow: ` `, ` t`, ` to`, ` to=` or ` to=NAME`.
+    _RECIPIENT_PART_RE = re.compile(
+        f"(?: (?:t(?:o(?:={_NAME_CHAR}{{0,{_MAX_RECIPIENT_LEN}}})?)?)?)?"
+    )
 
     def __init__(self) -> None:
         self.pos = 0
@@ -191,16 +218,13 @@ class _BlockScan:
         self._plain_to = 0
         # While an opening tag waits for its `>`: where the search for the `>` continues.
         self._held_tag_from: Optional[int] = None
-        # Where the text outside the invokes starts: at the block start, or after the last
-        # `</atem:invoke>`. And whether an end of a message came after non-space text there.
-        self._between_from = 0
-        self._text_between = False
 
     def scan(self, body: str, final: bool) -> None:
         """Continue the scan over `body`, which can only have grown since the last call.
 
-        Unless `final`, the scan holds a marker that can still be arriving, and an
-        opening tag whose `>` has not arrived. The next call continues at it.
+        Unless `final`, the scan holds a marker that can still be arriving, an opening
+        tag whose `>` has not arrived, and an end of a message whose next header can
+        still be arriving. The next call continues at it.
         """
         i = self.pos
         if self._held_tag_from is not None:
@@ -251,10 +275,8 @@ class _BlockScan:
                 self._plain_to = control + 1
                 i = invoke.start
                 continue
-            if current is None:
-                pattern = self._BETWEEN_RE
-            else:
-                pattern = self._JSON_RE if current.json_body else self._XML_RE
+            in_json = current is not None and current.json_body
+            pattern = self._JSON_RE if in_json else self._MARKER_RE
             m = pattern.search(body, i)
             if not final:
                 # An opening tag whose `>` has not arrived matches no marker yet. Hold it, so
@@ -291,21 +313,20 @@ class _BlockScan:
                 continue
             i = m.end()
             if marker in self.MESSAGE_ENDS:
-                # Only outside an invoke. Text before it means that an argument value quoted
-                # `</atem:invoke>`, and the value goes on.
-                if not self._text_between:
-                    if self._NON_SPACE_RE.search(body, self._between_from, m.start()) is None:
-                        self.block_end = m.start()
-                        self.end_len = 0
-                        break
-                    self._text_between = True
+                starts = self._next_message_starts(body, m, final)
+                if starts is None:
+                    i = m.start()
+                    break
+                if starts:
+                    if current is not None:
+                        current.end = m.start()
+                    self.block_end = m.start()
+                    self.end_len = 0
+                    break
                 continue
             if current is not None:
                 current.end = m.start()
                 current.closed = marker == _INVOKE_END
-            if marker == _INVOKE_END:
-                self._between_from = i
-                self._text_between = False
             if marker == _BLOCK_END:
                 self.block_end = m.start()
                 self.end_len = len(_BLOCK_END)
@@ -315,6 +336,35 @@ class _BlockScan:
     def _may_open_marker(cls, tail: str) -> bool:
         """Whether `tail`, which starts with `<`, can still grow into a marker."""
         return any(marker.startswith(tail) for marker in cls._MARKERS)
+
+    @classmethod
+    def _next_message_starts(cls, body: str, m: re.Match, final: bool) -> Optional[bool]:
+        """Whether the header of a next message comes at the end of a message that `m` found.
+
+        The header starts at a `<|start|>`, or right after an `<|eom|>` or `<|eot|>`.
+        `None` means that the header can still be arriving.
+        """
+        at = m.start() if m.group() == _START else m.end()
+        tail = body[at : at + cls._NEXT_HEADER_MAX_LEN]
+        if cls._NEXT_HEADER_RE.match(tail):
+            return True
+        if final:
+            return False
+        return None if cls._may_become_header(tail) else False
+
+    @classmethod
+    def _may_become_header(cls, tail: str) -> bool:
+        """Whether `tail` can still grow into the header of a next message."""
+        if not tail.startswith(cls._HEADER_HEAD):
+            return cls._HEADER_HEAD.startswith(tail)
+        rest = tail[len(cls._HEADER_HEAD) :]
+        message_from = rest.find("<")
+        if message_from < 0:
+            return cls._RECIPIENT_PART_RE.fullmatch(rest) is not None
+        return (
+            _MESSAGE.startswith(rest[message_from:])
+            and cls._RECIPIENT_RE.fullmatch(rest, 0, message_from) is not None
+        )
 
 
 @register_tool_parser("musespark", model_types=("muse_spark",))
