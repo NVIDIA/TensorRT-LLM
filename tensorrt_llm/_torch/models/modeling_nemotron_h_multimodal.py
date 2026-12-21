@@ -3117,20 +3117,33 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
     )
 
     @staticmethod
+    def get_language_model_config(pretrained_config: Any) -> Any:
+        """Return the NemotronH language-model config nested under ``llm_config``."""
+        return getattr(pretrained_config, "llm_config", None) or pretrained_config
+
+    @staticmethod
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,
         quant_config: Optional["QuantConfig"] = None,
     ) -> "RecurrentStateSpec":
         """Return the NemotronH backbone's declaration, read from ``llm_config``."""
-        llm_config = getattr(pretrained_config, "llm_config", None) or pretrained_config
+        llm_config = NemotronHMultimodalModel.get_language_model_config(pretrained_config)
         return NemotronHForCausalLM.get_recurrent_state_spec(llm_config, quant_config=quant_config)
 
     @staticmethod
     def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
         """Return the NemotronH backbone's cache manager class."""
-        llm_config = getattr(pretrained_config, "llm_config", None) or pretrained_config
+        llm_config = NemotronHMultimodalModel.get_language_model_config(pretrained_config)
         return NemotronHForCausalLM.get_recurrent_kv_cache_manager_cls(llm_config)
+
+    @staticmethod
+    def get_mamba_lora_projection_dims(
+        pretrained_config: Any,
+    ) -> Optional[tuple[int, int]]:
+        """Return the NemotronH backbone's global Mamba2 LoRA projection dims."""
+        llm_config = NemotronHMultimodalModel.get_language_model_config(pretrained_config)
+        return NemotronHForCausalLM.get_mamba_lora_projection_dims(llm_config)
 
     def post_config(self):
         # use llm.config as config for pytorch model engine

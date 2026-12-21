@@ -21,7 +21,7 @@ import os
 import types
 from contextlib import (AbstractContextManager, ExitStack, contextmanager,
                         nullcontext)
-from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterator, List,
+from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Literal,
                     Optional, Sequence, Union)
 
 import numpy as np
@@ -74,6 +74,8 @@ from ..models.modeling_multimodal_mixin import (MultimodalModelMixin,
                                                 _run_encoder_on_replica)
 from ..models.modeling_utils import (declares_recurrent_state,
                                      get_model_config_recurrent_state_spec,
+                                     model_class_of,
+                                     resolve_mamba_lora_projection_dims,
                                      resolve_model_class,
                                      resolve_recurrent_kv_cache_manager_cls)
 from ..modules.dwdp.dense.manager import DenseDwdpManager
@@ -394,6 +396,10 @@ def get_kv_cache_manager_cls(
                 "linear-attention config, but its model class declares no "
                 f"recurrent state (architectures={architectures!r}). A model "
                 "class declares it with get_recurrent_state_spec.")
+    if kv_cache_config.mamba_state_config.kda_2fp4_replay:
+        if not (is_kimi_linear(config) or config_utils.is_glm5_next(config)):
+            raise ValueError("KDA 2FP4 replay requires a Kimi KDA model "
+                             "(Kimi K3 or GLM-5.3-Flash).")
     sparse_attn_config = model_config.sparse_attention_config
     sparse_attn_algorithm = getattr(sparse_attn_config, "algorithm", None)
     # An algorithm that keeps the dense KV cache, such as Skip Softmax, takes
@@ -1629,12 +1635,19 @@ class KvCacheCreator:
             draft_specs = self._get_embedded_draft_layer_specs()
             if draft_specs:
                 extra_kwargs["layer_specs"] = draft_specs
-            elif self._should_unify_dflash_kv_cache():
-                extra_kwargs[
-                    "layer_specs"] = self._build_unified_dflash_layer_specs(
-                        kv_cache_config)
-                extra_kwargs["shared_draft_block_width"] = (
-                    self._unified_drafter_block_width())
+            else:
+                placement = self._standalone_draft_placement()
+                if placement == "managed":
+                    extra_kwargs = {
+                        **self._unified_draft_cache_kwargs,
+                        **extra_kwargs
+                    }
+                elif placement == "appended":
+                    extra_kwargs[
+                        "layer_specs"] = self._build_unified_dflash_layer_specs(
+                            kv_cache_config)
+                    extra_kwargs["shared_draft_block_width"] = (
+                        self._unified_drafter_block_width())
             derived_windows = _derive_v2_layer_type_attention_windows(
                 kv_cache_config, manager_cls, model_config, self._max_seq_len)
             if derived_windows is not None:
@@ -2862,9 +2875,13 @@ class KvCacheCreator:
         estimating_kv_cache = estimating_kv_cache and not self._skip_est
         unified_layer_specs = None
         shared_draft_block_width = None
+        managed_kwargs = {}
         if not draft_specs:
+            placement = self._standalone_draft_placement()
             self._check_shared_draft_kv_request()
-            if self._should_unify_dflash_kv_cache():
+            if placement == "managed":
+                managed_kwargs = self._unified_draft_cache_kwargs
+            elif placement == "appended":
                 unified_layer_specs = self._build_unified_dflash_layer_specs(
                     kv_cache_config)
                 shared_draft_block_width = self._unified_drafter_block_width()
@@ -2917,7 +2934,7 @@ class KvCacheCreator:
                                             KVCacheManagerV2)
                                  and not estimating_kv_cache
                                  and self._target_guarantees_no_evict()),
-            **self._unified_draft_cache_kwargs,
+            **managed_kwargs,
         )
         _arm_kv_cache_gil_fast_path(kv_cache_manager, self._model_engine.model)
 
@@ -2979,6 +2996,19 @@ class KvCacheCreator:
             "KV cache manager v2 schedules with MAX_UTILIZATION instead.")
         return False
 
+    def _standalone_draft_placement(
+            self) -> Optional[Literal["managed", "appended"]]:
+        """How the target stores standalone draft layers, or None if it does not.
+
+        Model-declared draft pages take precedence over generic appended layers
+        for both sizing and allocation.
+        """
+        if self._unified_draft_cache_kwargs:
+            return "managed"
+        if self._should_unify_dflash_kv_cache():
+            return "appended"
+        return None
+
     def _should_create_separate_draft_kv_cache(self) -> bool:
         """
         Check if we need a separate draft KV cache manager for one-model mode.
@@ -2992,9 +3022,7 @@ class KvCacheCreator:
             # No drafter at all, so there is nothing to give a manager to.
             return False
         spec_dec_mode = self._speculative_config.spec_dec_mode
-        if spec_dec_mode.is_dspark() and self._unified_draft_cache_kwargs:
-            return False
-        if self._should_unify_dflash_kv_cache():
+        if self._standalone_draft_placement() is not None:
             return False
         # Narrower than is_external_drafter(): PARD and DRAFT_TARGET_ONE_MODEL
         # never reach the arena this carve-out exists for.
@@ -3481,7 +3509,7 @@ class KvCacheCreator:
         A target manager that describes its own target layers gets only the
         drafter's.
         """
-        if not self._should_unify_dflash_kv_cache():
+        if self._standalone_draft_placement() != "appended":
             return ()
         draft_specs = self._build_unified_draft_layer_specs(kv_cache_config)
         if self._kv_cache_manager_describes_target_layers():
@@ -3564,8 +3592,10 @@ class KvCacheCreator:
         classmethod ``unified_draft_cache_kwargs``, which also rejects the
         drafter settings it cannot serve.
         """
-        declare = getattr(getattr(self, "_kv_cache_manager_cls", None),
-                          "unified_draft_cache_kwargs", None)
+        manager_cls = getattr(self, "_kv_cache_manager_cls", None)
+        if not isinstance(manager_cls, type):
+            return {}
+        declare = getattr(manager_cls, "unified_draft_cache_kwargs", None)
         if declare is None:
             return {}
         return dict(
@@ -4027,6 +4057,11 @@ class KvCacheCreator:
             # MTP layers use mixed-precision KV like the target; a drafter with
             # its own architecture uses the "auto" KV dtype instead.
             update["dtype"] = "auto"
+        if kv_cache_config.mamba_state_config.kda_2fp4_replay:
+            # The separate drafter has its own architecture and cache format.
+            update["mamba_state_config"] = (
+                kv_cache_config.mamba_state_config.model_copy(
+                    update={"kda_2fp4_replay": False}))
         return kv_cache_config.model_copy(update=update)
 
     def _create_one_model_draft_kv_cache_manager(
@@ -4842,6 +4877,18 @@ class KvCacheCreator:
         other managers are built per build, as the estimation one is shut down.
         """
         config = self._llm_args.kv_cache_compression_config
+        model = getattr(self._model_engine, "model", None)
+        model_codec = (runtime_hooks_of(model).cold_page_codec
+                       if config is None else None)
+        if model_codec is not None:
+            # The model's own codec (RuntimeHooks.cold_page_codec), built once like the
+            # configured cold-page provider against the unstripped config so estimation's
+            # stripped offload budgets do not suppress a tier-dependent codec factory.
+            if not self._cold_page_codec_provider_built:
+                self._cold_page_codec_provider = model_codec(
+                    getattr(self, "_kv_cache_config", None) or kv_cache_config)
+                self._cold_page_codec_provider_built = True
+            return self._cold_page_codec_provider
         if config is None or config.algorithm != "quantization_for_cold_page":
             return create_kv_cache_compression_manager(
                 config,
@@ -5538,6 +5585,38 @@ def _create_kv_cache_manager(
             raise ValueError(
                 "MambaHybridCacheManager + beam search is not supported yet.")
         model = model_engine.model if model_engine is not None else None
+        if kv_cache_config.mamba_state_config.kda_2fp4_replay:
+            if not issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
+                raise ValueError(
+                    "KDA 2FP4 replay requires KV cache manager V2.")
+            from ..modules.kimi_kda.kda_2fp4 import validate_speculative_config
+            validate_speculative_config(spec_config)
+            if get_sm_version() not in (100, 103):
+                raise ValueError(
+                    "Native KDA 2FP4 replay requires Blackwell SM100/SM103.")
+            if spec_config is not None and model_engine is not None:
+                # DSpark verification builds its in-block decay as a product of
+                # two exponentials, which overflows past a decay of about 88.
+                from ..modules.kimi_kda.kimi_kda_mixer import \
+                    KimiKDALinearAttention
+                bounds = {
+                    module.gate_lower_bound
+                    for module in model_engine.model.modules()
+                    if isinstance(module, KimiKDALinearAttention)
+                }
+                if bounds - {-5.0}:
+                    raise ValueError(
+                        "KDA 2FP4 DSpark verification requires the -5 KDA "
+                        f"gate lower bound, got {sorted(map(str, bounds))}.")
+            if getattr(quant_config, "mamba_ssm_stochastic_rounding", False):
+                raise ValueError(
+                    "KDA 2FP4 replay uses round-to-nearest-even, not stochastic rounding."
+                )
+            # The packed checkpoints and their history replace the KDA draft
+            # records and the MTP replay caches.
+            manager_extra_kwargs.update(kda_2fp4_replay=True,
+                                        kda_draft_records=False,
+                                        kda_mtp_replay=False)
         # V2 family managers take a resolved MambaStateLayout and derive their
         # own attention geometry and options in __init__ from model_config,
         # model and sparse_attention_config; V1 hybrid managers resolve them in
@@ -5568,6 +5647,15 @@ def _create_kv_cache_manager(
                 is_disagg=is_disagg,
                 num_appended_attention_layers=num_appended_attention_layers,
             )
+            if (kv_cache_config.mamba_state_config.kda_2fp4_replay
+                    and state_layout.mamba_pp_layers):
+                if state_layout.ssm_state_shape[1:] != (128, 128):
+                    raise ValueError("KDA 2FP4 replay requires K=V=128.")
+                if state_layout.conv_state_dtype != torch.bfloat16:
+                    raise ValueError(
+                        "KDA 2FP4 replay requires BF16 activations.")
+                if state_layout.conv_state_shape[-1] != 3:
+                    raise ValueError("KDA 2FP4 replay requires Conv4.")
             kv_cache_manager = construct_manager(
                 state_layout=state_layout,
                 kv_cache_config=kv_cache_config,
@@ -5649,6 +5737,9 @@ def _create_kv_cache_manager(
     elif (getattr(sparse_attention_config, "algorithm", None) == "csa2"
           or is_mla(config)):
         if getattr(sparse_attention_config, "algorithm", None) == "csa2":
+            from ..attention.backends.sparse import params as sparse_params
+            manager_extra_kwargs["indexer_logits_budget"] = (
+                sparse_params.csa2_indexer_logits_budget(_model_config))
             manager_extra_kwargs["context_swa_layer_limit"] = (
                 _model_config.extra_attrs.get("csa2_context_swa_layer_limit"))
             manager_extra_kwargs["encoder_replay"] = (
@@ -6148,20 +6239,14 @@ def create_py_executor_resources(
         if moe_intermediate is not None and moe_intermediate > 0:
             moe_hidden_size = moe_intermediate // mapping.tp_size
 
-        # Mamba dimensions for hybrid models (e.g., Nemotron-H)
-        # d_inner = mamba_head_dim * mamba_num_heads
-        # d_in_proj = 2 * d_inner + 2 * n_groups * d_state + mamba_num_heads
         mamba_in_proj_size = 0
         mamba_inner_size = 0
-        mamba_head_dim = getattr(pretrained_config, 'mamba_head_dim', 0)
-        mamba_num_heads = getattr(pretrained_config, 'mamba_num_heads', 0)
-        if mamba_head_dim > 0 and mamba_num_heads > 0:
-            d_inner = mamba_head_dim * mamba_num_heads
-            mamba_inner_size = d_inner // mapping.tp_size
-            n_groups = getattr(pretrained_config, 'n_groups', 1)
-            d_state = getattr(pretrained_config, 'ssm_state_size', 128)
-            d_in_proj = 2 * d_inner + 2 * n_groups * d_state + mamba_num_heads
+        mamba_lora_dims = resolve_mamba_lora_projection_dims(
+            pretrained_config, model_cls=model_class_of(model_engine.model))
+        if mamba_lora_dims is not None:
+            d_in_proj, d_inner = mamba_lora_dims
             mamba_in_proj_size = d_in_proj // mapping.tp_size
+            mamba_inner_size = d_inner // mapping.tp_size
 
         # MoE latent size for latent MoE models (e.g., Nemotron-H SuperV3).
         # Latent projections are replicated (not TP-sharded), so pass the
@@ -6378,6 +6463,7 @@ def create_py_executor_resources(
             and is_disagg,
             srpt_aging=model_hooks.ctx_srpt_aging,
             ctx_oop_retry_gate=model_hooks.ctx_oop_retry_gate,
+            native_generation_admission=model_hooks.native_generation_admission,
             context_chunk_cap=(scheduler_config.context_chunk_cap
                                if scheduler_config is not None else None),
             # Non-ADP disaggregated context servers probe prefix reuse directly.
@@ -6703,6 +6789,7 @@ def instantiate_sampler(
     if engine.spec_config is not None and engine.spec_config.spec_dec_mode.has_spec_decoder(
     ):
         sampler = get_spec_decoder(sampler_args, engine.spec_config)
+        sampler.fail_nonfinite_logits = llm_args.load_format != LoadFormat.DUMMY
         runtime_hooks = runtime_hooks_of(engine.model)
         if isinstance(sampler, SpecSampler):
             # Answered once, here: a closure over the engine would keep the model's weights reachable from

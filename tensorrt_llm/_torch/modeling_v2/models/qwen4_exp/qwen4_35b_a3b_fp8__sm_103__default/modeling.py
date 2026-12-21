@@ -113,11 +113,7 @@ from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
-from tensorrt_llm._torch.modeling_v2._router_index import (
-    NoTarget,
-    disable_v2_by_default,
-    step_contract_enabled,
-)
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.attention.fused_qk_norm_rope import fused_qk_norm_rope
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (
     QM_FP8_KV_CACHE,
@@ -255,6 +251,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_prefill_conv_p
     gdn_prefill_conv_post,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.fla.cache_manager import GDNVerifyMode
 from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
@@ -269,10 +266,13 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 from .. import ple_host_table as _ple_host
 from ..common import deployment as _deployment
+from ..common import pool as _pool
+from ..common import vision as _vision
 from ..common import weight_table as _weight_table
 from ..ops.attention.draft_continue_rows__decode import draft_continue_select, draft_rows_gather
 from ..ops.attention.qsa_fp8_pages_to_bf16__prefill import qsa_fp8_pages_to_bf16
@@ -353,8 +353,6 @@ from ..ops.ssm.gdn_cached_replay_cute__verify import GEOMETRIES as _GDN_REPLAY_C
 from ..ops.ssm.gdn_cached_replay_cute__verify import gdn_cached_replay_cute
 from ..ops.ssm.gdn_cached_replay_cute__verify import precompile as gdn_replay_precompile
 from ..ops.ssm.gdn_inforward_tail import gdn_inforward_conv_swap, gdn_inforward_tail
-from . import pool as _pool
-from . import vision as _vision
 from . import weights as _weights
 
 # The engine's resolved quantization of the one checkpoint this ModelCore loads.
@@ -1421,7 +1419,12 @@ class Qwen435bA3bFp8Core(DecoderModel):
         Per-row conv windows feed `update_mamba_states`; the recurrent state uses cached replay."""
         _pool.require(
             cm,
-            ("is_speculative", "mamba_layer_cache", "get_replay_state_update_metadata"),
+            (
+                "is_speculative",
+                "mamba_layer_cache",
+                "get_replay_state_update_metadata",
+                "gdn_verify_mode",
+            ),
             "binds the verify step's per-step state buffers and replay metadata",
         )
         assert cm.is_speculative(), (
@@ -1440,7 +1443,7 @@ class Qwen435bA3bFp8Core(DecoderModel):
                 "(TRTLLM_USE_GDN_REPLAY=0), which this ModelCore does not assemble; leave "
                 "TRTLLM_USE_GDN_REPLAY unset for the cached replay"
             )
-        assert not getattr(cm, "use_gdn_flashinfer_ring_replay", False), (
+        assert cm.gdn_verify_mode is not GDNVerifyMode.FLASHINFER_RING_REPLAY, (
             "the manager laid its replay history out for the FlashInfer ring kernel; this "
             "target runs the double-buffered Triton cached replay"
         )
@@ -6456,14 +6459,10 @@ class _WideningLogitsProcessor(LogitsProcessor):
         )
 
 
-@disable_v2_by_default
 class ModelingV2Qwen435bA3bFp8Sm103Default(
     DecoderModelForCausalLM[Qwen435bA3bFp8Core, PretrainedConfig]
 ):
-    """Qwen4-35B-A3B FP8 on sm_103 at tp1, tp2, tep2, dep2, tp4, tep4 or dep4.
-
-    Built only when ``modeling_v2`` is set explicitly (``@disable_v2_by_default``).
-    """
+    """Qwen4-35B-A3B FP8 on sm_103 at tp1, tp2, tep2, dep2, tp4, tep4 or dep4."""
 
     step_targets = (PrefillTarget, DecodeTarget)
 
@@ -6619,6 +6618,11 @@ class ModelingV2Qwen435bA3bFp8Sm103Default(
             max_positions=getattr(model, "max_positions", None),
             disable_mm_encoder=bool(getattr(model, "disable_mm_encoder", False)),
         )
+
+    def set_guided_decoder(self, guided_decoder: "CapturableGuidedDecoder") -> bool:
+        if self.spec_worker is not None:
+            return self.spec_worker.set_guided_decoder(guided_decoder)
+        return False
 
     def forward(
         self,
