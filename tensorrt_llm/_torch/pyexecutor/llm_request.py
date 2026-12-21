@@ -857,7 +857,7 @@ class PyResult:
 
 
 def release_exported_handles(result: "PyResult | LlmResult") -> None:
-    """Consume a result's CUDA IPC handles that no consumer will open.
+    """Consume a result's shared tensor handles that no consumer will open.
 
     The producer cannot free an exported allocation until each of its handles is opened
     and released, or consumed here.
@@ -869,18 +869,33 @@ def release_exported_handles(result: "PyResult | LlmResult") -> None:
     ]
     for handle in handles:
         if handle is not None:
-            SharedTensorContainer.release_dict(handle)
+            try:
+                SharedTensorContainer.release_dict(handle)
+            except (KeyError, ValueError, TypeError, OSError,
+                    RuntimeError) as exc:
+                logger.warning("Could not release exported tensor handle: %s",
+                               exc)
 
 
 def release_undelivered_response(response: Any) -> None:
     """Consume the exported handles of a response that no client will receive.
 
-    Takes the executor's responses, also when the worker has wrapped them; error
-    responses and other records carry no ``LlmResult`` and export nothing.
+    Handles both native responses and responses decoded from the ZMQ wire.
     """
+    has_error = getattr(response, "has_error", None)
+    if callable(has_error) and has_error():
+        return
     result = getattr(response, "result", None)
     if isinstance(result, LlmResult):
         release_exported_handles(result)
+    elif result is not None:
+        from tensorrt_llm.executor.zmq_wire.codec import ZmqStepResult
+        from tensorrt_llm.executor.zmq_wire.tensor_handles import (
+            release_external_tensor_handle, result_tensor_handles)
+
+        if isinstance(result, ZmqStepResult):
+            for handle in result_tensor_handles(result):
+                release_external_tensor_handle(handle)
 
 
 class LlmResult:
@@ -1071,10 +1086,10 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
 
         self.py_logits_post_processors = kwargs.pop("py_logits_post_processors",
                                                     None)
-        # Owned entirely on the Python side: the TorchSampler is the only
-        # consumer, so the C++ request no longer carries a copy.
+        # Owned entirely on the Python side: the TorchSampler and the one-model
+        # speculative logit edits consume it, so the C++ request carries no copy.
         self.py_embedding_bias = embedding_bias
-        self.py_position_ids: list[int] | None = kwargs.pop(
+        self.py_position_ids: list[int] | np.ndarray | None = kwargs.pop(
             "position_ids", None)
         self.py_guided_decoding_params = kwargs.pop("guided_decoding_params",
                                                     None)
@@ -1430,6 +1445,11 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # this gen request produced 0 real draft tokens, so _pack_extend_requests
         # one-hots its stale draft_probs slot. Consumed (and cleared) there.
         self.py_needs_onehot_draft_probs = False
+        # When forcing is active, input preparation and disaggregated receive
+        # record the draft width before padding for the next verification.
+        self.py_real_draft_len = 0
+        # The receive buffer has IDs but no local proposal distributions.
+        self.py_received_draft_len: int | None = None
         self.py_num_accepted_draft_tokens_indices = []
         self.py_rewind_draft_token_separate_adjustment = 0
         self.py_decoding_iter = 0
@@ -2082,8 +2102,8 @@ def executor_request_to_llm_request(
     executor_request: ExecutorRequest | tllm_executor.Request,
     child_req_ids: List[int],
     exclude_last_generation_logits: bool,
-    input_token_ids: Optional[List] = None,
-    position_ids: Optional[List] = None,
+    input_token_ids: list[int] | np.ndarray | None = None,
+    position_ids: list[int] | np.ndarray | None = None,
     track_unique_tokens: bool = True,
     locality_domain_id: Optional[int] = None,
     *,

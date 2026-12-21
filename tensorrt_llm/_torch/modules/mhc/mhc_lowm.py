@@ -21,7 +21,7 @@ import functools
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 import torch
 
@@ -31,7 +31,64 @@ from tensorrt_llm.math_utils import pad_up
 from ...cute_dsl_utils import graph_safe_from_dlpack
 from ...flashinfer_utils import get_env_enable_pdl
 
+if TYPE_CHECKING:
+    from ...kernels.blackwell.mxfp8_streamk_gemm import StreamKLayout
+
 FoldMode = Literal["shared_add", "bf16", "bf16_two"]
+
+
+class _UnwarmedStreamKBoundary(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Csa2ObPartials:
+    """FP32 O-B fragments [planes, rows, hidden], valid where the layout marks them."""
+
+    values: torch.Tensor
+    layout: StreamKLayout
+
+
+@dataclass(frozen=True)
+class Csa2ObMhc:
+    """The split FFN boundary that will consume this attention's O-B output."""
+
+    norm_eps: float
+    residual_after_wait: bool
+    nvfp4: bool
+
+    def project(self, inputs: list[torch.Tensor]) -> Csa2ObPartials | None:
+        from ..mxfp8_swapab import (
+            _CSA2_STREAMK_CONFIG,
+            CSA2_STREAMK_CLUSTERS,
+            _run_cutedsl_mxfp8_gemm,
+            csa2_streamk_ready,
+        )
+
+        if not get_env_enable_pdl() or not csa2_streamk_ready(inputs, defer=True):
+            return None
+        from ...kernels.blackwell.mxfp8_streamk_gemm import StreamKLayout
+
+        cfg = _CSA2_STREAMK_CONFIG
+        layout = StreamKLayout(
+            64, cfg.tile[0], cfg.tile[1], CSA2_STREAMK_CLUSTERS, cfg.stream_k_planes
+        )
+        try:
+            _compiled_streamk_boundary(
+                layout, self.norm_eps, self.residual_after_wait, "nvfp4" if self.nvfp4 else None
+            )
+        except _UnwarmedStreamKBoundary:
+            return None
+        act, act_scale, weight, weight_scale = inputs
+        values = _run_cutedsl_mxfp8_gemm(
+            act,
+            act_scale.view(torch.uint8),
+            weight,
+            weight_scale.view(torch.uint8),
+            cfg,
+            defer_streamk=True,
+        )
+        return Csa2ObPartials(values, layout)
 
 
 @functools.lru_cache(maxsize=None)
@@ -128,7 +185,10 @@ def _compiled_post_collapse_norm(
     fold_idx_i32: bool = False,
     fold_shared_live_rows: bool = False,
     l2_residual: bool = True,
+    streamk_layout: StreamKLayout | None = None,
 ):
+    if streamk_layout is not None and torch.cuda.is_current_stream_capturing():
+        raise _UnwarmedStreamKBoundary("Warm up the Stream-K mHC boundary before capture")
     import cutlass
     import cutlass.cute as cute
 
@@ -152,12 +212,15 @@ def _compiled_post_collapse_norm(
         fold_num_experts=fold_num_experts,
         fold_idx_i32=fold_idx_i32,
         fold_shared_live_rows=fold_shared_live_rows,
+        streamk_layout=streamk_layout,
     )
-    m = cute.sym_int()
+    m = streamk_layout.rows if streamk_layout else cute.sym_int()
     bf16, f32 = cutlass.BFloat16, cutlass.Float32
     return cute.compile(
         kernel,
-        _mat(bf16, m, hidden),
+        _mat(f32, streamk_layout.rows * streamk_layout.max_planes, hidden)
+        if streamk_layout
+        else _mat(bf16, m, hidden),
         _mat(bf16, m, 4 * hidden),
         _mat(f32, m, 4),
         _mat(f32, m, 16),
@@ -178,6 +241,29 @@ def _compiled_post_collapse_norm(
         cutlass.Int32(0),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
+    )
+
+
+def _compiled_streamk_boundary(
+    layout: StreamKLayout, norm_eps: float, residual_after_wait: bool, quant: str | None
+) -> Callable:
+    return _compiled_post_collapse_norm(
+        5120,
+        float(norm_eps),
+        True,
+        get_env_enable_pdl(),
+        quant,
+        vectors=_vectors(layout.rows, 5120),
+        residual_after_wait=residual_after_wait,
+        moe_rows=0,
+        fold_mode=None,
+        fold_topk=0,
+        fold_scores=False,
+        fold_num_experts=0,
+        fold_idx_i32=False,
+        fold_shared_live_rows=False,
+        l2_residual=True,
+        streamk_layout=layout,
     )
 
 
@@ -820,6 +906,7 @@ def mhc_post_collapse_norm(
     l2_prefetch: tuple[torch.Tensor, ...] = (),
     skip_bf16: bool = False,
     out_sq_buf: torch.Tensor | None = None,
+    streamk_layout: StreamKLayout | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Critical half of a lagged mHC boundary.
 
@@ -951,7 +1038,12 @@ def mhc_post_collapse_norm(
     if post_update:
         assert isinstance(x_src, torch.Tensor)
         assert post_mix_prev is not None and comb_mix_prev is not None
-        x = x_src.reshape(m, hidden).contiguous()
+        if streamk_layout:
+            assert streamk_layout.rows == m and x_src.dtype == torch.float32
+            assert x_src.shape == (streamk_layout.max_planes, m, hidden)
+            x = x_src.reshape(streamk_layout.max_planes * m, hidden).contiguous()
+        else:
+            x = x_src.reshape(m, hidden).contiguous()
         if x.data_ptr() % 16:
             x = x.clone()
         post = post_mix_prev.reshape(m, mult).to(torch.float32).contiguous()
@@ -966,10 +1058,18 @@ def mhc_post_collapse_norm(
 
     quant, quantized, scale_addr = _quantized_outputs(m, hidden, out.device, mxfp8, nvfp4_scale)
 
-    # SM103 Hardware-Cluster (C=5/3/2, bit-exact with CuTe for H=5120, M<=48, post_update=True,
-    # including skip_bf16 quant mode 2 and lossless BF16 MoE folds without shared live-row bounds).
-    # Larger M, non-post-update, shared live-row folds, and other hidden widths stay on CuTe unless
-    # out_sq_buf or l2_prefetch selects SM103 v256 (within 1 BF16 ULP of CuTe).
+    # SM103 post-update uses hardware clusters at H=5120 and M<=48 or TMA for eligible M=32 folds.
+    # M=128 TMA folds materialize BF16. CuTe provides the optional FP32 sum of squares.
+    mid_tma_fold = (
+        m == 128
+        and norm_eps >= 2.0**-126
+        and quant in (None, "mxfp8")
+        and not skip_bf16
+        and out_sq_buf is None
+        and (fold_mode == "shared_add" or fold_topk == 6)
+    )
+    # Folds outside these shapes stay on CuTe. Calls without a fold can also use SM103 v256
+    # for out_sq_buf or l2_prefetch (within 1 BF16 ULP of CuTe).
     sm103_prefer = (
         (m <= 48 and hidden == 5120 and post_update)
         or (fold_mode is not None and not fold_shared_live_rows)
@@ -978,6 +1078,7 @@ def mhc_post_collapse_norm(
     )
     use_sm103 = (
         sm103_prefer
+        and not streamk_layout
         and _sm103_mhc_supported()
         and m > 0
         and hidden in (4096, 5120, 7168)
@@ -999,7 +1100,7 @@ def mhc_post_collapse_norm(
                 and fold_mode in ("bf16", "bf16_two", "shared_add")
                 and post_update
                 and hidden == 5120
-                and m <= 48
+                and (m <= 48 or (mid_tma_fold and _vectors(m, hidden) == 1))
                 and rows_addr % 16 == 0
             )
         )
@@ -1077,6 +1178,7 @@ def mhc_post_collapse_norm(
         fold_idx_i32=fold_idx_i32,
         fold_shared_live_rows=fold_shared_live_rows,
         l2_residual=True,
+        streamk_layout=streamk_layout,
     )
     fn(
         x,

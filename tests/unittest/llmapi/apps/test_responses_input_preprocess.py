@@ -21,11 +21,12 @@ question into an assistant turn.
 """
 
 import asyncio
+from typing import Any
 
 import pytest
 import torch
 from openai.types.responses import ResponseFunctionToolCall
-from openai_harmony import Role
+from openai_harmony import Role, TextContent
 
 from tensorrt_llm.inputs.utils import MultimodalDataTracker
 from tensorrt_llm.serve.chat_utils import parse_chat_message_content
@@ -872,7 +873,9 @@ def _video_embeds_request(embedding: torch.Tensor) -> ResponsesRequest:
     return ResponsesRequest(model="m", input=[_user_item(describe, video, typed=False)])
 
 
-async def _responses_inputs(monkeypatch: pytest.MonkeyPatch, request: ResponsesRequest) -> dict:
+async def _responses_inputs(
+    monkeypatch: pytest.MonkeyPatch, request: ResponsesRequest, **kwargs: Any
+) -> dict:
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -893,6 +896,7 @@ async def _responses_inputs(monkeypatch: pytest.MonkeyPatch, request: ResponsesR
         tokenizer=Mock(),
         model_config=SimpleNamespace(model_type="qwen3_vl"),
         processor=None,
+        **kwargs,
     )
 
 
@@ -911,11 +915,14 @@ async def test_video_embeds_reach_the_model_inputs(monkeypatch):
 async def test_video_embeds_over_the_byte_limit_are_rejected(monkeypatch):
     import torch
 
-    from tensorrt_llm.serve.chat_utils import MM_EMBEDS_MAX_BYTES_ENV
+    from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 
-    monkeypatch.setenv(MM_EMBEDS_MAX_BYTES_ENV, "16")
     with pytest.raises(ValueError, match="exceed the"):
-        await _responses_inputs(monkeypatch, _video_embeds_request(torch.randn(4, 8)))
+        await _responses_inputs(
+            monkeypatch,
+            _video_embeds_request(torch.randn(4, 8)),
+            multimodal_server_config=MultimodalServerConfig(embeds_max_bytes=16),
+        )
 
 
 @pytest.mark.parametrize(
@@ -936,7 +943,9 @@ def test_harmony_reasoning_item_with_one_content_element():
     item = {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "thinking"}]}
     msg = _parse_response_input(item, [])
     assert msg.author.role == Role.ASSISTANT
-    assert msg.content[0].text == "thinking"
+    (content,) = msg.content
+    assert isinstance(content, TextContent)
+    assert content.text == "thinking"
 
 
 def test_harmony_reasoning_item_with_many_content_elements_is_rejected():

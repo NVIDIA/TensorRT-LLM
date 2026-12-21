@@ -29,7 +29,7 @@ import cutlass
 import torch
 from cutlass.cute.typing import Int32, Int64
 
-from ...constants import key_tiles
+from ...constants import Lens, key_tiles
 from ...runtime import Layout, compiled, current_stream, gmem_ptr, num_sms, pdl_enabled
 from .kernel import PingPongAttention
 from .tuning import tuning
@@ -82,11 +82,11 @@ def _get_compiled(
     *,
     split: bool,
     pdl: bool,
-    lens: bool,
+    lens: Lens | None,
     rescale_threshold: float,
     qk_dtype: str = "nvfp4",
 ) -> Callable:
-    """Return the kernel compiled for args, kept per key."""
+    """Return the kernel compiled for args, kept per key; lens: the lengths given (Lens of True), or None."""
     return compiled(
         _compiled,
         (
@@ -127,7 +127,7 @@ def _make_args(
     b: int,
     score_scale: torch.Tensor,
     v_scale: torch.Tensor,
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     stream: cuda.CUstream,
     n_full: int,
     n_parts: int = 1,
@@ -148,8 +148,8 @@ def _make_args(
         Int32(n_parts),
         # the split launch's merge scratch (null addresses without one)
         *((Int64(t.data_ptr()) for t in ws) if ws is not None else (Int64(0),) * 3),
-        # the valid prefix lengths, read in place (a null address without them)
-        Int64(lens.data_ptr() if lens is not None else 0),
+        # the addresses of the valid lengths, read in place
+        Int64(0) if lens is None else lens.map(lambda t: Int64(t.data_ptr())),
         stream,
     )
 
@@ -160,7 +160,7 @@ def run(
     o: torch.Tensor,
     sk: int,
     qk_channels: int,
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     rescale_threshold: float,
     qk_dtype: str = "nvfp4",
 ) -> None:
@@ -232,7 +232,7 @@ def run(
             cluster_m,
             split=False,
             pdl=pdl,
-            lens=lens is not None,
+            lens=lens and lens.map(lambda t: True),
             rescale_threshold=rescale_threshold,
             qk_dtype=qk_dtype,
         )(*args)
@@ -248,7 +248,7 @@ def run(
             1,
             split=True,
             pdl=pdl and n_full > 0,
-            lens=lens is not None,
+            lens=lens and lens.map(lambda t: True),
             rescale_threshold=rescale_threshold,
             qk_dtype=qk_dtype,
         )(*args)
