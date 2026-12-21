@@ -42,10 +42,9 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_fp8_cute_flat import (  # noqa: E501
     _QSA_INDEX_RPR56_ENV,  # noqa: F401
-    _QSA_INDEX_RPR56_ON,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.attention.qsa_index_scores_fp8_cute_flat import (
-    qsa_index_rpr56_enabled as _qsa_index_rpr56_enabled,  # noqa: F401
+    qsa_index_rpr56_enabled as _qsa_index_rpr56_enabled,
 )
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
@@ -1217,7 +1216,7 @@ def _flat_refusal(
         return f"{heads} index heads (serves {_FLAT_HEADS})"
     if dim < _MIN_FP8_DOT_K or dim & (dim - 1):
         return f"index head dimension {dim} (serves a power of two from {_MIN_FP8_DOT_K})"
-    rpr56 = _QSA_INDEX_RPR56_ON
+    rpr56 = _qsa_index_rpr56_enabled()
     max_group_rows = _FLAT_MAX_GROUP_ROWS_RPR56 if rpr56 else _FLAT_MAX_GROUP_ROWS
     max_rows = max(_FLAT_MAX_ROWS, _FLAT_MAX_RUNS * max_group_rows) if rpr56 else _FLAT_MAX_ROWS
     if not 1 <= rows <= max_rows:
@@ -1302,7 +1301,7 @@ def _qsa_index_scores_flat(
     prefetch (module docstring)."""
     rows, heads, dim = q.shape
     max_blocks = block_table.shape[1] * tokens_per_block // compress_ratio
-    rpr56 = _QSA_INDEX_RPR56_ON
+    rpr56 = _qsa_index_rpr56_enabled()
     use_cute_flat = (rows_per_request == 4 and _INDEX_CUTE_FLAT) or (
         rows_per_request in (5, 6) and rpr56
     )

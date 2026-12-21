@@ -806,5 +806,185 @@ def _run_microbench() -> None:
         )
 
 
+@pytest.mark.cpu_only
+def test_tep_tpsum_bind_replaces_existing_op_preserving_stock():
+    """`_tep_tpsum_bind` must replace an existing Lamport op with `nvls_tpsum` while keeping the
+    original stock fallback and skipping work only when bound to the identical op."""
+    stock = object()
+    lamport_op = object()
+    nvls_op = object()
+    rebuilds: list[object] = []
+    core = SimpleNamespace(tp_sum=stock, expert_sum=None)
+
+    def _rebuild():
+        marker = ("expert_sum", core.tp_sum.op)
+        rebuilds.append(marker)
+        return marker
+
+    core._expert_sum_op = _rebuild
+
+    M._tep_tpsum_bind(core, lamport_op)
+    assert isinstance(core.tp_sum, M._TepTpSumOp)
+    assert core.tp_sum.op is lamport_op and core.tp_sum.stock is stock
+    assert len(rebuilds) == 1
+
+    # Re-binding the exact same op is a no-op.
+    first_wrapper = core.tp_sum
+    M._tep_tpsum_bind(core, lamport_op)
+    assert core.tp_sum is first_wrapper and len(rebuilds) == 1
+
+    # Re-binding a new NVLS op replaces `.op` while preserving `.stock`.
+    M._tep_tpsum_bind(core, nvls_op)
+    assert isinstance(core.tp_sum, M._TepTpSumOp)
+    assert core.tp_sum.op is nvls_op and core.tp_sum.stock is stock
+    assert len(rebuilds) == 2 and core.expert_sum == ("expert_sum", nvls_op)
+
+
+@pytest.mark.cpu_only
+def test_temp_env_toggles_runtime_dispatch_flags_without_frozen_globals():
+    """Runtime dispatch reads env switches dynamically so `_temp_env` actually toggles paths,
+    and `TRTLLM_QWEN4_EXP_SILU_MUL_V4` defaults OFF."""
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.activation import (
+        silu_and_mul_rows as silu_mod,
+    )
+
+    q = torch.empty((5, 4, 128), dtype=torch.bfloat16)
+    bt = torch.zeros((1, 4), dtype=torch.int32)
+    pos = torch.arange(5, dtype=torch.int64)
+    req = torch.zeros(5, dtype=torch.int32)
+    ic = torch.empty((4, 8, 1, 128), dtype=torch.float8_e4m3fn)
+
+    with _temp_env(idx_fp8_mod._QSA_INDEX_RPR56_ENV, "0"):
+        assert idx_fp8_mod._qsa_index_rpr56_enabled() is False
+        refusal = idx_fp8_mod._flat_refusal(q, ic, bt, pos, req, 32, 4, 5)
+        assert refusal is not None and "serves 1..4" in refusal
+    with _temp_env(idx_fp8_mod._QSA_INDEX_RPR56_ENV, "1"):
+        assert idx_fp8_mod._qsa_index_rpr56_enabled() is True
+        assert idx_fp8_mod._flat_refusal(q, ic, bt, pos, req, 32, 4, 5) == "not a CUDA device"
+
+    with _temp_env(hc_mod.HC_MIX2_128CTA_ENV, "0"):
+        assert hc_mod._hc_mix2_128cta_enabled() is False
+    with _temp_env(hc_mod.HC_MIX2_128CTA_ENV, "1"):
+        assert hc_mod._hc_mix2_128cta_enabled() is True
+
+    with _temp_env(silu_mod._SILU_MUL_V4_ENV, None):
+        assert silu_mod._silu_mul_v4_enabled() is False
+    with _temp_env(silu_mod._SILU_MUL_V4_ENV, "1"):
+        assert silu_mod._silu_mul_v4_enabled() is True
+
+
+@pytest.mark.cpu_only
+def test_tep_gemv_ar_build_votes_run_err_before_tc_all_gather(monkeypatch):
+    """`_tep_gemv_ar_build` builds Phase 1 inputs locally (no `dist.all_gather`) and votes
+    `run_err` before any TC `dist.all_gather`, so a Phase 2 failure never hangs peers."""
+    import torch.distributed as dist
+
+    from tensorrt_llm._torch.distributed import communicator as comm_mod
+    from tensorrt_llm._torch.distributed import initialization as init_mod
+
+    all_gather_calls: list[object] = []
+    votes_seen: list[object] = []
+
+    class _FakeDistComm:
+        def tp_allgather(self, item):
+            votes_seen.append(item)
+            return [item, "", "", ""]
+
+    class _FakeOp:
+        max_rows = 4
+        tc_mode = "tc"
+        tc_split_k = 1
+
+        def uses_tc(self, rows: int) -> bool:
+            return rows >= 4
+
+        def __call__(self, x, w_t, *, out):
+            raise RuntimeError("injected phase-2 launch failure")
+
+    core = SimpleNamespace(
+        tep_fast=True,
+        one_rank=False,
+        dp_size=1,
+        attn_tp_size=4,
+        value_dim=1536,
+        hidden=2560,
+        mapping=SimpleNamespace(tp_rank=0, is_multi_node=lambda: False),
+    )
+
+    class _FakeCudaDevice:
+        def __init__(self, _dev):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    fake_dev = SimpleNamespace(type="cuda")
+    monkeypatch.setenv(M.TEP_GEMV_AR_ENV, "1")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: archs.SM_103)
+    monkeypatch.setattr(torch.cuda, "device", _FakeCudaDevice)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _d: None)
+    orig_gen = torch.Generator
+    orig_randn = torch.randn
+    orig_empty = torch.empty
+    monkeypatch.setattr(torch, "Generator", lambda device=None: orig_gen(device="cpu"))
+    monkeypatch.setattr(
+        torch,
+        "randn",
+        lambda *shape, generator=None, device=None, **kw: orig_randn(
+            *shape, generator=generator, device="cpu", **kw
+        ),
+    )
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda shape, dtype=None, device=None, **kw: orig_empty(
+            shape, dtype=dtype, device="cpu", **kw
+        ),
+    )
+    monkeypatch.setattr(init_mod, "ensure_cutedsl_torch_distributed", lambda _w: None)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "all_gather", lambda out, inp: all_gather_calls.append((out, inp)))
+    monkeypatch.setattr(comm_mod.Distributed, "get", staticmethod(lambda _m: _FakeDistComm()))
+    monkeypatch.setattr(M._TEP_GEMV_AR, "build", lambda *a, **kw: _FakeOp())
+    monkeypatch.setattr(
+        M._TEP_GEMV_AR,
+        "_bf16_gemv_pdl_chunked",
+        lambda x, w_t: torch.zeros((x.shape[0], w_t.shape[1]), dtype=torch.bfloat16),
+    )
+    monkeypatch.setattr(M._TEP_FINAR, "tp_sum_reference", lambda parts: parts[0])
+
+    assert M._tep_gemv_ar_build(core, fake_dev) is None
+    assert all_gather_calls == [], "dist.all_gather must not run in Phase 1 or after run_err"
+    assert len(votes_seen) == 3  # prep_err, p1_err, run_err (aborted before Phase 2b gather)
+    assert "injected phase-2 launch failure" in str(votes_seen[2])
+
+
+@pytest.mark.cpu_only
+def test_gdn_conv_replay_norm_fused_syncs_threads_after_cluster_wait_when_split_cp_wait():
+    """When `CLUSTER > 1` and `split_cp_wait=True`, `sync_threads()` must follow
+    `_cluster_wait_acquire()` after `_cp_wait_group_0()` so warps do not read `s_nz` before
+    peer `cp.async` completes."""
+    import inspect
+
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm import (
+        gdn_conv_replay_norm_fused as gdn_mod,
+    )
+
+    src = inspect.getsource(gdn_mod)
+    marker = "# ---- 9. Step 6: exact gated RMSNorm -> store final y ----"
+    idx = src.index(marker)
+    snippet = src[idx : idx + 360]
+    assert "_cp_wait_group_0()" in snippet
+    assert "_cluster_wait_acquire()" in snippet
+    cluster_pos = snippet.index("_cluster_wait_acquire()")
+    else_pos = snippet.index("else:")
+    assert "cute.arch.sync_threads()" in snippet[cluster_pos:else_pos]
+
+
 if __name__ == "__main__":
     _run_microbench()

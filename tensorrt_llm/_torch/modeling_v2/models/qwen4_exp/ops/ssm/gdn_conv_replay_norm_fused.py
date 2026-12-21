@@ -2538,6 +2538,8 @@ class _FusedConvReplayNorm:
                 _cp_wait_group_0()
             if const_expr(CLUSTER > 1):
                 _cluster_wait_acquire()
+                if const_expr(self.split_cp_wait):
+                    cute.arch.sync_threads()
             else:
                 cute.arch.sync_threads()
 

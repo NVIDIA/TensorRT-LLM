@@ -23,7 +23,7 @@ import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS, fast_path
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS, SM_103, fast_path
 
 #: This checkpoint's shared expert: intermediate 640, the fused GEMM output row 2 * 640 + 8.
 _INTER = 640
@@ -220,14 +220,24 @@ def _build_silu_v4():
     return _e
 
 
-#: Enable vectorized SM103 CuTe SiLU-and-mul kernel for inter=640 (default on; set =0 to
-#: fall back to the Triton kernel).
-_SILU_MUL_V4 = _os_sm.environ.get("TRTLLM_QWEN4_EXP_SILU_MUL_V4", "1") != "0"
+#: Opt-in vectorized SM103 CuTe SiLU-and-mul kernel for inter=640 (default off; set =1 to enable).
+_SILU_MUL_V4_ENV = "TRTLLM_QWEN4_EXP_SILU_MUL_V4"
+
+
+def _silu_mul_v4_enabled() -> bool:
+    return _os_sm.environ.get(_SILU_MUL_V4_ENV, "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 def _try_silu_mul_v4(x: torch.Tensor, inter: int):
     if (
-        not _SILU_MUL_V4
+        not _silu_mul_v4_enabled()
+        or not x.is_cuda
+        or torch.cuda.get_device_capability(x.device) != SM_103
         or x.dtype is not torch.bfloat16
         or inter != 640
         or x.stride(1) != 1

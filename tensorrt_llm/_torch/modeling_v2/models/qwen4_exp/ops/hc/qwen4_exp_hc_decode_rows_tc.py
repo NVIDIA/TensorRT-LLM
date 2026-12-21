@@ -1134,7 +1134,7 @@ def first_rows(
     # One logit a row at any row stride: a column of the shared expert's fused gate|up GEMM
     # output is read in place.
     gate = gate_logits.reshape(rows) if has_shared else hyper_input.new_empty(rows)
-    opt = _HC_MIX2_128CTA_ON
+    opt = _hc_mix2_128cta_enabled()
     bulk_w = (
         opt
         and hc_count == 4
@@ -1145,10 +1145,10 @@ def first_rows(
     # At M<=7, keeping First2 at ~90 KiB lets 3x 43 KiB `_Mix2Transposed4W` CTAs co-reside
     # under PDL; at M=8..15 (or without MIX2_1WAVE), raising First2 SMEM to 115 KiB spreads all
     # 14 8-CTA clusters across 112 distinct SMs instead of stacking 2 clusters on 8 SMs.
-    first2_min_rows = 8 if _HC_MIX2_1WAVE_ON else 1
+    first2_min_rows = 8 if _hc_mix2_1wave_enabled() else 1
     smem_floor = (
         _FIRST2_SMEM_FLOOR
-        if (_HC_FIRST2_FAST_ON and groups == 1 and first2_min_rows <= rows <= MAX_ROWS)
+        if (_hc_first2_fast_enabled() and groups == 1 and first2_min_rows <= rows <= MAX_ROWS)
         else 0
     )
     fn = _compiled_first(
@@ -1919,7 +1919,7 @@ def mix_rows(low, rstd, up, hc_out, norm_weight, hc_count, global_scale=None):
     r128 = lambda n: -(-n // 128) * 128  # noqa: E731
     nrow_1w = hc_count * BLOCK_H
     use_1wave = (
-        _HC_MIX2_1WAVE_ON
+        _hc_mix2_1wave_enabled()
         and 1 <= rows <= MAX_ROWS
         and hc_count == 4
         and (hidden % BLOCK_H == 0)
@@ -1942,7 +1942,7 @@ def mix_rows(low, rstd, up, hc_out, norm_weight, hc_count, global_scale=None):
             <= s_u_bytes
         )
         opt = (
-            _HC_MIX2_128CTA_ON
+            _hc_mix2_128cta_enabled()
             and (hidden % BLOCK_H_OPT == 0)
             and (rank % 16 == 0)
             and ((hc_count * BLOCK_H_OPT) % (WARPS * 8) == 0)

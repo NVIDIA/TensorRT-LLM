@@ -49,6 +49,10 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__
 )
 
 _cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="runs on a CUDA device")
+_served = pytest.mark.skipif(
+    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
+    reason=f"the sparse attention kernels run on {archs.served_names()}",
+)
 DEV = "cuda"
 
 
@@ -223,7 +227,7 @@ def _context_pass(step):
     return plan, out
 
 
-@_cuda
+@_served
 @pytest.mark.parametrize("geometry", sorted(GEOMETRIES))
 def test_grouped_context_pass_equals_one_group(monkeypatch, geometry) -> None:
     step = _context_step(geometry)
@@ -243,7 +247,7 @@ def test_grouped_context_pass_equals_one_group(monkeypatch, geometry) -> None:
     assert torch.equal(got.view(torch.int16), want.view(torch.int16))
 
 
-@_cuda
+@_served
 def test_the_tp4_context_pass_matches_the_per_row_kernel() -> None:
     """At a tp4 / tep4 rank (6 / 1 heads) the context rows take the target's row-tile pass over
     the dequantized scratch, and agree with the NVFP4 per-row prefill kernel over the pool."""

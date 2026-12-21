@@ -36,12 +36,10 @@ from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_decode_rows_tc import (  # noqa: E501
-    _HC_FIRST2_FAST_ON,
-    _HC_MIX2_1WAVE_ON,
     HC_FIRST2_FAST_ENV,  # noqa: F401
     HC_MIX2_1WAVE_ENV,  # noqa: F401
-    _hc_first2_fast_enabled,  # noqa: F401
-    _hc_mix2_1wave_enabled,  # noqa: F401
+    _hc_first2_fast_enabled,
+    _hc_mix2_1wave_enabled,
 )
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.hc.qwen4_exp_hc_inject_norm import (
     _asm,
@@ -702,12 +700,12 @@ def first_rows(
     sh = shared if has_shared else hyper_input.new_empty(rows, hidden)
     # The gate logit is a [R, 1] column (the shared expert's gate|up output carries it).
     gate = gate_logits.reshape(rows, 1) if has_shared else hyper_input.new_empty(rows, 1)
-    first2_min_rows = 8 if _HC_MIX2_1WAVE_ON else 1
+    first2_min_rows = 8 if _hc_mix2_1wave_enabled() else 1
     smem_floor = (
         _FIRST2_SMEM_FLOOR
         if (
             (hidden, rank) == (2560, 320)
-            and _HC_FIRST2_FAST_ON
+            and _hc_first2_fast_enabled()
             and first2_min_rows <= rows <= MAX_ROWS
         )
         else 0
@@ -1253,7 +1251,7 @@ def mix_rows(low, rstd, up, hc_out, norm_weight, hc_count):
     nrow = hc_count * BLOCK_H
     use_1wave = (
         (hidden, rank) == (2560, 320)
-        and _HC_MIX2_1WAVE_ON
+        and _hc_mix2_1wave_enabled()
         and 1 <= rows <= MAX_ROWS
         and hc_count == 4
         and (hidden % BLOCK_H == 0)

@@ -11857,10 +11857,14 @@ def _tep_sitea_site(core, folded: _SiteBFolded, first, up, release: bool) -> tup
 
 def _tep_tpsum_bind(core, op) -> None:
     """`core.tp_sum` on the plain launch `op` (over the stock sum the core holds now), and the
-    window sum rebuilt from it; a no-op when it is bound already."""
+    window sum rebuilt from it; a no-op when already bound to `op`."""
     if isinstance(core.tp_sum, _TepTpSumOp):
-        return
-    core.tp_sum = _TepTpSumOp(op, core.tp_sum)
+        if core.tp_sum.op is op:
+            return
+        stock = core.tp_sum.stock
+    else:
+        stock = core.tp_sum
+    core.tp_sum = _TepTpSumOp(op, stock)
     core.expert_sum = core._expert_sum_op()
 
 
@@ -11926,24 +11930,33 @@ def _tep_nvls_bundle_build(core, device) -> None:
         if prep_errs:
             raise RuntimeError(f"preparation failed: {prep_errs[0]}")
 
-        # Phase 1: pre-allocate inputs, outputs and reference sums on every rank, then vote.
+        # Phase 1: pre-allocate inputs, outputs and deterministic references locally on every rank,
+        # then vote (no collective inside the try block so a rank error never hangs peers).
         prepared: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
         p1_err = ""
         try:
             with torch.cuda.device(device):
-                gen = torch.Generator(device=device).manual_seed(9191 + rank)
+                gens = [torch.Generator(device=device).manual_seed(9191 + r) for r in range(world)]
                 for rows in (1, 4):
-                    x = torch.randn(rows, k, generator=gen, device=device).to(torch.bfloat16)
-                    w_t = (
-                        torch.randn(core.hidden, k, generator=gen, device=device)
-                        .to(torch.bfloat16)
-                        .t()
-                    )
+                    all_x = []
+                    all_w_t = []
+                    all_parts = []
+                    for r in range(world):
+                        xr = torch.randn(rows, k, generator=gens[r], device=device).to(
+                            torch.bfloat16
+                        )
+                        w_tr = (
+                            torch.randn(core.hidden, k, generator=gens[r], device=device)
+                            .to(torch.bfloat16)
+                            .t()
+                        )
+                        all_x.append(xr)
+                        all_w_t.append(w_tr)
+                        all_parts.append(bf16_gemv_pdl(xr, w_tr, pdl=False))
+                    x = all_x[rank]
+                    w_t = all_w_t[rank]
                     out_buf = torch.empty((rows, core.hidden), dtype=torch.bfloat16, device=device)
-                    part = bf16_gemv_pdl(x, w_t, pdl=False)
-                    gathered = [torch.empty_like(part) for _ in range(world)]
-                    dist.all_gather(gathered, part)
-                    want = _TEP_FINAR.tp_sum_reference(gathered)
+                    want = _TEP_FINAR.tp_sum_reference(all_parts)
                     prepared.append((rows, x, w_t, out_buf, want))
                 torch.cuda.synchronize(device)
         except Exception as exc:  # noqa: BLE001 - collective vote exits every rank together
@@ -12048,25 +12061,42 @@ def _tep_gemv_ar_build(core, device):
         if prep_errs:
             raise RuntimeError(f"{TEP_GEMV_AR_ENV}: preparation failed: {prep_errs[0]}")
 
-        # Phase 1: pre-allocate operands, outputs, and references on every rank, then vote.
-        prepared: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        # Phase 1: pre-allocate operands, outputs, TC gather buffers, and deterministic references
+        # locally on every rank (like `_tep_tpsum_build`), then vote with no collective in try.
+        prepared: list[
+            tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]
+        ] = []
         p1_err = ""
         try:
             with torch.cuda.device(device):
-                gen = torch.Generator(device=device).manual_seed(7777 + rank)
+                gens = [torch.Generator(device=device).manual_seed(7777 + r) for r in range(world)]
                 check_rows = tuple(sorted({1, min(4, op.max_rows), op.max_rows}))
                 for rows in check_rows:
-                    x = torch.randn(rows, k, generator=gen, device=device).to(torch.bfloat16)
-                    w_row = torch.randn(core.hidden, k, generator=gen, device=device).to(
-                        torch.bfloat16
-                    )
-                    w_t = w_row.t()
+                    all_x = []
+                    all_w_t = []
+                    all_parts = []
+                    for r in range(world):
+                        xr = torch.randn(rows, k, generator=gens[r], device=device).to(
+                            torch.bfloat16
+                        )
+                        w_tr = (
+                            torch.randn(core.hidden, k, generator=gens[r], device=device)
+                            .to(torch.bfloat16)
+                            .t()
+                        )
+                        all_x.append(xr)
+                        all_w_t.append(w_tr)
+                        all_parts.append(_TEP_GEMV_AR._bf16_gemv_pdl_chunked(xr, w_tr))
+                    x = all_x[rank]
+                    w_t = all_w_t[rank]
                     out_buf = torch.empty((rows, core.hidden), dtype=torch.bfloat16, device=device)
-                    part = _TEP_GEMV_AR._bf16_gemv_pdl_chunked(x, w_t)
-                    gathered = [torch.empty_like(part) for _ in range(world)]
-                    dist.all_gather(gathered, part)
-                    want = _TEP_FINAR.tp_sum_reference(gathered)
-                    prepared.append((rows, x, w_t, out_buf, want))
+                    want = _TEP_FINAR.tp_sum_reference(all_parts)
+                    got_all = (
+                        [torch.empty_like(out_buf) for _ in range(world)]
+                        if op.uses_tc(rows)
+                        else []
+                    )
+                    prepared.append((rows, x, w_t, out_buf, want, got_all))
                 torch.cuda.synchronize(device)
         except Exception as exc:  # noqa: BLE001 - collective vote exits every rank together
             prepared.clear()
@@ -12076,19 +12106,34 @@ def _tep_gemv_ar_build(core, device):
             prepared.clear()
             raise RuntimeError(f"{TEP_GEMV_AR_ENV}: check preparation failed: {p1_errs[0]}")
 
-        # Phase 2: launch all checks into pre-allocated out_bufs, sync once, verify, then vote.
+        # Phase 2: launch all checks locally, sync once, and vote `run_err` BEFORE any TC
+        # `dist.all_gather` so a single-rank failure never leaves peers stuck in a collective.
         run_err = ""
         diffs: list[int] = []
         try:
             with torch.cuda.device(device):
-                for _, x, w_t, out_buf, _ in prepared:
+                for _, x, w_t, out_buf, _, _ in prepared:
                     op(x, w_t, out=out_buf)
                 torch.cuda.synchronize(device)
-                for rows, _, _, out_buf, want in prepared:
+                for rows, _, _, out_buf, want, _ in prepared:
+                    if not op.uses_tc(rows):
+                        diffs.append(
+                            int((out_buf.view(torch.int16) != want.view(torch.int16)).sum())
+                        )
+        except Exception as exc:  # noqa: BLE001 - every rank must reach the pre-gather vote
+            run_err = f"{type(exc).__name__}: {exc}"
+        run_errs = [e for e in dist_comm.tp_allgather(run_err) if e]
+        if run_errs:
+            raise RuntimeError(f"{TEP_GEMV_AR_ENV}: self-check failed ({run_errs[0]})")
+
+        # Phase 2b: every rank succeeded locally; now run the TC cross-rank bitwise agreement gather.
+        tc_err = ""
+        try:
+            with torch.cuda.device(device):
+                for rows, _, _, out_buf, want, got_all in prepared:
                     if op.uses_tc(rows):
                         # Tensor Core m16n8k16 uses exact FP32 accumulation in a different K-tree
                         # than scalar GEMV: verify 0 bit diff across all ranks AND <=1-2 BF16 ULP.
-                        got_all = [torch.empty_like(out_buf) for _ in range(world)]
                         dist.all_gather(got_all, out_buf)
                         rank_diff = sum(
                             int((g.view(torch.int16) != got_all[0].view(torch.int16)).sum())
@@ -12097,18 +12142,14 @@ def _tep_gemv_ar_build(core, device):
                         max_abs = float((out_buf.float() - want.float()).abs().max().item())
                         scale = float(want.float().abs().max().item()) + 1e-6
                         diffs.append(rank_diff + (0 if max_abs <= max(0.5, 0.02 * scale) else 1))
-                    else:
-                        diffs.append(
-                            int((out_buf.view(torch.int16) != want.view(torch.int16)).sum())
-                        )
-        except Exception as exc:  # noqa: BLE001 - every rank must reach the post-launch vote
-            run_err = f"{type(exc).__name__}: {exc}"
-        votes = dist_comm.tp_allgather((run_err, not run_err and not any(diffs)))
+        except Exception as exc:  # noqa: BLE001 - every rank must reach the post-gather vote
+            tc_err = f"{type(exc).__name__}: {exc}"
+        votes = dist_comm.tp_allgather((tc_err, not tc_err and not any(diffs)))
 
         # Phase 3: agreed decision across all ranks.
-        run_errs = [e for e, _ in votes if e]
-        if run_errs or not all(ok for _, ok in votes):
-            detail = run_errs[0] if run_errs else f"diffs={diffs}"
+        tc_errs = [e for e, _ in votes if e]
+        if tc_errs or not all(ok for _, ok in votes):
+            detail = tc_errs[0] if tc_errs else f"diffs={diffs}"
             raise RuntimeError(f"{TEP_GEMV_AR_ENV}: self-check failed ({detail})")
         logger.info(
             f"TEP fused GEMV+Lamport AR enabled ({TEP_GEMV_AR_ENV}=1): rank {rank} of {world}, "
