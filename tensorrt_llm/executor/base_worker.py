@@ -227,6 +227,7 @@ class BaseWorker(GenerationExecutor):
         self._lora_adapter_id_locks_guard = Lock()
         self._resource_governor_queue = None
         self._collective_shutdown: Optional[bool] = None
+        self._setup_failed: bool = False
 
         if global_mpi_size() > 1:
             logger.set_rank(self.global_rank)
@@ -248,72 +249,106 @@ class BaseWorker(GenerationExecutor):
         torch.cuda.set_device(device_id)
         configure_cpu_affinity(device_id)
 
-    def setup_engine(self):
+    def setup_engine(self) -> bool:
         """
         Setup the engine for the worker.
         """
+        self._setup_failed = False
+        try:
+            if self.llm_args is None:
+                raise ValueError(
+                    "llm_args is required to set up the worker engine")
+            if self._backend != "pytorch":
+                raise ValueError(f"Unsupported backend config: {self._backend}")
 
-        if self.llm_args is None:
-            raise ValueError("llm_args is required to set up the worker engine")
-        if self._backend != "pytorch":
-            raise ValueError(f"Unsupported backend config: {self._backend}")
+            from tensorrt_llm._torch.pyexecutor.model_loader import \
+                construct_checkpoint_loader
+            from tensorrt_llm._torch.pyexecutor.py_executor_creator import \
+                create_py_executor
 
+            self._configure_device()
+            self.mapping = self.llm_args.parallel_config.to_mapping()
+            self.checkpoint_loader = construct_checkpoint_loader(
+                self.llm_args.checkpoint_loader,
+                self.llm_args.checkpoint_format,
+                mx_config=self.llm_args.mx_config,
+                checkpoint_io_policy=self.llm_args.checkpoint_io_policy,
+                load_format=self.llm_args.load_format,
+                partial_model_loading=self.llm_args.is_partial_model_loading,
+            )
+            args = {
+                "llm_args": self.llm_args,
+                "checkpoint_dir": self._hf_model_dir,
+                "tokenizer": self._tokenizer,
+            }
+            if self._resource_governor_queue is not None:
+                args["resource_governor_queue"] = self._resource_governor_queue
 
-        from tensorrt_llm._torch.pyexecutor.model_loader import \
-            construct_checkpoint_loader
-        from tensorrt_llm._torch.pyexecutor.py_executor_creator import \
-            create_py_executor
+            self.max_seq_len = self.llm_args.max_seq_len
+            self.engine = create_py_executor(**args)
+            if self.llm_args.speculative_config is not None:
+                self._speculative_prompt_embeds_reason = (
+                    _speculative_prompt_embeds_unsupported_reason(
+                        self.llm_args, self.engine))
+            # Model construction may update the maximum sequence length.
+            if self.engine.max_seq_len is not None:
+                self.max_seq_len = self.engine.max_seq_len
 
-        self._configure_device()
-        self.mapping = self.llm_args.parallel_config.to_mapping()
-        self.checkpoint_loader = construct_checkpoint_loader(
-            self.llm_args.checkpoint_loader,
-            self.llm_args.checkpoint_format,
-            mx_config=self.llm_args.mx_config,
-            checkpoint_io_policy=self.llm_args.checkpoint_io_policy,
-            load_format=self.llm_args.load_format,
-            partial_model_loading=self.llm_args.is_partial_model_loading,
-        )
-        args = {
-            "llm_args": self.llm_args,
-            "checkpoint_dir": self._hf_model_dir,
-            "tokenizer": self._tokenizer,
-        }
-        if self._resource_governor_queue is not None:
-            args["resource_governor_queue"] = self._resource_governor_queue
+            self._lora_manager: Optional[LoraManager] = None
 
-        self.max_seq_len = self.llm_args.max_seq_len
-        self.engine = create_py_executor(**args)
-        if self.llm_args.speculative_config is not None:
-            self._speculative_prompt_embeds_reason = (
-                _speculative_prompt_embeds_unsupported_reason(
-                    self.llm_args, self.engine))
-        # Model construction may update the maximum sequence length.
-        if self.engine.max_seq_len is not None:
-            self.max_seq_len = self.engine.max_seq_len
+            if self._lora_config is not None:
+                from tensorrt_llm._torch.pyexecutor.resource_manager import (
+                    PeftCacheManager, ResourceManager, ResourceManagerType)
+                engine: "PyExecutor" = self.engine
+                resources: ResourceManager = engine.resource_manager
+                peft_cache_manager: PeftCacheManager = resources.resource_managers.get(
+                    ResourceManagerType.PEFT_CACHE_MANAGER)
+                self._lora_manager = peft_cache_manager.get_lora_manager()
+                lora_model_config = engine.model_engine.lora_model_config
+                assert lora_model_config is not None
+                self._lora_model_config = lora_model_config
 
-        self._lora_manager: Optional[LoraManager] = None
+            self._collective_shutdown = self._engine_uses_collective_shutdown()
+            return self._collective_shutdown
+        except BaseException:
+            self._setup_failed = True
+            self._collective_shutdown = False
+            self._quarantine_failed_setup_engine()
+            raise
 
-        if self._lora_config is not None:
-            from tensorrt_llm._torch.pyexecutor.resource_manager import (
-                PeftCacheManager, ResourceManager, ResourceManagerType)
-            engine: "PyExecutor" = self.engine
-            resources: ResourceManager = engine.resource_manager
-            peft_cache_manager: PeftCacheManager = resources.resource_managers.get(
-                ResourceManagerType.PEFT_CACHE_MANAGER)
-            self._lora_manager = peft_cache_manager.get_lora_manager()
-            lora_model_config = engine.model_engine.lora_model_config
-            assert lora_model_config is not None
-            self._lora_model_config = lora_model_config
-
-        self._collective_shutdown = self._engine_uses_collective_shutdown()
+    def _quarantine_failed_setup_engine(self) -> None:
+        """Retain exported peer buffers after failed setup without blocking on a peer collective."""
+        engine = getattr(self, "engine", None)
+        if engine is None:
+            return
+        session = getattr(engine, "_peer_offload_session", None)
+        if session is not None:
+            quarantine = getattr(session, "quarantine", None)
+            if callable(quarantine):
+                quarantine()
+            else:
+                session.close_collective(collective_safe=False)
+            engine._peer_offload_session = None
 
     def _engine_uses_collective_shutdown(self) -> bool:
         """Return whether this rank's constructed engine requires collective teardown."""
-        return bool(
-            uses_collective_shutdown(getattr(self, "llm_args", None))
-            or getattr(getattr(self, "engine", None), "_peer_offload_session",
-                       None) is not None)
+        engine = getattr(self, "engine", None)
+        if engine is not None:
+            cap = getattr(engine, "uses_collective_shutdown", None)
+            if isinstance(cap, bool):
+                return cap
+            if getattr(engine, "_peer_offload_session", None) is not None:
+                return True
+        return bool(uses_collective_shutdown(getattr(self, "llm_args", None)))
+
+    def _should_use_collective_shutdown(self) -> bool:
+        """Return whether shutdown should execute the all-rank collective protocol."""
+        if getattr(self, "_setup_failed", False):
+            return False
+        agreed = getattr(self, "_collective_shutdown", None)
+        if agreed is not None:
+            return bool(agreed)
+        return self._engine_uses_collective_shutdown()
 
     def await_responses(self, timeout: Optional[float] = None) -> list:
         return self.engine.await_responses(timeout=datetime.timedelta(
@@ -1783,11 +1818,26 @@ class BaseWorker(GenerationExecutor):
     def shutdown(self):
         if self.doing_shutdown:
             return
-        agreed = getattr(self, "_collective_shutdown", None)
-        if not (bool(agreed) if agreed is not None else bool(
+        if getattr(self, "_setup_failed", False):
+            self.doing_shutdown = True
+            quarantine = getattr(self, "_quarantine_failed_setup_engine", None)
+            if callable(quarantine):
+                quarantine()
+            return
+        if callable(getattr(self, "_should_use_collective_shutdown", None)):
+            use_collective = self._should_use_collective_shutdown()
+        elif getattr(self, "_collective_shutdown", None) is not None:
+            use_collective = bool(self._collective_shutdown)
+        elif isinstance(
+                getattr(getattr(self, "engine", None),
+                        "uses_collective_shutdown", None), bool):
+            use_collective = self.engine.uses_collective_shutdown
+        else:
+            use_collective = bool(
                 uses_collective_shutdown(getattr(self, "llm_args", None))
                 or getattr(getattr(self, "engine", None),
-                           "_peer_offload_session", None) is not None)):
+                           "_peer_offload_session", None) is not None)
+        if not use_collective:
             self._shutdown_rank_local()
             return
         self.doing_shutdown = True

@@ -242,6 +242,7 @@ def test_declined_negotiation_reserves_zero_and_startup_votes(monkeypatch):
     monkeypatch.setattr(po_mod, "IS_CUTLASS_DSL_AVAILABLE", True)
     monkeypatch.setattr(po_mod, "_sm_supported", lambda _dev=None: True)
     monkeypatch.setattr(csa2_backend, "is_sm_100f", lambda: True)
+    monkeypatch.setattr(csa2_backend, "get_sm_version", lambda: 103)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
         torch.cuda,
@@ -782,32 +783,38 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
     finally:
         _cleanup_fake_ipc(buf4c, ka4c)
 
-    # 5) PeerBuffers._create_ipc partial-open rollback closes peer imports & votes BEFORE cudaFree.
-    events5: list[str] = []
-    created5: list[IpcMemory] = []
+    # 4c) PeerOffloadV2Channel.close(retain_ipc=True) must still quarantine its IPC export even
+    #     when _drain_local() raises, so __del__ never frees exported memory after _closed=True.
+    buf4e, ka4e = _make_ipc_buf()
+    ch4e = PeerOffloadV2Channel.__new__(PeerOffloadV2Channel)
+    ch4e._closed = False
+    ch4e._keepalive = buf4e
+    ch4e._drain_local = lambda: (_ for _ in ()).throw(RuntimeError("channel drain boom"))  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="channel drain boom"):
+            ch4e.close(retain_ipc=True)
+        assert ch4e._closed is True and ch4e._keepalive is None
+        assert ka4e.open_ipc is False
+        assert ka4e in po_mod._RETAINED_IPC_OWNERS
+    finally:
+        _cleanup_fake_ipc(buf4e, ka4e)
+
+    # 5) PeerBuffers._create_ipc partial-open rollback & open-status exception quarantine.
     orig_adopt = IpcMemory.adopt_local_buffer
 
-    def _spy_adopt(self, ptr, size):
-        created5.append(self)
-        orig_adopt(self, ptr, size)
+    def _run_create_ipc_case(ag_fn, *, malloc_ptr: int, open_ptr: int):
+        events: list[str] = []
+        created: list[IpcMemory] = []
 
-    ag_calls = [0]
+        def _spy_adopt(self, ptr, size):
+            created.append(self)
+            orig_adopt(self, ptr, size)
 
-    def _fake_ag(val):
-        ag_calls[0] += 1
-        if ag_calls[0] == 1:
-            return [b"h0", b"h1"]
-        if ag_calls[0] == 2:
-            return [True, False]  # peer failed to open rank 0's handle
-        events5.append(f"vote:{val}")
-        return [val, True]
-
-    dist5 = SimpleNamespace(tp_allgather=_fake_ag)
-    try:
+        dist_local = SimpleNamespace(tp_allgather=ag_fn)
         with (
             mock.patch(
                 "tensorrt_llm._torch.distributed.communicator.Distributed.get",
-                return_value=dist5,
+                return_value=dist_local,
             ),
             mock.patch.object(IpcMemory, "adopt_local_buffer", _spy_adopt),
             mock.patch.object(
@@ -820,7 +827,7 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
             mock.patch.object(
                 cudart,
                 "cudaMalloc",
-                return_value=(cudart.cudaError_t.cudaSuccess, 0x3000),
+                return_value=(cudart.cudaError_t.cudaSuccess, malloc_ptr),
             ),
             mock.patch.object(
                 cudart,
@@ -835,13 +842,13 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
             mock.patch.object(
                 cudart,
                 "cudaIpcOpenMemHandle",
-                return_value=(cudart.cudaError_t.cudaSuccess, 0x4000),
+                return_value=(cudart.cudaError_t.cudaSuccess, open_ptr),
             ),
             mock.patch.object(
                 cudart,
                 "cudaIpcCloseMemHandle",
                 side_effect=lambda p: (
-                    events5.append(f"close:{hex(p)}"),
+                    events.append(f"close:{hex(p)}"),
                     (cudart.cudaError_t.cudaSuccess,),
                 )[1],
             ),
@@ -849,30 +856,42 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
                 cudart,
                 "cudaFree",
                 side_effect=lambda p: (
-                    events5.append(f"free:{hex(p)}"),
+                    events.append(f"free:{hex(p)}"),
                     (cudart.cudaError_t.cudaSuccess,),
                 )[1],
             ),
         ):
-            assert PeerBuffers._create_ipc(m_ok, 4096) is None
-        assert len(created5) == 1
+            result = PeerBuffers._create_ipc(m_ok, 4096)
+        return result, events, created
+
+    # 5a) Partial-open rollback closes peer imports & votes BEFORE cudaFree.
+    ag_calls = [0]
+    vote_events5: list[str] = []
+
+    def _fake_ag(val):
+        ag_calls[0] += 1
+        if ag_calls[0] == 1:
+            return [b"h0", b"h1"]
+        if ag_calls[0] == 2:
+            return [True, False]  # peer failed to open rank 0's handle
+        vote_events5.append(f"vote:{val}")
+        return [val, True]
+
+    created5: list[IpcMemory] = []
+    try:
+        res5, events5, created5 = _run_create_ipc_case(_fake_ag, malloc_ptr=0x3000, open_ptr=0x4000)
+        assert res5 is None and len(created5) == 1
         ka5 = created5[0]
-        assert events5 == ["close:0x4000", "vote:True", "free:0x3000"]
+        assert events5 == ["close:0x4000", "free:0x3000"] and vote_events5 == ["vote:True"]
         assert ka5.open_ipc is False and ka5.local_ptr == 0
         assert id(ka5) not in IpcMemory._live
     finally:
         _cleanup_fake_ipc(*created5)
 
-    # 5b) PeerBuffers._create_ipc partial-open rollback when peer votes False on close ([True, False])
-    #     must NOT call cudaFree and must retain the export with live accounting intact.
-    events5b: list[str] = []
-    created5b: list[IpcMemory] = []
-
-    def _spy_adopt5b(self, ptr, size):
-        created5b.append(self)
-        orig_adopt(self, ptr, size)
-
+    # 5b) Partial-open rollback when peer votes False on close ([True, False]) must NOT call
+    #     cudaFree and must retain the export with live accounting intact.
     ag_calls5b = [0]
+    vote_events5b: list[str] = []
 
     def _fake_ag5b(val):
         ag_calls5b[0] += 1
@@ -880,34 +899,55 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
             return [b"h0", b"h1"]
         if ag_calls5b[0] == 2:
             return [True, False]
-        events5b.append(f"vote:{val}")
+        vote_events5b.append(f"vote:{val}")
         return [val, False]  # peer failed to close its import
 
-    dist5b = SimpleNamespace(tp_allgather=_fake_ag5b)
+    created5b: list[IpcMemory] = []
+    try:
+        res5b, events5b, created5b = _run_create_ipc_case(
+            _fake_ag5b, malloc_ptr=0x3100, open_ptr=0x4100
+        )
+        assert res5b is None and len(created5b) == 1
+        ka5b = created5b[0]
+        assert events5b == ["close:0x4100"] and vote_events5b == ["vote:True"]
+        assert ka5b.open_ipc is False and ka5b.local_ptr == 0x3100
+        assert ka5b in pb_mod._RETAINED_FAILED_IPC
+        assert id(ka5b) in IpcMemory._live
+    finally:
+        _cleanup_fake_ipc(*created5b)
+
+    # 5c) If the open-status tp_allgather raises after peer handles may be imported, disable
+    #     destructor cleanup, retain the export, do NOT call cudaFree or another collective.
+    ag_calls5c = [0]
+    created5c: list[IpcMemory] = []
+
+    def _fake_ag5c(val):
+        ag_calls5c[0] += 1
+        if ag_calls5c[0] == 1:
+            return [b"h0", b"h1"]
+        raise RuntimeError("open-status vote crashed")
+
+    def _spy_adopt5c(self, ptr, size):
+        created5c.append(self)
+        orig_adopt(self, ptr, size)
+
+    events5c: list[str] = []
     try:
         with (
             mock.patch(
                 "tensorrt_llm._torch.distributed.communicator.Distributed.get",
-                return_value=dist5b,
+                return_value=SimpleNamespace(tp_allgather=_fake_ag5c),
             ),
-            mock.patch.object(IpcMemory, "adopt_local_buffer", _spy_adopt5b),
+            mock.patch.object(IpcMemory, "adopt_local_buffer", _spy_adopt5c),
             mock.patch.object(
-                cudart,
-                "cudaGetDevice",
-                return_value=(cudart.cudaError_t.cudaSuccess, 0),
+                cudart, "cudaGetDevice", return_value=(cudart.cudaError_t.cudaSuccess, 0)
             ),
             mock.patch.object(ipc_utils_mod, "_ipc_mem_handle_to_bytes", return_value=b"h0"),
             mock.patch.object(ipc_utils_mod, "_ipc_mem_handle_from_bytes", return_value=b"h1"),
             mock.patch.object(
-                cudart,
-                "cudaMalloc",
-                return_value=(cudart.cudaError_t.cudaSuccess, 0x3100),
+                cudart, "cudaMalloc", return_value=(cudart.cudaError_t.cudaSuccess, 0x3200)
             ),
-            mock.patch.object(
-                cudart,
-                "cudaMemset",
-                return_value=(cudart.cudaError_t.cudaSuccess,),
-            ),
+            mock.patch.object(cudart, "cudaMemset", return_value=(cudart.cudaError_t.cudaSuccess,)),
             mock.patch.object(
                 cudart,
                 "cudaIpcGetMemHandle",
@@ -916,34 +956,26 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
             mock.patch.object(
                 cudart,
                 "cudaIpcOpenMemHandle",
-                return_value=(cudart.cudaError_t.cudaSuccess, 0x4100),
-            ),
-            mock.patch.object(
-                cudart,
-                "cudaIpcCloseMemHandle",
-                side_effect=lambda p: (
-                    events5b.append(f"close:{hex(p)}"),
-                    (cudart.cudaError_t.cudaSuccess,),
-                )[1],
+                return_value=(cudart.cudaError_t.cudaSuccess, 0x4200),
             ),
             mock.patch.object(
                 cudart,
                 "cudaFree",
                 side_effect=lambda p: (
-                    events5b.append(f"free:{hex(p)}"),
+                    events5c.append(f"free:{hex(p)}"),
                     (cudart.cudaError_t.cudaSuccess,),
                 )[1],
             ),
         ):
-            assert PeerBuffers._create_ipc(m_ok, 4096) is None
-        assert len(created5b) == 1
-        ka5b = created5b[0]
-        assert events5b == ["close:0x4100", "vote:True"]
-        assert ka5b.open_ipc is False and ka5b.local_ptr == 0x3100
-        assert ka5b in pb_mod._RETAINED_FAILED_IPC
-        assert id(ka5b) in IpcMemory._live
+            with pytest.raises(RuntimeError, match="open-status vote crashed"):
+                PeerBuffers._create_ipc(m_ok, 4096)
+        assert ag_calls5c[0] == 2 and not events5c and len(created5c) == 1
+        ka5c = created5c[0]
+        assert ka5c.open_ipc is False and ka5c.local_ptr == 0x3200
+        assert ka5c in pb_mod._RETAINED_FAILED_IPC
+        assert id(ka5c) in IpcMemory._live
     finally:
-        _cleanup_fake_ipc(*created5b)
+        _cleanup_fake_ipc(*created5c)
 
     # 6) PyExecutor.terminal_cleanup votes collective_safe across TP ranks before close_collective
     #    so a prepare_cleanup failure on one rank never strands its peer in a collective vote.
@@ -978,7 +1010,18 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
     import weakref
 
     class _FakeMnnvlOwner:
-        pass
+        def __init__(self, *, fail_close: bool = False) -> None:
+            self.fail_close = fail_close
+            self.closed = 0
+            self.quarantined = 0
+
+        def close(self) -> None:
+            self.closed += 1
+            if self.fail_close:
+                raise RuntimeError("mnnvl unmap failed")
+
+        def quarantine(self) -> None:
+            self.quarantined += 1
 
     mnnvl_owner = _FakeMnnvlOwner()
     owner_ref = weakref.ref(mnnvl_owner)
@@ -995,10 +1038,88 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
         del mnnvl_owner
         gc.collect()
         assert owner_ref() is not None
+        assert owner_ref().quarantined == 1 and owner_ref().closed == 0
         assert mnnvl_buf in po_mod._RETAINED_IPC_OWNERS
         assert mnnvl_buf._keepalive is owner_ref()
     finally:
         _cleanup_fake_ipc(mnnvl_buf)
+
+    # 7b) Explicit MNNVL release failure during collective teardown must preserve ownership,
+    #     quarantine the failed owner, vote False in all_freed, and raise RuntimeError.
+    mnnvl_bad = _FakeMnnvlOwner(fail_close=True)
+    mnnvl_bad_buf = PeerBuffers(0x5100, [0x5100, 0x6100], 4096, PeerTransport.MNNVL, mnnvl_bad)
+    votes_7b: list[bool] = []
+    dist_7b = SimpleNamespace(tp_allgather=lambda ok: (votes_7b.append(ok), [ok, True])[1])
+    try:
+        with mock.patch(
+            "tensorrt_llm._torch.distributed.communicator.Distributed.get",
+            return_value=dist_7b,
+        ):
+            with pytest.raises(RuntimeError, match="MNNVL close.*mnnvl unmap failed"):
+                PeerBuffers.close_many_two_phase([mnnvl_bad_buf], m_ok, collective_safe=True)
+        assert votes_7b == [True, False]
+        assert mnnvl_bad.closed == 1 and mnnvl_bad.quarantined == 1
+        assert mnnvl_bad_buf._keepalive is mnnvl_bad
+        assert mnnvl_bad_buf in po_mod._RETAINED_IPC_OWNERS
+    finally:
+        _cleanup_fake_ipc(mnnvl_bad_buf)
+
+    # 7c) Explicit MNNVL release success during collective teardown calls close() once, detaches
+    #     ownership, and votes True in all_freed.
+    mnnvl_good = _FakeMnnvlOwner(fail_close=False)
+    mnnvl_good_buf = PeerBuffers(0x5200, [0x5200, 0x6200], 4096, PeerTransport.MNNVL, mnnvl_good)
+    votes_7c: list[bool] = []
+    dist_7c = SimpleNamespace(tp_allgather=lambda ok: (votes_7c.append(ok), [ok, True])[1])
+    with mock.patch(
+        "tensorrt_llm._torch.distributed.communicator.Distributed.get",
+        return_value=dist_7c,
+    ):
+        PeerBuffers.close_many_two_phase([mnnvl_good_buf], m_ok, collective_safe=True)
+    assert votes_7c == [True, True]
+    assert mnnvl_good.closed == 1 and mnnvl_good.quarantined == 0
+    assert mnnvl_good_buf._keepalive is None
+
+    # 7d) MnnvlMemory.close_mnnvl_memory retains allocated_map as BROKEN when unmap fails,
+    #     and MnnvlMemory.close() sets _quarantined on failure and _closed on success.
+    from tensorrt_llm._torch.distributed import mnnvl_memory as mnnvl_mod
+
+    rec_ptr = 0xDEAD0001
+    fake_rec = mnnvl_mod._MnnvlAllocationRecord(
+        comm=None,
+        comm_size=2,
+        comm_rank=0,
+        comm_membership=(0, 1),
+        aligned_size=4096,
+        mem_handles=[1, 2],
+        start_address=0xDEAD0000,
+        rank_stride=4096,
+        address_offset=0,
+        state=mnnvl_mod._MnnvlAllocationState.MAPPED,
+    )
+    mnnvl_mod.MnnvlMemory.allocated_map[rec_ptr] = fake_rec
+    mnnvl_mod.MnnvlMemory.address_refcnt[0xDEAD0000] = 2
+    try:
+        mem_obj = mnnvl_mod.MnnvlMemory.__new__(mnnvl_mod.MnnvlMemory)
+        mem_obj.ptr = rec_ptr
+        mem_obj._closed = False
+        mem_obj._quarantined = False
+        with mock.patch.object(
+            mnnvl_mod.MnnvlMemory,
+            "_unmap_and_release_handles",
+            side_effect=RuntimeError("cuMemUnmap failed"),
+        ):
+            with pytest.raises(RuntimeError, match="cuMemUnmap failed"):
+                mem_obj.close()
+        assert mem_obj._quarantined is True and mem_obj._closed is False
+        assert rec_ptr in mnnvl_mod.MnnvlMemory.allocated_map
+        assert fake_rec.state is mnnvl_mod._MnnvlAllocationState.BROKEN
+        assert mnnvl_mod.MnnvlMemory.address_refcnt[0xDEAD0000] == 2
+        # Subsequent close() / __del__ on a quarantined MnnvlMemory is a no-op.
+        mem_obj.close()
+        mem_obj.__del__()
+    finally:
+        mnnvl_mod.MnnvlMemory.allocated_map.pop(rec_ptr, None)
+        mnnvl_mod.MnnvlMemory.address_refcnt.pop(0xDEAD0000, None)
 
     # 8) Exception during create_collective()'s tp_allgather(jit_ok) vote must quarantine both
     #    live IPC channel buffers with open_ipc=False without calling cudaFree.
@@ -1020,6 +1141,7 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
                 "tensorrt_llm._torch.distributed.communicator.Distributed.get",
                 return_value=SimpleNamespace(tp_allgather=_ag_jit_crash),
             ),
+            mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
             mock.patch.object(po_mod, "_resolve_cuda_device", return_value=torch.device("cpu")),
             mock.patch.object(po_mod, "peer_offload_v2_scenario_eligible", return_value=True),
             mock.patch.object(po_mod, "_probe_local_transport", return_value="ipc"),
@@ -1055,6 +1177,216 @@ def test_two_phase_ipc_teardown_error_handling(monkeypatch):
         assert pay_ka8 in po_mod._RETAINED_IPC_OWNERS and res_ka8 in po_mod._RETAINED_IPC_OWNERS
     finally:
         _cleanup_fake_ipc(pay_b8, pay_ka8, res_b8, res_ka8)
+
+    # 8b) If PeerBuffers.create() raises for res_bufs after pay_bufs succeeded, quarantine
+    #     pay_bufs immediately without starting another collective or calling cudaFree.
+    pay_b8b, pay_ka8b = _make_ipc_buf()
+    freed8b: list[int] = []
+    ag8b = [0]
+
+    def _ag_8b(val):
+        ag8b[0] += 1
+        return [val, val]
+
+    create_calls8b = [0]
+
+    def _create_8b(*_a, **_kw):
+        create_calls8b[0] += 1
+        if create_calls8b[0] == 1:
+            return pay_b8b
+        raise RuntimeError("res buffer create crashed")
+
+    try:
+        with (
+            mock.patch(
+                "tensorrt_llm._torch.distributed.communicator.Distributed.get",
+                return_value=SimpleNamespace(tp_allgather=_ag_8b),
+            ),
+            mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+            mock.patch.object(po_mod, "_resolve_cuda_device", return_value=torch.device("cpu")),
+            mock.patch.object(po_mod, "peer_offload_v2_scenario_eligible", return_value=True),
+            mock.patch.object(po_mod, "_probe_local_transport", return_value="ipc"),
+            mock.patch.object(po_mod, "_device_num_sms", return_value=132),
+            mock.patch.object(
+                po_mod, "_alloc_pinned_mapped", return_value=(torch.zeros(1, dtype=torch.int32), 1)
+            ),
+            mock.patch.object(PeerBuffers, "create", side_effect=_create_8b),
+            mock.patch.object(
+                cudart,
+                "cudaFree",
+                side_effect=lambda p: (freed8b.append(p), (cudart.cudaError_t.cudaSuccess,))[1],
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="res buffer create crashed"):
+                PeerOffloadV2Session.create_collective(
+                    m_ok,
+                    sparse_attention_config=SimpleNamespace(
+                        algorithm="csa2", get_kv_cache_offload_config=lambda: None
+                    ),
+                    max_num_tokens=4096,
+                    device=torch.device("cpu"),
+                )
+        assert ag8b[0] == 1 and not freed8b
+        assert pay_ka8b.open_ipc is False and pay_ka8b in po_mod._RETAINED_IPC_OWNERS
+    finally:
+        _cleanup_fake_ipc(pay_b8b, pay_ka8b)
+
+    # 9) Env var validation rejects malformed/out-of-range overrides and agrees across ranks before
+    #    allocating peer buffers, while preserving documented zero-disable values.
+    import os
+
+    with mock.patch.dict(os.environ, {po_mod.PEER_OFFLOAD_V2_TIMEOUT_MS_ENV: "-1"}):
+        with pytest.raises(
+            ValueError, match="TRTLLM_CSA2_PEER_OFFLOAD_TIMEOUT_MS.*\\[1, 600000\\]"
+        ):
+            po_mod.peer_offload_v2_timeout_ms()
+    with mock.patch.dict(os.environ, {po_mod.PEER_OFFLOAD_V2_PAY_MB_ENV: "not_an_int"}):
+        with pytest.raises(ValueError, match="TRTLLM_CSA2_PEER_OFFLOAD_PAY_MB"):
+            po_mod.peer_offload_v2_slot_bytes()
+    with mock.patch.dict(os.environ, {po_mod.PEER_OFFLOAD_V2_ENV: "0"}):
+        assert po_mod.peer_offload_v2_min_gap_us() == 0 and not po_mod.peer_offload_v2_enabled()
+    with mock.patch.dict(
+        os.environ,
+        {po_mod.PEER_OFFLOAD_V2_ENV: "1", po_mod.PEER_OFFLOAD_V2_MIN_GAP_ENV: "0"},
+    ):
+        assert po_mod.peer_offload_v2_min_gap_us() == 0 and not po_mod.peer_offload_v2_enabled()
+
+    # Peer rank env ValueError votes error across ranks and aborts before any buffer allocation.
+    create_called9: list[bool] = []
+    with (
+        mock.patch(
+            "tensorrt_llm._torch.distributed.communicator.Distributed.get",
+            return_value=SimpleNamespace(
+                tp_allgather=lambda v: [
+                    v,
+                    (False, "Invalid TRTLLM_CSA2_PEER_OFFLOAD_PAY_MB", None, 0, 0, 0, 0, 0, False),
+                ]
+            ),
+        ),
+        mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        mock.patch.object(po_mod, "_resolve_cuda_device", return_value=torch.device("cpu")),
+        mock.patch.object(po_mod, "peer_offload_v2_scenario_eligible", return_value=True),
+        mock.patch.object(po_mod, "_probe_local_transport", return_value="ipc"),
+        mock.patch.object(po_mod, "_device_num_sms", return_value=132),
+        mock.patch.object(
+            po_mod, "_alloc_pinned_mapped", return_value=(torch.zeros(1, dtype=torch.int32), 1)
+        ),
+        mock.patch.object(
+            PeerBuffers, "create", side_effect=lambda *_a, **_kw: create_called9.append(True)
+        ),
+    ):
+        with pytest.raises(ValueError, match="peer rank.*TRTLLM_CSA2_PEER_OFFLOAD_PAY_MB"):
+            PeerOffloadV2Session.create_collective(
+                m_ok,
+                sparse_attention_config=SimpleNamespace(
+                    algorithm="csa2", get_kv_cache_offload_config=lambda: None
+                ),
+                max_num_tokens=4096,
+                device=torch.device("cpu"),
+            )
+    assert not create_called9
+
+    # 10) Preflight CUDA RuntimeError on one rank turns into a clean collective refusal vote
+    #     instead of skipping the allgather and stranding the healthy peer.
+    with (
+        mock.patch(
+            "tensorrt_llm._torch.distributed.communicator.Distributed.get",
+            return_value=SimpleNamespace(
+                tp_allgather=lambda v: [v, (True, None, "ipc", 500, 1, 1, 132, 30000, True)]
+            ),
+        ),
+        mock.patch.object(
+            po_mod, "_resolve_cuda_device", side_effect=RuntimeError("cuda query failed")
+        ),
+    ):
+        assert (
+            PeerOffloadV2Session.create_collective(
+                m_ok,
+                sparse_attention_config=SimpleNamespace(
+                    algorithm="csa2", get_kv_cache_offload_config=lambda: None
+                ),
+                max_num_tokens=4096,
+                device=torch.device("cpu"),
+            )
+            is None
+        )
+
+    # 11) Foreign IPC/MNNVL views raising cudaMallocAsync "ptr not found in ptr_info" on
+    #     record_stream() are tolerated in _record_stream() while PyTorch-owned tensors still
+    #     track and unrelated RuntimeErrors still propagate.
+    from tensorrt_llm._torch.modules.multi_stream_utils import _record_stream
+
+    tracked: list[str] = []
+
+    class _FakeCudaTensor(torch.Tensor):
+        _tag: str
+        _err: str | None
+
+        @staticmethod
+        def __new__(cls, tag: str, *, err: str | None = None):
+            t = torch.Tensor._make_subclass(cls, torch.zeros(1), require_grad=False)
+            t._tag = tag
+            t._err = err
+            return t
+
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+        def record_stream(self, _stream) -> None:
+            if self._err is not None:
+                raise RuntimeError(self._err)
+            tracked.append(self._tag)
+
+    with mock.patch.object(
+        torch.cuda.memory, "get_allocator_backend", return_value="cudaMallocAsync"
+    ):
+        _record_stream(
+            (
+                _FakeCudaTensor("owned"),
+                _FakeCudaTensor("ipc_view", err="ptr not found in ptr_info"),
+            ),
+            object(),  # type: ignore[arg-type]
+        )
+        assert tracked == ["owned"]
+        with pytest.raises(RuntimeError, match="unrelated stream error"):
+            _record_stream(
+                _FakeCudaTensor("bad", err="unrelated stream error"),
+                object(),  # type: ignore[arg-type]
+            )
+
+    # 12) _check_peer_offload_startup_fault agrees across TP ranks before _start_worker:
+    #     when one rank faults and the peer is healthy, NEITHER reaches _start_worker;
+    #     when both are healthy, BOTH reach _start_worker.
+    from tensorrt_llm._torch.pyexecutor.py_executor_creator import _check_peer_offload_startup_fault
+
+    started_faulted: list[int] = []
+    sess_fault = SimpleNamespace(
+        check_fault=lambda *, sync=False: (_ for _ in ()).throw(
+            PeerOffloadTimeoutError("warmup fault on rank 0")
+        )
+    )
+    sess_ok = SimpleNamespace(check_fault=lambda *, sync=False: None)
+    dist_r0 = SimpleNamespace(rank=0, tp_allgather=lambda msg: [msg, None])
+    dist_r1 = SimpleNamespace(
+        rank=1,
+        tp_allgather=lambda msg: ["rank 0: PeerOffloadTimeoutError: warmup fault on rank 0", msg],
+    )
+    with pytest.raises(PeerOffloadTimeoutError, match="warmup fault on rank 0"):
+        _check_peer_offload_startup_fault(sess_fault, dist_r0)
+        started_faulted.append(0)
+    with pytest.raises(RuntimeError, match="startup fault check failed on peer rank"):
+        _check_peer_offload_startup_fault(sess_ok, dist_r1)
+        started_faulted.append(1)
+    assert started_faulted == []
+
+    started_healthy: list[int] = []
+    for r in (0, 1):
+        _check_peer_offload_startup_fault(
+            sess_ok, SimpleNamespace(rank=r, tp_allgather=lambda _msg: [None, None])
+        )
+        started_healthy.append(r)
+    assert started_healthy == [0, 1]
 
 
 @pytest.mark.cpu_only
@@ -1161,8 +1493,12 @@ def test_planner_metadata_prep_and_executor_timeout_contracts():
     meta.csa2_request_query_ranges = [(0, 1024)]
     meta.csa2_num_context_requests = 1
     meta.csa2_request_start_positions = [131072]
+    meta.csa2_token_requests = torch.zeros(1, dtype=torch.int32)
     meta._peer_offload_session = fake_session
-    with mock.patch("tensorrt_llm._utils.get_sm_version", return_value=103):
+    with mock.patch(
+        "tensorrt_llm._torch.attention.backends.sparse.csa2.metadata._indexer_sm_version",
+        return_value=103,
+    ):
         meta._prepare_indexer_plans(lambda _name, arr: torch.as_tensor(arr))
     adp_counts = meta.get_adp_token_counts()
     assert len(adp_counts) == 3 + _PEER_OFFLOAD_FIELDS
@@ -1176,7 +1512,10 @@ def test_planner_metadata_prep_and_executor_timeout_contracts():
     meta.csa2_request_query_ranges = [(0, 1)]
     meta.csa2_num_context_requests = 0
     meta.csa2_request_start_positions = [2048]
-    with mock.patch("tensorrt_llm._utils.get_sm_version", return_value=103):
+    with mock.patch(
+        "tensorrt_llm._torch.attention.backends.sparse.csa2.metadata._indexer_sm_version",
+        return_value=103,
+    ):
         meta._prepare_indexer_plans(lambda _name, arr: torch.as_tensor(arr))
     gen_counts = meta.get_adp_token_counts()
     assert len(gen_counts) == 3 + _PEER_OFFLOAD_FIELDS
@@ -1288,7 +1627,17 @@ def test_planner_metadata_prep_and_executor_timeout_contracts():
     assert order == ["sync", "check"]
 
 
-def test_short_seq_receiver_does_not_skip_peer_offload():
+@pytest.mark.parametrize(
+    ("case", "num_ctx", "count", "start_pos", "vis_len"),
+    [
+        ("dummy_ctx", 1, 1, 0, 0),
+        ("dummy_gen", 0, 1, 0, 0),
+        ("short_ctx", 1, 4, 16, 8),
+    ],
+)
+def test_short_seq_receiver_does_not_skip_peer_offload(
+    case: str, num_ctx: int, count: int, start_pos: int, vis_len: int
+) -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Params
@@ -1314,59 +1663,54 @@ def test_short_seq_receiver_does_not_skip_peer_offload():
         use_v2=True,
     )
     fake_session = SimpleNamespace(is_allocated=True, is_ready=True)
-    for case, num_ctx, count, start_pos, vis_len in (
-        ("dummy_ctx", 1, 1, 0, 0),
-        ("dummy_gen", 0, 1, 0, 0),
-        ("short_ctx", 1, 4, 16, 8),
-    ):
-        called: dict[str, object] = {"offload": False, "groups": None}
+    called: dict[str, object] = {"offload": False, "groups": None}
 
-        def _fake_offload(_m, _src, groups, _plan, *_rest, _c=called):
-            _c["offload"] = True
-            _c["groups"] = tuple(groups)
+    def _fake_offload(_m, _src, groups, _plan, *_rest):
+        called["offload"] = True
+        called["groups"] = tuple(groups)
 
-        def _fail_prepare_indexer(*_args, _case=case, **_kwargs):
-            raise AssertionError(f"{_case}: short/dummy receiver must not invoke prepare_indexer")
+    def _fail_prepare_indexer(*_args, **_kwargs):
+        raise AssertionError(f"{case}: short/dummy receiver must not invoke prepare_indexer")
 
-        idx._run_groups_with_peer_offload = _fake_offload  # type: ignore[method-assign]
-        meta = SimpleNamespace(
-            is_cuda_graph=False,
-            csa2_indices={},
-            csa2_visible_lengths={0: torch.full((count,), vis_len, dtype=torch.int32, device=dev)},
-            csa2_global_max_positions={0: vis_len},
-            csa2_request_start_positions=[start_pos],
-            csa2_request_query_ranges=[(0, count)],
-            csa2_num_context_requests=num_ctx,
-            csa2_indexer_offload=plan,
-            _peer_offload_session=fake_session,
-            csa2_indexer_groups={
-                0: [CSA2IndexerGroup(True, 0, count, 0, count, None, vis_len, vis_len, None)]
-            }
-            if num_ctx
-            else {},
-            csa2_indexer_decode_planned=False,
-            mapping=Mapping(world_size=2, tp_size=2, rank=1, enable_attention_dp=True),
-            prepare_indexer=_fail_prepare_indexer,
-            global_slot_tile=lambda _l, _s, _c, pos: pos.clone(),
+    idx._run_groups_with_peer_offload = _fake_offload  # type: ignore[method-assign]
+    meta = SimpleNamespace(
+        is_cuda_graph=False,
+        csa2_indices={},
+        csa2_visible_lengths={0: torch.full((count,), vis_len, dtype=torch.int32, device=dev)},
+        csa2_global_max_positions={0: vis_len},
+        csa2_request_start_positions=[start_pos],
+        csa2_request_query_ranges=[(0, count)],
+        csa2_num_context_requests=num_ctx,
+        csa2_indexer_offload=plan,
+        _peer_offload_session=fake_session,
+        csa2_indexer_groups={
+            0: [CSA2IndexerGroup(True, 0, count, 0, count, None, vis_len, vis_len, None)]
+        }
+        if num_ctx
+        else {},
+        csa2_indexer_decode_planned=False,
+        mapping=Mapping(world_size=2, tp_size=2, rank=1, enable_attention_dp=True),
+        prepare_indexer=_fail_prepare_indexer,
+        global_slot_tile=lambda _l, _s, _c, pos: pos.clone(),
+    )
+    out = idx.sparse_attn_indexer(
+        meta,
+        torch.zeros((count, 16), dtype=torch.bfloat16, device=dev),
+        torch.zeros((count, 32, 64), dtype=torch.int8, device=dev),
+        None,
+        None,
+        torch.zeros((count, 32), dtype=torch.float32, device=dev),
+        torch.zeros((count, 32), dtype=torch.int32, device=dev),
+    )
+    assert called["offload"] is True and called["groups"] == (), case
+    if vis_len == 0:
+        assert (out == -1).all(), case
+    else:
+        assert torch.equal(
+            out[:, :vis_len],
+            torch.arange(vis_len, dtype=torch.int32, device=dev).expand(count, vis_len),
         )
-        out = idx.sparse_attn_indexer(
-            meta,
-            torch.zeros((count, 16), dtype=torch.bfloat16, device=dev),
-            torch.zeros((count, 32, 64), dtype=torch.int8, device=dev),
-            None,
-            None,
-            torch.zeros((count, 32), dtype=torch.float32, device=dev),
-            torch.zeros((count, 32), dtype=torch.int32, device=dev),
-        )
-        assert called["offload"] is True and called["groups"] == (), case
-        if vis_len == 0:
-            assert (out == -1).all(), case
-        else:
-            assert torch.equal(
-                out[:, :vis_len],
-                torch.arange(vis_len, dtype=torch.int32, device=dev).expand(count, vis_len),
-            )
-            assert (out[:, vis_len:] == -1).all()
+        assert (out[:, vis_len:] == -1).all()
 
 
 def test_emulated_4slot_validation_wraparound_rollover_and_stream_handoff():
@@ -1486,15 +1830,19 @@ def test_emulated_4slot_validation_wraparound_rollover_and_stream_handoff():
     lsegs = CSA2Indexer._offload_segments(lr, lk, h)
     lsz = -(-(lsegs[-1][0] + lsegs[-1][1]) // 256) * 256
     with torch.cuda.stream(stream_prod):
-        # Pre-warm stream_prod's caching allocator pool before queuing the GPU gate so
-        # post-delete churn allocations never trigger a synchronizing cudaMalloc behind the gate.
+        # Pre-warm stream_prod's caching allocator pool with distinct blocks per shape before
+        # queuing the GPU gate so post-delete churn allocations never trigger a synchronizing
+        # cudaMalloc behind the gate.
         _warm = [
-            torch.empty((lr, h, 64), dtype=torch.int8, device=dev),
-            torch.empty((lr, h), dtype=torch.int32, device=dev),
-            torch.empty((lk + lko, 64), dtype=torch.int8, device=dev),
-            torch.empty((5, lr + 2), dtype=torch.int32, device=dev),
-            torch.empty((lr, topk), dtype=torch.int32, device=dev),
-        ] * 4
+            (
+                torch.empty((lr, h, 64), dtype=torch.int8, device=dev),
+                torch.empty((lr, h), dtype=torch.int32, device=dev),
+                torch.empty((lk + lko, 64), dtype=torch.int8, device=dev),
+                torch.empty((5, lr + 2), dtype=torch.int32, device=dev),
+                torch.empty((lr, topk), dtype=torch.int32, device=dev),
+            )
+            for _ in range(4)
+        ]
         del _warm
         l_qd = torch.randint(-120, 120, (lr, h, 64), dtype=torch.int8, device=dev)
         l_qs = torch.randint(0, 1000, (lr, h), dtype=torch.int32, device=dev)
@@ -1539,6 +1887,8 @@ def test_emulated_4slot_validation_wraparound_rollover_and_stream_handoff():
             _ = torch.full((lk + lko, 64), -1, dtype=torch.int8, device=dev)
             _ = torch.full((5, lr + 2), -1, dtype=torch.int32, device=dev)
             _ = torch.full((lr, topk), -1, dtype=torch.int32, device=dev)
+    # Order allocator churn strictly before gate release so missing record_stream() reliably fails.
+    stream_rel.wait_stream(stream_prod)
     with torch.cuda.stream(stream_rel):
         life_gate_s.push_results_and_ack(life_gate_src)
     with torch.cuda.stream(stream_alt):
@@ -1650,6 +2000,46 @@ def test_bounded_timeout_slot_sanitization_and_fault_suppression():
     res_r.copy_if_ok(private_res, res_v1, fallback_word=-1)
     torch.cuda.synchronize()
     assert torch.all(private_bnd == 0) and torch.all(private_res == -1)
+    #    (c) Exercise the CSA2Indexer._score_offload_parts() call site directly after payload
+    #        timeout: overwrite the exported bounds segment with a nonzero sentinel and confirm
+    #        _score_prefill_rows() still receives strictly zeroed private bounds.
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Params
+
+    idx_h, idx_r, idx_k = 4, 4, 8
+    idx_layout = CSA2Layout(
+        compress_ratios=(2,),
+        kv_source_layer_ids=(0,),
+        index_source_layer_ids=(0,),
+        index_topk=8,
+        index_heads=idx_h,
+        index_head_dim=64,
+    )
+    idx_opts = CSA2Params(
+        layout=idx_layout, skip_indexer_for_short_seqs=False, enable_heuristic_topk=False
+    )
+    idx_obj = CSA2Indexer(idx_layout, layer_idx=0, heads=idx_h, head_dim=64, options=idx_opts)
+    idx_part = CSA2OffloadPart(0, 0, idx_r, 0, idx_k, idx_k, False, False)
+    idx_plan = CSA2PeerOffload(
+        sender=0, receiver=1, parts=(idx_part,), gap_us=1000.0, shipped_us=500.0, use_v2=True
+    )
+    idx_sz = idx_obj._offload_part_bytes(idx_part, idx_h)
+    _, _, _, pay_r_idx = _emulated_pair(max(4096, idx_sz), "tpay_idx", timeout_ms=40)
+    idx_recv = pay_r_idx.wait_payload(idx_sz, dev)
+    torch.cuda.synchronize()
+    assert pay_r_idx.faulted
+    bnd_off, bnd_len = idx_obj._offload_segments(idx_r, idx_k, idx_h)[3]
+    idx_recv[bnd_off : bnd_off + bnd_len].view(torch.int32).fill_(999)
+    captured_bounds: list[torch.Tensor] = []
+
+    def _capture_score_prefill_rows(*args):
+        captured_bounds.append(args[6].clone())
+
+    idx_obj._score_prefill_rows = _capture_score_prefill_rows  # type: ignore[method-assign]
+    idx_obj._score_offload_parts(idx_recv, idx_plan, [idx_sz], idx_h, pay_r_idx)
+    torch.cuda.synchronize()
+    assert len(captured_bounds) == 1
+    assert captured_bounds[0].shape == (5, idx_r)
+    assert torch.all(captured_bounds[0] == 0)
 
     # 3. Producer CL1 backpressure timeout on 5th push without consumer ack.
     _, _, p2, _ = _emulated_pair(4096, "tb", timeout_ms=40)

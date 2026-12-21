@@ -322,40 +322,11 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
             self.init_postproc_workers()
         self.start_rpc_server()
 
-    def setup_engine(self):
+    def setup_engine(self) -> bool:
         if torch.distributed.is_initialized(
         ) and torch.distributed.get_world_size() > 1:
             torch.distributed.barrier()
-        setup_error: Optional[BaseException] = None
-        try:
-            super().setup_engine()
-        except BaseException as error:
-            setup_error = error
-        collective = self._engine_uses_collective_shutdown()
-        if torch.distributed.is_initialized(
-        ) and torch.distributed.get_world_size() > 1:
-            gathered: list[Any] = [None] * torch.distributed.get_world_size()
-            try:
-                torch.distributed.all_gather_object(
-                    gathered, (setup_error is None, collective))
-            except BaseException:
-                self._collective_shutdown = collective
-                if setup_error is not None:
-                    raise setup_error
-                raise
-            collective = any(flag for _, flag in gathered)
-            failed_ranks = [
-                idx for idx, (ok, _) in enumerate(gathered) if not ok
-            ]
-        else:
-            failed_ranks = [] if setup_error is None else [0]
-        self._collective_shutdown = collective
-        if setup_error is not None:
-            raise setup_error
-        if failed_ranks:
-            raise RuntimeError(
-                f"Worker setup_engine failed on peer rank(s): {failed_ranks}")
-        return collective
+        return super().setup_engine()
 
     def enqueue_request(self,
                         request: GenerationRequest,
@@ -497,11 +468,28 @@ class RayGPUWorker(RpcWorkerMixin, BaseWorker):
 
         if self.doing_shutdown:
             return
-        agreed = getattr(self, "_collective_shutdown", None)
-        if not (bool(agreed) if agreed is not None else bool(
+        if getattr(self, "_setup_failed", False):
+            self.doing_shutdown = True
+            if hasattr(self, 'shutdown_event'):
+                self.shutdown_event.set()
+            quarantine = getattr(self, "_quarantine_failed_setup_engine", None)
+            if callable(quarantine):
+                quarantine()
+            return
+        if callable(getattr(self, "_should_use_collective_shutdown", None)):
+            use_collective = self._should_use_collective_shutdown()
+        elif getattr(self, "_collective_shutdown", None) is not None:
+            use_collective = bool(self._collective_shutdown)
+        elif isinstance(
+                getattr(getattr(self, "engine", None),
+                        "uses_collective_shutdown", None), bool):
+            use_collective = self.engine.uses_collective_shutdown
+        else:
+            use_collective = bool(
                 uses_collective_shutdown(getattr(self, "llm_args", None))
                 or getattr(getattr(self, "engine", None),
-                           "_peer_offload_session", None) is not None)):
+                           "_peer_offload_session", None) is not None)
+        if not use_collective:
             self._shutdown_rank_local()
             return
         self.doing_shutdown = True

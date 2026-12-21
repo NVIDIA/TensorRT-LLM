@@ -53,17 +53,16 @@ def _sm100_two_gpus_available() -> bool:
         return False
     try:
         from cuda.bindings import runtime as cudart
-
-        err01, p01 = cudart.cudaDeviceCanAccessPeer(0, 1)
-        err10, p10 = cudart.cudaDeviceCanAccessPeer(1, 0)
-        return (
-            err01 == cudart.cudaError_t.cudaSuccess
-            and err10 == cudart.cudaError_t.cudaSuccess
-            and bool(p01)
-            and bool(p10)
-        )
-    except Exception:  # noqa: BLE001 - capability probe should skip cleanly if bindings fail
+    except (ImportError, ModuleNotFoundError):
         return False
+    err01, p01 = cudart.cudaDeviceCanAccessPeer(0, 1)
+    err10, p10 = cudart.cudaDeviceCanAccessPeer(1, 0)
+    return (
+        err01 == cudart.cudaError_t.cudaSuccess
+        and err10 == cudart.cudaError_t.cudaSuccess
+        and bool(p01)
+        and bool(p10)
+    )
 
 
 def _assert_both_ranks(dist: Distributed, local_err: str | None) -> None:
@@ -108,6 +107,7 @@ def _make_real_metadata(
     meta._csa2_offload_decoded = False
     meta.csa2_indexer_offload = None
     meta.csa2_indices = {}
+    meta.csa2_token_requests = torch.zeros((num_tokens,), dtype=torch.int32, device=vis_lens.device)
     meta.csa2_visible_lengths = {0: vis_lens}
     meta.csa2_global_max_positions = {0: max_pos}
     meta.csa2_request_start_positions = [start_pos]
@@ -395,13 +395,27 @@ def _verify_asymmetric_dep2_dummy_indexer(
                     dist, None if sigs[0] == sigs[1] else f"{name}: plan signature diverged"
                 )
 
+                pay_send0, pay_recv0 = session.pay.host_send_ep, session.pay.host_recv_ep
+                res_send0, res_recv0 = session.res.host_send_ep, session.res.host_recv_ep
                 local_err: str | None = None
                 try:
                     out = indexer.sparse_attn_indexer(
                         meta, h_in, q_in, None, None, w_in, q_scale=qs_in
                     )
                     torch.cuda.synchronize()
-                    if rank == sender:
+                    got_eps = (
+                        session.pay.host_send_ep - pay_send0,
+                        session.pay.host_recv_ep - pay_recv0,
+                        session.res.host_send_ep - res_send0,
+                        session.res.host_recv_ep - res_recv0,
+                    )
+                    exp_eps = (1, 0, 0, 1) if rank == sender else (0, 1, 1, 0)
+                    if got_eps != exp_eps:
+                        local_err = (
+                            f"{name} layer={layer_i}: expected peer transfer epoch delta "
+                            f"{exp_eps}, got {got_eps}"
+                        )
+                    elif rank == sender:
                         expected_ref = ref_mp_out if sender_kind == "multipart" else ref_out
                         if not torch.equal(out, expected_ref):
                             local_err = f"{name} layer={layer_i}: sender bitwise mismatch"

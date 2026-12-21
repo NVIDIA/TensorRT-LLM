@@ -91,41 +91,18 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
         # to avoid thread leaks. Instead, we use asyncio.to_thread() which
         # manages threads internally.
 
-    def setup_engine(self):
+    def setup_engine(self) -> bool:
         # Force all the ranks to wait here, and start creating the executor simultaneously.
         # Only call barrier if we have multiple ranks to avoid hanging in single-process tests
         if mpi_comm().Get_size() > 1:
             mpi_comm().barrier()
 
-        setup_error: Optional[BaseException] = None
         try:
-            super().setup_engine()
-        except BaseException as error:
-            setup_error = error
-        collective = self._engine_uses_collective_shutdown()
-        if mpi_comm().Get_size() > 1:
-            try:
-                gathered = mpi_comm().allgather((setup_error
-                                                 is None, collective))
-            except BaseException:
-                self._collective_shutdown = collective
-                self._rpc_collective_shutdown = collective
-                if setup_error is not None:
-                    raise setup_error
-                raise
-            collective = any(flag for _, flag in gathered)
-            failed_ranks = [
-                idx for idx, (ok, _) in enumerate(gathered) if not ok
-            ]
-        else:
-            failed_ranks = [] if setup_error is None else [0]
-        self._collective_shutdown = collective
+            collective = super().setup_engine()
+        except BaseException:
+            self._rpc_collective_shutdown = False
+            raise
         self._rpc_collective_shutdown = collective
-        if setup_error is not None:
-            raise setup_error
-        if failed_ranks:
-            raise RuntimeError(
-                f"Worker setup_engine failed on peer rank(s): {failed_ranks}")
         return collective
 
     def shutdown(self):
@@ -134,6 +111,10 @@ class RpcWorker(RpcWorkerMixin, BaseWorker):
 
         logger_debug(f"[worker] RpcWorker #{mpi_rank()} is shutting down",
                      color="yellow")
+        if getattr(self, "_setup_failed", False):
+            self._quarantine_failed_setup_engine()
+            self.shutdown_event.set()
+            return
         if not getattr(self, "_rpc_collective_shutdown", False):
             self.shutdown_event.set()
             super().shutdown()

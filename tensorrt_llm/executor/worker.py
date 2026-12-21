@@ -192,45 +192,30 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         # so we only need to start the response thread
         self.start_thread(self.await_response_thread)
 
-    def setup_engine(self):
-        setup_error: Optional[BaseException] = None
-        try:
-            super().setup_engine()
-        except BaseException as error:
-            setup_error = error
-        collective = self._engine_uses_collective_shutdown()
-        if mpi_comm().Get_size() > 1:
-            try:
-                gathered = mpi_comm().allgather((setup_error
-                                                 is None, collective))
-            except BaseException:
-                self._collective_shutdown = collective
-                if setup_error is not None:
-                    raise setup_error
-                raise
-            collective = any(flag for _, flag in gathered)
-            failed_ranks = [
-                idx for idx, (ok, _) in enumerate(gathered) if not ok
-            ]
-        else:
-            failed_ranks = [] if setup_error is None else [0]
-        self._collective_shutdown = collective
-        if setup_error is not None:
-            raise setup_error
-        if failed_ranks:
-            raise RuntimeError(
-                f"Worker setup_engine failed on peer rank(s): {failed_ranks}")
-        return collective
-
     def shutdown(self):
 
         if self.doing_shutdown:
             return
-        agreed = getattr(self, "_collective_shutdown", None)
-        if not (bool(agreed) if agreed is not None else bool(
+        if getattr(self, "_setup_failed", False):
+            self.doing_shutdown = True
+            quarantine = getattr(self, "_quarantine_failed_setup_engine", None)
+            if callable(quarantine):
+                quarantine()
+            return
+        if callable(getattr(self, "_should_use_collective_shutdown", None)):
+            use_collective = self._should_use_collective_shutdown()
+        elif getattr(self, "_collective_shutdown", None) is not None:
+            use_collective = bool(self._collective_shutdown)
+        elif isinstance(
+                getattr(getattr(self, "engine", None),
+                        "uses_collective_shutdown", None), bool):
+            use_collective = self.engine.uses_collective_shutdown
+        else:
+            use_collective = bool(
                 uses_collective_shutdown(getattr(self, "llm_args", None))
                 or getattr(getattr(self, "engine", None),
-                           "_peer_offload_session", None) is not None)):
+                           "_peer_offload_session", None) is not None)
+        if not use_collective:
             self._shutdown_rank_local()
             return
         self.doing_shutdown = True

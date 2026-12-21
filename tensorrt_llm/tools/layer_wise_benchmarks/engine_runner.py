@@ -174,7 +174,12 @@ class EngineRunner:
         except BaseException:
             # A built executor holds GPU memory and communicators; release them before raising.
             if executor is not None:
-                executor.shutdown()
+                try:
+                    executor.shutdown()
+                finally:
+                    local_cleanup = getattr(executor, "local_cleanup", None)
+                    if callable(local_cleanup):
+                        local_cleanup()
             raise
         self.executor = executor
         assert executor.model_engine is not None and executor.resource_manager is not None
@@ -376,5 +381,21 @@ class EngineRunner:
 
     def shutdown(self) -> None:
         self.release_batch()
-        self.executor.shutdown()
+        shutdown_error: Optional[BaseException] = None
+        try:
+            self.executor.shutdown()
+        except BaseException as exc:
+            shutdown_error = exc
+        terminal_cleanup = getattr(self.executor, "terminal_cleanup", None)
+        if callable(terminal_cleanup):
+            try:
+                if getattr(self.executor, "shutdown_all_ranks", False):
+                    terminal_cleanup(local_safe=shutdown_error is None)
+                elif shutdown_error is None:
+                    terminal_cleanup()
+            except BaseException as exc:
+                if shutdown_error is None:
+                    shutdown_error = exc
+        if shutdown_error is not None:
+            raise shutdown_error
         logger.info("Layer-wise benchmarks: engine executor shut down")
