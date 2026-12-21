@@ -47,7 +47,7 @@
 
 
     <script src="../../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../../_static/doctools.js?v=9bcbadda"></script>
     <script src="../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,14 +57,13 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>window.MathJax = {"options": {"processHtmlClass": "tex2jax_process|mathjax_process|math|output_area"}}</script>
     <script defer="defer" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'blogs/tech_blog/blog04_Scaling_Expert_Parallelism_in_TensorRT-LLM';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -81,7 +80,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -1123,7 +1122,7 @@ More details can be found in <a class="reference external" href="https://github.
 <section id="the-effect-of-ep-load-balancer">
 <h3>The effect of EP Load Balancer<a class="headerlink" href="#the-effect-of-ep-load-balancer" title="Link to this heading">#</a></h3>
 <section id="id1">
-<h4>Offline EP Load Balancer<a class="headerlink" href="#id1" title="Link to this heading">#</a></h4>
+<span id="offline-ep-load-balancer-1"></span><h4>Offline EP Load Balancer<a class="headerlink" href="#id1" title="Link to this heading">#</a></h4>
 <p>As shown by Figure 1, on the machine translation dataset, MoE layer 36 suffers from extreme expert load imbalance issues, so we use that layer to illustrate the effect of EP Load Balancer. We still run DeepSeek-R1 with 32-way expert parallelism on 32 GB200 GPUs.</p>
 <div align="center">
 <figure>
@@ -1216,7 +1215,7 @@ More details can be found in <a class="reference external" href="https://github.
 <p><em>Table 1: The standard deviation and imbalance ratio (average of per-layer and per-iteration metrics)</em></p>
 </section>
 <section id="id2">
-<h4>Online EP Load Balancer<a class="headerlink" href="#id2" title="Link to this heading">#</a></h4>
+<span id="online-ep-load-balancer-1"></span><h4>Online EP Load Balancer<a class="headerlink" href="#id2" title="Link to this heading">#</a></h4>
 <p>In the previous section, we demonstrated the impact of the Offline EP Load Balancer. Given our implementation of the Online EP Load Balancer, we further examine the dynamic patterns of EP balancing in online conditions.
 Let’s still use the machine translation dataset, DeepSeek R1 model,  layer 36 (which is shown in Figure 1) as the example to understand the online behaviour:</p>
 <div align="center">
@@ -1263,7 +1262,7 @@ Clearly in Figure 25, we can see that EPLB brings a clear performance improvemen
 <h2>Reproducing steps<a class="headerlink" href="#reproducing-steps" title="Link to this heading">#</a></h2>
 <p>The code and scripts required in the reproducing steps described in this section have been merged to the main branch.</p>
 <section id="id3">
-<h3>The effect of EP Load Balancer<a class="headerlink" href="#id3" title="Link to this heading">#</a></h3>
+<span id="the-effect-of-ep-load-balancer-1"></span><h3>The effect of EP Load Balancer<a class="headerlink" href="#id3" title="Link to this heading">#</a></h3>
 <p>Please, refer to the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/wide_ep/ep_load_balancer">EP Load Balancer example</a> for how to reproduce the results for the offline EP Load Balancer.</p>
 <section id="step-1-run-inference-and-collect-statistics">
 <h4>Step 1: Run inference and collect statistics<a class="headerlink" href="#step-1-run-inference-and-collect-statistics" title="Link to this heading">#</a></h4>
@@ -1656,9 +1655,9 @@ Based on our current performance analysis, when you plan to apply large-scale EP
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

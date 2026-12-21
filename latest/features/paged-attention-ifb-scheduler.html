@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'features/paged-attention-ifb-scheduler';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -730,24 +729,24 @@ be relaxed in a future version.</p>
 <p>_(1) Padding sequences in the generation phase that contain a single token to
 the length of the maximum input sequence is inefficient use of resources.</p>
 <section id="max-batch-size-max-seq-len-and-max-num-tokens">
-<h3><code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>, <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> and <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code><a class="headerlink" href="#max-batch-size-max-seq-len-and-max-num-tokens" title="Link to this heading">#</a></h3>
+<span id="max_batch_size-max_seq_len-and-max_num_tokens"></span><h3><code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code>, <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> and <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code><a class="headerlink" href="#max-batch-size-max-seq-len-and-max-num-tokens" title="Link to this heading">#</a></h3>
 <p align="center">
     <img src="https://github.com/NVIDIA/TensorRT-LLM/blob/main/docs/source/media/max_bs_toks_len.svg?raw=true" alt="Explain `max_batch_size`, `max_seq_len` and `max_num_tokens`" width="30%" height="auto">
 </p>
 <section id="max-batch-size">
-<h4><code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code><a class="headerlink" href="#max-batch-size" title="Link to this heading">#</a></h4>
+<span id="max_batch_size"></span><h4><code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code><a class="headerlink" href="#max-batch-size" title="Link to this heading">#</a></h4>
 <p><code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> defines the maximum number of requests that the engine can handle.​</p>
 <p>It controls the maximum number of requests that can be scheduled at runtime.</p>
 <p>Set a sufficiently high  <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> when building the engine so that it does not become the bottleneck of the throughput, and use runtime <code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> to tune throughput or latency without rebuilding the engine.</p>
 </section>
 <section id="max-seq-len">
-<h4><code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code><a class="headerlink" href="#max-seq-len" title="Link to this heading">#</a></h4>
+<span id="max_seq_len"></span><h4><code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code><a class="headerlink" href="#max-seq-len" title="Link to this heading">#</a></h4>
 <p><code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> defines the maximum sequence length of a single request.</p>
 <p>Starting from TensorRT LLM v0.11, when <code class="docutils literal notranslate"><span class="pre">--remove_input_padding</span></code> and <code class="docutils literal notranslate"><span class="pre">--context_fmha</span></code> are enabled, <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> can replace <code class="docutils literal notranslate"><span class="pre">max_input_len</span></code> and <code class="docutils literal notranslate"><span class="pre">max_output_len</span></code>, and is set to <code class="docutils literal notranslate"><span class="pre">max_position_embeddings</span></code> by default.</p>
 <p>Use default <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> (which is <code class="docutils literal notranslate"><span class="pre">max_position_embeddings</span></code>), no need to tune it unless you are very sure what max sequence lengths would be on your workloads. If GPU memory is so limited that it cannot support even one request reaching <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>, you need to reduce it.</p>
 </section>
 <section id="max-num-tokens">
-<h4><code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code><a class="headerlink" href="#max-num-tokens" title="Link to this heading">#</a></h4>
+<span id="max_num_tokens"></span><h4><code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code><a class="headerlink" href="#max-num-tokens" title="Link to this heading">#</a></h4>
 <p><code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> defines the maximum number of batched input tokens after padding is removed in each batch.​</p>
 <p><code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> is set to 8192 by default starting from v0.11. It is recommended to tune –max_num_tokens for optimal performance.</p>
 <p>The maximum number of tokens will not take effect when input padding is not removed. When input padding is removed, the tokens from different sequences are
@@ -768,7 +767,7 @@ total end-to-end latency. In summary, one should select reasonably high max_num_
 </section>
 </section>
 <section id="chunked-context-a-k-a-chunked-prefill">
-<h2>Chunked Context (a.k.a Chunked Prefill)<a class="headerlink" href="#chunked-context-a-k-a-chunked-prefill" title="Link to this heading">#</a></h2>
+<span id="chunked-context-aka-chunked-prefill"></span><h2>Chunked Context (a.k.a Chunked Prefill)<a class="headerlink" href="#chunked-context-a-k-a-chunked-prefill" title="Link to this heading">#</a></h2>
 <p>The original behavior was to process all context tokens at once. However, this feature splits the context into several chunks. In this way, the
 context chunks can be batched with more tokens during the generation phase,
 which should increase overall throughput. Chunking contexts also removes
@@ -798,10 +797,10 @@ different types of KV caches: <strong>contiguous</strong> and <strong>paged</str
 the different requests by a cache manager during processing. That cache manager
 keeps track of the sequences, allocates new blocks from a pool, and recycles those blocks when required.
 The PyTorch executor integrates the cache managers through
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882/tensorrt_llm/_torch/pyexecutor/resource_manager.py"><code class="docutils literal notranslate"><span class="pre">KVCacheManager</span></code></a> and
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882/tensorrt_llm/_torch/pyexecutor/kv_cache/kv_cache_manager_v2.py"><code class="docutils literal notranslate"><span class="pre">KVCacheManagerV2</span></code></a>.
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/tensorrt_llm/_torch/pyexecutor/resource_manager.py"><code class="docutils literal notranslate"><span class="pre">KVCacheManager</span></code></a> and
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/tensorrt_llm/_torch/pyexecutor/kv_cache/kv_cache_manager_v2.py"><code class="docutils literal notranslate"><span class="pre">KVCacheManagerV2</span></code></a>.
 The V1 <code class="docutils literal notranslate"><span class="pre">KVCacheManager</span></code> wraps the C++ block manager under the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882/cpp/include/tensorrt_llm/batch_manager">Batch Manager</a>.
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/cpp/include/tensorrt_llm/batch_manager">Batch Manager</a>.
 See <a class="reference internal" href="kvcache.html#selecting-the-kv-cache-manager"><span class="std std-ref">Selecting the KV Cache Manager</span></a>
 for configuration and compatibility details.</p>
 </section>
@@ -992,9 +991,9 @@ for configuration and compatibility details.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

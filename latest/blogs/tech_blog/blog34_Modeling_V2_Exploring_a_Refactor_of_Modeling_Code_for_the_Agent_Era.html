@@ -47,7 +47,7 @@
 
 
     <script src="../../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../../_static/doctools.js?v=9bcbadda"></script>
     <script src="../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'blogs/tech_blog/blog34_Modeling_V2_Exploring_a_Refactor_of_Modeling_Code_for_the_Agent_Era';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -1023,7 +1022,7 @@ SPDX-License-Identifier: Apache-2.0
 <p>We describe three models below. Each one reached Modeling V2 in a different way.</p>
 </section>
 <section id="kimi-k3-1-moving-a-heavily-optimized-model-to-modeling-v2">
-<h3>Kimi K3.1: moving a heavily optimized model to Modeling V2<a class="headerlink" href="#kimi-k3-1-moving-a-heavily-optimized-model-to-modeling-v2" title="Link to this heading">#</a></h3>
+<span id="kimi-k31-moving-a-heavily-optimized-model-to-modeling-v2"></span><h3>Kimi K3.1: moving a heavily optimized model to Modeling V2<a class="headerlink" href="#kimi-k3-1-moving-a-heavily-optimized-model-to-modeling-v2" title="Link to this heading">#</a></h3>
 <p>Kimi K3 was optimized in Modeling V1 for months. Its Modeling V1 implementation includes:</p>
 <ul class="simple">
 <li><p>fused MoE front-end kernels;</p></li>
@@ -1044,7 +1043,7 @@ SPDX-License-Identifier: Apache-2.0
 <p align="center"><sub><em>Figure 2: Kimi K3.1 Pro on GB300 with disaggregated serving. The Day 0 line runs K3.1 on the Modeling V1 Kimi K3 implementation with the K3 drafter. The Modeling V2 line runs the K3.1 ModelCores with the DFlash2 drafter. Each marker is one measured configuration, labeled by concurrency.</em></sub></p>
 </section>
 <section id="minimax-m3-1-built-on-modeling-v2-from-the-start">
-<h3>MiniMax M3.1: built on Modeling V2 from the start<a class="headerlink" href="#minimax-m3-1-built-on-modeling-v2-from-the-start" title="Link to this heading">#</a></h3>
+<span id="minimax-m31-built-on-modeling-v2-from-the-start"></span><h3>MiniMax M3.1: built on Modeling V2 from the start<a class="headerlink" href="#minimax-m3-1-built-on-modeling-v2-from-the-start" title="Link to this heading">#</a></h3>
 <p>MiniMax M3.1 was optimized on Modeling V2 from its first day. Its ModelCores split by deployment: TP2, TP4 and TP8 low-latency generation, disaggregated context servers, and a high-throughput DEP server. Each ModelCore changes only its own directory, so each change needs only that ModelCore’s tests and that ModelCore’s owners. This lets the team land optimizations as fast as the agents produce them.</p>
 <p>Figure 3 shows how fast the Pareto frontier moved on VR200. In one week, from 10/23 to 10/30, peak interactivity rose from 415 to 1,227 tok/s/user. By 11/10, it reached 1,341 tok/s/user (3.2×), and peak throughput reached 271.8k tokens/s per GPU (2.1×). Part of the 11/10 gain comes from disaggregated serving, not only from the modeling code.</p>
 <div align="center">
@@ -1063,7 +1062,7 @@ SPDX-License-Identifier: Apache-2.0
 <p>It saves 5.6–6.5 µs per layer, and its output is bitwise identical to the kernels it replaces. In Modeling V1, a kernel like this would have to cut through the shared MoE, all-reduce and attention modules. In Modeling V2, it is one more op in the ModelCore. It declares the row range it covers, outside which the step falls back to the generic kernels. It has a reference implementation to test against, and an environment switch turns it off.</p>
 </section>
 <section id="glm-5-3-flash-porting-optimizations-from-outside-tensorrt-llm">
-<h3>GLM-5.3-Flash: porting optimizations from outside TensorRT LLM<a class="headerlink" href="#glm-5-3-flash-porting-optimizations-from-outside-tensorrt-llm" title="Link to this heading">#</a></h3>
+<span id="glm-53-flash-porting-optimizations-from-outside-tensorrt-llm"></span><h3>GLM-5.3-Flash: porting optimizations from outside TensorRT LLM<a class="headerlink" href="#glm-5-3-flash-porting-optimizations-from-outside-tensorrt-llm" title="Link to this heading">#</a></h3>
 <p>GLM-5.3-Flash already had a Modeling V1 implementation. We wanted to know how fast coding agents could make it if no framework stood in their way. So we had them write a standalone inference engine for the model from scratch, outside TensorRT LLM. There, the agents were free to change anything, from the kernels to the step loop, and the engine reached strong performance.</p>
 <p>We then ported the optimizations that the standalone engine found back into TensorRT LLM as Modeling V2 ModelCores. The port went smoothly, and the ModelCores match the standalone engine’s performance. A ModelCore is a flat, self-contained implementation with a thin contract to the runtime. The port therefore moved kernels and step logic largely as they were, instead of redesigning them around shared modules.</p>
 <p>The deepest change is speculative decoding. In the GLM-5.3-Flash ModelCores, MTP runs inside the model’s own forward:</p>
@@ -1289,9 +1288,9 @@ SPDX-License-Identifier: Apache-2.0
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

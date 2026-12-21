@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,14 +57,13 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>window.MathJax = {"options": {"processHtmlClass": "tex2jax_process|mathjax_process|math|output_area"}}</script>
     <script defer="defer" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'deployment-guide/deployment-guide-for-minimax-m3-on-trtllm';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -81,7 +80,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -767,7 +766,7 @@ git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/M
 </div>
 </section>
 <section id="mixed-mxfp8-nvfp4">
-<h3>Mixed MXFP8/NVFP4<a class="headerlink" href="#mixed-mxfp8-nvfp4" title="Link to this heading">#</a></h3>
+<span id="mixed-mxfp8nvfp4"></span><h3>Mixed MXFP8/NVFP4<a class="headerlink" href="#mixed-mxfp8-nvfp4" title="Link to this heading">#</a></h3>
 <p>The <code class="docutils literal notranslate"><span class="pre">MiniMax-M3-NVFP4</span></code> checkpoint uses MXFP8 base layers and NVFP4 routed experts
 (<code class="docutils literal notranslate"><span class="pre">MIXED_PRECISION</span></code>). Its name describes weight precision; set
 <code class="docutils literal notranslate"><span class="pre">kv_cache_config.dtype</span></code> explicitly to select FP8 or NVFP4 KV cache.</p>
@@ -794,7 +793,7 @@ example <code class="docutils literal notranslate"><span class="pre">trtllm-eval
 default bypass the template the model was trained with.</p>
 </section>
 <section id="minimax-m3-1-flash">
-<h3>MiniMax-M3.1-Flash<a class="headerlink" href="#minimax-m3-1-flash" title="Link to this heading">#</a></h3>
+<span id="minimax-m31-flash"></span><h3>MiniMax-M3.1-Flash<a class="headerlink" href="#minimax-m3-1-flash" title="Link to this heading">#</a></h3>
 <ul class="simple">
 <li><p><a class="reference external" href="https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash">MiniMaxAI/MiniMax-M3.1-Flash</a> — MiniMaxAI-published checkpoint in the mixed MXFP8/NVFP4 packaging, with its DSpark drafter bundled in the <code class="docutils literal notranslate"><span class="pre">dspark/</span></code> subdirectory. See <a class="reference internal" href="#serving-minimax-m3-1-flash">Serving MiniMax-M3.1-Flash</a>.</p></li>
 </ul>
@@ -826,7 +825,7 @@ git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/M
 </ul>
 </section>
 <section id="serving-minimax-m3-1-flash">
-<h2>Serving MiniMax-M3.1-Flash<a class="headerlink" href="#serving-minimax-m3-1-flash" title="Link to this heading">#</a></h2>
+<span id="serving-minimax-m31-flash"></span><h2>Serving MiniMax-M3.1-Flash<a class="headerlink" href="#serving-minimax-m3-1-flash" title="Link to this heading">#</a></h2>
 <p>MiniMax-M3.1-Flash is served with the same <code class="docutils literal notranslate"><span class="pre">MiniMaxM3SparseForConditionalGeneration</span></code> architecture, CLI flags, and YAML options as MiniMax-M3. On SM107 (Rubin) it runs on the MiniMax-M3.1-Flash targets of the Modeling V2 <code class="docutils literal notranslate"><span class="pre">minimax_m3</span></code> family. All 60 of its attention layers are sparse (its <code class="docutils literal notranslate"><span class="pre">sparse_attention_freq</span></code> has no dense entries), so there are no dense target layers. The examples use a local copy of the checkpoint at <code class="docutils literal notranslate"><span class="pre">/models/MiniMax-M3.1-Flash</span></code>.</p>
 <section id="checkpoint">
 <h3>Checkpoint<a class="headerlink" href="#checkpoint" title="Link to this heading">#</a></h3>
@@ -871,7 +870,7 @@ git<span class="w"> </span>clone<span class="w"> </span>https://huggingface.co/M
 <span class="nt">reasoning_parser</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">minimax_m3</span>
 </pre></div>
 </div>
-<p>For max throughput, <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882/examples/configs/curated/minimax-m3.1-flash-throughput.yaml"><code class="docutils literal notranslate"><span class="pre">minimax-m3.1-flash-throughput.yaml</span></code></a> runs the DEP8 target (attention data parallel, MegaMoE expert-parallel MoE) on 2 nodes of 4 GPUs with the same drafter. Launch it with one MPI rank per GPU, for example <code class="docutils literal notranslate"><span class="pre">srun</span> <span class="pre">--mpi=pmix</span> <span class="pre">-N</span> <span class="pre">2</span> <span class="pre">--ntasks-per-node</span> <span class="pre">4</span> <span class="pre">trtllm-llmapi-launch</span> <span class="pre">trtllm-serve</span> <span class="pre">MiniMaxAI/MiniMax-M3.1-Flash</span> <span class="pre">--config</span> <span class="pre">minimax-m3.1-flash-throughput.yaml</span></code>.</p>
+<p>For max throughput, <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/examples/configs/curated/minimax-m3.1-flash-throughput.yaml"><code class="docutils literal notranslate"><span class="pre">minimax-m3.1-flash-throughput.yaml</span></code></a> runs the DEP8 target (attention data parallel, MegaMoE expert-parallel MoE) on 2 nodes of 4 GPUs with the same drafter. Launch it with one MPI rank per GPU, for example <code class="docutils literal notranslate"><span class="pre">srun</span> <span class="pre">--mpi=pmix</span> <span class="pre">-N</span> <span class="pre">2</span> <span class="pre">--ntasks-per-node</span> <span class="pre">4</span> <span class="pre">trtllm-llmapi-launch</span> <span class="pre">trtllm-serve</span> <span class="pre">MiniMaxAI/MiniMax-M3.1-Flash</span> <span class="pre">--config</span> <span class="pre">minimax-m3.1-flash-throughput.yaml</span></code>.</p>
 <p><code class="docutils literal notranslate"><span class="pre">max_draft_len</span></code> is the number of draft tokens per step, up to the drafter’s native block of 7. Launch the server with the same command as in <a class="reference internal" href="#launch-the-tensorrt-llm-server">Launch the TensorRT LLM Server</a>, pointing <code class="docutils literal notranslate"><span class="pre">$MODEL</span></code> at <code class="docutils literal notranslate"><span class="pre">/models/MiniMax-M3.1-Flash</span></code> and <code class="docutils literal notranslate"><span class="pre">--extra_llm_api_options</span></code> at this file.</p>
 </section>
 <section id="thinking-mode-and-reasoning-parsing">
@@ -909,7 +908,7 @@ in place so CUDA-graph replay retains valid addresses.</p>
 <section id="container-image">
 <h3>Container Image<a class="headerlink" href="#container-image" title="Link to this heading">#</a></h3>
 <p>The TensorRT LLM NVIDIA NGC image is used as the Slurm container:</p>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612200007
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612210007
 </pre></div>
 </div>
 <p>Note:</p>
@@ -979,7 +978,7 @@ MiniMax-M3’s automatic backend selection and uses the requested policy.</p>
 srun<span class="w"> </span>-N<span class="w"> </span><span class="m">2</span><span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--ntasks<span class="w"> </span><span class="m">8</span><span class="w"> </span>--ntasks-per-node<span class="w"> </span><span class="m">4</span><span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--mpi<span class="o">=</span>pmix<span class="w"> </span>--gres<span class="o">=</span>gpu:4<span class="w"> </span><span class="se">\</span>
-<span class="w">    </span>--container-image<span class="o">=</span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612200007<span class="w"> </span><span class="se">\</span>
+<span class="w">    </span>--container-image<span class="o">=</span>nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612210007<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--container-mounts<span class="o">=</span>/models:/models,/workspace:/workspace,<span class="si">${</span><span class="nv">TRTLLM_DIR</span><span class="si">}</span>:<span class="si">${</span><span class="nv">TRTLLM_DIR</span><span class="si">}</span><span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>--container-workdir<span class="w"> </span>/workspace<span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>bash<span class="w"> </span>-c<span class="w"> </span><span class="s2">"trtllm-llmapi-launch \</span>
@@ -1011,14 +1010,14 @@ Adjust <code class="docutils literal notranslate"><span class="pre">-N</span></c
 </ul>
 </section>
 <section id="extra-llm-api-options-yaml-options">
-<h4><code class="docutils literal notranslate"><span class="pre">--extra_llm_api_options</span></code> YAML options<a class="headerlink" href="#extra-llm-api-options-yaml-options" title="Link to this heading">#</a></h4>
+<span id="--extra_llm_api_options-yaml-options"></span><h4><code class="docutils literal notranslate"><span class="pre">--extra_llm_api_options</span></code> YAML options<a class="headerlink" href="#extra-llm-api-options-yaml-options" title="Link to this heading">#</a></h4>
 <p>The curated config sets all the YAML knobs; this section documents attention selection and block reuse. Every other field in the YAML is a standard TensorRT LLM throughput knob — see the <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.TorchLlmArgs"><code class="docutils literal notranslate"><span class="pre">TorchLlmArgs</span></code> class</a> for the full reference.</p>
 <section id="sparse-attention-config-algorithm">
-<h5><code class="docutils literal notranslate"><span class="pre">sparse_attention_config.algorithm</span></code><a class="headerlink" href="#sparse-attention-config-algorithm" title="Link to this heading">#</a></h5>
+<span id="sparse_attention_configalgorithm"></span><h5><code class="docutils literal notranslate"><span class="pre">sparse_attention_config.algorithm</span></code><a class="headerlink" href="#sparse-attention-config-algorithm" title="Link to this heading">#</a></h5>
 <p>Must be set to <code class="docutils literal notranslate"><span class="pre">minimax_m3</span></code>. There is no dense fallback for the MiniMax-M3 sparse-attention layers.</p>
 </section>
 <section id="kv-cache-config-enable-block-reuse">
-<h5><code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_block_reuse</span></code><a class="headerlink" href="#kv-cache-config-enable-block-reuse" title="Link to this heading">#</a></h5>
+<span id="kv_cache_configenable_block_reuse"></span><h5><code class="docutils literal notranslate"><span class="pre">kv_cache_config.enable_block_reuse</span></code><a class="headerlink" href="#kv-cache-config-enable-block-reuse" title="Link to this heading">#</a></h5>
 <p>The curated Triton configuration keeps this <code class="docutils literal notranslate"><span class="pre">false</span></code>. With MSA and KV cache
 manager V2, a disaggregated generation worker can set this to <code class="docutils literal notranslate"><span class="pre">true</span></code> to reuse
 received prompt blocks, including with sparse KV offload. Use this only for
@@ -1184,19 +1183,13 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
 </ul>
 <p>For a successful streaming request with a measured TTFT and more than one output token, the benchmark computes:</p>
 <div class="math notranslate nohighlight">
-\[
-\text{TPOT (1 request)} = \frac{\text{E2E latency} - \text{TTFT}}{\text{Num Output Tokens} - 1}
-\]</div>
+\[\text{TPOT (1 request)} = \frac{\text{E2E latency} - \text{TTFT}}{\text{Num Output Tokens} - 1}\]</div>
 <p>TPOT equals Avg(ITL) only when there is one recorded interval per output token after the first, with matching measurement endpoints. Grouped tokens, empty content chunks, and the timing of final metadata events can break this equality.</p>
 <p>Across requests, <strong>average TPOT</strong> weights each request with a measured TPOT equally, while <strong>average ITL</strong> weights each recorded interval equally, so requests with more intervals count more:</p>
 <div class="math notranslate nohighlight">
-\[
-\text{Avg TPOT (N requests)} = \frac{\text{TPOT}_1 + \text{TPOT}_2 + \cdots + \text{TPOT}_N}{N}
-\]</div>
+\[\text{Avg TPOT (N requests)} = \frac{\text{TPOT}_1 + \text{TPOT}_2 + \cdots + \text{TPOT}_N}{N}\]</div>
 <div class="math notranslate nohighlight">
-\[
-\text{Avg ITL (N requests)} = \frac{\text{Sum of all recorded ITLs across requests}}{\text{Num recorded intervals}}
-\]</div>
+\[\text{Avg ITL (N requests)} = \frac{\text{Sum of all recorded ITLs across requests}}{\text{Num recorded intervals}}\]</div>
 <p>Requests without a measured TTFT, including <code class="docutils literal notranslate"><span class="pre">--non-streaming</span></code> requests, have no TPOT statistic and report <code class="docutils literal notranslate"><span class="pre">N/A</span></code>. Requests with at most one output token are also excluded from TPOT statistics. When there are no recorded intervals, ITL statistics are unavailable.</p>
 </section>
 <section id="end-to-end-e2e-latency">
@@ -1207,17 +1200,13 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
 <h4>Total Token Throughput<a class="headerlink" href="#total-token-throughput" title="Link to this heading">#</a></h4>
 <p>The combined rate at which the system processes both input (prompt) tokens and output (generated) tokens.</p>
 <div class="math notranslate nohighlight">
-\[
-\text{Total TPS} = \frac{\text{Num Input Tokens}+\text{Num Output Tokens}}{T_{last} - T_{first}}
-\]</div>
+\[\text{Total TPS} = \frac{\text{Num Input Tokens}+\text{Num Output Tokens}}{T_{last} - T_{first}}\]</div>
 </section>
 <section id="tokens-per-second-tps-or-output-token-throughput">
 <h4>Tokens Per Second (TPS) or Output Token Throughput<a class="headerlink" href="#tokens-per-second-tps-or-output-token-throughput" title="Link to this heading">#</a></h4>
 <p>How many output tokens the system generates each second.</p>
 <div class="math notranslate nohighlight">
-\[
-\text{TPS} = \frac{\text{Num Output Tokens}}{T_{last} - T_{first}}
-\]</div>
+\[\text{TPS} = \frac{\text{Num Output Tokens}}{T_{last} - T_{first}}\]</div>
 </section>
 </section>
 </section>
@@ -1413,9 +1402,9 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

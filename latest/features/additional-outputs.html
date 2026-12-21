@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'features/additional-outputs';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -717,7 +716,7 @@ For an example showing how to set the parameters and how to access the results, 
 <section id="options">
 <h2>Options<a class="headerlink" href="#options" title="Link to this heading">#</a></h2>
 <section id="return-context-logits">
-<h3><code class="docutils literal notranslate"><span class="pre">return_context_logits</span></code><a class="headerlink" href="#return-context-logits" title="Link to this heading">#</a></h3>
+<span id="return_context_logits"></span><h3><code class="docutils literal notranslate"><span class="pre">return_context_logits</span></code><a class="headerlink" href="#return-context-logits" title="Link to this heading">#</a></h3>
 <ul class="simple">
 <li><p><strong>Description</strong>: If set to <code class="docutils literal notranslate"><span class="pre">True</span></code>, the logits (raw model outputs before softmax) for the context (input prompt) tokens are returned for each sequence.</p></li>
 <li><p><strong>Usage</strong>: Useful for tasks such as scoring the likelihood of the input prompt or for advanced post-processing.</p></li>
@@ -725,7 +724,7 @@ For an example showing how to set the parameters and how to access the results, 
 </ul>
 </section>
 <section id="return-generation-logits">
-<h3><code class="docutils literal notranslate"><span class="pre">return_generation_logits</span></code><a class="headerlink" href="#return-generation-logits" title="Link to this heading">#</a></h3>
+<span id="return_generation_logits"></span><h3><code class="docutils literal notranslate"><span class="pre">return_generation_logits</span></code><a class="headerlink" href="#return-generation-logits" title="Link to this heading">#</a></h3>
 <ul class="simple">
 <li><p><strong>Description</strong>: If set to <code class="docutils literal notranslate"><span class="pre">True</span></code>, the logits for the generated tokens (tokens produced during generation) are returned for each sequence.</p></li>
 <li><p><strong>Usage</strong>: Enables advanced sampling, custom decoding, or analysis of the model’s output probabilities for generated tokens.</p></li>
@@ -733,7 +732,7 @@ For an example showing how to set the parameters and how to access the results, 
 </ul>
 </section>
 <section id="prompt-logprobs">
-<h3><code class="docutils literal notranslate"><span class="pre">prompt_logprobs</span></code><a class="headerlink" href="#prompt-logprobs" title="Link to this heading">#</a></h3>
+<span id="prompt_logprobs"></span><h3><code class="docutils literal notranslate"><span class="pre">prompt_logprobs</span></code><a class="headerlink" href="#prompt-logprobs" title="Link to this heading">#</a></h3>
 <ul class="simple">
 <li><p><strong>Description</strong>: If set to an integer value <code class="docutils literal notranslate"><span class="pre">N</span></code>, the top-<code class="docutils literal notranslate"><span class="pre">N</span></code> log probabilities for each prompt token are returned, along with the corresponding token IDs.</p></li>
 <li><p><strong>Usage</strong>: Useful for analyzing how likely the model considers each input token, scoring prompts, or for applications that require access to the token-level log probability of the prompt.</p></li>
@@ -749,7 +748,7 @@ For an example showing how to set the parameters and how to access the results, 
 </ul>
 </section>
 <section id="additional-model-outputs">
-<h3><code class="docutils literal notranslate"><span class="pre">additional_model_outputs</span></code><a class="headerlink" href="#additional-model-outputs" title="Link to this heading">#</a></h3>
+<span id="additional_model_outputs"></span><h3><code class="docutils literal notranslate"><span class="pre">additional_model_outputs</span></code><a class="headerlink" href="#additional-model-outputs" title="Link to this heading">#</a></h3>
 <ul>
 <li><p><strong>Description</strong>: Specifies extra outputs to return from the model during inference. This should be a list of strings, where each string corresponds to the name of a supported additional output (such as “hidden_states” or “attentions”).</p></li>
 <li><p><strong>Usage</strong>: Allows retrieval of intermediate model results like hidden states, attentions, or any other auxiliary outputs supported by the model. This can be useful for debugging, interpretability, or advanced research applications.</p></li>
@@ -920,9 +919,9 @@ and <code class="docutils literal notranslate"><span class="pre">sequence.additi
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

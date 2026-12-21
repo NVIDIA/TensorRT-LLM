@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'developer-guide/moe-perf-guide';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -710,8 +709,8 @@
 <div id="searchbox"></div>
                 <article class="bd-article">
                   
-  <section class="tex2jax_ignore mathjax_ignore" id="moe-performance-guide">
-<span id="moe-perf-guide"></span><h1>MoE Performance Guide<a class="headerlink" href="#moe-performance-guide" title="Link to this heading">#</a></h1>
+  <section class="tex2jax_ignore mathjax_ignore" id="moe-perf-guide">
+<span id="moe-performance-guide"></span><h1>MoE Performance Guide<a class="headerlink" href="#moe-perf-guide" title="Link to this heading">#</a></h1>
 <section id="moe-architecture">
 <h2>MoE Architecture<a class="headerlink" href="#moe-architecture" title="Link to this heading">#</a></h2>
 <p>An MoE module contains <code class="docutils literal notranslate"><span class="pre">num_experts</span></code> experts and a router that selects <code class="docutils literal notranslate"><span class="pre">top_k</span></code> of them for each token. To accelerate LLM execution, a multi-GPU deployment usually partitions these experts across ranks, which makes each rank hold only part of them. The module therefore additionally pays for a <strong>dispatch</strong> (send each token to the rank that owns its target expert) and a <strong>combine</strong> (bring the results back).</p>
@@ -915,7 +914,7 @@
 <p>Runtime eligibility is limited to NCCL versions greater than or equal to 2.31.0 and less than 2.32.7. The upper bound is the first unverified release, not a release known to fix the upstream regression. Ragged reductions, other dtypes, outputs outside the size window, and groups that fail eligibility retain the base path. The setting is ignored when MPI is disabled (<code class="docutils literal notranslate"><span class="pre">TLLM_DISABLE_MPI=1</span></code>, including the Ray executor), where the frontend uses process-group operators instead.</p>
 </section>
 <section id="nvlink-one-sided-how-arrival-is-detected">
-<h5><code class="docutils literal notranslate"><span class="pre">NVLINK_ONE_SIDED</span></code>: how arrival is detected<a class="headerlink" href="#nvlink-one-sided-how-arrival-is-detected" title="Link to this heading">#</a></h5>
+<span id="nvlink_one_sided-how-arrival-is-detected"></span><h5><code class="docutils literal notranslate"><span class="pre">NVLINK_ONE_SIDED</span></code>: how arrival is detected<a class="headerlink" href="#nvlink-one-sided-how-arrival-is-detected" title="Link to this heading">#</a></h5>
 <p><code class="docutils literal notranslate"><span class="pre">NVLINK_ONE_SIDED</span></code> has two ways for a rank to learn that a step’s rows have arrived, selected per step:</p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
@@ -1708,7 +1707,7 @@ mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>--overs
 </ul>
 </section>
 <section id="how-a-pareto-point-is-compared-to-bench-moe-microbenchmark">
-<h4>How a Pareto point is compared to <code class="docutils literal notranslate"><span class="pre">bench_moe</span></code> microbenchmark?<a class="headerlink" href="#how-a-pareto-point-is-compared-to-bench-moe-microbenchmark" title="Link to this heading">#</a></h4>
+<span id="how-a-pareto-point-is-compared-to-bench_moe-microbenchmark"></span><h4>How a Pareto point is compared to <code class="docutils literal notranslate"><span class="pre">bench_moe</span></code> microbenchmark?<a class="headerlink" href="#how-a-pareto-point-is-compared-to-bench-moe-microbenchmark" title="Link to this heading">#</a></h4>
 <p>Each serving case <code class="docutils literal notranslate"><span class="pre">(ISL,</span> <span class="pre">OSL,</span> <span class="pre">instance</span> <span class="pre">layout,</span> <span class="pre">batch,</span> <span class="pre">MTP,</span> <span class="pre">concurrency)</span></code> is mapped to a <code class="docutils literal notranslate"><span class="pre">bench_moe</span></code> shape: the same model configuration, quantization, hardware, world size, <code class="docutils literal notranslate"><span class="pre">num_tokens</span></code> of the MoE forward, and CUDA Graph on or off. Candidates with the same deployed attention parallelism (DP or TP) are then ranked by module latency (<code class="docutils literal notranslate"><span class="pre">score_ms</span></code>, lower is better).</p>
 <p>The deployed MoE config is compared with that best <code class="docutils literal notranslate"><span class="pre">bench_moe</span></code> candidate and labeled <strong>Match</strong> if they are the same, <strong>Mismatch</strong> otherwise. Each Mismatch is evaluated in disaggregated serving with both the Pareto-curve configuration and the <code class="docutils literal notranslate"><span class="pre">bench_moe</span></code> candidate, and compared on <code class="docutils literal notranslate"><span class="pre">tps_per_user</span></code> (tokens per second per user).</p>
 <ul class="simple">
@@ -1988,9 +1987,9 @@ mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>--overs
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

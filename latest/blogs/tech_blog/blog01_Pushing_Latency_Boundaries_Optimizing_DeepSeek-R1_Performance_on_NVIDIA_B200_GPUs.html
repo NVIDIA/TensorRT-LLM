@@ -47,7 +47,7 @@
 
 
     <script src="../../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../../_static/doctools.js?v=9bcbadda"></script>
     <script src="../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'blogs/tech_blog/blog01_Pushing_Latency_Boundaries_Optimizing_DeepSeek-R1_Performance_on_NVIDIA_B200_GPUs';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -967,7 +966,7 @@
 <section id="system-level-optimizations">
 <h3>System Level optimizations<a class="headerlink" href="#system-level-optimizations" title="Link to this heading">#</a></h3>
 <section id="cuda-graph-programmatic-dependent-launch">
-<h4>CUDA Graph &amp; Programmatic Dependent Launch<a class="headerlink" href="#cuda-graph-programmatic-dependent-launch" title="Link to this heading">#</a></h4>
+<span id="cuda-graph--programmatic-dependent-launch"></span><h4>CUDA Graph &amp; Programmatic Dependent Launch<a class="headerlink" href="#cuda-graph-programmatic-dependent-launch" title="Link to this heading">#</a></h4>
 <p><a class="reference external" href="https://developer.nvidia.com/blog/cuda-graphs/">CUDA Graph</a> is necessary to overcome the CPU-overhead for small workloads, while <a class="reference external" href="https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html?highlight=Programmatic%2520Dependent%2520Launch#programmatic-dependent-launch-and-synchronization">Programmatic Dependent Launch</a> can be used to reduce the kernel launch latency furthermore.</p>
 </section>
 <section id="mtp">
@@ -1114,7 +1113,7 @@
 </ul>
 </section>
 <section id="sparse-experts-as-gemms-only-works-when-moe-backend-cutlass">
-<h4>Sparse Experts as GEMMs (only works when moe_backend=CUTLASS)<a class="headerlink" href="#sparse-experts-as-gemms-only-works-when-moe-backend-cutlass" title="Link to this heading">#</a></h4>
+<span id="sparse-experts-as-gemms-only-works-when-moe_backendcutlass"></span><h4>Sparse Experts as GEMMs (only works when moe_backend=CUTLASS)<a class="headerlink" href="#sparse-experts-as-gemms-only-works-when-moe-backend-cutlass" title="Link to this heading">#</a></h4>
 <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog1_sparse_exp_as_a_gemm.png?raw=true" alt="tech_blog1_sparse_exp_as_a_gemm" width="800" height="auto">
 <p>The existing CUTLASS-based Sparse Experts flow (illustrated in the figure) dispatches input tokens to their designated experts, then applies indexed local reduction on each expert’s outputs before a global allreduce. Both dispatching and indexed local reduction incur high overhead in low-latency scenarios. To address this, we propose treating “Sparse Experts as GEMMs” by sending all tokens to each activated expert and masking out unneeded outputs before local reduction. Because grouped GEMMs are memory-bound, the extra computations from redundant tokens have minimal impact, effectively eliminating the costly dispatch and reduction overhead.</p>
 </section>
@@ -1156,7 +1155,7 @@
 <h4>Dense GEMM optimization<a class="headerlink" href="#dense-gemm-optimization" title="Link to this heading">#</a></h4>
 <p>We focus on optimizing two kinds of dense GEMMs: Fuse_A_GEMM and RouterGEMM, because they dominate the execution time, suffer from low memory efficiency, and cannot be easily sharded (they are DP-based).</p>
 <section id="fuse-a-gemm">
-<h5>Fuse_A_GEMM<a class="headerlink" href="#fuse-a-gemm" title="Link to this heading">#</a></h5>
+<span id="fuse_a_gemm"></span><h5>Fuse_A_GEMM<a class="headerlink" href="#fuse-a-gemm" title="Link to this heading">#</a></h5>
 <p>We developed a custom Fuse_A_GEMM that prefetches the majority of its weights into shared memory (enabled by PDL and overlapped with oneshot-AllReduce), significantly enhancing performance. The kernel shows substantial improvements over default GEMM implementation when num_tokens &lt; 16.</p>
 <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog1_fuse_a_gemm.png?raw=true" alt="tech_blog1_fuse_a_gemm" width="500" height="auto">
 </section>
@@ -1390,9 +1389,9 @@
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

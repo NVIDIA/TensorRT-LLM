@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'deployment-guide/deployment-guide-for-musespark-open-on-trtllm';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -718,7 +717,7 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 <section class="tex2jax_ignore mathjax_ignore" id="deployment-guide-for-muse-spark-open-on-tensorrt-llm-blackwell">
-<h1>Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell<a class="headerlink" href="#deployment-guide-for-muse-spark-open-on-tensorrt-llm-blackwell" title="Link to this heading">#</a></h1>
+<span id="deployment-guide-for-muse-spark-open-on-tensorrt-llm---blackwell"></span><h1>Deployment Guide for Muse Spark Open on TensorRT LLM - Blackwell<a class="headerlink" href="#deployment-guide-for-muse-spark-open-on-tensorrt-llm-blackwell" title="Link to this heading">#</a></h1>
 <section id="introduction">
 <h2>Introduction<a class="headerlink" href="#introduction" title="Link to this heading">#</a></h2>
 <p>This deployment guide provides step-by-step instructions for running the Muse Spark Open (816B-A42B) model using TensorRT LLM on NVIDIA Blackwell GPUs. The deployment configuration in this guide was validated on NVIDIA GB300 NVL GPUs and also runs unchanged on NVIDIA B200 GPUs. It covers preparing the model weights, configuring TensorRT LLM parameters, launching the server on a single 4-GPU node, and validating inference output.</p>
@@ -775,7 +774,7 @@ SPDX-License-Identifier: Apache-2.0
 -p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span><span class="se">\</span>
 -v<span class="w"> </span>~/.cache:/root/.cache:rw<span class="w"> </span><span class="se">\</span>
 --name<span class="w"> </span>tensorrt_llm<span class="w"> </span><span class="se">\</span>
-nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612200007<span class="w"> </span><span class="se">\</span>
+nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612210007<span class="w"> </span><span class="se">\</span>
 /bin/bash
 </pre></div>
 </div>
@@ -857,13 +856,13 @@ INFO:     Uvicorn running on http://localhost:8000 (Press CTRL+C to quit)
 <h3>Key YAML Options<a class="headerlink" href="#key-yaml-options" title="Link to this heading">#</a></h3>
 <p>These options are set within the YAML file passed to <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> via the <code class="docutils literal notranslate"><span class="pre">--config</span></code> argument. Only the MuseSpark-relevant knobs are described here; see the <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.TorchLlmArgs"><code class="docutils literal notranslate"><span class="pre">TorchLlmArgs</span></code> class</a> for the full reference.</p>
 <section id="tensor-parallel-size-moe-expert-parallel-size">
-<h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code> / <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code><a class="headerlink" href="#tensor-parallel-size-moe-expert-parallel-size" title="Link to this heading">#</a></h4>
+<span id="tensor_parallel_size--moe_expert_parallel_size"></span><h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code> / <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code><a class="headerlink" href="#tensor-parallel-size-moe-expert-parallel-size" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> The validated deployment uses <code class="docutils literal notranslate"><span class="pre">4</span></code> for both: attention is tensor-parallel across the 4 GPUs and the 256 routed experts shard 4-way (64 experts per rank).</p></li>
 </ul>
 </section>
 <section id="kv-cache-config">
-<h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h4>
+<span id="kv_cache_config"></span><h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Options:</strong></p>
 <ul>
@@ -875,32 +874,32 @@ INFO:     Uvicorn running on http://localhost:8000 (Press CTRL+C to quit)
 </ul>
 </section>
 <section id="cuda-graph-config">
-<h4><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code><a class="headerlink" href="#cuda-graph-config" title="Link to this heading">#</a></h4>
+<span id="cuda_graph_config"></span><h4><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code><a class="headerlink" href="#cuda-graph-config" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> The validated configuration captures CUDA graphs up to <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">256</span></code> with <code class="docutils literal notranslate"><span class="pre">enable_padding:</span> <span class="pre">true</span></code>, which pads generation batches to a captured size.</p></li>
 </ul>
 </section>
 <section id="enable-chunked-prefill">
-<h4><code class="docutils literal notranslate"><span class="pre">enable_chunked_prefill</span></code><a class="headerlink" href="#enable-chunked-prefill" title="Link to this heading">#</a></h4>
+<span id="enable_chunked_prefill"></span><h4><code class="docutils literal notranslate"><span class="pre">enable_chunked_prefill</span></code><a class="headerlink" href="#enable-chunked-prefill" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> <code class="docutils literal notranslate"><span class="pre">true</span></code> in the validated configuration; prompts longer than <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> are scheduled across multiple prefill steps.</p></li>
 </ul>
 </section>
 <section id="guided-decoding-backend">
-<h4><code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code><a class="headerlink" href="#guided-decoding-backend" title="Link to this heading">#</a></h4>
+<span id="guided_decoding_backend"></span><h4><code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code><a class="headerlink" href="#guided-decoding-backend" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> Set to <code class="docutils literal notranslate"><span class="pre">xgrammar</span></code> to enable guided decoding (JSON mode, JSON schema, structural tags) on the OpenAI-compatible endpoints.</p></li>
 </ul>
 </section>
 <section id="attn-backend-allreduce-strategy-moe-config-backend">
-<h4><code class="docutils literal notranslate"><span class="pre">attn_backend</span></code> / <code class="docutils literal notranslate"><span class="pre">allreduce_strategy</span></code> / <code class="docutils literal notranslate"><span class="pre">moe_config.backend</span></code><a class="headerlink" href="#attn-backend-allreduce-strategy-moe-config-backend" title="Link to this heading">#</a></h4>
+<span id="attn_backend--allreduce_strategy--moe_configbackend"></span><h4><code class="docutils literal notranslate"><span class="pre">attn_backend</span></code> / <code class="docutils literal notranslate"><span class="pre">allreduce_strategy</span></code> / <code class="docutils literal notranslate"><span class="pre">moe_config.backend</span></code><a class="headerlink" href="#attn-backend-allreduce-strategy-moe-config-backend" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> The validated configuration uses the <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> attention backend, <code class="docutils literal notranslate"><span class="pre">NCCL</span></code> all-reduce, and the <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code> MoE backend.</p></li>
 <li><p><strong><code class="docutils literal notranslate"><span class="pre">allreduce_strategy</span></code>:</strong> For this model, <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> (the default) is replaced by <code class="docutils literal notranslate"><span class="pre">NCCL</span></code>, <code class="docutils literal notranslate"><span class="pre">NCCL_SYMMETRIC</span></code> is rejected, and any other value is used as given. Its NCCL all-reduce runs with NCCL graph mixing enabled by default; setting <code class="docutils literal notranslate"><span class="pre">NCCL_GRAPH_MIXING_SUPPORT=0</span></code> is not safe with <code class="docutils literal notranslate"><span class="pre">musespark-open.yaml</span></code>, because eager prefill steps can overlap captured decode graphs on the same communicator.</p></li>
 </ul>
 </section>
 <section id="trust-remote-code">
-<h4><code class="docutils literal notranslate"><span class="pre">trust_remote_code</span></code><a class="headerlink" href="#trust-remote-code" title="Link to this heading">#</a></h4>
+<span id="trust_remote_code"></span><h4><code class="docutils literal notranslate"><span class="pre">trust_remote_code</span></code><a class="headerlink" href="#trust-remote-code" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> <code class="docutils literal notranslate"><span class="pre">true</span></code> in the validated configuration.</p></li>
 </ul>
@@ -1507,9 +1506,9 @@ mkdir<span class="w"> </span>-p<span class="w"> </span><span class="s2">"</span>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

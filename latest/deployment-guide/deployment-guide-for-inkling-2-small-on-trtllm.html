@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'deployment-guide/deployment-guide-for-inkling-2-small-on-trtllm';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -718,7 +717,7 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 <section class="tex2jax_ignore mathjax_ignore" id="deployment-guide-for-inkling-2-small-on-tensorrt-llm-blackwell">
-<h1>Deployment Guide for Inkling-2-Small on TensorRT LLM - Blackwell<a class="headerlink" href="#deployment-guide-for-inkling-2-small-on-tensorrt-llm-blackwell" title="Link to this heading">#</a></h1>
+<span id="deployment-guide-for-inkling-2-small-on-tensorrt-llm---blackwell"></span><h1>Deployment Guide for Inkling-2-Small on TensorRT LLM - Blackwell<a class="headerlink" href="#deployment-guide-for-inkling-2-small-on-tensorrt-llm-blackwell" title="Link to this heading">#</a></h1>
 <section id="introduction">
 <h2>Introduction<a class="headerlink" href="#introduction" title="Link to this heading">#</a></h2>
 <p>This deployment guide provides step-by-step instructions for running Thinking Machines’ Inkling-2-Small model with TensorRT LLM on NVIDIA GB300 GPUs. It covers the validated deployment on one 4-GPU GB300 tray: preparing the configuration, launching the server, and checking reasoning and tool-call output.</p>
@@ -770,7 +769,7 @@ SPDX-License-Identifier: Apache-2.0
 -p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span><span class="se">\</span>
 -v<span class="w"> </span>~/.cache:/root/.cache:rw<span class="w"> </span><span class="se">\</span>
 --name<span class="w"> </span>tensorrt_llm<span class="w"> </span><span class="se">\</span>
-nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612200007<span class="w"> </span><span class="se">\</span>
+nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612210007<span class="w"> </span><span class="se">\</span>
 /bin/bash
 </pre></div>
 </div>
@@ -829,19 +828,19 @@ cat<span class="w"> </span><span class="s">&lt;&lt; EOF &gt; ${EXTRA_LLM_API_FIL
 <h3>Key YAML Options<a class="headerlink" href="#key-yaml-options" title="Link to this heading">#</a></h3>
 <p>These options are set within the YAML file passed to <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> via the <code class="docutils literal notranslate"><span class="pre">--config</span></code> argument; see the <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.TorchLlmArgs"><code class="docutils literal notranslate"><span class="pre">TorchLlmArgs</span></code> class</a> for the full reference.</p>
 <section id="tensor-parallel-size-moe-expert-parallel-size">
-<h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code> / <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code><a class="headerlink" href="#tensor-parallel-size-moe-expert-parallel-size" title="Link to this heading">#</a></h4>
+<span id="tensor_parallel_size--moe_expert_parallel_size"></span><h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code> / <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code><a class="headerlink" href="#tensor-parallel-size-moe-expert-parallel-size" title="Link to this heading">#</a></h4>
 <p>Both must be 4. Each GPU runs 12 query and 2 KV heads of every attention layer and 96 of the 384 experts of every MoE layer.</p>
 </section>
 <section id="max-seq-len-max-num-tokens">
-<h4><code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> / <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code><a class="headerlink" href="#max-seq-len-max-num-tokens" title="Link to this heading">#</a></h4>
+<span id="max_seq_len--max_num_tokens"></span><h4><code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> / <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code><a class="headerlink" href="#max-seq-len-max-num-tokens" title="Link to this heading">#</a></h4>
 <p><code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code> must be set explicitly, at most 262,144; it bounds the prompt plus the generated tokens, including reasoning. Chunked prefill is not available, so <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code> must cover the longest prompt you serve. A longer prompt is rejected with <code class="docutils literal notranslate"><span class="pre">The</span> <span class="pre">prompt</span> <span class="pre">length</span> <span class="pre">(...)</span> <span class="pre">should</span> <span class="pre">not</span> <span class="pre">exceed</span> <span class="pre">max_num_tokens</span> <span class="pre">(...)</span></code>.</p>
 </section>
 <section id="cuda-graph-config-disable-overlap-scheduler-enable-chunked-prefill">
-<h4><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code> / <code class="docutils literal notranslate"><span class="pre">disable_overlap_scheduler</span></code> / <code class="docutils literal notranslate"><span class="pre">enable_chunked_prefill</span></code><a class="headerlink" href="#cuda-graph-config-disable-overlap-scheduler-enable-chunked-prefill" title="Link to this heading">#</a></h4>
+<span id="cuda_graph_config--disable_overlap_scheduler--enable_chunked_prefill"></span><h4><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code> / <code class="docutils literal notranslate"><span class="pre">disable_overlap_scheduler</span></code> / <code class="docutils literal notranslate"><span class="pre">enable_chunked_prefill</span></code><a class="headerlink" href="#cuda-graph-config-disable-overlap-scheduler-enable-chunked-prefill" title="Link to this heading">#</a></h4>
 <p>Required as shown: the forward runs eagerly, without CUDA graphs, the overlap scheduler or chunked prefill.</p>
 </section>
 <section id="kv-cache-config">
-<h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h4>
+<span id="kv_cache_config"></span><h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h4>
 <p><code class="docutils literal notranslate"><span class="pre">enable_block_reuse:</span> <span class="pre">false</span></code> is required: besides the KV cache, each request carries the windows of its short convolutions, which block reuse does not restore. Lower <code class="docutils literal notranslate"><span class="pre">free_gpu_memory_fraction</span></code> (default 0.9) if other processes share the GPUs.</p>
 </section>
 </section>
@@ -1192,9 +1191,9 @@ cat<span class="w"> </span><span class="s">&lt;&lt; EOF &gt; ${EXTRA_LLM_API_FIL
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

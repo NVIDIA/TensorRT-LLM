@@ -47,7 +47,7 @@
 
 
     <script src="../../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../../_static/doctools.js?v=9bcbadda"></script>
     <script src="../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'llm-api/reference/DeepSeekV4SparseAttentionConfig';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -717,7 +716,7 @@
 <h1>DeepSeekV4SparseAttentionConfig<a class="headerlink" href="#deepseekv4sparseattentionconfig" title="Link to this heading">#</a></h1>
 <dl class="py class">
 <dt class="sig sig-object py" id="tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig">
-<em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">tensorrt_llm.llmapi.</span></span><span class="sig-name descname"><span class="pre">DeepSeekV4SparseAttentionConfig</span></span><span class="sig-paren">(</span>
+<em class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">tensorrt_llm.llmapi.</span></span><span class="sig-name descname"><span class="pre">DeepSeekV4SparseAttentionConfig</span></span><span class="sig-paren">(</span>
 
 <dl>
 <dd><em class="sig-param"><span class="n"><span class="pre">*</span></span></em>,</dd>
@@ -873,6 +872,16 @@
 <dd><p>The sliding window size in tokens for SWA layers.</p>
 </dd></dl>
 
+<dl class="py method pydantic_validator">
+<dt class="sig sig-object py" id="tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.normalize_compress_ratios">
+<em class="property"><span class="pre">validator</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">normalize_compress_ratios</span></span><em class="autodoc_pydantic_validator_arrow property">&#160; <span class="pre">»</span>&#160; </em><em class="xref py py-obj"><span class="pre">compress_ratios</span></em><a class="reference internal" href="../../_modules/tensorrt_llm/llmapi/llm_args.html#DeepSeekV4SparseAttentionConfig.normalize_compress_ratios"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.normalize_compress_ratios" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+<dl class="py method pydantic_validator">
+<dt class="sig sig-object py" id="tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.validate_index_head_dim">
+<em class="property"><span class="pre">validator</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">validate_index_head_dim</span></span><em class="autodoc_pydantic_validator_arrow property">&#160; <span class="pre">»</span>&#160; </em><em class="xref py py-obj"><span class="pre">index_head_dim</span></em><a class="reference internal" href="../../_modules/tensorrt_llm/llmapi/llm_args.html#DeepSeekV4SparseAttentionConfig.validate_index_head_dim"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.validate_index_head_dim" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
 <dl class="py method">
 <dt class="sig sig-object py" id="tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.__init__">
 <span class="sig-name descname"><span class="pre">__init__</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="o"><span class="pre">**</span></span><span class="n"><span class="pre">data</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Any</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.__init__" title="Link to this definition">#</a></dt>
@@ -901,11 +910,6 @@ validated to form a valid model.</p>
 Use seq_len_threshold to determine the threshold for separating short and long sequences.</p>
 </dd></dl>
 
-<dl class="py method pydantic_validator">
-<dt class="sig sig-object py" id="tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.normalize_compress_ratios">
-<em class="property"><span class="pre">validator</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">normalize_compress_ratios</span></span><em class="autodoc_pydantic_validator_arrow property">&#160; <span class="pre">»</span>&#160; </em><em class="xref py py-obj"><span class="pre">compress_ratios</span></em><a class="reference internal" href="../../_modules/tensorrt_llm/llmapi/llm_args.html#DeepSeekV4SparseAttentionConfig.normalize_compress_ratios"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.normalize_compress_ratios" title="Link to this definition">#</a></dt>
-<dd></dd></dl>
-
 <dl class="py method">
 <dt class="sig sig-object py" id="tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.supports_backend">
 <span class="sig-name descname"><span class="pre">supports_backend</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">backend</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">bool</span></span></span><a class="reference internal" href="../../_modules/tensorrt_llm/llmapi/llm_args.html#DeepSeekV4SparseAttentionConfig.supports_backend"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.supports_backend" title="Link to this definition">#</a></dt>
@@ -924,11 +928,6 @@ a subset of the possible backends.</p>
 <span class="sig-name descname"><span class="pre">to_sparse_params</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="o"><span class="pre">**</span></span><span class="n"><span class="pre">kwargs</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../../_modules/tensorrt_llm/llmapi/llm_args.html#DeepSeekV4SparseAttentionConfig.to_sparse_params"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.to_sparse_params" title="Link to this definition">#</a></dt>
 <dd><p>Lower user-facing config into SparseParams.</p>
 </dd></dl>
-
-<dl class="py method pydantic_validator">
-<dt class="sig sig-object py" id="tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.validate_index_head_dim">
-<em class="property"><span class="pre">validator</span><span class="w"> </span></em><span class="sig-name descname"><span class="pre">validate_index_head_dim</span></span><em class="autodoc_pydantic_validator_arrow property">&#160; <span class="pre">»</span>&#160; </em><em class="xref py py-obj"><span class="pre">index_head_dim</span></em><a class="reference internal" href="../../_modules/tensorrt_llm/llmapi/llm_args.html#DeepSeekV4SparseAttentionConfig.validate_index_head_dim"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.validate_index_head_dim" title="Link to this definition">#</a></dt>
-<dd></dd></dl>
 
 <dl class="py attribute">
 <dt class="sig sig-object py" id="tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.uses_dense_kv_cache">
@@ -1012,15 +1011,15 @@ dense KV cache, so it gets the KV cache manager a dense model would get.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.use_gvr_emission"><code class="docutils literal notranslate"><span class="pre">use_gvr_emission</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.use_self_sampling_topk"><code class="docutils literal notranslate"><span class="pre">use_self_sampling_topk</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.window_size"><code class="docutils literal notranslate"><span class="pre">window_size</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.normalize_compress_ratios"><code class="docutils literal notranslate"><span class="pre">normalize_compress_ratios</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.validate_index_head_dim"><code class="docutils literal notranslate"><span class="pre">validate_index_head_dim</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.__init__"><code class="docutils literal notranslate"><span class="pre">__init__()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.get_indices_block_size"><code class="docutils literal notranslate"><span class="pre">get_indices_block_size()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.get_kv_cache_offload_config"><code class="docutils literal notranslate"><span class="pre">get_kv_cache_offload_config()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.needs_separate_short_long_cuda_graphs"><code class="docutils literal notranslate"><span class="pre">needs_separate_short_long_cuda_graphs()</span></code></a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.normalize_compress_ratios"><code class="docutils literal notranslate"><span class="pre">normalize_compress_ratios</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.supports_backend"><code class="docutils literal notranslate"><span class="pre">supports_backend()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.to_sparse_metadata_params"><code class="docutils literal notranslate"><span class="pre">to_sparse_metadata_params()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.to_sparse_params"><code class="docutils literal notranslate"><span class="pre">to_sparse_params()</span></code></a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.validate_index_head_dim"><code class="docutils literal notranslate"><span class="pre">validate_index_head_dim</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensorrt_llm.llmapi.DeepSeekV4SparseAttentionConfig.uses_dense_kv_cache"><code class="docutils literal notranslate"><span class="pre">uses_dense_kv_cache</span></code></a></li>
 </ul>
 </li>
@@ -1115,9 +1114,9 @@ dense KV cache, so it gets the KV cache manager a dense model would get.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

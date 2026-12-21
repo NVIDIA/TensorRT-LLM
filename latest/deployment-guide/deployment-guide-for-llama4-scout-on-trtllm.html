@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,14 +57,13 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>window.MathJax = {"options": {"processHtmlClass": "tex2jax_process|mathjax_process|math|output_area"}}</script>
     <script defer="defer" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'deployment-guide/deployment-guide-for-llama4-scout-on-trtllm';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -711,14 +710,14 @@
                 <article class="bd-article">
                   
   <section class="tex2jax_ignore mathjax_ignore" id="deployment-guide-for-llama4-scout-17b-on-tensorrt-llm-blackwell-hopper-hardware">
-<h1>Deployment Guide for Llama4 Scout 17B on TensorRT LLM - Blackwell &amp; Hopper Hardware<a class="headerlink" href="#deployment-guide-for-llama4-scout-17b-on-tensorrt-llm-blackwell-hopper-hardware" title="Link to this heading">#</a></h1>
+<span id="deployment-guide-for-llama4-scout-17b-on-tensorrt-llm---blackwell--hopper-hardware"></span><h1>Deployment Guide for Llama4 Scout 17B on TensorRT LLM - Blackwell &amp; Hopper Hardware<a class="headerlink" href="#deployment-guide-for-llama4-scout-17b-on-tensorrt-llm-blackwell-hopper-hardware" title="Link to this heading">#</a></h1>
 <section id="introduction">
 <h2>Introduction<a class="headerlink" href="#introduction" title="Link to this heading">#</a></h2>
 <p>This deployment guide provides step-by-step instructions for running the Llama-4-Scout-17B-16E-Instruct model using TensorRT LLM with FP8 and NVFP4 quantization, optimized for NVIDIA GPUs. It covers the complete setup required; from accessing model weights and preparing the software environment to configuring TensorRT LLM parameters, launching the server, and validating inference output.</p>
 <p>The guide is intended for developers and practitioners seeking high-throughput or low-latency inference using NVIDIA’s accelerated stack—starting with the PyTorch container from NGC, then installing TensorRT LLM for model serving, FlashInfer for optimized CUDA kernels, and ModelOpt to enable FP8 and NVFP4 quantized execution.</p>
 </section>
 <section id="access-licensing">
-<h2>Access &amp; Licensing<a class="headerlink" href="#access-licensing" title="Link to this heading">#</a></h2>
+<span id="access--licensing"></span><h2>Access &amp; Licensing<a class="headerlink" href="#access-licensing" title="Link to this heading">#</a></h2>
 <p>To use Llama4 Scout 17B, you must first agree to Meta’s <a class="reference external" href="https://github.com/meta-llama/llama-models/blob/main/models/llama4/LICENSE">Llama 4 Community License</a>. NVIDIA’s quantized versions (FP8 and NVFP4) are built on top of the base model and are available for research and commercial use under the same license.</p>
 </section>
 <section id="prerequisites">
@@ -750,7 +749,7 @@
 -p<span class="w"> </span><span class="m">8000</span>:8000<span class="w"> </span><span class="se">\</span>
 -v<span class="w"> </span>~/.cache:/root/.cache:rw<span class="w"> </span><span class="se">\</span>
 --name<span class="w"> </span>tensorrt_llm<span class="w"> </span><span class="se">\</span>
-nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612200007<span class="w"> </span><span class="se">\</span>
+nvcr.io/nvidia/tensorrt-llm/release:1.4.0rc8.dev202612210007<span class="w"> </span><span class="se">\</span>
 /bin/bash
 </pre></div>
 </div>
@@ -804,41 +803,41 @@ cat<span class="w"> </span><span class="s">&lt;&lt; EOF &gt; ${EXTRA_LLM_API_FIL
 <!-- TODO: this section is duplicated across the deployment guides; they should be consolidated to a central file and imported as needed, or we can remove this and link to LLM API reference -->
 <p>These options provide control over TensorRT LLM’s behavior and are set within the YAML file passed to the <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> command via the <code class="docutils literal notranslate"><span class="pre">--config</span></code> argument.</p>
 <section id="tensor-parallel-size">
-<h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code><a class="headerlink" href="#tensor-parallel-size" title="Link to this heading">#</a></h4>
+<span id="tensor_parallel_size"></span><h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code><a class="headerlink" href="#tensor-parallel-size" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> Sets the <strong>tensor-parallel size</strong>. This should typically match the number of GPUs you intend to use for a single model instance.</p></li>
 </ul>
 </section>
 <section id="moe-expert-parallel-size">
-<h4><code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code><a class="headerlink" href="#moe-expert-parallel-size" title="Link to this heading">#</a></h4>
+<span id="moe_expert_parallel_size"></span><h4><code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code><a class="headerlink" href="#moe-expert-parallel-size" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> Sets the <strong>expert-parallel size</strong> for Mixture-of-Experts (MoE) models. Like <code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code>, this should generally match the number of GPUs you’re using. This setting has no effect on non-MoE models.</p></li>
 </ul>
 </section>
 <section id="max-batch-size">
-<h4><code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code><a class="headerlink" href="#max-batch-size" title="Link to this heading">#</a></h4>
+<span id="max_batch_size"></span><h4><code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code><a class="headerlink" href="#max-batch-size" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> The maximum number of user requests that can be grouped into a single batch for processing.</p></li>
 </ul>
 </section>
 <section id="max-num-tokens">
-<h4><code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code><a class="headerlink" href="#max-num-tokens" title="Link to this heading">#</a></h4>
+<span id="max_num_tokens"></span><h4><code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code><a class="headerlink" href="#max-num-tokens" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> The maximum total number of tokens (across all requests) allowed inside a single scheduled batch.</p></li>
 </ul>
 </section>
 <section id="max-seq-len">
-<h4><code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code><a class="headerlink" href="#max-seq-len" title="Link to this heading">#</a></h4>
+<span id="max_seq_len"></span><h4><code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code><a class="headerlink" href="#max-seq-len" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> The maximum possible sequence length for a single request, including both input and generated output tokens.</p></li>
 </ul>
 </section>
 <section id="trust-remote-code">
-<h4><code class="docutils literal notranslate"><span class="pre">trust_remote_code</span></code><a class="headerlink" href="#trust-remote-code" title="Link to this heading">#</a></h4>
+<span id="trust_remote_code"></span><h4><code class="docutils literal notranslate"><span class="pre">trust_remote_code</span></code><a class="headerlink" href="#trust-remote-code" title="Link to this heading">#</a></h4>
 <p> <strong>Description:</strong> Allows loading and executing custom Python code provided by the model repository, such as custom configuration or tokenizer implementations. This option is passed to the Hugging Face loading APIs.</p>
 </section>
 <section id="kv-cache-config">
-<h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h4>
+<span id="kv_cache_config"></span><h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h4>
 <ul>
 <li><p><strong>Description</strong>: A section for configuring the Key-Value (KV) cache.</p></li>
 <li><p><strong>Options</strong>:</p>
@@ -861,7 +860,7 @@ cat<span class="w"> </span><span class="s">&lt;&lt; EOF &gt; ${EXTRA_LLM_API_FIL
 <p><code class="docutils literal notranslate"><span class="pre">trtllm-serve</span> <span class="pre">--kv_cache_free_gpu_memory_fraction</span></code> (alias <code class="docutils literal notranslate"><span class="pre">--free_gpu_memory_fraction</span></code>) sets the same field. When explicitly provided, the CLI flag overrides the YAML value without a warning. If also specified, <code class="docutils literal notranslate"><span class="pre">--set</span> <span class="pre">kv_cache_config.free_gpu_memory_fraction=...</span></code> takes precedence over the flag.</p>
 </section>
 <section id="cuda-graph-config">
-<h4><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code><a class="headerlink" href="#cuda-graph-config" title="Link to this heading">#</a></h4>
+<span id="cuda_graph_config"></span><h4><code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code><a class="headerlink" href="#cuda-graph-config" title="Link to this heading">#</a></h4>
 <ul>
 <li><p><strong>Description</strong>: A section for configuring CUDA graphs to optimize performance.</p></li>
 <li><p><strong>Options</strong>:</p>
@@ -881,7 +880,7 @@ cat<span class="w"> </span><span class="s">&lt;&lt; EOF &gt; ${EXTRA_LLM_API_FIL
 </ul>
 </section>
 <section id="moe-config">
-<h4><code class="docutils literal notranslate"><span class="pre">moe_config</span></code><a class="headerlink" href="#moe-config" title="Link to this heading">#</a></h4>
+<span id="moe_config"></span><h4><code class="docutils literal notranslate"><span class="pre">moe_config</span></code><a class="headerlink" href="#moe-config" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description</strong>: Configuration for Mixture-of-Experts (MoE) models.</p></li>
 <li><p><strong>Options</strong>:</p>
@@ -893,7 +892,7 @@ cat<span class="w"> </span><span class="s">&lt;&lt; EOF &gt; ${EXTRA_LLM_API_FIL
 </ul>
 </section>
 <section id="attn-backend">
-<h4><code class="docutils literal notranslate"><span class="pre">attn_backend</span></code><a class="headerlink" href="#attn-backend" title="Link to this heading">#</a></h4>
+<span id="attn_backend"></span><h4><code class="docutils literal notranslate"><span class="pre">attn_backend</span></code><a class="headerlink" href="#attn-backend" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description</strong>: The backend to use for attention calculations.</p></li>
 <li><p><strong>Default</strong>: <code class="docutils literal notranslate"><span class="pre">TRTLLM</span></code></p></li>
@@ -1061,19 +1060,13 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
 </ul>
 <p>For a successful streaming request with a measured TTFT and more than one output token, the benchmark computes:</p>
 <div class="math notranslate nohighlight">
-\[
-\text{TPOT (1 request)} = \frac{\text{E2E latency} - \text{TTFT}}{\text{Num Output Tokens} - 1}
-\]</div>
+\[\text{TPOT (1 request)} = \frac{\text{E2E latency} - \text{TTFT}}{\text{Num Output Tokens} - 1}\]</div>
 <p>TPOT equals Avg(ITL) only when there is one recorded interval per output token after the first, with matching measurement endpoints. Grouped tokens, empty content chunks, and the timing of final metadata events can break this equality.</p>
 <p>Across requests, <strong>average TPOT</strong> weights each request with a measured TPOT equally, while <strong>average ITL</strong> weights each recorded interval equally, so requests with more intervals count more:</p>
 <div class="math notranslate nohighlight">
-\[
-\text{Avg TPOT (N requests)} = \frac{\text{TPOT}_1 + \text{TPOT}_2 + \cdots + \text{TPOT}_N}{N}
-\]</div>
+\[\text{Avg TPOT (N requests)} = \frac{\text{TPOT}_1 + \text{TPOT}_2 + \cdots + \text{TPOT}_N}{N}\]</div>
 <div class="math notranslate nohighlight">
-\[
-\text{Avg ITL (N requests)} = \frac{\text{Sum of all recorded ITLs across requests}}{\text{Num recorded intervals}}
-\]</div>
+\[\text{Avg ITL (N requests)} = \frac{\text{Sum of all recorded ITLs across requests}}{\text{Num recorded intervals}}\]</div>
 <p>Requests without a measured TTFT, including <code class="docutils literal notranslate"><span class="pre">--non-streaming</span></code> requests, have no TPOT statistic and report <code class="docutils literal notranslate"><span class="pre">N/A</span></code>. Requests with at most one output token are also excluded from TPOT statistics. When there are no recorded intervals, ITL statistics are unavailable.</p>
 </section>
 <section id="end-to-end-e2e-latency">
@@ -1088,9 +1081,7 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
 <li><p>The combined rate at which the system processes both input (prompt) tokens and output (generated) tokens.</p></li>
 </ul>
 <div class="math notranslate nohighlight">
-\[
-\text{Total TPS} = \frac{\text{Num Input Tokens}+\text{Num Output Tokens}}{T_{last} - T_{first}}
-\]</div>
+\[\text{Total TPS} = \frac{\text{Num Input Tokens}+\text{Num Output Tokens}}{T_{last} - T_{first}}\]</div>
 </section>
 <section id="tokens-per-second-tps-or-output-token-throughput">
 <h4>Tokens Per Second (TPS) or Output Token Throughput<a class="headerlink" href="#tokens-per-second-tps-or-output-token-throughput" title="Link to this heading">#</a></h4>
@@ -1098,9 +1089,7 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
 <li><p>how many output tokens the system generates each second.</p></li>
 </ul>
 <div class="math notranslate nohighlight">
-\[
-\text{TPS} = \frac{\text{Num Output Tokens}}{T_{last} - T_{first}}
-\]</div>
+\[\text{TPS} = \frac{\text{Num Output Tokens}}{T_{last} - T_{first}}\]</div>
 </section>
 </section>
 </section>
@@ -1268,9 +1257,9 @@ chmod<span class="w"> </span>+x<span class="w"> </span>bench.sh
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

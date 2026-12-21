@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'features/disagg-serving';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -1000,7 +999,7 @@ when routing requests to the generation servers, the disaggregated server will m
 </section>
 <section id="launching-disaggregated-servers-on-slurm-clusters">
 <h4>Launching disaggregated servers on SLURM clusters<a class="headerlink" href="#launching-disaggregated-servers-on-slurm-clusters" title="Link to this heading">#</a></h4>
-<p>Please refer to <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882/examples/disaggregated/slurm">Disaggregated Inference Benchmark Scripts</a>.</p>
+<p>Please refer to <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/examples/disaggregated/slurm">Disaggregated Inference Benchmark Scripts</a>.</p>
 </section>
 </section>
 <section id="multiple-instances">
@@ -1078,7 +1077,7 @@ when routing requests to the generation servers, the disaggregated server will m
 <p>With prediction on, the client’s conversation ID sets the generation priority. The orchestrator replaces any <code class="docutils literal notranslate"><span class="pre">priority</span></code> the client sent with the predicted one. The prediction comes from the earlier replies of the conversation named by the request’s <code class="docutils literal notranslate"><span class="pre">conversation_params.conversation_id</span></code>, either sent in the body or taken from the session header (see <a class="reference internal" href="subagent-routing.html#request-headers"><span class="std std-ref">request headers</span></a>). A request without a conversation ID, or the first request of a conversation, is predicted from its prompt length and the replies of all conversations. A client that reuses another conversation’s ID therefore takes that conversation’s predicted priority, and its replies change that conversation’s later predictions. Treat the conversation ID as untrusted input: when untrusted clients reach the server, a gateway in front of it should set or validate the ID.</p>
 </section>
 <section id="example-implicit-coordinator-4-worker-fleet">
-<h4>Example: implicit coordinator + 4-worker fleet<a class="headerlink" href="#example-implicit-coordinator-4-worker-fleet" title="Link to this heading">#</a></h4>
+<span id="example-implicit-coordinator--4-worker-fleet"></span><h4>Example: implicit coordinator + 4-worker fleet<a class="headerlink" href="#example-implicit-coordinator-4-worker-fleet" title="Link to this heading">#</a></h4>
 <p>Extend the <code class="docutils literal notranslate"><span class="pre">disagg_config.yaml</span></code> from the <a class="reference internal" href="#trtllm-serve">trtllm-serve</a> example with <code class="docutils literal notranslate"><span class="pre">num_workers</span></code> and a router type:</p>
 <div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">hostname</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">localhost</span>
 <span class="nt">port</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">8000</span>
@@ -1148,7 +1147,7 @@ when routing requests to the generation servers, the disaggregated server will m
 </section>
 </section>
 <section id="deepseek-v4-1-dspark-context-kv">
-<h3>DeepSeek-V4.1 DSpark context KV<a class="headerlink" href="#deepseek-v4-1-dspark-context-kv" title="Link to this heading">#</a></h3>
+<span id="deepseek-v41-dspark-context-kv"></span><h3>DeepSeek-V4.1 DSpark context KV<a class="headerlink" href="#deepseek-v4-1-dspark-context-kv" title="Link to this heading">#</a></h3>
 <p>For ordinary native KV transfer, enable the same DSpark configuration on both
 context and generation workers, with KV cache manager V2 and the Python/NIXL
 transceiver:</p>
@@ -1183,7 +1182,7 @@ worker. After correcting the context configuration, a new request revalidates
 the native handshake once the generation worker’s cached rejection expires.</p>
 </section>
 <section id="deepseek-v4-1-context-decoder-weights">
-<h3>DeepSeek-V4.1 context decoder weights<a class="headerlink" href="#deepseek-v4-1-context-decoder-weights" title="Link to this heading">#</a></h3>
+<span id="deepseek-v41-context-decoder-weights"></span><h3>DeepSeek-V4.1 context decoder weights<a class="headerlink" href="#deepseek-v4-1-context-decoder-weights" title="Link to this heading">#</a></h3>
 <p>Set <code class="docutils literal notranslate"><span class="pre">bounded_replay_on_generation:</span> <span class="pre">true</span></code> at the top level of the
 disaggregated serving YAML. The orchestrator passes it to both workers;
 <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span> <span class="pre">serve</span> <span class="pre">...</span> <span class="pre">--server_role</span> <span class="pre">context</span></code> then omits decoder weights on the
@@ -1371,7 +1370,7 @@ worker shifts later stages, and a stage left short of its fill target ends the w
 <code class="docutils literal notranslate"><span class="pre">TRTLLM_BENCHMARK_DISAGG_FILL_STALL_SEC</span></code>. A schedule requires <code class="docutils literal notranslate"><span class="pre">n=1</span></code> requests and one generation
 worker without pipeline parallelism; attention DP and context parallelism are untested. Stage
 transitions are logged as <code class="docutils literal notranslate"><span class="pre">[BENCH-STAGE]</span></code>. Under Slurm, set it inside the container (<code class="docutils literal notranslate"><span class="pre">env</span> <span class="pre">TLLM_BENCHMARK_REQ_QUEUES_SIZE=64,128</span> <span class="pre">...</span></code>); <code class="docutils literal notranslate"><span class="pre">srun</span> <span class="pre">--export</span></code> splits comma-separated values.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_NIXL_KVCACHE_BACKEND</span></code>: Selects the transport NIXL itself uses. Valid values are <code class="docutils literal notranslate"><span class="pre">UCX</span></code> (default) and <code class="docutils literal notranslate"><span class="pre">LIBFABRIC</span></code>; an unsupported value logs a warning and falls back to <code class="docutils literal notranslate"><span class="pre">UCX</span></code>. <code class="docutils literal notranslate"><span class="pre">LIBFABRIC</span></code> additionally requires a NIXL build carrying the libfabric plugin — see the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882/examples/disaggregated/README.md">disaggregated serving examples</a>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_NIXL_KVCACHE_BACKEND</span></code>: Selects the transport NIXL itself uses. Valid values are <code class="docutils literal notranslate"><span class="pre">UCX</span></code> (default) and <code class="docutils literal notranslate"><span class="pre">LIBFABRIC</span></code>; an unsupported value logs a warning and falls back to <code class="docutils literal notranslate"><span class="pre">UCX</span></code>. <code class="docutils literal notranslate"><span class="pre">LIBFABRIC</span></code> additionally requires a NIXL build carrying the libfabric plugin — see the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/examples/disaggregated/README.md">disaggregated serving examples</a>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">TRTLLM_GPU_KEEPALIVE</span></code>: If set to <code class="docutils literal notranslate"><span class="pre">1</span></code>, a generation worker that is waiting at the benchmark fill gate (<code class="docutils literal notranslate"><span class="pre">TLLM_BENCHMARK_REQ_QUEUES_SIZE</span></code>) keeps a resident warp on every SM in ~100 ms chunks instead of idling through the wait, so GPU-activity metrics do not read idle while the context tier fills it. The work is drained when the gate opens and never overlaps a forward pass. The default value is <code class="docutils literal notranslate"><span class="pre">0</span></code>.</p></li>
 </ul>
 <p>There are some other useful environment variables that may help when encountering failures or performance issues.</p>
@@ -1781,9 +1780,9 @@ rejected candidates, empty batches, padding dummies and warmup do not.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

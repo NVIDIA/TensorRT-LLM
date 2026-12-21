@@ -47,7 +47,7 @@
 
 
     <script src="../../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../../_static/doctools.js?v=9bcbadda"></script>
     <script src="../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,14 +57,13 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>window.MathJax = {"options": {"processHtmlClass": "tex2jax_process|mathjax_process|math|output_area"}}</script>
     <script defer="defer" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'blogs/tech_blog/blog10_ADP_Balance_Strategy';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -81,7 +80,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -777,18 +776,14 @@
 <h3>Mathematical Modeling<a class="headerlink" href="#mathematical-modeling" title="Link to this heading">#</a></h3>
 <p>We model and quantify the performance impact of load imbalance in Attention DP. Since workloads across ranks can be heterogeneous, the execution time for the Attention module in any given iteration is bounded by the rank with the highest workload:</p>
 <div class="math notranslate nohighlight">
-\[
-time_i = \max_{0 \leq m &lt; N} time_{i,m}
-\]</div>
+\[time_i = \max_{0 \leq m &lt; N} time_{i,m}\]</div>
 <p>where <span class="math notranslate nohighlight">\(time_{i,m}\)</span> represents the execution time of rank <span class="math notranslate nohighlight">\(m\)</span> in iteration <span class="math notranslate nohighlight">\(i\)</span>, and <span class="math notranslate nohighlight">\(N\)</span> is the data parallel size.</p>
 <p>To quantify load balance and theoretical performance bounds, we define two key metrics:</p>
 <section id="balance-ratio">
-<h4>1. Balance Ratio<a class="headerlink" href="#balance-ratio" title="Link to this heading">#</a></h4>
+<span id="1-balance-ratio"></span><h4>1. Balance Ratio<a class="headerlink" href="#balance-ratio" title="Link to this heading">#</a></h4>
 <p>The balance ratio measures the load distribution across ranks within the Attention module for each iteration:</p>
 <div class="math notranslate nohighlight">
-\[
-balance = \frac{tokens_{avg}}{tokens_{max}}
-\]</div>
+\[balance = \frac{tokens_{avg}}{tokens_{max}}\]</div>
 <p>where:</p>
 <ul class="simple">
 <li><p><span class="math notranslate nohighlight">\(tokens_{avg}\)</span> represents the average number of tokens across all ranks</p></li>
@@ -798,16 +793,12 @@ balance = \frac{tokens_{avg}}{tokens_{max}}
 <p>Note: MoE module load balancing is handled separately by the Expert Parallel Load Balancer (EPLB) module and is not considered during the early scheduling phase.</p>
 </section>
 <section id="speed-of-light-throughput-sol-tps">
-<h4>2. Speed-of-Light Throughput (SOL TPS)<a class="headerlink" href="#speed-of-light-throughput-sol-tps" title="Link to this heading">#</a></h4>
+<span id="2-speed-of-light-throughput-sol-tps"></span><h4>2. Speed-of-Light Throughput (SOL TPS)<a class="headerlink" href="#speed-of-light-throughput-sol-tps" title="Link to this heading">#</a></h4>
 <p>The Speed-of-Light throughput represents the theoretical upper-bound throughput achievable with perfect load balancing:</p>
 <div class="math notranslate nohighlight">
-\[
-time_{sol} = \sum_{i=0}^{\infty} time_i \times balance
-\]</div>
+\[time_{sol} = \sum_{i=0}^{\infty} time_i \times balance\]</div>
 <div class="math notranslate nohighlight">
-\[
-tps_{sol} = \frac{time_{elapsed}}{time_{sol}} \times tps_{actual}
-\]</div>
+\[tps_{sol} = \frac{time_{elapsed}}{time_{sol}} \times tps_{actual}\]</div>
 <p>where:</p>
 <ul class="simple">
 <li><p><span class="math notranslate nohighlight">\(time_i\)</span>: Measured execution time of iteration <span class="math notranslate nohighlight">\(i\)</span></p></li>
@@ -1296,9 +1287,9 @@ The Pareto frontier analysis provides critical insights for real-world deploymen
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

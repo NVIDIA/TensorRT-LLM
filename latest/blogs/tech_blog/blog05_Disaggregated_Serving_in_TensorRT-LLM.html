@@ -47,7 +47,7 @@
 
 
     <script src="../../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../../_static/doctools.js?v=9bcbadda"></script>
     <script src="../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,14 +57,13 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>window.MathJax = {"options": {"processHtmlClass": "tex2jax_process|mathjax_process|math|output_area"}}</script>
     <script defer="defer" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'blogs/tech_blog/blog05_Disaggregated_Serving_in_TensorRT-LLM';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -81,7 +80,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -782,7 +781,7 @@
 <p>You can also refer to <a class="reference external" href="https://arxiv.org/pdf/2506.05508">this paper</a> for more details about the rationale and design considerations of disaggregated serving.</p>
 </section>
 <section id="id1">
-<h2>Disaggregated Serving in TensorRT LLM<a class="headerlink" href="#id1" title="Link to this heading">#</a></h2>
+<span id="disaggregated-serving-in-tensorrt-llm-1"></span><h2>Disaggregated Serving in TensorRT LLM<a class="headerlink" href="#id1" title="Link to this heading">#</a></h2>
 <p>There are three different approaches to do disaggregated LLM inference with TensorRT LLM, where each approach offers distinct architectural and operational characteristics suited to different deployment scenarios.</p>
 <section id="trtllm-serve">
 <h3>trtllm-serve<a class="headerlink" href="#trtllm-serve" title="Link to this heading">#</a></h3>
@@ -913,7 +912,7 @@ trtllm-serve<span class="w"> </span>disaggregated<span class="w"> </span>-c<span
 <h3>DeepSeek R1<a class="headerlink" href="#deepseek-r1" title="Link to this heading">#</a></h3>
 <p>We conducted performance testing on DeepSeek R1 based on datasets with different ISLs and OSLs. All experiments below were conducted on GB200 GPUs.</p>
 <section id="isl-4400-osl-1200-machine-translation-dataset">
-<h4>ISL 4400 - OSL 1200 (Machine Translation Dataset)<a class="headerlink" href="#isl-4400-osl-1200-machine-translation-dataset" title="Link to this heading">#</a></h4>
+<span id="isl-4400---osl-1200-machine-translation-dataset"></span><h4>ISL 4400 - OSL 1200 (Machine Translation Dataset)<a class="headerlink" href="#isl-4400-osl-1200-machine-translation-dataset" title="Link to this heading">#</a></h4>
 <div align="center">
 <figure>
   <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog5_Picture9.png" width="640" height="auto">
@@ -931,7 +930,7 @@ trtllm-serve<span class="w"> </span>disaggregated<span class="w"> </span>-c<span
 <p>As shown in Figure 10, enabling MTP increases speedups of disaggregation over aggregation further, reaching 1.6x to 2.5x, averaging 20 – 30 % higher than MTP-off.</p>
 </section>
 <section id="isl-8192-osl-256-synthetic-dataset">
-<h4>ISL 8192 - OSL 256 (Synthetic Dataset)<a class="headerlink" href="#isl-8192-osl-256-synthetic-dataset" title="Link to this heading">#</a></h4>
+<span id="isl-8192---osl-256-synthetic-dataset"></span><h4>ISL 8192 - OSL 256 (Synthetic Dataset)<a class="headerlink" href="#isl-8192-osl-256-synthetic-dataset" title="Link to this heading">#</a></h4>
 <div align="center">
 <figure>
   <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog5_Picture11.png" width="640" height="auto">
@@ -949,7 +948,7 @@ trtllm-serve<span class="w"> </span>disaggregated<span class="w"> </span>-c<span
 <p>By comparing the disaggregated serving E2E results with the “rate-matched” curve, we observe a performance gap of 0–25%. This discrepancy is expected, as SOL performance relies on idealized assumptions—such as fractional ctx:gen ratios and the absence of KV cache transfer overhead.</p>
 </section>
 <section id="isl-4096-osl-1024-machine-translation-dataset">
-<h4>ISL 4096 - OSL 1024 (Machine Translation Dataset)<a class="headerlink" href="#isl-4096-osl-1024-machine-translation-dataset" title="Link to this heading">#</a></h4>
+<span id="isl-4096---osl-1024-machine-translation-dataset"></span><h4>ISL 4096 - OSL 1024 (Machine Translation Dataset)<a class="headerlink" href="#isl-4096-osl-1024-machine-translation-dataset" title="Link to this heading">#</a></h4>
 <div align="center">
 <figure>
   <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog5_Picture13.png" width="640" height="auto">
@@ -969,7 +968,7 @@ trtllm-serve<span class="w"> </span>disaggregated<span class="w"> </span>-c<span
 <section id="qwen-3">
 <h3>Qwen 3<a class="headerlink" href="#qwen-3" title="Link to this heading">#</a></h3>
 <section id="isl-8192-osl-1024-machine-translation-dataset">
-<h4>ISL 8192 - OSL 1024 (Machine Translation Dataset)<a class="headerlink" href="#isl-8192-osl-1024-machine-translation-dataset" title="Link to this heading">#</a></h4>
+<span id="isl-8192---osl-1024-machine-translation-dataset"></span><h4>ISL 8192 - OSL 1024 (Machine Translation Dataset)<a class="headerlink" href="#isl-8192-osl-1024-machine-translation-dataset" title="Link to this heading">#</a></h4>
 <div align="center">
 <figure>
   <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog5_Picture15.png" width="640" height="auto" alt="Qwen 3 Pareto curves">
@@ -1170,9 +1169,9 @@ trtllm-serve<span class="w"> </span>disaggregated<span class="w"> </span>-c<span
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

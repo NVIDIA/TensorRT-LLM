@@ -47,7 +47,7 @@
 
 
     <script src="../../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../../_static/doctools.js?v=9bcbadda"></script>
     <script src="../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'blogs/tech_blog/blog36_TensorRT-LLM_for_Reinforcement_Learning_Fastest_MLPerf_Qwen3_5_397B_GRPO_on_Vera_Rubin';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -715,7 +714,7 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 <section class="tex2jax_ignore mathjax_ignore" id="tensorrt-llm-for-reinforcement-learning-powering-the-fastest-mlperf-training-v6-1-qwen3-5-397b-grpo-result-on-nvidia-vera-rubin">
-<h1>TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin<a class="headerlink" href="#tensorrt-llm-for-reinforcement-learning-powering-the-fastest-mlperf-training-v6-1-qwen3-5-397b-grpo-result-on-nvidia-vera-rubin" title="Link to this heading">#</a></h1>
+<span id="tensorrt-llm-for-reinforcement-learning-powering-the-fastest-mlperf-training-v61-qwen35-397b-grpo-result-on-nvidia-vera-rubin"></span><h1>TensorRT LLM for Reinforcement Learning: Powering the Fastest MLPerf Training v6.1 Qwen3.5 397B GRPO Result on NVIDIA Vera Rubin<a class="headerlink" href="#tensorrt-llm-for-reinforcement-learning-powering-the-fastest-mlperf-training-v6-1-qwen3-5-397b-grpo-result-on-nvidia-vera-rubin" title="Link to this heading">#</a></h1>
 <p>By NVIDIA TensorRT LLM team</p>
 <p><strong>Table of Contents</strong></p>
 <ul class="simple">
@@ -753,16 +752,16 @@ SPDX-License-Identifier: Apache-2.0
 <p>TensorRT LLM has all the essential capabilities to serve as the rollout engine in reinforcement learning (RL) training, including in-flight weight updates, pause and resume of generation, and APIs for asynchronous training. These capabilities are built on an opt-in <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/features/ray-orchestrator.html">Ray orchestrator</a>, as many modern RL frameworks favor the flexibility of Ray for placing different types of workers. TensorRT LLM is officially integrated with <a class="reference external" href="https://github.com/NVIDIA-NeMo/RL">NVIDIA NeMo RL</a>, and its worker extension and collective RPC interfaces make it straightforward to integrate with other custom RL frameworks. In this blog, we showcase our latest MLPerf Training v6.1 result on the RL track and take a deep dive into how we achieved the fastest time to train at 56, 64 and 1,024 GPUs.</p>
 </section>
 <section id="mlperf-training-v6-1-results">
-<h2>MLPerf Training v6.1 results<a class="headerlink" href="#mlperf-training-v6-1-results" title="Link to this heading">#</a></h2>
+<span id="mlperf-training-v61-results"></span><h2>MLPerf Training v6.1 results<a class="headerlink" href="#mlperf-training-v6-1-results" title="Link to this heading">#</a></h2>
 <p>In MLPerf Training v6.1, MLCommons added a new benchmark: Qwen3.5-397B GRPO, a large-scale LLM post-training workload, a stage central to recent progress in agentic AI. In this benchmark, <a class="reference external" href="https://huggingface.co/Qwen/Qwen3.5-397B-A17B">Qwen3.5-397B-A17B</a>, an MoE model with 17B active parameters per token that combines Gated DeltaNet linear-attention layers with full-attention layers, is trained with Group Relative Policy Optimization (GRPO) to solve software engineering tasks. The score of this benchmark is the time to train for about 10 steps to reach a target accuracy, excluding validation time.</p>
-<p>In large-scale RL training, rollout is often the bottleneck: the throughput of the rollout engine sets the pace for the end-to-end time to train. At the same scale of 56 accelerators, <strong>RL post-training on NVIDIA Vera Rubin with NeMo RL and TensorRT LLM achieves the fastest time to train at 28.47 minutes</strong> (<a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;amp;benchmark=qwen35_397b_grpo&amp;amp;rid=6.1-0119%3Aqwen35_397b_grpo">our submission</a>, Figure 1), compared to submissions on NVIDIA GB300 and GB200 GPUs.</p>
+<p>In large-scale RL training, rollout is often the bottleneck: the throughput of the rollout engine sets the pace for the end-to-end time to train. At the same scale of 56 accelerators, <strong>RL post-training on NVIDIA Vera Rubin with NeMo RL and TensorRT LLM achieves the fastest time to train at 28.47 minutes</strong> (<a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;benchmark=qwen35_397b_grpo&amp;rid=6.1-0119%3Aqwen35_397b_grpo">our submission</a>, Figure 1), compared to submissions on NVIDIA GB300 and GB200 GPUs.</p>
 <div align="center">
 <figure>
   <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog36_mlperf_56gpu_time_to_train.png" alt="Bar chart of Qwen3.5 397B GRPO time to train at 56 accelerators in MLPerf Training v6.1, with a legend: the NVIDIA Vera Rubin result with NeMo RL and TensorRT LLM, in green, is the fastest at 28.47 min, ahead of four slower results from other submissions, in gray, between about 40 and 43 min. Each bar is labeled with its hardware (NVIDIA Rubin, GB300 or GB200) and its MLCommons submission ID" width="1000">
 </figure>
 </div>
 <p align="center"><em>Figure 1: Time to train at the same scale of 56 accelerators in the Qwen3.5 397B GRPO benchmark. RL post-training on NVIDIA Vera Rubin with NeMo RL and TensorRT LLM (in green) achieves the fastest time to train at 28.47 minutes. Source: <a href="https://results.mlcommons.org/training#benchmark=qwen35_397b_grpo&amp;round=v6.1">MLCommons MLPerf Training v6.1 results</a> (<a href="https://results.mlcommons.org/training#view=submission&amp;benchmark=qwen35_397b_grpo&amp;rid=6.1-0119%3Aqwen35_397b_grpo">submission details</a>).<sup>1</sup></em></p>
-<p>On NVIDIA Vera Rubin, <strong>submissions that use TensorRT LLM as the rollout engine train the fastest at 56, 64 and 1,024 GPUs</strong>. For example, a Nebius submission (<a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;amp;benchmark=qwen35_397b_grpo&amp;amp;rid=6.1-0135%3Aqwen35_397b_grpo">6.1-0135</a>) using NeMo RL and TensorRT LLM reached 24.82 minutes at 64 GPUs (Figure 2).</p>
+<p>On NVIDIA Vera Rubin, <strong>submissions that use TensorRT LLM as the rollout engine train the fastest at 56, 64 and 1,024 GPUs</strong>. For example, a Nebius submission (<a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;benchmark=qwen35_397b_grpo&amp;rid=6.1-0135%3Aqwen35_397b_grpo">6.1-0135</a>) using NeMo RL and TensorRT LLM reached 24.82 minutes at 64 GPUs (Figure 2).</p>
 <div align="center">
 <figure>
   <img src="https://github.com/NVIDIA/TensorRT-LLM/raw/main/docs/source/blogs/media/tech_blog36_mlperf_rollout_engines.png" alt="Bar chart of Qwen3.5 397B GRPO time to train on NVIDIA Vera Rubin in MLPerf Training v6.1, showing the fastest result per rollout engine at 56, 64 and 1,024 GPUs. TensorRT LLM results are green and results with another rollout engine are gray. The fastest is 10.44 minutes at 1,024 GPUs." width="1000">
@@ -835,7 +834,7 @@ SPDX-License-Identifier: Apache-2.0
 </section>
 <section id="deriving-the-recipe-from-a-latency-budget">
 <h2>Deriving the Recipe from a Latency Budget<a class="headerlink" href="#deriving-the-recipe-from-a-latency-budget" title="Link to this heading">#</a></h2>
-<p>To decide a suitable recipe, which includes how many rollouts may be in flight, how many GPUs go to the prefill and decode servers, and the parallel config of each, our process has three major steps. The final recipes at three scales, 56, 64 and 1,024 Rubin GPUs, can be found in our submissions <a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;amp;benchmark=qwen35_397b_grpo&amp;amp;rid=6.1-0119%3Aqwen35_397b_grpo">6.1-0119</a>, <a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;amp;benchmark=qwen35_397b_grpo&amp;amp;rid=6.1-0121%3Aqwen35_397b_grpo">6.1-0121</a> and <a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;amp;benchmark=qwen35_397b_grpo&amp;amp;rid=6.1-0117%3Aqwen35_397b_grpo">6.1-0117</a> on the official MLPerf Training v6.1 website.</p>
+<p>To decide a suitable recipe, which includes how many rollouts may be in flight, how many GPUs go to the prefill and decode servers, and the parallel config of each, our process has three major steps. The final recipes at three scales, 56, 64 and 1,024 Rubin GPUs, can be found in our submissions <a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;benchmark=qwen35_397b_grpo&amp;rid=6.1-0119%3Aqwen35_397b_grpo">6.1-0119</a>, <a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;benchmark=qwen35_397b_grpo&amp;rid=6.1-0121%3Aqwen35_397b_grpo">6.1-0121</a> and <a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;benchmark=qwen35_397b_grpo&amp;rid=6.1-0117%3Aqwen35_397b_grpo">6.1-0117</a> on the official MLPerf Training v6.1 website.</p>
 <section id="step-1-derive-the-latency-budget-from-the-trainer">
 <h3>Step 1: Derive the Latency Budget from the Trainer<a class="headerlink" href="#step-1-derive-the-latency-budget-from-the-trainer" title="Link to this heading">#</a></h3>
 <p>We start by measuring the trainer’s step time and how long a rollout takes. From these we derive the latency budget, the longest a rollout may take while still keeping the trainer fed. The budget depends on the step time and on the max concurrency, the number of rollouts allowed to run at the same time: with more rollouts running at once, each can take longer and still keep up. Formally, W ≤ η × (C / GBS) × T, where W is the rollout time, C the max concurrency, GBS the global batch size, T the trainer’s step time and η ≈ 0.7 is headroom (at most about 70% of the slots busy on average). Max concurrency is also capped: in our recipes, rollout can run at most 4 training steps ahead of the trainer (the staleness age), so at most 4 × 512 trajectories can be in flight or waiting. The budget then guides the rest of the recipe, including the max concurrency itself. If the model calls cannot fit in the budget however many GPUs we add, the max concurrency has to go up, within that cap. Raising the cap means a larger batch or more off-policy data.</p>
@@ -880,12 +879,12 @@ SPDX-License-Identifier: Apache-2.0
 <p align="center"><em>Figure 7: Packing the synchronizations of attention data parallelism.</em></p>
 </section>
 <section id="fixing-the-host-bound-tep-path-for-1-024-gpus">
-<h3>Fixing the Host-Bound TEP Path (for 1,024 GPUs)<a class="headerlink" href="#fixing-the-host-bound-tep-path-for-1-024-gpus" title="Link to this heading">#</a></h3>
+<span id="fixing-the-host-bound-tep-path-for-1024-gpus"></span><h3>Fixing the Host-Bound TEP Path (for 1,024 GPUs)<a class="headerlink" href="#fixing-the-host-bound-tep-path-for-1-024-gpus" title="Link to this heading">#</a></h3>
 <p>At large scale, rollout uses aggregated tensor-parallel (TEP) replicas, and each GPU decodes only a few requests, so a step takes just 4 to 5 ms. An aggregated iteration also mixes prefill and decode, and the parts of the model that run between CUDA graphs are eager Python, so host overhead turns directly into wall time.</p>
 <p>Two changes helped most. Running the model in piecewise CUDA graphs cut the end-to-end time of a 64-GPU aggregated run by about 24%, and getting the multi-node all-reduce (MNNVL) to work under Ray cut aggregated rollout time by about 11%.</p>
 </section>
 <section id="faster-gdn-decode-and-prefill-for-1-024-gpus">
-<h3>Faster GDN Decode and Prefill (for 1,024 GPUs)<a class="headerlink" href="#faster-gdn-decode-and-prefill-for-1-024-gpus" title="Link to this heading">#</a></h3>
+<span id="faster-gdn-decode-and-prefill-for-1024-gpus"></span><h3>Faster GDN Decode and Prefill (for 1,024 GPUs)<a class="headerlink" href="#faster-gdn-decode-and-prefill-for-1-024-gpus" title="Link to this heading">#</a></h3>
 <p>Gated DeltaNet (GDN) layers make up 45 of Qwen3.5-397B’s 60 layers, and each runs many small operations per step, so they are limited by host launch overhead more than by GPU math. We fused the separate projection GEMMs into one, switched to a channel-last convolution, replaced the per-layer state resets with a single kernel launch, and launched FlashInfer kernels directly. Prefill state is now read and written by index, and decode tokens that share a batch with prefill chunks take a recurrent path instead of the chunked prefill kernel (Figure 8).</p>
 <div align="center">
 <figure>
@@ -913,17 +912,17 @@ SPDX-License-Identifier: Apache-2.0
 </tr>
 </thead>
 <tbody>
-<tr class="row-even"><td><p><a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;amp;benchmark=qwen35_397b_grpo&amp;amp;rid=6.1-0119%3Aqwen35_397b_grpo">6.1-0119</a></p></td>
+<tr class="row-even"><td><p><a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;benchmark=qwen35_397b_grpo&amp;rid=6.1-0119%3Aqwen35_397b_grpo">6.1-0119</a></p></td>
 <td><p>56 GPUs</p></td>
 <td><p><a class="reference external" href="https://github.com/mlcommons/training_results_v6.1/tree/main/NVIDIA/benchmarks/qwen35_397b_grpo/implementations/hecate_ngpu56_nemo_rl_trtllm"><code class="docutils literal notranslate"><span class="pre">hecate_ngpu56_nemo_rl_trtllm</span></code></a></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">config_VR_14x4_t8g6_tp4pp2ep16_2p4d16_mxfp8.sh</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;amp;benchmark=qwen35_397b_grpo&amp;amp;rid=6.1-0121%3Aqwen35_397b_grpo">6.1-0121</a></p></td>
+<tr class="row-odd"><td><p><a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;benchmark=qwen35_397b_grpo&amp;rid=6.1-0121%3Aqwen35_397b_grpo">6.1-0121</a></p></td>
 <td><p>64 GPUs</p></td>
 <td><p><a class="reference external" href="https://github.com/mlcommons/training_results_v6.1/tree/main/NVIDIA/benchmarks/qwen35_397b_grpo/implementations/hecate_ngpu64_nemo_rl_trtllm"><code class="docutils literal notranslate"><span class="pre">hecate_ngpu64_nemo_rl_trtllm</span></code></a></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">config_VR_16x4_t8g8_tp4pp2ep16_2p8d16_mxfp8.sh</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;amp;benchmark=qwen35_397b_grpo&amp;amp;rid=6.1-0117%3Aqwen35_397b_grpo">6.1-0117</a></p></td>
+<tr class="row-even"><td><p><a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;benchmark=qwen35_397b_grpo&amp;rid=6.1-0117%3Aqwen35_397b_grpo">6.1-0117</a></p></td>
 <td><p>1,024 GPUs</p></td>
 <td><p><a class="reference external" href="https://github.com/mlcommons/training_results_v6.1/tree/main/NVIDIA/benchmarks/qwen35_397b_grpo/implementations/hecate_ngpu1024_nemo_rl_trtllm"><code class="docutils literal notranslate"><span class="pre">hecate_ngpu1024_nemo_rl_trtllm</span></code></a></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">config_VR_256x4_t64g192_tp4pp2ep32gtp8_mxfp8.sh</span></code></p></td>
@@ -944,8 +943,8 @@ SPDX-License-Identifier: Apache-2.0
 <h2>References<a class="headerlink" href="#references" title="Link to this heading">#</a></h2>
 <ul class="simple">
 <li><p>Blog: <a class="reference external" href="https://developer.nvidia.com/blog/nvidia-vera-rubin-nvl72-achieves-up-to-2x-blackwell-ultra-performance-in-mlperf-training-v6-1/">NVIDIA Vera Rubin NVL72 Achieves up to 2x Blackwell Ultra Performance in MLPerf Training v6.1</a></p></li>
-<li><p><a class="reference external" href="https://results.mlcommons.org/training#benchmark=qwen35_397b_grpo&amp;amp;round=v6.1">MLPerf Training v6.1 results, Qwen3.5 397B GRPO</a></p></li>
-<li><p>Submissions at the 56-GPU scale (<a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;amp;benchmark=qwen35_397b_grpo&amp;amp;rid=6.1-0119%3Aqwen35_397b_grpo">6.1-0119</a>), the 64-GPU scale (<a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;amp;benchmark=qwen35_397b_grpo&amp;amp;rid=6.1-0121%3Aqwen35_397b_grpo">6.1-0121</a>) and the 1,024-GPU scale (<a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;amp;benchmark=qwen35_397b_grpo&amp;amp;rid=6.1-0117%3Aqwen35_397b_grpo">6.1-0117</a>)</p></li>
+<li><p><a class="reference external" href="https://results.mlcommons.org/training#benchmark=qwen35_397b_grpo&amp;round=v6.1">MLPerf Training v6.1 results, Qwen3.5 397B GRPO</a></p></li>
+<li><p>Submissions at the 56-GPU scale (<a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;benchmark=qwen35_397b_grpo&amp;rid=6.1-0119%3Aqwen35_397b_grpo">6.1-0119</a>), the 64-GPU scale (<a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;benchmark=qwen35_397b_grpo&amp;rid=6.1-0121%3Aqwen35_397b_grpo">6.1-0121</a>) and the 1,024-GPU scale (<a class="reference external" href="https://results.mlcommons.org/training#view=submission&amp;benchmark=qwen35_397b_grpo&amp;rid=6.1-0117%3Aqwen35_397b_grpo">6.1-0117</a>)</p></li>
 <li><p><a class="reference external" href="https://github.com/mlcommons/training_results_v6.1">MLCommons Training v6.1 results repository</a></p></li>
 <li><p><a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/features/ray-orchestrator.html">TensorRT LLM Ray orchestrator</a></p></li>
 <li><p><a class="reference external" href="https://github.com/NVIDIA-NeMo/RL">NVIDIA NeMo RL</a></p></li>
@@ -1120,9 +1119,9 @@ SPDX-License-Identifier: Apache-2.0
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

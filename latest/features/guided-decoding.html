@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'features/guided-decoding';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -1021,7 +1020,7 @@ trtllm-serve<span class="w"> </span>nvidia/Llama-3.1-8B-Instruct-FP8<span class=
 </pre></div>
 </div>
 <section id="id1">
-<h3>JSON Schema<a class="headerlink" href="#id1" title="Link to this heading">#</a></h3>
+<span id="json-schema-1"></span><h3>JSON Schema<a class="headerlink" href="#id1" title="Link to this heading">#</a></h3>
 <p>Create a <code class="docutils literal notranslate"><span class="pre">GuidedDecodingParams</span></code> with the <code class="docutils literal notranslate"><span class="pre">json</span></code> field specified with a JSON schema, use it to create <code class="docutils literal notranslate"><span class="pre">SamplingParams</span></code>, and then pass to <code class="docutils literal notranslate"><span class="pre">llm.generate</span></code> or <code class="docutils literal notranslate"><span class="pre">llm.generate_async</span></code>. Alternatively, the JSON schema can be created using <a class="reference external" href="https://docs.pydantic.dev/latest/">pydantic</a>.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm</span><span class="w"> </span><span class="kn">import</span> <span class="n">LLM</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.sampling_params</span><span class="w"> </span><span class="kn">import</span> <span class="n">SamplingParams</span><span class="p">,</span> <span class="n">GuidedDecodingParams</span>
@@ -1070,7 +1069,7 @@ trtllm-serve<span class="w"> </span>nvidia/Llama-3.1-8B-Instruct-FP8<span class=
 </div>
 </section>
 <section id="id2">
-<h3>Regular expression<a class="headerlink" href="#id2" title="Link to this heading">#</a></h3>
+<span id="regular-expression-1"></span><h3>Regular expression<a class="headerlink" href="#id2" title="Link to this heading">#</a></h3>
 <p>Create a <code class="docutils literal notranslate"><span class="pre">GuidedDecodingParams</span></code> with the <code class="docutils literal notranslate"><span class="pre">regex</span></code> field specified with a regular expression, use it to create <code class="docutils literal notranslate"><span class="pre">SamplingParams</span></code>, and then pass to <code class="docutils literal notranslate"><span class="pre">llm.generate</span></code> or <code class="docutils literal notranslate"><span class="pre">llm.generate_async</span></code>.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm</span><span class="w"> </span><span class="kn">import</span> <span class="n">LLM</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.sampling_params</span><span class="w"> </span><span class="kn">import</span> <span class="n">SamplingParams</span><span class="p">,</span> <span class="n">GuidedDecodingParams</span>
@@ -1103,7 +1102,7 @@ trtllm-serve<span class="w"> </span>nvidia/Llama-3.1-8B-Instruct-FP8<span class=
 </div>
 </section>
 <section id="id3">
-<h3>EBNF grammar<a class="headerlink" href="#id3" title="Link to this heading">#</a></h3>
+<span id="ebnf-grammar-1"></span><h3>EBNF grammar<a class="headerlink" href="#id3" title="Link to this heading">#</a></h3>
 <p>Create a <code class="docutils literal notranslate"><span class="pre">GuidedDecodingParams</span></code> with the <code class="docutils literal notranslate"><span class="pre">grammar</span></code> field specified with an EBNF grammar, use it to create <code class="docutils literal notranslate"><span class="pre">SamplingParams</span></code>, and then pass to <code class="docutils literal notranslate"><span class="pre">llm.generate</span></code> or <code class="docutils literal notranslate"><span class="pre">llm.generate_async</span></code>.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm</span><span class="w"> </span><span class="kn">import</span> <span class="n">LLM</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">tensorrt_llm.sampling_params</span><span class="w"> </span><span class="kn">import</span> <span class="n">SamplingParams</span><span class="p">,</span> <span class="n">GuidedDecodingParams</span>
@@ -1142,7 +1141,7 @@ trtllm-serve<span class="w"> </span>nvidia/Llama-3.1-8B-Instruct-FP8<span class=
 </div>
 </section>
 <section id="id4">
-<h3>Structural tag<a class="headerlink" href="#id4" title="Link to this heading">#</a></h3>
+<span id="structural-tag-1"></span><h3>Structural tag<a class="headerlink" href="#id4" title="Link to this heading">#</a></h3>
 <p>Create a <code class="docutils literal notranslate"><span class="pre">GuidedDecodingParams</span></code> with the <code class="docutils literal notranslate"><span class="pre">structural_tag</span></code> field specified with a structural tag string, use it to create <code class="docutils literal notranslate"><span class="pre">SamplingParams</span></code>, and then pass to <code class="docutils literal notranslate"><span class="pre">llm.generate</span></code> or <code class="docutils literal notranslate"><span class="pre">llm.generate_async</span></code>.</p>
 <p>Structural tag is supported by <code class="docutils literal notranslate"><span class="pre">xgrammar</span></code> backend only. It is a powerful and flexible tool to represent the LLM output constraints. Please see <a class="reference external" href="https://xgrammar.mlc.ai/docs/latest/structural_tag/structural_tag.html">structural tag usage</a> for a comprehensive tutorial. Below is an example of function calling with customized function call format for <code class="docutils literal notranslate"><span class="pre">Llama-3.1-8B-Instruct</span></code>.</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
@@ -1486,9 +1485,9 @@ trtllm-serve<span class="w"> </span>nvidia/Llama-3.1-8B-Instruct-FP8<span class=
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

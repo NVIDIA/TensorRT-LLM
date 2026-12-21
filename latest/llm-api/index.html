@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'llm-api/index';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -753,13 +752,13 @@
 <span class="linenos">33</span>    <span class="n">main</span><span class="p">()</span>
 </pre></div>
 </div>
-<p>For more advanced usage including distributed inference, multimodal, and speculative decoding, please refer to this <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882/examples/llm-api/README.md">README</a>.</p>
+<p>For more advanced usage including distributed inference, multimodal, and speculative decoding, please refer to this <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/examples/llm-api/README.md">README</a>.</p>
 </section>
 <section id="model-input">
 <h2>Model Input<a class="headerlink" href="#model-input" title="Link to this heading">#</a></h2>
 <p>The <code class="docutils literal notranslate"><span class="pre">LLM()</span></code> constructor accepts either a Hugging Face model ID or a local model path as input.</p>
 <section id="using-a-model-from-the-hugging-face-hub">
-<h3>1. Using a Model from the Hugging Face Hub<a class="headerlink" href="#using-a-model-from-the-hugging-face-hub" title="Link to this heading">#</a></h3>
+<span id="1-using-a-model-from-the-hugging-face-hub"></span><h3>1. Using a Model from the Hugging Face Hub<a class="headerlink" href="#using-a-model-from-the-hugging-face-hub" title="Link to this heading">#</a></h3>
 <p>To load a model directly from the <a class="reference external" href="https://huggingface.co/">Hugging Face Model Hub</a>, simply pass its model ID (i.e., repository name) to the LLM constructor. The model will be automatically downloaded:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">llm</span> <span class="o">=</span> <span class="n">LLM</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="s2">"TinyLlama/TinyLlama-1.1B-Chat-v1.0"</span><span class="p">)</span>
 </pre></div>
@@ -767,7 +766,7 @@
 <p>You can also use <a class="reference external" href="https://huggingface.co/collections/nvidia/model-optimizer-66aa84f7966b3150262481a4">quantized checkpoints</a> (FP4, FP8, etc) of popular models provided by NVIDIA in the same way.</p>
 </section>
 <section id="using-a-local-hugging-face-model">
-<h3>2. Using a Local Hugging Face Model<a class="headerlink" href="#using-a-local-hugging-face-model" title="Link to this heading">#</a></h3>
+<span id="2-using-a-local-hugging-face-model"></span><h3>2. Using a Local Hugging Face Model<a class="headerlink" href="#using-a-local-hugging-face-model" title="Link to this heading">#</a></h3>
 <p>To use a model from local storage, first download it manually:</p>
 <div class="highlight-console notranslate"><div class="highlight"><pre><span></span><span class="go">git lfs install</span>
 <span class="go">git clone https://huggingface.co/meta-llama/Meta-Llama-3.1-8B</span>
@@ -1047,7 +1046,7 @@ then covers only a fallback’s warmup-only pass.</p></li>
 </ul>
 </section>
 <section id="skipping-the-capture-pass-s-eager-forwards-prototype">
-<h3>Skipping the Capture Pass’s Eager Forwards (Prototype)<a class="headerlink" href="#skipping-the-capture-pass-s-eager-forwards-prototype" title="Link to this heading">#</a></h3>
+<span id="skipping-the-capture-passs-eager-forwards-prototype"></span><h3>Skipping the Capture Pass’s Eager Forwards (Prototype)<a class="headerlink" href="#skipping-the-capture-pass-s-eager-forwards-prototype" title="Link to this heading">#</a></h3>
 <p>Setting <code class="docutils literal notranslate"><span class="pre">TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1</span></code> keeps both passes but drops the eager
 forward that the capture pass runs right before each shape’s capture, in the KV cache estimation
 executor and the final one alike, since the warmup-only pass already ran every shape. A capture
@@ -1162,7 +1161,7 @@ configured values are forwarded to dynamically spawned MPI workers.</p>
 <code class="docutils literal notranslate"><span class="pre">TRTLLM_CACHE_DIR</span></code>, also defaults <code class="docutils literal notranslate"><span class="pre">TRTLLM_DG_JIT_DUMP_CUBIN</span></code> to <code class="docutils literal notranslate"><span class="pre">1</span></code> so its
 NVRTC-generated cubins are persisted. An explicitly configured dump setting
 still takes precedence. See the
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882/examples/models/core/deepseek_v3/README.md">DeepGEMM environment variables</a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/examples/models/core/deepseek_v3/README.md">DeepGEMM environment variables</a>
 for details.</p>
 <p>Set <code class="docutils literal notranslate"><span class="pre">TLLM_JIT_SHARE_DIR</span></code> to a directory that every process of a launch can see
 (on a multi-node launch, a shared file system; use a fresh directory per
@@ -1367,7 +1366,7 @@ an empty <code class="docutils literal notranslate"><span class="pre">FLASHINFER
 <p>For example, try <code class="docutils literal notranslate"><span class="pre">mpirun</span> <span class="pre">-n</span> <span class="pre">1</span> <span class="pre">--oversubscribe</span> <span class="pre">--allow-run-as-root</span> <span class="pre">python</span> <span class="pre">llm_inference_distributed.py</span></code>.</p>
 </section>
 <section id="mpi-abort-was-invoked-on-rank-1-in-communicator-mpi-comm-world-with-errorcode-1">
-<h3>MPI_ABORT was invoked on rank 1 in communicator MPI_COMM_WORLD with errorcode 1.<a class="headerlink" href="#mpi-abort-was-invoked-on-rank-1-in-communicator-mpi-comm-world-with-errorcode-1" title="Link to this heading">#</a></h3>
+<span id="mpi_abort-was-invoked-on-rank-1-in-communicator-mpi_comm_world-with-errorcode-1"></span><h3>MPI_ABORT was invoked on rank 1 in communicator MPI_COMM_WORLD with errorcode 1.<a class="headerlink" href="#mpi-abort-was-invoked-on-rank-1-in-communicator-mpi-comm-world-with-errorcode-1" title="Link to this heading">#</a></h3>
 <p>Because the LLM API relies on the <code class="docutils literal notranslate"><span class="pre">mpi4py</span></code> library, put the LLM class in a function and protect the main entrypoint to the program under the <code class="docutils literal notranslate"><span class="pre">__main__</span></code> namespace to avoid a <a class="reference external" href="https://mpi4py.readthedocs.io/en/stable/mpi4py.futures.html#mpipoolexecutor">recursive spawn</a> process in <code class="docutils literal notranslate"><span class="pre">mpi4py</span></code>.</p>
 <p>This limitation is applicable for multi-GPU inference only.</p>
 </section>
@@ -1404,7 +1403,7 @@ shutdown timeouts retain the supervisor behavior described above. The module
 stop command uses the same acknowledged protocol and unacknowledged exit code.</p>
 </section>
 <section id="single-node-hanging-when-using-docker-run-net-host">
-<h3>Single node hanging when using <code class="docutils literal notranslate"><span class="pre">docker</span> <span class="pre">run</span> <span class="pre">--net=host</span></code><a class="headerlink" href="#single-node-hanging-when-using-docker-run-net-host" title="Link to this heading">#</a></h3>
+<span id="single-node-hanging-when-using-docker-run---nethost"></span><h3>Single node hanging when using <code class="docutils literal notranslate"><span class="pre">docker</span> <span class="pre">run</span> <span class="pre">--net=host</span></code><a class="headerlink" href="#single-node-hanging-when-using-docker-run-net-host" title="Link to this heading">#</a></h3>
 <p>The root cause may be related to <code class="docutils literal notranslate"><span class="pre">mpi4py</span></code>. There is a <a class="reference external" href="https://github.com/mpi4py/mpi4py/discussions/491#discussioncomment-12660609">workaround</a> suggesting a change from <code class="docutils literal notranslate"><span class="pre">--net=host</span></code> to <code class="docutils literal notranslate"><span class="pre">--ipc=host</span></code>, or setting the following environment variables:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">OMPI_MCA_btl_tcp_if_include</span><span class="o">=</span>lo
 <span class="nb">export</span><span class="w"> </span><span class="nv">OMPI_MCA_oob_tcp_if_include</span><span class="o">=</span>lo
@@ -1611,9 +1610,9 @@ stop command uses the same acknowledged protocol and unacknowledged exit code.</
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

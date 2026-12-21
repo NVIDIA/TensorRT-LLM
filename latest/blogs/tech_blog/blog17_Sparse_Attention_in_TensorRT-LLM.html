@@ -47,7 +47,7 @@
 
 
     <script src="../../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../../_static/doctools.js?v=9bcbadda"></script>
     <script src="../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,14 +57,13 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>window.MathJax = {"options": {"processHtmlClass": "tex2jax_process|mathjax_process|math|output_area"}}</script>
     <script defer="defer" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'blogs/tech_blog/blog17_Sparse_Attention_in_TensorRT-LLM';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -81,7 +80,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -943,7 +942,7 @@
 <section id="deepseek-sparse-attention-dsa">
 <h3>DeepSeek Sparse Attention (DSA)<a class="headerlink" href="#deepseek-sparse-attention-dsa" title="Link to this heading">#</a></h3>
 <section id="id1">
-<h4>Introduction<a class="headerlink" href="#id1" title="Link to this heading">#</a></h4>
+<span id="introduction-1"></span><h4>Introduction<a class="headerlink" href="#id1" title="Link to this heading">#</a></h4>
 <p>DeepSeek Sparse Attention (DSA) is a model-native sparse attention mechanism introduced with <a class="reference external" href="https://api-docs.deepseek.com/news/news251201">DeepSeek V3.2</a>. Unlike RocketKV, which is a training-free technique applicable to standard attention architectures, DSA is an architectural modification that uses a learned indexer for fine-grained token-level sparse MLA computation.</p>
 <div align="center">
 <figure>
@@ -959,7 +958,7 @@
 </ol>
 </section>
 <section id="id2">
-<h4>How It Works in TensorRT LLM<a class="headerlink" href="#id2" title="Link to this heading">#</a></h4>
+<span id="how-it-works-in-tensorrt-llm-1"></span><h4>How It Works in TensorRT LLM<a class="headerlink" href="#id2" title="Link to this heading">#</a></h4>
 <p>DSA integrates into TensorRT LLM through the same <code class="docutils literal notranslate"><span class="pre">sparse_attn_predict</span></code> interface used by RocketKV, validating the framework’s generality beyond the use case it was originally designed for. The key differences are that DSA’s prediction module is a <strong>neural network</strong> (the indexer) rather than a heuristic scoring function, and it produces <strong>token-level</strong> indices rather than page-level ones.</p>
 <p>The indexer consists of two low-rank linear projections (for Q and K), a LayerNorm, RoPE, and a weight projection layer. Given query token <span class="math notranslate nohighlight">\(c_t^Q\)</span> and hidden state <span class="math notranslate nohighlight">\(h_t\)</span>, it computes index scores via an MQA-style dot product:</p>
 <div class="math notranslate nohighlight">
@@ -989,7 +988,7 @@
 <h2>Evaluation<a class="headerlink" href="#evaluation" title="Link to this heading">#</a></h2>
 <p>This section consolidates accuracy and performance results for the sparse attention algorithms supported in TensorRT LLM.</p>
 <section id="id3">
-<h3>RocketKV<a class="headerlink" href="#id3" title="Link to this heading">#</a></h3>
+<span id="rocketkv-1"></span><h3>RocketKV<a class="headerlink" href="#id3" title="Link to this heading">#</a></h3>
 <p>Unless otherwise specified, the experiments below use the following default settings: <code class="docutils literal notranslate"><span class="pre">budget=2048</span></code>, <code class="docutils literal notranslate"><span class="pre">window_size=32</span></code>, <code class="docutils literal notranslate"><span class="pre">kt_page_size=4</span></code>, <code class="docutils literal notranslate"><span class="pre">kt_cache_dtype=fp8</span></code>, and <code class="docutils literal notranslate"><span class="pre">topk=64</span></code>.</p>
 <section id="accuracy">
 <h4>Accuracy<a class="headerlink" href="#accuracy" title="Link to this heading">#</a></h4>
@@ -1090,11 +1089,11 @@
 </section>
 </section>
 <section id="id4">
-<h3>DeepSeek Sparse Attention (DSA)<a class="headerlink" href="#id4" title="Link to this heading">#</a></h3>
+<span id="deepseek-sparse-attention-dsa-1"></span><h3>DeepSeek Sparse Attention (DSA)<a class="headerlink" href="#id4" title="Link to this heading">#</a></h3>
 <p>For comprehensive DSA evaluation results—including kernel optimizations, precision strategies, and benchmarks with MTP, disaggregated serving, and Wide-EP—please refer to the dedicated blog post: <a class="reference internal" href="blog15_Optimizing_DeepSeek_V32_on_NVIDIA_Blackwell_GPUs.html"><span class="std std-doc">Optimizing DeepSeek-V3.2 on NVIDIA Blackwell GPUs</span></a>.</p>
 </section>
 <section id="id5">
-<h3>Skip Softmax Attention (BLASST)<a class="headerlink" href="#id5" title="Link to this heading">#</a></h3>
+<span id="skip-softmax-attention-blasst-1"></span><h3>Skip Softmax Attention (BLASST)<a class="headerlink" href="#id5" title="Link to this heading">#</a></h3>
 <p>For Skip Softmax Attention accuracy evaluation and performance benchmarks, please refer to: <a class="reference internal" href="blog16_Accelerating_Long_Context_Inference_with_Skip_Softmax_Attention.html"><span class="std std-doc">Accelerating Long-Context Inference with Skip Softmax Attention</span></a>.</p>
 </section>
 </section>
@@ -1301,9 +1300,9 @@
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'developer-guide/ci-overview';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -745,7 +744,7 @@ limitations under the License.
 </section>
 <section id="ci-pipelines">
 <h2>CI pipelines<a class="headerlink" href="#ci-pipelines" title="Link to this heading">#</a></h2>
-<p>Pull requests do not start testing by themselves. Developers trigger the CI by commenting <code class="docutils literal notranslate"><span class="pre">/bot</span> <span class="pre">run</span></code> (optionally with arguments) on the pull request (see <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882/.github/pull_request_template.md">Pull Request Template</a> for more details). That kicks off the <strong>merge-request pipeline</strong> (defined in <code class="docutils literal notranslate"><span class="pre">jenkins/L0_MergeRequest.groovy</span></code>), which runs unit tests and integration tests whose YAML entries specify <code class="docutils literal notranslate"><span class="pre">stage:</span> <span class="pre">pre_merge</span></code>. Once a pull request is merged, the <strong>post-merge pipeline</strong> runs the same <code class="docutils literal notranslate"><span class="pre">jenkins/L0_MergeRequest.groovy</span></code> as a separate Jenkins job. It runs the pre-merge stages plus the multi-GPU stages and every stage with <code class="docutils literal notranslate"><span class="pre">Post-Merge</span></code> in its name, except that a stage whose name ends in <code class="docutils literal notranslate"><span class="pre">-k_of_N</span></code> runs only on the post-merge builds whose <code class="docutils literal notranslate"><span class="pre">BUILD_NUMBER</span> <span class="pre">%</span> <span class="pre">N</span> <span class="pre">==</span> <span class="pre">k</span> <span class="pre">%</span> <span class="pre">N</span></code>. In both pipelines, the test stages run in child jobs defined by <code class="docutils literal notranslate"><span class="pre">jenkins/L0_Test.groovy</span></code>, which maps each stage name to a test list: a top-level key of a test-db YAML file (usually the file’s own name; a file may hold several lists).</p>
+<p>Pull requests do not start testing by themselves. Developers trigger the CI by commenting <code class="docutils literal notranslate"><span class="pre">/bot</span> <span class="pre">run</span></code> (optionally with arguments) on the pull request (see <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/.github/pull_request_template.md">Pull Request Template</a> for more details). That kicks off the <strong>merge-request pipeline</strong> (defined in <code class="docutils literal notranslate"><span class="pre">jenkins/L0_MergeRequest.groovy</span></code>), which runs unit tests and integration tests whose YAML entries specify <code class="docutils literal notranslate"><span class="pre">stage:</span> <span class="pre">pre_merge</span></code>. Once a pull request is merged, the <strong>post-merge pipeline</strong> runs the same <code class="docutils literal notranslate"><span class="pre">jenkins/L0_MergeRequest.groovy</span></code> as a separate Jenkins job. It runs the pre-merge stages plus the multi-GPU stages and every stage with <code class="docutils literal notranslate"><span class="pre">Post-Merge</span></code> in its name, except that a stage whose name ends in <code class="docutils literal notranslate"><span class="pre">-k_of_N</span></code> runs only on the post-merge builds whose <code class="docutils literal notranslate"><span class="pre">BUILD_NUMBER</span> <span class="pre">%</span> <span class="pre">N</span> <span class="pre">==</span> <span class="pre">k</span> <span class="pre">%</span> <span class="pre">N</span></code>. In both pipelines, the test stages run in child jobs defined by <code class="docutils literal notranslate"><span class="pre">jenkins/L0_Test.groovy</span></code>, which maps each stage name to a test list: a top-level key of a test-db YAML file (usually the file’s own name; a file may hold several lists).</p>
 <p><code class="docutils literal notranslate"><span class="pre">stage</span></code> tags live in the YAML files under <code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/test-db/</span></code>. Searching those files for <code class="docutils literal notranslate"><span class="pre">stage:</span> <span class="pre">pre_merge</span></code> shows exactly which tests the merge-request pipeline covers.</p>
 <section id="c-license-checks">
 <h3>C++ license checks<a class="headerlink" href="#c-license-checks" title="Link to this heading">#</a></h3>
@@ -813,7 +812,7 @@ workflow does not change the bot’s skip behavior.</p>
 <li><p>The resulting stage name(s) are what you pass to Jenkins via the <code class="docutils literal notranslate"><span class="pre">stage_list</span></code> parameter when triggering a job.</p></li>
 </ol>
 <section id="using-test-to-stage-mapping-py">
-<h3>Using <code class="docutils literal notranslate"><span class="pre">test_to_stage_mapping.py</span></code><a class="headerlink" href="#using-test-to-stage-mapping-py" title="Link to this heading">#</a></h3>
+<span id="using-test_to_stage_mappingpy"></span><h3>Using <code class="docutils literal notranslate"><span class="pre">test_to_stage_mapping.py</span></code><a class="headerlink" href="#using-test-to-stage-mapping-py" title="Link to this heading">#</a></h3>
 <p>Manually searching YAML and Groovy files can be tedious.  The helper script
 <code class="docutils literal notranslate"><span class="pre">scripts/test_to_stage_mapping.py</span></code> automates the lookup:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python<span class="w"> </span>scripts/test_to_stage_mapping.py<span class="w"> </span>--tests<span class="w"> </span><span class="s2">"unittest/_torch/sampler/test_beam_search.py"</span>
@@ -847,9 +846,9 @@ a temporary whole-entry or multi-platform waive. Tests deliberately retired for
 low value or redundant coverage should be removed with their registrations and
 obsolete waives, rather than waived indefinitely.</p>
 <p>For matching rules, platform/SM prefixes, and troubleshooting, see
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882/tests/integration/test_lists/README.md"><code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/README.md</span></code></a>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/tests/integration/test_lists/README.md"><code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/README.md</span></code></a>
 (routine edit rules live in
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882/tests/integration/test_lists/AGENTS.md"><code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/AGENTS.md</span></code></a>).</p>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/tests/integration/test_lists/AGENTS.md"><code class="docutils literal notranslate"><span class="pre">tests/integration/test_lists/AGENTS.md</span></code></a>).</p>
 </section>
 <section id="multi-gpu-tests">
 <h2>Multi-GPU Tests<a class="headerlink" href="#multi-gpu-tests" title="Link to this heading">#</a></h2>
@@ -910,7 +909,7 @@ behavior.</p>
 <p>Being selective keeps CI turnaround fast and conserves hardware resources.</p>
 </section>
 <section id="avoiding-unnecessary-disable-fail-fast-usage">
-<h3>Avoiding unnecessary <code class="docutils literal notranslate"><span class="pre">--disable-fail-fast</span></code> usage<a class="headerlink" href="#avoiding-unnecessary-disable-fail-fast-usage" title="Link to this heading">#</a></h3>
+<span id="avoiding-unnecessary---disable-fail-fast-usage"></span><h3>Avoiding unnecessary <code class="docutils literal notranslate"><span class="pre">--disable-fail-fast</span></code> usage<a class="headerlink" href="#avoiding-unnecessary-disable-fail-fast-usage" title="Link to this heading">#</a></h3>
 <p>Avoid habitually using <code class="docutils literal notranslate"><span class="pre">--disable-fail-fast</span></code> as it wastes scarce hardware resources. The CI system automatically reuses successful test stages when commits remain unchanged, and subsequent <code class="docutils literal notranslate"><span class="pre">/bot</span> <span class="pre">run</span></code> commands only retry failed stages. Overusing <code class="docutils literal notranslate"><span class="pre">--disable-fail-fast</span></code> keeps failed pipelines consuming resources (like DGX-H100s), increasing queue backlogs and reducing team efficiency.</p>
 </section>
 </section>
@@ -1120,9 +1119,9 @@ already covered by the <code class="docutils literal notranslate"><span class="p
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

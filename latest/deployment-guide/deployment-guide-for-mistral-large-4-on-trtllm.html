@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'deployment-guide/deployment-guide-for-mistral-large-4-on-trtllm';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -718,7 +717,7 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 <section class="tex2jax_ignore mathjax_ignore" id="deployment-guide-for-mistral-large-4-on-tensorrt-llm-blackwell-gb300">
-<h1>Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)<a class="headerlink" href="#deployment-guide-for-mistral-large-4-on-tensorrt-llm-blackwell-gb300" title="Link to this heading">#</a></h1>
+<span id="deployment-guide-for-mistral-large-4-on-tensorrt-llm---blackwell-gb300"></span><h1>Deployment Guide for Mistral Large 4 on TensorRT LLM - Blackwell (GB300)<a class="headerlink" href="#deployment-guide-for-mistral-large-4-on-tensorrt-llm-blackwell-gb300" title="Link to this heading">#</a></h1>
 <section id="introduction">
 <h2>Introduction<a class="headerlink" href="#introduction" title="Link to this heading">#</a></h2>
 <p>This guide describes how to serve Mistral Large 4 with TensorRT LLM on NVIDIA GB300 GPUs. It covers obtaining the checkpoint and its format, the supported deployments, installing the software, launching <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span></code> on one or two nodes, the model-specific API behavior, example requests, accuracy verification and the known limitations. The configurations below are validated on GB300, most of them by the accuracy tests in <code class="docutils literal notranslate"><span class="pre">tests/integration/defs/accuracy/modeling_v2/mistral_large4/</span></code>; configurations outside these tables are not validated.</p>
@@ -1068,37 +1067,37 @@ srun<span class="w"> </span>-N<span class="w"> </span><span class="m">1</span><s
 <h3>Key YAML Options<a class="headerlink" href="#key-yaml-options" title="Link to this heading">#</a></h3>
 <p>These options are set in the YAML file passed to <code class="docutils literal notranslate"><span class="pre">trtllm-serve</span> <span class="pre">--config</span></code>. See the <a class="reference external" href="https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.TorchLlmArgs"><code class="docutils literal notranslate"><span class="pre">TorchLlmArgs</span></code> class</a> for the full reference.</p>
 <section id="id1">
-<h4><code class="docutils literal notranslate"><span class="pre">checkpoint_format</span></code><a class="headerlink" href="#id1" title="Link to this heading">#</a></h4>
+<span id="checkpoint_format"></span><h4><code class="docutils literal notranslate"><span class="pre">checkpoint_format</span></code><a class="headerlink" href="#id1" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> Must be <code class="docutils literal notranslate"><span class="pre">mistral</span></code>, which reads the checkpoint in the Mistral format (see <a class="reference internal" href="#checkpoint-format">Checkpoint Format</a>). The default, the Hugging Face format, fails with an error that names <code class="docutils literal notranslate"><span class="pre">checkpoint_format='mistral'</span></code>.</p></li>
 </ul>
 </section>
 <section id="modeling-v2">
-<h4><code class="docutils literal notranslate"><span class="pre">modeling_v2</span></code><a class="headerlink" href="#modeling-v2" title="Link to this heading">#</a></h4>
+<span id="modeling_v2"></span><h4><code class="docutils literal notranslate"><span class="pre">modeling_v2</span></code><a class="headerlink" href="#modeling-v2" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> Set it to <code class="docutils literal notranslate"><span class="pre">require</span></code>. The default, <code class="docutils literal notranslate"><span class="pre">auto</span></code>, serves the supported deployments as well, but for a deployment that no target claims it falls back to the default path and fails with <code class="docutils literal notranslate"><span class="pre">Unknown</span> <span class="pre">architecture</span> <span class="pre">for</span> <span class="pre">AutoModelForCausalLM:</span> <span class="pre">MistralLarge4ForCausalLM</span></code>, which does not say why. With <code class="docutils literal notranslate"><span class="pre">require</span></code>, an unclaimed deployment fails at load time with a message listing what was checked (compute capability, parallel mapping, speculative decoding and quantization) and which deployments the targets serve.</p></li>
 </ul>
 </section>
 <section id="tensor-parallel-size-moe-expert-parallel-size-moe-tensor-parallel-size-enable-attention-dp">
-<h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code>, <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code>, <code class="docutils literal notranslate"><span class="pre">moe_tensor_parallel_size</span></code>, <code class="docutils literal notranslate"><span class="pre">enable_attention_dp</span></code><a class="headerlink" href="#tensor-parallel-size-moe-expert-parallel-size-moe-tensor-parallel-size-enable-attention-dp" title="Link to this heading">#</a></h4>
+<span id="tensor_parallel_size-moe_expert_parallel_size-moe_tensor_parallel_size-enable_attention_dp"></span><h4><code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code>, <code class="docutils literal notranslate"><span class="pre">moe_expert_parallel_size</span></code>, <code class="docutils literal notranslate"><span class="pre">moe_tensor_parallel_size</span></code>, <code class="docutils literal notranslate"><span class="pre">enable_attention_dp</span></code><a class="headerlink" href="#tensor-parallel-size-moe-expert-parallel-size-moe-tensor-parallel-size-enable-attention-dp" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> Select the deployment, as listed in <a class="reference internal" href="#supported-configurations">Supported Configurations</a>. <code class="docutils literal notranslate"><span class="pre">tensor_parallel_size</span></code> must be 4 or 8, and the world size must equal it: pipeline parallelism is not supported.</p></li>
 </ul>
 </section>
 <section id="max-seq-len-max-num-tokens-enable-chunked-prefill">
-<h4><code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>, <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code>, <code class="docutils literal notranslate"><span class="pre">enable_chunked_prefill</span></code><a class="headerlink" href="#max-seq-len-max-num-tokens-enable-chunked-prefill" title="Link to this heading">#</a></h4>
+<span id="max_seq_len-max_num_tokens-enable_chunked_prefill"></span><h4><code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>, <code class="docutils literal notranslate"><span class="pre">max_num_tokens</span></code>, <code class="docutils literal notranslate"><span class="pre">enable_chunked_prefill</span></code><a class="headerlink" href="#max-seq-len-max-num-tokens-enable-chunked-prefill" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> The validated values are <code class="docutils literal notranslate"><span class="pre">max_num_tokens:</span> <span class="pre">32768</span></code> with either <code class="docutils literal notranslate"><span class="pre">max_seq_len:</span> <span class="pre">32768</span></code> and chunked prefill off, or <code class="docutils literal notranslate"><span class="pre">max_seq_len:</span> <span class="pre">1048576</span></code> and chunked prefill on.</p></li>
 </ul>
 </section>
 <section id="max-batch-size-and-cuda-graph-config">
-<h4><code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> and <code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code><a class="headerlink" href="#max-batch-size-and-cuda-graph-config" title="Link to this heading">#</a></h4>
+<span id="max_batch_size-and-cuda_graph_config"></span><h4><code class="docutils literal notranslate"><span class="pre">max_batch_size</span></code> and <code class="docutils literal notranslate"><span class="pre">cuda_graph_config</span></code><a class="headerlink" href="#max-batch-size-and-cuda-graph-config" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> The accuracy tests use <code class="docutils literal notranslate"><span class="pre">max_batch_size:</span> <span class="pre">16</span></code> (per rank with attention DP) with CUDA graphs captured up to the same batch size and <code class="docutils literal notranslate"><span class="pre">enable_padding:</span> <span class="pre">true</span></code>. Larger batch sizes run, but are not covered by the accuracy tests.</p></li>
 </ul>
 </section>
 <section id="kv-cache-config">
-<h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h4>
+<span id="kv_cache_config"></span><h4><code class="docutils literal notranslate"><span class="pre">kv_cache_config</span></code><a class="headerlink" href="#kv-cache-config" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Options:</strong></p>
 <ul>
@@ -1112,13 +1111,13 @@ srun<span class="w"> </span>-N<span class="w"> </span><span class="m">1</span><s
 </ul>
 </section>
 <section id="speculative-config">
-<h4><code class="docutils literal notranslate"><span class="pre">speculative_config</span></code><a class="headerlink" href="#speculative-config" title="Link to this heading">#</a></h4>
+<span id="speculative_config"></span><h4><code class="docutils literal notranslate"><span class="pre">speculative_config</span></code><a class="headerlink" href="#speculative-config" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> DSpark speculative decoding with the draft carried in the NVFP4 checkpoint. <code class="docutils literal notranslate"><span class="pre">decoding_type</span></code> must be <code class="docutils literal notranslate"><span class="pre">DSpark</span></code>, <code class="docutils literal notranslate"><span class="pre">max_draft_len</span></code> must be <code class="docutils literal notranslate"><span class="pre">3</span></code> (the depth the draft was trained with), and <code class="docutils literal notranslate"><span class="pre">speculative_model</span></code>, if set, must be the checkpoint directory itself. Do not set <code class="docutils literal notranslate"><span class="pre">max_concurrency</span></code> or a draft-length schedule.</p></li>
 </ul>
 </section>
 <section id="guided-decoding-backend">
-<h4><code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code><a class="headerlink" href="#guided-decoding-backend" title="Link to this heading">#</a></h4>
+<span id="guided_decoding_backend"></span><h4><code class="docutils literal notranslate"><span class="pre">guided_decoding_backend</span></code><a class="headerlink" href="#guided-decoding-backend" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Description:</strong> The guided-decoding backend: <code class="docutils literal notranslate"><span class="pre">xgrammar</span></code> or <code class="docutils literal notranslate"><span class="pre">llguidance</span></code>. It constrains structured outputs (<code class="docutils literal notranslate"><span class="pre">response_format</span></code>), and with <code class="docutils literal notranslate"><span class="pre">llguidance</span></code> also <code class="docutils literal notranslate"><span class="pre">tool_choice:</span> <span class="pre">&quot;required&quot;</span></code> and named tool calls. <strong>Guided decoding is off unless this key is set</strong>, and requests with <code class="docutils literal notranslate"><span class="pre">response_format</span></code> are then not constrained. With <code class="docutils literal notranslate"><span class="pre">xgrammar</span></code> (or with <code class="docutils literal notranslate"><span class="pre">llguidance</span></code> when no <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span></code> is configured), a JSON response starts at the first generated token, so no reasoning is returned with it; with <code class="docutils literal notranslate"><span class="pre">llguidance</span></code> and <code class="docutils literal notranslate"><span class="pre">--reasoning_parser</span></code>, the JSON may follow a reasoning section.</p></li>
 </ul>
@@ -1596,9 +1595,9 @@ pytest<span class="w"> </span>-v<span class="w"> </span><span class="s2">"accura
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'models/visual-generation';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -1810,7 +1809,7 @@ peer or the coordinator exits.</p>
 <section id="experimental-features">
 <h2>Experimental Features<a class="headerlink" href="#experimental-features" title="Link to this heading">#</a></h2>
 <section id="sleep-wake-for-visualgen-models-currently-supported-for-minimax-h3">
-<h3>Sleep/Wake for VisualGen Models (currently supported for MiniMax H3)<a class="headerlink" href="#sleep-wake-for-visualgen-models-currently-supported-for-minimax-h3" title="Link to this heading">#</a></h3>
+<span id="sleepwake-for-visualgen-models-currently-supported-for-minimax-h3"></span><h3>Sleep/Wake for VisualGen Models (currently supported for MiniMax H3)<a class="headerlink" href="#sleep-wake-for-visualgen-models-currently-supported-for-minimax-h3" title="Link to this heading">#</a></h3>
 <p>Sleep/wake lets a worker switch between large checkpoints on one GPU without
 keeping every model’s weights on the device or repeatedly loading checkpoints
 from disk. An idle MiniMax-H3 pipeline backs its persistent GPU allocations in
@@ -1909,7 +1908,7 @@ unvalidated. The checkpoint-backed regression is
 <h3>Implementing a New Diffusion Model<a class="headerlink" href="#implementing-a-new-diffusion-model" title="Link to this heading">#</a></h3>
 <p>Adding a new model (e.g., a hypothetical “MyDiT”) requires four steps. The framework handles weight loading, parallelism, quantization, and serving automatically once the pipeline is registered.</p>
 <section id="create-the-transformer-module">
-<h4>1. Create the Transformer Module<a class="headerlink" href="#create-the-transformer-module" title="Link to this heading">#</a></h4>
+<span id="1-create-the-transformer-module"></span><h4>1. Create the Transformer Module<a class="headerlink" href="#create-the-transformer-module" title="Link to this heading">#</a></h4>
 <p>Create the DiT backbone in <code class="docutils literal notranslate"><span class="pre">tensorrt_llm/_torch/visual_gen/models/mydit/transformer_mydit.py</span></code>. It should be an <code class="docutils literal notranslate"><span class="pre">nn.Module</span></code> that:</p>
 <ul class="simple">
 <li><p>Uses existing modules (e.g., <code class="docutils literal notranslate"><span class="pre">Attention</span></code> with configurable attention backend, <code class="docutils literal notranslate"><span class="pre">Linear</span></code> for builtin linear ops) wherever possible.</p></li>
@@ -1917,15 +1916,15 @@ unvalidated. The checkpoint-backed regression is
 </ul>
 </section>
 <section id="create-the-pipeline-class">
-<h4>2. Create the Pipeline Class<a class="headerlink" href="#create-the-pipeline-class" title="Link to this heading">#</a></h4>
+<span id="2-create-the-pipeline-class"></span><h4>2. Create the Pipeline Class<a class="headerlink" href="#create-the-pipeline-class" title="Link to this heading">#</a></h4>
 <p>Create a pipeline class extending <code class="docutils literal notranslate"><span class="pre">BasePipeline</span></code> in <code class="docutils literal notranslate"><span class="pre">tensorrt_llm/_torch/visual_gen/models/mydit/</span></code>. Override methods for transformer initialization, component loading, and inference. <code class="docutils literal notranslate"><span class="pre">BasePipeline</span></code> provides the denoising loop, CFG handling, and TeaCache integration — your pipeline only needs to implement model-specific logic. See <code class="docutils literal notranslate"><span class="pre">WanPipeline</span></code> for a reference implementation.</p>
 </section>
 <section id="register-the-pipeline">
-<h4>3. Register the Pipeline<a class="headerlink" href="#register-the-pipeline" title="Link to this heading">#</a></h4>
+<span id="3-register-the-pipeline"></span><h4>3. Register the Pipeline<a class="headerlink" href="#register-the-pipeline" title="Link to this heading">#</a></h4>
 <p>Use the <code class="docutils literal notranslate"><span class="pre">&#64;register_pipeline(&quot;MyDiTPipeline&quot;)</span></code> decorator on your pipeline class to register it in the global <code class="docutils literal notranslate"><span class="pre">PIPELINE_REGISTRY</span></code>. Make sure to export it from <code class="docutils literal notranslate"><span class="pre">models/__init__.py</span></code>.</p>
 </section>
 <section id="update-autopipeline-detection">
-<h4>4. Update AutoPipeline Detection<a class="headerlink" href="#update-autopipeline-detection" title="Link to this heading">#</a></h4>
+<span id="4-update-autopipeline-detection"></span><h4>4. Update AutoPipeline Detection<a class="headerlink" href="#update-autopipeline-detection" title="Link to this heading">#</a></h4>
 <p>In <code class="docutils literal notranslate"><span class="pre">pipeline_registry.py</span></code>, add detection logic for your model’s <code class="docutils literal notranslate"><span class="pre">_class_name</span></code> in <code class="docutils literal notranslate"><span class="pre">model_index.json</span></code>.</p>
 <p>After these steps, the framework automatically handles:</p>
 <ul class="simple">
@@ -2128,9 +2127,9 @@ unvalidated. The checkpoint-backed regression is
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

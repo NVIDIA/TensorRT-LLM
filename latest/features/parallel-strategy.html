@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'features/parallel-strategy';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +78,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -769,7 +768,7 @@
 <li><p><strong>Data Parallelism (DP)</strong> — best for large batch sizes</p></li>
 </ul>
 <section id="id1">
-<h4>Tensor Parallelism (TP)<a class="headerlink" href="#id1" title="Link to this heading">#</a></h4>
+<span id="tensor-parallelism-tp-1"></span><h4>Tensor Parallelism (TP)<a class="headerlink" href="#id1" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p>The GEMM weights before and after the attention kernel are evenly sharded across GPUs, as are the attention <code class="docutils literal notranslate"><span class="pre">num_heads</span></code>.</p></li>
 <li><p>Exceptions:</p>
@@ -781,7 +780,7 @@
 </ul>
 </section>
 <section id="id2">
-<h4>Data Parallelism (DP)<a class="headerlink" href="#id2" title="Link to this heading">#</a></h4>
+<span id="data-parallelism-dp-1"></span><h4>Data Parallelism (DP)<a class="headerlink" href="#id2" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p>All GEMM weights are <strong>replicated</strong> on every GPU.</p></li>
 <li><p>The KV-cache is <strong>partitioned</strong>, because different user requests are routed to different DP ranks.</p></li>
@@ -930,7 +929,7 @@ for the encoder DP contract.</p>
 </section>
 </section>
 <section id="id3">
-<h2>Wide Expert Parallelism (Wide-EP)<a class="headerlink" href="#id3" title="Link to this heading">#</a></h2>
+<span id="wide-expert-parallelism-wide-ep-1"></span><h2>Wide Expert Parallelism (Wide-EP)<a class="headerlink" href="#id3" title="Link to this heading">#</a></h2>
 <p>Wide Expert Parallelism (Wide-EP) is TensorRT LLM’s advanced solution for large-scale MoE model inference. It addresses the challenges of traditional expert parallelism through intelligent load balancing and expert replication strategies.</p>
 <section id="motivation-for-wide-ep">
 <h3>Motivation for Wide-EP<a class="headerlink" href="#motivation-for-wide-ep" title="Link to this heading">#</a></h3>
@@ -945,7 +944,7 @@ for the encoder DP contract.</p>
 <section id="key-features-of-wide-ep">
 <h3>Key Features of Wide-EP<a class="headerlink" href="#key-features-of-wide-ep" title="Link to this heading">#</a></h3>
 <section id="expert-replication-and-load-balancing">
-<h4>1. Expert Replication and Load Balancing<a class="headerlink" href="#expert-replication-and-load-balancing" title="Link to this heading">#</a></h4>
+<span id="1-expert-replication-and-load-balancing"></span><h4>1. Expert Replication and Load Balancing<a class="headerlink" href="#expert-replication-and-load-balancing" title="Link to this heading">#</a></h4>
 <p>Wide-EP introduces the concept of <strong>expert slots</strong> that are decoupled from specific experts. This allows:</p>
 <ul class="simple">
 <li><p>Multiple replicas of hot experts across different GPUs</p></li>
@@ -954,7 +953,7 @@ for the encoder DP contract.</p>
 </ul>
 </section>
 <section id="custom-ep-communication-kernels">
-<h4>2. Custom EP Communication Kernels<a class="headerlink" href="#custom-ep-communication-kernels" title="Link to this heading">#</a></h4>
+<span id="2-custom-ep-communication-kernels"></span><h4>2. Custom EP Communication Kernels<a class="headerlink" href="#custom-ep-communication-kernels" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p>Optimized for NVIDIA GB200 Multi-Node NVLink (MNNVL)</p></li>
 <li><p>Efficient all-to-all communication for expert dispatch and combine</p></li>
@@ -962,7 +961,7 @@ for the encoder DP contract.</p>
 </ul>
 </section>
 <section id="expert-parallelism-load-balancer-eplb">
-<h4>3. Expert Parallelism Load Balancer (EPLB)<a class="headerlink" href="#expert-parallelism-load-balancer-eplb" title="Link to this heading">#</a></h4>
+<span id="3-expert-parallelism-load-balancer-eplb"></span><h4>3. Expert Parallelism Load Balancer (EPLB)<a class="headerlink" href="#expert-parallelism-load-balancer-eplb" title="Link to this heading">#</a></h4>
 <ul class="simple">
 <li><p><strong>Offline EPLB</strong>: Pre-computed expert placement based on historical workload statistics</p></li>
 <li><p><strong>Online EPLB</strong>: Dynamic expert placement that adapts to real-time traffic patterns</p></li>
@@ -1189,9 +1188,9 @@ for the encoder DP contract.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       

@@ -47,7 +47,7 @@
 
 
     <script src="../_static/documentation_options.js?v=5929fcd5"></script>
-    <script src="../_static/doctools.js?v=9a2dae69"></script>
+    <script src="../_static/doctools.js?v=9bcbadda"></script>
     <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../_static/clipboard.min.js?v=a7894cd8"></script>
     <script src="../_static/copybutton.js?v=65e89d2a"></script>
@@ -57,12 +57,11 @@
     <script>let toggleOpenOnPrint = 'true';</script>
     <script src="../_static/togglebutton.js?v=b8b12719"></script>
     <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
-    <script>var togglebuttonSelector = '.toggle, .admonition.dropdown';</script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'developer-guide/perf-overview';</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612200007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612210007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -77,7 +76,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612200007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612210007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -708,8 +707,8 @@
 <div id="searchbox"></div>
                 <article class="bd-article">
                   
-  <section class="tex2jax_ignore mathjax_ignore" id="overview">
-<span id="perf-overview"></span><h1>Overview<a class="headerlink" href="#overview" title="Link to this heading">#</a></h1>
+  <section class="tex2jax_ignore mathjax_ignore" id="perf-overview">
+<span id="overview"></span><h1>Overview<a class="headerlink" href="#perf-overview" title="Link to this heading">#</a></h1>
 <p>This document summarizes performance measurements of TensorRT-LLM on a number of GPUs across a set of key models.</p>
 <p>The data in the following tables is provided as a reference point to help users validate observed performance.
 It should <em>not</em> be considered as the peak performance that can be delivered by TensorRT-LLM.</p>
@@ -759,7 +758,7 @@ nvidia/Llama-4-Maverick-17B-128E-Instruct-FP8
 </section>
 </section>
 <section class="tex2jax_ignore mathjax_ignore" id="performance-summary-all-networks">
-<h1>Performance Summary - All Networks<a class="headerlink" href="#performance-summary-all-networks" title="Link to this heading">#</a></h1>
+<span id="performance-summary---all-networks"></span><h1>Performance Summary - All Networks<a class="headerlink" href="#performance-summary-all-networks" title="Link to this heading">#</a></h1>
 <section id="units">
 <h2>Units<a class="headerlink" href="#units" title="Link to this heading">#</a></h2>
 <p>All performance values are measured in <code class="docutils literal notranslate"><span class="pre">output</span> <span class="pre">tokens</span> <span class="pre">per</span> <span class="pre">second</span> <span class="pre">per</span> <span class="pre">GPU</span></code>, where <code class="docutils literal notranslate"><span class="pre">output</span> <span class="pre">tokens</span></code> includes the first and all subsequent generated tokens (input tokens are not included).</p>
@@ -942,8 +941,8 @@ The calculations for metrics reported by trtllm-bench can be found in the datacl
 <p>unit: <code class="docutils literal notranslate"><span class="pre">output</span> <span class="pre">tokens</span> <span class="pre">per</span> <span class="pre">second</span> <span class="pre">per</span> <span class="pre">GPU</span></code></p>
 <hr class="docutils" />
 </section>
-<section class="tex2jax_ignore mathjax_ignore" id="llama-v3-3-70b">
-<span id="llama-v33-70b"></span><h1>LLaMA v3.3 70B<a class="headerlink" href="#llama-v3-3-70b" title="Link to this heading">#</a></h1>
+<section class="tex2jax_ignore mathjax_ignore" id="llama-v33-70b">
+<span id="llama-v3-3-70b"></span><h1>LLaMA v3.3 70B<a class="headerlink" href="#llama-v33-70b" title="Link to this heading">#</a></h1>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
 <tr class="row-odd"><th class="head"><p>Sequence Length (ISL/OSL)</p></th>
@@ -990,8 +989,8 @@ The calculations for metrics reported by trtllm-bench can be found in the datacl
 <p>unit: <code class="docutils literal notranslate"><span class="pre">output</span> <span class="pre">tokens</span> <span class="pre">per</span> <span class="pre">second</span> <span class="pre">per</span> <span class="pre">GPU</span></code></p>
 <hr class="docutils" />
 </section>
-<section class="tex2jax_ignore mathjax_ignore" id="llama-v3-3-70b-rtx-6000-pro-blackwell-server-edition">
-<span id="llama-v33-70b-rtx-configurations"></span><h1>LLaMA v3.3 70B - RTX 6000 Pro Blackwell Server Edition<a class="headerlink" href="#llama-v3-3-70b-rtx-6000-pro-blackwell-server-edition" title="Link to this heading">#</a></h1>
+<section class="tex2jax_ignore mathjax_ignore" id="llama-v33-70b-rtx-configurations">
+<span id="llama-v3-3-70b-rtx-6000-pro-blackwell-server-edition"></span><span id="llama-v33-70b---rtx-6000-pro-blackwell-server-edition"></span><h1>LLaMA v3.3 70B - RTX 6000 Pro Blackwell Server Edition<a class="headerlink" href="#llama-v33-70b-rtx-configurations" title="Link to this heading">#</a></h1>
 <p><em>Shows Tensor Parallel (TP) and Pipeline Parallel (PP) configurations</em></p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
@@ -1124,8 +1123,8 @@ The calculations for metrics reported by trtllm-bench can be found in the datacl
 <p>unit: <code class="docutils literal notranslate"><span class="pre">output</span> <span class="pre">tokens</span> <span class="pre">per</span> <span class="pre">second</span> <span class="pre">per</span> <span class="pre">GPU</span></code></p>
 <hr class="docutils" />
 </section>
-<section class="tex2jax_ignore mathjax_ignore" id="qwen3-235b-a22b-rtx-6000-pro-blackwell-server-edition">
-<span id="qwen3-235b-a22b-rtx-configurations"></span><h1>Qwen3 235B A22B - RTX 6000 Pro Blackwell Server Edition<a class="headerlink" href="#qwen3-235b-a22b-rtx-6000-pro-blackwell-server-edition" title="Link to this heading">#</a></h1>
+<section class="tex2jax_ignore mathjax_ignore" id="qwen3-235b-a22b-rtx-configurations">
+<span id="qwen3-235b-a22b-rtx-6000-pro-blackwell-server-edition"></span><span id="qwen3-235b-a22b---rtx-6000-pro-blackwell-server-edition"></span><h1>Qwen3 235B A22B - RTX 6000 Pro Blackwell Server Edition<a class="headerlink" href="#qwen3-235b-a22b-rtx-configurations" title="Link to this heading">#</a></h1>
 <p><em>Shows Tensor Parallel (TP) and Pipeline Parallel (PP) configurations</em></p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
@@ -1197,8 +1196,8 @@ The calculations for metrics reported by trtllm-bench can be found in the datacl
 <p>unit: <code class="docutils literal notranslate"><span class="pre">output</span> <span class="pre">tokens</span> <span class="pre">per</span> <span class="pre">second</span> <span class="pre">per</span> <span class="pre">GPU</span></code></p>
 <hr class="docutils" />
 </section>
-<section class="tex2jax_ignore mathjax_ignore" id="qwen3-30b-a3b-rtx-6000-pro-blackwell-server-edition">
-<span id="qwen3-30b-a3b-rtx-configurations"></span><h1>Qwen3 30B A3B - RTX 6000 Pro Blackwell Server Edition<a class="headerlink" href="#qwen3-30b-a3b-rtx-6000-pro-blackwell-server-edition" title="Link to this heading">#</a></h1>
+<section class="tex2jax_ignore mathjax_ignore" id="qwen3-30b-a3b-rtx-configurations">
+<span id="qwen3-30b-a3b-rtx-6000-pro-blackwell-server-edition"></span><span id="qwen3-30b-a3b---rtx-6000-pro-blackwell-server-edition"></span><h1>Qwen3 30B A3B - RTX 6000 Pro Blackwell Server Edition<a class="headerlink" href="#qwen3-30b-a3b-rtx-configurations" title="Link to this heading">#</a></h1>
 <p><em>Shows Tensor Parallel (TP) and Pipeline Parallel (PP) configurations</em></p>
 <div class="pst-scrollable-table-container"><table class="table">
 <thead>
@@ -1369,7 +1368,7 @@ remain in the system longer and therefore require less requests to achieve stead
 <h3>Running the Benchmark<a class="headerlink" href="#running-the-benchmark" title="Link to this heading">#</a></h3>
 <p>To run the benchmark with the generated data set, simply use the <code class="docutils literal notranslate"><span class="pre">trtllm-bench</span> <span class="pre">throughput</span></code> subcommand. The benchmarker will
 run an offline maximum throughput scenario such that all requests are queued in rapid succession. You simply need to provide
-a model name (HuggingFace reference or path to a local model), a <a class="reference internal" href="#preparing-a-dataset">generated dataset</a>, and a file containing any desired extra options to the LLM APIs (details in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882/tensorrt_llm/llmapi/llm_args.py">tensorrt_llm/llmapi/llm_args.py:LlmArgs</a>).</p>
+a model name (HuggingFace reference or path to a local model), a <a class="reference internal" href="#preparing-a-dataset">generated dataset</a>, and a file containing any desired extra options to the LLM APIs (details in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83/tensorrt_llm/llmapi/llm_args.py">tensorrt_llm/llmapi/llm_args.py:LlmArgs</a>).</p>
 <p>For dense / non-MoE models:</p>
 <div class="highlight-shell notranslate"><div class="highlight"><pre><span></span>trtllm-bench<span class="w"> </span>--tp<span class="w"> </span><span class="nv">$tp_size</span><span class="w"> </span>--pp<span class="w"> </span><span class="nv">$pp_size</span><span class="w"> </span>--model<span class="w"> </span><span class="nv">$model_name</span><span class="w"> </span>throughput<span class="w"> </span>--dataset<span class="w"> </span><span class="nv">$dataset_file</span><span class="w"> </span>--backend<span class="w"> </span>pytorch<span class="w"> </span>--config<span class="w"> </span><span class="nv">$llm_options</span>
 </pre></div>
@@ -1527,13 +1526,13 @@ using the <code class="docutils literal notranslate"><span class="pre">--kv_cach
 <li class="toc-h1 nav-item toc-entry"><a class="reference internal nav-link" href="#deepseek-r1-0528">Deepseek R1 0528</a></li>
 <li class="toc-h1 nav-item toc-entry"><a class="reference internal nav-link" href="#gpt-oss-120b">GPT-OSS 120B</a></li>
 <li class="toc-h1 nav-item toc-entry"><a class="reference internal nav-link" href="#gpt-oss-20b">GPT-OSS 20B</a></li>
-<li class="toc-h1 nav-item toc-entry"><a class="reference internal nav-link" href="#llama-v3-3-70b">LLaMA v3.3 70B</a></li>
-<li class="toc-h1 nav-item toc-entry"><a class="reference internal nav-link" href="#llama-v3-3-70b-rtx-6000-pro-blackwell-server-edition">LLaMA v3.3 70B - RTX 6000 Pro Blackwell Server Edition</a></li>
+<li class="toc-h1 nav-item toc-entry"><a class="reference internal nav-link" href="#llama-v33-70b">LLaMA v3.3 70B</a></li>
+<li class="toc-h1 nav-item toc-entry"><a class="reference internal nav-link" href="#llama-v33-70b-rtx-configurations">LLaMA v3.3 70B - RTX 6000 Pro Blackwell Server Edition</a></li>
 <li class="toc-h1 nav-item toc-entry"><a class="reference internal nav-link" href="#llama-v4-maverick">LLaMA v4 Maverick</a></li>
 <li class="toc-h1 nav-item toc-entry"><a class="reference internal nav-link" href="#qwen3-235b-a22b">Qwen3 235B A22B</a></li>
-<li class="toc-h1 nav-item toc-entry"><a class="reference internal nav-link" href="#qwen3-235b-a22b-rtx-6000-pro-blackwell-server-edition">Qwen3 235B A22B - RTX 6000 Pro Blackwell Server Edition</a></li>
+<li class="toc-h1 nav-item toc-entry"><a class="reference internal nav-link" href="#qwen3-235b-a22b-rtx-configurations">Qwen3 235B A22B - RTX 6000 Pro Blackwell Server Edition</a></li>
 <li class="toc-h1 nav-item toc-entry"><a class="reference internal nav-link" href="#qwen3-30b-a3b">Qwen3 30B A3B</a></li>
-<li class="toc-h1 nav-item toc-entry"><a class="reference internal nav-link" href="#qwen3-30b-a3b-rtx-6000-pro-blackwell-server-edition">Qwen3 30B A3B - RTX 6000 Pro Blackwell Server Edition</a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h1 nav-item toc-entry"><a class="reference internal nav-link" href="#qwen3-30b-a3b-rtx-configurations">Qwen3 30B A3B - RTX 6000 Pro Blackwell Server Edition</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#reproducing-benchmarked-results">Reproducing Benchmarked Results</a><ul class="nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#command-overview">Command Overview</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#variables">Variables</a></li>
@@ -1635,9 +1634,9 @@ using the <code class="docutils literal notranslate"><span class="pre">--kv_cach
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 20, 2026.</p>
+  <p>Last updated on December 21, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/cb85882">cb85882</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7222c83">7222c83</a>.</p>
   
 </div></div>
       
