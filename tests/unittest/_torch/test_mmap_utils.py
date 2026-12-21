@@ -35,7 +35,9 @@ from tensorrt_llm._torch.mmap_utils import (
     pageout_copied_weights,
     populate_file_pages,
     populate_tensor_pages,
+    register_read_ahead_dir,
     release_file_page_cache,
+    unregister_read_ahead_dir,
     wait_for_page_migration_to_settle,
 )
 
@@ -436,6 +438,30 @@ def test_lustre_lock_max_age_ms_returns_none_without_valid_entries(
     (invalid_dir / "ns-bad" / "lru_max_age").write_text("not-an-int\n")
     monkeypatch.setattr(mmap_utils, "_LUSTRE_LDLM_NAMESPACES_DIR", str(invalid_dir))
     assert lustre_lock_max_age_ms() is None
+
+
+def test_release_file_page_cache_skips_a_directory_until_each_session_unregisters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mmap_utils, "READ_AHEAD_DIRS", {})
+    shard = tmp_path / "a.safetensors"
+    shard.write_bytes(b"x" * 3000)
+    directory, paths = str(tmp_path), [str(shard)]
+
+    register_read_ahead_dir(directory)
+    register_read_ahead_dir(directory)
+    assert release_file_page_cache(paths) == 0
+    unregister_read_ahead_dir(directory)
+    # One of the two sessions is open.
+    assert release_file_page_cache(paths) == 0
+    unregister_read_ahead_dir(directory)
+    assert release_file_page_cache(paths) == 3000
+
+    # A call with no registration left changes nothing.
+    unregister_read_ahead_dir(directory)
+    assert mmap_utils.READ_AHEAD_DIRS == {}
+    register_read_ahead_dir(directory)
+    assert release_file_page_cache(paths) == 0
 
 
 def test_release_file_page_cache_lustre_only_uses_real_fstatfs_to_skip_local_files(

@@ -57,6 +57,8 @@ __all__ = [
     "lustre_lock_max_age_ms",
     "populate_tensor_pages",
     "READ_AHEAD_DIRS",
+    "register_read_ahead_dir",
+    "unregister_read_ahead_dir",
     "SAFETENSORS_MAX_HEADER_BYTES",
     "read_safetensors_header_bytes",
     "safetensors_layout_is_valid",
@@ -408,9 +410,31 @@ def _fd_fs_type(fd: int) -> int | None:
     return int(buf.f_type)
 
 
-# Checkpoint directories this process is reading ahead. Their pages are the
-# node's admitted share, which the node's other ranks may still be reading.
-READ_AHEAD_DIRS: set[str] = set()
+# Checkpoint directories this process is reading ahead, each with the number of
+# its open read-ahead sessions. Their pages are the node's admitted share, which
+# the node's other ranks may still be reading.
+READ_AHEAD_DIRS: dict[str, int] = {}
+_READ_AHEAD_DIRS_LOCK = threading.Lock()
+
+
+def register_read_ahead_dir(directory: str) -> None:
+    """Keep the page cache of the files in `directory` for one read-ahead session.
+
+    `release_file_page_cache` skips these files until each session that registered
+    the directory has called `unregister_read_ahead_dir`.
+    """
+    with _READ_AHEAD_DIRS_LOCK:
+        READ_AHEAD_DIRS[directory] = READ_AHEAD_DIRS.get(directory, 0) + 1
+
+
+def unregister_read_ahead_dir(directory: str) -> None:
+    """Remove one registration of `directory` by `register_read_ahead_dir`."""
+    with _READ_AHEAD_DIRS_LOCK:
+        sessions = READ_AHEAD_DIRS.get(directory, 0) - 1
+        if sessions > 0:
+            READ_AHEAD_DIRS[directory] = sessions
+        else:
+            READ_AHEAD_DIRS.pop(directory, None)
 
 
 def release_file_page_cache(paths: Iterable[str], *, lustre_only: bool = False) -> int:

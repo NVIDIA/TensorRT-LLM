@@ -33,10 +33,12 @@ import tqdm
 from mpi4py import MPI as _MPI
 
 from tensorrt_llm._errors import ModelLoadError
-from tensorrt_llm._torch.mmap_utils import (READ_AHEAD_DIRS, SafetensorsPreader,
+from tensorrt_llm._torch.mmap_utils import (SafetensorsPreader,
                                             populate_file_pages,
                                             read_safetensors_header_bytes,
-                                            safetensors_layout_is_valid)
+                                            register_read_ahead_dir,
+                                            safetensors_layout_is_valid,
+                                            unregister_read_ahead_dir)
 from tensorrt_llm._torch.models.checkpoints.base_weight_loader import (
     BaseWeightLoader, ConsumableWeightsDict)
 from tensorrt_llm._torch.models.checkpoints.checkpoint_catalog import \
@@ -721,6 +723,12 @@ class HfWeightLoader(BaseWeightLoader):
 
         # hand the weights to the caller's with-block, then finish read-ahead
         body_error = None
+        read_ahead_dir = os.path.abspath(checkpoint_dir)
+        if session is not None:
+            # The session reads the mapped files ahead. Keep their page cache
+            # until the reader of this session finishes. A mapping that fails
+            # raises before this line, so it leaves no registration.
+            register_read_ahead_dir(read_ahead_dir)
         try:
             yield weights
         except BaseException as error:
@@ -732,6 +740,7 @@ class HfWeightLoader(BaseWeightLoader):
                 try:
                     self._finish_read_ahead_session(session, body_error)
                 finally:
+                    unregister_read_ahead_dir(read_ahead_dir)
                     self.record_session_timings(
                         preparation_seconds=preparation_seconds,
                         finalization_seconds=time.perf_counter() -
@@ -748,7 +757,6 @@ class HfWeightLoader(BaseWeightLoader):
                 fail. When the with-block failed, its error is kept instead.
         """
         status = self._last_checkpoint_io_status
-        READ_AHEAD_DIRS.discard(getattr(self, "_read_ahead_dir", None))
         try:
             read_error = session.finish(body_error)
         except Exception as error:
@@ -1171,9 +1179,6 @@ class HfWeightLoader(BaseWeightLoader):
             self._log_checkpoint_io_status()
             raise coordinated_mapping_error
         assert weights is not None
-        # Registered only once mapped, so a failed mapping leaves no entry.
-        self._read_ahead_dir = os.path.abspath(checkpoint_dir)
-        READ_AHEAD_DIRS.add(self._read_ahead_dir)
         return weights, session
 
     def _load_weights_native(self,

@@ -1202,6 +1202,10 @@ def test_native_and_rank_striped_outputs_match(tmp_path, monkeypatch):
     with _rank_striped_loader().open_weight_session(str(checkpoint_dir), mapping=Mapping()) as lazy:
         assert torch.equal(lazy["model.norm.weight"][...], expected["model.norm.weight"])
         assert mmap_utils.release_file_page_cache(shard) == 0
+        # A second session on the same directory closes first. The first session keeps the pages.
+        with _rank_striped_loader().open_weight_session(str(checkpoint_dir), mapping=Mapping()):
+            assert mmap_utils.release_file_page_cache(shard) == 0
+        assert mmap_utils.release_file_page_cache(shard) == 0
     assert mmap_utils.release_file_page_cache(shard) > 0
 
 
