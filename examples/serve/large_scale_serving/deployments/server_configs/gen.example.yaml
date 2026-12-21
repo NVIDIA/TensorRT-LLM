@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example disaggregated generation (decode) worker engine configuration for
+# deployments/fleet.example.yaml (8 GPUs = 2 nodes at gpus_per_node=4).
+
+tensor_parallel_size: 8
+cache_transceiver_config:
+  backend: NIXL
