@@ -1898,3 +1898,96 @@ def test_stop_cli_exit_code_reports_the_ack(monkeypatch, acknowledged,
                         lambda: acknowledged)
     result = CliRunner().invoke(mgmn_leader_node.main, ["--action", "stop"])
     assert result.exit_code == exit_code
+
+
+@pytest.mark.cpu_only
+def test_shutdown_owned_executor_invokes_wait_true_once() -> None:
+    session = object.__new__(MpiPoolSession)
+    session.mpi_pool = None
+    session._pool_dead = False
+    calls: list[bool] = []
+
+    class _Resource:
+
+        def shutdown(self, wait: bool = True) -> None:
+            calls.append(wait)
+
+    session._shutdown_owned_executor(_Resource(), wait=True)
+    assert calls == [True]
+
+    calls.clear()
+    session._shutdown_owned_executor(_Resource(), wait=False)
+    assert calls == [False]
+
+    calls.clear()
+    session._pool_dead = True
+    session._shutdown_owned_executor(_Resource(), wait=True)
+    assert calls == [False]
+
+    # When wait=True raises from shutdown(wait=True), do not issue a second shutdown(wait=False).
+    session._pool_dead = False
+    calls.clear()
+
+    class _FailingResource:
+
+        def shutdown(self, wait: bool = True) -> None:
+            calls.append(wait)
+            if wait:
+                raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        session._shutdown_owned_executor(_FailingResource(), wait=True)
+    assert calls == [True]
+
+    # When wait is interrupted after thread start but before _join runs, shutdown still runs once.
+    calls.clear()
+    gate = threading.Event()
+    orig_run = threading.Thread.run
+    join_threads: list[threading.Thread] = []
+
+    def _delayed_run(thread_self: threading.Thread) -> None:
+        if thread_self.name == "MpiSessionJoin":
+            join_threads.append(thread_self)
+            gate.wait(5)
+        orig_run(thread_self)
+
+    cond = session._get_abandon_cond()
+    orig_wait = cond.wait
+
+    def _interrupt_wait(*args, **kwargs):
+        raise KeyboardInterrupt()
+
+    try:
+        threading.Thread.run = _delayed_run  # type: ignore[method-assign]
+        cond.wait = _interrupt_wait  # type: ignore[method-assign]
+        with pytest.raises(KeyboardInterrupt):
+            session._shutdown_owned_executor(_Resource(), wait=True)
+    finally:
+        threading.Thread.run = orig_run  # type: ignore[method-assign]
+        cond.wait = orig_wait  # type: ignore[method-assign]
+        gate.set()
+        for t in join_threads:
+            t.join(timeout=5)
+    assert calls == [False]
+
+    # When abandon fires after thread start but before _join claims, shutdown(wait=False) runs before return.
+    calls.clear()
+    gate = threading.Event()
+    join_threads.clear()
+
+    def _abandon_wait(*args, **kwargs):
+        session._pool_dead = True
+        session._notify_abandoned()
+
+    try:
+        threading.Thread.run = _delayed_run  # type: ignore[method-assign]
+        cond.wait = _abandon_wait  # type: ignore[method-assign]
+        session._shutdown_owned_executor(_Resource(), wait=True)
+        assert calls == [False]
+    finally:
+        threading.Thread.run = orig_run  # type: ignore[method-assign]
+        cond.wait = orig_wait  # type: ignore[method-assign]
+        gate.set()
+        for t in join_threads:
+            t.join(timeout=5)
+    assert calls == [False]
