@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
@@ -34,7 +35,12 @@ from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.models.modeling_multimodal_utils import get_multimodal_embeddings
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
-from tensorrt_llm._torch.pyexecutor import numa_pinned, steady_spec_prepare, step_inputs
+from tensorrt_llm._torch.pyexecutor import (
+    device_copy,
+    numa_pinned,
+    steady_spec_prepare,
+    step_inputs,
+)
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import inputs as inputs_module
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
@@ -77,7 +83,7 @@ from tensorrt_llm.llmapi.llm_args import KvCacheConfig, PrefillCudaGraphBackend
 from tensorrt_llm.mapping import CpType, Mapping
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from typing import Any
 
     from tensorrt_llm._torch.kernels.spec_step_copies.op import StepInputGather
@@ -246,6 +252,360 @@ def test_input_preparer_without_config_keeps_confidence_disabled() -> None:
     assert inputs._dspark_device_windows is False
     assert inputs.previous_verify_lens is None
     assert inputs.has_previous_device_draft is False
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("beams", [0, 1, 2])
+def test_pinned_context_chunks_match_list_packing(beams: int) -> None:
+    buffers = SimpleNamespace(
+        input_ids_cuda=torch.empty(16, dtype=torch.int32),
+        position_ids_cuda=torch.empty(16, dtype=torch.int32),
+    )
+    preparer = input_preparer(
+        decoder_config(max_beam_width=max(1, beams), max_num_tokens=6 + 2 * beams),
+        model=SimpleNamespace(position_id_offset=7),
+        buffers=buffers,
+    )
+
+    def prepare(fast: bool, starts: tuple[int, int]) -> HostInputs:
+        buffers.input_ids_cuda.fill_(-1 if fast else -2)
+        buffers.position_ids_cuda.fill_(-1 if fast else -2)
+        preparer._sm103 = fast
+        scheduled = ScheduledRequests()
+        for slot, begin in enumerate(starts):
+            req = _make_request_stub(slot)
+            tokens = torch.arange(6, dtype=torch.int32) + 10 * slot
+            req.py_seq_slot = slot
+            req.context_current_position = begin
+            req.context_chunk_size = 3
+            req.py_num_compressed_tokens = 1
+            req.get_tokens_view = Mock(return_value=tokens.numpy())
+            req.get_num_tokens = Mock(return_value=6)
+            req.get_tokens_range = Mock(return_value=tokens[begin : begin + 3].tolist())
+            req.is_last_context_chunk = False
+            req.get_token = Mock(return_value=int(tokens[begin + 3]))
+            scheduled.context_requests_chunking.append(req)
+        if beams:
+            for dummy in (False, True):
+                req = _make_request_stub(2 + int(dummy))
+                req.py_seq_slot = req.py_request_id
+                req.py_beam_width = beams
+                req.get_beam_width_by_iter = Mock(return_value=beams)
+                req.is_dummy = req.is_cuda_graph_dummy = dummy
+                req.get_last_tokens = Mock(side_effect=lambda beam: 30 + beam)
+                req.py_num_compressed_tokens = 0
+                scheduled.generation_requests.append(req)
+        host = HostInputs(False, 0, _NO_EXTRA_INPUTS, [])
+        with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+            preparer._pack_context_requests(host, scheduled)
+        for request in scheduled.context_requests:
+            assert request.get_tokens_view.called == fast
+            assert request.get_tokens_range.called != fast
+            assert request.py_ctx_computed_tokens == 3
+            assert (
+                request.py_ctx_first_begin
+                == request.cached_tokens
+                == request.context_current_position
+            )
+            assert request.py_ctx_num_chunks == 1
+            assert request.py_batch_idx == request.py_seq_slot
+        preparer._classify_generation_requests(host, scheduled, frozenset(), None, False)
+        preparer._pack_generation_requests(host, frozenset(), None)
+        preparer._copy_token_ids_to_device(
+            host,
+            scheduled,
+            None,
+            None,
+            None,
+            0,
+            attn_metadata=Mock(),
+            enable_spec_decode=False,
+        )
+        preparer._copy_position_ids_to_device(host)
+        return host
+
+    # Change both chunks on every rotation. Check the views before the slot is reused.
+    slots = []
+    for starts in ((2, 1), (1, 0), (0, 2)):
+        plain = prepare(False, starts)
+        ids = buffers.input_ids_cuda[: plain.total_num_tokens].clone()
+        packed = prepare(True, starts)
+        assert packed.ctx_slot is not None
+        slots.append(packed.ctx_slot)
+        assert packed.num_ctx_tokens == 6
+        assert packed.total_num_tokens == plain.total_num_tokens == 6 + 2 * beams
+        assert packed.num_tokens == plain.num_tokens == 6 + beams
+        assert packed.lists.gather_ids == plain.lists.gather_ids == [2, 5, *range(6, 6 + 2 * beams)]
+        assert packed.lists.unwritten_input_id_rows == plain.lists.unwritten_input_id_rows
+        assert packed.lists.num_cached_tokens_per_seq == plain.lists.num_cached_tokens_per_seq
+        assert (
+            packed.context_prompt_lookahead
+            == plain.context_prompt_lookahead
+            == [starts[0] + 3, starts[1] + 13]
+        )
+        assert torch.equal(ids, buffers.input_ids_cuda[: packed.total_num_tokens])
+        assert torch.equal(packed.host_position_ids, plain.host_position_ids)
+        assert torch.equal(
+            buffers.position_ids_cuda[: packed.total_num_tokens], plain.host_position_ids
+        )
+        assert packed.host_position_ids[:6].tolist() == [
+            start + 7 + i for start in starts for i in range(3)
+        ]
+    assert slots[0] is slots[2] and slots[0] is not slots[1]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("enabled", [False, True])
+def test_pinned_context_uses_numa_hook(enabled: bool) -> None:
+    model = SimpleNamespace(runtime_hooks=RuntimeHooks(numa_local_pinned_buffers=enabled))
+    with patch.object(
+        numa_pinned, "numa_pinned_empty", return_value=torch.empty(2, 4, dtype=torch.int32)
+    ) as allocate:
+        preparer = input_preparer(decoder_config(max_num_tokens=4), model=model)
+        allocate.assert_not_called()
+        next(preparer._ctx_slots)
+        allocate.assert_called_once_with(2, 4, dtype=torch.int32, device=None, enabled=enabled)
+
+
+@pytest.mark.cpu_only
+def test_pinned_context_checks_window_and_capacity() -> None:
+    from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderReplay
+
+    preparer = _input_preparer(max_num_tokens=4)
+    preparer._sm103 = True
+    req = _create_request_with_tokens([11, 12, 13, 14], 1)
+    req.py_seq_slot = 0
+    req.context_current_position = 2
+    req.context_chunk_size = 2
+    req.py_ced_replay = EncoderReplay(1, 123, 2, 0)
+    scheduled = ScheduledRequests()
+    scheduled.context_requests_last_chunk = [req]
+
+    def pack() -> HostInputs:
+        host = HostInputs(False, 0, _NO_EXTRA_INPUTS, None)
+        with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+            preparer._pack_context_requests(host, scheduled)
+        return host
+
+    host = pack()
+    assert host.ctx_slot is not None
+    assert host.ctx_slot.ids.tolist() == [11, 12, 13, 14]
+    assert host.ctx_slot.positions.tolist() == [0, 1, 2, 3]
+
+    extra = _create_request_with_tokens([15], 2)
+    extra.py_seq_slot = 1
+    scheduled.context_requests_last_chunk = [req, extra]
+    with pytest.raises(AssertionError, match="total_num_tokens.*5.*max_num_tokens.*4"):
+        pack()
+
+    invalid = _make_request_stub(3)
+    invalid.get_tokens_view = Mock(return_value=torch.arange(4).numpy())
+    scheduled.context_requests_last_chunk = [invalid]
+    for begin in (-1, 4):
+        invalid.context_current_position = begin
+        with pytest.raises(AssertionError, match="invalid window"):
+            pack()
+
+
+def _upload_context_chunk(
+    preparer: DecoderInputPreparer, output: torch.Tensor, start: int
+) -> inputs_module._ContextSlot:
+    preparer._buffers.input_ids_cuda, preparer._buffers.position_ids_cuda = output.unbind()
+    req = _create_request_with_tokens(list(range(10, 15)), start + 1)
+    req.py_seq_slot = start
+    req.context_current_position = start
+    req.context_chunk_size = 2
+    scheduled = ScheduledRequests()
+    scheduled.context_requests_chunking = [req]
+    host = HostInputs(False, 0, _NO_EXTRA_INPUTS, None)
+    preparer._pack_context_requests(host, scheduled)
+    assert host.ctx_slot is not None
+    preparer._copy_token_ids_to_device(
+        host, scheduled, None, None, None, 0, attn_metadata=Mock(), enable_spec_decode=False
+    )
+    preparer._copy_position_ids_to_device(host)
+    return host.ctx_slot
+
+
+@contextlib.contextmanager
+def _hold_context_upload(stream: torch.cuda.Stream) -> Iterator[Callable[[], None]]:
+    """Hold the stream on a host flag. The watchdog only releases a stuck test."""
+    from cuda.bindings import driver
+
+    flag = torch.zeros(1, dtype=torch.int32, pin_memory=True).numpy()
+
+    def release() -> None:
+        flag[0] = 1
+
+    def release_pending() -> None:
+        assert flag[0] == 0, "Upload watchdog expired before slot reuse"
+        release()
+
+    watchdog = threading.Timer(30, release)
+    (error,) = driver.cuStreamWaitValue32(
+        driver.CUstream(stream.cuda_stream),
+        driver.CUdeviceptr(flag.ctypes.data),
+        1,
+        driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ,
+    )
+    if error == driver.CUresult.CUDA_ERROR_NOT_SUPPORTED:
+        pytest.skip("This device cannot hold a stream on a host flag")
+    assert error == driver.CUresult.CUDA_SUCCESS, error
+    watchdog.start()
+    try:
+        yield release_pending
+    finally:
+        release()
+        watchdog.cancel()
+        watchdog.join()
+        stream.synchronize()
+
+
+def test_pinned_context_waits_for_async_upload_before_reuse() -> None:
+    """Release the first upload only when the third prepare waits on its event."""
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        output = torch.empty((3, 2, 2), dtype=torch.int32, device="cuda")
+        preparer = input_preparer(decoder_config(max_num_tokens=2), model=None, buffers=Mock())
+        preparer._sm103 = True
+        # Allocate both pinned slots before blocking the stream.
+        for _ in range(2):
+            next(preparer._ctx_slots)
+        with _hold_context_upload(stream) as release:
+            first = _upload_context_chunk(preparer, output[0], 0)
+            second = _upload_context_chunk(preparer, output[1], 1)
+            assert second is not first
+            uploaded = first.uploaded
+            assert uploaded is not None
+            synchronize = uploaded.synchronize
+
+            def release_and_wait() -> None:
+                assert not uploaded.query()
+                release()
+                synchronize()
+
+            with patch.object(uploaded, "synchronize", side_effect=release_and_wait) as wait:
+                third = _upload_context_chunk(preparer, output[2], 2)
+                wait.assert_called_once_with()
+                assert third is first
+
+    expected = torch.tensor([[0, 1], [1, 2], [2, 3]], dtype=torch.int32)
+    assert torch.equal(output.cpu(), torch.stack((expected + 10, expected), dim=1))
+
+
+@pytest.mark.parametrize("mode", ["early", "replay", "copy_plan"])
+def test_pinned_context_deferred_copies_snapshot_slots(mode: str) -> None:
+    """Exercise the snapshot contract even if the runner only opens packs for decode.
+
+    Keep the pack open across slot reuse so a borrowed source would change.
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    preparer = input_preparer(decoder_config(max_num_tokens=2), model=None, buffers=Mock())
+    preparer._sm103 = True
+    positions = torch.tensor([[0, 1], [1, 2], [2, 3]], dtype=torch.int32, device=device)
+    expected = torch.stack((positions + 10, positions), dim=1)
+    actual = torch.full_like(expected, -1)
+
+    pack = copier = None
+    if mode == "copy_plan":
+        plan = device_copy.CopyPlan(merge=frozenset([inputs_module.CopySite.INPUT_POSITION_IDS]))
+        copier = device_copy.DeviceCopier(plan, device)
+    else:
+        pack = step_inputs.StepInputPack(device)
+        pack.issue_after_prepare = mode == "early"
+
+    with step_inputs.active(pack), device_copy.active(copier):
+        step_inputs.begin()
+        device_copy.begin()
+        for i in range(3):
+            _upload_context_chunk(preparer, actual[i], i)
+        # Positions are deferred in all modes. Only the early pack also stages IDs.
+        if copier is not None and copier.check:
+            # Check mode poisons pending destinations until the copy lands.
+            assert all(copier.writes_pending(row) for row in actual[:, 1])
+        else:
+            assert (actual[:, 1] == -1).all().item()
+        if mode == "early":
+            assert (actual[:, 0] == -1).all().item()
+        else:
+            assert torch.equal(actual[:, 0], expected[:, 0])
+        step_inputs.flush()
+        device_copy.flush()
+    assert torch.equal(actual, expected)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "field",
+    [
+        "py_multimodal_data",
+        "py_multimodal_params",
+        "py_mm_encoder_state",
+        "py_mm_encoder_event",
+        "multimodal_positions",
+        "multimodal_hashes",
+        "py_prompt_embeds",
+    ],
+)
+def test_pinned_context_excludes_context_payload(field: str) -> None:
+    preparer = _input_preparer()
+    preparer._sm103 = True
+    scheduled = ScheduledRequests()
+    req = _make_request_stub(1)
+    req.get_tokens_view = Mock()
+    scheduled.context_requests_last_chunk = [req]
+    host = HostInputs(False, 0, _NO_EXTRA_INPUTS, None)
+    with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+        assert preparer._can_fast_pack_context(host, scheduled)
+        setattr(req, field, object())
+        assert not preparer._can_fast_pack_context(host, scheduled)
+
+
+@pytest.mark.cpu_only
+def test_pinned_context_excludes_special_inputs() -> None:
+    preparer = _input_preparer()
+    scheduled = ScheduledRequests()
+    req = _make_request_stub(1)
+    scheduled.context_requests_last_chunk = [req]
+    host = HostInputs(False, 0, _NO_EXTRA_INPUTS, None)
+
+    def eligible() -> bool:
+        return preparer._can_fast_pack_context(host, scheduled)
+
+    with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+        preparer._sm103 = True
+        assert not eligible()
+        req.get_tokens_view = Mock()
+        assert eligible()
+        with patch("torch.cuda.is_current_stream_capturing", return_value=True):
+            assert not eligible()
+        with patch.object(preparer, "_config", decoder_config(is_multimodal=True)):
+            assert not eligible()
+            wrapper = SimpleNamespace(model_config=SimpleNamespace(disable_mm_encoder=True))
+            with patch.object(preparer, "model", wrapper):
+                assert eligible()
+                with patch.object(req, "py_multimodal_data", {"image": [1]}, create=True):
+                    assert not eligible()
+        with patch.object(preparer.mapping, "has_cp_helix", return_value=True):
+            assert not eligible()
+        with patch.object(host, "use_mrope", True):
+            assert not eligible()
+        with patch.object(scheduled, "is_attention_dp_phase_idle", True):
+            assert not eligible()
+        with patch.object(preparer, "_sm103", False):
+            assert not eligible()
+        with patch.object(preparer, "_config", decoder_config(is_spec_decode=True)):
+            assert eligible()
+            scheduled.generation_requests = [_make_request_stub(2)]
+            assert not eligible()
+        assert eligible()
+        gen = scheduled.generation_requests[0]
+        gen.py_multimodal_data = {"image": [1]}
+        assert not eligible()
+        gen.py_multimodal_data = None
+        assert eligible()
+        gen.py_draft_tokens = [1]
+        assert not eligible()
 
 
 @pytest.mark.cpu_only
@@ -2057,11 +2417,19 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
     def test_ced_inputs_preserve_physical_rows_and_token_sources(self) -> None:
         from tensorrt_llm._torch.pyexecutor.ced_replay import EncoderReplay
 
-        for overlap, mixed in ((False, True), (True, True), (True, False)):
-            with self.subTest(overlap=overlap, mixed=mixed):
+        for overlap, mixed, fast in (
+            (False, True, False),
+            (False, True, True),
+            (True, True, False),
+            (True, True, True),
+            (True, False, False),
+        ):
+            with self.subTest(overlap=overlap, mixed=mixed, fast=fast):
                 preparer, manager, metadata = self._setup_mrope_inputs(
                     5001, use_mrope=False, disable_overlap_scheduler=not overlap
                 )
+                self.assertEqual(preparer._sm103, torch.cuda.get_device_capability() == (10, 3))
+                preparer._sm103 = fast
                 self.enterContext(
                     patch.object(manager, "has_private_swa_suffix", return_value=True, create=True)
                 )
@@ -2083,6 +2451,12 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                     req.py_seq_slot = index + 1
                     req.py_batch_idx = previous_index
                     scheduled.generation_requests.append(req)
+                self.assertEqual(
+                    preparer._can_fast_pack_context(
+                        HostInputs(False, 0, _NO_EXTRA_INPUTS, None), scheduled
+                    ),
+                    fast,
+                )
                 new_tokens = torch.tensor([[[222], [999], [111]]], dtype=torch.int32, device="cuda")
                 prepared = preparer.prepare_inputs(
                     scheduled,
