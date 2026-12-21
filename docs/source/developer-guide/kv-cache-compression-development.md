@@ -181,9 +181,10 @@ The policy decides when to evict in `should_evict`. On the ordered stream, call
 `prepare_inputs`, select increasing absolute positions and compact. Preserve committed
 history and call `update_cache_lengths` before releasing pages.
 
-TriAttention uses dense KV and preserves sliding windows. PP needs per-layer decisions.
+TriAttention requires head-major dense KV and rejects the Vanilla backend on both target and draft models.
+It preserves sliding windows. PP needs per-layer decisions.
 Replicated KV heads require union scoring. MLA compaction is unimplemented.
-KVCC checks the resolved connector role before cache allocation. Connectors that track
+KVCC checks the worker’s actual role before callback registration. Connectors that track
 only appended pages cannot safely follow shrinking and regrowth. This release excludes
 Mooncake Store with methods that shorten KV, including capacity-only roles.
 

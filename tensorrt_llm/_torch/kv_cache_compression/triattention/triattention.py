@@ -23,7 +23,6 @@ KV pools must be read with ``kv_layout="HND"``. Calibration comes from the
 official tool (github.com/WeianMao/triattention) and is converted at load.
 """
 
-from collections import defaultdict
 from collections.abc import Collection, Iterable
 from typing import TYPE_CHECKING, Optional
 
@@ -83,57 +82,47 @@ _MEAN_PHASE_MAX_POSITION = 1 << 24
 _MEAN_PHASE_MAX_OFFSET = 1 << 16
 
 
-def _attention_metadata(model, text_config):
-    """Read effective attention windows and per-layer KV writer order at construction."""
-    windows = {}
+def _find_vanilla_layer(*configs) -> int | None:
+    """A layer may override the backend selected by its model."""
+    from ...attention.backends import VanillaAttention
+
+    for config in configs:
+        for ref in getattr(config, "extra_attrs", {}).get("attn_layers", {}).values():
+            layer = ref()
+            name = getattr(layer, "attn_backend", None)
+            if (name or "").upper() == "VANILLA" or isinstance(
+                getattr(layer, "attn", None), VanillaAttention
+            ):
+                return layer.layer_idx
+    return None
+
+
+def _resolve_attention_windows(model, text_config, specs) -> dict[int, int | None]:
+    """Resolve per-layer overrides before falling back to the generic text configuration."""
+    windows = {i: spec.attention_window for i, spec in enumerate(specs or ())}
     if getattr(text_config, "model_type", None) == "exaone_moe":
         from ...models.modeling_exaone_moe import get_exaone_attention_window
 
-        # Resolve the whole decoder and MTP schedule, including layers on other PP ranks.
         n = text_config.num_hidden_layers
-        draft_layers = len(getattr(text_config, "mtp_layer_types", None) or ())
-        windows = {
-            i: get_exaone_attention_window(text_config, i, i >= n) for i in range(n + draft_layers)
-        }
+        total = n + len(getattr(text_config, "mtp_layer_types", None) or ())
+        for i in range(total):
+            windows[i] = get_exaone_attention_window(text_config, i, i >= n)
 
-    from ...attention.backends import AttentionBackend, VanillaAttentionMetadata
-    from ...attention.backends.utils import get_attention_backend
+    config = getattr(model, "model_config", None)
+    for ref in getattr(config, "extra_attrs", {}).get("attn_layers", {}).values():
+        layer = ref()
+        if hasattr(layer, "attention_window_size"):
+            windows[layer.layer_idx] = layer.attention_window_size
+        elif hasattr(layer, "sliding_window"):
+            windows[layer.layer_idx] = layer.sliding_window
 
-    def writer_order(owner):
-        backend = getattr(owner, "attn", None)
-        if not isinstance(backend, AttentionBackend):
-            name = getattr(owner, "attn_backend", None)
-            if not name:
-                return None
-            backend = get_attention_backend(name)
-        # Vanilla changes the inherited layout in its metadata initializer.
-        metadata = backend.Metadata
-        return "NHD" if issubclass(metadata, VanillaAttentionMetadata) else metadata.kv_layout
-
-    def read(config, layer_windows):
-        default = writer_order(config) if model is not None else "HND"
-        orders = defaultdict(lambda: default)
-        for ref in getattr(config, "extra_attrs", {}).get("attn_layers", {}).values():
-            layer = ref()
-            if layer is None:
-                continue
-            orders[layer.layer_idx] = writer_order(layer) or default
-            if hasattr(layer, "attention_window_size"):
-                layer_windows[layer.layer_idx] = layer.attention_window_size
-            elif hasattr(layer, "sliding_window"):
-                layer_windows[layer.layer_idx] = layer.sliding_window
-        return orders
-
-    target = read(getattr(model, "model_config", None), windows)
-    draft_config = getattr(model, "draft_config", None)
-    draft = read(draft_config, {}) if draft_config is not None else target
-    # Modeling V2 GPT-OSS supplies its layer mask directly to the prefill and decode targets.
+    # Modeling V2 GPT-OSS uses the same mask for prefill and decode.
     decoder = getattr(model, "model", None)
     sliding = getattr(decoder, "sliding", None)
     if isinstance(sliding, (list, tuple)) and hasattr(decoder, "window"):
         for i, enabled in enumerate(sliding):
             windows[i] = decoder.window if enabled else None
-    return windows, target, draft
+    return windows
 
 
 class TriAttentionCompressionManager(TokenEvictionManager):
@@ -177,23 +166,30 @@ class TriAttentionCompressionManager(TokenEvictionManager):
                 f"TriAttention budget must be at most 16384 for the Blackwell TopK selector; "
                 f"got {config.budget}"
             )
+        model_config = getattr(model, "model_config", None)
+        draft_config = getattr(model, "draft_config", None)
+        for cfg in (model_config, draft_config):
+            if (getattr(cfg, "attn_backend", None) or "").upper() == "VANILLA":
+                raise ValueError("TriAttention does not support attn_backend='VANILLA'")
+        self._vanilla_layer = _find_vanilla_layer(model_config, draft_config)
+        if self._vanilla_layer is not None and (mapping is None or mapping.pp_size == 1):
+            raise ValueError(
+                f"TriAttention does not support VANILLA at layer {self._vanilla_layer}"
+            )
+
         text_config = pretrained_config.get_text_config()
         if has_appended_mtp and getattr(text_config, "model_type", None) == "exaone_moe":
             raise ValueError(
                 "TriAttention cannot score non-rotary EXAONE keys with appended MTP layers."
             )
-        self._attention_windows, self._target_writers, self._draft_writers = _attention_metadata(
-            model, text_config
-        )
         # The model describes global KV heads. Cache pools already contain the TP-local heads.
-        specs = _get_kv_cache_layer_specs(getattr(model, "model_config", None))
+        specs = _get_kv_cache_layer_specs(model_config)
+        self._attention_windows = _resolve_attention_windows(model, text_config, specs)
         heads = getattr(
             text_config, "num_key_value_heads", getattr(text_config, "num_attention_heads", None)
         )
         if specs:
             heads = [spec.num_kv_heads for spec in specs]
-            for layer, spec in enumerate(specs):
-                self._attention_windows.setdefault(layer, spec.attention_window)
         if isinstance(heads, (tuple, list)) and mapping is not None and mapping.pp_size == 1:
             scored = []
             for i, count in enumerate(heads):
@@ -249,6 +245,11 @@ class TriAttentionCompressionManager(TokenEvictionManager):
     ) -> None:
         """Finalize state whose geometry is owned by the constructed KVCMs."""
         self.unbind_kv_cache_managers()
+        # Only the owning PP rank can see a local override. Report it during coordinated binding.
+        if self._vanilla_layer is not None:
+            raise ValueError(
+                f"TriAttention does not support VANILLA at layer {self._vanilla_layer}"
+            )
         mapping = kv_cache_manager.mapping
         draft_layers = kv_cache_manager.draft_layer_ids
         if self.eviction_mode != "union" and (draft_kv_cache_manager is not None or draft_layers):
@@ -265,22 +266,20 @@ class TriAttentionCompressionManager(TokenEvictionManager):
         self._selection_width_capacity = triton.cdiv(width, alignment) * alignment
         shared_tp = mapping.tp_size > 1 and mapping.tp_group_shares_requests
         self.cross_rank_stages = ("scoring",) if shared_tp and self.eviction_mode == "union" else ()
-        windows, writers = self._attention_windows.copy(), self._target_writers.copy()
+        windows = self._attention_windows.copy()
         for layer in draft_layers:
             windows.setdefault(layer, None)
-            writers[layer] = self._draft_writers[layer]
         layout = build_dense_kv_layout(
             kv_cache_manager,
             model_config=self.pretrained_config.get_text_config(),
             attention_windows=windows,
-            writers=writers,
         )
         self._validate_parallelism(mapping, layout)
         longest_window = max(layout.sliding_layers, default=0)
         if self.budget < longest_window:
             raise ValueError(f"budget={self.budget} must cover sliding window {longest_window}")
         draft_layout = (
-            build_dense_kv_layout(draft_kv_cache_manager, writers=self._draft_writers)
+            build_dense_kv_layout(draft_kv_cache_manager)
             if draft_kv_cache_manager is not None
             else None
         )

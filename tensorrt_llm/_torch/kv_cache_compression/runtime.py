@@ -14,7 +14,7 @@ from ..pyexecutor.connectors.registry import uses_connector
 from ..pyexecutor.resource_manager import KVCacheCompressionManager, ResourceManagerType
 
 
-def validate_connector(args, connector) -> None:
+def validate_connector(args, worker, speculative_prefill_only: bool) -> None:
     """Only allow shortening when a connector cannot hold published decode pages."""
     config = args.kv_cache_compression_config
     extra = args.extra_resource_managers.get(ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER)
@@ -32,10 +32,10 @@ def validate_connector(args, connector) -> None:
         return
     if uses_connector(args.kv_connector_config, "mooncake-store"):
         raise NotImplementedError("mooncake-store requires stable KV page indices")
-    if connector.capacity_only:
+    if worker.capacity_only is True:
         return
     if (
-        (connector.context_only or connector.speculative_prefill_only)
+        (args.kv_connector_config.context_only or speculative_prefill_only)
         and extra is None
         and config.algorithm == "triattention"
     ):

@@ -467,35 +467,36 @@ def test_kvcc_connector_admission():
     from tensorrt_llm._torch.kv_cache_compression.runtime import validate_connector
     from tensorrt_llm._torch.pyexecutor.connectors.registry import CONNECTOR_REGISTRY
 
-    config = _PhysicalLengthChangingConfig(algorithm="triattention")
-    connector = SimpleNamespace(
-        capacity_only=False, context_only=False, speculative_prefill_only=False
-    )
+    class MovingWorker:
+        capacity_only = True
+
+        def __init__(self):
+            self.capacity_only = False
+
+    class CapacityWorker:
+        @property
+        def capacity_only(self):
+            return True
+
     args = SimpleNamespace(
-        kv_cache_compression_config=config,
+        kv_cache_compression_config=_PhysicalLengthChangingConfig(algorithm="triattention"),
         extra_resource_managers={},
-        kv_connector_config=SimpleNamespace(connector_module="custom"),
+        kv_connector_config=SimpleNamespace(connector_module="custom", context_only=False),
     )
-    creator = _new_cache_creator()
-    creator._kv_connector_manager = connector
-    creator._llm_args = args
     with pytest.raises(NotImplementedError, match="published"):
-        creator._create_kv_cache_compression_manager(SimpleNamespace())
-    connector.speculative_prefill_only = True
-    validate_connector(args, connector)
-    connector.speculative_prefill_only = False
-    connector.capacity_only = True
-    validate_connector(args, connector)
+        validate_connector(args, MovingWorker(), False)
+    validate_connector(args, MovingWorker(), True)
+    validate_connector(args, CapacityWorker(), False)
     args.kv_connector_config.connector_module = CONNECTOR_REGISTRY["mooncake-store"][
         "connector_module"
     ]
     with pytest.raises(NotImplementedError, match="mooncake"):
-        validate_connector(args, connector)
+        validate_connector(args, CapacityWorker(), False)
     args.kv_cache_compression_config = SimpleNamespace(algorithm="quantization_for_cold_page")
     args.extra_resource_managers[ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER] = (
         KVCacheCompressionManager(_compression_config())
     )
-    validate_connector(args, connector)
+    validate_connector(args, MovingWorker(), False)
 
 
 def test_local_observer_binds_without_communication(fake_kv_cache_manager):

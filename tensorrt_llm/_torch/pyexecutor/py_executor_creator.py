@@ -1684,6 +1684,17 @@ def _create_py_executor(
 
                 connector_worker = connector_worker_task.result()
 
+            if (llm_args.kv_cache_compression_config is not None
+                    or ResourceManagerType.KV_CACHE_COMPRESSION_MANAGER
+                    in llm_args.extra_resource_managers):
+                from ..kv_cache_compression.runtime import validate_connector
+                try:
+                    validate_connector(llm_args, connector_worker,
+                                       speculative_prefill_only)
+                except Exception:
+                    connector_worker.shutdown()
+                    raise
+
             forward_pass_callable = connector_worker.register_forward_pass_callable(
             )
             if forward_pass_callable:

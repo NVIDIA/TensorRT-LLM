@@ -80,12 +80,60 @@ def _factory_model_engine(pretrained_config: object) -> SimpleNamespace:
             model_config=SimpleNamespace(
                 pretrained_config=pretrained_config,
                 quant_config=None,
+                attn_backend="TRTLLM",
             )
         ),
     )
 
 
 class TestConfigAndFactory:
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("source", ["target", "draft", "layer", "draft_layer"])
+    def test_rejects_vanilla_before_calibration(self, source):
+        from tensorrt_llm._torch.attention.backends import VanillaAttention
+
+        engine = _factory_model_engine(_make_hf_config(num_key_value_heads=1))
+        model = engine.model
+        model.draft_config = SimpleNamespace(attn_backend="TRTLLM")
+        config = model.draft_config if source.startswith("draft") else model.model_config
+        if source.endswith("layer"):
+            layer = SimpleNamespace(layer_idx=0, attn_backend="VANILLA")
+            if source == "draft_layer":
+                layer = SimpleNamespace(layer_idx=0, attn=mock.Mock(spec=VanillaAttention))
+            config.extra_attrs = {"attn_layers": {"0": lambda: layer}}
+        else:
+            config.attn_backend = "vanilla"
+        with (
+            mock.patch("tensorrt_llm._torch.pyexecutor._util.is_sm_100f", return_value=True),
+            mock.patch.object(TriAttentionCompressionManager, "_load_calibration") as load,
+            pytest.raises(ValueError, match="VANILLA"),
+        ):
+            create_kv_cache_compression_manager(
+                _make_tri_config(),
+                model_engine=engine,
+                kv_cache_config=SimpleNamespace(enable_block_reuse=False),
+            )
+        load.assert_not_called()
+
+    @pytest.mark.cpu_only
+    def test_pp_rejects_local_vanilla_before_cache_ownership(self):
+        config = _make_hf_config(num_hidden_layers=2, num_key_value_heads=1)
+        engine = _factory_model_engine(config)
+        layer = SimpleNamespace(layer_idx=0, attn_backend="VANILLA")
+        engine.model.model_config.extra_attrs = {"attn_layers": {"0": lambda: layer}}
+        cache = _make_fake_v2()
+        cache.mapping = Mapping(world_size=2, pp_size=2)
+        method = TriAttentionCompressionManager(
+            _make_tri_config(eviction_mode="per_layer_perhead"),
+            pretrained_config=config,
+            model=engine.model,
+            mapping=cache.mapping,
+        )
+        with pytest.raises(ValueError, match="VANILLA at layer 0"):
+            method.bind_kv_cache_managers(cache)
+        cache.get_buffers.assert_not_called()
+        assert not cache.kv_compression_manages_history
+
     @pytest.mark.cpu_only
     @pytest.mark.parametrize(
         "mode,options,error",
