@@ -15,26 +15,59 @@
  * limitations under the License.
  */
 
+import org.codehaus.groovy.ast.expr.BinaryExpression
+import org.codehaus.groovy.ast.expr.ConstantExpression
+import org.codehaus.groovy.ast.expr.DeclarationExpression
+import org.codehaus.groovy.ast.expr.VariableExpression
+import org.codehaus.groovy.ast.stmt.ExpressionStatement
 import org.codehaus.groovy.control.CompilationUnit
 import org.codehaus.groovy.control.Phases
+import org.codehaus.groovy.syntax.Types
 
 File pipeline = new File(args[0])
 def unit = new CompilationUnit()
 unit.addSource(pipeline)
 unit.compile(Phases.CONVERSION)
 
+def module = unit.AST.modules[0]
 def lines = pipeline.readLines('UTF-8')
-def methods = unit.AST.modules[0].methods.findAll {
+def methods = module.methods.findAll {
     it.name in ['getPytestBaseCommandLine', 'getMakoArgsFromStageName', 'isPostMergeStage', 'isCbtsStage']
 }.collect { lines.subList(it.lineNumber - 1, it.lastLineNumber).join('\n') }
-def binding = new Binding([
+// Read literal values without running the Jenkins script. Its plain declarations
+// are locals of the script body and aren't visible to the extracted methods.
+def literals = [:]
+def locals = [] as Set
+module.statementBlock.statements.each { statement ->
+    if (!(statement instanceof ExpressionStatement)) {
+        return
+    }
+    def expression = statement.expression
+    if (!(expression instanceof BinaryExpression) ||
+        !(expression.leftExpression instanceof VariableExpression) ||
+        !Types.isAssignment(expression.operation.type)) {
+        return
+    }
+    def name = expression.leftExpression.name
+    if (expression instanceof DeclarationExpression &&
+        !expression.annotations.any { it.classNode.nameWithoutPackage == 'Field' }) {
+        locals.add(name)
+    } else if (!(name in locals)) {
+        if (expression.operation.type == Types.ASSIGN &&
+            expression.rightExpression instanceof ConstantExpression) {
+            literals[name] = expression.rightExpression.value
+        } else {
+            // A compound assignment or runtime expression invalidates a previous literal.
+            literals.remove(name)
+        }
+    }
+}
+
+def binding = new Binding(literals + [
     TESTER_CORES: 4,
     TESTER_CPU_ONLY_CORES: 2,
-    FLASHINFER_CCACHE_DEFAULT: '${TRTLLM_FLASHINFER_CCACHE:-1}',
     MODEL_CACHE_DIR: 'models',
     ENABLE_UPLOAD_TEST_RESULTS: false,
-    DETAILED_LOG: 'detailed_log',
-    CBTS_COVERAGE: 'cbts_coverage',
     testFilter: [:],
 ])
 def builder = new GroovyShell(binding).parse(methods.join('\n'))
