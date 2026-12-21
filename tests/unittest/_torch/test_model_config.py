@@ -529,6 +529,11 @@ _KV_RECIPE = {
     "kv_cache_schema_version": 1,
     "kv_cache_quantized_layers": {k: {"quant_algo": v} for k, v in _KV_FORMATS.items()},
 }
+_KV_WITHOUT_WEIGHT_ALGO = {
+    **_KV_RECIPE,
+    "kv_cache_quant_algo": "MIXED_PRECISION",
+    "quantized_layers": {"proj": {"quant_algo": "FP8"}, "extra": {"quant_algo": "FP8"}},
+}
 _MIXED_WEIGHTS = {
     "quant_algo": "MIXED_PRECISION",
     "quantized_layers": {"proj": {"quant_algo": "NVFP4"}},
@@ -543,11 +548,7 @@ _MIXED_WEIGHTS = {
         ({**_KV_RECIPE, "kv_cache_scheme": "FP8"}, None, None),
         (None, {**_KV_RECIPE, "quant_algo": None, "quantized_layers": {}}, None),
         (_KV_RECIPE, {"quant_algo": "FP8"}, "FP8"),
-        (
-            _MIXED_WEIGHTS,
-            {**_KV_RECIPE, "kv_cache_quant_algo": "MIXED_PRECISION"},
-            "MIXED_PRECISION",
-        ),
+        (_MIXED_WEIGHTS, _KV_WITHOUT_WEIGHT_ALGO, "MIXED_PRECISION"),
     ],
 )
 def test_modelopt_layerwise_kv_cache(
@@ -563,14 +564,21 @@ def test_modelopt_layerwise_kv_cache(
         assert quant.quant_algo == expected
         assert quant.kv_cache_quant_algo is None
     if expected == QuantAlgo.MIXED_PRECISION:
+        assert set(model.quant_config_dict) == {"proj"}
         assert model.quant_config_dict["proj"].quant_algo == QuantAlgo.NVFP4
         assert model.quant_config_dict["proj"].kv_cache_quant_algo is None
 
 
-@pytest.mark.parametrize("source", ["inline", "sidecar"])
-def test_modelopt_kv_recipe_needs_weight_fallback(tmp_path: Path, source: str) -> None:
-    config = {**_KV_RECIPE, "quantized_layers": _MIXED_WEIGHTS["quantized_layers"]}
-    _write_modelopt_config(tmp_path, **{source: config})
+@pytest.mark.parametrize(
+    "inline, sidecar",
+    [
+        (_KV_WITHOUT_WEIGHT_ALGO, None),
+        (None, _KV_WITHOUT_WEIGHT_ALGO),
+        (_KV_RECIPE, _KV_WITHOUT_WEIGHT_ALGO),
+    ],
+)
+def test_modelopt_kv_recipe_needs_weight_fallback(tmp_path: Path, inline, sidecar) -> None:
+    _write_modelopt_config(tmp_path, inline, sidecar)
     with pytest.raises(ModelLoadError, match="quant_algo"):
         ModelLoader(TorchLlmArgs(model=str(tmp_path)))._update_from_hf_quant_config()
     with pytest.raises(ModelLoadError, match="quant_algo"):

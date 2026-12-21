@@ -220,8 +220,9 @@ def read_modelopt_quant_config(
         )
     if kv_sidecar is not None:
         recipe = kv_sidecar["kv_cache_quantized_layers"]
-        if layers := kv_sidecar.get("quantized_layers"):
-            result["quantized_layers"] = {**(result.get("quantized_layers") or {}), **layers}
+        # Keep the sidecar weight map only to detect a missing global weight algorithm.
+        if result.get("quant_algo") is None and kv_sidecar.get("quantized_layers"):
+            result["quantized_layers"] = kv_sidecar["quantized_layers"]
     else:
         recipe = parse_modelopt_layerwise_kv_cache(result)
     if recipe:
