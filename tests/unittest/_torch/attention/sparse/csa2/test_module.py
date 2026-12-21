@@ -35,7 +35,12 @@ from tensorrt_llm._torch.attention.backends.sparse.registry import get_sparse_at
 from tensorrt_llm._torch.utils import MxFp8QuantizedTensor
 from tensorrt_llm.llmapi.llm_args import CSA2SparseAttentionConfig, SparseAttentionConfig
 
-from ._utils import _assert_fp8_close, _precompile_csa2_plans, _prims_ts_precompile_worker_budget
+from ._utils import (
+    _assert_fp8_close,
+    _precompile_csa2_plans,
+    _prims_ts_precompile_worker_budget,
+    _selected_module_params,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.interface import (
@@ -62,13 +67,12 @@ skip_no_fused_context = pytest.mark.skipif(
 def _precompile_module_prims_ts_kernels(request: pytest.FixtureRequest) -> None:
     if _prims_ts_precompile_worker_budget() < 2:
         return
-    selected = {
-        getattr(item, "originalname", item.name)
-        for item in request.session.items
-        if item.module is request.module
-    }
+    selected = _selected_module_params(request)
     plans: list[tuple[int, int, dict[str, object], bool]] = []
-    if "test_module_composed_flash_helper" in selected:
+    if any(
+        params.get("implementation") == "prims_ts"
+        for params in selected.get("test_module_composed_flash_helper", ())
+    ):
         for main_fmt in ("main", "main_fp8"):
             plans.append(
                 (
@@ -97,10 +101,13 @@ def _precompile_module_prims_ts_kernels(request: pytest.FixtureRequest) -> None:
                 False,
             )
         )
-    if selected & {
-        "test_module_ordinary_fp8_publication_and_attention",
-        "test_prims_ts_decode_unit_scale_query_matches_bf16",
-    }:
+    if (
+        any(
+            params.get("implementation") == "prims_ts"
+            for params in selected.get("test_module_ordinary_fp8_publication_and_attention", ())
+        )
+        or "test_prims_ts_decode_unit_scale_query_matches_bf16" in selected
+    ):
         for main_fmt in ("main", "main_fp8"):
             plans.append(
                 (
@@ -184,10 +191,10 @@ def _precompile_module_prims_ts_kernels(request: pytest.FixtureRequest) -> None:
                 False,
             )
         )
-    if selected & {
-        "test_prims_ts_context_runs_fused_kernel",
-        "test_prims_ts_reuse_layer_reads_its_owners_main_bank",
-    }:
+    if (
+        "test_prims_ts_context_runs_fused_kernel" in selected
+        or "test_prims_ts_reuse_layer_reads_its_owners_main_bank" in selected
+    ):
         plans.append(
             (
                 8192,

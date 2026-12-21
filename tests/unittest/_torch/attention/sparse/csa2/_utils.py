@@ -9,8 +9,10 @@ from collections.abc import Callable, Sequence
 from collections.abc import Mapping as TypingMapping
 from copy import copy
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
+import pytest
 import torch
 
 from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
@@ -634,6 +636,18 @@ def _replay_paged_decode(batch, graph, check):
         graph.replay()
         torch.cuda.synchronize()
         check()
+
+
+def _selected_module_params(request: pytest.FixtureRequest) -> dict[str, list[dict[str, Any]]]:
+    """Map selected test function names in ``request.module`` to their parameter dicts."""
+    selected: dict[str, list[dict[str, Any]]] = {}
+    for item in request.session.items:
+        if not isinstance(item, pytest.Function) or item.module is not request.module:
+            continue
+        callspec = getattr(item, "callspec", None)
+        params = dict(callspec.params) if callspec is not None else {}
+        selected.setdefault(item.originalname, []).append(params)
+    return selected
 
 
 def _prims_ts_precompile_worker_budget() -> int:
