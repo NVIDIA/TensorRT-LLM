@@ -82,6 +82,12 @@ def test_legacy_recipe_format(mode):
             TorchLlmArgs(**settings)
 
 
+def test_hf_checkpoint_loading_does_not_require_modeling_v2():
+    args = TorchLlmArgs.model_construct(modeling_v2="off")
+    assert args.validate_checkpoint_format() is args
+    assert args.checkpoint_format == "HF"
+
+
 def test_server_registration_and_tokenizer_pickle(tmp_path):
     _fresh(
         """
