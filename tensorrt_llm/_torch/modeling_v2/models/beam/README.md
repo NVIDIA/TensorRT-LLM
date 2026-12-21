@@ -19,7 +19,7 @@ implementation.
 | Parallel layout | Attention TP4, MoE TP4/EP1, PP1; attention DP disabled |
 | Parameters and arithmetic | Packed NVFP4 experts with native W4A4 GEMMs; BF16 excluded modules/activations; FP32 routing |
 | Attention | TRTLLM backend; 512-token sliding attention and full attention according to the checkpoint's layer schedule |
-| KV cache | BF16 by default; opt-in FP8 E4M3 for the target with explicit scales, BF16 for the drafter; native `KVCacheManagerV2`, full-block prefix reuse |
+| KV cache | BF16 by default. The target also supports FP8 E4M3 with unit or custom scales. The drafter uses BF16. Native `KVCacheManagerV2` supports full-block prefix reuse. |
 | Generation | Native `TorchSampler` for ordinary decoding; native DFlash worker and speculative sampler for optional DFlash2 greedy decoding |
 | Execution | Eager with chunked prefill. CUDA graphs and overlap scheduling are disabled. |
 | Serving | One aggregated `trtllm-serve` server with streaming and non-streaming text |
@@ -92,8 +92,8 @@ capacity from batch size alone.
 
 For ordinary decoding with the default BF16 KV cache, use the curated
 `beam-nvfp4-bf16kv-baseline.yaml` recipe and leave the scale override unset.
-This recipe sets `max_batch_size: 1` and omits `kv_cache_config.max_tokens`,
-`speculative_config` and `beam_kv_cache_scale_file`. The full GSM8K evaluation below
+This recipe sets `max_batch_size: 1` and omits `kv_cache_config.max_tokens` and
+`speculative_config`. The full GSM8K evaluation below
 used `max_batch_size: 128` and `kv_cache_config.max_tokens: 1048576`.
 `enable_iter_perf_stats: true` enables native iteration statistics.
 
@@ -120,23 +120,22 @@ timing measurements are not a production throughput claim.
 ## Optional FP8 target KV cache
 
 `kv_cache_config.dtype: fp8` stores target KV in FP8 E4M3 for ordinary and speculative
-decoding. The drafter always stores BF16 KV. The target scales come from the JSON table
-named by `beam_kv_cache_scale_file` relative to the serving YAML. The optional
-`TRTLLM_MODELING_V2_KV_CACHE_SCALES` environment variable overrides that file.
+decoding. The drafter always stores BF16 KV. The FP8 target uses a scale of 1.0 for all
+52 layers by default. For calibration, set `TRTLLM_MODELING_V2_KV_CACHE_SCALES` to the
+absolute JSON path in the process environment or the serving YAML's `env_overrides`.
+The YAML value takes precedence.
 BF16 remains the default. Cache precision does not
 change the NVFP4 expert weights.
 
-The scale file requires a `target` object with a layer count. The bundled target uses
-`{"layers": 52, "scale": 1.0}`.
+The scale file requires a `target` object with a layer count. The default is equivalent to
+`{"target": {"layers": 52, "scale": 1.0}}`.
 For per-layer values, replace `scale` with a `scales` map keyed by each logical layer
 index as a string. Legacy `draft` entries are ignored.
 
 K and V share each positive scale `s`. The cache stores the quantized value of
 `x / s` and reads `code * s`. Use KV-cache scales for the selected checkpoint
 and workload. NVFP4 weight scales serve a different purpose.
-The Beam 1.0 recipe includes the target scales in
-`examples/configs/curated/beam-1.0-nvfp4-dflash2-kv-scales.json`. Supply the checkpoints
-separately. Missing scales, a table given with a BF16 cache, unsupported cache formats,
+An unreadable or malformed custom table, a table given with a BF16 cache, unsupported cache formats,
 ranks holding different tables, and scales or reciprocals that are not finite
 normal FP32 values are rejected.
 
@@ -188,7 +187,7 @@ The first-100 integration test is
 `tests/integration/defs/accuracy/modeling_v2/beam/full_model_nvfp4__sm_103__tp4/test_nvfp4_serving_gsm8k.py`, listed with a
 45-minute timeout in `tests/integration/test_lists/qa/functional/llm_function_core.txt`.
 It requires at least 95 correct answers and a mean DFlash acceptance length of at least 4.75.
-It uses the staged checkpoints and dataset. QA can override the bundled scale file.
+It uses the staged checkpoints and dataset. QA can supply custom scales.
 See the [evaluator README](../../../../../examples/llm-api/gsm8k_eval/README.md).
 A test-list entry does not establish that a CI run selected or passed the test.
 

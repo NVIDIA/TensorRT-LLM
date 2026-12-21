@@ -156,7 +156,7 @@ def route(
     TP4, MoE TP4/EP1, PP1, a BF16 or FP8 KV cache, no attention data parallelism, without
     speculative decoding or with the DFlash drafter ``speculation_refusal`` admits.
     ``kv_cache_quant_algo`` is the effective engine setting, including runtime overrides; an
-    FP8 cache holds the target's K/V with per-layer scales from the calibration file.
+    FP8 target uses unit scales unless a custom calibration table is supplied.
     DFlash stores its own K/V in BF16. No other engine choice in ``model_config`` or ``llm_args`` selects a
     different target.
     """
@@ -213,7 +213,9 @@ def route(
             raise NoTarget("Beam uses load_checkpoint with the default HF checkpoint format")
         fp8 = kv_cache_quant_algo == QuantAlgo.FP8
         try:
-            table = resolve_kv_cache_scales(getattr(llm_args, "beam_kv_cache_scale_file", None))
+            table = resolve_kv_cache_scales(
+                fp8=fp8, env_overrides=getattr(llm_args, "env_overrides", None)
+            )
             validate_scale_selection(table, fp8=fp8)
         except ValueError as exc:
             raise NoTarget(str(exc)) from exc

@@ -157,9 +157,9 @@ invalidate resume. Environment values are not compared: if a change affects mode
 use a fresh output directory. Older managed-run manifests that stored `server_env` values
 also require a fresh directory; existing artifacts are not automatically redacted.
 
-For managed Beam runs, the evaluator also hashes the contents of the effective FP8 target scale file.
-`TRTLLM_MODELING_V2_KV_CACHE_SCALES` takes precedence over the recipe-relative
-`beam_kv_cache_scale_file`. Use a fresh output directory if the file contents change or the
+For managed Beam runs, the evaluator also hashes the contents of any custom FP8 target scale file.
+Set `TRTLLM_MODELING_V2_KV_CACHE_SCALES` to an absolute path. The YAML `env_overrides`
+value takes precedence over `--server-env`, then the inherited environment. Use a fresh output directory if the file contents change or the
 previous run did not record the digest.
 
 The output directory receives:
@@ -223,7 +223,7 @@ on four GB300 GPUs. QA selects it in
 
 For nightly evaluation, stage the [target and matching drafter](../../../docs/source/deployment-guide/deployment-guide-for-beam-on-trtllm.md#prerequisites) in
 `LLM_MODELS_ROOT/beam/nvfp4-dflash2-fp8kv/{target,drafter}/`. The test uses the Beam recipe’s
-bundled FP8 target scales by default. A staged `kv_cache_scales.json` beside those directories takes precedence.
+default FP8 target scale of 1.0 unless QA explicitly selects a custom file.
 The public dataset belongs at `datasets/openai/gsm8k`. QA can override the three
 asset paths with `TRTLLM_TEST_TARGET_RELATIVE_PATH`, `TRTLLM_TEST_DRAFTER_RELATIVE_PATH`
 and `TRTLLM_TEST_KV_SCALES_RELATIVE_PATH`. Relative paths are resolved below the models root.

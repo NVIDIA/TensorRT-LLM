@@ -124,7 +124,7 @@ def test_unusable_environment_table_fails_scale_resolution(tmp_path, monkeypatch
         path.write_text(contents)
     monkeypatch.setenv(_ENV, str(path))
     with pytest.raises(ValueError, match=reason) as raised:
-        weights.resolve_kv_cache_scales(None)
+        weights.resolve_kv_cache_scales(fp8=True)
     assert str(raised.value).startswith(f"{_ENV}=")
 
 
@@ -174,7 +174,7 @@ def test_target_load_carries_the_agreed_table(tmp_path, gather):
 @pytest.mark.parametrize(
     "algo,table,drafter,reason",
     [
-        ("FP8", None, True, f"set {weights.KV_CACHE_SCALES_ENV}"),
+        ("FP8", None, True, "needs the FP8"),
         (None, "full", False, "the KV cache is BF16"),
     ],
     ids=["fp8-without-table", "bf16-with-table"],
@@ -239,9 +239,6 @@ def _materialize(recipe: Path, tmp_path: Path, drafter: str) -> str:
     config = yaml.safe_load(text)
     assert "<TARGET_CHECKPOINT>" in text
     assert config["speculative_config"]["speculative_model"] == "<DRAFTER_CHECKPOINT>"
-    scale_name = config["beam_kv_cache_scale_file"]
-    assert scale_name == "beam-1.0-nvfp4-dflash2-kv-scales.json"
-    (tmp_path / scale_name).write_bytes((recipe.parent / scale_name).read_bytes())
     path = tmp_path / recipe.name
     path.write_text(text.replace("<DRAFTER_CHECKPOINT>", drafter))
     return str(path)
@@ -325,50 +322,34 @@ def test_recipe_effective_settings_through_trtllm_serve(tmp_path, cuda_shape, mo
     assert kwargs["cuda_graph_config"] is None and kwargs["enable_chunked_prefill"] is True
     args = TorchLlmArgs(**kwargs)
     assert str(args.model) == model
-    assert Path(args.beam_kv_cache_scale_file) == tmp_path / "beam-1.0-nvfp4-dflash2-kv-scales.json"
     assert isinstance(_engine_tokenizer(args), TransformersTokenizer)
     _check_settings(args, drafter)
 
 
 def test_recipe_scale_validation_and_override(tmp_path, cuda_shape, monkeypatch):
-    config = _materialize(_RECIPES["aggregated"], tmp_path, _drafter_dir(tmp_path / "drafter"))
-    kwargs = _serve_llm_kwargs(_tokenizer_dir(tmp_path / "ckpt"), config)
-    args = TorchLlmArgs(**kwargs)
-    scale_file = Path(args.beam_kv_cache_scale_file)
-
-    def resolve():
-        table = weights.resolve_kv_cache_scales(args.beam_kv_cache_scale_file)
-        weights.validate_scale_selection(table, fp8=True)
-        return table
-
-    bundled = resolve()
-    assert bundled["target"] == (1.0,) * 52
-    assert "draft" not in bundled
-    scale_file.unlink()
-    with pytest.raises(ValueError, match="beam_kv_cache_scale_file"):
-        resolve()
-    scale_file.write_text("{}")
-    with pytest.raises(ValueError, match="no 'target'"):
-        resolve()
-    override = _scale_file(tmp_path / "override.json")
-    monkeypatch.setenv(_ENV, override)
-    assert resolve()["source"] == override
-
-
-def test_explicit_cli_flags_win_over_the_recipe(tmp_path, cuda_shape, monkeypatch):
-    """Documented precedence: an explicit flag overrides its recipe value, nothing else."""
+    default = weights.resolve_kv_cache_scales(fp8=True)
+    assert default["target"] == (1.0,) * 52
+    assert "draft" not in default
+    assert weights.resolve_kv_cache_scales(fp8=False) is None
+    for invalid in ("", "relative.json"):
+        monkeypatch.setenv(_ENV, invalid)
+        with pytest.raises(ValueError, match="absolute path"):
+            weights.resolve_kv_cache_scales(fp8=True)
 
     model = _tokenizer_dir(tmp_path / "ckpt")
     config = _materialize(_RECIPES["aggregated"], tmp_path, _drafter_dir(tmp_path / "drafter"))
-    work_dir = tmp_path / "work"
-    work_dir.mkdir()
-    monkeypatch.chdir(work_dir)
-    override = _scale_file(work_dir / "override.json")
-    kwargs = _serve_llm_kwargs(
-        model, config, "--max_batch_size", "4", "--set", "beam_kv_cache_scale_file=./override.json"
-    )
-    args = TorchLlmArgs(**kwargs)
-    assert args.beam_kv_cache_scale_file == override
+    scale_file = tmp_path / "override.json"
+    scale_file.write_text(json.dumps({"target": {"layers": 52, "scale": 2.0}}))
+    recipe = yaml.safe_load(Path(config).read_text())
+    recipe["env_overrides"] = {_ENV: str(scale_file)}
+    Path(config).write_text(yaml.safe_dump(recipe))
+    args = TorchLlmArgs(**_serve_llm_kwargs(model, config, "--max_batch_size", "4"))
+    table = weights.resolve_kv_cache_scales(fp8=True, env_overrides=args.env_overrides)
+    assert table["target"] == (2.0,) * 52
+    assert table["source"] == str(scale_file)
+    scale_file.unlink()
+    with pytest.raises(ValueError, match=_ENV):
+        weights.resolve_kv_cache_scales(fp8=True, env_overrides=args.env_overrides)
     assert args.max_batch_size == 4
     assert args.cuda_graph_config is None and args.disable_overlap_scheduler
     assert args.kv_cache_config.dtype == "fp8" and args.enable_chunked_prefill

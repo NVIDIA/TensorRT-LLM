@@ -53,6 +53,8 @@ def _target_scales(table: Mapping[str, Any], path: str) -> tuple[float, ...]:
     return tuple(values)
 
 
+# Optional absolute JSON path for checkpoints calibrated with non-unit target scales.
+# Read once at routing so all ranks can compare the selected table before loading.
 KV_CACHE_SCALES_ENV = "TRTLLM_MODELING_V2_KV_CACHE_SCALES"
 
 
@@ -77,17 +79,19 @@ def read_kv_cache_scales(path: str) -> dict:
     }
 
 
-def resolve_kv_cache_scales(configured_path: Optional[str]) -> Optional[dict]:
-    """Read the process override when supplied, otherwise the configured Beam scale file."""
-    override = os.environ.get(KV_CACHE_SCALES_ENV)
-    path = override or configured_path
-    if not path:
-        return None
+def resolve_kv_cache_scales(*, fp8: bool, env_overrides: Optional[dict] = None) -> Optional[dict]:
+    """Beam 1.0 uses unit target scales unless a calibrated table is explicitly selected."""
+    path = (env_overrides or {}).get(KV_CACHE_SCALES_ENV, os.environ.get(KV_CACHE_SCALES_ENV))
+    if path is None:
+        if not fp8:
+            return None
+        return {"target": (1.0,) * SUPPORTED_CONFIG["num_hidden_layers"], "source": "default"}
+    if not os.path.isabs(path):
+        raise ValueError(f"{KV_CACHE_SCALES_ENV} must be an absolute path")
     try:
         return read_kv_cache_scales(path)
     except (OSError, ValueError) as e:
-        setting = KV_CACHE_SCALES_ENV if override else "beam_kv_cache_scale_file"
-        raise ValueError(f"{setting}={path!r}: {e}") from e
+        raise ValueError(f"{KV_CACHE_SCALES_ENV}={path!r}: {e}") from e
 
 
 def validate_scale_selection(table: Optional[dict], *, fp8: bool) -> None:
@@ -95,11 +99,7 @@ def validate_scale_selection(table: Optional[dict], *, fp8: bool) -> None:
     if table is None:
         if not fp8:
             return
-        raise ValueError(
-            "kv_cache_config.dtype 'fp8' needs the FP8 KV-cache scale table of the target "
-            "(the checkpoint holds none). Configure beam_kv_cache_scale_file "
-            f"or set {KV_CACHE_SCALES_ENV}=<scale table JSON>"
-        )
+        raise ValueError("Beam needs the FP8 target scales resolved during routing")
     if not fp8:
         raise ValueError(
             f"the KV-cache scale table {table.get('source')} was given, but the KV cache is "

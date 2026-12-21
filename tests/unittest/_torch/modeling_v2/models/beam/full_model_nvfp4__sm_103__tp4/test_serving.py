@@ -238,7 +238,7 @@ def _resolver_config(checkpoint_kv: str | None = None, **overrides) -> SimpleNam
     ],
 )
 def test_engine_resolver_honors_effective_kv_format(
-    monkeypatch, tmp_path, mode, checkpoint_kv, runtime_kv, supported
+    monkeypatch, mode, checkpoint_kv, runtime_kv, supported
 ):
     """The engine's complete routing call accepts BF16 and FP8 KV and refuses other formats."""
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig, TorchLlmArgs
@@ -246,8 +246,7 @@ def test_engine_resolver_honors_effective_kv_format(
     monkeypatch.setattr(_router_index, "_device_compute_capability", lambda: (10, 3))
     config = _resolver_config(checkpoint_kv)
     fp8 = checkpoint_kv == "FP8" or runtime_kv == "fp8"
-    if fp8:
-        monkeypatch.setenv(weights.KV_CACHE_SCALES_ENV, _scale_table(tmp_path / "scales.json"))
+    monkeypatch.delenv(weights.KV_CACHE_SCALES_ENV, raising=False)
     args = TorchLlmArgs(
         model=_FILES["target"],
         modeling_v2="require",
@@ -283,7 +282,7 @@ def test_route_rejects_scale_selection_before_checkpoint_reads(
     monkeypatch, fp8, has_draft, table, reason
 ):
     monkeypatch.setattr(routing, "checkpoint_refusal", lambda *a, **kw: pytest.fail("late refusal"))
-    monkeypatch.setattr(weights, "resolve_kv_cache_scales", lambda path: table)
+    monkeypatch.setattr(weights, "resolve_kv_cache_scales", lambda **kwargs: table)
     args = SimpleNamespace()
     with pytest.raises(NoTarget, match=reason):
         _route(
@@ -299,7 +298,7 @@ def test_route_rejects_scale_selection_before_checkpoint_reads(
 def test_route_checks_target_scale_count(tmp_path):
     target = {"layers": 51, "scales": {str(i): 1.0 for i in range(51)}}
     path = _scale_table(tmp_path / "scales.json", target=target)
-    args = SimpleNamespace(beam_kv_cache_scale_file=path)
+    args = SimpleNamespace(env_overrides={weights.KV_CACHE_SCALES_ENV: path})
     with pytest.raises(NoTarget, match="target.*52.*got 51"):
         _route(_beam_config(), _mapping(), (10, 3), _dflash(), QuantAlgo.FP8, llm_args=args)
 

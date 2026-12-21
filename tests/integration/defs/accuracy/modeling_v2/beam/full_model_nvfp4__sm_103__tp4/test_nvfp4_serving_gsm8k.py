@@ -143,22 +143,18 @@ def test_gsm8k_first100(request, tmp_path, timeout_from_marker, timeout_from_com
     assert config["kv_cache_config"]["dtype"] == "fp8"
     assert config["max_seq_len"] > protocol.MAX_TOKENS
     scale_env = "TRTLLM_TEST_KV_SCALES_RELATIVE_PATH"
-    scales = _asset(root, scale_env, "kv_cache_scales.json")
-    if scale_env not in os.environ and not os.path.lexists(scales):
-        scales = recipe.parent / config["beam_kv_cache_scale_file"]
     target_info = _checkpoint(target, target=True)
     draft_info = _checkpoint(draft, target=False)
-    _check_scales(scales, target_info)
-    # The evaluator writes the YAML in a different directory.
-    config["beam_kv_cache_scale_file"] = str(scales.absolute())
+    scales = None
+    if scale_env in os.environ:
+        scales = _asset(root, scale_env, "kv_cache_scales.json").absolute()
+        _check_scales(scales, target_info)
+        config.setdefault("env_overrides", {})["TRTLLM_MODELING_V2_KV_CACHE_SCALES"] = str(scales)
     config["per_request_spec_decode_stats"] = True
     rendered = yaml.safe_dump(config, sort_keys=False)
     assert not re.search(r"<[A-Z][A-Z0-9_]*>", rendered)
-    env = dict(
-        os.environ,
-        TRTLLM_SKIP_KV_CACHE_ESTIMATION="1",
-        TRTLLM_MODELING_V2_KV_CACHE_SCALES=str(scales),
-    )
+    env = dict(os.environ, TRTLLM_SKIP_KV_CACHE_ESTIMATION="1")
+    env.pop("TRTLLM_MODELING_V2_KV_CACHE_SCALES", None)
     env.setdefault("HF_HUB_OFFLINE", "1")
     env.setdefault("TRANSFORMERS_OFFLINE", "1")
     try:
@@ -193,7 +189,7 @@ def test_gsm8k_first100(request, tmp_path, timeout_from_marker, timeout_from_com
             "build": _build_id(repo),
             "tensorrt_llm": version,
             "skip_kv_cache_estimation": env["TRTLLM_SKIP_KV_CACHE_ESTIMATION"],
-            "kv_scales": protocol.sha256_file(scales),
+            "kv_scales": protocol.sha256_file(scales) if scales else None,
             "recipe": protocol.sha256_file(recipe),
         },
     )

@@ -10423,61 +10423,6 @@
     {
       "if": {
         "properties": {
-          "beam_kv_cache_scale_file": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "beam_kv_cache_scale_file"
-        ]
-      },
-      "then": {
-        "if": {
-          "not": {
-            "properties": {
-              "kv_cache_config": {
-                "required": [
-                  "dtype"
-                ],
-                "type": "object"
-              }
-            },
-            "required": [
-              "kv_cache_config"
-            ]
-          }
-        },
-        "properties": {
-          "checkpoint_format": {
-            "enum": [
-              "HF",
-              "beam_nvfp4",
-              null
-            ]
-          },
-          "kv_cache_config": {
-            "properties": {
-              "dtype": {
-                "const": "fp8"
-              }
-            }
-          },
-          "modeling_v2": {
-            "const": "require"
-          }
-        },
-        "then": {
-          "properties": {
-            "kv_cache_dtype": {
-              "const": "fp8"
-            }
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
           "kv_cache_config": {
             "properties": {
               "defer_generation_only_release": {
@@ -10622,24 +10567,6 @@
     "batched_logits_processor": {
       "description": "Live objects require the Python LLM API.",
       "type": "null"
-    },
-    "beam_kv_cache_scale_file": {
-      "anyOf": [
-        {
-          "minLength": 1,
-          "type": "string"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "description": "Path to the calibrated FP8 KV-cache scale JSON for Beam NVFP4. Relative paths in a serving YAML are resolved beside that YAML. TRTLLM_MODELING_V2_KV_CACHE_SCALES overrides this file.",
-      "status": "prototype",
-      "telemetry": {
-        "exclude": true
-      },
-      "title": "Beam Kv Cache Scale File"
     },
     "bounded_replay_on_generation": {
       "default": false,
