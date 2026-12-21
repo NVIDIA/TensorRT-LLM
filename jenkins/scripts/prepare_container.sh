@@ -6,7 +6,7 @@
 # polls until it completes. Called from a thin generated wrapper that sets the
 # following required environment variables:
 #
-#   FAT_SQSH_PATH           - fat .sqsh path, named by computeFatSqshPath() in L0_Test.groovy
+#   FAT_SQSH_PATH           - fat .sqsh path, set by the dispatcher in L0_Test.groovy
 #   FAT_BUILD_SBATCH_PATH   - path to the fat_build_sbatch.sh wrapper on the login node
 #   FAT_BUILD_LOG_TEMPLATE  - SLURM log path template (may contain %j for job ID)
 #   FAT_ARTIFACTORY_NETRC   - netrc that the builder this stage submits reads the tarball with

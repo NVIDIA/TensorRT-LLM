@@ -510,7 +510,7 @@ def cachedWheelHasRequiredBolt(String sourcePath, String netrcPath)
 }
 
 // Copies an earlier build's packaged builds into this run's directory on artifactory.nvidia.com,
-// with the copy API of that instance. When one of them is absent there, the run rebuilds.
+// with the copy API of that instance. A missing required artifact triggers a rebuild.
 def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
 {
     def reused = false
@@ -529,12 +529,17 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
                 trtllm_utils.writeArtifactoryNetrc(netrcPath)
                 def absent = []
                 def artifactKeys = artifacts.keySet().toList()
+                def toCopy = []
                 for (artifactKey in artifactKeys) {
                     def legacyPath = "${reuseArtifactPath}/${artifactKey}"
                     if (!cachedArtifactExists(legacyPath, netrcPath)) {
-                        absent.add(legacyPath)
+                        // Older builds have no dispatcher archive. The dispatcher can use the full package.
+                        if (!artifactKey.startsWith("dispatcher-")) {
+                            absent.add(legacyPath)
+                        }
                         continue
                     }
+                    toCopy.add(artifactKey)
                     def spec = artifacts[artifactKey]
                     if (spec instanceof Map && spec.requireBolt) {
                         def sourcePath = "${sourceRoot}/${artifactKey}"
@@ -547,7 +552,7 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
                     error("Cached artifacts are not reusable on aws: ${absent.join(', ')}")
                 }
                 def copyApi = "${LLM_ARTIFACTS_LOCATIONS.aws.root}/api/copy"
-                for (artifactKey in artifactKeys) {
+                for (artifactKey in toCopy) {
                     def sourcePath = "${sourceRoot}/${artifactKey}"
                     def targetPath = "${targetRoot}/${artifactKey}"
                     echo "Copying cached artifact ${sourcePath} to ${targetPath}"
@@ -669,6 +674,7 @@ def prepareLLMBuild(pipeline, config, versionOverride, wheelVersion = null)
     def artifacts = [:]
     if (tarName) {
         artifacts[tarName] = tarName
+        artifacts["dispatcher-${tarName}"] = "dispatcher-${tarName}"
         if (!BOLT_PUBLISH_VARIANT && requiresBoltedArtifact) {
             artifacts["unbolted-${tarName}"] = "unbolted-${tarName}"
         }
@@ -722,11 +728,12 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
     def publishWheel = buildFlags.containsKey("wheelDirectory")
     // Published-wheel jobs use the build image's BASH_ENV for toolchain paths.
     def shellHeader = publishWheel ? "#!/bin/bash\n" : ""
-    // Step 1: cloning tekit source code
-    sh "pwd && ls -alh"
-    sh "env | sort"
-    sh "ccache -sv"
-    sh "rm -rf **/*.xml *.tar.gz"
+    sh(label: "Prepare build workspace", script: '''
+        pwd
+        ls -alh
+        ccache -sv
+        rm -rf **/*.xml *.tar.gz
+    ''')
 
     checkoutSourceWithLfs()
     // Set the version before copying the source, so the packaged source gets every version record.
@@ -737,27 +744,29 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
     }
 
     if (tarName) {
-        sh "mkdir TensorRT-LLM"
-        sh "cp -r ${LLM_ROOT}/ TensorRT-LLM/src/"
-        // The LFS object store repeats content the working tree already holds, and
-        // nothing that unpacks the tarball runs git-lfs, so leave it out.
-        sh "rm -rf TensorRT-LLM/src/.git/lfs"
+        // The working tree already holds the files from the LFS object store.
+        sh(label: "Stage package source", script: """
+            mkdir TensorRT-LLM
+            cp -r '${LLM_ROOT}/' TensorRT-LLM/src/
+            rm -rf TensorRT-LLM/src/.git/lfs
+        """)
     }
 
     // Step 2: building wheels in container
     // Random sleep to avoid resource contention
     sleep(10 * Math.random())
-    sh "curl ifconfig.me || true"
-    sh "nproc && free -g && hostname"
-    sh "cat ${CCACHE_DIR}/ccache.conf"
-
-    sh "env | sort"
-    sh "ldconfig --print-cache || true"
-    sh "ls -lh /"
-    sh "id || true"
-    sh "whoami || true"
+    sh(label: "Check build environment", script: """
+        nproc
+        free -g
+        hostname
+        cat '${CCACHE_DIR}/ccache.conf'
+        ldconfig --print-cache || true
+        ls -lh /
+        id || true
+        whoami || true
+        git config --global --add safe.directory '*'
+    """)
     echo "Building TensorRT-LLM Python package ..."
-    sh "git config --global --add safe.directory \"*\""
     def pipArgs = is_linux_x86_64 ? "" : "--no-cache-dir"
     if (buildFlags.reinstallDependencies) {
         sh "${shellHeader}pip3 uninstall -y torch"
@@ -838,24 +847,29 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
             artifacts[cppTestTarName] = cppTestTarName
         }
 
-        // Step 4: packaging attribution files into tarfile when they exist
-        sh "mkdir -p TensorRT-LLM/attribution"
-        sh "cp ${LLM_ROOT}/cpp/build/attribution/missing_files.json TensorRT-LLM/attribution/ || true"
-        sh "cp ${LLM_ROOT}/cpp/build/attribution/import_payload.json TensorRT-LLM/attribution/ || true"
-        sh "cp ${LLM_ROOT}/cpp/build/attribution/file_mappings.json TensorRT-LLM/attribution/ || true"
-
-        sh "mkdir -p TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
-        sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/cuda_ptx TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
-        sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/cutlass TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
-        sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/trtllm TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
-        sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/cuda TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
-        sh "cp ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/KernelParams.h TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
-        sh "cp ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/KernelParamsDecl.h TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
-
-        sh "rm -rf ${tarName}"
-        sh "pigz --version || true"
-        sh "bash -c 'tar --use-compress-program=\"pigz -k\" -cf ${tarName} TensorRT-LLM/'"
+        // Use the packaged source, not the test job's checkout. BOLT only changes the binaries.
+        sh(label: "Package worker and dispatcher files", script: """
+            mkdir -p TensorRT-LLM/attribution
+            for file in missing_files.json import_payload.json file_mappings.json; do
+                cp "${LLM_ROOT}/cpp/build/attribution/\$file" TensorRT-LLM/attribution/ || true
+            done
+            fmha=cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha
+            mkdir -p "TensorRT-LLM/\$fmha"
+            for file in cuda_ptx cutlass trtllm cuda KernelParams.h KernelParamsDecl.h; do
+                cp -r "${LLM_ROOT}/\$fmha/\$file" "TensorRT-LLM/\$fmha/"
+            done
+            rm -f '${tarName}'
+            pigz --version || true
+            tar --use-compress-program='pigz -k' -cf '${tarName}' TensorRT-LLM/
+            src=TensorRT-LLM/src
+            tar -czf 'dispatcher-${tarName}' \\
+                "\$src"/jenkins/scripts "\$src"/jenkins/config "\$src"/jenkins/ci_versions.properties \\
+                "\$src"/tests/integration/test_lists "\$src"/tests/integration/defs/conftest.py \\
+                "\$src"/tests/integration/defs/.test_durations* "\$src"/tests/integration/defs/perf/_model_paths.py \\
+                "\$src"/tests/scripts/perf-sanity "\$src"/tests/test_common
+        """)
         artifacts[tarName] = tarName
+        artifacts["dispatcher-${tarName}"] = "dispatcher-${tarName}"
     }
 
     // BOLT consume (premerge): opt-in via BOLT_CONSUME_ENABLED. Pull the branch's
