@@ -1241,7 +1241,10 @@ def test_legacy_cli_default_does_not_import_supervised(tmp_path: Path) -> None:
 
         launched = []
         with mock.patch.object(serve_cmd, "launch_server", side_effect=lambda *a, **kw: launched.append(kw)):
-            res_run = runner.invoke(serve_cmd.serve, [{str(model_dir)!r}, "--port", "8000"])
+            res_run = runner.invoke(
+                serve_cmd.serve,
+                [{str(model_dir)!r}, "--port", "8000", "--gpus_per_node", "1"],
+            )
         assert res_run.exit_code == 0, f"output={{res_run.output!r}} exc={{res_run.exception!r}}"
         assert len(launched) == 1
         leaked = [m for m in sys.modules if m.startswith("tensorrt_llm.serve._supervised")]
