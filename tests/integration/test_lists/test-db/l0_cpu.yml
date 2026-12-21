@@ -191,8 +191,9 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_native_cmake.py
   - unittest/_torch/visual_gen/test_visual_gen_args.py
   - unittest/_torch/visual_gen/test_wan_timestep_routing.py
-  - unittest/_torch/visual_gen/multi_gpu --ignore=unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_worker_pool.py
+  - unittest/_torch/visual_gen/multi_gpu --ignore=unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_ring_attention.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_visual_gen_mapping.py --ignore=unittest/_torch/visual_gen/multi_gpu/test_worker_pool.py
   - unittest/_torch/visual_gen/multi_gpu/test_attn2d_attention.py
+  - unittest/_torch/visual_gen/multi_gpu/test_ring_attention.py
   - unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py
   - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_explicit_head_plan_subgroup_rejected
   - unittest/_torch/visual_gen/multi_gpu/test_ulysses_attention.py::TestUlyssesAttention::test_fullgraph_plan_validation
