@@ -43,6 +43,8 @@ from tensorrt_llm._torch.models.checkpoints.base_weight_loader import Consumable
 from tensorrt_llm._torch.models.modeling_utils import filter_weights
 from tensorrt_llm._torch.moe.fused_moe import is_moe_weight_owner
 
+from . import _three_kernel_moe as _three_kernel
+
 
 @triton.jit
 def weight_dequant_kernel(x_ptr, s_ptr, y_ptr, M, N, BLOCK_SIZE: tl.constexpr):
@@ -554,6 +556,16 @@ class Glm52WeightLoader:
                         },
                     )
                     module.load_weights(weights=[module_weights])
+                    if (
+                        _three_kernel.enabled()
+                        and self.model_config.mapping.moe_tp_size == _three_kernel.RANKS
+                    ):
+                        _three_kernel.attach_routed_weights(
+                            module,
+                            module_weights,
+                            self.model_config.mapping.moe_tp_rank,
+                            self.model_config.mapping.moe_tp_size,
+                        )
                     # Mark consumed experts weights
                     if mark_consumed:
                         weights.mark_consumed(name)
@@ -575,6 +587,16 @@ class Glm52WeightLoader:
                         },
                     )
                     module.load_weights(weights=[module_weights])
+                    if (
+                        _three_kernel.enabled()
+                        and self.model_config.mapping.moe_tp_size == _three_kernel.RANKS
+                    ):
+                        _three_kernel.attach_routed_weights(
+                            module,
+                            module_weights,
+                            self.model_config.mapping.moe_tp_rank,
+                            self.model_config.mapping.moe_tp_size,
+                        )
                     # Mark consumed MoE weights using parent name
                     if mark_consumed:
                         weights.mark_consumed(parent_name)
