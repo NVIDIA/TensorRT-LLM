@@ -706,6 +706,62 @@ def test_report_from_an_earlier_run_is_not_blamed_for_a_crash(
     assert not stale.exists()
 
 
+def test_retry_skipping_a_failed_test_still_fails_the_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv(
+        [
+            {
+                "serial_list": [],
+                "tests": {"t1": "passed", "t2": "failed", "t3": "failed"},
+                "returncode": 1,
+            },
+            {"tests": {"t2": "passed"}},
+        ]
+    )
+
+    with pytest.raises(AssertionError, match=r"FAILED test_fake::t3"):
+        _run_wrapper(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel", "parallel --lf"]
+    assert "--lfnf=none" in venv.commands[1]
+    report = tmp_path / "output" / f"results-sub-unittests-{_FAKE_CASE_FN}.xml"
+    suite = ElementTree.parse(report).find(".//testsuite")
+    assert suite is not None
+    assert suite.attrib["tests"] == "3"
+    assert suite.attrib["failures"] == "1"
+    assert suite.attrib["errors"] == "0"
+    assert suite.attrib["skipped"] == "0"
+
+
+def test_parallel_failure_without_failed_test_does_not_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv(
+        [
+            {"serial_list": [], "tests": {"t1": "passed", "t2": "passed"}, "returncode": 3},
+        ]
+    )
+
+    with pytest.raises(
+        AssertionError, match=r"parallel phase exited with code 3 without a failed test"
+    ):
+        _run_wrapper(tmp_path, monkeypatch, venv)
+
+    assert venv.phases() == ["parallel"]
+    report = tmp_path / "output" / f"results-sub-unittests-{_FAKE_CASE_FN}.xml"
+    assert _report_outcomes(report) == {"t1": "passed", "t2": "passed"}
+
+
+def test_serial_run_exiting_zero_with_failed_xml_fails_the_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    venv = _ScriptedVenv([{"tests": {"t1": "passed", "t2": "failed"}, "returncode": 0}])
+
+    with pytest.raises(AssertionError, match=r"FAILED test_fake::t2"):
+        _run_wrapper(tmp_path, monkeypatch, venv, workers=1)
+
+
 @pytest.mark.parametrize("fault", ["interrupted", "missing", "entry", "attempt", "incomplete"])
 def test_visual_gen_serial_reports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str

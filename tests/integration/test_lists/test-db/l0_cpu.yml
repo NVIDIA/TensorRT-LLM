@@ -212,7 +212,9 @@ l0_cpu:
   - unittest/_torch/visual_gen/test_warmup.py
   - unittest/evaluate/visual_gen/
   - unittest/_torch/weight_sharing
-  - unittest/api_stability
+  - unittest/api_stability --ignore=unittest/api_stability/visual_gen
+  - unittest/api_stability/visual_gen/
+  - unittest/llmapi/apps/visual_gen/test_visual_gen_import_isolation.py
   - unittest/bindings
   - unittest/contracts/test_engine_v1_contract.py
   - unittest/executor --ignore=unittest/executor/test_base_worker.py
@@ -239,6 +241,14 @@ l0_cpu:
   - unittest/grpc/openengine/test_metrics.py
   - unittest/grpc/openengine/test_servicer.py
   - unittest/grpc/smg/test_smg_health.py
+  # Forward hot reload: runtime, worker control, PD coordination, state owners and KV keep-cache (CPU only).
+  - unittest/_torch/test_forward_hot_reload.py
+  - unittest/_torch/test_forward_hot_reload_control.py
+  - unittest/_torch/test_forward_hot_reload_client.py
+  - unittest/_torch/test_forward_hot_reload_pd.py
+  - unittest/_torch/test_forward_hot_reload_state.py
+  - unittest/_torch/test_forward_hot_reload_kv_keep_cache.py
+  - unittest/grpc/openengine/test_reload_connection.py
   - unittest/grpc/smg/test_smg.py::test_streaming_deltas_preserve_sequences_logprobs_and_final_tokens
   - unittest/grpc/smg/test_smg.py::test_streaming_empty_token_history
   - unittest/grpc/test_grpc_optional.py::test_protobuf_warning_in_fresh_process
@@ -250,7 +260,7 @@ l0_cpu:
   - unittest/inputs
   - unittest/kv_cache_manager_v2_tests
   # test_musespark_chat_template.py reads the Muse Spark Open tokenizer files from LLM_MODELS_ROOT.
-  - unittest/llmapi/apps --ignore=unittest/llmapi/apps/test_chat_utils_validator_iterator.py --ignore=unittest/llmapi/apps/test_openai_protocol_mm_processor_kwargs.py --ignore=unittest/llmapi/apps/test_openai_protocol_parallel_tool_calls.py --ignore=unittest/llmapi/apps/test_openai_protocol_tools.py --ignore=unittest/llmapi/apps/test_request_metrics.py --ignore=unittest/llmapi/apps/test_serve_lazy_import.py
+  - unittest/llmapi/apps --ignore=unittest/llmapi/apps/test_chat_utils_validator_iterator.py --ignore=unittest/llmapi/apps/test_openai_protocol_mm_processor_kwargs.py --ignore=unittest/llmapi/apps/test_openai_protocol_parallel_tool_calls.py --ignore=unittest/llmapi/apps/test_openai_protocol_tools.py --ignore=unittest/llmapi/apps/test_request_metrics.py --ignore=unittest/llmapi/apps/test_serve_lazy_import.py --ignore=unittest/llmapi/apps/visual_gen
   # test_request_metrics.py as a whole is not registered on any list, so only the
   # cases below are selected here. Registering the file would also enable a dozen
   # pre-existing cases that have never run in CI, which belongs in its own change.
