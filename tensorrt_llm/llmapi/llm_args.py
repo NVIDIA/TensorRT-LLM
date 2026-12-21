@@ -3124,10 +3124,12 @@ class AttentionDpConfig(StrictBaseModel):
         default=None,
         description=
         "Release context requests across all attention-DP ranks on every N-th "
-        "synchronized scheduler iteration. Intermediate iterations run decode "
-        "only. Requires enable_balance=True and chunked prefill. None disables "
-        "cadence control. Useful for aggregated DP+EP MoE workloads where mixed "
-        "steps are much slower than pure decode steps.",
+        "synchronized scheduler pass. Intermediate passes run decode only. "
+        "Requires enable_attention_dp=True, enable_balance=True, chunked "
+        "prefill, KV cache manager V2, pp_size=1, and aggregated serving. "
+        "Replaces legacy enable_balance waits while all ranks meet "
+        "prefill_cadence_min_gen_requests. None disables cadence control. "
+        "Can lower throughput and increase TTFT on cold-prefill traffic.",
         status="prototype")
     prefill_cadence_min_gen_requests: PositiveInt = Field(
         default=16,
@@ -3139,22 +3141,24 @@ class AttentionDpConfig(StrictBaseModel):
     prefill_balance_mode: Optional[Literal["mean", "median"]] = Field(
         default=None,
         description=
-        "Dynamically cap each rank's chunked prefill token budget to the "
-        "cross-DP 'mean' or 'median' pending uncached prefill backlog. "
-        "Requires enable_balance=True and chunked prefill. None disables "
-        "dynamic prefill budgeting.",
+        "Cap each rank's Phase 2 chunked prefill token budget to the cross-DP "
+        "'mean' or 'median' pending uncached prefill backlog. Requires "
+        "enable_attention_dp=True, enable_balance=True, chunked prefill, KV "
+        "cache manager V2, pp_size=1, and aggregated serving. Skips passes "
+        "that include an indivisible context unit. None disables dynamic "
+        "prefill budgeting.",
         status="prototype")
     prefill_balance_min_tokens: PositiveInt = Field(
         default=2048,
-        description=
-        "Minimum prefill token budget floor per rank when prefill_balance_mode "
-        "caps max_num_tokens. Only used when prefill_balance_mode is set.",
+        description="Minimum Phase 2 prefill token budget floor per rank when "
+        "prefill_balance_mode caps context tokens. Only used when "
+        "prefill_balance_mode is set.",
         status="prototype")
     prefill_balance_min_gen_requests: PositiveInt = Field(
         default=8,
         description=
         "Minimum active non-dummy generation requests on every attention-DP "
-        "rank before prefill_balance_mode caps max_num_tokens. Only used when "
+        "rank before prefill_balance_mode caps context tokens. Only used when "
         "prefill_balance_mode is set.",
         status="prototype")
 

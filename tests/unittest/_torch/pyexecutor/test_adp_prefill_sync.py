@@ -12,26 +12,36 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU-only unit tests for attention-DP prefill cadence and dynamic chunk budgeting."""
+"""CPU-only unit tests for attention-DP prefill cadence and Phase 2 context caps."""
 
 import threading
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+import torch
 from _torch.pyexecutor.kv_cache.test_kv_cache_v2_scheduler import (
     make_ctx_request,
+    make_encoder_request,
+    make_encoder_scheduler,
     make_gen_request,
     make_kv_cache_manager,
     make_scheduler,
 )
 from pydantic import ValidationError
 
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
-from tensorrt_llm.llmapi.llm_args import AttentionDpConfig, CapacitySchedulerPolicy
+from tensorrt_llm._torch.pyexecutor.scheduler.adp_prefill_sync import (
+    AdpPrefillSyncController,
+    install_adp_prefill_sync,
+)
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import MultimodalScheduler, SchedulerOutput
+from tensorrt_llm.llmapi.llm_args import (
+    AttentionDpConfig,
+    CapacitySchedulerPolicy,
+    ContextSchedulingPolicy,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -42,9 +52,12 @@ class _BarrierDist:
     def __init__(self, world_size: int, *, pp_size: int = 1):
         self.world_size = world_size
         self.pp_size = pp_size
-        self._barrier = threading.Barrier(world_size)
-        self._slots = [None] * world_size
+        self._barrier = threading.Barrier(world_size, timeout=5.0)
+        self._slots: list[list[int] | None] = [None] * world_size
         self.call_counts = [0] * world_size
+
+    def abort(self) -> None:
+        self._barrier.abort()
 
     def for_rank(self, rank: int):
         parent = self
@@ -63,99 +76,72 @@ class _BarrierDist:
         return _RankDist()
 
 
-class _FakeV2Scheduler:
-    """Minimal scheduler exposing ``set_adp_prefill_hold`` and chunking config."""
-
-    def __init__(
-        self,
-        *,
-        max_num_tokens: int = 8192,
-        chunking_enabled: bool = True,
-        chunk_unit_size: int = 32,
-        supports_hold: bool = True,
-    ):
-        self.max_num_tokens = max_num_tokens
-        self.chunking_enabled = chunking_enabled
-        self.chunk_unit_size = chunk_unit_size
-        self.tokens_per_block = 32
-        self.adp_prefill_hold = False
-        self.hold_history: list[bool] = []
-        if supports_hold:
-            self.set_adp_prefill_hold = self._set_adp_prefill_hold
-
-    def _set_adp_prefill_hold(self, hold: bool) -> None:
-        self.adp_prefill_hold = bool(hold)
-        self.hold_history.append(self.adp_prefill_hold)
+def _make_v2_ctx(req_id: int, remaining: int, *, prompt_len: int | None = None):
+    req = make_ctx_request(req_id, remaining, prompt_len=prompt_len or remaining)
+    req.is_attention_dp_dummy = False
+    req.py_uncached_prefill_tokens = None
+    return req
 
 
-def _ctx_req(req_id: int, remaining: int, *, uncached: int | None = None, reusable: int = 0):
-    return SimpleNamespace(
-        py_request_id=req_id,
-        state=LlmRequestState.CONTEXT_INIT,
-        context_remaining_length=remaining,
-        is_first_context_chunk=True,
-        py_uncached_prefill_tokens=uncached,
-        estimated_reusable_tokens=reusable,
-        context_current_position=0,
-        is_attention_dp_dummy=False,
-    )
+def _make_v2_gen(req_id: int, *, beam_width: int = 1, dummy: bool = False):
+    req = make_gen_request(req_id, beam_width=beam_width)
+    req.is_attention_dp_dummy = dummy
+    return req
 
 
-def _gen_req(req_id: int, *, dummy: bool = False):
-    return SimpleNamespace(
-        py_request_id=req_id,
-        state=LlmRequestState.GENERATION_IN_PROGRESS,
-        is_attention_dp_dummy=dummy,
-    )
-
-
-def _make_executor(
-    dist,
+def _make_v2_scheduler(
     *,
-    cadence=None,
-    cadence_min_gen=16,
-    balance_mode=None,
-    balance_min_tokens=2048,
-    balance_min_gen=8,
-    max_num_tokens=8192,
-    chunking_enabled=True,
-    chunk_unit_size=32,
-    supports_hold=True,
-    enable_attention_dp=True,
-    enable_balance=True,
-    max_total_draft_tokens=3,
+    max_num_tokens: int = 8192,
+    chunk_unit_size: int = 32,
+    tokens_per_block: int = 32,
+    chunking_enabled: bool = True,
+    probe_reuse_fn=None,
+    **mgr_kwargs,
 ):
-    exec_obj = object.__new__(PyExecutor)
-    exec_obj.enable_attention_dp = enable_attention_dp
-    exec_obj.attention_dp_enable_balance = enable_balance
-    exec_obj.attention_dp_prefill_cadence = cadence
-    exec_obj.attention_dp_prefill_cadence_min_gen_requests = cadence_min_gen
-    exec_obj.attention_dp_prefill_balance_mode = balance_mode
-    exec_obj.attention_dp_prefill_balance_min_tokens = balance_min_tokens
-    exec_obj.attention_dp_prefill_balance_min_gen_requests = balance_min_gen
-    exec_obj.adp_prefill_cadence_step = 0
-    exec_obj.max_total_draft_tokens = max_total_draft_tokens
-    exec_obj.inflight_req_ids = set()
-    exec_obj.dist = dist
-    inner = _FakeV2Scheduler(
+    mgr = make_kv_cache_manager(tokens_per_block=tokens_per_block, **mgr_kwargs)
+    if probe_reuse_fn is not None:
+        mgr.probe_context_reuse.side_effect = probe_reuse_fn
+    ctx_chunk_config = (None, chunk_unit_size) if chunking_enabled else None
+    sched = make_scheduler(
+        mgr,
         max_num_tokens=max_num_tokens,
-        chunking_enabled=chunking_enabled,
-        chunk_unit_size=chunk_unit_size,
-        supports_hold=supports_hold,
+        ctx_chunk_config=ctx_chunk_config,
     )
-    exec_obj.scheduler = SimpleNamespace(scheduler=inner)
-    return exec_obj, inner
+    return sched, mgr
 
 
-def _run_ranks(fn, world_size: int = 4):
+def _make_controller(
+    dist,
+    sched,
+    *,
+    cadence: int | None = None,
+    cadence_min_gen: int = 16,
+    balance_mode: str | None = None,
+    balance_min_tokens: int = 2048,
+    balance_min_gen: int = 8,
+):
+    executor = SimpleNamespace(dist=dist)
+    return AdpPrefillSyncController(
+        executor,
+        sched,
+        cadence=cadence,
+        cadence_min_gen_requests=cadence_min_gen,
+        balance_mode=balance_mode,
+        balance_min_tokens=balance_min_tokens,
+        balance_min_gen_requests=balance_min_gen,
+    )
+
+
+def _run_ranks(fn, dist: _BarrierDist, world_size: int = 4):
     results = [None] * world_size
-    errors = []
+    errors: list[BaseException] = []
 
     def _worker(rank: int):
         try:
             results[rank] = fn(rank)
         except BaseException as exc:
             errors.append(exc)
+            dist.abort()
 
     threads = [threading.Thread(target=_worker, args=(r,)) for r in range(world_size)]
     for t in threads:
@@ -168,14 +154,7 @@ def _run_ranks(fn, world_size: int = 4):
     return results
 
 
-def test_attention_dp_config_defaults_and_validation():
-    cfg = AttentionDpConfig()
-    assert cfg.prefill_cadence is None
-    assert cfg.prefill_cadence_min_gen_requests == 16
-    assert cfg.prefill_balance_mode is None
-    assert cfg.prefill_balance_min_tokens == 2048
-    assert cfg.prefill_balance_min_gen_requests == 8
-
+def test_attention_dp_config_validation_and_warnings():
     valid = AttentionDpConfig(
         enable_balance=True,
         prefill_cadence=6,
@@ -190,203 +169,456 @@ def test_attention_dp_config_defaults_and_validation():
     with pytest.raises(ValidationError):
         AttentionDpConfig(enable_balance=True, prefill_cadence=1)
     with pytest.raises(ValidationError):
-        AttentionDpConfig(enable_balance=True, prefill_cadence=0)
-    with pytest.raises(ValidationError):
         AttentionDpConfig(enable_balance=True, prefill_balance_mode="max")
 
-
-def test_default_off_issues_no_collective_and_preserves_inputs():
-    dist = _BarrierDist(1)
-    exec_obj, inner = _make_executor(dist.for_rank(0))
-    reqs = [_ctx_req(1, 4096), _gen_req(2)]
-    active, held, saved_mnt, out_sched = exec_obj._apply_adp_prefill_sync(reqs)
-    assert (active, held, saved_mnt, out_sched) == (False, False, None, None)
-    assert inner.max_num_tokens == 8192
-    assert inner.adp_prefill_hold is False
-    assert dist.call_counts == [0]
-
-
-def test_pp_gt_1_disables_prefill_sync_and_falls_back_cleanly():
-    dist = _BarrierDist(1, pp_size=2)
-    exec_obj, inner = _make_executor(
-        dist.for_rank(0),
-        cadence=4,
-        balance_mode="median",
-    )
-    reqs = [_ctx_req(1, 4096), _gen_req(2)]
-    active, held, saved_mnt, out_sched = exec_obj._apply_adp_prefill_sync(reqs)
-    assert (active, held, saved_mnt, out_sched) == (False, False, None, None)
-    assert inner.max_num_tokens == 8192
-    assert inner.adp_prefill_hold is False
-    assert dist.call_counts == [0]
+    with patch("tensorrt_llm.llmapi.llm_args.logger.warning_once") as mock_warn:
+        disabled = AttentionDpConfig(
+            prefill_cadence=4,
+            prefill_balance_mode="median",
+        )
+    assert disabled.enable_balance is False
+    assert disabled.prefill_cadence == 4
+    assert disabled.prefill_balance_mode == "median"
+    messages = [call.args[0] for call in mock_warn.call_args_list]
+    assert any("prefill_cadence" in msg for msg in messages)
+    assert any("prefill_balance_mode" in msg for msg in messages)
 
 
 @pytest.mark.parametrize(
-    ("chunking_enabled", "supports_hold"),
+    (
+        "adp_cfg",
+        "enable_attention_dp",
+        "pp_size",
+        "has_transceiver",
+        "chunking_enabled",
+        "use_v2",
+        "expect_warn",
+    ),
     [
-        # Non-chunked prefill: returns active=False so legacy _balance_adp_requests stays active.
-        (False, True),
-        # Non-V2 scheduler without set_adp_prefill_hold: returns active=False so legacy stays active.
-        (True, False),
+        (AttentionDpConfig(enable_balance=True), True, 1, False, True, True, False),
+        (
+            AttentionDpConfig(enable_balance=False, prefill_cadence=4),
+            True,
+            1,
+            False,
+            True,
+            True,
+            False,
+        ),
+        (
+            AttentionDpConfig(enable_balance=True, prefill_cadence=4),
+            False,
+            1,
+            False,
+            True,
+            True,
+            True,
+        ),
+        (
+            AttentionDpConfig(
+                enable_balance=True, prefill_cadence=4, prefill_balance_mode="median"
+            ),
+            True,
+            2,
+            False,
+            True,
+            True,
+            True,
+        ),
+        (
+            AttentionDpConfig(enable_balance=True, prefill_cadence=4),
+            True,
+            1,
+            True,
+            True,
+            True,
+            True,
+        ),
+        (
+            AttentionDpConfig(enable_balance=True, prefill_cadence=4),
+            True,
+            1,
+            False,
+            False,
+            True,
+            True,
+        ),
+        (
+            AttentionDpConfig(enable_balance=True, prefill_balance_mode="median"),
+            True,
+            1,
+            False,
+            True,
+            False,
+            True,
+        ),
     ],
 )
-def test_unsupported_scheduler_returns_inactive_so_legacy_balance_runs(
-    chunking_enabled, supports_hold
+def test_install_adp_prefill_sync_guards_unsupported_setups(
+    adp_cfg,
+    enable_attention_dp,
+    pp_size,
+    has_transceiver,
+    chunking_enabled,
+    use_v2,
+    expect_warn,
 ):
-    dist = _BarrierDist(1)
-    exec_obj, inner = _make_executor(
-        dist.for_rank(0),
-        cadence=4,
-        chunking_enabled=chunking_enabled,
-        supports_hold=supports_hold,
+    if use_v2:
+        sched, _ = _make_v2_scheduler(chunking_enabled=chunking_enabled)
+    else:
+        sched = SimpleNamespace(chunking_enabled=True, max_num_tokens=8192)
+    executor = SimpleNamespace(
+        llm_args=SimpleNamespace(attention_dp_config=adp_cfg),
+        enable_attention_dp=enable_attention_dp,
+        dist=SimpleNamespace(pp_size=pp_size),
+        kv_cache_transceiver=object() if has_transceiver else None,
+        scheduler=sched,
+        max_batch_size=32,
     )
-    reqs = [_ctx_req(1, 4096), *[_gen_req(10 + i) for i in range(16)]]
-    active, held, saved_mnt, out_sched = exec_obj._apply_adp_prefill_sync(reqs)
-    assert (active, held, saved_mnt, out_sched) == (False, False, None, None)
-    assert inner.max_num_tokens == 8192
-    assert dist.call_counts == [0]
+    with patch("tensorrt_llm._torch.pyexecutor.scheduler.adp_prefill_sync.logger.warning") as warn:
+        controller = install_adp_prefill_sync(executor)
+    assert controller is None
+    assert warn.called is expect_warn
 
 
-def test_hard_sync_cadence_holds_and_releases_via_scheduler_switch_without_filtering():
+def test_install_adp_prefill_sync_unwraps_multimodal_and_warns_above_max_batch_size():
+    inner, _ = _make_v2_scheduler()
+    wrapped = MultimodalScheduler(
+        inner,
+        max_batch_size=8,
+        max_num_tokens=8192,
+        encoder_cache=MagicMock(),
+        get_item_cache_keys=lambda _req: None,
+        bytes_per_encoder_embedding=2,
+        retain_cache_entries=False,
+    )
+    adp_cfg = AttentionDpConfig(
+        enable_balance=True,
+        prefill_cadence=4,
+        prefill_cadence_min_gen_requests=16,
+        prefill_balance_mode="median",
+        prefill_balance_min_gen_requests=12,
+    )
+    executor = SimpleNamespace(
+        llm_args=SimpleNamespace(attention_dp_config=adp_cfg),
+        enable_attention_dp=True,
+        dist=SimpleNamespace(pp_size=1),
+        kv_cache_transceiver=None,
+        scheduler=wrapped,
+        max_batch_size=8,
+    )
+    with patch("tensorrt_llm._torch.pyexecutor.scheduler.adp_prefill_sync.logger.warning") as warn:
+        controller = install_adp_prefill_sync(executor)
+    assert isinstance(controller, AdpPrefillSyncController)
+    assert controller.scheduler is inner
+    assert warn.call_count == 2
+
+
+def test_cadence_holds_and_releases_across_ranks_with_real_v2_scheduler():
     world_size = 4
     dist = _BarrierDist(world_size)
-    pairs = [
-        _make_executor(
-            dist.for_rank(r),
-            cadence=4,
-            cadence_min_gen=4,
-        )
+    schedulers = [_make_v2_scheduler()[0] for _ in range(world_size)]
+    controllers = [
+        _make_controller(dist.for_rank(r), schedulers[r], cadence=4, cadence_min_gen=4)
         for r in range(world_size)
     ]
 
     def _step(rank: int):
-        exec_obj, inner = pairs[rank]
-        reqs = [_gen_req(100 * rank + i) for i in range(4)]
+        sched = schedulers[rank]
+        ctrl = controllers[rank]
+        reqs = [_make_v2_gen(100 * rank + i) for i in range(4)]
         if rank == 0:
-            reqs.append(_ctx_req(999, 5000))
+            reqs.append(_make_v2_ctx(999, 5000))
         orig_len = len(reqs)
-        held_steps = []
+        ctx_scheduled = []
         for _ in range(5):
-            active, held, saved_mnt, sched = exec_obj._apply_adp_prefill_sync(reqs)
+            active = ctrl.before_schedule(reqs, set())
+            try:
+                out = sched.schedule_request(reqs, set())
+            finally:
+                ctrl.after_schedule()
             assert active is True
-            assert saved_mnt is None
-            # Request list must stay intact for scheduler preemption & starvation accounting.
             assert len(reqs) == orig_len
-            assert inner.adp_prefill_hold is held
-            held_steps.append(held)
-            if held:
-                sched.set_adp_prefill_hold(False)
-            assert inner.adp_prefill_hold is False
-        return held_steps
+            assert sched._adp_prefill_hold is False
+            assert len(out.generation_requests) == 4
+            ctx_scheduled.append(bool(out.context_requests))
+        return ctx_scheduled
 
-    per_rank = _run_ranks(_step, world_size)
-    # Steps 1, 2, 3 hold context across ALL 4 ranks; step 4 releases; step 5 holds again.
-    assert per_rank == [[True, True, True, False, True]] * world_size
+    per_rank = _run_ranks(_step, dist, world_size)
+    # Steps 1-3 hold context on all ranks; step 4 releases rank 0; step 5 holds again.
+    assert per_rank[0] == [False, False, False, True, False]
+    assert per_rank[1:] == [[False, False, False, False, False]] * 3
     assert dist.call_counts == [5] * world_size
 
 
-def test_cadence_bypasses_hold_below_min_gen():
+def test_cadence_bypasses_hold_below_min_gen_and_yields_to_legacy_balance():
     world_size = 4
     dist = _BarrierDist(world_size)
-    pairs = [
-        _make_executor(dist.for_rank(r), cadence=6, cadence_min_gen=8) for r in range(world_size)
+    schedulers = [_make_v2_scheduler()[0] for _ in range(world_size)]
+    controllers = [
+        _make_controller(dist.for_rank(r), schedulers[r], cadence=6, cadence_min_gen=8)
+        for r in range(world_size)
     ]
 
     def _step(rank: int):
-        exec_obj, inner = pairs[rank]
-        # Rank 3 has only 2 real gen requests (plus 20 dummy rows that must not count).
+        sched = schedulers[rank]
+        ctrl = controllers[rank]
+        # Rank 3 has 2 real decodes and 20 dummy rows that must not count.
         real_n = 2 if rank == 3 else 16
-        reqs = [_gen_req(100 * rank + i) for i in range(real_n)]
+        reqs = [_make_v2_gen(100 * rank + i) for i in range(real_n)]
         if rank == 3:
-            reqs.extend(_gen_req(500 + i, dummy=True) for i in range(20))
-        reqs.append(_ctx_req(900 + rank, 4096))
-        active, held, _, _ = exec_obj._apply_adp_prefill_sync(reqs)
-        assert active is True
-        assert inner.adp_prefill_hold is False
-        return held
+            reqs.extend(_make_v2_gen(500 + i, dummy=True) for i in range(20))
+        reqs.append(_make_v2_ctx(900 + rank, 4096))
+        active = ctrl.before_schedule(reqs, set())
+        try:
+            assert sched._adp_prefill_hold is False
+            out = sched.schedule_request(reqs, set())
+        finally:
+            ctrl.after_schedule()
+        return active, len(out.context_requests)
 
-    assert _run_ranks(_step, world_size) == [False, False, False, False]
+    assert _run_ranks(_step, dist, world_size) == [(False, 1)] * world_size
 
 
 @pytest.mark.parametrize(
     ("mode", "pending_by_rank", "min_tokens", "expected_cap"),
     [
-        # Skewed cold prompt on rank 0: median([16384, 512, 512, 512]) == 512 -> floored to 2048.
-        ("median", [16384, 512, 512, 512], 2048, 2048),
-        # Even-length median([6000, 4000, 2000, 1000]) == 3000 -> rounded up to multiple of 32 -> 3008.
+        # Even-length median([6000, 4000, 2000, 1000]) == 3000 -> padded to 3008.
         ("median", [6000, 4000, 2000, 1000], 2048, 3008),
-        # Mean([16000, 2000, 2000, 2000]) == 5500 -> rounded up to multiple of 32 -> 5504.
+        # Mean([16000, 2000, 2000, 2000]) == 5500 -> padded to 5504.
         ("mean", [16000, 2000, 2000, 2000], 2048, 5504),
     ],
 )
-def test_prefill_balance_mode_caps_and_restores_max_num_tokens(
+def test_prefill_balance_mode_caps_phase2_without_mutating_max_num_tokens(
     mode, pending_by_rank, min_tokens, expected_cap
 ):
     world_size = 4
     dist = _BarrierDist(world_size)
-    pairs = [
-        _make_executor(
+    schedulers = [_make_v2_scheduler(max_num_tokens=8192)[0] for _ in range(world_size)]
+    controllers = [
+        _make_controller(
             dist.for_rank(r),
+            schedulers[r],
             balance_mode=mode,
             balance_min_tokens=min_tokens,
             balance_min_gen=4,
-            max_num_tokens=8192,
-            max_total_draft_tokens=3,
         )
         for r in range(world_size)
     ]
 
     def _step(rank: int):
-        exec_obj, inner = pairs[rank]
-        # 8 real gen reqs * (1 + 3 draft) = 32 gen tokens.
-        reqs = [_gen_req(100 * rank + i) for i in range(8)]
-        reqs.append(_ctx_req(900 + rank, pending_by_rank[rank]))
-        active, held, saved_mnt, sched = exec_obj._apply_adp_prefill_sync(reqs)
-        assert active is False
-        assert held is False
-        observed = inner.max_num_tokens
-        if saved_mnt is not None:
-            sched.max_num_tokens = saved_mnt
-        return observed, inner.max_num_tokens
+        sched = schedulers[rank]
+        ctrl = controllers[rank]
+        reqs = [_make_v2_gen(100 * rank + i) for i in range(8)]
+        ctx = _make_v2_ctx(900 + rank, pending_by_rank[rank])
+        reqs.append(ctx)
+        active = ctrl.before_schedule(reqs, set())
+        try:
+            assert active is False
+            assert sched.max_num_tokens == 8192
+            assert sched._adp_prefill_cap == expected_cap
+            out = sched.schedule_request(reqs, set())
+        finally:
+            ctrl.after_schedule()
+        assert sched._adp_prefill_cap is None
+        assert len(out.generation_requests) == 8
+        return ctx.context_chunk_size
 
-    results = _run_ranks(_step, world_size)
-    expected_mnt = 32 + expected_cap
-    for observed, restored in results:
-        assert observed == expected_mnt
-        assert restored == 8192
+    chunks = _run_ranks(_step, dist, world_size)
+    expected_chunks = [min(p, expected_cap) for p in pending_by_rank]
+    assert chunks == expected_chunks
 
 
-def test_uncached_prefill_estimate_prefers_explicit_or_reusable_tokens():
+def test_v2_prefix_reuse_probe_drives_balance_cap_without_router_estimate():
+    reusable_by_id = {2: 48000, 3: 50000}
+    sched, _ = _make_v2_scheduler(
+        max_num_tokens=8192,
+        probe_reuse_fn=lambda req: reusable_by_id.get(req.py_request_id, 0),
+    )
     dist = _BarrierDist(1)
-    exec_obj, inner = _make_executor(
+    ctrl = _make_controller(
         dist.for_rank(0),
+        sched,
         balance_mode="median",
         balance_min_tokens=1024,
         balance_min_gen=1,
-        max_num_tokens=8192,
-        max_total_draft_tokens=0,
     )
-    # 50k context with 48k reusable -> pending uncached == 2000 -> rounded to 2016 + 1 gen == 2017.
-    reqs = [_gen_req(1), _ctx_req(2, remaining=50000, reusable=48000)]
-    _, _, saved_mnt, sched = exec_obj._apply_adp_prefill_sync(reqs)
-    assert saved_mnt == 8192
-    assert inner.max_num_tokens == 1 + 2016
-    sched.max_num_tokens = saved_mnt
-    assert inner.max_num_tokens == 8192
 
-    # 100% prefix-cached prompt (uncached == 0) must use 1, not the full 50k remaining length.
-    reqs_cached = [_gen_req(1), _ctx_req(3, remaining=50000, uncached=0)]
-    _, _, saved_mnt, sched = exec_obj._apply_adp_prefill_sync(reqs_cached)
-    assert saved_mnt == 8192
-    assert inner.max_num_tokens == 1 + 1024
-    sched.max_num_tokens = saved_mnt
-    assert inner.max_num_tokens == 8192
+    # Default router leaves py_uncached_prefill_tokens unset; 50k prompt with 48k cached -> 2016 cap.
+    reqs = [_make_v2_gen(1), _make_v2_ctx(2, 50000)]
+    ctrl.before_schedule(reqs, set())
+    try:
+        assert sched._reuse_probes == {}
+        assert sched._adp_prefill_cap == 2016
+    finally:
+        ctrl.after_schedule()
+    assert sched._adp_prefill_cap is None
+
+    # 100% prefix-cached prompt probes to 0 uncached -> floored to balance_min_tokens=1024.
+    reqs_cached = [_make_v2_gen(1), _make_v2_ctx(3, 50000)]
+    ctrl.before_schedule(reqs_cached, set())
+    try:
+        assert sched._adp_prefill_cap == 1024
+    finally:
+        ctrl.after_schedule()
 
 
-def test_v2_scheduler_adp_hold_preserves_deadlock_detector_and_phase2_state():
-    """Real KVCacheV2Scheduler hold pass must not reset _stalled_schedules or clobber Phase 2 state."""
+def test_asymmetric_gen_count_probes_all_ranks_when_cadence_falls_through_to_balance():
+    world_size = 4
+    dist = _BarrierDist(world_size)
+    schedulers = [
+        _make_v2_scheduler(max_num_tokens=8192, probe_reuse_fn=lambda _req: 48000)[0]
+        for _ in range(world_size)
+    ]
+    controllers = [
+        _make_controller(
+            dist.for_rank(r),
+            schedulers[r],
+            cadence=6,
+            cadence_min_gen=16,
+            balance_mode="median",
+            balance_min_tokens=1024,
+            balance_min_gen=8,
+        )
+        for r in range(world_size)
+    ]
+
+    def _step(rank: int):
+        sched = schedulers[rank]
+        ctrl = controllers[rank]
+        # Ranks 0-2 meet cadence_min_gen=16, while rank 3 has 10 (falls into balance_mode).
+        n_gen = 10 if rank == 3 else 20
+        reqs = [_make_v2_gen(100 * rank + i) for i in range(n_gen)]
+        reqs.append(_make_v2_ctx(900 + rank, 50000))
+        ctrl.before_schedule(reqs, set())
+        try:
+            return sched._adp_prefill_hold, sched._adp_prefill_cap
+        finally:
+            ctrl.after_schedule()
+
+    assert _run_ranks(_step, dist, world_size) == [(False, 2016)] * world_size
+
+
+def test_phase2_cap_preserves_all_beam_width_8_generation_requests():
+    sched, _ = _make_v2_scheduler(max_num_tokens=8192, chunk_unit_size=32, tokens_per_block=32)
+    gen_reqs = [_make_v2_gen(i, beam_width=8) for i in range(16)]
+    ctx_req = _make_v2_ctx(100, 64)
+
+    sched.set_adp_prefill_cap(32)
+    out = sched.schedule_request([*gen_reqs, ctx_req], set())
+    sched.set_adp_prefill_cap(None)
+
+    assert len(out.generation_requests) == 16
+    assert [r.py_request_id for r in out.context_requests] == [100]
+    assert ctx_req.context_chunk_size == 32
+
+
+@pytest.mark.parametrize(
+    "unit_kind",
+    ["mm_bidirectional", "swa_pregrown", "csa2_destination", "kv_replay", "encoder_init"],
+)
+def test_phase2_cap_bypasses_indivisible_context_units(unit_kind):
+    if unit_kind == "encoder_init":
+        mgr = make_kv_cache_manager(tokens_per_block=32)
+        sched = make_encoder_scheduler(mgr, max_num_tokens=4096, ctx_chunk_config=(None, 32))
+        req = make_encoder_request(10, encoder_output_len=256)
+        sched.set_adp_prefill_cap(64)
+        out = sched.schedule_request([req], set())
+        sched.set_adp_prefill_cap(None)
+        assert [r.py_request_id for r in out.encoder_requests] == [10]
+        return
+
+    sched, mgr = _make_v2_scheduler(max_num_tokens=4096, chunk_unit_size=32, tokens_per_block=32)
+    if unit_kind == "mm_bidirectional":
+        req = _make_v2_ctx(10, 128)
+        mask = torch.zeros(128, dtype=torch.int64)
+        mask[0:96] = 1
+        req.py_multimodal_data = {
+            "multimodal_embed_mask_cumsum": mask.cumsum(0, dtype=torch.int64),
+            "mm_bidirectional_blocks": True,
+        }
+        expected_chunk = 128
+    elif unit_kind == "swa_pregrown":
+        mgr.enable_swa_scratch_reuse = True
+        sched = make_scheduler(mgr, max_num_tokens=4096, ctx_chunk_config=(None, 32))
+        req = _make_v2_ctx(10, 1024)
+        mgr.kv_cache_map[10].capacity = 512
+        expected_chunk = 512
+    elif unit_kind == "csa2_destination":
+        req = _make_v2_ctx(10, 256)
+        req.py_csa2_remote_tail_mode = "destination"
+        expected_chunk = 256
+    else:
+        req = _make_v2_ctx(10, 256)
+        mgr.context_replay_tokens.side_effect = None
+        mgr.context_replay_tokens.return_value = 128
+        expected_chunk = 256
+
+    sched.set_adp_prefill_cap(64)
+    out = sched.schedule_request([req], set())
+    sched.set_adp_prefill_cap(None)
+
+    assert [r.py_request_id for r in out.context_requests] == [10]
+    assert req.context_chunk_size == expected_chunk
+
+
+def test_v2_scheduler_hold_freezes_clocks_preserves_deadlock_and_runs_encoder():
     mgr = make_kv_cache_manager(
-        try_allocate_generation_fn=lambda req: False,
+        try_allocate_generation_fn=lambda _req: False,
+        can_evict=False,
+        has_cache_tier_below_gpu=False,
+    )
+    sched = make_encoder_scheduler(
+        mgr,
+        max_num_tokens=4096,
+        scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+        enable_recompute_pause=False,
+        context_scheduling_policy=ContextSchedulingPolicy.SHORTEST_UNCACHED_FIRST,
+        context_starvation_iterations=2,
+    )
+    planner = SimpleNamespace(plan=MagicMock(return_value={}))
+    sched._prefix_wait_planner = planner
+    sched._prev_first_chunk_contributors = {42: 99}
+    sched._ctx_demote_uncached_tokens = 1000
+    sched._ctx_demote_skips = {2: 5, 999: 3}
+    sched._ctx_srpt_max_wait_passes = 3
+    init_iter = sched._sched_iter
+    init_srpt = sched._ctx_srpt_pass
+
+    gen_req = _make_v2_gen(1)
+    ctx_req = _make_v2_ctx(2, 512)
+    sched.set_adp_prefill_hold(True)
+
+    # Real decode KV stall increments _stalled_schedules while all context clocks stay frozen.
+    for expected_stalls in (1, 2, 3):
+        out = sched.schedule_request([gen_req, ctx_req], set())
+        assert out.generation_requests == []
+        assert out.context_requests == []
+        assert sched._stalled_schedules == expected_stalls
+        assert sched._sched_iter == init_iter
+        assert sched._ctx_srpt_pass == init_srpt
+        assert planner.plan.call_count == 0
+        assert sched._prev_first_chunk_contributors == {42: 99}
+        assert sched._ctx_demote_skips == {2: 5}
+
+    # With only held context waiting, plain hold keeps _stalled_schedules unchanged.
+    out_ctx_only = sched.schedule_request([ctx_req], set())
+    assert out_ctx_only.context_requests == []
+    assert sched._stalled_schedules == 3
+
+    # Encoder admission still runs during hold while PrefixWaitPlanner.plan stays skipped.
+    enc_req = make_encoder_request(3, encoder_output_len=128)
+    out_enc = sched.schedule_request([enc_req, ctx_req], set())
+    assert [r.py_request_id for r in out_enc.encoder_requests] == [3]
+    assert out_enc.context_requests == []
+    assert planner.plan.call_count == 0
+    sched.set_adp_prefill_hold(False)
+
+
+@pytest.mark.parametrize("recovery_kind", ["connector_load", "pending_preemption"])
+def test_v2_scheduler_hold_resets_stall_count_on_pending_release(recovery_kind):
+    mgr = make_kv_cache_manager(
+        try_allocate_generation_fn=lambda _req: False,
         can_evict=False,
         has_cache_tier_below_gpu=False,
     )
@@ -396,40 +628,37 @@ def test_v2_scheduler_adp_hold_preserves_deadlock_detector_and_phase2_state():
         scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
         enable_recompute_pause=False,
     )
-    planner = SimpleNamespace(plan=MagicMock(return_value={}))
-    sched._prefix_wait_planner = planner
-    sched._prev_first_chunk_contributors = {42: 99}
-    sched._ctx_demote_uncached_tokens = 1000
-    sched._ctx_demote_skips = {2: 5, 999: 3}
+    gen_req = _make_v2_gen(1)
+    ctx_req = _make_v2_ctx(2, 512)
+    threshold = sched._DEADLOCK_STALL_ITERS
 
-    gen_req = make_gen_request(1)
-    ctx_req = make_ctx_request(2, 512)
+    # Plain hold one stall below threshold keeps the stall count intact.
+    sched._stalled_schedules = threshold - 1
     sched.set_adp_prefill_hold(True)
+    sched.schedule_request([ctx_req], set())
+    assert sched._stalled_schedules == threshold - 1
 
-    # Real decode KV stall: _stalled_schedules must increment on every hold pass (never reset to 0).
-    for expected_stalls in (1, 2, 3):
-        out = sched.schedule_request([gen_req, ctx_req], set())
-        assert out.generation_requests == []
-        assert out.context_requests == []
-        assert sched._stalled_schedules == expected_stalls
-        assert planner.plan.call_count == 0
-        assert sched._prev_first_chunk_contributors == {42: 99}
-        # Active context demotion counter stays intact; departed id 999 is pruned.
-        assert sched._ctx_demote_skips == {2: 5}
+    # Pending connector load or preemption during hold clears the stall count.
+    if recovery_kind == "connector_load":
+        mgr.kv_connector_manager = SimpleNamespace(has_pending_load=lambda req: req is ctx_req)
+    else:
+        mgr.has_pending_preemption.return_value = True
+    sched.schedule_request([ctx_req], set())
+    assert sched._stalled_schedules == 0
 
-    # With no active generation candidates, an intentional hold neither resets nor increments stalls.
-    out_ctx_only = sched.schedule_request([ctx_req], set())
-    assert out_ctx_only.context_requests == []
-    assert sched._stalled_schedules == 3
+    # Clear pending state and verify the next decode stall starts fresh at 1 without failing.
+    mgr.kv_connector_manager = None
+    mgr.has_pending_preemption.return_value = False
     sched.set_adp_prefill_hold(False)
+    out = sched.schedule_request([gen_req], set())
+    assert sched._stalled_schedules == 1
+    assert out.failed_requests == []
 
 
-def test_v2_scheduler_adp_hold_keeps_decode_running_with_csa2_source_context():
-    """A held CSA2 source context request must not suppress Phase 1 decode scheduling."""
-    mgr = make_kv_cache_manager()
-    sched = make_scheduler(mgr, max_num_tokens=4096)
-    gen_req = make_gen_request(1)
-    ctx_req = make_ctx_request(2, 512)
+def test_v2_scheduler_hold_keeps_decode_running_with_csa2_source_context():
+    sched, _ = _make_v2_scheduler(max_num_tokens=4096)
+    gen_req = _make_v2_gen(1)
+    ctx_req = _make_v2_ctx(2, 512)
     ctx_req.py_csa2_remote_tail_mode = "source"
 
     sched.set_adp_prefill_hold(True)
@@ -440,70 +669,125 @@ def test_v2_scheduler_adp_hold_keeps_decode_running_with_csa2_source_context():
     assert out.context_requests == []
 
 
-def test_py_executor_schedule_skips_balance_adp_and_restores_on_error():
-    """Real PyExecutor._schedule() skips _balance_adp_requests when cadence is active and cleans up."""
-    dist = _BarrierDist(1)
-    exec_obj, inner = _make_executor(
-        dist.for_rank(0),
-        cadence=4,
-        cadence_min_gen=1,
-        balance_mode="median",
-        balance_min_tokens=1024,
-        balance_min_gen=1,
-        max_num_tokens=8192,
-        max_total_draft_tokens=0,
-    )
-    reqs = [_gen_req(1), _ctx_req(2, 5000)]
-    observed_hold = []
-
-    def _sched_ok(active_reqs, inflight):
-        observed_hold.append(inner.adp_prefill_hold)
-        return SchedulerOutput(
-            encoder_requests=[],
-            context_requests=[],
-            generation_requests=[reqs[0]],
-            paused_requests=[],
-            fitting_disagg_gen_init_requests=[],
-            num_fitting_requests=1,
-        )
-
-    inner.schedule_request = _sched_ok
-    inner.take_lost_kv_requests = lambda: []
-    exec_obj.scheduler = inner
-    exec_obj.active_requests = reqs
+def _make_schedule_executor(dist, sched, controller):
+    exec_obj = object.__new__(PyExecutor)
+    exec_obj.enable_attention_dp = True
+    exec_obj.attention_dp_enable_balance = True
+    exec_obj.dist = dist
+    exec_obj.scheduler = sched
+    exec_obj.adp_prefill_sync = controller
+    exec_obj.inflight_req_ids = set()
+    exec_obj.active_requests = []
     exec_obj._maybe_record_hang_diagnostic_phase = lambda *a, **kw: None
     exec_obj._cancelled_disagg_model_request_ids = lambda: set()
     exec_obj._held_transfer_failures = lambda: {}
     exec_obj._cap_context_by_total_kv_len = lambda x: x
-    batcher = SimpleNamespace(before_schedule=MagicMock(), after_schedule=MagicMock())
-    exec_obj.ctx_decoder_batcher = batcher
+    exec_obj.ctx_decoder_batcher = SimpleNamespace(
+        before_schedule=MagicMock(), after_schedule=MagicMock()
+    )
     exec_obj.is_encoder_decoder = False
     exec_obj.enable_batch_waiting = False
     exec_obj._encoder_requests_in_arrival_order = lambda x: x
     exec_obj._fit_encoder_requests_to_encoder_step = lambda x: x
     exec_obj.kv_cache_manager = None
-    exec_obj._balance_adp_requests = MagicMock(return_value=[])
+    exec_obj._balance_adp_requests = MagicMock(side_effect=lambda ctx, gen: ctx)
+    return exec_obj
 
+
+def test_py_executor_schedule_works_on_bare_object_new_stub():
+    exec_obj = object.__new__(PyExecutor)
+    exec_obj.active_requests = []
+    exec_obj.inflight_req_ids = set()
+    exec_obj.kv_cache_manager = None
+    exec_obj.enable_attention_dp = False
+    exec_obj.enable_batch_waiting = False
+    exec_obj.is_encoder_decoder = False
+    exec_obj._maybe_record_hang_diagnostic_phase = lambda *a, **kw: None
+    exec_obj._cancelled_disagg_model_request_ids = lambda: set()
+    exec_obj._held_transfer_failures = lambda: {}
+    exec_obj._cap_context_by_total_kv_len = lambda x: x
+    exec_obj._encoder_requests_in_arrival_order = lambda x: x
+    exec_obj._fit_encoder_requests_to_encoder_step = lambda x: x
+    exec_obj.scheduler = SimpleNamespace(
+        schedule_request=lambda reqs, inflight: SchedulerOutput(
+            encoder_requests=[],
+            context_requests=[],
+            generation_requests=[],
+            paused_requests=[],
+            fitting_disagg_gen_init_requests=[],
+            num_fitting_requests=0,
+        ),
+        take_lost_kv_requests=lambda: [],
+    )
     scheduled, fitting_disagg, num_fitting = exec_obj._schedule()
-    assert observed_hold == [True]
-    assert inner.adp_prefill_hold is False
-    assert inner.max_num_tokens == 8192
-    assert batcher.before_schedule.call_count == 1
-    assert batcher.after_schedule.call_count == 1
-    # Pre-scheduler cadence active -> _balance_adp_requests must NOT be called (only 1 allgather).
+    assert scheduled.context_requests == []
+    assert fitting_disagg == []
+    assert num_fitting == 0
+
+
+def test_py_executor_schedule_cadence_and_legacy_balance_handoff():
+    dist = _BarrierDist(1)
+    sched, _ = _make_v2_scheduler(max_num_tokens=8192)
+    ctrl = _make_controller(dist.for_rank(0), sched, cadence=4, cadence_min_gen=2)
+    exec_obj = _make_schedule_executor(dist.for_rank(0), sched, ctrl)
+
+    # 1. Above cadence_min_gen with pending context: cadence holds and skips legacy balance.
+    exec_obj.active_requests = [_make_v2_gen(1), _make_v2_gen(2), _make_v2_ctx(3, 4096)]
+    scheduled, _, _ = exec_obj._schedule()
+    assert scheduled.context_requests == []
+    assert len(scheduled.generation_requests) == 2
+    assert sched._adp_prefill_hold is False
     assert exec_obj._balance_adp_requests.call_count == 0
     assert dist.call_counts == [1]
-    assert len(scheduled.generation_requests) == 1
-    assert fitting_disagg == []
-    assert num_fitting == 1
 
-    # Exception inside schedule_request still clears hold, restores max_num_tokens, and runs after_schedule.
-    def _sched_boom(active_reqs, inflight):
+    # 2. Below cadence_min_gen with pending context: falls back to legacy _balance_adp_requests.
+    exec_obj.active_requests = [_make_v2_gen(1), _make_v2_ctx(4, 4096)]
+    scheduled, _, _ = exec_obj._schedule()
+    assert len(scheduled.context_requests) == 1
+    assert exec_obj._balance_adp_requests.call_count == 1
+    assert dist.call_counts == [2]
+
+    # 3. Pure-decode pass: cadence skips legacy balance so only one all-gather runs.
+    exec_obj.active_requests = [_make_v2_gen(1)]
+    scheduled, _, _ = exec_obj._schedule()
+    assert scheduled.context_requests == []
+    assert len(scheduled.generation_requests) == 1
+    assert exec_obj._balance_adp_requests.call_count == 1
+    assert dist.call_counts == [3]
+
+
+@pytest.mark.parametrize(
+    ("cadence", "balance_mode"),
+    [
+        (4, None),
+        (None, "median"),
+    ],
+)
+def test_py_executor_schedule_clears_hold_and_cap_on_error(cadence, balance_mode):
+    dist = _BarrierDist(1)
+    sched, _ = _make_v2_scheduler(max_num_tokens=8192)
+    ctrl = _make_controller(
+        dist.for_rank(0),
+        sched,
+        cadence=cadence,
+        cadence_min_gen=1,
+        balance_mode=balance_mode,
+        balance_min_tokens=1024,
+        balance_min_gen=1,
+    )
+    exec_obj = _make_schedule_executor(dist.for_rank(0), sched, ctrl)
+    exec_obj.active_requests = [_make_v2_gen(1), _make_v2_ctx(2, 5000)]
+
+    def _boom(_reqs, _inflight):
+        if cadence is not None:
+            assert sched._adp_prefill_hold is True
+        if balance_mode is not None:
+            assert sched._adp_prefill_cap == 5024
         raise RuntimeError("boom")
 
-    inner.schedule_request = _sched_boom
+    sched.schedule_request = _boom
     with pytest.raises(RuntimeError, match="boom"):
         exec_obj._schedule()
-    assert inner.adp_prefill_hold is False
-    assert inner.max_num_tokens == 8192
-    assert batcher.after_schedule.call_count == 2
+    assert sched._adp_prefill_hold is False
+    assert sched._adp_prefill_cap is None
+    assert exec_obj.ctx_decoder_batcher.after_schedule.call_count == 1

@@ -286,13 +286,80 @@ _COLD_PAGE_FORMAT_CASES = [
             True,
         ),
         (
+            generator.DISAGG_SCHEMA,
+            {
+                "generation_servers": {
+                    "attention_dp_config": {
+                        "enable_balance": True,
+                        "prefill_cadence": 6,
+                        "prefill_cadence_min_gen_requests": 8,
+                        "prefill_balance_mode": "median",
+                        "prefill_balance_min_tokens": 3072,
+                        "prefill_balance_min_gen_requests": 8,
+                    }
+                }
+            },
+            True,
+        ),
+        (
             generator.SERVE_SCHEMA,
             {"attention_dp_config": {"enable_balance": True, "prefill_cadence": 1}},
             False,
         ),
         (
+            generator.DISAGG_SCHEMA,
+            {
+                "generation_servers": {
+                    "attention_dp_config": {"enable_balance": True, "prefill_cadence": 1}
+                }
+            },
+            False,
+        ),
+        (
             generator.SERVE_SCHEMA,
             {"attention_dp_config": {"enable_balance": True, "prefill_balance_mode": "max"}},
+            False,
+        ),
+        (
+            generator.DISAGG_SCHEMA,
+            {
+                "generation_servers": {
+                    "attention_dp_config": {"enable_balance": True, "prefill_balance_mode": "max"}
+                }
+            },
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "attention_dp_config": {
+                    "enable_balance": True,
+                    "prefill_cadence": 6,
+                    "prefill_cadence_min_gen_requests": 0,
+                }
+            },
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "attention_dp_config": {
+                    "enable_balance": True,
+                    "prefill_balance_mode": "median",
+                    "prefill_balance_min_tokens": 0,
+                }
+            },
+            False,
+        ),
+        (
+            generator.SERVE_SCHEMA,
+            {
+                "attention_dp_config": {
+                    "enable_balance": True,
+                    "prefill_balance_mode": "median",
+                    "prefill_balance_min_gen_requests": 0,
+                }
+            },
             False,
         ),
         (

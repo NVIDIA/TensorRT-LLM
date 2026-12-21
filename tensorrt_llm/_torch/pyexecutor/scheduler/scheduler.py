@@ -470,6 +470,12 @@ class RequestScheduler(ABC):
         decoder-tail hold passes, and requests whose final window was held."""
         return (0, 0, 0, 0)
 
+    def set_adp_prefill_hold(self, hold: bool) -> None:
+        """Hold Phase 2 context admission for the current scheduling pass."""
+
+    def set_adp_prefill_cap(self, max_tokens: Optional[int]) -> None:
+        """Cap Phase 2 context token budget for the current scheduling pass."""
+
 
 @dataclass
 class SerializableSchedulerOutput:
@@ -853,6 +859,12 @@ class MultimodalScheduler(RequestScheduler):
 
     def take_decision_counters(self) -> tuple[int, int, int, int]:
         return self.scheduler.take_decision_counters()
+
+    def set_adp_prefill_hold(self, hold: bool) -> None:
+        self.scheduler.set_adp_prefill_hold(hold)
+
+    def set_adp_prefill_cap(self, max_tokens: Optional[int]) -> None:
+        self.scheduler.set_adp_prefill_cap(max_tokens)
 
     def _new_encoder_step(self) -> _MultimodalEncoderStep:
         return _MultimodalEncoderStep(
