@@ -7534,7 +7534,8 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "that sets a nonzero value starts it for the life of the process, and later values, including 0, do not "
         "change it. Without a pool, each disk transfer is a blocking read/write loop in a CUDA host callback, "
         "and CUDA may run host callbacks one at a time, so disk transfers can serialize. Only used by KV "
-        "cache manager v2 with a disk cache.")
+        "cache manager v2 with a disk cache. Workers prioritize required staging copies before reads, then "
+        "required writes and background copies. Aging promotes overdue writes.")
     disk_keep_copy_after_restore: bool = Field(
         default=False,
         status="prototype",
@@ -7560,6 +7561,20 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "before any of those blocks, and write-through makes no copy beyond it. 1.0 keeps copies ahead of all of "
         "them, which saves the most writes; lower values keep more distinct blocks on disk when disk capacity, "
         "not write bandwidth, limits reuse. Only used by KV cache manager v2 with a disk cache."
+    )
+    disk_write_behind_mib: NonNegativeInt = Field(
+        default=0,
+        le=1 << 20,
+        status="prototype",
+        description=
+        "Host memory, in MiB, for write-behind of required host-to-disk KV cache eviction writes (0: off, at most "
+        "1048576 MiB). A block's write completes once its bytes are copied there, so the host memory it came from can "
+        "be reused without waiting for the disk; a disk I/O thread writes the file afterwards, and reads of the block "
+        "are served from that memory until then. Writes that do not fit, and background write-through copies, bypass "
+        "staging and write directly. Workers stage required writes ahead of reads, then flush at required-write "
+        "priority. Requires `disk_io_threads` > 0 and an explicit `host_cache_size` (0 disables the "
+        "host tier). Process-wide, like the disk I/O pool: the first "
+        "nonzero value sets it for the life of the process. Only used by KV cache manager v2 with a disk cache."
     )
     cross_kv_cache_fraction: Optional[float] = Field(
         default=None,
@@ -8068,6 +8083,15 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             raise ValueError(
                 "kv_cache_config.disk_write_through requires disk_io_threads > 0"
             )
+        if self.disk_write_behind_mib > 0:
+            if self.disk_io_threads == 0:
+                raise ValueError(
+                    "kv_cache_config.disk_write_behind_mib requires disk_io_threads > 0"
+                )
+            if self.host_cache_size is None or self.host_cache_size < 0:
+                raise ValueError(
+                    "kv_cache_config.disk_write_behind_mib requires an explicit host_cache_size >= 0 "
+                    "(0 disables the host tier)")
         disk_options = [
             name for name, value in (
                 ("disk_io_threads", self.disk_io_threads > 0),
@@ -8076,6 +8100,7 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                 ("disk_write_through", self.disk_write_through),
                 ("disk_protected_copy_fraction",
                  self.disk_protected_copy_fraction != 1.0),
+                ("disk_write_behind_mib", self.disk_write_behind_mib > 0),
             ) if value
         ]
         if disk_options:

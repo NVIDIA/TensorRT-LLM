@@ -834,6 +834,9 @@ class DiskPoolGroup : public PoolGroupBase
 public:
     DiskPoolGroup(SlotCount numSlots, TypedVec<PoolIndex, size_t> const& slotSizeList, std::string const& directory);
 
+    //! After clearing reusable blocks, retire staged pages only if no slot has a live owner.
+    void discardUnusedStaging();
+
     [[nodiscard]] CacheTier cacheTier() const noexcept override
     {
         return CacheTier::DISK;

@@ -286,6 +286,20 @@ def _cross_field_rules(definitions: dict) -> None:
         [
             when(_is_set_to("remote_cache_config", {"type": "object"}), kv_v2),
             when(_is_set_to("defer_generation_only_release", {"const": True}), kv_v2),
+            # validate_disk_cache_config(): disk_write_behind_mib > 0 needs positive
+            # disk_io_threads, an explicit nonnegative host_cache_size, and a disk tier on V2.
+            when(
+                _is_set_to("disk_write_behind_mib", {"type": "integer", "minimum": 1}),
+                {
+                    "required": ["disk_cache_size", "disk_io_threads", "host_cache_size"],
+                    "properties": {
+                        "disk_cache_size": {"type": "integer", "exclusiveMinimum": 0},
+                        "disk_io_threads": {"type": "integer", "minimum": 1},
+                        "host_cache_size": {"type": "integer", "minimum": 0},
+                        "use_kv_cache_manager_v2": {"not": {"const": False}},
+                    },
+                },
+            ),
             when(
                 _is_set_to("remote_cache_config", _is_set_to("level", {"type": "object"})),
                 {
