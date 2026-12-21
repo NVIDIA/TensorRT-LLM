@@ -109,6 +109,13 @@
           "title": "Enable Balance",
           "type": "boolean"
         },
+        "enable_cuda_graph_bucket_routing": {
+          "default": false,
+          "description": "Place a new request without an attention_dp_rank first on the attention-DP ranks whose next captured decode CUDA graph batch size is smallest, then by token load. Requires cuda_graph_config.enable_padding. Has no effect on requests placed by enable_kv_balanced_admission, on rounds with context-only or multi-return (child) requests, with kv_cache_routing_conversation_affinity, or when enable_kv_cache_aware_routing uses the KV cache-aware router (KV cache block reuse on, no helix context parallelism).",
+          "status": "prototype",
+          "title": "Enable Cuda Graph Bucket Routing",
+          "type": "boolean"
+        },
         "enable_kv_balanced_admission": {
           "default": false,
           "description": "Admit generation-only requests by per-rank KV load. When True and the first 32 queued requests are all generation-only requests without an attention_dp_rank, the attention DP router chooses which of them to admit and which rank takes each, keeping the largest per-rank request count and KV token count low, instead of admitting them in queue order. Request priorities are respected, and a request passed over in 64 admitting rounds is admitted next. Useful on disaggregated generation workers. Has no effect with kv_cache_routing_conversation_affinity, or with enable_kv_cache_aware_routing when KV cache block reuse is enabled.",
@@ -859,7 +866,8 @@
       "enum": [
         "auto",
         "native",
-        "rank_striped_read_ahead"
+        "rank_striped_read_ahead",
+        "model_streamer"
       ],
       "title": "CheckpointIOPolicy",
       "type": "string"
@@ -1552,6 +1560,21 @@
           "status": "prototype",
           "title": "Confidence Min Predicted Gain",
           "type": "number"
+        },
+        "context_kv_dtype": {
+          "const": "auto",
+          "default": "auto",
+          "description": "Use the standalone DSpark drafter's native context KV storage dtype. Only 'auto' is supported.",
+          "status": "prototype",
+          "title": "Context Kv Dtype",
+          "type": "string"
+        },
+        "context_kv_only": {
+          "default": false,
+          "description": "On a disaggregated context server, fold the standalone DSpark drafter's projection into target hidden-state capture during prefill. Requires a target that declares support for projected capture and draft KV transfer. Leave disabled on generation servers.",
+          "status": "prototype",
+          "title": "Context Kv Only",
+          "type": "boolean"
         },
         "context_recompute_tail": {
           "anyOf": [
@@ -3942,6 +3965,39 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "mamba_state_config": {
+                "properties": {
+                  "kda_2fp4_replay": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "kda_2fp4_replay"
+                ]
+              }
+            },
+            "required": [
+              "mamba_state_config"
+            ]
+          },
+          "then": {
+            "properties": {
+              "enable_kv_pool_rebalance": {
+                "not": {
+                  "const": true
+                }
+              },
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
+                }
+              }
+            }
+          }
         }
       ],
       "description": "Configuration for the KV cache.",
@@ -4101,6 +4157,13 @@
           "default": true,
           "description": "Controls if KV cache blocks can be reused for different requests.",
           "title": "Enable Block Reuse",
+          "type": "boolean"
+        },
+        "enable_disagg_completion_reservation": {
+          "default": false,
+          "description": "Reserve logical GPU KV capacity for completion on a disaggregated server using KV cache manager v2, no host or disk tier, beam width 1, one pipeline stage, and full attention on every layer. Explicit V1 or offload configurations are rejected; other unmet conditions are logged and disable reservation. Context-only requests reserve their remaining prompt; every decoding request also reserves output growth, including local full requests. Bounds are capped at idle pool capacity. A deferred request holds back later admissions while admitted work continues. No pages are allocated early. A connector can enable this policy through requires_completion_reservation.",
+          "status": "prototype",
+          "title": "Enable Disagg Completion Reservation",
           "type": "boolean"
         },
         "enable_kv_pool_rebalance": {
@@ -5169,6 +5232,14 @@
           "title": "Enable Branch Snapshot",
           "type": "boolean"
         },
+        "kda_2fp4_replay": {
+          "default": false,
+          "description": "Enable native NVFP4 KDA replay for one-token decode or DSpark verification with up to seven draft tokens. Checkpoints contain primary and residual FP4 values with E4M3 block scales. Prefill reads and writes the packed checkpoint; decode uses native NVFP4 checkpoint projections and BF16 K/U plus FP32 cumulative-G history of length 16. Requires Kimi KDA (Kimi K3 or GLM-5.3-Flash on their built-in models), SM100/SM103, and KV cache manager V2. Disabled by default.",
+          "status": "prototype",
+          "telemetry": {},
+          "title": "Kda 2Fp4 Replay",
+          "type": "boolean"
+        },
         "periodic_snapshot_interval": {
           "default": 0,
           "description": "The number of tokens between periodic snapshots in the Mamba prefix cache. Periodic snapshots are disabled by default; set this to a positive value to enable them.",
@@ -6092,6 +6163,27 @@
       ],
       "description": "How this server joins a Mooncake store pool.\n\nThe settings every participant shares come from the master named by\n`pool`; what is left here is per-server. Setting this makes\n`trtllm-serve` render the Mooncake client config and export\n`MOONCAKE_CONFIG_PATH`; an inherited `MOONCAKE_CONFIG_PATH` wins.",
       "properties": {
+        "async_load": {
+          "default": false,
+          "description": "Load a prefix the pool serves on background threads while the request waits outside the batch, instead of inside the executor iteration, so other requests keep computing during the transfer. A page that is gone by load time restarts only that request on a single rank or an attention-DP owner, and fails the server under tensor parallelism. Validated with disable_overlap_scheduler. Ignored unless role reads the pool ('both' or 'consumer').",
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Async Load",
+          "type": "boolean"
+        },
+        "async_load_workers": {
+          "default": 1,
+          "description": "Background load threads per rank when async_load is set. Each has its own CUDA stream and, under stage_through_host, an equal share of staging_buffer_bytes.",
+          "exclusiveMinimum": 0,
+          "status": "prototype",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Async Load Workers",
+          "type": "integer"
+        },
         "exclusive_pool": {
           "default": false,
           "description": "With host_tier_chain, keep each block in one tier: a pool hit loaded into GPU pages has its pool copy removed 12 s after the load, retried until 16.5 s. A server that finds a block relies on the read lease its lookup takes (the master's --default_kv_lease_ttl, 10 s by default) to keep the block until it loads, and a removal the lease still refuses keeps the copy, so the lease must outlast that lookup-to-load gap and stay below 16.5 s.",
@@ -6099,6 +6191,15 @@
             "exclude": true
           },
           "title": "Exclusive Pool",
+          "type": "boolean"
+        },
+        "group_blocks": {
+          "default": false,
+          "description": "Put every page of a block (all layer groups and tensor-parallel shards) into one Mooncake eviction group, so the master evicts a block whole rather than leaving pages that hold space but can never hit. Mostly matters under tensor parallelism. Ignored unless the role writes; needs Mooncake 0.3.13 or newer.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Group Blocks",
           "type": "boolean"
         },
         "host_tier_chain": {
@@ -6125,6 +6226,19 @@
             "exclude": true
           },
           "title": "Local Hostname"
+        },
+        "local_reuse_backoff": {
+          "default": "off",
+          "description": "How a local prefix match is handled under one-model speculative decoding, whose draft reads prompt tokens past each position and so backs every local reuse match off by that lookahead. 'off' drops the backoff: local hits are used whole, and the draft KV at the tail of a reused block may belong to a different next token, which can lower draft acceptance. Strict acceptance preserves greedy output, but relaxed acceptance and seeded sampling can produce different text. 'align' keeps the backoff and aligns the match down to a block boundary, so the pool serves the trimmed block (a transfer) along with the rest of the prefix. Has no effect without one-model speculative decoding or for a role that does not read the pool.",
+          "enum": [
+            "off",
+            "align"
+          ],
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Local Reuse Backoff",
+          "type": "string"
         },
         "master_timeout": {
           "default": 60.0,
@@ -6202,14 +6316,64 @@
           "description": "Host memory each of this server's ranks contributes to the pool, as a binary size ('16GiB') or a byte count; ambiguous units such as 'GB' are refused. A node's demand is ranks_on_node x segment_size, checked against available memory at startup. Zero lends nothing, leaving the server to use only capacity its peers hold.",
           "title": "Segment Size"
         },
+        "soft_pin_ttl_ms": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Soft-pin every page this server writes for this many milliseconds, so the master evicts the pool by age instead of refilling an eviction shortfall in shard order, which punches holes into prefixes still in use. Must not exceed the master's --max_kv_soft_pin_ttl (24 h by default), or every put is refused, and the master must allow evicting soft-pinned objects (Mooncake's default). Ignored unless the role writes; needs Mooncake 0.3.13 or newer.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Soft Pin Ttl Ms"
+        },
         "stage_through_host": {
           "default": false,
-          "description": "Copy pages through a pinned host buffer instead of registering the KV pools with Mooncake. For a host whose HCA cannot pin GPU pages; costs a copy each way. Ignored when role is 'capacity'.",
+          "description": "Copy pages through a pinned host buffer instead of registering the KV pools with Mooncake. For a host whose HCA cannot pin GPU pages; costs a copy each way. Ignored when role is 'capacity'. Pinned memory per direction is staging_buffer_bytes.",
           "telemetry": {
             "exclude": true
           },
           "title": "Stage Through Host",
           "type": "boolean"
+        },
+        "staging_buffer_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "default": "1GiB",
+          "description": "Pinned host memory per transfer direction when stage_through_host is set, as a binary size ('512MiB') or a byte count; ambiguous units such as 'GB' are refused. It bounds how many pages one store call stages, not how large a page may be. With async_load the load direction's share is split evenly across async_load_workers. Counted per rank in the node memory check. Ignored without stage_through_host.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Staging Buffer Bytes"
+        },
+        "stats_interval": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Seconds between per-rank info-level log lines counting prefix lookups stopped by a hole the pool evicted from a prefix it otherwise still holds, and timing each phase of a prefix load. Only a role that reads the pool counts anything. None disables the counters at no cost.",
+          "telemetry": {
+            "exclude": true
+          },
+          "title": "Stats Interval"
         },
         "transfer_batch_size": {
           "default": 64,
@@ -7554,6 +7718,22 @@
           "description": "With it, the rank waits until these donors have reported and fails at once if they cannot cover the claims, instead of after a claim wait.",
           "status": "prototype"
         },
+        "io_threads": {
+          "default": 0,
+          "description": "Worker threads for asynchronous host-concluded (NIXL) remote cache I/O (0 to 256). 0 keeps NIXL transfers synchronous on the caller thread; values > 0 run a per-manager background worker pool with reads prioritized ahead of required writes and write-through. Only supported with the `nixl` transport. Operates independently of `write_through` and `keep_copy_after_restore`.",
+          "maximum": 256,
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Io Threads",
+          "type": "integer"
+        },
+        "keep_copy_after_restore": {
+          "default": false,
+          "description": "Keep a committed page's remote copy after restoring it, so its next eviction back to the remote level reuses the slot without writing. Keep False (exclusive mode) for capacity-constrained or peer-donated RAM remote tiers comparable in size to local host memory: retained copies duplicate pages still resident in upper tiers and displace unique remote-only pages, reducing effective total capacity, prefix reuse, and throughput. Intended for oversized remote tiers (much larger than host memory) or write-bandwidth-limited backends.",
+          "status": "prototype",
+          "title": "Keep Copy After Restore",
+          "type": "boolean"
+        },
         "pool_ratio": {
           "anyOf": [
             {
@@ -7573,12 +7753,36 @@
           "status": "prototype",
           "title": "Pool Ratio"
         },
+        "protected_copy_fraction": {
+          "default": 1.0,
+          "description": "Share of this remote level's slots (0 to 1) that retained copies (from `keep_copy_after_restore` or `write_through`) may hold ahead of pages whose only copy is in the remote level. When full, copies beyond this share are dropped before unique remote-only pages, and write-through makes no copy beyond it. 1.0 protects copies ahead of all unique remote-only pages (which can fill a RAM-sized remote tier with duplicates of host memory); use lower values \u2014 or keep both retention options False \u2014 when remote capacity, not write bandwidth, limits reuse.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "status": "prototype",
+          "title": "Protected Copy Fraction",
+          "type": "number"
+        },
         "size": {
           "description": "Bytes of the level. Pages are stored as the cold tiers store them: byte copies, or encoded by a lossy cold-page codec (kv_cache_compression_config) when one is set. It takes the disk level's place, so it cannot be combined with `disk_cache_size`.",
           "exclusiveMinimum": 0,
           "status": "prototype",
           "title": "Size",
           "type": "integer"
+        },
+        "staging_buffer_size": {
+          "default": 0,
+          "description": "Pinned host staging buffer size in bytes for remote page transfers. 0 uses the default (64 MiB). Larger sizes let more asynchronous NIXL batches stay in flight concurrently without stalling on staging reclamation.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Staging Buffer Size",
+          "type": "integer"
+        },
+        "write_through": {
+          "default": false,
+          "description": "Copy pages evicted GPU -> host to free remote slots in the background, behind restores and required writes. Requires the `nixl` transport and `io_threads > 0`; logs a warning and disables itself if there is no host cache tier right above this remote level. Keep False (exclusive mode) for capacity-constrained or peer-donated RAM remote tiers comparable in size to local host memory: duplicate copies consume remote slots up to `protected_copy_fraction` and reduce usable capacity and prefix reuse. Only enable when remote capacity greatly exceeds host memory and write bandwidth limits eviction; asynchronous NIXL I/O (`io_threads > 0`) works with `write_through=False`.",
+          "status": "prototype",
+          "title": "Write Through",
+          "type": "boolean"
         }
       },
       "required": [
@@ -7598,6 +7802,22 @@
           "status": "prototype",
           "title": "Kind",
           "type": "string"
+        },
+        "num_workers": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "maximum": 64,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional worker thread count passed to the remote level's NIXL transfer agent (`backend_params['num_workers']`). None keeps NIXL's default (1).",
+          "status": "prototype",
+          "title": "Num Workers"
         },
         "transfer_timeout_s": {
           "default": 30.0,
@@ -9528,7 +9748,7 @@
       "type": "object"
     }
   },
-  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc8/_static/schemas/trtllm-serve-config.schema.json",
+  "$id": "https://nvidia.github.io/TensorRT-LLM/1.4.0rc9/_static/schemas/trtllm-serve-config.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "allOf": [
@@ -9952,7 +10172,7 @@
     "checkpoint_io_policy": {
       "$ref": "#/$defs/CheckpointIOPolicy",
       "default": "auto",
-      "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' preserves the existing loader. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. Incompatible configurations select native I/O before optimized reader or collective setup. Runtime-ineligible loads fall back to native before model mutation.",
+      "description": "Controls checkpoint storage I/O independently of checkpoint format. 'auto' selects rank-striped read-ahead for compatible built-in PyTorch/HF loads and selects native I/O otherwise. 'native' preserves the existing loader. 'rank_striped_read_ahead' lets node-local ranks read disjoint SafeTensors extents while native mapping, materialization, and H2D continue. For 'auto' and 'rank_striped_read_ahead', incompatible configurations select native I/O before optimized reader or collective setup, and runtime-ineligible loads fall back to native before model mutation. 'model_streamer' streams the SafeTensors tensors that each node needs to GPU with Run:ai Model Streamer. It requires a model that implements plan_model_streamer_load(), load_format='AUTO', the built-in HF checkpoint loader, and runai-model-streamer>=0.18.0, which TensorRT-LLM does not install. It never falls back: an unsupported configuration raises an error.",
       "status": "prototype"
     },
     "checkpoint_loader": {
@@ -11116,7 +11336,23 @@
           "gemma4",
           "kimi_k2",
           "kimi_k25",
-          "k-exaone"
+          "k-exaone",
+          "beam_harmony_text",
+          "deepseek_v4",
+          "deepseek_v41",
+          "glm",
+          "glm45",
+          "glm47",
+          "glm_moe_dsa",
+          "inkling",
+          "kimi_k3",
+          "kimi_k31",
+          "minimax_m3",
+          "mistral_large_4",
+          "musespark",
+          "nemotron-v3",
+          "qwen4",
+          "ergo"
         ]
       },
       "title": "Reasoning Parser"
@@ -11562,6 +11798,6 @@
     }
   },
   "required": [],
-  "title": "TensorRT-LLM 1.4.0rc8 trtllm-serve --config",
+  "title": "TensorRT-LLM 1.4.0rc9 trtllm-serve --config",
   "type": "object"
 }

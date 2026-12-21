@@ -267,22 +267,6 @@ def _cpu_worker_thread_env(num_workers: int) -> dict:
     return {name: per_worker for name in _CPU_THREAD_BUDGET_VARS}
 
 
-def _stage_unittest_markexpr(markexpr: Optional[str],
-                             stage_name: Optional[str]) -> Optional[str]:
-    """The unittest mark expression for a CI stage.
-
-    Unit tests marked ``post_merge`` run only in Post-Merge stages, which
-    ``getMakoArgsFromStageName`` in ``jenkins/L0_Test.groovy`` recognizes by
-    "Post-Merge" in the stage name. Every other CI stage leaves them out. A run
-    without a stage name (a local run) keeps the expression unchanged.
-    """
-    if not stage_name or "Post-Merge" in stage_name:
-        return markexpr
-    if markexpr:
-        return f"({markexpr}) and not post_merge"
-    return "not post_merge"
-
-
 def _unittest_case_filename(case: str) -> str:
     """Keep artifacts readable and distinguish full entries with a shared prefix."""
     prefix = re.sub(r'[/\s"\']+', '-', case)[:63]
@@ -333,8 +317,7 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
 
     waives_file = request.config.getoption("--waives-file")
     run_ray = request.config.getoption("--run-ray")
-    unittest_markexpr = _stage_unittest_markexpr(
-        request.config.getoption("--unittest-markexpr"), my_test_prefix)
+    unittest_markexpr = request.config.getoption("--unittest-markexpr")
 
     num_workers = 1
 
