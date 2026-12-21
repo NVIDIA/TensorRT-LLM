@@ -299,6 +299,9 @@ def _resolve_layerwise_kv_cache(model_config: ModelConfig,
                 f"Layer {name} uses {algo}. Layer-wise KV cache requires FP8 or NVFP4."
             )
 
+    if model_config.pretrained_config is None:
+        raise UnsupportedError(
+            "Layer-wise KV cache requires a decoder configuration.")
     config = model_config.pretrained_config.get_text_config()
     mapping = model_config.mapping
     if (not model_config.is_generation or model_config.is_encoder_decoder
