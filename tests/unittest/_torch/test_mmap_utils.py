@@ -145,6 +145,43 @@ def test_populate_tensor_pages_advises_the_whole_pages_it_spans(
     assert start <= tensor.data_ptr() and tensor.data_ptr() + tensor.numel() <= start + size
 
 
+def test_to_device_asks_the_driver_about_the_target_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm import _utils
+    from tensorrt_llm._torch.modules import linear
+
+    asked, populated = [], []
+
+    def attribute(attr, device: int):
+        # Only a copy to device 1 faults the source in inside the driver.
+        asked.append(device)
+        return _utils.cudart.cudaError_t.cudaSuccess, int(device == 1)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(_utils.cudart, "cudaDeviceGetAttribute", attribute)
+    monkeypatch.setattr(linear, "populate_tensor_pages", populated.append)
+    # The test has no GPU, so a mock replaces the tensor and its copy.
+    tensor = Mock(spec=torch.Tensor, device=torch.device("cpu"))
+    tensor.is_contiguous.return_value = True
+    names = ("cuda:0", "cuda:1", "cuda", "cuda:0", "cuda:1", "cpu")
+    devices = [torch.device(name) for name in names]
+
+    _utils.pageable_copies_fault_in_driver.cache_clear()
+    try:
+        for device in devices:
+            assert linear._to_device(tensor, device) is tensor.to.return_value
+    finally:
+        _utils.pageable_copies_fault_in_driver.cache_clear()
+
+    assert tensor.to.call_args_list == [call(device) for device in devices]
+    # One question for each target. `cuda` without an index is the current device, device 1.
+    assert asked == [0, 1, 1]
+    # Only the copies to device 1 populate the pages first.
+    assert populated == [tensor] * 3
+
+
 def test_populate_file_pages_rejects_bad_window_sizes(tmp_path):
     # A zero window would never advance the populate loop and an unaligned one
     # would fail from the second window on; both are programming errors.

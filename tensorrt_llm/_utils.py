@@ -1590,8 +1590,8 @@ def is_device_integrated() -> bool:
     return torch.cuda.get_device_properties().is_integrated
 
 
-@lru_cache(maxsize=1)
-def pageable_copies_fault_in_driver() -> bool:
+@lru_cache(maxsize=None)
+def pageable_copies_fault_in_driver(device: Optional[int] = None) -> bool:
     """Whether a host-to-device copy from pageable memory faults the source in
     inside the driver.
 
@@ -1599,12 +1599,18 @@ def pageable_copies_fault_in_driver() -> bool:
     Grace-based GB200/GB300) take the page faults of a not-yet-mapped source,
     such as a fresh mmap of a checkpoint, inside the copy, which is several
     times slower than faulting the same pages on the CPU first.
+
+    `device` is the index of the CUDA device that receives the copy. `None`
+    selects the current device. The function caches one result for each value
+    of `device`.
     """
     if not torch.cuda.is_available():
         return False
+    if device is None:
+        device = torch.cuda.current_device()
     err, value = cudart.cudaDeviceGetAttribute(
         cudart.cudaDeviceAttr.cudaDevAttrPageableMemoryAccessUsesHostPageTables,
-        torch.cuda.current_device())
+        device)
     return err == cudart.cudaError_t.cudaSuccess and value == 1
 
 

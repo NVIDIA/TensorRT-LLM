@@ -365,8 +365,10 @@ def _uses_marlin_nvfp4_backend(module) -> bool:
 def _to_device(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
     """``tensor.to(device)``, faulting a host source in on the CPU first where
     the copy would otherwise take its page faults inside the driver."""
-    if (tensor.device.type == "cpu" and torch.device(device).type == "cuda"
-            and tensor.is_contiguous() and pageable_copies_fault_in_driver()):
+    target = torch.device(device)
+    if (tensor.device.type == "cpu" and target.type == "cuda"
+            and tensor.is_contiguous()
+            and pageable_copies_fault_in_driver(target.index)):
         populate_tensor_pages(tensor)
     return tensor.to(device)
 
