@@ -242,9 +242,79 @@ def test_rendezvous_broadcasts_a_listening_store(monkeypatch):
         assert kwargs["store"].get("ready") == b"set before init_process_group"
 
     comm = types.SimpleNamespace(Get_size=lambda: 1, Get_rank=lambda: 0, bcast=bcast)
+    monkeypatch.delenv("GLOO_SOCKET_IFNAME", raising=False)
+    monkeypatch.delenv("NCCL_SOCKET_IFNAME", raising=False)
     monkeypatch.setattr(trtllm_utils, "mpi_comm", lambda: comm)
     monkeypatch.setattr(layer0.socket, "gethostbyname", lambda host: "127.0.0.1")
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(dist, "is_initialized", lambda: False)
     monkeypatch.setattr(dist, "init_process_group", init_process_group)
     layer0.native_process_group(rank=0, world=1)
+
+
+@pytest.mark.parametrize(
+    ("gloo_ifname", "nccl_ifname", "expect_ok"),
+    [
+        ("eth0", "eth0", True),
+        ("", "eth0", False),
+        ("^lo,docker0", "", False),
+        ("a", "", False),
+    ],
+    ids=[
+        "gloo_and_nccl",
+        "nccl_only_without_gloo_control",
+        "exclusion_only_control",
+        "one_byte_gloo_control",
+    ],
+)
+def test_native_process_group_uses_socket_ifname_on_loopback_hosts(
+    monkeypatch, gloo_ifname, nccl_ifname, expect_ok
+):
+    """16-rank Helix16 rendezvous resolves GLOO_SOCKET_IFNAME when hostname maps to loopback."""
+    from _torch.distributed._ioctl_stub import stub_interface_ioctl
+
+    import tensorrt_llm._utils as trtllm_utils
+    from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_nvfp4__sm_107__helix16_moetp16ep1 import (  # noqa: E501
+        modeling as layer0,
+    )
+
+    dist = torch.distributed
+    monkeypatch.delenv("GLOO_SOCKET_IFNAME", raising=False)
+    monkeypatch.delenv("NCCL_SOCKET_IFNAME", raising=False)
+    if gloo_ifname:
+        monkeypatch.setenv("GLOO_SOCKET_IFNAME", gloo_ifname)
+    if nccl_ifname:
+        monkeypatch.setenv("NCCL_SOCKET_IFNAME", nccl_ifname)
+    stub_interface_ioctl(monkeypatch, {b"eth0": "10.0.0.42", b"a": "10.0.0.43"})
+
+    broadcast, created_stores, init_calls = [], [], []
+
+    class FakeStore:
+        def __init__(self, host, port, world, **kwargs):
+            self.host = host
+            self.port = 45123
+            created_stores.append((host, port, world, kwargs))
+
+    def bcast(endpoint, *, root):
+        assert root == 0
+        broadcast.append(endpoint)
+        return endpoint
+
+    comm = types.SimpleNamespace(Get_size=lambda: 16, Get_rank=lambda: 0, bcast=bcast)
+    monkeypatch.setattr(trtllm_utils, "mpi_comm", lambda: comm)
+    monkeypatch.setattr(layer0.socket, "gethostbyname", lambda _host: "127.0.1.1")
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(dist, "TCPStore", FakeStore)
+    monkeypatch.setattr(dist, "init_process_group", lambda **kwargs: init_calls.append(kwargs))
+
+    if expect_ok:
+        layer0.native_process_group(rank=0, world=16)
+        assert created_stores and created_stores[0][:3] == ("10.0.0.42", 0, 16)
+        assert broadcast == [("10.0.0.42", 45123, None)]
+        assert len(init_calls) == 1
+    else:
+        with pytest.raises(RuntimeError, match="must be reachable from the other nodes"):
+            layer0.native_process_group(rank=0, world=16)
+        assert created_stores == []
+        assert init_calls == []

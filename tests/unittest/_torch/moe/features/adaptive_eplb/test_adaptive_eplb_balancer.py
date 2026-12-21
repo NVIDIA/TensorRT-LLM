@@ -1756,12 +1756,14 @@ def test_a_rank_that_cannot_find_or_prepare_its_backends_stops_every_rank(monkey
     module.migrate_model_weights.assert_not_called()
 
 
-@pytest.mark.parametrize("fault", [None, "decision", "runtime", "store", "group"])
-def test_a_runtime_that_cannot_start_on_one_rank_stops_every_rank(monkeypatch, fault):
-    """The decision process and the runtime are built before the start-up vote: a failure of either
-    on rank 1 raises on both ranks, which close what they started and make no group. Client
-    TCPStore connections and Gloo group creation are voted separately so neither stalls peers, and
-    multi-host Ray uses the owner rank's cached node IP when short hostnames map to loopback."""
+def _run_two_rank_startup(
+    monkeypatch,
+    *,
+    fault=None,
+    cluster=None,
+    rank_offset: int = 0,
+    master_addr: str = "node-0",
+):
     rank_of = local()
     closed, groups, destroyed, dialed, listened = [], [], [], [], []
 
@@ -1800,13 +1802,15 @@ def test_a_runtime_that_cannot_start_on_one_rank_stops_every_rank(monkeypatch, f
     monkeypatch.setattr(module, "AdaptiveRuntime", Runtime)
     monkeypatch.setattr(module.dist, "TCPStore", FakeStore)
     monkeypatch.setattr(module.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(module.dist, "get_rank", lambda: 4 + rank_of.rank)
+    monkeypatch.setattr(module.dist, "get_rank", lambda: rank_offset + rank_of.rank)
     monkeypatch.setattr(module.socket, "gethostname", lambda: f"node-{rank_of.rank}")
     monkeypatch.setattr(module.socket, "gethostbyname", lambda host: "127.0.1.1")
-    monkeypatch.setenv("MASTER_ADDR", "10.0.0.1")
-    cluster = [("10.0.0.1", 0)] * 4 + [("10.0.0.2", 0), ("10.0.0.3", 0)]
+    monkeypatch.setenv("MASTER_ADDR", master_addr)
     monkeypatch.setattr(
-        module.tensorrt_llm._utils, "_torch_comm", SimpleNamespace(cluster_info=cluster), False
+        module.tensorrt_llm._utils,
+        "_torch_comm",
+        SimpleNamespace(cluster_info=cluster) if cluster is not None else None,
+        False,
     )
 
     def new_group(ranks, **kwargs):
@@ -1833,6 +1837,31 @@ def test_a_runtime_that_cannot_start_on_one_rank_stops_every_rank(monkeypatch, f
         return "started"
 
     results, votes = _two_ranks(run)
+    return SimpleNamespace(
+        results=results,
+        votes=votes,
+        listened=listened,
+        dialed=dialed,
+        groups=groups,
+        closed=closed,
+        destroyed=destroyed,
+        balancers=balancers,
+    )
+
+
+@pytest.mark.parametrize("fault", [None, "decision", "runtime", "store", "group"])
+def test_a_runtime_that_cannot_start_on_one_rank_stops_every_rank(monkeypatch, fault):
+    """The decision process and the runtime are built before the start-up vote: a failure of either
+    on rank 1 raises on both ranks, which close what they started and make no group. Client
+    TCPStore connections and Gloo group creation are voted separately so neither stalls peers, and
+    multi-host Ray uses the owner rank's cached node IP when short hostnames map to loopback."""
+    cluster = [("10.0.0.1", 0)] * 4 + [("10.0.0.2", 0), ("10.0.0.3", 0)]
+    out = _run_two_rank_startup(
+        monkeypatch, fault=fault, cluster=cluster, rank_offset=4, master_addr="10.0.0.1"
+    )
+    results, votes = out.results, out.votes
+    listened, dialed, groups = out.listened, out.dialed, out.groups
+    closed, destroyed, balancers = out.closed, out.destroyed, out.balancers
     want_votes = 1 if fault in ("decision", "runtime") else 2 if fault == "store" else 3
     assert [len(v) for v in votes] == [want_votes, want_votes]
     if fault is None:
@@ -1871,6 +1900,53 @@ def test_a_runtime_that_cannot_start_on_one_rank_stops_every_rank(monkeypatch, f
     assert all(b.runtime is None for b in balancers)
     started = [("runtime", 0), ("decision", 0)]
     assert sorted(closed) == sorted(started + ([("decision", 1)] if fault == "runtime" else []))
+
+
+@pytest.mark.parametrize(
+    ("gloo_ifname", "nccl_ifname", "expect_ok"),
+    [
+        ("eth0", "", True),
+        ("eth0", "docker0", True),
+        ("", "eth0", False),
+        ("^lo,docker0", "", False),
+        ("a", "", False),
+    ],
+    ids=[
+        "gloo_ifname",
+        "gloo_ignores_nccl_bridge",
+        "nccl_only_without_gloo_control",
+        "exclusion_only_control",
+        "one_byte_gloo_control",
+    ],
+)
+def test_start_runtime_uses_socket_ifname_on_loopback_hosts(
+    monkeypatch, gloo_ifname, nccl_ifname, expect_ok
+):
+    """Multi-host MPI startup resolves GLOO_SOCKET_IFNAME for the Gloo statistics store on loopback hosts."""
+    from _torch.distributed._ioctl_stub import stub_interface_ioctl
+
+    monkeypatch.delenv("GLOO_SOCKET_IFNAME", raising=False)
+    monkeypatch.delenv("NCCL_SOCKET_IFNAME", raising=False)
+    if gloo_ifname:
+        monkeypatch.setenv("GLOO_SOCKET_IFNAME", gloo_ifname)
+    if nccl_ifname:
+        monkeypatch.setenv("NCCL_SOCKET_IFNAME", nccl_ifname)
+    stub_interface_ioctl(
+        monkeypatch, {b"eth0": "10.0.0.42", b"docker0": "172.17.0.1", b"a": "10.0.0.43"}
+    )
+    out = _run_two_rank_startup(monkeypatch)
+    if expect_ok:
+        assert out.results == ["started", "started"]
+        assert out.listened == ["10.0.0.42"]
+        assert out.dialed == [("10.0.0.42", 29577)]
+        assert out.groups == [(0, 1), (0, 1)]
+    else:
+        expected = (
+            "RuntimeError: adaptive EPLB could not create its statistics group: "
+            "loopback '127.0.1.1' across hosts ['node-0', 'node-1']"
+        )
+        assert out.results == [expected, expected]
+        assert out.dialed == []
 
 
 class _HomeBackend(torch.nn.Module):

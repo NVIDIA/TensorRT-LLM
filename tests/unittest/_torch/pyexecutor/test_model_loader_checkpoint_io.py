@@ -661,6 +661,8 @@ def test_rank_zero_hosts_the_rendezvous_store(
 
     monkeypatch.setenv("MASTER_ADDR", "10.9.9.9")
     monkeypatch.setenv("MASTER_PORT", "1")
+    monkeypatch.delenv("GLOO_SOCKET_IFNAME", raising=False)
+    monkeypatch.delenv("NCCL_SOCKET_IFNAME", raising=False)
     monkeypatch.setattr(_utils, "mpi_rank", lambda: 0)
     monkeypatch.setattr(_utils, "mpi_world_size", lambda: 2)
     monkeypatch.setattr(socket, "gethostname", lambda: "node0")

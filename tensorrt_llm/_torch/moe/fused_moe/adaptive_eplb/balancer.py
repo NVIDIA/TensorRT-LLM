@@ -30,6 +30,7 @@ import torch
 import torch.distributed as dist
 
 import tensorrt_llm
+from tensorrt_llm._torch.distributed.initialization import resolve_gloo_socket_ifname_address
 from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.utils import get_device_uuid
 from tensorrt_llm._utils import get_sm_version
@@ -1191,6 +1192,9 @@ class AdaptiveMoeLoadBalancer(BaseMoeLoadBalancer):
             node_addr = cls._resolve_non_loopback(str(info[global_rank][0]))
             if node_addr is not None:
                 return node_addr
+        ifname_addr = resolve_gloo_socket_ifname_address()
+        if ifname_addr is not None:
+            return ifname_addr
         addr = ""
         with contextlib.suppress(OSError):
             addr = socket.gethostbyname(host)

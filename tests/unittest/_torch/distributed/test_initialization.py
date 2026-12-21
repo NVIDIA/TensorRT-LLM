@@ -14,6 +14,7 @@ import psutil
 import pytest
 import torch
 import torch.distributed as dist
+from _torch.distributed._ioctl_stub import stub_interface_ioctl
 from torch.distributed.constants import default_pg_timeout
 
 import tensorrt_llm._utils as utils
@@ -58,6 +59,11 @@ def _apply_env(monkeypatch: pytest.MonkeyPatch, env: dict[str, str | None]) -> N
             monkeypatch.setenv(key, val)
 
 
+def _clear_socket_ifname_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("GLOO_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME"):
+        monkeypatch.delenv(key, raising=False)
+
+
 def _run_root_and_peer(
     monkeypatch,
     caller_rank0,
@@ -80,6 +86,7 @@ def _run_root_and_peer(
         dist, "init_process_group", lambda **kwargs: captured_stores.append(kwargs.get("store"))
     )
 
+    _clear_socket_ifname_env(monkeypatch)
     if root_env is not None:
         _apply_env(monkeypatch, root_env)
     comm_rank0 = _mock_comm(rank=0, world=2, bcast=_bcast_root)
@@ -241,6 +248,7 @@ def test_rank_zero_mpi_launcher_addr_selection(
     monkeypatch, caller, discovered_addr, master_addr, master_port, use_launcher_addr
 ):
     """Rank 0 keeps MASTER_ADDR on a fresh port only when the launcher env is complete."""
+    _clear_socket_ifname_env(monkeypatch)
     monkeypatch.setenv("MASTER_ADDR", master_addr)
     if master_port is None:
         monkeypatch.delenv("MASTER_PORT", raising=False)
@@ -389,6 +397,7 @@ def test_multinode_mpi_root_rejects_unverified_or_split_launcher_addr(
     monkeypatch, master_addr, env_rank, env_world, world
 ):
     """Mismatched launcher envs fall back to resolve_host unless verified local unicast with 1 < WORLD_SIZE < world."""
+    _clear_socket_ifname_env(monkeypatch)
     _apply_env(
         monkeypatch,
         {
@@ -498,6 +507,7 @@ def test_mpi_peer_launcher_addr_follows_root_broadcast(
 
 def test_lamport_root_store_failure_propagates_to_all_ranks(monkeypatch):
     """Launcher-aware rank-0 store failures broadcast cleanly and raise RuntimeError on all ranks."""
+    _clear_socket_ifname_env(monkeypatch)
     monkeypatch.setattr(dist, "is_initialized", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(socket, "gethostbyname", lambda _name: "127.0.0.1")
@@ -613,6 +623,7 @@ def test_mpi_rendezvous_honors_use_libuv_and_shared_network_loopback(
     """Lamport and DeepGEMM honor USE_LIBUV=0 and allow reachable loopback across distinct hostnames."""
     for key in ("MASTER_ADDR", "MASTER_PORT", "RANK", "WORLD_SIZE"):
         monkeypatch.delenv(key, raising=False)
+    _clear_socket_ifname_env(monkeypatch)
     if use_libuv_env is None:
         if not _tcp_store_supports_libuv():
             pytest.skip("PyTorch was built without libuv TCPStore support")
@@ -641,3 +652,179 @@ def test_mpi_rendezvous_honors_use_libuv_and_shared_network_loopback(
 
     root_store.set("shared_ns_key", "ok")
     assert peer_store.get("shared_ns_key") == b"ok"
+
+
+def _setup_rank0_mpi_bootstrap(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    hostname_ip: str,
+    ifaces: dict[bytes, str],
+    gloo_ifname: bytes | None = None,
+    nccl_ifname: bytes | None = None,
+    local_ip: str = "172.17.0.1",
+):
+    for key in ("MASTER_ADDR", "MASTER_PORT", "RANK", "WORLD_SIZE"):
+        monkeypatch.delenv(key, raising=False)
+    _clear_socket_ifname_env(monkeypatch)
+    if gloo_ifname is not None:
+        monkeypatch.setenv("GLOO_SOCKET_IFNAME", os.fsdecode(gloo_ifname))
+    if nccl_ifname is not None:
+        monkeypatch.setenv("NCCL_SOCKET_IFNAME", os.fsdecode(nccl_ifname))
+    seen_ioctl = stub_interface_ioctl(monkeypatch, ifaces)
+    psutil_addrs = {
+        "lo": [SimpleNamespace(family=socket.AF_INET, address="127.0.0.1", broadcast=None)],
+        **{
+            os.fsdecode(name): [SimpleNamespace(family=socket.AF_INET, address=ip, broadcast=None)]
+            for name, ip in ifaces.items()
+        },
+    }
+    monkeypatch.setattr(psutil, "net_if_addrs", lambda: psutil_addrs)
+    monkeypatch.setattr(socket, "gethostname", lambda: "node-0")
+    monkeypatch.setattr(socket, "gethostbyname", lambda _name: hostname_ip)
+    monkeypatch.setattr(native_utils, "get_local_ip", lambda: local_ip)
+
+    comm = _mock_comm(rank=0, world=2)
+    comm.allgather.side_effect = lambda _name: ["node-0", "node-1"]
+    _set_mock_mpi_comm(monkeypatch, comm)
+    monkeypatch.setattr(utils, "mpi_rank", lambda: 0)
+    monkeypatch.setattr(utils, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(initialization, "set_nccl_env_defaults", lambda: None)
+    monkeypatch.setattr(dist, "destroy_process_group", lambda: None)
+
+    tcp_store = Mock(return_value=Mock(port=45123))
+    monkeypatch.setattr(dist, "TCPStore", tcp_store)
+    init_pg = Mock()
+    monkeypatch.setattr(dist, "init_process_group", init_pg)
+    return comm, tcp_store, init_pg, seen_ioctl
+
+
+@pytest.mark.parametrize(
+    "caller_name",
+    ["deepgemm", "glm_lamport", "mistral_lamport", "model_streamer"],
+)
+def test_nccl_mpi_bootstraps_use_nccl_socket_ifname_on_loopback_hosts(monkeypatch, caller_name):
+    """Each NCCL-only MPI TCPStore bootstrap selects NCCL_SOCKET_IFNAME over Gloo's bridge and heuristics."""
+    comm, tcp_store, init_pg, _seen_ioctl = _setup_rank0_mpi_bootstrap(
+        monkeypatch,
+        hostname_ip="127.0.1.1",
+        ifaces={b"docker0": "172.17.0.1", b"eth0": "10.0.0.42"},
+        gloo_ifname=b"docker0",
+        nccl_ifname=b"eth0",
+        local_ip="172.17.0.1",
+    )
+
+    if caller_name == "deepgemm":
+        MegaMoEDeepGemm._maybe_init_dist_from_mpi()
+    elif caller_name == "glm_lamport":
+        glm_lamport.ensure_process_group(rank=0, world=2)
+    elif caller_name == "mistral_lamport":
+        mistral_lamport.ensure_process_group(rank=0, world=2)
+    else:
+        with initialization.model_streamer_torch_distributed(0, 2):
+            pass
+
+    tcp_store.assert_called_once()
+    assert tcp_store.call_args.args == ("10.0.0.42", 0, 2)
+    assert tcp_store.call_args.kwargs["is_master"] is True
+    assert comm.bcast.call_args.args[0][0] == "10.0.0.42"
+    init_pg.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("gloo_ifname", "nccl_ifname", "hostname_ip", "expected_host"),
+    [
+        (None, b"eth", "127.0.1.1", "10.0.0.42"),
+        (b"docker0", b"=missing,docker,eth0", "127.0.1.1", "10.0.0.42"),
+        (b"docker0", b"=missing,==docker0,eth0", "127.0.1.1", "10.0.0.42"),
+        (b"docker0", b"=missing, docker0,eth0", "127.0.1.1", "10.0.0.42"),
+        (None, b"eth0,\xff", "127.0.1.1", "10.0.0.42"),
+        (None, b"bad\xff,eth0", "127.0.1.1", "10.0.0.42"),
+        (None, b"=ifname15bytes00x", "10.20.30.40", "10.20.30.40"),
+        (b"docker0", b"=eth", "10.20.30.40", "10.20.30.40"),
+        (b"docker0", None, "10.20.30.40", "10.20.30.40"),
+        (None, b"d", "10.20.30.40", "10.20.30.40"),
+        (None, b"^\xff", "10.20.30.40", "10.20.30.40"),
+        (None, b"\xff", "10.20.30.40", "10.20.30.40"),
+    ],
+    ids=[
+        "nccl_prefix_match",
+        "nccl_exact_list_later_entry",
+        "nccl_exact_list_preserves_inner_equals",
+        "nccl_exact_list_preserves_leading_space",
+        "valid_first_then_non_utf8",
+        "non_utf8_first_then_valid",
+        "overlong_ifname_no_truncation_control",
+        "exact_only_no_prefix_control",
+        "gloo_bridge_only_control",
+        "one_byte_nccl_control",
+        "exclusion_non_utf8_control",
+        "single_non_utf8_byte_control",
+    ],
+)
+def test_nccl_selector_parsing_and_os_bytes(
+    monkeypatch, gloo_ifname, nccl_ifname, hostname_ip, expected_host
+):
+    """Shared NCCL selector handles prefixes, single leading '=', OS bytes, and length bounds."""
+    comm, tcp_store, init_pg, seen_ioctl = _setup_rank0_mpi_bootstrap(
+        monkeypatch,
+        hostname_ip=hostname_ip,
+        ifaces={
+            b"docker0": "172.17.0.1",
+            b"eth0": "10.0.0.42",
+            b"ifname15bytes00": "10.0.0.44",
+        },
+        gloo_ifname=gloo_ifname,
+        nccl_ifname=nccl_ifname,
+    )
+    if nccl_ifname is not None:
+        assert os.environb[b"NCCL_SOCKET_IFNAME"] == nccl_ifname
+
+    with initialization.model_streamer_torch_distributed(0, 2):
+        pass
+
+    tcp_store.assert_called_once()
+    assert tcp_store.call_args.args == (expected_host, 0, 2)
+    assert comm.bcast.call_args.args[0][0] == expected_host
+    if nccl_ifname == b"bad\xff,eth0":
+        assert b"bad\xff" in seen_ioctl and b"eth0" in seen_ioctl
+    init_pg.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("gloo_ifname", "nccl_ifname", "expected_host"),
+    [
+        (None, b"eth", None),
+        (b"fabric6", b"a", "10.0.0.43"),
+    ],
+    ids=[
+        "prefix_only_hits_loopback_guard",
+        "single_byte_exact_nccl_fallback",
+    ],
+)
+def test_cutedsl_preserves_legacy_exact_name_policy(
+    monkeypatch, gloo_ifname, nccl_ifname, expected_host
+):
+    """CuTe DSL keeps exact-only lookup (guarding NCCL prefixes) and its 1-byte exact fallback."""
+    comm, tcp_store, init_pg, _seen_ioctl = _setup_rank0_mpi_bootstrap(
+        monkeypatch,
+        hostname_ip="127.0.1.1",
+        ifaces={b"eth0": "10.0.0.42", b"a": "10.0.0.43"},
+        gloo_ifname=gloo_ifname,
+        nccl_ifname=nccl_ifname,
+    )
+
+    if expected_host is None:
+        with pytest.raises(RuntimeError, match=r"\[MegaMoECuteDsl\].*loopback 127\.0\.1\.1"):
+            initialization.ensure_cutedsl_torch_distributed(2)
+        init_pg.assert_not_called()
+    else:
+        initialization.ensure_cutedsl_torch_distributed(2)
+        tcp_store.assert_called_once()
+        assert tcp_store.call_args.args == (expected_host, 0, 2)
+        assert comm.bcast.call_args.args[0][0] == expected_host
+        init_pg.assert_called_once()
