@@ -870,6 +870,62 @@ def test_mx_receiver_preparation_wires_deepseek_v4_layers_like_a_full_load(
     assert [wiring[0] for wiring in _layer_wiring(prepared)] == [1, 2, 3, None]
 
 
+@skip_no_hopper
+def test_native_load_after_mx_receiver_preparation_loads_every_input_norm(
+    monkeypatch: pytest.MonkeyPatch, checkpoint_dir: Path
+) -> None:
+    """A native load after MX receiver preparation loads the input norm of every decoder layer.
+
+    The ModelExpress client prepares the receiver before its RDMA transfer. If
+    the transfer fails, it keeps the model for the native checkpoint load, which
+    then runs on wired layers.
+    """
+    state_dict = _native_state_dict()
+    for layer in range(_NUM_LAYERS):
+        # Each layer's norm gets its own value, positive and not 1, so that a norm
+        # that the load skips or takes from another layer fails the comparison.
+        name = f"layers.{layer}.attn_norm.weight"
+        state_dict[name] = torch.full_like(state_dict[name], (layer + 2) / 8)
+    model = _tiny_model(monkeypatch, checkpoint_dir)
+    model_hooks_mod.prepare_post_transform_receiver(model)
+
+    _native_checkpoint_loader(state_dict)(model)
+
+    for layer, decoder_layer in enumerate(model.model.layers):
+        norm = decoder_layer.input_layernorm.weight.detach().cpu()
+        expected = state_dict[f"layers.{layer}.attn_norm.weight"].to(norm.dtype)
+        torch.testing.assert_close(norm, expected, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+def test_weight_loader_reaches_each_wired_norm_by_its_own_path() -> None:
+    """The loader's module catalog keeps a wired norm under its `input_layernorm` path.
+
+    `nn.Module.named_modules()` gives a shared module only under its first path,
+    which is the previous layer's `next_layer_layernorm` once the layers are wired.
+    """
+
+    def layers() -> nn.Module:
+        stack = nn.Module()
+        stack.layers = nn.ModuleList()
+        for _ in range(3):
+            layer = nn.Module()
+            layer.input_layernorm = nn.LayerNorm(4)
+            stack.layers.append(layer)
+        return stack
+
+    unwired = layers()
+    wired = layers()
+    for layer, next_layer in zip(wired.layers[:-1], wired.layers[1:]):
+        layer.next_layer_layernorm = next_layer.input_layernorm
+
+    assert "layers.1.input_layernorm" not in dict(wired.named_modules())
+    catalog = modeling_deepseekv4_mod._named_modules_by_canonical_path(wired)
+    assert list(catalog) == list(dict(unwired.named_modules()))
+    for index, layer in enumerate(wired.layers):
+        assert catalog[f"layers.{index}.input_layernorm"] is layer.input_layernorm
+
+
 @_requires_sm90_or_newer
 def test_deepseek_v4_indexer_keeps_no_derived_state(
     monkeypatch: pytest.MonkeyPatch, checkpoint_dir: Path

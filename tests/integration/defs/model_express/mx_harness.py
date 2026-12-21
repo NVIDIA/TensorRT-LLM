@@ -134,7 +134,9 @@ class MxE2ECase:
 
     `probe` selects the worker's behavioral probe: `text` sends token-ID
     prompts, and `image` sends image prompts so that vision-language rows also
-    exercise the vision encoder on every role.
+    exercise the vision encoder on every role. `long_prompt_tokens` adds one
+    token-ID prompt of that many tokens to the text probe, for layers that act
+    only on longer sequences.
 
     `moe_ep_size` selects the MoE expert-parallel size of a MoE row; MoE TP
     takes the rest of TP. `moe_disable_finalize_fusion` disables the CUTLASS
@@ -156,11 +158,14 @@ class MxE2ECase:
     moe_ep_size: int = 1
     moe_disable_finalize_fusion: bool = False
     model_kwargs: Mapping[str, object] = field(default_factory=dict)
+    long_prompt_tokens: int | None = None
 
     def __post_init__(self) -> None:
         """Reject a probe that `mx_e2e_worker.py` does not implement, or an impossible MoE split."""
         if self.probe not in PROBES:
             raise ValueError(f"Unknown MX E2E probe {self.probe!r}; expected one of {PROBES}")
+        if self.long_prompt_tokens is not None and self.probe != "text":
+            raise ValueError("A long prompt needs the text probe")
         if self.moe_ep_size < 1 or self.tp_size % self.moe_ep_size != 0:
             raise ValueError(
                 f"MoE EP size {self.moe_ep_size} does not divide TP size {self.tp_size}"
@@ -244,7 +249,9 @@ def probe_worker_args(case: MxE2ECase) -> tuple[str, ...]:
     prompts and engine limits.
     """
     if case.probe == "text":
-        return ()
+        if case.long_prompt_tokens is None:
+            return ()
+        return ("--long-prompt-tokens", str(case.long_prompt_tokens))
     args = ["--probe", case.probe]
     test_data = models_root() / "multimodals" / "test_data"
     for file_name in IMAGE_PROBE_FILES:

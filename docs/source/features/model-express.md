@@ -385,6 +385,8 @@ fallback cannot accidentally satisfy the test.
 Each role generates eight fixed prompts for exactly 32 greedy tokens
 (`end_id=-1`, so no sequence stops early), and the test requires exact
 token-ID equality of the donor and the receiver against the HF baseline.
+A row can add one longer token-ID prompt (`long_prompt_tokens`) for layers
+that act only on longer sequences. The engine limits of every role then fit it.
 Exact-token comparison roles opt in with `--exact-token-comparison`, requesting
 `FORCE_ATTENTION_KERNEL_DETERMINISTIC=1` and the compatible
 `FORCE_MULTI_BLOCK_MODE=OFF` in every rank, even when multi-block mode is forced
@@ -500,7 +502,9 @@ rows are `deepseek-v4-mxfp4-tp1`, `deepseek-v4-mxfp4-tp2` (MoE TP=2), and
 their default `DeepSeek-V4-Flash` checkpoint. They also load only the first four
 decoder layers, which hold every DeepSeek-V4 layer type, and they run only on
 SM90 GPUs. Their snapshot leaves out the checkpoint's MTP layers (`mtp.`), which
-a target-only load does not build. All roles of
+a target-only load does not build. They also send one 129-token prompt, so that
+the layer with compression ratio 128 writes and reads a compressed KV entry. All
+roles of
 the MoE rows set `moe_config.disable_finalize_fusion=True`: the CUTLASS
 FC2+finalize fusion is not deterministic for top-k greater than 2, and the test
 requires exact token equality. MoE rows also require every rank's routed-expert

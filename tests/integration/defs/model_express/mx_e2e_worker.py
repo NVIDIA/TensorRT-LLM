@@ -47,6 +47,9 @@ _MAX_NEW_TOKENS = 32
 # and bound each iteration's token budget with `_MAX_NUM_TOKENS`.
 _MAX_SEQ_LEN = 128
 _MAX_NUM_TOKENS = 256
+# A row can add one longer token-ID prompt (`--long-prompt-tokens`) for layers that act only
+# on longer sequences, such as a layer that compresses its KV cache once per 128 tokens.
+_LONG_PROMPT_MIN_TOKENS = max(len(prompt) for prompt in _PROMPT_TOKEN_IDS) + 1
 # The image probe asks each question about each `--image`, so vision-language
 # rows also run the vision encoder and multimodal positions on every role.
 _IMAGE_PROBE_QUESTIONS = (
@@ -94,6 +97,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         help="Image file for the image probe; repeat for more images",
     )
+    parser.add_argument(
+        "--long-prompt-tokens",
+        type=int,
+        help="Add one token-ID prompt of this many tokens to the text probe",
+    )
     moe_group = parser.add_argument_group(
         "moe", "MoE settings that every role of one row must share"
     )
@@ -125,6 +133,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--probe image is not supported with --eval-task")
     elif args.image:
         parser.error("--image requires --probe image")
+    if args.long_prompt_tokens is not None:
+        if args.probe != "text" or args.eval_task is not None:
+            parser.error("--long-prompt-tokens requires the text probe")
+        if args.long_prompt_tokens < _LONG_PROMPT_MIN_TOKENS:
+            parser.error(f"--long-prompt-tokens must be at least {_LONG_PROMPT_MIN_TOKENS}")
     if args.eval_task is not None:
         if args.role == "donor":
             parser.error("--eval-task is not supported for the donor role")
@@ -157,6 +170,16 @@ def _llm_kwargs(args: argparse.Namespace) -> dict[str, object]:
         "max_seq_len": _MAX_SEQ_LEN,
         "kv_cache_config": KvCacheConfig(free_gpu_memory_fraction=0.15),
     }
+    if args.long_prompt_tokens is not None:
+        # The engine limits also fit the long prompt and its generated tokens.
+        long_seq_len = args.long_prompt_tokens + _MAX_NEW_TOKENS
+        kwargs.update(
+            {
+                "max_batch_size": len(_PROMPT_TOKEN_IDS) + 1,
+                "max_num_tokens": max(_MAX_NUM_TOKENS, args.long_prompt_tokens),
+                "max_seq_len": -(-long_seq_len // _MAX_SEQ_LEN) * _MAX_SEQ_LEN,
+            }
+        )
     if args.probe == "image":
         # Image prompts are built from text and need the tokenizer and the
         # model's multimodal input processor.
@@ -276,10 +299,18 @@ def _self_check_receiver_transfer(tp_size: int) -> None:
         sys.exit(SELF_CHECK_FAILED_EXIT_CODE)
 
 
+def _long_prompt_token_ids(token_count: int) -> list[int]:
+    """Return a fixed prompt of `token_count` token IDs below 30000, like the fixed prompts."""
+    return [1] + [(37 * index + 11) % 29000 + 2 for index in range(token_count - 1)]
+
+
 def _probe_prompts(llm: LLM, args: argparse.Namespace) -> list[object]:
     """Return the probe prompts: token-ID lists, or image prompts for `--probe image`."""
     if args.probe == "text":
-        return [list(prompt) for prompt in _PROMPT_TOKEN_IDS]
+        prompts = [list(prompt) for prompt in _PROMPT_TOKEN_IDS]
+        if args.long_prompt_tokens is not None:
+            prompts.append(_long_prompt_token_ids(args.long_prompt_tokens))
+        return prompts
     from tensorrt_llm.inputs import default_multimodal_input_loader
 
     config = json.loads((Path(args.model) / "config.json").read_text(encoding="utf-8"))

@@ -710,6 +710,32 @@ def _call_child_load_weights(
     module.load_weights(weights=weight_groups)
 
 
+def _named_modules_by_canonical_path(model: nn.Module) -> dict[str, nn.Module]:
+    """Map each module of `model` to its first path that does not pass through a layer alias.
+
+    `DeepseekV4ForCausalLM.setup_aliases()` sets each decoder layer's
+    `next_layer_layernorm` to the next layer's `input_layernorm`.
+    `nn.Module.named_modules()` gives a shared module only under its first path,
+    so after the wiring it gives each of these norms only under the alias. A load
+    can run after the wiring: a ModelExpress receiver wires its layers before its
+    transfer and keeps the model for a native load if the transfer fails.
+    """
+    modules: dict[str, nn.Module] = {}
+    seen: set[int] = set()
+
+    def visit(module: nn.Module, path: str) -> None:
+        if id(module) in seen:
+            return
+        seen.add(id(module))
+        modules[path] = module
+        for name, child in module._modules.items():
+            if child is not None and name != "next_layer_layernorm":
+                visit(child, f"{path}.{name}" if path else name)
+
+    visit(model, "")
+    return modules
+
+
 class DeepseekV4WeightLoader:
     # Subclass hook: rewrites raw checkpoint keys to the model's parameter names.
     # V4.1 renames a different set of modules and has to dequantize its block-32
@@ -1114,7 +1140,7 @@ class DeepseekV4WeightLoader:
         cp_size = self.model_config.mapping.cp_size
 
         params_map = {"gate_up_proj": ["gate_proj", "up_proj"]}
-        all_named_modules = dict(self.model.named_modules())
+        all_named_modules = _named_modules_by_canonical_path(self.model)
 
         can_mark_consumed = isinstance(weights, ConsumableWeightsDict)
         ckpt_num_nextn_predict_layers = getattr(
@@ -1579,8 +1605,6 @@ class DeepseekV4WeightLoader:
                                     )
                                 )
                             sink_loaded_attns.add(id(module))
-                    continue
-                elif names[-1] == "next_layer_layernorm":
                     continue
                 elif isinstance(module, (mHC, HCHead)) and load_flat_hc_weights(module, names):
                     continue
