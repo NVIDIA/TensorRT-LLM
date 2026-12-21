@@ -1109,6 +1109,10 @@ def _turn_history_to_store(
     `chat_messages_from_responses_input` built, which puts the instructions first.
     """
     if request.instructions:
+        assert messages[0] == {
+            "role": "system",
+            "content": request.instructions
+        }
         return messages[1:]
     return messages
 

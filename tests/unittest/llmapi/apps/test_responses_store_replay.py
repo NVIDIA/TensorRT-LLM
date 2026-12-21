@@ -16,6 +16,7 @@
 
 import asyncio
 from types import SimpleNamespace
+from typing import Callable
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -26,8 +27,10 @@ from tensorrt_llm.serve.responses_utils import (
     ConversationHistoryStore,
     _create_input_messages,
     _create_output_messages,
+    _turn_history_to_store,
     request_preprocess,
 )
+from tensorrt_llm.serve.serving_extensions import ServingExtension
 
 pytestmark = pytest.mark.cpu_only
 
@@ -208,6 +211,37 @@ def test_the_stored_call_precedes_its_result_on_replay(contents, call_id):
 # ---------------------------------------------------------------------------
 
 
+def _fake_rendering(
+    monkeypatch: pytest.MonkeyPatch, on_render: Callable[[list[dict]], None]
+) -> None:
+    """Fake the rendering request_preprocess runs; each render gives tokens [9].
+
+    ``on_render`` receives the chat messages of every rendered turn.
+    """
+    import tensorrt_llm.serve.responses_utils as ru
+
+    def fake_parse(messages, model_config, multimodal_server_config=None, *, processor=None):
+        on_render(list(messages))
+
+        async def mm():
+            return None, None
+
+        return list(messages), mm(), {}, None
+
+    async def fake_render(resources, mm_coroutines, **kwargs):
+        return SimpleNamespace(token_ids=[9], text=None), await mm_coroutines
+
+    resources = SimpleNamespace(extension=ServingExtension())
+    monkeypatch.setattr(ru, "parse_chat_messages_coroutines", fake_parse)
+    monkeypatch.setattr(ru, "RenderResources", SimpleNamespace(from_parts=lambda **kw: resources))
+    monkeypatch.setattr(ru, "render_conversation_with_media", fake_render)
+    monkeypatch.setattr(ru, "resolve_top_level_model_type", lambda cfg: "llama")
+    monkeypatch.setattr(ru, "add_thinking_budget_logits_processor", lambda *a, **k: None)
+    monkeypatch.setattr(
+        ResponsesRequest, "to_sampling_params", lambda self, **kw: SimpleNamespace()
+    )
+
+
 async def _preprocess(
     monkeypatch: pytest.MonkeyPatch,
     store_flag: bool,
@@ -234,29 +268,12 @@ async def _preprocess(
 
     captured = {}
 
-    def fake_parse(messages, model_config, multimodal_server_config=None, *, processor=None):
+    def on_render(messages: list[dict]) -> None:
         # A relayed turn never renders.
         assert not relayed, "a relayed turn rendered"
-        captured["messages"] = list(messages)
+        captured["messages"] = messages
 
-        async def mm():
-            return None, None
-
-        return list(messages), mm(), {}, None
-
-    async def fake_render(resources, mm_coroutines, **kwargs):
-        assert not relayed, "a relayed turn rendered"
-        return SimpleNamespace(token_ids=[9, 9, 9], text=None), await mm_coroutines
-
-    resources = SimpleNamespace(extension=SimpleNamespace(serialize_tool=lambda tool: tool))
-    monkeypatch.setattr(ru, "parse_chat_messages_coroutines", fake_parse)
-    monkeypatch.setattr(ru, "RenderResources", SimpleNamespace(from_parts=lambda **kw: resources))
-    monkeypatch.setattr(ru, "render_conversation_with_media", fake_render)
-    monkeypatch.setattr(ru, "resolve_top_level_model_type", lambda cfg: "llama")
-    monkeypatch.setattr(ru, "add_thinking_budget_logits_processor", lambda *a, **k: None)
-    monkeypatch.setattr(
-        ResponsesRequest, "to_sampling_params", lambda self, **kw: SimpleNamespace()
-    )
+    _fake_rendering(monkeypatch, on_render)
 
     earlier = [
         {"role": "user", "content": "earlier turn"},
@@ -298,8 +315,8 @@ async def _preprocess(
             processor=None,
             reasoning_parser=None,
         )
-        # A relayed turn runs the relayed prompt; the renderer gives [9, 9, 9].
-        assert tokens == ([1, 2, 3] if relayed else [9, 9, 9])
+        # A relayed turn runs the relayed prompt; the renderer gives [9].
+        assert tokens == ([1, 2, 3] if relayed else [9])
         captures = store_flag and server_store
         assert (request._messages_to_store is not None) == captures
         if captures and relayed:
@@ -662,36 +679,32 @@ async def _chain_turns(
     turns: list[dict],
     relay_last: bool = False,
 ) -> tuple[list[list[dict]], list[dict]]:
-    """Run each turn through the real request_preprocess, continuing the one before.
+    """Run each turn through the real request_preprocess and create_response.
 
     Rendering is faked to capture the messages each turn renders; the store is
-    real, and each turn is stored as create_response stores it. Returns the
-    rendered messages of every rendered turn and the last turn's stored history.
+    real. Returns the rendered messages of every rendered turn and the last
+    turn's stored history.
     """
     import tensorrt_llm.serve.responses_utils as ru
 
     rendered = []
-
-    def fake_parse(messages, model_config, multimodal_server_config=None, *, processor=None):
-        rendered.append(list(messages))
-
-        async def mm():
-            return None, None
-
-        return list(messages), mm(), {}, None
-
-    async def fake_render(resources, mm_coroutines, **kwargs):
-        return SimpleNamespace(token_ids=[9], text=None), await mm_coroutines
-
-    resources = SimpleNamespace(extension=SimpleNamespace(serialize_tool=lambda tool: tool))
-    monkeypatch.setattr(ru, "parse_chat_messages_coroutines", fake_parse)
-    monkeypatch.setattr(ru, "RenderResources", SimpleNamespace(from_parts=lambda **kw: resources))
-    monkeypatch.setattr(ru, "render_conversation_with_media", fake_render)
-    monkeypatch.setattr(ru, "resolve_top_level_model_type", lambda cfg: "llama")
-    monkeypatch.setattr(ru, "add_thinking_budget_logits_processor", lambda *a, **k: None)
+    _fake_rendering(monkeypatch, rendered.append)
     monkeypatch.setattr(
-        ResponsesRequest, "to_sampling_params", lambda self, **kw: SimpleNamespace()
+        ru,
+        "_create_response",
+        lambda **kw: (
+            SimpleNamespace(id=kw["request"].request_id),
+            [
+                {
+                    "role": "assistant",
+                    "content": f"answer {kw['request'].request_id.removeprefix('resp_')}",
+                }
+            ],
+        ),
     )
+
+    async def generation_finishes() -> object:
+        return object()
 
     store = ConversationHistoryStore()
     previous = None
@@ -723,10 +736,14 @@ async def _chain_turns(
             processor=None,
             reasoning_parser=None,
         )
-        await store.store_messages(request.request_id, request._messages_to_store, None)
-        await store.store_response(
-            resp=SimpleNamespace(id=request.request_id),
-            resp_msgs=[{"role": "assistant", "content": f"answer {i}"}],
+        await ru.create_response(
+            request=request,
+            sampling_params=None,
+            model_name="m",
+            conversation_store=store,
+            generator=generation_finishes(),
+            enable_store=True,
+            use_harmony=False,
         )
         previous = request.request_id
     return rendered, await store.get_conversation_history(previous)
@@ -745,8 +762,9 @@ def _system(messages: list[dict]) -> list[str]:
         ),
         (["Be brief."] * 3, [["Be brief."]] * 3),
         (["Be brief.", None], [["Be brief."], []]),
+        (["Be brief.", ""], [["Be brief."], []]),
     ],
-    ids=["changed", "repeated", "omitted"],
+    ids=["changed", "repeated", "omitted", "empty"],
 )
 def test_a_follow_up_renders_only_its_own_instructions(
     monkeypatch: pytest.MonkeyPatch, instructions: list[str | None], expected: list[list[str]]
@@ -776,14 +794,10 @@ def test_a_system_message_sent_in_input_carries_over(monkeypatch: pytest.MonkeyP
     assert _system(rendered[1]) == ["Be brief.", "Speak like a pirate."]
 
 
-@pytest.mark.parametrize("instructions", ["Be brief.", None], ids=["with", "without"])
-def test_a_relayed_turn_stores_its_history_without_its_instructions(
-    monkeypatch: pytest.MonkeyPatch, instructions: str | None
+def test_a_relayed_turn_without_instructions_keeps_its_whole_history(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    turns = [
-        dict(input="first", instructions=instructions),
-        dict(input="next", instructions=instructions),
-    ]
+    turns = [dict(input="first"), dict(input="next")]
     _, stored = asyncio.run(_chain_turns(monkeypatch, turns, relay_last=True))
     assert stored == [
         {"role": "user", "content": "first"},
@@ -791,3 +805,19 @@ def test_a_relayed_turn_stores_its_history_without_its_instructions(
         {"role": "user", "content": "next"},
         {"role": "assistant", "content": "answer 1"},
     ]
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        {"role": "user", "content": "hi"},
+        {"role": "user", "content": "Be brief."},
+        {"role": "system", "content": "Be verbose."},
+    ],
+    ids=["user", "user-with-the-same-text", "other-system"],
+)
+def test_a_stored_turn_never_drops_a_message_other_than_its_instructions(first: dict) -> None:
+    """The message dropped from a stored turn must be its instructions, never the conversation."""
+    request = ResponsesRequest(model="m", input="hi", instructions="Be brief.")
+    with pytest.raises(AssertionError):
+        _turn_history_to_store(request, [first, {"role": "user", "content": "hi"}])
