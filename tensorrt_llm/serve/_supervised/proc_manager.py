@@ -347,16 +347,34 @@ def _pid_has_non_zombie_task(pid_str: str) -> bool:
         fields = data[rparen + 2 :].split()
         if not fields or fields[0] not in (b"Z", b"X"):
             return True
-    # Re-enumerate once to catch a worker thread handoff (old thread spawned a
-    # replacement and exited between os.listdir and reading its stat).
+    # Re-enumerate once to require a quiescent /proc/<pid>/task snapshot and
+    # re-check the leader stat. Any added or vanished TID catches worker-thread
+    # handoffs and non-leader execve() collapsing /proc/<pid>/task to {<pid>}
+    # (even if the new image spawns a worker and its leader calls pthread_exit()
+    # before we re-read stat); re-reading /proc/<pid>/stat catches leader state
+    # transitions when the TID set itself did not change.
     try:
         tids2 = os.listdir(task_dir)
     except (FileNotFoundError, ProcessLookupError):
         return False
     except OSError:
         return True
-    seen_tids = set(tids)
-    return any(tid.isdigit() and tid not in seen_tids for tid in tids2)
+    seen_tids = {tid for tid in tids if tid.isdigit()}
+    current_tids = {tid for tid in tids2 if tid.isdigit()}
+    if current_tids != seen_tids:
+        return True
+    try:
+        with open(f"/proc/{pid_str}/stat", "rb") as f:
+            leader_data = f.read()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except OSError:
+        return True
+    leader_rparen = leader_data.rfind(b")")
+    if leader_rparen == -1:
+        return True
+    leader_fields = leader_data[leader_rparen + 2 :].split()
+    return not leader_fields or leader_fields[0] not in (b"Z", b"X")
 
 
 def _scan_proc_entries_for_pgid(entries: list[str], pgid: int) -> tuple[bool | None, bool]:

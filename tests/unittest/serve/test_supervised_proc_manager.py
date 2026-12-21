@@ -1504,17 +1504,26 @@ def test_pgid_is_alive_ignores_zombie_only_group() -> None:
         return fields[0] if fields else None
 
     # 1. Zombie-only group -> False; mixed group with an unreadable live member -> True.
-    proc = subprocess.Popen([sys.executable, "-c", "pass"], process_group=0)
+    # Call os.setpgid inside the child script (instead of process_group= which requires
+    # Python 3.11+ or preexec_fn which can deadlock in multi-threaded processes).
+    proc = subprocess.Popen([sys.executable, "-c", "import os; os.setpgid(0, 0)"])
     live: subprocess.Popen[bytes] | None = None
     try:
-        _wait_until(lambda: _stat_state(proc.pid) in (b"Z", b"X"), timeout=5.0)
+        _wait_until(
+            lambda: _stat_state(proc.pid) in (b"Z", b"X") and os.getpgid(proc.pid) == proc.pid,
+            timeout=5.0,
+        )
         os.killpg(proc.pid, 0)
         assert not _pgid_is_alive(proc.pid)
 
         live = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(30)"],
-            process_group=proc.pid,
+            [
+                sys.executable,
+                "-c",
+                f"import os, time; os.setpgid(0, {proc.pid}); time.sleep(30)",
+            ]
         )
+        _wait_until(lambda: os.getpgid(live.pid) == proc.pid, timeout=5.0)
         assert _pgid_is_alive(proc.pid)
 
         real_open = open
@@ -1550,7 +1559,7 @@ def test_pgid_is_alive_ignores_zombie_only_group() -> None:
             ),
         ],
         stdin=subprocess.PIPE,
-        process_group=0,
+        start_new_session=True,
     )
     try:
         _wait_until(lambda: _stat_state(threaded.pid) == b"Z", timeout=5.0)
@@ -1578,6 +1587,7 @@ def test_pgid_is_alive_ignores_zombie_only_group() -> None:
 
         with mock.patch("os.listdir", side_effect=_handoff_listdir):
             assert _pgid_is_alive(threaded.pid)
+        assert triggered
         assert _pgid_is_alive(threaded.pid)
     finally:
         threaded.kill()
@@ -1602,6 +1612,56 @@ def test_pgid_is_alive_ignores_zombie_only_group() -> None:
         mock.patch("os.killpg"),
     ):
         assert _pgid_is_alive(10)
+
+    # 4. Non-leader execve() collapses /proc/<pid>/task from {10, 11} to {10} -> True
+    # even if the exec'd leader already called pthread_exit() (stat='Z') after spawning a worker.
+    exec_task_snapshots = iter([["10", "11"], ["10"]])
+
+    def _execve_listdir(path: str) -> list[str]:
+        if path == "/proc":
+            return ["10"]
+        if path == "/proc/10/task":
+            return next(exec_task_snapshots)
+        raise AssertionError(f"unexpected listdir path: {path}")
+
+    def _execve_open(path: str, *args, **kwargs):
+        if path in ("/proc/10/stat", "/proc/10/task/10/stat"):
+            return io.BytesIO(b"10 (leader) Z 1 10 10")
+        if path == "/proc/10/task/11/stat":
+            raise FileNotFoundError(path)
+        raise AssertionError(f"unexpected open path: {path}")
+
+    with (
+        mock.patch("os.listdir", side_effect=_execve_listdir),
+        mock.patch("builtins.open", side_effect=_execve_open),
+        mock.patch("os.killpg"),
+    ):
+        assert _pgid_is_alive(10)
+
+    # 5. Single-TID task snapshot {10} -> {10} where leader stat transitions Z -> S -> True.
+    single_stat_reads = 0
+
+    def _single_listdir(path: str) -> list[str]:
+        return ["10"]
+
+    def _single_open(path: str, *args, **kwargs):
+        nonlocal single_stat_reads
+        if path == "/proc/10/stat":
+            single_stat_reads += 1
+            if single_stat_reads == 1:
+                return io.BytesIO(b"10 (leader) Z 1 10 10")
+            return io.BytesIO(b"10 (execd) S 1 10 10")
+        if path == "/proc/10/task/10/stat":
+            return io.BytesIO(b"10 (leader) Z 1 10 10")
+        raise AssertionError(f"unexpected open path: {path}")
+
+    with (
+        mock.patch("os.listdir", side_effect=_single_listdir),
+        mock.patch("builtins.open", side_effect=_single_open),
+        mock.patch("os.killpg"),
+    ):
+        assert _pgid_is_alive(10)
+    assert single_stat_reads == 2
 
 
 def test_engine_epoch_mismatch_and_shm_token_sweep(tmp_path: Path) -> None:
