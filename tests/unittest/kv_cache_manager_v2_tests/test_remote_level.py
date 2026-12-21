@@ -33,7 +33,7 @@ import threading
 import time
 import unittest
 from dataclasses import replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Iterator, cast
 from unittest import mock
 
 import cuda.bindings.driver as drv
@@ -228,6 +228,13 @@ class _Transport:
         pool_ratio: "list[float] | None" = None,
         wait_timeout_ms: int = 60_000,
         expected_donors: int = 0,
+        *,
+        num_io_threads: int = 0,
+        keep_copy_after_restore: bool = False,
+        write_through: bool = False,
+        protected_copy_fraction: float = 1.0,
+        staging_buffer_bytes: int = 0,
+        backend_params: "dict[str, str] | None" = None,
     ):
         return RemoteCacheTierConfig(
             quota=quota,
@@ -236,8 +243,15 @@ class _Transport:
             expected_donors=expected_donors,
             pool_ratio=pool_ratio or [],
             transfer=RemoteTransferConfig(
-                transport=RemoteTransport[self.transport.upper()], timeout_ms=transfer_timeout_ms
+                transport=RemoteTransport[self.transport.upper()],
+                timeout_ms=transfer_timeout_ms,
+                backend_params=backend_params or {},
             ),
+            num_io_threads=num_io_threads,
+            keep_copy_after_restore=keep_copy_after_restore,
+            write_through=write_through,
+            protected_copy_fraction=protected_copy_fraction,
+            staging_buffer_bytes=staging_buffer_bytes,
         )
 
 
@@ -273,6 +287,17 @@ class TestRemoteMemDonor(_Transport, unittest.TestCase):
             if donor is not None:
                 donor.stop()  # a no-op once stopped
             shutil.rmtree(directory, ignore_errors=True)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _freeze_imported_gc_objects() -> Iterator[None]:
+    """Exclude pre-test imported module graphs from per-test cyclic GC scans."""
+    gc.collect()
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
 
 
 @_per_transport
@@ -1471,3 +1496,407 @@ for _name in _cases:
     setattr(TestRemoteInPlaceOfDisk, _name, getattr(base.TestNoBatching, _name))
 del _name, _cases
 TestRemoteInPlaceOfDisk = _per_transport(TestRemoteInPlaceOfDisk)
+
+
+class TestRemoteNixlAsyncIo(_Transport, base.TestKVCacheManagerV2):
+    """Asynchronous NIXL remote I/O pool, write-through, retained copies, and failure safety."""
+
+    transport = "nixl"
+    Request = base.TestNoBatching.Request
+    new_request = base.TestNoBatching.new_request
+    run_request = base.TestNoBatching.run_request
+    _run_and_close = base.TestNoBatchingDiskOptions._run_and_close
+    _run_by_block = base.TestNoBatchingDiskOptions._run_by_block
+    _assert_copies_balance = base.TestNoBatchingDiskOptions._assert_copies_balance
+
+    def _prepare_remote(
+        self,
+        gpu_quota: int,
+        host_quota: int,
+        remote_quota: int,
+        num_layers: int = 36,
+        window_size: "int | None" = 128,
+        sink_tokens: int = 1,
+        tokens_per_block: int = 32,
+        kv_buf_size: int = 32768,
+        *,
+        directory: "str | None" = None,
+        transfer_timeout_ms: int = 30_000,
+        num_io_threads: int = 4,
+        keep_copy_after_restore: bool = False,
+        write_through: bool = False,
+        protected_copy_fraction: float = 1.0,
+        staging_buffer_bytes: int = 0,
+        backend_params: "dict[str, str] | None" = None,
+    ) -> None:
+        cfg = base.create_config(
+            tokens_per_block,
+            gpu_quota,
+            host_quota,
+            remote_quota,
+            num_layers,
+            window_size,
+            sink_tokens,
+            kv_buf_size,
+        )
+        cfg = replace(
+            cfg,
+            cache_tiers=[
+                self.remote_tier(
+                    t.quota,
+                    directory=directory,
+                    transfer_timeout_ms=transfer_timeout_ms,
+                    num_io_threads=num_io_threads,
+                    keep_copy_after_restore=keep_copy_after_restore,
+                    write_through=write_through,
+                    protected_copy_fraction=protected_copy_fraction,
+                    staging_buffer_bytes=staging_buffer_bytes,
+                    backend_params=backend_params,
+                )
+                if isinstance(t, DiskCacheTierConfig)
+                else t
+                for t in cfg.cache_tiers
+            ],
+        )
+        self.cfg = cfg
+        self.engine = FakeEngine(self.cfg)
+        self.manager = KVCacheManager(self.cfg)
+
+    def test_async_nixl_io_enabled_staging_size_and_num_workers(self) -> None:
+        # Default (num_io_threads=0) keeps NIXL synchronous with the 64 MiB default staging ring.
+        self._prepare_remote(
+            32 << 20, 32 << 20, 256 << 20, num_io_threads=0, staging_buffer_bytes=0
+        )
+        self.assertFalse(_introspection.async_remote_io_enabled(self.manager))
+        self.assertEqual(_introspection.page_staging_bytes(self.manager), 64 << 20)
+        self.manager.shutdown()
+        del self.manager
+        gc.collect()
+
+        # Async pool enabled with custom staging size and NIXL num_workers backend param.
+        self._prepare_remote(
+            32 << 20,
+            32 << 20,
+            256 << 20,
+            num_io_threads=2,
+            staging_buffer_bytes=128 << 20,
+            backend_params={"num_workers": "2"},
+        )
+        self.assertTrue(_introspection.async_remote_io_enabled(self.manager))
+        self.assertEqual(_introspection.page_staging_bytes(self.manager), 128 << 20)
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        first = self.new_request(next(req_ids), None, 256, seq_len - 256)
+        self._run_and_close(first)
+        for _ in range(5):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+        prompt = first.kv_cache.committed_tokens[: seq_len // 2]
+        reuse = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
+        self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
+        self._run_and_close(reuse)
+        _introspection.wait_remote_io_idle(self.manager)
+        self.assertEqual(_introspection.remote_unquiesced_transfers(self.manager), 0)
+        self.manager.clear_reusable_blocks()
+
+    def test_async_nixl_evict_and_restore_multi_wave_parity(self) -> None:
+        # Small staging buffer (16 MiB) with 4 worker threads forces multi-wave pipelined RDMA
+        # batches and staging reclamation under pressure; FakeEngine refchecks every restored page.
+        self._prepare_remote(
+            32 << 20,
+            32 << 20,
+            512 << 20,
+            num_io_threads=4,
+            staging_buffer_bytes=16 << 20,
+        )
+        self.assertTrue(_introspection.async_remote_io_enabled(self.manager))
+        self.assertEqual(_introspection.page_staging_bytes(self.manager), 16 << 20)
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        requests = []
+        for _ in range(8):
+            req = self.new_request(next(req_ids), None, 256, seq_len - 256)
+            self._run_and_close(req)
+            requests.append(req)
+        remote_stats = self.manager.get_storage_statistics(CacheLevel(2))
+        self.assertGreater(sum(s.total - s.free for s in remote_stats), 0)
+        for req in requests[:3]:
+            prompt = req.kv_cache.committed_tokens[: seq_len // 2]
+            reuse = self.Request(
+                next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32
+            )
+            self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
+            self._run_and_close(reuse)
+        counters = _introspection.disk_copy_counters(self.manager)
+        self.assertEqual(counters["created"], 0)
+        self.assertEqual(counters["retained"], 0)
+        _introspection.wait_remote_io_idle(self.manager)
+        self.assertEqual(_introspection.remote_unquiesced_transfers(self.manager), 0)
+        self.manager.clear_reusable_blocks()
+
+    def test_remote_write_through_and_keep_copy_reuse_and_reclaim(self) -> None:
+        self._prepare_remote(
+            32 << 20,
+            32 << 20,
+            512 << 20,
+            num_io_threads=4,
+            keep_copy_after_restore=True,
+            write_through=True,
+            staging_buffer_bytes=64 << 20,
+        )
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        first = self.new_request(next(req_ids), None, 256, seq_len - 256)
+        self._run_and_close(first)
+        for _ in range(7):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+
+        filled = _introspection.disk_copy_counters(self.manager)
+        self.assertGreater(filled["write_through_pages"], 0)
+        self.assertGreater(filled["reused"], 0)
+        self._assert_copies_balance(filled)
+        remote = self.manager.get_storage_statistics(CacheLevel(2))
+        remote_resident = sum(s.total - s.free - s.retained_copies for s in remote)
+        self.assertGreater(remote_resident, 0)
+
+        # Restore the first request's prefix from remote; FakeEngine refchecks every byte and
+        # keep_copy_after_restore retains the remote copy without writing it again.
+        prompt = first.kv_cache.committed_tokens[: seq_len // 2]
+        reuse = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
+        self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
+        self._run_and_close(reuse)
+        restored = _introspection.disk_copy_counters(self.manager)
+        self.assertGreater(restored["retained"], 0)
+        remote = self.manager.get_storage_statistics(CacheLevel(2))
+        self.assertEqual(sum(s.retained_copies for s in remote), restored["retained"])
+        for stats in remote:
+            self.assertEqual(stats.available, stats.free + stats.evictable + stats.retained_copies)
+        self.assertGreater(
+            restored["created"] - filled["created"],
+            restored["write_through_pages"] - filled["write_through_pages"],
+        )
+        self._assert_copies_balance(restored)
+
+        # Push the restored prefix back down to remote: it reuses its kept copies.
+        for _ in range(4):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+        pushed = _introspection.disk_copy_counters(self.manager)
+        self.assertGreater(pushed["reused"], restored["reused"])
+        self._assert_copies_balance(pushed)
+
+        # Restore once more to verify the reused remote slots hold bit-exact KV.
+        again = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
+        self.assertGreater(again.kv_cache.num_committed_tokens, 0)
+        self._run_and_close(again)
+        _introspection.wait_remote_io_idle(self.manager)
+        self.manager.clear_reusable_blocks()
+
+    def test_remote_write_through_reuses_pending_copy(self) -> None:
+        # Keep copies pending during eviction and check reuse accounting and restored KV.
+        self._prepare_remote(
+            32 << 20,
+            32 << 20,
+            512 << 20,
+            num_io_threads=4,
+            write_through=True,
+        )
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        first = self.new_request(next(req_ids), None, 256, seq_len - 256)
+        self._run_and_close(first)
+        _introspection.delay_background_remote_writes_for_testing(self.manager, 10.0)
+        counters = {}
+        try:
+            for _ in range(4):
+                self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+                counters = _introspection.disk_copy_counters(self.manager)
+                if counters["reused_pending"] > 0:
+                    break
+        finally:
+            _introspection.delay_background_remote_writes_for_testing(self.manager, 0.0)
+        self.assertGreater(counters["write_through_pages"], 0)
+        self.assertGreater(counters["reused_pending"], 0)
+        self.assertLessEqual(counters["reused_pending"], counters["reused"])
+        self._assert_copies_balance(counters)
+
+        prompt = first.kv_cache.committed_tokens[: seq_len // 2]
+        reuse = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
+        self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
+        self._run_and_close(reuse)
+        _introspection.wait_remote_io_idle(self.manager)
+        self.manager.clear_reusable_blocks()
+
+    def test_remote_protected_copy_fraction_zero_reclaims_copies_first(self) -> None:
+        self._prepare_remote(
+            32 << 20,
+            32 << 20,
+            128 << 20,
+            num_io_threads=4,
+            keep_copy_after_restore=True,
+            write_through=True,
+            protected_copy_fraction=0.0,
+        )
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        requests = []
+        for _ in range(18):
+            requests.append(self.new_request(next(req_ids), None, 256, seq_len - 256))
+            self._run_and_close(requests[-1])
+        filled = _introspection.disk_copy_counters(self.manager)
+        self.assertEqual(filled["write_through_pages"], 0)
+        self.assertGreater(filled["write_through_skipped"], 0)
+
+        prompt = requests[-3].kv_cache.committed_tokens[: seq_len // 2]
+        reuse = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
+        self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
+        self._run_and_close(reuse)
+        restored = _introspection.disk_copy_counters(self.manager)
+        self.assertGreater(restored["created"], filled["created"])
+
+        for _ in range(3):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+        pushed = _introspection.disk_copy_counters(self.manager)
+        self.assertGreater(pushed["reclaimed"], restored["reclaimed"])
+        self._assert_copies_balance(pushed)
+        _introspection.wait_remote_io_idle(self.manager)
+        self.manager.clear_reusable_blocks()
+
+    def test_remote_async_write_failure_retires_level_without_stream_deadlock(self) -> None:
+        # Inject an async remote write failure: the worker must still publish its stream ticket
+        # (no cuStreamWaitValue64 deadlock), record the client failure, and subsequent work must
+        # retire the remote level (dropping retained copies) and keep running on GPU + host.
+        self._prepare_remote(
+            32 << 20,
+            32 << 20,
+            256 << 20,
+            num_io_threads=4,
+            keep_copy_after_restore=True,
+            write_through=True,
+        )
+        seq_len = 32 * 22
+        req_ids = itertools.count()
+        first = self.new_request(next(req_ids), None, 256, seq_len - 256)
+        self._run_and_close(first)
+        _introspection.inject_remote_write_failures_for_testing(self.manager, 1)
+        # Triggers GPU -> host eviction + background remote write-through which hits the injected failure.
+        self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+        _introspection.wait_remote_io_idle(self.manager)
+        _sync_device()
+        # Next requests trigger dropPagesOfFailedRemoteLevels and continue cleanly on GPU + host.
+        for _ in range(4):
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+        counters = _introspection.disk_copy_counters(self.manager)
+        self.assertEqual(counters["retained"], 0)
+        self._assert_copies_balance(counters)
+        self.manager.clear_reusable_blocks()
+
+    def test_remote_async_dead_donor_fails_cleanly_and_teardown_is_safe(self) -> None:
+        directory = tempfile.mkdtemp(prefix="kvcm2_async_dead_")
+        donor = _Donor(directory, 512 << 20, "nixl")
+        try:
+            self._prepare_remote(
+                32 << 20,
+                32 << 20,
+                256 << 20,
+                directory=directory,
+                transfer_timeout_ms=2_000,
+                num_io_threads=2,
+                write_through=True,
+            )
+            seq_len = 32 * 22
+            req_ids = itertools.count()
+            first = self.new_request(next(req_ids), None, 256, seq_len - 256)
+            self._run_and_close(first)
+            for _ in range(5):
+                self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+            _introspection.wait_remote_io_idle(self.manager)
+            _sync_device()
+            donor.stop()
+            # Restoring from the dead donor must fail closed with RemoteMemError without deadlocking the stream.
+            prompt = first.kv_cache.committed_tokens[: seq_len // 2]
+            kv = self.manager.create_kv_cache(None, prompt)
+            try:
+                with base.TemporaryCudaStream([]) as s:
+                    with self.assertRaises(RemoteMemError):
+                        kv.resume(cast(CudaStream, s.handle))
+                s.take_finish_event()
+                _sync_device()
+            finally:
+                with contextlib.suppress(Exception):
+                    kv.close()
+                del kv
+            # Subsequent requests run cleanly on GPU + host after the failed remote level is retired.
+            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+            self.manager.shutdown()
+            del self.manager
+        finally:
+            donor.stop()
+            if hasattr(self, "manager"):
+                with contextlib.suppress(Exception):
+                    self.manager.shutdown()
+                del self.manager
+            gc.collect()
+            base.take_poison()
+            shutil.rmtree(directory, ignore_errors=True)
+
+    def test_remote_async_timeout_keeps_staging_until_quiesced(self) -> None:
+        directory = tempfile.mkdtemp(prefix="kvcm2_async_unquiesced_")
+        tcp = {"UCX_TLS": "tcp,cuda_copy"}
+        donor = _Donor(directory, 512 << 20, "nixl", env=tcp)
+        stopped = False
+        try:
+            with mock.patch.dict(os.environ, tcp):
+                self._prepare_remote(
+                    32 << 20,
+                    32 << 20,
+                    256 << 20,
+                    directory=directory,
+                    transfer_timeout_ms=2_000,
+                    num_io_threads=2,
+                )
+            seq_len = 32 * 22
+            req_ids = itertools.count()
+            first = self.new_request(next(req_ids), None, 256, seq_len - 256)
+            self._run_and_close(first)
+            for _ in range(5):
+                self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
+            _introspection.wait_remote_io_idle(self.manager)
+            _sync_device()
+            self.assertEqual(_introspection.remote_unquiesced_transfers(self.manager), 0)
+
+            os.kill(donor.proc.pid, signal.SIGSTOP)
+            stopped = True
+            prompt = first.kv_cache.committed_tokens[: seq_len // 2]
+            kv = self.manager.create_kv_cache(None, prompt)
+            try:
+                with base.TemporaryCudaStream([]) as s:
+                    with self.assertRaisesRegex(RemoteMemError, "timed out"):
+                        kv.resume(cast(CudaStream, s.handle))
+                s.take_finish_event()
+                _sync_device()
+            finally:
+                with contextlib.suppress(Exception):
+                    kv.close()
+                del kv
+            self.assertGreaterEqual(_introspection.remote_unquiesced_transfers(self.manager), 1)
+            os.kill(donor.proc.pid, signal.SIGCONT)
+            stopped = False
+            deadline = time.monotonic() + 60
+            while (
+                _introspection.remote_unquiesced_transfers(self.manager)
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.1)
+            self.assertEqual(_introspection.remote_unquiesced_transfers(self.manager), 0)
+            self.manager.shutdown()
+            del self.manager
+        finally:
+            if stopped:
+                os.kill(donor.proc.pid, signal.SIGCONT)
+            donor.stop()
+            if hasattr(self, "manager"):
+                with contextlib.suppress(Exception):
+                    self.manager.shutdown()
+                del self.manager
+            gc.collect()
+            base.take_poison()
+            shutil.rmtree(directory, ignore_errors=True)

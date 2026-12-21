@@ -20,13 +20,15 @@ from ..._router_index import (
     input_processor_for,
     moe_eplb_mode,
     recurrent_kv_cache_managers,
+    recurrent_state_dtypes,
     recurrent_state_specs,
     routes,
 )
+from . import archs
 from .deployment import check_vision_config
 from .expert_placement import placement_slots
 
-# (world size, attention DP, MoE TP, MoE EP), all on a single node.
+# (world size, attention DP, MoE TP, MoE EP).
 _FOUR_RANK_LAYOUTS = {
     (4, False, 1, 4),
     (4, False, 2, 2),
@@ -35,6 +37,20 @@ _FOUR_RANK_LAYOUTS = {
     (4, True, 2, 2),
     (4, True, 4, 1),
 }
+_EIGHT_RANK_TP_LAYOUTS = {
+    (8, False, 1, 8),
+    (8, False, 2, 4),
+    (8, False, 4, 2),
+    (8, False, 8, 1),
+}
+_EIGHT_RANK_LAYOUTS = _EIGHT_RANK_TP_LAYOUTS | {
+    (8, True, 1, 8),
+    (8, True, 2, 4),
+    (8, True, 4, 2),
+    (8, True, 8, 1),
+}
+_EIGHT_RANK_BF16_LAYOUTS = _EIGHT_RANK_LAYOUTS
+_SM90_QUANTIZED_LAYOUTS = _FOUR_RANK_LAYOUTS | _EIGHT_RANK_LAYOUTS
 _QUANTIZED_LAYOUTS = _FOUR_RANK_LAYOUTS | {
     (1, False, 1, 1),
     (2, False, 1, 2),
@@ -58,14 +74,36 @@ _ONLINE_EPLB_LAYOUTS: dict[
 }
 
 
+def _fits_full_layouts(capability: tuple[int, int]) -> bool:
+    if capability == archs.SM_100:
+        return False
+    if capability != archs.SM_107:
+        return True
+    mem_gib = archs.device_memory_gib()
+    return mem_gib is None or mem_gib >= archs.MIN_FULL_LAYOUT_GIB
+
+
+def _allreduce_strategy_name(raw: Any) -> str:
+    if raw is None:
+        return "AUTO"
+    if isinstance(raw, AllReduceStrategy):
+        return raw.name
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        try:
+            return AllReduceStrategy(raw).name
+        except ValueError:
+            return str(raw).upper()
+    return str(raw).upper()
+
+
 @routes(NemotronShortcutTextConfig.causal_lm_architecture, has_builtin=False)
 def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int]) -> type:
     from tensorrt_llm._torch.pyexecutor.model_loader import effective_mamba_ssm_cache_dtype
 
     cfg = model_config.pretrained_config
     mapping = model_config.mapping
-    if compute_capability not in ((10, 0), (10, 3)):
-        raise NoTarget("The text decoder requires SM100 or SM103.")
+    if not archs.served(compute_capability):
+        raise NoTarget(f"The text decoder requires {archs.served_names()}.")
     if llm_args.attn_backend != "TRTLLM":
         raise NoTarget("Nemotron Shortcut requires attn_backend='TRTLLM'.")
     if llm_args.torch_compile_config is not None:
@@ -102,15 +140,63 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
     if model_config.torch_dtype != torch.bfloat16:
         raise NoTarget("The text decoder requires BF16 activations.")
     quant = model_config.quant_config.quant_algo
-    if compute_capability == (10, 0):
-        # With GB200 HBM the checkpoint weights need two ranks for NVFP4 and four for MXFP8.
-        if quant is None:
-            raise NoTarget("The BF16 Nemotron Shortcut checkpoint requires four SM103 GPUs.")
+    if compute_capability == archs.SM_90:
+        min_sm90_gib = archs.MIN_SM90_FULL_LAYOUT_GIB
+        mem_gib = archs.device_memory_gib()
+        if mem_gib is not None and mem_gib < min_sm90_gib:
+            if quant is None and mapping.world_size < 16:
+                raise NoTarget(
+                    f"The BF16 Nemotron Shortcut checkpoint requires 16 GPUs (PP2 x TP8) on SM90 "
+                    f"GPUs with less than {min_sm90_gib} GiB (H100, H100 NVL, H20)."
+                )
+            if quant == QuantAlgo.MXFP8 and mapping.world_size < 8:
+                raise NoTarget(
+                    f"The MXFP8 Nemotron Shortcut checkpoint requires at least eight GPUs on SM90 "
+                    f"GPUs with less than {min_sm90_gib} GiB (H100, H100 NVL, H20)."
+                )
+            if quant == QuantAlgo.MIXED_PRECISION and mapping.world_size < 8:
+                raise NoTarget(
+                    f"The NVFP4 Nemotron Shortcut checkpoint requires at least eight GPUs on SM90 "
+                    f"GPUs with less than {min_sm90_gib} GiB (H100, H100 NVL, H20)."
+                )
+        # H200 GPUs (>= 100 GiB) require at least eight ranks for BF16 and four for MXFP8/NVFP4.
+        if quant is None and mapping.world_size < 8:
+            raise NoTarget(
+                "The BF16 Nemotron Shortcut checkpoint requires at least eight GPUs on SM90."
+            )
         if quant == QuantAlgo.MXFP8 and mapping.world_size < 4:
-            raise NoTarget("The MXFP8 Nemotron Shortcut checkpoint requires four GPUs on SM100.")
+            raise NoTarget(
+                "The MXFP8 Nemotron Shortcut checkpoint requires at least four GPUs on SM90."
+            )
+        if quant == QuantAlgo.MIXED_PRECISION and mapping.world_size < 4:
+            raise NoTarget(
+                "The NVFP4 Nemotron Shortcut checkpoint requires at least four GPUs on SM90."
+            )
+    elif not _fits_full_layouts(compute_capability):
+        # With GB200 HBM, or on SM107 parts with less than MIN_FULL_LAYOUT_GIB, the
+        # checkpoint weights need two ranks for NVFP4 and four for MXFP8; SM100 runs
+        # BF16 only on eight GPUs (2x4).
+        min_gib = archs.MIN_FULL_LAYOUT_GIB
+        if quant is None:
+            if compute_capability == archs.SM_100:
+                if mapping.world_size < 8:
+                    raise NoTarget(
+                        "BF16 Nemotron Shortcut checkpoint requires eight GPUs (2x4) on SM100."
+                    )
+            else:
+                raise NoTarget(
+                    f"The BF16 Nemotron Shortcut checkpoint requires four SM103 or SM107 GPUs "
+                    f"with at least {min_gib} GiB of memory each."
+                )
+        if quant == QuantAlgo.MXFP8 and mapping.world_size < 4:
+            raise NoTarget(
+                f"The MXFP8 Nemotron Shortcut checkpoint requires four GPUs on SM100 or on "
+                f"SM107 parts with less than {min_gib} GiB of memory."
+            )
         if quant == QuantAlgo.MIXED_PRECISION and mapping.world_size < 2:
             raise NoTarget(
-                "The NVFP4 Nemotron Shortcut checkpoint requires at least two GPUs on SM100."
+                f"The NVFP4 Nemotron Shortcut checkpoint requires at least two GPUs on SM100 or "
+                f"on SM107 parts with less than {min_gib} GiB of memory."
             )
     kv_quant = engine_kv_cache_quant_algo(model_config, llm_args)
     if kv_quant is not None and (
@@ -120,9 +206,19 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             "Quantized KV requires the mixed-precision checkpoint with sparse attention "
             "and NVFP4 pages."
         )
-    if cfg.index_topk is not None and cfg.index_topk % 4:
-        raise NoTarget("Token-sparse attention requires a positive top-k divisible by four.")
     cache = llm_args.kv_cache_config
+    if cfg.index_topk is not None:
+        if cfg.index_topk <= 0 or cfg.index_topk % 4:
+            raise NoTarget("Token-sparse attention requires a positive top-k divisible by four.")
+        if cfg.index_head_dim < 16 or (cfg.index_head_dim & (cfg.index_head_dim - 1)):
+            raise NoTarget(
+                "Token-sparse attention requires index_head_dim >= 16 and a power of two."
+            )
+        tpb = cache.tokens_per_block
+        if tpb < 16 or (tpb & (tpb - 1)):
+            raise NoTarget(
+                "Token-sparse attention requires kv_cache_config.tokens_per_block >= 16 and a power of two."
+            )
     if cache.max_attention_window is not None:
         raise NoTarget(
             "Nemotron Shortcut requires full-context KV retention; set "
@@ -146,29 +242,150 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         raise NoTarget(
             "The text decoder requires FP32 recurrent state without stochastic rounding."
         )
-    if (
+    # MV2-EXCEPTION(routing): 2x4 BF16 TP8 uses NCCL (1x8 SM103 stays AUTO).
+    is_8gpu_bf16 = (
+        compute_capability in ((10, 0), (10, 3))
+        and quant is None
+        and mapping.pp_size == 1
+        and mapping.tp_size == 8
+        and mapping.world_size == 8
+    )
+    bf16_2x4 = is_8gpu_bf16 and mapping.gpus_per_node == 4
+    admitted_8gpu = bf16_2x4 or (
+        is_8gpu_bf16 and compute_capability == (10, 3) and mapping.gpus_per_node == 8
+    )
+    if is_8gpu_bf16:
+        from tensorrt_llm._utils import mpi_disabled
+
+        if getattr(llm_args, "orchestrator_type", None) in ("ray", "rpc") or mpi_disabled():
+            raise NoTarget(
+                "8-GPU BF16 requires the default MPI orchestrator (see NVIDIA/TensorRT-LLM#23559)."
+            )
+        if not admitted_8gpu:
+            raise NoTarget(
+                f"8-GPU BF16 supports only 2x4 (SM100/SM103) and 1x8 (SM103); "
+                f"got {compute_capability}, gpus_per_node={mapping.gpus_per_node}."
+            )
+    sm90_bf16_pp2 = (
+        compute_capability == (9, 0)
+        and quant is None
+        and mapping.pp_size == 2
+        and mapping.tp_size == 8
+        and mapping.world_size == 16
+        and mapping.gpus_per_node > 0
+        and mapping.gpus_per_node % mapping.tp_size == 0
+        and not mapping.enable_attention_dp
+    )
+    if sm90_bf16_pp2:
+        if spec is not None:
+            raise NoTarget(
+                "The 16-GPU SM90 BF16 PP2 decoder does not support speculative decoding yet."
+            )
+        if (
+            mapping.attn_cp_size != 1
+            or mapping.moe_tp_size * mapping.moe_ep_size != mapping.tp_size
+            or mapping.enable_lm_head_tp_in_adp
+            or mapping.dwdp_enabled
+        ):
+            raise NoTarget("The 16-GPU SM90 BF16 decoder requires PP2 x TP8 with MoE TP/EP=8.")
+    elif (
         mapping.world_size != mapping.tp_size
         or mapping.attn_cp_size != 1
         or mapping.moe_tp_size * mapping.moe_ep_size != mapping.world_size
         or mapping.enable_lm_head_tp_in_adp
         or mapping.dwdp_enabled
-        or mapping.is_multi_node()
+        or (mapping.is_multi_node() and not bf16_2x4)
     ):
-        raise NoTarget("The text decoder requires single-node attention TP or DP with MoE TP/EP.")
-    if not mapping.enable_attention_dp and mapping.tp_size > 1:
-        for raw in (
-            getattr(llm_args, "allreduce_strategy", None),
-            getattr(model_config, "allreduce_strategy", None),
+        raise NoTarget(
+            "The text decoder requires single-node attention TP/DP or 2x4 eight-rank BF16 PP1."
+        )
+    if compute_capability == archs.SM_90 and getattr(
+        llm_args, "enable_return_routed_experts", False
+    ):
+        raise NoTarget("SM90 Nemotron Shortcut does not support enable_return_routed_experts=True.")
+    if admitted_8gpu:
+        if getattr(llm_args, "enable_return_routed_experts", False):
+            raise NoTarget("8-GPU BF16 does not support enable_return_routed_experts=True.")
+        if spec is not None:
+            if getattr(spec, "use_relaxed_acceptance_for_thinking", False):
+                raise NoTarget(
+                    "8-GPU BF16 MTP does not support use_relaxed_acceptance_for_thinking."
+                )
+            if spec.draft_len_schedule is not None or spec.max_concurrency is not None:
+                raise NoTarget("8-GPU BF16 MTP requires a fixed draft length.")
+            if (
+                mapping.enable_attention_dp
+                and spec.acceptance_rate_window_size
+                and spec.acceptance_rate_threshold is not None
+            ):
+                raise NoTarget(
+                    "8-GPU BF16 attention-DP MTP does not support acceptance-rate cutoffs."
+                )
+    if compute_capability == archs.SM_90 and spec is not None and mapping.enable_attention_dp:
+        if spec.draft_len_schedule is not None or spec.max_concurrency is not None:
+            raise NoTarget("SM90 attention-DP MTP requires a fixed draft length.")
+        if spec.acceptance_rate_window_size and spec.acceptance_rate_threshold is not None:
+            raise NoTarget("SM90 attention-DP MTP does not support acceptance-rate cutoffs.")
+    num_layers = len(cfg.block_types)
+    if num_layers < mapping.pp_size:
+        raise NoTarget("The checkpoint has fewer layers than pipeline stages.")
+    if mapping.pp_partition is not None:
+        part = mapping.pp_partition
+        if (
+            not isinstance(part, (list, tuple))
+            or len(part) != mapping.pp_size
+            or not all(isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in part)
+            or sum(part) != num_layers
         ):
+            raise NoTarget(
+                f"Invalid pp_partition {part!r} for {num_layers} layers across "
+                f"{mapping.pp_size} pipeline stages."
+            )
+        if mapping.pp_size > 1 and model_config.lora_config is not None:
+            pp = mapping.pp_size
+            expected = [num_layers // pp + (1 if r < num_layers % pp else 0) for r in range(pp)]
+            if list(part) != expected:
+                raise NoTarget(
+                    f"Pipeline-parallel LoRA requires a uniform pp_partition matching {expected}."
+                )
+    if not mapping.enable_attention_dp and mapping.tp_size > 1:
+        raw_llm = getattr(llm_args, "allreduce_strategy", None)
+        raw_mc = getattr(model_config, "allreduce_strategy", None)
+        for raw in (raw_llm, raw_mc):
             if raw is None:
                 continue
-            name = raw.name if isinstance(raw, AllReduceStrategy) else str(raw).upper()
+            name = _allreduce_strategy_name(raw)
             if name in ("UB", "LOWPRECISION"):
                 raise NoTarget(
                     f"allreduce_strategy={name} is not supported by the direct all-reduce path."
                 )
+        if (
+            compute_capability == (9, 0)
+            and mapping.pp_size == 1
+            and mapping.world_size == 8
+            and mapping.tp_size == 8
+            and not mapping.is_multi_node()
+        ):
+            from tensorrt_llm._torch.distributed.allreduce_helper import (
+                force_all_reduce_deterministic,
+            )
+            from tensorrt_llm._utils import mpi_disabled
+
+            mc_name = _allreduce_strategy_name(raw_mc)
+            effective_ar = mc_name if mc_name != "AUTO" else _allreduce_strategy_name(raw_llm)
+            if (
+                not force_all_reduce_deterministic()
+                and effective_ar not in ("NCCL", "NCCL_SYMMETRIC")
+                and (getattr(llm_args, "orchestrator_type", None) == "ray" or mpi_disabled())
+            ):
+                raise NoTarget(
+                    "Single-node 8-rank SM90 attention-TP requires MPI or allreduce_strategy=NCCL."
+                )
     lb = model_config.moe_load_balancer
-    online_eplb = moe_eplb_mode(model_config) == "online"
+    eplb_mode = moe_eplb_mode(model_config)
+    online_eplb = eplb_mode == "online"
+    if admitted_8gpu and eplb_mode == "static" and lb is not None and lb.num_slots is None:
+        raise NoTarget("8-GPU BF16 static EPLB requires explicit num_slots.")
     try:
         placement_slots(
             model_config,
@@ -251,7 +468,7 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
     ):
         raise NoTarget("The checkpoint has unsupported mixer, residual or expert settings.")
     layout = (
-        mapping.world_size,
+        mapping.tp_size if sm90_bf16_pp2 else mapping.world_size,
         mapping.enable_attention_dp,
         mapping.moe_tp_size,
         mapping.moe_ep_size,
@@ -279,19 +496,50 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
                 f"quant={quant}, layout={layout}."
             )
     if quant is None:
-        if layout not in _FOUR_RANK_LAYOUTS:
+        if compute_capability == (9, 0):
+            if layout not in _EIGHT_RANK_TP_LAYOUTS:
+                raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")
+            if media:
+                from .bf16__sm_90__default.multimodal import (
+                    ShortcutBf16Sm90ForConditionalGenerationV2,
+                )
+
+                return ShortcutBf16Sm90ForConditionalGenerationV2
+            from .bf16__sm_90__default.modeling import ShortcutBf16Sm90ForCausalLM
+
+            return ShortcutBf16Sm90ForCausalLM
+        allowed = _EIGHT_RANK_BF16_LAYOUTS if admitted_8gpu else _FOUR_RANK_LAYOUTS
+        if layout not in allowed:
             raise NoTarget(f"Unsupported BF16 text decoder mapping: {layout}.")
         if media:
-            from .bf16__sm_103__default.multimodal import ShortcutBf16ForConditionalGeneration
+            from .bf16__sm_10x__default.multimodal import ShortcutBf16ForConditionalGenerationV2
 
-            return ShortcutBf16ForConditionalGeneration
-        from .bf16__sm_103__default.modeling import ShortcutBf16ForCausalLM
+            return ShortcutBf16ForConditionalGenerationV2
+        from .bf16__sm_10x__default.modeling import ShortcutBf16ForCausalLM
 
         return ShortcutBf16ForCausalLM
     if quant == QuantAlgo.MXFP8:
         recipe = model_config.quant_config
         if "group_size" in recipe.model_fields_set and recipe.group_size not in (None, 32):
             raise NoTarget("The MXFP8 text decoder requires 32-element scale blocks.")
+        if compute_capability == (9, 0):
+            if layout not in _SM90_QUANTIZED_LAYOUTS:
+                raise NoTarget(f"Unsupported MXFP8 text decoder mapping: {layout}.")
+            from .mxfp8__sm_90__default.weights import plan_weights
+
+            try:
+                plan_weights(model_config)
+            except ValueError as error:
+                raise NoTarget(str(error)) from error
+            if media:
+                from .mxfp8__sm_90__default.multimodal import (
+                    ShortcutMxfp8Sm90ForConditionalGenerationV2,
+                )
+
+                return ShortcutMxfp8Sm90ForConditionalGenerationV2
+            from .mxfp8__sm_90__default.modeling import ShortcutMxfp8Sm90ForCausalLM
+
+            return ShortcutMxfp8Sm90ForCausalLM
         if layout not in _QUANTIZED_LAYOUTS or mapping.world_size == 1:
             raise NoTarget(f"Unsupported MXFP8 text decoder mapping: {layout}.")
         from .mxfp8__sm_10x__default.weights import plan_weights
@@ -301,13 +549,45 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         except ValueError as error:
             raise NoTarget(str(error)) from error
         if media:
-            from .mxfp8__sm_10x__default.multimodal import ShortcutMxfp8ForConditionalGeneration
+            from .mxfp8__sm_10x__default.multimodal import ShortcutMxfp8ForConditionalGenerationV2
 
-            return ShortcutMxfp8ForConditionalGeneration
+            return ShortcutMxfp8ForConditionalGenerationV2
         from .mxfp8__sm_10x__default.modeling import ShortcutMxfp8ForCausalLM
 
         return ShortcutMxfp8ForCausalLM
     if quant == QuantAlgo.MIXED_PRECISION:
+        if (
+            getattr(model_config, "lm_head_output_dtype", None) is not None
+            or getattr(llm_args, "lm_head_output_dtype", "auto") != "auto"
+        ):
+            raise NoTarget(
+                "The mixed-precision FP8 output head does not support explicit lm_head_output_dtype."
+            )
+        if compute_capability == (9, 0):
+            if getattr(model_config, "force_dynamic_quantization", False) or getattr(
+                llm_args, "force_dynamic_quantization", False
+            ):
+                raise NoTarget(
+                    "The SM90 mixed-precision decoder uses calibrated static FP8 scales and does "
+                    "not support force_dynamic_quantization=True."
+                )
+            if layout not in _SM90_QUANTIZED_LAYOUTS:
+                raise NoTarget(f"Unsupported mixed-precision text decoder mapping: {layout}.")
+            from .nvfp4__sm_90__default.weights import plan_weights
+
+            try:
+                plan_weights(model_config)
+            except ValueError as error:
+                raise NoTarget(str(error)) from error
+            if media:
+                from .nvfp4__sm_90__default.multimodal import (
+                    ShortcutNvfp4Sm90ForConditionalGenerationV2,
+                )
+
+                return ShortcutNvfp4Sm90ForConditionalGenerationV2
+            from .nvfp4__sm_90__default.modeling import ShortcutNvfp4Sm90ForCausalLM
+
+            return ShortcutNvfp4Sm90ForCausalLM
         if layout not in _QUANTIZED_LAYOUTS:
             raise NoTarget(f"Unsupported mixed-precision text decoder mapping: {layout}.")
         from .nvfp4__sm_10x__default.weights import plan_weights
@@ -317,9 +597,9 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
         except ValueError as error:
             raise NoTarget(str(error)) from error
         if media:
-            from .nvfp4__sm_10x__default.multimodal import ShortcutNvfp4ForConditionalGeneration
+            from .nvfp4__sm_10x__default.multimodal import ShortcutNvfp4ForConditionalGenerationV2
 
-            return ShortcutNvfp4ForConditionalGeneration
+            return ShortcutNvfp4ForConditionalGenerationV2
         from .nvfp4__sm_10x__default.modeling import ShortcutNvfp4ForCausalLM
 
         return ShortcutNvfp4ForCausalLM
@@ -334,6 +614,20 @@ def input_processor(config: Any) -> type | None:
     from .multimodal import ShortcutInputProcessor
 
     return ShortcutInputProcessor
+
+
+@recurrent_state_dtypes(
+    NemotronShortcutTextConfig.model_type,
+    NemotronShortcutTextConfig.media_model_type,
+    architectures=(NemotronShortcutTextConfig.causal_lm_architecture,),
+)
+def recurrent_state_dtype(
+    pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype:
+    """Use the requested or checkpoint cache dtype, defaulting to GDP's FP32 accumulation dtype."""
+    from tensorrt_llm._torch.pyexecutor.config_utils import resolve_ssm_cache_dtype
+
+    return requested_dtype or resolve_ssm_cache_dtype(pretrained_config) or torch.float32
 
 
 @recurrent_state_specs(NemotronShortcutTextConfig.causal_lm_architecture)

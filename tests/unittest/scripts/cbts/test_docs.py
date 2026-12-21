@@ -60,14 +60,20 @@ _CPU_STAGE_NAMES = set(
 )
 
 
-def _docs_rule() -> DocsRule:
+def _docs_rule(
+    cpu_tests: tuple[str, ...] = (
+        "unittest/tools",
+        "unittest/usage -k telemetry",
+        "unittest/_torch/memory",
+    ),
+) -> DocsRule:
     yaml_index = YAMLIndex()
     yaml_index.blocks = [
         Block(
             yaml_stem=CPU_TEST_YAML_STEM,
             block_index=0,
             condition={},
-            tests=["unittest/tools", "unittest/usage -k telemetry", "unittest/_torch/memory"],
+            tests=list(cpu_tests),
         ),
         Block(
             yaml_stem="l0_h100",
@@ -170,6 +176,15 @@ def test_docs_rule_preserves_registered_consumers_without_unrelated_cpu_tests() 
     )
 
 
+def test_docs_rule_skips_a_directory_entry_that_ignores_the_consumer() -> None:
+    schema_test = "unittest/llmapi/test_trtllm_serve_config_schemas.py"
+    rule = _docs_rule((f"unittest/llmapi --ignore={schema_test}", schema_test))
+    result = rule.apply(PRInputs(changed_files=["docs/source/conf.py"], diffs={}))
+
+    assert result is not None and result.scope == "docsonly"
+    assert result.block_filters == {(CPU_TEST_YAML_STEM, 0): {schema_test: {schema_test}}}
+
+
 def test_docs_rule_routes_non_docs_markdown_to_docs_build_only() -> None:
     result = DocsRule(YAMLIndex(), {}).apply(
         PRInputs(changed_files=["README.md", "examples/eagle/guide.rst"], diffs={})
@@ -199,6 +214,21 @@ def test_documentation_does_not_trigger_backend_rules() -> None:
     assert not _is_openengine_claim("tensorrt_llm/grpc/openengine/guide.rst")
     assert not _is_spec_claim("examples/eagle/guide.rst")
     assert not _is_vg_claim("examples/visual_gen/guide.rst")
+
+
+def test_agent_flow_packaged_markdown_triggers_agent_flow_stage() -> None:
+    path = (
+        "agent-flow/agent_flow/workflows/trtllm_modeling_v2/"
+        "agents/skills/trtllm-modeling-v2-features/references/features.md"
+    )
+    assert _is_agent_flow_claim(path)
+    result = Selector({}).run(
+        PRInputs(changed_files=[path], diffs={}),
+        [_docs_rule(), AgentFlowRule(YAMLIndex(), {})],
+    )
+
+    assert result.scope == "testsonly"
+    assert result.affected_stages == {DOCS_STAGE, AGENT_FLOW_STAGE}
 
 
 def test_modeling_v2_entries_cover_unit_and_accuracy_tests() -> None:
@@ -656,6 +686,7 @@ def test_out_of_scope_rule_preserves_non_lint_and_ambiguous_toml_impact(
         ".claude/skills/trtllm-test-specialist/references/test_config_template.yaml",
         ".claude/new-config.yaml",
         ".claude/scripts/new-helper.py",
+        ".agents/skills/trtllm-invalid-case-cleanup/evals/evals.json",
         "skills/trtllm-serve-config-guide/SKILL.md",
         "skills/trtllm-serve-config-guide/BENCHMARK.md",
         "skills/trtllm-serve-config-guide/skill.oms.sig",

@@ -190,13 +190,19 @@ worker failure during executor-worker startup runs
 - **Trigger and limits:** The 60 s grace period covers the entire
   `MpiPoolSession.shutdown()` call. For default (`wait_shutdown=False`) pools,
   `shutdown()` returns once active tasks finish and the pool disconnects, so if
-  all peers disconnect within 60 s, `LLM(...)` raises the initialization
-  exception normally and a worker that stalls while exiting after disconnect is
-  not signaled by `abort()`. For `wait_shutdown=True` pools, the bounded 30 s
+  all peers disconnect and disarm the completion future under `_abort_lock`
+  before the watchdog acquires `_abort_lock` (or `release_exit_joins()` marks
+  the session abandoned first), `abort()` is skipped, `LLM(...)` raises the
+  initialization exception normally, and a worker that stalls while exiting
+  after disconnect is not signaled. Conversely, once the watchdog acquires
+  `_abort_lock` after timeout with the future still pending and the session not
+  abandoned, it runs local termination and `MPI_Abort(1)` even if disconnect
+  completes concurrently. For `wait_shutdown=True` pools, the bounded 30 s
   post-disconnect exit poll runs inside `shutdown()`, so `abort()` fires if
-  disconnect plus that exit poll exceed the 60 s grace period (for example, a
-  50 s disconnect followed by >10 s waiting for process exit triggers `abort()`,
-  whereas a fast disconnect followed by a 30 s exit stall finishes within 60 s).
+  disconnect plus that exit poll exceed the 60 s grace period and the watchdog
+  wins `_abort_lock` (for example, a 50 s disconnect followed by >10 s waiting
+  for process exit triggers `abort()`, whereas a fast disconnect followed by a
+  30 s exit stall finishes within 60 s).
 - **Result on timeout:** `MpiPoolSession.abort()` attempts best-effort
   `SIGKILL` through positively verified Linux pidfd handles to local workers on
   the same host and PID namespace, then calls `MPI_Abort(1)` on the parent
@@ -205,10 +211,11 @@ worker failure during executor-worker startup runs
   worker remains blocked past the grace period; workers that cannot be verified
   locally can remain alive.
 - **Interrupts and settings:** An interrupt of the 60 s wait on the main thread
-  (for example Ctrl-C / `KeyboardInterrupt`) disarms a pending abort watchdog
-  so `MPI_Abort(1)` does not run (if the watchdog has already timed out before
-  the interrupt completes the disarm future, `abort()` can still run and the
-  caller is not guaranteed to regain control). When disarmed in time, the
+  (for example Ctrl-C / `KeyboardInterrupt`) disarms the completion future
+  under `_abort_lock` so `MPI_Abort(1)` does not run if disarm wins
+  `_abort_lock` before the watchdog enters `abort()` (if the watchdog wins
+  `_abort_lock` first, `abort()` still runs and the caller is not guaranteed to
+  regain control). When disarmed in time, the
   caller gets that exception and the log has the initialization error. The
   parent process does not stop the workers after an interrupt; a worker that is
   still blocked can continue to run and hold its GPU memory until you or the

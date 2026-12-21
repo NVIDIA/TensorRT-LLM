@@ -702,7 +702,7 @@ def _cell_ids(cells) -> list[str]:
 
 @pytest.mark.parametrize(
     "cell",
-    [pytest.param(c, marks=pytest.mark.large) if c.spec.get("large") else c for c in op.CELLS],
+    [pytest.param(c, marks=pytest.mark.post_merge) if c.spec.get("large") else c for c in op.CELLS],
     ids=_cell_ids(op.CELLS),
 )
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811

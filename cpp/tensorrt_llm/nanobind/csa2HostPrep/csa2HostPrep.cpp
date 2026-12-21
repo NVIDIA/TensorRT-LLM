@@ -15,17 +15,10 @@
  * limitations under the License.
  */
 
-// Native host helpers for CSA2 and forward metadata preparation: fused step page-table mapping
-// checks, per-sequence attention host lengths, and interval page-mapping checks.
+// Native host helpers for CSA2 page tables, context plans and forward metadata.
 //
-// Each helper reads plain integers, integer sequences, and contiguous CPU NumPy buffers, writes
-// only caller-provided output buffers, and declines via its return status (0 or None) on bounds,
-// overlap, or overflow conditions so the Python path can decide. Typed ndarray parameters use
-// noconvert() and raise TypeError on dtype/layout mismatch (handled by the Python wrappers).
-// Integer arithmetic follows NumPy int64 / int32 semantics without signed-overflow UB.
-//
-// Helpers must hold the GIL because they access CPython objects (nb::handle, PyList/PyTuple,
-// PyLong). Do not add gil_scoped_release.
+// Helpers decline unsupported inputs so the caller can use the Python implementation.
+// Release the GIL only around loops that access native storage with live owners.
 
 #include "tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.h"
 
@@ -36,9 +29,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -55,12 +50,31 @@ constexpr size_t kInlineSmallCapacity = 256U;
 constexpr size_t kInlineBatchCapacity = 1024U;
 constexpr int64_t kCompressorStateRatio = 2;
 constexpr size_t kScratchRangeWidth = 2U;
+constexpr size_t kPageScanChunk = 64U;
 
 using I64Array = nb::ndarray<int64_t const, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 using I32Array = nb::ndarray<int32_t const, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 using I32Out = nb::ndarray<int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+using U64Array = nb::ndarray<uint64_t const, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+using BoolOut = nb::ndarray<bool, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
 using ScratchRanges = nb::ndarray<int32_t const, nb::ndim<3>, nb::c_contig, nb::device::cpu>;
 using HostTable = nb::ndarray<int32_t const, nb::ndim<4>, nb::c_contig, nb::device::cpu>;
+using I64Matrix = nb::ndarray<int64_t const, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
+
+template <typename T>
+bool isAligned(T const* data)
+{
+    return reinterpret_cast<uintptr_t>(data) % alignof(T) == 0;
+}
+
+nb::ndarray<nb::numpy, int64_t, nb::ndim<2>, nb::c_contig> makeI64Matrix(size_t rows, size_t columns)
+{
+    auto data = std::make_unique_for_overwrite<int64_t[]>(rows * columns);
+    auto* const ptr = data.get();
+    nb::capsule const owner(ptr, [](void* p) noexcept { delete[] static_cast<int64_t*>(p); });
+    data.release();
+    return {ptr, {rows, columns}, owner};
+}
 
 inline bool checkedAddI64(int64_t a, int64_t b, int64_t& out)
 {
@@ -86,6 +100,86 @@ inline bool buffersOverlap(void const* a, size_t aBytes, void const* b, size_t b
     uintptr_t const aStart = reinterpret_cast<uintptr_t>(a);
     uintptr_t const bStart = reinterpret_cast<uintptr_t>(b);
     return aStart < bStart + bBytes && bStart < aStart + aBytes;
+}
+
+//! Python integer floor division. The caller excludes zero and INT64_MIN / -1.
+constexpr int64_t pyFloorDiv(int64_t numerator, int64_t denominator)
+{
+    auto const remainder = numerator % denominator;
+    return numerator / denominator - (remainder != 0 && (remainder < 0) != (denominator < 0));
+}
+
+//! Keep the page checks in sync with CSA2TrtllmMetadata._steady_pages_moved.
+//! Return 1 for a steady batch, 0 for a discontinuity, or -1 to defer to NumPy.
+//! Only the caller-owned moved array is written, and only a return of 1 publishes it.
+int decodePageChanges(I64Array starts, I64Array capacities, I64Array lengths, U64Array versions, I64Array oldStarts,
+    I64Array oldCapacities, U64Array oldVersions, I64Array rows, int64_t block, int64_t window, int64_t maxSeqLen,
+    BoolOut moved)
+{
+    auto const count = starts.shape(0);
+    bool const remapped = rows.shape(0) != 0;
+    if (block == 0 || window < 0 || maxSeqLen <= 0 || lengths.shape(0) != count || capacities.shape(0) != count
+        || versions.shape(0) != count || oldStarts.shape(0) != count || oldCapacities.shape(0) != count
+        || oldVersions.shape(0) != count || moved.shape(0) != count || (remapped && rows.shape(0) != count))
+    {
+        return -1;
+    }
+    auto const validInput = [&](auto const& input)
+    { return isAligned(input.data()) && !buffersOverlap(input.data(), input.nbytes(), moved.data(), moved.nbytes()); };
+    if (!validInput(starts) || !validInput(capacities) || !validInput(lengths) || !validInput(versions)
+        || !validInput(oldStarts) || !validInput(oldCapacities) || !validInput(oldVersions) || !validInput(rows))
+    {
+        return -1;
+    }
+
+    nb::gil_scoped_release release;
+    // Valid endpoints lie in [-1, maxSeqLen). With a nonnegative window, only
+    // shifting by INT64_MAX from -1 could produce INT64_MIN.
+    if (block == -1 && window == std::numeric_limits<int64_t>::max())
+    {
+        return -1;
+    }
+    auto const unsignedBlock = static_cast<uint64_t>(block);
+    bool const powerOfTwo = block > 0 && std::has_single_bit(unsignedBlock);
+    auto const shift = std::countr_zero(unsignedBlock);
+    auto const page = [=](int64_t position) { return powerOfTwo ? position >> shift : pyFloorDiv(position, block); };
+    for (size_t index = 0; index < count; ++index)
+    {
+        auto const start = starts(index);
+        auto const length = lengths(index);
+        auto const capacity = capacities(index);
+        if (start < 0 || length < 0 || start > maxSeqLen || length > maxSeqLen - start || capacity < 0
+            || capacity > maxSeqLen)
+        {
+            return -1;
+        }
+        int64_t const oldRow = remapped ? rows(index) : static_cast<int64_t>(index);
+        if (oldRow == -1)
+        {
+            moved(index) = true;
+            continue;
+        }
+        if (oldRow < 0 || static_cast<uint64_t>(oldRow) >= count)
+        {
+            return -1;
+        }
+        auto const oldStart = oldStarts(oldRow);
+        auto const oldCapacity = oldCapacities(oldRow);
+        if (oldStart < 0 || oldStart > maxSeqLen || oldCapacity < 0 || oldCapacity > maxSeqLen)
+        {
+            return -1;
+        }
+        auto const advance = start - oldStart;
+        if (advance < 0 || advance > length)
+        {
+            return 0;
+        }
+        auto const last = start + length - 1;
+        auto const oldLast = last - advance;
+        moved(index) = versions(index) != oldVersions(oldRow) || page(last) != page(oldLast)
+            || page(last - window) != page(oldLast - window) || page(capacity - 1) != page(oldCapacity - 1);
+    }
+    return 1;
 }
 
 // Check whether every column in [colBegin, colEnd) is mapped either in the base host row
@@ -733,6 +827,192 @@ int intervalsMapped(HostTable host, nb::handle hostPoolsObj, nb::handle scratchP
     return 1;
 }
 
+// Pack [first query rows | SWA offsets | main offsets] for the SWA-only plan and each owner.
+nb::object sharedTables(I64Array lengths, I64Matrix counts, int64_t window)
+{
+    size_t const requests = lengths.shape(0);
+    size_t const owners = counts.shape(0);
+    if (counts.shape(1) != requests || window <= 0 || !isAligned(lengths.data()) || !isAligned(counts.data())
+        || requests > (std::numeric_limits<size_t>::max() - 2) / 3)
+    {
+        return nb::none();
+    }
+    size_t const columns = 3 * requests + 2;
+    if (owners >= std::numeric_limits<size_t>::max() / sizeof(int64_t) / columns)
+    {
+        return nb::none();
+    }
+
+    auto packed = makeI64Matrix(owners + 1, columns);
+    int64_t* const first = packed.data();
+    int64_t* const swa = first + requests;
+    int64_t* const main = swa + requests + 1;
+    std::vector<int64_t> totals(owners + 1, 0);
+    bool const valid = [&]
+    {
+        nb::gil_scoped_release release;
+        int64_t queries = 0;
+        swa[0] = 1;
+        for (size_t i = 0; i < requests; ++i)
+        {
+            int64_t const length = lengths(i);
+            first[i] = length == 0 ? 0 : queries;
+            swa[i + 1] = swa[i];
+            int64_t span;
+            if (length < 0 || !checkedAddI64(queries, length, queries)
+                || (length != 0
+                    && (!checkedAddI64(length, window - 1, span) || !checkedAddI64(swa[i], span, swa[i + 1]))))
+            {
+                return false;
+            }
+        }
+        int64_t const swaEnd = swa[requests];
+        std::fill_n(main, requests + 1, swaEnd);
+        for (size_t owner = 0; owner < owners; ++owner)
+        {
+            int64_t* const row = first + (owner + 1) * columns;
+            std::copy_n(first, 2 * requests + 1, row);
+            int64_t* const offsets = row + 2 * requests + 1;
+            offsets[0] = swaEnd;
+            for (size_t i = 0; i < requests; ++i)
+            {
+                int64_t const count = lengths(i) == 0 ? 0 : counts(owner, i);
+                if (count < 0 || !checkedAddI64(offsets[i], count, offsets[i + 1]))
+                {
+                    return false;
+                }
+            }
+            totals[owner + 1] = offsets[requests] - swaEnd;
+        }
+        return true;
+    }();
+    if (!valid)
+    {
+        return nb::none();
+    }
+    nb::list mainRows;
+    for (int64_t const total : totals)
+    {
+        mainRows.append(nb::int_(total));
+    }
+    return nb::make_tuple(packed, swa[requests] - 1, mainRows);
+}
+
+nb::object batchLastPages(HostTable host, I32Array hostPoolOf, I32Array pools, I32Array rows, I64Array inverse,
+    int64_t width, int32_t bad, nb::handle scratchObj)
+{
+    size_t const count = rows.shape(0);
+    size_t const poolCount = pools.shape(0);
+    size_t const specs = inverse.shape(0);
+    if (width <= 0 || host.shape(2) == 0 || host.shape(3) == 0 || !isAligned(host.data())
+        || !isAligned(hostPoolOf.data()) || !isAligned(pools.data()) || !isAligned(rows.data())
+        || !isAligned(inverse.data())
+        || (count != 0 && std::max(poolCount, specs) > std::numeric_limits<size_t>::max() / sizeof(int64_t) / count))
+    {
+        return nb::none();
+    }
+    ScratchRanges scratch;
+    bool const hasScratch = !scratchObj.is_none();
+    if (hasScratch
+        && (!nb::try_cast<ScratchRanges>(scratchObj, scratch, /*convert=*/false)
+            || scratch.shape(2) != kScratchRangeWidth || scratch.shape(1) < count || !isAligned(scratch.data())))
+    {
+        return nb::none();
+    }
+    // Snapshot the indices used for pointer arithmetic before releasing the GIL.
+    std::vector<std::pair<size_t, size_t>> poolIds;
+    poolIds.reserve(poolCount);
+    for (size_t i = 0; i < poolCount; ++i)
+    {
+        int32_t const pool = pools(i);
+        if (pool < 0 || static_cast<size_t>(pool) >= hostPoolOf.shape(0)
+            || (hasScratch && static_cast<size_t>(pool) >= scratch.shape(0)))
+        {
+            return nb::none();
+        }
+        int32_t const hostPool = hostPoolOf(pool);
+        if (hostPool < 0 || static_cast<size_t>(hostPool) >= host.shape(0))
+        {
+            return nb::none();
+        }
+        poolIds.emplace_back(pool, hostPool);
+    }
+    std::vector<size_t> specToPool;
+    specToPool.reserve(specs);
+    for (size_t i = 0; i < specs; ++i)
+    {
+        int64_t const pool = inverse(i);
+        if (pool < 0 || static_cast<size_t>(pool) >= poolCount)
+        {
+            return nb::none();
+        }
+        specToPool.push_back(static_cast<size_t>(pool));
+    }
+    std::vector<size_t> rowIds;
+    rowIds.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+    {
+        int32_t const row = rows(i);
+        if (row < 0 || static_cast<size_t>(row) >= host.shape(1))
+        {
+            return nb::none();
+        }
+        rowIds.push_back(static_cast<size_t>(row));
+    }
+
+    auto last = makeI64Matrix(specs, count);
+    size_t const limit = std::min(static_cast<size_t>(width), host.shape(3));
+    size_t const rowStride = host.shape(2) * host.shape(3);
+    size_t const poolStride = host.shape(1) * rowStride;
+    int32_t const* const table = host.data();
+    if (count != 0 && specs != 0)
+    {
+        auto unique = std::make_unique_for_overwrite<int64_t[]>(poolCount * count);
+        std::array<int32_t, kPageScanChunk> unmapped;
+        unmapped.fill(bad);
+        nb::gil_scoped_release release;
+        for (size_t p = 0; p < poolCount; ++p)
+        {
+            auto const& [pool, hostPool] = poolIds[p];
+            for (size_t row = 0; row < count; ++row)
+            {
+                size_t scratchLast = 0;
+                if (hasScratch)
+                {
+                    int64_t const begin = scratch(pool, row, 0);
+                    int64_t const end = scratch(pool, row, 1);
+                    if (begin < end && begin < width)
+                    {
+                        scratchLast = static_cast<size_t>(std::max<int64_t>(0, std::min(end, width)));
+                    }
+                }
+                int32_t const* const page = table + hostPool * poolStride + rowIds[row] * rowStride;
+                size_t column = limit;
+                if (column > scratchLast && page[column - 1] == bad)
+                {
+                    --column;
+                    // Skip runs of unmapped pages in bulk before searching the final chunk.
+                    while (column - scratchLast >= unmapped.size()
+                        && std::equal(unmapped.begin(), unmapped.end(), page + column - unmapped.size()))
+                    {
+                        column -= unmapped.size();
+                    }
+                    while (column > scratchLast && page[column - 1] == bad)
+                    {
+                        --column;
+                    }
+                }
+                unique[p * count + row] = std::max(column, scratchLast);
+            }
+        }
+        for (size_t spec = 0; spec < specs; ++spec)
+        {
+            std::copy_n(unique.get() + specToPool[spec] * count, count, last.data() + spec * count);
+        }
+    }
+    return last.cast();
+}
+
 } // namespace
 
 void initBindings(nb::module_& m)
@@ -751,6 +1031,15 @@ void initBindings(nb::module_& m)
     m.def("intervals_mapped", &intervalsMapped, nb::arg("host").noconvert(), nb::arg("host_pools"),
         nb::arg("scratch_pools"), nb::arg("batch_rows"), nb::arg("row_ids"), nb::arg("begin"), nb::arg("counts"),
         nb::arg("limit"), nb::arg("bad"), nb::arg("scratch").none());
+    m.def("shared_tables", &sharedTables, nb::arg("lengths").noconvert(), nb::arg("counts").noconvert(),
+        nb::arg("window"));
+    m.def("batch_last_pages", &batchLastPages, nb::arg("host").noconvert(), nb::arg("host_pool_of").noconvert(),
+        nb::arg("pools").noconvert(), nb::arg("rows").noconvert(), nb::arg("inverse").noconvert(), nb::arg("width"),
+        nb::arg("bad"), nb::arg("scratch").none());
+    m.def("decode_page_changes", &decodePageChanges, nb::arg("starts").noconvert(), nb::arg("capacities").noconvert(),
+        nb::arg("lengths").noconvert(), nb::arg("versions").noconvert(), nb::arg("old_starts").noconvert(),
+        nb::arg("old_capacities").noconvert(), nb::arg("old_versions").noconvert(), nb::arg("rows").noconvert(),
+        nb::arg("block"), nb::arg("window"), nb::arg("max_seq_len"), nb::arg("moved").noconvert());
 }
 
 } // namespace tensorrt_llm::nanobind::csa2_host_prep

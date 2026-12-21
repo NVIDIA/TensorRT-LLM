@@ -47,6 +47,8 @@ from .interface import (
     _FORCE_ACCEPT_RNG_SLOT_STRIDE,
     SpecMetadata,
     SpecWorkerBase,
+    _force_accept_params,
+    _real_draft_rows,
 )
 from .vocab_parallel import markov_sampled_chain, tp_pair_exchange
 
@@ -796,6 +798,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         # Whether this replicated BF16 head can capture the temperature-only Gumbel-Max graph.
         self._supports_fused_target_gumbel: bool = False
         # Instance-owned key workspace for fused target verification (isolated from other streams).
+        self._sm103_argmax_rows = 0
         self._fused_target_keys: Optional[torch.Tensor] = None
         self._retired_fused_target_keys: list[torch.Tensor] = []
         # The draft model of the last forward, boxed so it is not registered as a submodule, and the
@@ -868,7 +871,8 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 # rank keeps its draft length: the acceptance-rate gate can stop one rank alone. The
                 # group head computes BF16 logits, so a head with another output dtype stays replicated.
                 if not (
-                    spec.use_rejection_sampling
+                    group_size not in (2, 4, 8)
+                    or spec.use_rejection_sampling
                     or spec.enable_penalty
                     or (
                         spec.acceptance_rate_window_size
@@ -988,7 +992,7 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         self, lm_head: nn.Module, attn_metadata: Any, spec_metadata: SpecMetadata
     ) -> bool:
         """Whether this replicated BF16 verify step skips logits materialization via fused
-        CuTe-DSL argmax (greedy) or exact Block-32/64 Gumbel-Max (temperature-only)."""
+        BF16 argmax (greedy) or exact Block-32/64 Gumbel-Max (temperature-only)."""
         self._fused_target_tokens = None
         if not self._supports_replicated_bf16_head(lm_head):
             return False
@@ -1029,8 +1033,11 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                 self._fused_target_keys is None
                 or self._fused_target_keys.device != weight.device
                 or self._fused_target_keys.numel() < rows
-                or not is_bf16_argmax_ready(
-                    rows, lm_head.num_embeddings, weight.device, gumbel=is_temp_only
+                or (
+                    (is_temp_only or rows > self._sm103_argmax_rows)
+                    and not is_bf16_argmax_ready(
+                        rows, lm_head.num_embeddings, weight.device, gumbel=is_temp_only
+                    )
                 )
             ):
                 return False
@@ -1176,6 +1183,16 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
                     valid_n=valid_n,
                     keys=key_buf,
                 )
+            elif rows <= self._sm103_argmax_rows:
+                from ..kernels.blackwell.argmax_epilogue import (
+                    _ensure_bf16_aligned,
+                    argmax_tokens_from_keys,
+                )
+
+                torch.ops.trtllm.bf16_head_argmax_keys_sm103(
+                    _ensure_bf16_aligned(normalized), lm_head.weight, valid_n, 0, key_buf
+                )
+                tokens = argmax_tokens_from_keys(key_buf[:rows])
             else:
                 tokens = bf16_head_argmax(normalized, lm_head.weight, valid_n=valid_n, keys=key_buf)
             self._fused_target_tokens = tokens
@@ -1585,21 +1602,17 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
         else:
             target_tokens = self._sample_tokens_for_batch(logits, spec_metadata, 0, num_gens)
             target_tokens = target_tokens.reshape(-1).contiguous()
-        # TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS, as _apply_force_accepted_tokens.
+        params = _force_accept_params(self, K, spec_metadata, device)
         force_base, force_frac = None, 0.0
-        if self.force_num_accepted_tokens != 0.0 and not (
-            spec_metadata.is_cuda_graph and not torch.cuda.is_current_stream_capturing()
-        ):
-            int_part = int(self.force_num_accepted_tokens)
-            frac_part = self.force_num_accepted_tokens - int_part
-            force_base = min(int_part + 1, K + 1)
-            if frac_part > 0.0 and force_base < K + 1:
-                self._ensure_force_accept_rng_state(device)
+        if params is not None:
+            force_base, _, force_frac = params
+            if force_frac > 0.0:
+                # Advance before acceptance, including graph replays with direct Markov inputs.
                 self._force_accept_rng_counter += 1
-                force_frac = frac_part
         force = dict(
             force_base=force_base,
             force_frac=force_frac,
+            real_draft_rows=_real_draft_rows(spec_metadata, num_gens),
             rng_pool=self._force_accept_rng_pool,
             rng_counter=self._force_accept_rng_counter,
             rng=(

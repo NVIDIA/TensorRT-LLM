@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -46,6 +46,8 @@ from tensorrt_llm._torch.modeling_v2._features import (
     BasicFeature,
     MoeLoadBalancer,
     PrefillCudaGraph,
+    ReturnRoutedExperts,
+    Sleep,
 )
 from tensorrt_llm._torch.modeling_v2._router_index import (
     _RESOLVED_MODES,
@@ -317,20 +319,25 @@ def _model_config(
 ):
     """The loaded config. Its KV-cache algorithm is the checkpoint's own: FP8 for
     DeepSeek-R1-0528-NVFP4, GLM-5.2-NVFP4 and Mistral-Large-4-1T-A52B-NVFP4, none (a bf16
-    pool) for the others."""
+    pool) for the others. The Qwen3.8-Flash-Next-NVFP4 composite uses MIXED_PRECISION;
+    unquantized Qwen4-35B-A3B weights route separately."""
     mapping = Mapping(**mapping_kwargs) if mapping_kwargs else Mapping()
+    architecture = pretrained_config.architectures[0]
     if kv_cache_quant_algo is _CHECKPOINT_KV:
-        fp8_kv = pretrained_config.architectures[0] in (
+        fp8_kv = architecture in (
             "DeepseekV3ForCausalLM",
             "GlmMoeDsaForCausalLM",
             "MistralLarge4ForCausalLM",
         )
         kv_cache_quant_algo = QuantAlgo.FP8 if fp8_kv else None
+    quant_algo = (
+        QuantAlgo.MIXED_PRECISION if architecture == "Qwen4ExpForConditionalGeneration" else None
+    )
     return ModelConfig(
         pretrained_config=pretrained_config,
         mapping=mapping,
         spec_config=spec_config,
-        quant_config=QuantConfig(kv_cache_quant_algo=kv_cache_quant_algo),
+        quant_config=QuantConfig(quant_algo=quant_algo, kv_cache_quant_algo=kv_cache_quant_algo),
         sparse_attention_config=(
             DeepSeekSparseAttentionConfig(index_n_heads=32, index_head_dim=128, index_topk=2048)
             if pretrained_config.architectures[0] == "GlmMoeDsaForCausalLM"
@@ -2437,12 +2444,23 @@ def _m31_route(monkeypatch):
     import types
 
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
+    from tensorrt_llm._torch.moe.core.mega_moe.workspace import SymmWorkspace
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
 
-    for directory, name in _M31_TARGETS.values():
+    for topology, (directory, name) in _M31_TARGETS.items():
         stub = types.ModuleType(f"{_M3_TARGETS}.{directory}.modeling")
-        setattr(stub, name, type(name, (), {"__module__": stub.__name__}))
+        attrs: dict[str, object] = {"__module__": stub.__name__}
+        if topology == "dep":
+            attrs["opt_in_feature_checks"] = (ReturnRoutedExperts, Sleep)
+            attrs["sleep_blocked_reason"] = SymmWorkspace.CHECKPOINT_BLOCKED_REASON
+        setattr(stub, name, type(name, (), attrs))
         monkeypatch.setitem(sys.modules, stub.__name__, stub)
     monkeypatch.setattr(routing, "_quant_algo", lambda _config: QuantAlgo.MXFP8)
+    monkeypatch.setattr(op, "IS_MEGAMOE_OP_AVAILABLE", True)
+    monkeypatch.delenv("ENABLE_PERFECT_ROUTER", raising=False)
+    monkeypatch.delenv("MEGAMOE_COMBINE_FORMAT", raising=False)
+    monkeypatch.delenv("MEGAMOE_TACTIC_AUTOTUNE", raising=False)
+    monkeypatch.delenv("MEGAMOE_UGPU_LAYOUT", raising=False)
     monkeypatch.delenv("TRTLLM_DISAGG_ROLE", raising=False)
     monkeypatch.delenv("TRTLLM_M3_KV_POOL_ZERO_INIT", raising=False)
     return routing
@@ -2450,17 +2468,154 @@ def _m31_route(monkeypatch):
 
 def _m31_model_config(topology="tp2", spec_config=None, layout=None, kv_checkpoint=None):
     """The M3.1 checkpoint as ``route`` reads it: text shape, layout, declared expert quantization and mapping."""
-    from types import SimpleNamespace
+    text_config = _m3_text_config(**(layout or _M31_LAYOUT))
+    quant_config_dict = None
+    if topology == "dep":
+        experts = QuantConfig(quant_algo=QuantAlgo.NVFP4, group_size=16)
+        quant_config_dict = {
+            f"model.layers.{idx}.block_sparse_moe.experts": experts
+            for idx in range(text_config["num_hidden_layers"])
+        }
 
-    return SimpleNamespace(
-        pretrained_config=SimpleNamespace(
-            text_config=_m3_text_config(**(layout or _M31_LAYOUT)),
+    return ModelConfig(
+        pretrained_config=PretrainedConfig(
+            architectures=["MiniMaxM3SparseForConditionalGeneration"],
+            text_config=text_config,
             quantization_config=_M31_QUANTIZATION,
         ),
         mapping=Mapping(**(topology if isinstance(topology, dict) else _M31_LAYOUTS[topology])),
+        lora_config=None,
+        quant_config_dict=quant_config_dict,
+        moe_backend="MEGAMOE_CUTEDSL" if topology == "dep" else "AUTO",
         spec_config=spec_config,
         quant_config=QuantConfig(kv_cache_quant_algo=kv_checkpoint),
     )
+
+
+@pytest.mark.parametrize(
+    "name, value, reason",
+    [
+        ("MEGAMOE_TACTIC_AUTOTUNE", "1", "fixed MegaMoE tactics"),
+        ("MEGAMOE_UGPU_LAYOUT", "expert_half", "UGPU_LAYOUT"),
+    ],
+)
+def test_minimax_m3_1_dep_rejects_unsupported_launches(
+    _m31_route, monkeypatch, name, value, reason
+):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(NoTarget, match=reason):
+        _m31_route.route(_m31_model_config("dep"), _m3_llm_args("auto", "nvfp4"), (10, 7))
+
+
+@pytest.mark.parametrize("combine", ["bf16", "32e4m3xe8m0", "16e2m1xbf16"])
+def test_minimax_m3_1_dep_accepts_megamoe_combine_formats(
+    _m31_route: ModuleType, monkeypatch: pytest.MonkeyPatch, combine: str
+) -> None:
+    monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", combine)
+    target = _m31_route.route(_m31_model_config("dep"), _m3_llm_args("auto", "nvfp4"), (10, 7))
+    assert target.__name__ == _M31_TARGETS["dep"][1]
+
+
+@pytest.mark.usefixtures("_on_sm107")
+@pytest.mark.parametrize(
+    "available, combine, reason",
+    [
+        (False, "bf16", "MegaMoE CuTe DSL is unavailable: missing dependency"),
+        (True, "32e5m2xe8m0", "Unsupported MEGAMOE_COMBINE_FORMAT='32e5m2xe8m0'"),
+    ],
+)
+def test_minimax_m3_1_dep_declines_unusable_megamoe_before_loading(
+    _m31_route: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    available: bool,
+    combine: str,
+    reason: str,
+) -> None:
+    from tensorrt_llm._torch.models.modeling_minimaxm3 import MiniMaxM3VLForConditionalGeneration
+    from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
+
+    if not available:
+        monkeypatch.setattr(op, "IS_MEGAMOE_OP_AVAILABLE", False)
+        monkeypatch.setattr(op, "MEGAMOE_OP_UNAVAILABLE_REASON", "missing dependency")
+    monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", combine)
+    config = _m31_model_config("dep")
+    assert modeling_v2_resolve(config, _m3_llm_args("auto", "nvfp4")) is None
+    assert AutoModelForCausalLM._resolve_class(config) is MiniMaxM3VLForConditionalGeneration
+    with pytest.raises(ValueError, match=reason):
+        modeling_v2_resolve(config, _m3_llm_args("require", "nvfp4"))
+    other = _m31_route.route(_m31_model_config("dep2ctx"), _m3_llm_args("auto", "nvfp4"), (10, 7))
+    assert other.__name__ == _M31_TARGETS["dep2ctx"][1]
+
+
+@pytest.mark.parametrize(
+    "backend, sharded_head, reason",
+    [
+        ("CUTLASS", False, "MEGAMOE_CUTEDSL"),
+        ("megamoe_cutedsl", False, "MEGAMOE_CUTEDSL"),
+        ("MEGAMOE_CUTEDSL", True, "replicated lm_head"),
+    ],
+)
+def test_minimax_m3_1_dep_checks_backend_and_lm_head(
+    _m31_route: ModuleType, backend: str, sharded_head: bool, reason: str
+) -> None:
+    config = _m31_model_config("dep")
+    config.moe_backend = backend
+    config.mapping.enable_lm_head_tp_in_adp = sharded_head
+    with pytest.raises(NoTarget, match=reason):
+        _m31_route.route(config, _m3_llm_args("auto", "nvfp4"), (10, 7))
+
+
+@pytest.mark.usefixtures("_on_sm107", "_m31_route")
+def test_minimax_m3_1_dep_does_not_ignore_a_requested_placement() -> None:
+    config = _balanced(_m31_model_config("dep"), "static", num_slots=136)
+    _declined(
+        config,
+        dict(
+            kv_cache_config=dict(dtype="nvfp4"),
+            moe_config=dict(load_balancer=config.moe_load_balancer),
+        ),
+        match="moe_config.load_balancer without an active balancer",
+    )
+
+
+@pytest.mark.usefixtures("_on_sm107", "_m31_route")
+@pytest.mark.parametrize(
+    "options, reason",
+    [
+        ({"enable_return_routed_experts": True}, "enable_return_routed_experts"),
+        ({"sleep_config": {}}, "sleep_config.*MegaMoE symmetric workspace"),
+    ],
+)
+def test_minimax_m3_1_dep_advanced_features(options: dict, reason: str) -> None:
+    kwargs = dict(kv_cache_config=dict(dtype="nvfp4"), **options)
+    _declined(_m31_model_config("dep"), kwargs, match=f"Sm107Dep does not support {reason}")
+    other = modeling_v2_resolve(_m31_model_config("tp4"), _llm_args("require", **kwargs))
+    assert other is not None and other.__name__ == _M31_TARGETS["tp4"][1]
+
+
+@pytest.mark.usefixtures("_on_sm107", "_m31_route")
+def test_minimax_m3_1_dep_declines_perfect_router_before_feature_checks() -> None:
+    kwargs = dict(
+        kv_cache_config=dict(dtype="nvfp4"), env_overrides={"ENABLE_PERFECT_ROUTER": "expert_ids"}
+    )
+    with _router_index.without_feature_checks():
+        _declined(_m31_model_config("dep"), kwargs, match="ENABLE_PERFECT_ROUTER='expert_ids'")
+    other = modeling_v2_resolve(_m31_model_config("tp4"), _llm_args("require", **kwargs))
+    assert other is not None and other.__name__ == _M31_TARGETS["tp4"][1]
+
+
+@pytest.mark.parametrize("changed", ["expert_format", "excluded", "lora"])
+def test_minimax_m3_1_dep_checks_each_routed_layer(_m31_route, changed):
+    config = _m31_model_config("dep")
+    prefix = "model.layers.3.block_sparse_moe.experts"
+    if changed == "expert_format":
+        config.quant_config_dict[prefix] = QuantConfig(quant_algo=QuantAlgo.MXFP8)
+    elif changed == "excluded":
+        config.quant_config.exclude_modules = [prefix]
+    else:
+        config.lora_config = SimpleNamespace(lora_target_modules=["moe_gate"])
+    with pytest.raises(NoTarget, match="LoRA on routed experts" if changed == "lora" else prefix):
+        _m31_route.route(config, _m3_llm_args("auto", "nvfp4"), (10, 7))
 
 
 def _m31_dspark(tmp_path, **drafter):

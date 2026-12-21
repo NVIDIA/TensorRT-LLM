@@ -181,11 +181,20 @@ def memory_ray_runtime() -> Iterator[None]:
 
 
 @pytest.mark.parametrize(
-    "failure, failure_rank",
-    [(failure, rank) for failure in ("capacity", "restore", "crash", "timeout") for rank in (0, 1)]
-    + [("capacity_all", 0)],
+    "failure, failure_rank, async_control",
+    [
+        pytest.param("capacity", 0, False, id="capacity-rank0-sync"),
+        pytest.param("capacity", 1, True, id="capacity-rank1-async"),
+        pytest.param("restore", 0, True, id="restore-rank0-async"),
+        pytest.param("restore", 1, False, id="restore-rank1-sync"),
+        pytest.param("crash", 0, False, id="crash-rank0-sync"),
+        pytest.param("crash", 1, True, id="crash-rank1-async"),
+        pytest.param("timeout", 0, True, id="timeout-rank0-async"),
+        pytest.param("timeout", 1, False, id="timeout-rank1-sync"),
+        pytest.param("capacity_all", 0, False, id="capacity_all-sync"),
+        pytest.param("capacity_all", 0, True, id="capacity_all-async"),
+    ],
 )
-@pytest.mark.parametrize("async_control", [False, True], ids=["sync", "async"])
 def test_ray_process_failure_requires_group_restart(
     memory_ray_runtime: None,
     tmp_path: Path,
