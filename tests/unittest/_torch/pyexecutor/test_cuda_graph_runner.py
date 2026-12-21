@@ -2018,40 +2018,110 @@ def test_capture_failure_rollback_in_encoder_and_breakable_runners(
     bcg_runner._graphs = {1: SimpleNamespace(_break_functions=[break_fn])}
 
     def _failing_engine_forward() -> None:
+        bcg_promoted.append("forward")
         break_fn.graphs["new_break"] = SimpleNamespace(reset=lambda: bcg_resets.append("new_break"))
         raise RuntimeError("second break failed")
 
     with pytest.raises(RuntimeError, match="second break failed"):
         bcg_runner.capture_break_graphs(_failing_engine_forward)
-    assert bcg_promoted == ["promote"]
+    assert bcg_promoted == ["promote", "forward"]
     assert bcg_resets == ["new_break"]
     assert list(break_fn.graphs.keys()) == ["existing"]
     assert bcg_abandoned == [(51, 1)]
     assert bcg_runner._break_graph_pool is None
 
-    # 4. BreakableCUDAGraphRunner.clear() releases both _memory_pool and _break_graph_pool
-    #    NCCL window owners and calls torch.cuda.empty_cache() when GPU state was held.
-    clear_events: list[object] = []
+
+@pytest.mark.cpu_only
+def test_breakable_runner_clear_releases_both_pools_after_graph_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.pyexecutor import breakable_cuda_graph_runner as bcg_runner_mod
+
+    runner = bcg_runner_mod.BreakableCUDAGraphRunner(
+        torch.nn.Identity(), capture_on_current_stream=True
+    )
+    pool = (12345, 67890)
+    break_pool = (54321, 98765)
+    events: list[object] = []
+    runner._graphs[4] = SimpleNamespace(reset=lambda: events.append("reset"))
+    runner._memory_pool = pool
+    runner._break_graph_pool = break_pool
     monkeypatch.setattr(
         bcg_runner_mod,
         "release_nccl_window_graph_owner",
-        lambda pool: clear_events.append(("release", pool)),
+        lambda released_pool: events.append(("release", released_pool)),
     )
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: clear_events.append("empty_cache"))
-    bcg_runner._graphs = {1: SimpleNamespace(reset=lambda: clear_events.append("reset"))}
-    bcg_runner._captured_num_tokens = [1]
-    bcg_runner._outputs = {}
-    bcg_runner._inputs = {}
-    bcg_runner._buffer_inputs = {}
-    bcg_runner._shared_output = None
-    bcg_runner._memory_pool = (52, 1)
-    bcg_runner._break_graph_pool = (53, 1)
-    bcg_runner._capture_on_current_stream = False
-    bcg_runner.clear()
-    assert clear_events == ["reset", ("release", (52, 1)), ("release", (53, 1)), "empty_cache"]
-    assert bcg_runner._memory_pool is None
-    assert bcg_runner._break_graph_pool is None
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+
+    runner.clear()
+
+    assert events == ["reset", ("release", pool), ("release", break_pool), "empty_cache"]
+    assert runner._memory_pool is None
+    assert runner._break_graph_pool is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fail_at", [None, "capture_begin", "body", "capture_end"])
+def test_graphed_break_capture_binds_and_unwinds_nccl_window_graph_owner(
+    monkeypatch: pytest.MonkeyPatch, fail_at: str | None
+) -> None:
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import breakable_cuda_graph as bcg
+
+    events: list[object] = []
+    pool = (777, 1)
+
+    @contextlib.contextmanager
+    def _record_owner(bound_pool: object):
+        events.append(("owner_enter", bound_pool))
+        try:
+            yield
+        finally:
+            events.append(("owner_exit", bound_pool))
+
+    class _FakeGraph:
+        def capture_begin(self, *, pool: object) -> None:
+            events.append(("capture_begin", pool))
+            if fail_at == "capture_begin":
+                raise RuntimeError("capture_begin boom")
+
+        def capture_end(self) -> None:
+            events.append("capture_end")
+            if fail_at == "capture_end":
+                raise RuntimeError("capture_end boom")
+
+        def reset(self) -> None:
+            events.append("reset")
+
+    monkeypatch.setattr(bcg, "nccl_window_graph_owner", _record_owner)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", _FakeGraph)
+
+    calls = {"n": 0}
+
+    def _body() -> None:
+        calls["n"] += 1
+        events.append(("body", calls["n"]))
+        if fail_at == "body" and calls["n"] == 2:
+            raise RuntimeError("body boom")
+
+    graphed_break = bcg._GraphedBreak(_body, _body, lambda: "key")
+    if fail_at is None:
+        graphed_break(capture_pool=pool)
+        assert events == [
+            ("body", 1),
+            ("owner_enter", pool),
+            ("capture_begin", pool),
+            ("body", 2),
+            "capture_end",
+            ("owner_exit", pool),
+        ]
+        assert "key" in graphed_break.graphs
+    else:
+        with pytest.raises(RuntimeError, match=f"{fail_at} boom"):
+            graphed_break(capture_pool=pool)
+        assert ("owner_exit", pool) in events
+        assert "reset" in events
+        assert events.index(("owner_exit", pool)) < events.index("reset")
+        assert "key" not in graphed_break.graphs
 
 
 @pytest.mark.cpu_only

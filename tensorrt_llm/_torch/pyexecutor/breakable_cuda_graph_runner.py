@@ -587,12 +587,6 @@ class BreakableCUDAGraphRunner:
     def clear(self, *, release_nccl_window_owners: bool = True) -> None:
         if self._state != BreakableCUDAGraphRunnerState.IDLE:
             raise RuntimeError(f"Cannot clear BCG while runner is {self._state.value}")
-        had_gpu_state = bool(
-            self._graphs
-            or self._memory_pool is not None
-            or self._break_graph_pool is not None
-            or self._shared_output is not None
-        )
         for graph in self._graphs.values():
             graph.reset()
         if release_nccl_window_owners:
@@ -615,5 +609,4 @@ class BreakableCUDAGraphRunner:
         self._break_graph_pool = None
         if self._capture_on_current_stream:
             self._capture_stream = None
-        if had_gpu_state and torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        torch.cuda.empty_cache()
