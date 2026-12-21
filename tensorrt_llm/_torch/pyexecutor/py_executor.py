@@ -3853,12 +3853,14 @@ class PyExecutor:
             if on_error is not None:
                 on_error(exc)
 
-        self._direct_postproc_sender = DirectPostprocSender(
-            offload_cfg,
-            self.dist.rank,
-            on_error=_handle_sender_error,
-            on_retire_client_ids=on_retire_client_ids,
-            rank0_control_addr=rank0_control_addr)
+        sender = DirectPostprocSender(offload_cfg,
+                                      self.dist.rank,
+                                      on_error=_handle_sender_error,
+                                      on_retire_client_ids=on_retire_client_ids,
+                                      rank0_control_addr=rank0_control_addr,
+                                      auto_start=False)
+        self._direct_postproc_sender = sender
+        sender.start()
         self._direct_postproc_latched = True
 
     def _retire_direct_ended_group(self,

@@ -452,7 +452,7 @@ class TestIpcBasics:
         assert self._close_within(self._orphaned_sender(linger_ms=0), timeout=10) < 0.5
 
     def test_hmac_frame_rejection_short_and_forged(self):
-        """Signed ZeroMqQueue rejects short and forged frames with HmacVerificationError."""
+        """Signed ZeroMqQueue drops invalid frames on bound listeners and raises on clients."""
         from tensorrt_llm.executor.ipc import HmacVerificationError
 
         rx = ZeroMqQueue(socket_type=zmq.PAIR, is_server=True, is_async=False, name="hmac_rx")
@@ -469,9 +469,14 @@ class TestIpcBasics:
             tx.put({"ok": 1})
             assert rx.get(timeout=2.0) == {"ok": 1}
             for bad in (b"short", b"payload" + b"\x00" * 32):
+                # Bound listeners drop unauthenticated frames and continue serving valid ones.
                 tx.socket.send(bad)
+                tx.put({"ok": 2})
+                assert rx.get(timeout=2.0) == {"ok": 2}
+                # Connected clients raise HmacVerificationError on short/forged frames.
+                rx.socket.send(bad)
                 with pytest.raises(HmacVerificationError, match="HMAC verification failed"):
-                    rx.get(timeout=2.0)
+                    tx.get(timeout=2.0)
         finally:
             for q in (tx, rx):
                 if q.socket is not None:

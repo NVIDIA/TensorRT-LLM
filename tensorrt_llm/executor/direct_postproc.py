@@ -156,19 +156,53 @@ def _close_zmq(socks: list[zmq.Socket], ctx: zmq.Context, linger: Optional[int] 
         pass
 
 
-def arm_parent_death_signal(expected_ppid: int) -> None:
-    """Ask the Linux kernel to SIGTERM this child if its parent coordinator exits."""
+def arm_parent_death_signal(expected_ppid: int, sig: int = signal.SIGTERM) -> None:
+    """Ask the Linux kernel to send ``sig`` if this child's parent coordinator exits."""
     if sys.platform != "linux":
         return
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
     pr_set_pdeathsig = 1
     ctypes.set_errno(0)
-    rc = libc.prctl(pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0)
+    rc = libc.prctl(pr_set_pdeathsig, int(sig), 0, 0, 0)
     if rc != 0:
         err = ctypes.get_errno() or 1
         raise OSError(err, f"prctl(PR_SET_PDEATHSIG) failed: {os.strerror(err)}")
     if os.getppid() != expected_ppid:
-        os.kill(os.getpid(), signal.SIGTERM)
+        os.kill(os.getpid(), sig)
+
+
+def offload_tcp_keepalive_socket_options() -> dict[int, int]:
+    """Return TCP keepalive ZMQ socket options for cross-node offload sockets."""
+    opts: dict[int, int] = {}
+    for attr, value in (
+        ("TCP_KEEPALIVE", 1),
+        ("TCP_KEEPALIVE_IDLE", 5),
+        ("TCP_KEEPALIVE_INTVL", 2),
+        ("TCP_KEEPALIVE_CNT", 3),
+    ):
+        opt = getattr(zmq, attr, None)
+        if isinstance(opt, int):
+            opts[opt] = value
+    return opts
+
+
+def poll_zmq_monitor_events(monitor_sock: Optional[zmq.Socket]) -> list[tuple[int, int]]:
+    """Drain non-blocking ``(event, value)`` pairs from a ZMQ socket monitor."""
+    if monitor_sock is None:
+        return []
+    events: list[tuple[int, int]] = []
+    while True:
+        try:
+            frames = monitor_sock.recv_multipart(flags=zmq.NOBLOCK)
+        except zmq.Again:
+            break
+        except zmq.ZMQError:
+            break
+        if not frames or len(frames[0]) < 6:
+            continue
+        ev_id, val = struct.unpack("=HI", frames[0][:6])
+        events.append((int(ev_id), int(val)))
+    return events
 
 
 def probe_tcp_endpoint(ep: str, timeout_s: float = 1.0) -> bool:
@@ -184,13 +218,74 @@ def probe_tcp_endpoint(ep: str, timeout_s: float = 1.0) -> bool:
         return False
 
 
+def _is_loopback_ipv4(ip: str) -> bool:
+    try:
+        return ipaddress.ip_address(ip.strip("[]")).is_loopback
+    except ValueError:
+        return ip.startswith("127.")
+
+
+def _can_bind_local_ipv4(ip: str) -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind((ip, 0))
+            return True
+    except OSError:
+        return False
+
+
+def _resolve_host_ipv4_candidates(
+    host: str,
+    *,
+    allow_loopback: bool,
+    require_local_bind: bool,
+) -> list[str]:
+    raw_host = host.strip()
+    if not raw_host or _is_unspecified_host(raw_host):
+        return []
+    if _is_explicit_loopback_literal(raw_host):
+        if not allow_loopback:
+            return []
+        ip = raw_host.strip("[]")
+        if ":" in ip:
+            ip = "127.0.0.1"
+        if require_local_bind and not _can_bind_local_ipv4(ip):
+            return []
+        return [ip]
+    non_lo: list[str] = []
+    lo: list[str] = []
+    for info in socket.getaddrinfo(raw_host, None, socket.AF_INET):
+        ip = str(info[4][0])
+        if _is_unspecified_host(ip):
+            continue
+        if _is_loopback_ipv4(ip):
+            if allow_loopback and ip not in lo:
+                lo.append(ip)
+        elif ip not in non_lo:
+            non_lo.append(ip)
+    candidates = non_lo + lo
+    if require_local_bind:
+        return [ip for ip in candidates if _can_bind_local_ipv4(ip)]
+    return candidates
+
+
 def resolve_offload_bind_ip(
     bind_host: Optional[str] = None,
     interface: Optional[str] = None,
     *,
     allow_loopback: bool = True,
+    fallback_bind_host: Optional[str] = None,
+    require_local_bind: bool = False,
 ) -> str:
-    """Resolve a concrete non-wildcard IPv4 address for offload TCP endpoints."""
+    """Resolve a concrete non-wildcard IPv4 address for offload TCP endpoints.
+
+    Precedence:
+    1. Configured network ``interface`` (Linux SIOCGIFADDR).
+    2. Explicit working ``bind_host`` (when non-wildcard and permitted).
+    3. Locally bindable ``fallback_bind_host`` (e.g. static GEN hostname/IP).
+    4. Auto-discovered non-loopback IPv4 address of this host.
+    5. Loopback ``127.0.0.1`` only when ``allow_loopback`` is True.
+    """
     if interface:
         if sys.platform != "linux":
             raise ValueError(f"Resolving bind interface {interface!r} is only supported on Linux")
@@ -203,13 +298,20 @@ def resolve_offload_bind_ip(
             try:
                 packed = fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", encoded_if))
             except OSError as exc:
-                raise ValueError(f"Failed to resolve IPv4 for {interface!r}: {exc}") from exc
+                raise ValueError(
+                    f"Failed to resolve IPv4 for offload_generation_frontend_bind_interface="
+                    f"{interface!r}: {exc}"
+                ) from exc
         ip = socket.inet_ntoa(packed[20:24])
         if _is_unspecified_host(ip):
-            raise ValueError(f"Interface {interface!r} resolved to wildcard {ip!r}")
-        if ip.startswith("127.") and not allow_loopback:
             raise ValueError(
-                f"Interface {interface!r} resolved to loopback {ip!r}, disallowed for multi-node offload"
+                f"offload_generation_frontend_bind_interface={interface!r} resolved to "
+                f"wildcard {ip!r}"
+            )
+        if _is_loopback_ipv4(ip) and not allow_loopback:
+            raise ValueError(
+                f"offload_generation_frontend_bind_interface={interface!r} resolved to "
+                f"loopback {ip!r}, disallowed for multi-node offload"
             )
         return ip
 
@@ -217,31 +319,51 @@ def resolve_offload_bind_ip(
     if raw_host and _is_explicit_loopback_literal(raw_host):
         if not allow_loopback:
             raise ValueError(
-                f"Explicit loopback bind_host {raw_host!r} is disallowed for multi-node offload"
+                f"Explicit loopback bind_host {raw_host!r} is disallowed for multi-node "
+                f"offload; set offload_generation_frontend_bind_interface explicitly."
             )
         return "127.0.0.1"
     if raw_host and not _is_unspecified_host(raw_host):
-        loopback_ip: Optional[str] = None
         try:
-            for info in socket.getaddrinfo(raw_host, None, socket.AF_INET):
-                ip = str(info[4][0])
-                if _is_unspecified_host(ip):
-                    continue
-                if not ip.startswith("127."):
-                    return ip
-                if loopback_ip is None:
-                    loopback_ip = ip
+            candidates = _resolve_host_ipv4_candidates(
+                raw_host,
+                allow_loopback=allow_loopback,
+                require_local_bind=require_local_bind,
+            )
         except OSError as exc:
-            raise ValueError(f"Failed to resolve bind host {raw_host!r}: {exc}") from exc
-        if loopback_ip is not None and allow_loopback:
-            return loopback_ip
-        raise ValueError(f"Bind host {raw_host!r} did not resolve to a permitted IPv4 address")
+            if not fallback_bind_host:
+                raise ValueError(
+                    f"Failed to resolve bind host {raw_host!r}: {exc}; "
+                    f"set offload_generation_frontend_bind_interface explicitly."
+                ) from exc
+            candidates = []
+        if candidates:
+            return candidates[0]
+        if not fallback_bind_host:
+            raise ValueError(
+                f"Bind host {raw_host!r} did not resolve to a permitted IPv4 address; "
+                f"set offload_generation_frontend_bind_interface explicitly."
+            )
+
+    raw_fallback = fallback_bind_host.strip() if fallback_bind_host else ""
+    if raw_fallback and not _is_unspecified_host(raw_fallback):
+        try:
+            fb_candidates = _resolve_host_ipv4_candidates(
+                raw_fallback,
+                allow_loopback=allow_loopback,
+                require_local_bind=True,
+            )
+        except OSError:
+            fb_candidates = []
+        if fb_candidates:
+            return fb_candidates[0]
 
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ip = str(info[4][0])
-            if not _is_unspecified_host(ip) and not ip.startswith("127."):
-                return ip
+            if not _is_unspecified_host(ip) and not _is_loopback_ipv4(ip):
+                if not require_local_bind or _can_bind_local_ipv4(ip):
+                    return ip
     except OSError:
         pass
 
@@ -250,8 +372,9 @@ def resolve_offload_bind_ip(
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.connect((probe, 80))
                 ip = str(s.getsockname()[0])
-                if not _is_unspecified_host(ip) and not ip.startswith("127."):
-                    return ip
+                if not _is_unspecified_host(ip) and not _is_loopback_ipv4(ip):
+                    if not require_local_bind or _can_bind_local_ipv4(ip):
+                        return ip
         except OSError:
             continue
 
@@ -605,6 +728,30 @@ def unpack_reg_fp_prompt_ids(prompt_ids: Any) -> Any:
     return prompt_ids
 
 
+def _validate_mm_spans(
+    positions: Any, lengths: Any
+) -> tuple[Optional[list[int]], Optional[list[int]]]:
+    if (positions is None) != (lengths is None):
+        raise ValueError("multimodal_positions and multimodal_lengths must be provided together")
+    if positions is None:
+        return None, None
+    if not isinstance(positions, (list, tuple)) or not isinstance(lengths, (list, tuple)):
+        raise ValueError("multimodal_positions and multimodal_lengths must be sequences of ints")
+    pos_list: list[int] = []
+    len_list: list[int] = []
+    for p in positions:
+        if type(p) is not int or p < 0:
+            raise ValueError("multimodal_positions must be non-negative ints")
+        pos_list.append(p)
+    for length in lengths:
+        if type(length) is not int or length <= 0:
+            raise ValueError("multimodal_lengths must be positive ints")
+        len_list.append(length)
+    if len(pos_list) != len(len_list):
+        raise ValueError("multimodal_positions and multimodal_lengths must have the same length")
+    return pos_list, len_list
+
+
 def build_direct_reg_fp_msg(req: Any) -> tuple:
     sp, dp = req.sampling_params, req.disaggregated_params
     if dp is not None and getattr(dp, "request_type", None) == "generation_only":
@@ -622,7 +769,19 @@ def build_direct_reg_fp_msg(req: Any) -> tuple:
         fglp = getattr(dp, "first_gen_log_probs", None)
         fgl = getattr(dp, "first_gen_logits", None)
         dt = getattr(dp, "draft_tokens", None)
-        if fglp is not None or fgl is not None or dt is not None:
+        mm_pos = getattr(dp, "multimodal_positions", None)
+        mm_len = getattr(dp, "multimodal_lengths", None)
+        if mm_pos is not None or mm_len is not None:
+            mm_pos_v, mm_len_v = _validate_mm_spans(mm_pos, mm_len)
+            dp = (
+                *base_dp,
+                fglp,
+                _compact_host_tensor(fgl),
+                dt,
+                mm_pos_v,
+                mm_len_v,
+            )
+        elif fglp is not None or fgl is not None or dt is not None:
             dp = (*base_dp, fglp, _compact_host_tensor(fgl), dt)
         else:
             dp = base_dp
@@ -635,12 +794,17 @@ def decode_reg_fp_dp(dp: Any) -> Any:
     if type(dp) is tuple and dp and dp[0] == "GD":
         from ..disaggregated_params import DisaggregatedParams
 
+        mm_pos, mm_len = None, None
+        if len(dp) >= 14:
+            mm_pos, mm_len = _validate_mm_spans(dp[12], dp[13])
         out = DisaggregatedParams(
             request_type="generation_only",
             first_gen_tokens=dp[1],
             ctx_request_id=dp[2],
             opaque_state=None,
             disagg_request_id=dp[3],
+            multimodal_positions=mm_pos,
+            multimodal_lengths=mm_len,
         )
         if len(dp) >= 9:
             for attr, val in zip(
@@ -956,6 +1120,7 @@ class DirectPostprocSender:
         on_error: Optional[Callable[[Exception], None]] = None,
         on_retire_client_ids: Optional[Callable[[list[int]], None]] = None,
         rank0_control_addr: Optional[tuple[str, bytes]] = None,
+        auto_start: bool = True,
     ) -> None:
         if max_queue_size <= 0 or max_queue_bytes <= 0:
             raise ValueError("max_queue_size and max_queue_bytes must be > 0")
@@ -972,9 +1137,20 @@ class DirectPostprocSender:
         self._q_bytes, self._stop, self._error, self._cv = 0, False, None, threading.Condition()
         self._drain_deadline: Optional[float] = None
         self._abandon_dequeue: bool = False
+        self._started: bool = False
         self._thread = threading.Thread(
             target=self._loop, name=f"adp_direct_ppw_r{rank}", daemon=True
         )
+        if auto_start:
+            self.start()
+
+    def start(self) -> None:
+        with self._cv:
+            if self._stop:
+                raise RuntimeError("DirectPostprocSender is closed")
+            if self._started:
+                return
+            self._started = True
         self._thread.start()
 
     @property
@@ -1316,6 +1492,8 @@ class DirectPostprocSender:
         est_b = _estimate_batch_bytes(responses)
         dl, terr = time.monotonic() + self._enq_s, None
         with self._cv:
+            if not self._started:
+                raise RuntimeError("DirectPostprocSender has not been started")
             while self._error is None and not self._stop:
                 if len(self._q) < self._max_q and (
                     not self._q or self._q_bytes + est_b <= self._max_b
@@ -1352,12 +1530,13 @@ class DirectPostprocSender:
     def close(self, timeout_s: float = 5.0) -> Optional[Exception]:
         with self._cv:
             self._stop = True
+            started = self._started
             if self._drain_deadline is None:
                 self._drain_deadline = time.monotonic() + max(0.0, timeout_s)
             self._cv.notify_all()
-        if self._thread.is_alive():
+        if started and self._thread.is_alive():
             self._thread.join(timeout=timeout_s)
-        if self._thread.is_alive():
+        if started and self._thread.is_alive():
             with self._cv:
                 self._abandon_dequeue = True
                 self._q.clear()

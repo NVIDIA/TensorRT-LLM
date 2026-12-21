@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import ipaddress
 import json
@@ -20,8 +21,10 @@ import threading
 import time
 import traceback
 import urllib.request
+from enum import Enum
 from pathlib import Path
 from typing import Any, Coroutine, Optional, Sequence
+from urllib.parse import urlparse
 
 import yaml
 
@@ -38,6 +41,7 @@ from tensorrt_llm.executor.direct_postproc import (
 )
 from tensorrt_llm.executor.ipc import HmacVerificationError
 from tensorrt_llm.executor.mpi_session import split_mpi_env
+from tensorrt_llm.executor.rpc.rpc_common import RPCCancelled, RPCTimeout
 from tensorrt_llm.llmapi.disagg_utils import DisaggServerConfig, parse_disagg_config_file
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve._frontend_processes import (
@@ -55,7 +59,6 @@ OFFLOAD_OWNER_LOCK_FILENAME = ".offnode_owner.lock"
 _MAX_UDS_PATH_BYTES = 107
 _OFFLOAD_CLOCK_GOOD_DELAY_S = 0.005
 _OFFLOAD_CLOCK_FINE_DELAY_S = 0.010
-_OFFLOAD_CLOCK_COARSE_MAX_DELAY_S = 0.050
 _OFFLOAD_CLOCK_REFINE_INTERVAL_S = 10.0
 _SCRUB_ENV = (
     "WEB_CONCURRENCY",
@@ -98,6 +101,58 @@ def _ensure_private_dir(path: str) -> None:
             os.fchmod(fd, 0o700)
     finally:
         os.close(fd)
+
+
+def _is_local_path_value(value: Optional[str]) -> bool:
+    """Return True if ``value`` refers to an existing local filesystem path on this host."""
+    return isinstance(value, (str, Path)) and bool(str(value)) and os.path.exists(str(value))
+
+
+def _resolve_effective_gen_asset(
+    asset_name: str,
+    gen_value: Optional[str],
+    *,
+    is_local_on_gen: Optional[bool],
+    coord_equivalent: Optional[str] = None,
+    same_as_resolved: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve one effective GEN model/tokenizer asset on the coordinator before spawning children.
+
+    Preserves explicit ``None`` values and HuggingFace Hub repo IDs (when
+    ``is_local_on_gen`` is False), distinguishes GEN-local relative directories
+    from Hub IDs via ``is_local_on_gen``, uses only an explicitly identified
+    coordinator GEN equivalent (never an arbitrary CTX checkpoint), and fails
+    fast naming the required GEN mount when no reachable path exists.
+    """
+    if gen_value is None:
+        return None
+    raw = str(gen_value)
+    if not raw:
+        return None
+    local_on_gen = bool(is_local_on_gen) if is_local_on_gen is not None else os.path.isabs(raw)
+    if not local_on_gen:
+        return raw
+    if os.path.exists(raw):
+        return raw
+    for candidate in (same_as_resolved, coord_equivalent):
+        if not isinstance(candidate, (str, Path)):
+            continue
+        cand = str(candidate)
+        if not cand or cand == raw:
+            continue
+        if os.path.exists(cand) or (not os.path.isabs(cand) and not cand.startswith((".", "/"))):
+            logger.info(
+                f"Offload GEN {asset_name} {raw!r} is unreachable on coordinator; "
+                f"using coordinator equivalent {cand!r}"
+            )
+            return cand
+    raise ValueError(
+        f"Offload GEN {asset_name} {raw!r} does not exist on the coordinator node and "
+        f"no reachable coordinator equivalent is configured in generation_servers. "
+        f"Mount {raw!r} at the same path on the coordinator, or use separate coordinator "
+        f"and GEN disaggregated YAMLs in the same rendezvous parent directory with matching "
+        f"TRTLLM_DISAGG_DEPLOYMENT_ID and the coordinator-reachable path in generation_servers."
+    )
 
 
 def _resolve_coordinator_path(
@@ -175,15 +230,37 @@ def _hosts_match(host_a: str, host_b: str) -> bool:
         return False
     if a == b:
         return True
+    both_lo = _is_loopback_host_name(a) and _is_loopback_host_name(b)
 
     def _resolve_ips(h: str) -> set[str]:
         try:
-            return {str(info[4][0]) for info in socket.getaddrinfo(h, None, socket.AF_INET)}
+            ips = {str(info[4][0]) for info in socket.getaddrinfo(h, None, socket.AF_INET)}
         except OSError:
             return set()
+        if both_lo:
+            return ips
+        return {ip for ip in ips if not _is_loopback_host_name(ip)}
 
     ips_a, ips_b = _resolve_ips(a), _resolve_ips(b)
     return bool(ips_a and ips_b and (ips_a & ips_b))
+
+
+def is_confirmed_same_host_deployment(
+    coord_host: Optional[str],
+    gen_host: Optional[str],
+) -> bool:
+    """Return True only when coordinator and GEN are explicitly configured on the same host."""
+    c = (coord_host or "").strip()
+    g = (gen_host or "").strip()
+    if not c or not g or _is_unspecified_host(c) or _is_unspecified_host(g):
+        return False
+    c_lo = _is_loopback_host_name(c)
+    g_lo = _is_loopback_host_name(g)
+    if c_lo and g_lo:
+        return True
+    if c_lo or g_lo:
+        return False
+    return _hosts_match(c, g)
 
 
 def resolve_standalone_offload_gen_index(
@@ -420,33 +497,48 @@ _OFFLOAD_GATED_PATHS = frozenset(
         "/v1/chat/completions",
         "/v1/responses",
         "/v1/messages",
+        "/v1/embeddings",
+        "/rerank",
+        "/v1/rerank",
+        "/v2/rerank",
     )
 )
+_OFFLOAD_GATED_POST_PATHS = frozenset(("/v1/messages/batches",))
 
 
 def install_offload_readiness_gate(
     app: Any,
-    offload_dir: str,
+    offload_dir: Optional[str],
     executor: Any,
-    auth_key: str,
+    auth_key: Optional[str],
     deployment_id: Optional[str],
 ) -> None:
-    """Gate launcher-0 generation endpoints with HTTP 503 until all coordinator PPWs connect.
+    """Gate offload generation endpoints with HTTP 503 until feed-in owners are live.
 
-    Keeps manifest publication, ``/health``, and ``/steady_clock_offset`` probes live.
+    Applies to both Launcher 0 (manifest + live feed-in check) and attached offload
+    frontends (live feed-in check). Keeps ``/health`` and ``/steady_clock_offset``
+    probes live.
     """
     offload_cfg = getattr(executor, "_offload_cfg", None)
-    if offload_cfg is None:
+    is_remote_fe = bool(getattr(executor, "_is_remote_offload_frontend", False))
+    if offload_cfg is None and not is_remote_fe:
         return
-    expected_nonce = offload_cfg.session_nonce
-    ready_path = os.path.join(offload_dir, OFFLOAD_PPW_READY_FILENAME)
+    live_check = getattr(executor, "check_offload_generation_ready", None)
+    has_live_check = callable(live_check)
+
+    check_manifest = bool(offload_cfg is not None and offload_dir and auth_key)
+    expected_nonce = offload_cfg.session_nonce if offload_cfg is not None else None
+    ready_path = os.path.join(offload_dir, OFFLOAD_PPW_READY_FILENAME) if offload_dir else ""
     att = getattr(executor, "_offload_attach", None) or {}
     expected_num_ppw = len(att.get("ppw_feedin_addrs", []))
 
     cache_lock = threading.Lock()
     cache_state: dict[str, Any] = {"mtime_ns": None, "ready": False}
 
-    def _is_ppw_ready() -> bool:
+    def _is_manifest_ready() -> bool:
+        if not check_manifest:
+            return True
+        assert auth_key is not None
         try:
             st = os.stat(ready_path)
         except OSError:
@@ -476,6 +568,11 @@ def install_offload_readiness_gate(
             cache_state["ready"] = ok
         return ok
 
+    def _is_ppw_ready() -> bool:
+        if has_live_check:
+            return bool(live_check())
+        return _is_manifest_ready()
+
     from starlette.responses import JSONResponse
 
     class _OffloadReadinessGateMiddleware:
@@ -485,13 +582,16 @@ def install_offload_readiness_gate(
         async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
             if scope.get("type") == "http":
                 path = scope.get("path", "")
-                if path in _OFFLOAD_GATED_PATHS and not _is_ppw_ready():
+                method = str(scope.get("method", "")).upper()
+                is_gated = path in _OFFLOAD_GATED_PATHS or (
+                    method == "POST" and path in _OFFLOAD_GATED_POST_PATHS
+                )
+                if is_gated and not _is_ppw_ready():
                     resp = JSONResponse(
                         status_code=503,
                         content={
                             "error": (
-                                "Offloaded generation PostprocWorkers have not finished "
-                                "connecting to this GEN launcher yet."
+                                "Offloaded generation PostprocWorkers are not connected to GEN."
                             )
                         },
                     )
@@ -502,17 +602,168 @@ def install_offload_readiness_gate(
     app.add_middleware(_OffloadReadinessGateMiddleware)
 
 
-def _resolve_manifest_tokenizer_dir(llm_args: Any) -> Optional[str]:
-    """Resolve a JSON-serializable tokenizer path/identifier for the coordinator PPW."""
+def _sweep_dead_frontend_on_ppws(
+    meta_addrs: Sequence[str],
+    meta_hmac: bytes,
+    frontend_id: int,
+    attach_epoch: int,
+    *,
+    timeout_s: float = 2.0,
+) -> int:
+    """Retire ``(frontend_id, attach_epoch)`` on every local direct PPW lane."""
+    import hmac as _hmac
+    import pickle  # nosec B403
+
+    import zmq  # type: ignore[import-not-found]
+
+    if not meta_addrs:
+        return 0
+    payload = pickle.dumps(
+        ("SWEEP_FRONTEND", int(frontend_id), int(attach_epoch)),
+        protocol=pickle.HIGHEST_PROTOCOL,
+    )
+    frame = payload + _hmac.new(meta_hmac, payload, hashlib.sha256).digest()
+    ctx = zmq.Context()
+    poller = zmq.Poller()
+    sockets: list[Any] = []
+    acked: set[int] = set()
+    try:
+        for idx, addr in enumerate(meta_addrs):
+            sock = ctx.socket(zmq.DEALER)
+            sock.setsockopt(zmq.LINGER, 0)
+            sock.connect(addr)
+            sockets.append(sock)
+            poller.register(sock, zmq.POLLIN)
+            sock.send(frame, flags=zmq.NOBLOCK)
+        sock_to_idx = {s: i for i, s in enumerate(sockets)}
+        deadline = time.monotonic() + timeout_s
+        while len(acked) < len(sockets) and time.monotonic() < deadline:
+            rem_ms = max(1, int((deadline - time.monotonic()) * 1000.0))
+            events = dict(poller.poll(timeout=min(rem_ms, 100)))
+            for sock in events:
+                idx = sock_to_idx[sock]
+                try:
+                    raw = sock.recv(flags=zmq.NOBLOCK)
+                except zmq.ZMQError:
+                    continue
+                if len(raw) < 32:
+                    continue
+                body, sig = raw[:-32], raw[-32:]
+                expected = _hmac.new(meta_hmac, body, hashlib.sha256).digest()
+                if not _hmac.compare_digest(expected, sig):
+                    continue
+                try:
+                    reply = pickle.loads(body)  # nosec B301
+                except Exception:
+                    continue
+                if (
+                    isinstance(reply, tuple)
+                    and len(reply) >= 3
+                    and reply[0] == "SWEEP_ACK"
+                    and int(reply[1]) == int(frontend_id)
+                    and int(reply[2]) == int(attach_epoch)
+                ):
+                    acked.add(idx)
+        if len(acked) < len(sockets):
+            logger.warning(
+                "Timed out awaiting SWEEP_ACK for dead frontend %d (epoch %d) on %d/%d PPWs",
+                frontend_id,
+                attach_epoch,
+                len(sockets) - len(acked),
+                len(sockets),
+            )
+        return len(acked)
+    finally:
+        for s in sockets:
+            try:
+                poller.unregister(s)
+            except Exception:
+                pass
+            try:
+                s.close(linger=0)
+            except Exception:
+                pass
+        try:
+            ctx.term()
+        except Exception:
+            pass
+
+
+_STANDALONE_STRIP_LLM_ARG_KEYS = frozenset(
+    (
+        "internal_request_auth_key",
+        "runtime_control_api_key",
+        "rl_control_api_key",
+        "_offload_frontend_config",
+        "mpi_session",
+        "router",
+        "disagg_cluster",
+        "env_overrides",
+        "build_config",
+        "offload_generation_frontend_disagg_config",
+        "offload_generation_frontend_instance_idx",
+    )
+)
+
+
+def _to_jsonable_config_value(val: Any) -> Any:
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return val
+    if isinstance(val, Path):
+        return str(val)
+    if isinstance(val, Enum):
+        return val.value
+    if hasattr(val, "model_dump") and callable(val.model_dump):
+        return val.model_dump(mode="json")
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        return {k: _to_jsonable_config_value(v) for k, v in dataclasses.asdict(val).items()}
+    if isinstance(val, dict):
+        return {str(k): _to_jsonable_config_value(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple, set, frozenset)):
+        return [_to_jsonable_config_value(v) for v in val]
+    return str(val)
+
+
+def serialize_effective_llm_args(llm_args: dict[str, Any]) -> dict[str, Any]:
+    """Serialize resolved non-secret ``llm_args``, preserving explicit ``None`` values."""
+    return {
+        str(k): _to_jsonable_config_value(v)
+        for k, v in llm_args.items()
+        if str(k) not in _STANDALONE_STRIP_LLM_ARG_KEYS
+    }
+
+
+def _resolve_manifest_input_tokenizer(llm_args: Any) -> Optional[str]:
+    """Return GEN's explicit input tokenizer (nullable), never substituting postprocess_tokenizer_dir."""
     if getattr(llm_args, "skip_tokenizer_init", False):
         return None
     for candidate in (
-        getattr(llm_args, "postprocess_tokenizer_dir", None),
         getattr(llm_args, "_configured_tokenizer", None),
         getattr(llm_args, "tokenizer", None),
     ):
         if isinstance(candidate, (str, Path)) and str(candidate):
             return str(candidate)
+    return None
+
+
+def _resolve_manifest_postprocess_tokenizer_dir(llm_args: Any) -> Optional[str]:
+    """Return GEN's explicit output-only postprocess_tokenizer_dir (nullable)."""
+    if getattr(llm_args, "skip_tokenizer_init", False):
+        return None
+    ppw_tok = getattr(llm_args, "postprocess_tokenizer_dir", None)
+    return str(ppw_tok) if isinstance(ppw_tok, (str, Path)) and str(ppw_tok) else None
+
+
+def _resolve_manifest_tokenizer_dir(llm_args: Any) -> Optional[str]:
+    """Resolve a JSON-serializable tokenizer path/identifier for the coordinator PPW."""
+    if getattr(llm_args, "skip_tokenizer_init", False):
+        return None
+    ppw_tok = _resolve_manifest_postprocess_tokenizer_dir(llm_args)
+    if ppw_tok is not None:
+        return ppw_tok
+    in_tok = _resolve_manifest_input_tokenizer(llm_args)
+    if in_tok is not None:
+        return in_tok
     tok_obj = getattr(llm_args, "tokenizer", None)
     if tok_obj is not None:
         inner = getattr(tok_obj, "tokenizer", tok_obj)
@@ -521,6 +772,74 @@ def _resolve_manifest_tokenizer_dir(llm_args: Any) -> Optional[str]:
             return str(name_or_path)
     model_val = getattr(llm_args, "model", None)
     return str(model_val) if isinstance(model_val, (str, Path)) and str(model_val) else None
+
+
+def _format_http_origin(host: str, port: int) -> str:
+    h = host.strip()
+    if ":" in h and not h.startswith("["):
+        return f"http://[{h}]:{port}"
+    return f"http://{h}:{port}"
+
+
+def _host_resolves_only_to_loopback(host: str) -> bool:
+    if _is_loopback_host_name(host):
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    except OSError:
+        return False
+    addrs = [str(info[4][0]) for info in infos if info and info[4]]
+    return bool(addrs) and all(_is_loopback_host_name(a) for a in addrs)
+
+
+def _resolve_launcher_clock_url(
+    launcher_host: Optional[str],
+    launcher_port: Optional[int],
+    bind_ip: str,
+    *,
+    allow_loopback: bool,
+    server_socket: Any = None,
+) -> Optional[str]:
+    """Derive the HTTP clock-sync URL from the actual HTTP listener and port."""
+    actual_host = (launcher_host or "").strip()
+    actual_port = int(launcher_port or 0)
+    if server_socket is not None and hasattr(server_socket, "getsockname"):
+        try:
+            sock_name = server_socket.getsockname()
+            if isinstance(sock_name, tuple) and len(sock_name) >= 2:
+                if isinstance(sock_name[0], str) and sock_name[0]:
+                    actual_host = sock_name[0]
+                if isinstance(sock_name[1], int) and sock_name[1] > 0:
+                    actual_port = sock_name[1]
+        except OSError:
+            pass
+    if actual_port <= 0:
+        return None
+    if not actual_host or _is_unspecified_host(actual_host):
+        target = bind_ip
+        if not target or _is_unspecified_host(target):
+            return None
+        if _host_resolves_only_to_loopback(target) and not allow_loopback:
+            logger.warning(
+                "Offload GEN HTTP listener is wildcard on port %d but IPC bind IP %r is "
+                "loopback in a non-same-host deployment; skipping clock URL publication.",
+                actual_port,
+                target,
+            )
+            return None
+        return _format_http_origin(target, actual_port)
+    if _host_resolves_only_to_loopback(actual_host):
+        if not allow_loopback:
+            logger.warning(
+                "Offload GEN HTTP listener bound loopback %s:%d in a non-same-host deployment; "
+                "omitting loopback clock URL (bind HTTP to 0.0.0.0 or a reachable address to "
+                "enable remote steady-clock calibration).",
+                actual_host,
+                actual_port,
+            )
+            return None
+        return _format_http_origin(actual_host, actual_port)
+    return _format_http_origin(actual_host, actual_port)
 
 
 def publish_offload_attach_manifest(
@@ -533,23 +852,52 @@ def publish_offload_attach_manifest(
     *,
     launcher_host: Optional[str] = None,
     launcher_port: Optional[int] = None,
+    served_model_name: Optional[str] = None,
+    allow_loopback: bool = True,
+    server_socket: Any = None,
 ) -> str:
     from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 
     _ensure_private_dir(offload_dir)
     path, ex = os.path.join(offload_dir, OFFLOAD_ATTACH_FILENAME), llm._executor
     assert isinstance(ex, GenerationExecutorProxy) and ex._offload_cfg is not None
+    raw_model = str(llm.args.model)
+    raw_served = served_model_name or raw_model
+    raw_served_path = Path(raw_served)
+    served_model_id = (
+        raw_served_path.name
+        if raw_served_path.exists() and raw_served_path.is_dir()
+        else raw_served
+    )
+    skip_tok = bool(getattr(llm.args, "skip_tokenizer_init", False))
+    in_tok = _resolve_manifest_input_tokenizer(llm.args)
+    ppw_out_tok = _resolve_manifest_postprocess_tokenizer_dir(llm.args)
     tok = _resolve_manifest_tokenizer_dir(llm.args)
-    l_host = launcher_host
-    if not l_host or _is_unspecified_host(l_host):
-        l_host = ex._offload_cfg.bind_ip
-    launcher_url = f"http://{l_host}:{launcher_port}" if launcher_port else None
+    raw_tok_mode = getattr(llm.args, "tokenizer_mode", None)
+    tok_mode = raw_tok_mode.value if isinstance(raw_tok_mode, Enum) else raw_tok_mode
+    launcher_url = _resolve_launcher_clock_url(
+        launcher_host,
+        launcher_port,
+        ex._offload_cfg.bind_ip,
+        allow_loopback=allow_loopback,
+        server_socket=server_socket,
+    )
     payload = {
         "attach_info": ex.multi_frontend_attach_info(),
         "num_frontends": num_frontends,
         "gpus_per_node": llm.args.gpus_per_node,
-        "model": str(llm.args.model),
+        "model": raw_model,
+        "model_is_local_path": _is_local_path_value(raw_model),
+        "served_model_id": served_model_id,
+        "input_tokenizer": in_tok,
+        "input_tokenizer_is_local_path": _is_local_path_value(in_tok),
+        "postprocess_tokenizer_dir": ppw_out_tok,
+        "postprocess_tokenizer_dir_is_local_path": _is_local_path_value(ppw_out_tok),
         "tokenizer_dir": tok,
+        "tokenizer_dir_is_local_path": _is_local_path_value(tok),
+        "skip_tokenizer_init": skip_tok,
+        "tokenizer_mode": tok_mode,
+        "custom_tokenizer": getattr(llm.args, "custom_tokenizer", None),
         "trust_remote_code": bool(getattr(llm.args, "trust_remote_code", False)),
         "input_processor_runs_without_gpu": bool(_input_processor_runs_without_gpu(llm)),
         "post_processor_hook": llm.args.post_processor_hook,
@@ -577,12 +925,9 @@ def _sync_remote_gen_clock(
 ) -> tuple[str, Optional[float]]:
     """Bounded NTP steady-clock sync against the remote GEN launcher.
 
-    Returns ``(quality, published_delay)`` where ``quality`` is:
-      - ``"fine"``: RTT ``<= 10 ms`` (matching ``OpenAIDisaggServer``); final.
-      - ``"coarse"``: ``10 ms < RTT <= 50 ms`` AND ``|offset| > delay / 2``
-        (strictly improves error bound over zero correction) and strictly
-        tighter than ``best_delay``; caller should continue bounded refinement.
-      - ``"none"``: no sample improved the bound; nothing published.
+    Publishes only when a valid probe achieves RTT ``<= 10 ms`` (matching
+    ``OpenAIDisaggServer``). Returns ``("fine", delay)`` on success or
+    ``("none", best_delay)`` without publishing when all probes exceed 10 ms.
     """
     from tensorrt_llm._utils import get_steady_clock_now_in_seconds
 
@@ -616,22 +961,16 @@ def _sync_remote_gen_clock(
             best = (delay, offset)
         if best[0] <= _OFFLOAD_CLOCK_GOOD_DELAY_S:
             break
-    if best is None or best[0] > _OFFLOAD_CLOCK_COARSE_MAX_DELAY_S:
+    if best is None or best[0] > _OFFLOAD_CLOCK_FINE_DELAY_S:
         return "none", best_delay
     delay, offset = best
-    if delay <= _OFFLOAD_CLOCK_FINE_DELAY_S:
-        quality = "fine"
-    elif abs(offset) > delay / 2.0 and (best_delay is None or delay < best_delay):
-        quality = "coarse"
-    else:
-        return "none", best_delay
     try:
         shared_clock.publish(-offset)
         logger.info(
-            f"Synced remote GEN steady clock ({quality}) from {url}: "
+            f"Synced remote GEN steady clock (fine) from {url}: "
             f"delay={delay * 1e3:.2f}ms, offset={-offset:.6f}s"
         )
-        return quality, delay
+        return "fine", delay
     except OSError as exc:
         logger.warning(f"Failed publishing remote GEN steady clock offset: {exc}")
         return "none", best_delay
@@ -659,20 +998,35 @@ _STANDALONE_LLM_OPTION_KEYS = (
 )
 
 
+def _apply_resolved_gen_spec(target: dict[str, Any], spec: dict[str, Any]) -> None:
+    """Apply coordinator-resolved GEN model and tokenizer fields without conflating input/output."""
+    if spec.get("model") is not None:
+        target["model"] = spec["model"]
+    if "skip_tokenizer_init" in spec:
+        target["skip_tokenizer_init"] = bool(spec["skip_tokenizer_init"])
+    if "tokenizer_mode" in spec and spec["tokenizer_mode"] is not None:
+        target["tokenizer_mode"] = spec["tokenizer_mode"]
+    if "custom_tokenizer" in spec:
+        target["custom_tokenizer"] = spec["custom_tokenizer"]
+    if "input_tokenizer" in spec:
+        target["tokenizer"] = spec["input_tokenizer"]
+    if "postprocess_tokenizer_dir" in spec:
+        target["postprocess_tokenizer_dir"] = spec["postprocess_tokenizer_dir"]
+
+
 def _apply_coordinator_model_fallbacks(other: dict[str, Any], spec: dict[str, Any]) -> None:
-    """Rewrite GEN-only unreachable paths in ``other`` to coordinator-reachable fallbacks."""
-    resolved_model = _resolve_coordinator_path(
-        other.get("model"), spec.get("model"), spec.get("tokenizer")
-    )
+    """Rewrite GEN-only unreachable paths in ``other`` using resolved spec fields."""
+    if "input_tokenizer" in spec or "postprocess_tokenizer_dir" in spec:
+        _apply_resolved_gen_spec(other, spec)
+        return
+    resolved_model = _resolve_coordinator_path(other.get("model"), spec.get("model"))
     if resolved_model is not None:
         other["model"] = resolved_model
-    if other.get("tokenizer") is not None or spec.get("tokenizer") is not None:
+    if other.get("tokenizer") is not None:
         resolved_tok = _resolve_coordinator_path(
             other.get("tokenizer"), spec.get("tokenizer"), other.get("model")
         )
-        if resolved_tok is not None and (
-            other.get("tokenizer") is not None or resolved_tok != other.get("model")
-        ):
+        if resolved_tok is not None:
             other["tokenizer"] = resolved_tok
     if other.get("postprocess_tokenizer_dir") is not None:
         other["postprocess_tokenizer_dir"] = _resolve_coordinator_path(
@@ -693,10 +1047,46 @@ def run_offload_attached_frontend() -> None:
         raise RuntimeError("TLLM_OFFLOAD_FE_SPEC is required")
     spec = json.loads(spec_raw)
     dcfg = parse_disagg_config_file(spec["disagg_config_file"])
+    standalone_eff_args = spec.get("standalone_effective_llm_args")
     standalone_cfg_file = spec.get("standalone_config_file")
     launch_extra: dict[str, Any] = {}
     allow_chat_template = bool(dcfg.allow_request_chat_template)
-    if standalone_cfg_file:
+    if isinstance(standalone_eff_args, dict):
+        os.environ[serve_mod.DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = (
+            serve_mod._DISAGG_SERVER_ROLES.get("gen", "")
+        )
+        sa_opts = spec.get("standalone_serve_options") or {}
+        allow_chat_template = bool(
+            allow_chat_template or sa_opts.get("allow_request_chat_template")
+        )
+        for key in (
+            "tool_parser",
+            "middleware",
+            "chat_template",
+            "served_model_name",
+            "num_input_processor_workers",
+            "num_media_load_workers",
+            "enable_prompt_embeds",
+        ):
+            if sa_opts.get(key) is not None:
+                launch_extra[key] = sa_opts[key]
+        if sa_opts.get("server_role"):
+            from tensorrt_llm.llmapi.disagg_utils import ServerRole
+
+            launch_extra["server_role"] = ServerRole[str(sa_opts["server_role"]).upper()]
+        if sa_opts.get("media_io_kwargs") is not None:
+            from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
+
+            launch_extra["multimodal_server_config"] = MultimodalServerConfig(
+                media_io_kwargs=sa_opts["media_io_kwargs"]
+            )
+        llm_args = {
+            k: v for k, v in standalone_eff_args.items() if k not in _STANDALONE_STRIP_LLM_ARG_KEYS
+        }
+        llm_args.setdefault("backend", "pytorch")
+        llm_args["gpus_per_node"] = int(spec["gpus_per_node"])
+        _apply_resolved_gen_spec(llm_args, spec)
+    elif standalone_cfg_file:
         fd = _open_verified_regular_file(str(standalone_cfg_file))
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
             raw_standalone = yaml.safe_load(fh)
@@ -738,16 +1128,22 @@ def run_offload_attached_frontend() -> None:
             from tensorrt_llm.llmapi.disagg_utils import ServerRole
 
             launch_extra["server_role"] = ServerRole[str(sa_opts["server_role"]).upper()]
+        _apply_coordinator_model_fallbacks(other, spec)
+        raw_args = serve_mod._build_llm_args_from_disagg_server_cfg(other)
+        llm_args = {k: v for k, v in raw_args.items() if k not in ("router", "disagg_cluster")}
     else:
         sc = dcfg.server_configs[int(spec["instance_idx"])]
         role = serve_mod._DISAGG_SERVER_ROLES.get(sc.type, "")
         os.environ[serve_mod.DisaggLauncherEnvs.TLLM_DISAGG_ROLE] = role
         other = {**(sc.other_args or {}), "gpus_per_node": int(spec["gpus_per_node"])}
-    _apply_coordinator_model_fallbacks(other, spec)
-    raw_args = serve_mod._build_llm_args_from_disagg_server_cfg(other)
-    llm_args = {k: v for k, v in raw_args.items() if k not in ("router", "disagg_cluster")}
+        _apply_coordinator_model_fallbacks(other, spec)
+        raw_args = serve_mod._build_llm_args_from_disagg_server_cfg(other)
+        llm_args = {k: v for k, v in raw_args.items() if k not in ("router", "disagg_cluster")}
     if llm_args.get("telemetry_config") is None:
         llm_args.pop("telemetry_config", None)
+    if spec.get("served_model_id"):
+        launch_extra["served_model_name"] = str(spec["served_model_id"])
+        launch_extra["verbatim_model_name"] = True
     serve_mod.launch_server(
         host=spec["host"],
         port=int(spec["port"]),
@@ -767,6 +1163,8 @@ def maybe_rewrite_offloaded_gen_urls(disagg_cfg: DisaggServerConfig) -> None:
         if sc.type != "ctx":
             nfe = (sc.other_args or {}).get("num_serve_frontends", 1)
             if isinstance(nfe, int) and not isinstance(nfe, bool) and nfe > 1:
+                if not hasattr(sc, "_offload_orig_hostname"):
+                    setattr(sc, "_offload_orig_hostname", sc.hostname)
                 rewritten.append(f"{sc.hostname}:{sc.port}->127.0.0.1:{base + gen_idx}")
                 sc.hostname, sc.port = "127.0.0.1", base + gen_idx
             gen_idx += 1
@@ -812,20 +1210,6 @@ def start_offload_gen_managers(
     attach_timeout_s = 600.0
     if server_start_timeout is not None:
         attach_timeout_s = max(600.0, float(server_start_timeout))
-    ctx_model: Optional[str] = None
-    ctx_tok: Optional[str] = None
-    for sc in disagg_cfg.server_configs:
-        if sc.type == "ctx":
-            c_other = sc.other_args or {}
-            if ctx_model is None and c_other.get("model"):
-                ctx_model = str(c_other["model"])
-            c_tok = (
-                c_other.get("postprocess_tokenizer_dir")
-                or c_other.get("tokenizer")
-                or c_other.get("model")
-            )
-            if ctx_tok is None and c_tok:
-                ctx_tok = str(c_tok)
     managers, gen_idx = [], 0
     try:
         for sc in disagg_cfg.server_configs:
@@ -837,13 +1221,14 @@ def start_offload_gen_managers(
                         offload_gen_instance_dir(config_file, gen_idx, deployment_id=deployment_id),
                         OFFLOAD_ATTACH_FILENAME,
                     )
-                    fb_model = str(other["model"]) if other.get("model") else ctx_model
-                    raw_fb_tok = (
-                        other.get("postprocess_tokenizer_dir")
-                        or other.get("tokenizer")
-                        or other.get("model")
+                    fb_model = str(other["model"]) if other.get("model") else None
+                    fb_in_tok = str(other["tokenizer"]) if other.get("tokenizer") else None
+                    fb_ppw_tok = (
+                        str(other["postprocess_tokenizer_dir"])
+                        if other.get("postprocess_tokenizer_dir")
+                        else None
                     )
-                    fb_tok = str(raw_fb_tok) if raw_fb_tok else (ctx_tok or fb_model)
+                    orig_gen_host = getattr(sc, "_offload_orig_hostname", sc.hostname)
                     mgr = OffloadGenFrontendManager(
                         attach,
                         local_port=disagg_cfg.offload_generation_frontend_port + gen_idx,
@@ -854,7 +1239,9 @@ def start_offload_gen_managers(
                         coordinator_config_file=os.path.abspath(config_file),
                         attach_timeout_s=attach_timeout_s,
                         fallback_model=fb_model,
-                        fallback_tokenizer_dir=fb_tok,
+                        fallback_tokenizer_dir=fb_in_tok,
+                        fallback_postprocess_tokenizer_dir=fb_ppw_tok,
+                        gen_host=orig_gen_host,
                     )
                     # Synchronously claim exclusive GEN-slot ownership and reserve
                     # the local listener port before exposing coordinator routes.
@@ -887,6 +1274,8 @@ class OffloadGenFrontendManager:
         remote_probe_max_failures: int = 3,
         fallback_model: Optional[str] = None,
         fallback_tokenizer_dir: Optional[str] = None,
+        fallback_postprocess_tokenizer_dir: Optional[str] = None,
+        gen_host: Optional[str] = None,
     ) -> None:
         self._attach_file = attach_file
         parent = os.path.dirname(os.path.abspath(attach_file))
@@ -895,6 +1284,7 @@ class OffloadGenFrontendManager:
         self._ppw_ready_file = os.path.join(parent, OFFLOAD_PPW_READY_FILENAME)
         self._local_port, self._auth_key = local_port, auth_key
         self._bind_host, self._bind_interface = bind_host, bind_interface
+        self._gen_host = gen_host
         self._deployment_id = deployment_id
         self._coordinator_config_file = coordinator_config_file
         self._attach_timeout_s = attach_timeout_s
@@ -902,6 +1292,7 @@ class OffloadGenFrontendManager:
         self._remote_probe_max_failures = remote_probe_max_failures
         self._fallback_model = fallback_model
         self._fallback_tokenizer_dir = fallback_tokenizer_dir
+        self._fallback_postprocess_tokenizer_dir = fallback_postprocess_tokenizer_dir
         self._stop_event, self._lock = threading.Event(), threading.Lock()
         self._fe_procs: list[subprocess.Popen] = []
         self._ppw_procs: list[subprocess.Popen] = []
@@ -968,7 +1359,12 @@ class OffloadGenFrontendManager:
                 rfds.append(rfd)
                 env[ready_key] = str(wfd)
                 try:
-                    proc = subprocess.Popen(cmd, env=env, pass_fds=[wfd])  # nosec B603
+                    proc = subprocess.Popen(  # nosec B603
+                        cmd,
+                        env=env,
+                        pass_fds=[wfd],
+                        start_new_session=True,
+                    )
                 finally:
                     os.close(wfd)
                 with self._lock:
@@ -1025,7 +1421,14 @@ class OffloadGenFrontendManager:
                     return manifest, nonce, attach_epoch
                 except OSError as exc:
                     last_err = str(exc)
-                except (ValueError, HmacVerificationError, TimeoutError, RuntimeError) as exc:
+                except (
+                    ValueError,
+                    HmacVerificationError,
+                    TimeoutError,
+                    RPCTimeout,
+                    RPCCancelled,
+                    RuntimeError,
+                ) as exc:
                     last_err = str(exc)
                     now = time.monotonic()
                     if now - last_warn >= 5.0:
@@ -1064,7 +1467,74 @@ class OffloadGenFrontendManager:
             direct_on = bool(att.get("direct_postproc_active", False))
             keys = derive_offload_keys(self._auth_key, nonce, len(feedins))
             gen_ip = str(att.get("gen_ip", ""))
-            allow_lo = gen_ip.startswith("127.") or self._bind_interface == "lo"
+            confirmed_same_host = (
+                is_confirmed_same_host_deployment(self._bind_host, self._gen_host)
+                if self._gen_host is not None
+                else (gen_ip.startswith("127.") or self._bind_interface == "lo")
+            )
+            allow_lo = confirmed_same_host or self._bind_interface == "lo"
+
+            # Resolve each effective GEN asset once before starting any children.
+            skip_tok = bool(manifest.get("skip_tokenizer_init", False))
+            raw_manifest_model = manifest.get("model")
+            eff_model = _resolve_effective_gen_asset(
+                "model",
+                raw_manifest_model,
+                is_local_on_gen=manifest.get("model_is_local_path"),
+                coord_equivalent=self._fallback_model,
+            )
+            has_split_toks = (
+                "input_tokenizer" in manifest or "postprocess_tokenizer_dir" in manifest
+            )
+            eff_input_tok: Optional[str] = None
+            eff_postproc_tok: Optional[str] = None
+            if skip_tok:
+                ppw_tokenizer_dir: Optional[str] = None
+            elif has_split_toks:
+                raw_in_tok = manifest.get("input_tokenizer")
+                eff_input_tok = _resolve_effective_gen_asset(
+                    "tokenizer",
+                    raw_in_tok,
+                    is_local_on_gen=manifest.get("input_tokenizer_is_local_path"),
+                    coord_equivalent=self._fallback_tokenizer_dir,
+                    same_as_resolved=(
+                        eff_model if raw_in_tok and raw_in_tok == raw_manifest_model else None
+                    ),
+                )
+                raw_ppw_out = manifest.get("postprocess_tokenizer_dir")
+                same_ppw_resolved: Optional[str] = None
+                if raw_ppw_out and raw_ppw_out == raw_manifest_model:
+                    same_ppw_resolved = eff_model
+                elif raw_ppw_out and raw_ppw_out == raw_in_tok:
+                    same_ppw_resolved = eff_input_tok
+                eff_postproc_tok = _resolve_effective_gen_asset(
+                    "postprocess_tokenizer_dir",
+                    raw_ppw_out,
+                    is_local_on_gen=manifest.get("postprocess_tokenizer_dir_is_local_path"),
+                    coord_equivalent=self._fallback_postprocess_tokenizer_dir,
+                    same_as_resolved=same_ppw_resolved,
+                )
+                ppw_tokenizer_dir = eff_postproc_tok or eff_input_tok or eff_model
+            else:
+                raw_manifest_tok = manifest.get("tokenizer_dir")
+                ppw_tokenizer_dir = (
+                    None
+                    if raw_manifest_tok is None
+                    else _resolve_effective_gen_asset(
+                        "tokenizer_dir",
+                        raw_manifest_tok,
+                        is_local_on_gen=manifest.get("tokenizer_dir_is_local_path"),
+                        coord_equivalent=(
+                            self._fallback_postprocess_tokenizer_dir
+                            or self._fallback_tokenizer_dir
+                            or self._fallback_model
+                        ),
+                        same_as_resolved=(
+                            eff_model if raw_manifest_tok == raw_manifest_model else None
+                        ),
+                    )
+                )
+
             coord_ip: Optional[str] = None
             if direct_on:
                 eff_bind_host = self._bind_host
@@ -1081,6 +1551,7 @@ class OffloadGenFrontendManager:
                     bind_host=eff_bind_host,
                     interface=self._bind_interface,
                     allow_loopback=allow_lo,
+                    require_local_bind=not allow_lo,
                 )
             ipc_dir = _create_offload_ipc_dir(num_fe, len(feedins))
             with self._lock:
@@ -1109,20 +1580,11 @@ class OffloadGenFrontendManager:
             meta_addrs = [f"ipc://{ipc_dir}/ppw_meta_{i}.sock" for i in range(len(feedins))]
             port_files = [f"{ipc_dir}/ppw_direct_port_{i}.txt" for i in range(len(feedins))]
             feedouts = [[a, fe_hex] for a in res_addrs]
-            raw_manifest_tok = manifest.get("tokenizer_dir")
-            ppw_tokenizer_dir = (
-                None
-                if raw_manifest_tok is None
-                else _resolve_coordinator_path(
-                    raw_manifest_tok,
-                    self._fallback_tokenizer_dir,
-                    self._fallback_model,
-                )
-            )
             trust_remote_code = bool(manifest["trust_remote_code"])
             ppw_envs = []
             for i, f_addr in enumerate(feedins):
                 spec = {
+                    "ppw_idx": i,
                     "feedin_addr": f_addr,
                     "feedin_hmac": keys.ppw_feedins[i].hex(),
                     "feedout_addrs": feedouts,
@@ -1134,6 +1596,10 @@ class OffloadGenFrontendManager:
                     "direct_port_file": port_files[i] if direct_on else None,
                     "meta_ipc_addr": meta_addrs[i] if direct_on else None,
                     "meta_hmac": meta_hex if direct_on else None,
+                    "rpc_addr": att["rpc_addr"],
+                    "rpc_hmac_key": keys.rpc.hex(),
+                    "session_nonce": nonce,
+                    "attach_epoch": attach_epoch,
                 }
                 ppw_envs.append({**base_env, "TLLM_OFFNODE_PPW_SPEC": json.dumps(spec)})
             ppw_entry = (
@@ -1167,6 +1633,8 @@ class OffloadGenFrontendManager:
                 "mode": "classic",
                 "offnode": True,
                 "attach_epoch": attach_epoch,
+                "session_nonce": nonce,
+                "expected_ppw": len(feedins),
                 "request_addr": att["request_addr"],
                 "result_addrs": res_addrs,
                 "hmac_key": fe_hex,
@@ -1202,21 +1670,31 @@ class OffloadGenFrontendManager:
 
             dl = manifest["disagg_launch"]
             local_cfg_file = self._coordinator_config_file or dl["disagg_config_file"]
-            fe_model = _resolve_coordinator_path(
-                manifest.get("model"),
-                self._fallback_model,
-                self._fallback_tokenizer_dir,
-            )
             fe_spec_dict: dict[str, Any] = {
                 "disagg_config_file": local_cfg_file,
                 "instance_idx": dl["instance_idx"],
-                "model": fe_model,
-                "tokenizer": ppw_tokenizer_dir,
+                "model": eff_model,
+                "skip_tokenizer_init": skip_tok,
                 "host": "127.0.0.1",
                 "port": self._local_port,
                 "gpus_per_node": int(manifest["gpus_per_node"]),
             }
-            if dl.get("standalone_config_file"):
+            if manifest.get("served_model_id"):
+                fe_spec_dict["served_model_id"] = str(manifest["served_model_id"])
+            if manifest.get("tokenizer_mode") is not None:
+                fe_spec_dict["tokenizer_mode"] = manifest["tokenizer_mode"]
+            if "custom_tokenizer" in manifest:
+                fe_spec_dict["custom_tokenizer"] = manifest["custom_tokenizer"]
+            if has_split_toks or skip_tok:
+                fe_spec_dict["input_tokenizer"] = eff_input_tok
+                fe_spec_dict["postprocess_tokenizer_dir"] = eff_postproc_tok
+            else:
+                fe_spec_dict["tokenizer"] = ppw_tokenizer_dir
+            if isinstance(dl.get("standalone_effective_llm_args"), dict):
+                fe_spec_dict["standalone_effective_llm_args"] = dl["standalone_effective_llm_args"]
+                if dl.get("standalone_serve_options"):
+                    fe_spec_dict["standalone_serve_options"] = dl["standalone_serve_options"]
+            elif dl.get("standalone_config_file"):
                 fe_spec_dict["standalone_config_file"] = _resolve_standalone_config_path(
                     dl, local_cfg_file
                 )
@@ -1247,6 +1725,17 @@ class OffloadGenFrontendManager:
                 return
 
             launcher_url = manifest.get("launcher_url")
+            if isinstance(launcher_url, str) and launcher_url:
+                parsed_lhost = urlparse(launcher_url).hostname or ""
+                if _host_resolves_only_to_loopback(parsed_lhost) and not confirmed_same_host:
+                    logger.warning(
+                        "Refusing loopback GEN clock URL %r for non-same-host deployment "
+                        "(coordinator=%r, gen=%r).",
+                        launcher_url,
+                        self._bind_host,
+                        self._gen_host,
+                    )
+                    launcher_url = None
             shared_clock = SharedClockOffset(ipc_dir)
             clock_fine = True
             clock_best_delay: Optional[float] = None
@@ -1256,11 +1745,7 @@ class OffloadGenFrontendManager:
                 clock_quality, clock_best_delay = _sync_remote_gen_clock(launcher_url, shared_clock)
                 clock_fine = clock_quality == "fine"
                 clock_retry_budget = 0 if clock_fine else 10
-                clock_next_refine = time.monotonic() + (
-                    _OFFLOAD_CLOCK_REFINE_INTERVAL_S
-                    if clock_quality == "coarse"
-                    else self._remote_probe_interval_s
-                )
+                clock_next_refine = 0.0
 
             logger.info(
                 f"Offloaded GEN frontends ready on 127.0.0.1:{self._local_port}: "
@@ -1271,6 +1756,7 @@ class OffloadGenFrontendManager:
             req_addr = str(att["request_addr"])
             last_probe, probe_failures = time.monotonic(), 0
             reported_exited_fe: set[int] = set()
+            swept_fe: set[int] = set()
             while not self._stop_event.wait(0.5):
                 gen_fatal = read_offload_gen_error(
                     self._offload_dir,
@@ -1286,6 +1772,28 @@ class OffloadGenFrontendManager:
                             f"Offloaded PostprocWorker {idx} (pid {p.pid}) exited unexpectedly (rc={rc})"
                         )
                 if fe_procs:
+                    if direct_on and meta_addrs and ipc_dir:
+                        for fid, proc in enumerate(fe_procs, start=1):
+                            if fid in swept_fe:
+                                continue
+                            marker = os.path.join(ipc_dir, f".unsettled_frontend_{fid}.json")
+                            if os.path.isfile(marker):
+                                logger.error(
+                                    "Offloaded GEN frontend %d reported unsettled direct postproc "
+                                    "slots; terminating frontend and sweeping epoch %d on PPWs",
+                                    fid,
+                                    attach_epoch,
+                                )
+                                if proc.poll() is None:
+                                    _terminate_attached_frontends([proc])
+                                _sweep_dead_frontend_on_ppws(
+                                    meta_addrs, keys.ppw_meta, fid, attach_epoch
+                                )
+                                swept_fe.add(fid)
+                                try:
+                                    os.unlink(marker)
+                                except OSError:
+                                    pass
                     polled_rcs = [(fid, p, p.poll()) for fid, p in enumerate(fe_procs, start=1)]
                     newly_exited = [
                         (fid, p, rc)
@@ -1302,6 +1810,11 @@ class OffloadGenFrontendManager:
                                 f"127.0.0.1:{self._local_port} exited unexpectedly (rc={rc}); "
                                 f"{remaining_live} local frontends remaining"
                             )
+                            if direct_on and meta_addrs and fid not in swept_fe:
+                                _sweep_dead_frontend_on_ppws(
+                                    meta_addrs, keys.ppw_meta, fid, attach_epoch
+                                )
+                                swept_fe.add(fid)
                     if remaining_live == 0:
                         codes = [rc for _fid, _p, rc in polled_rcs]
                         raise RuntimeError(
@@ -1326,11 +1839,7 @@ class OffloadGenFrontendManager:
                             warmup=False,
                         )
                         clock_fine = clock_quality == "fine"
-                        clock_next_refine = time.monotonic() + (
-                            _OFFLOAD_CLOCK_REFINE_INTERVAL_S
-                            if clock_best_delay is not None
-                            else self._remote_probe_interval_s
-                        )
+                        clock_next_refine = 0.0
                     if probe_tcp_endpoint(req_addr, timeout_s=1.0):
                         probe_failures = 0
                     else:
@@ -1343,10 +1852,10 @@ class OffloadGenFrontendManager:
         except FrontendStartupCancelled:
             if not self._stop_event.is_set():
                 self.startup_error = RuntimeError("Offloaded GEN frontend startup cancelled")
-            self._cleanup_resources()
         except Exception as exc:
             self.startup_error = exc
             logger.error(f"Offloaded GEN frontend supervisor error:\n{traceback.format_exc()}")
+        finally:
             self._cleanup_resources()
 
     def _cleanup_resources(self) -> None:

@@ -74,6 +74,9 @@ _RAW_MEDIA_PART_TYPES = frozenset(
         "image",
         "video",
         "audio",
+        "image_embeds",
+        "video_embeds",
+        "prompt_embeds",
     )
 )
 _RAW_MEDIA_PART_KEYS = frozenset(
@@ -85,41 +88,67 @@ _RAW_MEDIA_PART_KEYS = frozenset(
         "image",
         "video",
         "audio",
+        "image_embeds",
+        "video_embeds",
+        "prompt_embeds",
     )
 )
 
 
-def _obj_has_raw_media(obj: object) -> bool:
-    """Return True if a request content tree carries raw multimodal media parts."""
+def _obj_has_part(obj: object, part_types: frozenset[str], part_keys: frozenset[str]) -> bool:
+    """Return True if a request content tree carries matching multimodal parts."""
     if obj is None or isinstance(obj, (str, bytes, int, float, bool)):
         return False
     if isinstance(obj, dict):
         ptype = obj.get("type")
-        if isinstance(ptype, str) and ptype in _RAW_MEDIA_PART_TYPES:
+        if isinstance(ptype, str) and ptype in part_types:
             return True
-        for key in _RAW_MEDIA_PART_KEYS:
+        for key in part_keys:
             if obj.get(key) is not None:
                 return True
-        if "content" in obj and _obj_has_raw_media(obj["content"]):
+        if "content" in obj and _obj_has_part(obj["content"], part_types, part_keys):
             return True
         return False
     if isinstance(obj, (list, tuple)):
-        return any(_obj_has_raw_media(item) for item in obj)
+        return any(_obj_has_part(item, part_types, part_keys) for item in obj)
     ptype = getattr(obj, "type", None)
-    if isinstance(ptype, str) and ptype in _RAW_MEDIA_PART_TYPES:
+    if isinstance(ptype, str) and ptype in part_types:
         return True
-    for key in _RAW_MEDIA_PART_KEYS:
+    for key in part_keys:
         if getattr(obj, key, None) is not None:
             return True
     content = getattr(obj, "content", None)
-    if content is not None and _obj_has_raw_media(content):
+    if content is not None and _obj_has_part(content, part_types, part_keys):
+        return True
+    return False
+
+
+def _obj_has_raw_media(obj: object) -> bool:
+    """Return True if a request content tree carries raw multimodal media parts."""
+    return _obj_has_part(obj, _RAW_MEDIA_PART_TYPES, _RAW_MEDIA_PART_KEYS)
+
+
+def _request_has_prompt_embeds(request: UCompletionRequest) -> bool:
+    """Return True if a request carries prompt_embeds payloads."""
+    if getattr(request, "prompt_embeds", None):
+        return True
+    pe_types = frozenset(("prompt_embeds",))
+    messages = getattr(request, "messages", None)
+    if messages and _obj_has_part(messages, pe_types, pe_types):
+        return True
+    inp = getattr(request, "input", None)
+    if inp is not None and not isinstance(inp, str) and _obj_has_part(inp, pe_types, pe_types):
         return True
     return False
 
 
 def _request_has_raw_media(request: UCompletionRequest) -> bool:
-    """Return True if an OpenAI/Responses request carries raw multimodal media."""
+    """Return True if an OpenAI/Responses request carries raw or embedded multimodal media."""
     if getattr(request, "multi_modal_data", None):
+        return True
+    if getattr(request, "multi_modal_embeddings", None):
+        return True
+    if getattr(request, "prompt_embeds", None):
         return True
     if getattr(request, "media", None):
         return True
@@ -130,6 +159,97 @@ def _request_has_raw_media(request: UCompletionRequest) -> bool:
     if inp is not None and not isinstance(inp, str) and _obj_has_raw_media(inp):
         return True
     return False
+
+
+def _iter_router_server_infos(router: object) -> list[dict]:
+    """Return cached ``/server_info`` dicts from a router or delegating wrapper."""
+    if router is None:
+        return []
+    local = getattr(router, "_local", router)
+    infos_fn = getattr(local, "server_infos", None)
+    if callable(infos_fn):
+        infos = infos_fn()
+        if isinstance(infos, dict):
+            return [v for v in infos.values() if isinstance(v, dict)]
+    raw_infos = getattr(local, "_server_info", None)
+    if isinstance(raw_infos, dict):
+        return [v for v in raw_infos.values() if isinstance(v, dict)]
+    return []
+
+
+def _ctx_handoff_has_local_handles(params: Optional[DisaggregatedParams]) -> bool:
+    """Return True if CTX disaggregated params carry node-local tensor handles."""
+    if params is None:
+        return False
+    return bool(
+        getattr(params, "multimodal_embedding_handles", None)
+        or getattr(params, "mrope_position_ids_handle", None) is not None
+        or getattr(params, "mrope_position_deltas_handle", None) is not None
+    )
+
+
+def _offload_gen_block_reuse_enabled(service: object) -> Optional[bool]:
+    """Return whether GEN workers enable KV-cache block reuse, if known."""
+    gen_infos = _iter_router_server_infos(getattr(service, "_gen_router", None))
+    reported = [
+        bool(info["kv_cache_enable_block_reuse"])
+        for info in gen_infos
+        if "kv_cache_enable_block_reuse" in info and info["kv_cache_enable_block_reuse"] is not None
+    ]
+    if reported:
+        return any(reported)
+    cfg = getattr(service, "_config", None)
+    server_configs = getattr(cfg, "server_configs", None) or ()
+    configured: list[bool] = []
+    for sc in server_configs:
+        if getattr(sc, "type", None) == "ctx":
+            continue
+        other = getattr(sc, "other_args", None) or {}
+        kv_cfg = other.get("kv_cache_config") if isinstance(other, dict) else None
+        if isinstance(kv_cfg, dict):
+            if kv_cfg.get("enable_block_reuse") is not None:
+                configured.append(bool(kv_cfg["enable_block_reuse"]))
+        elif kv_cfg is not None:
+            val = getattr(kv_cfg, "enable_block_reuse", None)
+            if val is not None:
+                configured.append(bool(val))
+    if configured:
+        return any(configured)
+    return None
+
+
+def _check_offload_multimodal_portable_ctx(
+    service: object, request: UCompletionRequest
+) -> Optional[str]:
+    """Return a 400 rejection reason if offloaded GEN cannot take a portable CTX handoff."""
+    if envs.TRTLLM_DISAGG_BENCHMARK_GEN_ONLY:
+        return (
+            "Raw multimodal media with gen-only bypass is not supported when "
+            "offload_generation_frontend=True; disable gen-only bypass so context "
+            "workers prefill raw media."
+        )
+    if getattr(getattr(service, "_config", None), "bounded_replay_on_generation", False):
+        return (
+            "Raw multimodal media with bounded_replay_on_generation is not supported "
+            "when offload_generation_frontend=True."
+        )
+    if _request_has_prompt_embeds(request):
+        return "prompt_embeds requests are not supported when offload_generation_frontend=True."
+    gen_infos = _iter_router_server_infos(getattr(service, "_gen_router", None))
+    ctx_infos = _iter_router_server_infos(getattr(service, "_ctx_router", None))
+    if any(bool(info.get("use_mrope")) for info in (*gen_infos, *ctx_infos)):
+        return (
+            "Raw multimodal media requires mRoPE position state on decode, which "
+            "cannot cross nodes when offload_generation_frontend=True."
+        )
+    if _offload_gen_block_reuse_enabled(service) is True:
+        return (
+            "Raw multimodal media cannot use a portable CTX handoff while generation "
+            "KV-cache block reuse is enabled (multimodal content hashes are not "
+            "forwarded to offloaded GEN). Disable kv_cache_config.enable_block_reuse "
+            "on generation workers or disable offload_generation_frontend."
+        )
+    return None
 
 
 def _declares_message_tools(message) -> bool:
@@ -400,23 +520,13 @@ class OpenAIDisaggregatedService(OpenAIService):
         self, request: UCompletionRequest, hooks: Optional[ResponseHooks] = None
     ) -> UCompletionResponseOrGenerator:
         # ctx_response contains a http response with ContextPhaseParams attached after prefill compute is done
-        if (
-            self._config.offload_generation_frontend
-            and _request_has_raw_media(request)
-            and (
-                os.getenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") == "1"
-                or self.conditional_disagg_config is not None
-            )
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "Raw multimodal media with GEN-local prefill or gen-only bypass "
-                    "is not supported when offload_generation_frontend=True; disable "
-                    "conditional_disagg_config / gen-only bypass so context workers "
-                    "prefill raw media."
-                ),
-            )
+        has_raw_media = _request_has_raw_media(request)
+        bypass_conditional_gen_prefill = False
+        if self._config.offload_generation_frontend and has_raw_media:
+            rejection = _check_offload_multimodal_portable_ctx(self, request)
+            if rejection is not None:
+                raise HTTPException(status_code=400, detail=rejection)
+            bypass_conditional_gen_prefill = self.conditional_disagg_config is not None
 
         arrival_time = self._get_arrival_time(hooks)
         if hooks:
@@ -428,7 +538,10 @@ class OpenAIDisaggregatedService(OpenAIService):
             hooks.on_disagg_request_id(disagg_request_id)
         # reserve a gen_server if conditional disagg is needed
         gen_placement_started_at = time.monotonic()
-        gen_server, need_ctx = await self._check_conditional_disagg(request, disagg_request_id)
+        if bypass_conditional_gen_prefill:
+            gen_server, need_ctx = None, True
+        else:
+            gen_server, need_ctx = await self._check_conditional_disagg(request, disagg_request_id)
         # Context retries may replace disagg_request_id for the KV-transfer
         # handshake. Keep the ID used to reserve the generation server separate
         # so its coordinator-side load is released under the original key.
@@ -463,9 +576,38 @@ class OpenAIDisaggregatedService(OpenAIService):
                         ctx_req, server=ctx_server, hooks=hooks, req_id=disagg_request_id
                     )
                     await self._verify_ctx_response(ctx_response)
-                    ctx_response_disagg_params = _ctx_handoff_slots(ctx_response)[
-                        0
-                    ].disaggregated_params
+                    ctx_slot = _ctx_handoff_slots(ctx_response)[0]
+                    ctx_response_disagg_params = ctx_slot.disaggregated_params
+                    if self._config.offload_generation_frontend and has_raw_media:
+                        ctx_pending_gen = (
+                            ctx_response_disagg_params is not None
+                            and ctx_response_disagg_params.remote_tail_start is not None
+                        ) or ctx_slot.finish_reason in _GEN_PENDING_FINISH_REASONS
+                        if ctx_pending_gen:
+                            if _ctx_handoff_has_local_handles(ctx_response_disagg_params):
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail=(
+                                        "CTX handoff carries node-local multimodal or mRoPE "
+                                        "handles that cannot cross nodes when "
+                                        "offload_generation_frontend=True."
+                                    ),
+                                )
+                            has_auth_tokens = getattr(
+                                ctx_response, "prompt_token_ids", None
+                            ) is not None or (
+                                not isinstance(request, CompletionRequest)
+                                and bool(getattr(ctx_response, "prompt_token_ids_b64", None))
+                            )
+                            if not has_auth_tokens:
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail=(
+                                        "CTX response did not return authoritative "
+                                        "prompt_token_ids for portable multimodal handoff "
+                                        "when offload_generation_frontend=True."
+                                    ),
+                                )
                     if ctx_response_disagg_params.disagg_request_id is not None:
                         disagg_request_id = ctx_response_disagg_params.disagg_request_id
                         if hooks:

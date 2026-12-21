@@ -181,6 +181,7 @@ class ZeroMqQueue:
         self.parse_gate: Optional[Callable[[], None]] = None
 
         self._setup_lock = threading.Lock()
+        self._monitor_sockets: list[zmq.Socket] = []
 
         # Thread safety debugging
         self._zmq_thread_id = None
@@ -582,6 +583,16 @@ class ZeroMqQueue:
             if not events and asyncio.get_event_loop().time() >= deadline:
                 raise asyncio.TimeoutError()
 
+    def get_monitor_socket(self, events: int = zmq.EVENT_ALL) -> zmq.Socket:
+        """Create and track a ZMQ monitor socket so close() never blocks context.term()."""
+        mon = self.socket.get_monitor_socket(events)
+        mons = getattr(self, "_monitor_sockets", None)
+        if mons is None:
+            mons = []
+            self._monitor_sockets = mons
+        mons.append(mon)
+        return mon
+
     def close(self):
         """Close the socket and terminate the queue's context.
 
@@ -592,6 +603,19 @@ class ZeroMqQueue:
         teardown forever. A linger set explicitly by the caller is kept.
         """
         self._staged_message = None
+        mons = getattr(self, "_monitor_sockets", None)
+        if mons:
+            if getattr(self, "socket", None):
+                try:
+                    self.socket.disable_monitor()
+                except Exception:
+                    pass
+            for mon in list(mons):
+                try:
+                    mon.close(linger=0)
+                except Exception:
+                    pass
+            mons.clear()
         if getattr(self, "socket", None):
             if self.socket.getsockopt(zmq.LINGER) < 0:
                 self.socket.setsockopt(zmq.LINGER, CLOSE_LINGER_MS)

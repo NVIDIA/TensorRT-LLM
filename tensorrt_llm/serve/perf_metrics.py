@@ -460,12 +460,17 @@ def build_metrics_record_from_headers(
                 logger.warning("Ignoring invalid %s timestamp: %s", name, timestamp)
 
     durations = {}
+    durations_ms = {}
     prefix = f"{phase}_"
     for item in metrics_headers.get(SERVER_TIMING_HEADER, "").split(","):
         name, separator, duration = item.strip().partition(";dur=")
         if separator and name.startswith(prefix):
             try:
-                durations[name[len(prefix) :]] = float(duration) / 1000
+                dur_ms = float(duration)
+                key = name[len(prefix) :]
+                durations[key] = dur_ms / 1000
+                if dur_ms >= 0 and math.isfinite(dur_ms):
+                    durations_ms[key] = dur_ms
             except ValueError:
                 logger.warning("Ignoring invalid %s duration: %s", name, duration)
 
@@ -480,6 +485,19 @@ def build_metrics_record_from_headers(
                 timing_metrics.setdefault(field, arrival_time + durations[name])
 
     phase_record = {"metrics_headers": metrics_headers}
+    local_durations_ms: Dict[str, float] = {}
+    for name, start_field, end_field in (
+        ("queue", "arrival_time", "first_scheduled_time"),
+        ("ttft", "arrival_time", "first_token_time"),
+        ("e2e", "arrival_time", "last_token_time"),
+        ("kv_transfer", "kv_cache_transfer_start", "kv_cache_transfer_end"),
+    ):
+        if name in durations_ms and (
+            timing_metrics.get(start_field) is None or timing_metrics.get(end_field) is None
+        ):
+            local_durations_ms[name] = durations_ms[name]
+    if local_durations_ms:
+        phase_record["local_durations_ms"] = local_durations_ms
     input_metrics = {
         name[len("input_") :]: seconds
         for name, seconds in durations.items()
@@ -605,6 +623,8 @@ def _jsonl_perf_metrics(phase_record: Dict[str, Any]) -> PerfMetrics:
         perf_metrics["speculative_decoding"] = phase_record["speculative_decoding"]
     if "input_processing_metrics" in phase_record:
         perf_metrics["input_processing_metrics"] = phase_record["input_processing_metrics"]
+    if "local_durations_ms" in phase_record:
+        perf_metrics["local_durations_ms"] = dict(phase_record["local_durations_ms"])
 
     timing_metrics = dict(perf_metrics.get("timing_metrics", {}))
     if not timing_metrics.get("kv_cache_size"):

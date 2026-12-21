@@ -388,6 +388,22 @@ def _prepare_chat_embeds(text: str, parts: List[ChatPromptEmbedsPart],
                                   continuation=resource_continuation(res)))
 
 
+def _model_config_uses_mrope(model_config: Any) -> bool:
+    """Return True if a HuggingFace model config selects multimodal RoPE."""
+    if model_config is None:
+        return False
+    for cfg in (model_config, getattr(model_config, "text_config", None)):
+        rope_scaling = getattr(cfg, "rope_scaling", None)
+        if not isinstance(rope_scaling, dict):
+            continue
+        if (rope_scaling.get("type") == "mrope"
+                or rope_scaling.get("rope_type") == "mrope"
+                or rope_scaling.get("mrope_section")
+                or rope_scaling.get("mrope_interleaved")):
+            return True
+    return False
+
+
 def _single_tool_call_stops(tool_parser_name: Optional[str]) -> tuple[str, ...]:
     """The texts that end one tool call in this format; empty if it has none.
 
@@ -814,7 +830,8 @@ class OpenAIServer:
             multi_frontend_serving: Optional[MultiFrontendServing] = None,
             graceful_shutdown_timeout: Optional[int] = None,
             enable_checkpoint_mode: bool = False,
-            enable_prompt_embeds: bool = False) -> None:
+            enable_prompt_embeds: bool = False,
+            verbatim_model_name: bool = False) -> None:
         if graceful_shutdown_timeout is not None and graceful_shutdown_timeout <= 0:
             raise ValueError(
                 "graceful_shutdown_timeout must be a positive number of "
@@ -967,11 +984,14 @@ class OpenAIServer:
         self._metrics_stats_read_waiting = False
         self._metrics_stats_read_consumed = True
 
-        model_dir = Path(model)
-        if model_dir.exists() and model_dir.is_dir():
-            self.model = model_dir.name
-        else:
+        if verbatim_model_name:
             self.model = model
+        else:
+            model_dir = Path(model)
+            if model_dir.exists() and model_dir.is_dir():
+                self.model = model_dir.name
+            else:
+                self.model = model
         self.metrics_collector = None
         args = getattr(self.generator, "args", None)
         perf_metrics_output_dir = (getattr(args, "perf_metrics_output_dir",
@@ -1279,14 +1299,16 @@ class OpenAIServer:
                 mount_decision_endpoints(self.app, self)
 
         if self._collect_perf_metrics:
-            register_middlewares(self.app,
-                                 collect_perf_metrics=True,
-                                 expose_perf_metrics=self._expose_perf_metrics,
-                                 perf_metrics_writer=self._perf_metrics_writer,
-                                 adjusted_clock=self._adjusted_steady_clock,
-                                 input_processing_observer=(
-                                     self.metrics_collector.log_input_processing
-                                     if self.metrics_collector else None))
+            register_middlewares(
+                self.app,
+                collect_perf_metrics=True,
+                expose_perf_metrics=self._expose_perf_metrics,
+                perf_metrics_writer=self._perf_metrics_writer,
+                adjusted_clock=self._adjusted_steady_clock,
+                input_processing_observer=(
+                    self.metrics_collector.log_input_processing
+                    if self.metrics_collector else None),
+                emit_clock_sync_header=not self._is_offload_attached_frontend)
         else:
             register_middlewares(self.app,
                                  collect_perf_metrics=False,
@@ -5028,6 +5050,8 @@ class OpenAIServer:
                     "kv_cache_hash_algo"] = get_effective_kv_cache_event_hash_algo(
                         kv_cache_config.kv_cache_event_hash_algo,
                         kv_cache_config.use_kv_cache_manager_v2)
+                content["kv_cache_enable_block_reuse"] = bool(
+                    kv_cache_config.enable_block_reuse)
                 if kv_cache_config.tokens_per_block is not None:
                     content[
                         "tokens_per_block"] = kv_cache_config.tokens_per_block
@@ -5039,6 +5063,9 @@ class OpenAIServer:
             live_tokens_per_block = await self._live_tokens_per_block()
             if live_tokens_per_block is not None:
                 content["tokens_per_block"] = live_tokens_per_block
+        model_config = getattr(self, "model_config", None)
+        if model_config is not None:
+            content["use_mrope"] = _model_config_uses_mrope(model_config)
         try:
             content["startup_metrics"] = getattr(self.generator,
                                                  "startup_metrics", {})

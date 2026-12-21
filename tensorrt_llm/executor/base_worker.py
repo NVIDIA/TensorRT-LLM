@@ -280,7 +280,7 @@ class BaseWorker(GenerationExecutor):
         }
         if self._resource_governor_queue is not None:
             args["resource_governor_queue"] = self._resource_governor_queue
-        if self._defer_start_worker:
+        if getattr(self, "_defer_start_worker", False):
             args["start_worker"] = False
 
         self.max_seq_len = self.llm_args.max_seq_len

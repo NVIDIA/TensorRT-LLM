@@ -769,9 +769,12 @@ def launch_server(
         runtime_control_api_key: Optional[str] = None,
         enable_checkpoint_mode: bool = False,
         enable_prompt_embeds: bool = False,
+        verbatim_model_name: bool = False,
         offload_frontend_dir: Optional[str] = None,
         offload_bind_interface: Optional[str] = None,
-        offload_disagg_launch: Optional[dict[str, Any]] = None) -> None:
+        offload_disagg_launch: Optional[dict[str, Any]] = None,
+        offload_allow_loopback: bool = True,
+        offload_static_gen_host: Optional[str] = None) -> None:
 
     # Model validation normalizes graph settings; keep those changes local to
     # this launch as well as edits to the outer mapping.
@@ -914,6 +917,10 @@ def launch_server(
                         host,
                         "bind_interface":
                         offload_bind_interface,
+                        "allow_loopback":
+                        offload_allow_loopback,
+                        "static_gen_host":
+                        offload_static_gen_host,
                         "deployment_id":
                         os.environ.get(
                             DisaggLauncherEnvs.TLLM_DISAGG_DEPLOYMENT_ID)
@@ -951,7 +958,10 @@ def launch_server(
                             DisaggLauncherEnvs.TLLM_DISAGG_DEPLOYMENT_ID)
                         or None,
                         launcher_host=host,
-                        launcher_port=port)
+                        launcher_port=port,
+                        served_model_name=served_model_name,
+                        allow_loopback=offload_allow_loopback,
+                        server_socket=s)
                 elif multi_frontend.is_launcher:
                     launcher_uds_sock, launcher_uds_path = _listen_on_launcher_uds(
                         llm)
@@ -991,8 +1001,10 @@ def launch_server(
                     multi_frontend_serving=multi_frontend_serving,
                     graceful_shutdown_timeout=llm.args.
                     serve_graceful_shutdown_timeout_s,
-                    enable_prompt_embeds=enable_prompt_embeds)
+                    enable_prompt_embeds=enable_prompt_embeds,
+                    verbatim_model_name=verbatim_model_name)
                 _apply_fastapi_middlewares(server.app, middleware)
+                _executor = getattr(llm, "_executor", None)
                 if multi_frontend.is_launcher and offload_frontend_dir is not None:
                     from tensorrt_llm.serve._offload_frontend import \
                         install_offload_readiness_gate
@@ -1000,11 +1012,21 @@ def launch_server(
                     install_offload_readiness_gate(
                         server.app,
                         offload_frontend_dir,
-                        getattr(llm, "_executor", None),
+                        _executor,
                         internal_disagg_auth_key,
                         os.environ.get(
                             DisaggLauncherEnvs.TLLM_DISAGG_DEPLOYMENT_ID)
                         or None,
+                    )
+                elif getattr(_executor, "_is_remote_offload_frontend", False):
+                    from tensorrt_llm.serve._offload_frontend import \
+                        install_offload_readiness_gate
+                    install_offload_readiness_gate(
+                        server.app,
+                        None,
+                        _executor,
+                        None,
+                        None,
                     )
 
                 # Optionally disable GC (default: not disabled)
@@ -2541,6 +2563,8 @@ def serve(
             offload_frontend_dir: Optional[str] = None
             offload_bind_interface: Optional[str] = None
             offload_disagg_launch: Optional[dict[str, Any]] = None
+            offload_allow_loopback: bool = True
+            offload_static_gen_host: Optional[str] = None
             if offload_disagg_config_file is not None:
                 if engine_endpoint is not None:
                     raise click.UsageError(
@@ -2561,9 +2585,10 @@ def serve(
                         "incompatible with sleep/checkpoint runtime controls")
                 from tensorrt_llm.llmapi.disagg_utils import extract_disagg_cfg
                 from tensorrt_llm.serve._offload_frontend import (
-                    _STANDALONE_LLM_OPTION_KEYS, _open_verified_regular_file,
-                    offload_gen_instance_dir,
-                    resolve_standalone_offload_gen_index)
+                    _open_verified_regular_file,
+                    is_confirmed_same_host_deployment, offload_gen_instance_dir,
+                    resolve_standalone_offload_gen_index,
+                    serialize_effective_llm_args)
                 try:
                     os.close(_open_verified_regular_file(extra_llm_api_options))
                     dcfg_fd = _open_verified_regular_file(
@@ -2632,12 +2657,11 @@ def serve(
                     deployment_id=offload_dep_id)
                 offload_bind_interface = (
                     offload_dcfg.offload_generation_frontend_bind_interface)
+                offload_static_gen_host = offload_dcfg.server_configs[
+                    sc_idx].hostname
+                offload_allow_loopback = is_confirmed_same_host_deployment(
+                    offload_dcfg.hostname, offload_static_gen_host)
                 sa_opts: dict[str, Any] = {
-                    k: llm_args.get(k)
-                    for k in _STANDALONE_LLM_OPTION_KEYS
-                    if llm_args.get(k) is not None
-                }
-                sa_opts.update({
                     "tool_parser":
                     tool_parser,
                     "middleware":
@@ -2656,7 +2680,10 @@ def serve(
                     enable_prompt_embeds,
                     "server_role": (server_role.name if isinstance(
                         server_role, ServerRole) else server_role),
-                })
+                    "media_io_kwargs":
+                    (multimodal_server_config.media_io_kwargs
+                     if multimodal_server_config is not None else None),
+                }
                 offload_disagg_launch = {
                     "disagg_config_file":
                     os.path.abspath(offload_disagg_config_file),
@@ -2664,6 +2691,8 @@ def serve(
                     sc_idx,
                     "standalone_config_file":
                     os.path.abspath(extra_llm_api_options),
+                    "standalone_effective_llm_args":
+                    serialize_effective_llm_args(llm_args),
                     "standalone_serve_options":
                     sa_opts,
                 }
@@ -2690,7 +2719,9 @@ def serve(
                 runtime_control_api_key=runtime_control_api_key,
                 offload_frontend_dir=offload_frontend_dir,
                 offload_bind_interface=offload_bind_interface,
-                offload_disagg_launch=offload_disagg_launch)
+                offload_disagg_launch=offload_disagg_launch,
+                offload_allow_loopback=offload_allow_loopback,
+                offload_static_gen_host=offload_static_gen_host)
 
     def _serve_visual_gen():
         from tensorrt_llm.visual_gen.args import VisualGenArgs
@@ -4176,8 +4207,8 @@ def _launch_disaggregated_server(disagg_config_file: str, llm_args: dict):
         "multi_frontend_enabled": offload_gen,
     }
     if offload_gen:
-        from tensorrt_llm.serve._offload_frontend import \
-            offload_gen_instance_dir
+        from tensorrt_llm.serve._offload_frontend import (
+            is_confirmed_same_host_deployment, offload_gen_instance_dir)
         idx_int = int(instance_idx)
         gen_idx = sum(1 for sc in disagg_config.server_configs[:idx_int]
                       if sc.type != "ctx")
@@ -4190,6 +4221,10 @@ def _launch_disaggregated_server(disagg_config_file: str, llm_args: dict):
         launch_kwargs["offload_frontend_dir"] = offload_dir
         launch_kwargs["offload_bind_interface"] = (
             disagg_config.offload_generation_frontend_bind_interface)
+        launch_kwargs["offload_allow_loopback"] = (
+            is_confirmed_same_host_deployment(disagg_config.hostname,
+                                              server_cfg.hostname))
+        launch_kwargs["offload_static_gen_host"] = server_cfg.hostname
         launch_kwargs["offload_disagg_launch"] = {
             "disagg_config_file": os.path.abspath(disagg_config_file),
             "instance_idx": idx_int,

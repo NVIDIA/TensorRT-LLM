@@ -45,9 +45,11 @@ from ..llmapi.utils import ManagedThread, logger_debug, print_traceback_on_error
 from ._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
                                 uses_collective_shutdown)
 from .base_worker import BaseWorker, _init_hf_modules, pack_final_responses
-from .direct_postproc import (OFFLOAD_REMOTE_ZMQ_HWM, Rank0DirectControlServer,
+from .direct_postproc import (OFFLOAD_REMOTE_ZMQ_HWM, OffloadWorkerConfig,
+                              Rank0DirectControlServer,
                               assert_non_wildcard_tcp_endpoint,
-                              write_offload_gen_error)
+                              offload_tcp_keepalive_socket_options,
+                              poll_zmq_monitor_events, write_offload_gen_error)
 from .ipc import (FusedIpcQueue, HmacVerificationError, IpcQueue,
                   RawServeEngineFrame)
 from .mpi_session import set_mpi_session_cpp
@@ -110,6 +112,16 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         self._offload_session_identity: Optional[dict] = None
         self._offload_attach_epoch_lock = threading.Lock()
         self._offload_attach_epoch: int = 0
+        self._offload_feedin_lock = threading.Lock()
+        self._offload_feedin_count: int = 0
+        self._offload_feedin_epoch: int = 0
+        self._offload_feedin_peer_fds: list[set[int]] = []
+        self._offload_feedin_stale_fds: list[set[int]] = []
+        self._offload_feedin_handshaked: list[bool] = []
+        self._offload_feedin_confirmed: list[bool] = []
+        self._offload_feedin_monitor_stop = threading.Event()
+        self._offload_feedin_monitor_thread: Optional[threading.Thread] = None
+        self._offload_feedin_queues: list = []
         self._offload_session_fatal_callback = None
 
         if (self.llm_args is not None
@@ -149,6 +161,19 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         with self._offload_attach_epoch_lock:
             self._offload_attach_epoch += 1
             epoch = self._offload_attach_epoch
+            feedin_lock = getattr(self, "_offload_feedin_lock", None)
+            if feedin_lock is not None:
+                with feedin_lock:
+                    self._offload_feedin_epoch = epoch
+                    self._offload_feedin_stale_fds = [
+                        set(fds) for fds in self._offload_feedin_peer_fds
+                    ]
+                    self._offload_feedin_handshaked = [
+                        False
+                    ] * self._offload_feedin_count
+                    self._offload_feedin_confirmed = [
+                        False
+                    ] * self._offload_feedin_count
         return {
             "matched": True,
             "session_nonce": expected_nonce,
@@ -156,6 +181,186 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
             "deployment_id": ident.get("deployment_id"),
             "attach_epoch": epoch,
         }
+
+    def start_offload_feedin_monitor(
+        self,
+        result_queues: list,
+        monitors: Optional[list] = None,
+    ) -> None:
+        """Monitor feed-in PAIR sockets so readiness tracks live PPW connections."""
+        self.stop_offload_feedin_monitor()
+        n = len(result_queues)
+        handshake_ev = getattr(zmq, "EVENT_HANDSHAKE_SUCCEEDED",
+                               zmq.EVENT_ACCEPTED)
+        mask = handshake_ev | zmq.EVENT_ACCEPTED | zmq.EVENT_DISCONNECTED
+        if monitors is None:
+            monitors = []
+            for q in result_queues:
+                inner = getattr(q, "queue", q)
+                get_mon = getattr(inner, "get_monitor_socket", None)
+                sock = getattr(inner, "socket", None)
+                if callable(get_mon):
+                    monitors.append(get_mon(mask))
+                elif sock is not None:
+                    monitors.append(sock.get_monitor_socket(mask))
+                else:
+                    monitors.append(None)
+        with self._offload_feedin_lock:
+            self._offload_feedin_count = n
+            self._offload_feedin_peer_fds = [set() for _ in range(n)]
+            self._offload_feedin_stale_fds = [set() for _ in range(n)]
+            self._offload_feedin_handshaked = [False] * n
+            self._offload_feedin_confirmed = [False] * n
+            self._offload_feedin_queues = list(result_queues)
+        self._offload_feedin_monitor_stop.clear()
+        live_mons = [(i, m) for i, m in enumerate(monitors) if m is not None]
+        if not live_mons:
+            return
+
+        def _monitor_loop() -> None:
+            poller = zmq.Poller()
+            mon_to_idx: dict = {}
+            for idx, m in live_mons:
+                poller.register(m, zmq.POLLIN)
+                mon_to_idx[m] = idx
+            try:
+                while not self._offload_feedin_monitor_stop.is_set():
+                    try:
+                        events = dict(poller.poll(timeout=50))
+                    except zmq.ZMQError:
+                        break
+                    for m in events:
+                        idx = mon_to_idx[m]
+                        for ev, val in poll_zmq_monitor_events(m):
+                            with self._offload_feedin_lock:
+                                if ev == zmq.EVENT_ACCEPTED:
+                                    # EVENT_ACCEPTED carries the peer socket FD.
+                                    self._offload_feedin_stale_fds[idx].discard(
+                                        val)
+                                    self._offload_feedin_peer_fds[idx].add(val)
+                                    if handshake_ev == zmq.EVENT_ACCEPTED:
+                                        self._offload_feedin_handshaked[
+                                            idx] = True
+                                elif ev == handshake_ev:
+                                    # EVENT_HANDSHAKE_SUCCEEDED carries status 0,
+                                    # not an FD; mark handshaked when a non-stale
+                                    # peer FD is present (or if libzmq emitted
+                                    # handshake without an explicit ACCEPTED).
+                                    fresh = (
+                                        self._offload_feedin_peer_fds[idx] -
+                                        self._offload_feedin_stale_fds[idx])
+                                    if fresh or not self._offload_feedin_stale_fds[
+                                            idx]:
+                                        self._offload_feedin_handshaked[
+                                            idx] = True
+                                elif ev == zmq.EVENT_DISCONNECTED:
+                                    self._offload_feedin_peer_fds[idx].discard(
+                                        val)
+                                    self._offload_feedin_stale_fds[idx].discard(
+                                        val)
+                                    if not (self._offload_feedin_peer_fds[idx] -
+                                            self._offload_feedin_stale_fds[idx]
+                                            ):
+                                        self._offload_feedin_handshaked[
+                                            idx] = False
+                                        self._offload_feedin_confirmed[
+                                            idx] = False
+            finally:
+                for _idx, m in live_mons:
+                    try:
+                        poller.unregister(m)
+                    except Exception:
+                        pass
+                    try:
+                        m.close(linger=0)
+                    except Exception:
+                        pass
+
+        thread = threading.Thread(target=_monitor_loop,
+                                  name="offload_feedin_monitor",
+                                  daemon=True)
+        self._offload_feedin_monitor_thread = thread
+        thread.start()
+
+    def stop_offload_feedin_monitor(self) -> None:
+        self._offload_feedin_monitor_stop.set()
+        thread = getattr(self, "_offload_feedin_monitor_thread", None)
+        self._offload_feedin_monitor_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        queues = getattr(self, "_offload_feedin_queues", None) or []
+        self._offload_feedin_queues = []
+        for q in queues:
+            sock = getattr(getattr(q, "queue", q), "socket", None)
+            if sock is not None:
+                try:
+                    sock.disable_monitor()
+                except Exception:
+                    pass
+
+    def confirm_offload_feedin_ready(self, session_nonce: str,
+                                     attach_epoch: int, ppw_idx: int) -> bool:
+        """Confirm that feed-in owner ``ppw_idx`` observed a live peer for ``attach_epoch``."""
+        import hmac as _hmac
+
+        ident = self._offload_session_identity
+        if not isinstance(ident, dict):
+            return False
+        expected_nonce = str(ident.get("session_nonce", ""))
+        if not expected_nonce or not _hmac.compare_digest(
+                expected_nonce, str(session_nonce)):
+            return False
+        with self._offload_feedin_lock:
+            if (int(attach_epoch) != self._offload_feedin_epoch
+                    or not (0 <= int(ppw_idx) < self._offload_feedin_count)):
+                return False
+            idx = int(ppw_idx)
+            live = (self._offload_feedin_peer_fds[idx] -
+                    self._offload_feedin_stale_fds[idx])
+            if not live or not self._offload_feedin_handshaked[idx]:
+                return False
+            self._offload_feedin_confirmed[idx] = True
+            return True
+
+    def get_offload_feedin_status(self,
+                                  session_nonce: Optional[str] = None) -> dict:
+        """Return per-PPW live feed-in connection status for generation readiness gating."""
+        import hmac as _hmac
+
+        ident = self._offload_session_identity
+        if session_nonce is not None:
+            if not isinstance(ident, dict):
+                return {
+                    "ready": False,
+                    "epoch": 0,
+                    "connected": [],
+                    "expected": 0,
+                }
+            expected_nonce = str(ident.get("session_nonce", ""))
+            if not expected_nonce or not _hmac.compare_digest(
+                    expected_nonce, str(session_nonce)):
+                return {
+                    "ready": False,
+                    "epoch": 0,
+                    "connected": [],
+                    "expected": 0,
+                }
+        with self._offload_feedin_lock:
+            n = self._offload_feedin_count
+            connected = [
+                bool(self._offload_feedin_confirmed[i]
+                     and self._offload_feedin_handshaked[i]
+                     and (self._offload_feedin_peer_fds[i] -
+                          self._offload_feedin_stale_fds[i])) for i in range(n)
+            ]
+            ready = (n == 0) or (self._offload_feedin_epoch > 0
+                                 and all(connected))
+            return {
+                "ready": ready,
+                "epoch": self._offload_feedin_epoch,
+                "connected": connected,
+                "expected": n,
+            }
 
     def collective_rpc(
         self,
@@ -229,7 +434,7 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
 
     def shutdown(self):
 
-        if self.doing_shutdown:
+        if getattr(self, "doing_shutdown", False):
             return
         if not uses_collective_shutdown(getattr(self, "llm_args", None)):
             self._shutdown_rank_local()
@@ -249,6 +454,10 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                     self.rpc_server = None
                 except BaseException as error:
                     shutdown_error = error
+            try:
+                self.stop_offload_feedin_monitor()
+            except BaseException:
+                pass
             # Reach the engine only through self.engine: a local reference or
             # bound method would keep it alive through the gc.collect() below.
             if self.engine is not None:
@@ -400,6 +609,10 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         if self.rpc_server is not None:
             self.rpc_server.shutdown()
             self.rpc_server = None
+        try:
+            self.stop_offload_feedin_monitor()
+        except BaseException:
+            pass
 
         if self.engine is not None:
             thread = getattr(self, "await_response_thread", None)
@@ -578,6 +791,13 @@ def _incoming_requests(
                 raise fatal_err
         try:
             msg = request_queue.get()
+        except Empty:
+            if fatal_check is None:
+                raise
+            fatal_err = fatal_check()
+            if fatal_err is not None:
+                raise fatal_err
+            continue
         except zmq.Again:
             if fatal_check is not None:
                 fatal_err = fatal_check()
@@ -876,6 +1096,7 @@ def worker_main(
         profile_ack_queue.put((kind, err, request_id))
 
     worker_init_status_queue = request_queue = None
+    offload_feedin_monitors: Optional[list] = None
     if is_leader:
         # Only set the log level for the leader process, the other processes will
         # inherit the log level from "TLLM_LOG_LEVEL" environment variable
@@ -924,9 +1145,21 @@ def worker_main(
                                       zmq.SNDHWM: OFFLOAD_REMOTE_ZMQ_HWM,
                                       zmq.RCVHWM: OFFLOAD_REMOTE_ZMQ_HWM,
                                       zmq.SNDTIMEO: 5000,
+                                      **offload_tcp_keepalive_socket_options(),
                                   },
                                   name=f"postprocess_{i}_feedin_queue") for i in
                     range(postproc_worker_config.num_postprocess_workers)
+                ]
+                _handshake_ev = getattr(zmq, "EVENT_HANDSHAKE_SUCCEEDED",
+                                        zmq.EVENT_ACCEPTED)
+                _mon_mask = (_handshake_ev | zmq.EVENT_ACCEPTED
+                             | zmq.EVENT_DISCONNECTED)
+                offload_feedin_monitors = [
+                    (inner.get_monitor_socket(_mon_mask) if callable(
+                        getattr(inner, "get_monitor_socket", None)) else
+                     sock.get_monitor_socket(_mon_mask)) for q in result_queues
+                    if (inner := getattr(q, "queue", q)) is not None and (
+                        sock := getattr(inner, "socket", None)) is not None
                 ]
             else:
                 result_queues = [
@@ -1374,35 +1607,38 @@ def worker_main(
         with worker:
             if offload_cfg is not None and worker.engine is not None:
                 worker._offload_session_fatal_callback = _record_offload_fatal
-                supports_direct_fn = getattr(worker.engine,
-                                             "supports_direct_postproc", None)
-                if callable(supports_direct_fn):
-                    can_direct = bool(supports_direct_fn() and hasattr(
-                        worker.engine, "set_direct_postproc_config"))
-                else:
-                    dist = getattr(worker.engine, "dist", None)
-                    mapping = getattr(dist, "mapping", None)
-                    can_direct = bool(
-                        getattr(worker.engine, "enable_attention_dp", False)
-                        and getattr(dist, "world_size", 1) != 1
-                        and getattr(dist, "pp_size", 1) == 1
-                        and getattr(dist, "cp_size", 1) == 1 and
-                        not getattr(mapping, "tp_group_shares_requests", False)
-                        and not getattr(worker.engine, "gather_all_responses",
-                                        False) and
-                        hasattr(worker.engine, "set_direct_postproc_config"))
                 setup_err: Optional[str] = None
                 setup_exc: Optional[BaseException] = None
-                if can_direct:
+                try:
+                    supports_direct_fn = getattr(worker.engine,
+                                                 "supports_direct_postproc",
+                                                 None)
+                    if callable(supports_direct_fn):
+                        can_direct = bool(supports_direct_fn() and hasattr(
+                            worker.engine, "set_direct_postproc_config"))
+                    else:
+                        dist = getattr(worker.engine, "dist", None)
+                        mapping = getattr(dist, "mapping", None)
+                        can_direct = bool(
+                            getattr(worker.engine, "enable_attention_dp", False)
+                            and getattr(dist, "world_size", 1) != 1
+                            and getattr(dist, "pp_size", 1) == 1
+                            and getattr(dist, "cp_size", 1) == 1
+                            and not getattr(mapping, "tp_group_shares_requests",
+                                            False)
+                            and not getattr(worker.engine,
+                                            "gather_all_responses", False)
+                            and hasattr(worker.engine,
+                                        "set_direct_postproc_config"))
+                    if can_direct:
 
-                    def _safe_on_fallback(
-                            rsps: List[tuple[int, object]]) -> None:
-                        eng = getattr(worker, "engine", None)
-                        if eng is None:
-                            return
-                        eng._deliver_remote_fallback_responses(rsps)
+                        def _safe_on_fallback(
+                                rsps: List[tuple[int, object]]) -> None:
+                            eng = getattr(worker, "engine", None)
+                            if eng is None:
+                                return
+                            eng._deliver_remote_fallback_responses(rsps)
 
-                    try:
                         if is_leader and rank0_ctrl_server is not None:
                             rank0_ctrl_server.set_handlers(
                                 worker._retire_direct_client_ids,
@@ -1420,18 +1656,24 @@ def worker_main(
                             worker._direct_postproc_enabled = bool(
                                 getattr(worker.engine, "uses_direct_postproc",
                                         False))
-                    except BaseException as exc:
-                        setup_exc = exc
-                        setup_err = f"rank {mpi_rank()}: {type(exc).__name__}: {exc}"
-                elif rank0_ctrl_server is not None:
-                    rank0_ctrl_server.close()
-                    rank0_ctrl_server = None
+                    elif rank0_ctrl_server is not None:
+                        rank0_ctrl_server.close()
+                        rank0_ctrl_server = None
+                except BaseException as exc:
+                    setup_exc = exc
+                    setup_err = f"rank {mpi_rank()}: {type(exc).__name__}: {exc}"
+                    if rank0_ctrl_server is not None:
+                        rank0_ctrl_server.close()
+                        rank0_ctrl_server = None
                 if mpi_comm().Get_size() > 1:
                     all_errs = [
                         e for e in mpi_comm().allgather(setup_err)
                         if e is not None
                     ]
                     if all_errs:
+                        if rank0_ctrl_server is not None:
+                            rank0_ctrl_server.close()
+                            rank0_ctrl_server = None
                         if setup_exc is not None and not isinstance(
                                 setup_exc, Exception):
                             raise setup_exc
@@ -1439,6 +1681,9 @@ def worker_main(
                             "Direct postproc setup failed across ranks: " +
                             "; ".join(all_errs))
                 elif setup_err is not None:
+                    if rank0_ctrl_server is not None:
+                        rank0_ctrl_server.close()
+                        rank0_ctrl_server = None
                     if setup_exc is not None and not isinstance(
                             setup_exc, Exception):
                         raise setup_exc
@@ -1505,6 +1750,10 @@ def worker_main(
                             "req_addr": request_queue.address[0],
                             "deployment_id": offload_cfg.deployment_id,
                         }
+                        if result_queues:
+                            worker.start_offload_feedin_monitor(
+                                result_queues, monitors=offload_feedin_monitors)
+                            offload_feedin_monitors = None
                         offload_ready_ep = {
                             "gen_ip":
                             offload_cfg.bind_ip,
@@ -1654,6 +1903,18 @@ def worker_main(
         if is_leader and supervised is not None:
             owner_stopped = True
     finally:
+        if offload_feedin_monitors is not None:
+            for mon in offload_feedin_monitors:
+                try:
+                    mon.close(linger=0)
+                except Exception:
+                    pass
+            offload_feedin_monitors = None
+        if worker is not None:
+            try:
+                worker.stop_offload_feedin_monitor()
+            except Exception:
+                pass
         resp_thread = getattr(worker, "await_response_thread", None)
         publisher_stopped = worker_publisher_stopped or (
             resp_thread is None or not resp_thread.is_alive())

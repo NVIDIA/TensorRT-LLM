@@ -648,6 +648,13 @@ def get_frontend_id(client_id: Optional[int]) -> int:
     return client_id >> FRONTEND_ID_SHIFT
 
 
+def get_attach_epoch(client_id: Optional[int]) -> int:
+    """Extract the 16-bit offload attach epoch from a namespaced client id."""
+    if not isinstance(client_id, int):
+        return 0
+    return (client_id >> 41) & 0xFFFF
+
+
 def namespace_client_id(frontend_id: int, client_id: int) -> int:
     """Embed frontend_id in the top bits of a per-frontend client id."""
     return (frontend_id << FRONTEND_ID_SHIFT) | (client_id

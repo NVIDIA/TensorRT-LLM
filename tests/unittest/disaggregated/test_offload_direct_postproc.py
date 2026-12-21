@@ -1855,6 +1855,8 @@ def test_round4_review_regressions(tmp_path, monkeypatch):
             str(att_file),
             local_port=ephemeral_port,
             auth_key="k-mgr-alias",
+            bind_host="127.0.0.1",
+            gen_host="127.0.0.1",
             coordinator_config_file="/mnt/coord/disagg.yaml",
         )
         mgr_alias._remote_probe_interval_s = 0.05
@@ -2456,6 +2458,7 @@ def test_round5_review_regressions(tmp_path, monkeypatch):
         num_serve_frontends=2,
         garbage_collection_gen0_threshold=None,
         enable_resource_governor=False,
+        env_overrides=None,
     )
     for mode in ("auto", "strict"):
         monkeypatch.setenv("TLLM_ENGINE_PROTO_MODE", mode)
@@ -2500,6 +2503,7 @@ def test_round5_review_regressions(tmp_path, monkeypatch):
         GenerationExecutorProxy(
             worker_kwargs={"llm_args": stub_llm_args},
             model_world_size=1,
+            mpi_session=SimpleNamespace(n_workers=1),
             postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=1),
             offload_frontend_config={
                 "dir": str(tmp_path),
@@ -2539,7 +2543,8 @@ def test_cross_node_fallback_timeout_and_standalone_serve(tmp_path, monkeypatch)
     ) == str(coord_model)
     assert ofe_mod._resolve_coordinator_path(missing_raid_model, "org/hf-model") == "org/hf-model"
 
-    # 1b & 2. start_offload_gen_managers propagates server_start_timeout (floor 600s) and extracts fallbacks.
+    # 1b & 2. start_offload_gen_managers propagates server_start_timeout (floor 600s) and
+    # extracts fallbacks ONLY from generation_servers (never leaking context_servers).
     disagg_yaml = tmp_path / "disagg_fallback.yaml"
     disagg_yaml.write_text(
         yaml.safe_dump(
@@ -2573,10 +2578,45 @@ def test_cross_node_fallback_timeout_and_standalone_serve(tmp_path, monkeypatch)
     try:
         assert len(mgrs_1800) == 1
         assert mgrs_1800[0]._attach_timeout_s == 1800.0
-        assert mgrs_1800[0]._fallback_model == str(coord_model)
-        assert mgrs_1800[0]._fallback_tokenizer_dir == str(coord_tok)
+        # CTX model/tokenizer must NEVER be used as GEN fallback.
+        assert mgrs_1800[0]._fallback_model is None
+        assert mgrs_1800[0]._fallback_tokenizer_dir is None
     finally:
         for m in mgrs_1800:
+            m.stop()
+
+    # When generation_servers explicitly provides coordinator equivalents, they are extracted.
+    disagg_gen_fb = tmp_path / "disagg_gen_fallback.yaml"
+    disagg_gen_fb.write_text(
+        yaml.safe_dump(
+            {
+                "hostname": "127.0.0.1",
+                "port": 8000,
+                "backend": "pytorch",
+                "internal_request_auth_key": "k-r6",
+                "offload_generation_frontend": True,
+                "context_servers": {"num_instances": 1, "urls": ["10.0.0.1:8001"]},
+                "generation_servers": {
+                    "num_instances": 1,
+                    "urls": ["10.0.0.2:8002"],
+                    "model": str(coord_model),
+                    "tokenizer": str(coord_tok),
+                    "num_serve_frontends": 3,
+                    "num_postprocess_workers": 2,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    dcfg_gen_fb = parse_disagg_config_file(str(disagg_gen_fb))
+    mgrs_gen_fb = ofe_mod.start_offload_gen_managers(
+        dcfg_gen_fb, str(disagg_gen_fb), None, server_start_timeout=1800
+    )
+    try:
+        assert mgrs_gen_fb[0]._fallback_model == str(coord_model)
+        assert mgrs_gen_fb[0]._fallback_tokenizer_dir == str(coord_tok)
+    finally:
+        for m in mgrs_gen_fb:
             m.stop()
 
     mgrs_short = ofe_mod.start_offload_gen_managers(
@@ -2744,7 +2784,8 @@ def test_cross_node_fallback_timeout_and_standalone_serve(tmp_path, monkeypatch)
     lc = launched_calls[0]
     assert lc["host"] == "127.0.0.1" and lc["port"] == 18911
     assert lc["llm_args"]["model"] == str(coord_model)
-    assert lc["llm_args"]["tokenizer"] == str(coord_tok)
+    # Standalone YAML did not specify input tokenizer; postprocess_tokenizer_dir must not pollute it.
+    assert lc["llm_args"].get("tokenizer") is None
     assert lc["llm_args"]["postprocess_tokenizer_dir"] == str(coord_tok)
     assert lc["llm_args"]["max_batch_size"] == 64
     assert lc["tool_parser"] == "qwen3"
@@ -2849,7 +2890,7 @@ def test_cross_node_fallback_timeout_and_standalone_serve(tmp_path, monkeypatch)
     assert odl["disagg_config_file"] == os.path.abspath(str(cli_disagg))
     assert odl["standalone_config_file"] == os.path.abspath(str(cli_gen))
     assert odl["instance_idx"] == 1
-    assert odl["standalone_serve_options"]["max_batch_size"] == 48
+    assert odl["standalone_effective_llm_args"]["max_batch_size"] == 48
     assert odl["standalone_serve_options"]["tool_parser"] == "qwen3"
 
     # Negative CLI validations: mismatched auth key, num_serve_frontends <= 1, grpc, symlink disagg config.
@@ -3155,7 +3196,7 @@ def test_offload_manifest_guards_readiness_gate_and_clock_metrics(tmp_path, monk
     assert client.get("/health_generate").status_code == 200
     assert client.post("/v1/completions").status_code == 200
 
-    # A125 + A53: clock quality gating (fine <= 10ms, coarse 10..50ms only if |offset| > delay/2)
+    # A125 + A53 + R8: strict <=10ms RTT clock gating (no coarse publication above 10ms)
     # and uncalibrated remote GEN timestamp omission with preserved local HTTP & same-host durations.
     from datetime import timedelta
 
@@ -3165,9 +3206,9 @@ def test_offload_manifest_guards_readiness_gate_and_clock_metrics(tmp_path, monk
     clk_dir.mkdir()
     sclk = SharedClockOffset(str(clk_dir))
     probes = [
-        (0.030, 0.005),  # 30ms RTT, |offset|=5ms <= delay/2=15ms -> noisy, reject
-        (0.030, 0.080),  # 30ms RTT, |offset|=80ms > 15ms -> coarse accept
-        (0.004, 0.081),  # 4ms RTT -> fine accept
+        (0.030, 0.005),  # 30ms RTT -> rejected (> 10ms)
+        (0.030, 0.080),  # 30ms RTT even with large offset -> still rejected (no coarse pub)
+        (0.004, 0.081),  # 4ms RTT <= 10ms -> fine accept
     ]
     probe_idx = [0]
     clock_vals = iter([100.0, 100.030, 200.0, 200.030, 300.0, 300.004])
@@ -3201,7 +3242,7 @@ def test_offload_manifest_guards_readiness_gate_and_clock_metrics(tmp_path, monk
     q1, d1 = ofe_mod._sync_remote_gen_clock("http://gen:8003", sclk, max_probes=1, warmup=False)
     assert q1 == "none" and d1 is None and sclk.poll() is None
     q2, d2 = ofe_mod._sync_remote_gen_clock("http://gen:8003", sclk, max_probes=1, warmup=False)
-    assert q2 == "coarse" and d2 is not None and abs(sclk.poll() + 0.080) < 1e-6
+    assert q2 == "none" and d2 is None and sclk.poll() is None
     q3, d3 = ofe_mod._sync_remote_gen_clock(
         "http://gen:8003", sclk, best_delay=d2, max_probes=1, warmup=False
     )
@@ -3297,7 +3338,7 @@ def test_offload_multimodal_rejection_cancel_settlement_and_group_filtering(tmp_
 
     svc_stub = SimpleNamespace(
         _config=SimpleNamespace(offload_generation_frontend=True),
-        conditional_disagg_config=object(),
+        conditional_disagg_config=None,
         _get_arrival_time=lambda _h: (_ for _ in ()).throw(
             AssertionError("must fail before setup")
         ),
@@ -3307,23 +3348,27 @@ def test_offload_multimodal_rejection_cancel_settlement_and_group_filtering(tmp_
             OpenAIDisaggregatedService._send_disagg_request_gen_first(svc_stub, chat_with_img)
         )  # type: ignore[arg-type]
     assert exc_gf.value.status_code == 400
-    with pytest.raises(HTTPException) as exc_cf:
-        asyncio.run(
-            OpenAIDisaggregatedService._send_disagg_request_ctx_first(svc_stub, chat_with_img)
-        )  # type: ignore[arg-type]
-    assert exc_cf.value.status_code == 400
 
-    # A175: _DirectMetaGrantCoordinator.cancel_request settles pre-GEN queued requests with
+    # A175 + R8: _DirectMetaGrantCoordinator.cancel_request settles pre-GEN queued requests with
     # ErrorResponse(..., should_abort=False) so callers never hang.
+    import collections
+
     settled: list[tuple[int, ErrorResponse]] = []
     coord = object.__new__(_DirectMetaGrantCoordinator)
     coord._num_lanes = 1
     coord._lock = threading.Lock()
+    coord._closing = False
     coord._closed = False
-    coord._to_send = [[(42, ("REG_FP", 42), b"frame", "res-obj")]]
+    coord._fatal_error = None
+    coord._to_send = [collections.deque([(42, b"reg", b"frame", "res-obj")])]
     coord._in_flight = [{}]
+    coord._gen_pending_cids = [set()]
+    coord._gen_outbox = collections.deque()
+    coord._pending_cancel_cids = set()
+    coord._dereg_to_send = [collections.deque()]
+    coord._dereg_queued_cids = [set()]
+    coord._dereg_in_flight = [{}]
     coord._cancelled_before_send = set()
-    coord._control_frames = []
     coord._wake = lambda: None
     coord._fail_result = lambda cid, _res, err: settled.append((cid, err))
     assert coord.cancel_request(42) is True
@@ -3397,3 +3442,285 @@ def test_offload_multimodal_rejection_cancel_settlement_and_group_filtering(tmp_
     finally:
         pull.close()
         zctx.term()
+
+
+@pytest.mark.cpu_only
+def test_offload_review_round8_regressions(tmp_path, monkeypatch):
+    """Cover round-8 review fixes: live readiness, bounded writer, grant/sweep, multimodal, config."""
+    import collections as _collections
+    import queue as _queue
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from tensorrt_llm.llmapi.engine_client.proxy import (
+        OffloadNotReadyError,
+        RequestQueueFullError,
+        _DirectMetaGrantCoordinator,
+        _request_has_local_multimodal_handles,
+        _RequestSender,
+    )
+    from tensorrt_llm.serve import _offload_frontend as ofe_mod
+    from tensorrt_llm.serve.openai_disagg_service import _check_offload_multimodal_portable_ctx
+
+    # 1. Live feed-in owner confirmation gates generation & batch creation, keeps reads/cancel open.
+    ready_flag = [False]
+    app = FastAPI()
+
+    @app.get("/health")
+    async def _h():
+        return {"ok": True}
+
+    @app.get("/steady_clock_offset")
+    async def _clk():
+        return {"receive_ts": 1.0, "transmit_ts": 1.0}
+
+    @app.get("/health_generate")
+    async def _hg():
+        return {"ok": True}
+
+    @app.post("/v1/messages/batches")
+    async def _batch_create():
+        return {"id": "b1"}
+
+    @app.get("/v1/messages/batches/b1")
+    async def _batch_get():
+        return {"id": "b1"}
+
+    @app.post("/v1/messages/batches/b1/cancel")
+    async def _batch_cancel():
+        return {"id": "b1", "status": "canceling"}
+
+    live_ex = SimpleNamespace(
+        _is_remote_offload_frontend=True,
+        check_offload_generation_ready=lambda: ready_flag[0],
+    )
+    ofe_mod.install_offload_readiness_gate(app, str(tmp_path), live_ex, "k-live", "dep-live")
+    client = TestClient(app)
+    assert client.get("/health").status_code == 200
+    assert client.get("/steady_clock_offset").status_code == 200
+    assert client.get("/v1/messages/batches/b1").status_code == 200
+    assert client.post("/v1/messages/batches/b1/cancel").status_code == 200
+    assert client.get("/health_generate").status_code == 503
+    assert client.post("/v1/messages/batches").status_code == 503
+    ready_flag[0] = True
+    assert client.get("/health_generate").status_code == 200
+    assert client.post("/v1/messages/batches").status_code == 200
+    ready_flag[0] = False  # Disconnect/reattach invalidation takes effect immediately.
+    assert client.post("/v1/messages/batches").status_code == 503
+
+    # Verify OffloadNotReadyError and RequestQueueFullError carry HTTP 503 status.
+    assert OffloadNotReadyError("not ready").http_status == 503
+    assert RequestQueueFullError("full").http_status == 503
+
+    # 2. Separate input/output tokenizers and coordinator asset resolution fail-fast on GEN-only path.
+    coord_m = tmp_path / "coord_model"
+    coord_m.mkdir()
+    assert ofe_mod._resolve_effective_gen_asset(
+        "model", str(tmp_path / "missing_gen"), is_local_on_gen=True, coord_equivalent=str(coord_m)
+    ) == str(coord_m)
+    with pytest.raises(ValueError, match="does not exist on the coordinator"):
+        ofe_mod._resolve_effective_gen_asset(
+            "model", "relative/gen_local_dir", is_local_on_gen=True, coord_equivalent=None
+        )
+    assert (
+        ofe_mod._resolve_effective_gen_asset(
+            "model", "org/hf-hub-repo", is_local_on_gen=False, coord_equivalent=None
+        )
+        == "org/hf-hub-repo"
+    )
+    target_args: dict = {"tokenizer": "orig-in-tok", "postprocess_tokenizer_dir": "orig-out-tok"}
+    ofe_mod._apply_resolved_gen_spec(
+        target_args,
+        {
+            "model": str(coord_m),
+            "input_tokenizer": None,
+            "postprocess_tokenizer_dir": str(coord_m),
+            "skip_tokenizer_init": True,
+        },
+    )
+    assert target_args["tokenizer"] is None
+    assert target_args["postprocess_tokenizer_dir"] == str(coord_m)
+    assert target_args["skip_tokenizer_init"] is True
+
+    # 3. Portable CTX multimodal handoff checks (block reuse, mRoPE, prompt_embeds).
+    text_req = SimpleNamespace(
+        messages=[{"role": "user", "content": "hi"}],
+        multi_modal_data=None,
+        media=None,
+        input=None,
+        prompt_embeds=None,
+    )
+    svc_reuse = SimpleNamespace(
+        _config=SimpleNamespace(bounded_replay_on_generation=False, server_configs=[]),
+        _gen_router=SimpleNamespace(_server_info={"g0": {"kv_cache_enable_block_reuse": True}}),
+        _ctx_router=SimpleNamespace(_server_info={}),
+    )
+    assert _check_offload_multimodal_portable_ctx(svc_reuse, text_req) is not None
+    svc_mrope = SimpleNamespace(
+        _config=SimpleNamespace(bounded_replay_on_generation=False, server_configs=[]),
+        _gen_router=SimpleNamespace(
+            _server_info={"g0": {"kv_cache_enable_block_reuse": False, "use_mrope": True}}
+        ),
+        _ctx_router=SimpleNamespace(_server_info={}),
+    )
+    assert _check_offload_multimodal_portable_ctx(svc_mrope, text_req) is not None
+    svc_ok = SimpleNamespace(
+        _config=SimpleNamespace(bounded_replay_on_generation=False, server_configs=[]),
+        _gen_router=SimpleNamespace(
+            _server_info={"g0": {"kv_cache_enable_block_reuse": False, "use_mrope": False}}
+        ),
+        _ctx_router=SimpleNamespace(_server_info={}),
+    )
+    assert _check_offload_multimodal_portable_ctx(svc_ok, text_req) is None
+
+    # Local multimodal handle detection blocks cross-node tensor handle export.
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    mm_req = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=2),
+    )
+    mm_req.multimodal_params = SimpleNamespace(
+        multimodal_data={"image": {"__shared_tensor__": "shm://local"}},
+        _is_shared_tensor_dict=lambda d: isinstance(d, dict) and "__shared_tensor__" in d,
+        multimodal_runtime=None,
+    )
+    assert _request_has_local_multimodal_handles(mm_req) is True
+    dp_handle_req = GenerationRequest(
+        prompt_token_ids=[1, 2],
+        sampling_params=SamplingParams(max_tokens=2),
+        disaggregated_params=DisaggregatedParams(
+            request_type="generation_only",
+            mrope_position_ids_handle=b"local-handle",
+        ),
+    )
+    assert _request_has_local_multimodal_handles(dp_handle_req) is True
+
+    # 4. REG_FP preserves multimodal_positions/multimodal_lengths on DisaggregatedParams.
+    from tensorrt_llm.executor.direct_postproc import decode_reg_fp_dp
+
+    req_mm = GenerationRequest(
+        prompt_token_ids=[10, 20, 30],
+        sampling_params=SamplingParams(max_tokens=2),
+        disaggregated_params=DisaggregatedParams(
+            request_type="generation_only",
+            first_gen_tokens=[42],
+            ctx_request_id=7,
+            multimodal_positions=[1],
+            multimodal_lengths=[2],
+        ),
+    )
+    req_mm.set_id(namespace_client_id(1, 77))
+    msg_mm = build_direct_reg_fp_msg(req_mm)
+    dp_dec = decode_reg_fp_dp(msg_mm[4])
+    assert dp_dec.multimodal_positions == [1]
+    assert dp_dec.multimodal_lengths == [2]
+
+    # 5. Bounded non-grant writer rejects submissions at capacity with 503 while preserving cancel reserve.
+    from tensorrt_llm.llmapi.engine_client.proxy import _PrebuiltOffloadFrame
+
+    gate_evt = threading.Event()
+    sent_payloads: list[bytes] = []
+    sender_err_q: _queue.Queue = _queue.Queue()
+
+    class _BlockingQueue:
+        def setup_lazily(self) -> None:
+            return None
+
+        def send_raw_noblock(self, payload: bytes, timeout_ms: int = 50) -> bool:
+            if not gate_evt.wait(timeout=timeout_ms / 1000.0):
+                return False
+            sent_payloads.append(payload)
+            return True
+
+    sender = _RequestSender(
+        _BlockingQueue(),  # type: ignore[arg-type]
+        sender_err_q,
+        batch_requests=False,
+        bounded_offload=True,
+        max_pending=2,
+        cancel_reserve=2,
+    )
+    try:
+        assert sender.try_reserve_submission() is True
+        assert sender.try_reserve_submission() is True
+        assert sender.try_reserve_submission() is False
+        assert (
+            sender.send(
+                _PrebuiltOffloadFrame(b"req1"), is_submission=True, reserved_submission=True
+            )
+            is True
+        )
+        assert (
+            sender.send(
+                _PrebuiltOffloadFrame(b"req2"), is_submission=True, reserved_submission=True
+            )
+            is True
+        )
+        # Cancel still succeeds via dedicated cancel reserve while submission slots are saturated.
+        assert (
+            sender.send(
+                _PrebuiltOffloadFrame(b"cancel1"), is_submission=False, dedup_key=("cancel", 1)
+            )
+            is True
+        )
+        gate_evt.set()
+        sender.close(timeout=2.0)
+        assert sender_err_q.empty()
+        assert b"req1" in sent_payloads and b"req2" in sent_payloads and b"cancel1" in sent_payloads
+    finally:
+        gate_evt.set()
+        sender.close(timeout=2.0)
+
+    # 6. _DirectMetaGrantCoordinator reserves withdrawal capacity & cancels unsent outbox entry cleanly.
+    settled2: list[tuple[int, ErrorResponse]] = []
+    coord2 = object.__new__(_DirectMetaGrantCoordinator)
+    coord2._num_lanes = 1
+    coord2._lock = threading.Lock()
+    coord2._closing = False
+    coord2._closed = False
+    coord2._fatal_error = None
+    coord2._to_send = [_collections.deque()]
+    coord2._in_flight = [{}]
+    coord2._gen_pending_cids = [{99}]
+    coord2._gen_outbox = _collections.deque([("REQ", 99, 0, b"gen-frame", "res-99")])
+    coord2._pending_cancel_cids = set()
+    coord2._dereg_to_send = [_collections.deque()]
+    coord2._dereg_queued_cids = [set()]
+    coord2._dereg_in_flight = [{}]
+    coord2._cancelled_before_send = set()
+    coord2._wake = lambda: None
+    coord2._fail_result = lambda cid, _res, err: settled2.append((cid, err))
+    assert coord2.cancel_request(99) is True
+    assert len(coord2._gen_outbox) == 0
+    assert 99 in coord2._dereg_queued_cids[0]
+    assert len(settled2) == 1 and settled2[0][0] == 99 and settled2[0][1].should_abort is False
+
+    # 7. Non-loopback bind requirement rejects loopback when allow_loopback=False.
+    with pytest.raises(ValueError):
+        resolve_offload_bind_ip(bind_host="127.0.0.1", allow_loopback=False)
+
+    # 8. Worker live feed-in confirmation state machine invalidates on disconnect and reattach.
+    from tensorrt_llm.executor.worker import GenerationExecutorWorker
+
+    w = object.__new__(GenerationExecutorWorker)
+    w._offload_attach_epoch_lock = threading.Lock()
+    w._offload_feedin_lock = threading.Lock()
+    w._offload_session_identity = {"session_nonce": "nonce-w", "req_addr": "tcp://10.0.0.2:1"}
+    w._offload_attach_epoch = 1
+    w._offload_feedin_epoch = 1
+    w._offload_feedin_count = 2
+    w._offload_feedin_peer_fds = [{10}, {11}]
+    w._offload_feedin_stale_fds = [set(), set()]
+    w._offload_feedin_handshaked = [True, True]
+    w._offload_feedin_confirmed = [False, False]
+    assert w.get_offload_feedin_status("nonce-w")["ready"] is False
+    assert w.confirm_offload_feedin_ready("nonce-w", 1, 0) is True
+    assert w.get_offload_feedin_status("nonce-w")["ready"] is False
+    assert w.confirm_offload_feedin_ready("nonce-w", 1, 1) is True
+    assert w.get_offload_feedin_status("nonce-w")["ready"] is True
+    # Reattach epoch invalidates previous confirmations immediately.
+    claimed = w.claim_offload_attach_epoch("nonce-w")
+    assert claimed["matched"] is True and claimed["attach_epoch"] == 2
+    assert w.get_offload_feedin_status("nonce-w")["ready"] is False
