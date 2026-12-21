@@ -20,8 +20,11 @@ from ....flashinfer_utils import get_env_enable_pdl
 from ...cache import ForwardPlan, PagedKVTables
 from .interface import AttentionBackend, AttentionTensorLayout
 from .paged_rollout import forward_over_paged_rollout
+from .utils import evict_lru_unpinned
 
 _WORKSPACE_BYTES = 128 * 1024 * 1024
+# Maximum unpinned (non-captured) entries retained per component state; captured
+# plans stay pinned until pipeline cleanup.
 _MAX_PREFILL_PLAN_ENTRIES = 64
 _MAX_IMMUTABLE_PREFILL_PLANS = 64
 _MAX_MASK_IDENTITY_ENTRIES = 128
@@ -157,37 +160,6 @@ class FlashInferAttention(AttentionBackend):
         # Single prefill reports log2 LSE; VisualGen exposes natural-log LSE.
         return output.unsqueeze(0), lse.transpose(0, 1).unsqueeze(0) * math.log(2.0)
 
-    @staticmethod
-    def _evict_lru_uncaptured(
-        cache: dict[Any, Any],
-        max_entries: int,
-        captured_keys: set[Any],
-        protected_key: Any = None,
-    ) -> None:
-        while len(cache) > max_entries:
-            evict_key = next(
-                (k for k in cache if k not in captured_keys and k != protected_key), None
-            )
-            if evict_key is None:
-                break
-            cache.pop(evict_key, None)
-
-    @staticmethod
-    def clear_metadata_state(metadata_state: dict[str, Any]) -> None:
-        """Release all FlashInfer caches stored in a component's attention_metadata_state."""
-        for key in (
-            "flashinfer_workspace_cache",
-            "flashinfer_prefill_plan_cache",
-            "flashinfer_captured_prefill_plan_keys",
-            "flashinfer_mask_identities",
-            "flashinfer_immutable_prefill_plans",
-            "flashinfer_captured_immutable_plan_keys",
-            "flashinfer_immutable_workspaces",
-        ):
-            container = metadata_state.get(key)
-            if isinstance(container, (dict, set)):
-                container.clear()
-
     @torch.compiler.disable
     def _run_batch_prefill(
         self,
@@ -248,13 +220,9 @@ class FlashInferAttention(AttentionBackend):
                 "is_planned": False,
             }
             plan_cache[plan_key] = plan_entry
-            self._evict_lru_uncaptured(
-                plan_cache, _MAX_PREFILL_PLAN_ENTRIES, captured_keys, protected_key=plan_key
-            )
-        elif isinstance(plan_cache, OrderedDict):
-            plan_cache.move_to_end(plan_key)
+            evict_lru_unpinned(plan_cache, _MAX_PREFILL_PLAN_ENTRIES, captured_keys)
         else:
-            plan_cache[plan_key] = plan_cache.pop(plan_key)
+            plan_cache.move_to_end(plan_key)
 
         mask_signature = None
         if key_padding_mask is not None:
@@ -338,30 +306,25 @@ class FlashInferAttention(AttentionBackend):
             cached = identities.get(identity)
             if cached is None or cached[0]() is not mask:
                 raise RuntimeError("FlashInfer padding mask must be warmed before CUDA capture.")
-            if isinstance(identities, OrderedDict):
-                identities.move_to_end(identity)
+            identities.move_to_end(identity)
             return cached[1]
         digest = hashlib.sha256(mask.detach().to("cpu", torch.bool).numpy().tobytes()).hexdigest()
 
         # Track the mask weakly so expired request masks are freed promptly while
         # preventing recycled id()/data_ptr() collisions for live tensors.
-        def _drop_entry(ref: weakref.ReferenceType[torch.Tensor], key=identity, cache=identities):
+        def _drop_entry(
+            ref: weakref.ReferenceType[torch.Tensor],
+            key: tuple[int, int, int | None] = identity,
+            cache: OrderedDict[Any, Any] = identities,
+        ) -> None:
             existing = cache.get(key)
             if existing is not None and existing[0] is ref:
                 cache.pop(key, None)
 
         identities[identity] = (weakref.ref(mask, _drop_entry), digest)
-        if isinstance(identities, OrderedDict):
-            identities.move_to_end(identity)
-        else:
-            identities[identity] = identities.pop(identity)
-        if len(identities) > _MAX_MASK_IDENTITY_ENTRIES:
-            dead_keys = [k for k, (ref, _) in list(identities.items()) if ref() is None]
-            for k in dead_keys:
-                identities.pop(k, None)
-            while len(identities) > _MAX_MASK_IDENTITY_ENTRIES:
-                oldest = next(iter(identities))
-                identities.pop(oldest, None)
+        identities.move_to_end(identity)
+        while len(identities) > _MAX_MASK_IDENTITY_ENTRIES:
+            identities.popitem(last=False)
         return digest
 
     def _run_capture_safe_batch_prefill(
@@ -440,13 +403,9 @@ class FlashInferAttention(AttentionBackend):
             )
             entry = (wrapper, query_indptr, key_value_indptr, custom_mask)
             plans[plan_key] = entry
-            self._evict_lru_uncaptured(
-                plans, _MAX_IMMUTABLE_PREFILL_PLANS, captured_keys, protected_key=plan_key
-            )
-        elif isinstance(plans, OrderedDict):
-            plans.move_to_end(plan_key)
+            evict_lru_unpinned(plans, _MAX_IMMUTABLE_PREFILL_PLANS, captured_keys)
         else:
-            plans[plan_key] = plans.pop(plan_key)
+            plans.move_to_end(plan_key)
         if capturing:
             captured_keys.add(plan_key)
         output, lse = entry[0].run(

@@ -106,7 +106,7 @@ class _LTX23CUDAGraphRunner(_LTX2CUDAGraphRunner):
         # Outputs of distinct mask/shape graphs must not alias freed storage.
         self._graph_output_refs[key] = outputs[0]
 
-    def clear(self):
+    def clear(self) -> None:
         super().clear()
         self._mask_fingerprints.clear()
 

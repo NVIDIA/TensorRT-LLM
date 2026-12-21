@@ -194,7 +194,9 @@ def test_trtllm_attention_layers_share_metadata_and_its_plan_cache(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_trtllm_attention_metadata_cache_is_lru_bounded_and_preserves_captured_keys(monkeypatch):
+def test_trtllm_attention_metadata_cache_is_lru_bounded_and_preserves_captured_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(
         visual_trtllm, "BaseTrtllmAttentionMetadata", _FakeBaseTrtllmAttentionMetadata
     )
@@ -219,8 +221,8 @@ def test_trtllm_attention_metadata_cache_is_lru_bounded_and_preserves_captured_k
     assert (1, (64,)) in cache and cache[(1, (64,))]["metadata"] is eager_meta_64
     assert (1, (128,)) in cache and (1, (96,)) not in cache
 
-    # Mark seq_len=64, 128, and a new 160 as captured (exceeding cap=2): all captured
-    # keys must be recorded before eviction so none of them are evicted.
+    # Mark seq_len=64, 128, and a new 160 as captured: pinned keys do not consume
+    # unpinned capacity, so all three captured keys remain resident.
     capturing[0] = True
     captured_64 = metadata.prepare(1, 64)
     captured_128 = metadata.prepare(1, 128)
@@ -232,12 +234,15 @@ def test_trtllm_attention_metadata_cache_is_lru_bounded_and_preserves_captured_k
     assert cache[(1, (128,))]["metadata"] is captured_128
     assert cache[(1, (160,))]["metadata"] is captured_160
 
-    # Eager insertion when captured entries exceed cap does not evict captured entries
-    # (only uncaptured entries are evicted once present).
+    # Eager insertions still retain up to _MAX_METADATA_CACHE_ENTRIES (2) unpinned
+    # entries alongside the 3 pinned entries, evicting the oldest unpinned entry.
     metadata.prepare(1, 192)
     metadata.prepare(1, 224)
+    metadata.prepare(1, 256)
+    assert len(cache) == 5
     assert (1, (64,)) in cache and (1, (128,)) in cache and (1, (160,)) in cache
-    assert (1, (192,)) not in cache and (1, (224,)) not in cache
+    assert (1, (192,)) not in cache
+    assert (1, (224,)) in cache and (1, (256,)) in cache
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

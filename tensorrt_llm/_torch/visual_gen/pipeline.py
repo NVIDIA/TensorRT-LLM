@@ -47,11 +47,13 @@ from tensorrt_llm.visual_gen.params import MediaRole, declared_type_mismatch, is
 
 from .cache import CacheDiTAccelerator, SeaCacheAccelerator, TeaCacheAccelerator
 from .checkpoints import WeightLoader
+from .config import clear_attention_metadata_state
 from .cuda_graph_runner import (
     BlockCUDAGraphRunner,
     CUDAGraphRunner,
     CUDAGraphRunnerConfig,
     SharedGraphPool,
+    cuda_graph_warmup_scope,
     wrap_blocks_with_cuda_graphs,
 )
 from .mapping import _VisualGenAutotuneDist
@@ -1840,9 +1842,10 @@ class BasePipeline(nn.Module):
             key for schedule in schedules.values() for key in schedule.warmup_keys
         }
         try:
-            for key in sorted(keys):
-                self._forced_quant_ignore_key = key
-                self._run_fixed_warmup_pass(shapes, steps)
+            with cuda_graph_warmup_scope():
+                for key in sorted(keys):
+                    self._forced_quant_ignore_key = key
+                    self._run_fixed_warmup_pass(shapes, steps)
         finally:
             self._forced_quant_ignore_key = None
             self._publish_denoise_step(None)
@@ -2433,47 +2436,21 @@ class BasePipeline(nn.Module):
         if isinstance(model_configs, dict):
             for cfg in model_configs.values():
                 candidates.append(getattr(cfg, "attention_metadata_state", None))
-        dispatchers = getattr(self, "_transformer_quant_dispatchers", None)
-        if dispatchers is not None and hasattr(dispatchers, "values"):
-            for dispatcher in dispatchers.values():
-                for _, model in dispatcher.models():
-                    candidates.append(
-                        getattr(
-                            getattr(model, "model_config", None), "attention_metadata_state", None
-                        )
-                    )
-        for name in getattr(self, "transformer_components", ("transformer",)):
-            model = getattr(self, name, None)
-            candidates.append(
-                getattr(getattr(model, "model_config", None), "attention_metadata_state", None)
-            )
+        if hasattr(self, "transformer") or getattr(self, "_transformer_quant_dispatchers", None):
+            for _, model in self.transformer_quant_models():
+                candidates.append(
+                    getattr(getattr(model, "model_config", None), "attention_metadata_state", None)
+                )
         for state in candidates:
             if not isinstance(state, dict) or id(state) in seen:
                 continue
             seen.add(id(state))
             yield state
-            bf16_state = state.get("bf16_attention_metadata_state")
-            if isinstance(bf16_state, dict) and id(bf16_state) not in seen:
-                seen.add(id(bf16_state))
-                yield bf16_state
 
     def _clear_attention_metadata_caches(self) -> None:
         """Clear TRTLLM and FlashInfer plan/metadata caches after graph teardown."""
         for state in self._iter_attention_metadata_states():
-            for key in (
-                "metadata_cache",
-                "_captured_metadata_cache_keys",
-                "flashinfer_workspace_cache",
-                "flashinfer_prefill_plan_cache",
-                "flashinfer_captured_prefill_plan_keys",
-                "flashinfer_mask_identities",
-                "flashinfer_immutable_prefill_plans",
-                "flashinfer_captured_immutable_plan_keys",
-                "flashinfer_immutable_workspaces",
-            ):
-                container = state.get(key)
-                if isinstance(container, (dict, set)):
-                    container.clear()
+            clear_attention_metadata_state(state)
 
     def cleanup(self):
         """Call before dist.destroy_process_group()."""

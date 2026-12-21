@@ -62,6 +62,7 @@ from ...cache import ForwardPlan, PagedKVTables
 from ...cuda_graph_runner import resolved_extra_key
 from .interface import AttentionBackend, AttentionTensorLayout
 from .paged_rollout import forward_over_paged_rollout
+from .utils import evict_lru_unpinned
 
 
 def vc_smooth_phase(denoise_step: Optional[tuple[int, int]]) -> Optional[int]:
@@ -169,6 +170,7 @@ class TrtllmAttentionMetadata:
             attention layers in one model instance.
     """
 
+    # Maximum unpinned (non-captured) metadata entries retained per component state.
     _MAX_METADATA_CACHE_ENTRIES: ClassVar[int] = 64
 
     def __init__(
@@ -196,14 +198,8 @@ class TrtllmAttentionMetadata:
         self._prepared = False
 
     def _evict_uncaptured_metadata(self) -> None:
-        if len(self._metadata_cache) <= self._MAX_METADATA_CACHE_ENTRIES:
-            return
         captured_keys = self._metadata_state.get("_captured_metadata_cache_keys") or ()
-        while len(self._metadata_cache) > self._MAX_METADATA_CACHE_ENTRIES:
-            evict_key = next((k for k in self._metadata_cache if k not in captured_keys), None)
-            if evict_key is None:
-                break
-            self._metadata_cache.pop(evict_key, None)
+        evict_lru_unpinned(self._metadata_cache, self._MAX_METADATA_CACHE_ENTRIES, captured_keys)
 
     def _needs_prepare(self, batch_size: int, seq_lens: torch.Tensor) -> bool:
         """Check if we need to call prepare() (current request seq_lens or shared metadata object seq_lens changed).

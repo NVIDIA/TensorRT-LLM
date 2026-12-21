@@ -50,6 +50,7 @@ from ....attention.backends.interface import PredefinedAttentionMask
 from ...cache import ForwardPlan, PagedKVTables
 from .interface import AttentionBackend, AttentionTensorLayout, as_fused_qkv, is_fused_qkv
 from .paged_rollout import forward_over_paged_rollout, validate_paged_query
+from .utils import evict_lru_unpinned
 
 # cuDNN Frontend offers its opt-in FROST engines only when this variable is truthy
 # (``cudnn/engines/manifest.py: opt_in_engines_enabled``). The SM120 FP8 SDPA engine is one.
@@ -269,6 +270,7 @@ class CuDNNAttention(AttentionBackend):
 
     _cudnn_lib_version = None
     _cudnn_handles: ClassVar[Dict[int, Any]] = {}
+    # Maximum unpinned (non-captured) compiled cuDNN graphs retained per process.
     _MAX_GRAPH_CACHE_ENTRIES: ClassVar[int] = 128
     _graph_cache: ClassVar[OrderedDict[Tuple, _CuDNNGraphBundle]] = OrderedDict()
     _captured_graph_keys: ClassVar[set[Tuple]] = set()
@@ -430,13 +432,9 @@ class CuDNNAttention(AttentionBackend):
             cls._graph_cache[key] = bundle
             if capturing:
                 cls._captured_graph_keys.add(key)
-            while len(cls._graph_cache) > cls._MAX_GRAPH_CACHE_ENTRIES:
-                evict_key = next(
-                    (k for k in cls._graph_cache if k not in cls._captured_graph_keys), None
-                )
-                if evict_key is None:
-                    break
-                cls._graph_cache.pop(evict_key, None)
+            evict_lru_unpinned(
+                cls._graph_cache, cls._MAX_GRAPH_CACHE_ENTRIES, cls._captured_graph_keys
+            )
             return bundle
 
     @classmethod

@@ -327,7 +327,7 @@ def test_cudnn_fp8_attention_with_fused_qkv(num_kv_heads):
 
 
 @pytest.mark.cpu_only
-def test_cudnn_graph_cache_evicts_lru_beyond_cap(monkeypatch):
+def test_cudnn_graph_cache_evicts_lru_beyond_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     from contextlib import nullcontext
     from dataclasses import dataclass
 
@@ -342,9 +342,16 @@ def test_cudnn_graph_cache_evicts_lru_beyond_cap(monkeypatch):
         CuDNNAttention, "check_hardware_compatibility", classmethod(lambda cls, *a: None)
     )
     monkeypatch.setattr(torch.cuda, "device", lambda _idx: nullcontext())
-    built = []
+    built: list[str] = []
 
-    def _fake_build(quant_dtype, shape, is_causal, sm_scale, out_dtype, with_lse):
+    def _fake_build(
+        quant_dtype: str | None,
+        shape: _Shape,
+        is_causal: bool,
+        sm_scale: float,
+        out_dtype: torch.dtype,
+        with_lse: bool,
+    ) -> str:
         built.append(shape.tag)
         return f"bundle:{shape.tag}"
 
@@ -354,10 +361,17 @@ def test_cudnn_graph_cache_evicts_lru_beyond_cap(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0])
     try:
         dev = torch.device("cuda", 0)
-        s1, s2, s3, s4 = _Shape("s1"), _Shape("s2"), _Shape("s3"), _Shape("s4")
+        s1, s2, s3, s4, s5, s6 = (
+            _Shape("s1"),
+            _Shape("s2"),
+            _Shape("s3"),
+            _Shape("s4"),
+            _Shape("s5"),
+            _Shape("s6"),
+        )
         b1 = CuDNNAttention._get_or_build_graph(None, s1, False, 1.0, torch.bfloat16, False, dev)
         b2 = CuDNNAttention._get_or_build_graph(None, s2, False, 1.0, torch.bfloat16, False, dev)
-        # First verify eager LRU refresh independently of capture protection:
+        # Verify eager LRU refresh independently of capture protection:
         # touch s1 eagerly so s2 becomes LRU, then insert s3 and confirm s2 is evicted.
         assert (
             CuDNNAttention._get_or_build_graph(None, s1, False, 1.0, torch.bfloat16, False, dev)
@@ -367,24 +381,21 @@ def test_cudnn_graph_cache_evicts_lru_beyond_cap(monkeypatch):
         assert b2 == "bundle:s2" and b3 == "bundle:s3"
         assert len(CuDNNAttention._graph_cache) == 2
         assert {k[2].tag for k in CuDNNAttention._graph_cache} == {"s1", "s3"}
-        # Now capture s1 (cache hit) and refresh s3 eagerly so s1 is the oldest (LRU) entry
-        # while capture-protected; inserting s4 under capture (cache miss) must evict s3.
+        # Pin s1 (cache hit) and s4 (cache miss); cap applies only to unpinned entries
+        # (2 pinned + at most 2 unpinned = 4 total).
         capturing[0] = True
         assert (
             CuDNNAttention._get_or_build_graph(None, s1, False, 1.0, torch.bfloat16, False, dev)
             is b1
         )
-        capturing[0] = False
-        assert (
-            CuDNNAttention._get_or_build_graph(None, s3, False, 1.0, torch.bfloat16, False, dev)
-            is b3
-        )
-        capturing[0] = True
         b4 = CuDNNAttention._get_or_build_graph(None, s4, False, 1.0, torch.bfloat16, False, dev)
         capturing[0] = False
         assert b4 == "bundle:s4"
-        assert len(CuDNNAttention._graph_cache) == 2
-        assert {k[2].tag for k in CuDNNAttention._graph_cache} == {"s1", "s4"}
-        assert built == ["s1", "s2", "s3", "s4"]
+        # Insert unpinned s5 and s6: oldest unpinned s3 is evicted while pinned s1, s4 remain.
+        CuDNNAttention._get_or_build_graph(None, s5, False, 1.0, torch.bfloat16, False, dev)
+        CuDNNAttention._get_or_build_graph(None, s6, False, 1.0, torch.bfloat16, False, dev)
+        assert len(CuDNNAttention._graph_cache) == 4
+        assert {k[2].tag for k in CuDNNAttention._graph_cache} == {"s1", "s4", "s5", "s6"}
+        assert built == ["s1", "s2", "s3", "s4", "s5", "s6"]
     finally:
         CuDNNAttention.clear_graph_cache()

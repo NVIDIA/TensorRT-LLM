@@ -49,6 +49,19 @@ _RESOLVED_EXTRA_KEYS: contextvars.ContextVar[Optional[Dict[str, Any]]] = context
 _CE_REPLAY_SCOPE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "cuda_graph_ce_replay_scope", default=False
 )
+_WARMUP_CAPTURE_SCOPE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "cuda_graph_warmup_capture_scope", default=False
+)
+
+
+@contextlib.contextmanager
+def cuda_graph_warmup_scope() -> Iterator[None]:
+    """Exempt warmup captures from the runner-wide ``max_graphs`` cap."""
+    token = _WARMUP_CAPTURE_SCOPE.set(True)
+    try:
+        yield
+    finally:
+        _WARMUP_CAPTURE_SCOPE.reset(token)
 
 
 def in_cuda_graph_runner_scope() -> bool:
@@ -121,6 +134,8 @@ class CUDAGraphRunnerConfig:
     3. True, eligible   → capture (if new) or replay
     """
     cuda_graph_mem_pool: Any = None
+    # Maximum graphs retained by this runner for post-warmup captures (None disables the cap).
+    # Warmup passes run inside cuda_graph_warmup_scope() and are exempt.
     max_graphs: Optional[int] = DEFAULT_MAX_CACHED_GRAPHS
 
     def __post_init__(self) -> None:
@@ -158,6 +173,7 @@ class CUDAGraphRunner:
     """
 
     WARMUP_STEPS = 2
+    _warned_max_graphs: bool = False
 
     def __init__(
         self,
@@ -171,6 +187,7 @@ class CUDAGraphRunner:
         self._shared_pool = shared_pool
         self._extra_key_fns: Dict[str, ExtraKeyFn] = {}
         self._extra_key_capture_limits: Dict[str, int] = {}
+        self._warned_max_graphs: bool = False
 
         self.graphs: Dict[KeyType, torch.cuda.CUDAGraph] = {}
         self.graph_outputs: Dict[KeyType, Any] = {}  # weak refs
@@ -247,7 +264,17 @@ class CUDAGraphRunner:
         # Keep captured outputs alive: callers may still hold a CFG branch's
         # weak output reference while invoking the other branch with a new key.
         max_graphs = self.config.max_graphs
-        if max_graphs is not None and len(self.graphs) >= max_graphs:
+        if (
+            max_graphs is not None
+            and not _WARMUP_CAPTURE_SCOPE.get()
+            and len(self.graphs) >= max_graphs
+        ):
+            if not self._warned_max_graphs:
+                self._warned_max_graphs = True
+                logger.warning(
+                    f"CUDAGraphRunner reached max_graphs={max_graphs}; "
+                    f"running uncaptured key {key} eagerly."
+                )
             return False
         names = {name for name, _ in key}
         for name, limit in self._extra_key_capture_limits.items():
@@ -390,9 +417,10 @@ class CUDAGraphRunner:
         """Wrap a callable with CUDA graph capture/replay.
 
         Returns a drop-in replacement that:
-        - On first call with a new graph key: captures a graph
+        - On first call with a new graph key: captures a graph (up to ``max_graphs``
+          post-warmup; warmup captures are exempt)
         - On subsequent calls with the same graph key: replays the graph
-        - Falls back to eager if disabled
+        - Falls back to eager if disabled or past capture limits
         """
 
         @functools.wraps(fn)
@@ -415,6 +443,7 @@ class CUDAGraphRunner:
     def clear(self):
         """Releases all captured graphs and the associated memory pool."""
         self._graph_ce_exchanges.clear()
+        self._warned_max_graphs = False
         if not self.graphs:
             return
         for graph in self.graphs.values():
