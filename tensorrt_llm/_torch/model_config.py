@@ -1575,6 +1575,23 @@ class ModelConfig(Generic[TConfig]):
         }
 
     @staticmethod
+    def _declared_deepseek_v4_routed_moe_layout(
+            pretrained_config, hf_quant_config: dict) -> Optional[str]:
+        """Routed-MoE format that a DeepSeek-V4 `config.json` declares.
+
+        DeepSeek's own FP8 `quantization_config` sits beside a top-level
+        `expert_dtype`, and `fp4` declares MXFP4 routed experts. The result is
+        None for a ModelOpt config, another quantization method, or another
+        `expert_dtype`.
+        """
+        if (is_modelopt_quant_config(hf_quant_config)
+                or hf_quant_config.get("quant_method") != "fp8"):
+            return None
+        if getattr(pretrained_config, "expert_dtype", None) != "fp4":
+            return None
+        return "mxfp4"
+
+    @staticmethod
     def _is_deepseek_v4_base_checkpoint(checkpoint_dir: str) -> bool:
         tensor_info = ModelConfig._get_safetensors_header_for_tensor(
             checkpoint_dir, _DEEPSEEK_V4_ROUTED_EXPERT_WEIGHT)
@@ -1681,10 +1698,13 @@ class ModelConfig(Generic[TConfig]):
         spec_config=None,
         require_layout: bool = False,
         *,
-        load_balancer: Optional[MoeLoadBalancerConfigType] = None
+        load_balancer: Optional[MoeLoadBalancerConfigType] = None,
+        declared_layout: Optional[str] = None,
     ) -> Optional[Dict[str, QuantConfig]]:
         # MoE layer i < num_hidden_layers is body block layers.{i}; every body
-        # layer takes the format of layers.0. With one-model MTP, MoE layer
+        # layer takes the format of layers.0. A checkpoint directory without
+        # the layers.0 shard takes `declared_layout`, the format that
+        # config.json declares. With one-model MTP, MoE layer
         # num_hidden_layers + j, for j < spec_config.num_nextn_predict_layers,
         # loads checkpoint block mtp.{j % C}, C being the checkpoint's own
         # num_nextn_predict_layers (the MTP weight mapping of
@@ -1704,6 +1724,10 @@ class ModelConfig(Generic[TConfig]):
 
         layout = ModelConfig._deepseek_v4_routed_moe_layout_of(
             expert_headers["layers.0"])
+        layout_source = "the safetensors header of layers.0"
+        if expert_headers["layers.0"] is None and declared_layout is not None:
+            layout = declared_layout
+            layout_source = "the expert_dtype of config.json"
         if layout not in ("mxfp4", "nvfp4"):
             if require_layout:
                 raise ValueError(
@@ -1734,9 +1758,10 @@ class ModelConfig(Generic[TConfig]):
             layout: build_experts_quant_config(layout, moe_request)
         }
         logger.info(
-            "Detected DeepSeek-V4 routed MoE %s checkpoint layout in layers.0; "
+            "Detected DeepSeek-V4 routed MoE %s checkpoint layout from %s; "
             "using %s for the routed experts of the %d body MoE layers.",
-            layout.upper(), experts_quant_configs[layout].quant_algo,
+            layout.upper(), layout_source,
+            experts_quant_configs[layout].quant_algo,
             pretrained_config.num_hidden_layers)
 
         if layer_quant_config is None:
@@ -2464,6 +2489,7 @@ class ModelConfig(Generic[TConfig]):
         quant_config = QuantConfig()
         layer_quant_config = None
         require_deepseek_v4_routed_moe_layout = False
+        declared_deepseek_v4_routed_moe_layout = None
         requested_moe_backend = kwargs.get('moe_backend', 'AUTO')
         moe_tactic = kwargs.get('moe_tactic')
         moe_selection = MoESelection.of(requested_moe_backend, moe_tactic)
@@ -2565,6 +2591,10 @@ class ModelConfig(Generic[TConfig]):
                 parse_request,
                 checkpoint_dir,
                 architecture=architecture)
+            if architecture in _DEEPSEEK_V4_ARCHITECTURES:
+                declared_deepseek_v4_routed_moe_layout = (
+                    cls._declared_deepseek_v4_routed_moe_layout(
+                        pretrained_config, hf_quant_config))
         elif quant_config_file := cached_file(checkpoint_dir, 'dtypes.json'):
             quant_config, layer_quant_config = cls._load_quant_config_from_dtypes_json(
                 quant_config_file, parse_request)
@@ -2599,7 +2629,8 @@ class ModelConfig(Generic[TConfig]):
                 layer_quant_config,
                 kwargs.get('spec_config', None),
                 require_layout=require_deepseek_v4_routed_moe_layout,
-                load_balancer=kwargs.get('moe_load_balancer', None))
+                load_balancer=kwargs.get('moe_load_balancer', None),
+                declared_layout=declared_deepseek_v4_routed_moe_layout)
 
         if architecture in _MINIMAX_M3_ARCHITECTURES:
             quant_config, layer_quant_config = cls._set_minimax_m3_layer_quant_config(

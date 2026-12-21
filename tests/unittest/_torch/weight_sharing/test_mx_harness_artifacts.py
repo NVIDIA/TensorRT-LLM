@@ -542,7 +542,10 @@ def test_mx_e2e_case_rejects_a_long_prompt_without_the_text_probe() -> None:
         dataclasses.replace(_image_probe_case(), long_prompt_tokens=129)
 
 
-def test_worker_long_prompt_extends_the_text_probe_and_its_limits() -> None:
+# The second length exceeds the worker's default token budget, so only a budget that grows
+# with the long prompt admits it.
+@pytest.mark.parametrize("long_tokens", [129, mx_e2e_worker._MAX_NUM_TOKENS + 1])
+def test_worker_long_prompt_extends_the_text_probe_and_its_limits(long_tokens: int) -> None:
     """The long prompt joins the fixed prompts, and every role sizes its engine for it alike."""
     kwargs = {}
     for role, role_args in (
@@ -553,18 +556,18 @@ def test_worker_long_prompt_extends_the_text_probe_and_its_limits() -> None:
         args = mx_e2e_worker._parse_args(
             ["--role", role, "--model", "m", "--tp-size", "1", "--output", "o.json"]
             + role_args
-            + ["--long-prompt-tokens", "129"]
+            + ["--long-prompt-tokens", str(long_tokens)]
         )
         kwargs[role] = mx_e2e_worker._llm_kwargs(args)
         prompts = mx_e2e_worker._probe_prompts(None, args)
         assert prompts[:-1] == [list(prompt) for prompt in mx_e2e_worker._PROMPT_TOKEN_IDS]
-        assert len(prompts[-1]) == 129
+        assert len(prompts[-1]) == long_tokens
         assert all(0 < token_id < 30000 for token_id in prompts[-1])
 
     for role_kwargs in kwargs.values():
         assert role_kwargs["max_batch_size"] == len(mx_e2e_worker._PROMPT_TOKEN_IDS) + 1
-        assert role_kwargs["max_seq_len"] >= 129 + mx_e2e_worker._MAX_NEW_TOKENS
-        assert role_kwargs["max_num_tokens"] >= 129
+        assert role_kwargs["max_seq_len"] >= long_tokens + mx_e2e_worker._MAX_NEW_TOKENS
+        assert role_kwargs["max_num_tokens"] >= long_tokens
         for key in ("max_batch_size", "max_num_tokens", "max_seq_len"):
             assert role_kwargs[key] == kwargs["baseline"][key]
 
@@ -727,7 +730,7 @@ _SHARDED_WEIGHT_MAP = {
 }
 
 
-# The same layout in DeepSeek's own tensor names: the decoder layers sit at the
+# The same layout in DeepSeek's own tensor names. The decoder layers sit at the
 # root as `layers.N.`, and the MTP layer under `mtp.0.` has its own shard.
 _DEEPSEEK_SHARDED_WEIGHT_MAP = {
     "embed.weight": "model-00001-of-00004.safetensors",

@@ -1676,9 +1676,13 @@ class DeepseekV4WeightLoader:
 
         if not allow_partial_loading:
             # Clear pre-allocated attn_sink on layers whose checkpoint carries no sink.
+            # The attention module drops its reference too, so the layer has no
+            # sink parameter. A ModelExpress receiver, whose layers all have a
+            # sink, then cannot match the tensor list of this model.
             for _, attn_mod in sink_candidate_attns:
                 if id(attn_mod) not in sink_loaded_attns:
                     attn_mod.mqa.attn_sink = None
+                    attn_mod.attn_sink = None
 
 
 @torch.compile(options={"max-autotune": True})
@@ -1919,8 +1923,9 @@ class DeepseekV4Attention(MLA):
             enable_locality_domain_bf16_linear=True,
         )
         # Pre-allocate the local per-head sink buffer before CUDA graph capture so
-        # refit updates it in place without changing its device pointer. Full
-        # loads clear mqa.attn_sink back to None when a layer has no sink key.
+        # refit updates it in place without changing its device pointer. A full
+        # load detaches it from this module and from mqa when a layer has no
+        # sink key.
         self.attn_sink = nn.Parameter(
             torch.zeros(self.num_heads_tp, dtype=torch.float32), requires_grad=False
         )
@@ -3184,7 +3189,7 @@ class DeepseekV4DecoderLayer(DecoderLayer):
         # config attr (set to "0" to force-disable for validation/rollback).
         self.enable_fused_hc = _resolve_enable_fused_hc(config)
         self.next_layer_layernorm: RMSNorm = None
-        # Finalized in DeepseekV4ForCausalLM.post_load_weights once the full layer
+        # Finalized in DeepseekV4ForCausalLM.setup_aliases once the full layer
         # list is visible: a layer may defer its hc_ffn.post_mapping only if
         # the next layer is able to absorb it via fused_hc (i.e. the next
         # layer has fused_hc enabled and no engram at its entry). Last layer
@@ -3362,7 +3367,7 @@ class DeepseekV4DecoderLayer(DecoderLayer):
         )
 
         # Defer this layer's hc_ffn.post_mapping only when the NEXT layer can
-        # absorb it via fused_hc (see post_load_weights). Otherwise resolve it
+        # absorb it via fused_hc (see setup_aliases). Otherwise resolve it
         # here and hand the next layer a fully post-mapped residual.
         if self.defer_post_mapping:
             return HCState.deferred(
@@ -3393,14 +3398,14 @@ class DeepseekV4DecoderLayer(DecoderLayer):
         Two code paths:
           1. fused: previous layer deferred its post_mapping; fold it into this
              layer's pre_mapping via hc_attn.fused_hc. The prev layer only
-             defers when post_load_weights has proved we can absorb it here
+             defers when setup_aliases has proved we can absorb it here
              (no engram, fused_hc enabled), so a deferred state at entry is
              guaranteed fusable.
           2. unfused: previous layer already resolved its post_mapping (or
              this is layer 0); run pre_mapping on the residual directly.
         """
         # Fused entry: prev layer deferred its post_mapping; fold it into
-        # hc_attn.fused_hc. By construction (post_load_weights), a deferred
+        # hc_attn.fused_hc. By construction (setup_aliases), a deferred
         # state at entry is guaranteed fusable. Layer 0 receives the raw
         # residual tensor and has no HCState, so short-circuit on it.
         # input_layernorm is folded into fused_hc's layer_input epilogue, so
@@ -4508,7 +4513,7 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
                     and next_layer.engram is None
                 )
 
-    def post_load_weights(self):
+    def post_load_weights(self) -> None:
         moe_staged = self.__dict__.get("_v4_partial_moe_staging")
         if moe_staged:
             leftover = [f"moe:{k}" for k in sorted(moe_staged)]

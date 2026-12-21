@@ -115,22 +115,41 @@ _MX_QWEN3_5_VL_BF16_RUNTIME_CONSTRAINTS = replace(
     rope_types=frozenset({"mrope"}),
     rope_fusion=frozenset({False}),
 )
+
+
+def _with_cutlass_moe(
+    constraints: PostTransformRuntimeConstraints,
+) -> PostTransformRuntimeConstraints:
+    """Pin the CUTLASS MoE backend and the routed-expert partitions of TP 1 and 2.
+
+    The routed-expert layout differs per MoE implementation. A MoE row therefore
+    pins its MoE backend, and with its quantization the backend must select
+    exactly one implementation on every SM and admitted partition. With TP <= 2,
+    MoE TP x MoE EP x MoE cluster == TP admits only the pure MoE-TP and MoE-EP
+    partitions. A profile that admits TP 4 also admits the mixed MoE TP 2 x MoE
+    EP 2 partition, and its rows must qualify that partition too.
+
+    Args:
+        constraints: The runtime constraints of a row without MoE pins.
+
+    Returns:
+        The same constraints with the CUTLASS MoE backend, MoE TP and MoE EP of 1
+        or 2, and a MoE cluster size of 1.
+    """
+    return replace(
+        constraints,
+        moe_backends=frozenset({"CUTLASS"}),
+        moe_tp_sizes=frozenset({1, 2}),
+        moe_ep_sizes=frozenset({1, 2}),
+        moe_cluster_sizes=frozenset({1}),
+    )
+
+
 # Qwen3 MoE fuses RoPE into the QK-norm kernel, as Qwen3 does, and pins the
-# configured MoE backend and the routed-expert partition. The routed-expert
-# layout differs per MoE implementation, so the pinned backend and
-# quantization must select exactly one implementation on every SM and admitted
-# partition: `CUTLASS` with unquantized weights is the
-# `trtllm.cutlass.grouped_gemm.none` leaf. With TP <= 2, MoE TP x MoE EP x MoE
-# cluster == TP admits only the pure MoE-TP and MoE-EP partitions. A profile
-# that admits TP 4 also admits the mixed MoE TP 2 x MoE EP 2 partition. Its rows
-# must qualify that partition too.
-_MX_QWEN3_MOE_BF16_CUTLASS_RUNTIME_CONSTRAINTS = replace(
-    _MX_BF16_DENSE_RUNTIME_CONSTRAINTS,
-    rope_fusion=frozenset({False}),
-    moe_backends=frozenset({"CUTLASS"}),
-    moe_tp_sizes=frozenset({1, 2}),
-    moe_ep_sizes=frozenset({1, 2}),
-    moe_cluster_sizes=frozenset({1}),
+# CUTLASS MoE backend and the routed-expert partition. `CUTLASS` with
+# unquantized weights is the `trtllm.cutlass.grouped_gemm.none` leaf.
+_MX_QWEN3_MOE_BF16_CUTLASS_RUNTIME_CONSTRAINTS = _with_cutlass_moe(
+    _MX_QWEN3_BF16_DENSE_RUNTIME_CONSTRAINTS
 )
 # DeepSeek-V3 MLA fuses RoPE into the TRTLLM attention op (the base
 # `rope_fusion`), so it keeps the base BF16 dense RoPE pins and adds the Qwen3
@@ -141,11 +160,7 @@ _MX_QWEN3_MOE_BF16_CUTLASS_RUNTIME_CONSTRAINTS = replace(
 # checkpoint config must declare `first_k_dense_replace=1` and
 # `moe_layer_freq=1`.
 _MX_DEEPSEEK_V3_BF16_CUTLASS_RUNTIME_CONSTRAINTS = replace(
-    _MX_BF16_DENSE_RUNTIME_CONSTRAINTS,
-    moe_backends=frozenset({"CUTLASS"}),
-    moe_tp_sizes=frozenset({1, 2}),
-    moe_ep_sizes=frozenset({1, 2}),
-    moe_cluster_sizes=frozenset({1}),
+    _with_cutlass_moe(_MX_BF16_DENSE_RUNTIME_CONSTRAINTS),
     first_k_dense_replaces=frozenset({1}),
     moe_layer_freqs=frozenset({1}),
 )
@@ -181,7 +196,8 @@ def _with_fp8_block_scale_weights(
     quantization config, so a source that declares no block size or another
     one falls back. The KV cache, activation dtype, and every other dimension
     keep the base row's constraints, so `force_dynamic_quantization` stays
-    excluded.
+    excluded. A row that runs its routed experts in another format or that
+    quantizes its KV cache, such as DeepSeek-V4, overrides those constraints.
 
     Args:
         constraints: An unquantized row's runtime constraints.
@@ -222,23 +238,22 @@ _MX_GLM5_FP8_BLOCK_SM90_CUTLASS_RUNTIME_CONSTRAINTS = replace(
 # layer, with YaRN RoPE that the attention op fuses. On SM90 the model forces
 # the `fp8_ds_mla` KV cache, which the runtime config reports as `FP8`, and its
 # FP8 Linears keep the checkpoint layout. Each routed-expert layer has its own
-# MXFP4 quant config beside the global FP8 config. On SM90 the CUTLASS pin
-# realizes those experts as W4A16 MXFP4, the
-# `trtllm.cutlass.grouped_gemm.w4a16_mxfp4` leaf, which packs them while
-# loading. V4 never reads `first_k_dense_replace` or `moe_layer_freq`, so those
-# dimensions stay unconstrained.
+# quant config beside the global FP8 config. On SM90 the CUTLASS pin runs the
+# MXFP4 experts as W4A16 MXFP4, the `trtllm.cutlass.grouped_gemm.w4a16_mxfp4`
+# leaf. The loader puts their w3 rows before their w1 rows and interleaves
+# their scales. V4 never reads `first_k_dense_replace` or `moe_layer_freq`, so
+# those dimensions stay unconstrained. The qualified checkpoints hold an
+# attention sink in every layer. The loader detaches the sink of a layer without
+# one. Such a donor then publishes fewer tensors than the receiver registers, so
+# the transfer fails and the receiver falls back.
 _MX_DEEPSEEK_V4_MXFP4_SM90_CUTLASS_RUNTIME_CONSTRAINTS = replace(
-    _with_fp8_block_scale_weights(_MX_BF16_DENSE_RUNTIME_CONSTRAINTS, {90}),
+    _with_cutlass_moe(_with_fp8_block_scale_weights(_MX_BF16_DENSE_RUNTIME_CONSTRAINTS, {90})),
     kv_cache_quant_algorithms=frozenset({QuantAlgo.FP8.value}),
     layerwise_quantization=frozenset({True}),
     layerwise_quant_algorithms=frozenset({QuantAlgo.W4A16_MXFP4.value}),
     sparse_attention_enabled=frozenset({True}),
     sparse_attention_algorithms=frozenset({"deepseek_v4"}),
     rope_types=frozenset({"yarn"}),
-    moe_backends=frozenset({"CUTLASS"}),
-    moe_tp_sizes=frozenset({1, 2}),
-    moe_ep_sizes=frozenset({1, 2}),
-    moe_cluster_sizes=frozenset({1}),
 )
 
 # Root classes are named rather than held, so this table costs no model-zoo

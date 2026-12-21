@@ -37,7 +37,7 @@ profiles:
 | `deepseek-v3-for-causal-lm-bf16-cutlass-target-v1` | `DeepseekV3ForCausalLM` | `DeepseekV3ForCausalLM` / `deepseek_v3` | Target model | 1 | `trtllm-deepseek-v3-mla-cutlass-target-layout-v1` | Single-node MoE BF16, unquantized weights and KV cache, TRTLLM attention, CUTLASS MoE backend, a dense first layer and MoE in every later layer, default fused RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, sparse attention, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
 | `qwen3_5-moe-for-conditional-generation-bf16-cutlass-complete-v1` | `Qwen3_5MoeVLModel` | `Qwen3_5MoeForConditionalGeneration` / `qwen3_5_moe` | Complete model | 1 | `trtllm-qwen3_5-moe-vl-cutlass-complete-layout-v1` | Single-node MoE BF16 vision-language model with its vision encoder, unquantized weights and KV cache, TRTLLM attention, CUTLASS MoE backend, fused QK-norm/M-RoPE, untied embeddings, TP=1, 2 or 4, MoE TP=1, 2 or 4 and MoE EP=1, 2 or 4 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, sparse attention, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
 | `glm-moe-dsa-for-causal-lm-fp8-block-sm90-cutlass-target-v1` | `GlmMoeDsaForCausalLM` | `GlmMoeDsaForCausalLM` / `glm_moe_dsa` | Target model | 1 | `trtllm-glm5-dsa-fp8-block-sm90-target-layout-v1` | Single-node MoE BF16, FP8 block-scale (128x128) weights and unquantized KV cache, SM90 only, TRTLLM DSA sparse attention with an indexer in every layer and fp32 indexer `wk` and `weights_proj` projections, CUTLASS MoE backend, dense first three layers and MoE in every later layer, default fused RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
-| `deepseek-v4-for-causal-lm-mxfp4-sm90-cutlass-target-v1` | `DeepseekV4ForCausalLM` | `DeepseekV4ForCausalLM` / `deepseek_v4` | Target model | 1 | `trtllm-deepseek-v4-mxfp4-sm90-target-layout-v1` | Single-node MoE BF16, FP8 block-scale (128x128) weights with MXFP4 routed experts and an FP8 (`fp8_ds_mla`) KV cache, SM90 only, TRTLLM DeepSeek-V4 sparse attention with its compressors and indexers, CUTLASS MoE backend, YaRN fused RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
+| `deepseek-v4-for-causal-lm-mxfp4-sm90-cutlass-target-v1` | `DeepseekV4ForCausalLM` | `DeepseekV4ForCausalLM` / `deepseek_v4` | Target model | 1 | `trtllm-deepseek-v4-mxfp4-sm90-target-layout-v1` | Single-node MoE BF16, FP8 block-scale (128x128) weights with W4A16 MXFP4 routed experts and an FP8 (`fp8_ds_mla`) KV cache, SM90 only, TRTLLM DeepSeek-V4 sparse attention with its compressors and indexers, CUTLASS MoE backend, YaRN fused RoPE, untied embeddings, TP=1 or 2, MoE TP=1 or 2 and MoE EP=1 or 2 with MoE TP x MoE EP = TP, MoE cluster=1, PP/CP=1, no LoRA, attention DP, MoE load balancer, DWDP, speculative mode, or separately loaded draft model |
 
 The registry matches the exact root class, the architecture/model type captured
 from the resolved config before model construction, the transfer scope that
@@ -236,18 +236,29 @@ DeepSeek-V4's own sparse attention. A compressed layer holds a compressor, and a
 layer with compression ratio 4 also holds an indexer. The first
 `num_hash_layers` layers route each token by a hash table, and every layer mixes
 its residual streams through hyper-connections. The routed experts are MXFP4,
-and every other quantized Linear is FP8 with 128x128 blocks. The profile pins
-both: `FP8_BLOCK_SCALES`, and MXFP4 for the per-layer expert configs
-(`layerwise_quant_algorithm`). The load must run on SM90. There the FP8 Linears
-keep the checkpoint layout, and the pinned CUTLASS MoE backend realizes the
-experts as W4A16 MXFP4, which the loader packs. On SM90 the model also forces
-the `fp8_ds_mla` KV cache, so the profile admits an FP8 KV cache. It also pins
-the `deepseek_v4` sparse-attention algorithm (`sparse_attention_algorithm`).
-The receiver's `setup_aliases()` wires each decoder layer to the next layer's
-input norm and hyper-connection, and no hook rebuilds a tensor. MTP,
-DeepSeek-V4.1 (`DeepseekV41ForCausalLM`), and Blackwell GPUs fall back. At TP=2,
-each H200 GPU holds about 75 GiB of the full model. The donor/receiver rows load
-only its first four layers, which hold every layer type.
+and every other quantized Linear is FP8 with 128x128 blocks. The load must run
+on SM90. There the FP8 Linears keep the checkpoint layout, and the pinned
+CUTLASS MoE backend runs the MXFP4 experts as W4A16 MXFP4. The profile pins
+both formats: `FP8_BLOCK_SCALES` for the model, and `W4A16_MXFP4` for the
+per-layer expert configs (`layerwise_quant_algorithm`). Experts that run as
+another format, such as W4A8 MXFP4, fall back. The experts arrive packed, with
+two FP4 values in each byte. The loader puts the w3 rows before the w1 rows and
+interleaves the UE8M0 scales. On SM90 the model also forces the `fp8_ds_mla` KV
+cache, so the profile admits an FP8 KV cache. It also pins the `deepseek_v4`
+sparse-attention algorithm (`sparse_attention_algorithm`). The receiver's
+`setup_aliases()` wires each decoder layer to the next layer's input norm and
+hyper-connection, and no hook rebuilds a tensor. A receiver without weight
+shards reads the expert format from the `expert_dtype` field of `config.json`,
+where `fp4` means MXFP4.
+
+MTP, DeepSeek-V4.1 (`DeepseekV41ForCausalLM`), Blackwell GPUs, and
+DeepSeek-V4-Flash-Base, whose routed experts are FP8, fall back. A checkpoint
+that has no attention sink (`attn_sink`) in some layer also falls back. Its
+donor publishes no sink tensor for that layer, so the receiver's tensor list
+does not match. At TP=2, each H200 GPU holds about 75 GiB of DeepSeek-V4-Flash.
+DeepSeek-V4-Pro does not fit at TP=2, so the TP limit of the profile keeps it on
+the Hugging Face path. The donor/receiver rows load only the first four layers
+of DeepSeek-V4-Flash, which hold every layer type.
 
 The Qwen3 FP8 block-scale identity covers `Qwen3ForCausalLM` / `qwen3`
 checkpoints whose quantization resolves to `FP8_BLOCK_SCALES`, whose Hugging
@@ -287,29 +298,41 @@ submodel.
 The Llama, Qwen2, Qwen3, Mistral, Phi3, Qwen3 MoE, DeepSeek-V3, GLM-5, and
 DeepSeek-V4 profiles are text-only. They do not enable reward-model, embedding,
 or vision-language roots. Qwen3 MoE, DeepSeek-V3, GLM-5, DeepSeek-V4, and the
-Qwen3.5 MoE vision-language root are the only qualified MoE roots. FP16, quantized weight
-formats other than SM90 FP8 block scales on Qwen3 and GLM-5, a quantized KV
-cache, alternate attention backends, YaRN or LongRoPE scaling, tied embeddings,
-TP greater than 2, PP greater than 1, CP greater than 1, LoRA, sparse attention
-other than the GLM-5 DSA layout, attention DP, multi-node transfer, and
-speculative decoding require separate qualification rows. The Qwen3.5 MoE
-vision-language root also qualifies TP=4. The DeepSeek-V4 profile also
-qualifies MXFP4 routed experts, the FP8 `fp8_ds_mla` KV cache, YaRN scaling,
+Qwen3.5 MoE vision-language root are the only qualified MoE roots. Each of these
+requires separate qualification rows:
+
+- FP16;
+- quantized weight formats other than SM90 FP8 block scales on Qwen3, GLM-5,
+  and DeepSeek-V4;
+- a quantized KV cache;
+- alternate attention backends;
+- YaRN or LongRoPE scaling;
+- tied embeddings;
+- TP greater than 2, PP greater than 1, or CP greater than 1;
+- LoRA;
+- sparse attention other than the GLM-5 DSA layout;
+- attention DP;
+- multi-node transfer;
+- speculative decoding.
+
+The Qwen3.5 MoE vision-language root also qualifies TP=4. The DeepSeek-V4 profile also
+qualifies W4A16 MXFP4 routed experts, the FP8 `fp8_ds_mla` KV cache, YaRN scaling,
 and DeepSeek-V4 sparse attention. The Qwen3 FP8 block-scale, GLM-5, and
 DeepSeek-V4 profiles pin SM90, because their realized weight and scale layouts
 differ on other GPU architectures. Each profile also pins its qualified RoPE
 realization: Llama, Qwen2, Mistral, Phi3, DeepSeek-V3, GLM-5, and DeepSeek-V4
-require the default fused RoPE path. Unfused RoPE requires separate
-qualification for them. DeepSeek-V4 takes that path with YaRN scaling. Qwen3
-and Qwen3 MoE fuse RoPE into the QK-norm kernel, so they require
+require RoPE fused into the attention op. DeepSeek-V4 fuses YaRN RoPE, and the
+others fuse default RoPE. Unfused RoPE requires separate qualification for
+them. Qwen3 and Qwen3 MoE fuse RoPE into the QK-norm kernel, so they require
 `rope_fusion=False` in the realized configuration.
 The Mistral profile additionally pins the realized attention window: every
 attention layer must run without a sliding window, so sliding-window
 checkpoints such as Ministral fall back to the Hugging Face path until they are
 qualified separately. The dense profiles do not constrain MoE-only backend and
 mapping settings because dense roots do not consume them; the Qwen3 MoE and
-Qwen3.5 MoE profiles pin them as the table above lists, and the DeepSeek-V3 and
-GLM-5 profiles pin the same MoE settings plus their MoE layer layouts.
+Qwen3.5 MoE profiles pin them as the table above lists. The DeepSeek-V3, GLM-5,
+and DeepSeek-V4 profiles pin the same MoE settings, and DeepSeek-V3 and GLM-5
+also pin their MoE layer layouts.
 `SourceIdentity` still requires donor and receiver configurations to match.
 
 The Qwen3.5 dense vision-language profile carries the vision encoder together
@@ -694,8 +717,8 @@ root's tensor set, aliases, and finalization differ. The GLM-5 profile pins the
 same CUTLASS literal with FP8 block-scale weights, which realizes the DeepGEMM
 Hopper implementation on SM90 only, so the profile also pins the SM version.
 The DeepSeek-V4 profile pins the CUTLASS literal with MXFP4 routed experts. On
-SM90 that realizes the W4A16 MXFP4 implementation, which packs the experts while
-loading, so this profile pins SM90 too.
+SM90 that realizes the W4A16 MXFP4 implementation, which exists on SM90 only,
+so this profile pins SM90 too.
 
 ## Installation
 

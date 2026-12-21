@@ -940,12 +940,6 @@ def test_runtime_config_realizes_sparse_attention_algorithm_from_model(
     assert runtime_config.sparse_attention_algorithm == expected
 
 
-def test_runtime_config_leaves_sparse_attention_algorithm_unrealized_without_model() -> None:
-    runtime_config = PostTransformRuntimeConfig.from_model_config(SimpleNamespace())
-
-    assert runtime_config.sparse_attention_algorithm is None
-
-
 def _expert_quant_configs(*quant_algos: QuantAlgo | None) -> dict[str, QuantConfig]:
     return {
         f"model.layers.{layer_idx}.mlp.experts": QuantConfig(quant_algo=quant_algo)
@@ -983,9 +977,12 @@ def test_runtime_config_realizes_layerwise_quant_algorithm(
     assert runtime_config.layerwise_quant_algorithm == expected
 
 
-def test_runtime_config_leaves_layerwise_quant_algorithm_unknown_without_layer_configs() -> None:
+def test_runtime_config_leaves_both_dimensions_unknown_without_model_or_quant_config_dict() -> None:
+    """Without a model, the sparse-attention algorithm is unknown. Without a
+    `quant_config_dict` attribute, the per-layer quantization algorithm is unknown too."""
     runtime_config = PostTransformRuntimeConfig.from_model_config(SimpleNamespace())
 
+    assert runtime_config.sparse_attention_algorithm is None
     assert runtime_config.layerwise_quant_algorithm is None
 
 

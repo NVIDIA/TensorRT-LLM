@@ -133,21 +133,25 @@ GLM5_DSA_FP8_BLOCK_SM90_POST_TRANSFORM_LAYOUT_ABI_V1 = (
 # `inv_input_scale`. These Linears are the fused `kv_a_proj_with_mqa` (the
 # `wq_a` rows before the `wkv` rows), `q_b_proj`, `o_b_proj`, each indexer's
 # `wq_b`, and the fused gate-up shared-expert MLP. `o_a_proj` holds this rank's
-# output groups as BF16 [groups, o_lora_rank, heads * head_dim / o_groups],
-# dequantized while loading, and `o_a_proj_scale` keeps their FP32 block scales.
-# `attn_sink` holds this rank's heads in fp32. A compressed layer's compressor
-# holds the BF16 `wkv` and `wgate` rows in one `wkv_gate` weight, a norm, and an
-# fp32 `ape`. A layer with compression ratio 4 also holds an indexer: a BF16
-# `weights_proj`, its own compressor, and a `wk` and `k_norm` that V4 does not
-# read. Each layer holds fp32 hyper-connection parameters for attention and
-# MoE, and the model holds those of its `hc_head`. The routers of the first
-# `num_hash_layers` layers hold an int32 `tid2eid` hash table; the others hold an
-# fp32 `e_score_correction_bias`. The routed experts are CUTLASS W4A16 MXFP4
-# tensors, partitioned by MoE TP or EP. `w3_w1_weight` (up rows before gate rows)
-# and `w2_weight` hold two FP4 values per uint8, with interleaved UE8M0
-# `fc31_weight_scale` and `fc2_weight_scale`. The receiver's `setup_aliases()`
-# wires each decoder layer to the next layer's input norm and hyper-connection,
-# and no hook rebuilds a tensor.
+# output groups as BF16 [local_groups, o_lora_rank, num_heads * head_dim /
+# o_groups], dequantized while loading. Here `local_groups` is this rank's share
+# of the `o_groups` groups, and `num_heads` counts the heads of all ranks.
+# `o_a_proj_scale` keeps the FP32 block scales of those groups. Every layer
+# holds an `attn_sink` with this rank's heads in fp32. A compressed layer's
+# compressor holds the BF16 `wkv` and `wgate` rows in one `wkv_gate` weight, a
+# norm, and an fp32 `ape`. A layer with compression ratio 4 also holds an
+# indexer. The indexer holds a BF16 `weights_proj`, its own compressor, and a
+# `wk` and `k_norm` that V4 does not read. `wk` is fp32, or BF16 when
+# `TRTLLM_DSA_INDEXER_BF16=1` is set, and the transfer rejects a donor and a
+# receiver with different `wk` dtypes. Each layer holds fp32 hyper-connection
+# parameters for attention and MoE, and the model holds those of its `hc_head`.
+# The routers of the first `num_hash_layers` layers hold an int32 `tid2eid` hash
+# table; the others hold an fp32 `e_score_correction_bias`. The routed experts
+# are CUTLASS W4A16 MXFP4 tensors, partitioned by MoE TP or EP. `w3_w1_weight`
+# (up rows before gate rows) and `w2_weight` hold two FP4 values per uint8, with
+# interleaved UE8M0 `fc31_weight_scale` and `fc2_weight_scale`. The receiver's
+# `setup_aliases()` wires each decoder layer to the next layer's input norm and
+# hyper-connection, and no hook rebuilds a tensor.
 DEEPSEEK_V4_MXFP4_SM90_POST_TRANSFORM_LAYOUT_ABI_V1 = (
     "trtllm-deepseek-v4-mxfp4-sm90-target-layout-v1"
 )
@@ -274,7 +278,7 @@ def _realized_sparse_attention_algorithm(model: nn.Module) -> str | None:
     return algorithms.pop() if len(algorithms) == 1 else None
 
 
-def _realized_layerwise_quant_algorithm(quant_config_dict: object) -> str | None:
+def _declared_layerwise_quant_algorithm(quant_config_dict: object) -> str | None:
     """Summarize the quantization algorithms of a model's per-layer quant configs.
 
     DeepSeek-V4, for example, gives each routed-expert layer an MXFP4 config
@@ -596,7 +600,7 @@ class PostTransformRuntimeConfig:
             layerwise_quant_algorithm=(
                 None
                 if quant_config_dict is _MISSING
-                else _realized_layerwise_quant_algorithm(quant_config_dict)
+                else _declared_layerwise_quant_algorithm(quant_config_dict)
             ),
         )
 

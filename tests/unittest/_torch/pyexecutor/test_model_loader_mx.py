@@ -1363,7 +1363,7 @@ _DOCUMENTED_QUANTIZATION = {
         frozenset({90}),
         frozenset({(128, 128)}),
     ): (
-        "FP8 block-scale (128x128) weights with MXFP4 routed experts and an FP8"
+        "FP8 block-scale (128x128) weights with W4A16 MXFP4 routed experts and an FP8"
         " (`fp8_ds_mla`) KV cache, SM90 only"
     ),
 }
@@ -1847,7 +1847,7 @@ def test_documentation_prose_matches_qualified_profile_registry() -> None:
         _documented_names(
             text,
             "pins its qualified RoPE realization: ",
-            " require the default fused RoPE path",
+            " require RoPE fused into the attention op",
             families,
         )
         == fused_rope_families

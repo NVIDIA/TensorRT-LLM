@@ -100,12 +100,12 @@ class DeepseekV4Indexer(Indexer):
         self.k_cache_update_event = torch.cuda.Event()
 
     def cache_derived_state(self) -> None:
-        """Keep no derived state: V4 does not use the fused fp32 `wk` + `weights_proj` GEMM.
+        """Keep no derived state: V4 does not use the fused `wk` + `weights_proj` GEMM of the base.
 
         The inherited `post_load_weights()` calls this hook, and a staged
         ModelExpress receiver calls it directly, so both load paths end with
-        the same indexer state. The base concat would also mix the fp32 `wk`
-        with the BF16 `weights_proj`.
+        the same indexer state. Unless `TRTLLM_DSA_INDEXER_BF16=1` is set, the
+        base concat would also mix the fp32 `wk` with the BF16 `weights_proj`.
         """
 
     def _qk_projection_and_rope(self, qr: torch.Tensor, position_ids: torch.Tensor):

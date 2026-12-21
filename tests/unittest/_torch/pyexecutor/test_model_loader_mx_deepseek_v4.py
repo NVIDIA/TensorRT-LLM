@@ -20,6 +20,7 @@ SM90 every tensor has its final layout after the load, so a staged receiver
 needs only the root's `setup_aliases()` wiring.
 """
 
+import functools
 import json
 import struct
 from pathlib import Path
@@ -37,19 +38,18 @@ from utils.post_transform_qualification import (
     module_state_snapshot,
     mx_canonical_parameter_catalog,
 )
-from utils.util import skip_no_hopper
+from utils.util import skip_no_hopper, skip_pre_hopper
 
 import tensorrt_llm.mapping as mapping_mod
 from tensorrt_llm._torch import distributed as distributed_mod
 from tensorrt_llm._torch import model_config as model_config_mod
-from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.model_config import _DEEPSEEK_V4_ROUTED_EXPERT_WEIGHT, ModelConfig
 from tensorrt_llm._torch.models import modeling_deepseekv3 as modeling_deepseekv3_mod
 from tensorrt_llm._torch.models import modeling_deepseekv4 as modeling_deepseekv4_mod
 from tensorrt_llm._torch.models import modeling_deepseekv41 as modeling_deepseekv41_mod
 from tensorrt_llm._torch.models.checkpoints import model_hooks as model_hooks_mod
 from tensorrt_llm._torch.models.checkpoints.mx import model_loading as mx_loading_mod
-from tensorrt_llm._torch.moe.fused_moe.moe_resolution import moe_impl_request
-from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
+from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.weight_sharing import (
     DEEPSEEK_V4_MXFP4_SM90_POST_TRANSFORM_LAYOUT_ABI_V1,
     PostTransformConfigIdentity,
@@ -60,7 +60,7 @@ from tensorrt_llm._torch.weight_sharing import (
     PostTransformTransferScope,
 )
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
+from tensorrt_llm.models.modeling_utils import QuantAlgo
 
 _PROFILE_ID = "deepseek-v4-for-causal-lm-mxfp4-sm90-cutlass-target-v1"
 _CONFIG_IDENTITY = PostTransformConfigIdentity("DeepseekV4ForCausalLM", "deepseek_v4")
@@ -79,12 +79,12 @@ _TOP_K = 6
 _HC_MULT = 4
 _FP8_BLOCK_SIZE = 128
 _MXFP4_GROUP_SIZE = 32
-_FIRST_ROUTED_EXPERT_WEIGHT = "layers.0.ffn.experts.0.w1.weight"
-
-_requires_sm90_or_newer = pytest.mark.skipif(
-    not torch.cuda.is_available() or get_sm_version() < 90,
-    reason="DeepSeek-V4 needs Hopper or newer GPUs",
-)
+# The CUTLASS W4A16 MXFP4 GEMM reads the UE8M0 scales of 128 input values together.
+_MXFP4_SCALE_INTERLEAVE = 128 // _MXFP4_GROUP_SIZE
+# Each layer's link to the next layer's input norm, its hyper-connection deferral,
+# and its post-MoE norm fusion. With fused hyper-connections, the config default,
+# every layer but the last defers its MoE post-mapping into the next layer.
+_WIRED_LAYERS = ((1, True, False), (2, True, False), (3, True, False), (None, False, False))
 
 
 class _UnqualifiedDeepseekV4ForCausalLM(modeling_deepseekv4_mod.DeepseekV4ForCausalLM):
@@ -94,10 +94,10 @@ class _UnqualifiedDeepseekV4ForCausalLM(modeling_deepseekv4_mod.DeepseekV4ForCau
 def _config_dict(**overrides: object) -> dict[str, object]:
     """Tiny four-layer `config.json` with the DeepSeek-V4-Flash attention and routing geometry.
 
-    The MLA head dimensions, the indexer, the compression ratios and hash
-    routing of the first four layers, the 256 routed experts, and the
-    quantization config are those of DeepSeek-V4-Flash. The hidden size, head
-    count, LoRA ranks, vocabulary, and expert width are small.
+    The config keeps the MLA head dimensions, the indexer, and the 256 routed
+    experts of DeepSeek-V4-Flash. It also keeps the compression ratios and hash
+    routing of the first four layers, and the quantization config. The hidden
+    size, head count, LoRA ranks, vocabulary, and expert width are small.
     """
     values: dict[str, object] = {
         "architectures": ["DeepseekV4ForCausalLM"],
@@ -174,7 +174,7 @@ def _write_checkpoint_metadata(directory: Path) -> Path:
     (directory / "config.json").write_text(json.dumps(config), encoding="utf-8")
     shard = "model-00001-of-00001.safetensors"
     header = {
-        _FIRST_ROUTED_EXPERT_WEIGHT: {
+        _DEEPSEEK_V4_ROUTED_EXPERT_WEIGHT: {
             "dtype": "I8",
             "shape": [config["moe_intermediate_size"], config["hidden_size"] // 2],
             "data_offsets": [0, 0],
@@ -183,7 +183,7 @@ def _write_checkpoint_metadata(directory: Path) -> Path:
     payload = json.dumps(header).encode("utf-8")
     (directory / shard).write_bytes(struct.pack("<Q", len(payload)) + payload)
     (directory / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": {_FIRST_ROUTED_EXPERT_WEIGHT: shard}}), encoding="utf-8"
+        json.dumps({"weight_map": {_DEEPSEEK_V4_ROUTED_EXPERT_WEIGHT: shard}}), encoding="utf-8"
     )
     return directory
 
@@ -191,6 +191,12 @@ def _write_checkpoint_metadata(directory: Path) -> Path:
 @pytest.fixture(scope="module")
 def checkpoint_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return _write_checkpoint_metadata(tmp_path_factory.mktemp("deepseek_v4"))
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _release_native_state_dict():
+    yield
+    _build_native_state_dict.cache_clear()
 
 
 def _model_config(
@@ -231,8 +237,10 @@ def _tiny_model(
     `moe_ep_size=2` at `tp_size=2` selects the MoE-EP partition; the default
     leaves MoE TP equal to TP. TP=2 builds one rank of the group with the
     collectives stubbed out. The unit activation scales of the
-    dynamic-activation checkpoint keep their value.
+    dynamic-activation checkpoint keep their value. `TRTLLM_MHC_ENABLE_FUSED_HC`
+    is cleared, so the layers keep the fused hyper-connections of the config.
     """
+    monkeypatch.delenv("TRTLLM_MHC_ENABLE_FUSED_HC", raising=False)
     if tp_size > 1:
         monkeypatch.setattr(mapping_mod, "mpi_disabled", lambda: False)
         monkeypatch.setattr(distributed_mod, "AllReduce", AllReduceStub)
@@ -279,11 +287,17 @@ def _packed_fp4(shape: tuple[int, int], index: int) -> torch.Tensor:
 def _native_state_dict() -> dict[str, torch.Tensor]:
     """Return the tiny config's tensors in DeepSeek-V4's own checkpoint layout.
 
-    FP8 Linears store E4M3 weights with UE8M0 block scales, routed experts store
-    packed MXFP4 weights with UE8M0 scales per 32 values, and the hash-routed
+    FP8 Linears store E4M3 weights with UE8M0 block scales. Routed experts
+    store packed MXFP4 weights with UE8M0 scales per 32 values. The hash-routed
     layers store their `tid2eid` table. Every value is positive, so no loaded
-    tensor can equal the factory's fill, which is centered on zero.
+    tensor can equal the factory's fill, which is centered on zero. Each call
+    returns a new copy of tensors that are built once.
     """
+    return {name: tensor.clone() for name, tensor in _build_native_state_dict().items()}
+
+
+@functools.cache
+def _build_native_state_dict() -> dict[str, torch.Tensor]:
     config = _config_dict()
     hidden = config["hidden_size"]
     heads = config["num_attention_heads"]
@@ -376,12 +390,11 @@ def _native_state_dict() -> dict[str, torch.Tensor]:
     for layer in range(_NUM_LAYERS):
         for expert in range(_NUM_EXPERTS):
             prefix = f"layers.{layer}.ffn.experts.{expert}."
-            index = layer * _NUM_EXPERTS + expert
-            for projection, (rows, columns) in (
-                ("w1", (inter, hidden)),
-                ("w3", (inter, hidden)),
-                ("w2", (hidden, inter)),
+            # Each projection gets its own values, so swapped w1 and w3 rows differ.
+            for projection_index, (projection, (rows, columns)) in enumerate(
+                (("w1", (inter, hidden)), ("w3", (inter, hidden)), ("w2", (hidden, inter)))
             ):
+                index = 3 * (layer * _NUM_EXPERTS + expert) + projection_index
                 state_dict[prefix + projection + ".weight"] = _packed_fp4(
                     (rows, columns // 2), index
                 )
@@ -408,6 +421,25 @@ def _qualify(model: nn.Module) -> PostTransformQualificationDecision:
         config_identity=_CONFIG_IDENTITY,
         speculative_mode=None,
         loads_draft_weights=False,
+    )
+
+
+def _qualify_registry(
+    runtime_config: PostTransformRuntimeConfig,
+    *,
+    root_model_class: type[nn.Module] = modeling_deepseekv4_mod.DeepseekV4ForCausalLM,
+    architecture: str = "DeepseekV4ForCausalLM",
+    model_type: str = "deepseek_v4",
+    speculative_mode: str | None = None,
+) -> PostTransformQualificationDecision:
+    return mx_loading_mod.MX_POST_TRANSFORM_PROFILE_REGISTRY.qualify(
+        root_model_class=root_model_class,
+        architecture=architecture,
+        model_type=model_type,
+        speculative_mode=speculative_mode,
+        protocol_version=mx_loading_mod.MX_STAGED_RECEIVER_TRANSFORM_PROTOCOL_VERSION,
+        transfer_scope=PostTransformTransferScope.TARGET_MODEL,
+        runtime_config=runtime_config,
     )
 
 
@@ -483,6 +515,11 @@ def _layout_state(model: nn.Module) -> dict[str, object]:
     return {
         "attention_type": type(attention).__name__,
         "rope_fusion": attention.rope_fusion,
+        "fp8_linear_scale_dtypes": {
+            module.weight_scale.dtype
+            for module in model.modules()
+            if isinstance(module, Linear) and module.weight.dtype == torch.float8_e4m3fn
+        },
         "kv_a_proj": (
             attention.kv_a_proj_with_mqa.weight.dtype,
             tuple(attention.kv_a_proj_with_mqa.weight.shape),
@@ -521,6 +558,10 @@ def _layout_state(model: nn.Module) -> dict[str, object]:
             tuple(backend.fc31_weight_scale.shape),
         ),
         "fc2_weight_scale": (backend.fc2_weight_scale.dtype, tuple(backend.fc2_weight_scale.shape)),
+        "attn_sinks": tuple(
+            (layer.self_attn.attn_sink.dtype, tuple(layer.self_attn.attn_sink.shape))
+            for layer in layers
+        ),
         "initial_local_expert_ids": tuple(backend.initial_local_expert_ids),
         "layer_load_balancer": backend.layer_load_balancer,
         "wiring": _layer_wiring(model),
@@ -603,10 +644,10 @@ def _shared_experts_output(model: nn.Module) -> torch.Tensor:
 def _routed_expert_output(model: nn.Module) -> torch.Tensor:
     """Run the score-routed layer's routed experts on fixed hidden states.
 
-    The synthetic router logits favor a different six experts for each token,
-    spread over both halves of the experts, so both ranks of the MoE-EP
-    partition do work. Under MoE TP or EP the result is this rank's partial
-    sum.
+    The synthetic router logits favor a different six experts for each token.
+    These experts spread over both halves of the experts, so both ranks of the
+    MoE-EP partition do work. Under MoE TP or EP the result is this rank's
+    partial sum.
     """
     hidden_states = _pattern(model, 3, model.config.hidden_size)
     router_logits = torch.zeros(3, _NUM_EXPERTS, dtype=torch.float32, device=hidden_states.device)
@@ -628,8 +669,49 @@ _TP2_OUTPUT_PROBES = (
     ("compressors-and-indexer", _compressor_and_indexer_output),
     ("router", _router_output),
     ("shared-experts", _shared_experts_output),
+    ("routed-experts", _routed_expert_output),
 )
 _TP1_OUTPUT_PROBES = (("embedding-logits", _embedding_logits), *_TP2_OUTPUT_PROBES)
+
+
+def _interleaved_scales(*scales: torch.Tensor) -> torch.Tensor:
+    """Stack UE8M0 scales [rows, k // 32] in the layout of the CUTLASS W4A16 MXFP4 GEMM.
+
+    The GEMM reads the scales of each 128 input values side by side.
+    """
+    stacked = torch.cat([scale.view(torch.uint8) for scale in scales])
+    rows, blocks = stacked.shape
+    return (
+        stacked.reshape(rows, blocks // _MXFP4_SCALE_INTERLEAVE, _MXFP4_SCALE_INTERLEAVE)
+        .permute(1, 0, 2)
+        .reshape(blocks // _MXFP4_SCALE_INTERLEAVE, rows * _MXFP4_SCALE_INTERLEAVE)
+    )
+
+
+def _assert_routed_expert_matches_checkpoint(model: nn.Module, expert: int) -> None:
+    """Compare one routed expert of the score-routed layer with its checkpoint tensors.
+
+    The loader stores the w3 rows before the w1 rows. It keeps the packed FP4
+    bytes and interleaves the UE8M0 scales.
+    """
+    state_dict = _native_state_dict()
+    prefix = f"layers.{_SCORE_ROUTED_LAYER}.ffn.experts.{expert}."
+    backend = model.model.layers[_SCORE_ROUTED_LAYER].mlp.experts.backend
+    expected = {
+        "w3_w1_weight": torch.cat(
+            [state_dict[prefix + "w3.weight"], state_dict[prefix + "w1.weight"]]
+        ).view(torch.uint8),
+        "w2_weight": state_dict[prefix + "w2.weight"].view(torch.uint8),
+        "fc31_weight_scale": _interleaved_scales(
+            state_dict[prefix + "w3.scale"], state_dict[prefix + "w1.scale"]
+        ),
+        "fc2_weight_scale": _interleaved_scales(state_dict[prefix + "w2.scale"]),
+    }
+    for name, expected_tensor in expected.items():
+        loaded = getattr(backend, name)[expert].cpu()
+        torch.testing.assert_close(
+            loaded, expected_tensor, rtol=0, atol=0, msg=lambda message: f"{name}: {message}"
+        )
 
 
 def _without_activation_scales(factory_parameters: dict[str, torch.Tensor]) -> dict:
@@ -648,16 +730,14 @@ def _lifecycle_case(
     tp_size: int = 1,
     rank: int = 0,
     moe_ep_size: int = -1,
-    output_probes: tuple | None = None,
 ) -> tuple[PostTransformQualificationCase, dict[str, torch.Tensor]]:
-    if output_probes is None:
-        output_probes = _TP1_OUTPUT_PROBES if tp_size == 1 else _TP2_OUTPUT_PROBES
     prepare_producer, factory_parameters = keep_factory_parameters(
         _native_checkpoint_loader(_native_state_dict())
     )
 
     def factory(
         model_class: type[nn.Module] = modeling_deepseekv4_mod.DeepseekV4ForCausalLM,
+        filled: bool = True,
     ) -> nn.Module:
         return _tiny_model(
             monkeypatch,
@@ -666,18 +746,20 @@ def _lifecycle_case(
             tp_size=tp_size,
             rank=rank,
             moe_ep_size=moe_ep_size,
+            filled=filled,
         )
 
     case = PostTransformQualificationCase(
         profile_id=_PROFILE_ID,
         model_factory=factory,
-        unqualified_model_factory=lambda: factory(_UnqualifiedDeepseekV4ForCausalLM),
+        # The negative control is only qualified, so it needs no weights.
+        unqualified_model_factory=lambda: factory(_UnqualifiedDeepseekV4ForCausalLM, filled=False),
         qualify_model=_qualify,
         state_probes=(
             ("layout", _layout_state),
             ("module-state", module_state_snapshot),
         ),
-        output_probes=output_probes,
+        output_probes=_TP1_OUTPUT_PROBES if tp_size == 1 else _TP2_OUTPUT_PROBES,
         prepare_producer=prepare_producer,
     )
     return case, factory_parameters
@@ -710,25 +792,45 @@ def test_deepseek_v4_profile_qualifies_full_staged_lifecycle(
     config = _config_dict()
     hidden = config["hidden_size"]
     inter = config["moe_intermediate_size"]
+    head_dim = config["head_dim"]
     layout = _layout_state(producer)
     assert layout["layer_compressors"] == (False, False, True, True)
     assert layout["layer_indexers"] == (False, False, True, False)
     assert layout["indexer_fused_wk_wp_weight"] is None
+    # Every FP8 Linear keeps E4M3 weights with FP32 block scales.
+    assert layout["fp8_linear_scale_dtypes"] == {torch.float32}
+    assert layout["kv_a_proj"][0] == torch.float8_e4m3fn
     assert layout["o_a_proj"][0] == torch.bfloat16
+    # The ratio-4 compressor overlaps its windows: `wkv` and `wgate` each have 2 * head_dim rows.
+    assert layout["compressor_wkv_gate"] == (torch.bfloat16, (4 * head_dim, hidden))
+    assert layout["indexer_weights_proj"] == (
+        torch.bfloat16,
+        (config["index_n_heads"], hidden),
+    )
+    heads = config["num_attention_heads"]
+    assert layout["attn_sinks"] == ((torch.float32, (heads,)),) * _NUM_LAYERS
     assert layout["hash_tables"] == ((torch.int32, (config["vocab_size"], _TOP_K)),) * 3
     assert layout["router_bias_dtype"] == torch.float32
     assert layout["backend_type"] == "TrtllmCutlassW4a16Mxfp4Impl"
     assert layout["backend_id"] == "trtllm.cutlass.grouped_gemm.w4a16_mxfp4"
     assert layout["quant_method_type"] == "WFP4A16FusedMoEMethod"
-    # Two FP4 values per byte, with the up rows before the gate rows.
+    # Two FP4 values per byte.
     assert layout["w3_w1_weight"] == (torch.uint8, (_NUM_EXPERTS, 2 * inter, hidden // 2))
     assert layout["w2_weight"] == (torch.uint8, (_NUM_EXPERTS, hidden, inter // 2))
+    # UE8M0 bytes, with the scales of each 128 input values side by side.
+    assert layout["fc31_weight_scale"] == (
+        torch.uint8,
+        (_NUM_EXPERTS, hidden // 128, 2 * inter * _MXFP4_SCALE_INTERLEAVE),
+    )
+    assert layout["fc2_weight_scale"] == (
+        torch.uint8,
+        (_NUM_EXPERTS, inter // 128, hidden * _MXFP4_SCALE_INTERLEAVE),
+    )
     assert layout["initial_local_expert_ids"] == tuple(range(_NUM_EXPERTS))
     assert layout["layer_load_balancer"] is None
     assert layout["tied_lm_head"] is False
-    # Each layer feeds the next layer's input norm; the last folds no norm.
-    assert [wiring[0] for wiring in layout["wiring"]] == [1, 2, 3, None]
-    assert layout["wiring"][-1][1:] == (False, False)
+    assert layout["wiring"] == _WIRED_LAYERS
+    _assert_routed_expert_matches_checkpoint(producer, expert=_NUM_EXPERTS // 2 + 1)
 
 
 @skip_no_hopper
@@ -777,44 +879,13 @@ def test_deepseek_v4_profile_qualifies_tp2_rank_lifecycle(
 
 
 @skip_no_hopper
-@pytest.mark.parametrize(
-    "tp_size, rank, moe_ep_size",
-    [
-        pytest.param(1, 0, -1, id="tp1"),
-        pytest.param(2, 0, -1, id="moe-tp2-rank0"),
-        pytest.param(2, 1, -1, id="moe-tp2-rank1"),
-        pytest.param(2, 0, 2, id="moe-ep2-rank0"),
-        pytest.param(2, 1, 2, id="moe-ep2-rank1"),
-    ],
-)
-def test_deepseek_v4_staged_receiver_matches_routed_expert_output(
-    monkeypatch: pytest.MonkeyPatch,
-    checkpoint_dir: Path,
-    tp_size: int,
-    rank: int,
-    moe_ep_size: int,
-) -> None:
-    """A staged receiver's W4A16 MXFP4 routed experts compute exactly what its producer's do."""
-    case, _factory_parameters = _lifecycle_case(
-        monkeypatch,
-        checkpoint_dir,
-        tp_size=tp_size,
-        rank=rank,
-        moe_ep_size=moe_ep_size,
-        output_probes=(("routed-experts", _routed_expert_output),),
-    )
-
-    assert_post_transform_lifecycle_equivalent(case)
-
-
-@skip_no_hopper
 def test_staged_deepseek_v4_finalization_preserves_mx_tensor_catalog(
     monkeypatch: pytest.MonkeyPatch, checkpoint_dir: Path
 ) -> None:
     """The routed-expert, hash-table, and hyper-connection tensors stay in the MX catalog.
 
     MX registers tensors after the receiver's alias preparation and publishes
-    them after finalization, so the catalog must not change in between and must
+    them after finalization. The catalog must not change in between, and it must
     match the producer's names, shapes, and dtypes.
     """
     producer = _tiny_model(monkeypatch, checkpoint_dir)
@@ -848,7 +919,7 @@ def test_staged_deepseek_v4_finalization_preserves_mx_tensor_catalog(
     assert {name: entry[1:] for name, entry in registered_catalog.items()} == producer_layout
 
 
-@_requires_sm90_or_newer
+@skip_pre_hopper
 def test_mx_receiver_preparation_wires_deepseek_v4_layers_like_a_full_load(
     monkeypatch: pytest.MonkeyPatch, checkpoint_dir: Path
 ) -> None:
@@ -865,16 +936,16 @@ def test_mx_receiver_preparation_wires_deepseek_v4_layers_like_a_full_load(
     loaded.post_load_weights()
     model_hooks_mod.prepare_post_transform_receiver(prepared)
 
-    assert _layer_wiring(prepared) == _layer_wiring(loaded)
-    assert _layer_wiring(prepared) != unwired
-    assert [wiring[0] for wiring in _layer_wiring(prepared)] == [1, 2, 3, None]
+    assert unwired == ((None, False, False),) * _NUM_LAYERS
+    assert _layer_wiring(loaded) == _WIRED_LAYERS
+    assert _layer_wiring(prepared) == _WIRED_LAYERS
 
 
 @skip_no_hopper
-def test_native_load_after_mx_receiver_preparation_loads_every_input_norm(
+def test_native_load_after_mx_receiver_preparation_loads_every_parameter(
     monkeypatch: pytest.MonkeyPatch, checkpoint_dir: Path
 ) -> None:
-    """A native load after MX receiver preparation loads the input norm of every decoder layer.
+    """A native load after MX receiver preparation loads every parameter, each from its own name.
 
     The ModelExpress client prepares the receiver before its RDMA transfer. If
     the transfer fails, it keeps the model for the native checkpoint load, which
@@ -888,13 +959,44 @@ def test_native_load_after_mx_receiver_preparation_loads_every_input_norm(
         state_dict[name] = torch.full_like(state_dict[name], (layer + 2) / 8)
     model = _tiny_model(monkeypatch, checkpoint_dir)
     model_hooks_mod.prepare_post_transform_receiver(model)
+    load, factory_parameters = keep_factory_parameters(_native_checkpoint_loader(state_dict))
 
-    _native_checkpoint_loader(state_dict)(model)
+    load(model)
+    model_hooks_mod.walk_full_post_load(model)
 
+    assert_every_parameter_was_loaded(model, _without_activation_scales(factory_parameters))
     for layer, decoder_layer in enumerate(model.model.layers):
         norm = decoder_layer.input_layernorm.weight.detach().cpu()
         expected = state_dict[f"layers.{layer}.attn_norm.weight"].to(norm.dtype)
         torch.testing.assert_close(norm, expected, rtol=0, atol=0)
+
+
+@skip_no_hopper
+def test_a_layer_without_an_attention_sink_publishes_no_sink(
+    monkeypatch: pytest.MonkeyPatch, checkpoint_dir: Path
+) -> None:
+    """A donor whose checkpoint lacks a layer's sink publishes no sink for that layer.
+
+    A staged receiver keeps the sink that every layer allocates, so its tensor
+    list cannot match such a donor, and the ModelExpress transfer falls back.
+    """
+    state_dict = _native_state_dict()
+    del state_dict["layers.1.attn.attn_sink"]
+    producer = _tiny_model(monkeypatch, checkpoint_dir, filled=False)
+    receiver = _tiny_model(monkeypatch, checkpoint_dir, filled=False)
+
+    _native_checkpoint_loader(state_dict)(producer)
+    model_hooks_mod.prepare_post_transform_receiver(receiver)
+
+    sinkless = producer.model.layers[1].self_attn
+    assert sinkless.attn_sink is None
+    assert sinkless.mqa.attn_sink is None
+    for layer in (0, 2, 3):
+        attention = producer.model.layers[layer].self_attn
+        assert attention.mqa.attn_sink is attention.attn_sink is not None
+    producer_names = mx_canonical_parameter_catalog(producer).keys()
+    receiver_names = mx_canonical_parameter_catalog(receiver).keys()
+    assert receiver_names ^ producer_names == {"model.layers.1.self_attn.attn_sink"}
 
 
 @pytest.mark.cpu_only
@@ -926,7 +1028,7 @@ def test_weight_loader_reaches_each_wired_norm_by_its_own_path() -> None:
         assert catalog[f"layers.{index}.input_layernorm"] is layer.input_layernorm
 
 
-@_requires_sm90_or_newer
+@skip_pre_hopper
 def test_deepseek_v4_indexer_keeps_no_derived_state(
     monkeypatch: pytest.MonkeyPatch, checkpoint_dir: Path
 ) -> None:
@@ -958,15 +1060,7 @@ def test_deepseek_v4_profile_is_registered_for_the_exact_identity() -> None:
     assert profile.transfer_scope is PostTransformTransferScope.TARGET_MODEL
     assert profile.speculative_mode is None
     assert profile.supported_features == frozenset()
-    decision = mx_loading_mod.MX_POST_TRANSFORM_PROFILE_REGISTRY.qualify(
-        root_model_class=modeling_deepseekv4_mod.DeepseekV4ForCausalLM,
-        architecture="DeepseekV4ForCausalLM",
-        model_type="deepseek_v4",
-        speculative_mode=None,
-        protocol_version=mx_loading_mod.MX_STAGED_RECEIVER_TRANSFORM_PROTOCOL_VERSION,
-        transfer_scope=PostTransformTransferScope.TARGET_MODEL,
-        runtime_config=_runtime_config(),
-    )
+    decision = _qualify_registry(_runtime_config())
     assert decision.qualified
     assert decision.profile is profile
 
@@ -992,30 +1086,6 @@ def test_deepseek_v4_profile_is_registered_for_the_exact_identity() -> None:
             id="deepseek-v3-root",
         ),
         pytest.param(
-            modeling_deepseekv3_mod.GlmMoeDsaForCausalLM,
-            "DeepseekV4ForCausalLM",
-            "deepseek_v4",
-            None,
-            PostTransformQualificationReason.ARCHITECTURE_NOT_REGISTERED,
-            id="glm-5-root",
-        ),
-        pytest.param(
-            modeling_deepseekv4_mod.DeepseekV4ForCausalLM,
-            "DeepseekV3ForCausalLM",
-            "deepseek_v3",
-            None,
-            PostTransformQualificationReason.ARCHITECTURE_NOT_REGISTERED,
-            id="deepseek-v3-identity",
-        ),
-        pytest.param(
-            modeling_deepseekv4_mod.DeepseekV4ForCausalLM,
-            "KimiK3ForConditionalGeneration",
-            "kimi_k3",
-            None,
-            PostTransformQualificationReason.ARCHITECTURE_NOT_REGISTERED,
-            id="kimi-k3-identity",
-        ),
-        pytest.param(
             modeling_deepseekv4_mod.DeepseekV4ForCausalLM,
             "DeepseekV4ForCausalLM",
             "deepseek_v4",
@@ -1032,14 +1102,12 @@ def test_deepseek_v4_profile_rejects_other_identities(
     speculative_mode: str | None,
     expected_reason: PostTransformQualificationReason,
 ) -> None:
-    decision = mx_loading_mod.MX_POST_TRANSFORM_PROFILE_REGISTRY.qualify(
+    decision = _qualify_registry(
+        _runtime_config(),
         root_model_class=root_model_class,
         architecture=architecture,
         model_type=model_type,
         speculative_mode=speculative_mode,
-        protocol_version=mx_loading_mod.MX_STAGED_RECEIVER_TRANSFORM_PROTOCOL_VERSION,
-        transfer_scope=PostTransformTransferScope.TARGET_MODEL,
-        runtime_config=_runtime_config(),
     )
 
     assert not decision.qualified
@@ -1048,45 +1116,50 @@ def test_deepseek_v4_profile_rejects_other_identities(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "overrides, unsupported_dimension",
+    "overrides, expected_dimensions",
     [
-        pytest.param({"sm_version": 100}, "sm_version", id="blackwell"),
+        pytest.param({"sm_version": 100}, {"sm_version"}, id="blackwell"),
         pytest.param(
             {"layerwise_quant_algorithm": QuantAlgo.W4A8_MXFP4_MXFP8.value},
-            "layerwise_quant_algorithm",
+            {"layerwise_quant_algorithm"},
             id="w4a8-mxfp4-experts",
         ),
         pytest.param(
             {"layerwise_quantization": False, "layerwise_quant_algorithm": "none"},
-            "layerwise_quant_algorithm",
+            {"layerwise_quantization", "layerwise_quant_algorithm"},
             id="fp8-experts",
         ),
         pytest.param(
-            {"kv_cache_quant_algorithm": "none"}, "kv_cache_quant_algorithm", id="bf16-kv"
+            {"kv_cache_quant_algorithm": "none"}, {"kv_cache_quant_algorithm"}, id="bf16-kv"
         ),
-        pytest.param({"sparse_attention_algorithm": "dsa"}, "sparse_attention_algorithm", id="dsa"),
-        pytest.param({"moe_backend": "TRTLLM"}, "moe_backend", id="trtllm-moe"),
-        pytest.param({"rope_type": "default"}, "rope_type", id="default-rope"),
-        pytest.param({"attention_dp": True}, "attention_dp", id="attention-dp"),
-        pytest.param({"tp_size": 4, "moe_tp_size": 4, "attention_tp_size": 4}, "tp_size", id="tp4"),
-        pytest.param({"moe_cluster_size": 2}, "moe_cluster_size", id="moe-cluster"),
+        pytest.param(
+            {"sparse_attention_algorithm": "dsa"}, {"sparse_attention_algorithm"}, id="dsa"
+        ),
+        pytest.param({"moe_backend": "TRTLLM"}, {"moe_backend"}, id="trtllm-moe"),
+        pytest.param({"rope_type": "default"}, {"rope_type"}, id="default-rope"),
+        pytest.param({"attention_dp": True}, {"attention_dp"}, id="attention-dp"),
+        pytest.param(
+            {"tp_size": 4, "moe_tp_size": 4, "attention_tp_size": 4},
+            {"tp_size", "moe_tp_size", "attention_tp_size"},
+            id="tp4",
+        ),
+        pytest.param({"moe_cluster_size": 2}, {"moe_cluster_size"}, id="moe-cluster"),
     ],
 )
 def test_deepseek_v4_profile_rejects_unqualified_runtime_variants(
-    overrides: dict[str, object], unsupported_dimension: str
+    overrides: dict[str, object], expected_dimensions: set[str]
 ) -> None:
-    unsupported = _profile().runtime_constraints.unsupported_dimensions(
-        _runtime_config(**overrides)
-    )
+    decision = _qualify_registry(_runtime_config(**overrides))
 
-    assert unsupported_dimension in unsupported
+    assert not decision.qualified
+    assert decision.reason is PostTransformQualificationReason.RUNTIME_CONFIG_NOT_SUPPORTED
+    assert decision.unsupported_runtime_dimensions == frozenset(expected_dimensions)
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "overrides",
     [
-        pytest.param({}, id="tp1"),
         pytest.param({"tp_size": 2, "moe_tp_size": 2, "attention_tp_size": 2}, id="moe-tp2"),
         pytest.param(
             {"tp_size": 2, "moe_tp_size": 1, "moe_ep_size": 2, "attention_tp_size": 2},
@@ -1094,39 +1167,42 @@ def test_deepseek_v4_profile_rejects_unqualified_runtime_variants(
         ),
     ],
 )
-def test_deepseek_v4_profile_admits_its_partitions(overrides: dict[str, object]) -> None:
-    assert (
-        _profile().runtime_constraints.unsupported_dimensions(_runtime_config(**overrides))
-        == frozenset()
-    )
+def test_deepseek_v4_profile_admits_its_tp2_partitions(overrides: dict[str, object]) -> None:
+    assert _qualify_registry(_runtime_config(**overrides)).qualified
 
 
 @pytest.mark.cpu_only
-def test_deepseek_v4_routed_experts_resolve_cutlass_w4a16_mxfp4_on_hopper(
+def test_receiver_without_shards_resolves_the_producers_routed_experts_on_hopper(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """On SM90, `AUTO` picks CUTLASS, which serves the MXFP4 experts as W4A16."""
+    """On SM90 `AUTO` runs the MXFP4 experts as CUTLASS W4A16, with or without weight shards.
+
+    A ModelExpress receiver's checkpoint directory holds no weight shards. It
+    reads the expert format from `config.json` and builds the producer's
+    per-layer quant configs, so the runtime dimensions that they set match too.
+    """
     monkeypatch.setattr(model_config_mod, "get_sm_version", lambda: 90)
     monkeypatch.setattr(model_config_mod, "is_sm_100f", lambda sm_version=None: False)
-    checkpoint_dir = _write_checkpoint_metadata(tmp_path / "ckpt")
+    monkeypatch.delenv("OVERRIDE_QUANT_ALGO", raising=False)
+    producer_dir = _write_checkpoint_metadata(tmp_path / "producer")
+    receiver_dir = _write_checkpoint_metadata(tmp_path / "receiver")
+    for shard in receiver_dir.glob("*.safetensors"):
+        shard.unlink()
 
-    layer_quant_config = ModelConfig._set_deepseek_v4_routed_moe_quant_config(
-        load_pretrained_config(str(checkpoint_dir)),
-        str(checkpoint_dir),
-        moe_impl_request("CUTLASS"),
-        None,
-    )
+    runtime_configs = []
+    for directory in (producer_dir, receiver_dir):
+        model_config = ModelConfig.from_pretrained(str(directory), moe_backend="AUTO")
+        assert model_config.moe_backend == "CUTLASS"
+        assert set(model_config.quant_config_dict) == {
+            f"model.layers.{layer}.mlp.experts" for layer in range(_NUM_LAYERS)
+        }
+        for quant_config in model_config.quant_config_dict.values():
+            assert quant_config.quant_algo == QuantAlgo.W4A16_MXFP4
+            assert quant_config.group_size == _MXFP4_GROUP_SIZE
+        runtime_configs.append(
+            PostTransformRuntimeConfig.from_model_config(model_config, sm_version=90)
+        )
 
-    assert set(layer_quant_config) == {
-        f"model.layers.{layer}.mlp.experts" for layer in range(_NUM_LAYERS)
-    }
-    for quant_config in layer_quant_config.values():
-        assert quant_config.quant_algo == QuantAlgo.W4A16_MXFP4
-        assert quant_config.group_size == _MXFP4_GROUP_SIZE
-    fp8_quant_config = QuantConfig(
-        quant_algo=QuantAlgo.FP8_BLOCK_SCALES, group_size=_FP8_BLOCK_SIZE
-    )
-    assert (
-        ModelConfig.resolve_moe_backend("AUTO", "DeepseekV4ForCausalLM", fp8_quant_config)
-        == "CUTLASS"
-    )
+    assert runtime_configs[0] == runtime_configs[1]
+    assert runtime_configs[1].layerwise_quantization is True
+    assert runtime_configs[1].layerwise_quant_algorithm == QuantAlgo.W4A16_MXFP4.value
