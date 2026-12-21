@@ -40,11 +40,14 @@
 /tensorrt_llm/commands/eval.py @NVIDIA/trt-llm-devs
 /tensorrt_llm/evaluate @NVIDIA/trt-llm-devs
 /tensorrt_llm/tools @NVIDIA/trt-llm-devs
-/tests/integration/test_lists/test-db @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-infra-devs
 # Waiver updates follow the repository's normal review requirements.
 /tests/integration/test_lists/waives.txt
 /tests/test_common @NVIDIA/trt-llm-devs
 /tests/unittest @NVIDIA/trt-llm-devs
+
+# Default VisualGen paths to the component team. Test lists and specialized rules below take precedence.
+**/*visual_gen* @NVIDIA/trt-llm-visualgen-devs
+/tests/integration/test_lists/test-db @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-infra-devs
 
 # ===== TensorRT backend (will be deprecated soon) — also on the trt-llm-devs fallback =====
 /tensorrt_llm/builder.py @NVIDIA/trt-llm-devs
@@ -155,6 +158,7 @@
 # Matches nothing today -- PR #17968 moved these tests out -- but kept so a recreated custom_ops/ lands here instead of on the global fallback.
 /tests/unittest/_torch/custom_ops @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/distributed @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/executor/test_workflow_profiler.py @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/memory @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/peft @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/misc/test_autotuner.py @NVIDIA/trt-llm-runtime-devs
@@ -167,12 +171,14 @@
 /tests/unittest/_torch/speculative @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/speculative_hw_agnostic @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/test_nccl_window_graph.py @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/bindings/test_executor_bindings.py @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/contracts @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/executor @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/grpc/openengine @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-dynamo-devs
 /tests/unittest/inputs @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/llmapi @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/llmapi/apps/*multimodal* @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-models-devs
+/tests/unittest/metrics/test_collector.py @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/pyexecutor @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/serve @NVIDIA/trt-llm-runtime-devs
 
@@ -239,6 +245,8 @@
 /tests/scripts/iteration_log_parser.py @NVIDIA/trt-llm-perf-devs
 /tests/scripts/perf @NVIDIA/trt-llm-perf-devs
 /tests/scripts/perf-sanity @NVIDIA/trt-llm-perf-devs
+/tests/unittest/others/test_bench.py @NVIDIA/trt-llm-perf-devs
+/tests/unittest/tools/test_layer_wise_benchmarks_*.py @NVIDIA/trt-llm-perf-devs @dc3671
 
 # ===== KV CACHE MANAGER =====
 /cpp/include/tensorrt_llm/batch_manager/blockKey* @NVIDIA/trt-llm-kv-cache-manager-devs
@@ -421,8 +429,6 @@
 /tests/unittest/_torch/modules/test_top_k.py @NVIDIA/trt-llm-topk-devs
 
 # ===== VisualGen / AIGV =====
-/tests/unittest/scripts/*visual_gen*.py @NVIDIA/trt-llm-visualgen-devs
-/cpp/tensorrt_llm/visual_gen/ @NVIDIA/trt-llm-visualgen-devs
 /cpp/tensorrt_llm/thop/fusedDiT* @NVIDIA/trt-llm-visualgen-devs
 /examples/visual_gen @NVIDIA/trt-llm-visualgen-devs
 /scripts/visualgen_eval @NVIDIA/trt-llm-visualgen-devs
@@ -434,9 +440,7 @@
 /tensorrt_llm/visual_gen @NVIDIA/trt-llm-visualgen-api-devs
 /tests/integration/defs/**/visual_gen/ @NVIDIA/trt-llm-visualgen-devs
 /tests/scripts/perf-sanity/visual_gen @NVIDIA/trt-llm-visualgen-devs
-/tests/unittest/_torch/visual_gen @NVIDIA/trt-llm-visualgen-devs
 /tests/unittest/serve/api/visual_gen @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-visualgen-devs
-/tests/*/visual_gen/ @NVIDIA/trt-llm-visualgen-devs
 /jenkins/scripts/cbts/cbts/rules/visual_gen.py @NVIDIA/trt-llm-devs @NVIDIA/trt-llm-visualgen-devs
 
 # ===== SCAFFOLDING =====
