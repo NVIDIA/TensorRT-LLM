@@ -203,7 +203,7 @@ def test_pipeline_cleanup_clears_attention_metadata_caches(
     pipeline.cleanup()
 
     for key, val in main_state.items():
-        if key == "bf16_attention_metadata_state":
+        if key == "bf16_attention_metadata_state" and isinstance(val, dict):
             assert all(len(v) == 0 for v in val.values() if isinstance(v, (dict, set)))
         elif isinstance(val, (dict, set)):
             assert len(val) == 0, key
