@@ -1734,6 +1734,7 @@ class PyExecutor:
         self._enable_remote_tail_adp = False
         self._remote_tail_phase = RemoteTailPhase.NONE
         self.active_requests: List[LlmRequest] = []
+        self._kv_blocked_draft_ids: frozenset[int] = frozenset()
         self.expected_num_active_requests = 0
         # Buffer for responses staged by rank-divergent paths (disagg transfer
         # completion, ADP error handling). With ADP, _enqueue_responses does a
@@ -13187,8 +13188,35 @@ class PyExecutor:
         scheduled_requests.scheduled_mm_encoder_items = (
             scheduler_output.scheduled_mm_encoder_items)
         scheduled_requests.recompute_paused_requests = scheduler_output.recompute_paused_requests
+        # A previously blocked decode can miss a later batch before KV is
+        # even checked (e.g. the only forward seat was taken). Keep its
+        # draft state without turning that absence into another KV stall.
+        blocked = scheduler_output.kv_blocked_ids
+        previous = getattr(self, "_kv_blocked_draft_ids", None)
+        if previous:
+            retained = {
+                req.py_request_id
+                for req in self.active_requests if req.py_request_id in previous
+                and req.py_request_id not in excluded_model_ids and req.state in
+                (LlmRequestState.GENERATION_IN_PROGRESS,
+                 LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE)
+                and not req.py_request_termination_requested
+            }
+            retained.difference_update(self.canceled_req_ids)
+            for group in (scheduler_output.paused_requests,
+                          scheduler_output.recompute_paused_requests,
+                          scheduler_output.failed_requests):
+                retained.difference_update(req.py_request_id for req in group)
+            blocked = blocked.union(retained)
+        self._kv_blocked_draft_ids = blocked
+        if previous:
+            blocked = blocked.difference(
+                req.py_request_id
+                for req in scheduled_requests.generation_requests)
+        scheduled_requests.paused_in_place_ids = blocked
         if getattr(self, "_gen_preemption", None) is not None:
             retained_ids = set(self._gen_preemption.paused_ids)
+            retained_ids.update(blocked)
             scheduled_ids = {
                 req.py_request_id
                 for req in scheduled_requests.generation_requests
@@ -14705,6 +14733,12 @@ class PyExecutor:
             *,
             microbatch_id: int | None = None) -> Optional[dict[str, object]]:
         """Run a model batch with routing capture and stream ordering."""
+        # A scheduled retry can still be vetoed by an ADP peer. Only a
+        # request entering the forward can stop relying on its saved slot.
+        if getattr(self, "_kv_blocked_draft_ids", None):
+            self._kv_blocked_draft_ids = self._kv_blocked_draft_ids.difference(
+                req.py_request_id
+                for req in scheduled_requests.generation_requests)
         track_gate_widths = (
             getattr(self, "speculation_gate", None) is not None
             and self.enable_spec_decode

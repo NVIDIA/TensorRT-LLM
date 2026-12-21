@@ -870,6 +870,35 @@ def test_generation_prefix_skips_ineligible_pass(
     assert manager.try_allocate_generation.call_args_list == [call(requests[i]) for i in expected]
 
 
+@pytest.mark.parametrize("blocked", [0, 1], ids=["head", "native"])
+def test_generation_prefix_preserves_kv_blocked_decode(monkeypatch, blocked: int) -> None:
+    monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", "1")
+    manager = make_kv_cache_manager(
+        has_cache_tier_below_gpu=False,
+        try_allocate_generation_fn=lambda req: req.py_request_id != blocked,
+    )
+    manager.max_beam_width = 1
+    scheduler = make_scheduler(manager, max_batch_size=4, enable_recompute_pause=False)
+    results = _observe_native_prefix(scheduler, True)
+    decodes = [_make_native_prefix_request(rid, 0) for rid in range(3)]
+    init = make_disagg_request(3)
+
+    output = scheduler.schedule_request([*decodes, init], set())
+
+    assert results == ([(0, 0, 1)] if blocked == 1 else [])
+    assert manager.try_allocate_generation.call_args_list == [call(req) for req in decodes]
+    assert ids(output.generation_requests) == [rid for rid in range(3) if rid != blocked]
+    assert output.kv_blocked_ids == {blocked}
+    manager.prepare_disagg_gen_init.assert_not_called()
+    assert scheduler._defer_new_gen_init
+
+    manager.try_allocate_generation.side_effect = lambda req: True
+    output = scheduler.schedule_request([decodes[blocked], init], set())
+    assert ids(output.generation_requests) == [blocked]
+    assert ids(output.fitting_disagg_gen_init_requests) == [3]
+    assert not output.kv_blocked_ids and not scheduler._defer_new_gen_init
+
+
 @pytest.mark.parametrize("refused", [0, 2], ids=["head", "native"])
 def test_generation_prefix_respects_evicted_tail(
     monkeypatch: pytest.MonkeyPatch, refused: int
@@ -928,25 +957,18 @@ def test_generation_prefix_resumes_at_context(monkeypatch, enabled: bool) -> Non
 @pytest.mark.parametrize("enabled", [False, True], ids=["python", "native"])
 def test_generation_prefix_retries_draft_refusal_after_rollback(monkeypatch, enabled: bool) -> None:
     monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(enabled)))
-    room = False
-
-    def flush():
-        nonlocal room
-        assert not room
-        room = True
-        return True
-
     target = make_kv_cache_manager(enable_joint_kv_cache_reuse=True)
     target.max_beam_width = 1
-    target.flush_deferred_closes.side_effect = flush
-    draft = make_kv_cache_manager(
-        try_allocate_generation_fn=lambda request: request.py_request_id != 3 or room
+    draft = make_kv_cache_manager()
+    # Only freeing a draft page can make the rolled-back allocation succeed.
+    draft.try_allocate_generation.side_effect = lambda req: (
+        req.py_request_id != 3 or draft.suspend_request.called
     )
     calls = Mock()
     calls.attach_mock(target.try_allocate_generation, "target")
     calls.attach_mock(draft.try_allocate_generation, "draft")
     calls.attach_mock(target.revert_allocate_generation, "rollback")
-    calls.attach_mock(target.flush_deferred_closes, "flush")
+    calls.attach_mock(draft.suspend_request, "suspend_draft")
     scheduler = make_scheduler(
         target, max_batch_size=6, max_num_tokens=10, draft_kv_cache_manager=draft
     )
@@ -957,7 +979,8 @@ def test_generation_prefix_retries_draft_refusal_after_rollback(monkeypatch, ena
 
     assert results == ([(2, 4, 2)] if enabled else [])
     assert ids(output.generation_requests) == [0, 1, 2, 3, 4]
-    assert not output.paused_requests
+    assert ids(output.paused_requests) == [5]
+    target.flush_deferred_closes.assert_not_called()
     assert calls.mock_calls == [
         call.target(requests[0]),
         call.draft(requests[0]),
@@ -968,7 +991,7 @@ def test_generation_prefix_retries_draft_refusal_after_rollback(monkeypatch, ena
         call.target(requests[3]),
         call.draft(requests[3]),
         call.rollback(requests[3]),
-        call.flush(),
+        call.suspend_draft(requests[5]),
         call.target(requests[3]),
         call.draft(requests[3]),
         call.target(requests[4]),
@@ -4766,6 +4789,144 @@ class TestDisagg:
         # In production, this would crash IndexMapper (only 3 slots = 2+1 dummy).
         assert ids(out2.fitting_disagg_gen_init_requests) == [2, 3]
         assert prepare_count[0] == 4  # <-- proves the overflow
+
+
+class TestGpuOnlyKvBlockedProgress:
+    """GPU-only KV allocation failures without recompute pause: keep scanning runnable decodes,
+    defer new disagg transfers, preserve PEFT charges and stall victim order."""
+
+    @staticmethod
+    def _received(request_id):
+        req = make_gen_request(request_id)
+        req.state_value = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value
+        return req
+
+    def test_gpu_only_blocked_decode_leaves_received_request_runnable(self):
+        # Four GPU pages are occupied. Only the receiver can decode without a new page.
+        decode, received = make_gen_request(0), self._received(1)
+        lengths = {0: 128, 1: 80}
+
+        def allocate(req):
+            rid = req.py_request_id
+            if lengths[rid] % 64 == 0 and sum((n + 63) // 64 for n in lengths.values()) == 4:
+                return False
+            lengths[rid] += 1
+            return True
+
+        mgr = make_kv_cache_manager(
+            tokens_per_block=64, has_cache_tier_below_gpu=False, try_allocate_generation_fn=allocate
+        )
+        sched = make_scheduler(mgr, max_batch_size=2, enable_recompute_pause=False)
+        decode.py_batch_idx = 7
+        out = sched.schedule_request([decode, received], set())
+        assert ids(out.generation_requests) == [1]
+        # An ADP veto may leave the previous sample unharvested across retries.
+        assert decode.py_batch_idx == 7
+        assert out.kv_blocked_ids == {0}
+        mgr.suspend_request.assert_not_called()
+
+        # While the receiver's close is pending, a new transfer must not take its place.
+        out = sched.schedule_request([decode, make_disagg_request(2)], set())
+        assert not out.generation_requests and not out.paused_requests
+        assert decode.py_batch_idx == 7 and out.kv_blocked_ids == {0}
+        mgr.prepare_disagg_gen_init.assert_not_called()
+        assert sched._stalled_schedules == 1
+
+        # Once the receiver finishes, the same decode can grow into a freed page.
+        del lengths[1]
+        out = sched.schedule_request([decode], set())
+        assert ids(out.generation_requests) == [0] and not out.kv_blocked_ids
+        assert sched._stalled_schedules == 0
+
+    @pytest.mark.parametrize("other_task", [10, 20, None])
+    def test_blocked_decode_keeps_its_resident_adapter_charge(self, other_task):
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=False,
+            try_allocate_generation_fn=lambda req: req.py_request_id == 1,
+        )
+        peft = make_peft_cache_manager(max_device_pages=1)
+        peft.is_task_cached_device.side_effect = lambda task: task == 10
+        sched = make_scheduler(mgr, peft_cache_manager=peft, enable_recompute_pause=False)
+        decode, received = make_gen_request(0, lora_task_id=10), self._received(1)
+        received.lora_task_id = other_task
+        out = sched.schedule_request([decode, received], set())
+        assert ids(out.generation_requests) == ([] if other_task == 20 else [1])
+        if other_task == 20:
+            # A higher-priority receive cannot use the pinned adapter's page.
+            # Keep scanning so the owner gets to run and eventually release it.
+            mgr.try_allocate_generation.side_effect = lambda req: True
+            assert ids(sched.schedule_request([received, decode], set()).generation_requests) == [0]
+        assert ids(sched.schedule_request([received], set()).generation_requests) == [1]
+
+    def test_first_token_priority_does_not_starve_a_blocked_decode(self, monkeypatch):
+        monkeypatch.setenv("TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN", "1")
+        pages = [1]
+
+        def allocate(req):
+            return bool(pages and pages.pop())
+
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=False,
+            try_allocate_generation_fn=allocate,
+            prepare_disagg_gen_init_fn=allocate,
+        )
+        sched = make_scheduler(mgr, enable_recompute_pause=False)
+        decode = make_gen_request(0)
+        decode.is_generation_only_request = True
+        decode.py_decoding_iter = 2
+        for rid in (1, 2):
+            init = make_disagg_request(rid)
+            init.is_generation_only_request = True
+            init.py_decoding_iter = 0
+            out = sched.schedule_request([decode, init], set())
+            if rid == 1:
+                assert ids(out.fitting_disagg_gen_init_requests) == [1]
+                assert out.kv_blocked_ids == {0}
+                pages.append(1)
+            else:
+                assert ids(out.generation_requests) == [0]
+                assert not out.fitting_disagg_gen_init_requests
+
+    def test_all_blocked_gpu_only_decodes_fail_newest_victim_preserving_arrival_order(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN", "1")
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=False,
+            try_allocate_generation_fn=lambda req: False,
+        )
+        sched = make_scheduler(mgr, max_batch_size=3, enable_recompute_pause=False)
+        sched._DEADLOCK_STALL_ITERS = 2
+        older_recv = self._received(10)
+        older_recv.is_generation_only_request = True
+        older_recv.py_decoding_iter = 0
+        newer_decode = make_gen_request(20)
+        newer_decode.is_generation_only_request = True
+        newer_decode.py_decoding_iter = 3
+        reqs = [older_recv, newer_decode]
+
+        out1 = sched.schedule_request(reqs, set())
+        assert not out1.failed_requests and out1.kv_blocked_ids == {10, 20}
+        out2 = sched.schedule_request(reqs, set())
+        # Newer decode must fail first; older receive stays intact and blocked set clears victim.
+        assert ids(out2.failed_requests) == [20]
+        assert out2.kv_blocked_ids == {10}
+
+    def test_kv_blocked_decode_does_not_lock_beam_width_for_later_request(self):
+        mgr = make_kv_cache_manager(
+            has_cache_tier_below_gpu=False,
+            try_allocate_generation_fn=lambda req: req.py_request_id == 1,
+        )
+        mgr.max_beam_width = 2
+        sched = make_scheduler(
+            mgr, max_batch_size=2, max_num_tokens=4, enable_recompute_pause=False
+        )
+        blocked_b2 = make_gen_request(0, beam_width=2)
+        runnable_b1 = make_gen_request(1, beam_width=1)
+
+        out = sched.schedule_request([blocked_b2, runnable_b1], set())
+        assert ids(out.generation_requests) == [1]
+        assert out.kv_blocked_ids == {0}
 
 
 # ===========================================================================
