@@ -24,7 +24,13 @@ import jinja2
 import pytest
 
 from tensorrt_llm.llmapi import DisaggregatedParams as LlmDisaggregatedParams
-from tensorrt_llm.llmapi.reasoning import ReasoningParserFactory
+from tensorrt_llm.llmapi.reasoning import (
+    REASONING_PARSERS,
+    ReasoningParserFactory,
+    register_reasoning_parser,
+)
+from tensorrt_llm.llmapi.reasoning.ergo import ErgoReasoningParser
+from tensorrt_llm.serve.openai_protocol.chat import ChatCompletionRequest
 from tensorrt_llm.serve.postprocess_handlers import (
     ChatPostprocArgs,
     apply_reasoning_parser,
@@ -129,6 +135,52 @@ def test_streaming_path_uses_the_same_resolved_mode() -> None:
 
     assert "".join(c for c, _ in deltas if c) == "visible"
     assert "".join(r for _, r in deltas if r) == "hidden"
+
+
+@pytest.mark.parametrize(
+    ("request_options", "expected"),
+    [
+        ({}, "answermore"),
+        ({"ignore_eos": False}, "answermore"),
+        ({"ignore_eos": True}, "answer"),
+    ],
+)
+def test_ergo_uses_chat_ignore_eos_in_whole_and_streamed_outputs(
+    request_options: dict[str, bool], expected: str
+) -> None:
+    request = ChatCompletionRequest(model="ergo", messages=MESSAGES, **request_options)
+    args = ChatPostprocArgs.from_request(request)
+    args.reasoning_parser = "ergo"
+    chunks = ("thought<ctrl2>answer<eo", "s>more")
+    assert apply_reasoning_parser(args, 0, "".join(chunks), streaming=False) == (
+        expected,
+        "thought",
+    )
+    first = apply_reasoning_parser(args, 1, chunks[0], streaming=True)
+    last = apply_reasoning_parser(args, 1, chunks[1], streaming=True, finished=True)
+    assert (first[0] + last[0], first[1] + last[1]) == (expected, "thought")
+
+
+@pytest.mark.parametrize("request_options", [{}, {"ignore_eos": True}])
+def test_chat_accepts_registered_ergo_subclass_with_legacy_constructor(
+    request_options: dict[str, bool],
+) -> None:
+    with REASONING_PARSERS.isolated():
+
+        @register_reasoning_parser("strict-ergo")
+        class StrictErgo(ErgoReasoningParser):
+            def __init__(self, *, chat_template_kwargs=None):
+                super().__init__(chat_template_kwargs=chat_template_kwargs)
+
+        request = ChatCompletionRequest(model="ergo", messages=MESSAGES, **request_options)
+        args = ChatPostprocArgs.from_request(request)
+        args.reasoning_parser = "strict-ergo"
+        chunks = ("thought<ctrl2>answer<eo", "s>more")
+        expected = ("answermore", "thought")
+        assert apply_reasoning_parser(args, 0, "".join(chunks), streaming=False) == expected
+        first = apply_reasoning_parser(args, 1, chunks[0], streaming=True)
+        last = apply_reasoning_parser(args, 1, chunks[1], streaming=True, finished=True)
+        assert (first[0] + last[0], first[1] + last[1]) == expected
 
 
 class _FakeOutput:

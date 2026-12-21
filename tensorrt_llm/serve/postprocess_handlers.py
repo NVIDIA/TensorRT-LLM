@@ -138,6 +138,7 @@ class ChatPostprocArgs(PostprocArgs):
     # (parallel_tool_calls=false). The client did not ask for them, so a
     # generation they end reports no stop_reason.
     single_call_stops: tuple[str, ...] = ()
+    ignore_eos: bool = False
     reasoning_parser_dict: dict[int, BaseReasoningParser] = field(
         default_factory=dict)
     tool_parser_dict: dict[int, BaseToolParser] = field(default_factory=dict)
@@ -168,6 +169,7 @@ class ChatPostprocArgs(PostprocArgs):
     def from_request(cls, request: ChatCompletionRequest):
         return cls(
             echo=request.echo,
+            ignore_eos=request.ignore_eos,
             role="assistant"
             if request.add_generation_prompt else request.messages[-1]["role"],
             model=request.model,
@@ -316,7 +318,9 @@ def apply_reasoning_parser(args: ChatPostprocArgs,
             chat_template_kwargs = getattr(args, "chat_template_kwargs", None)
             args.reasoning_parser_dict[
                 output_index] = ReasoningParserFactory.create_reasoning_parser(
-                    args.reasoning_parser, chat_template_kwargs)
+                    args.reasoning_parser,
+                    chat_template_kwargs,
+                    ignore_eos=True if args.ignore_eos else None)
         reasoning_parser = args.reasoning_parser_dict[output_index]
 
     if reasoning_parser is not None:

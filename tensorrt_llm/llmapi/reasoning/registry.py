@@ -16,6 +16,7 @@
 import inspect
 import json
 from collections.abc import Callable, Iterable, KeysView
+from functools import cache
 from pathlib import Path
 from typing import Any, Optional, TypeVar
 
@@ -137,6 +138,21 @@ def register_reasoning_parser(
     return decorator
 
 
+@cache
+def _accepts_ignore_eos(parser_cls: type[BaseReasoningParser]) -> bool:
+    parameters = inspect.signature(parser_cls.__init__).parameters
+    param = parameters.get("ignore_eos")
+    if param is not None and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY):
+        return True
+    # An overriding **kwargs constructor may forward to a stricter parent.
+    # It must opt in on its own class rather than inherit the flag.
+    return bool(vars(parser_cls).get("accepts_ignore_eos")) and any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        for param in parameters.values())
+
+
 class ReasoningParserFactory:
     _parsers = REASONING_PARSERS.table
 
@@ -145,6 +161,8 @@ class ReasoningParserFactory:
         cls,
         reasoning_parser: str,
         chat_template_kwargs: Optional[dict[str, Any]] = None,
+        *,
+        ignore_eos: Optional[bool] = None,
     ) -> "BaseReasoningParser":
         REASONING_PARSERS.load_builtins()
         key = reasoning_parser.lower()
@@ -154,6 +172,10 @@ class ReasoningParserFactory:
             raise ValueError(
                 f"Invalid reasoning parser: {reasoning_parser}\n"
                 f"Supported parsers: {list(cls._parsers.keys())}") from e
+        if (ignore_eos is not None
+                and getattr(parser_cls, "accepts_ignore_eos", False)
+                and _accepts_ignore_eos(parser_cls)):
+            default_kwargs = {**default_kwargs, "ignore_eos": ignore_eos}
         return parser_cls(chat_template_kwargs=chat_template_kwargs,
                           **default_kwargs)
 

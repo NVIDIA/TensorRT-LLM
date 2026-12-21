@@ -45,10 +45,10 @@ class ErgoReasoningParser(BaseReasoningParser):
     model wrote. A turn end that a frame without its `<ctrl4>` ends in closed
     the turn and is hidden.
 
-    The engine ends the turn: it compares each new token id with the end
-    ids. This parser only hides the text of `<ctrl100>` and `<eos>`, which
-    the decoded output keeps, and parses what follows as usual. Text follows
-    only when the request sets `ignore_eos`.
+    By default, the engine stops on the turn-end token IDs. The parser
+    removes the text of `<ctrl100>` and `<eos>` outside frames, but keeps
+    any text that follows. If the request sets `ignore_eos`, the parser
+    stops at the first of these markers outside a frame.
 
     `needs_raw_special_tokens` makes the serving layer decode with
     `skip_special_tokens=False`: the markers are special tokens and decode
@@ -62,6 +62,7 @@ class ErgoReasoningParser(BaseReasoningParser):
     """
 
     needs_raw_special_tokens = True
+    accepts_ignore_eos = True
     resolves_thinking_from_prompt = True
     reasoning_start = "<ctrl1>"
     reasoning_end = "<ctrl2>"
@@ -100,8 +101,11 @@ class ErgoReasoningParser(BaseReasoningParser):
         for state, markers in _MARKERS.items()
     }
 
-    def __init__(self, *, chat_template_kwargs: Optional[dict[str, Any]] = None) -> None:
+    def __init__(
+        self, *, chat_template_kwargs: Optional[dict[str, Any]] = None, ignore_eos: bool = False
+    ) -> None:
         super().__init__(chat_template_kwargs=chat_template_kwargs)
+        self._ignore_eos = ignore_eos
         # The template opens the reasoning block unless `enable_thinking` is
         # false. The serving layer sets the key from the rendered prompt.
         kwargs = chat_template_kwargs or {}
@@ -125,6 +129,7 @@ class ErgoReasoningParser(BaseReasoningParser):
 
     def _reset(self) -> None:
         self._state = "reasoning" if self._starts_in_reasoning else "content"
+        self._ended = False
         self._buffer = ""
         # The turn ends an open frame ends in so far, in order. They are kept out of the
         # buffer so that a delta is scanned once however many of them a stream holds.
@@ -139,7 +144,7 @@ class ErgoReasoningParser(BaseReasoningParser):
         reasoning: list[str] = []
         content: list[str] = []
         position = 0
-        while True:
+        while not self._ended:
             out = reasoning if self._state == "reasoning" else content
             hit = self._PATTERNS[self._state].search(data, position)
             if hit is None:
@@ -172,7 +177,8 @@ class ErgoReasoningParser(BaseReasoningParser):
                 self._state = "reasoning"
             elif marker == self.reasoning_end:
                 self._state = "content"
-            # A turn end is hidden and changes nothing else.
+            elif self._ignore_eos and marker in self.turn_ends:
+                self._ended = True
         return ReasoningParserResult(content="".join(content), reasoning_content="".join(reasoning))
 
     def _take_open_frame(self, tail: str, content: list[str], *, final: bool) -> str:
