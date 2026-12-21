@@ -302,10 +302,10 @@ l0_b200:
   - unittest/_torch/modeling/test_modeling_deepseekv41_multimodal.py
   - unittest/_torch/modeling/test_modeling_exaone_moe.py
   - unittest/_torch/modeling/test_gemma4_multimodal.py
-  # Group the non-31B Gemma4 dummy E2E cases into one entry via a positive -k
-  # selector so they share one inner pytest session/MPI worker and remain CBTS-trackable;
-  # keep 31B separate because it uses @pytest.mark.private_mpi_session.
-  - unittest/_torch/modeling/test_gemma4_e2e_dummy.py -k "test_e2e_text_26b_dummy or test_e2e_text_e2b_dummy or test_e2e_text_e4b_dummy or test_e2e_text_kv_shared_trtllm_dummy or test_e2e_multimodal_26b_dummy"
+  # One -k entry runs the non-31B Gemma4 dummy E2E cases in one inner pytest session.
+  # The cases share one MPI worker, and CBTS tracks each listed name.
+  # 31B keeps its own entry to isolate its occasional stall (see test_gemma4_e2e_dummy.py).
+  - unittest/_torch/modeling/test_gemma4_e2e_dummy.py -k "test_e2e_text_26b_dummy or test_e2e_text_e2b_dummy or test_e2e_text_e2b_dummy_small_max_seq_len or test_e2e_text_e4b_dummy or test_e2e_text_kv_shared_trtllm_dummy or test_e2e_multimodal_26b_dummy"
   - unittest/_torch/modeling/test_gemma4_e2e_dummy.py::test_e2e_text_31b_dummy
   # Muse Spark Open: the decoder's GPU module tests, the tower load and the
   # decoder's Triton fast paths, which need only CUDA. The GB300 kernels' tests
