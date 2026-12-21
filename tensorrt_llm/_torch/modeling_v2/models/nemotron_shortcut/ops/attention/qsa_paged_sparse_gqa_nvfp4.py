@@ -14,9 +14,10 @@ import triton.language as tl
 # surface; its row-count PDL policy is reached as Python. The split-K buckets are this
 # entry's own: an NVFP4 tile needs 16 tokens where the bf16 one takes 64.
 from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import _qsa_pdl_enabled
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper, true_fp32_matmul
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SM10X_ARCHS
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
+from tensorrt_llm._utils import get_sm_version
 
 from ...kernels.attention._nvfp4_kv import _P_INV_SCALE, _P_SCALE, _load_halves
 from ...kernels.attention._nvfp4_kv import _nvfp4_halves as _nvfp4_halves
@@ -158,6 +159,7 @@ def _attend_tile(
     TOPK: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    HAS_FP4_CVT: tl.constexpr,
 ):
     """One online-softmax step over the selected columns `columns` of `row`: the even and odd
     halves of K against q's, scores in the log2 domain, P rounded to f16 against V's halves."""
@@ -197,11 +199,13 @@ def _attend_tile(
         1,
         BLOCK_N,
         HEAD_DIM,
+        HAS_FP4_CVT,
     )
     scores = tl.dot(q_even, tl.trans(k_even))
     scores = tl.dot(q_odd, tl.trans(k_odd), scores)
     scores = tl.where(valid[None, :], scores * score_scale, -float("inf"))
     next_max = tl.maximum(running_max, tl.max(scores, axis=1))
+    # A fully padded tile keeps running_max == next_max == -inf; avoid exp2(-inf - -inf) = NaN.
     safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
     correction = tl.math.exp2(running_max - safe_max)
     probabilities = tl.where(valid[None, :], tl.math.exp2(scores - safe_max[:, None]), 0.0)
@@ -223,6 +227,7 @@ def _attend_tile(
         4,
         BLOCK_N,
         HEAD_DIM,
+        HAS_FP4_CVT,
     )
     # Prescale softmax weights by 2^15 before FP16 cast to preserve small probabilities.
     weights = (probabilities * _P_SCALE).to(tl.float16)
@@ -273,6 +278,7 @@ def _nvfp4_sparse_gqa_prefill_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    HAS_FP4_CVT: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     kv_head = tl.program_id(1)
@@ -344,6 +350,7 @@ def _nvfp4_sparse_gqa_prefill_kernel(
             TOPK,
             BLOCK_N,
             HEAD_DIM,
+            HAS_FP4_CVT,
         )
 
     denominator = tl.maximum(running_sum[:, None], 1.0e-20)
@@ -411,6 +418,7 @@ def _nvfp4_sparse_gqa_splitk_kernel(
     HEAD_DIM: tl.constexpr,
     QUANT_FP8: tl.constexpr,
     USE_PDL: tl.constexpr,
+    HAS_FP4_CVT: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     kv_head = tl.program_id(1)
@@ -483,6 +491,7 @@ def _nvfp4_sparse_gqa_splitk_kernel(
             TOPK,
             BLOCK_N,
             HEAD_DIM,
+            HAS_FP4_CVT,
         )
 
     has_values = running_sum > 0
@@ -630,6 +639,8 @@ def _sparse_gqa_nvfp4(
     query_positions: Optional[torch.Tensor] = None,
     compress_ratio: Optional[int] = None,
     batch_invariant: bool = False,
+    enable_pdl: Optional[bool] = None,
+    has_fp4_cvt: bool = True,
     fp8_out: Optional[torch.Tensor] = None,
     fp8_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
@@ -793,6 +804,7 @@ def _sparse_gqa_nvfp4(
             BLOCK_M=block_m,
             BLOCK_N=_PREFILL_TILE[0],
             HEAD_DIM=head_dim,
+            HAS_FP4_CVT=has_fp4_cvt,
             num_warps=_PREFILL_TILE[1],
             num_stages=2,
         )
@@ -806,7 +818,11 @@ def _sparse_gqa_nvfp4(
             rows, num_kv_heads, selected_tokens.shape[1]
         )
     num_tiles = triton.cdiv(selected_tokens.shape[1], block_n)
-    use_pdl = num_splits > 1 and _qsa_pdl_enabled(rows)
+    use_pdl = num_splits > 1 and (
+        _qsa_pdl_enabled(rows)
+        if enable_pdl is None
+        else (enable_pdl and rows <= 4 and get_sm_version() >= 90)
+    )
     if num_splits == 1:
         partial_output = partial_lse = output
     else:
@@ -854,6 +870,7 @@ def _sparse_gqa_nvfp4(
         HEAD_DIM=head_dim,
         QUANT_FP8=quant_in_split1,
         USE_PDL=use_pdl,
+        HAS_FP4_CVT=has_fp4_cvt,
         num_warps=num_warps,
         num_stages=1 if block_n >= 128 else 2,
         launch_pdl=use_pdl,
@@ -942,7 +959,7 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
     K/V to the pool, and q's projection, norm, RoPE and output gate are not.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = SM10X_ARCHS
 
     CELLS: tuple[Cell, ...] = (
         Cell(
@@ -1072,7 +1089,8 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
       - `D` a power of two >= 32; `Hq % Hkv == 0`; `tokens_per_block % 4 == 0`.
       - `q` within f16's range: the kernels convert it (the target's q follows its
         RMS norm).
-      - An SM 100-family GPU: the byte decode is `cvt.rn.f16x2.e2m1x2`.
+      - An SM 100-family GPU: the byte decode is `cvt.rn.f16x2.e2m1x2`
+        (`qsa_paged_sparse_gqa_nvfp4_sm90` binds the software e2m1 decode for SM 90).
 
     The callable rejects loudly (ValueError) every operand whose dtype, shape or
     layout it cannot read (the test pins the half-passed prefill pair); `rows ==
@@ -1106,6 +1124,7 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
         query_positions: Optional[torch.Tensor] = None,
         compress_ratio: Optional[int] = None,
         batch_invariant: bool = False,
+        enable_pdl: bool = True,
         fp8_out: Optional[torch.Tensor] = None,
         fp8_scale: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
@@ -1124,6 +1143,8 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
             query_positions=query_positions,
             compress_ratio=compress_ratio,
             batch_invariant=batch_invariant,
+            enable_pdl=enable_pdl,
+            has_fp4_cvt=True,
             fp8_out=fp8_out,
             fp8_scale=fp8_scale,
         )
@@ -1144,6 +1165,7 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
         query_positions: Optional[torch.Tensor] = None,
         compress_ratio: Optional[int] = None,
         batch_invariant: bool = False,
+        enable_pdl: bool = True,
         fp8_out: Optional[torch.Tensor] = None,
         fp8_scale: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
@@ -1154,6 +1176,7 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
         dtype once at the end. Ignores `query_positions`, `compress_ratio`, and
         `batch_invariant` because prefix-packed selections match the prefill bound.
         """
+        del enable_pdl
         rows, num_q_heads, head_dim = q.shape
         num_pages, num_kv_heads = k_cache.shape[0], k_cache.shape[1]
         groups = num_q_heads // num_kv_heads
@@ -1204,3 +1227,94 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
 
 
 qsa_paged_sparse_gqa_nvfp4 = QsaPagedSparseGqaNvfp4()
+
+
+class QsaPagedSparseGqaNvfp4Sm90(OpWrapper):
+    """Software-decode NVFP4 sparse GQA for Hopper (SM90), matching native SM100+ precision."""
+
+    ARCHS = frozenset({Arch.SM_90})
+    CELLS = QsaPagedSparseGqaNvfp4.CELLS
+
+    def __call__(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        k_scale_cache: torch.Tensor,
+        v_scale_cache: torch.Tensor,
+        kv_scale_quant_orig: torch.Tensor,
+        block_table: torch.Tensor,
+        selected_tokens: torch.Tensor,
+        request_indices: torch.Tensor,
+        tokens_per_block: int,
+        softmax_scale: float,
+        query_positions: Optional[torch.Tensor] = None,
+        compress_ratio: Optional[int] = None,
+        batch_invariant: bool = False,
+        enable_pdl: bool = True,
+        fp8_out: Optional[torch.Tensor] = None,
+        fp8_scale: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return _sparse_gqa_nvfp4(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            k_scale_cache=k_scale_cache,
+            v_scale_cache=v_scale_cache,
+            kv_scale_quant_orig=kv_scale_quant_orig,
+            block_table=block_table,
+            selected_tokens=selected_tokens,
+            request_indices=request_indices,
+            tokens_per_block=tokens_per_block,
+            softmax_scale=softmax_scale,
+            query_positions=query_positions,
+            compress_ratio=compress_ratio,
+            batch_invariant=batch_invariant,
+            enable_pdl=enable_pdl,
+            has_fp4_cvt=False,
+            fp8_out=fp8_out,
+            fp8_scale=fp8_scale,
+        )
+
+    def reference(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        k_scale_cache: torch.Tensor,
+        v_scale_cache: torch.Tensor,
+        kv_scale_quant_orig: torch.Tensor,
+        block_table: torch.Tensor,
+        selected_tokens: torch.Tensor,
+        request_indices: torch.Tensor,
+        tokens_per_block: int,
+        softmax_scale: float,
+        query_positions: Optional[torch.Tensor] = None,
+        compress_ratio: Optional[int] = None,
+        batch_invariant: bool = False,
+        enable_pdl: bool = True,
+        fp8_out: Optional[torch.Tensor] = None,
+        fp8_scale: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return qsa_paged_sparse_gqa_nvfp4.reference(
+            q,
+            k_cache,
+            v_cache,
+            k_scale_cache,
+            v_scale_cache,
+            kv_scale_quant_orig,
+            block_table,
+            selected_tokens,
+            request_indices,
+            tokens_per_block,
+            softmax_scale,
+            query_positions=query_positions,
+            compress_ratio=compress_ratio,
+            batch_invariant=batch_invariant,
+            enable_pdl=enable_pdl,
+            fp8_out=fp8_out,
+            fp8_scale=fp8_scale,
+        )
+
+
+qsa_paged_sparse_gqa_nvfp4_sm90 = QsaPagedSparseGqaNvfp4Sm90()
