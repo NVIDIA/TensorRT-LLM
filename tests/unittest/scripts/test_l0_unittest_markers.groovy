@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+import org.codehaus.groovy.ast.ModuleNode
 import org.codehaus.groovy.ast.expr.BinaryExpression
 import org.codehaus.groovy.ast.expr.ConstantExpression
 import org.codehaus.groovy.ast.expr.DeclarationExpression
@@ -34,36 +35,50 @@ def lines = pipeline.readLines('UTF-8')
 def methods = module.methods.findAll {
     it.name in ['getPytestBaseCommandLine', 'getMakoArgsFromStageName', 'isPostMergeStage', 'isCbtsStage']
 }.collect { lines.subList(it.lineNumber - 1, it.lastLineNumber).join('\n') }
-// Read literal values without running the Jenkins script. Its plain declarations
-// are locals of the script body and aren't visible to the extracted methods.
-def literals = [:]
-def locals = [] as Set
-module.statementBlock.statements.each { statement ->
-    if (!(statement instanceof ExpressionStatement)) {
-        return
-    }
-    def expression = statement.expression
-    if (!(expression instanceof BinaryExpression) ||
-        !(expression.leftExpression instanceof VariableExpression) ||
-        !Types.isAssignment(expression.operation.type)) {
-        return
-    }
-    def name = expression.leftExpression.name
-    if (expression instanceof DeclarationExpression &&
-        !expression.annotations.any { it.classNode.nameWithoutPackage == 'Field' }) {
-        locals.add(name)
-    } else if (!(name in locals)) {
-        if (expression.operation.type == Types.ASSIGN &&
-            expression.rightExpression instanceof ConstantExpression) {
-            literals[name] = expression.rightExpression.value
-        } else {
-            // A compound assignment or runtime expression invalidates a previous literal.
-            literals.remove(name)
+Map<String, Object> collectLiterals(ModuleNode module) {
+    // Read literal values without running the Jenkins script. Its plain declarations
+    // are locals of the script body and aren't visible to the extracted methods.
+    def literals = [:]
+    def locals = [] as Set
+    module.statementBlock.statements.each { statement ->
+        if (!(statement instanceof ExpressionStatement)) {
+            return
+        }
+        def expression = statement.expression
+        if (!(expression instanceof BinaryExpression) ||
+            !(expression.leftExpression instanceof VariableExpression) ||
+            !Types.isAssignment(expression.operation.type)) {
+            return
+        }
+        def name = expression.leftExpression.name
+        if (expression instanceof DeclarationExpression &&
+            !expression.annotations.any { it.classNode.nameWithoutPackage == 'Field' }) {
+            locals.add(name)
+        } else if (!(name in locals)) {
+            if (expression.operation.type == Types.ASSIGN &&
+                expression.rightExpression instanceof ConstantExpression) {
+                literals[name] = expression.rightExpression.value
+            } else {
+                // A compound assignment or runtime expression invalidates a previous literal.
+                literals.remove(name)
+            }
         }
     }
+    literals
 }
 
-def binding = new Binding(literals + [
+[
+    ["X = 'old'; X = runtimeValue()", [:]],
+    ["X = 'old'; X += 'suffix'", [:]],
+    ["X = 'old'", [X: 'old']],
+].each { source, expected ->
+    def fixtureUnit = new CompilationUnit()
+    fixtureUnit.addSource('LiteralFixture.groovy', source)
+    fixtureUnit.compile(Phases.CONVERSION)
+    assert collectLiterals(fixtureUnit.AST.modules[0]) == expected : source
+}
+
+def binding = new Binding(collectLiterals(module) + [
     TESTER_CORES: 4,
     TESTER_CPU_ONLY_CORES: 2,
     MODEL_CACHE_DIR: 'models',
