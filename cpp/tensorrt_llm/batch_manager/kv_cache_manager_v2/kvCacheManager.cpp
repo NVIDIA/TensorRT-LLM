@@ -528,6 +528,16 @@ void KvCacheManager::clearReusableBlocks()
     }
     mRadixTree->clear();
     ++mReuseStateVersion;
+    for (auto const& level : mStorage->mLevels)
+    {
+        if (level.cacheTier == CacheTier::DISK)
+        {
+            for (PoolGroupIndex pg{0}; pg < level.numPoolGroups(); ++pg)
+            {
+                static_cast<DiskPoolGroup&>(level.storage->poolGroup(pg)).discardUnusedStaging();
+            }
+        }
+    }
 }
 
 uint64_t KvCacheManager::getReuseStateVersion() const
@@ -1012,7 +1022,8 @@ void KvCacheManager::refreshRetention()
     mStorage->refreshRetention();
 }
 
-bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest)
+bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest,
+    std::optional<LocalityDomainId> localityDomainId, bool* attempted)
 {
     KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
@@ -1021,10 +1032,18 @@ bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens,
         throw std::out_of_range("Prefetch target is outside the configured cache tiers");
     _unlinkPagesOfFailedRemoteLevels();
     auto reuseMatch = matchReuse(reuseScope, inputTokens, knownNoDigest);
-    auto cache = std::make_shared<KvCache>(*this, std::move(reuseScope), std::nullopt, std::move(reuseMatch),
+    if (attempted != nullptr)
+    {
+        *attempted = false;
+        if (reuseMatch.numTokens == 0)
+        {
+            return true;
+        }
+    }
+    auto cache = std::make_shared<KvCache>(*this, std::move(reuseScope), localityDomainId, std::move(reuseMatch),
         std::nullopt, KvCache::PriorityCb{}, std::nullopt, knownNoDigest, false, std::nullopt, /*isPrefetch=*/true);
     auto close = FuncGuard([&cache]() { cache->close(); });
-    return cache->prefetch(target);
+    return cache->prefetch(target, attempted);
 }
 
 BlockRadixTree::ReuseMatch KvCacheManager::matchReuse(

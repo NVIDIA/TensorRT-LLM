@@ -220,7 +220,9 @@ public:
     void refreshRetention();
 
     // Move reuse-matched pages without claiming or extending their request retention policy.
-    bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest);
+    // The GPU helper requests attempted to distinguish a miss or a hot match from a failed migration.
+    bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest,
+        std::optional<LocalityDomainId> localityDomainId = std::nullopt, bool* attempted = nullptr);
 
     // knownNoDigest: from external text_only knowledge, never a scan (see Hasher::update).
     // Defaults false (safe: the scanning path is taken).

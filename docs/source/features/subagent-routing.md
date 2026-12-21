@@ -75,6 +75,15 @@ iteration, and `TLLM_V2_CTX_DEMOTE_MAX_ITERS` bounds how many consecutive
 iterations a request is demoted before it keeps its arrival order (0, the
 default, means no limit). Both default to off.
 
+On a context server, set `kv_cache_config.context_prefetch_blocks` to bound the
+number of unclaimed blocks the host helper can prefetch to the GPU. This needs
+V2 block reuse, a lower cache tier, the overlap scheduler and independent ranks
+without pipeline parallelism. Compiled forwards (`torch.compile`) disable prefetch
+and candidate selection. With FCFS and chunked long-prefill demotion,
+`scheduler_config.context_prefetch_hold: true` limits background GPU-tier
+prefetches to waiting first chunks that the next pass is expected to admit,
+without reordering arrivals.
+
 Use `/v1/chat/completions` for both instance and ADP-rank affinity. The
 `/v1/completions` endpoint supports instance affinity only.
 

@@ -388,6 +388,10 @@ class TestPaddingDummies:
         exe = _make_executor(active_requests=[_make_request(1)], padding_dummies={0: dummy})
 
         call_order = []
+        exe._defer_generation_only_release = False
+        exe.kv_cache_manager.drain_host_helper_work.side_effect = lambda: call_order.append(
+            ("drain", None)
+        )
         exe.kv_cache_manager.suspend_request.side_effect = lambda req: call_order.append(
             ("suspend", req.py_request_id)
         )
@@ -395,6 +399,7 @@ class TestPaddingDummies:
 
         self._fire(exe, monkeypatch)
 
+        assert call_order[0] == ("drain", None)
         assert call_order.index(("suspend", 999)) < call_order.index(("adjust", None))
 
     def test_padding_dummy_is_resumed_and_never_freed(self, monkeypatch):
