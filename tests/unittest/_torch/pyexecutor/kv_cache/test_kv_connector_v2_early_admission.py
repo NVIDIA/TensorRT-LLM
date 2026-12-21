@@ -265,6 +265,17 @@ def test_park_serves_the_prefix_starts_the_load_and_queries_once():
     assert not manager.park_for_async_connector_load(req)
     assert connector.scheduler.get_num_new_matched_tokens.call_count == 1
 
+    # Held while loading; once the worker reports the load done, the pages can go.
+    with pytest.raises(RuntimeError, match="is loading"):
+        manager.free_resources(req)
+    connector.worker.get_finished.return_value = ([], [0])
+    connector.get_finished()
+    assert req.state == LlmRequestState.CONTEXT_INIT
+    assert not connector.has_pending_load(req)
+    kv_cache = manager.kv_cache_map[0]
+    manager.free_resources(req)
+    assert kv_cache.closed
+
 
 @pytest.mark.parametrize("answer", [(0, False), (OFFERED, False)], ids=["miss", "sync_hit"])
 def test_a_request_left_in_the_batch_keeps_its_reported_allocation(answer):
@@ -295,30 +306,27 @@ def test_a_request_left_in_the_batch_keeps_its_reported_allocation(answer):
         assert before.get(0)
 
 
-def test_pages_of_a_parked_request_are_held_until_its_load_lands():
+def test_a_parked_load_whose_dispatch_fails_fails_the_executor():
     connector = _connector()
     connector.scheduler.dispatch_async_loads.side_effect = ValueError("store unavailable")
     manager, req = _admitted(connector)
-    # A failed dispatch is not raised but logged with its cause; `get_finished`
-    # reports the load.
+    # The scheduling pass itself does not raise; the cause is logged.
     with patch(f"{CONNECTOR_MODULE}.logger") as logger:
         assert manager.park_for_async_connector_load(req)
-    (warning,) = [call.args[0] for call in logger.warning.call_args_list]
-    assert "request 0" in warning
-    assert "ValueError: store unavailable" in warning
-
+    (error,) = [call.args[0] for call in logger.error.call_args_list]
+    assert "request 0" in error
+    assert "ValueError: store unavailable" in error
     with pytest.raises(RuntimeError, match="is loading"):
         manager.free_resources(req)
-    assert not manager.kv_cache_map[0].closed
 
-    connector.worker.get_finished.return_value = ([], [0])
-    connector.get_finished()
-    assert req.state == LlmRequestState.CONTEXT_INIT
-    assert not connector.has_pending_load(req)
-    # Once the load lands, the pages can go.
-    kv_cache = manager.kv_cache_map[0]
-    manager.free_resources(req)
-    assert kv_cache.closed
+    # No worker will report a load it never received, so the next
+    # `get_finished` fails the executor with the dispatch error, every time.
+    connector.worker.get_finished.return_value = ([], [])
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="could not be dispatched") as raised:
+            connector.get_finished()
+        assert isinstance(raised.value.__cause__, ValueError)
+    connector.worker.get_finished.assert_not_called()
 
 
 def test_park_moves_a_side_stream_cache_onto_the_execution_stream(monkeypatch):

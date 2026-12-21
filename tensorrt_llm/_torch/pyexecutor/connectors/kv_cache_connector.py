@@ -1085,6 +1085,10 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         )
         if self.reports_failed_loads:
             self._validate_failed_load_reporting(worker)
+        #: The first error a parked load's dispatch raised. Its request stays
+        #: loading, and no worker reports a load it never received, so
+        #: `get_finished` raises this from then on.
+        self._parked_dispatch_error: Optional[Exception] = None
         if speculative_prefill_only and not self.declares_speculative_prefill(
             type(worker), None if scheduler is None else type(scheduler)
         ):
@@ -1471,17 +1475,21 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         This iteration may build no scheduler output, so this drops the
         request's matched-token adjustment, as a built output would for a
         loading request. It never raises, so a scheduling pass cannot fail on
-        one attention-DP rank alone. `get_finished` then reports a load that
-        did not start.
+        one attention-DP rank alone. A dispatch that raises leaves the request
+        loading with no worker to report it, so the error is kept and the next
+        `get_finished` fails the executor with it, through the same path as a
+        worker that fails there.
         """
         self.scheduler_output_manager.external_loads.pop(request.request_id, None)
         try:
             self.scheduler.dispatch_async_loads(fence)
-        except Exception as exc:  # noqa: BLE001 - the load's failure reaches get_finished
-            logger.warning(
+        except Exception as exc:  # noqa: BLE001 - re-raised by get_finished
+            logger.error(
                 f"KV connector: asynchronous load dispatch failed for request "
                 f"{request.request_id}: {type(exc).__name__}: {exc}"
             )
+            if self._parked_dispatch_error is None:
+                self._parked_dispatch_error = exc
 
     def has_pending_loads(self) -> bool:
         return bool(
@@ -2120,6 +2128,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         # the list of requests that have finished saving and loading.
         local_error: Optional[Exception] = None
         try:
+            if self._parked_dispatch_error is not None:
+                raise RuntimeError(
+                    "KV connector: a load parked at admission could not be dispatched, so its "
+                    "request would wait for a completion that never comes"
+                ) from self._parked_dispatch_error
             (finished_saving, finished_loading) = self.worker.get_finished(
                 finished_gen_req_ids, started_loading_req_ids
             )
