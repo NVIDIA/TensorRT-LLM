@@ -33,9 +33,10 @@ serves it.
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Protocol
 
+import numpy as np
 import torch
 
-from tensorrt_llm._utils import nvtx_range, prefer_pinned
+from tensorrt_llm._utils import maybe_pin_memory, nvtx_range, prefer_pinned
 from tensorrt_llm.bindings.executor import Request
 
 from ..llm_request import LlmRequest
@@ -293,10 +294,13 @@ class PenaltyHandler:
             device=self._device,
         )
 
-    def _to_device(self, values: list[int], dtype: torch.dtype) -> torch.Tensor:
-        return torch.tensor(values, dtype=dtype, pin_memory=prefer_pinned()).to(
-            self._device, non_blocking=True
-        )
+    def _to_device(self, values: list[int] | np.ndarray, dtype: torch.dtype) -> torch.Tensor:
+        if isinstance(values, np.ndarray):
+            # torch.tensor cannot pin a tensor it builds from a NumPy array.
+            host = maybe_pin_memory(torch.from_numpy(values).to(dtype))
+        else:
+            host = torch.tensor(values, dtype=dtype, pin_memory=prefer_pinned())
+        return host.to(self._device, non_blocking=True)
 
     def prepare_for_new_request(self, request: LlmRequest, slot: int) -> None:
         """Record the slot's penalty parameters for this step's batched flush.
@@ -321,10 +325,12 @@ class PenaltyHandler:
         prompt_ignore_length = sampling_config.prompt_ignore_length
         # Cap prompt_ignore_length at the prompt as submitted (orig_prompt_len). A
         # recompute grows py_orig_prompt_len over the generated tokens, and the ignored
-        # prefix must not reach them.
+        # prefix must not reach them. A disaggregated Helix rank holds only a slice of
+        # the prompt, and counts the whole prompt (py_helix_prompt).
+        helix_prompt = getattr(request, "py_helix_prompt", None)
         prompt_ignore_length = min(
             prompt_ignore_length if prompt_ignore_length is not None else 0,
-            request.orig_prompt_len,
+            request.orig_prompt_len if helix_prompt is None else len(helix_prompt),
         )
         if prompt_ignore_length > 0:
             self._needs_prefix = True
@@ -419,10 +425,12 @@ class PenaltyHandler:
         held = request.get_tokens(0)
         state.initialized = True
         base_row = slot * self._max_beam_width
-        # Under disaggregated Helix this is the CP rank's own slice of the prompt, so the
-        # ranks count different prompts and can sample different tokens.
-        if prompt_len:
-            self._seed_prompt(held[:prompt_len], slot, state, vocab_size)
+        # Under disaggregated Helix the request holds only this CP rank's slice of the
+        # prompt; merge_helix_requests keeps the whole prompt, so every rank counts it.
+        helix_prompt = getattr(request, "py_helix_prompt", None)
+        prompt = held[:prompt_len] if helix_prompt is None else helix_prompt
+        if len(prompt):
+            self._seed_prompt(prompt, slot, state, vocab_size)
 
         # The generated tokens go to the row of the beam that holds them.
         if len(held) <= prompt_len:
@@ -451,7 +459,7 @@ class PenaltyHandler:
 
     def _seed_prompt(
         self,
-        prompt: list[int],
+        prompt: list[int] | np.ndarray,
         slot: int,
         state: "PenaltyHandler._SlotState",
         vocab_size: int,

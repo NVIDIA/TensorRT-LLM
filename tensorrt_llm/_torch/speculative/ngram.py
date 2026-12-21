@@ -20,7 +20,8 @@ from ordered_set import OrderedSet
 from tensorrt_llm.llmapi import NGramDecodingConfig
 from tensorrt_llm.logger import logger
 
-from ..pyexecutor.llm_request import LlmRequest, LlmRequestState
+from ..pyexecutor.llm_request import (LlmRequest, LlmRequestState,
+                                      whole_token_history)
 from ..pyexecutor.resource_manager import BaseResourceManager, ResourceManager
 from ..pyexecutor.scheduler import ScheduledRequests
 from .drafter import Drafter
@@ -208,14 +209,16 @@ class NGramDrafter(Drafter):
             (r.py_batch_idx is None, r.py_batch_idx or r.request_id),
         ):
             # Add new token to a copy of the generated tokens to find new draft tokens
-            prefix = list(request.get_tokens(0))  # Get a copy
+            # The whole prompt on a disaggregated Helix rank, not its slice.
+            prefix = whole_token_history(request, 0)
+            prompt_len = len(prefix) - (request.get_num_tokens(0) -
+                                        request.py_orig_prompt_len)
 
             # Generate draft tokens
             draft_tokens = self.spec_resource_manager.get_draft_tokens(
                 prefix,
                 request.request_id,
-                max_sequence_length=request.py_orig_prompt_len +
-                request.py_max_new_tokens,
+                max_sequence_length=prompt_len + request.py_max_new_tokens,
             )
             request.py_draft_tokens = draft_tokens
 

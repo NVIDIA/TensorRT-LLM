@@ -54,7 +54,7 @@ from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import EmbeddingBias
 
-from ..llm_request import LlmRequest
+from ..llm_request import LlmRequest, prompt_tail_history
 from .ops.triton import sparse_embedding_bias_add
 from .sampler_common import DEFAULT_BEAM_IDX
 
@@ -385,7 +385,7 @@ def meet_stop_token_criteria(
             return any(word[0] == new_token for word in stop_words_list)
 
         # Slow path: at least one multi-token stop word exists
-        tokens = request.get_tokens(beam_idx)
+        tokens = prompt_tail_history(request, beam_idx)
         for stop_word in stop_words_list:
             if len(stop_word) > len(tokens):
                 continue

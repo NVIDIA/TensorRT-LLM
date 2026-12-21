@@ -54,6 +54,7 @@ from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import EmbeddingBias
 
+from ..pyexecutor.llm_request import prompt_tail_history
 from ..pyexecutor.sampler.sampler_common import slot_owner_ref
 
 # The forms SamplingParams.embedding_bias takes; LlmRequest.py_embedding_bias is always sparse.
@@ -302,7 +303,7 @@ class LogitEditState:
 
             # Only rules with a prefix read the tail; skip the token-history copy otherwise.
             if any(len(word) > 1 for word in getattr(request, "py_bad_words", None) or ()):
-                history = request.get_tokens(0)[-_TAIL_LEN:]
+                history = prompt_tail_history(request, 0)[-_TAIL_LEN:]
                 tail_slots.append(slot)
                 tails.append([_NO_TOKEN] * (_TAIL_LEN - len(history)) + list(history))
 

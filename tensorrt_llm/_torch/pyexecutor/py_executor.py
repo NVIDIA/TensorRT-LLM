@@ -17,9 +17,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from enum import IntEnum
 from queue import Queue
-from typing import (TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List,
-                    Literal, NoReturn, Optional, Sequence, Set, Tuple, Union,
-                    cast, overload)
+from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator,
+                    List, Literal, NoReturn, Optional, Sequence, Set, Tuple,
+                    Union, cast, overload)
 
 import numpy as np
 import torch
@@ -65,7 +65,8 @@ from tensorrt_llm.llmapi.llm_args import (CapacitySchedulerPolicy,
                                           GenPreemptionConfig, PeftCacheConfig,
                                           PrefillCudaGraphBackend,
                                           WaitingQueuePolicy,
-                                          generation_prompt_readers)
+                                          generation_prompt_readers,
+                                          speculation_reads_prompt)
 # yapf: enable
 from tensorrt_llm.llmapi.utils import \
     _reapply_current_thread_affinity_to_all_threads
@@ -3157,7 +3158,8 @@ class PyExecutor:
                                _should_exclude_last_generation_logits(),
                                is_disagg=self.kv_cache_transceiver is not None,
                                track_unique_tokens=self.track_unique_tokens,
-                               vocab_size=self._num_embeddings)
+                               vocab_size=self._num_embeddings,
+                               **self._helix_prompt_readers())
         activity = getattr(self, "_conversation_activity", None)
         if activity is not None and built:
             now = time.monotonic()
@@ -12462,6 +12464,7 @@ class PyExecutor:
             is_disagg=self.kv_cache_transceiver is not None,
             track_unique_tokens=self.track_unique_tokens,
             vocab_size=self._num_embeddings,
+            **self._helix_prompt_readers(),
         )
         activity = getattr(self, "_conversation_activity", None)
         if activity is not None and admitted_requests:
@@ -12617,6 +12620,18 @@ class PyExecutor:
 
     def _should_exclude_last_generation_logits(self) -> bool:
         return self.should_exclude_last_generation_logits
+
+    def _helix_prompt_readers(self) -> dict[str, Any]:
+        """The engine features besides the request's own that read its whole prompt on a
+        disaggregated Helix rank, which holds only a slice of it."""
+        if (self.dist.cp_config or {}).get("cp_type") != CpType.HELIX:
+            return {}
+        return {
+            "watermark_config":
+            self.llm_args.watermark_config,
+            "drafter_reads_prompt":
+            speculation_reads_prompt(self.llm_args.speculative_config),
+        }
 
     def _respond_if_invalid(self, request: LlmRequest,
                             failed_children: Set[int]) -> bool:

@@ -56,7 +56,8 @@ from tensorrt_llm.inputs.multimodal import (
 from tensorrt_llm.llmapi.engine_client.result import Logprob
 from tensorrt_llm.llmapi.llm_args import CpConfig
 from tensorrt_llm.mapping import CpType, Mapping
-from tensorrt_llm.sampling_params import LogprobMode
+from tensorrt_llm.sampling_params import LogprobMode, SamplingParams
+from tensorrt_llm.watermark.config import WatermarkConfig
 
 pytestmark = pytest.mark.cpu_only
 
@@ -1367,17 +1368,24 @@ def test_merge_helix_requests_empty_ranks():
 
 
 @pytest.mark.parametrize(
-    ("stop_words", "prompt_tail"),
+    ("stop_words", "bad_words", "prompt_tail"),
     [
-        pytest.param([[11, 12, 99], [7]], [11, 12], id="multi_token_stop_word"),
-        pytest.param([[99], [7]], [], id="single_token_stop_words"),
-        pytest.param(None, [], id="no_stop_words"),
+        pytest.param([[11, 12, 99], [7]], None, [11, 12], id="multi_token_stop_word"),
+        pytest.param([[99], [7]], None, [], id="single_token_stop_words"),
+        pytest.param(None, None, [], id="no_stop_words"),
+        pytest.param(
+            [[11, 12, 99]], [[9, 10, 11, 12, 99], [4]], [9, 10, 11, 12], id="longer_bad_word"
+        ),
     ],
 )
-def test_merge_helix_requests_keeps_the_prompt_tail_on_every_rank(stop_words, prompt_tail) -> None:
-    """A multi-token stop word that the first generated token completes can
+def test_merge_helix_requests_keeps_the_prompt_tail_on_every_rank(
+    stop_words: list[list[int]] | None,
+    bad_words: list[list[int]] | None,
+    prompt_tail: list[int],
+) -> None:
+    """A multi-token stop or bad word that the generated tokens complete can
     span prompt tokens a rank's slice does not hold, so every rank, including
-    an empty one, keeps the tail it can span."""
+    an empty one, keeps the tail the longest of them can span."""
     input_tokens = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     request_item = RequestQueueItem(
         id=1,
@@ -1385,6 +1393,7 @@ def test_merge_helix_requests_keeps_the_prompt_tail_on_every_rank(stop_words, pr
             input_token_ids=input_tokens,
             max_tokens=4,
             stop_words=stop_words,
+            bad_words=bad_words,
         ),
     )
 
@@ -1398,6 +1407,51 @@ def test_merge_helix_requests_keeps_the_prompt_tail_on_every_rank(stop_words, pr
         )
 
         assert llm_request.py_helix_prompt_tail == prompt_tail
+
+
+@pytest.mark.parametrize(
+    "penalty, readers",
+    [
+        ({"presence_penalty": 0.5}, {}),
+        ({"no_repeat_ngram_size": 3}, {}),
+        ({}, {"watermark_config": WatermarkConfig(key=42)}),
+        ({}, {"drafter_reads_prompt": True}),
+        ({}, {}),
+    ],
+    ids=["penalized", "no_repeat_ngram", "watermarked", "prompt_drafter", "unread"],
+)
+def test_merge_helix_requests_keeps_the_whole_prompt_it_reads(penalty: dict, readers: dict) -> None:
+    """Every rank of a request whose occurrence penalties, no-repeat n-grams, watermark
+    or drafter read the prompt keeps the whole prompt, as one array its sequences share;
+    any other request keeps none."""
+    input_tokens = list(range(1, 13))
+    request_item = RequestQueueItem(
+        id=1,
+        request=trtllm.Request(
+            input_token_ids=input_tokens,
+            max_tokens=4,
+            sampling_config=SamplingParams(
+                temperature=1.0, top_k=8, n=2, **penalty
+            )._get_sampling_config(),
+        ),
+        child_req_ids=[2],
+    )
+
+    for rank in range(4):
+        parent, child = merge_helix_requests(
+            [request_item],
+            cp_rank=rank,
+            cp_size=4,
+            tokens_per_block=4,
+            exclude_last_generation_logits=False,
+            **readers,
+        )
+        kept = getattr(parent, "py_helix_prompt", None)
+        if not penalty and not readers:
+            assert kept is None and getattr(child, "py_helix_prompt", None) is None
+            continue
+        assert kept.dtype == np.int32 and kept.tolist() == input_tokens
+        assert child.py_helix_prompt is kept
 
 
 def test_merge_helix_requests_empty_ranks_with_padding():
@@ -1571,6 +1625,27 @@ def test_merge_requests_with_helix_cp_config():
             assert llm_request.get_tokens(0) == [5, 6, 13]
         else:
             assert llm_request.get_tokens(0) == [7, 8]
+
+    # The engine features that read the whole prompt reach merge_helix_requests.
+    sampled_item = RequestQueueItem(
+        id=2,
+        request=trtllm.Request(
+            input_token_ids=input_tokens,
+            max_tokens=5,
+            sampling_config=SamplingParams(temperature=1.0)._get_sampling_config(),
+        ),
+    )
+    for readers in ({"watermark_config": WatermarkConfig(key=42)}, {"drafter_reads_prompt": True}):
+        (llm_request,) = merge_requests(
+            [sampled_item],
+            cp_config=cp_config,
+            cp_rank=0,
+            cp_size=4,
+            exclude_last_generation_logits=False,
+            is_disagg=True,
+            **readers,
+        )
+        assert llm_request.py_helix_prompt.tolist() == input_tokens
 
 
 def test_merge_requests_agg_helix_keeps_full_prompt():

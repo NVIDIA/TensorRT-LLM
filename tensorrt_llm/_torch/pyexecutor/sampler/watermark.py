@@ -63,7 +63,7 @@ from tensorrt_llm.watermark.prf import (
 from tensorrt_llm.watermark.state_kernels import commit_windows, plan_windows
 from tensorrt_llm.watermark.step_kernel import StepScratch, watermark_step
 
-from ..llm_request import LlmRequest
+from ..llm_request import LlmRequest, whole_token_history
 from .sampler_common import request_random_seed, slot_owner_ref
 
 if TYPE_CHECKING:
@@ -277,15 +277,19 @@ class WatermarkHandler:
             self._slot_neutral[slot] = enabled and is_neutral is not None and is_neutral(request)
             if not enabled:
                 continue
-            all_tokens = request.get_tokens(0)
+            # A disaggregated Helix rank holds only its slice of the prompt; this is the whole one.
+            all_tokens = whole_token_history(request, 0)
             tokens = all_tokens[-width:]
             new_slots.append(slot)
             new_tails.append([PAD_TOKEN] * (width - len(tokens)) + list(tokens))
             # `orig_prompt_len` is the length of the prompt as submitted; after a recompute
             # preemption the request's prompt grows to include its output so far.
             prompt_len = getattr(request, "orig_prompt_len", None)
+            helix_prompt = getattr(request, "py_helix_prompt", None)
             if prompt_len is None:
                 prompt_len = len(all_tokens)
+            elif helix_prompt is not None:
+                prompt_len += len(helix_prompt) - request.py_orig_prompt_len
             generated = len(all_tokens) - prompt_len
             num_contexts = 0
             if self._dedupe:

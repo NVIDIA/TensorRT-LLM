@@ -44,7 +44,7 @@ import torch
 
 from tensorrt_llm._utils import prefer_pinned
 
-from ..llm_request import LlmRequest
+from ..llm_request import LlmRequest, prompt_tail_history, whole_token_count, whole_token_history
 
 # A suffix-ban rule ``(prefix, col)``: ban token ``col`` when the sequence ends
 # with ``prefix`` (an empty prefix bans unconditionally).
@@ -52,8 +52,17 @@ BanRule = tuple[list[int], int]
 RuleGenerator = Callable[[int, LlmRequest, Callable[[], list[int]]], Iterable[BanRule]]
 
 
-def _memoizing_tokens_getter(request: LlmRequest, beam_idx: int) -> Callable[[], list[int]]:
-    """Return a thunk for ``request.get_tokens(beam_idx)`` that fetches once.
+def _beam_tokens(request: LlmRequest, beam_idx: int) -> list[int]:
+    """The whole token history of ``beam_idx``: prompt plus generated."""
+    return request.get_tokens(beam_idx)
+
+
+def _memoizing_tokens_getter(
+    request: LlmRequest,
+    beam_idx: int,
+    history: Callable[[LlmRequest, int], list[int]] = _beam_tokens,
+) -> Callable[[], list[int]]:
+    """Return a thunk for ``history(request, beam_idx)`` that fetches once.
 
     ``get_tokens`` copies the whole token history through the bindings (~40us
     at 2048 tokens), so rule generators receive this thunk and only pay for
@@ -64,7 +73,7 @@ def _memoizing_tokens_getter(request: LlmRequest, beam_idx: int) -> Callable[[],
     def get() -> list[int]:
         nonlocal tokens
         if tokens is None:
-            tokens = request.get_tokens(beam_idx)
+            tokens = history(request, beam_idx)
         return tokens
 
     return get
@@ -224,6 +233,7 @@ class TokenBanHandler(ABC):
             fresh_rules=fresh_rules,
             stale_rules=stale_rules,
             stale_by_one=stale_by_one,
+            history=prompt_tail_history,
         )
 
     def _add_min_length_bans(
@@ -390,6 +400,7 @@ class TokenBanHandler(ABC):
             stale_rules=stale_rules,
             stale_extra=stale_extra,
             stale_by_one=stale_by_one,
+            history=whole_token_history,
         )
 
     def _extend_ngram_index(
@@ -409,7 +420,7 @@ class TokenBanHandler(ABC):
         Rebuilt when the history shrinks (speculative rollback); single-beam
         only.
         """
-        num_tokens = request.get_num_tokens(0)
+        num_tokens = whole_token_count(request, 0)
         cache = self._ngram_index_caches.get(request)
         # A request's ngram size is fixed for its lifetime and the cache is
         # keyed on the request, so the cached index is always for this ``n``.
@@ -421,10 +432,10 @@ class TokenBanHandler(ABC):
                 tokens.append(request.get_last_tokens(0))
             elif len(tokens) < num_tokens:
                 # Several tokens landed at once (e.g. accepted draft tokens).
-                tokens = request.get_tokens(0)
+                tokens = whole_token_history(request, 0)
         else:
             # First use or shrunken history (speculative rollback).
-            tokens, indexed_up_to = request.get_tokens(0), 0
+            tokens, indexed_up_to = whole_token_history(request, 0), 0
             fresh_idx, stale_idx = defaultdict(set), defaultdict(set)
         end = max(len(tokens) - n + 1, 0)
         for i in range(indexed_up_to, end):
@@ -452,6 +463,7 @@ class TokenBanHandler(ABC):
         stale_rules: RuleGenerator,
         stale_extra: Callable[[TokenBans, int, int, LlmRequest], None] | None = None,
         stale_by_one: list[bool] | None = None,
+        history: Callable[[LlmRequest, int], list[int]] = _beam_tokens,
     ) -> None:
         """Shared matcher for suffix-rule token-ban features.
 
@@ -497,6 +509,8 @@ class TokenBanHandler(ABC):
             stale_by_one: Per-request flag; True when the host token list lags
                 the device state by exactly one token (overlap scheduler).
                 These bans need ``new_tokens_cuda`` when flushed.
+            history: ``(request, beam_idx) -> tokens``, the beam context the
+                rules are matched against.
         """
         current_offset = 0
         for index, r in enumerate(requests):
@@ -516,7 +530,7 @@ class TokenBanHandler(ABC):
                 # prefix[-1] is resolved at flush time.
                 seen_uncond: set[int] = set()
                 seen_cond: set[tuple[int, int]] = set()
-                for prefix, col in stale_rules(index, r, _memoizing_tokens_getter(r, 0)):
+                for prefix, col in stale_rules(index, r, _memoizing_tokens_getter(r, 0, history)):
                     if not prefix:
                         if col not in seen_uncond:
                             seen_uncond.add(col)
@@ -538,7 +552,7 @@ class TokenBanHandler(ABC):
             for beam_idx in range(num_beams[index]):
                 # The context (prompt + generated) is fetched at most once,
                 # and only if a rule with a non-empty prefix needs it.
-                get_context = _memoizing_tokens_getter(r, beam_idx)
+                get_context = _memoizing_tokens_getter(r, beam_idx, history)
                 seen_cols: set[int] = set()
                 for prefix, col in fresh_rules(index, r, get_context):
                     if col in seen_cols:

@@ -9611,6 +9611,15 @@ _TORCH_LLMARGS_REMOVED_ARG_CHECKS: Dict[str, Callable[[Any], None]] = {
 TORCH_LLMARGS_REMOVED_ARGS = frozenset(_TORCH_LLMARGS_REMOVED_ARG_CHECKS)
 
 
+def speculation_reads_prompt(spec: object) -> bool:
+    """Whether the drafter of ``spec`` reads the prompt ids during generation."""
+    # AUTO resolves to the SA drafter when the executor is created.
+    return isinstance(
+        spec,
+        (SADecodingConfig, NGramDecodingConfig, SaveHiddenStatesDecodingConfig,
+         AutoDecodingConfig)) or getattr(spec, "sa_config", None) is not None
+
+
 def generation_prompt_readers(
         args: 'TorchLlmArgs',
         *,
@@ -9632,11 +9641,8 @@ def generation_prompt_readers(
         args.enable_return_routed_experts,
         "context parallelism":
         not allow_context_parallelism and args.context_parallel_size > 1,
-        # AUTO resolves to the SA drafter when the executor is created.
         "the SA / NGram / AUTO drafters":
-        isinstance(spec, (SADecodingConfig, NGramDecodingConfig,
-                          SaveHiddenStatesDecodingConfig, AutoDecodingConfig))
-        or getattr(spec, "sa_config", None) is not None,
+        speculation_reads_prompt(spec),
         # V1 can replay a paused request's prefill from its prompt ids.
         "KV cache manager V1":
         args.kv_cache_config.use_kv_cache_manager_v2 is False,
@@ -10519,6 +10525,21 @@ class TorchLlmArgs(BaseLlmArgs):
                 "kv_cache_config.enable_kv_pool_rebalance=True because CSA2 pool "
                 "views and captured decode descriptors are fixed at cache-manager "
                 "construction time.")
+        return self
+
+    @model_validator(mode="after")
+    def reject_saving_hidden_states_on_disaggregated_helix(
+            self) -> 'TorchLlmArgs':
+        """Each disaggregated Helix rank holds only its slice of a prompt and of its hidden states."""
+        if (isinstance(self.speculative_config, SaveHiddenStatesDecodingConfig)
+                and self.context_parallel_size > 1
+                and self.cp_config is not None
+                and self.cp_config.cp_type == CpType.HELIX
+                and self.cache_transceiver_config is not None
+                and self.cache_transceiver_config.backend is not None):
+            raise ValueError(
+                "Saving hidden states is not supported on a disaggregated Helix "
+                "server, where each CP rank holds only a slice of the prompt.")
         return self
 
     @model_validator(mode="after")

@@ -20,7 +20,12 @@ import pytest
 import torch
 from utils.util import assert_no_cuda_sync
 
+from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+from tensorrt_llm._torch.pyexecutor.request_utils import (
+    merge_helix_requests,
+    merge_requests_to_llm_requests,
+)
 from tensorrt_llm._torch.pyexecutor.sampler.ops.vanilla import Fusions
 from tensorrt_llm._torch.pyexecutor.sampler.penalties import (
     PenaltyHandler,
@@ -30,6 +35,7 @@ from tensorrt_llm._torch.pyexecutor.sampler.penalties import (
 )
 from tensorrt_llm._torch.speculative.interface import SpecMetadata
 from tensorrt_llm.bindings import SamplingConfig
+from tensorrt_llm.bindings import executor as tllme
 from tensorrt_llm.sampling_params import SamplingParams
 
 apply_batched_occurrence_penalties = Fusions.apply_batched_occurrence_penalties
@@ -1049,7 +1055,6 @@ class _SlotRequest:
         )
         self.is_context_init_state = context
         self.is_last_context_chunk = True
-        self.py_helix_prompt_tail: list[int] | None = None
         self.tokens = tokens
 
     def get_tokens(self, beam: int) -> list[int]:
@@ -1164,20 +1169,148 @@ def test_spec_slot_is_reset_and_seeded_for_a_generation_only_request(ignore: int
         torch.testing.assert_close(counts, expected_counts, rtol=0, atol=0)
         torch.testing.assert_close(seen, expected_seen, rtol=0, atol=0)
 
-    # Under disaggregated Helix the request holds only this CP rank's slice of the prompt, so
-    # only the token the context worker generated is seeded, the same on every rank. The tail
-    # kept for multi-token stop words may be empty or not.
-    # Slices differ in length between ranks, and a rank may hold none of the prompt.
-    cases = [([14], [4, 5]), ([], [4]), ([14, 13], [])]
-    for tail, (prompt, generated) in itertools.product(([], [14]), cases):
-        sliced = _SlotRequest(
-            prompt + generated, len(prompt), context=False, frequency=0.5, ignore=10_000
-        )
-        sliced.py_helix_prompt_tail = tail
-        counts, seen = populate(sliced)
-        torch.testing.assert_close(counts, _seed_reference(generated, 0, vocab_size)[0])
-        assert not seen.any()
-
     # The neighbour's slot kept its occupant and its history through every change of slot 2.
     assert state.slot_owner[0]() is neighbour
     torch.testing.assert_close(state.counts[0].cpu(), neighbour_counts, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("prompt_ignore_length", [0, 3, 13, 14, 100])
+@pytest.mark.parametrize("cp_size", [4, 8], ids=["cp4", "cp8_with_an_empty_rank"])
+# With a remote tail the context server sends no first token.
+@pytest.mark.parametrize("generated", [[7, 3], []], ids=["first_tokens", "remote_tail"])
+def test_disaggregated_helix_ranks_seed_the_whole_prompt(
+    prompt_ignore_length: int, cp_size: int, generated: list[int]
+) -> None:
+    """Each CP rank of a disaggregated Helix generation server holds its own slice of the
+    prompt. Both samplers seed the whole prompt merge_helix_requests keeps, so every rank,
+    and each child sequence, starts from the history of the same request without Helix."""
+    vocab_size, slot = 16, 1
+    # 7 blocks of 2 tokens: the slices differ in length and content, and over 8 ranks
+    # the last one holds none of the prompt.
+    prompt = [3, 3, 4, 5, 9, 9, 9, 1, 2, 3, 15, 0, 6]
+    # A remote-tail request reaches the generation server without a first token and
+    # replays the tail of its prompt in context chunks there.
+    remote_tail = not generated
+    remote_tail_args = (
+        {
+            "type": tllme.RequestType.REQUEST_TYPE_GENERATION_ONLY,
+            "context_phase_params": tllme.ContextPhaseParams([], 1, None, None, None, None),
+        }
+        if remote_tail
+        else {}
+    )
+    item = RequestQueueItem(
+        id=1,
+        request=tllme.Request(
+            input_token_ids=prompt,
+            max_tokens=8,
+            sampling_config=SamplingParams(
+                temperature=1.0,
+                top_k=8,
+                n=2,
+                frequency_penalty=0.5,
+                prompt_ignore_length=prompt_ignore_length,
+            )._get_sampling_config(),
+            **remote_tail_args,
+        ),
+        child_req_ids=[2],
+    )
+
+    def seeded(request: LlmRequest) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Counts row of each sampler and the one-model prompt mask, after admission."""
+        for token in generated:
+            request.add_new_token(token, 0)
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        request.py_seq_slot = slot
+
+        handler = PenaltyHandler(max_num_sequences=2, max_beam_width=1, device="cuda")
+        _admit(handler, request, slot)
+        handler.apply(
+            torch.zeros(1, vocab_size, device="cuda"),
+            [request],
+            new_tokens=torch.zeros(1, 2, 1, dtype=torch.int32, device="cuda"),
+            seq_slots=torch.tensor([slot], dtype=torch.int64, device="cuda"),
+            request_offsets=torch.zeros(1, dtype=torch.int32),
+            request_num_steps=torch.tensor([1], dtype=torch.int32),
+        )
+        torch_sampler_counts = handler.store.counts_cuda[slot].cpu()
+
+        meta = _seed_metadata(vocab_size)
+        meta._penalty_value = SpecMetadata._penalty_value
+        meta._request_tokens = SpecMetadata._request_tokens
+        SpecMetadata._populate_penalty_params(meta, [request])
+        seen = _unpack_prompt_mask(
+            meta.penalty_state.prompt_mask, torch.tensor([slot], device="cuda"), vocab_size
+        )
+        return torch_sampler_counts, meta.penalty_state.counts[slot].cpu(), seen[0].cpu()
+
+    def replayed(request: LlmRequest) -> tuple[torch.Tensor, torch.Tensor]:
+        """One-model counts row and prompt mask of a request that replays its prompt in
+        context chunks: an earlier chunk leaves the slot alone, the last one seeds it."""
+        request.state = LlmRequestState.CONTEXT_INIT
+        request.py_seq_slot = slot
+        meta = _seed_metadata(vocab_size)
+        meta._penalty_value = SpecMetadata._penalty_value
+        meta._request_tokens = SpecMetadata._request_tokens
+        state = meta.penalty_state
+        if request.prompt_len > 1:
+            state.counts[slot] = 1  # the previous occupant's
+            request.context_current_position = 0
+            request.context_chunk_size = 1
+            assert request.is_context_init_state and not request.is_last_context_chunk
+            SpecMetadata._populate_penalty_params(meta, [request])
+            assert state.slot_owner[slot] is None
+            assert bool((state.counts[slot] == 1).all())
+            request.move_to_next_context_chunk()
+        request.context_chunk_size = request.prompt_len - request.context_current_position
+        assert request.is_context_init_state and request.is_last_context_chunk
+        SpecMetadata._populate_penalty_params(meta, [request])
+        assert state.slot_owner[slot]() is request
+        seen = _unpack_prompt_mask(
+            state.prompt_mask, torch.tensor([slot], device="cuda"), vocab_size
+        )
+        return state.counts[slot].cpu(), seen[0].cpu()
+
+    (unsliced, _) = merge_requests_to_llm_requests([item], exclude_last_generation_logits=False)
+    expected = seeded(unsliced)
+    reference_counts, reference_seen = _seed_reference(
+        prompt + generated, min(prompt_ignore_length, len(prompt)), vocab_size
+    )
+    for state in expected[:2]:
+        torch.testing.assert_close(state, reference_counts, rtol=0, atol=0)
+    torch.testing.assert_close(expected[2], reference_seen, rtol=0, atol=0)
+
+    slices = set()
+    for cp_rank in range(cp_size):
+        requests = merge_helix_requests(
+            [item],
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+            tokens_per_block=2,
+            exclude_last_generation_logits=False,
+        )
+        parent, child = requests
+        assert child.py_helix_prompt is parent.py_helix_prompt
+        slices.add(tuple(parent.get_tokens(0)))
+        for request in requests:
+            for actual, wanted in zip(seeded(request), expected):
+                torch.testing.assert_close(actual, wanted, rtol=0, atol=0)
+    assert len(slices) == cp_size
+    if not remote_tail:
+        return
+    (unsliced, _) = merge_requests_to_llm_requests([item], exclude_last_generation_logits=False)
+    ranks = [
+        merge_helix_requests(
+            [item],
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+            tokens_per_block=2,
+            exclude_last_generation_logits=False,
+        )[0]
+        for cp_rank in range(cp_size)
+    ]
+    for request in (unsliced, *ranks):
+        assert request.is_generation_only_request
+        counts, seen = replayed(request)
+        torch.testing.assert_close(counts, reference_counts, rtol=0, atol=0)
+        torch.testing.assert_close(seen, reference_seen, rtol=0, atol=0)

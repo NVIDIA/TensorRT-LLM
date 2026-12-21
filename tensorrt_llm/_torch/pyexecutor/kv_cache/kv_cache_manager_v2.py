@@ -13077,7 +13077,7 @@ class KVCacheManagerV2(BaseResourceManager):
         cap_blocks = self._disagg_completion_cap_blocks
         if cap_blocks is None or not self._disagg_completion_pool_counts:
             return None
-        prompt_len = request.orig_prompt_len
+        prompt_len = self._completion_prompt_len(request)
         if request.is_generation_only_request:
             end = max(prompt_len, min(self.max_seq_len, prompt_len + request.max_new_tokens))
         else:

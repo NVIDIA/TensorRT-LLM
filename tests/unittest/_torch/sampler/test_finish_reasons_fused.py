@@ -113,8 +113,13 @@ def test_fused_matches_tensor_ops(max_tokens: int, max_beam_width: int) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_compact_stop_words_history_and_slot_reuse() -> None:
-    """Packed matching agrees with a token-list oracle across accepted prefixes."""
+@pytest.mark.parametrize("generation_only", [False, True], ids=["local_context", "generation_only"])
+def test_compact_stop_words_history_and_slot_reuse(generation_only: bool) -> None:
+    """Packed matching agrees with a token-list oracle across accepted prefixes.
+
+    A generation-only request is admitted before the executor appends the context
+    server's first token of each beam, which its stop-word history still holds.
+    """
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.pyexecutor.sampler.ops.triton import reorder_compact_stop_word_history
@@ -129,6 +134,9 @@ def test_compact_stop_words_history_and_slot_reuse() -> None:
         # Non-contiguous slots and different rule counts / lengths in the same batch.
         words = [[[7], [2, 3, 4], [0, 1, 2, 3, 4]], [[9], [8]], [[4, 5]]]
         prompts = [[0, 1, 2, 3], [8, 2], [2, 3, 4]]
+        # Per beam. The third request stops on 4 5 only on the beams whose first token is 4
+        # (beams 0 and 1 once the parents reorder the histories).
+        first_tokens = [[5, 6, 7], [3, 3, 3], [4, 9, 4]]
         slots_host = torch.tensor([5, 1, 8], dtype=torch.int32)
         slots = slots_host.cuda().long()
         requests = [
@@ -139,11 +147,14 @@ def test_compact_stop_words_history_and_slot_reuse() -> None:
                 py_max_new_tokens=64,
                 py_end_id=99,
                 is_context_only_request=False,
+                is_generation_only_request=generation_only,
+                context_phase_params=SimpleNamespace(first_gen_tokens=first[:beams]),
                 py_beam_width=beams,
                 is_finished=False,
                 get_tokens=lambda prompt=prompt: [prompt[:] for _ in range(beams)],
+                get_num_tokens=lambda beam, prompt=prompt: len(prompt),
             )
-            for slot, rules, prompt in zip(slots_host.tolist(), words, prompts)
+            for slot, rules, prompt, first in zip(slots_host.tolist(), words, prompts, first_tokens)
         ]
         handler.setup_new_request_handling()
         for request in requests:
@@ -154,7 +165,10 @@ def test_compact_stop_words_history_and_slot_reuse() -> None:
             end_ids_cuda=torch.full_like(slots, 99, dtype=torch.int32),
             seq_slots_host=slots_host,
         )
-        histories = [[prompt[:] for _ in range(beams)] for prompt in prompts]
+        histories = [
+            [[*prompt, *([first[beam]] if generation_only else [])] for beam in range(beams)]
+            for prompt, first in zip(prompts, first_tokens)
+        ]
         previous = None
         for iteration in range(4):
             accepted_host = [1, steps, max(1, steps - 1)]
@@ -177,6 +191,7 @@ def test_compact_stop_words_history_and_slot_reuse() -> None:
                         **vars(requests[2]),
                         "py_stop_words_list": words[2],
                         "py_orig_prompt_len": 2,
+                        "is_generation_only_request": False,
                         "get_tokens": lambda: [[5, 6] for _ in range(beams)],
                     }
                 )
@@ -219,7 +234,9 @@ def test_compact_stop_words_history_and_slot_reuse() -> None:
                 torch.arange(steps * 3 * beams).reshape(steps, 3, beams) + 4 + iteration
             ) % 10
             if beams > 1 and iteration < 2:
-                tokens_host[0, 2] = torch.tensor([5, 7, 4] if iteration == 0 else [5, 5, 5])
+                tokens_host[0, 2] = torch.tensor(
+                    [5, 7, 4] if iteration == 0 and not generation_only else [5, 5, 5]
+                )
             if steps > 1 and iteration == 2:
                 tokens_host[0, 2] = 7
             tokens = tokens_host.cuda().int()
@@ -239,6 +256,8 @@ def test_compact_stop_words_history_and_slot_reuse() -> None:
                             prefix[-len(word) :] == word for word in words[request_idx]
                         )
             torch.testing.assert_close(actual, expected)
+            if generation_only and beams > 1 and iteration == 0:
+                assert expected[0, 2].tolist() == [True, True, False]
             previous = tokens_host
 
         # Reusing a slot without stop words must clear its metadata and ownership.
@@ -280,6 +299,7 @@ def test_compact_stop_words_storage_and_finish_precedence() -> None:
             py_max_new_tokens=1000,
             py_end_id=99,
             is_context_only_request=False,
+            is_generation_only_request=False,
             py_beam_width=1,
             is_finished=False,
             get_tokens=lambda: [prompt],

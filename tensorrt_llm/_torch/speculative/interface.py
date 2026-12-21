@@ -1610,12 +1610,24 @@ class SpecMetadata:
         """The token ids the request holds, or None when they are unavailable.
 
         Its prompt, followed by every token it generated before it took its slot:
-        on a disaggregated context worker, or before a pause it replays.
+        on a disaggregated context worker, or before a pause it replays. On a
+        disaggregated Helix rank, which holds only its slice of the prompt, the prompt
+        is the whole one merge_helix_requests kept (``py_helix_prompt``).
         """
         get_tokens = getattr(request, "get_tokens", None)
         if get_tokens is None:
             return None
         tokens = get_tokens(0)
+        helix_prompt = getattr(request, "py_helix_prompt", None)
+        if helix_prompt is not None:
+            generated = tokens[request.orig_prompt_len:]
+            history = np.concatenate(
+                (helix_prompt, np.asarray(generated,
+                                          dtype=np.int32))).astype(np.int64)
+            if not len(history):
+                return None
+            # torch.tensor cannot pin a tensor it builds from a NumPy array.
+            return maybe_pin_memory(torch.from_numpy(history))
         if not len(tokens):
             return None
         return torch.tensor(tokens,
@@ -1739,20 +1751,12 @@ class SpecMetadata:
             tokens = self._request_tokens(request)
             # The ignored prefix stays within the prompt as submitted, never the
             # tokens generated after it (a paused request's prompt grows to hold them).
-            prompt_len = getattr(request, "orig_prompt_len", None)
+            # On a disaggregated Helix rank that is the whole prompt it seeds.
+            helix_prompt = getattr(request, "py_helix_prompt", None)
+            prompt_len = (getattr(request, "orig_prompt_len", None)
+                          if helix_prompt is None else len(helix_prompt))
             if prompt_len is not None:
                 ignore_len = min(ignore_len, prompt_len)
-            # Under disaggregated Helix each CP rank holds only its slice of the
-            # prompt (merge_helix_requests, which also sets py_helix_prompt_tail).
-            # The ranks sample the same logits and must stay in step, so only the
-            # tokens generated after the prompt, the same on every rank, are seeded.
-            if tokens is not None and getattr(request, "py_helix_prompt_tail",
-                                              None) is not None:
-                if prompt_len is not None and len(tokens) > prompt_len:
-                    tokens = tokens[prompt_len:]
-                    ignore_len = 0
-                else:
-                    tokens = None
             if tokens is not None:
                 penalty_ops.seed_prompt(self, slot, tokens, ignore_len)
 

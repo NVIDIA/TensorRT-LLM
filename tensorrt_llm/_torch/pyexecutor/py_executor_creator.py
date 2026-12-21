@@ -1895,7 +1895,10 @@ def _create_py_executor(
     # to provide a resource manager if required.
 
     with allocation_scope(ExecutorMemoryType.SPEC_RESOURCES):
-        spec_resource_manager = get_spec_resource_manager(model_engine)
+        spec_resource_manager = get_spec_resource_manager(
+            model_engine,
+            kv_cache_manager=resources.get(
+                ResourceManagerType.KV_CACHE_MANAGER))
     if spec_resource_manager is not None:
         resources[
             ResourceManagerType.SPEC_RESOURCE_MANAGER] = spec_resource_manager

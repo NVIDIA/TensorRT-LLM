@@ -336,6 +336,7 @@ def _run_create_py_executor(
     ctx_chunk_configs: list | None = None,
     kv_cache_creator_cls: type[_DummyKvCacheCreator] = _DummyKvCacheCreator,
     is_mla_model: bool = True,
+    spec_factory_calls: list | None = None,
 ) -> tuple[bool, bool, bool]:
     """Execute create_py_executor with mocked dependencies and return MLA runtime flags.
 
@@ -390,8 +391,13 @@ def _run_create_py_executor(
     monkeypatch.setattr(
         py_executor_creator, "instantiate_sampler", lambda *args, **kwargs: SimpleNamespace()
     )
+
+    def _get_spec_resource_manager(*args: object, **kwargs: object) -> None:
+        if spec_factory_calls is not None:
+            spec_factory_calls.append((args, kwargs))
+
     monkeypatch.setattr(
-        py_executor_creator, "get_spec_resource_manager", lambda *args, **kwargs: None
+        py_executor_creator, "get_spec_resource_manager", _get_spec_resource_manager
     )
     monkeypatch.setattr(py_executor_creator, "get_spec_drafter", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -467,6 +473,30 @@ def _run_create_py_executor(
         py_executor.model_engine.attn_runtime_features.cache_reuse,
         py_executor.model_engine.attn_runtime_features.chunked_prefill,
     )
+
+
+def test_spec_resource_manager_receives_the_kv_cache_manager(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The speculative resources are sized for the KV cache manager the executor holds."""
+    built = []
+
+    class _RecordingKvCacheCreator(_DummyKvCacheCreator):
+        def build_managers(self, resources: dict, estimating_kv_cache: bool) -> None:
+            super().build_managers(resources, estimating_kv_cache)
+            built.append(resources[ResourceManagerType.KV_CACHE_MANAGER])
+
+    calls = []
+    _run_create_py_executor(
+        monkeypatch,
+        sm_version=90,
+        kv_cache_quant_algo=QuantAlgo.NO_QUANT,
+        is_mla_model=False,
+        kv_cache_creator_cls=_RecordingKvCacheCreator,
+        spec_factory_calls=calls,
+    )
+    assert len(calls) == 1
+    assert calls[0][1]["kv_cache_manager"] is built[-1]
 
 
 @pytest.mark.parametrize("requires_encoder_features", [False, True])
