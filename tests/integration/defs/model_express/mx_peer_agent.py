@@ -1,0 +1,328 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Run ModelExpress E2E workers on this node for a pytest process on another node.
+
+A two-node MX qualification job runs pytest on one node and this agent on the
+other node. Both nodes see one spool directory on a shared filesystem. pytest
+writes a launch request into the spool. The agent starts the worker that it
+was given at startup with the arguments of the request, and it reports the
+exit status of the worker through files. A request cannot change the program,
+and it can set only the environment variables that `ENVIRONMENT_KEY_PATTERN`
+admits.
+
+Spool layout:
+
+- `agent.json`: the host name, IPv4 address, visible GPU IDs and pid of the agent.
+- `agent.heartbeat`: a counter that the agent increments every heartbeat interval.
+- `requests/<id>.json`: a launch request, `{"args": [...], "env": {...}, "log": "<path>"}`.
+  The log path must be in the spool.
+- `status/<id>.started`: the pid of the worker.
+- `status/<id>.exit`: `{"returncode": <int>, "error": <str or null>}`, written when the worker
+  ends or the agent rejects the request.
+- `status/<id>.kill`: written by pytest to stop the worker and every process of its session.
+- `shutdown`: written by the job to stop every worker and the agent.
+- `agent.exit`: written when the agent stops.
+
+The agent uses only the standard library, so it starts before any test
+dependency is imported.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+# A request ID is the stem of its request file and names its status files.
+REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# The environment variables that a request can set: the variables that the
+# harness gives to a worker (see `mx_harness.worker_environment_overrides`).
+ENVIRONMENT_KEY_PATTERN = re.compile(
+    r"^(CUDA_VISIBLE_DEVICES|PYTHONUNBUFFERED|TRANSFORMERS_OFFLINE|HF_[A-Z0-9_]+|MX_[A-Z0-9_]+"
+    r"|NIXL_[A-Z0-9_]+|UCX_[A-Z0-9_]+|OMPI_MCA_[A-Za-z0-9_]+|TLLM_[A-Z0-9_]+)$"
+)
+# The exit status in `status/<id>.exit` of a request that the agent did not start.
+REJECTED_EXIT_CODE = 127
+HEARTBEAT_INTERVAL_S = 5.0
+POLL_INTERVAL_S = 0.5
+# Time between SIGTERM and SIGKILL when a worker is stopped.
+TERMINATE_GRACE_S = 30.0
+# Time before the agent kills the processes that a finished worker left in its session.
+LEFTOVER_GRACE_S = 5.0
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """Write `text` to `path` so that a reader on another node sees all of it or nothing."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(text, encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def routable_ipv4() -> str | None:
+    """Return the source IPv4 address of the default route, or None if there is no route.
+
+    A UDP socket that connects sends no packet, so the probe address is never contacted.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("192.0.2.1", 9))
+        except OSError:
+            return None
+        return probe.getsockname()[0]
+
+
+def visible_gpu_ids() -> list[str]:
+    """Return the GPU IDs that a worker can use, like `mx_harness.require_mx_environment`."""
+    configured = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if configured and configured.strip().lower() != "all":
+        return [device.strip() for device in configured.split(",") if device.strip()]
+    try:
+        listing = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [line.strip() for line in listing.splitlines() if line.strip()]
+
+
+def session_pids(session_id: int) -> list[int]:
+    """Return the pids of this user's processes in the session `session_id`.
+
+    A worker runs in its own session, so its MPI ranks and helpers stay in that
+    session even when they make their own process groups.
+    """
+    pids = []
+    uid = os.getuid()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            if entry.stat().st_uid == uid and os.getsid(pid) == session_id:
+                pids.append(pid)
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+    return pids
+
+
+def signal_session(session_id: int, signal_number: int) -> None:
+    for pid in session_pids(session_id):
+        try:
+            os.kill(pid, signal_number)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+@dataclass
+class RunningWorker:
+    """A worker that the agent started, and the state of a requested stop."""
+
+    request_id: str
+    process: subprocess.Popen[bytes]
+    kill_deadline: float | None = None
+
+
+class PeerAgent:
+    """Start the workers that the spool requests, and report their exit status."""
+
+    def __init__(self, spool: Path, worker: Path) -> None:
+        self.spool = spool
+        self.worker = worker
+        self.requests = spool / "requests"
+        self.status = spool / "status"
+        self.running: dict[str, RunningWorker] = {}
+        self.seen: set[str] = set()
+        self.heartbeat_count = 0
+        self.next_heartbeat = 0.0
+        self.stop_requested = False
+
+    def run(self) -> int:
+        self.requests.mkdir(parents=True, exist_ok=True)
+        self.status.mkdir(parents=True, exist_ok=True)
+        # Requests that an earlier agent of this spool started are not started again.
+        for pattern in ("*.started", "*.exit"):
+            self.seen.update(path.stem for path in self.status.glob(pattern))
+        write_atomic(
+            self.spool / "agent.json",
+            json.dumps(
+                {
+                    "host": socket.gethostname(),
+                    "address": routable_ipv4(),
+                    "gpu_ids": visible_gpu_ids(),
+                    "pid": os.getpid(),
+                    "worker": str(self.worker),
+                },
+                indent=2,
+            )
+            + "\n",
+        )
+        print(f"mx_peer_agent: serving {self.spool} on {socket.gethostname()}", flush=True)
+        try:
+            while not self.stop_requested and not (self.spool / "shutdown").exists():
+                self.beat()
+                self.start_new_requests()
+                self.update_running_workers()
+                time.sleep(POLL_INTERVAL_S)
+        finally:
+            self.stop_all_workers()
+            write_atomic(self.spool / "agent.exit", "stopped\n")
+            print("mx_peer_agent: stopped", flush=True)
+        return 0
+
+    def beat(self) -> None:
+        now = time.monotonic()
+        if now < self.next_heartbeat:
+            return
+        self.heartbeat_count += 1
+        write_atomic(self.spool / "agent.heartbeat", f"{self.heartbeat_count}\n")
+        self.next_heartbeat = now + HEARTBEAT_INTERVAL_S
+
+    def start_new_requests(self) -> None:
+        for request_path in sorted(self.requests.glob("*.json")):
+            request_id = request_path.stem
+            if request_id in self.seen:
+                continue
+            self.seen.add(request_id)
+            try:
+                args, environment, log_path = self.parse_request(request_path)
+            except (OSError, ValueError) as error:
+                self.finish(request_id, REJECTED_EXIT_CODE, f"rejected request: {error}")
+                continue
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            command = [sys.executable, str(self.worker), *args]
+            try:
+                with log_path.open("wb") as log_file:
+                    process = subprocess.Popen(
+                        command,
+                        env={**os.environ, **environment},
+                        stdout=log_file,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+            except OSError as error:
+                self.finish(request_id, REJECTED_EXIT_CODE, f"could not start the worker: {error}")
+                continue
+            self.running[request_id] = RunningWorker(request_id, process)
+            write_atomic(self.status / f"{request_id}.started", f"{process.pid}\n")
+            print(f"mx_peer_agent: started {request_id} as pid {process.pid}", flush=True)
+
+    def parse_request(self, request_path: Path) -> tuple[list[str], dict[str, str], Path]:
+        """Validate a request and return its worker arguments, environment and log path."""
+        if not REQUEST_ID_PATTERN.match(request_path.stem):
+            raise ValueError(f"invalid request ID {request_path.stem!r}")
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        if not isinstance(request, dict) or set(request) != {"args", "env", "log"}:
+            raise ValueError("a request must have exactly the keys args, env and log")
+        args = request["args"]
+        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+            raise ValueError("args must be a list of strings")
+        environment = request["env"]
+        if not isinstance(environment, dict) or not all(
+            isinstance(key, str) and isinstance(value, str) for key, value in environment.items()
+        ):
+            raise ValueError("env must map strings to strings")
+        refused = sorted(key for key in environment if not ENVIRONMENT_KEY_PATTERN.match(key))
+        if refused:
+            raise ValueError(f"env sets variables that a request cannot set: {refused}")
+        if not isinstance(request["log"], str):
+            raise ValueError("log must be a path")
+        log_path = Path(request["log"]).resolve()
+        if not log_path.is_relative_to(self.spool):
+            raise ValueError(f"the log {log_path} is outside the spool {self.spool}")
+        return args, environment, log_path
+
+    def update_running_workers(self) -> None:
+        now = time.monotonic()
+        for request_id, worker in list(self.running.items()):
+            returncode = worker.process.poll()
+            if returncode is not None:
+                self.reap(worker, returncode)
+                continue
+            if worker.kill_deadline is None and (self.status / f"{request_id}.kill").exists():
+                print(f"mx_peer_agent: stopping {request_id}", flush=True)
+                signal_session(worker.process.pid, signal.SIGTERM)
+                worker.kill_deadline = now + TERMINATE_GRACE_S
+            elif worker.kill_deadline is not None and now >= worker.kill_deadline:
+                signal_session(worker.process.pid, signal.SIGKILL)
+
+    def reap(self, worker: RunningWorker, returncode: int) -> None:
+        """Kill what the worker left in its session, then report its exit status."""
+        if session_pids(worker.process.pid):
+            time.sleep(LEFTOVER_GRACE_S)
+            signal_session(worker.process.pid, signal.SIGKILL)
+        del self.running[worker.request_id]
+        self.finish(worker.request_id, returncode, None)
+        print(f"mx_peer_agent: {worker.request_id} exited with {returncode}", flush=True)
+
+    def finish(self, request_id: str, returncode: int, error: str | None) -> None:
+        write_atomic(
+            self.status / f"{request_id}.exit",
+            json.dumps({"returncode": returncode, "error": error}) + "\n",
+        )
+
+    def stop_all_workers(self) -> None:
+        for worker in self.running.values():
+            signal_session(worker.process.pid, signal.SIGTERM)
+        deadline = time.monotonic() + TERMINATE_GRACE_S
+        while self.running and time.monotonic() < deadline:
+            for worker in list(self.running.values()):
+                returncode = worker.process.poll()
+                if returncode is not None:
+                    self.reap(worker, returncode)
+            time.sleep(POLL_INTERVAL_S)
+        for worker in list(self.running.values()):
+            signal_session(worker.process.pid, signal.SIGKILL)
+            self.reap(worker, worker.process.wait())
+
+    def request_stop(self, signal_number: int, _frame: object) -> None:
+        print(f"mx_peer_agent: received signal {signal_number}", flush=True)
+        self.stop_requested = True
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--spool", type=Path, required=True, help="Shared spool directory.")
+    parser.add_argument("--worker", type=Path, required=True, help="The only program to run.")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    worker = args.worker.resolve()
+    if not worker.is_file():
+        print(f"mx_peer_agent: the worker {worker} does not exist", file=sys.stderr)
+        return 2
+    spool = args.spool.resolve()
+    spool.mkdir(parents=True, exist_ok=True)
+    agent = PeerAgent(spool, worker)
+    signal.signal(signal.SIGTERM, agent.request_stop)
+    signal.signal(signal.SIGINT, agent.request_stop)
+    return agent.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

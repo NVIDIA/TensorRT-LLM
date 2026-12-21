@@ -17,7 +17,9 @@
 The harness runs three roles of `mx_e2e_worker.py` on disjoint GPU sets: an HF
 baseline, a live MX donor that publishes its weights, and an MX receiver that
 starts from a metadata-only snapshot and can only succeed through a real P2P
-transfer. Test modules keep their case tables and orchestration; everything
+transfer. A cross-node row runs the donor on another node, through the
+`mx_peer_agent.py` of that node (see `RemoteWorker`). Test modules keep their
+case tables and orchestration; everything
 reusable lives here so that additional qualification tests (for example the
 post-merge accuracy canaries) share one definition of snapshots, worker
 launching, transfer evidence, and weight-manifest comparison.
@@ -52,6 +54,7 @@ from defs.model_express.mx_evidence import (
     check_receiver_log,
     rdma_transfers_by_rank,
 )
+from defs.model_express.mx_peer_agent import TERMINATE_GRACE_S, write_atomic
 from defs.trt_test_alternative import cleanup_process_tree, popen
 from tensorrt_llm._torch.weight_sharing import (
     WEIGHT_MANIFEST_FILE_PATTERN,
@@ -141,6 +144,9 @@ class MxE2ECase:
     `model_kwargs` overrides checkpoint config values in every role, through
     `LLM(model_kwargs=...)`. `{"num_hidden_layers": N}` loads only the first
     `N` decoder layers of a checkpoint too large for the row's GPUs.
+
+    `worker_timeout_s` replaces the `TRTLLM_MX_E2E_TIMEOUT_S` time limit of each
+    role, for a row whose checkpoint takes longer to load.
     """
 
     model_env: str
@@ -152,6 +158,7 @@ class MxE2ECase:
     moe_ep_size: int = 1
     moe_disable_finalize_fusion: bool = False
     model_kwargs: Mapping[str, object] = field(default_factory=dict)
+    worker_timeout_s: int | None = None
 
     def __post_init__(self) -> None:
         """Reject a probe that `mx_e2e_worker.py` does not implement, or an impossible MoE split."""
@@ -161,6 +168,14 @@ class MxE2ECase:
             raise ValueError(
                 f"MoE EP size {self.moe_ep_size} does not divide TP size {self.tp_size}"
             )
+        if self.worker_timeout_s is not None and self.worker_timeout_s <= 0:
+            raise ValueError(f"The worker time limit must be positive: {self.worker_timeout_s}")
+
+    def timeout_s(self) -> int:
+        """Return the time limit of each role of the row, in seconds."""
+        if self.worker_timeout_s is not None:
+            return self.worker_timeout_s
+        return int(os.environ.get("TRTLLM_MX_E2E_TIMEOUT_S", "1200"))
 
 
 @dataclass(frozen=True)
@@ -495,6 +510,41 @@ def build_metadata_only_snapshot(donor_snapshot: Path, run_dir: Path) -> Path:
 # --------------------------------------------------------------------------- #
 
 
+def worker_arguments(
+    *,
+    role: str,
+    model_path: Path,
+    tp_size: int,
+    output_path: Path,
+    mx_url: str | None = None,
+    ready_file: Path | None = None,
+    stop_file: Path | None = None,
+    max_serve_seconds: int | None = None,
+    extra_args: Sequence[str] = (),
+) -> list[str]:
+    """Return the `mx_e2e_worker.py` arguments of one role, without the interpreter and script."""
+    args = [
+        "--role",
+        role,
+        "--model",
+        str(model_path),
+        "--tp-size",
+        str(tp_size),
+        "--output",
+        str(output_path),
+    ]
+    if mx_url is not None:
+        args.extend(("--mx-url", mx_url))
+    if ready_file is not None:
+        args.extend(("--ready-file", str(ready_file)))
+    if stop_file is not None:
+        args.extend(("--stop-file", str(stop_file)))
+    if max_serve_seconds is not None:
+        args.extend(("--max-serve-seconds", str(max_serve_seconds)))
+    args.extend(extra_args)
+    return args
+
+
 def worker_command(
     *,
     role: str,
@@ -507,28 +557,22 @@ def worker_command(
     max_serve_seconds: int | None = None,
     extra_args: Sequence[str] = (),
 ) -> list[str]:
-    command = [
+    """Return the command that runs one role on this node; see `worker_arguments`."""
+    return [
         sys.executable,
         str(WORKER_PATH),
-        "--role",
-        role,
-        "--model",
-        str(model_path),
-        "--tp-size",
-        str(tp_size),
-        "--output",
-        str(output_path),
+        *worker_arguments(
+            role=role,
+            model_path=model_path,
+            tp_size=tp_size,
+            output_path=output_path,
+            mx_url=mx_url,
+            ready_file=ready_file,
+            stop_file=stop_file,
+            max_serve_seconds=max_serve_seconds,
+            extra_args=extra_args,
+        ),
     ]
-    if mx_url is not None:
-        command.extend(("--mx-url", mx_url))
-    if ready_file is not None:
-        command.extend(("--ready-file", str(ready_file)))
-    if stop_file is not None:
-        command.extend(("--stop-file", str(stop_file)))
-    if max_serve_seconds is not None:
-        command.extend(("--max-serve-seconds", str(max_serve_seconds)))
-    command.extend(extra_args)
-    return command
 
 
 def model_worker_args(case: MxE2ECase) -> tuple[str, ...]:
@@ -573,40 +617,55 @@ def worker_environment(
     through `LLM(env_overrides=...)`. `metadata_port` sets the NIXL base port
     of an MX role (see `mx_metadata_ports`).
     """
-    transfer_log_dir.mkdir(parents=True, exist_ok=True)
     environment = os.environ.copy()
     environment.update(
-        {
-            "CUDA_VISIBLE_DEVICES": ",".join(gpu_ids),
-            "HF_HUB_OFFLINE": "1",
-            "TRANSFORMERS_OFFLINE": "1",
-            "MX_TRANSFER_LOG_DIR": str(transfer_log_dir),
-            # NIXL's wheel bundles UCX. Keep OpenMPI's UCX-capable components
-            # from loading the container UCX stack into the same process.
-            # Exclusion rather than a component name for osc: pt2pt is gone in
-            # Open MPI 5, and naming a survivor would break the same way again.
-            # btl names components because the point is to keep btl/uct out, and
-            # it has to say sm, not the vader this used to name: Open MPI 5 kept
-            # the btl_vader_* parameters as synonyms but dropped the component,
-            # and an unknown name in an include list is dropped without a word,
-            # so vader silently left shared memory out and sent intra-node
-            # traffic over tcp.
-            "OMPI_MCA_pml": "ob1",
-            "OMPI_MCA_osc": "^ucx",
-            "OMPI_MCA_btl": "self,sm,tcp",
-            "OMPI_MCA_coll": "^hcoll,ucc",
-            "PYTHONUNBUFFERED": "1",
-            "TLLM_LOG_LEVEL": "INFO",
-        }
+        worker_environment_overrides(gpu_ids, transfer_log_dir, manifest_dir, metadata_port)
     )
+    if manifest_dir is None:
+        environment.pop("MX_WEIGHT_MANIFEST_DIR", None)
+    return environment
+
+
+def worker_environment_overrides(
+    gpu_ids: tuple[str, ...],
+    transfer_log_dir: Path,
+    manifest_dir: Path | None = None,
+    metadata_port: int | None = None,
+) -> dict[str, str]:
+    """Return the variables that `worker_environment` sets on top of the pytest environment.
+
+    A worker on a peer node gets these variables on top of the environment of
+    its `mx_peer_agent.py`. The arguments are those of `worker_environment`.
+    """
+    transfer_log_dir.mkdir(parents=True, exist_ok=True)
+    overrides = {
+        "CUDA_VISIBLE_DEVICES": ",".join(gpu_ids),
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "MX_TRANSFER_LOG_DIR": str(transfer_log_dir),
+        # NIXL's wheel bundles UCX. Keep OpenMPI's UCX-capable components
+        # from loading the container UCX stack into the same process.
+        # Exclusion rather than a component name for osc: pt2pt is gone in
+        # Open MPI 5, and naming a survivor would break the same way again.
+        # btl names components because the point is to keep btl/uct out, and
+        # it has to say sm, not the vader this used to name: Open MPI 5 kept
+        # the btl_vader_* parameters as synonyms but dropped the component,
+        # and an unknown name in an include list is dropped without a word,
+        # so vader silently left shared memory out and sent intra-node
+        # traffic over tcp.
+        "OMPI_MCA_pml": "ob1",
+        "OMPI_MCA_osc": "^ucx",
+        "OMPI_MCA_btl": "self,sm,tcp",
+        "OMPI_MCA_coll": "^hcoll,ucc",
+        "PYTHONUNBUFFERED": "1",
+        "TLLM_LOG_LEVEL": "INFO",
+    }
     if manifest_dir is not None:
         manifest_dir.mkdir(parents=True, exist_ok=True)
-        environment["MX_WEIGHT_MANIFEST_DIR"] = str(manifest_dir)
-    else:
-        environment.pop("MX_WEIGHT_MANIFEST_DIR", None)
+        overrides["MX_WEIGHT_MANIFEST_DIR"] = str(manifest_dir)
     if metadata_port is not None:
-        environment["MX_METADATA_PORT"] = str(metadata_port)
-    return environment
+        overrides["MX_METADATA_PORT"] = str(metadata_port)
+    return overrides
 
 
 def log_tail(log_path: Path, lines: int = 120) -> str:
@@ -645,7 +704,10 @@ def run_worker(
 
 
 def wait_for_donor(
-    process: subprocess.Popen[bytes], ready_file: Path, log_path: Path, timeout_s: int
+    process: subprocess.Popen[bytes] | RemoteWorker,
+    ready_file: Path,
+    log_path: Path,
+    timeout_s: int,
 ) -> None:
     deadline = time.monotonic() + timeout_s
     log_offset = 0
@@ -669,15 +731,18 @@ def wait_for_donor(
         time.sleep(0.5)
 
 
-def stop_donor(process: subprocess.Popen[bytes], stop_file: Path) -> int:
-    if process.poll() is not None:
-        assert process.returncode is not None
-        return process.returncode
+def stop_donor(process: subprocess.Popen[bytes] | RemoteWorker, stop_file: Path) -> int:
+    returncode = process.poll()
+    if returncode is not None:
+        return returncode
     stop_file.write_text("stop\n", encoding="utf-8")
     try:
         return process.wait(timeout=120)
     except subprocess.TimeoutExpired:
-        cleanup_process_tree(process, has_session=True)
+        if isinstance(process, RemoteWorker):
+            process.kill()
+        else:
+            cleanup_process_tree(process, has_session=True)
         return process.wait(timeout=30)
 
 
@@ -685,7 +750,7 @@ def stop_donor(process: subprocess.Popen[bytes], stop_file: Path) -> int:
 class DonorHandle:
     """The running donor process; `returncode` is filled in when the session ends."""
 
-    process: subprocess.Popen[bytes]
+    process: subprocess.Popen[bytes] | RemoteWorker
     returncode: int | None = None
 
 
@@ -716,6 +781,220 @@ def donor_session(
             yield handle
         finally:
             handle.returncode = stop_donor(process, stop_file)
+
+
+# --------------------------------------------------------------------------- #
+# Workers on a peer node
+# --------------------------------------------------------------------------- #
+
+# Names the spool directory of the `mx_peer_agent.py` that runs on the peer node.
+PEER_DIR_ENV = "MX_E2E_PEER_DIR"
+PEER_AGENT_PATH = Path(__file__).with_name("mx_peer_agent.py")
+# The agent can start after pytest, for example while its node installs the wheel.
+PEER_AGENT_START_TIMEOUT_S = 1800
+# The agent is lost when its heartbeat counter stays the same for this long.
+PEER_HEARTBEAT_STALE_S = 120.0
+# Time for the agent to stop a worker: its own grace period, and time to report the stop.
+PEER_KILL_TIMEOUT_S = TERMINATE_GRACE_S + 90.0
+_UNSAFE_REQUEST_ID_CHARACTERS = re.compile(r"[^A-Za-z0-9._-]")
+
+
+@dataclass(frozen=True)
+class PeerAgentInfo:
+    """The `mx_peer_agent.py` of the peer node, as its `agent.json` describes it."""
+
+    spool: Path
+    host: str
+    gpu_ids: tuple[str, ...]
+
+    def new_run_dir(self, case_id: str) -> Path:
+        """Make a run directory in the spool, so that both nodes can read and write it.
+
+        The spool is not a `model_express*` folder of the job workspace, because
+        CI copies those folders back with `scp -r`, which follows the snapshot links.
+        """
+        run_dir = self.spool / "runs" / f"{case_id}-{uuid.uuid4().hex[:8]}"
+        run_dir.mkdir(parents=True)
+        return run_dir
+
+
+def _peer_stop_reason(spool: Path) -> str | None:
+    """Say why no `mx_peer_agent.py` serves `spool`, or return None while one can.
+
+    The agent writes `agent.exit` when it stops. The CI job writes `peer_step.exit` when the
+    job step that runs the agent ends, also when the step fails before the agent starts.
+    """
+    if (spool / "agent.exit").exists():
+        return f"The mx_peer_agent.py of {spool} stopped"
+    step_exit = spool / "peer_step.exit"
+    if step_exit.exists():
+        status = step_exit.read_text(encoding="utf-8").strip()
+        return (
+            f"The peer job step of {spool} ended with status {status}; see "
+            "model_express_services/peer.log in the stage results"
+        )
+    return None
+
+
+class _PeerHeartbeat:
+    """Detect a lost `mx_peer_agent.py`: one that stopped, or whose heartbeat counter stops changing.
+
+    Each node has its own clock, so the check does not compare the times of two
+    nodes. It measures on this node how long the counter stays the same.
+    """
+
+    def __init__(self, spool: Path) -> None:
+        self.spool = spool
+        self.value: str | None = None
+        self.changed_at = time.monotonic()
+
+    def check(self) -> None:
+        reason = _peer_stop_reason(self.spool)
+        if reason is not None:
+            pytest.fail(reason)
+        try:
+            value = (self.spool / "agent.heartbeat").read_text(encoding="utf-8")
+        except OSError:
+            value = None
+        now = time.monotonic()
+        if value != self.value:
+            self.value = value
+            self.changed_at = now
+        elif now - self.changed_at > PEER_HEARTBEAT_STALE_S:
+            pytest.fail(
+                f"The mx_peer_agent.py of {self.spool} sent no heartbeat for "
+                f"{PEER_HEARTBEAT_STALE_S:.0f}s"
+            )
+
+
+def connect_peer_agent(required_gpus: int) -> PeerAgentInfo:
+    """Wait for the `mx_peer_agent.py` of `MX_E2E_PEER_DIR`, and check that it has enough GPUs.
+
+    Without `MX_E2E_PEER_DIR`, or when the agent does not start, the test
+    skips, or fails under `TRTLLM_MX_E2E_REQUIRED=1`.
+    """
+    spool_value = os.environ.get(PEER_DIR_ENV)
+    if not spool_value:
+        skip_or_fail(f"{PEER_DIR_ENV} must name the spool of an mx_peer_agent.py on another node")
+    assert spool_value is not None
+    spool = Path(spool_value)
+    agent_path = spool / "agent.json"
+    deadline = time.monotonic() + PEER_AGENT_START_TIMEOUT_S
+    while not agent_path.is_file():
+        reason = _peer_stop_reason(spool)
+        if reason is not None:
+            skip_or_fail(f"{reason} before the agent published agent.json")
+        if time.monotonic() >= deadline:
+            skip_or_fail(
+                f"No mx_peer_agent.py started in {spool} within {PEER_AGENT_START_TIMEOUT_S}s"
+            )
+        time.sleep(1)
+    agent = json.loads(agent_path.read_text(encoding="utf-8"))
+    info = PeerAgentInfo(
+        spool=spool,
+        host=str(agent["host"]),
+        gpu_ids=tuple(str(gpu_id) for gpu_id in agent["gpu_ids"]),
+    )
+    _PeerHeartbeat(spool).check()
+    if len(info.gpu_ids) < required_gpus:
+        skip_or_fail(
+            f"MX E2E requires {required_gpus} GPUs on the peer node {info.host}, but its "
+            f"mx_peer_agent.py sees {len(info.gpu_ids)}"
+        )
+    print(f"MX E2E peer agent on {info.host} with GPUs {info.gpu_ids}")
+    return info
+
+
+class RemoteWorker:
+    """A worker that the `mx_peer_agent.py` of the peer node runs.
+
+    It has the `subprocess.Popen` calls that the donor helpers use: `poll`,
+    `wait`, `kill` and `returncode`. A lost agent fails the test.
+    """
+
+    def __init__(
+        self,
+        agent: PeerAgentInfo,
+        request_name: str,
+        args: Sequence[str],
+        environment: Mapping[str, str],
+        log_path: Path,
+    ) -> None:
+        self.agent = agent
+        self.request_id = (
+            f"{_UNSAFE_REQUEST_ID_CHARACTERS.sub('_', request_name)}-{uuid.uuid4().hex[:8]}"
+        )
+        self.args = list(args)
+        self.returncode: int | None = None
+        self._heartbeat = _PeerHeartbeat(agent.spool)
+        request = {"args": self.args, "env": dict(environment), "log": str(log_path)}
+        write_atomic(
+            agent.spool / "requests" / f"{self.request_id}.json", json.dumps(request) + "\n"
+        )
+        print(f"MX E2E requested {self.request_id} from the peer agent on {agent.host}")
+
+    def _status_path(self, suffix: str) -> Path:
+        return self.agent.spool / "status" / f"{self.request_id}.{suffix}"
+
+    def poll(self) -> int | None:
+        if self.returncode is not None:
+            return self.returncode
+        exit_path = self._status_path("exit")
+        if not exit_path.is_file():
+            self._heartbeat.check()
+            return None
+        status = json.loads(exit_path.read_text(encoding="utf-8"))
+        if status["error"] is not None:
+            pytest.fail(
+                f"The mx_peer_agent.py on {self.agent.host} did not run {self.request_id}: "
+                f"{status['error']}"
+            )
+        self.returncode = int(status["returncode"])
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while (returncode := self.poll()) is None:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            time.sleep(0.5)
+        return returncode
+
+    def kill(self) -> None:
+        """Stop every process of the worker's session, and wait until the agent reports it."""
+        write_atomic(self._status_path("kill"), "kill\n")
+        try:
+            self.wait(timeout=PEER_KILL_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            pytest.fail(
+                f"The mx_peer_agent.py on {self.agent.host} did not stop {self.request_id} "
+                f"within {PEER_KILL_TIMEOUT_S:.0f}s"
+            )
+
+
+@contextmanager
+def remote_donor(
+    *,
+    agent: PeerAgentInfo,
+    request_name: str,
+    args: Sequence[str],
+    environment: Mapping[str, str],
+    log_path: Path,
+    stop_file: Path,
+) -> Iterator[DonorHandle]:
+    """Start the donor on the peer node, and always stop it afterwards.
+
+    Unlike `donor_session`, this does not wait for the donor to publish, so
+    other work, such as the HF baseline, can run while the donor loads. Call
+    `wait_for_donor` before the receiver starts. `environment` holds the
+    variables of `worker_environment_overrides`.
+    """
+    process = RemoteWorker(agent, request_name, args, environment, log_path)
+    handle = DonorHandle(process)
+    try:
+        yield handle
+    finally:
+        handle.returncode = stop_donor(process, stop_file)
 
 
 # --------------------------------------------------------------------------- #
@@ -1216,6 +1495,28 @@ def assert_moe_partition(
             )
 
 
+def assert_cross_host_manifests(manifests: Mapping[ManifestKey, WeightManifest]) -> None:
+    """Require one host for all donor manifests, and another host for all receiver manifests.
+
+    Each manifest records the host that wrote it. A cross-node row transfers
+    its weights between nodes only when the two MX roles ran on different hosts.
+    """
+    hosts = {
+        role: {
+            str(manifest.context.get("hostname"))
+            for (_, manifest_role, _), manifest in manifests.items()
+            if manifest_role == role
+        }
+        for role in MX_ROLES
+    }
+    for role, role_hosts in hosts.items():
+        assert len(role_hosts) == 1, f"The {role} manifests name hosts {sorted(role_hosts)}"
+    assert hosts["donor"] != hosts["receiver"], (
+        f"The donor and the receiver both ran on {hosts['donor'].pop()}; a cross-node row "
+        "needs two hosts"
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Artifacts and timing
 # --------------------------------------------------------------------------- #
@@ -1304,6 +1605,8 @@ __all__ = [
     "MINIMUM_MODELEXPRESS_VERSION",
     "MX_PREFLIGHT_SCRIPT",
     "MX_ROLES",
+    "PEER_AGENT_PATH",
+    "PEER_DIR_ENV",
     "PROBES",
     "ROLES",
     "SAFETENSORS_INDEX",
@@ -1315,7 +1618,10 @@ __all__ = [
     "ManifestKey",
     "MxE2ECase",
     "MxRunLayout",
+    "PeerAgentInfo",
+    "RemoteWorker",
     "archive_run_artifacts",
+    "assert_cross_host_manifests",
     "assert_moe_partition",
     "assert_probe_payload",
     "assert_transfer_evidence",
@@ -1327,6 +1633,7 @@ __all__ = [
     "collect_available_manifests",
     "collect_available_payloads",
     "collect_weight_manifests",
+    "connect_peer_agent",
     "donor_session",
     "first_layers_checkpoint_files",
     "load_payload",
@@ -1338,6 +1645,7 @@ __all__ = [
     "mx_transfer_upper_bound",
     "probe_worker_args",
     "qualification_required",
+    "remote_donor",
     "report_timings",
     "require_mx_environment",
     "resolve_model_path",
@@ -1345,6 +1653,8 @@ __all__ = [
     "skip_or_fail",
     "stop_donor",
     "wait_for_donor",
+    "worker_arguments",
     "worker_command",
     "worker_environment",
+    "worker_environment_overrides",
 ]

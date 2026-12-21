@@ -16,7 +16,8 @@
 
 from __future__ import annotations
 
-import os
+import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -24,9 +25,12 @@ import pytest
 from defs.conftest import skip_no_hopper
 from defs.model_express.mx_harness import (
     ROLES,
+    WORKER_PATH,
     MxE2ECase,
     MxRunLayout,
+    PeerAgentInfo,
     archive_run_artifacts,
+    assert_cross_host_manifests,
     assert_moe_partition,
     assert_probe_payload,
     assert_transfer_evidence,
@@ -37,6 +41,7 @@ from defs.model_express.mx_harness import (
     collect_available_manifests,
     collect_available_payloads,
     collect_weight_manifests,
+    connect_peer_agent,
     donor_session,
     load_payload,
     log_tail,
@@ -44,12 +49,16 @@ from defs.model_express.mx_harness import (
     moe_worker_args,
     mx_metadata_ports,
     probe_worker_args,
+    remote_donor,
     report_timings,
     require_mx_environment,
     resolve_model_path,
     run_worker,
+    wait_for_donor,
+    worker_arguments,
     worker_command,
     worker_environment,
+    worker_environment_overrides,
 )
 from tensorrt_llm._torch.weight_sharing import ArtifactIdentity
 
@@ -419,8 +428,46 @@ _MX_CASES = (
 )
 
 
-@pytest.mark.parametrize("case", _MX_CASES)
-def test_mx_donor_receiver(case: MxE2ECase, tmp_path: Path, output_dir, request) -> None:
+# Rows that run the donor on one node and the HF baseline and the receiver on
+# another node, with one TP group on each node. A row whose ID is also in
+# `_MX_CASES` repeats that row. `MX_E2E_PEER_DIR` names the spool of the
+# `mx_peer_agent.py` on the donor's node.
+_MX_CROSS_NODE_CASES = (
+    pytest.param(
+        MxE2ECase(
+            model_env="TRTLLM_MX_LLAMA_MODEL",
+            default_model_subdir="llama-models-v2/TinyLlama-1.1B-Chat-v1.0",
+            repository_cache_prefix="models--trtllm-mx-e2e--llama-tp1",
+            tp_size=1,
+        ),
+        id="llama-bf16-tp1",
+        marks=pytest.mark.skip_less_device(1),
+    ),
+    # Qwen3.5-397B-A17B fills one node: its 752 GiB of BF16 weights take about
+    # 188 GiB per GPU at TP=4. Its loads take longer than the default time limit.
+    pytest.param(
+        MxE2ECase(
+            model_env="TRTLLM_MX_QWEN3_5_397B_MODEL",
+            default_model_subdir="Qwen3.5-397B-A17B",
+            repository_cache_prefix="models--trtllm-mx-e2e--qwen3_5-moe-397b-tp4",
+            tp_size=4,
+            probe="image",
+            moe_disable_finalize_fusion=True,
+            worker_timeout_s=3000,
+        ),
+        id="qwen3_5-moe-397b-bf16-tp4",
+        marks=[pytest.mark.skip_less_device(4), pytest.mark.skip_less_device_memory(250000)],
+    ),
+)
+
+
+def _run_donor_receiver(
+    case: MxE2ECase,
+    run_dir: Path,
+    output_dir: str | Path | None,
+    archive_id: str,
+    peer: PeerAgentInfo | None = None,
+) -> None:
     """Compare HF, MX donor, and no-weight-shards MX receiver outputs and weight manifests.
 
     Four checks stack up: exact greedy token equality across the roles (the
@@ -436,22 +483,31 @@ def test_mx_donor_receiver(case: MxE2ECase, tmp_path: Path, output_dir, request)
     path, so `timing.json` and everything under `output_dir` (when pytest runs
     with `--output-dir`, always in CI) survive a failure with whatever the
     finished roles produced.
+
+    Without `peer`, all three roles run on this node, and the donor gets its own
+    GPUs. With `peer`, the donor runs on the peer node while the baseline runs
+    here. A fifth check then requires the donor and the receiver manifests to
+    name different hosts.
     """
-    required_gpus = case.tp_size * 2
+    required_gpus = case.tp_size if peer is not None else case.tp_size * 2
     mx_url, gpu_ids = require_mx_environment(required_gpus)
     model_path = resolve_model_path(case)
-    timeout_s = int(os.environ.get("TRTLLM_MX_E2E_TIMEOUT_S", "1200"))
-    layout = MxRunLayout(tmp_path)
+    timeout_s = case.timeout_s()
+    layout = MxRunLayout(run_dir)
 
-    donor_snapshot = build_canonical_snapshot(case, model_path, tmp_path)
-    receiver_snapshot = build_metadata_only_snapshot(donor_snapshot, tmp_path)
+    donor_snapshot = build_canonical_snapshot(case, model_path, run_dir)
+    receiver_snapshot = build_metadata_only_snapshot(donor_snapshot, run_dir)
     donor_identity = ArtifactIdentity.from_checkpoint(donor_snapshot)
     receiver_identity = ArtifactIdentity.from_checkpoint(receiver_snapshot)
     assert donor_identity.scheme == "hf_snapshot_revision"
     assert receiver_identity == donor_identity
 
-    donor_gpu_ids = gpu_ids[: case.tp_size]
-    receiver_gpu_ids = gpu_ids[case.tp_size :]
+    if peer is None:
+        donor_gpu_ids = gpu_ids[: case.tp_size]
+        receiver_gpu_ids = gpu_ids[case.tp_size :]
+    else:
+        donor_gpu_ids = peer.gpu_ids[: case.tp_size]
+        receiver_gpu_ids = gpu_ids
     donor_port, receiver_port = mx_metadata_ports(case.tp_size)
     # Every role of a row gets the same probe, MoE, checkpoint config, and exact-comparison
     # attention settings.
@@ -461,47 +517,71 @@ def test_mx_donor_receiver(case: MxE2ECase, tmp_path: Path, output_dir, request)
         *moe_worker_args(case),
         *model_worker_args(case),
     )
+    baseline_command = worker_command(
+        role="baseline",
+        model_path=donor_snapshot,
+        tp_size=case.tp_size,
+        output_path=layout.output("baseline"),
+        extra_args=role_args,
+    )
+    baseline_environment = worker_environment(
+        receiver_gpu_ids, layout.transfer_logs("baseline"), layout.manifest_dir
+    )
+    donor_args = worker_arguments(
+        role="donor",
+        model_path=donor_snapshot,
+        tp_size=case.tp_size,
+        output_path=layout.output("donor"),
+        mx_url=mx_url,
+        ready_file=layout.donor_ready,
+        stop_file=layout.donor_stop,
+        # A peer donor can publish while the baseline still runs, so it serves
+        # until the end of both the baseline and the receiver.
+        max_serve_seconds=timeout_s * (1 if peer is None else 2) + 120,
+        extra_args=role_args,
+    )
+    donor_environment = worker_environment_overrides(
+        donor_gpu_ids, layout.transfer_logs("donor"), layout.manifest_dir, metadata_port=donor_port
+    )
 
     try:
-        # Leave donor GPUs untouched in case MPI worker teardown trails the baseline process.
-        run_worker(
-            worker_command(
-                role="baseline",
-                model_path=donor_snapshot,
-                tp_size=case.tp_size,
-                output_path=layout.output("baseline"),
-                extra_args=role_args,
-            ),
-            worker_environment(
-                receiver_gpu_ids, layout.transfer_logs("baseline"), layout.manifest_dir
-            ),
-            layout.log("baseline"),
-            timeout_s,
-        )
-
-        with donor_session(
-            command=worker_command(
-                role="donor",
-                model_path=donor_snapshot,
-                tp_size=case.tp_size,
-                output_path=layout.output("donor"),
-                mx_url=mx_url,
-                ready_file=layout.donor_ready,
-                stop_file=layout.donor_stop,
-                max_serve_seconds=timeout_s + 120,
-                extra_args=role_args,
-            ),
-            environment=worker_environment(
-                donor_gpu_ids,
-                layout.transfer_logs("donor"),
-                layout.manifest_dir,
-                metadata_port=donor_port,
-            ),
-            log_path=layout.log("donor"),
-            ready_file=layout.donor_ready,
-            stop_file=layout.donor_stop,
-            timeout_s=timeout_s,
-        ) as donor:
+        with ExitStack() as stack:
+            if peer is None:
+                # Leave donor GPUs untouched in case MPI worker teardown trails the baseline process.
+                run_worker(
+                    baseline_command, baseline_environment, layout.log("baseline"), timeout_s
+                )
+                donor = stack.enter_context(
+                    donor_session(
+                        command=[sys.executable, str(WORKER_PATH), *donor_args],
+                        environment=worker_environment(
+                            donor_gpu_ids,
+                            layout.transfer_logs("donor"),
+                            layout.manifest_dir,
+                            metadata_port=donor_port,
+                        ),
+                        log_path=layout.log("donor"),
+                        ready_file=layout.donor_ready,
+                        stop_file=layout.donor_stop,
+                        timeout_s=timeout_s,
+                    )
+                )
+            else:
+                # The donor loads on the peer node while the baseline runs here.
+                donor = stack.enter_context(
+                    remote_donor(
+                        agent=peer,
+                        request_name=f"{archive_id}-donor",
+                        args=donor_args,
+                        environment=donor_environment,
+                        log_path=layout.log("donor"),
+                        stop_file=layout.donor_stop,
+                    )
+                )
+                run_worker(
+                    baseline_command, baseline_environment, layout.log("baseline"), timeout_s
+                )
+                wait_for_donor(donor.process, layout.donor_ready, layout.log("donor"), timeout_s)
             run_worker(
                 worker_command(
                     role="receiver",
@@ -540,6 +620,8 @@ def test_mx_donor_receiver(case: MxE2ECase, tmp_path: Path, output_dir, request)
         assert_weight_manifests(case, manifests)
         assert_moe_partition(case, manifests, model_path)
         assert_transfer_within_manifests(case, layout.log("receiver"), manifests)
+        if peer is not None:
+            assert_cross_host_manifests(manifests)
     finally:
         # Best-effort timing first so `timing.json` exists even after a worker
         # or assertion failure; then archive everything the run left behind.
@@ -549,4 +631,27 @@ def test_mx_donor_receiver(case: MxE2ECase, tmp_path: Path, output_dir, request)
             collect_available_manifests(layout.manifest_dir),
             layout,
         )
-        archive_run_artifacts(output_dir, request.node.callspec.id, layout)
+        archive_run_artifacts(output_dir, archive_id, layout)
+
+
+@pytest.mark.parametrize("case", _MX_CASES)
+def test_mx_donor_receiver(case: MxE2ECase, tmp_path: Path, output_dir, request) -> None:
+    """Run the HF baseline, the MX donor, and the MX receiver of a row on this node.
+
+    See `_run_donor_receiver` for the checks.
+    """
+    _run_donor_receiver(case, tmp_path, output_dir, request.node.callspec.id)
+
+
+@pytest.mark.parametrize("case", _MX_CROSS_NODE_CASES)
+def test_mx_donor_receiver_cross_node(case: MxE2ECase, output_dir, request) -> None:
+    """Run the donor of a row on the peer node, and the HF baseline and the receiver here.
+
+    `MX_E2E_PEER_DIR` names the spool of the `mx_peer_agent.py` of the peer
+    node, on a filesystem that both nodes share. The run directory is in the
+    spool, so the donor reads its snapshot and writes its outputs where pytest
+    reads them. See `_run_donor_receiver` for the checks.
+    """
+    peer = connect_peer_agent(case.tp_size)
+    case_id = request.node.callspec.id
+    _run_donor_receiver(case, peer.new_run_dir(case_id), output_dir, f"cross-node-{case_id}", peer)
