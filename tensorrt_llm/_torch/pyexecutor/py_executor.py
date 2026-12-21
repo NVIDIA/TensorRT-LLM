@@ -4911,7 +4911,9 @@ class PyExecutor:
         and the waiting queue is popped in the same order.
 
         The rank state is gathered before the previous step's finished
-        requests are retired, so it can count them for one more fetch. The
+        requests are retired, so it can count them for one more fetch. When
+        the fleet drains, that count can pad one dummy-only step on every rank;
+        the fetch after it counts none, and the ranks go idle. The
         launched batch's pad dummy (the last active request until it is
         retired) is set aside during the fetch, as the stock fetch, which runs
         after it is retired, never counts it. The fetch counters advance when
