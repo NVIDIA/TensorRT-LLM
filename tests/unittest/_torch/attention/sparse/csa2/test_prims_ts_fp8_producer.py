@@ -1108,6 +1108,7 @@ _WS_MULTI_TILE = dict(ws_q_in_kv=True, reuse_kv_stages=10)
     [
         ("vsplit", True, True),
         ("split", True, True),
+        ("split", False, True),
         ("one_wave", True, True),
         ("persistent", True, True),
         ("persistent", False, True),
