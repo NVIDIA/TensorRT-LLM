@@ -14,13 +14,18 @@
 
 """Stream-local MXFP4 prefill for single-request CSA2 groups."""
 
+import os
+import threading
 from collections import OrderedDict
-from functools import lru_cache
 from math import prod
 
 import torch
 
 from tensorrt_llm._torch.kernels.blackwell.top_k import selfsampling_topk_run_prefill
+from tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host import (
+    workspace_bytes,
+)
+from tensorrt_llm._torch.modules.multi_stream_utils import private_stream
 
 from ._kernels.api import ThrowawayTopK
 from .compact import compile_compaction
@@ -34,7 +39,23 @@ _HEADER = 8
 _DEFAULT_CAPACITY = 9216
 _WIDE_CAPACITY = 16384
 _WIDE_THRESHOLD = 393216
-_MAX_PLANS = 64
+_GRAPH_OPTION = os.environ.get("TLLM_GVR_V2_FUSED_GRAPH", "1")
+_MAX_PLANS = int(os.environ.get("TLLM_GVR_V2_FUSED_PLANS", "640"))
+if _GRAPH_OPTION not in ("0", "1") or not 1 <= _MAX_PLANS <= 1024:
+    raise ValueError("Expected a graph switch of 0 or 1 and between 1 and 1024 plans")
+_USE_GRAPH = _GRAPH_OPTION == "1"
+_MAX_STREAMS = 4
+_LOCAL = threading.local()
+_CACHE_LOCK = threading.Lock()
+_CAPTURE_LOCK = threading.Lock()
+_MODES = ("warm", "capture", "replay", "external", "eager")
+
+
+def _token() -> object:
+    # A worker token avoids thread ID reuse and never holds a reference to its Thread.
+    if not hasattr(_LOCAL, "token"):
+        _LOCAL.token = object()
+    return _LOCAL.token
 
 
 class _Workspace:
@@ -43,7 +64,6 @@ class _Workspace:
     def __init__(self, device: torch.device, capacity: int, wide: bool) -> None:
         self.device = device
         self.capacity = capacity
-        self.plans: OrderedDict[tuple[int, int], _Pipeline] = OrderedDict()
 
         def empty(*dims: int, dtype: torch.dtype = torch.int32) -> torch.Tensor:
             return torch.empty(dims, device=device, dtype=dtype)
@@ -91,25 +111,14 @@ class _Workspace:
             raise RuntimeError(f"Incompatible prefill workspace request for {shape} {dtype}")
         return buf[:size].view(shape)
 
-    def plan(self, rows: int, keys: int) -> "_Pipeline":
-        key = (rows, keys)
-        if key in self.plans:
-            self.plans.move_to_end(key)
-            return self.plans[key]
-        self.cursor = 0
-        plan = _Pipeline(self, rows, keys)
-        if self.cursor != len(self.buffers):
-            raise RuntimeError("Missing prefill workspace request")
-        if len(self.plans) >= _MAX_PLANS:
-            self.plans.popitem(last=False)
-        self.plans[key] = plan
-        return plan
-
 
 class _Pipeline:
     """Bind the sample, filter, select and recovery stages to one padded shape."""
 
-    def __init__(self, pool: _Workspace, rows: int, keys: int) -> None:
+    def __init__(self, pool: _Workspace, rows: int, keys: int, gvr_scratch: torch.Tensor) -> None:
+        self.gvr_scratch = gvr_scratch
+        self.graph: torch.cuda.CUDAGraph | None = None
+        self.warm = False
         self.inputs = tuple(
             buf[: keys if i in (3, 4) else rows] for i, buf in enumerate(pool.inputs)
         )
@@ -175,6 +184,8 @@ class _Pipeline:
         self.positions = pool.positions[: rows * width].view(rows, width)
         self.lengths = pool.lengths[:rows]
         self.local_ids = pool.local_ids[:rows]
+        if self.scores.dtype != torch.float32 or not self.scores.is_contiguous():
+            raise RuntimeError("The cutoff remap requires compact FP32 scores")
 
     def run(self) -> None:
         self.sample()
@@ -188,14 +199,156 @@ class _Pipeline:
             self.positions,
             self.lengths,
         )
-        selfsampling_topk_run_prefill(self.scores, self.starts, self.lengths, self.local_ids)
-        self.remap(self.local_ids, self.positions, self.lengths, self.ends, self.ids)
+        selfsampling_topk_run_prefill(
+            self.scores, self.starts, self.lengths, self.local_ids, workspace=self.gvr_scratch
+        )
+        self.remap(self.scores, self.local_ids, self.positions, self.lengths, self.ends, self.ids)
         self.repair()
 
 
-@lru_cache(maxsize=8)
-def _workspace(device: torch.device, stream: int, capacity: int, wide: bool) -> _Workspace:
-    return _Workspace(device, capacity, wide)
+class _Execution:
+    """Shared launch state. No references to the request, plan cache or workspaces."""
+
+    def __init__(self, stream: torch.cuda.Stream):
+        self.stream = stream
+        self.calls = dict.fromkeys(_MODES, 0)
+        self.last_mode = "none"
+
+    def launch(self, plan: _Pipeline, capturing: bool) -> str:
+        if capturing:
+            # An outer graph must record the kernels, never a nested private capture.
+            plan.run()
+            mode = "external"
+        elif not plan.warm:
+            # Serialize the first calls into the upstream JIT launcher cache.
+            with _CAPTURE_LOCK:
+                plan.run()
+            plan.warm = True
+            mode = "warm" if _USE_GRAPH else "eager"
+        elif not _USE_GRAPH:
+            plan.run()
+            mode = "eager"
+        else:
+            mode = "replay"
+            if plan.graph is None:
+                with _CAPTURE_LOCK:
+                    plan.graph = self._record(plan)
+                mode = "capture"
+            plan.graph.replay()
+        self.calls[mode] += 1
+        self.last_mode = mode
+        return mode
+
+    def _record(self, plan: _Pipeline) -> torch.cuda.CUDAGraph:
+        # Recording directly on the caller's stream could capture another host
+        # thread's work. TensorRT-LLM reserves this unpooled stream per device.
+        # _CAPTURE_LOCK serializes recording. Only replay enqueues GPU execution.
+        stream = private_stream(self.stream.device.index, "gvr_v2_fused_capture")
+        with torch.cuda.stream(stream):
+            graph = torch.cuda.CUDAGraph()
+            graph.capture_begin(capture_error_mode="thread_local")
+            try:
+                plan.run()
+            finally:
+                graph.capture_end()
+        return graph
+
+
+class _Cache:
+    """Two growable arenas, for ordinary and wide prefixes, and a bounded shape LRU."""
+
+    def __init__(self, stream: torch.cuda.Stream):
+        self.device = stream.device
+        self.execution = _Execution(stream)
+        self.plans: OrderedDict[tuple[int, int], _Pipeline] = OrderedDict()
+        self.pools: dict[bool, _Workspace] = {}
+        self.evictions = 0
+        self.hits = 0
+        # Explicit per-stream scratch avoids racing TensorRT-LLM's device-wide slab.
+        self.gvr_scratch = torch.zeros(
+            workspace_bytes() // 4, device=self.device, dtype=torch.int32
+        )
+
+    def plan(self, rows: int, keys: int) -> _Pipeline:
+        key = (rows, keys)
+        plan = self.plans.get(key)
+        if plan is not None:
+            self.hits += 1
+            self.plans.move_to_end(key)
+            return plan
+        wide = keys > _WIDE_THRESHOLD
+        pool = self.pools.get(wide)
+        if pool is None or rows > pool.capacity:
+            if pool is not None:
+                # Outstanding make() handles still own all tensors their graphs access.
+                for old in list(self.plans):
+                    if (old[1] > _WIDE_THRESHOLD) == wide:
+                        del self.plans[old]
+                        self.evictions += 1
+                del self.pools[wide], pool
+            capacity = max(512, 1 << (rows - 1).bit_length())
+            # A later eager call may run outside the warm-up inference context.
+            with torch.inference_mode(False):
+                self.pools[wide] = pool = _Workspace(self.device, capacity, wide)
+        if len(self.plans) >= _MAX_PLANS:
+            self.plans.popitem(last=False)
+            self.evictions += 1
+        pool.cursor = 0
+        with _CAPTURE_LOCK:
+            plan = _Pipeline(pool, rows, keys, self.gvr_scratch)
+        if pool.cursor != len(pool.buffers):
+            raise RuntimeError("Missing prefill workspace request")
+        self.plans[key] = plan
+        return plan
+
+
+_CACHES: OrderedDict[tuple[object, torch.device, int], _Cache] = OrderedDict()
+
+
+def _cache(stream: torch.cuda.Stream) -> _Cache:
+    key = (_token(), stream.device, stream.cuda_stream)
+    with _CACHE_LOCK:
+        cache = _CACHES.get(key)
+        if cache is not None:
+            _CACHES.move_to_end(key)
+            return cache
+        if len(_CACHES) >= _MAX_STREAMS:
+            _CACHES.popitem(last=False)
+    # Only this thread owns this key. Never hold the registry lock during CUDA allocation.
+    cache = _Cache(stream)
+    with _CACHE_LOCK:
+        if len(_CACHES) >= _MAX_STREAMS:
+            _CACHES.popitem(last=False)
+        _CACHES[key] = cache
+    return cache
+
+
+def clear_cache() -> None:
+    """Drop this thread's current stream cache. Explicit make() handles remain valid."""
+    stream = torch.cuda.current_stream()
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Release plans outside graph capture")
+    with _CACHE_LOCK:
+        old = _CACHES.pop((_token(), stream.device, stream.cuda_stream), None)
+    del old
+
+
+def graph_stats() -> dict[str, int | str]:
+    """Report this thread and stream's host counters without synchronizing the device."""
+    stream = torch.cuda.current_stream()
+    with _CACHE_LOCK:
+        cache = _CACHES.get((_token(), stream.device, stream.cuda_stream))
+    data = dict.fromkeys(_MODES, 0) if cache is None else dict(cache.execution.calls)
+    return dict(
+        **data,
+        last_mode=cache.execution.last_mode if cache else "none",
+        plans=len(cache.plans) if cache else 0,
+        hits=cache.hits if cache else 0,
+        evictions=cache.evictions if cache else 0,
+        captures=data["capture"],
+        replays=data["replay"] + data["capture"],
+        graphs=sum(p.graph is not None for p in cache.plans.values()) if cache else 0,
+    )
 
 
 class _Invocation:
@@ -204,12 +357,15 @@ class _Invocation:
     def __init__(self, tensors: tuple[torch.Tensor, ...], rows: int, keys: int) -> None:
         self.inputs = tensors
         self.device = tensors[0].device
-        self.stream = torch.cuda.current_stream().cuda_stream
+        stream = torch.cuda.current_stream()
+        self.stream = stream.cuda_stream
+        self.owner = _token()
+        self.last_mode = "none"
         padded_rows = (rows + 7) // 8 * 8
         padded_keys = (keys + 255) // 256 * 256
-        capacity = max(512, 1 << (rows - 1).bit_length())
-        pool = _workspace(self.device, self.stream, capacity, padded_keys > _WIDE_THRESHOLD)
-        self.pipeline = plan = pool.plan(padded_rows, padded_keys)
+        cache = _cache(stream)
+        self.execution = cache.execution
+        self.pipeline = plan = cache.plan(padded_rows, padded_keys)
         self.copies: list[tuple[torch.Tensor, torch.Tensor]] = []
         for dst, src in zip(plan.inputs, tensors):
             self.copies.append((dst[: len(src)], src))
@@ -223,13 +379,19 @@ class _Invocation:
 
     def __call__(self) -> torch.Tensor:
         if (
-            torch.cuda.current_device() != self.device.index
+            _token() is not self.owner
+            or torch.cuda.current_device() != self.device.index
             or torch.cuda.current_stream().cuda_stream != self.stream
         ):
-            raise RuntimeError("Run the prefill plan on the CUDA stream that created it")
+            raise RuntimeError(
+                "Use the originating host thread, CUDA device and stream for this plan"
+            )
+        capturing = torch.cuda.is_current_stream_capturing()
+        if capturing and not self.pipeline.warm:
+            raise RuntimeError("Warm up the plan before capturing it")
         for dst, src in self.copies:
             dst.copy_(src, non_blocking=True)
-        self.pipeline.run()
+        self.last_mode = self.execution.launch(self.pipeline, capturing)
         return self.ids
 
 
@@ -274,6 +436,11 @@ def make(
                 f"Expected {shape} {dtype} on {q.device}, received "
                 f"{tensor.shape} {tensor.dtype} on {tensor.device}"
             )
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Create and warm a make() handle before external graph capture")
+    # Never attach a CopyBackwards graph to cached FP32 input staging.
+    if weights.requires_grad:
+        weights = weights.detach()
     return _Invocation((q, q_scale, weights, k, k_scale, ends), rows, keys)
 
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import itertools
 import math
+import os
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import accumulate, chain
@@ -39,6 +40,8 @@ from .params import (
 )
 
 if TYPE_CHECKING:
+    from tensorrt_llm.mapping import Mapping
+
     from .....pyexecutor.llm_request import LlmRequest
     from .cache_manager import CSA2CacheManager
     from .decoder_replay import DecoderReplayPlan
@@ -229,6 +232,68 @@ class CSA2PrimsTSMainBank:
     page_size: int
     num_requests: int
     selected_only: bool = False
+
+
+def _gvr_v2_fused_planning_enabled() -> bool:
+    """Use the same opt-in as the fused prefill selector on every TP rank."""
+    return os.getenv("TLLM_CSA2_PREFILL_TOPK") == "GVR_V2_Fused"
+
+
+def _gvr_v2_fused_prefill_step(
+    rows: int,
+    width: int,
+    chunk_size: int,
+    budget: int,
+    mapping: Mapping | None,
+    threshold: int,
+    default_step: int,
+) -> tuple[int, int]:
+    """Fit every TP shard, including dense fallback, inside the original logits budget."""
+    from ..dsa.indexer import _split_prefill_queries
+
+    if (
+        mapping is None
+        or mapping.tp_size != 8
+        or mapping.enable_attention_dp
+        or getattr(mapping, "cp_size", 1) != 1
+        or threshold < 0
+        or not 512 <= width <= 524288
+        or rows <= default_step
+    ):
+        return default_step, threshold
+
+    # A 32-head DeepGEMM tile pads to 4 rows and 256 columns. Use the widest
+    # prefix for every group so a missing page can always use masked logits.
+    columns = ceil_div(width, 256) * 256
+    local_rows = min(budget, 1 << 29) // columns // 4 * 4
+    capacity = min(chunk_size, mapping.tp_size * local_rows)
+    if capacity <= default_step:
+        return default_step, threshold
+
+    # Balance groups to avoid a short final group below the native TP threshold.
+    groups = ceil_div(rows, capacity)
+    step = ceil_div(rows, groups)
+    tail = rows - (groups - 1) * step
+    if step <= default_step or rows < threshold or tail < mapping.tp_size:
+        return default_step, threshold
+
+    # Apply the default split threshold to the original chunk. A nearly full
+    # chunk can span two tiles just below 8192 rows each. Keep explicit limits
+    # and smaller chunk/budget settings intact.
+    split_at = threshold
+    if threshold == 8192 and capacity >= threshold:
+        split_at = min(threshold, tail)
+    for count in (step, tail) if tail != step else (step,):
+        _, _, sizes = _split_prefill_queries(count, mapping, split_at)
+        if (
+            sizes is None
+            or len(sizes) != mapping.tp_size
+            or sum(sizes) != count
+            or min(sizes) < 1
+            or max(sizes) > local_rows
+        ):
+            return default_step, threshold
+    return step, split_at
 
 
 @dataclass
@@ -754,11 +819,21 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
 
         rows, slices = [], []
         modes = [layout.layer(index) for index in layout.index_source_layer_ids]
+        # Decide from request metadata only. All ranks must use identical groups
+        # even if one rank later needs masked dense logits for a missing KV page.
+        tp_local_prefill = (
+            contexts == len(ranges) == 1
+            and not self.is_cuda_graph
+            and sm == 100
+            and _gvr_v2_fused_planning_enabled()
+            and (layout.index_heads, layout.index_head_dim, layout.index_topk) == (32, 128, 512)
+        )
         self.csa2_indexer_groups = {}
         for owner in sorted({layer.kv_source for layer in modes if layer.mode == CSA2Mode.FULL}):
             ratio = layout.compress_ratios[owner]
             max_positions = self.csa2_global_max_positions[owner]
             raw = []
+            split_at = self.indexer_q_split_threshold
             for request in range(requests):
                 begin, end = ranges[request]
                 is_prefill = request < contexts
@@ -768,6 +843,16 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     max_positions if fixed else min(max_positions, (prefix + end - begin) // ratio)
                 )
                 step = min(chunk_size, tile_rows(widest))
+                if tp_local_prefill and ratio == 2 and layout.layer(owner).candidate_source is None:
+                    step, split_at = _gvr_v2_fused_prefill_step(
+                        end - begin,
+                        widest,
+                        chunk_size,
+                        budget,
+                        self.mapping,
+                        self.indexer_q_split_threshold,
+                        step,
+                    )
                 for start in range(begin, end, step):
                     stop = min(start + step, end)
                     width = (
@@ -792,7 +877,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     )
                     continue
                 local_start, local_end, sizes = _split_prefill_queries(
-                    last - first, self.mapping, self.indexer_q_split_threshold if is_prefill else -1
+                    last - first, self.mapping, split_at if is_prefill else -1
                 )
                 lo, hi = first + local_start, first + local_end
                 offset, keys, width = len(rows), 0, 0

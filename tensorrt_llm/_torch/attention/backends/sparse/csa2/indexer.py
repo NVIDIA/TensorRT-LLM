@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional, cast
 
 import numpy as np
 import torch
@@ -52,6 +52,7 @@ from .decode_select import (
     select_mapped_consumer_topk_,
 )
 from .kernel import (
+    INDEX_PAGE_WORDS,
     PREFIX_DESC_WIDTH,
     _constant_zeros,
     candidate_block_max_,
@@ -76,6 +77,9 @@ from .quantization import (
 )
 
 # Prefill scores narrower than this keep the exact radix TopK.
+if TYPE_CHECKING:
+    from .cache_manager import CSA2CacheManager
+
 _SELF_SAMPLING_PREFILL_MIN_COLUMNS = 8192
 # Batched candidate prefill gathers each request's prefix at a key offset aligned to this many keys
 # (a multiple of every sparse block), with at most _BATCHED_CANDIDATE_KEYS keys per batch.
@@ -519,8 +523,8 @@ class CSA2Indexer(Indexer):
             )
         return schedule
 
-    def _fused_prefill_applies(
-        self, metadata: CSA2TrtllmMetadata, group: CSA2IndexerGroup, valid: torch.Tensor
+    def _fused_prefill_eligible(
+        self, metadata: CSA2TrtllmMetadata, group: CSA2IndexerGroup
     ) -> bool:
         """Check that one eager request can share a dense prefix across its local queries."""
         return (
@@ -540,9 +544,64 @@ class CSA2Indexer(Indexer):
             and group.descriptors is not None
             and group.descriptors.shape[0] == 1
             and group.keys == group.width
-            # Synchronize only on this opt-in path. Holes require masking before selection.
-            and bool(valid.all().item())
+            and not (
+                group.keys <= 47616
+                and (group.hi - group.lo) * ((group.width + 7) // 8 * 8) <= 1 << 29
+            )
         )
+
+    @staticmethod
+    def _dense_prefix(
+        table: torch.Tensor, pages: torch.Tensor, size: int, maximum: int, keys: int
+    ) -> int:
+        """Return the first unbacked position of request zero in a frozen page table."""
+        if size <= 0 or maximum <= 0 or keys <= 0 or table.ndim != 2 or not table.shape[0]:
+            return 0
+        limit = min(keys, maximum, size * table.shape[1])
+        if not limit:
+            return 0
+        physical = (
+            table[0, : (limit + size - 1) // size].to(dtype=torch.int32, device="cpu").numpy()
+        )
+        capacity = pages.numel() // (4 * INDEX_PAGE_WORDS) * INDEX_PAGE_ROWS
+        # PrefixGatherKernel addresses slot = page * size + position % size.
+        bad = np.flatnonzero((physical < 0) | (physical >= capacity // size))
+        if not bad.size:
+            return limit
+        i = int(bad[0])
+        page = int(physical[i])
+        rows = 0 if page < 0 else max(0, min(size, capacity - page * size))
+        return min(limit, i * size + rows)
+
+    def _group_prefix_limit(
+        self, metadata: CSA2TrtllmMetadata, owner: int, groups: list[CSA2IndexerGroup]
+    ) -> int | None:
+        """Check only once per owner and layer. Never reuse a bound across calls."""
+        if len(groups) < 2:
+            return None
+        eligible = [g.keys for g in groups if self._fused_prefill_eligible(metadata, g)]
+        if len(eligible) < 2:
+            return None
+        return self._dense_prefix(
+            metadata.csa2_global_page_tables[owner],
+            cast("CSA2CacheManager", metadata.kv_cache_manager).get_index_pages(owner),
+            metadata.csa2_global_page_sizes[owner],
+            metadata.csa2_global_max_positions[owner],
+            max(eligible),
+        )
+
+    def _fused_prefill_applies(
+        self,
+        metadata: CSA2TrtllmMetadata,
+        group: CSA2IndexerGroup,
+        valid: torch.Tensor,
+        prefix_limit: Optional[int] = None,
+    ) -> bool:
+        if not self._fused_prefill_eligible(metadata, group):
+            return False
+        if prefix_limit is not None:
+            return group.keys <= prefix_limit
+        return bool(valid.all().item())
 
     def _run_packed_group(
         self,
@@ -559,6 +618,7 @@ class CSA2Indexer(Indexer):
         radix: tuple[torch.Tensor, torch.Tensor] | None,
         prior: Optional[torch.Tensor],
         prior_start: int,
+        prefix_limit: Optional[int] = None,
     ) -> None:
         """Score a prepared group's queries against their own compressed prefixes in one call.
 
@@ -582,7 +642,7 @@ class CSA2Indexer(Indexer):
                 self._use_fused_prefill
                 and publish is None
                 and not sharded
-                and self._fused_prefill_applies(metadata, group, valid)
+                and self._fused_prefill_applies(metadata, group, valid, prefix_limit)
             ):
                 if TYPE_CHECKING:
                     from experimental.gvr_v2_fused.prefill import prefill_topk
@@ -1618,7 +1678,11 @@ class CSA2Indexer(Indexer):
                     (count, 10, self.index_topk), dtype=torch.int32, device=device
                 )
                 radix = (radix_indices, torch.empty_like(radix_indices, dtype=torch.float32))
-            for group in metadata.csa2_indexer_groups[layer.kv_source]:
+            groups = metadata.csa2_indexer_groups[layer.kv_source]
+            prefix_limit = None
+            if self._use_fused_prefill and publish is None and not sharded:
+                prefix_limit = self._group_prefix_limit(metadata, layer.kv_source, groups)
+            for group in groups:
                 if group.is_prefill or paged is None:
                     self._run_packed_group(
                         metadata,
@@ -1634,6 +1698,7 @@ class CSA2Indexer(Indexer):
                         radix,
                         prior,
                         decode_start,
+                        prefix_limit,
                     )
         else:
             if decode_start < count and paged is None:

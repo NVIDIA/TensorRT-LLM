@@ -129,6 +129,56 @@ def test_fused_prefill_config(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _prepared_indexer(topk=512)._use_fused_prefill
     assert not _prepared_indexer(topk=1024)._use_fused_prefill
     assert not _prepared_indexer(heads=16, topk=512)._use_fused_prefill
+    layout = CSA2Layout((1, 1), (0,), (0, 1), candidate_source_layer_id=0)
+    assert layout.layer(1).consumes_candidates
+    assert not CSA2Indexer(layout, 1, 32, 128)._use_fused_prefill
+
+
+@pytest.mark.cpu_only
+def test_fused_prefill_prefix_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A backed prefix belongs to one owner and one call, even when the logical shape repeats."""
+    monkeypatch.setenv("TLLM_CSA2_PREFILL_TOPK", "GVR_V2_Fused")
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(csa2_indexer, "is_torch_compiling", lambda: False)
+    indexer = _prepared_indexer(topk=512)
+    indexer.top_k.prefill_implementation = TopKImplementation.CUTE_DSL_GVR
+    width = 49152
+    first = CSA2IndexerGroup(
+        True, 0, 1, 0, 1, None, width, width, torch.zeros(1, 5, dtype=torch.int32)
+    )
+    second = dataclasses.replace(
+        first, first=1, last=2, lo=1, hi=2, width=2 * width, keys=2 * width
+    )
+    groups = [first, second]
+    pages = torch.empty(
+        (2 * width // csa2_indexer.INDEX_PAGE_ROWS, 4 * csa2_indexer.INDEX_PAGE_WORDS),
+        dtype=torch.uint8,
+    )
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    hole = torch.tensor([[0, -1]], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        indexer_sm=100,
+        is_cuda_graph=False,
+        csa2_num_context_requests=1,
+        csa2_request_query_ranges=[(0, 2)],
+        csa2_global_page_tables={0: table, 2: hole},
+        csa2_global_page_sizes={0: width, 2: width},
+        csa2_global_max_positions={0: 2 * width, 2: 2 * width},
+        kv_cache_manager=SimpleNamespace(get_index_pages=lambda owner: pages),
+    )
+    limit = indexer._group_prefix_limit
+    assert limit(metadata, 0, [first]) is None
+    assert limit(metadata, 0, groups) == 2 * width
+    assert limit(metadata, 2, groups) == width
+    table[0, 0] = 2
+    assert limit(metadata, 0, groups) == 0
+    table[0, 0] = 0
+    assert limit(metadata, 0, groups) == 2 * width
+    valid = torch.ones(width, dtype=torch.bool)
+    assert indexer._fused_prefill_applies(metadata, first, valid, width)
+    assert not indexer._fused_prefill_applies(metadata, second, valid, width)
+    indexer.top_k.gvr_deterministic = True
+    assert limit(metadata, 0, groups) is None
 
 
 @pytest.mark.cpu_only
@@ -147,14 +197,15 @@ def test_fused_prefill_packed_group(monkeypatch: pytest.MonkeyPatch) -> None:
         csa2_request_query_ranges=[(0, 2)],
         mapping=Mapping(),
     )
-    n = 8192
+    n = 49152
     group = CSA2IndexerGroup(True, 0, 2, 1, 2, [1, 1], n, n, torch.zeros(1, 5, dtype=torch.int32))
     valid = torch.ones(n, dtype=torch.bool)
     applies = indexer._fused_prefill_applies
     assert applies(metadata, group, valid)
+    assert applies(metadata, dataclasses.replace(group, width=47617, keys=47617), valid)
     for change in (
         {"is_prefill": False},
-        {"width": n - 1, "keys": n - 1},
+        {"width": 47616, "keys": 47616},
         {"width": 524289, "keys": 524289},
         {"hi": 1},
         {"hi": 65538},
@@ -187,7 +238,7 @@ def test_fused_prefill_packed_group(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "tllm_gvr_v2_fused", SimpleNamespace(prefill_topk=fused))
     monkeypatch.setattr(indexer, "_gather_prefix", Mock(return_value=(k, ks, valid, rows)))
     finalize = Mock()
-    gather = Mock(side_effect=lambda tensors, *args, **kwargs: [tensors[0].repeat(2, 1)])
+    gather = Mock(side_effect=lambda tensors, *a, **kw: [x.repeat(2, 1) for x in tensors])
     monkeypatch.setattr(csa2_indexer, "finalize_selection_", finalize)
     monkeypatch.setattr(csa2_indexer, "allgather", gather)
     native = Mock(return_value=torch.empty(1, n))
@@ -196,7 +247,7 @@ def test_fused_prefill_packed_group(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(csa2_indexer, "mask_packed_logits_", mask)
     monkeypatch.setattr(indexer, "select_prepared_scores", Mock())
 
-    def run(publish: Mock | None = None) -> None:
+    def run(publish: Mock | None = None, sharded: tuple[torch.Tensor, ...] = ()) -> None:
         indexer._run_packed_group(
             metadata,
             0,
@@ -207,7 +258,7 @@ def test_fused_prefill_packed_group(monkeypatch: pytest.MonkeyPatch) -> None:
             rows[1],
             output,
             publish,
-            (),
+            sharded,
             None,
             None,
             0,
@@ -226,10 +277,24 @@ def test_fused_prefill_packed_group(monkeypatch: pytest.MonkeyPatch) -> None:
     gather.assert_called_once()
     assert gather.call_args.kwargs == dict(dim=0, sizes=[1, 1])
     torch.testing.assert_close(output, selected.expand(2, -1))
-    run(Mock())  # The candidate source must publish the logits.
+    publish = Mock()
+    run(publish)
+    publish.assert_called_once()
+    publish.before.assert_called_once_with(0, 2)
+    extra = torch.tensor([[-1], [17]], dtype=torch.int32)
+    run(sharded=(extra,))
+    assert len(gather.call_args.args[0]) == 2
+    assert extra.tolist() == [[17], [17]]
+    with monkeypatch.context() as patch:
+        patch.setattr(indexer.top_k, "gvr_deterministic", True)
+        run()
+    with monkeypatch.context() as patch:
+        patch.setattr(indexer, "_use_fused_prefill", False)
+        run()
     valid[3] = False
     run()  # An unallocated page must be masked before Top-K.
-    assert native.call_count == mask.call_count == 2
+    assert native.call_count == mask.call_count == 5
+    assert gather.call_count == 6
     fused.assert_called_once()
 
 

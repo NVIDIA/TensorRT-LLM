@@ -22,10 +22,10 @@ from tempfile import TemporaryDirectory
 from prepare_kernels import prepare
 
 _ROOT = Path(__file__).resolve().parent
-_SOURCE = _ROOT.parents[1] / "tensorrt_llm/_torch/attention/kernels/blackwell/throwaway_topk"
+_SOURCE = "tensorrt_llm/_torch/attention/kernels/blackwell/throwaway_topk"
 
 
-def build(output: Path) -> None:
+def build(output: Path, source_root: Path = _ROOT.parents[1]) -> None:
     """Publish a complete package without writing into the original kernel tree."""
     package = output / "tllm_gvr_v2_fused"
     if package.exists():
@@ -33,11 +33,13 @@ def build(output: Path) -> None:
     output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output) as tmp:
         stage = Path(tmp)
-        prepare(_SOURCE, stage / "_kernels")
+        prepare(source_root / _SOURCE, stage / "_kernels")
         for name in ("NOTICE", "prefill.py", "compact.py", "filter.py", "filter_kernel.py"):
             shutil.copyfile(_ROOT / name, stage / name)
-        shutil.copyfile(_ROOT.parents[1] / "LICENSE", stage / "LICENSE")
-        (stage / "__init__.py").write_text("from .prefill import prefill_topk as prefill_topk\n")
+        shutil.copyfile(source_root / "LICENSE", stage / "LICENSE")
+        (stage / "__init__.py").write_text(
+            "from .prefill import clear_cache, graph_stats, make, prefill_topk\n"
+        )
         for module in stage.rglob("*.py"):
             compile(module.read_bytes(), str(module), "exec")
         stage.rename(package)
@@ -49,4 +51,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--output", type=Path, required=True, help="Parent directory for the package"
     )
-    build(parser.parse_args().output.resolve())
+    parser.add_argument(
+        "--source-root",
+        type=Path,
+        default=_ROOT.parents[1],
+        help="TensorRT-LLM checkout containing LICENSE and tensorrt_llm",
+    )
+    args = parser.parse_args()
+    build(args.output.resolve(), args.source_root.resolve())
