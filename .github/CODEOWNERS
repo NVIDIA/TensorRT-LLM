@@ -128,6 +128,7 @@
 /cpp/tensorrt_llm/runtime @NVIDIA/trt-llm-runtime-devs
 /cpp/tensorrt_llm/testing @NVIDIA/trt-llm-runtime-devs
 /cpp/tests @NVIDIA/trt-llm-runtime-devs
+/scripts/generate_contract_protos.py @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/_tensorrt_engine @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/_torch @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/_torch/kda_prefill_schedule.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-models-devs @xguannv @jasxu-nvidia
