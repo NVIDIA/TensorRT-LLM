@@ -659,6 +659,14 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                       draft_model,
                       resource_manager=None):
 
+        # The metadata outlives the pass, so this pass's step-0
+        # prompt-embedding rows come off it before any return. SpecMetadata
+        # defaults them to None; duck-typed metadata may not define them.
+        prompt_embeds_rows = getattr(spec_metadata, "prompt_embeds_draft_rows",
+                                     None)
+        if prompt_embeds_rows is not None:
+            spec_metadata.prompt_embeds_draft_rows = None
+
         runtime_draft_len = spec_metadata.runtime_draft_len
         # skip the draft forward if the runtime draft length is 0
         if runtime_draft_len == 0:
@@ -742,6 +750,10 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     attn_metadata=attn_metadata,
                     spec_metadata=spec_metadata,
                     draft_model=draft_model)
+                # Only a drafter with takes_prompt_embeds_rows gets any; the
+                # draft loop drops them after step 0.
+                if prompt_embeds_rows is not None:
+                    inputs["prompt_embeds_rows"] = prompt_embeds_rows
 
                 # Predict draft tokens. ``original_all_rank_num_tokens`` is saved here
                 # so the post-loop restore (below) can put attn_metadata back into a
@@ -1033,6 +1045,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                         draft_model, inputs, spec_metadata, i)
                 finally:
                     inputs.pop("kept_rows", None)
+                    inputs.pop("prompt_embeds_rows", None)
                 compact = kept_rows is not None and kept_rows.compact
 
                 # Compute gather_ids: on the first draft step each generation

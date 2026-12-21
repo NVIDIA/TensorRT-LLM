@@ -557,8 +557,10 @@ def test_nvfp4_real_online_balancer_migrates_weights_and_derived_scales() -> Non
         core = SimpleNamespace(
             eplb_host_copies=set(),
             expert_placements={"l0_": eplb},
+            num_experts=experts,
             projections={f"l0_experts_{plane}": [part] for plane, part in parts.items()},
             slot_weights=lambda prefix: slot_weights,
+            uniform_expert_scales={},
         )
         nvfp4_share_experts(core, ckpt)
         eplb.bind_slots(slot_weights)

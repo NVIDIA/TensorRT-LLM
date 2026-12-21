@@ -234,8 +234,8 @@ public:
             "SM90 FP8 block-scaled GEMM operands must be 16-byte aligned");
         TLLM_CHECK_WITH_INFO(problem.A_scale != nullptr && problem.B_scale != nullptr,
             "SM90 FP8 block-scaled GEMM requires A and B scales");
-        TLLM_CHECK_WITH_INFO(
-            problem.C == nullptr && problem.alpha == 1.0F && problem.beta == 0.0F && problem.alpha_ptr == nullptr,
+        TLLM_CHECK_WITH_INFO(problem.C == nullptr && problem.alpha == 1.0F && problem.beta == 0.0F
+                && problem.alpha_ptr == nullptr && problem.bias == nullptr,
             "SM90 FP8 block-scaled GEMM supports only D = GEMM(A, B)");
         TLLM_CHECK_WITH_INFO(k % BlockScaleTraits::ScaleGranularityK == 0,
             "SM90 FP8 block-scaled GEMM requires K to be a multiple of %d", BlockScaleTraits::ScaleGranularityK);
