@@ -41,7 +41,7 @@ def test_vendored_prims_ts_does_not_import_flashinfer_attention_or_trace() -> No
 
 @pytest.mark.cpu_only
 def test_vendored_prims_ts_pinned_compatibility_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Guard TRT-LLM compatibility shims for pinned flashinfer-python 0.7.3 and VC QK8."""
+    """Guard the metadata ABI of the pinned flashinfer-python, the TRT-LLM group limit and VC QK8."""
     from tensorrt_llm._torch.attention.backends.prims_ts.variants.q_token_kv_block_sparse_metadata import (
         grouping,
         metadata,
@@ -83,18 +83,23 @@ def test_vendored_prims_ts_pinned_compatibility_contracts(monkeypatch: pytest.Mo
     packed_plan.run(bidx, btbl, t2r, qpos)
     assert recorded[-1] == (
         bidx, btbl, t2r, qpos, qind, pidx, pmem, slen, 4, 16, 4, 128, False, 2, True, 3,
+        None, None, 0,
     )  # fmt: skip
-    assert len(recorded[-1]) == 16
+    assert len(recorded[-1]) == 19
 
+    route, counter = object(), object()
     route_plan = metadata.MetadataPlan(
-        qo_indptr=qind, packed_query=True, route_order=object(), **common
+        qo_indptr=qind,
+        packed_query=True,
+        route_order=route,
+        route_order_counter=counter,
+        route_order_tail=5,
+        **common,
     )
-    calls_before = len(recorded)
-    with pytest.raises(ValueError, match="route_order"):
-        route_plan.run(bidx, btbl, t2r, qpos)
-    assert len(recorded) == calls_before
+    route_plan.run(bidx, btbl, t2r, qpos)
+    assert recorded[-1][-3:] == (route, counter, 5)
 
-    # Pinned 0.7.3 metadata rejects group_size > 8 at public validation as well as planning.
+    # TRT-LLM enables group_size <= 8 only, at public validation as well as planning.
     assert grouping.validate_group_value(4) == 4
     for wide_group in (16, 32):
         with pytest.raises(ValueError, match="group_size"):

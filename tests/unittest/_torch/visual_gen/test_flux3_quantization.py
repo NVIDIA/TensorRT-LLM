@@ -780,7 +780,7 @@ PRIMS_TS_OVERRIDES = dict(
 
 def _assert_prims_ts_installed():
     assert prims_ts.fp8_gemm_available() and prims_ts.nvfp4_qkv_available(), (
-        "flashinfer.prims_ts.gemm is missing; requirements.txt pins flashinfer-python 0.7.3"
+        "flashinfer.prims_ts.gemm is missing; requirements.txt pins flashinfer-python 0.7.8"
     )
 
 

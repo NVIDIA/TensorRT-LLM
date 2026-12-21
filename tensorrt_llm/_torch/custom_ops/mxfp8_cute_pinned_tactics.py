@@ -132,6 +132,7 @@ def run(
         return None
     try:
         from flashinfer.gemm import gemm_base as _gb
+        from flashinfer.utils import _get_cache_buf
 
         key = (out_dtype, act.device)
         st = _STATE.get(key)
@@ -139,7 +140,7 @@ def run(
             major, minor = _gb.get_compute_capability(act.device)
             st = _STATE[key] = (
                 _gb._cute_dsl_gemm_mxfp8_runner(major, minor, True, out_dtype),
-                _gb._get_cache_buf("mm_mxfp8_workspace", _gb.DEFAULT_WORKSPACE_SIZE, act.device),
+                _get_cache_buf("mm_mxfp8_workspace", _gb.DEFAULT_WORKSPACE_SIZE, act.device),
             )
             logger.info(
                 "[MXFP8 GEMM] pinned CuTe DSL tactics engaged above 32 rows (TRTLLM_MXFP8_CUTE_PIN)"

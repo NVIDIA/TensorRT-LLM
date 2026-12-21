@@ -157,10 +157,11 @@ class DraftHeadMx8:
         self.codes, self.sf = quantize_weight(weight)
         self.bytes = self.codes.numel() * self.codes.element_size() + self.sf.numel()
         from flashinfer.gemm import gemm_base as _gb
+        from flashinfer.utils import _get_cache_buf
 
         major, minor = _gb.get_compute_capability(weight.device)
         self._runner = _gb._cute_dsl_gemm_mxfp8_runner(major, minor, True, torch.bfloat16)
-        self._workspace = _gb._get_cache_buf(
+        self._workspace = _get_cache_buf(
             "mm_mxfp8_workspace", _gb.DEFAULT_WORKSPACE_SIZE, weight.device
         )
         self.quantizer = quantizer

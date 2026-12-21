@@ -76,10 +76,6 @@ class MetadataPlan:
         """Launch the prepared CUDA metadata kernel without shape resolution."""
 
         if self.packed_query:
-            if self.route_order is not None:
-                raise ValueError(
-                    "route_order requires a newer flashinfer metadata extension"
-                )
             self.metadata_run(
                 block_indices,
                 block_table,
@@ -97,6 +93,9 @@ class MetadataPlan:
                 self.locator_head_multiplier,
                 self.count_current_block_in_topk,
                 self.fixed_query_len,
+                self.route_order,
+                self.route_order_counter,
+                self.route_order_tail,
             )
         else:
             self.metadata_run(
@@ -615,6 +614,9 @@ def build_plan_metadata(
             1,
             count_current_block_in_topk,
             0,
+            None,
+            None,
+            0,
         )
     else:
         metadata_module.run_fixed(
@@ -907,8 +909,8 @@ def get_workspace_layout(
     # seq_lens, where the attention work queue reads it (seq_lens + routes).
     # Split-KV and static grids, and per-head patterns (even with one KV
     # head), read none; the same config properties gate the planner.
-    # Pinned flashinfer-python 0.7.3 ships the 16-argument run_packed metadata
-    # ABI without route_order outputs.
+    # TensorRT-LLM keeps longest-first route ordering off, so the metadata kernel
+    # writes no route_order.
     route_order_bytes = 0
     attention_workspace_byte_offset = align_up_workspace(
         seq_lens_byte_offset + seq_lens_bytes + route_order_bytes
@@ -1445,7 +1447,7 @@ def validate_wide_metadata_fits(
     if group_size <= 8:
         return
     raise ValueError(
-        f"The installed flashinfer 0.7.3 metadata extension supports group_size <= 8, "
+        f"TensorRT-LLM enables QToken-KvBlock-Sparse-Attention for group_size <= 8, "
         f"got {group_size}"
     )
 
