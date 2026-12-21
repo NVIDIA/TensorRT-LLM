@@ -115,7 +115,7 @@ Default selection (`AUTO`)
        │     (candidates below are skipped when not divisible)
        │
        ├─ NVLINK_TWO_SIDED     needs MNNVL
-       ├─ NCCL_EP              needs NCCL-EP 0.2+, BF16 activations, NCCL Device API and GIN between LSA teams
+       ├─ NCCL_EP              needs NCCL-EP 0.2+, BF16 activations, NVLink P2P between EP ranks on one host (AUTO only; else ALLGATHER), NCCL Device API and GIN between LSA teams
        ├─ DEEPEP               needs BF16 activations
        ├─ DEEPEPLOWLATENCY     needs BF16 activations, top_k <= 16
        │
@@ -123,6 +123,8 @@ Default selection (`AUTO`)
 ```
 
 NCCL EP requires NCCL Device API support and, across multiple load/store-accessible (LSA) teams (NVLink load/store domains), GPU-Initiated Networking (GIN). Unsupported capabilities skip NCCL EP and log the reason at INFO as `NCCL EP disabled: ...`. A communicator initialization or capability-query error aborts AUTO selection; set `TRTLLM_FORCE_COMM_METHOD` to another method to skip NCCL EP. Capability selection assumes uniform NCCL configuration and platform capabilities across EP ranks.
+
+In `AUTO` mode, NCCL EP also requires NVLink P2P between every pair of EP ranks sharing an NCCL host key (`NCCL_HOSTID` from the process environment if set, else hostname plus kernel boot ID). When any colocated pair lacks NVLink P2P, or when NVML fails or cannot see a colocated peer's GPU (for example across containers that share a hostname and boot ID but isolate GPUs), `AUTO` logs `NCCL EP disabled for AUTO selection: ...` at INFO and selects `ALLGATHER` directly without falling through to DeepEP. A collective error during this check aborts `AUTO` selection. Setting `TRTLLM_FORCE_COMM_METHOD=NCCL_EP` skips the colocated NVLink P2P check.
 
 To override the default, set `TRTLLM_FORCE_COMM_METHOD` on every rank:
 

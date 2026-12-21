@@ -134,7 +134,11 @@ __global__ void __launch_bounds__(BLOCK_SIZE) chainSpeculativeSamplingKernel(Cha
             int32_t const token = params.draftTokenIds[row * numDraft + i];
             float const pTarget = params.targetProbs[(row * (numDraft + 1) + i) * vocabSize + token];
             float const pDraft = params.draftProbs[(row * numDraft + i) * vocabSize + token];
-            if (curand_uniform(&state) * pDraft < pTarget)
+            // curand_uniform can return exactly 1.0f, which would reject a
+            // draft whose acceptance probability min(1, pTarget / pDraft) is 1.
+            // Consume the draw either way so the stream does not shift.
+            float const u = curand_uniform(&state);
+            if ((pDraft > 0.0f && pTarget >= pDraft) || u * pDraft < pTarget)
             {
                 outTokens[i] = token;
             }

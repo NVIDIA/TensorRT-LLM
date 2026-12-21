@@ -1012,6 +1012,65 @@ class DecoderModelForCausalLM(nn.Module,
         """
         return None
 
+    @staticmethod
+    def get_attention_backend_cls(
+            pretrained_config: Any,
+            attn_backend: str = "TRTLLM") -> Optional[type]:
+        """Return the attention backend class built by this model's layers.
+
+        Models whose layers instantiate a specialized backend directly override
+        this hook. VLM wrappers forward it to their text decoder.
+
+        Args:
+            pretrained_config: Loaded checkpoint configuration.
+            attn_backend: Configured attention backend name.
+
+        Returns:
+            The backend class that the model's layers build, or ``None`` to use
+            the default backend for ``attn_backend``.
+        """
+        return None
+
+    @staticmethod
+    def get_language_model_config(pretrained_config: Any) -> Any:
+        """Return the nested language-model config for a composite VLM wrapper.
+
+        Receives the composite checkpoint config. Returns ``pretrained_config``
+        unchanged for text-only architectures.
+        """
+        return pretrained_config
+
+    @staticmethod
+    def get_num_mtp_layers(pretrained_config: Any) -> Optional[int]:
+        """Return the checkpoint's physical MTP layer count, or ``None``.
+
+        Receives the unwrapped language-model config. Override this when a
+        checkpoint stores fewer physical MTP layers than its config field. A VLM
+        wrapper forwards to the class of its language model.
+        """
+        return None
+
+    @staticmethod
+    def get_mtp_hidden_size(pretrained_config: Any) -> Optional[int]:
+        """Return the per-token hidden-state width passed to MTP layers, or ``None``.
+
+        Receives the model's pretrained config (composite or text). Return
+        ``None`` to use ``hidden_size``. A VLM wrapper forwards to the class of
+        its language model.
+        """
+        return None
+
+    @staticmethod
+    def get_mamba_lora_projection_dims(
+            pretrained_config: Any) -> Optional[tuple[int, int]]:
+        """Return global ``(in_proj_size, inner_size)`` for Mamba2 LoRA modules.
+
+        Receives the model's pretrained config (composite or text). Return
+        ``None`` for models without Mamba2 LoRA projections. A VLM wrapper
+        forwards to the class of its language model.
+        """
+        return None
+
     @classmethod
     def get_preferred_transceiver_runtime(
             cls,
@@ -1631,23 +1690,209 @@ def declares_recurrent_state(config: Any) -> bool:
     return resolve_recurrent_state_spec(config) is not None
 
 
-def resolve_recurrent_kv_cache_manager_cls(
-        pretrained_config: Any) -> Optional[type]:
-    """Return the V2 cache manager class of the recurrent family of a config.
+def _resolve_target_or_model_hook(
+    config: Any,
+    hook_name: str,
+    *args: Any,
+    **kwargs: Any,
+) -> tuple[Any, Optional[type], Optional[type]]:
+    """Call a hook on ``modeling_v2_target`` first, then the registered class.
 
-    The model class that :func:`resolve_model_class` finds declares it.
-    A Modeling V2 family without a built-in model declares the manager in its
-    routing module. ``None`` means neither source declares a recurrent family.
+    Args:
+        config: ``ModelConfig``, a config stand-in carrying ``pretrained_config``
+            (and optionally ``modeling_v2_target``), or a ``PretrainedConfig``.
+        hook_name: Name of the staticmethod or classmethod hook to call.
+        *args: Positional arguments forwarded after ``pretrained_config``.
+        **kwargs: Keyword arguments forwarded to the hook.
+
+    Returns:
+        ``(value, declaring_cls, registered_cls)``. ``declaring_cls`` is the
+        class that returned a non-``None`` value, or ``None``.
     """
+    target = None
+    if hasattr(config, 'pretrained_config'):
+        target = getattr(config, 'modeling_v2_target', None)
+        pretrained_config = config.pretrained_config
+    else:
+        pretrained_config = config
+
+    if isinstance(target, type):
+        target_hook = getattr(target, hook_name, None)
+        if target_hook is not None:
+            result = target_hook(pretrained_config, *args, **kwargs)
+            if result is not None:
+                return result, target, None
+
+    model_cls = resolve_model_class(pretrained_config)
+    if model_cls is None:
+        return None, None, None
+    model_hook = getattr(model_cls, hook_name, None)
+    if model_hook is None:
+        return None, None, model_cls
+    result = model_hook(pretrained_config, *args, **kwargs)
+    return result, (model_cls if result is not None else None), model_cls
+
+
+def resolve_recurrent_kv_cache_manager_cls(config: Any) -> Optional[type]:
+    """Return the V2 recurrent KV cache manager class for a config.
+
+    Checks ``modeling_v2_target.get_recurrent_kv_cache_manager_cls`` first,
+    then the registered model class from :func:`resolve_model_class`. When no
+    built-in class is registered, falls back to the Modeling V2 routing
+    registry.
+
+    Args:
+        config: ``ModelConfig``, a config stand-in carrying ``pretrained_config``
+            (and optionally ``modeling_v2_target``), or a ``PretrainedConfig``.
+
+    Returns:
+        The declared V2 recurrent manager class, or ``None``.
+    """
+    manager_cls, _, model_cls = _resolve_target_or_model_hook(
+        config, 'get_recurrent_kv_cache_manager_cls')
+    if manager_cls is not None:
+        return manager_cls
+    if model_cls is None:
+        pretrained_config = (config.pretrained_config if hasattr(
+            config, 'pretrained_config') else config)
+        from tensorrt_llm._torch.modeling_v2 import \
+            modeling_v2_recurrent_kv_cache_manager_cls
+        return modeling_v2_recurrent_kv_cache_manager_cls(pretrained_config)
+    return None
+
+
+def resolve_requires_kv_cache_manager_v2(
+    model_config: Any, ) -> tuple[bool, Optional[type]]:
+    """Return whether ``model_config`` requires KV cache manager V2 and why.
+
+    Checks ``modeling_v2_target`` first (both ``requires_kv_cache_manager_v2``
+    and a target-specific ``get_recurrent_kv_cache_manager_cls`` override),
+    then the registered model class. Recurrent architectures without a built-in
+    model class require V2 when ``@recurrent_kv_cache_managers`` registers a
+    manager.
+
+    Args:
+        model_config: ``ModelConfig`` or a config stand-in carrying
+            ``pretrained_config``.
+
+    Returns:
+        ``(requires_v2, declaring_cls)``. ``declaring_cls`` is the target or
+        registered model class requiring V2, or ``None`` for a routing-only
+        family without a selected target.
+    """
+    pretrained_config = (model_config.pretrained_config if hasattr(
+        model_config, 'pretrained_config') else model_config)
+    target = (getattr(model_config, 'modeling_v2_target', None) if hasattr(
+        model_config, 'pretrained_config') else None)
+
+    if isinstance(target, type):
+        get_req = getattr(target, 'requires_kv_cache_manager_v2', None)
+        if get_req is not None and get_req(pretrained_config):
+            return True, target
+        get_mgr = getattr(target, 'get_recurrent_kv_cache_manager_cls', None)
+        if get_mgr is not None and get_mgr(pretrained_config) is not None:
+            return True, target
+
     model_cls = resolve_model_class(pretrained_config)
     if model_cls is None:
         from tensorrt_llm._torch.modeling_v2 import \
             modeling_v2_recurrent_kv_cache_manager_cls
-        return modeling_v2_recurrent_kv_cache_manager_cls(pretrained_config)
-    get_cls = getattr(model_cls, 'get_recurrent_kv_cache_manager_cls', None)
-    if get_cls is None:
-        return None
-    return get_cls(pretrained_config)
+        if modeling_v2_recurrent_kv_cache_manager_cls(
+                pretrained_config) is not None:
+            return True, (target if isinstance(target, type) else None)
+        return False, None
+    get_req = getattr(model_cls, 'requires_kv_cache_manager_v2', None)
+    if get_req is not None and get_req(pretrained_config):
+        return True, model_cls
+    return False, model_cls
+
+
+def resolve_attention_backend_cls(model_config: Any) -> Optional[type]:
+    """Return the model-declared attention backend class for workspace queries.
+
+    Checks ``modeling_v2_target.get_attention_backend_cls`` first, then the
+    registered model class. VLM wrappers forward the hook to their text
+    decoder.
+
+    Args:
+        model_config: ``ModelConfig`` or a config stand-in carrying
+            ``pretrained_config`` and ``attn_backend``.
+
+    Returns:
+        The backend class that the model's layers build, or ``None`` to use
+        the default backend for ``model_config.attn_backend``.
+    """
+    attn_backend = getattr(model_config, 'attn_backend', 'TRTLLM')
+    return _resolve_target_or_model_hook(model_config,
+                                         'get_attention_backend_cls',
+                                         attn_backend)[0]
+
+
+def _declared_by_model(
+    hook_name: str,
+    pretrained_config: Any,
+    model_cls: Optional[type] = None,
+    *,
+    is_declared: Callable[[Any], bool] = lambda value: value is not None,
+    default: Any = None,
+) -> Any:
+    """Query ``hook_name`` on ``model_cls``, then on the config's registered class."""
+    if isinstance(model_cls, type):
+        hook = getattr(model_cls, hook_name, None)
+        if hook is not None:
+            value = hook(pretrained_config)
+            if is_declared(value):
+                return value
+    registered = resolve_model_class(pretrained_config)
+    if registered is not None and registered is not model_cls:
+        hook = getattr(registered, hook_name, None)
+        if hook is not None:
+            value = hook(pretrained_config)
+            if is_declared(value):
+                return value
+    return default
+
+
+def resolve_language_model_config(
+    pretrained_config: Any,
+    model_cls: Optional[type] = None,
+) -> Any:
+    """Return the language-model config for a composite config, or ``pretrained_config``."""
+    return _declared_by_model(
+        'get_language_model_config',
+        pretrained_config,
+        model_cls,
+        is_declared=lambda value: value is not None and value is
+        not pretrained_config,
+        default=pretrained_config,
+    )
+
+
+def resolve_num_mtp_layers(
+    pretrained_config: Any,
+    model_cls: Optional[type] = None,
+) -> Optional[int]:
+    """Return the model-declared physical MTP layer count, or ``None``."""
+    return _declared_by_model('get_num_mtp_layers', pretrained_config,
+                              model_cls)
+
+
+def resolve_mtp_hidden_size(
+    pretrained_config: Any,
+    model_cls: Optional[type] = None,
+) -> Optional[int]:
+    """Return the model-declared MTP hidden-state width, or ``None``."""
+    return _declared_by_model('get_mtp_hidden_size', pretrained_config,
+                              model_cls)
+
+
+def resolve_mamba_lora_projection_dims(
+    pretrained_config: Any,
+    model_cls: Optional[type] = None,
+) -> Optional[tuple[int, int]]:
+    """Return global ``(in_proj_size, inner_size)`` for Mamba2 LoRA modules, or ``None``."""
+    return _declared_by_model('get_mamba_lora_projection_dims',
+                              pretrained_config, model_cls)
 
 
 def is_model_arch_known(model_arch: str) -> bool:
@@ -1982,6 +2227,11 @@ def filter_weights(prefix, weights: Dict):
 
 
 _TORCH_COMPILE_WRAPPER_ATTR = "_orig_mod"
+
+
+def model_class_of(model: Any) -> type:
+    """Return the model's class, unwrapping a ``torch.compile`` wrapper."""
+    return type(getattr(model, _TORCH_COMPILE_WRAPPER_ATTR, model))
 
 
 def strip_torch_compile_wrapper(name: str) -> str:
