@@ -157,9 +157,12 @@ def _strategy_unavailable(*args, **kwargs):
 
 
 def _mock_nccl_ep_v02(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Model the v0.2 runtime contract required by these factory tests."""
+    """Model the v0.2 runtime contract and bypass the AUTO colocated NVLink P2P gate."""
     monkeypatch.setattr(communication_factory, "nccl_ep_supports_version", lambda _: True)
     monkeypatch.setattr(communication_factory, "nccl_ep_supports_group_timeout", lambda: True)
+    monkeypatch.setattr(
+        communication_factory, "get_nccl_ep_colocated_nvlink_unavailable_reason", lambda _: None
+    )
 
 
 def test_create_strategy_rejects_invalid_comm_timeout_before_selection(
@@ -905,3 +908,73 @@ def test_deepep_adapter_free_placeholders_cover_aligned_capacity():
     assert slots.dtype == torch.int32
     assert torch.all(slots == -1)
     torch.testing.assert_close(final_scales, torch.ones(8, 1))
+
+
+def test_auto_selection_skips_nccl_ep_without_colocated_nvlink_p2p(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AUTO returns AllGather directly without trying NcclEP or DeepEP when colocated NVLink P2P is absent."""
+    _mock_nccl_ep_v02(monkeypatch)
+    monkeypatch.setattr(communication_factory, "NVLinkOneSided", _strategy_unavailable)
+    monkeypatch.setattr(communication_factory, "NVLinkTwoSided", _strategy_unavailable)
+    monkeypatch.delenv("TRTLLM_CAN_USE_DEEP_EP", raising=False)
+    monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
+    nvlink_gate = Mock(return_value="EP rank 0: colocated EP peers lack NVLink P2P")
+    monkeypatch.setattr(
+        communication_factory, "get_nccl_ep_colocated_nvlink_unavailable_reason", nvlink_gate
+    )
+    constructor = Mock(side_effect=AssertionError("NcclEP should not be constructed"))
+    deep_ep = Mock(side_effect=RuntimeError("unavailable"))
+    deep_ep_ll = Mock(
+        MAX_TOP_K=communication_factory.DeepEPLowLatency.MAX_TOP_K,
+        side_effect=RuntimeError("unavailable"),
+    )
+    monkeypatch.setattr(communication_factory, "NcclEP", constructor)
+    monkeypatch.setattr(communication_factory, "DeepEP", deep_ep)
+    monkeypatch.setattr(communication_factory, "DeepEPLowLatency", deep_ep_ll)
+
+    model_config = _make_model_config()
+    strategy = communication_factory.CommunicationFactory.create_strategy(
+        model_config,
+        num_experts=32,
+        num_slots=32,
+        top_k=8,
+        expert_size_per_partition=16,
+        hidden_size=4096,
+    )
+    assert isinstance(strategy, AllGatherReduceScatter)
+    nvlink_gate.assert_called_once_with(model_config.mapping)
+    constructor.assert_not_called()
+    deep_ep.assert_not_called()
+    deep_ep_ll.assert_not_called()
+
+
+@pytest.mark.parametrize("via_env", [True, False], ids=["env_var", "argument"])
+def test_forced_nccl_ep_bypasses_colocated_nvlink_p2p_gate(
+    monkeypatch: pytest.MonkeyPatch, via_env: bool
+) -> None:
+    """Explicit NCCL_EP overrides still work without colocated NVLink P2P."""
+    _mock_nccl_ep_v02(monkeypatch)
+    monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
+    nvlink_check = Mock(side_effect=AssertionError("AUTO NVLink gate must not run when forced"))
+    monkeypatch.setattr(
+        communication_factory, "get_nccl_ep_colocated_nvlink_unavailable_reason", nvlink_check
+    )
+    monkeypatch.setattr(communication_factory, "NcclEP", _FakeNcclEP)
+    kwargs = {}
+    if via_env:
+        monkeypatch.setenv("TRTLLM_FORCE_COMM_METHOD", "NCCL_EP")
+    else:
+        kwargs["communication_method"] = "NCCL_EP"
+
+    strategy = communication_factory.CommunicationFactory.create_strategy(
+        _make_model_config(),
+        num_experts=32,
+        num_slots=32,
+        top_k=8,
+        expert_size_per_partition=16,
+        hidden_size=4096,
+        **kwargs,
+    )
+    assert isinstance(strategy, _FakeNcclEP)
+    nvlink_check.assert_not_called()

@@ -13,6 +13,7 @@ to PyExecutor, including:
 """
 
 import gc
+import math
 import threading
 import time
 import types
@@ -1101,12 +1102,34 @@ def test_sparse_offload_admission_fails_only_prefill_request(
     assert executor._handle_errors.call_count == int(offload)
 
 
-@pytest.mark.parametrize("bad_id", [-1, 10])
-def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
+# Every submission route narrows a bias to float32: from this magnitude it rounds to inf, and
+# just below it to float32 max.
+_FLOAT32_OVERFLOW = 2.0**128 - 2.0**103
+_LARGEST_FINITE_BIAS = math.nextafter(_FLOAT32_OVERFLOW, 0.0)
+
+
+@pytest.mark.parametrize(
+    "bad_entry, message",
+    [
+        ((-1, 1.0), "Embedding bias index must be in [0, 9]"),
+        ((10, 1.0), "Embedding bias index must be in [0, 9]"),
+        ((5, float("inf")), "Embedding bias values must be finite in float32"),
+        ((5, -1e39), "Embedding bias values must be finite in float32"),
+        ((5, _FLOAT32_OVERFLOW), "Embedding bias values must be finite in float32"),
+        ((5, -_FLOAT32_OVERFLOW), "Embedding bias values must be finite in float32"),
+        ((5, 1e39), "Embedding bias values must be finite in float32"),
+        ((5, float("nan")), "Embedding bias values must be finite in float32"),
+    ],
+)
+def test_embedding_bias_rejection_is_per_request(
+    bad_entry: tuple[int, float], message: str
+) -> None:
     model = types.SimpleNamespace(embedding_bias_vocab_size=10)
     requests = [_make_admission_request(i) for i in range(3)]
-    for request, token_id in zip(requests, (0, bad_id, 9)):
-        request.py_embedding_bias = ((token_id, 1.0),)
+    for request, entry in zip(
+        requests, ((0, -_LARGEST_FINITE_BIAS), bad_entry, (9, _LARGEST_FINITE_BIAS))
+    ):
+        request.py_embedding_bias = (entry,)
     executor = _make_admission_executor(model, requests)
     executor._num_embeddings = None
     executor._validate_embedding_bias = types.MethodType(
@@ -1116,7 +1139,27 @@ def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
     assert PyExecutor._fetch_and_activate_new_requests(executor) == [requests[0], requests[2]]
     assert executor.active_requests == [requests[0], requests[2]]
     executor._handle_errors.assert_called_once_with(
-        "Embedding bias index must be in [0, 9]", requests=[requests[1]], charge_budget=False
+        message, requests=[requests[1]], charge_budget=False
+    )
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), 1e39, _FLOAT32_OVERFLOW, -_FLOAT32_OVERFLOW])
+def test_embedding_bias_values_are_checked_without_a_vocabulary_size(bad_value: float) -> None:
+    requests = [_make_admission_request(i) for i in range(2)]
+    # Without a vocabulary size an index is not checked.
+    requests[0].py_embedding_bias = ((10**6, _LARGEST_FINITE_BIAS), (7, -_LARGEST_FINITE_BIAS))
+    requests[1].py_embedding_bias = ((5, bad_value),)
+    executor = _make_admission_executor(types.SimpleNamespace(), requests)
+    executor._num_embeddings = None
+    executor._validate_embedding_bias = types.MethodType(
+        PyExecutor._validate_embedding_bias, executor
+    )
+
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [requests[0]]
+    executor._handle_errors.assert_called_once_with(
+        "Embedding bias values must be finite in float32",
+        requests=[requests[1]],
+        charge_budget=False,
     )
 
 
@@ -3209,6 +3252,7 @@ def test_idle_entry_refreshes_load_before_waiting():
 def test_capacity_and_load_use_the_same_pool_group_units():
     class Manager:
         tokens_per_block = 32
+        capacity_tokens_per_block = 128
         blocks_in_primary_pool = 100
 
         def get_primary_block_counts(self):
@@ -3218,7 +3262,11 @@ def test_capacity_and_load_use_the_same_pool_group_units():
     executor._kv_load_tracker.record_local(
         executor._kv_load_tracker.sample(executor._kv_cache_capacity)
     )
-    assert executor.get_kv_cache_capacity()["maxNumBlocks"] == 200
+    assert executor.get_kv_cache_capacity() == {
+        "maxNumBlocks": 200,
+        "tokensPerBlock": 128,
+        "maxNumTokens": 25600,
+    }
     assert executor.get_kv_cache_load()["totalKvBlocks"] == 200
     assert executor.get_kv_cache_load()["usedKvBlocks"] == 150
 
@@ -3226,6 +3274,7 @@ def test_capacity_and_load_use_the_same_pool_group_units():
 def test_kv_pool_rebalance_refreshes_capacity_without_mixing_discovery_metadata():
     class Manager:
         tokens_per_block = 32
+        capacity_tokens_per_block = tokens_per_block
 
         def __init__(self):
             self.total_blocks = 100

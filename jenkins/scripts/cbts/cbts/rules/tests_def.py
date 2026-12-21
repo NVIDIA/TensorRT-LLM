@@ -110,10 +110,6 @@ _GLM_SM107_UNIT_DIR = (
 # These additive associations cover component tests in both category/ and
 # ops/category/. Function/class-scoped changes keep their precise AST anchors.
 MODELING_V2_TEST_GROUPS: dict[str, tuple[str, ...]] = {
-    "tests/unittest/_torch/moe/megamoe_staging_test_utils.py": (
-        "unittest/_torch/modeling_v2/models/glm_moe_dsa/"
-        "glm_5_2_nvfp4__sm_107__high_throughput/ops/moe/test_modeling_v2_megamoe_staging.py",
-    ),
     "tests/unittest/_torch/modeling_v2/moe/_fp4_moe_test_utils.py": (
         "unittest/_torch/modeling_v2",
     ),

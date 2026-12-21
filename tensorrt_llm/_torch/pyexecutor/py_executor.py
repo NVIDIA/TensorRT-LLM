@@ -141,6 +141,8 @@ from .error_classification import ErrorBudget
 from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
                                      ExecutorRequestQueue,
                                      RequestAdmissionState, RequestQueueItem)
+from .forward_hot_reload import (CONTROL_HANDLER,
+                                 initialize_worker_reload_control)
 from .gpu_keepalive import GpuKeepalive
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .handle_additional_outputs import HandleAdditionalOutputs
@@ -385,6 +387,7 @@ PROFILE_TRACE_ENV_VAR_NAME = "TLLM_TORCH_PROFILE_TRACE"
 # A failed backend may still hold raw DMA pointers. Outer worker shutdown drops
 # its engine reference and runs GC, so ownership must outlive that worker.
 _failed_kv_connector_executors: dict[int, "PyExecutor"] = {}
+_failed_forward_hot_reload_executors: dict[int, "PyExecutor"] = {}
 
 
 def _validate_connector_admission(connector: Optional[KvCacheConnectorManager],
@@ -476,6 +479,11 @@ PROFILE_LOG_RANKS_ENV_VAR_NAME = "TLLM_PROFILE_LOG_RANKS"
 # replay all generated tokens in PyTorch instead of inheriting TRT build-time
 # max_input_len truncation.
 _UNBOUNDED_PAUSE_MAX_INPUT_LEN = 0x7fffffff
+
+# The magnitude from which a value rounds to inf in float32: float32 max plus half its spacing
+# there (2**128 - 2**103, exact in float64). The bound of an embedding bias value, which every
+# submission route narrows to float32 (read per bias entry).
+_FLOAT32_OVERFLOW = 2.0**128 - 2.0**103
 
 # Period of the native MPI progress thread that pipeline-parallel ranks run;
 # a value <= 0 disables the thread, and a value above the maximum is malformed.
@@ -2222,6 +2230,8 @@ class PyExecutor:
         # Serialize the group protocol independently of the local scheduler
         # boundary, which a checkpoint can retain across multiple RPC calls.
         self._sleep_wakeup_lock = threading.Lock()
+        self._forward_hot_reload = None
+        self._control_handlers: dict[str, Callable[[Optional[str]], None]] = {}
         self._control_action_lock = threading.Lock()
         self.checkpoint: Optional["NativeCheckpoint"] = None
 
@@ -2978,8 +2988,22 @@ class PyExecutor:
                 if not crashed:
                     # A rank whose loop ends without its own shutdown() -- a
                     # follower under the RPC orchestrator's rank-local
-                    # shutdown -- still leaves the monitor. A crashed rank is
-                    # about to be killed and skips it.
+                    # shutdown -- still leaves the monitor and hot-reload state.
+                    # A crashed rank is about to be killed and skips it.
+                    if getattr(getattr(self, "dist", None), "rank", 0) != 0:
+                        try:
+                            hot_reload = getattr(self, "_forward_hot_reload",
+                                                 None)
+                            if hot_reload is not None and getattr(
+                                    hot_reload, "can_close", lambda: True)():
+                                from tensorrt_llm._torch.custom_ops.torch_custom_ops import \
+                                    MoERunner
+                                MoERunner.clear_all_workspaces()
+                            self._close_forward_hot_reload()
+                        except BaseException as exc:
+                            logger.warning(
+                                f"Forward hot reload follower cleanup failed: {exc}"
+                            )
                     self._release_memory_monitor()
                 if crashed:
                     # Peers cannot make progress without this rank's loop:
@@ -3200,25 +3224,47 @@ class PyExecutor:
         from tensorrt_llm._torch.moe.fused_moe.communication.base import \
             CheckpointBlockable
 
-        blockers = []
-        for resource in self._mnnvl_checkpoint_resources(
-                list(ExecutorMemoryType)):
+        blockers: set[str] = set()
+
+        def check(resource: object) -> None:
             if not isinstance(resource, CheckpointBlockable):
-                continue
+                return
             reason = resource.checkpoint_blocked_reason()
             if reason is not None:
-                blockers.append(reason)
+                blockers.add(reason)
+
+        for resource in self._mnnvl_checkpoint_resources(
+                list(ExecutorMemoryType)):
+            check(resource)
+
+        # Fused MoE workspaces can veto sleep without MNNVL hooks.
+        for engine in (self.model_engine, self.draft_model_engine):
+            model = getattr(engine, "model", None)
+            if model is None:
+                continue
+            for module in model.modules():
+                workspace = getattr(module, "workspace", None)
+                if workspace is not None:
+                    check(workspace)
 
         if blockers:
             raise ValueError(
                 "sleep_config was requested, but the engine holds a resource that "
-                "cannot be checkpointed: " + "; ".join(sorted(set(blockers))) +
-                ". "
+                "cannot be checkpointed: " + "; ".join(sorted(blockers)) + ". "
                 "Remove sleep_config to keep the current configuration.")
 
     def start_worker(self):
         with self.worker_lock:
             if not self.worker_started:
+                if not self.is_warmup:
+                    reload_comm = (mpi_comm() if self.dist.world_size > 1
+                                   and not self._disable_mpi else None)
+                    self._forward_hot_reload = initialize_worker_reload_control(
+                        self, reload_comm)
+                    if self._forward_hot_reload is not None:
+                        getattr(self, "_control_handlers",
+                                {})[CONTROL_HANDLER] = (
+                                    self._run_forward_hot_reload_safe_point)
                 if self.checkpoint is not None:
                     self.checkpoint.start()
                 # Model/KV-cache/transceiver construction can create threads
@@ -3533,10 +3579,10 @@ class PyExecutor:
         """
         for request in requests:
             self._check_benchmark_schedule_request(request)
-        req_ids = self.executor_request_queue.enqueue_requests(requests)
-        if result_wait_queue is not None:
-            self._response_channel.register(req_ids, result_wait_queue)
-        return req_ids
+        waiter = None if result_wait_queue is None else (self._response_channel,
+                                                         result_wait_queue)
+        return self.executor_request_queue.enqueue_requests(requests,
+                                                            waiter=waiter)
 
     @staticmethod
     def _non_dummy_request_ids(requests: Iterable[LlmRequest]) -> List[int]:
@@ -4007,6 +4053,13 @@ class PyExecutor:
             # synchronization and allocator teardown can touch DMA-owned memory
             # or hang on a failed device, so retain the whole execution state.
             return False
+        hot_reload = getattr(self, "_forward_hot_reload", None)
+        if hot_reload is not None and not getattr(hot_reload, "can_close",
+                                                  lambda: True)():
+            # An installation that failed mid-capture retains GPU state and
+            # refuses close(); fail before MoERunner.clear_all_workspaces() so
+            # workspaces referenced by live/retained graphs are not freed early.
+            self._close_forward_hot_reload()
         if release_model_owned_graphs:
             # The C++ MoE runners are cached for the whole process and keep
             # their GPU workspaces between calls, so a later executor in the
@@ -4017,6 +4070,8 @@ class PyExecutor:
             from tensorrt_llm._torch.custom_ops.torch_custom_ops import \
                 MoERunner
             MoERunner.clear_all_workspaces()
+        if getattr(self, "_forward_hot_reload", None) is not None:
+            self._close_forward_hot_reload()
         # Release CUDA graphs before resource managers free their GPU memory.
         # Resource managers (e.g. SuffixAutomatonManager) allocate GPU workspace
         # that is referenced by raw pointers inside captured CUDA graphs.  If
@@ -4091,6 +4146,26 @@ class PyExecutor:
             for manager_type in preserved_types
         ]
         self._shutdown_resource_managers(preserved)
+
+    def _close_forward_hot_reload(self) -> None:
+        """Close candidate owners before model graphs/cache managers are destroyed."""
+        control = getattr(self, "_forward_hot_reload", None)
+        if control is None:
+            return
+        try:
+            control.close()
+        except BaseException:
+            # Failed device work may still reference graph-backed resources.
+            _failed_forward_hot_reload_executors[id(self)] = self
+            raise
+        _failed_forward_hot_reload_executors.pop(id(self), None)
+        getattr(self, "_control_handlers", {}).pop(CONTROL_HANDLER, None)
+        self._forward_hot_reload = None
+
+    def _run_forward_hot_reload_safe_point(self,
+                                           control_id: Optional[str]) -> None:
+        self._synchronize_forward_hot_reload()
+        self._forward_hot_reload.execute_safe_point(control_id or "")
 
     @staticmethod
     def _shutdown_resource_managers(managers) -> None:
@@ -4199,17 +4274,24 @@ class PyExecutor:
             self._terminal_model_engines = ()
 
     def release_rank_local_caches(self) -> None:
-        """Release stream-scoped FC12 caches and process-wide MegaMoE scratch buffers."""
+        """Release rank-local process caches and process-wide MegaMoE scratch buffers."""
+        device = self.execution_stream.device
+        device_index = device.index if hasattr(device, "index") else int(device)
+        stream_handle = int(self.execution_stream.cuda_stream)
+
         shared_fc12 = sys.modules.get(
             "tensorrt_llm._torch.moe.kernels.megamoe_shared_fc12")
         if shared_fc12 is not None:
-            device = self.execution_stream.device
-            device_index = device.index if hasattr(device,
-                                                   "index") else int(device)
             shared_fc12.release_shared_fc12_cache(
                 device_index,
-                stream_handle=int(self.execution_stream.cuda_stream),
+                stream_handle=stream_handle,
             )
+
+        csa2_mod = sys.modules.get(
+            "tensorrt_llm._torch.attention.backends.sparse.csa2.module")
+        if csa2_mod is not None:
+            csa2_mod.release_o_a_input_workspaces(device_index=device_index)
+
         if not has_live_py_executors():
             shared_expert = sys.modules.get(
                 "tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert")
@@ -4402,6 +4484,7 @@ class PyExecutor:
         new_tags = set(ExecutorMemoryType(tag)
                        for tag in tags) - self._sleeping_memory_tags
         self._sleeping_memory_tags.update(new_tags)
+        self._notify_graph_runners_of_memory_change(new_tags)
         if ExecutorMemoryType.KV_CACHE in new_tags and self._kv_memory_resources(
         ):
             self._release_sleep_internal_caches()
@@ -4429,6 +4512,19 @@ class PyExecutor:
                 raise
         self._pp_rebalance_drain_iters = None
 
+    def _notify_graph_runners_of_memory_change(
+            self, tags: set[ExecutorMemoryType] | tuple[str, ...]) -> None:
+        tag_set = {ExecutorMemoryType(t) for t in tags}
+        engines = []
+        if ExecutorMemoryType.MODEL_ENGINE_MAIN in tag_set:
+            engines.append(getattr(self, "model_engine", None))
+        if ExecutorMemoryType.MODEL_ENGINE_DRAFT in tag_set:
+            engines.append(getattr(self, "draft_model_engine", None))
+        for engine in engines:
+            cgr = getattr(engine, "cuda_graph_runner", None)
+            if cgr is not None and hasattr(cgr, "on_engine_memory_change"):
+                cgr.on_engine_memory_change()
+
     def materialize_memory(self, tags: tuple[str, ...]) -> None:
         """Restore native KV pools after tagged auxiliary buffers are available.
 
@@ -4441,6 +4537,7 @@ class PyExecutor:
         Raises:
             Exception: Backing or binding restoration failed. Keep admission closed.
         """
+        self._notify_graph_runners_of_memory_change(tags)
         if (ExecutorMemoryType.KV_CACHE in tags
                 and ExecutorMemoryType.KV_CACHE in self._sleeping_memory_tags
                 and self._kv_memory_resources()):
@@ -4564,7 +4661,7 @@ class PyExecutor:
                                "get_primary_block_counts", None)
         if callable(block_counts):
             _, max_num_blocks = block_counts(kv_cache_manager)
-            tokens_per_block = kv_cache_manager.tokens_per_block
+            tokens_per_block = kv_cache_manager.capacity_tokens_per_block
         else:
             kv_stats = kv_cache_manager.get_kv_cache_stats()
             max_num_blocks = getattr(kv_stats, "max_num_blocks", 0)
@@ -4635,10 +4732,10 @@ class PyExecutor:
         Enqueue a new request.
         """
         self._check_benchmark_schedule_request(request)
-        req_id = self.executor_request_queue.enqueue_request(request)
-        if result_wait_queue is not None:
-            self._response_channel.register([req_id], result_wait_queue)
-        return req_id
+        waiter = None if result_wait_queue is None else (self._response_channel,
+                                                         result_wait_queue)
+        return self.executor_request_queue.enqueue_request(request,
+                                                           waiter=waiter)
 
     def set_resource_governor_queue(self, queue):
         """Swap the queue used by ResourceGovernor.
@@ -9427,7 +9524,11 @@ class PyExecutor:
             f"This may indicate a race condition or improper control request handling."
         )
 
+        from .forward_hot_reload_state import transfers_idle
+
         pending = self.control_requests[0]
+        strict_transfer_drain = bool(
+            getattr(pending, "control_strict_transfer_drain", False))
 
         # Under disaggregated serving a context-only request leaves both queues
         # the moment its forward ends: start_transfer() frees its scheduler slot
@@ -9449,6 +9550,8 @@ class PyExecutor:
         if pending.control_requires_drain:
             drained = self._control_drain_ready(transfers_in_flight,
                                                 connector_pending)
+            if strict_transfer_drain:
+                drained = drained and transfers_idle(self)
             if (self.enable_attention_dp and self.dist.world_size != 1
                     or self._dist_size(self.dist, "tp_size") > 1):
                 # Attention-DP ranks drain independently (per-rank queues). A
@@ -9479,6 +9582,17 @@ class PyExecutor:
         self._retire_inflight_batch_for_control()
         self.control_requests.pop(0)
         control_id = getattr(pending, "control_id", None)
+        handler_name = getattr(pending, "control_handler", None)
+        if handler_name is not None:
+            handler = getattr(self, "_control_handlers", {}).get(handler_name)
+            if handler is None:
+                raise RuntimeError(
+                    f"Unregistered control handler {handler_name!r} for "
+                    f"control request {control_id!r}")
+            detector = getattr(self, "hang_detector", None)
+            with detector.pause() if detector is not None else nullcontext():
+                handler(control_id)
+            return
         self._active_control_id = control_id
         pending_abort = self._pop_sleep_wakeup_abort(control_id,
                                                      acknowledge=True)
@@ -10031,6 +10145,15 @@ class PyExecutor:
             ValueError: If a timed control has no identity for late cancellation.
         """
 
+        # Never run while a forward hot reload is in flight or a PD transaction
+        # is held. BaseWorker sleep/wakeup reach here holding
+        # _sleep_wakeup_lock, which hot reload also takes, so the state cannot
+        # change between this check and the action.
+        reload_control = getattr(self, "_forward_hot_reload", None)
+        if (reload_control is not None
+                and reload_control.status()["state"] != "READY"):
+            raise RuntimeError("Forward hot reload is held or unavailable; "
+                               "control action rejected")
         if timeout is not None and control_id is None:
             raise ValueError("Timed scheduler control requires a control ID.")
         owner = checkpoint_owner is not None and checkpoint_owner is self.checkpoint
@@ -10075,6 +10198,11 @@ class PyExecutor:
                 self.control_action_done.set()
         finally:
             self._control_action_lock.release()
+
+    def _synchronize_forward_hot_reload(self):
+        """Wait for input copies and every device stream before graph/state changes."""
+        self._wait_for_model_engine_input_copy()
+        torch.cuda.synchronize()
 
     def _wait_for_model_engine_input_copy(self):
         self.model_engine.wait_for_input_copy()
@@ -10763,15 +10891,16 @@ class PyExecutor:
             # Targets without lm_head can expose their unpadded output vocabulary.
             vocab_size = getattr(self.model_engine.model,
                                  "embedding_bias_vocab_size", None)
-        if vocab_size is None:
-            return
 
         for idx, val in embedding_bias:
-            if not 0 <= idx < vocab_size:
+            # Without a known vocabulary the indices go unchecked; the values never do.
+            if vocab_size is not None and not 0 <= idx < vocab_size:
                 raise ValueError(
                     f"Embedding bias index must be in [0, {vocab_size - 1}]")
-            if not math.isfinite(val):
-                raise ValueError("Embedding bias values must be finite")
+            # The bias tables hold float32.
+            if not math.isfinite(val) or abs(val) >= _FLOAT32_OVERFLOW:
+                raise ValueError(
+                    "Embedding bias values must be finite in float32")
 
     def _validate_encoder_output_len(self, request: LlmRequest) -> None:
         """Reject an encoder input that no iteration can serve.
@@ -12358,7 +12487,11 @@ class PyExecutor:
         """
         if not self.canceled_req_ids:
             return
-        cancelled_ids = set(self.canceled_req_ids)
+        # A cancellation held across fetches (a deferred connector load) must
+        # not rescan the queue each fetch: walk it only when one is queued.
+        cancelled_ids = waiting_queue.queued_load.queued(self.canceled_req_ids)
+        if not cancelled_ids:
+            return
         cancelled_items = [
             item for item in waiting_queue
             if item.id in cancelled_ids and item.request is not None

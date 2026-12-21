@@ -1529,6 +1529,7 @@ def test_v2_layer_spec_costing_preserves_sink_and_reuse_policy() -> None:
     manager._has_cp_helix = False
     manager.max_attention_window_vec = [128, 128, 128, None]
     manager.tokens_per_block = 64
+    manager._ledger_tokens_per_block = 64
     manager.max_batch_size = 2
     manager.max_num_tokens = 256
     manager._generation_kv_capacity_headroom = 1
@@ -1641,6 +1642,7 @@ def test_v2_quota_from_max_tokens_models_context_swa_scratch(preemption):
     manager.pp_layers = [4, 5, 6]
     manager.max_attention_window_vec = [128, 128, None]
     manager.tokens_per_block = 64
+    manager._ledger_tokens_per_block = 64
     manager.max_batch_size = 4
     manager.gen_preemption_headroom = 2 if preemption else 0
     manager.max_num_tokens = 1000
@@ -3117,6 +3119,7 @@ def test_cache_estimation_uses_fraction_only_for_active_disagg_helix(
     model_engine.model.model_config.attn_backend = "TRTLLM"
     model_engine.model.model_config.is_encoder_decoder = False
     model_engine.model.model_config.quant_config = None
+    model_engine.model.model_config.pretrained_config.architectures = None
     model_engine.attn_runtime_features = AttentionRuntimeFeatures(chunked_prefill=True)
     model_engine.mm_encoder_output_budget_bytes = None
     model_engine.mm_encoder_cache = None
