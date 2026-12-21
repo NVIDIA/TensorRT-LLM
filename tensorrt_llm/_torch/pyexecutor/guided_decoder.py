@@ -1250,18 +1250,24 @@ class GuidedDecoder:
 def _disable_torch_native_cuda_overrides() -> None:
     """Deregister PyTorch `torch._native` Python CUDA op overrides if present.
 
-    PyTorch `torch._native` registers Python `torch.library` routers at the
-    `CUDA` dispatch key (e.g. `aten::bmm`, `aten::scatter_add_`, `aten::topk`)
-    whose fallback invokes `SafeKernelFunction::call` -> `cuLaunchKernel` while
-    holding the Python GIL. If a CUDA host function callback is pending on the
-    stream and the launch queue fills up, the launch thread spins holding the
-    GIL while the callback waits to acquire the GIL.
+    PyTorch `torch._native` registers Python routers at the `CUDA` dispatch
+    key, such as `aten::bmm`, `aten::scatter_add_`, and `aten::topk`.
+    Their fallback calls `SafeKernelFunction::call` and `cuLaunchKernel` while
+    holding the Python GIL.
+    If a CUDA host function is pending and the launch queue fills, the launch
+    thread spins while holding the GIL.
+    The callback then waits forever to acquire the GIL.
     """
     try:
         from torch._native.registry import deregister_op_overrides
     except ImportError:
         return
     deregister_op_overrides(disable_dispatch_keys="CUDA")
+    logger.info_once(
+        "Disabled torch._native CUDA op overrides for CapturableGuidedDecoder; "
+        "stock ATen CUDA kernels apply process-wide.",
+        key="disable_torch_native_cuda_overrides",
+    )
 
 
 class CapturableGuidedDecoder(GuidedDecoder):
@@ -1319,6 +1325,9 @@ class CapturableGuidedDecoder(GuidedDecoder):
         # waits for a guided callback that needs the GIL. This can deadlock
         # any model on a single rank. Disabling these overrides affects all
         # PyTorch callers in this process, including unconstrained requests.
+        # Deregistration destroys the router libraries, so callers must build
+        # this decoder before concurrent CUDA dispatch in the same process.
+        # We run it here instead of at import to keep non-guided workloads fast.
         _disable_torch_native_cuda_overrides()
 
     def _drain_host_functions(self) -> None:

@@ -952,6 +952,8 @@ ignore-missing-imports = [
     "cosmos_guardrail.*",
     "torchaudio",
     "torchaudio.*",
+    "torch._native",
+    "torch._native.*",
     "av",
     "av.*",
     "smg_grpc_proto",

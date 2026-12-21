@@ -1099,10 +1099,9 @@ class DecoderRunner(ScheduledModelRunner):
                     )
                 )
             captures_model_body = self._graphs.captures_model_body(graph_key)
-            # Eager forwards and multimodal encoders can hold the GIL while waiting on the device
-            # (e.g. native extensions or cuDNN plan builders), so the host functions of the
-            # previous graph replay must run first.
-            if graph_key is None or needs_multimodal_encoder(inputs.get("multimodal_params")):
+            # The encoder can hold the GIL while it waits on the device, so the host functions of
+            # the previous graph replay must run first.
+            if needs_multimodal_encoder(inputs.get("multimodal_params")):
                 drain_captured_hostfuncs()
             with (
                 self._maybe_bypass_torch_compile(bypass=context_plan is not None),

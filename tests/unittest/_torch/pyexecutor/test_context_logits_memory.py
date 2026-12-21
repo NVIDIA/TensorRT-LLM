@@ -432,7 +432,6 @@ def test_decoder_keeps_graph_replay_unless_bounded_projection_is_active(
 
     from transformers import Cohere2Config
 
-    from tensorrt_llm._torch import hostfunc
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.models.modeling_cohere2 import Cohere2ForCausalLM
     from tensorrt_llm._torch.modules.context_logits import context_logits_scope
@@ -484,16 +483,8 @@ def test_decoder_keeps_graph_replay_unless_bounded_projection_is_active(
     replay = Mock(return_value=outputs)
     forward = Mock(return_value=outputs)
 
-    # A previous graph left guided callbacks pending on the stream.
-    replay_event = Mock()
-    monkeypatch.setattr(hostfunc, "_replay_event", replay_event)
-
     def run(graph_key, inputs, run_model, postprocess_inputs, **kwargs):
-        if graph_key is not None:
-            return replay()
-        # The text-only eager forward must wait before entering the model.
-        replay_event.synchronize.assert_called_once_with()
-        return run_model(inputs)
+        return replay() if graph_key is not None else run_model(inputs)
 
     graphs = SimpleNamespace(
         attention_dp_execution_batch=lambda value, *args: value,
@@ -562,7 +553,6 @@ def test_decoder_keeps_graph_replay_unless_bounded_projection_is_active(
         replay.assert_not_called()
     else:
         replay.assert_called_once()
-        replay_event.synchronize.assert_not_called()
         forward.assert_not_called()
     if promoted_final_context and not bounded:
         inputs.record_promoted_iter_states.assert_called_once_with(batch)

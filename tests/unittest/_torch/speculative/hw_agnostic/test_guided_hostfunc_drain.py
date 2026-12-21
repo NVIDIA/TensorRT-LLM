@@ -34,7 +34,6 @@ work. An eager forward with no constrained request enqueues none, still drains
 a replayed graph, and cannot be captured.
 """
 
-import builtins
 import sys
 import types
 from queue import Queue
@@ -318,6 +317,8 @@ def test_skip_drafting_routes_through_the_guided_helper():
 
 def test_disable_torch_native_cuda_overrides_deregisters_cuda(monkeypatch):
     """When `torch._native.registry` is available, deregister its CUDA overrides."""
+    # Use CPU-only mocks so pre-merge tests run without a GPU or NGC PyTorch.
+    # Remove this mock test if a GPU subprocess deadlock test replaces it.
     deregister = MagicMock(name="deregister_op_overrides")
     fake_registry = types.ModuleType("torch._native.registry")
     fake_registry.deregister_op_overrides = deregister
@@ -333,15 +334,7 @@ def test_disable_torch_native_cuda_overrides_deregisters_cuda(monkeypatch):
 
 def test_disable_torch_native_cuda_overrides_noop_when_absent(monkeypatch):
     """Older PyTorch builds without `torch._native` must be a clean no-op."""
-    real_import = builtins.__import__
-
-    def fake_import(name, *args, **kwargs):
-        if name == "torch._native.registry":
-            raise ImportError("no torch._native")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.delitem(sys.modules, "torch._native.registry", raising=False)
-    monkeypatch.setattr(builtins, "__import__", fake_import)
+    monkeypatch.setitem(sys.modules, "torch._native.registry", None)
 
     _disable_torch_native_cuda_overrides()
 
