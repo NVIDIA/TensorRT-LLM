@@ -8376,7 +8376,6 @@ def test_deferred_shm_reaper_drops_entries_when_pid_namespace_mismatch_revealed(
 @pytest.mark.cpu_only
 def test_remote_mpi_comm_session_client_submit_sync_serializes_concurrent_calls():
     """Concurrent submit_sync() calls on the shared client must not swap FIFO responses."""
-    import time
     from collections import deque
 
     from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionClient
@@ -8384,9 +8383,6 @@ def test_remote_mpi_comm_session_client_submit_sync_serializes_concurrent_calls(
     class _FifoPairQueue:
         def __init__(self) -> None:
             self._responses: deque[list[str]] = deque()
-            self.first_sent = threading.Event()
-            self.release_first_poll = threading.Event()
-            self._send_count = 0
 
         def _prepare_data(self, obj):
             return obj
@@ -8394,31 +8390,69 @@ def test_remote_mpi_comm_session_client_submit_sync_serializes_concurrent_calls(
         def send_raw(self, frame) -> None:
             tag = frame.args[0]
             self._responses.append([tag])
-            self._send_count += 1
-            if self._send_count == 1:
-                self.first_sent.set()
 
         def poll(self, _timeout: float) -> bool:
-            if self._send_count == 1:
-                self.release_first_poll.wait(timeout=2.0)
             return bool(self._responses)
 
         def get(self):
             return self._responses.popleft()
 
+    fake_queue = _FifoPairQueue()
+    release_first_poll = threading.Event()
+    first_poll_entered = threading.Event()
+    b_contending = threading.Event()
+
+    class _TrackingLock:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self._entries = 0
+            self._count_lock = threading.Lock()
+            self.unexpected_uncontended = False
+
+        def __enter__(self):
+            with self._count_lock:
+                self._entries += 1
+                entry = self._entries
+            if entry == 2:
+                # Thread A is gated in poll(); if the lock does not cover both
+                # submit() and poll(), thread B acquires immediately and fails.
+                if self._lock.acquire(blocking=False):
+                    self.unexpected_uncontended = True
+                    b_contending.set()
+                    return self
+                b_contending.set()
+            self._lock.acquire()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self._lock.release()
+            return False
+
+    tracking_lock = _TrackingLock()
     client = object.__new__(RemoteMpiCommSessionClient)
     client.addr = "inproc://sync-serialization-test"
-    client.queue = _FifoPairQueue()
+    client.queue = fake_queue
     client._is_shutdown = False
     client._pending_responses = []
     client._worker_death = None
     client._worker_death_unreported = False
     client._io_lock = threading.Lock()
-    client._sync_request_lock = threading.Lock()
+    setattr(client, "_sync_request_lock", tracking_lock)
+
+    orig_poll = RemoteMpiCommSessionClient.poll
+
+    def _gated_poll(self):
+        # Gate before acquiring _io_lock so an unserialized submit_sync() lets
+        # thread B enter send_raw()+poll() ahead of thread A and swap FIFO replies.
+        if not first_poll_entered.is_set():
+            first_poll_entered.set()
+            release_first_poll.wait(timeout=2.0)
+        return orig_poll(self)
+
+    setattr(client, "poll", _gated_poll.__get__(client, RemoteMpiCommSessionClient))
 
     results: dict[str, list[str]] = {}
     errors: list[BaseException] = []
-    b_started = threading.Event()
 
     def _run_a() -> None:
         try:
@@ -8427,8 +8461,7 @@ def test_remote_mpi_comm_session_client_submit_sync_serializes_concurrent_calls(
             errors.append(exc)
 
     def _run_b() -> None:
-        assert client.queue.first_sent.wait(timeout=2.0)
-        b_started.set()
+        assert first_poll_entered.wait(timeout=2.0)
         try:
             results["B"] = client.submit_sync(lambda x: x, "B")
         except BaseException as exc:  # noqa: BLE001
@@ -8438,14 +8471,14 @@ def test_remote_mpi_comm_session_client_submit_sync_serializes_concurrent_calls(
     t_b = threading.Thread(target=_run_b)
     t_a.start()
     t_b.start()
-    assert b_started.wait(timeout=2.0)
-    # Give thread B a chance to contend on _sync_request_lock before releasing A's poll.
-    time.sleep(0.05)
-    client.queue.release_first_poll.set()
+    assert first_poll_entered.wait(timeout=2.0)
+    assert b_contending.wait(timeout=2.0)
+    release_first_poll.set()
     t_a.join(timeout=5.0)
     t_b.join(timeout=5.0)
 
     assert not t_a.is_alive() and not t_b.is_alive()
+    assert not tracking_lock.unexpected_uncontended
     assert not errors
     assert results == {"A": ["A"], "B": ["B"]}
 
@@ -8494,8 +8527,6 @@ def test_supervised_attached_frontend_shutdown_preserves_first_error_when_result
     frontend._thinking_lock = threading.Lock()
     frontend._request_sender = None
     frontend._frontend_postproc_pool = None
-    frontend._admin_client = None
-    frontend._control_queue = None
     frontend._error_queue = None
     frontend._result_queue_close_deferred = False
     frontend._result_queue_close_state = "none"
