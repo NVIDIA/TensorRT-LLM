@@ -19,9 +19,10 @@ CI keeps only test entries containing ``visual_gen/``, still run it.
 """
 
 import pytest
-from test_common.serve.app_factory import isolated_serve_env
+from test_common.serve.app_factory import AggConfig, isolated_serve_env
 from test_common.serve.routes import VISUAL_GEN_CONFIGS, effective_routes
 
+from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
 from tensorrt_llm.serve.middleware.body_limit import RequestBodyLimitMiddleware
 
@@ -59,3 +60,22 @@ def test_routes_come_from_ops_system_visual_gen(config, tmp_path, monkeypatch):
             "bodies from the disaggregated frontend"
         )
         assert route.endpoint.__module__ == SYSTEM_ROUTER_MODULE
+
+
+# VisualGen keeps the room its image-edit route needs, and still follows a raised limit.
+@pytest.mark.parametrize(
+    "mm_limit, limit",
+    [("1", 448 << 20), (str(512 << 20), 832 << 20)],
+    ids=["visual_gen_mm_env_floor", "visual_gen_mm_env_raised"],
+)
+def test_body_limit_keeps_the_image_edit_room(mm_limit: str, limit: int, tmp_path) -> None:
+    """A VisualGen server's body limit is at least 448 MiB, and no route is exempt from it."""
+    config = AggConfig(role=ServerRole.VISUAL_GEN, env=(("TRTLLM_MM_EMBEDS_MAX_BYTES", mm_limit),))
+    with isolated_serve_env(tmp_path) as env:
+        server = env.build_openai_server(config)
+        limiters = [
+            (m.kwargs["max_bytes"], m.kwargs["exempt_routes"])
+            for m in server.app.user_middleware
+            if m.cls is RequestBodyLimitMiddleware
+        ]
+    assert limiters == [(limit, frozenset())]
