@@ -51,11 +51,12 @@ assert trackLine > 0
 def start = (0..<trackLine).reverse().find { lines[it].trim().startsWith('for attempt in ') }
 def end = (trackLine..<lines.size()).find { lines[it].trim() == 'done' }
 def loop = lines[start..end].join('\n').replace('\\$', '$').replace('${trackCmd}', 'probe')
-def check = { List<List<Integer>> responses, String expected ->
+def check = { List<List<Integer>> responses, String expected, int expectedStageRetries ->
     def remotes = responses.indices.collect { [host: "node-$it".toString(), ip: "addr-$it".toString()] }
     def visits = []
     def context = [infraRetryMax: 2]
     def observed
+    def lastFailure
     try {
         def winner = dispatch.trackSlurmJob(remotes.first(), remotes.reverse(), '42', context) { frontend ->
             int index = visits.size()
@@ -71,21 +72,28 @@ def check = { List<List<Integer>> responses, String expected ->
             proc.waitForOrKill(5000)
             assert proc.text.readLines().count('attempt') == rcList.size()
             if (proc.exitValue()) {
-                throw abort.newInstance("script returned exit code ${proc.exitValue()}".toString())
+                lastFailure = abort.newInstance("script returned exit code ${proc.exitValue()}".toString())
+                throw lastFailure
             }
         }
         observed = winner.host
     } catch (Exception e) {
-        observed = abort.isInstance(e) ? "exit-${dispatch.shStepExitCode(e)}".toString() : e.detectedPattern
+        if (abort.isInstance(e)) {
+            assert e.is(lastFailure)
+            observed = "exit-${dispatch.shStepExitCode(e)}".toString()
+        } else {
+            observed = e.detectedPattern
+        }
     }
     assert observed == expected
     assert visits == remotes*.host
-    assert context.infraRetryMax == (expected == '<typed:slurm-state-unavailable>' ? 0 : 2)
+    assert context.infraRetryMax == expectedStageRetries
 }
 
-check([[75], [255, 0]], 'node-1')
-check([[75], [255, 255, 255]], 'exit-255')
-check([[75], [1, 1, 1]], 'exit-1')
-check([[75], [255, 255, 255], [0]], 'node-2')
-check([[75], [75]], '<typed:slurm-state-unavailable>')
-check([[255, 255, 255]], 'exit-255')
+check([[75], [255, 0]], 'node-1', 2)
+check([[75], [255, 255, 255]], 'exit-255', 0)
+check([[75], [1, 1, 1]], 'exit-1', 2)
+check([[75], [255, 255, 255], [0]], 'node-2', 2)
+check([[75], [255, 255, 255], [255, 255, 255]], 'exit-255', 0)
+check([[75], [75]], '<typed:slurm-state-unavailable>', 0)
+check([[255, 255, 255]], 'exit-255', 2)

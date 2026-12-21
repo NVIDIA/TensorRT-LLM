@@ -2391,20 +2391,18 @@ def trackSlurmJob(Map first, List remotes, String jobId, Map retryContext, Closu
         } catch (hudson.AbortException e) {
             def rc = shStepExitCode(e)
             boolean last = i == frontends.size() - 1
-            if (rc != 75) {
-                // During handoff, skip an unreachable frontend after its SSH retries.
-                if (i > 0 && rc == 255 && !last) continue
-                throw e
-            }
+            boolean handoffSshFailure = i > 0 && rc == 255
+            if (rc != 75 && !handoffSshFailure) throw e
             if (last) {
                 // Cleanup attempts cancellation. A new attempt could duplicate the job if cancellation fails.
                 if (retryContext != null) retryContext.infraRetryMax = 0
+                if (handoffSshFailure) throw e
                 throw new InfraFailure(
                     "Cannot determine the state of Slurm job ${jobId} after frontend failover. " +
                     "Cleanup will try to cancel the job. No stage retry.",
                     null, InfraFailure.PERSISTENT, InfraFailure.SLURM, "<typed:slurm-state-unavailable>")
             }
-            echo "Slurm state unavailable on ${frontend.host}. Tracking job ${jobId} on the next frontend."
+            echo "Tracker exited with code ${rc} on ${frontend.host}. Tracking job ${jobId} on the next frontend."
         }
     }
 }
@@ -3262,8 +3260,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
             }
 
             runPytestStage(stageName) {
-                // A frontend disconnect replays this closure. The shared workspace
-                // identifies the allocation for this attempt across frontends.
+                // Each frontend reads the same job ID from this attempt's workspace.
                 try {
                     Utils.exec(
                         pipeline,
