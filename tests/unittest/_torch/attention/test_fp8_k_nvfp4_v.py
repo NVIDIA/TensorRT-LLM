@@ -20,11 +20,13 @@ import torch
 from tensorrt_llm._torch.fp8_k_nvfp4_v import packed_kv_width, split_kv_pages
 from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import common
 from tensorrt_llm._utils import is_blackwell_datacenter
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 
 @pytest.fixture
@@ -39,24 +41,42 @@ def packed_cache_config() -> KvCacheConfig:
 
 
 @pytest.mark.cpu_only
-def test_packed_cache_cost(packed_cache_config: KvCacheConfig) -> None:
+def test_packed_cache_cost(
+    packed_cache_config: KvCacheConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
     model = SimpleNamespace(
         pretrained_config=SimpleNamespace(
             num_attention_heads=8, num_key_value_heads=2, head_dim=128
         ),
-        quant_config=None,
+        quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.FP8),
     )
     slope, fixed = KVCacheManagerV2.get_cache_size_per_token(
         model, Mapping(), num_layers=2, tokens_per_block=32, kv_cache_config=packed_cache_config
     )
     assert (slope, fixed) == (2 * 2 * (128 + 64 + 8), 0)
 
+    # One recurrent and one attention layer. A supplied slope is already packed.
+    state = SimpleNamespace(get_states_bytes_per_layer=lambda _: 512)
+    monkeypatch.setattr(common, "_get_local_mamba_cache_layout", lambda *a, **kw: (state, 1, 1))
+    for override, expected in ((None, 400), (800, 800)):
+        assert common._estimate_mamba_hybrid_cache_cost(
+            model,
+            Mapping(),
+            max_batch_size=2,
+            kv_cache_config=packed_cache_config,
+            tokens_per_block=32,
+            max_seq_len=128,
+            num_reserved_dummy_slots=0,
+            include_explicit_snapshots=False,
+            cap_partial_attention_snapshots=False,
+            attention_slope_override=override,
+        ) == (expected, 1024)
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_packed_manager_pages(packed_cache_config: KvCacheConfig) -> None:
-    manager = KVCacheManagerV2(
-        packed_cache_config,
-        CacheType.SELF,
+    kwargs = dict(
+        kv_cache_type=CacheType.SELF,
         num_layers=2,
         num_kv_heads=2,
         head_dim=128,
@@ -67,6 +87,10 @@ def test_packed_manager_pages(packed_cache_config: KvCacheConfig) -> None:
         dtype=DataType.FP8,
         vocab_size=4096,
     )
+    windowed = packed_cache_config.model_copy(update={"max_attention_window": [32]})
+    with pytest.raises(ValueError, match="sliding-window"):
+        KVCacheManagerV2(windowed, **kwargs)
+    manager = KVCacheManagerV2(packed_cache_config, **kwargs)
     requests = None
     try:
         assert manager.kv_factor == 1

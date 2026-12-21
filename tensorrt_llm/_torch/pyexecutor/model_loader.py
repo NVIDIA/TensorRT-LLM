@@ -346,6 +346,12 @@ def validate_and_set_kv_cache_quant(model_config: ModelConfig,
             f'"llm_args.KvCacheConfig.dtype="{pyt_kv_cache_dtype}" '
             f'Accepted types are "{_VALID_KV_CACHE_DTYPES}".')
 
+    # The model dtype may have been "auto" at argument validation.
+    if pyt_kv_cache_dtype == "fp8_k_nvfp4_v" and model_config.torch_dtype != torch.bfloat16:
+        raise ValueError(
+            f"fp8_k_nvfp4_v requires BF16 output, got model dtype {model_config.torch_dtype}."
+        )
+
     # An unquantized mixed-precision high dtype has to be the model dtype; KVCacheManagerV2
     # would otherwise reject it after the weights are loaded.
     if unquantized_mixed_precision_high_dtype:
