@@ -93,7 +93,9 @@ def test_a_boot_image_outside_the_checkout_is_a_check_input(tmp_path, task_file)
         return [c.inputs for c in contract.compile_contract(task, 1).required()]
 
     before = inputs()
-    image.write_bytes(b"two")
+    # Use a distinct byte length so back-to-back in-place writes within one coarse
+    # filesystem mtime jiffy (e.g. 4 ms on overlayfs) never collide in _DIGESTS.
+    image.write_bytes(b"second")
     assert inputs() != before
 
 
