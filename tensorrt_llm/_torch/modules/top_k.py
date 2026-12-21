@@ -159,8 +159,9 @@ class TopK(nn.Module):
                 self-sampling engine does not consume this state.
                 ``gvr_row_order`` is an optional int32 request ordering with
                 shape ``[num_requests]`` on the same device. ``gvr_pdl``,
-                ``gvr_r_cap`` and ``gvr_finalize`` (``done`` set once the launch
-                ran it) are the self-sampling decode's ``run_varlen`` options.
+                ``gvr_r_cap``, ``gvr_finalize``, and ``gvr_remap`` (each sets
+                ``done`` when the kernel runs it) are self-sampling decode
+                options for ``run_varlen``.
             radix_aux_indices: Caller-owned int32 workspace for native CUDA
                 Radix split work.
             radix_aux_logits: Caller-owned float32 workspace for native CUDA
@@ -457,6 +458,7 @@ class TopK(nn.Module):
         gvr_pdl: bool = False,
         gvr_r_cap: int = 0,
         gvr_finalize: dict | None = None,
+        gvr_remap: dict | None = None,
     ) -> torch.Tensor:
         if self.decode_implementation == TopKImplementation.CUTE_DSL_GVR and self.gvr_self_sampling:
             assert max_seq_len is not None
@@ -499,17 +501,45 @@ class TopK(nn.Module):
                 # run_varlen's value is in KV-token space like sequence_lengths,
                 # so multiply it back by the compression ratio.
                 kv_max_seq_len = max_seq_len * self.compress_ratio
-                if self._decode_capturing(scores) and not selfsampling_topk_varlen_ready(
-                    scores,
-                    output_indices,
-                    next_n=next_n,
-                    compress_ratio=self.compress_ratio,
-                    max_seq_len=kv_max_seq_len,
+                active_remap = gvr_remap
+                remap_bs = int(active_remap["block_size"]) if active_remap is not None else 0
+                remap_sort = (
+                    bool(
+                        self.gvr_deterministic
+                        and self._gvr_det_kwargs.get("sorting") == "ascending"
+                    )
+                    if remap_bs > 0
+                    else False
+                )
+                ready_common = {
+                    "next_n": next_n,
+                    "compress_ratio": self.compress_ratio,
+                    "max_seq_len": kv_max_seq_len,
                     **({"deterministic": True} if self.gvr_deterministic else {}),
                     **({"wide_cta_rows": True} if self.wide_cta_rows else {}),
                     **({"pdl": True} if gvr_pdl else {}),
                     **({"r_cap": gvr_r_cap} if gvr_r_cap else {}),
-                ):
+                }
+                capture_blocked = False
+                if self._decode_capturing(scores):
+                    if remap_bs > 0 and selfsampling_topk_varlen_ready(
+                        scores,
+                        output_indices,
+                        **ready_common,
+                        remap_block_size=remap_bs,
+                        remap_sort=remap_sort,
+                    ):
+                        capture_blocked = False
+                    elif selfsampling_topk_varlen_ready(
+                        scores,
+                        output_indices,
+                        **ready_common,
+                    ):
+                        active_remap = None
+                        capture_blocked = False
+                    else:
+                        capture_blocked = True
+                if capture_blocked:
                     # the engine never JIT-compiles under capture; a launcher
                     # missed by warmup takes the exact radix path in the graph
                     logger.warning_once(
@@ -545,6 +575,7 @@ class TopK(nn.Module):
                         **({"pdl": True} if gvr_pdl else {}),
                         **({"r_cap": gvr_r_cap} if gvr_r_cap else {}),
                         **({"finalize": gvr_finalize} if gvr_finalize is not None else {}),
+                        **({"remap": active_remap} if active_remap is not None else {}),
                     )
                     return output_indices
             else:

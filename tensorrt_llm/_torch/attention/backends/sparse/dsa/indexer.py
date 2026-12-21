@@ -2079,6 +2079,7 @@ class Indexer(nn.Module):
         q_scale: Optional[torch.Tensor] = None,
         is_generation: Optional[bool] = None,
         decode_topk_start_event: Optional[torch.cuda.Event] = None,
+        gvr_remap: Optional[dict] = None,
     ) -> torch.Tensor:
         """Run the indexer TopK kernel for one phase or the full batch.
 
@@ -2545,14 +2546,19 @@ class Indexer(nn.Module):
             scan_lengths = metadata.gen_indexer_kv_lens_cuda_runtime
             assert scan_lengths is not None
 
-            gvr_ext_kwargs = (
-                {
+            gvr_ext_kwargs = None
+            if gvr_prior_indices is not None:
+                gvr_ext_kwargs = {
                     "gvr_prior_indices": gvr_prior_indices[:num_generations],
                     "gvr_row_order": metadata.kv_lens_row_reorder,
                 }
-                if gvr_prior_indices is not None
-                else None
-            )
+            elif (
+                gvr_remap is not None
+                and is_generation is True
+                and not metadata.is_ragged_verify
+                and not (self.mtp_index_share and metadata.in_mtp_draft_loop)
+            ):
+                gvr_ext_kwargs = {"gvr_remap": gvr_remap}
             assert metadata.radix_aux_indices is not None
             assert metadata.radix_aux_logits is not None
             if decode_topk_start_event is not None:
@@ -2821,6 +2827,7 @@ class Indexer(nn.Module):
         hidden_states: torch.Tensor,
         indexer_intermediates: List[torch.Tensor],
         is_generation: Optional[bool] = None,
+        gvr_remap: Optional[dict] = None,
     ) -> torch.Tensor:
         """Run sparse prediction from graph-captured indexer projections.
 
@@ -2852,6 +2859,7 @@ class Indexer(nn.Module):
             weights_phase,
             q_scale=q_scale_phase,
             is_generation=is_generation,
+            gvr_remap=gvr_remap,
         )
 
     @torch.inference_mode()

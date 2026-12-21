@@ -667,6 +667,22 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
                 row_stride=row_stride,
                 **det_kw,
             )
+            remap_bs = int(getattr(self.kv_cache_manager, "tokens_per_block", 0))
+            if (
+                remap_bs > 0
+                and getattr(self, "shared_topk_indices", None) is None
+                and not getattr(self.sparse_metadata_params, "enable_kv_cache_offload", False)
+            ):
+                _ss_host.warmup_varlen(
+                    int(top_k),
+                    msl_c * cr,
+                    compress_ratio=cr,
+                    next_n=int(next_n),
+                    num_rows_list=tuple(sorted(rows)),
+                    row_stride=row_stride,
+                    remap_block_size=remap_bs,
+                    **det_kw,
+                )
         except torch.cuda.OutOfMemoryError:
             # warmup is best-effort: the dispatch works without it (engines
             # JIT lazily outside capture), so do not fail engine init

@@ -285,3 +285,166 @@ def test_self_sampling_gpu_exactness_and_graph_replay(
     graph.replay()
     torch.cuda.synchronize()
     check_result()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "fused_done",
+        "fused_not_done",
+        "shared_topk",
+        "offload",
+        "mixed_precision",
+        "ragged_verify",
+        "mtp_share",
+        "context_only",
+        "temporal_gvr",
+    ],
+)
+def test_dsa_predict_fuses_gvr_remap_and_guards_unsafe_paths(case: str) -> None:
+    """Fuse page-table remap in DSA decode only when safe, and fall back if not completed."""
+    from tensorrt_llm._torch.attention.backends.interface import AttentionInputType
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import DSATrtllmAttention
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.metadata import (
+        DSAtrtllmAttentionMetadata,
+    )
+
+    is_gen = case != "context_only"
+    req_idx_gen = torch.tensor([0, 1], dtype=torch.int32)
+    block_table_gen = torch.tensor([[3, 5], [7, 9]], dtype=torch.int32)
+    fused_out = torch.tensor([[100, 101], [200, 201]], dtype=torch.int32)
+    remapped_out = torch.tensor([[300, 301], [400, 401]], dtype=torch.int32)
+    offload_out = torch.tensor([[500, 501], [600, 601]], dtype=torch.int32)
+    seen_remap: list[dict | None] = []
+
+    def _forward_from_projected(_md, _q, _inter, is_generation=None, gvr_remap=None):
+        seen_remap.append(gvr_remap)
+        if gvr_remap is not None and case == "fused_done":
+            gvr_remap["done"] = True
+        return fused_out
+
+    top_k = TopK(
+        2,
+        decode_implementation=TopKImplementation.CUTE_DSL_GVR,
+        gvr_self_sampling=(case != "temporal_gvr"),
+    )
+    kv_manager = SimpleNamespace(
+        tokens_per_block=64,
+        get_primary_pool=lambda _layer: torch.empty(1, dtype=torch.bfloat16),
+        get_primary_pool_page_index_params=Mock(return_value=(3, 2)),
+        mixed_precision_low_dtype=torch.bfloat16,
+        mixed_precision_high_dtype=torch.bfloat16,
+    )
+    metadata = SimpleNamespace(
+        kv_cache_manager=kv_manager,
+        num_ctx_tokens=0 if is_gen else 2,
+        num_tokens=2,
+        num_generations=2 if is_gen else 0,
+        shared_topk_indices=(
+            torch.zeros((2, 2), dtype=torch.int32) if case == "shared_topk" else None
+        ),
+        skip_shared_topk_copy=Mock(return_value=False),
+        has_mixed_precision_high_rows=(case == "mixed_precision"),
+        is_ragged_verify=(case == "ragged_verify"),
+        skip_indexer_for_gen_reqs=False,
+        in_mtp_draft_loop=(case == "mtp_share"),
+        req_idx_per_token=req_idx_gen,
+        _ensure_pool_view_cached=Mock(),
+        _cached_tokens_per_block=64,
+        _cached_req_idx_gen=req_idx_gen,
+        _cached_block_table_gen=block_table_gen,
+        nvfp4_mla_context_fp8_scratch=None,
+        enable_gvr_topk=True,
+        use_self_sampling_topk=True,
+        sparse_mla_topk=2048,
+        _use_self_sampling_topk=True,
+        _indexer_top_k=2048,
+        _indexer_compress_ratio=1,
+        get_indexer_max_seq_len=Mock(return_value=131072),
+        sparse_metadata_params=SimpleNamespace(
+            use_cute_dsl_paged_mqa_logits=True,
+            enable_kv_cache_offload=(case == "offload"),
+        ),
+        use_cute_dsl_paged_mqa_logits=True,
+        num_sms=148,
+    )
+    backend = SimpleNamespace(
+        indexer=SimpleNamespace(
+            top_k=top_k,
+            _use_self_sampling_topk=True,
+            mtp_index_share=(case == "mtp_share"),
+            forward_from_projected=_forward_from_projected,
+        ),
+        get_local_layer_idx=Mock(return_value=5),
+        sparse_params=SimpleNamespace(enable_kv_cache_offload=(case == "offload")),
+        _remap_topk_to_global=Mock(return_value=remapped_out),
+        _sparse_offload_arena_indices=Mock(return_value=offload_out),
+    )
+
+    fwd_args = SimpleNamespace(
+        attention_input_type=(
+            AttentionInputType.generation_only if is_gen else AttentionInputType.context_only
+        ),
+        sparse_backend_args=SimpleNamespace(indexer_intermediates=[]),
+    )
+    with patch(
+        "tensorrt_llm._torch.attention.backends.sparse.dsa.backend.mixed_precision_high_row_indices",
+        return_value=remapped_out,
+    ):
+        out, extra = DSATrtllmAttention.sparse_attn_predict(
+            backend,
+            torch.empty((2, 1)),
+            None,
+            metadata,
+            fwd_args,
+        )
+
+    assert extra is None
+    if case in ("fused_done", "fused_not_done"):
+        assert len(seen_remap) == 1 and seen_remap[0] is not None
+        rm = seen_remap[0]
+        assert rm["req_id"] is req_idx_gen
+        assert rm["block_table"] is block_table_gen
+        assert rm["block_size"] == 64
+        assert rm["stride_factor"] == 192
+        assert rm["layer_id"] == 2
+        assert rm["fused_only"] is True
+        if case == "fused_done":
+            backend._remap_topk_to_global.assert_not_called()
+            assert out is fused_out
+        else:
+            backend._remap_topk_to_global.assert_called_once()
+            assert out is remapped_out
+    elif case == "offload":
+        assert seen_remap == [None]
+        backend._sparse_offload_arena_indices.assert_called_once()
+        assert out is offload_out
+    else:
+        assert seen_remap == [None]
+        backend._remap_topk_to_global.assert_called_once()
+        assert out is remapped_out
+
+    # Verify warmup_selfsampling_topk also warms fused remap when safe.
+    if case in ("fused_done", "shared_topk", "offload"):
+        ss_host = "tensorrt_llm._torch.kernels.blackwell.top_k.gvr_topk_decode_self_sampling_host"
+        with (
+            patch(
+                "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.IS_CUTLASS_DSL_AVAILABLE",
+                True,
+            ),
+            patch(
+                "tensorrt_llm._torch.attention.backends.sparse.dsa.metadata.get_sm_version",
+                return_value=100,
+            ),
+            patch(f"{ss_host}.warmup_prefill"),
+            patch(f"{ss_host}.warmup_varlen") as warmup_varlen,
+        ):
+            DSAtrtllmAttentionMetadata.warmup_selfsampling_topk(
+                metadata, next_n=8, batch_sizes=[12]
+            )
+        remap_calls = [c for c in warmup_varlen.call_args_list if "remap_block_size" in c.kwargs]
+        if case == "fused_done":
+            assert len(remap_calls) == 1
+            assert remap_calls[0].kwargs["remap_block_size"] == 64
+        else:
+            assert len(remap_calls) == 0

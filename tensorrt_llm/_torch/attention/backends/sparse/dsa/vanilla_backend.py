@@ -1352,6 +1352,7 @@ class DSAVanillaIndexer(nn.Module):
         hidden_states: torch.Tensor,
         indexer_intermediates: list[torch.Tensor],
         is_generation: Optional[bool] = None,
+        gvr_remap: Optional[dict] = None,
     ) -> torch.Tensor:
         """Score an already-projected batch or phase after its K cache update.
 

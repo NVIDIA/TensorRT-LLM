@@ -20,6 +20,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
 )
 from tensorrt_llm._torch.attention.backends.trtllm import MlaLatentWriteTarget, TrtllmAttention
 from tensorrt_llm._torch.modules.multi_stream_utils import do_multi_stream
+from tensorrt_llm._torch.modules.top_k import TopKImplementation
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ...fmha.prims_ts_dsa_sparse_mla import prims_ts_reads_nvfp4_mla_records
@@ -182,16 +183,75 @@ class DSATrtllmAttention(TrtllmAttention):
         phase_start = metadata.num_ctx_tokens if is_generation else 0
         phase_end = metadata.num_tokens if is_generation else metadata.num_ctx_tokens
         shared_topk_indices = metadata.shared_topk_indices
+        fused_remap = None
         if self.indexer is None:
             topk_indices = shared_topk_indices[phase_start:phase_end]
         else:
             indexer_intermediates = sparse_backend_args.indexer_intermediates
-            topk_indices = self.indexer.forward_from_projected(
-                metadata,
-                q,
-                indexer_intermediates,
-                is_generation=is_generation,
-            )
+            if (
+                is_generation
+                and shared_topk_indices is None
+                and metadata.kv_cache_manager is not None
+                and metadata.num_generations > 0
+                and phase_end > phase_start
+                and not self.sparse_params.enable_kv_cache_offload
+                and not metadata.has_mixed_precision_high_rows
+                and not metadata.is_ragged_verify
+                and not metadata.skip_indexer_for_gen_reqs
+                and not (
+                    getattr(self.indexer, "mtp_index_share", False) and metadata.in_mtp_draft_loop
+                )
+                and getattr(self.indexer, "_use_self_sampling_topk", False)
+                and getattr(self.indexer, "top_k", None) is not None
+                and self.indexer.top_k.decode_implementation == TopKImplementation.CUTE_DSL_GVR
+                and not getattr(self.indexer.top_k, "needs_gvr_prior", True)
+            ):
+                local_layer_idx_pre = self.get_local_layer_idx(metadata)
+                metadata._ensure_pool_view_cached(local_layer_idx=local_layer_idx_pre)
+                tokens_per_block = metadata._cached_tokens_per_block
+                req_idx_gen = metadata._cached_req_idx_gen
+                block_table_gen = metadata._cached_block_table_gen
+                if (
+                    tokens_per_block > 0
+                    and req_idx_gen is not None
+                    and block_table_gen is not None
+                    and req_idx_gen.dim() == 1
+                    and req_idx_gen.shape[0] == phase_end - phase_start
+                    and req_idx_gen.dtype == torch.int32
+                    and req_idx_gen.is_contiguous()
+                    and block_table_gen.dim() == 2
+                    and block_table_gen.dtype == torch.int32
+                    and block_table_gen.is_contiguous()
+                ):
+                    page_index_scale, layer_offset = (
+                        metadata.kv_cache_manager.get_primary_pool_page_index_params(
+                            local_layer_idx_pre
+                        )
+                    )
+                    fused_remap = {
+                        "req_id": req_idx_gen,
+                        "block_table": block_table_gen,
+                        "block_size": tokens_per_block,
+                        "stride_factor": page_index_scale * tokens_per_block,
+                        "layer_id": layer_offset,
+                        "fused_only": True,
+                        "done": False,
+                    }
+            if fused_remap is not None:
+                topk_indices = self.indexer.forward_from_projected(
+                    metadata,
+                    q,
+                    indexer_intermediates,
+                    is_generation=is_generation,
+                    gvr_remap=fused_remap,
+                )
+            else:
+                topk_indices = self.indexer.forward_from_projected(
+                    metadata,
+                    q,
+                    indexer_intermediates,
+                    is_generation=is_generation,
+                )
             preserve_mtp_topk = metadata.in_mtp_draft_loop and self.indexer.mtp_index_share
             if (
                 shared_topk_indices is not None
@@ -279,7 +339,10 @@ class DSATrtllmAttention(TrtllmAttention):
             forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr = scratch.data_ptr()
             return compact_indices, None
 
-        topk_indices_global = self._remap_topk_to_global(topk_indices, metadata, is_generation)
+        if fused_remap is not None and fused_remap.get("done"):
+            topk_indices_global = topk_indices
+        else:
+            topk_indices_global = self._remap_topk_to_global(topk_indices, metadata, is_generation)
 
         manager = metadata.kv_cache_manager
         if metadata.has_mixed_precision_high_rows and (

@@ -4580,7 +4580,7 @@ def run_varlen(
                 max_seq_len=max_seq_len,
                 workspace=workspace,
             )
-            if remap_parsed is not None:
+            if remap_parsed is not None and not remap.get("fused_only", False):
                 _apply_remap_fallback(
                     indices,
                     remap_parsed[0],
@@ -4589,6 +4589,7 @@ def run_varlen(
                     remap_parsed[5],
                     remap_parsed[8],
                 )
+                remap["done"] = True
             return
         raise RuntimeError(f"logits must be float32, bfloat16 or float16 (got {logits.dtype})")
     if not (isinstance(kv_lens, _TENSOR) and kv_lens.is_cuda):
@@ -4607,6 +4608,8 @@ def run_varlen(
         raise RuntimeError("logits must be 2-D")
     num_rows = logits.shape[0]
     if num_rows == 0:
+        if remap is not None:
+            remap["done"] = True
         return
     if num_rows % nn:
         raise RuntimeError(f"num_rows {num_rows} not divisible by next_n {nn}")
@@ -4793,12 +4796,13 @@ def run_varlen(
             remap_parsed[6],
         )
         did_fused_remap = True
+        remap["done"] = True
     else:
         _, fn, pre, tail = lc
         fn(lg, pre_arg, idx, ws, *pre, kv_lens, *tail)
     if sorting == "ascending" and not (did_fused_remap and remap_sort):
         _sort_rows(idx)
-    if remap_parsed is not None and not did_fused_remap:
+    if remap_parsed is not None and not did_fused_remap and not remap.get("fused_only", False):
         _apply_remap_fallback(
             idx,
             remap_parsed[0],
@@ -4807,6 +4811,7 @@ def run_varlen(
             remap_parsed[5],
             remap_parsed[8],
         )
+        remap["done"] = True
     if vals is not None:
         idx64 = idx.to(torch.int64)
         vals.copy_(lg.gather(1, idx64.clamp_min(0)))

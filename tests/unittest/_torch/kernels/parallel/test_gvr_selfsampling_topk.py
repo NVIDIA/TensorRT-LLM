@@ -5989,6 +5989,16 @@ def _populate_adaptive_split_mixed_logits(
             stride = max(1, nr // (top_k + 600))
             hi = torch.arange(0, nr, stride, device=_DEV)[: top_k + 600]
             logits[r, hi] = (hi % 7 + 1).to(torch.float32)
+        elif r % 16 in (5, 13):
+            # SignedZeros_Ties (~99.2% +/-0.0, ~0.8% {1,2,3,4}) -> exercises need_ref SMEM cache,
+            # par_tie U=4 unrolled scan, and gbuf->SMEM copy before degen A.
+            logits[r, :nr] = -0.0
+            logits[r, 0:nr:2] = 0.0
+            n_hi = max(top_k + 128, int(nr * 0.008))
+            n_hi = min(n_hi, nr)
+            stride = max(1, nr // n_hi)
+            hi = torch.arange(0, nr, stride, device=_DEV)[:n_hi]
+            logits[r, hi] = (hi % 4 + 1).to(torch.float32)
         elif r % 16 in (6, 14):
             # Sparse positives (< K) over +/-0.0 -> par_tie with +0.0 > -0.0 ordering.
             logits[r, :nr] = -0.0
@@ -6064,6 +6074,7 @@ def test_selfsampling_topk_adaptive_split_and_ties() -> None:
                 req * next_n,
                 req * next_n + 2,
                 req * next_n + 4,
+                req * next_n + 5,
                 req * next_n + 6,
                 req * next_n + next_n - 1,
             )
@@ -6183,12 +6194,15 @@ def test_selfsampling_topk_fused_page_table_remap() -> None:
             deterministic=det,
             sorting=sorting,
         )
+        expect_fused = bool(det or getSMVersion() >= 100)
         remap_cfg = {
             "req_id": req_id,
             "block_table": block_table,
             "block_size": block_size,
             "stride_factor": stride_factor,
             "layer_id": layer_id,
+            "fused_only": expect_fused,
+            "done": False,
         }
         ss_host.run_varlen(
             logits,
@@ -6201,6 +6215,7 @@ def test_selfsampling_topk_fused_page_table_remap() -> None:
             remap=remap_cfg,
         )
         torch.cuda.synchronize()
+        assert remap_cfg["done"] is True
         ref = _reference_page_table_remap(
             loc, req_id, block_table, block_size, stride_factor, layer_id
         )
@@ -6213,7 +6228,7 @@ def test_selfsampling_topk_fused_page_table_remap() -> None:
             uniq_rows = [
                 r
                 for r in range(rows)
-                if row_lens[r] <= top_k or (r % 16) not in (2, 4, 6, 10, 12, 14)
+                if row_lens[r] <= top_k or (r % 16) not in (2, 4, 5, 6, 10, 12, 13, 14)
             ]
             assert torch.equal(
                 torch.sort(glob[uniq_rows], dim=1).values,
@@ -6337,11 +6352,30 @@ def test_selfsampling_topk_fused_page_table_remap() -> None:
             remap=s_remap,
         )
         torch.cuda.synchronize()
+        assert s_remap["done"] is True
         s_ref = _reference_page_table_remap(s_loc, s_req, s_bt, 64, 128, 1)
         if det:
             assert torch.equal(s_glob, s_ref)
         else:
             assert torch.equal(torch.sort(s_glob, dim=1).values, torch.sort(s_ref, dim=1).values)
+        # fused_only=True must leave host-fallback paths untouched with done=False.
+        s_fo_remap = {**s_remap, "fused_only": True, "done": False}
+        s_fo_out = torch.empty((s_rows, s_k), dtype=torch.int32, device=_DEV)
+        ss_host.run_varlen(
+            s_lg,
+            s_kv,
+            s_fo_out,
+            max_seq_len=s_n,
+            deterministic=det,
+            sorting="ascending" if det else None,
+            remap=s_fo_remap,
+        )
+        torch.cuda.synchronize()
+        assert s_fo_remap["done"] is False
+        if det:
+            assert torch.equal(s_fo_out, s_loc)
+        else:
+            assert torch.equal(torch.sort(s_fo_out, dim=1).values, torch.sort(s_loc, dim=1).values)
 
     # warmup_varlen with remap options populates the exact launcher cache (cache-hot, no recompile).
     ss_host.warmup_varlen(
