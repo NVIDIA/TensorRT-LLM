@@ -119,6 +119,7 @@ from tensorrt_llm._torch.pyexecutor.config_utils import (
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import has_state_layers
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDA_GRAPH_DUMMY_REQUEST_ID
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
+from tensorrt_llm._torch.pyexecutor.kv_cache.dkv import Dkv
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     PAGE_PRIORITY_DEFAULT,
     PAGE_PRIORITY_MIN,
@@ -3597,6 +3598,7 @@ def test_v2_hybrid_fp4_invalid_iterator_scans_physical_pools() -> None:
 
 def _install_default_v2_state(mgr):
     """Populate local layer IDs and declare the recurrent-layer regions for tests of V2 config building alone."""
+    mgr._ledger_tokens_per_block = mgr.tokens_per_block
     mgr.mamba_pp_layers = [
         layer_id for layer_id in mgr.pp_layers if mgr._mamba_layer_mask[layer_id]
     ]
@@ -5701,6 +5703,7 @@ def _branch_snapshot_manager(
     local_num_mamba_layers=1,
     periodic_snapshot_interval=0,
     additional_snapshot_offsets_from_end=None,
+    dkv_size: int = 1,
 ):
     """Bare V2 hybrid manager carrying only what branch snapshotting reads."""
     mgr = object.__new__(MambaHybridCacheManagerV2)
@@ -5708,6 +5711,9 @@ def _branch_snapshot_manager(
     mgr.is_estimating_kv_cache = False
     mgr.enable_block_reuse = enable_block_reuse
     mgr.tokens_per_block = tokens_per_block
+    mgr._ledger_tokens_per_block = tokens_per_block * dkv_size
+    if dkv_size > 1:
+        mgr.dkv = Dkv(dkv_size, 0, tokens_per_block, lambda obj: [obj] * dkv_size)
     mgr.local_num_mamba_layers = local_num_mamba_layers
     mgr.kv_cache_config = KvCacheConfig(
         enable_block_reuse=enable_block_reuse,
@@ -5774,15 +5780,49 @@ def test_branch_snapshot_uses_divergence_depth_not_page_pruned_depth():
     assert mgr._branch_snapshots_skipped_total == {}
 
 
-def test_branch_snapshot_point_is_aligned_down_to_tokens_per_block():
-    mgr = _branch_snapshot_manager(tokens_per_block=64)
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "ranks, fork, reused, expected, skip_reason",
+    [
+        (1, 200, 0, [192, 512], None),
+        (2, 200, 0, [128, 512], None),
+        (2, 256, 0, [256, 512], None),
+        (2, 100, 0, [], "aligned_to_zero"),
+        (2, 200, 128, [], "already_reused"),
+    ],
+)
+def test_branch_snapshot_point_is_aligned_down_to_tokens_per_block(
+    ranks: int, fork: int, reused: int, expected: list[int], skip_reason: str | None
+) -> None:
+    mgr = _branch_snapshot_manager(tokens_per_block=64, dkv_size=ranks)
     request = _fake_context_request(prompt_len=512)
-    kv_cache = _fake_reuse_match(divergence=200)
+    kv_cache = _fake_reuse_match(divergence=fork, reused=reused)
 
     mgr._record_branch_snapshot_point(request, kv_cache, num_lookup_tokens=511)
 
-    assert mgr._branch_snapshot_points == {1: 192}
-    assert request.expect_snapshot_points == [192, 512]
+    assert request.expect_snapshot_points == expected
+    assert mgr._branch_snapshot_points == ({1: expected[0]} if expected else {})
+    assert mgr._branch_snapshots_skipped_total == ({skip_reason: 1} if skip_reason else {})
+
+
+@pytest.mark.cpu_only
+def test_dkv_periodic_snapshots_use_whole_ledger_blocks() -> None:
+    mgr = _branch_snapshot_manager(tokens_per_block=64, dkv_size=2, periodic_snapshot_interval=96)
+    request = _fake_context_request(prompt_len=512)
+    mgr.prepare_expect_snapshot_points([request])
+    assert request.expect_snapshot_points == [128, 256, 384]
+
+
+@pytest.mark.cpu_only
+def test_dkv_waiter_needs_a_complete_block_ahead_of_the_owner() -> None:
+    mgr = _branch_snapshot_manager(tokens_per_block=64, dkv_size=2)
+    mgr.kv_cache_map = {}
+    owner = _fake_context_request(prompt_len=512)
+    assert not mgr.request_prefix_snapshot(owner, 100)
+    assert mgr.request_prefix_snapshot(owner, 200)
+    assert owner.expect_snapshot_points == [128]
+    owner.context_current_position = 140
+    assert not mgr.request_prefix_snapshot(owner, 200)
 
 
 def test_branch_snapshot_skipped_when_whole_lookup_matched():
@@ -6688,6 +6728,7 @@ def _v2_kda_draft_record_manager(kda_draft_records, enable_block_reuse):
     mgr.max_seq_len = 128
     mgr.max_num_tokens = 128
     mgr.tokens_per_block = 32
+    mgr._ledger_tokens_per_block = mgr.tokens_per_block
     mgr.num_local_layers = 2
     mgr.local_num_mamba_layers = 1
     mgr._num_reserved_dummy_slots = 1
@@ -12621,3 +12662,96 @@ def test_acceptance_that_fails_leaves_no_qsa_record_on_the_manager() -> None:
         assert not mgr._qsa_speculative_records
     finally:
         mgr.shutdown()
+
+
+def test_v2_update_resources_reconciles_shrunk_caches_on_partial_failure_and_exception(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Batched resize_many notifies _after_shrink for every cache that shrank before raising."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kvcm2_mod
+
+    class _FakeImpl:
+        def __init__(self, resize_many_fn):
+            self.resize_many = resize_many_fn
+
+    monkeypatch.setattr(kvcm2_mod, "KVCacheManagerPy", _FakeImpl)
+    monkeypatch.setattr(
+        kvcm2_mod, "_update_kv_cache_draft_token_location", lambda *args, **kwargs: None
+    )
+
+    class _FakeCache:
+        def __init__(self, cap: int):
+            self.capacity = cap
+            self.is_active = True
+
+    def _make_mgr_and_batch(resize_many_fn):
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.kv_cache_type = CacheTypeCpp.SELF
+        mgr.impl = _FakeImpl(resize_many_fn)
+        c0, c1 = _FakeCache(10), _FakeCache(10)
+        mgr.kv_cache_map = {1: c0, 2: c1}
+        mgr._inflight_draft_lens = {}
+        mgr._allocated_draft_lens = {1: 2, 2: 2}
+        mgr._keep_growth_block = False
+        mgr.kv_compression_manages_history = False
+        mgr.is_draft = False
+        mgr._kv_reserve_draft_tokens = 0
+        shrunk: list[int] = []
+        committed: list[int] = []
+        mgr._sharing = SimpleNamespace(_on_shrink=lambda req_id, _c: shrunk.append(req_id))
+        mgr._generation_history_length = lambda req: 8
+        mgr.try_commit_generation_blocks = lambda req: committed.append(req.py_request_id)
+
+        def _req(rid: int):
+            return SimpleNamespace(
+                py_request_id=rid,
+                state=LlmRequestState.GENERATION_IN_PROGRESS,
+                is_attention_dp_dummy=False,
+                py_num_accepted_draft_tokens=0,
+                py_rewind_len=2,
+            )
+
+        batch = ScheduledRequests()
+        batch.generation_requests = [_req(1), _req(2)]
+        return mgr, batch, shrunk, committed
+
+    # Case 1: resize_many returns [False, True] -> req 2 still gets _after_shrink and commit.
+    def _partial_fail(caches, caps, hists):
+        caches[1].capacity = caps[1]
+        return [False, True]
+
+    mgr, batch, shrunk, committed = _make_mgr_and_batch(_partial_fail)
+    with pytest.raises(ValueError, match="request 1"):
+        mgr.update_resources(batch)
+    assert shrunk == [2]
+    assert committed == [2]
+    assert 2 not in mgr._allocated_draft_lens
+
+    # Case 2: resize_many shrinks req 1 then raises -> req 1 still gets _after_shrink.
+    def _mid_batch_throw(caches, caps, hists):
+        caches[0].capacity = caps[0]
+        raise RuntimeError("boom")
+
+    mgr2, batch2, shrunk2, _ = _make_mgr_and_batch(_mid_batch_throw)
+    with pytest.raises(RuntimeError, match="boom"):
+        mgr2.update_resources(batch2)
+    assert shrunk2 == [1]
+
+    # Case 3: try_commit_generation_blocks raises on req 1 -> both req 1 and req 2
+    # already had _after_shrink and _allocated_draft_lens.pop applied.
+    def _all_ok(caches, caps, hists):
+        for cache, cap in zip(caches, caps):
+            cache.capacity = cap
+        return [True, True]
+
+    mgr3, batch3, shrunk3, _ = _make_mgr_and_batch(_all_ok)
+
+    def _failing_commit(req):
+        if req.py_request_id == 1:
+            raise RuntimeError("commit out of pages")
+
+    mgr3.try_commit_generation_blocks = _failing_commit
+    with pytest.raises(RuntimeError, match="commit out of pages"):
+        mgr3.update_resources(batch3)
+    assert shrunk3 == [1, 2]
+    assert not mgr3._allocated_draft_lens

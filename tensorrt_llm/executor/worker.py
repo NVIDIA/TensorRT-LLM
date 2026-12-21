@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import gc
+import multiprocessing
 import os
 import pickle  # nosec B403
 import sys
@@ -47,7 +48,7 @@ from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
 from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
-                    RequestError, WorkerCommIpcAddrs,
+                    RequestError, RequestRejectedError, WorkerCommIpcAddrs,
                     _check_collective_rpc_guard)
 from .worker_process_monitor import capture_worker_process_identity
 from .zmq_wire.transport import StrictProtoWireError, get_zmq_wire_mode
@@ -445,6 +446,8 @@ def _incoming_requests(
                 yield pickle.loads(payload)  # nosec B301
         else:
             yield msg
+        # Hold no request while the next get() blocks.
+        msg = item = payload = None
 
 
 _AWAIT_RESPONSE_STOP_TIMEOUT_S = 60.0
@@ -540,6 +543,19 @@ def _maybe_disable_worker_gc() -> None:
         if "TORCH_DYNAMO_RUN_GC_AFTER_COMPILE" not in os.environ:
             import torch._dynamo.config
             torch._dynamo.config.run_gc_after_compile = False
+
+
+def _postproc_pool_context() -> Optional[multiprocessing.context.BaseContext]:
+    """Return the multiprocessing context of the postprocess worker pool.
+
+    A postprocess worker must be a forked copy of this process. With another
+    start method, each worker is a new interpreter that imports the package
+    again in the environment of an MPI rank. On a platform that has no
+    ``fork`` start method, return ``None``, which selects the default context.
+    """
+    if "fork" in multiprocessing.get_all_start_methods():
+        return multiprocessing.get_context("fork")
+    return None
 
 
 @print_traceback_on_error
@@ -839,7 +855,8 @@ def worker_main(
         # postprocess worker that finalizes them aborts on CUDA.
         gc.collect()
         postproc_worker_pool = ProcessPoolExecutor(
-            max_workers=postproc_worker_config.num_postprocess_workers)
+            max_workers=postproc_worker_config.num_postprocess_workers,
+            mp_context=_postproc_pool_context())
         for i in range(postproc_worker_config.num_postprocess_workers):
             fut = postproc_worker_pool.submit(
                 postproc_worker_main,
@@ -1035,10 +1052,23 @@ def worker_main(
                             try:
                                 worker.submit(req)
                             except RequestError as e:
-                                logger.error(f"submit request failed: {e}")
-                                logger.error(traceback.format_exc())
+                                rejected = isinstance(e, RequestRejectedError)
+                                if rejected:
+                                    # A client error; the server logs it.
+                                    logger.debug(
+                                        f"Request {req.id} rejected: {e}")
+                                else:
+                                    logger.error(f"submit request failed: {e}")
+                                    logger.error(traceback.format_exc())
+                                # A fresh rejection, as e's traceback would keep
+                                # req alive; no local outlives this block.
                                 worker._await_response_helper.temp_error_responses.put(
-                                    ErrorResponse(req.id, e, req.id))
+                                    ErrorResponse(
+                                        req.id,
+                                        RequestRejectedError(str(e))
+                                        if rejected else e, req.id))
+                                # Nor does the loop hold it until the next request.
+                                del req
                         else:
                             raise ValueError(
                                 f"Unknown request type: {type(req)}")

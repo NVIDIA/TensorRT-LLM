@@ -264,7 +264,7 @@ def test_a_streamed_response_counts_reasoning_tokens():
         token_ids=[1, 2, 3],
         disaggregated_params=None,
     )
-    result = SimpleNamespace(outputs=[output], _done=True, prompt_token_ids=[1], cached_tokens=0)
+    result = SimpleNamespace(outputs=[output], finished=True, prompt_token_ids=[1], cached_tokens=0)
     processor.process_single_output(result)
     frame = processor.get_final_response_non_store(result, tokenizer=_WordTokenizer())
     usage = json.loads(frame.split("data: ", 1)[1])["response"]["usage"]
@@ -563,7 +563,7 @@ _RECORDING = "usage-facts-model"
 
 
 @pytest.fixture
-def asked(monkeypatch):
+def asked():
     """Rendering facts the serving extension of ``_RECORDING`` is asked about, in order."""
     from tensorrt_llm.serve import serving_extensions
 
@@ -575,8 +575,8 @@ def asked(monkeypatch):
             return 3
 
     serving_extensions.load_builtin_extensions()
-    monkeypatch.setitem(serving_extensions._BY_MODEL_TYPE, _RECORDING, RecordingExtension())
-    return recorded
+    with serving_extensions.SERVING_EXTENSIONS.isolated({_RECORDING: RecordingExtension()}):
+        yield recorded
 
 
 @pytest.mark.parametrize(
