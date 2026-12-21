@@ -303,6 +303,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     float maxUtilForResume, Priority coldTierOffloadMinPriority, std::optional<BatchDesc> const& coldTypicalBatch,
     bool enableStats)
     : mEnableStats(enableStats)
+    , mUsesDefaultConcatCodec(coldPageCodec == nullptr)
     , mLifeCycles(lifeCycles)
     , mEventSink(std::move(eventSink))
     , mColdTierOffloadMinPriority(coldTierOffloadMinPriority)
@@ -355,7 +356,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
 
     // Build one CacheLevelManager per tier.
     TLLM_CHECK_DEBUG(!config.cacheTiers.empty());
-    bool const needsPageStaging = config.cacheTiers.size() > CacheLevel{1}
+    bool const hasExternalTier = config.cacheTiers.size() > CacheLevel{1}
         && std::any_of(config.cacheTiers.begin() + 1, config.cacheTiers.end(),
             [](CacheTierConfig const& tierConfig) { return !isGpuAccessibleMemory(cacheTierOf(tierConfig)); });
     TLLM_CHECK_DEBUG_WITH_INFO(
@@ -561,7 +562,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     }
 
     size_t pageStagingBytes = 0;
-    if (needsPageStaging)
+    if (hasExternalTier)
     {
         TLLM_CHECK_WITH_INFO(maxColdPageBytes <= std::numeric_limits<size_t>::max() / kPageStagingDepth,
             "Cold-page staging size overflow");
@@ -690,7 +691,10 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
         TLLM_CHECK_DEBUG(numPoolGroups(level) == poolGroupMapping(level).numPoolGroups());
     }
 
-    if (needsPageStaging)
+    // Only a single mapped client can handle every remote migration directly.
+    bool const directRemote
+        = mUsesDefaultConcatCodec && mRemoteClients->size() == 1 && mRemoteClients->front()->isMapped();
+    if (pageStagingBytes > 0 && !directRemote)
     {
         mPageStagingManager
             = std::make_unique<StagingBufferManager>(pageStagingBytes, StagingBufferMemory::kPinnedHost);
@@ -698,12 +702,12 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
 
     mCopyEngine = std::make_unique<CopyEngine>(mPageStagingManager.get());
 
-    // A remote level moves its pages between the page staging buffer and remote memory, so the staging buffer is
-    // registered with each client once, for the life of this manager.
-    for (auto const& client : *mRemoteClients)
+    if (mPageStagingManager != nullptr)
     {
-        TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
-        client->registerLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
+        for (auto const& client : *mRemoteClients)
+        {
+            client->registerLocal(mPageStagingManager->baseAddress(), mPageStagingManager->totalSize());
+        }
     }
     if (remoteIoThreads > 0 && !RemoteIoPool::completionFlagsAvailable())
     {
@@ -971,6 +975,8 @@ StorageManager::~StorageManager()
             static_cast<void>(mUnquiescedRemoteTransfers.release());
             static_cast<void>(mRemoteClients.release());
             static_cast<void>(mPageStagingManager.release());
+            // cuMemFree can wait for a stream blocked on the abandoned worker's completion flag.
+            static_cast<void>(mIndexStagingManager.release());
         }
         // destroy() was skipped or abandoned: a consumer may still read drained ring slots and ring copies may still
         // be queued, so the ring and what they use are leaked with the rest of the teardown.
@@ -2250,11 +2256,40 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
     LayerGroupId batchingLayerGroupId, PageIndexPair const* pageIndices, size_t numPages, CUstream stream,
     bool requireRemoteWriteConfirm)
 {
-    TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
     bool const srcIsHot = srcLevel == kHotLevel;
     CacheLevel const coldLevel = srcIsHot ? dstLevel : srcLevel;
     PoolGroupIndex const coldPgIdx = getPoolGroupIndex(coldLevel, batchingLayerGroupId);
     size_t const coldPageBytes = slotSize(coldLevel, coldPgIdx).at(PoolIndex{0});
+    RemoteRange& range = remoteLevel(coldLevel)->remoteRange(coldPgIdx, PoolIndex{0});
+    RemoteMemClient& client = range.client();
+    // Before any staging lease: a failed level's unquiesced transfer may hold all of it, and the lease would then fail
+    // with a plain exception instead of the RemoteMemError that costs only this request.
+    client.checkUsable();
+    if (mUsesDefaultConcatCodec && client.isMapped())
+    {
+        // Mirror the default codec's concatenation order. A custom codec can change bytes even at equal sizes.
+        auto const hotGroup = getPoolGroupIndex(kHotLevel, batchingLayerGroupId);
+        auto const& sizes = slotSize(kHotLevel, hotGroup);
+        TLLM_CHECK(std::accumulate(sizes.begin(), sizes.end(), size_t{0}) == coldPageBytes);
+        auto const hotBases = poolGroup(kHotLevel, hotGroup).slotAddress(SlotId{0});
+        MappedCopyBatch batch(client, stream);
+        for (size_t i = 0; i < numPages; ++i)
+        {
+            auto const& pair = pageIndices[i];
+            auto cold = range.locate(toSlotId(srcIsHot ? pair.dst : pair.src)).second;
+            auto const hotSlot = static_cast<size_t>(srcIsHot ? pair.src : pair.dst);
+            for (PoolIndex pool{0}; pool < sizes.size(); ++pool)
+            {
+                size_t const bytes = sizes.at(pool);
+                auto const hot = std::get<MemAddress>(hotBases.at(pool)) + hotSlot * bytes;
+                batch.add(srcIsHot ? cold : hot, srcIsHot ? hot : cold, bytes);
+                cold += bytes;
+            }
+        }
+        batch.flush();
+        return;
+    }
+    TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "The remote codec path needs page staging");
     auto encodeBatch = [this, batchingLayerGroupId](
                            void* dstBasePtr, PageIndexPair const* indices, size_t count, CUstream batchStream)
     { return encodeColdPages(batchingLayerGroupId, dstBasePtr, indices, count, batchStream); };
@@ -2266,14 +2301,6 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
     thread_local std::vector<PageIndexPair> stagingPageIndices;
     size_t remaining = numPages;
     size_t offset = 0;
-    // Remote level: the codec runs against the page staging buffer, and the client moves the bytes between
-    // staging and the remote slots, on the stream or on the host (a failure then throws before _batchedMigrate
-    // points any page at its new slot).
-    RemoteRange& range = remoteLevel(coldLevel)->remoteRange(coldPgIdx, PoolIndex{0});
-    RemoteMemClient& client = range.client();
-    // Before any staging lease: a failed level's unquiesced transfer may hold all of it, and the lease would then fail
-    // with a plain exception instead of the RemoteMemError that costs only this request.
-    client.checkUsable();
     bool const streamOrdered = client.streamOrdered();
     bool const useAsyncRemoteIo = mRemoteIoPool != nullptr && !streamOrdered;
     std::vector<RemoteIo> ios;
@@ -2577,7 +2604,6 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
     PoolGroupIndex srcPgIdx, PageIndexPair const* pageIndices, size_t numPages, CUstream stream,
     bool requireRemoteWriteConfirm)
 {
-    TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "A remote cache level needs page staging");
     auto* const srcRemote = remoteLevel(srcLevel);
     auto* const dstRemote = remoteLevel(dstLevel);
     auto const sizes = slotSize(srcLevel, srcPgIdx);
@@ -2590,8 +2616,7 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
         size_t const pageBytes = sizes.at(poolIdx);
         RemoteRange* const srcRange = srcRemote != nullptr ? &srcRemote->remoteRange(srcPgIdx, poolIdx) : nullptr;
         RemoteRange* const dstRange = dstRemote != nullptr ? &dstRemote->remoteRange(dstPgIdx, poolIdx) : nullptr;
-        // The local side is copied to or from staging by the GPU's batched copy kernel, which needs memory the GPU
-        // can address (the host level's pinned pages are).
+        // Both direct and staged copies require a GPU-addressable local endpoint.
         TLLM_CHECK_WITH_INFO(srcRange != nullptr || isGpuAccessibleMemory(poolMedium(srcLevel, srcPgIdx, poolIdx)),
             "Remote level: unsupported source medium");
         TLLM_CHECK_WITH_INFO(dstRange != nullptr || isGpuAccessibleMemory(poolMedium(dstLevel, dstPgIdx, poolIdx)),
@@ -2608,6 +2633,24 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
                 remoteRange->client().checkUsable();
             }
         }
+        // A single failed CUDA copy cannot identify which of two clients to retire.
+        auto& client = (dstRange ? dstRange : srcRange)->client();
+        bool const sameClient = !srcRange || !dstRange || &srcRange->client() == &dstRange->client();
+        if (sameClient && client.isMapped())
+        {
+            // Cold pages are already encoded. Copy the complete representation between mapped slots.
+            auto const address = [poolIdx](RemoteRange const* range, auto& group, SlotId slot) -> CUdeviceptr
+            { return range ? range->locate(slot).second : std::get<MemAddress>(group.slotAddress(slot).at(poolIdx)); };
+            MappedCopyBatch batch(client, stream);
+            for (size_t i = 0; i < numPages; ++i)
+            {
+                batch.add(address(dstRange, dstGroup, toSlotId(pageIndices[i].dst)),
+                    address(srcRange, srcGroup, toSlotId(pageIndices[i].src)), pageBytes);
+            }
+            batch.flush();
+            continue;
+        }
+        TLLM_CHECK_WITH_INFO(mPageStagingManager != nullptr, "This remote migration needs page staging");
         bool const useAsyncRemoteIo = mRemoteIoPool != nullptr && !streamOrdered;
         std::vector<RemoteIo> ios;
         std::vector<Task<MemAddress, MemAddress>> tasks;

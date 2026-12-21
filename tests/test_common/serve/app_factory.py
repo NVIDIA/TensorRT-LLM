@@ -53,6 +53,7 @@ from tensorrt_llm._torch.memory.monitor.settings import (
     resolve_environment as resolve_memory_monitor_environment,
 )
 from tensorrt_llm.inputs.media_io import BaseMediaIO
+from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.llmapi.disagg_utils import (
     CtxGenServerConfig,
     DisaggClusterConfig,
@@ -99,6 +100,7 @@ _CLEARED_ENV_VARS = (
     "TLLM_MEM_MONITOR",
     "TRTLLM_RUNTIME_CONTROL_API_KEY",
     "TRTLLM_PROMPT_EMBEDS_MAX_BYTES",
+    "TRTLLM_MM_EMBEDS_MAX_BYTES",
 )
 
 
@@ -127,6 +129,7 @@ class AggConfig:
     multi_frontend_attached: bool = False
     enable_prompt_embeds: bool = False  # OpenAIServer(enable_prompt_embeds=...)
     hidden_size: Optional[int] = None  # written to the fake config.json when set
+    multimodal_server_config: Optional[MultimodalServerConfig] = None  # passed through
 
 
 @dataclass(frozen=True)
@@ -293,6 +296,7 @@ class ServeTestEnv:
             enable_checkpoint_mode=config.checkpoint,
             multi_frontend_serving=multi_frontend_serving,
             enable_prompt_embeds=config.enable_prompt_embeds,
+            multimodal_server_config=config.multimodal_server_config,
         )
         self._servers.append(server)
         return server
