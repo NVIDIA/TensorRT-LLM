@@ -42,6 +42,7 @@ from transformers import AutoTokenizer
 
 from tensorrt_llm._torch.host_staging import copy_host_to_device
 from tensorrt_llm._torch.kernels.blackwell.engram.decode_hash import (
+    DECODE_REFRESH_MAX_ROWS,
     compile_engram_decode_hash,
     compile_engram_decode_refresh,
 )
@@ -67,9 +68,6 @@ from .functional import engram_history_scatter
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
-
-# A CTA must contain all tokens that can read each other's writes.
-DECODE_REFRESH_MAX_ROWS = 64
 
 # Default Engram embedding vocabulary size per n-gram level.
 # Derived from the DeepSeek-V3 tokenizer vocab size (129280) scaled by 5.
@@ -437,12 +435,43 @@ class EngramHashProvider:
         output = engram_layer(hidden_states, precomputed=precomputed)
     """
 
-    # Keep a full speculative step plus the n-gram prefix. Context restarts supply a fresh prefix.
+    # Limit automatic selection to validated budgets. Retain rollback depth independently.
     RING_TOKEN_BUDGET = 4096
+    MIN_RING_COLUMNS = 4096
+
+    @classmethod
+    def for_model(
+        cls,
+        config: EngramConfig,
+        *,
+        attention_dp: bool,
+        max_num_tokens: int,
+        max_seq_len: int | None,
+    ) -> "EngramHashProvider":
+        """Select the history layout before the first allocation.
+
+        Args:
+            config: Engram parameters, including the n-gram prefix length.
+            attention_dp: Attention DP bypasses dense-only TP staging.
+            max_num_tokens: Upper bound on tokens per forward.
+            max_seq_len: Dense row length before power-of-two rounding, if known.
+        """
+        columns = max(cls.MIN_RING_COLUMNS, max_num_tokens + config.max_ngram_size - 1)
+        width = 1 << (columns - 1).bit_length()
+        # Dense rows round up to a power of two and use half the bytes per cell.
+        use_ring = (
+            attention_dp
+            and 0 < max_num_tokens <= cls.RING_TOKEN_BUDGET
+            and (max_seq_len is None or max_seq_len > width)
+        )
+        provider = cls(config, use_ring_history=use_ring)
+        provider._ring_columns = width
+        return provider
 
     def __init__(self, config: EngramConfig, *, use_ring_history: bool = False) -> None:
         self.config = config
         self._use_ring_history = use_ring_history
+        self._ring_columns = self.MIN_RING_COLUMNS
 
         # Use NgramHashMapping only to derive constants, then discard it.
         hash_mapping = NgramHashMapping(
@@ -510,6 +539,7 @@ class EngramHashProvider:
         # the reference implementation, which keeps the same per-sequence buffer
         # for the same reason.
         #
+        # Slot = position & (width - 1). Negative positions never write ring cells.
         # Dense rows store int32 IDs. Ring cells store the absolute position in the high
         # 32 bits and the same signed int32 ID in the low bits. A stale tag means a gap.
         self._history: Optional[torch.Tensor] = None
@@ -594,8 +624,20 @@ class EngramHashProvider:
     def _scatter_history(
         self, rows: torch.Tensor, positions: torch.Tensor, compressed: torch.Tensor
     ) -> None:
-        if self._use_ring_history:
-            cells = (positions << 32) | (compressed.long() & 0xFFFFFFFF)
+        if self._use_ring_history and compressed.is_cuda:
+            engram_history_scatter(
+                compressed.contiguous(),
+                positions.contiguous(),
+                rows.contiguous(),
+                token_mask=None,
+                lookup_table=None,
+                history=self._history,
+                dead=self._DEAD,
+            )
+        elif self._use_ring_history:
+            live = positions >= 0
+            rows, positions, compressed = rows[live], positions[live], compressed[live]
+            cells = (positions.long() << 32) | (compressed.long() & 0xFFFFFFFF)
             self._history[rows, positions & (self._history.shape[1] - 1)] = cells
         else:
             self._history[rows, positions] = compressed.to(torch.int32)
@@ -632,13 +674,15 @@ class EngramHashProvider:
     ) -> List[int]:
         """Reserve rows without discarding requests absent from this forward.
 
+        Dense rows cover min_columns. Ring rows ignore that limit and cover the configured
+        window and num_tokens plus the entire n-gram prefix.
         Deferred requests retain their history until ``release_request_state``.
         Recycled rows start with ``_DEAD`` cells so a completed request's tokens
         cannot enter another request's hash.
         """
         if self._use_ring_history:
             # Scatter can write the entire chunk before the first token reads its prefix.
-            min_columns = max(self.RING_TOKEN_BUDGET, num_tokens + self.config.max_ngram_size - 1)
+            min_columns = max(self._ring_columns, num_tokens + self.config.max_ngram_size - 1)
         history = self._history
         if history is not None and history.device == device and history.shape[1] >= min_columns:
             try:
@@ -790,22 +834,7 @@ class EngramHashProvider:
             f"forward carries {num_tokens}"
         )
 
-        if self._use_ring_history and compressed.is_cuda:
-            # Mask negative positions on device without a variable-size index transfer.
-            engram_history_scatter(
-                compressed.contiguous(),
-                positions.contiguous(),
-                row_of_token,
-                token_mask=None,
-                lookup_table=None,
-                history=self._history,
-                dead=self._DEAD,
-            )
-        elif self._use_ring_history:
-            live = (positions >= 0).nonzero(as_tuple=True)[0]
-            self._scatter_history(row_of_token[live], positions[live], compressed[live])
-        else:
-            self._scatter_history(row_of_token, positions, compressed)
+        self._scatter_history(row_of_token, positions, compressed)
 
         shifts: List[torch.Tensor] = []
         # `blocked` accumulates: once a shorter look-back is unusable every longer
@@ -1115,16 +1144,16 @@ class EngramHashProvider:
             self._cached_hash_stacks[shape_key] = stack
         stack = self._cached_hash_stacks.get(shape_key)
         # Keep each request in one CTA. For example, 21 three-token drafts use 63 threads.
-        rows_per_cta = DECODE_REFRESH_MAX_ROWS
+        tokens_per_cta = DECODE_REFRESH_MAX_ROWS
         if (
             self._use_ring_history
             and unique_ids == len(request_ids)
             and lengths.count(lengths[0]) == len(lengths)
         ):
-            rows_per_cta -= rows_per_cta % lengths[0]
+            tokens_per_cta -= tokens_per_cta % lengths[0]
         elif not scatter_first or num_output_tokens > DECODE_REFRESH_MAX_ROWS:
-            rows_per_cta = 0
-        if rows_per_cta and stack is not None and is_blackwell_datacenter():
+            tokens_per_cta = 0
+        if tokens_per_cta and stack is not None and is_blackwell_datacenter():
             if self._multiplier_stack is None or self._multiplier_stack.device != input_ids.device:
                 self._multiplier_stack = torch.stack(
                     [self._multipliers[layer_id] for layer_id in self.config.layer_ids]
@@ -1138,7 +1167,6 @@ class EngramHashProvider:
                 position_ids.dtype,
                 use_ring_history=self._use_ring_history,
                 single_token=not scatter_first,
-                rows_per_cta=rows_per_cta,
             )(
                 input_ids.view(-1),
                 position_ids.view(-1),
@@ -1149,6 +1177,7 @@ class EngramHashProvider:
                 self._multiplier_stack,
                 stack,
                 num_tokens,
+                tokens_per_cta,
             )
             self._cached_hashes = cached
             return cached

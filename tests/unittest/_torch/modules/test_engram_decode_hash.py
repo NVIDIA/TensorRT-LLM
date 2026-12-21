@@ -539,8 +539,8 @@ def test_engram_decode_aliases_refresh_all_dummy_capture(providers, monkeypatch)
 @pytest.mark.skipif(not is_blackwell_datacenter(), reason="Fused refresh on SM100/SM103")
 @pytest.mark.parametrize(
     "tokens_per_request,real_requests,padding,ring",
-    [(4, 9, 7, False), (4, 300, 20, False), (4, 17, 2, True)],
-    ids=["one_launch", "scatter_then_hash", "mixed_ring"],
+    [(4, 9, 7, False), (4, 300, 20, False), (4, 9, 7, True), (4, 17, 2, True)],
+    ids=["one_launch", "scatter_then_hash", "one_launch_ring", "mixed_ring"],
 )
 @pytest.mark.parametrize("use_graph", [True], ids=["graph"])
 def test_engram_decode_padded_batches_take_the_fused_path(
@@ -566,7 +566,7 @@ def test_engram_decode_padded_batches_take_the_fused_path(
     real_ids = list(range(1, real_requests + 1))
     request_ids = real_ids + [dummy_id] * padding
     lengths = [tokens_per_request] * len(request_ids)
-    if ring:
+    if ring and real_requests > 16:
         lengths[0] = 1  # A later draft spans the 64-row boundary.
     num_tokens = sum(lengths)
     real_tokens = sum(lengths[:real_requests])
@@ -646,7 +646,7 @@ def test_engram_ring_history(providers) -> None:
     """Compare wrapped rows with dense Torch history across admission, rollback and growth."""
     ring, dense = providers(ring=True, pad=-7)
     limit = 1 << 18
-    width = ring.RING_TOKEN_BUDGET
+    width = ring.MIN_RING_COLUMNS
 
     def check(requests: list[int], starts: list[int], length: int = 1) -> None:
         positions = [p + i for p in starts for i in range(length)]
@@ -690,32 +690,48 @@ def test_engram_ring_history(providers) -> None:
 
 
 @pytest.mark.skipif(not is_blackwell_datacenter(), reason="Fused refresh on SM100/SM103")
-@pytest.mark.parametrize("width", [1, 4, 3, 65])
-def test_engram_ring_refresh_across_tiles(providers, monkeypatch, width: int) -> None:
-    """Check wraparound and masking when a draft can cross the CTA boundary."""
-    ring, dense = providers(ring=True, pad=-7)
-    refresh = Mock(wraps=engram_module.compile_engram_decode_refresh)
+@pytest.mark.parametrize("widths", [(1,), (3, 4, 5, 11, 13, 20, 33, 64), (65,)])
+def test_engram_ring_refresh_across_tiles(providers, monkeypatch, widths: tuple[int, ...]) -> None:
+    """Keep complete requests in each tile without specializing the kernel on request length."""
+    compile_refresh = engram_module.compile_engram_decode_refresh
+    tiles = []
+
+    def track_launch(*args, **kwargs):
+        kernel = compile_refresh(*args, **kwargs)
+
+        def launch(*inputs):
+            tiles.append(inputs[-1])
+            return kernel(*inputs)
+
+        return launch
+
+    refresh = Mock(side_effect=track_launch)
     monkeypatch.setattr(engram_module, "compile_engram_decode_refresh", refresh)
-    batch = engram_module.DECODE_REFRESH_MAX_ROWS // width + 2
-    requests = list(range(batch))
-    for provider in (ring, dense):
-        provider._lookup_table[10] = 2**31 + 3
-        provider._lookup_table[20] = 2**32 - 1
-    for step in range(4):
-        start = ring.RING_TOKEN_BUDGET - 2 + step * width
-        positions = list(range(start, start + width)) * batch
-        args = _arguments(
-            [10 + (i + step) % 13 for i in range(len(positions))],
-            positions,
-            requests,
-            padded=len(positions) + 3,
-            mask=[(i + step) % 7 != 0 for i in range(len(positions))],
-        )
-        args["max_seq_len"] = 2 * ring.RING_TOKEN_BUDGET
-        args["seq_lens_host"].fill_(width)
-        _assert_hashes(ring.compute_hashes(**args), dense.compute_hashes(**args))
-    if width > engram_module.DECODE_REFRESH_MAX_ROWS:
-        refresh.assert_not_called()
-    else:
-        assert refresh.call_count == 4
-        assert refresh.call_args.kwargs["rows_per_cta"] % width == 0
+    for width in widths:
+        ring, dense = providers(ring=True, pad=-7)
+        batch = engram_module.DECODE_REFRESH_MAX_ROWS // width + 2
+        requests = list(range(batch))
+        for provider in (ring, dense):
+            provider._lookup_table[10] = 2**31 + 3
+            provider._lookup_table[20] = 2**32 - 1
+        for step in range(4):
+            start = ring.MIN_RING_COLUMNS - 2 + step * width
+            positions = list(range(start, start + width)) * batch
+            args = _arguments(
+                [10 + (i + step) % 13 for i in range(len(positions))],
+                positions,
+                requests,
+                padded=len(positions) + 3,
+                mask=[(i + step) % 7 != 0 for i in range(len(positions))],
+            )
+            args["max_seq_len"] = 2 * ring.MIN_RING_COLUMNS
+            args["seq_lens_host"].fill_(width)
+            _assert_hashes(ring.compute_hashes(**args), dense.compute_hashes(**args))
+        if width > engram_module.DECODE_REFRESH_MAX_ROWS:
+            refresh.assert_not_called()
+        else:
+            expected = engram_module.DECODE_REFRESH_MAX_ROWS // width * width
+            assert tiles[-4:] == [expected] * 4
+    if tiles:
+        assert len(tiles) == 4 * len(widths)
+        assert all(call == refresh.call_args for call in refresh.call_args_list)

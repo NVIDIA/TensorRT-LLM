@@ -150,16 +150,22 @@ def test_deepseek_v4_config_aliases():
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "attention_dp,budget,expected",
+    "attention_dp,budget,limit,expected",
     [
-        (True, 0, False),
-        (True, 1, True),
-        (True, 4096, True),
-        (True, 4097, False),
-        (False, 4096, False),
+        (True, 0, None, False),
+        (True, 1, None, True),
+        (True, 4096, None, True),
+        (True, 4097, None, False),
+        (False, 4096, None, False),
+        (True, 2048, 4096, False),
+        (True, 2048, 8192, True),
+        (True, 4096, 8192, False),
+        (True, 4096, 16384, True),
     ],
 )
-def test_deepseek_v4_engram_ring_selection(attention_dp: bool, budget: int, expected: bool) -> None:
+def test_deepseek_v4_engram_ring_selection(
+    attention_dp: bool, budget: int, limit: int | None, expected: bool
+) -> None:
     config = DeepseekV4Config(
         has_engram=True,
         engram_layer_ids=[],
@@ -172,6 +178,7 @@ def test_deepseek_v4_engram_ring_selection(attention_dp: bool, budget: int, expe
         pretrained_config=config,
         mapping=Mapping(world_size=2, tp_size=2, enable_attention_dp=attention_dp),
         max_num_tokens=budget,
+        max_seq_len=limit,
     )
     # Keep the real class constant and bypass tokenizer initialization.
     with (

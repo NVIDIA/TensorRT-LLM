@@ -17,6 +17,11 @@ except ImportError:
 Int32, Int64, Uint8 = cutlass.Int32, cutlass.Int64, cutlass.Uint8
 
 
+# The dense refresh and TP staging paths fit one CTA. Ring refresh can launch multiple CTAs.
+DECODE_REFRESH_MAX_ROWS = 64
+
+
+# See EngramHashProvider._history for the tagged cell layout.
 @cute.jit
 def _load_history(history: cute.Tensor, row: Int64, position: Int64, dead: Int64) -> Int64:
     columns = Int64(history.shape[1])
@@ -180,8 +185,16 @@ class EngramDecodeRefreshKernel:
         dead: int,
         has_mask: bool,
         single_token: bool,
-        rows_per_cta: int,
     ):
+        """Configure the scatter and hash launch.
+
+        Args:
+            moduli: Hash moduli by layer, order and head.
+            pad_id: Replacement for missing history.
+            dead: Sentinel for masked or absent tokens.
+            has_mask: Read the input token mask.
+            single_token: Each token owns a distinct row. Only this case can omit the CTA barrier.
+        """
         self.moduli = moduli
         self.layers = len(moduli)
         self.max_ngram = len(moduli[0]) + 1
@@ -189,7 +202,7 @@ class EngramDecodeRefreshKernel:
         self.pad_id = pad_id
         self.dead = dead
         self.has_mask = has_mask
-        self.num_threads = rows_per_cta
+        self.num_threads = DECODE_REFRESH_MAX_ROWS
         self.single_token = single_token
         # Independent tokens can split the per-head remainders across orders.
         self.order_blocks = self.max_ngram - 1 if single_token else 1
@@ -206,6 +219,7 @@ class EngramDecodeRefreshKernel:
         multipliers: cute.Tensor,
         outputs: cute.Tensor,
         num_tokens: Int32,
+        tokens_per_cta: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -218,9 +232,10 @@ class EngramDecodeRefreshKernel:
             multipliers,
             outputs,
             num_tokens,
+            tokens_per_cta,
         ).launch(
             grid=[
-                (outputs.shape[1] + self.num_threads - 1) // self.num_threads,
+                (outputs.shape[1] + tokens_per_cta - 1) // tokens_per_cta,
                 self.order_blocks,
                 1,
             ],
@@ -240,14 +255,15 @@ class EngramDecodeRefreshKernel:
         multipliers: cute.Tensor,
         outputs: cute.Tensor,
         num_tokens: Int32,
+        tokens_per_cta: Int32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         cta, order, _ = cute.arch.block_idx()
-        token = cta * self.num_threads + tidx
+        token = cta * tokens_per_cta + tidx
         compressed = Int64(self.dead)
         position = Int64(-1)
         row = Int64(0)
-        if token < num_tokens:
+        if (tidx < tokens_per_cta) & (token < num_tokens):
             position = Int64(positions[token])
             row = Int64(rows[token])
             raw = Int64(input_ids[token])
@@ -266,7 +282,7 @@ class EngramDecodeRefreshKernel:
         # Draft tokens and repeated padding IDs must see the completed scatter.
         if cutlass.const_expr(not self.single_token):
             cute.arch.sync_threads()
-        if token < outputs.shape[1]:
+        if (tidx < tokens_per_cta) & (token < outputs.shape[1]):
             if token < num_tokens:
                 if cutlass.const_expr(not self.single_token):
                     compressed = _load_history(history, row, position, Int64(self.dead))
@@ -322,7 +338,19 @@ def compile_engram_decode_hash(
     positions_dtype: torch.dtype,
     use_ring_history: bool = False,
 ):
-    """Compile one layer's hash; tensors use TVM-FFI calling and the mask is uint8."""
+    """Compile one layer's hash.
+
+    Args:
+        moduli: Hash moduli by order and head.
+        pad_id: Replacement for missing history.
+        dead: Sentinel for masked or absent tokens.
+        write_history: Write each independent token to its row.
+        read_current_history: Read the current token from a completed scatter.
+        has_mask: Read a uint8 mask for the input tokens.
+        ids_dtype: Token ID type.
+        positions_dtype: Absolute position type.
+        use_ring_history: Use tagged int64 cells in power-of-two rows instead of dense int32 IDs.
+    """
     tokens = cute.sym_int()
     input_ids = cute.runtime.make_fake_compact_tensor(
         _INDEX_DTYPES[ids_dtype], (tokens,), stride_order=(0,)
@@ -376,9 +404,23 @@ def compile_engram_decode_refresh(
     use_ring_history: bool = False,
     *,
     single_token: bool,
-    rows_per_cta: int,
 ):
-    """Compile the one-launch scatter + hashes of ``len(moduli)`` layers (TVM-FFI calling)."""
+    """Compile one scatter and hash kernel for all request lengths.
+
+    Pass the live token count and ``tokens_per_cta`` as the last two runtime arguments.
+    The latter must be in [1, 64]. Each CTA must contain all tokens sharing a history row.
+    For uniform drafts in multiple CTAs, use a multiple of the draft length.
+
+    Args:
+        moduli: Hash moduli by layer, order and head.
+        pad_id: Replacement for missing history.
+        dead: Sentinel for masked or absent tokens.
+        has_mask: Read a uint8 mask for the input tokens.
+        ids_dtype: Token ID type.
+        positions_dtype: Absolute position type.
+        use_ring_history: Use tagged int64 cells in power-of-two rows instead of dense int32 IDs.
+        single_token: Each token owns a distinct row and can hash without a CTA barrier.
+    """
     tokens = cute.sym_int()
     input_ids = cute.runtime.make_fake_compact_tensor(
         _INDEX_DTYPES[ids_dtype], (tokens,), stride_order=(0,)
@@ -404,7 +446,7 @@ def compile_engram_decode_refresh(
         Int64, (layers, cute.sym_int(), orders * heads), stride_order=(2, 1, 0)
     )
     return cute.compile(
-        EngramDecodeRefreshKernel(moduli, pad_id, dead, has_mask, single_token, rows_per_cta),
+        EngramDecodeRefreshKernel(moduli, pad_id, dead, has_mask, single_token),
         input_ids,
         positions,
         rows,
@@ -414,6 +456,7 @@ def compile_engram_decode_refresh(
         multipliers,
         outputs,
         Int32(0),
+        Int32(DECODE_REFRESH_MAX_ROWS),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--opt-level 2 --enable-tvm-ffi",
     )

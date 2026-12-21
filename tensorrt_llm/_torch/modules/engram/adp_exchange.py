@@ -67,6 +67,7 @@ from .engram import ShardedFp8MultiHeadEmbedding, _multi_processor_count
 # the NCCL path.
 _MAX_ROWS = 256
 _SM103_MAX_ROWS = 2048
+# Limit the alternate ticket and wait protocol to the validated range.
 _SM103_RLX_MAX_ROWS = 256
 
 _HASH_BLOCK = 512
@@ -78,6 +79,8 @@ _PUSH_SM_FRACTION = 0.5
 _SM103_HASH_MAX_CTAS = 16
 _SM103_HASH_SLEEP_NS = 128
 _SM103_RECV_SLEEP_NS = 64
+_SM103_RLX_HASH_SLEEP_NS = 32
+_SM103_RLX_RECV_SLEEP_NS = 16
 
 
 def _align256(nbytes: int) -> int:
@@ -457,7 +460,8 @@ class EngramAdpExchange:
             if use_sm103 is not None
             else _supports_sm103_fast_exchange(nranks, dim, block_size)
         )
-        # Both wait modes share the same parallel release stores in the owner push.
+        # Both modes publish with system release stores. The small exchange skips the
+        # system fence before local tickets, sleeps less and fences after a successful poll.
         self._cuda_rlx = self._use_sm103_cuda and capacity <= _SM103_RLX_MAX_ROWS
         self._hash_ctas = max(1, min(_SM103_HASH_MAX_CTAS, num_sms))
         (
@@ -660,7 +664,7 @@ class EngramAdpExchange:
                 self.num_layers,
                 self.capacity,
                 self.heads,
-                32 if self._cuda_rlx else _SM103_HASH_SLEEP_NS,
+                _SM103_RLX_HASH_SLEEP_NS if self._cuda_rlx else _SM103_HASH_SLEEP_NS,
                 gathered_out,
                 max_count if gather_hashes else 0,
                 self._cuda_rlx,
@@ -806,7 +810,7 @@ class EngramAdpExchange:
                 self.heads * self.dim,
                 self.rank,
                 self.nranks,
-                16 if self._cuda_rlx else _SM103_RECV_SLEEP_NS,
+                _SM103_RLX_RECV_SLEEP_NS if self._cuda_rlx else _SM103_RECV_SLEEP_NS,
                 self._cuda_rlx,
             )
             return rows if zero_copy else rows.clone()

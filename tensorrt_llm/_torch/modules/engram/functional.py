@@ -409,7 +409,18 @@ def engram_history_scatter(
     history: torch.Tensor,
     dead: int,
 ) -> None:
-    """Scatter IDs into history. Omit the lookup table for already compressed IDs."""
+    """Scatter IDs using the cell layout of EngramHashProvider._history.
+
+    Args:
+        input_ids: Raw token IDs, or compressed IDs when lookup_table is absent.
+        position_ids: Absolute positions. Dense rows wrap negative indices from the end.
+            Ring rows ignore negative positions.
+        rows: History row for each token.
+        token_mask: Optional mask that marks non-text tokens as dead.
+        lookup_table: Optional contiguous mapping from raw to compressed IDs.
+        history: Dense int32 rows or power-of-two int64 rows with absolute position tags.
+        dead: ID for masked tokens.
+    """
     num_tokens = input_ids.numel()
     if num_tokens == 0:
         return

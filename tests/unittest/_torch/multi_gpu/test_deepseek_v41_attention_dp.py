@@ -1758,7 +1758,8 @@ def _run_engram_posted_flags() -> None:
             _buckets(heads), _HEAD_DIM, tp_size=2, tp_rank=rank, mxfp4=True
         )
     table.load_weights([checkpoint])
-    for capacity in (256, 257):
+    limit = adp_exchange._SM103_RLX_MAX_ROWS
+    for capacity in (limit, limit + 1):
         size = adp_exchange.EngramAdpExchange.buffer_bytes(2, capacity, heads, _HEAD_DIM, 2)
         buffers = PeerBuffers.create(mapping, size, transport=PeerTransport.MNNVL)
         assert buffers is not None
@@ -1766,7 +1767,7 @@ def _run_engram_posted_flags() -> None:
             rank, 2, buffers.peer_ptrs, capacity, heads, _HEAD_DIM, 2, keepalive=buffers
         )
         with _check_engram_ranks():
-            assert exchange._use_sm103_cuda and exchange._cuda_rlx == (capacity == 256)
+            assert exchange._use_sm103_cuda and exchange._cuda_rlx == (capacity == limit)
         exchange._state[0] = -2  # The next epoch wraps from 0xFFFFFFFE to 1.
         patterns = ([capacity, 3], [capacity, 3], [0, 7], [11, 13], [11, 13], [11, 13])
         inputs = [
@@ -1774,27 +1775,43 @@ def _run_engram_posted_flags() -> None:
             for step, counts in enumerate(patterns)
         ]
         observed = []
-        for step, (counts, indices) in enumerate(zip(patterns, inputs, strict=True)):
-            # Check the snapshot first, then issue consecutive serving rounds with fresh IDs.
-            # Queue rank 0's first post-wrap exchange before rank 1 can publish its new rows.
-            stagger = capacity == 256 and step == 1
-            if stagger and rank == 1:
-                MPI.COMM_WORLD.Barrier()
-            round_ = exchange.exchange_hashes(indices, counts, gather_hashes=step == 0)
-            if stagger and rank == 0:
-                MPI.COMM_WORLD.Barrier()
-            push_stream.wait_stream(main)
-            with torch.cuda.stream(push_stream):
-                for layer in range(2):
-                    exchange.push(round_, layer, table)
-            main.wait_stream(push_stream)
-            # Preserve borrowed rows before the next round overwrites them.
-            received = [
-                exchange.receive(round_, layer, zero_copy=True).clone() for layer in range(2)
+        ops = torch.ops.trtllm
+        with ExitStack() as stack:
+            calls = [
+                stack.enter_context(patch.object(ops, name, wraps=getattr(ops, name)))
+                for name in (
+                    "engram_adp_hash_exchange",
+                    "engram_adp_owner_push",
+                    "engram_adp_receive_wait",
+                )
             ]
-            observed.append((round_, received))
+            for step, (counts, indices) in enumerate(zip(patterns, inputs, strict=True)):
+                # Queue rank 0 first at rollover. Agree on host errors before the delayed launch.
+                stagger = capacity == limit and step == 1
+                round_ = None
+                if stagger:
+                    with _check_engram_ranks():
+                        if rank == 0:
+                            round_ = exchange.exchange_hashes(indices, counts, gather_hashes=False)
+                with _check_engram_ranks():
+                    if round_ is None:
+                        round_ = exchange.exchange_hashes(indices, counts, gather_hashes=step == 0)
+                    push_stream.wait_stream(main)
+                    with torch.cuda.stream(push_stream):
+                        for layer in range(2):
+                            exchange.push(round_, layer, table)
+                    main.wait_stream(push_stream)
+                    # Preserve borrowed rows before the next round overwrites them.
+                    received = [
+                        exchange.receive(round_, layer, zero_copy=True).clone()
+                        for layer in range(2)
+                    ]
+                    observed.append((round_, received))
         with _check_engram_ranks():
             torch.cuda.synchronize()
+            for op in calls:
+                assert op.called
+                assert all(call.args[-1] is (capacity == limit) for call in op.call_args_list)
             for step, (round_, received) in enumerate(observed):
                 counts = patterns[step]
                 assert round_.counts.tolist() == counts
