@@ -81,6 +81,7 @@ from tensorrt_llm._torch.visual_gen.streaming_executor import (
 )
 from tensorrt_llm.visual_gen import StreamingVisualGenArgs, VisualGenArgs, VisualGenParams
 from tensorrt_llm.visual_gen import session as session_module
+from tensorrt_llm.visual_gen.action_loop import ActionLoop, Actions
 from tensorrt_llm.visual_gen.session import SessionInput, VisualGenSession
 from tensorrt_llm.visual_gen.session_errors import (
     EngineBusy,
@@ -596,6 +597,88 @@ def _pixels(result) -> Tuple[int, int, int]:
 
 
 # --------------------------------------------------------------------------- lockstep
+
+
+class _ActionPipeline(CountingPipeline):
+    """Encode the first action value and the number of domain names in each video."""
+
+    def session_capabilities(self, req: DiffusionRequest) -> SessionCapabilities:
+        return SessionCapabilities(
+            inputs=(
+                SessionInputSpec(name="actions", type="tensor", dtype=torch.float32, shape=(2, 3)),
+                SessionInputSpec(name="domain_name", type="list", policy="live", default=["base"]),
+            ),
+            streams=super().session_capabilities(req).streams,
+            initial_result=True,
+            lockstep=True,
+            length=self.length,
+        )
+
+    def advance(self, state: SimpleNamespace, inputs: dict, slot: dict) -> AdvanceResult:
+        return super().advance(
+            state,
+            {
+                "controls": int(inputs["actions"][0, 0]),
+                "camera": len(inputs["domain_name"]),
+                "domain_name": inputs["domain_name"],
+            },
+            slot,
+        )
+
+
+def test_action_loop_owns_observations_and_preserves_live_updates() -> None:
+    pipe = _ActionPipeline(length=3)
+    rows = torch.ones((2, 3), dtype=torch.float32)
+    with (
+        Harness(pipe, SimpleNamespace(delivery_slots=1, idle_timeout=None)) as h,
+        h.open() as session,
+    ):
+        loop = ActionLoop(session)
+        with pytest.raises(SessionError, match="initial_observation"):
+            loop.advance(Actions(rows))
+        initial = loop.initial_observation()
+        with pytest.raises(SessionError, match="already read"):
+            loop.initial_observation()
+        with pytest.raises(ValueError, match="expected shape"):
+            loop.advance(Actions(rows[:1]))
+        with pytest.raises(ValueError, match="expected dtype"):
+            loop.advance(Actions(rows.double()))
+
+        first = loop.advance(Actions(rows, domain_name="arm"))
+        second = loop.advance(Actions(rows * 2, domain_name=["arm", "base"]))
+        third = loop.advance(Actions(rows * 3))
+        assert loop.advance(Actions(rows)) is None
+        with pytest.raises(SessionEnded):
+            loop.advance(Actions(rows))
+
+    assert initial is not None and initial.advance_index is None
+    assert initial.video.shape == (1, 1, H, W, 3) and (initial.video == 255).all()
+    assert first is not None and second is not None and third is not None
+    assert [first.advance_index, second.advance_index, third.advance_index] == [0, 1, 2]
+    assert first.video[0, 0, 0, 0].tolist() == [0, 1, 1]
+    assert second.video[0, 0, 0, 0].tolist() == [1, 2, 2]
+    assert third.video[0, 0, 0, 0].tolist() == [2, 3, 2]
+    assert [item["domain_name"] for item in pipe.advances] == [
+        ["arm"],
+        ["arm", "base"],
+        ["arm", "base"],
+    ]
+
+
+def test_action_loop_reports_a_terminal_error() -> None:
+    with Harness(_ActionPipeline(fail_at=0)) as h, h.open() as session:
+        loop = ActionLoop(session)
+        assert loop.initial_observation() is not None
+        with pytest.raises(SessionError, match="kernel exploded"):
+            loop.advance(Actions(torch.ones((2, 3), dtype=torch.float32)))
+
+
+def test_action_loop_refuses_an_incompatible_session_before_reading() -> None:
+    with Harness(CountingPipeline()) as h, h.open() as session:
+        with pytest.raises(ValueError, match="actions"):
+            ActionLoop(session)
+        with session.results() as results:
+            assert next(results).advance_index is None
 
 
 def test_lockstep_session_delivers_one_result_per_advance(harness):
