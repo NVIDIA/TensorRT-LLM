@@ -1114,6 +1114,8 @@ class PyExecutor:
     _adp_fetched_early = False
     _adp_early_requests: List[LlmRequest] = []
     _adp_early_fetch_counts = (0, 0)
+    # True while _adp_fetch_after_launch runs its fetch.
+    _adp_fetching_after_launch = False
     # RuntimeHooks.lean_request_admission; read once at construction.
 
     _lean_request_admission = False
@@ -4925,9 +4927,13 @@ class PyExecutor:
         if (self.active_requests
                 and self.active_requests[-1].is_attention_dp_dummy):
             pad_dummy = self.active_requests.pop()
+        # Keeps this fetch off the idle wait (see _fetch_and_enqueue_requests):
+        # the errors a failed step buffered go out in this pass's flush.
+        self._adp_fetching_after_launch = True
         try:
             new_requests = self._fetch_and_activate_new_requests()
         finally:
+            self._adp_fetching_after_launch = False
             if pad_dummy is not None:
                 self.active_requests.append(pad_dummy)
         fetched_all, fetched_cur_rank = self._adp_early_fetch_counts
@@ -11769,11 +11775,15 @@ class PyExecutor:
         pending_cancel_holds_vote = (
             self.canceled_req_ids and self.kv_cache_transceiver is not None
             and self.disagg.requires_gen_cancellation_consensus)
+        # The attention-DP early fetch runs on every rank right after a launch,
+        # before that pass flushes its responses and buffered errors, so it
+        # never takes the idle wait.
         idle = (not control_pending and total_num_live_requests == 0
                 and len(waiting_queue) == 0 and not pending_cancel_holds_vote
                 and not self.is_shutdown
                 and not self._has_pending_connector_transfers()
-                and not pending_retirement)
+                and not pending_retirement
+                and not getattr(self, "_adp_fetching_after_launch", False))
         # Only trust the hint on the busy path; `idle`, `control_pending` and
         # the hint are identical on all ranks, so every rank takes the same
         # branch. A connector delivers prefix-load completions through this

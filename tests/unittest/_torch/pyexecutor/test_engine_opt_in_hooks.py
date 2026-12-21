@@ -563,6 +563,8 @@ def test_the_early_fetch_hands_its_requests_and_counts_to_the_next_schedule():
 
     def fetch():
         seen_active.append(list(executor.active_requests))
+        # The fetch runs flagged as the early fetch, which keeps it off the idle wait.
+        assert executor._adp_fetching_after_launch is True
         executor.num_fetch_requests += 2
         executor.num_fetch_requests_cur_rank += 1
         executor.active_requests.extend(fetched)
@@ -577,7 +579,7 @@ def test_the_early_fetch_hands_its_requests_and_counts_to_the_next_schedule():
     assert executor.active_requests == [running, *fetched, dummy]
     # The counters advance only when the requests are scheduled.
     assert (executor.num_fetch_requests, executor.num_fetch_requests_cur_rank) == (10, 4)
-    assert executor._adp_fetched_early
+    assert executor._adp_fetched_early and executor._adp_fetching_after_launch is False
 
     assert executor._take_adp_early_fetch() == fetched
     assert (executor.num_fetch_requests, executor.num_fetch_requests_cur_rank) == (12, 5)
