@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -91,23 +92,25 @@ def test_torch_llm_args_syncs_fp8_ds_mla_kv_cache_dtype(tmp_path):
 
 
 @pytest.fixture
-def split_kv_args(tmp_path):
+def packed_kv_args(tmp_path: Path) -> TorchLlmArgs:
     cache = KvCacheConfig(dtype="FP8_K_NVFP4_V", use_kv_cache_manager_v2=True, tokens_per_block=32)
     return TorchLlmArgs(model=str(tmp_path), attn_backend="FLASHINFER", kv_cache_config=cache)
 
 
-def test_fp8_keys_nvfp4_values(split_kv_args):
-    args = split_kv_args
+def test_fp8_keys_nvfp4_values(packed_kv_args: TorchLlmArgs) -> None:
+    args = packed_kv_args
     assert args.kv_cache_config.dtype == "fp8_k_nvfp4_v"
     assert args.kv_cache_config.mixed_precision_kv is None
     assert args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
 
 
-def test_fp8_keys_nvfp4_values_override_checkpoint(tmp_path, split_kv_args):
+def test_fp8_keys_nvfp4_values_override_checkpoint(
+    tmp_path: Path, packed_kv_args: TorchLlmArgs
+) -> None:
     _write_hf_quant_config(tmp_path, kv_cache_quant_algo="NVFP4")
-    split_kv_args.quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4)
-    assert ModelLoader(split_kv_args)._update_from_hf_quant_config() is True
-    assert split_kv_args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
+    packed_kv_args.quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4)
+    assert ModelLoader(packed_kv_args)._update_from_hf_quant_config() is True
+    assert packed_kv_args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
 
     model = ModelConfig(
         quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4),
@@ -116,7 +119,7 @@ def test_fp8_keys_nvfp4_values_override_checkpoint(tmp_path, split_kv_args):
             for i in range(2)
         },
     )
-    validate_and_set_kv_cache_quant(model, split_kv_args.kv_cache_config.dtype)
+    validate_and_set_kv_cache_quant(model, packed_kv_args.kv_cache_config.dtype)
     assert model.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
     for layer in model.quant_config_dict.values():
         assert layer.kv_cache_quant_algo == QuantAlgo.FP8
@@ -133,16 +136,22 @@ def test_fp8_keys_nvfp4_values_override_checkpoint(tmp_path, split_kv_args):
         ("context_parallel_size", 2),
         ("enable_kv_pool_rebalance", True),
         ("sleep_config", object()),
+        ("max_attention_window", [4096]),
+        ("remote_cache_config", object()),
+        ("cache_transceiver_config", object()),
+        ("dtype", "float16"),
     ],
 )
-def test_fp8_keys_nvfp4_values_reject_features(split_kv_args, field, value):
+def test_fp8_keys_nvfp4_values_reject_features(
+    packed_kv_args: TorchLlmArgs, field: str, value: object
+) -> None:
     # Isolate this guard from validation of the individual feature configs.
-    if field == "enable_kv_pool_rebalance":
-        cache = split_kv_args.kv_cache_config.model_copy(update={field: value})
-        args = split_kv_args.model_copy(update={"kv_cache_config": cache})
+    if field in ("enable_kv_pool_rebalance", "max_attention_window", "remote_cache_config"):
+        cache = packed_kv_args.kv_cache_config.model_copy(update={field: value})
+        args = packed_kv_args.model_copy(update={"kv_cache_config": cache})
     else:
-        args = split_kv_args.model_copy(update={field: value})
-    with pytest.raises(ValueError, match="requires dense single-beam attention"):
+        args = packed_kv_args.model_copy(update={field: value})
+    with pytest.raises(ValueError, match="fp8_k_nvfp4_v"):
         args.validate_fp8_k_nvfp4_v()
 
 
@@ -150,7 +159,9 @@ def test_fp8_keys_nvfp4_values_reject_features(split_kv_args, field, value):
     "backend, v2, block",
     [("TRTLLM", True, 32), ("FLASHINFER", False, 32), ("FLASHINFER", True, 64)],
 )
-def test_reject_incompatible_fp8_keys_nvfp4_values(tmp_path, backend, v2, block):
+def test_reject_incompatible_fp8_keys_nvfp4_values(
+    tmp_path: Path, backend: str, v2: bool, block: int
+) -> None:
     cache = KvCacheConfig(dtype="fp8_k_nvfp4_v", use_kv_cache_manager_v2=v2, tokens_per_block=block)
     with pytest.raises(ValueError, match="fp8_k_nvfp4_v requires"):
         TorchLlmArgs(model=str(tmp_path), attn_backend=backend, kv_cache_config=cache)

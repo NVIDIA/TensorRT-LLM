@@ -253,7 +253,7 @@ class AttentionWorkspaceManager
 public:
     [[nodiscard]] static constexpr size_t multiCtasKvScratchBytes(size_t headDimV, int smCount) noexcept
     {
-        // Up to 256 rows per SM, each with two FP32 statistics and one FP16/BF16 partial output.
+        // Each of the 256 rows per SM holds two FP32 statistics and headDimV FP16/BF16 partial output values.
         return size_t{256} * smCount * (2 * sizeof(float) + headDimV * sizeof(uint16_t));
     }
 

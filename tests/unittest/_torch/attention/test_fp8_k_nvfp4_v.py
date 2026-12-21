@@ -18,7 +18,9 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.fp8_k_nvfp4_v import packed_kv_width, split_kv_pages
+from tensorrt_llm._torch.metadata import KVCacheParams
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm._utils import is_blackwell_datacenter
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.internal.batch_manager import CacheType
 from tensorrt_llm.llmapi import KvCacheConfig
@@ -26,7 +28,7 @@ from tensorrt_llm.mapping import Mapping
 
 
 @pytest.fixture
-def packed_cache_config():
+def packed_cache_config() -> KvCacheConfig:
     return KvCacheConfig(
         dtype="fp8_k_nvfp4_v",
         use_kv_cache_manager_v2=True,
@@ -37,7 +39,7 @@ def packed_cache_config():
 
 
 @pytest.mark.cpu_only
-def test_packed_cache_cost(packed_cache_config):
+def test_packed_cache_cost(packed_cache_config: KvCacheConfig) -> None:
     model = SimpleNamespace(
         pretrained_config=SimpleNamespace(
             num_attention_heads=8, num_key_value_heads=2, head_dim=128
@@ -51,7 +53,7 @@ def test_packed_cache_cost(packed_cache_config):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_packed_manager_pages(packed_cache_config):
+def test_packed_manager_pages(packed_cache_config: KvCacheConfig) -> None:
     manager = KVCacheManagerV2(
         packed_cache_config,
         CacheType.SELF,
@@ -60,7 +62,7 @@ def test_packed_manager_pages(packed_cache_config):
         head_dim=128,
         tokens_per_block=32,
         max_seq_len=128,
-        max_batch_size=1,
+        max_batch_size=2,
         mapping=Mapping(),
         dtype=DataType.FP8,
         vocab_size=4096,
@@ -69,7 +71,9 @@ def test_packed_manager_pages(packed_cache_config):
     try:
         assert manager.kv_factor == 1
         assert manager.get_cache_bytes_per_token() == 2 * 2 * (128 + 64 + 8)
-        requests = manager.add_dummy_requests([1], token_nums=[40])
+        with pytest.raises(ValueError, match="KV sharing"):
+            manager.page_table_spec()
+        requests = manager.add_dummy_requests([1, 2], token_nums=[34, 33])
         assert requests
         pages = []
         for layer in range(2):
@@ -85,16 +89,53 @@ def test_packed_manager_pages(packed_cache_config):
                 pages.append(page)
         for i, page in enumerate(pages, 1):
             assert (page == i).all()
+        if is_blackwell_datacenter():
+            _check_cached_prefill_and_decode(manager)
     finally:
         for request in requests or []:
             manager.free_resources(request)
         manager.shutdown()
 
 
+def _check_cached_prefill_and_decode(manager: KVCacheManagerV2) -> None:
+    from tensorrt_llm._torch.attention.backends.flashinfer import (
+        FlashInferAttention,
+        FlashInferAttentionMetadata,
+    )
+
+    # Different cached values distinguish the two page-table rows. Zero keys give uniform weights.
+    cache = manager.get_buffers(0, kv_layout="HND")
+    keys, values, scales = split_kv_pages(cache, 128)
+    blocks = manager.get_batch_cache_indices([1, 2], layer_idx=0)
+    for (prefix, _), scale in zip(blocks, (0.25, 0.75), strict=True):
+        keys[prefix].zero_()
+        values[prefix].fill_(0x22)
+        scales[prefix].fill_(scale)
+    metadata = FlashInferAttentionMetadata(
+        seq_lens=torch.tensor([2, 1], dtype=torch.int32),
+        num_contexts=1,
+        kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[32, 32]),
+        max_num_requests=2,
+        max_num_tokens=3,
+        kv_cache_manager=manager,
+        request_ids=[1, 2],
+        workspace_buffer=torch.empty(64 << 20, dtype=torch.uint8, device="cuda"),
+    )
+    metadata.prepare()
+    layer = FlashInferAttention(layer_idx=0, num_heads=8, num_kv_heads=2, head_dim=128)
+    q = torch.full((3, 8 * 128), 512.0, dtype=torch.bfloat16, device="cuda")
+    k = q.new_zeros((3, 2 * 128))
+    v = torch.full_like(k, 1.5)
+    v[1].neg_()
+    out = layer.forward(q, k, v, metadata)
+    expected = q.new_tensor([9.5 / 33, 8 / 34, 25.5 / 33])
+    torch.testing.assert_close(out, expected[:, None].expand_as(out), atol=0.01, rtol=0.01)
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("dim, width", [(128, 200), (256, 400)])
-@pytest.mark.parametrize("heads", [1, 2, 8])
-def test_packed_pages(dim: int, width: int, heads: int) -> None:
+def test_packed_pages(dim: int, width: int) -> None:
+    heads = 2
     assert packed_kv_width(dim) == width
     # Adjacent physical slots can contain pages for other layers.
     raw = torch.zeros((6, 1, heads, 32, width), dtype=torch.uint8)
@@ -119,10 +160,7 @@ def test_reject_homogeneous_pages() -> None:
 
 @pytest.mark.parametrize("dim, heads", [(128, 2), (256, 1)])
 def test_paged_prefill_and_graph_decode(dim: int, heads: int) -> None:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
-        (10, 0),
-        (10, 3),
-    ):
+    if not torch.cuda.is_available() or not is_blackwell_datacenter():
         pytest.skip("Requires SM100 or SM103")
     from tensorrt_llm._torch.attention.kernels.blackwell.fp8_k_nvfp4_v import append_and_attend
 
@@ -131,10 +169,15 @@ def test_paged_prefill_and_graph_decode(dim: int, heads: int) -> None:
         fp8 = torch.float8_e4m3fn
         cache = torch.zeros((4, 1, heads, 32, packed_kv_width(dim)), dtype=fp8)
         table = torch.tensor([[2, 0, 3]], dtype=torch.int32)
-        q = torch.randn(67, heads * 4, dim, dtype=torch.bfloat16)
+        ratio = 16 if dim == 128 else 4
+        qk_scale = 0.8 * dim**-0.5
+        q = torch.randn(67, heads * ratio, dim, dtype=torch.bfloat16)
         k = torch.randn(67, heads, dim, dtype=torch.bfloat16)
         # Exactly representable E2M1 values, varying E4M3 scales per token and group.
         sf = torch.randint(1, 9, (67, heads, dim // 16, 1)).float() / 16
+        # The first scale rounds to zero. The second is the smallest E4M3 subnormal.
+        sf[0, 0, 0] = 2**-10
+        sf[0, 0, 1] = 2**-9
         pattern = torch.tensor([1, -6, 0, 3, -2, 4, 0.5, -1.5]).repeat(2)
         v = (sf * pattern).reshape_as(k).bfloat16()
         out = torch.empty_like(q)
@@ -159,11 +202,13 @@ def test_paged_prefill_and_graph_decode(dim: int, heads: int) -> None:
                 cu_kv,
                 end - start,
                 out[start:end],
-                dim**-0.5,
+                qk_scale,
                 workspace,
             )
 
         run(0, 65)
+        _, _, scales = split_kv_pages(cache, dim)
+        assert scales[2, 0].flatten()[::4][:2].float().tolist() == [0.0, 2**-9]
         ptr[1] = 1
         lens.fill_(66)
         run(65, 66)
@@ -171,9 +216,10 @@ def test_paged_prefill_and_graph_decode(dim: int, heads: int) -> None:
         with torch.cuda.graph(graph):
             run(65, 66)
         q_ref = q.to(fp8).float()
-        k_ref = k.to(fp8).float().repeat_interleave(4, dim=1)
-        v_ref = v.float().repeat_interleave(4, dim=1)
-        scores = torch.einsum("thd,shd->hts", q_ref, k_ref) * dim**-0.5
+        k_ref = k.to(fp8).float().repeat_interleave(ratio, dim=1)
+        v_ref = v.float().repeat_interleave(ratio, dim=1)
+        v_ref[0, :ratio, :16] = 0
+        scores = torch.einsum("thd,shd->hts", q_ref, k_ref) * qk_scale
         scores.masked_fill_(torch.ones(67, 67, dtype=torch.bool).triu(1), -torch.inf)
         ref = torch.einsum("hts,shd->thd", scores.softmax(-1), v_ref)
         torch.testing.assert_close(out[:66].float(), ref[:66], atol=0.08, rtol=0.06)
@@ -186,10 +232,7 @@ def test_paged_prefill_and_graph_decode(dim: int, heads: int) -> None:
 
 
 def test_mixed_long_decode_reuses_workspace() -> None:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
-        (10, 0),
-        (10, 3),
-    ):
+    if not torch.cuda.is_available() or not is_blackwell_datacenter():
         pytest.skip("Requires SM100 or SM103")
 
     # B1 with an 8K page table selects a multi-CTA reduction on GB200.

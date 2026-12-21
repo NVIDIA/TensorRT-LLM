@@ -34,7 +34,7 @@ import torch
 from flashinfer.jit.core import check_cuda_arch
 from typing_extensions import Self
 
-from tensorrt_llm._utils import nvtx_range
+from tensorrt_llm._utils import is_blackwell_datacenter, nvtx_range
 from tensorrt_llm.functional import AttentionMaskType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.models.modeling_utils import QuantConfig
@@ -970,11 +970,11 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                                 capacity: int,
                                 row_block_starts: Optional[torch.Tensor] = None,
                                 num_blocks: Optional[list[int]] = None) -> None:
-        """Gather rows of the device page indices into persistent per-pool XQA block tables.
+        """Gather page indices into persistent block tables for XQA or packed FP8-K/NVFP4-V.
 
         ``tables`` maps each KV pool (key None without VSWA) to a ``[capacity,
         max_blocks_per_seq]`` table, allocated here once so captured kernels keep a stable address.
-        Row r takes the pool's flat page indices from ``row_block_starts[r]`` on; XQA reads only
+        Row r takes the pool's flat page indices from ``row_block_starts[r]`` on; kernels read only
         the pages its KV length covers. Without ``row_block_starts``, only allocates.
         """
         width = self._max_num_blocks_per_seq
@@ -999,7 +999,7 @@ class FlashInferAttentionMetadata(AttentionMetadata):
 
         if max(num_blocks) > width:
             raise RuntimeError(
-                f"XQA block table needs {max(num_blocks)} blocks per sequence, "
+                f"KV block table needs {max(num_blocks)} blocks per sequence, "
                 f"but capacity is {width}")
         last_block = self.num_context_blocks + self.num_generation_blocks - 1
         num_rows = row_block_starts.numel()
@@ -1441,7 +1441,7 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 raise RuntimeError(
                     "fp8_k_nvfp4_v requires a TensorRT-LLM build with "
                     "the native mixed paged FMHA operator.")
-            if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+            if not is_blackwell_datacenter():
                 raise ValueError("fp8_k_nvfp4_v requires SM100 or SM103.")
             self._fp8_k_nvfp4_v_tables = {}
             self._mixed_cu_kv_lens = torch.zeros_like(self._qo_indptr)

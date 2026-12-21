@@ -15,9 +15,8 @@
  * limitations under the License.
  */
 
-// Causal FP8 context attention over TRT-LLM's paged HND KV pool through the trtllm-gen FMHA runner, with a caller-fixed
-// head dimension per K/V stage: a precompiled stage-KV kernel when one matches the selected config; otherwise the op
-// declines (NVRTC only with the test-only allow_nvrtc).
+// TRTLLM-Gen paged attention with FP8 queries. FP8 KV context uses a caller-selected stage size.
+// FP8-K/NVFP4-V context and decode share a compact page and use precompiled kernels only.
 
 #include "tensorrt_llm/common/attentionWorkspace.h"
 #include "tensorrt_llm/kernels/multiHeadAttentionCommon.h"
@@ -46,7 +45,7 @@ namespace
 namespace tk = tensorrt_llm::kernels;
 
 // Keep separate cubin caches for each input format and device.
-template <bool Mixed = false>
+template <bool Nvfp4Values = false>
 tk::TllmGenFmhaRunner& runnerFor(int device)
 {
     static std::mutex mutex;
@@ -58,7 +57,7 @@ tk::TllmGenFmhaRunner& runnerFor(int device)
         it = runners
                  .emplace(device,
                      std::make_unique<tk::TllmGenFmhaRunner>(tk::DATA_TYPE_E4M3, tk::DATA_TYPE_E4M3,
-                         Mixed ? tk::DATA_TYPE_E2M1 : tk::DATA_TYPE_E4M3, tk::DATA_TYPE_BF16))
+                         Nvfp4Values ? tk::DATA_TYPE_E2M1 : tk::DATA_TYPE_E4M3, tk::DATA_TYPE_BF16))
                  .first;
     }
     return *it->second;
@@ -213,6 +212,7 @@ void fmha_paged_fp8_k_nvfp4_v(torch::Tensor const& q, torch::Tensor const& pages
     }
     c10::cuda::CUDAGuard const deviceGuard(q.device());
     auto p = makeParams(d, 32, 0);
+    p.mPackedFp8KNvFp4V = true;
     setPagedInputs(p, q, pages, table, lens, cuQ, cuKv, out, maxQLen, maxKvLen);
     auto const kBytes = pages.size(1) * 32 * d;
     auto const* v = static_cast<uint8_t const*>(pages.data_ptr()) + kBytes;

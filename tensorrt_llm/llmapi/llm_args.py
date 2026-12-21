@@ -10910,6 +10910,17 @@ class TorchLlmArgs(BaseLlmArgs):
             raise ValueError(
                 "fp8_k_nvfp4_v requires attn_backend='FLASHINFER', "
                 "use_kv_cache_manager_v2=True and tokens_per_block=32.")
+        if cache.max_attention_window is not None:
+            raise ValueError(
+                "fp8_k_nvfp4_v does not support max_attention_window.")
+        if (self.cache_transceiver_config is not None
+                or cache.remote_cache_config is not None):
+            raise ValueError(
+                "fp8_k_nvfp4_v does not support cache_transceiver_config or remote_cache_config."
+            )
+        if self.dtype not in ("auto", "bfloat16"):
+            raise ValueError(
+                f"fp8_k_nvfp4_v requires BF16 output, got dtype={self.dtype}.")
         if (self.sparse_attention_config is not None
                 or self.kv_cache_compression_config is not None
                 or self.kv_connector_config is not None
