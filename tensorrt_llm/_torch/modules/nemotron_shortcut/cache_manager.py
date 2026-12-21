@@ -33,15 +33,20 @@ from .gdp_replay_region import GDP_REPLAY_REGION, GdpReplayRegion
 from .gdp_replay_state import TRACKER_BYTES, TRACKER_ROLE, GdpReplayState, gdp_replay_spec
 
 
+def _is_sm100_or_sm103() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+
+
 def nvfp4_index_key_enabled() -> bool:
     """Store sparse-attention index keys in packed NVFP4 (9/16 bytes/dim) when enabled.
 
     Exists because NVFP4 index keys reduce index-cache bandwidth and capacity by ~3.5x on
-    SM100/SM103; default is on (``1``); set ``TLLM_SHORTCUT_NVFP4_INDEX_KEY=0`` or
+    SM100/SM103; default is on (``1``) on SM100/SM103; set ``TLLM_SHORTCUT_NVFP4_INDEX_KEY=0`` or
     ``FORCE_DETERMINISTIC=1`` to store BF16 index keys.
     """
     return (
-        os.environ.get("TLLM_SHORTCUT_NVFP4_INDEX_KEY", "1") == "1"
+        _is_sm100_or_sm103()
+        and os.environ.get("TLLM_SHORTCUT_NVFP4_INDEX_KEY", "1") == "1"
         and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
     )
 
@@ -50,11 +55,12 @@ def auto_fp16_gdp_state_enabled() -> bool:
     """Promote automatic FP32 GDP state to FP16 when GDP replay decode is active.
 
     Exists to halve GDP recurrent-state memory and decode bandwidth under replay decode with
-    shared-value stochastic rounding; default is on (``1``); set
+    shared-value stochastic rounding on SM100/SM103; default is on (``1``); set
     ``TLLM_SHORTCUT_GDP_STATE_FP16=0`` or ``FORCE_DETERMINISTIC=1`` to retain FP32 state.
     """
     return (
-        os.environ.get("TLLM_SHORTCUT_GDP_STATE_FP16", "1") == "1"
+        _is_sm100_or_sm103()
+        and os.environ.get("TLLM_SHORTCUT_GDP_STATE_FP16", "1") == "1"
         and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
     )
 
@@ -580,6 +586,21 @@ class NemotronShortcutCacheManager(MambaHybridCacheManagerV2):
             TensorWrapper(address, dtype, [num_pages_with_offset // scale, scale, *page_shape])
         )
         return view[:, : len(roles)]
+
+    def get_bf16_kv_buffers(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """BF16 K and V views in HND order, indexed by lifecycle slot."""
+        if self.dtype != DataType.BF16:
+            raise ValueError("BF16 K/V views require a BF16 KV cache")
+        local = self.layer_offsets[layer_idx]
+        heads = self.num_kv_heads_per_layer[local]
+        dim = self.head_dim_per_layer[local]
+        kv = self._get_view_by_role_and_layer(
+            layer_idx,
+            (Role.KEY, Role.VALUE),
+            dtype=torch.bfloat16,
+            page_shape=[heads, self.tokens_per_block, dim],
+        )
+        return kv[:, 0], kv[:, 1]
 
     def get_nvfp4_kv_buffers(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed K/V data and block scales in HND order, indexed by lifecycle slot."""

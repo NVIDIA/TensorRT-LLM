@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU contract tests for Nemotron Shortcut integration wiring (7A, 7B(i), 7C, 1A, 3B(i))."""
+"""CPU contract tests for Nemotron Shortcut integration wiring."""
 
 from __future__ import annotations
 

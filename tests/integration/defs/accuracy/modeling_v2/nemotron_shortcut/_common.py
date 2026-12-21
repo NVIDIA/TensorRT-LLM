@@ -1,17 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from tensorrt_llm import SamplingParams
-from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig, MoeConfig
+from tensorrt_llm.llmapi import CudaGraphConfig, KvCacheConfig, MoeConfig, MTPDecodingConfig
+from tensorrt_llm.llmapi.engine_client.result import CompletionOutput
 from tensorrt_llm.llmapi.llm_args import MoeLoadBalancerConfig
 
 from ....conftest import llm_models_root
-from ...accuracy_core import GSM8K, LlmapiAccuracyTestHarness, assert_acceptance_length_for_llm
+from ...accuracy_core import (
+    GSM8K,
+    LlmapiAccuracyTestHarness,
+    assert_acceptance_length,
+    assert_acceptance_length_for_llm,
+    compute_acceptance_length,
+)
 from ._engine import shortcut_text_engine
 
 
@@ -37,13 +45,48 @@ def online_placement(
     )
 
 
-@pytest.mark.skip_less_device(4)
+_PASSKEY = "74926"
+_PASSKEY_FILLER = (
+    "The grass is green. The sky is blue. The sun is yellow. Here we go. There and back again.\n"
+)
+
+
+def passkey_prompt(tokenizer: Any, min_tokens: int = 4096) -> str:
+    prefix = (
+        "There is an important info hidden inside a lot of irrelevant text. "
+        "Find it and memorize it. I will quiz you about the important information there.\n\n"
+    )
+    needle = f"The pass key is {_PASSKEY}. Remember it. {_PASSKEY} is the pass key.\n"
+    suffix = "\nWhat is the pass key? The pass key is"
+    body = prefix + (_PASSKEY_FILLER * 8) + needle
+    while len(tokenizer.encode(body + suffix, add_special_tokens=False)) < min_tokens:
+        body += _PASSKEY_FILLER * 16
+    return body + suffix
+
+
+def assert_long_context_passkey(llm: Any, *, min_tokens: int = 4096) -> None:
+    """Verify sparse top-k attention retrieves an early passkey beyond index_topk=2048."""
+    prompt = passkey_prompt(llm.tokenizer, min_tokens=min_tokens)
+    assert len(llm.tokenizer.encode(prompt, add_special_tokens=False)) > 2048
+    output = llm.generate(prompt, SamplingParams(temperature=0, top_k=1, max_tokens=16))
+    assert _PASSKEY in output.outputs[0].text
+
+
 class ShortcutTextAccuracy(LlmapiAccuracyTestHarness):
-    def evaluate_gsm8k(self, *, acceptance_key: str | None = None, **engine_options: Any) -> None:
+    def evaluate_gsm8k(
+        self,
+        *,
+        tp: int | None = None,
+        acceptance_key: str | None = None,
+        check_long_context: bool = False,
+        **engine_options: Any,
+    ) -> None:
+        max_seq_len = engine_options.pop("max_seq_len", 5120 if check_long_context else 4352)
         with shortcut_text_engine(
             Path(llm_models_root()) / self.MODEL_NAME,
+            tp=tp,
             enable_chunked_prefill=False,
-            max_seq_len=4352,
+            max_seq_len=max_seq_len,
             max_num_tokens=8192,
             max_batch_size=64,
             cuda_graph_config=CudaGraphConfig(enable_padding=True, max_batch_size=64),
@@ -59,6 +102,8 @@ class ShortcutTextAccuracy(LlmapiAccuracyTestHarness):
             )
             if acceptance_key is not None:
                 assert_acceptance_length_for_llm(acceptance_key, llm)
+            if check_long_context:
+                assert_long_context_passkey(llm)
 
     def evaluate_gsm8k_online_eplb(
         self,
@@ -82,3 +127,53 @@ class ShortcutTextAccuracy(LlmapiAccuracyTestHarness):
             ),
             **engine_options,
         )
+
+
+def assert_mtp_greedy_matches_ordinary_decode(
+    model_root: Path,
+    record_property: Callable[[str, object], None],
+    *,
+    tp: int | None = None,
+) -> None:
+    # With two draft tokens, each step verifies three rows.
+    prompt = "Continue this sequence: one, two, three,"
+    window = 2176
+
+    def generate(speculative_config: MTPDecodingConfig | None = None) -> CompletionOutput:
+        with shortcut_text_engine(
+            model_root / "nvfp4",
+            tp=tp,
+            max_batch_size=1,
+            max_seq_len=window,
+            max_num_tokens=window,
+            enable_iter_perf_stats=True,
+            speculative_config=speculative_config,
+            kv_cache_config=KvCacheConfig(
+                enable_block_reuse=False, avg_seq_len=window, free_gpu_memory_fraction=0.5
+            ),
+        ) as llm:
+            tokens = llm.tokenizer.encode(prompt, add_special_tokens=False)
+            assert len(tokens) == 10
+            sampling = SamplingParams(
+                temperature=0,
+                top_k=1,
+                max_tokens=48,
+                ignore_eos=True,
+                return_perf_metrics=speculative_config is not None,
+            )
+            output = llm.generate(tokens, sampling).outputs[0]
+            if speculative_config is not None:
+                # Token parity alone does not protect the accepted draft length.
+                acceptance_length = compute_acceptance_length(llm)
+                record_property("acceptance_length", acceptance_length)
+                assert_acceptance_length(
+                    "ModelingV2NemotronShortcutNvfp4::mtp2_greedy", acceptance_length
+                )
+            return output
+
+    ordinary = generate()
+    mtp = generate(MTPDecodingConfig(max_draft_len=2))
+    assert mtp.request_perf_metrics is not None
+    assert mtp.request_perf_metrics.speculative_decoding.total_accepted_draft_tokens > 0
+    assert len(ordinary.token_ids) == 48
+    assert mtp.token_ids == ordinary.token_ids

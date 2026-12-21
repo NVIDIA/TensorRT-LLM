@@ -32,7 +32,7 @@ from PIL import Image, ImageOps
 from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 
 from tensorrt_llm._torch.visual_gen.cache.seacache import SeaCacheController
-from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import (
     BasePipeline,
@@ -244,6 +244,11 @@ class H3PipelineBase(BasePipeline):
         self._sleep_loading: bool = False
         self.attention_runtime = H3AttentionRuntime()
         super().__init__(pipeline_config)
+
+    def _with_ulysses_ce_context(self, config: DiffusionModelConfig) -> DiffusionModelConfig:
+        # BasePipeline calls this before it constructs the Transformer.
+        self.attention_runtime.ulysses_ce_context = self._ulysses_ce_context
+        return config
 
     def _setup_cache_acceleration(self) -> None:
         # H3's SeaCache hook uses the video latent layout of each request.
@@ -503,7 +508,7 @@ class H3PipelineBase(BasePipeline):
             )
             _prepare_vae_decoder(self.vae, cache_rope=not managed_vae)
         if self.audio_vae is not None:
-            removed = _prepare_audio_vae_decoder(self.audio_vae)
+            removed = _prepare_audio_vae_decoder(self.audio_vae, device=self.device)
             if removed:
                 logger.info(
                     f"MiniMax-H3 audio VAE: folded {removed} weight_norm modules into static weights"

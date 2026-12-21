@@ -45,10 +45,17 @@ def test_prepare_bcg_step_and_break_tail_zeroing(monkeypatch: pytest.MonkeyPatch
     core = ShortcutDecoder.__new__(ShortcutDecoder)
     core._init_bcg_state()
     core._kv_layer = {}
-    core._bind_cache_layout = lambda md: bind_calls.append(md) or core._kv_layer.update({0: "kv0"})
+    core._cache_bound = False
+    core._bind_cache_layout = lambda md: (
+        bind_calls.append(md)
+        or core._kv_layer.update({0: "kv0"})
+        or setattr(core, "_cache_bound", True)
+    )
     core.index = None
+    core.has_local_attention = True
     core.has_gdp = True
-    core._layers = [{"id": 0}]
+    core._layers = [{"layer_idx": 0, "id": 0}]
+    core._layer_by_id = {0: core._layers[0]}
     core.tp_reduce = lambda t: t
     core._attend = lambda kv, p, qkv, iq, step, md, plan, idx: (
         torch.full((qkv.shape[0], 6), 3.0),
@@ -68,7 +75,7 @@ def test_prepare_bcg_step_and_break_tail_zeroing(monkeypatch: pytest.MonkeyPatch
     g_buf = torch.ones((8, 4))
     a_buf = torch.ones((8, 6))
     core._bcg_gdp_break(0, torch.zeros((8, 4)), g_buf)
-    core._bcg_attn_break(0, torch.zeros((8, 6)), torch.zeros((8, 2)), a_buf)
+    core._bcg_attn_break(0, torch.zeros((8, 6)), torch.zeros((8, 6)), a_buf)
     assert torch.equal(g_buf, torch.zeros((8, 4)))
     assert torch.equal(a_buf, torch.zeros((8, 6)))
 
@@ -85,7 +92,7 @@ def test_prepare_bcg_step_and_break_tail_zeroing(monkeypatch: pytest.MonkeyPatch
     g_buf.fill_(9.0)
     a_buf.fill_(9.0)
     core._bcg_gdp_break(0, torch.zeros((8, 4)), g_buf)
-    core._bcg_attn_break(0, torch.zeros((8, 6)), torch.zeros((8, 2)), a_buf)
+    core._bcg_attn_break(0, torch.zeros((8, 6)), torch.zeros((8, 6)), a_buf)
     assert torch.equal(g_buf[:3], torch.full((3, 4), 1.0))
     assert torch.equal(g_buf[3:], torch.zeros((5, 4)))
     assert torch.equal(a_buf[:3], torch.full((3, 6), 3.0))
@@ -107,6 +114,10 @@ def test_mtp_forward_slices_padded_tokens_and_clears_bcg_state(
         def __init__(self, *, fail: bool = False) -> None:
             self.eplb = _DummyEplb()
             self._kv_layer = {0: "kv0"}
+            self._cache_bound = True
+            self.has_local_attention = True
+            self.mtp_enabled = True
+            self.is_last_pp = True
             self.index = None
             self.has_gdp = False
             self._bcg_state = None
@@ -192,8 +203,8 @@ def test_moe_masks_padded_rows_before_dp_allgather(monkeypatch: pytest.MonkeyPat
 
     core = ShortcutDecoder.__new__(ShortcutDecoder)
     core.attn_dp = True
-    core.dp_size = 2
     core.batch_invariant = False
+    core.dp_size = 2
     core._dep_lam = None
     core._dep_lam_rag = None
     core.tp_group = [0, 1]
@@ -206,7 +217,7 @@ def test_moe_masks_padded_rows_before_dp_allgather(monkeypatch: pytest.MonkeyPat
     core.mm = lambda x, w, out_dtype=None, quantized=None: (x @ w).to(out_dtype or x.dtype)
     core._norm = lambda x, w: x
     core._norm_rounded_q = lambda x, w, plan=None: (x, None)
-    core._mlp = lambda x, up, down, red, **kw: torch.zeros_like(x)
+    core._mlp = lambda x, up, down, red, x_q=None, plan_down=None: torch.zeros_like(x)
 
     n_rows, hidden, latent, num_experts = 6, 8, 4, 4
     routed_in = torch.ones((n_rows, hidden), dtype=torch.float32)
@@ -800,8 +811,8 @@ def _capture_bucket(
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
-    reason=f"requires {archs.served_names()}",
+    not torch.cuda.is_available() or not archs.sm10x_served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.sm10x_names()}",
 )
 def test_breakable_prefill_graph_capture_and_replay_matches_eager(
     monkeypatch: pytest.MonkeyPatch,
@@ -943,8 +954,8 @@ def test_breakable_prefill_graph_capture_and_replay_matches_eager(
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
-    reason=f"requires {archs.served_names()}",
+    not torch.cuda.is_available() or not archs.sm10x_served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.sm10x_names()}",
 )
 def test_bf16_sparse_attention_breakable_graph_replay_matches_eager(
     monkeypatch: pytest.MonkeyPatch,
@@ -1083,8 +1094,8 @@ def test_bf16_sparse_attention_breakable_graph_replay_matches_eager(
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
-    reason=f"requires {archs.served_names()}",
+    not torch.cuda.is_available() or not archs.sm10x_served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.sm10x_names()}",
 )
 def test_mixed_nvfp4_kv_mtp_breakable_graph_matches_eager_within_bf16_tolerance(
     monkeypatch: pytest.MonkeyPatch,
@@ -1158,15 +1169,10 @@ def test_mixed_nvfp4_kv_mtp_breakable_graph_matches_eager_within_bf16_tolerance(
         bcg_out = captured_out[: len(live_ids)].clone()
         bcg_caches = cache.snapshot()
 
-        # Batch-invariant eager invokes _apply_candidate_rows on the NVFP4 KV + MTP mixed step.
+        # Eager invokes _apply_candidate_rows on the NVFP4 KV + MTP mixed step.
         cache.restore(base_snapshot)
-        prev_bi = core.batch_invariant
-        core.batch_invariant = True
-        try:
-            with torch.inference_mode():
-                eager_out = core(attn_metadata=replay_md, input_ids=padded[: len(live_ids)]).clone()
-        finally:
-            core.batch_invariant = prev_bi
+        with torch.inference_mode():
+            eager_out = core(attn_metadata=replay_md, input_ids=padded[: len(live_ids)]).clone()
         eager_caches = cache.snapshot()
         assert candidate_calls > 0
 

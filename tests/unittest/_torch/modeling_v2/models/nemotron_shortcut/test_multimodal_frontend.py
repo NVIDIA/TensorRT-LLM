@@ -448,3 +448,129 @@ def test_grouped_encoding_restores_prompt_order(monkeypatch: pytest.MonkeyPatch)
     assert modality_major.flatten().tolist() == [1.0, 2.0, 5.0, 9.0]
     prompt_order = encode_multimodal_by_groups((group,), [reversed_request])
     assert prompt_order.flatten().tolist() == [9.0, 2.0, 5.0, 1.0]
+
+
+def test_pp2_non_first_rank_v2_composite_multimodal(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.bf16__sm_90__default.multimodal import (
+        ShortcutBf16Sm90ForConditionalGenerationV2,
+    )
+    from tensorrt_llm._torch.pyexecutor.engine.multimodal import _validate_multimodal_input
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(
+            multi_processor_count=1, major=9, minor=0, name="NVIDIA H100 80GB HBM3"
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    def _make_text() -> NemotronShortcutTextConfig:
+        text = NemotronShortcutTextConfig(
+            dtype=torch.bfloat16,
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=1,
+            head_dim=64,
+            index_topk=16,
+            index_head_dim=64,
+            gdp_num_heads=4,
+            gdp_num_groups=4,
+            gdp_head_dim=32,
+            gdp_key_head_dim=128,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            moe_intermediate_size=64,
+            moe_shared_expert_intermediate_size=64,
+            moe_latent_size=32,
+            block_types=["shortcut_moe_attn", "shortcut_moe_gdp"],
+            residual_in_fp32=True,
+            moe_router_bias_space="logit",
+            gdp_g_clamp_value=20.0,
+        )
+        text.media_config = {"vision_config": {}, "image_token_id": 1}
+        return text
+
+    pp1_mapping = Mapping(world_size=2, rank=1, tp_size=1, pp_size=2, moe_tp_size=1, moe_ep_size=1)
+    pp1_enabled = ShortcutBf16Sm90ForConditionalGenerationV2(
+        ModelConfig(
+            pretrained_config=_make_text(),
+            disable_mm_encoder=False,
+            modeling_v2_target=ShortcutBf16Sm90ForConditionalGenerationV2,
+            mapping=pp1_mapping,
+        )
+    )
+    assert not pp1_enabled.mm_encoders
+    assert pp1_enabled.mm_encoder_groups == ()
+    assert pp1_enabled.text_embedding_layer is None
+    assert pp1_enabled.embedding_dim == 64
+    assert pp1_enabled.embedding_dtype == torch.bfloat16
+
+    sample_image = _param("image", torch.full((4, 12), 1, dtype=torch.bfloat16))
+    assert pp1_enabled.select_multimodal_params([sample_image], num_context_requests=1) == []
+
+    # With disable_mm_encoder=False, pp_rank=1 admits declared modalities, rejects unsupported
+    # modalities, and still checks prompt token bounds.
+    pp1_enabled.validate_request(
+        SimpleNamespace(
+            py_prompt_token_bound=10,
+            is_generation_only_request=False,
+            py_multimodal_data={"image": {}, "video": {}},
+        )
+    )
+    with pytest.raises(ValueError, match="No local multimodal encoder supports"):
+        pp1_enabled.validate_request(
+            SimpleNamespace(
+                py_prompt_token_bound=10,
+                is_generation_only_request=False,
+                py_multimodal_data={"audio": {}},
+            )
+        )
+    with pytest.raises(ValueError, match="Token ID out of range"):
+        pp1_enabled.validate_request(
+            SimpleNamespace(
+                py_prompt_token_bound=128,
+                is_generation_only_request=False,
+                py_multimodal_data={"image": {}},
+            )
+        )
+    # Stage 1 mirrors stage 0's per-item output-length check for declared modalities.
+    pp1_enabled.validate_multimodal_request_data(sample_image.multimodal_data)
+    pp1_enabled.validate_multimodal_request_data({"image": {}, "multimodal_embedding": object()})
+    for kind in ("image", "video"):
+        with pytest.raises(ValueError, match="per-item output lengths"):
+            pp1_enabled.validate_multimodal_request_data({kind: {}})
+
+    loaded = []
+    monkeypatch.setattr(pp1_enabled.llm, "load_weights", loaded.append)
+    pp1_enabled.load_weights(
+        {
+            "model.vision_tower.patch_conv.weight": object(),
+            "model.multi_modal_projector.linear_1.weight": object(),
+            "model.language_model.layers.1.input_layernorm.weight": object(),
+        }
+    )
+    assert len(loaded) == 1
+    assert list(loaded[0]) == ["model.language_model.layers.1.input_layernorm.weight"]
+
+    pp1_disabled = ShortcutBf16Sm90ForConditionalGenerationV2(
+        ModelConfig(
+            pretrained_config=_make_text(),
+            disable_mm_encoder=True,
+            modeling_v2_target=ShortcutBf16Sm90ForConditionalGenerationV2,
+            mapping=pp1_mapping,
+        )
+    )
+    assert not pp1_disabled.mm_encoders
+    for kind in ("image", "video"):
+        with pytest.raises(ValueError, match=f"no local multimodal encoder for {kind}"):
+            _validate_multimodal_input(pp1_disabled, {kind: {}})
+    with pytest.raises(ValueError, match="does not accept precomputed multimodal embeddings"):
+        _validate_multimodal_input(pp1_disabled, {"multimodal_embedding": object()})
+    pp1_disabled.validate_multimodal_request_data({"image": {}})

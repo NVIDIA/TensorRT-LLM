@@ -1,0 +1,828 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU contract and CUDA parity tests for Nemotron Shortcut GDP prefill and replay ops."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch.nn import functional as F
+
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.gdp_replay import (
+    _warmup_row_counts,
+    prepare_replay_weights,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.ssm import (
+    gdp_chunked as gdp_chunked_kernels,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.kernels.ssm.gdp_conv_prefill import (
+    tensors_overlap,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_chunked import (
+    gather_state_to_fp32,
+    gdp_chunked_prefill,
+    gdp_state_gather_fp32,
+    gdp_state_scatter,
+    scatter_fp32_to_state,
+    supports_chunked_prefill,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_conv_prefill import (
+    fast_causal_conv1d_fwd,
+    gdp_conv_prefill,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_norm import (
+    gdp_gated_rmsnorm,
+    gdp_gated_rmsnorm_fast,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_recurrent import (
+    gdp_ordered_prefill,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_replay_decode import (
+    gdp_replay_decode_op,
+)
+from tensorrt_llm._torch.modules.nemotron_shortcut import gdp_replay_kernels, gdp_replay_state
+from tensorrt_llm._torch.modules.nemotron_shortcut.gdp_replay_region import GdpReplayRegion
+
+_ALL_SSM_OPS = (
+    gdp_conv_prefill,
+    gdp_state_gather_fp32,
+    gdp_state_scatter,
+    gdp_chunked_prefill,
+    gdp_gated_rmsnorm,
+    gdp_ordered_prefill,
+    gdp_replay_decode_op,
+)
+
+
+@pytest.mark.cpu_only
+def test_gdp_ops_cells_and_cpu_contracts():
+    """Verify every SSM OpWrapper declares CELLS/ARCHS and executes pure PyTorch references."""
+    for op in _ALL_SSM_OPS:
+        assert op.CELLS, f"{op.__class__.__name__} must declare CELLS"
+        assert op.ARCHS, f"{op.__class__.__name__} must declare ARCHS"
+
+    # Bounded warmup buckets avoid O(capacity) compilation on large max_batch_size.
+    buckets = _warmup_row_counts(2048, batch_sizes=[1, 4, 16, 48])
+    assert len(buckets) <= 12 and 48 in buckets and 2048 in buckets
+
+    # prepare_replay_weights packs (a_log, dt_bias) into contiguous FP32 [2, H] in exact row order.
+    layer = {
+        "gdp_a_log": torch.tensor([-1.0, 0.0, 0.5], dtype=torch.bfloat16),
+        "gdp_dt_bias": torch.tensor([0.1, -0.2, 0.3], dtype=torch.bfloat16),
+    }
+    prepare_replay_weights(layer)
+    assert layer["gdp_gate_params"].shape == (2, 3)
+    assert layer["gdp_gate_params"].dtype == torch.float32
+    assert layer["gdp_gate_params"].is_contiguous()
+    assert torch.equal(layer["gdp_gate_params"][0], layer["gdp_a_log"].float())
+    assert torch.equal(layer["gdp_gate_params"][1], layer["gdp_dt_bias"].float())
+
+    # Byte-range overlap helper catches shifted views while allowing disjoint slices.
+    buf = torch.zeros((6, 64), dtype=torch.bfloat16)
+    assert tensors_overlap(buf[:-1], buf[1:]) is True
+    assert tensors_overlap(buf[1:], buf[:-1]) is True
+    assert tensors_overlap(buf[:3], buf[3:]) is False
+
+    # CPU rejection + aliasing / bad conv_ring shape rejection.
+    raw = torch.zeros((4, 64), dtype=torch.bfloat16)
+    w = torch.zeros((64, 4), dtype=torch.bfloat16)
+    st = torch.zeros((2, 64, 3), dtype=torch.bfloat16)
+    off = torch.tensor([0, 4], dtype=torch.int32)
+    slots = torch.tensor([0], dtype=torch.int32)
+    resumed = torch.tensor([False], dtype=torch.bool)
+    out = torch.empty_like(raw)
+    assert fast_causal_conv1d_fwd(raw, w, st, off, slots, resumed, out, 4) is False
+
+    # Pure PyTorch reference checks on CPU (slot == -1 inactive safety and sentinel preservation).
+    src = torch.randn((3, 4, 16, 32), dtype=torch.float16)
+    dst_fp32 = torch.full((3, 4, 16, 32), 7.0, dtype=torch.float32)
+    s_slots = torch.tensor([2, -1, 0], dtype=torch.int32)
+    s_res = torch.tensor([True, True, False], dtype=torch.bool)
+    gdp_state_gather_fp32.reference(src, dst_fp32, s_slots, s_res, True)
+    torch.testing.assert_close(dst_fp32[0], src[2].float())
+    assert dst_fp32[1].abs().sum() == 0 and dst_fp32[2].abs().sum() == 0
+
+    dst_pool = torch.full_like(src, 3.25)
+    dst_fp32[1].fill_(5.5)
+    dst_fp32[2].fill_(1.5)
+    gdp_state_scatter.reference(dst_fp32, dst_pool, s_slots)
+    torch.testing.assert_close(dst_pool[2], src[2])
+    torch.testing.assert_close(dst_pool[0], torch.full_like(dst_pool[0], 1.5))
+    torch.testing.assert_close(dst_pool[1], torch.full_like(dst_pool[1], 3.25))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("cell", gdp_conv_prefill.CELLS, ids=lambda c: c.why)
+def test_gdp_conv_prefill_cells(cell):
+    dev = torch.device("cuda")
+    torch.manual_seed(0)
+    lengths = cell.spec["lengths"]
+    channels = cell.spec["channels"]
+    t_tot = sum(lengths)
+    bounds = [0]
+    for ln in lengths:
+        bounds.append(bounds[-1] + ln)
+    offsets = torch.tensor(bounds, dtype=torch.int32, device=dev)
+    slots = torch.tensor(
+        [i if i < len(lengths) - 1 else -1 for i in range(len(lengths))],
+        dtype=torch.int32,
+        device=dev,
+    )
+    resumed = torch.tensor([i % 2 == 0 for i in range(len(lengths))], dtype=torch.bool, device=dev)
+    raw = torch.randn((t_tot, channels), dtype=torch.bfloat16, device=dev)
+    weight = torch.randn((channels, 4), dtype=torch.bfloat16, device=dev) * 0.5
+    st_ref = torch.randn((4, channels, 3), dtype=torch.bfloat16, device=dev) * 0.5
+    st_got = st_ref.clone()
+    ring_ref = torch.zeros((4, 4, channels), dtype=torch.bfloat16, device=dev)
+    ring_got = ring_ref.clone()
+    out_ref = torch.empty_like(raw)
+    out_got = torch.empty_like(raw)
+
+    gdp_conv_prefill.is_valid(
+        raw, weight, st_got, offsets, slots, resumed, out_got, max(lengths), conv_ring=ring_got
+    )
+    assert gdp_conv_prefill(
+        raw, weight, st_got, offsets, slots, resumed, out_got, max(lengths), conv_ring=ring_got
+    )
+    gdp_conv_prefill.reference(
+        raw, weight, st_ref, offsets, slots, resumed, out_ref, max(lengths), conv_ring=ring_ref
+    )
+    torch.testing.assert_close(out_got, out_ref, atol=2e-2, rtol=2e-2)
+    assert torch.equal(st_got, st_ref)
+    assert torch.equal(ring_got, ring_ref)
+
+    # Aliasing (exact and shifted overlapping views), bad metadata strides, bad longest, and bad
+    # conv_ring shape must return False rather than silently corrupting.
+    assert (
+        fast_causal_conv1d_fwd(raw, weight, st_got, offsets, slots, resumed, raw, max(lengths))
+        is False
+    )
+    shifted_buf = torch.randn((t_tot + 1, channels), dtype=torch.bfloat16, device=dev)
+    shifted_raw = shifted_buf[:-1]
+    shifted_out = shifted_buf[1:]
+    assert (
+        fast_causal_conv1d_fwd(
+            shifted_raw, weight, st_got, offsets, slots, resumed, shifted_out, max(lengths)
+        )
+        is False
+    )
+    with pytest.raises(AssertionError):
+        gdp_conv_prefill.is_valid(
+            shifted_raw, weight, st_got, offsets, slots, resumed, shifted_out, max(lengths)
+        )
+    strided_slots = torch.stack((slots, slots), dim=1)[:, 0]
+    assert (
+        fast_causal_conv1d_fwd(
+            raw, weight, st_got, offsets, strided_slots, resumed, out_got, max(lengths)
+        )
+        is False
+    )
+    assert fast_causal_conv1d_fwd(raw, weight, st_got, offsets, slots, resumed, out_got, 0) is False
+    assert (
+        fast_causal_conv1d_fwd(
+            raw,
+            weight,
+            st_got,
+            offsets,
+            slots,
+            resumed,
+            out_got,
+            max(lengths),
+            offsets_cpu=[0, 5, 2],
+        )
+        is False
+    )
+    bad_ring = torch.zeros((4, 2, channels), dtype=torch.bfloat16, device=dev)
+    assert (
+        fast_causal_conv1d_fwd(
+            raw, weight, st_got, offsets, slots, resumed, out_got, max(lengths), conv_ring=bad_ring
+        )
+        is False
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("cell", gdp_state_gather_fp32.CELLS, ids=lambda c: c.why)
+def test_gdp_state_gather_scatter_cells(cell):
+    dev = torch.device("cuda")
+    torch.manual_seed(1)
+    h, dv, dk = cell.spec["heads"], cell.spec["dv"], cell.spec["dk"]
+    src = torch.randn((4, h, dv, dk), dtype=torch.float16, device=dev)
+    slots = torch.tensor([2, -1, 0], dtype=torch.int32, device=dev)
+    resumed = torch.tensor([True, True, False], dtype=torch.bool, device=dev)
+    buf = torch.full((3, h, dv, dk), 9.0, dtype=torch.float32, device=dev)
+    ref_buf = buf.clone()
+
+    gdp_state_gather_fp32.is_valid(src, buf, slots, resumed, True)
+    gdp_state_gather_fp32(src, buf, slots, resumed, True)
+    gdp_state_gather_fp32.reference(src, ref_buf, slots, resumed, True)
+    torch.testing.assert_close(buf, ref_buf)
+
+    # any_resumed=False branch zeros every row.
+    buf2 = torch.ones_like(buf)
+    gather_state_to_fp32(src, buf2, slots, resumed, False)
+    assert buf2.abs().sum() == 0
+
+    # Scatter uses nonzero sentinel to verify slot=-1 is skipped and unreferenced slots stay intact.
+    buf_scatter = buf.clone()
+    buf_scatter[1].fill_(5.5)
+    buf_scatter[2].fill_(1.5)
+    ref_buf_scatter = buf_scatter.clone()
+    dst = torch.full_like(src, 3.25)
+    ref_dst = dst.clone()
+    gdp_state_scatter.is_valid(buf_scatter, dst, slots)
+    gdp_state_scatter(buf_scatter, dst, slots)
+    gdp_state_scatter.reference(ref_buf_scatter, ref_dst, slots)
+    torch.testing.assert_close(dst, ref_dst)
+    torch.testing.assert_close(dst[1], torch.full_like(dst[1], 3.25))
+    torch.testing.assert_close(dst[3], torch.full_like(dst[3], 3.25))
+
+    # Strided 1-D slots and resumed views are honored by both gather and scatter kernels.
+    strided_slots = torch.tensor([2, 99, -1, 99, 0, 99], dtype=torch.int32, device=dev)[::2]
+    strided_res = torch.tensor(
+        [True, False, True, False, False, True], dtype=torch.bool, device=dev
+    )[::2]
+    buf_strided = torch.full_like(buf, 9.0)
+    gather_state_to_fp32(src, buf_strided, strided_slots, strided_res, True)
+    torch.testing.assert_close(buf_strided, ref_buf)
+    dst_strided = torch.full_like(src, 3.25)
+    scatter_fp32_to_state(buf_scatter, dst_strided, strided_slots)
+    torch.testing.assert_close(dst_strided, ref_dst)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("cell", gdp_gated_rmsnorm.CELLS, ids=lambda c: c.why)
+def test_gdp_gated_rmsnorm_cells(cell):
+    dev = torch.device("cuda")
+    torch.manual_seed(2)
+    rows, heads, dv = cell.spec["rows"], cell.spec["heads"], cell.spec["dv"]
+    x = torch.randn((rows, heads, dv), dtype=torch.bfloat16, device=dev)
+    if "strided" in cell.why:
+        in_proj = torch.randn((rows, heads * dv + 64), dtype=torch.bfloat16, device=dev)
+        z = in_proj[:, : heads * dv]
+        assert z.stride(0) > heads * dv
+    else:
+        z = torch.randn((rows, heads * dv), dtype=torch.bfloat16, device=dev)
+    w = torch.randn((heads * dv,), dtype=torch.bfloat16, device=dev)
+    gdp_gated_rmsnorm.is_valid(x, z, w, 1e-6)
+    got = gdp_gated_rmsnorm(x, z, w, 1e-6)
+    ref = gdp_gated_rmsnorm.reference(x, z, w, 1e-6)
+    torch.testing.assert_close(got, ref, atol=2e-2, rtol=2e-2)
+    if dv == 64:
+        fast = gdp_gated_rmsnorm_fast(x, z, w, 1e-6)
+        torch.testing.assert_close(fast, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("cell", gdp_ordered_prefill.CELLS, ids=lambda c: c.why)
+def test_gdp_ordered_prefill_cells(cell):
+    dev = torch.device("cuda")
+    torch.manual_seed(3)
+    lengths = cell.spec["lengths"]
+    h, m, dk, dv = cell.spec["heads"], cell.spec["m"], 128, 64
+    t_tot = sum(lengths)
+    bounds = [0]
+    for ln in lengths:
+        bounds.append(bounds[-1] + ln)
+    cu = torch.tensor(bounds, dtype=torch.int32, device=dev)
+    slots = torch.tensor(cell.spec["slots"], dtype=torch.int32, device=dev)
+    resumed = torch.tensor(cell.spec["resumed"], dtype=torch.bool, device=dev)
+    q = torch.randn((t_tot, h, dk), dtype=torch.bfloat16, device=dev)
+    k = torch.randn((t_tot, m, h, dk), dtype=torch.bfloat16, device=dev)
+    v = torch.randn((t_tot, m, h, dv), dtype=torch.bfloat16, device=dev) * 6.0
+    g = -torch.rand((t_tot, h), dtype=torch.float32, device=dev)
+    beta = torch.rand((t_tot, m, h), dtype=torch.bfloat16, device=dev) * 0.5 + 0.2
+    pool_got = torch.randn((3, h, dv, dk), dtype=torch.float32, device=dev) * 4.5
+    pool_ref = pool_got.clone()
+
+    gdp_ordered_prefill.is_valid(q, k, v, g, beta, pool_got, slots, resumed, cu)
+    out_got = gdp_ordered_prefill(q, k, v, g, beta, pool_got, slots, resumed, cu)
+    out_ref = gdp_ordered_prefill.reference(q, k, v, g, beta, pool_ref, slots, resumed, cu)
+    assert out_ref.abs().max().item() > 0.5
+    torch.testing.assert_close(out_got, out_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(pool_got, pool_ref, atol=2e-3, rtol=2e-3)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="Requires sm_100 or sm_103 GPU",
+)
+@pytest.mark.parametrize("cell", gdp_chunked_prefill.CELLS, ids=lambda c: c.why)
+def test_gdp_chunked_prefill_cells(cell):
+    if gdp_chunked_kernels._CUDNN_GDP_FWD is None:
+        pytest.skip("cuDNN GDP op unavailable in this environment")
+    dev = torch.device("cuda")
+    torch.manual_seed(4)
+    lengths = cell.spec["lengths"]
+    h, m, dk, dv = cell.spec["heads"], cell.spec["m"], 128, 64
+    t_tot = sum(lengths)
+    bounds = [0]
+    for ln in lengths:
+        bounds.append(bounds[-1] + ln)
+    cu = torch.tensor(bounds, dtype=torch.int32, device=dev)
+    slots = torch.arange(len(lengths), dtype=torch.int32, device=dev)
+    resumed = torch.tensor([True, False][: len(lengths)], dtype=torch.bool, device=dev)
+    q = torch.randn((t_tot, h, dk), dtype=torch.bfloat16, device=dev)
+    k = torch.randn((t_tot, m, h, dk), dtype=torch.bfloat16, device=dev)
+    v = torch.randn((t_tot, m, h, dv), dtype=torch.bfloat16, device=dev) * 6.0
+    g = -torch.rand((t_tot, h), dtype=torch.float32, device=dev)
+    beta = torch.rand((t_tot, m, h), dtype=torch.bfloat16, device=dev) * 0.5 + 0.2
+    pool_got = torch.randn((len(lengths) + 1, h, dv, dk), dtype=torch.float32, device=dev) * 4.5
+    pool_ref = pool_got.clone()
+
+    gdp_chunked_prefill.is_valid(q, k, v, g, beta, pool_got, slots, resumed, cu)
+    assert supports_chunked_prefill(q, k, v, g, beta, pool_got, max(lengths) + 2048, slots=slots)
+    out_got = gdp_chunked_prefill(q, k, v, g, beta, pool_got, slots, resumed, cu, True)
+    out_ref = gdp_chunked_prefill.reference(q, k, v, g, beta, pool_ref, slots, resumed, cu, True)
+    assert out_ref.abs().max().item() > 0.5
+    assert pool_ref.abs().max().item() > 0.5
+    torch.testing.assert_close(out_got, out_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(pool_got, pool_ref, atol=2e-2, rtol=2e-2)
+
+    # Padding slot (-1) is excluded from cuDNN indices and leaves unreferenced pool slots intact.
+    pad_slots = torch.tensor([0] + [-1] * (len(lengths) - 1), dtype=torch.int32, device=dev)
+    pad_pool_got = torch.full((2, h, dv, dk), 1.25, dtype=torch.float32, device=dev)
+    pad_pool_ref = pad_pool_got.clone()
+    pad_out_got = gdp_chunked_prefill(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        pad_pool_got,
+        pad_slots,
+        resumed,
+        cu,
+        True,
+        cu_seqlens_cpu=torch.tensor(bounds, dtype=torch.int32),
+        slots_cpu=pad_slots.tolist(),
+    )
+    pad_out_ref = gdp_chunked_prefill.reference(
+        q, k, v, g, beta, pad_pool_ref, pad_slots, resumed, cu, True
+    )
+    torch.testing.assert_close(
+        pad_out_got[: lengths[0]], pad_out_ref[: lengths[0]], atol=2e-2, rtol=2e-2
+    )
+    torch.testing.assert_close(pad_pool_got[0], pad_pool_ref[0], atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(pad_pool_got[1], torch.full_like(pad_pool_got[1], 1.25))
+
+    # Non-prefix padding ([-1, 0]) without slots_cpu exercises device detection and index_select/copy.
+    if len(lengths) >= 2:
+        non_prefix_slots = torch.tensor(
+            [-1, 0] + [-1] * (len(lengths) - 2), dtype=torch.int32, device=dev
+        )
+        np_pool_got = torch.full((2, h, dv, dk), 1.25, dtype=torch.float32, device=dev)
+        np_pool_ref = np_pool_got.clone()
+        np_out_got = gdp_chunked_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            np_pool_got,
+            non_prefix_slots,
+            resumed,
+            cu,
+            True,
+            cu_seqlens_cpu=torch.tensor(bounds, dtype=torch.int32),
+        )
+        np_out_ref = gdp_chunked_prefill.reference(
+            q, k, v, g, beta, np_pool_ref, non_prefix_slots, resumed, cu, True
+        )
+        start, end = lengths[0], lengths[0] + lengths[1]
+        torch.testing.assert_close(
+            np_out_got[start:end], np_out_ref[start:end], atol=2e-2, rtol=2e-2
+        )
+        torch.testing.assert_close(np_pool_got[0], np_pool_ref[0], atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(np_pool_got[1], torch.full_like(np_pool_got[1], 1.25))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gdp_replay_region_bind_and_prepare():
+    """Exercise GdpReplayRegion.bind and prepare uploads, -1 padding, and unchanged-vector reuse."""
+    dev = torch.device("cuda")
+    spec = gdp_replay_state.GdpReplaySpec(
+        tokens=3,
+        heads=4,
+        value_dim=64,
+        key_dim=128,
+        householder=3,
+        conv_channels=4 * gdp_replay_state.GDP_REPLAY_GEOMETRY.C_HEAD,
+        ring_slots=12,
+        conv_rows=12,
+        base_modulus=4,
+        own_slots=True,
+    )
+    region = GdpReplayRegion(spec, local_layers=[0], max_living_caches=4, max_util_for_resume=0.5)
+    region.bind(group_ids=[7], batch_capacity=4, device=dev)
+    assert region.cuda_indices.tolist() == [-1, -1, -1, -1]
+
+    def _req(rid: int):
+        return SimpleNamespace(py_request_id=rid)
+
+    def _cache(slot: int):
+        return SimpleNamespace(get_ssm_block_base_index=lambda gid: slot if gid == 7 else -1)
+
+    reqs1 = [_req(10), _req(11)]
+    caches1 = {10: _cache(2), 11: _cache(0)}
+    region.prepare(reqs1, caches1)
+    assert region.cuda_indices.tolist() == [2, 0, -1, -1]
+    assert region.slots([10, 11]) == [2, 0]
+
+    # Unchanged slot vector reuse keeps device indices and mappings intact.
+    region.prepare(reqs1, caches1)
+    assert region.cuda_indices.tolist() == [2, 0, -1, -1]
+    assert region.slots([10, 11]) == [2, 0]
+
+    # Shrinking to a single request updates slot 0 and restores -1 padding on slot 1.
+    region.prepare([_req(12)], {12: _cache(1)})
+    assert region.cuda_indices.tolist() == [1, -1, -1, -1]
+    assert region.slots([12]) == [1]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gdp_replay_reset_slots_device_kernel():
+    """Verify Triton reset_slots zeroes valid slots without host sync across dtypes and strides."""
+    dev = torch.device("cuda")
+    trackers = torch.arange(20, dtype=torch.int32, device=dev).view(5, 4) + 1
+    state = SimpleNamespace(trackers=trackers)
+
+    # int32 slots with negative padding and strided layout.
+    slots_i32 = torch.tensor([0, 99, -1, 99, 3, 99], dtype=torch.int32, device=dev)[::2]
+    gdp_replay_kernels.reset_slots(state, slots_i32)
+    assert (trackers[0] == 0).all()
+    assert (trackers[3] == 0).all()
+    assert (trackers[1] > 0).all() and (trackers[2] > 0).all() and (trackers[4] > 0).all()
+
+    # int64 slots and empty slots.
+    gdp_replay_kernels.reset_slots(state, torch.tensor([2, -1], dtype=torch.int64, device=dev))
+    assert (trackers[2] == 0).all()
+    assert (trackers[1] > 0).all() and (trackers[4] > 0).all()
+    gdp_replay_kernels.reset_slots(state, torch.empty((0,), dtype=torch.int32, device=dev))
+    assert (trackers[1] > 0).all() and (trackers[4] > 0).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gdp_replay_bookkeeping_kernels():
+    """Verify Triton hand_off, stage, and advance on active, padded, and flush-boundary rows."""
+    dev = torch.device("cuda")
+    torch.manual_seed(17)
+    spec = gdp_replay_state.GdpReplaySpec(
+        tokens=3,
+        heads=2,
+        value_dim=8,
+        key_dim=8,
+        householder=2,
+        conv_channels=16,
+        ring_slots=12,
+        conv_rows=16,
+        base_modulus=24,
+        own_slots=True,
+        checkpoint_dtype=torch.float16,
+        flush_min=4,
+    )
+    n_slots, n_layers, taps, capacity = 5, 2, 3, 6
+    windows, rings, ssms, ckpts, table_rows = [], [], [], [], []
+    for _ in range(n_layers):
+        win = torch.randn((n_slots, spec.conv_channels, taps), dtype=torch.bfloat16, device=dev)
+        ring = torch.full(
+            (n_slots, spec.conv_rows, spec.conv_channels), -7.0, dtype=torch.bfloat16, device=dev
+        )
+        ssm = torch.randn((n_slots, spec.heads, spec.value_dim, spec.key_dim), device=dev)
+        ckpt = torch.full(
+            (n_slots, spec.heads, spec.value_dim, spec.key_dim),
+            -3.0,
+            dtype=torch.float16,
+            device=dev,
+        )
+        windows.append(win)
+        rings.append(ring)
+        ssms.append(ssm)
+        ckpts.append(ckpt)
+        table_rows.append(
+            [
+                win.data_ptr(),
+                ring.data_ptr(),
+                win.stride(0),
+                ring.stride(0),
+                ssm.data_ptr(),
+                ckpt.data_ptr(),
+                ssm.stride(0),
+                ckpt.stride(0),
+            ]
+        )
+
+    trackers = torch.full((n_slots, 4), 9, dtype=torch.int32, device=dev)
+    state = SimpleNamespace(
+        spec=spec,
+        layers=[None] * n_layers,
+        conv_taps=taps,
+        checkpoint_elements=spec.heads * spec.value_dim * spec.key_dim,
+        state_dtype=torch.float32,
+        conv_table=torch.tensor(table_rows, dtype=torch.int64, device=dev),
+        trackers=trackers,
+        slots=torch.full((capacity,), -9, dtype=torch.int32, device=dev),
+        base=torch.full((capacity,), -9, dtype=torch.int32, device=dev),
+        hist_len=torch.full((capacity,), -9, dtype=torch.int32, device=dev),
+        ring_bank=torch.full((capacity,), -9, dtype=torch.int32, device=dev),
+        valid_len=torch.full((capacity,), -9, dtype=torch.int32, device=dev),
+    )
+
+    # hand_off copies conv windows (transposed [C, TAPS] -> [TAPS, C]), checkpoints, and zeroes targets.
+    sources = torch.tensor([1, -1, 0, 2], dtype=torch.int32, device=dev)
+    targets = torch.tensor([2, 1, 0, -1], dtype=torch.int32, device=dev)
+    gdp_replay_kernels.hand_off(state, sources, targets)
+    for win, ring, ssm, ckpt in zip(windows, rings, ssms, ckpts):
+        assert torch.equal(ring[2, :taps], win[1].transpose(0, 1))
+        assert torch.equal(ring[0, :taps], win[0].transpose(0, 1))
+        assert torch.equal(ckpt[2], ssm[1].to(torch.float16))
+        assert torch.equal(ckpt[0], ssm[0].to(torch.float16))
+        assert (ring[1] == -7.0).all()
+        assert (ckpt[1] == -3.0).all()
+    assert trackers[0].tolist() == [0, 0, 0, 0]
+    assert trackers[2].tolist() == [0, 0, 0, 0]
+    assert trackers[1].tolist() == [9, 9, 9, 9]
+
+    # stage populates committed, prefill-phase, out-of-range, dummy, and tail-padding rows.
+    trackers[2] = torch.tensor([5, 3, 1, 1], dtype=torch.int32, device=dev)
+    trackers[3] = torch.tensor([22, 4, 1, 1], dtype=torch.int32, device=dev)
+    trackers[4] = torch.tensor([99, 1, 0, 1], dtype=torch.int32, device=dev)
+    batch_slots = torch.tensor([4, 0, 2, 3, 4, 1], dtype=torch.int32, device=dev)
+    dummy = torch.tensor([0, 0, 0, 0, 0, 1], dtype=torch.uint8, device=dev)
+    gdp_replay_kernels.stage(state, batch_slots, dummy, first=1, live_rows=5)
+    assert state.slots.tolist() == [0, 2, 3, 4, -1, -1]
+    assert state.base.tolist() == [0, 5, 22, 0, 0, 0]
+    assert state.hist_len.tolist() == [0, 3, 4, 0, 0, 0]
+    assert state.ring_bank.tolist() == [0, 1, 1, 0, 0, 0]
+    assert state.valid_len.tolist() == [3, 3, 3, 3, 0, 0]
+
+    # advance commits clamped accepted counts, rotates base/bank on flush, and skips slot=-1.
+    accepted = torch.tensor([2, 99, 2, 0, 3], dtype=torch.int32, device=dev)
+    gdp_replay_kernels.advance(state, count=5, accepted=accepted)
+    assert trackers[0].tolist() == [0, 2, 0, 1]
+    assert trackers[2].tolist() == [5, 6, 1, 1]
+    assert trackers[3].tolist() == [2, 2, 0, 1]
+    assert trackers[4].tolist() == [0, 1, 0, 1]
+    assert trackers[1].tolist() == [9, 9, 9, 9]
+
+    # count=0 is a no-op.
+    snap = trackers.clone()
+    gdp_replay_kernels.advance(state, count=0, accepted=accepted)
+    assert torch.equal(trackers, snap)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="Requires sm_100 or sm_103 GPU",
+)
+@pytest.mark.parametrize("cell", gdp_replay_decode_op.CELLS, ids=lambda c: c.why)
+def test_gdp_replay_decode_zeroes_inactive_nan_padding(cell):
+    """Verify gdp_conv_replay zeroes slot=-1 padding rows on FP16 checkpoints."""
+    from tensorrt_llm._torch.modules.nemotron_shortcut.gdp_replay_state import (
+        get_gdp_replay_kernels,
+    )
+
+    dev = torch.device("cuda")
+    torch.manual_seed(5)
+    gdp_op, conv_math = get_gdp_replay_kernels()
+    batch, tokens, heads = cell.spec["batch"], cell.spec["tokens"], cell.spec["heads"]
+    dv, dk, m = conv_math.DV, conv_math.DK, conv_math.NU
+    conv_ch = conv_math.C_HEAD * heads
+    ring_s = gdp_op.hist_slots(tokens)
+    conv_rows = gdp_op.conv_state_rows(tokens)
+
+    in_proj = (
+        torch.randn((batch * tokens, conv_ch + (m + 1) * heads), dtype=torch.bfloat16, device=dev)
+        * 0.2
+    )
+    conv_in = in_proj[:, :conv_ch]
+    ab = in_proj[:, conv_ch:]
+    conv_w = torch.randn((conv_ch, 4), dtype=torch.bfloat16, device=dev) * 0.2
+    conv_ring = torch.randn((2, conv_rows, conv_ch), dtype=torch.bfloat16, device=dev) * 0.2
+    gate_params = torch.zeros((2, heads), dtype=torch.float32, device=dev)
+    checkpoint = torch.randn((2, heads, dv, dk), dtype=torch.float16, device=dev) * 0.1
+    k_ring = torch.zeros((2, heads, 2, ring_s, m, dk), dtype=torch.float16, device=dev)
+    u_ring = torch.zeros((2, heads, 2, ring_s, m, dv), dtype=torch.float16, device=dev)
+    g_ring = torch.zeros((2, heads, 2, ring_s), dtype=torch.float32, device=dev)
+    # Row 0 active (slot=0), Row 1 CUDA-graph padding (slot=-1).
+    slots = torch.tensor([0, -1], dtype=torch.int32, device=dev)
+    base = torch.zeros((batch,), dtype=torch.int32, device=dev)
+    hist_len = torch.zeros((batch,), dtype=torch.int32, device=dev)
+    ring_bank = torch.zeros((batch,), dtype=torch.int32, device=dev)
+    valid_len = torch.tensor([tokens, 0], dtype=torch.int32, device=dev)
+    rand_seed = torch.tensor([12345], dtype=torch.int64, device=dev)
+    ws = torch.empty(gdp_op.workspace_bytes(tokens, batch, heads), dtype=torch.uint8, device=dev)
+    z = torch.randn((batch * tokens, heads * dv), dtype=torch.bfloat16, device=dev) * 0.2
+    nw = torch.ones((heads * dv,), dtype=torch.bfloat16, device=dev)
+    # Pre-fill output buffer with NaNs to confirm zero_inactive_out=True zeroes padding rows.
+    out_got = torch.full((batch, tokens, heads, dv), float("nan"), dtype=torch.bfloat16, device=dev)
+    out_ref = out_got.clone()
+
+    gdp_replay_decode_op.is_valid(
+        conv_in,
+        ab,
+        conv_w,
+        conv_ring,
+        gate_params,
+        checkpoint,
+        k_ring,
+        u_ring,
+        g_ring,
+        slots,
+        base,
+        hist_len,
+        ring_bank,
+        valid_len,
+        rand_seed,
+        dk**-0.5,
+        9,
+        ws,
+        z,
+        nw,
+        1e-6,
+        -5.0,
+        out_got,
+    )
+    gdp_replay_decode_op(
+        conv_in,
+        ab,
+        conv_w,
+        conv_ring,
+        gate_params,
+        checkpoint,
+        k_ring,
+        u_ring,
+        g_ring,
+        slots,
+        base,
+        hist_len,
+        ring_bank,
+        valid_len,
+        rand_seed,
+        dk**-0.5,
+        9,
+        ws,
+        z,
+        nw,
+        1e-6,
+        -5.0,
+        out_got,
+    )
+    gdp_replay_decode_op.reference(
+        conv_in,
+        ab,
+        conv_w,
+        conv_ring,
+        gate_params,
+        checkpoint,
+        k_ring,
+        u_ring,
+        g_ring,
+        slots,
+        base,
+        hist_len,
+        ring_bank,
+        valid_len,
+        rand_seed,
+        dk**-0.5,
+        9,
+        ws,
+        z,
+        nw,
+        1e-6,
+        -5.0,
+        out_ref,
+    )
+    # Padding row 1 must be exact zeros (zero NaN/Inf contamination).
+    assert not torch.isnan(out_got).any()
+    assert (out_got[1] == 0).all()
+    torch.testing.assert_close(out_got[0], out_ref[0], atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+    reason="Requires sm_100 or sm_103 GPU",
+)
+def test_gdp_replay_decode_partial_accept_and_flush():
+    """Verify multi-step partial acceptance and flush against an independent PyTorch reference."""
+    dev = torch.device("cuda")
+    torch.manual_seed(6)
+    gdp_op, geom = gdp_replay_state.get_gdp_replay_kernels()
+    batch, tokens, heads = 1, 3, 4
+    dv, dk, m = geom.DV, geom.DK, geom.NU
+    conv_ch = geom.C_HEAD * heads
+    ring_s = gdp_op.hist_slots(tokens)
+    conv_rows = gdp_op.conv_state_rows(tokens)
+    flush_min = 3
+    eps = 1e-6
+    scale = dk**-0.5
+    lower_bound = -5.0
+
+    conv_w = torch.randn((conv_ch, 4), dtype=torch.bfloat16, device=dev) * 0.25
+    conv_ring = torch.zeros((1, conv_rows, conv_ch), dtype=torch.bfloat16, device=dev)
+    init_hist = torch.randn((3, conv_ch), dtype=torch.bfloat16, device=dev) * 0.25
+    conv_ring[0, :3].copy_(init_hist)
+    gate_params = torch.randn((2, heads), dtype=torch.float32, device=dev) * 0.2
+    checkpoint = torch.randn((1, heads, dv, dk), dtype=torch.float32, device=dev) * 0.2
+    k_ring = torch.zeros((1, heads, 2, ring_s, m, dk), dtype=torch.float16, device=dev)
+    u_ring = torch.zeros((1, heads, 2, ring_s, m, dv), dtype=torch.float16, device=dev)
+    g_ring = torch.zeros((1, heads, 2, ring_s), dtype=torch.float32, device=dev)
+    nw = torch.ones((heads * dv,), dtype=torch.bfloat16, device=dev)
+    ws = torch.empty(gdp_op.workspace_bytes(tokens, batch, heads), dtype=torch.uint8, device=dev)
+
+    ref_state = checkpoint[0].float().clone()
+    ref_hist = init_hist.float().clone()
+    a_log, dt_bias = gate_params[0].float(), gate_params[1].float()
+    v_width = m * heads * dv
+    k_width = m * heads * dk
+
+    def _ref_step(conv_in_step, ab_step, z_step, accept_count):
+        nonlocal ref_state, ref_hist
+        inp = torch.cat((ref_hist.T, conv_in_step.float().T), dim=1)
+        conv_y = sum(
+            conv_w[:, tap : tap + 1].float() * inp[:, tap : tap + tokens] for tap in range(4)
+        )
+        conv_y = F.silu(conv_y).T
+        step_state = ref_state.clone()
+        step_out = torch.empty((tokens, heads, dv), dtype=torch.bfloat16, device=dev)
+        accepted_state = None
+        for t in range(tokens):
+            row_y = conv_y[t]
+            v_t = row_y[:v_width].view(m, heads, dv)
+            k_t = row_y[v_width : v_width + k_width].view(m, heads, dk)
+            q_t = row_y[v_width + k_width :].view(heads, dk)
+            ab_t = ab_step[t].float()
+            beta_t = torch.sigmoid(ab_t[: m * heads]).view(m, heads)
+            a_t = ab_t[m * heads :]
+            log_alpha = torch.clamp(-torch.exp(a_log) * F.softplus(a_t + dt_bias), min=lower_bound)
+            step_state = step_state * torch.exp(log_alpha)[:, None, None]
+            for sub in range(m):
+                key = k_t[sub] * torch.rsqrt(k_t[sub].square().sum(-1, keepdim=True) + 1e-6)
+                upd = (v_t[sub] - (step_state * key[:, None]).sum(-1)) * beta_t[sub][:, None]
+                step_state = step_state + upd[:, :, None] * key[:, None]
+            if t == accept_count - 1:
+                accepted_state = step_state.clone()
+            query = q_t * torch.rsqrt(q_t.square().sum(-1, keepdim=True) + 1e-6) * scale
+            raw_o = (step_state * query[:, None]).sum(-1)
+            gated = raw_o * F.silu(z_step[t].view(heads, dv).float())
+            inv = torch.rsqrt(gated.square().mean(dim=-1, keepdim=True) + eps)
+            step_out[t] = (gated * inv * nw.view(heads, dv).float()).to(torch.bfloat16)
+        assert accepted_state is not None
+        ref_state = accepted_state
+        ref_hist = torch.cat((ref_hist, conv_in_step[:accept_count].float()), dim=0)[-3:]
+        return step_out
+
+    slots = torch.tensor([0], dtype=torch.int32, device=dev)
+    valid_len = torch.tensor([tokens], dtype=torch.int32, device=dev)
+    base_val, hist_val, bank_val = 0, 0, 0
+    flushed_once = False
+    # Step 1 (hist=0 -> +2), Step 2 (hist=2 -> +2), Step 3 (hist=4 >= 3 -> flush + bank flip),
+    # Step 4 (post-flush bank=1, base=4, hist=1).
+    for accept_count in (2, 2, 1, 2):
+        in_proj = (
+            torch.randn((tokens, conv_ch + (m + 1) * heads), dtype=torch.bfloat16, device=dev) * 0.3
+        )
+        conv_in = in_proj[:, :conv_ch]
+        ab = in_proj[:, conv_ch:]
+        z = torch.randn((tokens, heads * dv), dtype=torch.bfloat16, device=dev) * 0.3
+        out_got = torch.empty((batch, tokens, heads, dv), dtype=torch.bfloat16, device=dev)
+        pre_flush_ref_state = ref_state.clone()
+        flushing = hist_val >= flush_min
+        gdp_replay_decode_op(
+            conv_in,
+            ab,
+            conv_w,
+            conv_ring,
+            gate_params,
+            checkpoint,
+            k_ring,
+            u_ring,
+            g_ring,
+            slots,
+            torch.tensor([base_val], dtype=torch.int32, device=dev),
+            torch.tensor([hist_val], dtype=torch.int32, device=dev),
+            torch.tensor([bank_val], dtype=torch.int32, device=dev),
+            valid_len,
+            None,
+            scale,
+            flush_min,
+            ws,
+            z,
+            nw,
+            eps,
+            lower_bound,
+            out_got,
+        )
+        ref_out = _ref_step(conv_in, ab, z, accept_count)
+        torch.testing.assert_close(out_got[0], ref_out, atol=5e-2, rtol=5e-2)
+        if flushing:
+            flushed_once = True
+            torch.testing.assert_close(checkpoint[0], pre_flush_ref_state, atol=5e-2, rtol=5e-2)
+            base_val = (base_val + hist_val) % conv_rows
+            hist_val = accept_count
+            bank_val = 1 - bank_val
+        else:
+            hist_val += accept_count
+    assert flushed_once and bank_val == 1

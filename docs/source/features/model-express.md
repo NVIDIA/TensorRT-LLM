@@ -367,8 +367,13 @@ Exact-token comparison roles opt in with `--exact-token-comparison`, requesting
 in the parent environment. Model dtype and the full prompt workload stay
 unchanged. Accuracy-evaluation workers and their unscored donors retain their
 inherited attention configuration.
-Each role submits the eight prompts in one `LLM.generate` call; request arrival
-can still split them into different executor batches between roles.
+Each exact-token comparison role submits one prompt per `LLM.generate` call.
+It completes that generation before it submits the next prompt.
+This fixes the request count at one for the comparison.
+All donor/receiver qualification rows use this mode, including TP2 and MoE-EP rows.
+These rows do not compare concurrent requests across the three roles.
+They cannot detect an output error that occurs only when requests execute together.
+Other worker modes retain batched generation.
 Vision-language rows use an image probe instead of token-ID prompts: each of
 `seashore.png` and `inpaint.png` from `LLM_MODELS_ROOT/multimodals/test_data`
 is asked the same four questions, so every role also runs the vision encoder

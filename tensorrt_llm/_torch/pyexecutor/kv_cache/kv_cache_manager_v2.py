@@ -79,6 +79,7 @@ from tensorrt_llm.llmapi.llm_args import (
     KvCacheConfig,
     KVEventsConfig,
     RemoteCacheConfig,
+    RemoteNixlTransportConfig,
     SparseKvCacheOffloadConfig,
 )
 from tensorrt_llm.logger import logger
@@ -3507,6 +3508,30 @@ class KVCacheManagerV2(BaseResourceManager):
                     f"Reserved {reserved} from the device KV budget. "
                     f"New quota is {quota / (1 << 30)}GiB"
                 )
+        # Model-owned buffers beside the pools also come out of the byte budget
+        # before the pools are sized; max_tokens sizes the pools alone.
+        model_reserved_bytes = self._get_reserved_device_bytes()
+        self._model_reserved_bytes = model_reserved_bytes
+        model_reserved_error: Optional[ValueError] = None
+        if model_reserved_bytes > 0 and quota < sys.maxsize:
+            if model_reserved_bytes >= quota:
+                model_reserved_error = ValueError(
+                    f"{model_reserved_bytes / (1 << 30):.2f}GiB of buffers beside the KV cache "
+                    f"pools exceed the {quota / (1 << 30):.2f}GiB device KV budget."
+                )
+            else:
+                quota -= model_reserved_bytes
+                logger.info(
+                    f"Reserved {model_reserved_bytes / (1 << 30):.2f}GiB beside the KV cache "
+                    f"pools. New quota is {quota / (1 << 30)}GiB"
+                )
+        # Each rank checks its own budget, so the check can fail on some ranks only. Every
+        # rank of a manager class that reserves such buffers raises together; the class is
+        # the same on every rank.
+        if type(self)._get_reserved_device_bytes is not KVCacheManagerV2._get_reserved_device_bytes:
+            _raise_on_every_rank(
+                model_reserved_error, mapping, "Reserving the buffers beside the KV cache pools"
+            )
         gpu_byte_limit = quota
         if kv_cache_config.max_tokens is not None:
             quota_from_max_tokens = self._gpu_quota_for_max_tokens(
@@ -6132,6 +6157,15 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _get_external_cache_bytes(self, cache: KVCacheManagerPy) -> int:
         """Return GPU storage owned outside the native pools for this capacity."""
+        return 0
+
+    def _get_reserved_device_bytes(self) -> int:
+        """GPU bytes a subclass allocates beside the pools, taken from the byte budget first.
+
+        Called once the regions are declared, before the device quota is set.
+        Unlike ``_get_external_cache_bytes``, these bytes do not depend on the
+        pools' capacity, so the pools are sized for what remains.
+        """
         return 0
 
     def _allocate_cache_pools(
@@ -11167,7 +11201,11 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             for window_size, pool_group_ids in self._storage_pool_groups_by_window().items()
         }
-        kv_cache_stats.allocated_bytes = self.impl.get_quota(GPU_LEVEL)
+        # The memory estimate adds this back to the free memory it measured, so it
+        # also counts the model-owned buffers reserved beside the pools.
+        kv_cache_stats.allocated_bytes = self.impl.get_quota(GPU_LEVEL) + getattr(
+            self, "_model_reserved_bytes", 0
+        )
 
         return kv_cache_stats
 
@@ -12008,10 +12046,14 @@ class KVCacheManagerV2(BaseResourceManager):
         remote_dir = resolve_rendezvous_directory(remote_config.directory)
         ensure_rendezvous_directory(remote_dir)
         transport = remote_config.transport
-        nixl = transport.kind == "nixl"
+        nixl = isinstance(transport, RemoteNixlTransportConfig)
         agent_backend_params = (
-            nixl_ucx_backend_params(resolve_ucx_devices(transport.ucx_devices)) if nixl else {}
+            nixl_ucx_backend_params(resolve_ucx_devices(transport.ucx_devices))
+            if isinstance(transport, RemoteNixlTransportConfig)
+            else {}
         )
+        if isinstance(transport, RemoteNixlTransportConfig) and transport.num_workers is not None:
+            agent_backend_params["num_workers"] = str(transport.num_workers)
         if remote_config.donor is not None and self._remote_donor is None:
             # This rank's memory joins the pool before its own cache exists: clients wait for donors.
             self._remote_donor = start_donation(
@@ -12047,11 +12089,19 @@ class KVCacheManagerV2(BaseResourceManager):
                         else RemoteTransferConfig().timeout_ms,
                         backend_params=agent_backend_params,
                     ),
+                    num_io_threads=level.io_threads,
+                    keep_copy_after_restore=level.keep_copy_after_restore,
+                    write_through=level.write_through,
+                    protected_copy_fraction=level.protected_copy_fraction,
+                    staging_buffer_bytes=level.staging_buffer_size,
                 )
             )
             logger.info(
                 f"KV cache manager v2 remote cache quota set to "
-                f"{level.size / (1 << 30):.2f}GiB via {remote_dir} ({transport.kind})"
+                f"{level.size / (1 << 30):.2f}GiB via {remote_dir} ({transport.kind}, "
+                f"io_threads={level.io_threads}, write_through={level.write_through}, "
+                f"keep_copy_after_restore={level.keep_copy_after_restore}, "
+                f"staging_buffer_size={level.staging_buffer_size})"
             )
 
     def _report_unstarted_donation(self, error: BaseException) -> None:

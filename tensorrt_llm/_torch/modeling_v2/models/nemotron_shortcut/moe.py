@@ -4,10 +4,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import torch
 from torch.nn import functional as F
+
+from tensorrt_llm._torch.moe.fused_moe.triton_dequant_nvfp4 import build_active_expert_mask
 
 from .kernels.dense.clamped_relu2 import supports_clamped_relu2
 from .kernels.moe.routing_tail import supports_selected_weights
@@ -62,6 +65,36 @@ def clamped_relu2_q(
     return clamped_relu2(x, clamp), None
 
 
+def grouped_experts_reference(
+    x: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scores: torch.Tensor,
+    up: torch.Tensor,
+    down: torch.Tensor,
+    ep_rank: int,
+    clamp: float,
+) -> torch.Tensor:
+    """Plain-PyTorch FP32 per-expert reference for ungated routed experts."""
+    num_tokens, hidden = x.shape
+    if num_tokens == 0:
+        return x.float()
+    num_local = up.shape[0]
+    topk = expert_ids.shape[1]
+    out = torch.zeros((num_tokens, hidden), dtype=torch.float32, device=x.device)
+    ids_cpu = expert_ids.tolist()
+    base = ep_rank * num_local
+    for tok in range(num_tokens):
+        x_row = x[tok : tok + 1].float()
+        for slot in range(topk):
+            local_e = int(ids_cpu[tok][slot]) - base
+            if 0 <= local_e < num_local:
+                h = (x_row @ up[local_e].float().T).to(x.dtype)
+                h = (clamped_relu2(h, clamp).float() * scores[tok, slot].float()).to(x.dtype)
+                y = (h.float() @ down[local_e].float().T).to(x.dtype)
+                out[tok] += y[0].float()
+    return out
+
+
 #: Routed slots (token x top-k) one pass of the BF16 experts holds; longer calls run in token
 #: chunks so the activation of the routed rows stays bounded at large prefill chunks.
 _MAX_BF16_SLOTS = 1 << 17
@@ -75,15 +108,19 @@ def grouped_experts(
     down: torch.Tensor,
     ep_rank: int,
     clamp: float,
+    *,
+    mm_fn: Callable[..., torch.Tensor] = F.grouped_mm,
 ) -> torch.Tensor:
     """Apply the routing weight before the down projection and sum slots in FP32.
 
     Calls of more than ``_MAX_BF16_SLOTS`` routed slots run in token chunks; every token's
     result comes from its own slots alone.
     """
+    if x.shape[0] == 0:
+        return x.float()
     chunk = max(1, _MAX_BF16_SLOTS // expert_ids.shape[1])
     if x.shape[0] <= chunk:
-        return _grouped_experts(x, expert_ids, scores, up, down, ep_rank, clamp)
+        return _grouped_experts(x, expert_ids, scores, up, down, ep_rank, clamp, mm_fn=mm_fn)
     return torch.cat(
         [
             _grouped_experts(
@@ -94,6 +131,7 @@ def grouped_experts(
                 down,
                 ep_rank,
                 clamp,
+                mm_fn=mm_fn,
             )
             for i in range(0, x.shape[0], chunk)
         ]
@@ -108,6 +146,8 @@ def _grouped_experts(
     down: torch.Tensor,
     ep_rank: int,
     clamp: float,
+    *,
+    mm_fn: Callable[..., torch.Tensor] = F.grouped_mm,
 ) -> torch.Tensor:
     num_local = up.shape[0]
     local = expert_ids.flatten() - ep_rank * num_local
@@ -120,13 +160,64 @@ def _grouped_experts(
     tokens = perm // expert_ids.shape[1]
     # grouped_mm permits an unused suffix. Retain one spare row even on EP1.
     rows = F.pad(x[tokens], (0, 0, 0, 1))
-    hidden = F.grouped_mm(rows, up.transpose(1, 2), offs=ends)
+    hidden = mm_fn(rows, up.transpose(1, 2), offs=ends)
     scale = F.pad(scores.flatten()[perm], (0, 1))
     hidden = clamped_relu2(hidden, clamp, scale)
-    result = F.grouped_mm(hidden, down.transpose(1, 2), offs=ends)[:-1]
+    result = mm_fn(hidden, down.transpose(1, 2), offs=ends)[:-1]
     result = torch.where((ordered < num_local)[:, None], result, 0)
     slots = torch.empty_like(result).index_copy_(0, perm, result)
     return slots.view(x.shape[0], expert_ids.shape[1], x.shape[1]).float().sum(1)
+
+
+def grouped_chunked_experts(
+    x: torch.Tensor,
+    expert_ids: torch.Tensor,
+    scores: torch.Tensor,
+    num_local: int,
+    dequant_up: Callable[[int, int, torch.Tensor], torch.Tensor],
+    dequant_down: Callable[[int, int, torch.Tensor], torch.Tensor],
+    ep_rank: int,
+    clamp: float,
+    chunk_size: int = 64,
+    *,
+    mm_fn: Callable[..., torch.Tensor] = F.grouped_mm,
+) -> torch.Tensor:
+    """Dequantize only active local experts in bounded chunks and run ungated grouped_mm."""
+    if x.shape[0] == 0:
+        return x.float()
+    local = expert_ids - ep_rank * num_local
+    is_local = (local >= 0) & (local < num_local)
+    # Keep active-mask scatter CUDA-graph-safe by routing remote IDs to a trailing sentinel slot.
+    safe_ids = torch.where(is_local, local, num_local)
+    active_mask = build_active_expert_mask(safe_ids, num_local + 1)[:num_local]
+    local_flat = local.flatten()
+    scores_flat = scores.flatten()
+    topk = expert_ids.shape[1]
+    slots: torch.Tensor | None = None
+    for start in range(0, num_local, chunk_size):
+        end = min(start + chunk_size, num_local)
+        chunk = end - start
+        in_chunk = (local_flat >= start) & (local_flat < end)
+        chunk_local = torch.where(in_chunk, local_flat - start, chunk)
+        ordered, perm = chunk_local.sort(stable=True)
+        groups = torch.arange(chunk, device=x.device, dtype=ordered.dtype)
+        ends = torch.searchsorted(ordered, groups, right=True, out_int32=True)
+        tokens = perm // topk
+        rows = F.pad(x[tokens], (0, 0, 0, 1))
+        chunk_active = active_mask[start:end]
+        up_bf16 = dequant_up(start, end, chunk_active)
+        hidden = mm_fn(rows, up_bf16.transpose(1, 2), offs=ends)
+        del up_bf16
+        scale = F.pad(scores_flat[perm], (0, 1))
+        hidden = (clamped_relu2(hidden, clamp).float() * scale[:, None]).to(x.dtype)
+        down_bf16 = dequant_down(start, end, chunk_active)
+        result = mm_fn(hidden, down_bf16.transpose(1, 2), offs=ends)[:-1]
+        del down_bf16
+        result = torch.where((ordered < chunk)[:, None], result, 0)
+        chunk_slots = torch.empty_like(result).index_copy_(0, perm, result)
+        slots = chunk_slots if slots is None else slots.add_(chunk_slots)
+    assert slots is not None
+    return slots.view(x.shape[0], topk, x.shape[1]).float().sum(1)
 
 
 def grouped_quantized_experts(

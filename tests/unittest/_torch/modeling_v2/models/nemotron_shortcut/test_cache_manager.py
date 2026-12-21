@@ -68,9 +68,13 @@ def test_sparse_kv_replication_and_gdp_sharding(tp, attention_dp, local_heads, k
 
 @pytest.mark.cpu_only
 def test_nvfp4_index_key_and_auto_fp16_env_controls(monkeypatch: pytest.MonkeyPatch):
+    from tensorrt_llm._torch.modules.nemotron_shortcut import cache_manager as cm_mod
+
     monkeypatch.delenv("TLLM_SHORTCUT_NVFP4_INDEX_KEY", raising=False)
     monkeypatch.delenv("TLLM_SHORTCUT_GDP_STATE_FP16", raising=False)
     monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+
+    monkeypatch.setattr(cm_mod, "_is_sm100_or_sm103", lambda: True)
     assert nvfp4_index_key_enabled() is True
     assert index_key_bytes_per_token(32) == 18
     assert auto_fp16_gdp_state_enabled() is True
@@ -84,6 +88,13 @@ def test_nvfp4_index_key_and_auto_fp16_env_controls(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("TLLM_SHORTCUT_NVFP4_INDEX_KEY", "1")
     monkeypatch.setenv("TLLM_SHORTCUT_GDP_STATE_FP16", "1")
     monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    assert nvfp4_index_key_enabled() is False
+    assert index_key_bytes_per_token(32) == 64
+    assert auto_fp16_gdp_state_enabled() is False
+
+    # Unsupported architectures (SM90, SM107, CPU) keep both flags off even when env vars are "1".
+    monkeypatch.delenv("FORCE_DETERMINISTIC", raising=False)
+    monkeypatch.setattr(cm_mod, "_is_sm100_or_sm103", lambda: False)
     assert nvfp4_index_key_enabled() is False
     assert index_key_bytes_per_token(32) == 64
     assert auto_fp16_gdp_state_enabled() is False
@@ -262,6 +273,36 @@ def test_gdp_and_index_page_views(mtp):
         assert views["index_key"].bytes_per_layer == 32 * idx_bpt
         assert views["conv_state"].section_bytes == [512] * 5 + [1024] * 6
         assert views["ssm_state"].bytes_per_head == 16 * 32 * state.temporal.element_size()
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA-backed cache pages")
+def test_bf16_hnd_views_share_slot_indices_with_bf16_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TLLM_SHORTCUT_NVFP4_INDEX_KEY", "0")
+    config = _config(["linear_attention", "shortcut_moe_attn", "shortcut_moe_attn"])
+    model = ModelConfig(pretrained_config=config, mapping=Mapping())
+    cache = KvCacheConfig(max_tokens=128, enable_block_reuse=False, use_kv_cache_manager_v2=True)
+    manager = _disagg_manager(model, cache, NemotronShortcutCacheManager, None)
+    try:
+        planes = []
+        for layer in (1, 2):
+            k_view, v_view = manager.get_bf16_kv_buffers(layer)
+            index = manager.get_index_k_buffer(layer, head_dim=config.index_head_dim)
+            assert k_view.shape[1:] == (1, 32, config.head_dim)
+            assert v_view.shape == k_view.shape
+            assert k_view.dtype == v_view.dtype == torch.bfloat16
+            assert index.shape == (k_view.shape[0], 32, 1, config.index_head_dim)
+            planes.extend((k_view, v_view, index))
+
+        for plane_id, plane in enumerate(planes):
+            for slot in range(2):
+                plane[slot].fill_(float(2 * plane_id + slot + 1))
+        for plane_id, plane in enumerate(planes):
+            for slot in range(2):
+                assert (plane[slot] == float(2 * plane_id + slot + 1)).all()
     finally:
         manager.shutdown()
 

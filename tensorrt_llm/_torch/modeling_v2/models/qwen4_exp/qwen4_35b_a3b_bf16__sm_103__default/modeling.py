@@ -261,6 +261,8 @@ if TYPE_CHECKING:
 
 from .. import ple_host_table as _ple_host
 from ..common import deployment as _deployment
+from ..common import pool as _pool
+from ..common import vision as _vision
 from ..common import weight_table as _weight_table
 from ..ops.attention.draft_continue_rows__decode import draft_continue_select, draft_rows_gather
 from ..ops.attention.qsa_fp8_pages_to_bf16__prefill import qsa_fp8_pages_to_bf16
@@ -332,8 +334,6 @@ from ..ops.ssm.gdn_cached_replay_cute__verify import GEOMETRIES as _GDN_REPLAY_C
 from ..ops.ssm.gdn_cached_replay_cute__verify import gdn_cached_replay_cute
 from ..ops.ssm.gdn_cached_replay_cute__verify import precompile as gdn_replay_precompile
 from ..ops.ssm.gdn_inforward_tail import gdn_inforward_conv_swap, gdn_inforward_tail
-from . import pool as _pool
-from . import vision as _vision
 from . import weights as _weights
 
 #: MTP fields the unquantized checkpoint is served with at their defaults only.
