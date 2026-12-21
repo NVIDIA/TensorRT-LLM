@@ -39,7 +39,7 @@ does not control all GPU memory management.
 
 #### CUTLASS reclamation validation
 
-`pytest tests/unittest/_torch/moe/test_workspace_cuda.py` checks BF16 output
+`pytest tests/unittest/_torch/moe/test_workspace.py::TestWorkspaceCUDA` checks BF16 output
 parity through growth, reclamation and regrowth, plus CUDA graph replay. It
 requires native libraries built from the same source revision. Run with each
 allocator separately using `PYTORCH_CUDA_ALLOC_CONF=backend:native` or

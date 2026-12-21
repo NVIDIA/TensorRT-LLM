@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Four-rank MegaMoE layer and observations for live-row tests."""
+"""Four-rank MegaMoE layer and observations for live-row tests.
+
+This module contains no tests. The ``test_`` prefix lets CBTS find direct importers.
+"""
 
 import contextlib
 from collections.abc import Iterator

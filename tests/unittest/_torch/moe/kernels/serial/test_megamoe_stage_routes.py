@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from _torch.moe.megamoe_staging_test_utils import _garbage
+from _torch.moe.impls.trtllm_cutedsl_mega_moe.test_megamoe_staging_helpers import _garbage
 
 from tensorrt_llm._torch.moe import live_rows
 from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import MegaMoECuteDsl

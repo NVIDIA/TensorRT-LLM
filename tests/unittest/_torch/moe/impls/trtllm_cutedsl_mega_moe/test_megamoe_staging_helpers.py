@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Shared inputs for MegaMoE staging tests."""
+"""Shared inputs for MegaMoE staging tests.
+
+This module contains no tests. The ``test_`` prefix lets CBTS find direct importers.
+"""
 
 from types import SimpleNamespace
 

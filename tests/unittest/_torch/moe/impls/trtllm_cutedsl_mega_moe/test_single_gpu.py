@@ -27,7 +27,7 @@ from _torch.moe.impls.trtllm_cutedsl_mega_moe._weight_loading import (
     NUM_EXPERTS,
     _StreamingMoEModule,
 )
-from _torch.moe.megamoe_staging_test_utils import _garbage
+from _torch.moe.impls.trtllm_cutedsl_mega_moe.test_megamoe_staging_helpers import _garbage
 
 from tensorrt_llm._torch.moe import live_rows
 from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode

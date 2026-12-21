@@ -110,7 +110,7 @@ def test_fused_moe_trtllm_gen_input_scaling(has_scale):
     top_k = 2
     seq_len = 4
 
-    # Create pretrained_config with necessary parameters (following test_fused_moe.py pattern)
+    # Create a pretrained_config with the fields the MoE constructor reads.
     pretrained_config = PretrainedConfig()
     pretrained_config.num_experts = num_experts
     pretrained_config.hidden_size = hidden_size

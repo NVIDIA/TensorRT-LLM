@@ -673,8 +673,7 @@ behavior from the call path and assertions. Use the first option that fits.
 
 1. **Extend an existing test.** If only the inputs differ, add a parameter combination.
 2. **Reuse an existing file.** If the logic or assertions differ, add a test
-   function to the file that covers the same component or feature. Do not
-   extend legacy test files such as `test_fused_moe.py`.
+   function to the file that covers the same component or feature.
 3. **Create a new file.** Reuse existing test files, including those added
    in the same PR, whenever possible. Keep related scenarios together.
    Split files only when they cover distinct responsibilities. Use the table
@@ -685,17 +684,17 @@ Choose the test directory by the behavior under test, regardless of GPU count.
 
 | Behavior under test | File |
 |---------------------|------|
-| Selection, identity, rejection and leaf declaration tables | `test_moe_impl_identity.py`. Pin each multi-leaf family's declarations once. Do not repeat them in other tests. |
+| Backend configuration, selection, identity, rejection and leaf declarations.<br>`ConfigurableMoE` construction and quantization checks with a stubbed backend. | `test_moe_impl_identity.py`. Pin each multi-leaf family's declarations once. Do not repeat them in other tests. |
 | Generated catalog in `moe-perf-guide.md` | `test_moe_impl_catalog.py` |
 | Shared `MoEImplBase` execution contracts, including numerical parity | `test_moe_impl.py`. Existing staged post-load hook and NVFP4 streaming loader tests remain here. |
 | Shared weight loading, refit and quantization format tests | `test_moe_weight_loading.py`. Parameterize across implementations and formats that share the same behavior and assertions. |
-| `ConfigurableMoE` integration (Impl × Comm × EPLB) | `test_moe_module.py` |
+| `ConfigurableMoE` integration with real backends (Impl × Comm × EPLB) | `test_moe_module.py` |
 | Communication and routing | `test_moe_comm.py`, `test_moe_routing.py`. Standalone multi-GPU communication tests currently live in `multi_gpu/`. |
-| Implementation-specific weight layouts, state management, dispatch, input staging and tuning | Group impl IDs that share the first three segments. Use `impls/test_<provider>_<technique>_<kernel_name>.py` by default. Split the file if CPU-only changes trigger GPU CI or single-GPU changes trigger multi-GPU CI. Replace the file with an `impls/<provider>_<technique>_<kernel_name>/` package containing `__init__.py`. Create `test_cpu.py`, `test_single_gpu.py` or `test_multi_gpu.py` as needed. |
+| Implementation-specific weight layouts, state management, dispatch, input staging and tuning | Group impl IDs that share the first three segments. Use `impls/test_<provider>_<technique>_<kernel_name>.py` by default. Split the file if CPU-only changes trigger GPU CI or single-GPU changes trigger multi-GPU CI. Replace the file with an `impls/<provider>_<technique>_<kernel_name>/` package containing `__init__.py`. Create `test_cpu.py`, `test_single_gpu.py` or `test_multi_gpu.py` as needed. Use `test_<topic>.py` when a topic requires a separate CI stage. |
 | Standalone kernels and ops | `kernels/<serial\|parallel>/test_<kernel>.py`. Use `parallel/` for tests that can safely share GPU resources. Use `serial/` for tests that require lower concurrency. Default to `parallel/` for CPU-only files. |
 | Independent features, even with one supporting implementation | `features/test_<feature>.py` or `features/<feature>/test_<topic>.py` for multiple topics. This includes four-rank tests for per-layer dynamic EPLB, HALO and warmup placement.<br>Use `features/test_moe_load_balancer.py` for `MoeLoadBalancer` tests. These cover host expert sharing and weight migration, including W4A16 block scales. |
 | Modeling V1 configuration, weight adaptation or component integration | `models/<model>/test_<topic>.py`. Use `models/<model>/` only when the test verifies model-specific behavior. |
-| Test helpers and references | Keep helpers with their callers, e.g. `features/halo_r_reference.py` for HALO planner and relay tests. Share across directories from a common import path. |
+| Test helpers and references | Keep helpers with their callers, e.g. `features/halo_r_reference.py` for HALO planner and relay tests. In impl packages, use `_<topic>.py` by default. Use `test_<topic>_helpers.py` when CBTS needs to identify direct importers. Keep helper files free of tests. |
 
 **CI test selection**
 
@@ -703,6 +702,7 @@ Choose the test directory by the behavior under test, regardless of GPU count.
   [hardware test lists](../../../../tests/integration/test_lists/test-db/).
   Select fast, representative regressions before merge and run broader
   combinations after merge.
+- Register each `kernels/serial/decode/` test file explicitly in its target GPU test lists.
 - For DGX, add a `_PremergeCase` to `_MULTI_GPU_PREMERGE_CASES` when a
   communication, sharding or fused-kernel path needs a representative that
   the current subset misses. Check that it selects the intended case from
