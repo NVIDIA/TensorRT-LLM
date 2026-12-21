@@ -9,6 +9,7 @@ import contextlib
 import gc
 import queue
 import threading
+import time
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -960,3 +961,252 @@ def test_release_failure_does_not_abort_healthy_stream_delivery(
         a.unregister_stream("a")
         w.deliver([_rsp(ca, [1], final=True), _rsp(cb, [42], final=True)])
         assert [i.token_ids for i in healthy.items] == [((42,),)] and healthy.items[0].is_final
+
+
+def test_pr0c_k1_release_disagg_handles_and_dedup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PR-0c K1: queued/rejected requests release #23383 disaggregated tensor handles once."""
+    import tensorrt_llm.executor.zmq_wire.tensor_handles as th_mod
+
+    released: list[object] = []
+
+    def _fake_collect(*containers: object) -> list[object]:
+        out: list[object] = []
+        for c in containers:
+            if isinstance(c, list):
+                out.extend(c)
+            elif c is not None:
+                out.append(c)
+        return out
+
+    monkeypatch.setattr(th_mod, "_collect_external_tensor_handles", _fake_collect)
+    monkeypatch.setattr(th_mod, "release_external_tensor_handle", released.append)
+
+    shared_h = object()
+    only_dp_h = object()
+    pos_h = object()
+    deltas_h = object()
+    mm_released: list[bool] = []
+
+    class _FakeMM:
+        multimodal_data = [shared_h]
+
+        def release_handles(self) -> None:
+            mm_released.append(True)
+
+    class _FakeDP:
+        multimodal_embedding_handles = [shared_h, only_dp_h]
+        mrope_position_ids_handle = pos_h
+        mrope_position_deltas_handle = deltas_h
+
+    req = _req()
+    setattr(req, "multimodal_params", _FakeMM())
+    setattr(req, "disaggregated_params", _FakeDP())
+
+    with _open({"s": _Sink()}) as (_w, a):
+        a.submit_request("s", 1, req, queued=True)
+        a.cancel("s", 1)
+
+    assert mm_released == [True]
+    assert released == [only_dp_h, pos_h, deltas_h]
+    assert req.disaggregated_params.multimodal_embedding_handles is None
+    assert req.disaggregated_params.mrope_position_ids_handle is None
+    assert req.disaggregated_params.mrope_position_deltas_handle is None
+
+
+def test_pr0c_k2_corrupt_final_response_skips_abort() -> None:
+    """PR-0c K2: corrupt ResponseWrapper with is_final=True must not call abort_request."""
+    from tensorrt_llm.executor.utils import ResponseWrapper
+
+    class _BadResult:
+        is_final = True
+        sequence_index = 0
+        finish_reasons: list[object] = []
+
+        @property
+        def output_token_ids(self) -> object:
+            raise RuntimeError("corrupt tokens")
+
+    class _BadResp(da_mod.LlmResponse):
+        def __init__(self, cid: int, final: bool) -> None:
+            self.client_id = cid
+            self._err = False
+            self.result = _BadResult()
+            self.result.is_final = final
+
+        def has_error(self) -> bool:
+            return False
+
+    sink = _Sink()
+    with _open({"s": sink}) as (w, a):
+        c_final = a.submit_request("s", 1, _req())
+        c_mid = a.submit_request("s", 2, _req())
+        w.deliver(
+            [
+                ResponseWrapper(_BadResp(c_final, True)),
+                ResponseWrapper(_BadResp(c_mid, False)),
+            ]
+        )
+        assert c_final not in w.aborted
+        assert c_mid in w.aborted
+        assert len(sink.items) == 2
+        assert all(item.is_error and item.is_final for item in sink.items)
+
+
+def test_pr0c_k3_k4_close_fences_submit_and_flush_queued_isolates_errors() -> None:
+    """PR-0c K3+K4: close() fences concurrent _exec_submit; flush_queued isolates bad requests."""
+    sink_bad = _Sink()
+    sink_good = _Sink()
+    with _open({"bad": sink_bad, "good": sink_good}) as (w, a):
+        orig_submit = w.submit
+
+        def _flaky_submit(req: object) -> None:
+            cid = getattr(req, "id", None)
+            if cid == bad_cid:
+                w._client_id_to_request_id[cid] = cid
+                raise RuntimeError("unexpected submit boom")
+            orig_submit(req)
+
+        bad_cid = a.submit_request("bad", 1, _req(), queued=True)
+        good_cid = a.submit_request("good", 1, _req(), queued=True)
+        setattr(w, "submit", _flaky_submit)
+        flushed = a.flush_queued()
+        assert flushed == 1
+        assert bad_cid in w.aborted
+        assert len(sink_bad.items) == 1 and sink_bad.items[0].is_error
+        w.deliver([_rsp(good_cid, [99], final=True)])
+        assert [i.token_ids for i in sink_good.items] == [((99,),)]
+
+    # K3: close() waits until concurrent _exec_submit exits.
+    entered = threading.Event()
+    release = threading.Event()
+    close_done = threading.Event()
+    with _open({"s": _Sink()}) as (w, a):
+        orig_sub = w.submit
+
+        def _slow_submit(req: object) -> None:
+            entered.set()
+            release.wait(timeout=5.0)
+            orig_sub(req)
+
+        setattr(w, "submit", _slow_submit)
+        t_sub = threading.Thread(target=a.submit_request, args=("s", 1, _req()), daemon=True)
+        t_sub.start()
+        assert entered.wait(timeout=5.0)
+        t_close = threading.Thread(target=lambda: (a.close(), close_done.set()), daemon=True)
+        t_close.start()
+        time.sleep(0.05)
+        assert not close_done.is_set()
+        release.set()
+        t_sub.join(timeout=5.0)
+        t_close.join(timeout=5.0)
+        assert close_done.is_set()
+
+
+def test_real_base_worker_submit_error_no_double_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify BaseWorker.submit finally handle release is not doubled even under RpcWorkerMixin MRO."""
+    import tensorrt_llm.executor.zmq_wire.tensor_handles as th_mod
+    from tensorrt_llm.executor.utils import RequestError
+
+    released: list[object] = []
+
+    def _fake_collect(*objs: object) -> list[object]:
+        out: list[object] = []
+        for obj in objs:
+            if isinstance(obj, list):
+                out.extend(obj)
+            elif obj is not None:
+                out.append(obj)
+        return out
+
+    monkeypatch.setattr(th_mod, "_collect_external_tensor_handles", _fake_collect)
+    monkeypatch.setattr(th_mod, "release_external_tensor_handle", released.append)
+
+    class _MixinWrapper(BaseWorker):
+        def submit(self, request: GenerationRequest) -> object:
+            return super().submit(request)
+
+    class _RealSubmitWorker(_MixinWrapper):
+        def __init__(self) -> None:
+            self.rank = 0
+            self.result_queue = None
+            self.postproc_queues = None
+            self.frontend_result_queues = None
+            self.proxy_holds_results = True
+            self._results: dict[int, object] = {}
+            self._client_id_to_request_id: dict[int, int] = {}
+            self._next_cid = 0
+            self.engine = SimpleNamespace(_event_loop_error=None)
+
+        @property
+        def enable_postprocess_parallel(self) -> bool:
+            return False
+
+        def start(self) -> None:
+            return None
+
+        def _get_next_client_id(self) -> int:
+            self._next_cid += 1
+            return self._next_cid
+
+        def _get_logprob_params(self, request: object) -> None:
+            return None
+
+        def _handle_background_error(self) -> None:
+            return None
+
+        def set_result_queue(self, q: object) -> None:
+            self.result_queue = q
+
+        def _enqueue_request(self, request: object) -> int:
+            raise RequestError("simulated enqueue failure")
+
+    w = _RealSubmitWorker()
+    a = dg.DirectWorkerAdapter(w)
+    sink = _Sink()
+    a.register_stream("s", sink)
+    dp_handle = object()
+
+    class _FakeDP:
+        request_type = "context_only"
+        multimodal_embedding_handles = [dp_handle]
+        mrope_position_ids_handle = None
+        mrope_position_deltas_handle = None
+
+    req = GenerationRequest([1, 2], SamplingParams(max_tokens=1))
+    setattr(req, "disaggregated_params", _FakeDP())
+    a.submit_request("s", 1, req)
+    assert released == [dp_handle]
+    assert req.disaggregated_params.multimodal_embedding_handles is None
+    a.close()
+
+
+def test_multisession_crash_retires_all_streams_before_on_fatal_error() -> None:
+    """Verify multi-session crash emits terminal ERROR rows for all active streams before DEAD."""
+    events: list[tuple[str, object]] = []
+
+    class _RecordingSink(_Sink):
+        def __init__(self, sid: str) -> None:
+            super().__init__()
+            self._sid = sid
+
+        def try_push_batch(self, items: Sequence[dg.DirectResponseItem]) -> bool:
+            for it in items:
+                events.append((self._sid, it.handle))
+            return super().try_push_batch(items)
+
+    w = _FakeWorker()
+    a = dg.DirectWorkerAdapter(w, on_fatal_error=lambda msg: events.append(("DEAD", msg)))
+    s1, s2 = _RecordingSink("s1"), _RecordingSink("s2")
+    a.register_stream("s1", s1)
+    a.register_stream("s2", s2)
+    cid1 = a.submit_request("s1", 10, _req())
+    cid2 = a.submit_request("s2", 20, _req())
+    # Worker broadcasts one ErrorResponse per pending client_id sequentially.
+    a._on_crash_item(ErrorResponse(cid1, "CUDA OOM", cid1))
+    a._on_crash_item(ErrorResponse(cid2, "CUDA OOM", cid2))
+    assert events == [("s1", 10), ("s2", 20), ("DEAD", "CUDA OOM")]
+    assert len(s1.items) == 1 and s1.items[0].is_error and s1.items[0].is_final
+    assert len(s2.items) == 1 and s2.items[0].is_error and s2.items[0].is_final
+    a.close()

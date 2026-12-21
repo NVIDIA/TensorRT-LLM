@@ -35,6 +35,7 @@ set(SRCS
     common/tllmExceptions.cpp
     csa2HostPrep/csa2HostPrep.cpp
     ${DIRECT_RING_SOURCES}
+    ${DIRECT_GRPC_SOURCES}
     ${ENGINE_WIRE_SOURCES}
     executor/bindings.cpp
     executor/executorConfig.cpp
@@ -146,6 +147,9 @@ add_dependencies(${TRTLLM_NB_MODULE} engine_wire_proto)
 # protobuf's own target: PyTorch's CMake package can define
 # protobuf::libprotobuf
 target_link_libraries(${TRTLLM_NB_MODULE} PRIVATE libprotobuf)
+if(TRTLLM_ENABLE_ENGINE_GRPC)
+  target_link_libraries(${TRTLLM_NB_MODULE} PRIVATE trtllm_engine_grpc)
+endif()
 set_property(TARGET ${TRTLLM_NB_MODULE} PROPERTY POSITION_INDEPENDENT_CODE ON)
 
 target_link_directories(${TRTLLM_NB_MODULE} PUBLIC
@@ -173,7 +177,8 @@ target_compile_definitions(
   ${TRTLLM_NB_MODULE}
   PUBLIC TRTLLM_NB_MODULE=${TRTLLM_NB_MODULE} PYBIND11_DETAILED_ERROR_MESSAGES=1
   PRIVATE TRTLLM_ENABLE_NCCL_PROFILING=$<BOOL:${ENABLE_NCCL_PROFILING}>
-          TRTLLM_ENABLE_NANOBIND_PROFILING=$<BOOL:${ENABLE_NANOBIND_PROFILING}>)
+          TRTLLM_ENABLE_NANOBIND_PROFILING=$<BOOL:${ENABLE_NANOBIND_PROFILING}>
+          TRTLLM_ENABLE_ENGINE_GRPC=$<BOOL:${TRTLLM_ENABLE_ENGINE_GRPC}>)
 
 if(NOT WIN32)
   set(TRTLLM_NB_MODULE_RPATH_LIST

@@ -454,7 +454,11 @@ _AWAIT_RESPONSE_STOP_TIMEOUT_S = 60.0
 
 
 def _run_worker_pre_barrier_prelude(llm_args: Optional[BaseLlmArgs]) -> None:
-    """Replay env overrides, configure MoE launch queues, and sync MPI ranks."""
+    """Replay env overrides, configure MoE launch queues, and sync MPI ranks.
+
+    Keep in sync with the inline pre-barrier prelude in ``worker_main`` (kept
+    inline there so ``worker_main`` retains its standalone launch-queue flow).
+    """
     launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
     if llm_args is not None and llm_args.env_overrides:
         # MPI may have cached the parent's environment before this worker was
@@ -578,6 +582,8 @@ def worker_main(
     control_addr: Optional[str] = None,
 ) -> None:
 
+    # Keep this inline pre-barrier prelude in sync with
+    # ``_run_worker_pre_barrier_prelude`` (used by ``direct_worker_main``).
     launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
     if llm_args is not None and llm_args.env_overrides:
         # MPI may have cached the parent's environment before this worker was

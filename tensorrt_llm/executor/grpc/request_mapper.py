@@ -1,0 +1,453 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Standalone trtllm.engine.v1 Request -> GenerationRequest mapper for direct rank-0 serving."""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime
+import json
+import re
+from collections.abc import Sequence
+
+from tensorrt_llm.contracts.engine.v1 import bindings as pb
+from tensorrt_llm.conversation_params import ConversationParams
+from tensorrt_llm.executor.request import GenerationRequest, LoRARequest
+from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
+from tensorrt_llm.scheduling_params import SchedulingParams
+
+__all__ = [
+    "MappedDirectRequest",
+    "RequestMappingMeta",
+    "map_request_bytes",
+    "map_request_proto",
+]
+
+_WIRE_WORD_PLACEHOLDER = "<trtllm.engine.v1 token sequence>"
+_SAMPLING_PARAM_FIELDS = frozenset(f.name for f in dataclasses.fields(SamplingParams))
+
+_LOGPROBS_MODE_MAP: dict[int, str] = {
+    pb.request_pb2.LOGPROBS_MODE_UNSPECIFIED: "raw",
+    pb.request_pb2.LOGPROBS_MODE_RAW: "raw",
+    pb.request_pb2.LOGPROBS_MODE_PROCESSED: "processed",
+}
+
+_LORA_FORMAT_MAP: dict[int, str] = {
+    pb.common_pb2.LORA_FORMAT_UNSPECIFIED: "hf",
+    pb.common_pb2.LORA_FORMAT_HF: "hf",
+    pb.common_pb2.LORA_FORMAT_NEMO: "nemo",
+}
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class RequestMappingMeta:
+    """Per-request metadata retained by DirectRuntime for accurate FrameRow assembly."""
+
+    handle: int
+    prompt_len: int
+    streaming: bool
+    is_beam: bool
+    num_sequences: int
+    requested_max_tokens: int | None
+    want_logprobs: bool
+    want_cum_logprob: bool
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class MappedDirectRequest:
+    """Native GenerationRequest (with ``id is None``) paired with direct-runtime metadata."""
+
+    generation_request: GenerationRequest
+    meta: RequestMappingMeta
+
+
+def _decode_json_object(raw: bytes, field_name: str) -> dict[str, object]:
+    parsed: object = json.loads(raw.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{field_name} must decode to a JSON object, got {type(parsed).__name__}")
+    return {str(k): v for k, v in parsed.items()}
+
+
+def _split_word_sequences(
+    raw_seqs: Sequence[pb.common_pb2.TokenSeq], label: str
+) -> tuple[list[int] | None, list[list[int]] | None]:
+    if not raw_seqs:
+        return None, None
+    parsed: list[list[int]] = []
+    for seq in raw_seqs:
+        toks = [int(t) for t in seq.tokens]
+        if not toks:
+            raise ValueError(f"{label} must not be empty")
+        parsed.append(toks)
+    if all(len(seq) == 1 for seq in parsed):
+        return [seq[0] for seq in parsed], None
+    return None, parsed
+
+
+def _build_sampling_params(req: pb.request_pb2.Request) -> tuple[SamplingParams, bool, int]:
+    sp_kwargs: dict[str, object] = {}
+    s = req.sampling if req.HasField("sampling") else pb.request_pb2.SamplingParams()
+    st = req.stop if req.HasField("stop") else pb.request_pb2.StopParams()
+    out = req.output if req.HasField("output") else pb.request_pb2.OutputOptions()
+
+    optional_scalar_fields = (
+        "temperature",
+        "top_k",
+        "top_p",
+        "top_p_decay",
+        "top_p_min",
+        "top_p_reset_ids",
+        "min_p",
+        "seed",
+        "repetition_penalty",
+        "presence_penalty",
+        "frequency_penalty",
+        "prompt_ignore_length",
+        "no_repeat_ngram_size",
+        "length_penalty",
+        "early_stopping",
+        "beam_search_diversity_rate",
+        "watermarking",
+    )
+    for field_name in optional_scalar_fields:
+        if s.HasField(field_name):
+            sp_kwargs[field_name] = getattr(s, field_name)
+
+    bw = int(s.beam_width) if s.beam_width else 0
+    num_sequences = int(s.num_sequences) if s.num_sequences else 1
+    bwa = [int(x) for x in s.beam_width_array]
+    explicit_beam = bool(s.use_beam_search) if s.HasField("use_beam_search") else False
+    is_beam = explicit_beam or bw > 1 or bool(bwa)
+
+    if is_beam:
+        sp_kwargs["use_beam_search"] = True
+        eff_bw = bw if bw > 0 else (max(bwa) if bwa else 1)
+        sp_kwargs["best_of"] = eff_bw
+        sp_kwargs["n"] = int(s.num_return_beams) if s.HasField("num_return_beams") else eff_bw
+        expected_sequences = int(sp_kwargs["n"])
+    else:
+        sp_kwargs["n"] = num_sequences
+        sp_kwargs["best_of"] = num_sequences
+        expected_sequences = num_sequences
+
+    if bwa:
+        sp_kwargs["beam_width_array"] = bwa
+
+    sp_kwargs["logprobs_mode"] = _LOGPROBS_MODE_MAP.get(int(s.logprobs_mode), "raw")
+
+    # Stop parameters: keep max_tokens=None when unset; preserve stop tokens for frontend trimming.
+    sp_kwargs["max_tokens"] = int(st.max_tokens) if st.HasField("max_tokens") else None
+    if st.HasField("min_tokens"):
+        sp_kwargs["min_tokens"] = int(st.min_tokens)
+    if st.HasField("end_id"):
+        sp_kwargs["end_id"] = int(st.end_id)
+    if st.HasField("pad_id"):
+        sp_kwargs["pad_id"] = int(st.pad_id)
+    if st.ignore_eos:
+        sp_kwargs["ignore_eos"] = True
+
+    stop_token_ids, stop_word_ids = _split_word_sequences(st.sequences, "Stop sequence")
+    if stop_token_ids is not None:
+        sp_kwargs["stop_token_ids"] = stop_token_ids
+    bad_token_ids, bad_word_ids = _split_word_sequences(st.bad_sequences, "Bad word sequence")
+    if bad_token_ids is not None:
+        sp_kwargs["bad_token_ids"] = bad_token_ids
+
+    # Output options
+    logprob_rank = bool(out.logprob_rank) if out.HasField("logprob_rank") else True
+    prompt_logprob_rank = (
+        bool(out.prompt_logprob_rank) if out.HasField("prompt_logprob_rank") else logprob_rank
+    )
+    if out.HasField("logprobs"):
+        lp_k = int(out.logprobs)
+        sp_kwargs["logprobs"] = lp_k
+        if lp_k == 0 and not logprob_rank and not is_beam:
+            sp_kwargs["logprobs_simple_format"] = True
+    if out.HasField("prompt_logprobs"):
+        plp_k = int(out.prompt_logprobs)
+        sp_kwargs["prompt_logprobs"] = plp_k
+        if plp_k == 0 and not prompt_logprob_rank:
+            sp_kwargs["prompt_logprobs_simple_format"] = True
+
+    if out.HasField("tensors"):
+        t = out.tensors
+        if t.context_logits:
+            sp_kwargs["return_context_logits"] = True
+        if t.generation_logits:
+            sp_kwargs["return_generation_logits"] = True
+        if t.encoder_output:
+            sp_kwargs["return_encoder_output"] = True
+        if t.routed_experts:
+            sp_kwargs["return_routed_experts"] = True
+        additional_names: list[str] = []
+        for name in list(t.additional_generation) + list(t.additional_context):
+            if name not in additional_names:
+                additional_names.append(str(name))
+        if additional_names:
+            sp_kwargs["additional_model_outputs"] = additional_names
+
+    if out.HasField("metrics"):
+        m = out.metrics
+        if m.perf or m.time_breakdown or m.decoding_stats:
+            sp_kwargs["return_perf_metrics"] = True
+
+    if req.HasField("guided"):
+        g = req.guided
+        kind = g.WhichOneof("kind")
+        if kind == "json_schema":
+            sp_kwargs["guided_decoding"] = GuidedDecodingParams(json=g.json_schema)
+        elif kind == "json_object":
+            if not g.json_object:
+                raise ValueError("Guided json_object decoding requires json_object=True")
+            sp_kwargs["guided_decoding"] = GuidedDecodingParams(json_object=True)
+        elif kind == "regex":
+            sp_kwargs["guided_decoding"] = GuidedDecodingParams(regex=g.regex)
+        elif kind == "ebnf_grammar":
+            sp_kwargs["guided_decoding"] = GuidedDecodingParams(grammar=g.ebnf_grammar)
+        elif kind == "structural_tag":
+            sp_kwargs["guided_decoding"] = GuidedDecodingParams(structural_tag=g.structural_tag)
+        elif kind == "choice":
+            choices = list(g.choice.choices)
+            if not choices:
+                raise ValueError("Guided choice decoding requires at least one choice")
+            pattern = "^(?:" + "|".join(re.escape(str(c)) for c in choices) + ")$"
+            sp_kwargs["guided_decoding"] = GuidedDecodingParams(regex=pattern)
+
+    for proc_name in req.logits_processors:
+        if proc_name == "default_batched":
+            sp_kwargs["apply_batched_logits_processor"] = True
+        else:
+            raise ValueError(f"Unsupported named logits_processor {proc_name!r} on direct rank-0")
+
+    sp_kwargs["detokenize"] = False
+    sp_kwargs["include_stop_str_in_output"] = True
+
+    filtered = {k: v for k, v in sp_kwargs.items() if k in _SAMPLING_PARAM_FIELDS}
+    try:
+        sp = SamplingParams(**filtered)
+    except ValueError as exc:
+        if "TLLM_ALLOW_N_GREEDY_DECODING" not in str(exc):
+            raise
+        raw_n = filtered.get("n", 1)
+        orig_n = raw_n if isinstance(raw_n, int) and not isinstance(raw_n, bool) else 1
+        raw_best_of = filtered.get("best_of")
+        orig_best_of = (
+            raw_best_of
+            if isinstance(raw_best_of, int) and not isinstance(raw_best_of, bool)
+            else orig_n
+        )
+        if not (orig_n >= 1 and orig_best_of >= orig_n and orig_best_of > 1):
+            raise
+        base_filtered = dict(filtered)
+        base_filtered["n"] = 1
+        base_filtered["best_of"] = 1
+        sp = SamplingParams(**base_filtered)
+        sp.n = orig_n
+        sp.best_of = orig_best_of
+
+    if s.logit_bias:
+        sp.embedding_bias = tuple((int(lb.token_id), float(lb.bias)) for lb in s.logit_bias)
+    sp._decoder_output_token_prefix = tuple(int(t) for t in s.decoder_output_token_prefix)
+    if stop_word_ids:
+        sp.stop = [_WIRE_WORD_PLACEHOLDER] * len(stop_word_ids)
+        sp._stop_word_ids = stop_word_ids
+    if bad_word_ids:
+        sp.bad = [_WIRE_WORD_PLACEHOLDER] * len(bad_word_ids)
+        sp._bad_word_ids = bad_word_ids
+    return sp, is_beam, expected_sequences
+
+
+def _build_kv_retention(ret: pb.request_pb2.KvRetention) -> object:
+    from tensorrt_llm.bindings.executor import KvCacheRetentionConfig, KvCacheTransferMode
+
+    mode_map = {
+        pb.request_pb2.KV_TRANSFER_MODE_DRAM: KvCacheTransferMode.DRAM,
+        pb.request_pb2.KV_TRANSFER_MODE_GDS: KvCacheTransferMode.GDS,
+        pb.request_pb2.KV_TRANSFER_MODE_POSIX_DEBUG_FALLBACK: (
+            KvCacheTransferMode.POSIX_DEBUG_FALLBACK
+        ),
+    }
+    raw_mode = int(ret.transfer_mode)
+    if raw_mode not in mode_map:
+        raise ValueError(f"Unsupported KvTransferMode enum value: {raw_mode}")
+    ranges = [
+        KvCacheRetentionConfig.TokenRangeRetentionConfig(
+            token_start=int(tr.token_start),
+            token_end=int(tr.token_end) if tr.HasField("token_end") else None,
+            priority=int(tr.priority),
+            duration_ms=(
+                datetime.timedelta(milliseconds=int(tr.duration_ms))
+                if tr.HasField("duration_ms")
+                else None
+            ),
+        )
+        for tr in ret.ranges
+    ]
+    return KvCacheRetentionConfig(
+        token_range_retention_configs=ranges,
+        decode_retention_priority=int(ret.decode_priority),
+        decode_duration_ms=(
+            datetime.timedelta(milliseconds=int(ret.decode_duration_ms))
+            if ret.HasField("decode_duration_ms")
+            else None
+        ),
+        transfer_mode=mode_map[raw_mode],
+        directory=ret.directory if ret.HasField("directory") else "",
+    )
+
+
+def _build_kv_hints(hints: pb.request_pb2.KvHints) -> dict[str, object]:
+    env_dict: dict[str, object] = (
+        _decode_json_object(hints.extra_fields, "kv.hints.extra_fields")
+        if hints.HasField("extra_fields")
+        else {}
+    )
+    actions_out: list[dict[str, object]] = []
+    for act in hints.actions:
+        entry: dict[str, object] = (
+            _decode_json_object(act.extra_fields, "kv.hints.actions[].extra_fields")
+            if act.HasField("extra_fields")
+            else {}
+        )
+        entry["action_id"] = act.action_id
+        entry["action_type"] = act.action_type
+        entry["action_version"] = act.action_version
+        entry["payload"] = (
+            _decode_json_object(act.payload, "kv.hints.actions[].payload") if act.payload else {}
+        )
+        actions_out.append(entry)
+    env_dict["protocol_version"] = hints.protocol_version
+    env_dict["message_id"] = hints.message_id
+    env_dict["actions"] = actions_out
+    return env_dict
+
+
+def map_request_proto(
+    req: pb.request_pb2.Request,
+    *,
+    prompt_tokens_override: Sequence[int] | None = None,
+) -> MappedDirectRequest:
+    """Convert a validated ``trtllm.engine.v1.Request`` into a native ``GenerationRequest``.
+
+    Leaves ``GenerationRequest.id`` unset (``None``) so ``DirectWorkerAdapter`` assigns a
+    worker-unique ``client_id`` per ``(stream_id, handle)`` without multi-stream collision.
+    """
+    if not req.HasField("handle"):
+        raise ValueError("Request missing required handle")
+    if prompt_tokens_override is not None:
+        prompt_tokens = [int(t) for t in prompt_tokens_override]
+    else:
+        prompt_tokens = [int(t) for t in req.prompt_tokens]
+    if not prompt_tokens:
+        raise ValueError("Request.prompt_tokens must not be empty")
+
+    sp, is_beam, expected_sequences = _build_sampling_params(req)
+
+    lora_req: LoRARequest | None = None
+    if req.HasField("lora"):
+        lora = req.lora
+        lora_req = LoRARequest(
+            lora_name=lora.name or f"lora-{lora.adapter_id}",
+            lora_int_id=int(lora.adapter_id),
+            lora_path=lora.path if lora.HasField("path") else "",
+            lora_ckpt_source=_LORA_FORMAT_MAP.get(int(lora.format), "hf"),
+        )
+
+    sched_params: SchedulingParams | None = None
+    conv_params: ConversationParams | None = None
+    priority: float | None = None
+    if req.HasField("sched"):
+        sh = req.sched
+        if sh.HasField("priority"):
+            priority = float(sh.priority)
+        sc_kwargs: dict[str, object] = {}
+        if sh.HasField("attention_dp_rank"):
+            sc_kwargs["attention_dp_rank"] = int(sh.attention_dp_rank)
+        if sh.HasField("attention_dp_relax"):
+            sc_kwargs["attention_dp_relax"] = bool(sh.attention_dp_relax)
+        if sh.agent_hierarchy:
+            sc_kwargs["agent_hierarchy"] = [
+                (str(node.agent_type), int(node.node_id)) for node in sh.agent_hierarchy
+            ]
+        if sh.HasField("subagent_affinity_id"):
+            sc_kwargs["subagent_affinity_id"] = str(sh.subagent_affinity_id)
+        if sc_kwargs:
+            sched_params = SchedulingParams(**sc_kwargs)
+        if sh.HasField("conversation_id") and sh.conversation_id.strip():
+            conv_params = ConversationParams(conversation_id=str(sh.conversation_id))
+
+    cache_salt: str | None = None
+    kv_retention: object | None = None
+    kv_hints: dict[str, object] | None = None
+    if req.HasField("kv"):
+        kv = req.kv
+        if kv.HasField("cache_salt"):
+            cache_salt = str(kv.cache_salt)
+        if kv.HasField("retention"):
+            kv_retention = _build_kv_retention(kv.retention)
+        if kv.HasField("hints"):
+            kv_hints = _build_kv_hints(kv.hints)
+
+    req_kwargs: dict[str, object] = {
+        "prompt_token_ids": prompt_tokens,
+        "sampling_params": sp,
+        "encoder_input_token_ids": (
+            [int(t) for t in req.encoder_input_tokens] if req.encoder_input_tokens else None
+        ),
+        "lora_request": lora_req,
+        "streaming": bool(req.streaming),
+        "kv_cache_retention_config": kv_retention,
+        "cache_salt": cache_salt,
+        "scheduling_params": sched_params,
+        "conversation_params": conv_params,
+    }
+    if priority is not None:
+        req_kwargs["priority"] = priority
+    if kv_hints is not None:
+        req_kwargs["kv_hints"] = kv_hints
+    if req.HasField("arrival_time_ns"):
+        req_kwargs["arrival_time"] = datetime.timedelta(
+            microseconds=int(req.arrival_time_ns) / 1000.0
+        )
+
+    gen_req = GenerationRequest(**req_kwargs)
+    if req.HasField("trace"):
+        trace_headers: dict[str, str] = {}
+        if req.trace.traceparent:
+            trace_headers["traceparent"] = req.trace.traceparent
+        if req.trace.tracestate:
+            trace_headers["tracestate"] = req.trace.tracestate
+        if trace_headers:
+            gen_req.trace_headers = trace_headers
+
+    out_opts = req.output if req.HasField("output") else pb.request_pb2.OutputOptions()
+    want_logprobs = out_opts.HasField("logprobs")
+    want_cum_logprob = want_logprobs or is_beam or expected_sequences > 1
+    requested_max_tokens = (
+        int(req.stop.max_tokens)
+        if (req.HasField("stop") and req.stop.HasField("max_tokens"))
+        else None
+    )
+
+    meta = RequestMappingMeta(
+        handle=int(req.handle),
+        prompt_len=len(prompt_tokens),
+        streaming=bool(req.streaming),
+        is_beam=is_beam,
+        num_sequences=expected_sequences,
+        requested_max_tokens=requested_max_tokens,
+        want_logprobs=want_logprobs,
+        want_cum_logprob=want_cum_logprob,
+    )
+    return MappedDirectRequest(generation_request=gen_req, meta=meta)
+
+
+def map_request_bytes(
+    raw: bytes | bytearray | memoryview,
+    *,
+    prompt_tokens_override: Sequence[int] | None = None,
+) -> MappedDirectRequest:
+    """Parse serialized ``trtllm.engine.v1.Request`` bytes and map to ``MappedDirectRequest``."""
+    msg = pb.request_pb2.Request()
+    msg.ParseFromString(bytes(raw))
+    return map_request_proto(msg, prompt_tokens_override=prompt_tokens_override)

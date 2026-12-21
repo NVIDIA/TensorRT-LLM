@@ -33,6 +33,9 @@
 #include <vector>
 
 #include "direct_grpc/ringBridge.h"
+#if defined(TRTLLM_ENABLE_ENGINE_GRPC) && TRTLLM_ENABLE_ENGINE_GRPC
+#include "direct_grpc/grpcServer.h"
+#endif
 #include "engineWire.h"
 #include "tensorrt_llm/batch_manager/peftCacheManagerConfig.h"
 #include "tensorrt_llm/common/cudaArchitectures.h"
@@ -582,6 +585,11 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 
     auto mDirectRing = mInternal.def_submodule("_direct_ring", "Lock-free ring bridge for direct rank-0 gRPC");
     tensorrt_llm::nanobind::direct_ring::initDirectRingBindings(mDirectRing);
+#if defined(TRTLLM_ENABLE_ENGINE_GRPC) && TRTLLM_ENABLE_ENGINE_GRPC
+    auto mDirectEngineService
+        = mInternal.def_submodule("_direct_engine_service", "Zero-GIL C++20 gRPC server for direct rank-0 serving");
+    tensorrt_llm::nanobind::direct_grpc_service::initDirectEngineServiceBindings(mDirectEngineService);
+#endif
 
     auto mCsa2HostPrep
         = mInternal.def_submodule("csa2_host_prep", "CSA2 and forward host preparation internal bindings");

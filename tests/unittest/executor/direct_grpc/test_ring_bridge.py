@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import gc
 import importlib
+import sys
 import threading
 import time
 from collections.abc import Sequence
@@ -27,6 +28,9 @@ def ring_mod() -> ModuleType:
         "tensorrt_llm.bindings.internal._direct_ring",
         "direct_ring_standalone",
     )
+    loaded_svc = sys.modules.get("direct_engine_service_standalone")
+    if loaded_svc is not None and hasattr(loaded_svc, "RingBridge"):
+        return loaded_svc
     for mod in ("tensorrt_llm.bindings.internal._direct_ring", "direct_ring_standalone"):
         try:
             return importlib.import_module(mod)
@@ -517,3 +521,51 @@ def test_push_step_rows_retains_python_references(ring_mod: ModuleType) -> None:
             assert row.tokens == list(range(i, i + 12))
             assert row.row_extra == f"r{round_idx:02d}-i{i:03d}".encode() * 4
             assert ob_mt.ack_bytes(row.accounted_bytes)
+
+
+def test_pr0b_followups_empty_extra_flag_and_row_sidecar(ring_mod: ModuleType) -> None:
+    """Regression coverage for PR-0b K2 (HAS_EXTRA cleared on empty) and K5 (RowSidecar)."""
+    m, st = ring_mod, ring_mod.PushStatus
+    assert (m.FRAME_ROW_SIZE, m.FRAME_ROW_ALIGN) == (64, 64)
+
+    ob = m.SessionOutbox(16, 1 << 16, 1 << 18)
+    # K2: passing ROW_FLAG_HAS_EXTRA with empty row_extra must clear the bit.
+    row_empty_extra = m.StepRow(
+        handle=11,
+        tokens=[101, 102],
+        finish_reason=0,
+        seq=0,
+        row_flags=m.ROW_FLAG_FIRST_ROW | m.ROW_FLAG_HAS_EXTRA,
+        row_extra=b"",
+    )
+    # K5: sidecar populates cum_logprob/logprobs/decoding_iter/cached_tokens without growing FrameRow.
+    row_sidecar = m.StepRow(
+        handle=12,
+        tokens=[201, 202],
+        finish_reason=1,
+        seq=0,
+        row_flags=m.ROW_FLAG_SEQ_FINAL | m.ROW_FLAG_REQUEST_DONE,
+        cum_logprob=-1.25,
+        decoding_iter=7,
+        cached_tokens=64,
+        avg_decoded_tokens_per_iter=1.5,
+        lp_sampled=[-0.5, -0.75],
+        lp_rank=[1, 2],
+        lp_topk_offsets=[0, 1, 2],
+        lp_topk_ids=[201, 202],
+        lp_topk_logprobs=[-0.5, -0.75],
+    )
+    assert ob.push_step_rows([row_empty_extra, row_sidecar], step_seq=9) == (2, st.OK)
+    drained = ob.drain_egress(8)
+    assert len(drained) == 2
+
+    d0, d1 = drained
+    assert (d0.row_flags & m.ROW_FLAG_HAS_EXTRA) == 0
+    assert (d0.row_flags & m.ROW_FLAG_FIRST_ROW) != 0
+    assert d0.accounted_bytes == m.FRAME_ROW_SIZE
+
+    assert (d1.row_flags & m.ROW_FLAG_HAS_CUM_LOGPROB) != 0
+    assert (d1.row_flags & m.ROW_FLAG_HAS_LOGPROBS) != 0
+    assert d1.accounted_bytes > m.FRAME_ROW_SIZE
+    assert ob.ack_bytes(d0.accounted_bytes + d1.accounted_bytes)
+    assert ob.stats().pending_bytes == 0

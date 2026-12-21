@@ -205,6 +205,7 @@ Each dependency in the `dependencies` array supports the following fields:
 | `git_submodules_recurse` | No | boolean | If true, recursively fetches submodules (default: false) |
 | `source_subdir` | No | string | Subdirectory to use as source root. Set to `"dont-add-this-project-with-add-subdirectory"` to prevent automatic `add_subdirectory`. |
 | `use_url` | No | boolean | If true, fetches as a tarball URL instead of git clone (constructs URL as `{git_repository}/archive/{git_tag}.tar.gz`) |
+| `url_hash` | No | string | Optional CMake `URL_HASH` checksum (for example `"SHA256=<hex>"`) verified when `use_url` is true |
 | `_comment` | No | string | Optional human-readable note for maintainers. Ignored by CMake. |
 
 **Example entry:**

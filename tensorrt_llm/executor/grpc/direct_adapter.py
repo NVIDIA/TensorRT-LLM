@@ -135,18 +135,102 @@ def _release_many(responses: Sequence[object]) -> None:
                 logger.warning(f"Failed to release undelivered response: {exc}")
 
 
+def _clear_disagg_handle_attrs(dp: object) -> None:
+    if dp is None:
+        return
+    for attr in (
+        "multimodal_embedding_handles",
+        "mrope_position_ids_handle",
+        "mrope_position_deltas_handle",
+    ):
+        if getattr(dp, attr, None) is not None:
+            try:
+                setattr(dp, attr, None)
+            except (AttributeError, TypeError):
+                pass
+
+
+def _base_worker_released_handles(worker: BaseWorker, exc: BaseException) -> bool:
+    """Return True iff BaseWorker.submit already entered _enqueue_request and ran its finally cleanup."""
+    if not isinstance(worker, BaseWorker):
+        return False
+    tb = exc.__traceback__
+    saw_base_submit = False
+    while tb is not None:
+        code = tb.tb_frame.f_code
+        if code is BaseWorker.submit.__code__:
+            saw_base_submit = True
+        elif saw_base_submit and code.co_name == "_enqueue_request":
+            return True
+        tb = tb.tb_next
+    return False
+
+
 def _release_request_handles(request: GenerationRequest | None) -> None:
     if request is None:
         return
     mp = getattr(request, "multimodal_params", None)
-    if mp is None:
-        return
-    release = getattr(mp, "release_handles", None)
-    if callable(release):
-        try:
-            release()
-        except Exception as exc:
-            logger.warning(f"Failed to release request multimodal handles: {exc}")
+    dp = getattr(request, "disaggregated_params", None)
+    mm_handle_ids: set[int] = set()
+    use_verified_handles = bool(mp is not None and getattr(mp, "_require_verified_handles", False))
+    candidate_mm_ids: set[int] = set()
+    if dp is not None:
+        from ..zmq_wire.tensor_handles import (
+            _collect_external_tensor_handles,
+            iter_verified_tensor_handles,
+            release_external_tensor_handle,
+        )
+
+        collect_handles = (
+            iter_verified_tensor_handles
+            if use_verified_handles
+            else _collect_external_tensor_handles
+        )
+        if mp is not None:
+            try:
+                candidate_mm_ids.update(
+                    id(h) for h in collect_handles(getattr(mp, "multimodal_data", None))
+                )
+            except Exception as exc:
+                logger.warning(f"Failed to inspect multimodal handles before release: {exc}")
+    mp_released = False
+    if mp is not None:
+        release = getattr(mp, "release_handles", None)
+        if callable(release):
+            try:
+                release()
+                mp_released = True
+            except Exception as exc:
+                logger.warning(f"Failed to release request multimodal handles: {exc}")
+    if mp_released:
+        mm_handle_ids.update(candidate_mm_ids)
+    if dp is not None:
+        handles_to_release = collect_handles(
+            getattr(dp, "multimodal_embedding_handles", None),
+            getattr(dp, "mrope_position_ids_handle", None),
+            getattr(dp, "mrope_position_deltas_handle", None),
+        )
+        for handle in handles_to_release:
+            if id(handle) in mm_handle_ids:
+                continue
+            mm_handle_ids.add(id(handle))
+            try:
+                release_external_tensor_handle(handle)
+            except Exception as exc:
+                logger.warning(f"Failed to release disaggregated tensor handle: {exc}")
+        _clear_disagg_handle_attrs(dp)
+
+
+def _response_is_final(rsp: object) -> bool:
+    if isinstance(rsp, ErrorResponse):
+        return True
+    inner = rsp._response if isinstance(rsp, ResponseWrapper) else rsp
+    if not isinstance(inner, (LlmResponse, tllm.Response)):
+        return False
+    if inner.has_error():
+        return True
+    res = getattr(inner, "result", None)
+    return bool(getattr(res, "is_final", False)) if res is not None else False
 
 
 def _err(entry: _Entry, msg: str, raw: object = None) -> DirectResponseItem:
@@ -210,7 +294,12 @@ class DirectWorkerAdapter:
         RuntimeError: If ``worker`` already has a queue registered.
     """
 
-    def __init__(self, worker: BaseWorker) -> None:
+    def __init__(
+        self,
+        worker: BaseWorker,
+        *,
+        on_fatal_error: Callable[[str], None] | None = None,
+    ) -> None:
         if (
             worker.result_queue is not None
             or worker.postproc_queues is not None
@@ -221,7 +310,11 @@ class DirectWorkerAdapter:
                 "use a fresh worker for each DirectWorkerAdapter"
             )
         self._worker = worker
+        self._on_fatal_error = on_fatal_error
+        self._fatal_notified = False
         self._lock = threading.Lock()
+        self._submit_cond = threading.Condition(self._lock)
+        self._submitting_threads: dict[int, int] = {}
         self._closed = False
         self._streams: dict[str, _Stream] = {}
         self._by_cid: dict[int, _Entry] = {}
@@ -301,16 +394,21 @@ class DirectWorkerAdapter:
     def close(self) -> None:
         """Close the adapter, emit ``"adapter closed"`` to active entries, and abort in-flight work.
 
-        If a stream has an in-flight sink push, its ``"adapter closed"`` items are deferred to run
-        immediately after that push completes so terminal close items always arrive last; ``close()``
-        may return before those deferred items are pushed. A stream whose in-flight push is refused
-        by its sink receives ``on_backpressure_disconnect`` in place of ``"adapter closed"`` items.
+        Fences any concurrent ``_exec_submit()`` calls running on other threads so
+        no post-close submission is left orphaned on the worker. If a stream has an
+        in-flight sink push, its ``"adapter closed"`` items are deferred to run
+        immediately after that push completes so terminal close items always arrive
+        last; a stream whose in-flight push is refused by its sink receives
+        ``on_backpressure_disconnect`` in place of ``"adapter closed"`` items.
         """
         to_notify: list[tuple[_Stream, list[DirectResponseItem]]] = []
         aborts: list[int] = []
         dropped_reqs: list[GenerationRequest] = []
-        with self._lock:
+        cur_tid = threading.get_ident()
+        with self._submit_cond:
             if self._closed:
+                while any(tid != cur_tid for tid in self._submitting_threads):
+                    self._submit_cond.wait()
                 return
             self._closed = True
             self._queue_bridge.close()
@@ -333,6 +431,9 @@ class DirectWorkerAdapter:
         for stream, items in to_notify:
             self._push_close_items(stream, items)
         self._abort_many(aborts)
+        with self._submit_cond:
+            while any(tid != cur_tid for tid in self._submitting_threads):
+                self._submit_cond.wait()
 
     def _abort_many(self, cids: Sequence[int]) -> None:
         for cid in cids:
@@ -445,6 +546,9 @@ class DirectWorkerAdapter:
             stream.entries[handle] = self._by_cid[cid] = entry
             if queued:
                 self._queued[cid] = (entry, request)
+            else:
+                tid = threading.get_ident()
+                self._submitting_threads[tid] = self._submitting_threads.get(tid, 0) + 1
         if not queued:
             self._exec_submit(entry, request)
         return cid
@@ -452,18 +556,72 @@ class DirectWorkerAdapter:
     def flush_queued(self) -> int:
         """Submit all currently queued requests in FIFO order and return the count submitted."""
         flushed = 0
+        tid = threading.get_ident()
         while True:
+            dropped_req: GenerationRequest | None = None
             with self._lock:
-                if not self._queued:
+                if self._closed or not self._queued:
                     return flushed
                 entry, req = self._queued.pop(next(iter(self._queued)))
                 if entry.state != "queued":
                     continue
-                entry.state = "submitting"
-            if self._exec_submit(entry, req):
+                if not self._live(entry.stream):
+                    self._finalize_retire_locked(entry)
+                    dropped_req = req
+                else:
+                    entry.state = "submitting"
+                    self._submitting_threads[tid] = self._submitting_threads.get(tid, 0) + 1
+            if dropped_req is not None:
+                _release_request_handles(dropped_req)
+                continue
+            if self._exec_submit(entry, req, isolate_errors=True):
                 flushed += 1
 
-    def _exec_submit(self, entry: _Entry, request: GenerationRequest) -> bool:
+    def _release_submit_fence(self) -> None:
+        tid = threading.get_ident()
+        with self._submit_cond:
+            remaining = self._submitting_threads.get(tid, 1) - 1
+            if remaining <= 0:
+                self._submitting_threads.pop(tid, None)
+            else:
+                self._submitting_threads[tid] = remaining
+            self._submit_cond.notify_all()
+
+    def _exec_submit(
+        self, entry: _Entry, request: GenerationRequest, *, isolate_errors: bool = False
+    ) -> bool:
+        try:
+            return self._exec_submit_body(entry, request, isolate_errors=isolate_errors)
+        finally:
+            self._release_submit_fence()
+
+    def _exec_submit_body(
+        self, entry: _Entry, request: GenerationRequest, *, isolate_errors: bool = False
+    ) -> bool:
+        cancel_item: DirectResponseItem | None = None
+        cancel_sink: SessionSink | None = None
+        with self._lock:
+            if (
+                self._closed
+                or not self._live(entry.stream)
+                or entry.state in ("retiring", "terminal")
+            ):
+                self._finalize_retire_locked(entry)
+                skip_submit = True
+            elif entry.cancel_req:
+                self._begin_retire_locked(entry)
+                cancel_sink = self._claim_sink_locked(entry.stream)
+                cancel_item = DirectResponseItem(
+                    entry.stream.sid, entry.handle, entry.cid, True, False, True
+                )
+                skip_submit = True
+            else:
+                skip_submit = False
+        if skip_submit:
+            _release_request_handles(request)
+            if cancel_item is not None:
+                self._push_with_sink(entry.stream, cancel_sink, (cancel_item,), (entry,))
+            return False
         err = getattr(self._worker.engine, "_event_loop_error", None)
         if err is not None:
             _release_request_handles(request)
@@ -471,12 +629,26 @@ class DirectWorkerAdapter:
             return False
         try:
             self._worker.submit(request)
-        except RequestError as exc:
-            _release_request_handles(request)
-            self._finish(entry, str(exc))
-            return False
-        except Exception:
-            _release_request_handles(request)
+        except Exception as exc:
+            enqueued_map = getattr(self._worker, "_client_id_to_request_id", None)
+            was_enqueued = isinstance(enqueued_map, dict) and entry.cid in enqueued_map
+            if was_enqueued:
+                self._abort_many((entry.cid,))
+                self._worker._pop_result(entry.cid)
+            elif _base_worker_released_handles(self._worker, exc):
+                _clear_disagg_handle_attrs(getattr(request, "disaggregated_params", None))
+            else:
+                _release_request_handles(request)
+            if isinstance(exc, RequestError):
+                self._finish(entry, str(exc))
+                return False
+            if isolate_errors:
+                logger.warning(
+                    f"flush_queued failed for stream={entry.stream.sid!r} "
+                    f"handle={entry.handle} client_id={entry.cid}: {exc}"
+                )
+                self._finish(entry, f"Failed to submit request: {exc}")
+                return False
             self._finish(entry)
             raise
         err = getattr(self._worker.engine, "_event_loop_error", None)
@@ -486,7 +658,7 @@ class DirectWorkerAdapter:
             return True
         with self._lock:
             done = entry.state in ("retiring", "terminal")
-            active = not done and self._live(entry.stream)
+            active = not done and not self._closed and self._live(entry.stream)
             abort = not done and (entry.cancel_req or not active)
             if not done:
                 entry.state, entry.cancel_req = "in_flight", abort
@@ -577,7 +749,7 @@ class DirectWorkerAdapter:
             pair_list.append((entry, item))
             if item.is_final or item.is_error:
                 done_cids.add(entry.cid)
-                if decode_failed and not bool(getattr(rsp, "is_final", False)):
+                if decode_failed and not _response_is_final(rsp):
                     aborts.append(entry.cid)
         deliveries: list[
             tuple[_Stream, SessionSink | None, list[DirectResponseItem], list[_Entry]]
@@ -614,38 +786,86 @@ class DirectWorkerAdapter:
             self._abort_many(aborts)
 
     def _on_crash_item(self, error_response: ErrorResponse) -> None:
+        msg = str(error_response.error_msg)
         self._on_step_batch((error_response,))
-        self._fail_queued(str(error_response.error_msg))
+        self._fail_all_pending(msg)
+        notify: Callable[[str], None] | None = None
+        with self._lock:
+            if not self._fatal_notified and self._on_fatal_error is not None:
+                self._fatal_notified = True
+                notify = self._on_fatal_error
+        if notify is not None:
+            try:
+                notify(msg)
+            except Exception as exc:
+                logger.warning(f"on_fatal_error callback failed: {exc}")
 
-    def _fail_queued(self, msg: str) -> None:
+    def _fail_all_pending(self, msg: str) -> None:
+        """Emit terminal ERROR rows for all remaining active entries across live streams before DEAD."""
         buckets: dict[int, tuple[_Stream, SessionSink, list[DirectResponseItem], list[_Entry]]] = {}
         dropped_reqs: list[GenerationRequest] = []
         with self._lock:
-            if not self._queued:
-                return
             queued_entries = list(self._queued.values())
             self._queued.clear()
-            for entry, req in queued_entries:
+            for _entry, req in queued_entries:
                 dropped_reqs.append(req)
-                if entry.state != "queued":
-                    continue
-                stream = entry.stream
-                if self._live(stream):
-                    self._begin_retire_locked(entry)
-                    bucket = buckets.get(id(stream))
-                    if bucket is None:
-                        sink = self._claim_sink_locked(stream)
-                        assert sink is not None
-                        bucket = (stream, sink, [], [])
-                        buckets[id(stream)] = bucket
-                    bucket[2].append(_err(entry, msg))
-                    bucket[3].append(entry)
-                else:
-                    self._finalize_retire_locked(entry)
+            for stream in list(self._streams.values()):
+                live = self._live(stream)
+                for entry in list(stream.entries.values()):
+                    if entry.state in ("retiring", "terminal"):
+                        continue
+                    if live:
+                        self._begin_retire_locked(entry)
+                        bucket = buckets.get(id(stream))
+                        if bucket is None:
+                            sink = self._claim_sink_locked(stream)
+                            assert sink is not None
+                            bucket = (stream, sink, [], [])
+                            buckets[id(stream)] = bucket
+                        bucket[2].append(_err(entry, msg))
+                        bucket[3].append(entry)
+                    else:
+                        self._finalize_retire_locked(entry)
         for req in dropped_reqs:
             _release_request_handles(req)
         for stream, sink, items, retiring in buckets.values():
             self._push_with_sink(stream, sink, items, retiring)
+
+    def _complete_push_locked(
+        self,
+        stream: _Stream,
+        sink: SessionSink | None,
+        retiring: Sequence[_Entry],
+        *,
+        ok: bool,
+        reason: str | None,
+    ) -> tuple[
+        tuple[list[int], list[GenerationRequest]] | None,
+        list[DirectResponseItem] | None,
+        str | None,
+    ]:
+        refused: tuple[list[int], list[GenerationRequest]] | None = None
+        deferred_close: list[DirectResponseItem] | None = None
+        deferred_disconnect: str | None = None
+        for entry in retiring:
+            self._finalize_retire_locked(entry)
+        if sink is None:
+            return refused, deferred_close, deferred_disconnect
+        stream.pushing -= 1
+        if not ok and reason is not None:
+            refused = ([], [])
+            if not stream.closed:
+                self._teardown_stream_locked(stream, *refused)
+            stream.deferred_close = []
+            stream.deferred_disconnect = stream.deferred_disconnect or reason
+        if stream.pushing == 0:
+            if stream.deferred_close:
+                deferred_close = stream.deferred_close
+                stream.deferred_close = []
+            if stream.deferred_disconnect is not None:
+                deferred_disconnect = stream.deferred_disconnect
+                stream.deferred_disconnect = None
+        return refused, deferred_close, deferred_disconnect
 
     def _push_with_sink(
         self,
@@ -661,44 +881,27 @@ class DirectWorkerAdapter:
                 _release_many([item.raw_response for item in items])
                 return False
             try:
-                if sink.try_push_batch(items):
-                    ok = True
-                    return True
-                reason = "slow consumer backpressure"
+                ok = bool(sink.try_push_batch(items))
+                if not ok:
+                    reason = "slow consumer backpressure"
             except Exception as exc:
                 logger.warning(f"Direct stream {stream.sid!r} sink failed: {exc}")
                 reason = f"sink error: {exc}"
-            _release_many([item.raw_response for item in items])
-            return False
+            if not ok:
+                _release_many([item.raw_response for item in items])
+            return ok
         finally:
-            deferred_close: list[DirectResponseItem] | None = None
-            deferred_disconnect: str | None = None
-            refused: tuple[list[int], list[GenerationRequest]] | None = None
             if sink is not None or retiring:
                 with self._lock:
-                    for entry in retiring:
-                        self._finalize_retire_locked(entry)
-                    if sink is not None:
-                        stream.pushing -= 1
-                        if not ok and reason is not None:
-                            refused = ([], [])
-                            if not stream.closed:
-                                self._teardown_stream_locked(stream, *refused)
-                            stream.deferred_close = []
-                            stream.deferred_disconnect = stream.deferred_disconnect or reason
-                        if stream.pushing == 0:
-                            if stream.deferred_close:
-                                deferred_close = stream.deferred_close
-                                stream.deferred_close = []
-                            if stream.deferred_disconnect is not None:
-                                deferred_disconnect = stream.deferred_disconnect
-                                stream.deferred_disconnect = None
-            if refused is not None:
-                for req in refused[1]:
-                    _release_request_handles(req)
-            if deferred_close:
-                self._push_close_items(stream, deferred_close)
-            if deferred_disconnect is not None:
-                self._notify_disconnect(stream, deferred_disconnect)
-            if refused is not None:
-                self._abort_many(refused[0])
+                    refused, deferred_close, deferred_disconnect = self._complete_push_locked(
+                        stream, sink, retiring, ok=ok, reason=reason
+                    )
+                if refused is not None:
+                    for req in refused[1]:
+                        _release_request_handles(req)
+                if deferred_close:
+                    self._push_close_items(stream, deferred_close)
+                if deferred_disconnect is not None:
+                    self._notify_disconnect(stream, deferred_disconnect)
+                if refused is not None:
+                    self._abort_many(refused[0])
