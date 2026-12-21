@@ -650,6 +650,18 @@ class GenerationExecutor(ABC):
         # world_size against model_world_size.
         attach_env = os.getenv("TLLM_EXECUTOR_ATTACH_INFO")
         engine_endpoint = os.getenv("TLLM_ENGINE_ENDPOINT")
+        supervised = args.pop("_supervised_attach_info", None)
+        if supervised is not None:
+            if attach_env or engine_endpoint is not None or supervised.get(
+                    "mode") != "supervised":
+                raise ValueError(
+                    "Invalid or conflicting supervised attach settings")
+            from .proxy import GenerationExecutorFrontendProxy
+            return GenerationExecutorFrontendProxy(
+                supervised,
+                frontend_id=supervised["lane_id"],
+                postproc_worker_config=postproc_worker_config,
+                is_llm_executor=is_llm_executor)
         if attach_env and engine_endpoint is not None:
             raise ValueError(
                 "TLLM_EXECUTOR_ATTACH_INFO and TLLM_ENGINE_ENDPOINT cannot be "

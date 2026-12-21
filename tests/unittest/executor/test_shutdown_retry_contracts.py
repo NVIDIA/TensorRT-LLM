@@ -1167,17 +1167,45 @@ def test_rpc_rank_local_bounds_stuck_worker_future_after_send_success(
 ) -> None:
     """Rank-local shutdown bounds worker completion without poisoning a recovering shared pool."""
     import concurrent.futures
-    from typing import Optional
+    from collections.abc import Callable
+    from typing import List, Optional
 
+    mpi_ns = {
+        "Callable": Callable,
+        "List": List,
+        "Optional": Optional,
+        "threading": threading,
+        "_SESSION_SYNC_INIT_LOCK": threading.Lock(),
+        "logger": SimpleNamespace(info=lambda *args, **kwargs: None),
+        "_abandon_mpi_pool_threads": lambda pool: None,
+        "_abandon_mpi_thread": lambda thread: None,
+    }
+    _extract_class(
+        _ROOT / "tensorrt_llm/executor/mpi_session.py",
+        "MpiSession",
+        {
+            "_is_abandoned",
+            "_get_abandon_cond",
+            "_notify_abandoned",
+            "_get_abort_lock",
+            "_shutdown_owned_executor",
+            "_run_interruptible_join",
+        },
+        mpi_ns,
+    )
     mpi_pool_session_cls = _extract_class(
         _ROOT / "tensorrt_llm/executor/mpi_session.py",
         "MpiPoolSession",
-        {"shutdown", "release_exit_joins", "check_worker_error"},
         {
-            "Optional": Optional,
-            "logger": SimpleNamespace(info=lambda *args, **kwargs: None),
-            "_abandon_mpi_pool_threads": lambda pool: None,
+            "_get_submit_lock",
+            "_get_shutdown_done",
+            "_get_shutdown_wait_done",
+            "shutdown",
+            "release_exit_joins",
+            "check_worker_error",
         },
+        mpi_ns,
+        bases=("MpiSession",),
     )
 
     proxy = _rpc_proxy(per_layer_dynamic=False)
@@ -1473,35 +1501,65 @@ def test_rpc_rank_local_shared_session_releases_exit_joins_at_interpreter_exit(
         "_setup_mainloop_with_tasks"
     )
 
-    # 5. Real MpiCommSession inherits the base no-op release_exit_joins() (both owns_mpi_pool
-    #    False and True): GenerationExecutorProxy._mark_engine_dead() leaves the COMM_WORLD
-    #    manager thread in mpi4py's THREADS_QUEUES and the rank-0 dispatcher thread in
-    #    concurrent.futures.thread._threads_queues so mpi4py's exit join still stops serving ranks.
-    mpi_tree = ast.parse((_ROOT / "tensorrt_llm/executor/mpi_session.py").read_text())
-    comm_ast = next(
-        n for n in mpi_tree.body if isinstance(n, ast.ClassDef) and n.name == "MpiCommSession"
-    )
-    assert "release_exit_joins" not in {
-        n.name for n in comm_ast.body if isinstance(n, ast.FunctionDef)
+    # 5. Real MpiCommSession overrides release_exit_joins(): GenerationExecutorProxy._mark_engine_dead()
+    #    deregisters the dead COMM_WORLD manager thread from mpi4py's THREADS_QUEUES and deregisters
+    #    the rank-0 dispatcher thread from concurrent.futures.thread._threads_queues when owned or
+    #    when rank-0 futures are pending, while preserving a shared idle dispatcher and never calling
+    #    shutdown() on the underlying pool.
+    from collections.abc import Callable
+    from typing import List
+
+    comm_ns = {
+        "Callable": Callable,
+        "Future": concurrent.futures.Future,
+        "List": List,
+        "Optional": Optional,
+        "_Rank0Dispatcher": object,
+        "sys": sys,
+        "threading": threading,
+        "_SESSION_SYNC_INIT_LOCK": threading.Lock(),
+        "logger": SimpleNamespace(
+            info=lambda *args, **kwargs: None,
+            debug=lambda *args, **kwargs: None,
+        ),
+        "futures_wait": concurrent.futures.wait,
     }
-    base_mpi_session_cls = _extract_class(
+    for helper_name in (
+        "_abandon_mpi_thread",
+        "_abandon_mpi_pool_threads",
+        "_abandon_thread_pool_threads",
+    ):
+        _extract_function(_ROOT / "tensorrt_llm/executor/mpi_session.py", helper_name, comm_ns)
+    _extract_class(
         _ROOT / "tensorrt_llm/executor/mpi_session.py",
         "MpiSession",
-        {"release_exit_joins", "abandon"},
-        {},
+        {
+            "_is_abandoned",
+            "_get_abandon_cond",
+            "_notify_abandoned",
+            "_get_abort_lock",
+            "_shutdown_owned_executor",
+            "_run_interruptible_join",
+            "release_exit_joins",
+            "abandon",
+        },
+        comm_ns,
     )
-    mpi_comm_methods = _extract_class(
+    _RealMpiCommSession = _extract_class(
         _ROOT / "tensorrt_llm/executor/mpi_session.py",
         "MpiCommSession",
-        {"shutdown"},
         {
-            "logger": SimpleNamespace(info=lambda *args, **kwargs: None),
-            "futures_wait": concurrent.futures.wait,
+            "_get_shutdown_lock",
+            "_get_shutdown_done",
+            "_get_shutdown_wait_done",
+            "_wait_rank0_futures",
+            "_has_pending_rank0_futures",
+            "release_exit_joins",
+            "shutdown",
         },
+        comm_ns,
+        bases=("MpiSession",),
     )
-
-    class _RealMpiCommSession(mpi_comm_methods, base_mpi_session_cls):
-        pass
 
     proxy_dead_cls = _extract_class(
         _ROOT / "tensorrt_llm/llmapi/engine_client/proxy.py",
@@ -1516,15 +1574,20 @@ def test_rpc_rank_local_shared_session_releases_exit_joins_at_interpreter_exit(
     fake_mpi_core = SimpleNamespace(THREADS_QUEUES={})
     monkeypatch.setitem(sys.modules, "mpi4py.futures._core", fake_mpi_core)
 
-    for owns_mpi_pool in (False, True):
+    for owns_mpi_pool, has_pending_rank0 in ((False, True), (False, False), (True, True)):
         rank0_started = threading.Event()
         rank0_release = threading.Event()
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
-            rank0_fut = executor.submit(
-                lambda: (rank0_started.set(), rank0_release.wait(timeout=5.0))
-            )
-            assert rank0_started.wait(timeout=2.0)
+            if has_pending_rank0:
+                rank0_fut = executor.submit(
+                    lambda: (rank0_started.set(), rank0_release.wait(timeout=5.0))
+                )
+                assert rank0_started.wait(timeout=2.0)
+                rank0_futures = {rank0_fut}
+            else:
+                executor.submit(lambda: None).result(timeout=2.0)
+                rank0_futures = set()
             worker_threads = tuple(executor._threads)
             assert worker_threads
             assert any(t in cf_thread._threads_queues for t in worker_threads)
@@ -1540,7 +1603,7 @@ def test_rpc_rank_local_shared_session_releases_exit_joins_at_interpreter_exit(
             comm_session.mpi_pool = fake_mpi_pool
             comm_session.owns_mpi_pool = owns_mpi_pool
             comm_session._rank0_dispatcher = SimpleNamespace(executor=executor)
-            comm_session._rank0_futures = {rank0_fut}
+            comm_session._rank0_futures = rank0_futures
 
             dead_proxy = proxy_dead_cls()
             dead_proxy._admission_lock = threading.Lock()
@@ -1550,10 +1613,15 @@ def test_rpc_rank_local_shared_session_releases_exit_joins_at_interpreter_exit(
             dead_proxy._frontend_postproc_pool = None
             dead_proxy.mpi_session = comm_session
             dead_proxy._cleanup_proxy_pending_shm = Mock()
+            dead_proxy._fail_results_once = Mock()
 
             dead_proxy._mark_engine_dead(RuntimeError("worker died"))
-            assert manager_thread in fake_mpi_core.THREADS_QUEUES
-            assert any(t in cf_thread._threads_queues for t in worker_threads)
+            assert manager_thread not in fake_mpi_core.THREADS_QUEUES
+            if owns_mpi_pool or has_pending_rank0:
+                assert not any(t in cf_thread._threads_queues for t in worker_threads)
+            else:
+                assert any(t in cf_thread._threads_queues for t in worker_threads)
+            fake_mpi_pool.shutdown.assert_not_called()
             dead_proxy._cleanup_proxy_pending_shm.assert_called_once()
         finally:
             fake_mpi_core.THREADS_QUEUES.clear()
@@ -1566,8 +1634,9 @@ def test_rpc_rank_local_shared_session_releases_exit_joins_at_interpreter_exit(
     #    worker-exception retry modes.
     sub_code = f"""
 import ast, atexit, concurrent.futures, copy, os, pathlib, sys, threading, time, weakref
+from collections.abc import Callable
 from types import SimpleNamespace
-from typing import Any, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 root = pathlib.Path({str(_ROOT)!r})
 def load_defs(path, names, ns):
@@ -1579,20 +1648,35 @@ def load_defs(path, names, ns):
     return ns
 
 ns = {{
-    'sys': sys, 'threading': threading, 'weakref': weakref, 'Tuple': Tuple, 'Optional': Optional,
+    'sys': sys, 'threading': threading, 'weakref': weakref,
+    'Callable': Callable, 'List': List, 'Tuple': Tuple, 'Optional': Optional,
+    '_SESSION_SYNC_INIT_LOCK': threading.Lock(),
     'logger': SimpleNamespace(debug=lambda *a, **k: None, info=lambda *a, **k: None),
 }}
 load_defs('tensorrt_llm/executor/mpi_session.py', {{
-    '_collect_mpi_pool_threads', '_abandon_exit_threads', '_abandon_mpi_pool_threads',
+    '_abandon_mpi_thread', '_abandon_mpi_pool_threads',
 }}, ns)
 tree = ast.parse((root / 'tensorrt_llm/executor/mpi_session.py').read_text())
+base_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'MpiSession')
+base_cls.bases = []
+base_cls.body = [
+    n for n in base_cls.body
+    if isinstance(n, ast.FunctionDef) and n.name in {{
+        '_is_abandoned', '_get_abandon_cond', '_notify_abandoned',
+        '_get_abort_lock', '_shutdown_owned_executor', '_run_interruptible_join',
+    }}
+]
 pool_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'MpiPoolSession')
-pool_cls.bases = []
+pool_cls.bases = [ast.Name(id='MpiSession', ctx=ast.Load())]
 pool_cls.body = [
     n for n in pool_cls.body
-    if isinstance(n, ast.FunctionDef) and n.name in {{'release_exit_joins', 'shutdown', 'check_worker_error'}}
+    if isinstance(n, ast.FunctionDef) and n.name in {{
+        '_get_submit_lock', '_get_shutdown_done', '_get_shutdown_wait_done',
+        'release_exit_joins', 'shutdown', 'check_worker_error',
+    }}
 ]
-exec(compile(ast.Module(body=[pool_cls], type_ignores=[]), 'mpi_session.py', 'exec'), ns)
+mod = ast.fix_missing_locations(ast.Module(body=[base_cls, pool_cls], type_ignores=[]))
+exec(compile(mod, 'mpi_session.py', 'exec'), ns)
 MpiPoolSession = ns['MpiPoolSession']
 
 mode = sys.argv[1]

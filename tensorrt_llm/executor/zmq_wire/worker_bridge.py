@@ -412,6 +412,14 @@ def dump_wire_stats_if_configured() -> None:
         logger.warning("Failed to write serve_engine ZMQ wire stats to %s: %s", target, exc)
 
 
+class BoundedSendTimeoutError(RuntimeError):
+    """The result lane did not accept a frame before the deadline."""
+
+
+class FrontendPermissionError(StrictProtoWireError):
+    """The frontend requested an operation that only the owner can perform."""
+
+
 def send_raw_proto(
     queue_obj: object,
     channel_tag: int | ChannelTag,
@@ -423,6 +431,7 @@ def send_raw_proto(
     on_drop: Callable[[], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
     deadline: float | None = None,
+    timeout_ms: int | None = None,
 ) -> int:
     """Sign ``msg`` into a serve_engine.v1 frame and send it on a ZeroMqQueue / FusedIpcQueue.
 
@@ -476,6 +485,9 @@ def send_raw_proto(
             accepted = request_sender.send(frame)
         if accepted is False:
             return 0
+    elif timeout_ms is not None:
+        if not zmq_q.send_raw_noblock(raw, timeout_ms=timeout_ms):
+            raise BoundedSendTimeoutError(f"Result lane {sub_tag} timed out after {timeout_ms} ms")
     else:
         if should_stop is not None and hasattr(zmq_q, "send_raw_interruptible"):
             zmq_q.send_raw_interruptible(raw, should_stop)
@@ -1445,12 +1457,18 @@ def worker_decode_raw_frame(
     from tensorrt_llm.executor.request import CancellingRequest
 
     tag, sub_tag, payload = unpack_raw_frame(raw_bytes, hmac_key, verify_hmac=verify_hmac)
+    config = getattr(worker, "supervised_config", None)
+    if tag == ChannelTag.SHUTDOWN_SENTINEL:
+        if config is not None:
+            raise FrontendPermissionError("Frontend shutdown is forbidden")
+        _bump_stat("proto_frames_recv")
+        return [None]
+    if config is not None and tag != ChannelTag.CLIENT_MESSAGE:
+        raise FrontendPermissionError(f"Forbidden frontend request tag {tag!r}")
     if tag == ChannelTag.CONTROL_REQUEST:
         _bump_stat("control_frames_recv")
         return [decode_profile_control_payload(sub_tag, payload)]
     _bump_stat("proto_frames_recv")
-    if tag == ChannelTag.SHUTDOWN_SENTINEL:
-        return [None]
     if tag != ChannelTag.CLIENT_MESSAGE:
         raise StrictProtoWireError(f"Worker expected CLIENT_MESSAGE frame, got {tag!r}")
 
@@ -1472,6 +1490,8 @@ def worker_decode_raw_frame(
             for req in requests
         ]
     if kind == "cancel_batch":
+        if config is not None and cmsg.cancel_batch.all:
+            raise FrontendPermissionError("Frontend cancel-all is forbidden")
         cb = decode_cancel_batch(cmsg.cancel_batch)
         handles: list[int] = []
         seen_handles: set[int] = set()
@@ -2100,6 +2120,9 @@ def worker_publish_responses(
     HMAC key raises.
     """
     global _WORKER_ITER_COUNTER
+    config = getattr(worker, "supervised_config", None)
+    if config is not None:
+        mode = "strict"
     if mode == "off":
         return False
     strict = mode == "strict"
@@ -2964,7 +2987,12 @@ def worker_publish_responses(
         try:
             target_q = lanes[fid] if lanes is not None else worker.result_queue
             sent = send_raw_proto(
-                target_q, ChannelTag.SERVER_MESSAGE, fid, smsg_bytes, strict=strict
+                target_q,
+                ChannelTag.SERVER_MESSAGE,
+                fid,
+                smsg_bytes,
+                strict=strict,
+                **({"timeout_ms": config.bounded_send_timeout_ms} if config is not None else {}),
             )
         except BaseException:
             lane_delivered = sent != 0 or delivered_flag[0]

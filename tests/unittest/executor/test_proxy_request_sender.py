@@ -3608,6 +3608,12 @@ def test_proxy_shutdown_waits_for_admission_lock_before_reading_doing_shutdown(m
         def __init__(self):
             self._lock = threading.Lock()
 
+        def acquire(self, *args, **kwargs):
+            return self._lock.acquire(*args, **kwargs)
+
+        def release(self):
+            return self._lock.release()
+
         def __enter__(self):
             if (
                 shutdown_thread_id
@@ -7755,6 +7761,7 @@ def test_unmonitorable_remote_shutdown_reclaims_retained_shm_on_late_worker_deat
                 reaper.join(timeout=2.0)
 
         try:
+            _join_reaper_if_idle()
             # E2: remote worker dies after proxy GC while response SHM exists on disk.
             with monkeypatch.context() as mp:
                 mp.setattr(proxy_wire, "_ensure_deferred_shm_reaper_locked", lambda: True)
@@ -8364,3 +8371,184 @@ def test_deferred_shm_reaper_drops_entries_when_pid_namespace_mismatch_revealed(
         proxy_wire._DEFERRED_SHM_WAKE_EVENT.clear()
         proxy_wire.reset_proxy_wire_state(0, session_key=session_key, unlink_pending_shm=True)
         resp_path.unlink(missing_ok=True)
+
+
+@pytest.mark.cpu_only
+def test_remote_mpi_comm_session_client_submit_sync_serializes_concurrent_calls():
+    """Concurrent submit_sync() calls on the shared client must not swap FIFO responses."""
+    import time
+    from collections import deque
+
+    from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionClient
+
+    class _FifoPairQueue:
+        def __init__(self) -> None:
+            self._responses: deque[list[str]] = deque()
+            self.first_sent = threading.Event()
+            self.release_first_poll = threading.Event()
+            self._send_count = 0
+
+        def _prepare_data(self, obj):
+            return obj
+
+        def send_raw(self, frame) -> None:
+            tag = frame.args[0]
+            self._responses.append([tag])
+            self._send_count += 1
+            if self._send_count == 1:
+                self.first_sent.set()
+
+        def poll(self, _timeout: float) -> bool:
+            if self._send_count == 1:
+                self.release_first_poll.wait(timeout=2.0)
+            return bool(self._responses)
+
+        def get(self):
+            return self._responses.popleft()
+
+    client = object.__new__(RemoteMpiCommSessionClient)
+    client.addr = "inproc://sync-serialization-test"
+    client.queue = _FifoPairQueue()
+    client._is_shutdown = False
+    client._pending_responses = []
+    client._worker_death = None
+    client._worker_death_unreported = False
+    client._io_lock = threading.Lock()
+    client._sync_request_lock = threading.Lock()
+
+    results: dict[str, list[str]] = {}
+    errors: list[BaseException] = []
+    b_started = threading.Event()
+
+    def _run_a() -> None:
+        try:
+            results["A"] = client.submit_sync(lambda x: x, "A")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _run_b() -> None:
+        assert client.queue.first_sent.wait(timeout=2.0)
+        b_started.set()
+        try:
+            results["B"] = client.submit_sync(lambda x: x, "B")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t_a = threading.Thread(target=_run_a)
+    t_b = threading.Thread(target=_run_b)
+    t_a.start()
+    t_b.start()
+    assert b_started.wait(timeout=2.0)
+    # Give thread B a chance to contend on _sync_request_lock before releasing A's poll.
+    time.sleep(0.05)
+    client.queue.release_first_poll.set()
+    t_a.join(timeout=5.0)
+    t_b.join(timeout=5.0)
+
+    assert not t_a.is_alive() and not t_b.is_alive()
+    assert not errors
+    assert results == {"A": ["A"], "B": ["B"]}
+
+
+@pytest.mark.cpu_only
+def test_supervised_attached_frontend_shutdown_preserves_first_error_when_result_queue_close_fails():
+    """Result queue close failure in supervised frontend shutdown must preserve first error and continue cleanup."""
+    from tensorrt_llm.llmapi.engine_client import proxy as proxy_module
+
+    events: list[str] = []
+    result_close_calls = 0
+
+    class _FlakyResultQueue:
+        def close(self) -> None:
+            nonlocal result_close_calls
+            result_close_calls += 1
+            events.append(f"result_queue.close:{result_close_calls}")
+            if result_close_calls == 1:
+                raise RuntimeError("result queue close failed")
+
+    class _RequestQueue:
+        def close(self) -> None:
+            events.append("request_queue.close")
+
+    class _RpcClient:
+        def close(self) -> None:
+            events.append("rpc_client.close")
+
+    class _Monitor:
+        def close(self) -> None:
+            events.append("monitor.close")
+
+    frontend = proxy_module.GenerationExecutorFrontendProxy.__new__(
+        proxy_module.GenerationExecutorFrontendProxy
+    )
+    frontend._init_lifecycle()
+    frontend._is_supervised = True
+    frontend._serve_engine_wire_mode = "off"
+    frontend._frontend_id = 0
+    frontend._wire_session_key = None
+    frontend._engine_dead = False
+    frontend._worker_confirmed_dead = False
+    frontend._fatal_error = None
+    frontend._results = {}
+    frontend._thinking_requests = {}
+    frontend._thinking_lock = threading.Lock()
+    frontend._request_sender = None
+    frontend._frontend_postproc_pool = None
+    frontend._admin_client = None
+    frontend._control_queue = None
+    frontend._error_queue = None
+    frontend._result_queue_close_deferred = False
+    frontend._result_queue_close_state = "none"
+    frontend._dispatcher_exited = True
+    frontend.dispatch_result_thread = None
+    frontend.result_queue = _FlakyResultQueue()
+    frontend.request_queue = _RequestQueue()
+    frontend.rpc_client = _RpcClient()
+    frontend._worker_process_monitor = _Monitor()
+
+    pre_shutdown_calls = 0
+
+    def _flaky_pre_shutdown() -> None:
+        nonlocal pre_shutdown_calls
+        pre_shutdown_calls += 1
+        events.append(f"pre_shutdown:{pre_shutdown_calls}")
+        if pre_shutdown_calls == 1:
+            raise RuntimeError("pre_shutdown failed first")
+
+    frontend.pre_shutdown = _flaky_pre_shutdown
+    frontend._close_frontend_services = lambda _err: events.append("close_frontend_services")
+    frontend._close_request_lane = lambda: (events.append("close_request_lane"), True)[1]
+    frontend._abandon_request_queue_if_sender_alive = lambda: False
+    frontend._close_rpc_client = lambda: (events.append("close_rpc_client"), True)[1]
+    frontend._check_supervised_engine_dead_marker = lambda: events.append("check_dead_marker")
+    frontend._reset_proxy_wire_state = lambda *, unlink_pending_shm: events.append(
+        f"reset_wire:{unlink_pending_shm}"
+    )
+
+    # First shutdown: pre_shutdown fails AND result_queue.close fails; first error wins,
+    # all remaining cleanup still runs, and _shutdown_complete stays False for retry.
+    with pytest.raises(RuntimeError, match="pre_shutdown failed first"):
+        frontend.shutdown()
+
+    assert frontend._shutdown_complete is False
+    assert frontend._result_queue_close_state == "pending"
+    assert events == [
+        "pre_shutdown:1",
+        "result_queue.close:1",
+        "close_frontend_services",
+        "close_request_lane",
+        "close_rpc_client",
+        "monitor.close",
+        "check_dead_marker",
+        "reset_wire:False",
+    ]
+
+    # Retry succeeds and closes result_queue cleanly without leaving stale state.
+    frontend.shutdown()
+    assert frontend._shutdown_complete is True
+    assert frontend._result_queue_close_state == "closed"
+    assert result_close_calls == 2
+
+    # Subsequent shutdown is an idempotent no-op.
+    frontend.shutdown()
+    assert result_close_calls == 2
