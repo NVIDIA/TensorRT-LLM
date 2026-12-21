@@ -12,7 +12,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -24,6 +24,7 @@ from safetensors.torch import save_file
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._torch.shared_tensor.shared_tensor import str_to_torch_dtype
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
+from tensorrt_llm.inputs.encoded_media import ENCODER_IDENTITY_KEY, check_encoder_identity
 from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
 from tensorrt_llm.logger import logger
@@ -136,6 +137,19 @@ def _model_digest(llm: Any) -> str:
     checkpoint = getattr(llm, "_hf_model_dir", None)
     identity = [_config_digest(llm), str(Path(checkpoint).resolve()) if checkpoint else None]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _check_handoff_identity(
+    processor: object, embedding_metadata: Sequence[dict[str, object] | None]
+) -> None:
+    """Reject rows from another vision encoder before the single-use handoff is consumed."""
+    for index, item in enumerate(embedding_metadata):
+        if isinstance(item, dict) and ENCODER_IDENTITY_KEY in item:
+            check_encoder_identity(
+                item[ENCODER_IDENTITY_KEY],
+                lambda: getattr(processor, "encoder_identity", None),
+                f"multimodal embedding {index}",
+            )
 
 
 def release_encoder_exports(handles: list[dict]) -> bool:
@@ -537,6 +551,7 @@ class EncoderCache:
                         expected |= mrope
                     if names != expected:
                         raise ValueError("invalid encoder tensor layout")
+                    _check_handoff_identity(llm.input_processor, metadata["embedding_metadata"])
                 path.rename(claimed)
                 opened = safe_open(str(claimed), framework="pt", device="cpu")
             with opened as stored:

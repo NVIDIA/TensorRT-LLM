@@ -1731,7 +1731,8 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         second_per_grid_t = _as_positive_float(metadata["second_per_grid_ts"],
                                                "second_per_grid_ts",
                                                allow_zero=True)
-        # mRoPE takes the time scale as float32.
+        # The timing tensor takes the default dtype, which may be float32, so
+        # the time scale is held to float32's range under any default.
         if second_per_grid_t > torch.finfo(torch.float32).max:
             raise ValueError(
                 f"{name}: time scale {second_per_grid_t} seconds per grid "

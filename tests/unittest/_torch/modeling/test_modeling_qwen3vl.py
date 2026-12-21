@@ -2023,9 +2023,12 @@ def test_exported_timing_of_a_numpy_clock_reproduces_the_raw_video(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("container", [list, tuple], ids=["list", "tuple"])
 @pytest.mark.parametrize("bare", [False, True], ids=["in_a_list", "bare"])
 @pytest.mark.parametrize("mixed", [True, False], ids=["mixed_frames", "uniform_frames"])
-def test_one_clip_mixing_float_and_byte_frames_is_refused(mixed: bool, bare: bool) -> None:
+def test_one_clip_mixing_float_and_byte_frames_is_refused(
+    mixed: bool, bare: bool, container: type
+) -> None:
     from tensorrt_llm.inputs.multimodal_data import VideoData
     from tensorrt_llm.inputs.registry import create_input_processor_with_hash
 
@@ -2033,7 +2036,7 @@ def test_one_clip_mixing_float_and_byte_frames_is_refused(mixed: bool, bare: boo
     process = create_input_processor_with_hash(processor)
     byte_frame = np.zeros((32, 32, 3), dtype=np.uint8)
     other = np.zeros((32, 32, 3), dtype=np.float32) if mixed else byte_frame
-    video = VideoData([byte_frame, other] * 2, {"fps": 4, "total_num_frames": 4})
+    video = VideoData(container([byte_frame, other] * 2), {"fps": 4, "total_num_frames": 4})
     request = {
         "prompt": "<|vision_start|><|video_pad|><|vision_end|>",
         "multi_modal_data": {"video": video if bare else [video]},

@@ -590,3 +590,54 @@ def test_failed_preprocess_releases_prepared_exports_once(tmp_path, monkeypatch,
             assert isinstance(producer, NixlEncoderCache)
             consumer.close()
             producer.close()
+
+
+@pytest.mark.parametrize("stamped", [0, 1])
+@pytest.mark.parametrize("backend", ["shared", "nixl"])
+def test_stamp_refusal_preserves_the_handoff_for_a_compatible_receiver(tmp_path, backend, stamped):
+    from utils.native_encoder import _cache
+
+    from tensorrt_llm.llmapi.llm import BaseLLM
+
+    producer = oe.EncoderCache(str(tmp_path)) if backend == "shared" else _cache("encoder:1")
+
+    def transfer(_, ref, dest, timeout):
+        assert isinstance(producer, NixlEncoderCache)
+        producer.transfer(ref, dest)
+
+    consumer = producer if backend == "shared" else _cache(request_transfer=transfer)
+    compatible, seen = model()
+    # Same configuration and checkpoint path, other vision weights.
+    other = object.__new__(BaseLLM)
+    other.input_processor = SimpleNamespace(
+        **vars(compatible.input_processor),
+        encoder_identity="v1:b",
+        build_disagg_prefill_multimodal_inputs=lambda *args, **kwargs: pytest.fail(
+            "rows from another vision encoder reached prefill"
+        ),
+    )
+    compatible.input_processor.encoder_identity = "v1:a"
+    other.tokenizer = compatible.tokenizer
+    other._prepare_sampling_params = lambda sampling: sampling
+    result, tensors = native_result()
+    # Two items; only one is stamped, so every entry must be checked.
+    params = result.disaggregated_params
+    second = torch.arange(4, dtype=torch.float32).reshape(1, 4)
+    handle = SharedTensorContainer.from_tensor(second).dump_to_dict()
+    handle["metadata"] = {"image_grid_thw": [1, 1, 4]}
+    params.multimodal_embedding_handles.append(handle)
+    params.multimodal_hashes = [[2147483647] * 8, [7] * 8]
+    params.multimodal_embedding_handles[stamped]["metadata"]["encoder_identity"] = "v1:a"
+    try:
+        ref = producer.publish(result, request(), compatible)
+        with pytest.raises(ValueError, match="another vision encoder"):
+            consumer.prepare(ref, request(), other, None)
+        consumer.prepare(ref, request(), compatible, None)
+        assert torch.equal(seen["tensors"][0], tensors[0])
+        assert torch.equal(seen["tensors"][1], second)
+    finally:
+        if backend == "nixl":
+            assert isinstance(consumer, NixlEncoderCache)
+            assert isinstance(producer, NixlEncoderCache)
+            consumer.close()
+            producer.close()

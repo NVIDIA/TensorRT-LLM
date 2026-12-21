@@ -5,7 +5,7 @@
 import copy
 from collections import UserDict
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 import pytest
@@ -328,23 +328,35 @@ def test_qwen_items_rescale_like_the_whole_collection(
     assert [*per_item["image"], *per_item["video"]] == sent
 
 
+@pytest.mark.parametrize("container", [list, tuple], ids=["list", "tuple"])
 @pytest.mark.parametrize(
     "media",
     [
-        {"image": [torch.zeros(3, 8, 8), np.zeros((8, 8, 3), dtype=np.uint8)]},
-        {"video": [np.zeros((2, 8, 8, 3), dtype=np.float32), [Image.new("RGB", (8, 8))] * 2]},
-        {"video": [[torch.zeros(3, 8, 8), torch.zeros(3, 8, 8, dtype=torch.uint8)]]},
-        {"video": [[torch.zeros(3, 8, 8, dtype=torch.uint8), torch.zeros(3, 8, 8)]]},
+        lambda frames: {"image": [torch.zeros(3, 8, 8), np.zeros((8, 8, 3), dtype=np.uint8)]},
+        lambda frames: {
+            "video": [
+                np.zeros((2, 8, 8, 3), dtype=np.float32),
+                frames([Image.new("RGB", (8, 8))] * 2),
+            ]
+        },
+        lambda frames: {
+            "video": [frames([torch.zeros(3, 8, 8), torch.zeros(3, 8, 8, dtype=torch.uint8)])]
+        },
+        lambda frames: {
+            "video": [frames([torch.zeros(3, 8, 8, dtype=torch.uint8), torch.zeros(3, 8, 8)])]
+        },
     ],
     ids=["images", "videos", "float_then_byte_frames", "byte_then_float_frames"],
 )
 def test_mixed_representations_are_refused_before_encoding(
-    monkeypatch: pytest.MonkeyPatch, media: Dict[str, List[Any]]
+    monkeypatch: pytest.MonkeyPatch,
+    media: Callable[[type], Dict[str, List[Any]]],
+    container: type,
 ) -> None:
     engine = _Encoder()
 
     with pytest.raises(ValueError, match="must use one representation"):
-        _encoder_llm(engine, monkeypatch).encode_media(media)
+        _encoder_llm(engine, monkeypatch).encode_media(media(container))
 
     assert engine.requests == []
 
