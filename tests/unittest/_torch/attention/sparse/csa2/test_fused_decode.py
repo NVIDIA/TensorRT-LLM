@@ -1145,6 +1145,12 @@ def test_sm103_exact_softmax_spiky_snr_and_cuda_graph(
     # Unselected bank[0] = NaN must not poison partial-tile outputs (padding repeats first live key).
     bank_nan = bank.clone()
     bank_nan[0].view(torch.uint8).fill_(0x7F)  # E4M3 NaN
+    ctx_nan = torch.empty_like(ctx_fp8)
+    ctx_nan_s = torch.empty_like(ctx_s)
+    ctx_op(bank_nan, q, None, idx, lens, bmm1, bmm2, sinks, ctx_nan, ctx_nan_s, pos, cs)
+    assert torch.equal(ctx_nan.view(torch.uint8), ctx_fp8.view(torch.uint8))
+    assert torch.equal(ctx_nan_s, ctx_s)
+
     dec_nan = torch.empty_like(dec_out)
     gen_op(bank_nan, q, idx, lens, bmm1, bmm2, sinks, dec_nan)
     torch.cuda.synchronize()
