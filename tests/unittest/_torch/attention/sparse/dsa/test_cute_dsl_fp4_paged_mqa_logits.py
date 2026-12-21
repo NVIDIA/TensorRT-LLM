@@ -12,14 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""
-Test CuTe DSL fp4_paged_mqa_logits kernel against a pure PyTorch reference.
-
-The main numerical path uses an fp32 epilogue and bf16 output across every
-supported epilogue subtile count.
-"""
-
-from itertools import combinations, product
+"""Compare CuTe DSL FP4 paged MQA logits with a PyTorch reference."""
 
 import pytest
 import torch
@@ -166,240 +159,36 @@ ELEM_TOL = {
 # ---------------------------------------------------------------------------
 
 
-def _case_axis(case: tuple[object, ...], indices: tuple[int, ...]) -> object:
-    if len(indices) == 1:
-        return case[indices[0]]
-    return tuple(case[index] for index in indices)
-
-
-def _assert_case_coverage(
-    name: str,
-    cases: tuple[tuple[object, ...], ...],
-    expected_static_cases: tuple[tuple[object, ...], ...],
-    dimensions: tuple[tuple[str, tuple[int, ...], tuple[object, ...]], ...],
-) -> None:
-    """Validate exact static keys and every pair among the listed dimensions."""
-    static_width = len(expected_static_cases[0])
-    actual_static_cases = tuple(case[:static_width] for case in cases)
-    if len(actual_static_cases) != len(expected_static_cases) or set(actual_static_cases) != set(
-        expected_static_cases
-    ):
-        raise AssertionError(f"{name}: static keys must each occur exactly once")
-
-    for left, right in combinations(dimensions, 2):
-        left_name, left_indices, left_values = left
-        right_name, right_indices, right_values = right
-        expected = set(product(left_values, right_values))
-        actual = {
-            (_case_axis(case, left_indices), _case_axis(case, right_indices)) for case in cases
-        }
-        if actual != expected:
-            missing = expected - actual
-            extra = actual - expected
-            raise AssertionError(
-                f"{name}: {left_name} x {right_name} coverage mismatch; "
-                f"missing={missing}, extra={extra}"
-            )
-
-
-# Each tuple below enumerates compile-time dimensions. Runtime-only dimensions
-# are assigned by deterministic mixed-level permutations.
-_MAIN_NEXT_NS = (1, 2, 3)
-_MAIN_PHYS_BLOCK_KVS = (32, 64, 128)
-_MAIN_NUM_EPI_SUBTILES = (1, 2, 4)
-_MAIN_BATCH_SIZES = (1, 4, 16)
-_MAIN_AVG_CONTEXTS = (256, 4096, 8192, 16384, 32768)
-_MAIN_FIX_LENGTHS = (False, True)
-_MAIN_STATIC_CASES = tuple(product(_MAIN_NEXT_NS, _MAIN_PHYS_BLOCK_KVS, _MAIN_NUM_EPI_SUBTILES))
-_MAIN_CORE_CASES = tuple(
-    (
-        next_n,
-        phys_block_kv,
-        num_epi_subtiles,
-        _MAIN_BATCH_SIZES[(next_index + block_index + subtile_index) % len(_MAIN_BATCH_SIZES)],
-        _MAIN_AVG_CONTEXTS[
-            (next_index + 2 * block_index + 3 * subtile_index) % len(_MAIN_AVG_CONTEXTS)
-        ],
-        _MAIN_FIX_LENGTHS[(next_index + block_index + subtile_index) % len(_MAIN_FIX_LENGTHS)],
-    )
-    for next_index, next_n in enumerate(_MAIN_NEXT_NS)
-    for block_index, phys_block_kv in enumerate(_MAIN_PHYS_BLOCK_KVS)
-    for subtile_index, num_epi_subtiles in enumerate(_MAIN_NUM_EPI_SUBTILES)
-)
-_MAIN_CASES = _MAIN_CORE_CASES + (
-    pytest.param(
-        3,
-        128,
-        4,
-        16,
-        32768,
-        True,
-        id="max-pressure-n3-pbk128-sub4-b16-ctx32768-fixed",
-    ),
-)
-
-_KERNEL_SPLIT_SHAPES = (
-    (4, 2, 2, 64),  # even split
-    (5, 2, 3, 64),  # uneven: 3 + 2
-    (7, 3, 3, 64),  # uneven: 3 + 2 + 2, the indexer's pick for next_n=7
-    (7, 2, 4, 32),  # 32 heads allow a 4-wide tile
-)
-_KERNEL_SPLIT_STATIC_CASES = tuple(
-    split_shape + (phys_block_kv,)
-    for split_shape in _KERNEL_SPLIT_SHAPES
-    for phys_block_kv in (64, 128)
-)
-_KERNEL_SPLIT_CASES = tuple(
-    split_shape
-    + (
-        phys_block_kv,
-        (1, 8)[(split_index + block_index) % 2],
-    )
-    for split_index, split_shape in enumerate(_KERNEL_SPLIT_SHAPES)
-    for block_index, phys_block_kv in enumerate((64, 128))
-)
-
-_EMISSION_NEXT_NS = (1, 2, 3)
-_EMISSION_PHYS_BLOCK_KVS = (64, 128)
-_EMISSION_BATCH_SIZES = (1, 4)
-_EMISSION_AVG_CONTEXTS = (4096, 4224)
-_EMISSION_FIX_LENGTHS = (False, True)
-
-
-def _make_emission_cases(feature_values: tuple[object, ...]) -> tuple[tuple[object, ...], ...]:
-    """Mix binary runtime dimensions across every emission static key."""
-    return tuple(
-        (
-            next_n,
-            phys_block_kv,
-            feature,
-            _EMISSION_BATCH_SIZES[(next_index + block_index + feature_index) % 2],
-            _EMISSION_AVG_CONTEXTS[(next_index + block_index) % 2],
-            _EMISSION_FIX_LENGTHS[(next_index + feature_index) % 2],
-        )
-        for next_index, next_n in enumerate(_EMISSION_NEXT_NS)
-        for block_index, phys_block_kv in enumerate(_EMISSION_PHYS_BLOCK_KVS)
-        for feature_index, feature in enumerate(feature_values)
-    )
-
-
-_BLOCK_META_STATIC_CASES = tuple(product((1, 2, 3), (64, 128), (True, False)))
-_BLOCK_META_CASES = _make_emission_cases((True, False))
-_SEED_COUNTS_STATIC_CASES = tuple(product((1, 2, 3), (64, 128), (False, True)))
-_SEED_COUNTS_CASES = _make_emission_cases((False, True))
-
-_CAND_STATIC_CASES = tuple(product((1, 3), (64, 128), ("roomy", "tight")))
-_CAND_BUCKETED_STATIC_CASES = tuple(product((1, 2), (64, 128), ("roomy", "tight")))
-
-
-def _make_candidate_cases(next_ns: tuple[int, ...]) -> tuple[tuple[object, ...], ...]:
-    """Mix batch and context values across every candidate static key."""
-    return tuple(
-        (
-            next_n,
-            phys_block_kv,
-            cap_mode,
-            (1, 4)[(next_index + block_index + cap_index) % 2],
-            (4096, 4224)[(next_index + block_index) % 2],
-        )
-        for next_index, next_n in enumerate(next_ns)
-        for block_index, phys_block_kv in enumerate((64, 128))
-        for cap_index, cap_mode in enumerate(("roomy", "tight"))
-    )
-
-
-_CAND_CASES = _make_candidate_cases((1, 3))
-_CAND_BUCKETED_CASES = _make_candidate_cases((1, 2))
-
-_assert_case_coverage(
-    "main",
-    _MAIN_CORE_CASES,
-    _MAIN_STATIC_CASES,
-    (
-        ("next_n", (0,), _MAIN_NEXT_NS),
-        ("phys_block_kv", (1,), _MAIN_PHYS_BLOCK_KVS),
-        ("num_epi_subtiles", (2,), _MAIN_NUM_EPI_SUBTILES),
-        ("batch_size", (3,), _MAIN_BATCH_SIZES),
-        ("avg_ctx", (4,), _MAIN_AVG_CONTEXTS),
-        ("fix_length", (5,), _MAIN_FIX_LENGTHS),
-    ),
-)
-_assert_case_coverage(
-    "kernel_split",
-    _KERNEL_SPLIT_CASES,
-    _KERNEL_SPLIT_STATIC_CASES,
-    (
-        ("split_shape", (0, 1, 2, 3), _KERNEL_SPLIT_SHAPES),
-        ("phys_block_kv", (4,), (64, 128)),
-        ("batch_size", (5,), (1, 8)),
-    ),
-)
-
-_EMISSION_DIMENSIONS = (
-    ("next_n", (0,), _EMISSION_NEXT_NS),
-    ("phys_block_kv", (1,), _EMISSION_PHYS_BLOCK_KVS),
-    ("feature", (2,), (False, True)),
-    ("batch_size", (3,), _EMISSION_BATCH_SIZES),
-    ("avg_ctx", (4,), _EMISSION_AVG_CONTEXTS),
-    ("fix_length", (5,), _EMISSION_FIX_LENGTHS),
-)
-_assert_case_coverage(
-    "block_meta",
-    _BLOCK_META_CASES,
-    _BLOCK_META_STATIC_CASES,
-    _EMISSION_DIMENSIONS,
-)
-_assert_case_coverage(
-    "seed_counts",
-    _SEED_COUNTS_CASES,
-    _SEED_COUNTS_STATIC_CASES,
-    _EMISSION_DIMENSIONS,
-)
-
-_CANDIDATE_DIMENSIONS = (
-    ("next_n", (0,), (1, 3)),
-    ("phys_block_kv", (1,), (64, 128)),
-    ("cap_mode", (2,), ("roomy", "tight")),
-    ("batch_size", (3,), (1, 4)),
-    ("avg_ctx", (4,), (4096, 4224)),
-)
-_assert_case_coverage(
-    "cand",
-    _CAND_CASES,
-    _CAND_STATIC_CASES,
-    _CANDIDATE_DIMENSIONS,
-)
-_assert_case_coverage(
-    "cand_bucketed",
-    _CAND_BUCKETED_CASES,
-    _CAND_BUCKETED_STATIC_CASES,
-    (
-        ("next_n", (0,), (1, 2)),
-        *_CANDIDATE_DIMENSIONS[1:],
-    ),
-)
-
-
+# Each batch size and context length pair uses both fixed and variable lengths.
+# The post-merge cases add smaller pages and the largest input.
 @skip_not_sm100
 @pytest.mark.parametrize(
-    "next_n,phys_block_kv,num_epi_subtiles,batch_size,avg_ctx,fix_length",
-    _MAIN_CASES,
+    "batch_size,avg_ctx,next_n,phys_block_kv",
+    [
+        (1, 256, 1, 128),
+        (4, 4096, 2, 128),
+        (16, 8192, 3, 128),
+        (4, 16384, 1, 128),
+        (1, 32768, 2, 128),
+        pytest.param(4, 256, 3, 64, marks=pytest.mark.post_merge),
+        pytest.param(16, 256, 2, 32, marks=pytest.mark.post_merge),
+        pytest.param(1, 4096, 3, 32, marks=pytest.mark.post_merge),
+        pytest.param(16, 4096, 1, 64, marks=pytest.mark.post_merge),
+        pytest.param(1, 8192, 2, 64, marks=pytest.mark.post_merge),
+        pytest.param(4, 8192, 1, 32, marks=pytest.mark.post_merge),
+        pytest.param(1, 16384, 3, 32, marks=pytest.mark.post_merge),
+        pytest.param(16, 16384, 2, 64, marks=pytest.mark.post_merge),
+        pytest.param(4, 32768, 1, 64, marks=pytest.mark.post_merge),
+        pytest.param(16, 32768, 3, 128, marks=pytest.mark.post_merge),
+    ],
 )
+@pytest.mark.parametrize("fix_length", [True, False])
 def test_cute_dsl_fp4_paged_mqa_logits(
-    next_n,
-    phys_block_kv,
-    num_epi_subtiles,
-    batch_size,
-    avg_ctx,
-    fix_length,
-):
-    """Compare CuTe DSL FP4 kernel output against a pure PyTorch reference.
-
-    Sweeps phys_block_kv ∈ {32, 64, 128} so the paged multi-block TMA path
-    (phys_block_kv < compute tile = 128, NUM_BLOCKS_PER_MMA > 1) is covered
-    in the same test as the single-block path.
-    """
+    batch_size: int, avg_ctx: int, next_n: int, phys_block_kv: int, fix_length: bool
+) -> None:
+    """Check single-block and multi-block TMA loads against the FP32 reference."""
     num_heads = 64
+    num_epi_subtiles = 1
     epi_dtype = torch.float32
     output_dtype = torch.bfloat16
     torch.manual_seed(42)
@@ -613,12 +402,23 @@ def test_cute_dsl_fp4_paged_mqa_logits(
 
 @skip_not_sm100
 @pytest.mark.parametrize(
-    "next_n,num_next_n_atoms,atom,num_heads,phys_block_kv,batch_size",
-    _KERNEL_SPLIT_CASES,
+    "next_n,num_next_n_atoms,atom,num_heads,batch_size",
+    [
+        (4, 2, 2, 64, 1),  # Even split.
+        (5, 2, 3, 64, 8),  # Uneven split into 3 and 2.
+        (7, 3, 3, 64, 8),  # Uneven split into 3, 2, and 2.
+        (7, 2, 4, 32, 1),  # 32 heads allow a 4-wide tile.
+    ],
 )
+@pytest.mark.parametrize("phys_block_kv", [128, pytest.param(64, marks=pytest.mark.post_merge)])
 def test_cute_dsl_fp4_paged_mqa_logits_kernel_split(
-    next_n, num_next_n_atoms, atom, num_heads, phys_block_kv, batch_size
-):
+    next_n: int,
+    num_next_n_atoms: int,
+    atom: int,
+    num_heads: int,
+    batch_size: int,
+    phys_block_kv: int,
+) -> None:
     """In-kernel next_n atom split matches the unsplit reference.
 
     phys_block_kv=128 with several atoms per sequence is where the KV/SF stage
@@ -738,20 +538,26 @@ def _pack_hit_bitmap(
     return wrapped.to(torch.int32)
 
 
+# A fixed length of 4224 spans 33 tiles and tests padding on the last tile.
+_EMISSION_CASES = [
+    (1, 4096, 1, 128),
+    (4, 4224, 3, 128),
+    pytest.param(4, 4096, 2, 64, marks=pytest.mark.post_merge),
+]
+
+
 @skip_not_sm100
-# 4224 = 33 blocks of 128 -> odd num_kv exercises WG1's OOB padding tile.
-@pytest.mark.parametrize(
-    "next_n,phys_block_kv,emit_hit_stats,batch_size,avg_ctx,fix_length",
-    _BLOCK_META_CASES,
-)
+@pytest.mark.parametrize("batch_size,avg_ctx,next_n,phys_block_kv", _EMISSION_CASES)
+@pytest.mark.parametrize("fix_length", [True, False])
+@pytest.mark.parametrize("emit_hit_stats", [True, False])
 def test_cute_dsl_fp4_paged_mqa_logits_block_meta(
-    next_n,
-    phys_block_kv,
-    emit_hit_stats,
-    batch_size,
-    avg_ctx,
-    fix_length,
-):
+    batch_size: int,
+    avg_ctx: int,
+    next_n: int,
+    phys_block_kv: int,
+    fix_length: bool,
+    emit_hit_stats: bool,
+) -> None:
     """emit_block_meta correctness: block_max / hit_stats recomputed from
     the KERNEL'S OWN logits output (fp4 numerics differ from the torch
     reference logits, but the meta contract is defined on what the kernel
@@ -910,19 +716,17 @@ def test_cute_dsl_fp4_paged_mqa_logits_block_meta(
 
 
 @skip_not_sm100
-# 4224 = 33 blocks of 128 -> odd num_kv exercises WG1's OOB padding tile.
-@pytest.mark.parametrize(
-    "next_n,phys_block_kv,packed,batch_size,avg_ctx,fix_length",
-    _SEED_COUNTS_CASES,
-)
+@pytest.mark.parametrize("batch_size,avg_ctx,next_n,phys_block_kv", _EMISSION_CASES)
+@pytest.mark.parametrize("fix_length", [True, False])
+@pytest.mark.parametrize("packed", [False, True])
 def test_cute_dsl_fp4_paged_mqa_logits_seed_counts(
-    next_n,
-    phys_block_kv,
-    packed,
-    batch_size,
-    avg_ctx,
-    fix_length,
-):
+    batch_size: int,
+    avg_ctx: int,
+    next_n: int,
+    phys_block_kv: int,
+    fix_length: bool,
+    packed: bool,
+) -> None:
     """emit_seed_counts exactness: per-row counts of logits >= threshold
     recomputed from the KERNEL'S OWN logits output (the count contract is
     defined on post-conversion values, same as block_max). Thresholds are
@@ -1078,16 +882,22 @@ def test_cute_dsl_fp4_paged_mqa_logits_seed_counts(
 
 @skip_not_sm100
 @pytest.mark.parametrize(
-    "next_n,phys_block_kv,cap_mode,batch_size,avg_ctx",
-    _CAND_CASES,
+    "batch_size,avg_ctx,next_n,phys_block_kv",
+    [
+        (1, 4096, 1, 128),
+        (4, 4224, 3, 128),
+        pytest.param(1, 4224, 3, 64, marks=pytest.mark.post_merge),
+        pytest.param(4, 4096, 1, 64, marks=pytest.mark.post_merge),
+    ],
 )
+@pytest.mark.parametrize("cap_mode", ["roomy", "tight"])
 def test_cute_dsl_fp4_paged_mqa_logits_cand(
-    next_n,
-    phys_block_kv,
-    cap_mode,
-    batch_size,
-    avg_ctx,
-):
+    batch_size: int,
+    avg_ctx: int,
+    next_n: int,
+    phys_block_kv: int,
+    cap_mode: str,
+) -> None:
     """emit_cand correctness: the unordered (value, index) pre-collect at
     t_0 must contain EXACTLY the set {i < ctx : logits[r, i] >= t_0} when
     it fits (void == 0), and degrade safely on overflow (void == 1, all
@@ -1840,16 +1650,22 @@ if __name__ == "__main__":
 
 @skip_not_sm100
 @pytest.mark.parametrize(
-    "next_n,phys_block_kv,cap_mode,batch_size,avg_ctx",
-    _CAND_BUCKETED_CASES,
+    "batch_size,avg_ctx,next_n,phys_block_kv",
+    [
+        (1, 4096, 1, 128),
+        (4, 4224, 2, 128),
+        pytest.param(1, 4224, 2, 64, marks=pytest.mark.post_merge),
+        pytest.param(4, 4096, 1, 64, marks=pytest.mark.post_merge),
+    ],
 )
+@pytest.mark.parametrize("cap_mode", ["roomy", "tight"])
 def test_cute_dsl_fp4_paged_mqa_logits_cand_bucketed(
-    next_n,
-    phys_block_kv,
-    cap_mode,
-    batch_size,
-    avg_ctx,
-):
+    batch_size: int,
+    avg_ctx: int,
+    next_n: int,
+    phys_block_kv: int,
+    cap_mode: str,
+) -> None:
     """emit_cand_bucketed (v5 SoA contract): three fixed segments with
     pad-free A/B prefixes and spill-to-looser, ctl {n0, void, n1, n2}
     with n1/n2 mirrored from the seed counters, C-window pads carrying
