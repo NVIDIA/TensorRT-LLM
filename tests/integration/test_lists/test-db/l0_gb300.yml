@@ -52,6 +52,8 @@ l0_gb300:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_layers_gpu.py
   # The same ModelCore's sparse-attention select ids and the cost plan's device schedule against the host (single GPU).
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_attention_gpu.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_q8kv4_decode_gpu.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_q8kv4_indexer_gpu.py
   # The same ModelCore's speculative step: block verification, the step tail's verify / post / forced-acceptance / KV
   # launches, the FP8 draft-pool append and the drafter's later-key merge and windowed decode against the stock lines
   # (single GPU).
