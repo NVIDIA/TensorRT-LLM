@@ -37,6 +37,7 @@ from cbts.coverage.selection.python_change_analysis import (
     analyze_execution_phases,
     analyze_python_changes,
     expanded_import_files,
+    has_static_class,
     import_executed_qualnames,
     qualnames_for_lines,
 )
@@ -237,6 +238,13 @@ class CoverageSelector:
                 and not is_pytest_module(path, source)
                 and not is_pytest_module(path, previous or "")
             )
+            if use_phases:
+                for target in sorted(phases.annotation_targets):
+                    _, error = self._resolve_import_target(
+                        path, target, require_function=False, require_class=True
+                    )
+                    if error:
+                        return impacted, sorted(no_data), sorted(caller_bounded), no_diff, error
             if use_phases and phases.limitation:
                 why = f"import phase unknown: {path}: {phases.limitation}"
                 return impacted, sorted(no_data), sorted(caller_bounded), no_diff, why
@@ -527,6 +535,7 @@ class CoverageSelector:
         target: ImportTarget,
         *,
         require_function: bool,
+        require_class: bool = False,
     ) -> tuple[tuple[str, str] | None, str | None]:
         """Resolve a relative import to one repository-level binding."""
         module_parts = list(Path(defining_path).with_suffix("").parts)
@@ -559,6 +568,10 @@ class CoverageSelector:
             tree = ast.parse(source)
         except SyntaxError:
             return None, f"unparsable import target: {target_path}"
+        if require_class:
+            if not has_static_class(tree, target.name):
+                return None, f"no direct class definition: {target_path}::{target.name}"
+            return (canon(target_path), target.name), None
         functions = {
             node.name
             for node in tree.body
