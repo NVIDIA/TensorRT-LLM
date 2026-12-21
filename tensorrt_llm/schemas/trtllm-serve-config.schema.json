@@ -219,63 +219,6 @@
           "title": "Kv Cache Routing Strict Conversation Affinity",
           "type": "boolean"
         },
-        "prefill_balance_min_gen_requests": {
-          "default": 8,
-          "description": "Minimum active non-dummy generation requests on every attention-DP rank before prefill_balance_mode caps context tokens. Only used when prefill_balance_mode is set.",
-          "exclusiveMinimum": 0,
-          "status": "prototype",
-          "title": "Prefill Balance Min Gen Requests",
-          "type": "integer"
-        },
-        "prefill_balance_min_tokens": {
-          "default": 2048,
-          "description": "Minimum Phase 2 prefill token budget floor per rank when prefill_balance_mode caps context tokens. Only used when prefill_balance_mode is set.",
-          "exclusiveMinimum": 0,
-          "status": "prototype",
-          "title": "Prefill Balance Min Tokens",
-          "type": "integer"
-        },
-        "prefill_balance_mode": {
-          "anyOf": [
-            {
-              "enum": [
-                "mean",
-                "median"
-              ],
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Cap each rank's Phase 2 chunked prefill token budget to the cross-DP 'mean' or 'median' pending uncached prefill backlog. Requires enable_attention_dp=True, enable_balance=True, chunked prefill, KV cache manager V2, pp_size=1, and aggregated serving. Skips passes that include an indivisible context unit. None disables dynamic prefill budgeting.",
-          "status": "prototype",
-          "title": "Prefill Balance Mode"
-        },
-        "prefill_cadence": {
-          "anyOf": [
-            {
-              "minimum": 2,
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Release context requests across all attention-DP ranks on every N-th synchronized scheduler pass. Intermediate passes run decode only. Requires enable_attention_dp=True, enable_balance=True, chunked prefill, KV cache manager V2, pp_size=1, and aggregated serving. Replaces legacy enable_balance waits while all ranks meet prefill_cadence_min_gen_requests. None disables cadence control. Can lower throughput and increase TTFT on cold-prefill traffic.",
-          "status": "prototype",
-          "title": "Prefill Cadence"
-        },
-        "prefill_cadence_min_gen_requests": {
-          "default": 16,
-          "description": "Minimum active non-dummy generation requests on every attention-DP rank before prefill_cadence holds context requests. Only used when prefill_cadence is set.",
-          "exclusiveMinimum": 0,
-          "status": "prototype",
-          "title": "Prefill Cadence Min Gen Requests",
-          "type": "integer"
-        },
         "timeout_iters": {
           "default": 50,
           "description": "The number of iterations to timeout.",

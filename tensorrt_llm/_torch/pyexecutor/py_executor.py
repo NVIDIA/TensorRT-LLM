@@ -1526,10 +1526,8 @@ class PyExecutor:
             self.llm_args.attention_dp_config is not None
             and self.llm_args.attention_dp_config.enable_balance)
         if self.attention_dp_enable_balance:
-            adp_cfg = self.llm_args.attention_dp_config
-            assert adp_cfg is not None
-            self.attention_dp_time_out_iters = adp_cfg.timeout_iters
-            self.attention_dp_batching_wait_iters = adp_cfg.batching_wait_iters
+            self.attention_dp_time_out_iters = self.llm_args.attention_dp_config.timeout_iters
+            self.attention_dp_batching_wait_iters = self.llm_args.attention_dp_config.batching_wait_iters
             # ADP balancing withholds context for up to attention_dp_config.timeout_iters
             # so all ranks start prefill together, which keeps a few ranks' large prefill
             # chunks from setting the DP-padded MoE workload for every rank. When output

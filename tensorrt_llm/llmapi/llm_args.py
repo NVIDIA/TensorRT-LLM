@@ -3133,47 +3133,6 @@ class AttentionDpConfig(StrictBaseModel):
         "another rank; 0 waits without limit. Only used when "
         "kv_cache_routing_strict_conversation_affinity is True.",
         status="prototype")
-    prefill_cadence: Optional[Annotated[int, Field(ge=2)]] = Field(
-        default=None,
-        description=
-        "Release context requests across all attention-DP ranks on every N-th "
-        "synchronized scheduler pass. Intermediate passes run decode only. "
-        "Requires enable_attention_dp=True, enable_balance=True, chunked "
-        "prefill, KV cache manager V2, pp_size=1, and aggregated serving. "
-        "Replaces legacy enable_balance waits while all ranks meet "
-        "prefill_cadence_min_gen_requests. None disables cadence control. "
-        "Can lower throughput and increase TTFT on cold-prefill traffic.",
-        status="prototype")
-    prefill_cadence_min_gen_requests: PositiveInt = Field(
-        default=16,
-        description=
-        "Minimum active non-dummy generation requests on every attention-DP "
-        "rank before prefill_cadence holds context requests. Only used when "
-        "prefill_cadence is set.",
-        status="prototype")
-    prefill_balance_mode: Optional[Literal["mean", "median"]] = Field(
-        default=None,
-        description=
-        "Cap each rank's Phase 2 chunked prefill token budget to the cross-DP "
-        "'mean' or 'median' pending uncached prefill backlog. Requires "
-        "enable_attention_dp=True, enable_balance=True, chunked prefill, KV "
-        "cache manager V2, pp_size=1, and aggregated serving. Skips passes "
-        "that include an indivisible context unit. None disables dynamic "
-        "prefill budgeting.",
-        status="prototype")
-    prefill_balance_min_tokens: PositiveInt = Field(
-        default=2048,
-        description="Minimum Phase 2 prefill token budget floor per rank when "
-        "prefill_balance_mode caps context tokens. Only used when "
-        "prefill_balance_mode is set.",
-        status="prototype")
-    prefill_balance_min_gen_requests: PositiveInt = Field(
-        default=8,
-        description=
-        "Minimum active non-dummy generation requests on every attention-DP "
-        "rank before prefill_balance_mode caps context tokens. Only used when "
-        "prefill_balance_mode is set.",
-        status="prototype")
 
     @model_validator(mode='after')
     def validate_attention_dp_config(self) -> 'AttentionDpConfig':
@@ -3186,15 +3145,6 @@ class AttentionDpConfig(StrictBaseModel):
                 raise ValueError(
                     "attention_dp_config.timeout_iters must be greater or equal to 0 when enable_balance is true"
                 )
-        else:
-            if self.prefill_cadence is not None:
-                logger.warning_once(
-                    "attention_dp_config.prefill_cadence is ignored without enable_balance.",
-                    key="attention_dp_config.prefill_cadence")
-            if self.prefill_balance_mode is not None:
-                logger.warning_once(
-                    "attention_dp_config.prefill_balance_mode is ignored without enable_balance.",
-                    key="attention_dp_config.prefill_balance_mode")
         if (self.kv_cache_routing_home_wait_rounds is not None
                 and not self.kv_cache_routing_conversation_affinity):
             raise ValueError(

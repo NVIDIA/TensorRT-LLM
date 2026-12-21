@@ -12,11 +12,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Cross-rank prefill cadence and Phase 2 budget balancing for attention-DP."""
+"""Cross-rank prefill cadence and Phase 2 budget balancing for attention-DP.
+
+Both controls are opt-in and off by default. Set environment variables to enable them:
+- ``TLLM_ADP_PREFILL_CADENCE``: release context admission every N steps (0/unset off; >= 2 on).
+- ``TLLM_ADP_PREFILL_CADENCE_MIN_GEN_REQUESTS``: minimum decodes per rank for cadence (default 16).
+- ``TLLM_ADP_PREFILL_BALANCE_MODE``: Phase 2 context cap mode (``mean`` or ``median``; unset off).
+- ``TLLM_ADP_PREFILL_BALANCE_MIN_TOKENS``: minimum Phase 2 context cap floor (default 2048).
+- ``TLLM_ADP_PREFILL_BALANCE_MIN_GEN_REQUESTS``: minimum decodes per rank for cap (default 8).
+"""
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+import os
+from collections.abc import Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
 
 from tensorrt_llm.logger import logger
@@ -31,6 +40,16 @@ if TYPE_CHECKING:
 PrefillBalanceMode = Literal["mean", "median"]
 _CONTEXT_INIT_STATE_VALUE = LlmRequestState.CONTEXT_INIT.value
 _GEN_IN_PROGRESS_STATE_VALUE = LlmRequestState.GENERATION_IN_PROGRESS.value
+
+ENV_PREFILL_CADENCE = "TLLM_ADP_PREFILL_CADENCE"
+ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS = "TLLM_ADP_PREFILL_CADENCE_MIN_GEN_REQUESTS"
+ENV_PREFILL_BALANCE_MODE = "TLLM_ADP_PREFILL_BALANCE_MODE"
+ENV_PREFILL_BALANCE_MIN_TOKENS = "TLLM_ADP_PREFILL_BALANCE_MIN_TOKENS"
+ENV_PREFILL_BALANCE_MIN_GEN_REQUESTS = "TLLM_ADP_PREFILL_BALANCE_MIN_GEN_REQUESTS"
+
+DEFAULT_CADENCE_MIN_GEN_REQUESTS = 16
+DEFAULT_BALANCE_MIN_TOKENS = 2048
+DEFAULT_BALANCE_MIN_GEN_REQUESTS = 8
 
 
 class AdpPrefillSyncController:
@@ -150,38 +169,111 @@ class AdpPrefillSyncController:
             self._capped = False
 
 
-def install_adp_prefill_sync(executor: PyExecutor) -> AdpPrefillSyncController | None:
-    """Attach an ``AdpPrefillSyncController`` when config and runtime support it.
+def _parse_int_env(env: Mapping[str, str], name: str, default: int, *, min_value: int) -> int:
+    raw = env.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer >= {min_value}, got {raw!r}") from exc
+    if value < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {value}")
+    return value
 
-    Logs one warning and returns None when an opt-in is configured on an
+
+def _parse_cadence_env(env: Mapping[str, str]) -> int | None:
+    raw = env.get(ENV_PREFILL_CADENCE, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"{ENV_PREFILL_CADENCE} must be 0 or an integer >= 2, got {raw!r}"
+        ) from exc
+    if value == 0:
+        return None
+    if value < 2:
+        raise ValueError(f"{ENV_PREFILL_CADENCE} must be 0 or an integer >= 2, got {value}")
+    return value
+
+
+def _parse_balance_mode_env(env: Mapping[str, str]) -> PrefillBalanceMode | None:
+    raw = env.get(ENV_PREFILL_BALANCE_MODE, "").strip().lower()
+    if not raw:
+        return None
+    if raw == "mean":
+        return "mean"
+    if raw == "median":
+        return "median"
+    raise ValueError(f"{ENV_PREFILL_BALANCE_MODE} must be 'mean' or 'median', got {raw!r}")
+
+
+def install_adp_prefill_sync(
+    executor: PyExecutor,
+    environ: Mapping[str, str] | None = None,
+) -> AdpPrefillSyncController | None:
+    """Attach an ``AdpPrefillSyncController`` when env opt-ins and runtime support it.
+
+    Logs one warning and returns None when an env opt-in is set on an
     unsupported setup.
     """
     from .scheduler import MultimodalScheduler
     from .scheduler_v2 import KVCacheV2Scheduler
 
-    llm_args = executor.llm_args
-    adp_cfg = llm_args.attention_dp_config if llm_args is not None else None
-    if adp_cfg is None or (
-        adp_cfg.prefill_cadence is None and adp_cfg.prefill_balance_mode is None
-    ):
+    env = os.environ if environ is None else environ
+    cadence = _parse_cadence_env(env)
+    balance_mode = _parse_balance_mode_env(env)
+    if cadence is None and balance_mode is None:
         return None
-    if not adp_cfg.enable_balance:
-        return None
+
+    cadence_min_gen = (
+        _parse_int_env(
+            env,
+            ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS,
+            DEFAULT_CADENCE_MIN_GEN_REQUESTS,
+            min_value=0,
+        )
+        if cadence is not None
+        else DEFAULT_CADENCE_MIN_GEN_REQUESTS
+    )
+    balance_min_tokens = (
+        _parse_int_env(
+            env,
+            ENV_PREFILL_BALANCE_MIN_TOKENS,
+            DEFAULT_BALANCE_MIN_TOKENS,
+            min_value=1,
+        )
+        if balance_mode is not None
+        else DEFAULT_BALANCE_MIN_TOKENS
+    )
+    balance_min_gen = (
+        _parse_int_env(
+            env,
+            ENV_PREFILL_BALANCE_MIN_GEN_REQUESTS,
+            DEFAULT_BALANCE_MIN_GEN_REQUESTS,
+            min_value=0,
+        )
+        if balance_mode is not None
+        else DEFAULT_BALANCE_MIN_GEN_REQUESTS
+    )
+
     if not executor.enable_attention_dp:
         logger.warning(
-            "attention_dp_config.prefill_cadence and prefill_balance_mode require "
+            f"{ENV_PREFILL_CADENCE} and {ENV_PREFILL_BALANCE_MODE} require "
             "enable_attention_dp=True; disabling both."
         )
         return None
     if executor.dist.pp_size > 1:
         logger.warning(
-            "attention_dp_config.prefill_cadence and prefill_balance_mode require "
+            f"{ENV_PREFILL_CADENCE} and {ENV_PREFILL_BALANCE_MODE} require "
             f"pp_size == 1; disabling both for pp_size={executor.dist.pp_size}."
         )
         return None
     if executor.kv_cache_transceiver is not None:
         logger.warning(
-            "attention_dp_config.prefill_cadence and prefill_balance_mode require "
+            f"{ENV_PREFILL_CADENCE} and {ENV_PREFILL_BALANCE_MODE} require "
             "aggregated serving; disabling both for disaggregated serving."
         )
         return None
@@ -191,36 +283,33 @@ def install_adp_prefill_sync(executor: PyExecutor) -> AdpPrefillSyncController |
         scheduler = scheduler.scheduler
     if not isinstance(scheduler, KVCacheV2Scheduler) or not scheduler.chunking_enabled:
         logger.warning(
-            "attention_dp_config.prefill_cadence and prefill_balance_mode require "
+            f"{ENV_PREFILL_CADENCE} and {ENV_PREFILL_BALANCE_MODE} require "
             "KVCacheV2Scheduler with chunked prefill; disabling both."
         )
         return None
 
-    if (
-        adp_cfg.prefill_cadence is not None
-        and adp_cfg.prefill_cadence_min_gen_requests > executor.max_batch_size
-    ):
+    if cadence is not None and cadence_min_gen > executor.max_batch_size:
         logger.warning(
-            "attention_dp_config.prefill_cadence_min_gen_requests "
-            f"({adp_cfg.prefill_cadence_min_gen_requests}) exceeds max_batch_size "
-            f"({executor.max_batch_size}); cadence hold will not engage."
+            f"{ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS} ({cadence_min_gen}) exceeds "
+            f"max_batch_size ({executor.max_batch_size}); cadence hold will not engage."
         )
-    if (
-        adp_cfg.prefill_balance_mode is not None
-        and adp_cfg.prefill_balance_min_gen_requests > executor.max_batch_size
-    ):
+    if balance_mode is not None and balance_min_gen > executor.max_batch_size:
         logger.warning(
-            "attention_dp_config.prefill_balance_min_gen_requests "
-            f"({adp_cfg.prefill_balance_min_gen_requests}) exceeds max_batch_size "
-            f"({executor.max_batch_size}); prefill balance cap will not engage."
+            f"{ENV_PREFILL_BALANCE_MIN_GEN_REQUESTS} ({balance_min_gen}) exceeds "
+            f"max_batch_size ({executor.max_batch_size}); prefill balance cap will not engage."
         )
 
+    logger.info(
+        f"Attention-DP prefill sync enabled: cadence={cadence} "
+        f"(min_gen={cadence_min_gen}), balance_mode={balance_mode} "
+        f"(min_tokens={balance_min_tokens}, min_gen={balance_min_gen})"
+    )
     return AdpPrefillSyncController(
         executor,
         scheduler,
-        cadence=adp_cfg.prefill_cadence,
-        cadence_min_gen_requests=adp_cfg.prefill_cadence_min_gen_requests,
-        balance_mode=adp_cfg.prefill_balance_mode,
-        balance_min_tokens=adp_cfg.prefill_balance_min_tokens,
-        balance_min_gen_requests=adp_cfg.prefill_balance_min_gen_requests,
+        cadence=cadence,
+        cadence_min_gen_requests=cadence_min_gen,
+        balance_mode=balance_mode,
+        balance_min_tokens=balance_min_tokens,
+        balance_min_gen_requests=balance_min_gen,
     )

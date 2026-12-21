@@ -29,19 +29,19 @@ from _torch.pyexecutor.kv_cache.test_kv_cache_v2_scheduler import (
     make_kv_cache_manager,
     make_scheduler,
 )
-from pydantic import ValidationError
 
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_prefill_sync import (
+    ENV_PREFILL_BALANCE_MIN_GEN_REQUESTS,
+    ENV_PREFILL_BALANCE_MIN_TOKENS,
+    ENV_PREFILL_BALANCE_MODE,
+    ENV_PREFILL_CADENCE,
+    ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS,
     AdpPrefillSyncController,
     install_adp_prefill_sync,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import MultimodalScheduler, SchedulerOutput
-from tensorrt_llm.llmapi.llm_args import (
-    AttentionDpConfig,
-    CapacitySchedulerPolicy,
-    ContextSchedulingPolicy,
-)
+from tensorrt_llm.llmapi.llm_args import CapacitySchedulerPolicy, ContextSchedulingPolicy
 
 pytestmark = pytest.mark.cpu_only
 
@@ -154,39 +154,63 @@ def _run_ranks(fn, dist: _BarrierDist, world_size: int = 4):
     return results
 
 
-def test_attention_dp_config_validation_and_warnings():
-    valid = AttentionDpConfig(
-        enable_balance=True,
-        prefill_cadence=6,
-        prefill_cadence_min_gen_requests=8,
-        prefill_balance_mode="median",
-        prefill_balance_min_tokens=3072,
-        prefill_balance_min_gen_requests=8,
+def test_env_var_validation_and_defaults(monkeypatch):
+    sched, _ = _make_v2_scheduler()
+    executor = SimpleNamespace(
+        enable_attention_dp=True,
+        dist=SimpleNamespace(pp_size=1),
+        kv_cache_transceiver=None,
+        scheduler=sched,
+        max_batch_size=32,
     )
-    assert valid.prefill_cadence == 6
-    assert valid.prefill_balance_mode == "median"
 
-    with pytest.raises(ValidationError):
-        AttentionDpConfig(enable_balance=True, prefill_cadence=1)
-    with pytest.raises(ValidationError):
-        AttentionDpConfig(enable_balance=True, prefill_balance_mode="max")
+    assert install_adp_prefill_sync(executor, environ={}) is None
+    assert install_adp_prefill_sync(executor, environ={ENV_PREFILL_CADENCE: "0"}) is None
 
-    with patch("tensorrt_llm.llmapi.llm_args.logger.warning_once") as mock_warn:
-        disabled = AttentionDpConfig(
-            prefill_cadence=4,
-            prefill_balance_mode="median",
-        )
-    assert disabled.enable_balance is False
-    assert disabled.prefill_cadence == 4
-    assert disabled.prefill_balance_mode == "median"
-    messages = [call.args[0] for call in mock_warn.call_args_list]
-    assert any("prefill_cadence" in msg for msg in messages)
-    assert any("prefill_balance_mode" in msg for msg in messages)
+    ctrl = install_adp_prefill_sync(
+        executor,
+        environ={
+            ENV_PREFILL_CADENCE: "6",
+            ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS: "0",
+            ENV_PREFILL_BALANCE_MODE: " MEDIAN ",
+            ENV_PREFILL_BALANCE_MIN_TOKENS: "3072",
+            ENV_PREFILL_BALANCE_MIN_GEN_REQUESTS: "0",
+        },
+    )
+    assert isinstance(ctrl, AdpPrefillSyncController)
+    assert ctrl._cadence == 6
+    assert ctrl._cadence_min_gen_requests == 0
+    assert ctrl._balance_mode == "median"
+    assert ctrl._balance_min_tokens == 3072
+    assert ctrl._balance_min_gen_requests == 0
+
+    # Verify default os.environ path when environ=None.
+    monkeypatch.setenv(ENV_PREFILL_CADENCE, "4")
+    monkeypatch.delenv(ENV_PREFILL_BALANCE_MODE, raising=False)
+    monkeypatch.delenv(ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS, raising=False)
+    ctrl_os = install_adp_prefill_sync(executor)
+    assert isinstance(ctrl_os, AdpPrefillSyncController)
+    assert ctrl_os._cadence == 4
+    assert ctrl_os._cadence_min_gen_requests == 16
+    assert ctrl_os._balance_mode is None
+
+    invalid_envs = [
+        {ENV_PREFILL_CADENCE: "1"},
+        {ENV_PREFILL_CADENCE: "-2"},
+        {ENV_PREFILL_CADENCE: "abc"},
+        {ENV_PREFILL_BALANCE_MODE: "max"},
+        {ENV_PREFILL_CADENCE: "4", ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS: "-1"},
+        {ENV_PREFILL_BALANCE_MODE: "mean", ENV_PREFILL_BALANCE_MIN_TOKENS: "0"},
+        {ENV_PREFILL_BALANCE_MODE: "mean", ENV_PREFILL_BALANCE_MIN_GEN_REQUESTS: "-1"},
+    ]
+    for bad_env in invalid_envs:
+        with pytest.raises(ValueError):
+            install_adp_prefill_sync(executor, environ=bad_env)
 
 
 @pytest.mark.parametrize(
     (
-        "adp_cfg",
+        "env",
         "enable_attention_dp",
         "pp_size",
         "has_transceiver",
@@ -195,29 +219,11 @@ def test_attention_dp_config_validation_and_warnings():
         "expect_warn",
     ),
     [
-        (AttentionDpConfig(enable_balance=True), True, 1, False, True, True, False),
+        ({}, True, 1, False, True, True, False),
+        ({ENV_PREFILL_CADENCE: "0"}, True, 1, False, True, True, False),
+        ({ENV_PREFILL_CADENCE: "4"}, False, 1, False, True, True, True),
         (
-            AttentionDpConfig(enable_balance=False, prefill_cadence=4),
-            True,
-            1,
-            False,
-            True,
-            True,
-            False,
-        ),
-        (
-            AttentionDpConfig(enable_balance=True, prefill_cadence=4),
-            False,
-            1,
-            False,
-            True,
-            True,
-            True,
-        ),
-        (
-            AttentionDpConfig(
-                enable_balance=True, prefill_cadence=4, prefill_balance_mode="median"
-            ),
+            {ENV_PREFILL_CADENCE: "4", ENV_PREFILL_BALANCE_MODE: "median"},
             True,
             2,
             False,
@@ -225,37 +231,13 @@ def test_attention_dp_config_validation_and_warnings():
             True,
             True,
         ),
-        (
-            AttentionDpConfig(enable_balance=True, prefill_cadence=4),
-            True,
-            1,
-            True,
-            True,
-            True,
-            True,
-        ),
-        (
-            AttentionDpConfig(enable_balance=True, prefill_cadence=4),
-            True,
-            1,
-            False,
-            False,
-            True,
-            True,
-        ),
-        (
-            AttentionDpConfig(enable_balance=True, prefill_balance_mode="median"),
-            True,
-            1,
-            False,
-            True,
-            False,
-            True,
-        ),
+        ({ENV_PREFILL_CADENCE: "4"}, True, 1, True, True, True, True),
+        ({ENV_PREFILL_CADENCE: "4"}, True, 1, False, False, True, True),
+        ({ENV_PREFILL_BALANCE_MODE: "median"}, True, 1, False, True, False, True),
     ],
 )
 def test_install_adp_prefill_sync_guards_unsupported_setups(
-    adp_cfg,
+    env,
     enable_attention_dp,
     pp_size,
     has_transceiver,
@@ -268,7 +250,6 @@ def test_install_adp_prefill_sync_guards_unsupported_setups(
     else:
         sched = SimpleNamespace(chunking_enabled=True, max_num_tokens=8192)
     executor = SimpleNamespace(
-        llm_args=SimpleNamespace(attention_dp_config=adp_cfg),
         enable_attention_dp=enable_attention_dp,
         dist=SimpleNamespace(pp_size=pp_size),
         kv_cache_transceiver=object() if has_transceiver else None,
@@ -276,7 +257,7 @@ def test_install_adp_prefill_sync_guards_unsupported_setups(
         max_batch_size=32,
     )
     with patch("tensorrt_llm._torch.pyexecutor.scheduler.adp_prefill_sync.logger.warning") as warn:
-        controller = install_adp_prefill_sync(executor)
+        controller = install_adp_prefill_sync(executor, environ=env)
     assert controller is None
     assert warn.called is expect_warn
 
@@ -292,23 +273,21 @@ def test_install_adp_prefill_sync_unwraps_multimodal_and_warns_above_max_batch_s
         bytes_per_encoder_embedding=2,
         retain_cache_entries=False,
     )
-    adp_cfg = AttentionDpConfig(
-        enable_balance=True,
-        prefill_cadence=4,
-        prefill_cadence_min_gen_requests=16,
-        prefill_balance_mode="median",
-        prefill_balance_min_gen_requests=12,
-    )
     executor = SimpleNamespace(
-        llm_args=SimpleNamespace(attention_dp_config=adp_cfg),
         enable_attention_dp=True,
         dist=SimpleNamespace(pp_size=1),
         kv_cache_transceiver=None,
         scheduler=wrapped,
         max_batch_size=8,
     )
+    env = {
+        ENV_PREFILL_CADENCE: "4",
+        ENV_PREFILL_CADENCE_MIN_GEN_REQUESTS: "16",
+        ENV_PREFILL_BALANCE_MODE: "median",
+        ENV_PREFILL_BALANCE_MIN_GEN_REQUESTS: "12",
+    }
     with patch("tensorrt_llm._torch.pyexecutor.scheduler.adp_prefill_sync.logger.warning") as warn:
-        controller = install_adp_prefill_sync(executor)
+        controller = install_adp_prefill_sync(executor, environ=env)
     assert isinstance(controller, AdpPrefillSyncController)
     assert controller.scheduler is inner
     assert warn.call_count == 2
