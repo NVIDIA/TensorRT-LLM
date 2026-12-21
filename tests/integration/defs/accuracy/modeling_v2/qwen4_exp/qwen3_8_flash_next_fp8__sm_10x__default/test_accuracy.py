@@ -104,17 +104,13 @@ _TEP4 = dict(tensor_parallel_size=4, moe_expert_parallel_size=4, enable_attentio
 
 @pytest.fixture
 def require_tp_sum_multicast(request):
-    """Mirror _tp_sum_op: attention DP bypasses the sum, and IPC needs no multicast."""
-    parallel = request.getfixturevalue("parallel") if "parallel" in request.fixturenames else _TEP4
-    if parallel["enable_attention_dp"]:
-        return
-
+    """Require multicast when the TEP4 attention sum selects MNNVL instead of IPC."""
     import torch
 
     from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
     from tensorrt_llm.mapping import Mapping
 
-    tp = parallel["tensor_parallel_size"]
+    tp = _TEP4["tensor_parallel_size"]
     if MNNVLAllReduce.is_mnnvl(
         Mapping(world_size=tp, tp_size=tp), torch.bfloat16, explicitly_requested=True
     ):
