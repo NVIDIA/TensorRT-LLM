@@ -44,6 +44,9 @@ common_params:                            # applies to every request
   extra_params:                           # per-pipeline knobs
     output_type: video
 
+warmup_requests:                          # optional disjoint warmup requests before measurement
+  - prompt: A bicycle wheel spinning on a repair stand
+
 requests:
   - prompt: A red fox trotting across a snowy field at dawn
   - prompt_file: prompts/aerial.json      # instead of prompt
@@ -55,8 +58,7 @@ requests:
     height: 1280
 ```
 
-`backend` sits at the top level and picks the endpoint, and so what the run measures.
-Everything else is a `VisualGenParams` field, `prompt`, `prompt_file`, or `extra_params`.
+`backend` sits at the top level and picks the endpoint, and so what the run measures. Optional `warmup_requests` run sequentially before the measured window, outside `duration`, `completed`, and aggregate metrics. With `--output-media-dir`, each writes `warmup{k:04d}_{i}{ext}`. Without `warmup_requests`, the client sends `requests[0]` as a probe request. Setting `--no-test-input` skips both `warmup_requests` and the probe request, saves no warmup media, and leaves the run unwarmed. Everything else is a `VisualGenParams` field, `prompt`, `prompt_file`, or `extra_params`.
 
 #### Fields per backend
 
@@ -97,10 +99,7 @@ from the document, with `~` expanded and no variable expansion.
 
 ## Result
 
-`--save-result` writes the JSON, `--save-detailed` adds the server-side metrics and the
-per-request records, and the run prints the summary scalars with a table of `e2e_latency` and
-`gen_latency`. Every metric is `{mean, median, std, min, max, percentiles}` over the run's
-requests — **one sample per request**.
+`--save-result` writes the JSON. `--save-detailed` adds `timings` (server-side stages and video client stages), `warmup` records when `warmup_requests` ran, and per-request `requests` records. The run prints the summary scalars with a table of `e2e_latency` and `gen_latency`. Every metric is `{mean, median, std, min, max, percentiles}` over the run's requests — **one sample per request**.
 
 ### Latency breakdown
 
@@ -125,16 +124,18 @@ sequenceDiagram
     alt video backend
         C->>S: POST /v1/videos
         S-->>C: 202 + job id
+        Note over C,S: ends client_accepted
         C->>S: GET /v1/videos/{id}
         S-->>C: status: postprocessing
         Note over C,S: ends gen_latency
         S-->>C: status: completed
+        Note over C,S: ends client_terminal
         C->>S: GET /v1/videos/{id}/content
         S-->>C: 200 + media + Server-Timing
-        Note over C,S: ends e2e_latency
+        Note over C,S: ends e2e_latency (client_download = client_e2e - client_terminal)
     end
 
-    C->>C: --output-media-dir writes outside the concurrency slot
+    C->>C: --output-media-dir writes outside the concurrency slot (or inside /content with --fsync-media)
     C->>C: aggregate, and exit non-zero if any request failed
 ```
 
@@ -146,10 +147,7 @@ sequenceDiagram
 \texttt{client\_e2e} = \texttt{client\_gen} + \texttt{server\_media\_encode} + \texttt{client\_fetch\_result}
 ```
 
-Those are per-request fields, which `--save-detailed` writes under `requests`; the run aggregates
-`client_gen` as `gen_latency` and `client_e2e` as `e2e_latency`. Both are client-measured, and
-`server_gen` comes from the `Server-Timing` header; the other terms name spans nothing measures on
-its own, and their prefix says which side spends them.
+Those are per-request fields, which `--save-detailed` writes under `requests`; the run aggregates `client_gen` as `gen_latency` and `client_e2e` as `e2e_latency`. Both are client-measured, and `server_gen` comes from the `Server-Timing` header; the other terms name spans nothing measures on its own, and their prefix says which side spends them. On the video backend, `client_download` measures `client_e2e - client_terminal`, and `--fsync-media` includes client disk persistence in both `client_download` and `e2e_latency`.
 
 Under `--response-format path` the fetch returns a path rather than the bytes, so
 `e2e_latency` minus `gen_latency` is essentially `server_media_encode`. The two being equal
@@ -169,5 +167,4 @@ engine's number when only the output container changed.
 The run exits non-zero when `completed` differs from `total_requests`, after writing the
 result.
 
-A completed request says nothing about the media it produced. Confirm the artifacts decode and
-match the requested shape.
+On `openai-videos`, pre-benchmark execution automatically validates each warmup or probe video before measured requests start when `ffprobe` is on `PATH`. Validation runs on locally readable non-tensor video files and `--response-format file` payloads. This check verifies a non-empty file, matching container, positive decoded frame count (`nb_read_frames`), and decodable audio frames when an audio stream exists. When you pass `--x264-preset` or `--x264-crf`, validation also verifies H.264 encoding, libx264 SEI metadata, and the requested CRF. Pass `--response-format file` against a remote server so the client receives the bytes. Confirm model-specific dimensions, frame counts, audio requirements, and visual quality separately.
