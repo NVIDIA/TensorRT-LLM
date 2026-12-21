@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Check both GVR_V2_Fused schedules with exactly representable scores."""
+"""Check GVR_V2_Fused dispatch and recovery with exactly representable scores."""
 
 import torch
 from tllm_gvr_v2_fused import prefill_topk
@@ -51,3 +51,6 @@ if __name__ == "__main__":
     check(49, 16639)
     check(2048, 16384)
     check(52, 8192)
+    check(8192, 16384)
+    check(97, 98304)
+    check(61, 393217)

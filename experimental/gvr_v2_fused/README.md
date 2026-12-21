@@ -3,43 +3,35 @@
 
 # GVR_V2_Fused for CSA2 prefill
 
-This experimental implementation combines MXFP4 indexer scoring and Top-512 selection on SM100.
-It avoids writing the complete query-by-key score matrix to global memory.
-The default TensorRT-LLM path stays active unless you enable the experiment.
+This experimental SM100 path fuses MXFP4 indexer scoring with candidate filtering for Top-512.
+It shares a dense key prefix across queries and avoids storing the full score matrix.
+The existing selector remains the default.
 
-**Known limitation.** On some inputs, selected scores near the Top-512 boundary differ from the values selected by DeepGEMM and GVR V2.
-Equal-score ties can also change the selected indices.
-Use this implementation for evaluation only.
+## Build and check
 
-## Build
-
-Use the CUDA 13 TensorRT-LLM development environment with Git, NVCC and CuTe DSL 4.8.
-Start at the TensorRT-LLM repository root.
-The build uses source files from a specific [FlashInfer revision](https://github.com/flashinfer-ai/flashinfer/commit/204990ef9d824df47e6772bbfacf822d604f56d5).
-Keep your installed FlashInfer package.
+Use a TensorRT-LLM development environment with CUDA 13, CuTe DSL and the Blackwell kernels enabled.
+Run these commands from the repository root on a machine with one SM100 GPU.
 
 ```bash
 work=$(mktemp -d)
-revision=204990ef9d824df47e6772bbfacf822d604f56d5
-git init -q "$work/flashinfer"
-git -C "$work/flashinfer" fetch --depth=1 https://github.com/flashinfer-ai/flashinfer.git "$revision"
-git -C "$work/flashinfer" checkout --detach FETCH_HEAD
-python3 experimental/gvr_v2_fused/build.py \
-    --flashinfer-root "$work/flashinfer" --output "$work/build"
+python3 experimental/gvr_v2_fused/build.py --output "$work/build"
 export PYTHONPATH="$work/build${PYTHONPATH:+:$PYTHONPATH}"
 python3 experimental/gvr_v2_fused/verify.py
 ```
 
-The build checks the hash of the input files, applies the CuTe DSL changes and compiles the CUDA helpers.
-It writes a separate Python package under the output directory.
-Use a new directory for each build.
-The verification script uses one GPU, synthetic data and exactly representable scores.
+The builder copies the in-tree `throwaway_topk` kernels into a private package.
+It checks the expected reduction and workspace allocation sites before changing the copy.
+Use a new output directory after changing checkout revisions.
+The package needs no separate FlashInfer checkout or custom C++ extension.
+CuTe DSL compiles the kernels on first use.
+
+The GPU check uses exactly representable scores.
+It checks bounds, uniqueness, padding and the selected scores, including partially visible prefixes.
 
 ## Enable
 
-Make the build directory available on every worker.
-Add that directory to each worker's `PYTHONPATH`.
-Set this environment variable before you create the model.
+Make the package directory available on each worker's `PYTHONPATH`.
+Set the following variable before creating the model.
 
 ```bash
 export TLLM_CSA2_PREFILL_TOPK=GVR_V2_Fused
@@ -47,27 +39,29 @@ export TLLM_CSA2_PREFILL_TOPK=GVR_V2_Fused
 
 Unset the variable to disable this path.
 The implementation requires a single eager prefill request, a dense shared prefix and the self-sampling GVR selector.
-It supports 32 index heads, 128 dimensions, Top-512, 1 through 65,536 local queries, and 8,192 through 524,288 keys.
-A group with missing pages uses the original masked selection path.
+It supports 32 index heads, 128 dimensions, Top-512, 1 through 65,536 local queries and 8,192 through 524,288 keys.
 The dense-page check synchronizes the host and GPU for each eligible group.
-Decode, graph capture, candidate publication and unsupported groups retain their existing behavior.
-A missing optional package raises an import error when the first eligible group runs.
+The original path handles missing pages, decode, graph capture, candidate publication, sharded selection and unsupported groups.
+A missing optional package raises an error on the first eligible group.
 
 ## Selection
 
-The general schedule samples keys to estimate a threshold for each row.
-It computes QK scores in tiles, applies the causal bounds, and writes candidates into bounded banks.
-A selection kernel refines the candidates and queues groups of four queries that need dense recovery.
-Only a limited number of recovery slots can hold dense rows at the same time.
+The sampler estimates one threshold per query.
+The sampler, filter and recovery kernels accumulate even and odd head contributions separately before adding both sums.
+The short path uses the in-tree MXFP4 filter with this reduction.
+For long prefixes, each query tile shares key loads across four queries and skips tiles beyond the causal bound.
+The filter writes scores and key positions into bounded banks.
 
-For 16,384 keys and either 2,048 or 4,096 queries, a separate schedule permutes the sample tiles.
-It refines candidates in shared memory before the CTA exits.
-Both schedules return logical indices and use the existing CSA2 finalization and tensor-parallel gather.
+A compaction kernel prepares a smaller score matrix for the TensorRT-LLM GVR V2 selector.
+A second kernel maps selected positions to logical key indices.
+Groups that need dense recovery enter a queue in blocks of four queries.
+CSA2 retains its existing finalization and tensor-parallel gather.
 
-## Evaluate
+## Evaluation limits
 
-Run the same prompt and chunk size with the variable unset and set.
-Exclude compilation and warm-up requests from timing.
-Compare the selected score multiset against the same masked reference logits.
-Check the index bounds, uniqueness, count and padding independently.
-Measure time to first token in a separate run without per-group timing events.
+- The standalone `prefill_topk` result borrows stream-local storage. Consume or copy it before the next call on that stream.
+- The cache retains workspaces by device, stream, row capacity and prefix range. Wide prefixes above 393,216 keys need extra candidate storage.
+  At 65,536 rows, the wide score, position and candidate tables alone use 16 GiB.
+- Equal scores can yield different valid indices. Check the score multiset against the same masked logits, then check generated tokens separately.
+- Compare identical prompts and chunk sizes after warm-up. Measure time to first token in a separate run without per-group timing events.
+  Short prefixes can take longer than the default path.

@@ -6,14 +6,11 @@ Copyright 2025-2026 NVIDIA
 Copyright 2023-2026 FlashInfer community (https://flashinfer.ai/)
 Copyright (c) 2026 by FlashInfer team.
 
-The prefill patch adapts FlashInfer code under the Apache License, Version 2.0.
-See the repository LICENSE file for the license terms.
+The optional package uses code from the TensorRT-LLM source tree at
+tensorrt_llm/_torch/attention/kernels/blackwell/throwaway_topk.
+This tree includes FlashInfer code under the Apache License, Version 2.0.
+See LICENSE in the package. The build preserves the source headers.
 
-Source
-https://github.com/flashinfer-ai/flashinfer/tree/204990ef9d824df47e6772bbfacf822d604f56d5/flashinfer/experimental/attn_scores/kernels/selective_topk
-
-The build copies common helpers and the standard MXFP4 recovery path unchanged.
-Both schedules adapt prefill/ratchet.py, fp4_safe_filter.py and qsa_publish.py.
-The stream schedule also adapts fp4_queue_recovery.py and queue_recovery_compile.py.
-The changes partition work by key range and specialize candidate publication
-and recovery for shared keys and causal prefixes.
+NVIDIA adapted the MXFP4 filter for shared-key prefill, causal tile bounds,
+and candidate output. The private sampler, filter and recovery paths use
+an even and odd head reduction. The private plan uses a stream-local allocator.

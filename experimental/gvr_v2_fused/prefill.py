@@ -12,104 +12,269 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Sample, filter and refine shared-key MXFP4 prefill scores on Blackwell."""
+"""Stream-local MXFP4 prefill for single-request CSA2 groups."""
 
-import ctypes as ct
+from collections import OrderedDict
 from functools import lru_cache
-from pathlib import Path
+from math import prod
 
-import cutlass
 import torch
 
-__all__ = ["prefill_topk"]
+from tensorrt_llm._torch.kernels.blackwell.top_k import selfsampling_topk_run_prefill
+
+from ._kernels.api import ThrowawayTopK
+from .compact import compile_compaction
+from .filter import make as make_filter
 
 _TOP_K = 512
 _HEADS = 32
-_TILE = 256
+_MAX_ROWS = 65536
+_MAX_KEYS = 524288
+_HEADER = 8
+_DEFAULT_CAPACITY = 9216
+_WIDE_CAPACITY = 16384
+_WIDE_THRESHOLD = 393216
+_MAX_PLANS = 64
 
 
-@lru_cache(maxsize=2)
-def _library(short: bool) -> ct.CDLL:
-    library = "short16.so" if short else "stream.so"
-    lib = ct.CDLL(str(Path(__file__).with_name(library)))
-    ptr, integer = ct.c_void_p, ct.c_int
-    if short:
-        lib.rat_gather.argtypes = [ptr, integer, integer, integer] + [ptr] * 13
-    else:
-        lib.rat_gather.argtypes = [ptr, integer, integer] + [ptr] * 5 + [integer] * 5 + [ptr] * 7
-        lib.rat_propose.argtypes = [ptr, integer] + [ptr] * 5 + [integer, ct.c_float, integer]
-        lib.rat_select.argtypes = [ptr, integer] + [ptr] * 7 + [integer, integer]
-    return lib
+class _Workspace:
+    """Share storage across layer calls and plans with the same row capacity."""
+
+    def __init__(self, device: torch.device, capacity: int, wide: bool) -> None:
+        self.device = device
+        self.capacity = capacity
+        self.plans: OrderedDict[tuple[int, int], _Pipeline] = OrderedDict()
+
+        def empty(*dims: int, dtype: torch.dtype = torch.int32) -> torch.Tensor:
+            return torch.empty(dims, device=device, dtype=dtype)
+
+        self.inputs = (
+            empty(capacity, _HEADS, 64, dtype=torch.int8),
+            empty(capacity, _HEADS),
+            empty(capacity, _HEADS, dtype=torch.float32),
+            empty(_MAX_KEYS, 64, dtype=torch.int8),
+            empty(_MAX_KEYS),
+            empty(capacity),
+        )
+        self.starts = torch.zeros(capacity, device=device, dtype=torch.int32)
+        columns = _WIDE_CAPACITY if wide else _DEFAULT_CAPACITY
+        self.scores = empty(capacity * columns, dtype=torch.float32)
+        self.positions = empty(capacity * columns)
+        self.local_ids = empty(capacity, _TOP_K)
+        self.lengths = empty(capacity)
+        self.wide_banks = empty(capacity, columns + _HEADER, dtype=torch.int64) if wide else None
+
+        # ThrowawayTopK requests output, counts, threshold metadata, candidate arena and samples.
+        # The arena must also hold one recovery tile for the largest prefix.
+        self.buffers = (
+            empty(capacity * _TOP_K),
+            empty(capacity),
+            empty(capacity * (_HEADS + 1) + _MAX_KEYS + 64, dtype=torch.float32),
+            empty(
+                max(
+                    capacity * (_DEFAULT_CAPACITY + _HEADER),
+                    4 * (_MAX_KEYS // 2 + _WIDE_CAPACITY + _HEADER),
+                ),
+                dtype=torch.int64,
+            ),
+            empty(capacity * 288, dtype=torch.float32),
+        )
+        self.cursor = 0
+
+    def allocate(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        if self.cursor >= len(self.buffers):
+            raise RuntimeError("Unexpected prefill workspace request")
+        buf = self.buffers[self.cursor]
+        self.cursor += 1
+        size = prod(shape)
+        if buf.dtype != dtype or size > buf.numel():
+            raise RuntimeError(f"Incompatible prefill workspace request for {shape} {dtype}")
+        return buf[:size].view(shape)
+
+    def plan(self, rows: int, keys: int) -> "_Pipeline":
+        key = (rows, keys)
+        if key in self.plans:
+            self.plans.move_to_end(key)
+            return self.plans[key]
+        self.cursor = 0
+        plan = _Pipeline(self, rows, keys)
+        if self.cursor != len(self.buffers):
+            raise RuntimeError("Missing prefill workspace request")
+        if len(self.plans) >= _MAX_PLANS:
+            self.plans.popitem(last=False)
+        self.plans[key] = plan
+        return plan
 
 
-def _check(result: int, stage: str) -> None:
-    if result:
-        raise RuntimeError(f"GVR_V2_Fused {stage} failed with CUDA status {result}")
+class _Pipeline:
+    """Bind the sample, filter, select and recovery stages to one padded shape."""
+
+    def __init__(self, pool: _Workspace, rows: int, keys: int) -> None:
+        self.inputs = tuple(
+            buf[: keys if i in (3, 4) else rows] for i, buf in enumerate(pool.inputs)
+        )
+        q, q_scale, weights, k, k_scale, self.ends = self.inputs
+        self.starts = pool.starts[:rows]
+        self.engine = engine = ThrowawayTopK(
+            q,
+            k,
+            weights,
+            self.starts,
+            self.ends,
+            k_scale=k_scale,
+            q_scale=q_scale,
+            top_k=_TOP_K,
+            logits_dtype=torch.float32,
+            pdl=True,
+            math_mode="relu_strict",
+            compression_ratio=2,
+            _filter_config={"buffers": pool.allocate},
+        )
+        self.ids = engine.output
+        self.queue = engine.recovery_queue
+        self.counts = engine.counts
+        self.sample, short_filter, _, self.repair = (stage.run for _, stage in engine.stages)
+        self.banks = engine.candidates
+        if (
+            len(self.banks) != rows
+            or self.banks.dtype != torch.int64
+            or engine.recovery_qtile != 4
+            or engine.glm_kv_parts != 1
+        ):
+            raise RuntimeError("Incompatible MXFP4 candidate layout")
+
+        if keys < 32768 or self.banks.shape[1] != _DEFAULT_CAPACITY + _HEADER:
+            # Match the native H32 K512 filter's two-way KV schedule.
+            dual = keys >= 32768 or (rows >= 8192 and keys >= 16384)
+            bank_count = 8 if dual else 4
+            self.route = "short"
+            self.filter = short_filter
+        else:
+            self.route = "dual"
+            if pool.wide_banks is not None:
+                self.route = "wide"
+                self.banks = pool.wide_banks[:rows]
+            self.filter = make_filter(
+                q,
+                q_scale,
+                weights,
+                k,
+                k_scale,
+                self.ends,
+                keys,
+                engine.thresholds,
+                self.banks,
+                self.counts,
+                engine=engine,
+            )
+            bank_count = self.filter.banks_per_row
+
+        self.pack, self.remap = compile_compaction(bank_count, torch.cuda.current_device())
+        width = self.banks.shape[1] - _HEADER
+        self.scores = pool.scores[: rows * width].view(rows, width)
+        self.positions = pool.positions[: rows * width].view(rows, width)
+        self.lengths = pool.lengths[:rows]
+        self.local_ids = pool.local_ids[:rows]
+
+    def run(self) -> None:
+        self.sample()
+        self.filter()
+        self.pack(
+            self.banks,
+            self.ends,
+            self.counts,
+            self.queue,
+            self.scores,
+            self.positions,
+            self.lengths,
+        )
+        selfsampling_topk_run_prefill(self.scores, self.starts, self.lengths, self.local_ids)
+        self.remap(self.local_ids, self.positions, self.lengths, self.ends, self.ids)
+        self.repair()
 
 
-def _signature(tensors: tuple[torch.Tensor, ...], dynamic: tuple[int, ...] = ()) -> tuple:
-    # Specialize the packed head and scale layouts. Query and key extents can change per group.
-    result = []
-    for i, tensor in enumerate(tensors):
-        shape = (*tensor.shape[:-1], -1) if i in (2, 3, 4) else (-1, *tensor.shape[1:])
-        if i in dynamic:
-            shape = (-1, -1)
-        if len(tensors) == 12 and i == 11:
-            shape = (1, -1)
-        result.append((tensor.dtype, shape))
-    return tuple(result)
+@lru_cache(maxsize=8)
+def _workspace(device: torch.device, stream: int, capacity: int, wide: bool) -> _Workspace:
+    return _Workspace(device, capacity, wide)
 
 
-def _schedule(rows: int, keys: int, sms: int) -> tuple[int, int, int, int, int, int]:
-    """Return split count, streaming CTAs, samples, target, span and sample splits."""
-    splits = (
-        1
-        if rows >= 1536 or rows < 48
-        else 4
-        if rows >= 768
-        else 8
-        if rows >= 384
-        else 9
-        if rows >= 192
-        else 18
-        if rows >= 96
-        else 12
+class _Invocation:
+    """Bind the original tensors to a reusable stream-local plan before capture."""
+
+    def __init__(self, tensors: tuple[torch.Tensor, ...], rows: int, keys: int) -> None:
+        self.inputs = tensors
+        self.device = tensors[0].device
+        self.stream = torch.cuda.current_stream().cuda_stream
+        padded_rows = (rows + 7) // 8 * 8
+        padded_keys = (keys + 255) // 256 * 256
+        capacity = max(512, 1 << (rows - 1).bit_length())
+        pool = _workspace(self.device, self.stream, capacity, padded_keys > _WIDE_THRESHOLD)
+        self.pipeline = plan = pool.plan(padded_rows, padded_keys)
+        self.copies: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for dst, src in zip(plan.inputs, tensors):
+            self.copies.append((dst[: len(src)], src))
+            if len(dst) > len(src):
+                # Replicate the last valid row. The causal upper bound excludes padded keys.
+                tail = dst[len(src) :]
+                self.copies.append((tail, src[-1:].expand_as(tail)))
+        self.ids = plan.ids[:rows]
+        self.route = plan.route
+        self.recovery_queue = plan.queue
+
+    def __call__(self) -> torch.Tensor:
+        if (
+            torch.cuda.current_device() != self.device.index
+            or torch.cuda.current_stream().cuda_stream != self.stream
+        ):
+            raise RuntimeError("Run the prefill plan on the CUDA stream that created it")
+        for dst, src in self.copies:
+            dst.copy_(src, non_blocking=True)
+        self.pipeline.run()
+        return self.ids
+
+
+def make(
+    q: torch.Tensor,
+    q_scale: torch.Tensor,
+    weights: torch.Tensor,
+    k: torch.Tensor,
+    k_scale: torch.Tensor,
+    ends: torch.Tensor,
+    width: int | None = None,
+) -> _Invocation:
+    """Bind prefill_topk inputs on the current stream. Keep the plan alive during graph replay.
+
+    Use width to check that the caller's logical score width covers all keys.
+    Warm up the plan before capture.
+    """
+    if q.ndim != 3 or k.ndim != 2:
+        raise ValueError("Expected q [M, 32, 64] and k [N, 64]")
+    rows, keys = len(q), len(k)
+    if not (1 <= rows <= _MAX_ROWS and 8192 <= keys <= _MAX_KEYS) or (
+        width is not None and width < keys
+    ):
+        raise ValueError(f"Unsupported prefill shape ({rows}, {keys})")
+    if (
+        not q.is_cuda
+        or torch.cuda.current_device() != q.device.index
+        or torch.cuda.get_device_capability(q.device) != (10, 0)
+    ):
+        raise ValueError("GVR_V2_Fused requires inputs on the current SM100 GPU")
+    specs = (
+        (q, (rows, _HEADS, 64), torch.int8),
+        (q_scale, (rows, _HEADS), torch.int32),
+        (weights, (rows, _HEADS), torch.float32),
+        (k, (keys, 64), torch.int8),
+        (k_scale, (keys,), torch.int32),
+        (ends, (rows,), torch.int32),
     )
-    splits = min(splits, max(1, keys // 14000))
-    samples = 512 if keys <= 16384 else 1024 if keys <= 65536 else 2048 if keys <= 262144 else 4096
-    target = 1024 if keys <= 16384 else 1344 if keys <= 65536 else 1536 if keys <= 131072 else 1792
-    span = 512
-    if rows > 2048 and keys > 16384:
-        span = 480
-        if keys > 131072:
-            samples = 4096
-    tiles = (rows // 4) * ((keys + 255) // 256)
-    ctas = sms if 48 <= rows <= 2048 and keys >= 16384 and tiles >= sms else 0
-    if ctas:
-        if ctas * tiles >= 2**31:
-            raise ValueError("Stream-K tile range exceeds int32")
-        splits = 1 + (4 * ctas + rows - 1) // rows
-        span = 512
-    elif 1 < splits <= 8:
-        span = 256
-    elif splits == 1 and span == 512:
-        span = 256 if keys <= 16384 else 384
-    sample_splits = 1 if rows >= 384 else 2 if rows >= 192 else 4 if rows >= 96 else 8
-    while (samples // _TILE) % sample_splits:
-        sample_splits //= 2
-    if splits > 32 or splits * rows * (8 + 8 * span) >= 2**31:
-        raise ValueError("Candidate bank range exceeds the kernel limits")
-    return splits, ctas, samples, target, span, sample_splits
-
-
-def _align(tensor: torch.Tensor, rows: int) -> torch.Tensor:
-    if tensor.is_contiguous() and tensor.data_ptr() % 16 == 0 and len(tensor) == rows:
-        return tensor
-    out = tensor.new_empty((rows, *tensor.shape[1:]))
-    out[: len(tensor)].copy_(tensor)
-    if rows > len(tensor):
-        out[len(tensor) :].copy_(tensor[-1:].expand(rows - len(tensor), *tensor.shape[1:]))
-    return out
+    for tensor, shape, dtype in specs:
+        if tensor.device != q.device or tensor.shape != shape or tensor.dtype != dtype:
+            raise ValueError(
+                f"Expected {shape} {dtype} on {q.device}, received "
+                f"{tensor.shape} {tensor.dtype} on {tensor.device}"
+            )
+    return _Invocation((q, q_scale, weights, k, k_scale, ends), rows, keys)
 
 
 def prefill_topk(
@@ -120,291 +285,17 @@ def prefill_topk(
     k_scale: torch.Tensor,
     ends: torch.Tensor,
 ) -> torch.Tensor:
-    """Return int32 logical indices [M, 512] with -1 for missing keys.
+    """Return a borrowed int32 view [M, 512] of logical key indices. Missing keys use -1.
 
-    Supply dense, shared keys and zero-based causal prefixes on the current SM100 device.
-    The MXFP4 data tensors q [M, 32, 64] and k [N, 64] store packed bytes as int8.
-    The scale tensors q_scale [M, 32] and k_scale [N] store four exponents per int32.
-    Use float32 weights [M, 32] and nondecreasing int32 exclusive ends [M] in [0, N].
+    Supply dense shared keys and zero-based causal prefixes on the current SM100 GPU.
+    Consume the result before the next call on this stream. Use serial calls on each stream.
+
+    Args:
+        q: Packed MXFP4 query bytes, int8 [M, 32, 64].
+        q_scale: Four query scale exponents per int32, [M, 32].
+        weights: Float32 head weights [M, 32].
+        k: Packed MXFP4 key bytes, int8 [N, 64].
+        k_scale: Four key scale exponents per int32, [N].
+        ends: Nondecreasing int32 exclusive bounds [M]. The caller guarantees values in [0, N].
     """
-    size, keys = len(q), len(k)
-    if not (1 <= size <= 65536 and 8192 <= keys <= 524288):
-        raise ValueError(f"Unsupported prefill shape ({size}, {keys})")
-    if (
-        not q.is_cuda
-        or torch.cuda.current_device() != q.device.index
-        or torch.cuda.get_device_capability(q.device) != (10, 0)
-    ):
-        raise ValueError("GVR_V2_Fused requires inputs on the current SM100 GPU")
-    specs = (
-        (q, (size, _HEADS, 64), torch.int8),
-        (q_scale, (size, _HEADS), torch.int32),
-        (weights, (size, _HEADS), torch.float32),
-        (k, (keys, 64), torch.int8),
-        (k_scale, (keys,), torch.int32),
-        (ends, (size,), torch.int32),
-    )
-    for tensor, shape, dtype in specs:
-        if tensor.device != q.device or tensor.shape != shape or tensor.dtype != dtype:
-            raise ValueError(
-                f"Expected {shape} {dtype} on {q.device}, received {tensor.shape} {tensor.dtype} on {tensor.device}"
-            )
-    rows = (size + 3) // 4 * 4
-    short = keys == 16384 and size in (2048, 4096)
-    q, q_scale, weights, ends = (_align(t, rows) for t in (q, q_scale, weights, ends))
-    k, k_scale = _align(k, keys), _align(k_scale, keys)
-    sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-    stream = torch.cuda.current_stream().cuda_stream
-    lib = _library(short)
-
-    def empty(*shape: int, dtype: torch.dtype = torch.int32) -> torch.Tensor:
-        return torch.empty(shape, device=q.device, dtype=dtype)
-
-    output = empty(rows, _TOP_K)
-    starts = torch.zeros_like(ends)
-    counters = empty(rows + rows // 2 + 4)
-    counts = counters[:rows]
-    queue = counters[rows : rows + rows // 4 + 2]
-    flags = counters[rows + rows // 4 + 2 : rows + rows // 2 + 2]
-    tau = empty(((rows + 31) // 32) * 32 + rows * _HEADS, dtype=torch.float32)
-    prepared = tau[-rows * _HEADS :]
-    query = q.view(torch.uint8).reshape(-1, 128, 64).permute(1, 2, 0)
-    scales = q_scale.view(-1, 128).t()
-    heads = (query, scales, prepared.view(-1, 128).t())
-    options = dict(
-        use_relu_trick=True,
-        pdl=True,
-        kv_stages=4,
-        hoist_tiles=True,
-        fp4_int_mask=0xFF000000,
-        fp4_lean_pipe=True,
-        fp4_static_math=True,
-    )
-    if short:
-        from .attn_scores.kernels.selective_topk.prefill.queue_recovery_compile import _compile_gemm
-        from .attn_scores.kernels.selective_topk.prefill.short16.compile import (
-            _compile_mxfp4_ratchet_k2,
-        )
-
-        # Put the strided sample at the end of the key order. The CTA visits it first.
-        samples = 1024
-        rest = keys - samples
-        sample_ids = torch.arange(samples, device=q.device)
-        other_ids = torch.arange(rest, device=q.device)
-        layout = torch.cat(
-            (
-                ((2 * other_ids + 1) * keys - 1) // (2 * rest),
-                ((2 * sample_ids + 1) * keys) // (2 * samples),
-            )
-        ).int()
-        data = empty(keys, 64, dtype=torch.uint8)
-        sf = empty(keys)
-        bounds = empty(rows)
-        tensors = (
-            k,
-            k_scale,
-            data,
-            sf,
-            ends,
-            bounds,
-            layout,
-            weights,
-            prepared,
-            tau,
-            queue,
-            counts,
-            flags,
-        )
-        _check(
-            lib.rat_gather(stream, keys, samples, rows, *(x.data_ptr() for x in tensors)), "permute"
-        )
-        tiles = torch.arange(keys // _TILE, device=q.device, dtype=torch.int32)[None]
-        columns = 8 + 8 * 256
-        banks = empty(4, columns, dtype=torch.int64)
-        args = (
-            data,
-            sf,
-            *heads,
-            output.view(torch.float32),
-            starts,
-            bounds,
-            tau,
-            counts,
-            banks,
-            tiles,
-        )
-        filter_kernel = _compile_mxfp4_ratchet_k2(
-            0, True, 32, columns, True, sms, _signature(args), parts=1, sorted_tiles=True, **options
-        )
-        filter_kernel(*args, rows, keys)
-        extent = keys
-        slots = sms // 8
-    else:
-        from .attn_scores.kernels.selective_topk.prefill.stream.compile import (
-            _compile_mxfp4_ratchet_k2,
-        )
-        from .attn_scores.kernels.selective_topk.prefill.stream.recovery_compile import (
-            _compile_gemm,
-        )
-
-        splits, ctas, samples, target, span, sample_splits = _schedule(rows, keys, sms)
-        extent = (keys + 127) // 128 * 128
-        tile_count = (extent + _TILE - 1) // _TILE
-        columns = 8 + 8 * span
-        sample = empty(samples, 64, dtype=torch.uint8)
-        sample_sf = empty(samples)
-        sf = empty(extent)
-        banks = empty(splits * rows, columns, dtype=torch.int64)
-        gemm = (k.view(torch.uint8), sf, *heads)
-        _check(
-            lib.rat_gather(
-                stream,
-                keys,
-                samples,
-                k.data_ptr(),
-                k_scale.data_ptr(),
-                sample.data_ptr(),
-                sample_sf.data_ptr(),
-                banks.data_ptr(),
-                splits * rows if ctas else 0,
-                columns,
-                rows,
-                extent,
-                0,
-                weights.data_ptr(),
-                prepared.data_ptr(),
-                sf.data_ptr(),
-                counts.data_ptr(),
-                tau.data_ptr(),
-                queue.data_ptr(),
-                flags.data_ptr(),
-            ),
-            "gather",
-        )
-
-        tiles = torch.arange(samples // _TILE // sample_splits, device=q.device, dtype=torch.int32)[
-            None
-        ]
-        dense = empty(rows, samples, dtype=torch.float32)
-        args = (sample, sample_sf, *heads, dense, starts, ends, tau, counts, banks, tiles)
-        sampler = _compile_mxfp4_ratchet_k2(
-            0,
-            False,
-            32,
-            columns,
-            True,
-            sms,
-            _signature(args, (5,)),
-            w0_dense=True,
-            parts=sample_splits,
-            **options,
-        )
-        sampler(*args, rows, samples)
-        _check(
-            lib.rat_propose(
-                stream,
-                rows,
-                dense.data_ptr(),
-                tiles.data_ptr(),
-                ends.data_ptr(),
-                tau.data_ptr(),
-                flags.data_ptr(),
-                samples,
-                float(target),
-                keys,
-            ),
-            "propose",
-        )
-        tiles = torch.arange(
-            tile_count if ctas else (tile_count + splits - 1) // splits,
-            device=q.device,
-            dtype=torch.int32,
-        )[None]
-        args = (*gemm, dense, starts, ends, tau, counts, banks, tiles)
-        filter_kernel = _compile_mxfp4_ratchet_k2(
-            0,
-            True,
-            32,
-            columns,
-            True,
-            sms,
-            _signature(args, (5,)),
-            parts=splits,
-            stream_ctas=ctas,
-            **options,
-        )
-        filter_kernel(*args, rows, extent)
-        _check(
-            lib.rat_select(
-                stream,
-                rows,
-                banks.data_ptr(),
-                ends.data_ptr(),
-                output.data_ptr(),
-                counts.data_ptr(),
-                flags.data_ptr(),
-                queue.data_ptr(),
-                tau.data_ptr(),
-                splits,
-                span,
-            ),
-            "select",
-        )
-        slots = min(sms // 8, 18 if rows > 2048 or keys <= 16384 else 2)
-
-    # The queue holds four-query tasks that need a dense retry. Reuse a bounded set of slots.
-    slots = min(slots, rows // 4)
-    cursors = torch.zeros(rows // 4, device=q.device, dtype=torch.int32)
-    hints = empty(rows, 288, dtype=torch.float32).fill_(-float("inf"))
-    recovery = empty(slots * 4, extent, dtype=torch.float32)
-    scratch = empty(slots * 4, 32 * _TOP_K + 8, dtype=torch.int64)
-    args = (
-        k.view(torch.uint8),
-        k_scale,
-        query,
-        scales,
-        weights.view(-1, 128).t(),
-        recovery,
-        starts,
-        ends,
-        tau,
-        counts,
-        scratch,
-        output,
-        cursors,
-        queue,
-        hints,
-    )
-    tuning = tuple(
-        sorted(
-            dict(
-                max_w_in_reg=32, num_epi_subtiles=1, math_registers=208, store_registers=88
-            ).items()
-        )
-    )
-    recover = _compile_gemm(
-        "mxfp4",
-        "recover",
-        _TOP_K,
-        columns,
-        False,
-        cutlass.Float32,
-        slots * 8,
-        8,
-        _TOP_K,
-        _signature(args, (5, 10)),
-        True,
-        tuning,
-        heads=_HEADS,
-        glm_mid_idle=False,
-        glm_short_recovery=False,
-        pdl=True,
-        native_bf16=False,
-        native_fp16=False,
-        deterministic=False,
-        sort=False,
-    )
-    recover(*args, rows, extent)
-    if short:
-        output.masked_fill_(ends[:, None] == 0, -1)
-    return output[:size]
+    return make(q, q_scale, weights, k, k_scale, ends)()
