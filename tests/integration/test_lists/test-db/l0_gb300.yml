@@ -18,8 +18,9 @@ l0_gb300:
       stage: pre_merge
       backend: pytorch
   tests:
-  # Exercise the sparse index and quantized weights on the target GPU.
-  - unittest/_torch/modeling_v2/models/nemotron_shortcut
+  # Exercise the sparse index and quantized weights on the target GPU; multi-rank
+  # DEP Lamport tests (gpu2 / gpu4) run post-merge on l0_gb300_multi_gpus.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut -m "not gpu2 and not gpu4"
   # MiniMax-M3 target unit tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m3_fixed_e8m0.py
   # MiniMax-M3.1-Flash sm_103 DEP4 context target: single-GPU kernel checks (LM head row rule, k2q, prefill scorer,
@@ -31,6 +32,15 @@ l0_gb300:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx/test_modeling_v2_m31_dep4ctx_sparse_prefill_gpu.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/ops/moe
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/ops/moe
+  # MiniMax-M3.1-Flash sm_103 DEP16 / DEP32 generation ModelCore: the staged router chain against the gate GEMM and the
+  # stock route stage, and the pinned weight-first tactics against FlashInfer's can_implement (single GPU).
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_layers_gpu.py
+  # The same ModelCore's sparse-attention select ids and the cost plan's device schedule against the host (single GPU).
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_attention_gpu.py
+  # The same ModelCore's speculative step: block verification, the step tail's verify / post / forced-acceptance / KV
+  # launches, the FP8 draft-pool append and the drafter's later-key merge and windowed decode against the stock lines
+  # (single GPU).
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_spec_gpu.py
   - unittest/disaggregated/test_mistral_large4_kv_transfer.py
   - unittest/_torch/moe/test_nvshmem_ibgda_device_enum.py
   # ------------- PyTorch tests ---------------
@@ -83,7 +93,7 @@ l0_gb300:
   - unittest/_torch/modules/test_low_m_mma_gemm.py
   - unittest/_torch/modules/mamba/test_gdn_kernel_optimizations.py
   - unittest/_torch/moe/test_moe_decode_front.py
-  - unittest/_torch/moe/test_draft_experts_nvfp4.py
+  - unittest/_torch/moe/features/test_draft_experts_nvfp4.py
   # Adaptive EPLB route and statistics kernels against their host versions, incl. a CUDA graph.
   - unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_kernels.py
   - unittest/_torch/modules/test_embedding_lookup.py

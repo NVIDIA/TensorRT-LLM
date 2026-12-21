@@ -47,6 +47,8 @@ l0_gb300_multi_gpus:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_dispatch.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_prebuild.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_rank_agreement.py
+  # MiniMax-M3.1-Flash sm_103 DEP's vocab-parallel LM head on four ranks (an MPI pool).
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep/test_dep_lmhead_tp_multi_gpu.py
   # One ordered sequence in one job: the cases share module-global rank state.
   - unittest/_torch/modeling_v2/comm
   # Kimi K3.1 multi-rank unit tests (gpu2 / gpu4, an MPI pool each) of the sm_103 targets and the family's ops and
@@ -56,6 +58,9 @@ l0_gb300_multi_gpus:
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_nvfp4__sm_103__dep -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/ops -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/kernels -m "gpu2 or gpu4"
+  # Nemotron Shortcut multi-rank DEP Lamport tests (gpu2 / gpu4, an MPI pool each);
+  # single-GPU tests of this directory run pre-merge on l0_gb300.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/comm/test_dep_lamport.py -m "gpu2 or gpu4"
   - unittest/_torch/modeling_v2/models/mistral_large4/ops/comm
   # DeepSeek-V4.1-Flash's engine collectives (ops/comm: 4 ranks, skipped below 4 GPUs).
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/comm TIMEOUT (30)
@@ -174,7 +179,7 @@ l0_gb300_multi_gpus:
   # Adaptive EPLB: expert copies between four local ranks over MNNVL memory (torchrun).
   - unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_transport_peer.py
   # Pre-merge runs it on DGX B200 only.
-  - unittest/_torch/moe/test_deepseek_v41_shared_moe.py
+  - unittest/_torch/moe/models/deepseek_v41/test_parallel_moe.py::test_deepseek_v41_shared_moe
   - unittest/_torch/modeling/test_modeling_llama.py
   # Muse Spark Open's fused expert finalize + TP4 all-reduce over CUDA IPC; each
   # test spawns its four ranks with MPIPoolExecutor.
@@ -241,7 +246,7 @@ l0_gb300_multi_gpus:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4Pro::test_gsm8k_full_accuracy[dp4] TIMEOUT (240)
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV4ProDSpark::test_gsm8k_megamoe_deepgemm[dp4] TIMEOUT (240)
   # DeepSeek-V4.1 on SM103: dynamic expert parallelism at attention TP against the static expert split.
-  - unittest/_torch/moe/test_moe_ep_dynamic.py
+  - unittest/_torch/moe/features/test_moe_ep_dynamic.py
   # DeepSeek-V4.1 on SM103: MegaMoE serving path, online expert placement, attention-DP
   # graph passes and breakable prefill graphs against eager prefill.
   - unittest/_torch/moe/models/deepseek_v41/test_megamoe_layer.py

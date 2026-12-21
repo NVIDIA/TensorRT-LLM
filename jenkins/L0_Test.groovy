@@ -219,6 +219,7 @@ SLURM_MEMORY_LIMIT = "12Gi"
 
 TESTER_CORES = "12"
 TESTER_MEMORY = "96Gi"
+FLASHINFER_CCACHE_DEFAULT = '${TRTLLM_FLASHINFER_CCACHE:-1}'
 
 // Whole-core budget shared by pod CPU limits and CPU-only pytest thread limits.
 TESTER_CPU_ONLY_CORES = "8"
@@ -1969,6 +1970,9 @@ def getPytestBaseCommandLine(
     if (stageName.startsWith("CPU-")) {
         extraInternalEnv += " OMP_NUM_THREADS=${TESTER_CPU_ONLY_CORES}"
         extraInternalEnv += " MKL_NUM_THREADS=${TESTER_CPU_ONLY_CORES}"
+    } else if (!stageName.contains("Perf") && !stageName.startsWith("NGC-Release-Image-")) {
+        // Keep performance measurements and release image smoke tests on the user defaults.
+        extraInternalEnv += " TRTLLM_FLASHINFER_CCACHE=$FLASHINFER_CCACHE_DEFAULT"
     }
     // CPP test execution is timing out easily, so we always override its internal timeout to the same value as pytest
     extraInternalEnv += " CPP_TEST_TIMEOUT_OVERRIDDEN=${pytestTestTimeout}"
@@ -2830,6 +2834,18 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     'TRTLLM_PERF_SANITY_CHECKPOINT_IO_POLICY',
                     'TRTLLM_CI_RUNTIME_IMAGE'
                 ]
+                def containerEnv = 'BASH_ENV'
+                if (pytestCommand.contains(FLASHINFER_CCACHE_DEFAULT)) {
+                    // The batch shell exports pytestCommand in double quotes. Defer the
+                    // default to the test container so its image can opt out of ccache.
+                    pytestCommand = pytestCommand.replace(FLASHINFER_CCACHE_DEFAULT,
+                                                          escapeShellDoubleQuoted(FLASHINFER_CCACHE_DEFAULT))
+                    if (env.TRTLLM_FLASHINFER_CCACHE in ['0', '1']) {
+                        envVarNames << 'TRTLLM_FLASHINFER_CCACHE'
+                    }
+                    // Only an explicit job setting takes precedence over the image.
+                    containerEnv += '${TRTLLM_FLASHINFER_CCACHE:+,TRTLLM_FLASHINFER_CCACHE}'
+                }
                 def srunArgs = [
                     "--container-name=multi_node_test-\${SLURM_JOB_ID}",
                     "--container-image=$containerImageArg",
@@ -2840,7 +2856,7 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // BASH_ENV must override the CI image's /etc/bash.bashrc default.
                     // Put any image overrides in one comma-separated --container-env option;
                     // Repeating --container-env forwards only the last value.
-                    "--container-env=BASH_ENV"
+                    "--container-env=$containerEnv"
                 ]
 
                 def exemptionComment = ""
@@ -5138,11 +5154,13 @@ def runLLMDocBuild(pipeline, config, versionOverride="")
             script: """
                 cd ${LLM_ROOT}/docs && \
                 pip3 install -r requirements.txt && \
-                pip3 install git+https://github.com/sphinx-doc/sphinx.git@v7.4.7 && \
                 doxygen Doxygen && \
                 export TRTLLM_DOCS_REQUIRE_IMPORT=1 && \
                 export LD_LIBRARY_PATH=\$(python3 ../scripts/cuda_driver_stub.py) && \
                 make html && \
+                grep -Fq 'id="cmdoption-trtllm-bench-model"' build/html/commands/trtllm-bench.html && \
+                grep -Fq 'id="cmdoption-trtllm-eval-model"' build/html/commands/trtllm-eval.html && \
+                grep -Fq 'id="cmdoption-trtllm-serve-serve-port"' build/html/commands/trtllm-serve/trtllm-serve.html && \
                 cd build/html && \
                 touch .nojekyll
             """
@@ -5192,18 +5210,15 @@ def runLLMAgentFlowTest(pipeline, stageName)
     // the same probe stalling the whole stage in-process.
     def deselect = [
         "tests/test_examples.py::test_workflow_entrypoint_modules_run_without_import_warnings",
-        "tests/workflows/trtllm_modeling_v2/test_native_accept.py::test_a_boot_image_outside_the_checkout_is_a_check_input",
     ].collect { "--deselect ${it}" }.join(" ")
+    // pytest writes the stage name into results.xml, also for a run that fails.
+    // Do not rename the suite in a later step: that step does not run after a failure.
     sh """
         cd ${agentFlowRoot} && \
         timeout 1200 python3 -m pytest tests -v ${deselect} \
+            -o junit_suite_name="${stageName}" \
             --junitxml=${WORKSPACE}/${stageName}/results.xml
     """
-
-    // Rename the JUnit testsuite from pytest's default "pytest" to the stage
-    // name so CI reporting attributes these cases to this stage (mirrors the
-    // unittest path in runLLMTestlistOnPlatformImpl).
-    sh "cd ${WORKSPACE}/${stageName} && sed -i 's/testsuite name=\"pytest\"/testsuite name=\"${stageName}\"/g' results.xml || true"
 }
 
 def generateTimeoutTestResultXml(pipeline, stageName) {
@@ -6860,7 +6875,7 @@ def runPackageSanityTest(pipeline, key, values, String versionOverride, boolean 
                 // wheel under test is linked against that libtorch, and a mismatch fails
                 // the import with an undefined c10 symbol instead of a version error.
                 // The internal mirror proxies https://download.pytorch.org/whl/cu132.
-                trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install torch==2.15.0+cu132 torchvision==0.29.2+cu132 --extra-index-url https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pytorch-cuda-thirteen-two-remote/simple")
+                trtllm_utils.llmExecStepWithRetry(pipeline, script: "pip3 install torch==2.15.0+cu132 torchvision==0.29.2+cu132 --extra-index-url https://artifactory.nvidia.com/artifactory/api/pypi/pytorch-cuda-thirteen-two-remote/simple")
             }
 
             // Read the wheel, the packaged build, and whatever else the sanity tests
@@ -8457,7 +8472,7 @@ pipeline {
         HF_HOME="${env.WORKSPACE_TMP}/.cache/huggingface"
         CCACHE_DIR="${CCACHE_DIR}"
         GITHUB_MIRROR="https://artifactory.nvidia.com/artifactory/github-go-remote"
-        PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
+        PIP_INDEX_URL="https://artifactory.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
         // force datasets to be offline mode, to prevent CI jobs are downloading HF dataset causing test failures
         HF_DATASETS_OFFLINE=1
         CMAKE_POLICY_VERSION_MINIMUM="3.5"

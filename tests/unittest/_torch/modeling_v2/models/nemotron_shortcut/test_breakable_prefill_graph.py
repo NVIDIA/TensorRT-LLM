@@ -43,10 +43,17 @@ def test_prepare_bcg_step_and_break_tail_zeroing(monkeypatch: pytest.MonkeyPatch
     core = ShortcutDecoder.__new__(ShortcutDecoder)
     core._init_bcg_state()
     core._kv_layer = {}
-    core._bind_cache_layout = lambda md: bind_calls.append(md) or core._kv_layer.update({0: "kv0"})
+    core._cache_bound = False
+    core._bind_cache_layout = lambda md: (
+        bind_calls.append(md)
+        or core._kv_layer.update({0: "kv0"})
+        or setattr(core, "_cache_bound", True)
+    )
     core.index = None
+    core.has_local_attention = True
     core.has_gdp = True
-    core._layers = [{"id": 0}]
+    core._layers = [{"layer_idx": 0, "id": 0}]
+    core._layer_by_id = {0: core._layers[0]}
     core.tp_reduce = lambda t: t
     core.attention = lambda kv, p, x, step, md, red, plan, idx, lora: torch.full(
         (x.shape[0], 6), 3.0
@@ -104,6 +111,10 @@ def test_mtp_forward_slices_padded_tokens_and_clears_bcg_state(
         def __init__(self, *, fail: bool = False) -> None:
             self.eplb = _DummyEplb()
             self._kv_layer = {0: "kv0"}
+            self._cache_bound = True
+            self.has_local_attention = True
+            self.mtp_enabled = True
+            self.is_last_pp = True
             self.index = None
             self.has_gdp = False
             self._bcg_state = None
@@ -792,8 +803,8 @@ def _capture_bucket(
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
-    reason=f"requires {archs.served_names()}",
+    not torch.cuda.is_available() or not archs.sm10x_served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.sm10x_names()}",
 )
 def test_breakable_prefill_graph_capture_and_replay_matches_eager(
     monkeypatch: pytest.MonkeyPatch,
@@ -935,8 +946,8 @@ def test_breakable_prefill_graph_capture_and_replay_matches_eager(
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
-    reason=f"requires {archs.served_names()}",
+    not torch.cuda.is_available() or not archs.sm10x_served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.sm10x_names()}",
 )
 def test_bf16_sparse_attention_breakable_graph_replay_matches_eager(
     monkeypatch: pytest.MonkeyPatch,
@@ -1075,8 +1086,8 @@ def test_bf16_sparse_attention_breakable_graph_replay_matches_eager(
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or not archs.served(torch.cuda.get_device_capability()),
-    reason=f"requires {archs.served_names()}",
+    not torch.cuda.is_available() or not archs.sm10x_served(torch.cuda.get_device_capability()),
+    reason=f"requires {archs.sm10x_names()}",
 )
 def test_mixed_nvfp4_kv_mtp_breakable_graph_matches_eager_within_bf16_tolerance(
     monkeypatch: pytest.MonkeyPatch,

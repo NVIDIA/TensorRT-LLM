@@ -398,25 +398,24 @@ def test_cuda_graph_replay_on_the_tep4_engine_pool() -> None:
 
 
 def test_guard_refuses_strided_row_metadata() -> None:
-    """`is_valid`'s one guard, after the hazard it exists for.
+    """Reject strided row metadata both in the Triton wrapper and in `is_valid` without writing.
 
     The kernel receives strides for k, v, both caches and the table, but reads
-    the two metadata vectors as flat unit-stride buffers. A column of a 2-wide
-    buffer is read through its base pointer: accepted, and rows land elsewhere.
+    the two metadata vectors as flat unit-stride buffers. Both unguarded calls
+    and `validating(op)` must refuse strided metadata before launching.
     """
     args, pool = _decode_args(seed=10)
     requests = args["request_indices"]
     rows = requests.numel()
     wide_requests = torch.full((rows, 2), rows - 1, dtype=requests.dtype, device=DEV)
     wide_requests[:, 0] = requests
-    ref = op.reference(**args)
     strided = {**args, "request_indices": wide_requests[:, 0]}
 
     pool.fill_(FILL)
-    out = op(**strided)  # unguarded: accepted
-    assert not all(torch.equal(_bits(got), _bits(want)) for got, want in zip(out, ref)), (
-        "strided metadata was expected to place rows elsewhere"
-    )
+    before = pool.clone()
+    with pytest.raises(ValueError, match="must be contiguous"):
+        op(**strided)
+    assert torch.equal(_bits(pool), _bits(before)), "a refused call still wrote"
 
     pool.fill_(FILL)
     before = pool.clone()
