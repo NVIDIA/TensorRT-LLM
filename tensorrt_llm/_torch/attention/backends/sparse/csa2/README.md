@@ -258,7 +258,12 @@ and MXFP8 operands, including aliasing and non-empty `rope_table`. It then
 calls the CuTe DSL kernel (`attention/kernels/blackwell/sparse_mla/`). BF16
 fallback calls require a packed contiguous BF16 output. Calls with
 `output_mxfp8` enabled invoke CuTe with `epi="rope_mxfp8"` directly on the
-grouped MXFP8 buffers. When `module.py` enables `output_mxfp8` (eight local `o_a`
+grouped MXFP8 buffers. On SM103, the CuTe fallback uses direct stores for
+32-byte-aligned MXFP8 output. It uses the TMA kernel for 16-byte-only alignment.
+The stock backend and Modeling V2 stage the bank before each call.
+Staging clears `prepared_counter` on every replay, so dynamic attention can
+wait on the producer without a separate reset. Standalone launcher calls
+clear their own counters. When `module.py` enables `output_mxfp8` (eight local `o_a`
 groups, contiguous `int32` positions, a compatible `_o_a_mxfp8_scale`,
 non-small batch size, and non-NeoX RoPE), the core writes the grouped MXFP8
 `o_a` input directly; otherwise it writes BF16 (trading ~8–13% layer latency
