@@ -1020,12 +1020,12 @@ __global__ void __launch_bounds__(kBlockT, kTma ? 1 : 2)
 
         if constexpr (kTma)
         {
-            // Complete the residual transfer before the first shared-memory read.
+            // Each lane can time out independently while waiting for the residual transfer.
             uint32_t const barrier = cvtaShared(&sResidualReady);
             asm volatile(
                 "{ .reg .pred done;\n"
                 "wait_residual: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 done, [%0], 0;\n"
-                "@!done bra.uni wait_residual; }"
+                "@!done bra wait_residual; }"
                 :
                 : "r"(barrier)
                 : "memory");

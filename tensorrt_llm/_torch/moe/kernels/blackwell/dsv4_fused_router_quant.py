@@ -299,6 +299,11 @@ def _atomic_add_global_i32(addr: Int64, val: Int32, *, loc=None, ip=None) -> Non
 
 
 @dsl_user_op
+def _tcgen05_before_sync(*, loc=None, ip=None) -> None:
+    _asm(None, [], "tcgen05.fence::before_thread_sync;", "~{memory}", loc=loc, ip=ip)
+
+
+@dsl_user_op
 def _tmem_ld32(taddr: Int32, *, loc=None, ip=None):
     """Load 32 consecutive TMEM columns for this thread's lane (32x32b shape)."""
     regs = ", ".join(f"${k}" for k in range(32))
@@ -1012,7 +1017,11 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                             order=prims.MemOrder.RELAXED,
                         ):
                             pass
+                        # The peer signals via the generic proxy. Order the async MMA
+                        # reads after the handoff without fencing unrelated global stores.
                         prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
+                        prims.fence_proxy_sync_restrict(prims.MemOrder.ACQUIRE)
+                        _tcgen05_after_sync()
                         for kb in cutlass.range_constexpr(self.BK // mma_inst_k):
                             cute.gemm(
                                 tiled_mma0,
@@ -1048,6 +1057,7 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                             # Pair a cluster-scope shared-memory release with the relaxed
                             # arrival. A full release also drains global stores every K tile.
                             prims.fence_sync_restrict(prims.MemOrder.RELEASE)
+                            prims.fence_proxy_sync_restrict(prims.MemOrder.RELEASE)
                             cute.arch.mbarrier_arrive(
                                 peer_b_ready + st, 0, relaxed=True, scope=nvvm.MemScopeKind.CLUSTER
                             )
@@ -1210,6 +1220,8 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                             words[q * 4 + 2],
                             words[q * 4 + 3],
                         )
+                # Finish all TMEM reads before the next persistent tile reuses these columns.
+                _tcgen05_before_sync()
             cute.arch.sync_threads()
 
             # All 16 compute warps route 8 rows each directly from shared memory.

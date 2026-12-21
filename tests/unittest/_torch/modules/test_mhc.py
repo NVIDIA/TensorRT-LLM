@@ -4536,19 +4536,22 @@ def test_sm103_post_collapse_norm_cluster_and_postmoe_fold(
 
 @requires_cuda
 @pytest.mark.parametrize(
-    ("m", "fold", "skip_bf16", "after_wait", "out_sq", "backend"),
+    ("m", "fold", "skip_bf16", "after_wait", "out_sq", "norm_eps", "backend"),
     [
-        (32, "plane", True, False, False, "tma"),
-        (32, "shared_add", True, False, False, "tma"),
-        (32, "indexed", True, False, False, "cluster"),
-        (32, "weighted", True, False, False, "cluster"),
-        (32, "plane", False, False, False, "cluster"),
-        (32, "plane", True, True, False, "cluster"),
-        (32, "plane", True, False, True, "cluster"),
-        (128, "masked", False, True, False, "tma"),
-        (128, "two_round", False, False, False, "tma"),
-        (128, "masked", False, True, True, "cute"),
-        (128, "shared_add", False, False, False, "tma"),
+        (32, "plane", True, False, False, V41_RMS_NORM_EPS, "tma"),
+        (32, "shared_add", True, False, False, V41_RMS_NORM_EPS, "tma"),
+        (32, "indexed", True, False, False, V41_RMS_NORM_EPS, "cluster"),
+        (32, "weighted", True, False, False, V41_RMS_NORM_EPS, "cluster"),
+        (32, "plane", False, False, False, V41_RMS_NORM_EPS, "cluster"),
+        (32, "plane", True, True, False, V41_RMS_NORM_EPS, "cluster"),
+        (32, "plane", True, False, True, V41_RMS_NORM_EPS, "cluster"),
+        (128, "masked", False, True, False, V41_RMS_NORM_EPS, "tma"),
+        (128, "two_round", False, False, False, V41_RMS_NORM_EPS, "tma"),
+        (128, "masked", False, True, True, V41_RMS_NORM_EPS, "cute"),
+        (128, "shared_add", False, False, False, V41_RMS_NORM_EPS, "tma"),
+        # The TMA path requires at least the smallest normal FP32 epsilon.
+        (128, "shared_add", False, False, False, 2.0**-127, "cute"),
+        (128, "shared_add", False, False, False, 2.0**-126, "tma"),
     ],
 )
 @torch.inference_mode()
@@ -4558,6 +4561,7 @@ def test_sm103_mid_tma40_mhc_fold_accuracy_and_graph(
     skip_bf16: bool,
     after_wait: bool,
     out_sq: bool,
+    norm_eps: float,
     backend: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4602,7 +4606,7 @@ def test_sm103_mid_tma40_mhc_fold_accuracy_and_graph(
     )
     res_input = res.clone()
     res_sq = torch.empty(m, dtype=torch.float32, device=x.device) if out_sq else None
-    args = (post, comb, pre, weight, V41_RMS_NORM_EPS)
+    args = (post, comb, pre, weight, norm_eps)
     pdl = m == 32 or fold != "shared_add"
 
     def run(residual: torch.Tensor) -> tuple[torch.Tensor, ...]:
