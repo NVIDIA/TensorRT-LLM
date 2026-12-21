@@ -396,6 +396,10 @@ def get_kv_cache_manager_cls(
                 "linear-attention config, but its model class declares no "
                 f"recurrent state (architectures={architectures!r}). A model "
                 "class declares it with get_recurrent_state_spec.")
+    if kv_cache_config.mamba_state_config.kda_2fp4_replay:
+        if not (is_kimi_linear(config) or config_utils.is_glm5_next(config)):
+            raise ValueError("KDA 2FP4 replay requires a Kimi KDA model "
+                             "(Kimi K3 or GLM-5.3-Flash).")
     sparse_attn_config = model_config.sparse_attention_config
     sparse_attn_algorithm = getattr(sparse_attn_config, "algorithm", None)
     # An algorithm that keeps the dense KV cache, such as Skip Softmax, takes
@@ -4053,6 +4057,11 @@ class KvCacheCreator:
             # MTP layers use mixed-precision KV like the target; a drafter with
             # its own architecture uses the "auto" KV dtype instead.
             update["dtype"] = "auto"
+        if kv_cache_config.mamba_state_config.kda_2fp4_replay:
+            # The separate drafter has its own architecture and cache format.
+            update["mamba_state_config"] = (
+                kv_cache_config.mamba_state_config.model_copy(
+                    update={"kda_2fp4_replay": False}))
         return kv_cache_config.model_copy(update=update)
 
     def _create_one_model_draft_kv_cache_manager(
@@ -4868,6 +4877,18 @@ class KvCacheCreator:
         other managers are built per build, as the estimation one is shut down.
         """
         config = self._llm_args.kv_cache_compression_config
+        model = getattr(self._model_engine, "model", None)
+        model_codec = (runtime_hooks_of(model).cold_page_codec
+                       if config is None else None)
+        if model_codec is not None:
+            # The model's own codec (RuntimeHooks.cold_page_codec), built once like the
+            # configured cold-page provider against the unstripped config so estimation's
+            # stripped offload budgets do not suppress a tier-dependent codec factory.
+            if not self._cold_page_codec_provider_built:
+                self._cold_page_codec_provider = model_codec(
+                    getattr(self, "_kv_cache_config", None) or kv_cache_config)
+                self._cold_page_codec_provider_built = True
+            return self._cold_page_codec_provider
         if config is None or config.algorithm != "quantization_for_cold_page":
             return create_kv_cache_compression_manager(
                 config,
@@ -5564,6 +5585,38 @@ def _create_kv_cache_manager(
             raise ValueError(
                 "MambaHybridCacheManager + beam search is not supported yet.")
         model = model_engine.model if model_engine is not None else None
+        if kv_cache_config.mamba_state_config.kda_2fp4_replay:
+            if not issubclass(kv_cache_manager_cls, MambaHybridCacheManagerV2):
+                raise ValueError(
+                    "KDA 2FP4 replay requires KV cache manager V2.")
+            from ..modules.kimi_kda.kda_2fp4 import validate_speculative_config
+            validate_speculative_config(spec_config)
+            if get_sm_version() not in (100, 103):
+                raise ValueError(
+                    "Native KDA 2FP4 replay requires Blackwell SM100/SM103.")
+            if spec_config is not None and model_engine is not None:
+                # DSpark verification builds its in-block decay as a product of
+                # two exponentials, which overflows past a decay of about 88.
+                from ..modules.kimi_kda.kimi_kda_mixer import \
+                    KimiKDALinearAttention
+                bounds = {
+                    module.gate_lower_bound
+                    for module in model_engine.model.modules()
+                    if isinstance(module, KimiKDALinearAttention)
+                }
+                if bounds - {-5.0}:
+                    raise ValueError(
+                        "KDA 2FP4 DSpark verification requires the -5 KDA "
+                        f"gate lower bound, got {sorted(map(str, bounds))}.")
+            if getattr(quant_config, "mamba_ssm_stochastic_rounding", False):
+                raise ValueError(
+                    "KDA 2FP4 replay uses round-to-nearest-even, not stochastic rounding."
+                )
+            # The packed checkpoints and their history replace the KDA draft
+            # records and the MTP replay caches.
+            manager_extra_kwargs.update(kda_2fp4_replay=True,
+                                        kda_draft_records=False,
+                                        kda_mtp_replay=False)
         # V2 family managers take a resolved MambaStateLayout and derive their
         # own attention geometry and options in __init__ from model_config,
         # model and sparse_attention_config; V1 hybrid managers resolve them in
@@ -5594,6 +5647,15 @@ def _create_kv_cache_manager(
                 is_disagg=is_disagg,
                 num_appended_attention_layers=num_appended_attention_layers,
             )
+            if (kv_cache_config.mamba_state_config.kda_2fp4_replay
+                    and state_layout.mamba_pp_layers):
+                if state_layout.ssm_state_shape[1:] != (128, 128):
+                    raise ValueError("KDA 2FP4 replay requires K=V=128.")
+                if state_layout.conv_state_dtype != torch.bfloat16:
+                    raise ValueError(
+                        "KDA 2FP4 replay requires BF16 activations.")
+                if state_layout.conv_state_shape[-1] != 3:
+                    raise ValueError("KDA 2FP4 replay requires Conv4.")
             kv_cache_manager = construct_manager(
                 state_layout=state_layout,
                 kv_cache_config=kv_cache_config,

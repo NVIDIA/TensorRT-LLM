@@ -24,9 +24,11 @@ from tensorrt_llm._torch.modules.fla.cache_manager import (
     GDNVerifyMode,
     Qwen35HybridCacheManager,
     gdn_mtp_replay_layer_unsupported_reason,
+    uses_gdn_mtp_replay,
 )
 from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
 from tensorrt_llm._torch.modules.fla.inforward_snapshot import (
+    InforwardSnapshotEntry,
     InforwardSnapshotHost,
     InforwardSnapshots,
 )
@@ -278,17 +280,25 @@ def _prepare_model_layout(manager):
         manager.conv_state_dtype = torch.float32
 
 
-def test_qwen_managers_share_gdn_algorithm_not_model_inheritance():
-    states = []
-    for cls in (Qwen35HybridCacheManager, Qwen4ExpHybridCacheManager):
+def test_qwen_managers_share_gdn_algorithm_not_model_inheritance(monkeypatch):
+    def replay_state(cls) -> GDNCachedReplayState:
         manager = object.__new__(cls)
         manager._requested_replay = True
         manager.spec_config = SimpleNamespace(tokens_per_gen_step=3)
         _prepare_model_layout(manager)
-        manager._speculative_state = manager._initialize_spec_state()
-        states.append(manager._speculative_state)
-    assert all(type(state) is GDNCachedReplayState for state in states)
-    assert states[0] is not states[1]
+        state = manager._initialize_spec_state()
+        assert type(state) is GDNCachedReplayState
+        return state
+
+    monkeypatch.delenv("TRTLLM_QWEN4_EXP_GDN_COMMIT_TUNE", raising=False)
+    qwen35 = replay_state(Qwen35HybridCacheManager)
+    qwen4 = replay_state(Qwen4ExpHybridCacheManager)
+    assert qwen35 is not qwen4
+    assert not qwen35.tune_small_batch_commit
+    assert qwen4.tune_small_batch_commit
+
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_GDN_COMMIT_TUNE", "0")
+    assert not replay_state(Qwen4ExpHybridCacheManager).tune_small_batch_commit
 
 
 @pytest.mark.parametrize(
@@ -2404,6 +2414,73 @@ def test_qwen4_attention_pool_layout_validates_backend_contract(invalid):
             manager.get_qsa_attention_pool_layout()
 
 
+@pytest.mark.parametrize("rank, local_layers", [(0, 1), (1, 2)])
+def test_qwen4_c1_tail_bytes_per_pp_rank(monkeypatch, rank, local_layers):
+    from tensorrt_llm._torch.configs import Qwen4ExpTextConfig
+    from tensorrt_llm._torch.models.modeling_utils import ModelConfig
+    from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
+        HOT_COMPACT_INDEX_ENV,
+        _qsa_c1_tail_bytes_per_slot,
+    )
+    from tensorrt_llm.llmapi.llm_args import QSASparseAttentionConfig
+
+    monkeypatch.setenv(HOT_COMPACT_INDEX_ENV, "1")
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_INDEX_KEY_FP8", "1")
+    monkeypatch.delenv("TRTLLM_QWEN4_EXP_CTX_COLDIDX", raising=False)
+    mapping = Mapping(world_size=2, tp_size=1, pp_size=2, rank=rank)
+    config = Qwen4ExpTextConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        num_hidden_layers=8,
+        layer_types=["full_attention" if i in (3, 5, 7) else "linear_attention" for i in range(8)],
+        ple_layer_ids=[],
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        torch_dtype="bfloat16",
+    )
+    model = ModelConfig(
+        pretrained_config=config,
+        mapping=mapping,
+        sparse_attention_config=QSASparseAttentionConfig(),
+    )
+    estimate = Qwen4ExpHybridCacheManager._extra_state_bytes_per_rank
+    expected = _qsa_c1_tail_bytes_per_slot(local_layers)
+    assert estimate(model, mapping) == expected
+    assert estimate(model, mapping, use_separate_draft_kv_cache=True) == expected
+    model.sparse_attention_config = None
+    assert estimate(model, mapping) == 0
+
+
+def test_qwen4_c1_requires_a_local_recurrent_layer_only_for_local_qsa():
+    manager = object.__new__(Qwen4ExpHybridCacheManager)
+    manager._qsa_enabled = manager._hot_compact_index = True
+    manager._is_ple_draft = False
+    manager.qsa_sparse_layer_ids = [2, 5]
+    manager.layer_offsets = {5: 0}
+    manager.local_num_mamba_layers = 0
+    with pytest.raises(ValueError, match="local Mamba layer"):
+        manager._extra_buffers_per_layer(tokens_per_block=32)
+    assert manager.qsa_layer_ordinal(5) == 0
+    with pytest.raises(KeyError, match="not a local QSA"):
+        manager.qsa_layer_ordinal(2)
+
+    manager.local_num_mamba_layers = 1
+    manager.qsa_index_dim = 128
+    assert len(manager._qsa_tail_buffer_configs()) == 2
+    assert manager._qsa_tail_num_layers == 1
+
+    empty = object.__new__(Qwen4ExpHybridCacheManager)
+    empty._qsa_enabled = empty._hot_compact_index = True
+    empty.local_num_mamba_layers = 0
+    empty.qsa_sparse_layer_ids = [2, 5]
+    empty.layer_offsets = {}
+    assert empty._extra_buffers_per_layer(tokens_per_block=32) == {}
+
+
 def test_qwen4_requires_one_mapping_and_skips_nonlocal_layers():
     manager = object.__new__(Qwen4ExpHybridCacheManager)
     manager.qsa_position_layer_id = 42
@@ -2823,6 +2900,36 @@ def test_fp4_mla_route_builds_the_kimi_k3_manager():
     )
 
 
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("rows", [(0, 1), (2, 0)])
+def test_inforward_restore_rows(fused, rows):
+    snapshots = InforwardSnapshots(fused_restore=fused)
+    snapshots._stage_ssm = torch.arange(24, device="cuda").view(1, 3, 8)
+    snapshots._stage_conv = torch.arange(9, dtype=torch.int32, device="cuda").view(1, 3, 3)
+    snapshots.plan = {i: InforwardSnapshotEntry(row, 8, 8, 1) for i, row in enumerate(rows)}
+    manager = SimpleNamespace(
+        kv_cache_map={
+            i: SimpleNamespace(is_active=True, get_ssm_block_base_index=lambda _, slot=slot: slot)
+            for i, slot in enumerate((3, 1))
+        },
+        ssm_layer_group_id=0,
+        all_ssm_states=[torch.zeros(4, 8, dtype=torch.long, device="cuda")],
+        all_conv_states=[torch.zeros(4, 3, dtype=torch.int32, device="cuda")],
+        _stream=torch.cuda.current_stream(),
+    )
+    batch = SimpleNamespace(
+        context_requests=[SimpleNamespace(py_request_id=i, is_dummy_request=True) for i in range(2)]
+    )
+    snapshots.finish(manager, batch)
+    for pool, stage in (
+        (manager.all_ssm_states[0], snapshots._stage_ssm[0]),
+        (manager.all_conv_states[0], snapshots._stage_conv[0]),
+    ):
+        assert torch.equal(pool[[3, 1]], stage[list(rows)])
+        assert not pool[[0, 2]].any()
+    assert (snapshots._fused_plan is not None) == fused
+
+
 def test_qwen4_inforward_snapshot_stages_and_restores_ple_state(monkeypatch):
     """Qwen4-Exp stages each local PLE layer's state beside the GDN rows and restores it.
 
@@ -2838,6 +2945,7 @@ def test_qwen4_inforward_snapshot_stages_and_restores_ple_state(monkeypatch):
     manager._inforward_snapshots = InforwardSnapshots()
     manager.all_ssm_states = [torch.empty(1, 2, 1)]
     manager._inforward_min_main_request = 65
+    manager._hot_compact_index = False
     manager._inforward_stage_ple = {}
     manager._ple_layer_ids = [5, 9]
     manager.layer_offsets = {5: 0}  # layer 9 lives on another PP rank
@@ -3477,6 +3585,46 @@ def test_gdn_manager_rejects_biased_conv_for_mtp_replay(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("conv1d_state", ["created", "deferred_weights", "weights_removed"])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_gdn_mtp_replay_reads_linear_conv1d_bias_contract(monkeypatch, conv1d_state, with_bias):
+    """Check bias eligibility on Linear conv1d before weight creation and after remove_weights."""
+    from tensorrt_llm._torch.models.modeling_utils import remove_weights
+    from tensorrt_llm._torch.modules.linear import Linear
+    from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
+
+    monkeypatch.setattr(MambaHybridCacheManagerV2, "__init__", lambda self, **kwargs: None)
+
+    layer = object.__new__(Qwen3NextGatedDeltaNet)
+    torch.nn.Module.__init__(layer)
+    layer.fused_verify = False
+    layer.activation = "silu"
+    layer.norm = SimpleNamespace(fp8_scale=None)
+    layer.conv1d = Linear(
+        4,
+        16,
+        bias=with_bias,
+        dtype=torch.bfloat16,
+        skip_create_weights_in_init=(conv1d_state == "deferred_weights"),
+        use_cute_dsl_blockscaling_mm=False,
+    )
+    if conv1d_state == "weights_removed":
+        remove_weights(layer)
+
+    if conv1d_state == "created":
+        assert hasattr(layer.conv1d, "bias")
+    else:
+        assert not hasattr(layer.conv1d, "bias")
+
+    model = torch.nn.ModuleList([layer])
+    expected_reason = "requires a bias-free SiLU Conv4" if with_bias else None
+    assert gdn_mtp_replay_layer_unsupported_reason(layer) == expected_reason
+    assert uses_gdn_mtp_replay(model) is (not with_bias)
+    assert Qwen35HybridCacheManager(model=model).gdn_mtp_replay is (not with_bias)
+    assert Qwen4ExpHybridCacheManager(model=model).gdn_mtp_replay is (not with_bias)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "head_k_dim,head_dim,conv_kernel,expected_num_spec",
     [
@@ -3686,3 +3834,107 @@ def test_gdn_replay_sizing_honors_explicit_use_replay_override(monkeypatch):
         )
         == auto_bytes
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "offsets, cap, want",
+    [
+        ([0, 128], 64, 64),  # the final snapshot at the prompt end, one 128 tokens before it
+        ([2], 64, 2),
+        ([0, 128], 0, 128),  # a model that names no limit
+    ],
+)
+def test_qwen4_inforward_snapshot_tail_is_capped_at_the_model_split(
+    monkeypatch, offsets, cap, want
+):
+    """The manager keeps its staging rows but plans in-forward tails no longer than the model's
+    split runs (`inforward_snapshot_max_tail`). A longer tail keeps the two-iteration path: the
+    scheduler ends the chunk at P (`_inforward_snapshot_point`), so the binding never sees a
+    tail it cannot serve."""
+    monkeypatch.setenv("TRTLLM_INFORWARD_SNAPSHOT_MAX_ROWS", "4")
+    monkeypatch.setenv("TRTLLM_INFORWARD_SNAPSHOT_STAGING_MIB", "1")
+    manager = object.__new__(Qwen4ExpHybridCacheManager)
+    manager._inforward_snapshots = InforwardSnapshots()
+    manager._supports_inforward_snapshot = True
+    manager._inforward_min_main_request = 1
+    manager._inforward_max_tail_request = cap
+    manager._hot_compact_index = False
+    manager._inforward_stage_ple = {}
+    manager._ple_layer_ids = []
+    manager.layer_offsets = {}
+    manager.local_num_mamba_layers = 1
+    manager._state_layout = SimpleNamespace(conv_state_layout="q_k_v")
+    manager.kv_cache_config = SimpleNamespace(
+        enable_block_reuse=True,
+        mamba_state_config=SimpleNamespace(additional_snapshot_offsets_from_end=offsets),
+    )
+    manager.enable_block_reuse = True
+    manager.is_draft = False
+    manager.mapping = SimpleNamespace(pp_size=1)
+    manager.max_batch_size = 4
+    manager.ssm_bytes, manager.conv_bytes = 128, 288
+    manager.all_ssm_states = [torch.empty(1, 2, 4, 4)]
+    manager.ssm_state_shape, manager.conv_state_shape = [2, 4, 4], [8, 3]
+    manager.ssm_state_dtype = manager.conv_state_dtype = torch.float32
+    manager._setup_inforward_snapshots()
+
+    assert manager.inforward_snapshot_rows == 4
+    assert manager.inforward_snapshot_max_tail == want
+    assert manager.inforward_snapshot_min_main == 3  # the conv window
+
+
+@pytest.mark.cpu_only
+def test_qwen4_inforward_snapshot_64_token_cap_end_to_end_scheduler(monkeypatch):
+    """A 64-token model tail cap carries through manager setup into scheduler gating."""
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
+    monkeypatch.setenv("TRTLLM_INFORWARD_SNAPSHOT_MAX_ROWS", "4")
+    monkeypatch.setenv("TRTLLM_INFORWARD_SNAPSHOT_STAGING_MIB", "512")
+    model_max_tail, model_min_main = 64, 3
+
+    manager = object.__new__(Qwen4ExpHybridCacheManager)
+    manager._inforward_snapshots = InforwardSnapshots()
+    manager._supports_inforward_snapshot = True
+    manager._inforward_min_main_request = model_min_main
+    manager._inforward_max_tail_request = model_max_tail
+    manager._hot_compact_index = False
+    manager._inforward_stage_ple = {}
+    manager._ple_layer_ids = []
+    manager.layer_offsets = {}
+    manager.local_num_mamba_layers = 1
+    manager._state_layout = SimpleNamespace(conv_state_layout="q_k_v")
+    manager.kv_cache_config = SimpleNamespace(
+        enable_block_reuse=True,
+        mamba_state_config=SimpleNamespace(additional_snapshot_offsets_from_end=[0, 128]),
+    )
+    manager.enable_block_reuse = True
+    manager.is_draft = False
+    manager.mapping = SimpleNamespace(pp_size=1)
+    manager.max_batch_size = 4
+    manager.ssm_bytes, manager.conv_bytes = 128, 288
+    manager.all_ssm_states = [torch.empty(1, 2, 4, 4)]
+    manager.ssm_state_shape, manager.conv_state_shape = [2, 4, 4], [8, 3]
+    manager.ssm_state_dtype = manager.conv_state_dtype = torch.float32
+    manager._setup_inforward_snapshots()
+    assert manager.inforward_snapshot_max_tail == 64
+
+    scheduler = object.__new__(KVCacheV2Scheduler)
+    scheduler.kv_cache_manager = manager
+    scheduler.max_context_length = None
+
+    long_tail_req = SimpleNamespace(
+        context_current_position=0,
+        prompt_len=256,
+        context_remaining_length=256,
+        expect_snapshot_points=[128],
+    )
+    assert scheduler._inforward_snapshot_point(long_tail_req, 128, None) is None
+
+    short_tail_req = SimpleNamespace(
+        context_current_position=0,
+        prompt_len=256,
+        context_remaining_length=256,
+        expect_snapshot_points=[254],
+    )
+    assert scheduler._inforward_snapshot_point(short_tail_req, 254, None) == 254
