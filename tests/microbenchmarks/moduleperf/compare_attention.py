@@ -179,7 +179,7 @@ def _compare(probe: dict, module: dict) -> dict:
         world_size=config.get("world_size"),
     )
     for key, value in dimensions.items():
-        if key == "layer" and family in ("inkling2", "kimi_k31"):
+        if key == "layer" and family in ("inkling2", "kimi_k31", "glm5_next"):
             # The isolated holder assigns its own layer numbers.
             continue
         if (
