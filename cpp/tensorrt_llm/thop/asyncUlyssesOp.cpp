@@ -129,52 +129,22 @@ public:
         ensureGroupRegistered();
     }
 
-    // Release all cached slot send buffers and symmetric receive allocations.
-    // Must only be called after any CUDA graphs or streams referencing this
-    // group's slots have been reset/drained.
+    // Release all cached and retired slot send buffers and symmetric receive allocations.
+    // Call this only after resetting CUDA graphs and draining streams that used this group.
     void releaseSlots() noexcept
     {
         std::lock_guard<std::mutex> lock(mSlotsMutex);
         bool const finalizing = c10d::symmetric_memory::is_finalizing();
-        mCanonicalHandle.reset();
         for (auto& slot : mSlots)
         {
-            // Release SymmetricMemory handle and tensor before cudaFree so
-            // peer IPC handles tear down before dropping local buffers.
-            slot.handle.reset();
-            slot.symm_tensor.reset();
-            if (slot.sendBuf != nullptr)
-            {
-                if (!finalizing)
-                {
-                    int prevDev = -1;
-                    bool const switchDev
-                        = (slot.device >= 0 && cudaGetDevice(&prevDev) == cudaSuccess && prevDev != slot.device);
-                    if (switchDev)
-                    {
-                        (void) cudaSetDevice(slot.device);
-                    }
-                    (void) cudaFree(slot.sendBuf);
-                    (void) cudaGetLastError();
-                    if (switchDev)
-                    {
-                        (void) cudaSetDevice(prevDev);
-                        (void) cudaGetLastError();
-                    }
-                }
-                if (slot.device >= 0)
-                {
-                    auto const slotBytes = static_cast<std::int64_t>(slot.size);
-                    tensorrt_llm::common::recordNativeRelease(kSlotMemoryLabel, slot.device, 2 * slotBytes);
-                }
-                slot.sendBuf = nullptr;
-                slot.sendBufBytes = 0;
-            }
-            slot.basePtr = nullptr;
-            slot.size = 0;
-            slot.device = -1;
-            slot.peerPtrs.clear();
+            freeSlotBuffers(slot, finalizing);
         }
+        for (auto& slot : mRetiredSlots)
+        {
+            freeSlotBuffers(slot, finalizing);
+        }
+        mRetiredSlots.clear();
+        mHasCapturedGraph = false;
         std::lock_guard<std::mutex> nextLock(mNextMutex);
         mNextIdx = 0;
     }
@@ -301,7 +271,16 @@ public:
         c10::intrusive_ptr<c10d::symmetric_memory::SymmetricMemory> handle;
         {
             std::lock_guard<std::mutex> lock(mSlotsMutex);
-            handle = mCanonicalHandle;
+            // All ranks allocate slots collectively in order, so the first non-null
+            // slot handle identifies the same PG-level barrier on every rank.
+            for (auto const& slot : mSlots)
+            {
+                if (slot.handle)
+                {
+                    handle = slot.handle;
+                    break;
+                }
+            }
         }
         TLLM_CHECK_WITH_INFO(
             handle, "emitBarrier: no slot allocated yet — _prepare must precede the first _async barrier.");
@@ -357,9 +336,49 @@ private:
     // Neither buffer comes from the PyTorch caching allocator.
     static constexpr char const* kSlotMemoryLabel = tensorrt_llm::common::nativeMemoryLabels::kUlyssesA2aSlots;
 
-    // Lazy collective allocator. Cached when size is sufficient; reallocates
-    // (releasing the old handle) on size-up. All ranks must reach this in the
-    // same order (collective rendezvous).
+    // Release a slot's symmetric receive buffer and local send buffer and
+    // record the 2 * size ledger release (1x symmetric recv + 1x local send).
+    static void freeSlotBuffers(Slot& slot, bool finalizing) noexcept
+    {
+        slot.handle.reset();
+        slot.symm_tensor.reset();
+        if (slot.sendBuf != nullptr)
+        {
+            if (!finalizing)
+            {
+                int prevDev = -1;
+                bool const switchDev
+                    = (slot.device >= 0 && cudaGetDevice(&prevDev) == cudaSuccess && prevDev != slot.device);
+                if (switchDev)
+                {
+                    (void) cudaSetDevice(slot.device);
+                }
+                (void) cudaFree(slot.sendBuf);
+                (void) cudaGetLastError();
+                if (switchDev)
+                {
+                    (void) cudaSetDevice(prevDev);
+                    (void) cudaGetLastError();
+                }
+            }
+            if (slot.device >= 0)
+            {
+                auto const slotBytes = static_cast<std::int64_t>(slot.size);
+                tensorrt_llm::common::recordNativeRelease(kSlotMemoryLabel, slot.device, 2 * slotBytes);
+            }
+            slot.sendBuf = nullptr;
+            slot.sendBufBytes = 0;
+        }
+        slot.basePtr = nullptr;
+        slot.size = 0;
+        slot.device = -1;
+        slot.peerPtrs.clear();
+    }
+
+    // Lazy collective allocator. Reuses a slot when size is sufficient; on
+    // size-up, releases the replaced slot eagerly or retires it until
+    // releaseSlots() if a CUDA graph has captured earlier slots. All ranks
+    // must reach this in the same order (collective rendezvous).
     //
     // Commit-on-success: every allocation step writes to local variables
     // first, and the cached `slot` is mutated only after all steps succeed.
@@ -372,8 +391,17 @@ private:
         std::lock_guard<std::mutex> lock(mSlotsMutex);
         Slot& slot = mSlots[slotIdx];
 
+        cudaStream_t const stream = at::cuda::getCurrentCUDAStream().stream();
+        cudaStreamCaptureStatus captureStatus = cudaStreamCaptureStatusNone;
+        TLLM_CUDA_CHECK(cudaStreamIsCapturing(stream, &captureStatus));
+        bool const isCapturing = (captureStatus != cudaStreamCaptureStatusNone);
+
         if (slot.basePtr != nullptr && slot.size >= requiredSize)
         {
+            if (isCapturing)
+            {
+                mHasCapturedGraph = true;
+            }
             return slot;
         }
 
@@ -381,10 +409,7 @@ private:
         // empty_strided_p2p + rendezvous + cudaMalloc all violate stream
         // capture invariants. Caller must warm up out-of-capture so the slot
         // is allocated and cached before any cuda_graph capture begins.
-        cudaStream_t const stream = at::cuda::getCurrentCUDAStream().stream();
-        cudaStreamCaptureStatus captureStatus = cudaStreamCaptureStatusNone;
-        TLLM_CUDA_CHECK(cudaStreamIsCapturing(stream, &captureStatus));
-        TORCH_CHECK(captureStatus == cudaStreamCaptureStatusNone,
+        TORCH_CHECK(!isCapturing,
             "async-ulysses: slot allocation (empty_strided_p2p + rendezvous + cudaMalloc) "
             "is not graph-capture-safe. Warm up the model out-of-capture (run one forward "
             "pass before enabling cuda_graph capture) so slots are cached.");
@@ -408,40 +433,35 @@ private:
             static_cast<int>(ptrs.size()) == pSize, "get_buffer_ptrs size %zu != world_size %d", ptrs.size(), pSize);
         std::vector<void*> newPeerPtrs(ptrs.begin(), ptrs.end());
 
+        // Reserve retired-slot capacity before cudaMalloc so the commit path
+        // below cannot throw after raw device memory is allocated.
+        bool const retireOldSlot = (mHasCapturedGraph && slot.sendBuf != nullptr);
+        if (retireOldSlot)
+        {
+            mRetiredSlots.reserve(mRetiredSlots.size() + 1);
+        }
+
         // cudaMalloc last so any throw above is cleaned up by newSymmTensor /
         // newHandle RAII without leaking GPU memory.
         void* newSendBuf = nullptr;
         TLLM_CUDA_CHECK(cudaMalloc(&newSendBuf, requiredSize));
 
-        // All allocations succeeded — commit. Free old sendBuf (the raw void*
-        // isn't owned by any RAII type in Slot); the at::Tensor / intrusive_ptr
-        // fields are released by move-assign.
-        bool const replacingCanonical = (slot.handle && slot.handle.get() == mCanonicalHandle.get());
-        if (slot.sendBuf != nullptr)
+        // All allocations succeeded — commit.
+        // If a CUDA graph captured an earlier generation, keep the replaced
+        // slot alive in mRetiredSlots until releaseSlots() runs after graph
+        // reset so replaying that graph does not touch freed addresses.
+        if (retireOldSlot)
         {
-            int const releaseDev = slot.device >= 0 ? slot.device : currentDev;
-            if (releaseDev != currentDev)
-            {
-                (void) cudaSetDevice(releaseDev);
-            }
-            (void) cudaFree(slot.sendBuf);
-            (void) cudaGetLastError();
-            if (releaseDev != currentDev)
-            {
-                (void) cudaSetDevice(currentDev);
-                (void) cudaGetLastError();
-            }
-            auto const slotBytes = static_cast<std::int64_t>(slot.size);
-            tensorrt_llm::common::recordNativeRelease(kSlotMemoryLabel, releaseDev, 2 * slotBytes);
+            mRetiredSlots.push_back(std::move(slot));
+            slot = Slot{};
         }
+        else if (slot.sendBuf != nullptr)
+        {
+            freeSlotBuffers(slot, /*finalizing=*/false);
+        }
+        // Each slot allocates both a symmetric recv buffer and a local send buffer.
         tensorrt_llm::common::recordNativeAllocation(
             kSlotMemoryLabel, currentDev, 2 * static_cast<std::int64_t>(requiredSize));
-        // Update mCanonicalHandle before move-assigning slot.handle so the old
-        // handle's last ref drops cleanly once replaced.
-        if (!mCanonicalHandle || replacingCanonical)
-        {
-            mCanonicalHandle = newHandle;
-        }
         slot.symm_tensor = std::move(newSymmTensor);
         slot.handle = std::move(newHandle);
         slot.basePtr = slot.symm_tensor.data_ptr();
@@ -460,13 +480,9 @@ private:
     std::mutex mNextMutex;
 
     std::array<Slot, kNumSlots> mSlots{};
+    std::vector<Slot> mRetiredSlots;
+    bool mHasCapturedGraph{false};
     std::mutex mSlotsMutex;
-
-    // Cached on the first slot allocation. SymmetricMemory::barrier() is a
-    // PG-level sync (any handle from this PG triggers the same channel-N
-    // barrier), so emitBarrier() can use this directly instead of scanning
-    // mSlots for a non-null handle on every call.
-    c10::intrusive_ptr<c10d::symmetric_memory::SymmetricMemory> mCanonicalHandle;
 };
 
 struct OpCache
@@ -475,14 +491,15 @@ struct OpCache
     std::map<std::string, std::shared_ptr<AsyncUlyssesOp>> ops;
 };
 
-static OpCache& opCache()
+OpCache& opCache()
 {
     static OpCache sCache;
     return sCache;
 }
 
-// Process-lifetime cache of AsyncUlyssesOp instances keyed by group_name.
-static std::shared_ptr<AsyncUlyssesOp> getOrCreateOp(c10::intrusive_ptr<c10d::ProcessGroup> const& pg)
+// Per-group cache of AsyncUlyssesOp instances keyed by group_name; entries
+// stay resident until released via ulysses_a2a_async_release or process exit.
+std::shared_ptr<AsyncUlyssesOp> getOrCreateOp(c10::intrusive_ptr<c10d::ProcessGroup> const& pg)
 {
     TLLM_CHECK_WITH_INFO(pg, "ProcessGroup is null");
     auto& cache = opCache();
@@ -499,7 +516,7 @@ static std::shared_ptr<AsyncUlyssesOp> getOrCreateOp(c10::intrusive_ptr<c10d::Pr
     return op;
 }
 
-static void releaseOp(c10::intrusive_ptr<c10d::ProcessGroup> const& pg)
+void releaseOp(c10::intrusive_ptr<c10d::ProcessGroup> const& pg)
 {
     TLLM_CHECK_WITH_INFO(pg, "ProcessGroup is null");
     std::shared_ptr<AsyncUlyssesOp> removed;

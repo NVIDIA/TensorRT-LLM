@@ -259,25 +259,81 @@ def _slot_memory_logic(rank: int, world_size: int):
     assert recorded() == (count + 3, size + 6 * small)
     big = torch.randn(B, 2 * S_local, H, D, dtype=torch.bfloat16, device=device)
     large = big.numel() * big.element_size()
-    # Resizing the first slot refreshes mCanonicalHandle to the new handle, so
-    # both buffers of the replaced slot are released rather than leaking the
-    # old symmetric receive buffer.
+    # Resizing the first slot drops the old symmetric receive buffer instead of
+    # pinning it, and push+barrier still matches all_to_all_4d afterwards.
     prepare(big)
     assert recorded() == (count + 3, size + 4 * small + 2 * large)
     # Any other slot also releases both of its buffers on resize.
     prepare(big)
     assert recorded() == (count + 3, size + 2 * small + 4 * large)
+    recv_5d, send_h = torch.ops.trtllm.ulysses_a2a_async_prepare(big, pg.boxed())
+    torch.ops.trtllm.ulysses_a2a_async_push(send_h, pg.boxed())
+    torch.ops.trtllm.ulysses_a2a_async_barrier(pg.boxed())
+    torch.cuda.synchronize()
+    async_out = (
+        recv_5d.permute(1, 0, 2, 3, 4)
+        .contiguous()
+        .view(B, world_size * 2 * S_local, H // world_size, D)
+    )
+    assert torch.equal(async_out, all_to_all_4d(big, scatter_dim=2, gather_dim=1, process_group=pg))
     # Explicit release frees every cached slot and returns the ledger to baseline.
     torch.ops.trtllm.ulysses_a2a_async_release(pg.boxed())
     assert recorded() == (count, size)
     # Releasing an already-released group is idempotent, and subsequent calls
-    # re-allocate cleanly.
+    # re-allocate cleanly (including push+barrier).
     torch.ops.trtllm.ulysses_a2a_async_release(pg.boxed())
     assert recorded() == (count, size)
-    prepare(x)
+    recv_small, send_small = torch.ops.trtllm.ulysses_a2a_async_prepare(x, pg.boxed())
+    torch.ops.trtllm.ulysses_a2a_async_push(send_small, pg.boxed())
+    torch.ops.trtllm.ulysses_a2a_async_barrier(pg.boxed())
+    torch.cuda.synchronize()
     assert recorded() == (count + 1, size + 2 * small)
+    small_out = (
+        recv_small.permute(1, 0, 2, 3, 4)
+        .contiguous()
+        .view(B, world_size * S_local, H // world_size, D)
+    )
+    assert torch.equal(small_out, all_to_all_4d(x, scatter_dim=2, gather_dim=1, process_group=pg))
     torch.ops.trtllm.ulysses_a2a_async_release(pg.boxed())
     assert recorded() == (count, size)
+
+    # Capture-aware retirement: if a CUDA graph captures the three slots and a
+    # larger eager call resizes them, the old generation stays retired until
+    # release so replaying the captured graph still produces exact output.
+    pg_cap = dist.new_group(ranks=list(range(world_size)))
+    pg_cap_boxed = pg_cap.boxed()
+    cap_count, cap_size = recorded()
+    for _ in range(3):
+        torch.ops.trtllm.ulysses_a2a_async_prepare(x, pg_cap_boxed)
+    torch.cuda.synchronize()
+    cap_stream = torch.cuda.Stream(device=device)
+    cap_stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(cap_stream):
+        with torch.cuda.graph(graph, stream=cap_stream):
+            cap_recv, cap_send = torch.ops.trtllm.ulysses_a2a_async_prepare(x, pg_cap_boxed)
+            torch.ops.trtllm.ulysses_a2a_async_push(cap_send, pg_cap_boxed)
+            torch.ops.trtllm.ulysses_a2a_async_barrier(pg_cap_boxed)
+            torch.ops.trtllm.ulysses_a2a_async_prepare(x, pg_cap_boxed)
+            torch.ops.trtllm.ulysses_a2a_async_prepare(x, pg_cap_boxed)
+    torch.cuda.synchronize()
+    # Grow all three slots eagerly: old generation is retired, not freed.
+    for _ in range(3):
+        torch.ops.trtllm.ulysses_a2a_async_prepare(big, pg_cap_boxed)
+    torch.cuda.synchronize()
+    assert recorded() == (cap_count + 6, cap_size + 6 * small + 6 * large)
+    # Replaying the earlier captured graph remains valid and matches reference.
+    graph.replay()
+    torch.cuda.synchronize()
+    cap_out = (
+        cap_recv.permute(1, 0, 2, 3, 4)
+        .contiguous()
+        .view(B, world_size * S_local, H // world_size, D)
+    )
+    assert torch.equal(cap_out, all_to_all_4d(x, scatter_dim=2, gather_dim=1, process_group=pg_cap))
+    graph.reset()
+    torch.ops.trtllm.ulysses_a2a_async_release(pg_cap_boxed)
+    assert recorded() == (cap_count, cap_size)
 
 
 def _worker_report_logic(rank: int, world_size: int):

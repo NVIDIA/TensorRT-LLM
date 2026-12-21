@@ -66,12 +66,6 @@ class H3UlyssesStreamPool:
 
     def __init__(self) -> None:
         self.streams: dict[int, torch.cuda.Stream] = {}
-        self._boxed_groups: dict[int, Any] = {}
-
-    def register_boxed_group(self, boxed_group: Any) -> None:
-        """Track a boxed ProcessGroup whose C++ async-Ulysses slots should be released on cleanup."""
-        if boxed_group is not None:
-            self._boxed_groups[id(boxed_group)] = boxed_group
 
     def get_stream(self, device: int | None = None) -> torch.cuda.Stream:
         """Return the shared async-Ulysses CUDA stream for ``device``.
@@ -87,17 +81,7 @@ class H3UlyssesStreamPool:
         return stream
 
     def cleanup(self) -> None:
-        """Release all cached async-Ulysses CUDA streams and C++ slot buffers."""
-        from tensorrt_llm._torch.visual_gen.attention.backends.parallel import (
-            release_async_ulysses_op,
-        )
-
-        for stream in self.streams.values():
-            stream.synchronize()
-        # Keep registered boxed groups so subsequent sleep/wake or cleanup
-        # cycles still release any reallocated C++ slots.
-        for boxed_group in self._boxed_groups.values():
-            release_async_ulysses_op(boxed_group)
+        """Release all cached async-Ulysses CUDA streams."""
         self.streams.clear()
 
 
@@ -141,8 +125,6 @@ class H3UlyssesAttention:
         self._stream = stream
         if async_ulysses or stream is not None:
             self._boxed_group = group.boxed()
-            if runtime is not None:
-                runtime.get_resource(H3UlyssesStreamPool).register_boxed_group(self._boxed_group)
 
     def _get_stream(self) -> torch.cuda.Stream:
         if self._stream is not None:

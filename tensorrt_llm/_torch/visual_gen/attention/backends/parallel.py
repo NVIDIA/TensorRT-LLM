@@ -379,14 +379,19 @@ def _all_to_all_5d_raw(
     return out_flat.view_as(inp)
 
 
-def release_async_ulysses_op(pg_boxed: Any) -> None:
-    """Release C++ AsyncUlyssesOp cached slots for a boxed ProcessGroup, if registered."""
+def release_async_ulysses_op(pg_boxed: Optional[torch.ScriptObject]) -> None:
+    """Release C++ AsyncUlyssesOp cached and retired slots for a boxed ProcessGroup.
+
+    Call this on every rank in the group only after resetting CUDA graphs and
+    draining streams that referenced the group's slots. The release clears the
+    process-wide op cache entry keyed by group name.
+
+    Args:
+        pg_boxed: Boxed ``c10d::ProcessGroup`` ``ScriptObject``, or ``None``.
+    """
     if pg_boxed is None:
         return
-    release_op = getattr(getattr(torch.ops, "trtllm", None), "ulysses_a2a_async_release", None)
-    if release_op is None:
-        return
-    release_op(pg_boxed)
+    torch.ops.trtllm.ulysses_a2a_async_release(pg_boxed)
 
 
 class UlyssesAttention(AttentionBackend):

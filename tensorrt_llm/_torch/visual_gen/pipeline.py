@@ -2453,14 +2453,17 @@ class BasePipeline(nn.Module):
             clear_attention_metadata_state(state)
 
     def _release_async_ulysses_ops(self) -> None:
-        """Release C++ AsyncUlyssesOp slot buffers owned by this pipeline's modules."""
+        """Release C++ AsyncUlyssesOp slot buffers owned by this pipeline's modules.
+
+        Run on every rank after resetting CUDA graphs; synchronizes the pipeline
+        device (and any side streams) before releasing each group name process-wide.
+        """
         from .attention.backends.parallel import UlyssesAttention, release_async_ulysses_op
 
         if not getattr(self, "_modules", None):
             return
 
-        boxed_groups: dict[int, Any] = {}
-        side_streams: dict[int, Any] = {}
+        boxed_groups: dict[int, torch.ScriptObject] = {}
         for module in self.modules():
             for attr in (
                 "attn",
@@ -2478,13 +2481,8 @@ class BasePipeline(nn.Module):
                 pg_boxed = getattr(backend, "_pg_boxed", None)
                 if pg_boxed is not None:
                     boxed_groups[id(pg_boxed)] = pg_boxed
-                side_stream = getattr(backend, "_async_side_stream", None)
-                if side_stream is not None:
-                    side_streams[id(side_stream)] = side_stream
         if not boxed_groups:
             return
-        for stream in side_streams.values():
-            stream.synchronize()
         if torch.cuda.is_available():
             device = getattr(self, "_device", None)
             if device is not None and device.type == "cuda":
