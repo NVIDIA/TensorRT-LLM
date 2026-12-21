@@ -113,7 +113,7 @@ class Phi3DecoderLayer(DecoderLayer):
 
         # Self Attention
         hidden_states = self.self_attn(
-            position_ids=None,
+            position_ids=position_ids,
             hidden_states=hidden_states,
             attn_metadata=attn_metadata,
             lora_params=lora_params,
