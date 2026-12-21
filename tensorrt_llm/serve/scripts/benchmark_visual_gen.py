@@ -38,7 +38,7 @@ import math
 import os
 import re
 import shutil
-import subprocess
+import subprocess  # nosec B404
 import sys
 import tempfile
 import time
@@ -1326,6 +1326,7 @@ def _validate_video_artifact(
     output_format: Optional[str],
     encoder_params: Optional[dict[str, Any]] = None,
     is_temporary: bool = False,
+    ffprobe_path: Optional[str] = None,
 ) -> None:
     """Validate a probe or warmup video file with ffprobe and optional x264 SEI checks."""
     target = f"{label}" if is_temporary else f"{label} ({path})"
@@ -1333,10 +1334,14 @@ def _validate_video_artifact(
     if not path.is_file() or path.stat().st_size == 0:
         raise ValueError(f"Video validation failed for {target}: file is missing or empty.{hint}")
 
+    resolved_ffprobe = ffprobe_path or shutil.which("ffprobe")
+    if resolved_ffprobe is None:
+        raise ValueError(f"Video validation failed for {target}: ffprobe is not on PATH.{hint}")
+
     try:
         proc = subprocess.run(
             [
-                "ffprobe",
+                resolved_ffprobe,
                 "-v",
                 "error",
                 "-count_frames",
@@ -1453,14 +1458,15 @@ async def _maybe_validate_video_artifact(
     """Validate a locally readable non-tensor video artifact when ffprobe is on PATH."""
     if backend != VIDEO_BACKEND or (output_format or "").lower() in _TENSOR_FORMATS:
         return
-    if shutil.which("ffprobe") is None:
+    ffprobe_path = shutil.which("ffprobe")
+    if ffprobe_path is None:
         return
 
     local_path = Path(record.output_paths[0]) if record.output_paths else None
     if local_path is not None:
         if not local_path.is_file():
             return
-        if local_path.suffix.lstrip(".").lower() in _TENSOR_FORMATS:
+        if not encoder_params and local_path.suffix.lstrip(".").lower() in _TENSOR_FORMATS:
             return
         await asyncio.to_thread(
             _validate_video_artifact,
@@ -1468,13 +1474,14 @@ async def _maybe_validate_video_artifact(
             label=label,
             output_format=output_format,
             encoder_params=encoder_params,
+            ffprobe_path=ffprobe_path,
         )
         return
 
     if carried and carried[0][0] == "bytes":
         served_name = carried[0][2]
         suffix = _media_suffix(output_format, "video", served_name)
-        if suffix.lstrip(".").lower() in _TENSOR_FORMATS:
+        if not encoder_params and suffix.lstrip(".").lower() in _TENSOR_FORMATS:
             return
 
         def _validate_bytes(raw: bytes) -> None:
@@ -1487,6 +1494,7 @@ async def _maybe_validate_video_artifact(
                     output_format=output_format,
                     encoder_params=encoder_params,
                     is_temporary=True,
+                    ffprobe_path=ffprobe_path,
                 )
 
         await asyncio.to_thread(_validate_bytes, carried[0][1])

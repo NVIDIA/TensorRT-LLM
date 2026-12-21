@@ -797,6 +797,8 @@ def test_video_benchmark_with_warmups_and_stage_timings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fsync_media: bool
 ) -> None:
     monkeypatch.setattr(bvg.shutil, "which", lambda _name: None)
+    clock = [0.0]
+    monkeypatch.setattr(bvg, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
     media_by_prompt = {
         "warmup-0": b"W" * 4096,
         "warmup-1": b"X" * 3072,
@@ -816,6 +818,7 @@ def test_video_benchmark_with_warmups_and_stage_timings(
     ) -> web.StreamResponse:
         idx = int(request.match_info["id"].split("-")[1])
         prompt = submitted[idx]["prompt"]
+        clock[0] += 100.0 if prompt.startswith("warmup-") else 2.0
         data = media_by_prompt[prompt]
         seen_accept_encoding.append(request.headers.get("Accept-Encoding", ""))
         headers = {**_timing_headers(*timings_by_prompt[prompt]), "Content-Length": str(len(data))}
@@ -907,6 +910,9 @@ def test_video_benchmark_with_warmups_and_stage_timings(
     )
     assert detailed["total_requests"] == 2
     assert detailed["completed"] == 2
+    assert duration == pytest.approx(4.0)
+    assert detailed["duration"] == pytest.approx(4.0)
+    assert detailed["request_throughput"] == pytest.approx(2 / 4.0)
     assert [w["prompt"] for w in detailed["warmup"]] == ["warmup-0", "warmup-1"]
     assert detailed["timings"]["server_gen"]["mean"] == pytest.approx(2.0)
     assert detailed["timings"]["server_denoise"]["mean"] == pytest.approx(1.3)
@@ -1308,6 +1314,7 @@ def _mock_ffprobe(
             seen_cmds.append(list(cmd))
         return subprocess.CompletedProcess(cmd, returncode, stdout=payload, stderr=stderr)
 
+    monkeypatch.setattr(bvg.shutil, "which", lambda _name: "/usr/bin/ffprobe")
     monkeypatch.setattr(bvg.subprocess, "run", fake_run)
 
 
@@ -1345,6 +1352,7 @@ def test_validate_video_artifact_accepts_valid_variants(
         output_format="mp4",
         encoder_params={"x264_preset": "ultrafast", "x264_crf": 18},
     )
+    assert seen_cmds[-1][0] == "/usr/bin/ffprobe"
     assert "-count_frames" in seen_cmds[-1]
 
     # Rounded dimensions/frames/fps do not false-fail; audio present is checked when present.
@@ -1437,10 +1445,13 @@ def test_validate_video_artifact_timeout_and_temp_hint(
 ) -> None:
     mp4 = tmp_path / "probe_0.mp4"
     mp4.write_bytes(_VALID_X264_BYTES)
+    seen_timeouts: list[float] = []
 
     def raise_timeout(cmd: list[str], **kwargs: Any) -> Any:
+        seen_timeouts.append(kwargs["timeout"])
         raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
 
+    monkeypatch.setattr(bvg.shutil, "which", lambda _name: "/usr/bin/ffprobe")
     monkeypatch.setattr(bvg.subprocess, "run", raise_timeout)
     with pytest.raises(ValueError, match=r"requests\[0\]: ffprobe timed out.*--output-media-dir"):
         _validate_video_artifact(
@@ -1449,6 +1460,7 @@ def test_validate_video_artifact_timeout_and_temp_hint(
             output_format="mp4",
             is_temporary=True,
         )
+    assert seen_timeouts == [bvg._WARMUP_FFPROBE_TIMEOUT_S]
 
 
 def test_pre_benchmark_auto_validation_and_skip_conditions(
@@ -1532,6 +1544,47 @@ def test_pre_benchmark_auto_validation_and_skip_conditions(
 
     asyncio.run(_run_with_fake_video_server(content_handler, drive_tensor_skip))
     assert seen_cmds == []
+
+    async def tensor_content_handler(
+        request: web.Request, submitted: list[dict[str, Any]]
+    ) -> web.StreamResponse:
+        body = b"not-an-mp4"
+        headers = {
+            **_timing_headers(),
+            "Content-Length": str(len(body)),
+            "Content-Disposition": 'attachment; filename="vid-0.safetensors"',
+        }
+        response = web.StreamResponse(status=200, headers=headers)
+        response.content_type = "application/octet-stream"
+        await response.prepare(request)
+        await response.write(body)
+        await response.write_eof()
+        return response
+
+    _mock_ffprobe(monkeypatch, "", returncode=1, stderr="Invalid data found")
+
+    async def drive_x264_rejects_tensor_response(
+        base_url: str, _submitted: list[dict[str, Any]]
+    ) -> None:
+        with pytest.raises(ValueError, match=r"requests\[0\]: ffprobe failed"):
+            await run_pre_benchmark(
+                backend="openai-videos",
+                base_url=base_url,
+                model="test-model",
+                workload=probe_workload,
+                response_format="file",
+                output_format=None,
+                no_test_input=False,
+                request_timeout=30.0,
+                poll_interval=0.001,
+                output_media_dir=None,
+                encoder_params={"x264_preset": "ultrafast"},
+            )
+
+    asyncio.run(
+        _run_with_fake_video_server(tensor_content_handler, drive_x264_rejects_tensor_response)
+    )
+    _mock_ffprobe(monkeypatch, _fake_ffprobe_payload())
 
     async def drive_pass(
         base_url: str, submitted: list[dict[str, Any]]
