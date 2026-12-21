@@ -264,7 +264,7 @@ class mHC(nn.Module):
         # SM100/SM103).
         self._coeff_counters: Optional[torch.Tensor] = None
         # The weight and arrival counters of the tcgen05 coefficient kernel (split boundaries from
-        # ``_tc_min_rows()`` rows), built on first use by ``coefficient_kernel_ready``.
+        # ``_tc_min_rows()`` rows), built by ``prewarm_boundary`` or ``coefficient_kernel_ready``.
         self._tc_weight: Optional[torch.Tensor] = None
         self._tc_counters: Optional[torch.Tensor] = None
         self._tc_max_rows = 0
@@ -334,8 +334,10 @@ class mHC(nn.Module):
         self.cache_derived_state()
 
     def prewarm_boundary(self, max_tokens: int) -> int:
-        """Compile the CuTe DSL kernels of :meth:`_single_pass_boundary` for eager boundaries of up
-        to ``max_tokens`` tokens; returns how many were not compiled yet."""
+        """Compile boundary kernels for up to ``max_tokens`` tokens. Return the number of new compilations.
+
+        On SM103 above 8192 tokens, also prepare the TC state and compile the coefficient kernel.
+        """
         from .mhc_lowm import force_mhc_deterministic
 
         if self._boundary_weight is None or force_mhc_deterministic():
@@ -347,7 +349,7 @@ class mHC(nn.Module):
         from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
 
         if (
-            max_tokens > tc.DEFAULT_MAX_TOKENS
+            max_tokens > tc.MAX_TOKENS
             and torch.cuda.get_device_capability(self.fn.device) == (10, 3)
             and (self._tc_weight is not None or self._build_tc_state())
         ):

@@ -615,8 +615,9 @@ MhcCoefficientTcKernel.kernel.set_name_prefix(
 )
 
 _COMPILED = set()
-DEFAULT_MAX_TOKENS = 8192
-MAX_TOKENS = 32768
+# Tokens one ``coefficient_counters`` buffer serves.
+MAX_TOKENS = 8192
+SM103_MAX_TOKENS = 32768
 
 
 @functools.cache
@@ -667,9 +668,7 @@ def prewarm(hidden: int, sinkhorn_iters: int) -> int:
 def coefficient_counters(device) -> torch.Tensor:
     """Zeroed arrival counters for ``mhc_coefficients_tc``; the kernel leaves them zeroed. Launches
     sharing a buffer must not overlap."""
-    limit = (
-        MAX_TOKENS if torch.cuda.get_device_capability(device) == (10, 3) else DEFAULT_MAX_TOKENS
-    )
+    limit = SM103_MAX_TOKENS if torch.cuda.get_device_capability(device) == (10, 3) else MAX_TOKENS
     return torch.zeros(ceil_div(limit, GROUP), dtype=torch.int32, device=device)
 
 

@@ -2826,7 +2826,9 @@ def test_sm103_tc_prefill_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_boundary
     from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
 
-    # Use a distinct variant so other tests cannot satisfy the first TC prewarm.
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
+    # Use a distinct variant for a cold first run. In-process retries can reuse it.
     module = _build_mhc(
         V41_REAL_HIDDEN_SIZE, single_pass=True, sinkhorn_iters=V41_SINKHORN_ITERS + 2
     )
@@ -2836,7 +2838,8 @@ def test_sm103_tc_prefill_limit(monkeypatch: pytest.MonkeyPatch) -> None:
         with pytest.raises(torch.OutOfMemoryError):
             module.prewarm_boundary(32768)
     assert module._tc_weight is None
-    assert module.prewarm_boundary(32768) == 1
+    compiled = tc.compiled(module.hidden_size, module.sinkhorn_iters)
+    assert module.prewarm_boundary(32768) == int(not compiled)
     assert module.prewarm_boundary(32768) == 0
     assert module._use_tc_v2(2048)
     assert tc.compiled(module.hidden_size, module.sinkhorn_iters)
@@ -2849,9 +2852,12 @@ def test_sm103_tc_prefill_limit(monkeypatch: pytest.MonkeyPatch) -> None:
         assert module.coefficient_kernel_ready(32768)
         actual = module.lagged_coefficients(residual)
     graph.replay()
-    expected = module.lagged_coefficients(residual)
-    for got, want in zip(actual, expected, strict=True):
-        torch.testing.assert_close(got, want, atol=0, rtol=0)
+    # Compare every counter group with eager launches that use only the first 8192 rows.
+    for start in range(0, 32768, 8192):
+        chunk = slice(start, start + 8192)
+        expected = module.lagged_coefficients(residual[chunk])
+        for got, want in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got[chunk], want, atol=0, rtol=0)
     # Check the first expanded group, an interior row and the final counter group.
     rows = [8192, 8193, 16384, 32767]
     reference = _tc_reference_coefficients(module, residual[rows])
