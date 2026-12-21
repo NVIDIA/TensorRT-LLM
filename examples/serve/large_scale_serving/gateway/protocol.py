@@ -345,6 +345,7 @@ class RequestTrace:
         "attempt",
         "upstream_status",
         "tracker",
+        "request_body_consumed",
         "request_body_error",
         "conversation",
         "pool",
@@ -358,6 +359,7 @@ class RequestTrace:
         self.attempt = 1
         self.upstream_status = None
         self.tracker = None
+        self.request_body_consumed = False
         self.request_body_error = None
         self.conversation = None
         # The extra pool the serving backend registered in, so the access log

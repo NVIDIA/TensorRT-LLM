@@ -488,12 +488,20 @@ class Gateway:
                             self.fleet.args.refusal_window,
                             self.fleet.args.refusals_before_drop,
                         )
-                    # Retry only on the side that proves nothing reached the
-                    # client. A client-side failure has already had bytes
-                    # written to it, so re-sending would put a second response
-                    # into the same stream.
+                    # Retry only when nothing reached the client and the
+                    # request body can still be replayed intact. A client-side
+                    # failure has already had bytes written to it, so re-sending
+                    # would put a second response into the same stream; an
+                    # unbuffered upload whose body bytes were already sent or
+                    # read from the client socket cannot be replayed without
+                    # truncating the retry.
                     nxt = None
-                    if side == "upstream" and len(tried) < self.fleet.args.retry_upstream:
+                    if (
+                        side == "upstream"
+                        and not trace.request_body_consumed
+                        and trace.request_body_error is None
+                        and len(tried) < self.fleet.args.retry_upstream
+                    ):
                         tried.append(here)
                         nxt = self.route(convo, exclude=tried)
                     if nxt is None:
@@ -1635,6 +1643,8 @@ class Gateway:
                 # runs until the client stops sending or the response finishes,
                 # which serves content-length and chunked alike.
                 if rest:
+                    if trace is not None:
+                        trace.request_body_consumed = True
                     up_writer.write(rest)
                 await up_writer.drain()
                 # Counted rather than passed over in silence: a mirror that
@@ -1694,7 +1704,7 @@ class Gateway:
                         await settle(task)
             finally:
                 if pump is not None:
-                    pump.cancel()
+                    await settle(pump)
         finally:
             await close(up_writer)
 
@@ -1899,6 +1909,8 @@ async def relay(reader, writer, trace=None):
             chunk = await reader.read(RELAY_CHUNK)
             if not chunk:
                 break
+            if trace is not None:
+                trace.request_body_consumed = True
             writer.write(chunk)
             await writer.drain()
     except asyncio.CancelledError:

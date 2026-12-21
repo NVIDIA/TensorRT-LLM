@@ -29,10 +29,18 @@ The gateway is the only party in that exchange that knows which backend just
 refused, so it is the only one that can route around it.
 """
 
+import asyncio
+import importlib.util
+import re
+import socket
+from collections import defaultdict
+from types import SimpleNamespace
+
 import pytest
 from handover_harness import (
     API_USER,
     CONVERSATION_HEADER,
+    GATEWAY_PY,
     RequestStream,
     Scenario,
     control,
@@ -41,6 +49,10 @@ from handover_harness import (
     stream_report,
     wait_for,
 )
+
+SPEC = importlib.util.spec_from_file_location("gw_retry_under_test", GATEWAY_PY)
+gw = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(gw)
 
 
 @pytest.fixture
@@ -311,3 +323,307 @@ def test_server_error_retry_can_be_turned_off(make_scenario):
     out = ask(scenario.port, convo)
     assert out.status == 500, out
     assert out.backend == failing.job_id, out
+
+
+def _make_backend(job_id, port):
+    return SimpleNamespace(
+        job_id=job_id,
+        host="127.0.0.1",
+        port=port,
+        url=f"http://127.0.0.1:{port}",
+        healthy=True,
+        pool=gw.DEFAULT_POOL,
+        health_epoch=0,
+        refusals=[],
+    )
+
+
+def _make_inline_gateway(backends, order):
+    """Build a minimal Gateway wired to local TCP backends for transport retry tests."""
+    args = SimpleNamespace(
+        max_body_buffer=1024,
+        route_by_conversation=False,
+        retry_upstream=len(order) - 1,
+        retry_server_errors_within=0.0,
+        upstream_connect_timeout=5.0,
+        refusal_window=30.0,
+        refusals_before_drop=100,
+        client_head_timeout=5.0,
+    )
+    fleet = SimpleNamespace(
+        args=args,
+        backends=backends,
+        inflight=defaultdict(int),
+        mirrors={},
+        mirror_stats=defaultdict(int),
+        users={API_USER},
+    )
+    gateway = gw.Gateway.__new__(gw.Gateway)
+    gateway.fleet = fleet
+    gateway.route = lambda _convo, exclude=(): next((j for j in order if j not in exclude), None)
+    return gateway
+
+
+def _chunked_head(port):
+    return (
+        "POST /v1/messages HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        f"x-api-key: {API_USER}\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Content-Type: application/json\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("latin-1")
+
+
+async def _read_raw_response(reader):
+    chunks = []
+    while True:
+        data = await asyncio.wait_for(reader.read(65536), timeout=5.0)
+        if not data:
+            break
+        chunks.append(data)
+    return b"".join(chunks)
+
+
+class _CapturingWriter:
+    """In-memory client StreamWriter for driving Gateway.handle without TCP framing variance."""
+
+    def __init__(self):
+        self.chunks = []
+        self.closed = False
+
+    def get_extra_info(self, name, default=None):
+        return ("127.0.0.1", 0) if name == "peername" else default
+
+    def write(self, data):
+        self.chunks.append(bytes(data))
+
+    async def drain(self):
+        return None
+
+    def close(self):
+        self.closed = True
+
+    async def wait_closed(self):
+        return None
+
+    @property
+    def raw(self):
+        return b"".join(self.chunks)
+
+
+def test_a_chunked_upload_is_not_retried_after_backend_consumes_rest_and_disconnects():
+    """Once buffered head remainder bytes are sent on a chunked upload, return a single 502."""
+
+    async def run():
+        b1_received = bytearray()
+        b1_closed = asyncio.Event()
+        b2_hits = []
+        observed_rest = []
+
+        async def handle_b1(reader, writer):
+            try:
+                while b"hello" not in b1_received:
+                    chunk = await asyncio.wait_for(reader.read(4096), timeout=5.0)
+                    if not chunk:
+                        break
+                    b1_received.extend(chunk)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+                b1_closed.set()
+
+        async def handle_b2(reader, writer):
+            b2_hits.append(await reader.read(4096))
+            writer.close()
+            await writer.wait_closed()
+
+        s1 = await asyncio.start_server(handle_b1, "127.0.0.1", 0)
+        s2 = await asyncio.start_server(handle_b2, "127.0.0.1", 0)
+        p1 = s1.sockets[0].getsockname()[1]
+        p2 = s2.sockets[0].getsockname()[1]
+        backends = {"b1": _make_backend("b1", p1), "b2": _make_backend("b2", p2)}
+        gateway = _make_inline_gateway(backends, ["b1", "b2"])
+        orig_proxy = gateway.proxy
+
+        async def spy_proxy(backend, method, path, headers, rest, *args, **kwargs):
+            observed_rest.append(rest)
+            return await orig_proxy(backend, method, path, headers, rest, *args, **kwargs)
+
+        gateway.proxy = spy_proxy
+        try:
+            # Feed head + first chunk in one buffer with no further data so read_head
+            # deterministically hands chunk 1 to `rest` while `relay()` stays blocked.
+            client_reader = asyncio.StreamReader()
+            client_reader.feed_data(_chunked_head(p1) + b"5\r\nhello\r\n")
+            client_writer = _CapturingWriter()
+            await asyncio.wait_for(gateway.handle(client_reader, client_writer), timeout=5.0)
+            await asyncio.wait_for(b1_closed.wait(), timeout=5.0)
+            raw = client_writer.raw
+        finally:
+            s1.close()
+            s2.close()
+            await s1.wait_closed()
+            await s2.wait_closed()
+
+        assert observed_rest == [b"5\r\nhello\r\n"], observed_rest
+        statuses = re.findall(rb"HTTP/1\.[01] \d{3} ", raw)
+        assert len(statuses) == 1, raw
+        assert raw.startswith(b"HTTP/1.1 502 "), raw
+        assert not b2_hits, f"alternate backend unexpectedly received: {b2_hits!r}"
+
+    asyncio.run(run())
+
+
+def test_a_chunked_upload_is_not_retried_after_pump_consumes_chunk_and_backend_disconnects():
+    """Once the body pump reads streamed bytes from the client, do not retry on disconnect."""
+
+    async def run():
+        b1_headers_seen = asyncio.Event()
+        b1_closed = asyncio.Event()
+        b2_hits = []
+        observed_rest = []
+
+        async def handle_b1(reader, writer):
+            buf = bytearray()
+            try:
+                while b"\r\n\r\n" not in buf:
+                    chunk = await asyncio.wait_for(reader.read(4096), timeout=5.0)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                b1_headers_seen.set()
+                while b"hello" not in buf:
+                    chunk = await asyncio.wait_for(reader.read(4096), timeout=5.0)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+                b1_closed.set()
+
+        async def handle_b2(reader, writer):
+            b2_hits.append(await reader.read(4096))
+            writer.close()
+            await writer.wait_closed()
+
+        s1 = await asyncio.start_server(handle_b1, "127.0.0.1", 0)
+        s2 = await asyncio.start_server(handle_b2, "127.0.0.1", 0)
+        p1 = s1.sockets[0].getsockname()[1]
+        p2 = s2.sockets[0].getsockname()[1]
+        backends = {"b1": _make_backend("b1", p1), "b2": _make_backend("b2", p2)}
+        gateway = _make_inline_gateway(backends, ["b1", "b2"])
+        orig_proxy = gateway.proxy
+
+        async def spy_proxy(backend, method, path, headers, rest, *args, **kwargs):
+            observed_rest.append(rest)
+            return await orig_proxy(backend, method, path, headers, rest, *args, **kwargs)
+
+        gateway.proxy = spy_proxy
+        gw_server = await asyncio.start_server(gateway.handle, "127.0.0.1", 0)
+        gw_port = gw_server.sockets[0].getsockname()[1]
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", gw_port)
+            try:
+                # Send headers alone first so `rest` is empty and chunk 1 travels through `relay`.
+                writer.write(_chunked_head(gw_port))
+                await writer.drain()
+                await asyncio.wait_for(b1_headers_seen.wait(), timeout=5.0)
+                writer.write(b"5\r\nhello\r\n")
+                await writer.drain()
+                await asyncio.wait_for(b1_closed.wait(), timeout=5.0)
+                raw = await _read_raw_response(reader)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        finally:
+            gw_server.close()
+            s1.close()
+            s2.close()
+            await gw_server.wait_closed()
+            await s1.wait_closed()
+            await s2.wait_closed()
+
+        assert observed_rest == [b""], observed_rest
+        statuses = re.findall(rb"HTTP/1\.[01] \d{3} ", raw)
+        assert len(statuses) == 1, raw
+        assert raw.startswith(b"HTTP/1.1 502 "), raw
+        assert not b2_hits, f"alternate backend unexpectedly received: {b2_hits!r}"
+
+    asyncio.run(run())
+
+
+def test_a_chunked_upload_retries_when_first_backend_refuses_before_delivery():
+    """A connection refusal before any streamed body bytes are sent still retries intact."""
+
+    async def run():
+        b2_heads = []
+        b2_bodies = []
+
+        async def handle_b2(reader, writer):
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                chunk = await asyncio.wait_for(reader.read(4096), timeout=5.0)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            head, _, body = bytes(buf).partition(b"\r\n\r\n")
+            b2_heads.append(head)
+            body_buf = bytearray(body)
+            while not body_buf.endswith(b"0\r\n\r\n"):
+                chunk = await asyncio.wait_for(reader.read(4096), timeout=5.0)
+                if not chunk:
+                    break
+                body_buf.extend(chunk)
+            b2_bodies.append(bytes(body_buf))
+            payload = b'{"ok":true}'
+            writer.write(
+                (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/json\r\n"
+                    f"Content-Length: {len(payload)}\r\n"
+                    "X-Backend-Id: b2\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("latin-1")
+                + payload
+            )
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        # Keep a bound, non-listening socket open for the duration of the test so the OS
+        # cannot reuse its port while every connect() to it is guaranteed to be refused.
+        with socket.socket() as closed_sock:
+            closed_sock.bind(("127.0.0.1", 0))
+            dead_port = closed_sock.getsockname()[1]
+
+            s2 = await asyncio.start_server(handle_b2, "127.0.0.1", 0)
+            p2 = s2.sockets[0].getsockname()[1]
+            backends = {"b1": _make_backend("b1", dead_port), "b2": _make_backend("b2", p2)}
+            gateway = _make_inline_gateway(backends, ["b1", "b2"])
+            gw_server = await asyncio.start_server(gateway.handle, "127.0.0.1", 0)
+            gw_port = gw_server.sockets[0].getsockname()[1]
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", gw_port)
+                try:
+                    writer.write(_chunked_head(gw_port) + b"5\r\nhello\r\n")
+                    await writer.drain()
+                    writer.write(b"5\r\nworld\r\n0\r\n\r\n")
+                    await writer.drain()
+                    raw = await _read_raw_response(reader)
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+            finally:
+                gw_server.close()
+                s2.close()
+                await gw_server.wait_closed()
+                await s2.wait_closed()
+
+        assert raw.startswith(b"HTTP/1.1 200 OK"), raw
+        assert b"X-Backend-Id: b2\r\n" in raw, raw
+        assert len(b2_heads) == 1 and b"X-Gateway-Attempt: 2" in b2_heads[0], b2_heads
+        assert b2_bodies == [b"5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n"], b2_bodies
+
+    asyncio.run(run())
