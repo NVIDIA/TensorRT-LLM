@@ -5,53 +5,37 @@
 import pytest
 
 
-def check_multicast(num_gpus: int | None, comm=None) -> None:
-    """Check the selected local GPUs and agree on the outcome across MPI ranks."""
+def check_multicast(num_gpus: int | None) -> None:
+    """Check selected GPUs on this host; skip unsupported hardware, fail query errors."""
     from cuda.bindings import driver
 
-    def check_result(result):
-        status, *values = result
+    def check_status(status: driver.CUresult) -> None:
         if status != driver.CUresult.CUDA_SUCCESS:
             raise RuntimeError(f"CUDA Driver API error: {status!r}")
-        return values
 
+    (init_status,) = driver.cuInit(0)
+    if init_status == driver.CUresult.CUDA_ERROR_NO_DEVICE:
+        pytest.skip("Requires a local CUDA GPU for NVLink multicast")
+    check_status(init_status)
+    status, device_count = driver.cuDeviceGetCount()
+    check_status(status)
+    if not device_count:
+        pytest.skip("Requires a local CUDA GPU for NVLink multicast")
+    status, driver_version = driver.cuDriverGetVersion()
+    check_status(status)
+    if driver_version < 12010:
+        pytest.skip("NVLink multicast requires CUDA driver 12.1 or newer")
     reason = None
-    error = None
-    try:
-        (init_status,) = driver.cuInit(0)
-        if init_status == driver.CUresult.CUDA_ERROR_NO_DEVICE:
-            device_count = 0
-        else:
-            check_result((init_status,))
-            (device_count,) = check_result(driver.cuDeviceGetCount())
-        num_gpus = min(num_gpus, device_count) if num_gpus is not None else device_count
-        if not device_count:
-            reason = "Requires a local CUDA GPU for NVLink multicast"
-        for device in range(num_gpus):
-            (handle,) = check_result(driver.cuDeviceGet(device))
-            (supported,) = check_result(
-                driver.cuDeviceGetAttribute(
-                    driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, handle
-                )
-            )
-            if not supported and reason is None:
-                reason = (
-                    f"CUDA device {device} does not support NVLink multicast. "
-                    "These kernels require an NVSwitch system and cannot run on switchless NVL4."
-                )
-    except (AttributeError, RuntimeError) as exc:
-        error = exc
-
-    # Report query errors before skips, including errors from another node.
-    local_result = (str(error) if error is not None else None, reason)
-    results = comm.allgather(local_result) if comm is not None else [local_result]
-    for rank, (query_error, _) in enumerate(results):
-        if query_error is not None:
-            location = f" on MPI rank {rank}" if comm is not None else ""
-            raise RuntimeError(
-                f"CUDA multicast capability query failed{location}: {query_error}"
-            ) from error
-    for rank, (_, skip_reason) in enumerate(results):
-        if skip_reason is not None:
-            location = f"MPI rank {rank}: " if comm is not None else ""
-            pytest.skip(location + skip_reason)
+    num_gpus = min(num_gpus, device_count) if num_gpus is not None else device_count
+    for device in range(num_gpus):
+        status, handle = driver.cuDeviceGet(device)
+        check_status(status)
+        status, supported = driver.cuDeviceGetAttribute(
+            driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, handle
+        )
+        check_status(status)
+        if not supported and reason is None:
+            reason = f"CUDA device {device} does not support NVLink multicast"
+    # Probe every selected device before skipping so later CUDA errors still fail.
+    if reason is not None:
+        pytest.skip(reason)

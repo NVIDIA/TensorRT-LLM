@@ -743,14 +743,16 @@ def check_device_contain(keyword_list):
     return any(keyword in device for keyword in keyword_list)
 
 
-def is_ipc_nvls_supported():
+def is_ipc_nvls_supported() -> bool:
     if not torch.cuda.is_available():
         return False
+    from test_common.multicast import check_multicast
+
     try:
-        from tensorrt_llm.bindings import ipc_nvls_supported
-        return ipc_nvls_supported()
-    except (RuntimeError, ImportError):
+        check_multicast(None)
+    except pytest.skip.Exception:
         return False
+    return True
 
 
 skip_pre_ada = pytest.mark.skipif(
