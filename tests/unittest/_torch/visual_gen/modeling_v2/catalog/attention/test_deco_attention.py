@@ -64,7 +64,8 @@ def test_deco_attention(spec, require_deco_kernels):
             **sampling,
         )
     )
-    qk_smoothing = kwargs["recipe"].qk_smoothing
+    qk_smoothing = spec.get("qk_smoothing", True)
+    assert kwargs["recipe"].qk_smoothing is qk_smoothing
     if any(paddings):
         kwargs["key_padding_mask"] = tokens_mask
         k[~tokens_mask] = float("nan")
