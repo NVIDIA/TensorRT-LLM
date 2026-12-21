@@ -37,8 +37,14 @@ on the leader process; with attention DP, they run on each owning rank.
   * **Returns**: An arbitrary metadata object (picklable) that describes the tasks for the workers. Without attention DP, this object is broadcast to all workers. With attention DP, metadata stays local to the owning rank.
 
 * **`get_num_new_matched_tokens(self, request: LlmRequest, num_computed_tokens: int) -> tuple[int, bool]`**
-  * **Description**: Queries external KV after the compute batch is selected on the legacy path. Connectors that implement the complete reservation protocol use `reserve_prefix` during admission when prefix-aware scheduling and KV cache manager V2 are enabled.
+  * **Description**: Queries external KV after the compute batch is selected on the legacy path. With early admission (see `loads_async`), the query runs in the scheduling pass instead, right after a first chunk gets its pages. Connectors that implement the complete reservation protocol use `reserve_prefix` during admission when prefix-aware scheduling and KV cache manager V2 are enabled.
   * **Returns**: A tuple `(num_tokens, is_async)`. `num_tokens` is the number of tokens found in the external cache. `is_async` indicates if the loading will happen asynchronously (background) or requires blocking.
+
+* **`loads_async: Optional[bool]`** (class attribute or property, default `None`)
+  * **Description**: Declares whether offered prefixes load asynchronously. Only an explicit `True` enables early admission, which needs KV cache manager V2 and its scheduler. Under attention DP or on a single rank, the scheduler then queries the connector as soon as a first chunk gets its pages. An asynchronous answer parks the request at once, so it takes no batch slot or token budget that iteration. Early admission parks at most 8 requests per pass; later hits, starved requests and remote-tail requests take the final-batch query and its budget. It stays off with prefix reservations, a cross-attention KV cache, a PEFT cache or Helix context parallelism. `TRTLLM_DISABLE_KV_CONNECTOR_EARLY_ADMISSION=1` turns it off.
+
+* **`dispatch_async_loads(self, fence: AllocationFence) -> None`**
+  * **Description**: Required for early admission: a scheduler that declares `loads_async = True` without it keeps the final-batch query, and the runtime logs a warning. The runtime calls it on the owning rank right after it parks a request at admission, because an iteration with nothing to compute builds no metadata. Hand the loads queued since the last `build_connector_meta` to this rank's worker, behind `fence`, exactly once. A load the worker received but could not start must be reported as failed: through `take_failed_async_load_requests` with `reports_failed_loads`, or by raising from `get_finished`. Reporting it only as finished would resume the request over pages nothing wrote. If `dispatch_async_loads` itself raises, the request has no worker to report it, so the runtime fails the executor at the next `get_finished`.
 
 * **`reserve_prefix(self, request: LlmRequest, num_computed_tokens: int, reservation_id: int) -> tuple[int, bool]`**
   * **Description**: Reserves an additional contiguous prefix beginning at `num_computed_tokens` during batch construction. A positive answer protects that source range against mutation and eviction. The query must start no KV transmission or destination writes.
@@ -342,7 +348,8 @@ worker's transfer stream. Inference does not wait for the retirement control ite
 
 `get_num_new_matched_tokens` is called at most once per KV allocation after batch selection.
 Its offer can reduce computation for that request, but does not free token budget for another
-request in the same iteration. With chunked prefill, allocation growth can limit the served prefix;
+request in the same iteration. Early admission (see `loads_async`) is the exception: it queries a
+first chunk in the scheduling pass, and a parked request's slot and tokens go to other requests. With chunked prefill, allocation growth can limit the served prefix;
 `RequestData.computed_position` reflects the load interval that the runtime honors.
 
 Destroying an allocation clears its connector state, so replay queries again. Specify
@@ -402,7 +409,8 @@ kv_cache_config:
 
 A reservation is released when the request finishes or is cancelled, when an unconsumed first
 chunk returns to the queue, when a generation-init admission is reverted before its transfer, and
-on shutdown. The check counts free and evictable GPU pages, so droppable reusable pages do not
+on shutdown. A first chunk already reported to the connector at early admission keeps its
+allocation and its reservation when the executor drops it, until it runs or is cancelled. The check counts free and evictable GPU pages, so droppable reusable pages do not
 block admission. Conservative padding and copy-on-write bounds are capped at idle pool capacity
 after subtracting live CUDA-graph padding allocations, including dummies created or resized
 after warmup. Requests whose completion cannot fit that capacity fail admission individually
@@ -1076,7 +1084,9 @@ request, before its forward pass. With `async_load: true`, a server that reads t
 `async_load_workers` background threads per rank (default 1) load its pages while other requests
 keep computing. The request rejoins the batch once every rank holds its pages. Every hit is
 offered this way, including a one-block offer under `local_reuse_backoff: align`, and parking a
-request costs it at least one iteration.
+request costs it at least one iteration. Under attention DP or on a single rank, the runtime parks
+such a request as soon as its first chunk gets pages, before it takes a batch slot (early admission;
+see `loads_async`).
 
 ```yaml
 kv_connector_config:
