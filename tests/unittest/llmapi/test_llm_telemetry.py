@@ -76,6 +76,20 @@ def _make_spy():
     return captured, spy_report_usage
 
 
+@pytest.fixture(scope="module")
+def default_report_usage_kwargs():
+    """Build the LLM once with the default arguments and return the kwargs of report_usage.
+
+    The tests that only read those kwargs share this build.
+    """
+    captured, spy = _make_spy()
+    with patch("tensorrt_llm.usage.report_usage", side_effect=spy):
+        with LLM_torch(model=_get_model_path(), kv_cache_config=_kv_cache_config) as _:
+            pass
+    return captured
+
+
+@pytest.mark.cpu_only
 class TestProcessLifecycleCounters:
     """Exercise BaseLLM telemetry hooks without loading a model."""
 
@@ -342,16 +356,8 @@ class TestProcessLifecycleCounters:
 class TestTelemetryPyTorchBackend:
     """Verify pretrained_config lifecycle with PyTorch backend (no engine build)."""
 
-    @pytest.fixture(autouse=True)
-    def _setup(self):
-        self.model_path = _get_model_path()
-
-    def test_telemetry_receives_hf_config_pytorch(self):
-        captured, spy = _make_spy()
-
-        with patch("tensorrt_llm.usage.report_usage", side_effect=spy):
-            with LLM_torch(model=self.model_path, kv_cache_config=_kv_cache_config) as _:
-                pass
+    def test_telemetry_receives_hf_config_pytorch(self, default_report_usage_kwargs):
+        captured = default_report_usage_kwargs
 
         pretrained_config = captured.get("pretrained_config")
         assert pretrained_config is not None, "report_usage was not called with pretrained_config"
@@ -365,6 +371,7 @@ class TestTelemetryPyTorchBackend:
         assert captured.get("llm_args") is not None, "report_usage was not called with llm_args"
 
 
+@pytest.mark.cpu_only
 class TestRuntimeArchitecturePayloadFlow:
     """Verify config selection reaches the payload with a stubbed executor."""
 
@@ -436,16 +443,8 @@ class TestRuntimeArchitecturePayloadFlow:
 class TestTelemetryArchitectureExtraction:
     """End-to-end: _extract_architecture_class_name with a real HF config."""
 
-    @pytest.fixture(autouse=True)
-    def _setup(self):
-        self.model_path = _get_model_path()
-
-    def test_telemetry_config_has_extractable_architecture(self):
-        captured, spy = _make_spy()
-
-        with patch("tensorrt_llm.usage.report_usage", side_effect=spy):
-            with LLM_torch(model=self.model_path, kv_cache_config=_kv_cache_config) as _:
-                pass
+    def test_telemetry_config_has_extractable_architecture(self, default_report_usage_kwargs):
+        captured = default_report_usage_kwargs
 
         pretrained_config = captured.get("pretrained_config")
         assert pretrained_config is not None
@@ -479,13 +478,9 @@ class TestTelemetryDisabledFlag:
         assert telemetry_config is not None
         assert telemetry_config.disabled is True
 
-    def test_telemetry_enabled_by_default(self):
+    def test_telemetry_enabled_by_default(self, default_report_usage_kwargs):
         """When TelemetryConfig not set, disabled defaults to False."""
-        captured, spy = _make_spy()
-
-        with patch("tensorrt_llm.usage.report_usage", side_effect=spy):
-            with LLM_torch(model=self.model_path, kv_cache_config=_kv_cache_config) as _:
-                pass
+        captured = default_report_usage_kwargs
 
         telemetry_config = captured.get("telemetry_config")
         assert telemetry_config is not None
@@ -499,15 +494,11 @@ class TestUsageContextFlow:
     def _setup(self):
         self.model_path = _get_model_path()
 
-    def test_default_promotes_to_llm_class(self):
+    def test_default_promotes_to_llm_class(self, default_report_usage_kwargs):
         """LLM() without explicit context gets promoted to LLM_CLASS."""
         from tensorrt_llm.llmapi import llm_args as _llm_args_mod
 
-        captured, spy = _make_spy()
-
-        with patch("tensorrt_llm.usage.report_usage", side_effect=spy):
-            with LLM_torch(model=self.model_path, kv_cache_config=_kv_cache_config) as _:
-                pass
+        captured = default_report_usage_kwargs
 
         telemetry_config = captured.get("telemetry_config")
         assert telemetry_config is not None
@@ -581,15 +572,11 @@ class TestFeatureTrackingIntegration:
     def _setup(self):
         self.model_path = _get_model_path()
 
-    def test_features_json_present_in_report_pytorch(self):
+    def test_features_json_present_in_report_pytorch(self, default_report_usage_kwargs):
         """_collect_features returns valid JSON with all feature keys."""
         import json
 
-        captured, spy = _make_spy()
-
-        with patch("tensorrt_llm.usage.report_usage", side_effect=spy):
-            with LLM_torch(model=self.model_path, kv_cache_config=_kv_cache_config) as _:
-                pass
+        captured = default_report_usage_kwargs
 
         llm_args = captured.get("llm_args")
         assert llm_args is not None, "report_usage was not called with llm_args"
@@ -598,15 +585,11 @@ class TestFeatureTrackingIntegration:
         features = json.loads(features_str)
         assert set(features.keys()) == set(usage_lib._FEATURES_DEFAULTS.keys())
 
-    def test_features_json_default_values_pytorch(self):
+    def test_features_json_default_values_pytorch(self, default_report_usage_kwargs):
         """Default Qwen3-0.6B config has expected feature defaults."""
         import json
 
-        captured, spy = _make_spy()
-
-        with patch("tensorrt_llm.usage.report_usage", side_effect=spy):
-            with LLM_torch(model=self.model_path, kv_cache_config=_kv_cache_config) as _:
-                pass
+        captured = default_report_usage_kwargs
 
         llm_args = captured.get("llm_args")
         features = json.loads(usage_lib._collect_features(llm_args))

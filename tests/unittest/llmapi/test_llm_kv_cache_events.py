@@ -98,6 +98,7 @@ def flush_events(kv_cache_manager):
     time.sleep(0.001)
 
 
+@pytest.mark.post_merge
 def test_kv_cache_event_data_serialization():
     kv_cache_manager = create_kv_cache_manager()
     flush_events(kv_cache_manager)
@@ -140,6 +141,7 @@ def test_kv_cache_event_data_serialization():
     serialized_event = KVCacheEventSerializer.serialize(events)
 
 
+@pytest.mark.cpu_only
 def test_mm_keys_serialization():
     """Test serialization of multimodal keys (mm_keys) in KV cache events."""
     # Test _mm_key_to_json with a mock mm_key tuple (bytes, int, uuid)
@@ -168,6 +170,7 @@ def test_mm_keys_serialization():
     assert result2["hash"] == expected_hash
 
 
+@pytest.mark.cpu_only
 def test_mm_keys_deserialization():
     """Test deserialization of mm_keys JSON back to 32-byte hash."""
     # Test case 1: Simple hash pattern (no UUID)
@@ -222,6 +225,7 @@ def test_mm_keys_deserialization():
     assert len(recovered_hash4) == 32
 
 
+@pytest.mark.cpu_only
 def test_mm_key_with_uuid():
     """Test _mm_key_to_json returns UUID when provided in the tuple."""
     # Create a mock mm_key with new format (hash, offset, uuid)
@@ -270,6 +274,7 @@ def test_mm_key_with_uuid():
     }
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_with_uuids():
     """Test apply_mm_hashes with user-provided UUIDs."""
     import torch
@@ -316,6 +321,7 @@ def test_apply_mm_hashes_with_uuids():
     assert uuids_all == {"image": ["sku-1234-a", "sku-1234-b"]}
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_uuid_content_combined():
     """Test that UUID + content hashing ensures cache correctness.
 
@@ -370,6 +376,7 @@ def _make_video(frames, audio_samples=None, sample_rate=16000, metadata=None):
                      audio=audio)
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_video_audio_affects_hash():
     """VideoData hashes include extracted audio when it affects model inputs."""
     frames = [
@@ -405,6 +412,7 @@ def test_apply_mm_hashes_video_audio_affects_hash():
     assert hashes_uuid_a["video"][0] != hashes_uuid_b["video"][0]
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_image_dims_distinguished():
     img_tall = Image.new("RGBA", (30, 100), (10, 20, 30, 40))
     img_wide = Image.new("RGBA", (100, 30), (10, 20, 30, 40))
@@ -415,6 +423,7 @@ def test_apply_mm_hashes_image_dims_distinguished():
     assert hashes_tall["image"][0] != hashes_wide["image"][0]
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_ndarray_shape_distinguished():
     base = np.arange(12, dtype=np.uint8)
     arr_2x6 = base.reshape(2, 6, 1)
@@ -430,6 +439,7 @@ def test_apply_mm_hashes_ndarray_shape_distinguished():
     assert h_3x4["image"][0] != h_6x2["image"][0]
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_tensor_shape_distinguished():
     data = torch.arange(3 * 224 * 224, dtype=torch.float32)
     t_chw = data.reshape(3, 224, 224)
@@ -441,6 +451,7 @@ def test_apply_mm_hashes_tensor_shape_distinguished():
     assert h_chw["image"][0] != h_nchw["image"][0]
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_video_metadata_distinguished():
     frames = [
         Image.new("RGB", (2, 2), (10, 20, 30)),
@@ -478,6 +489,7 @@ def test_apply_mm_hashes_video_metadata_distinguished():
     assert h_a["video"][0] != h_total["video"][0]
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_video_metadata_numpy_scalars():
     # numpy 2.x scalars (np.int64/np.float32/np.bool_) are not subclasses of
     # Python int/float/bool; numpy-typed metadata must hash like Python-typed.
@@ -503,6 +515,7 @@ def test_apply_mm_hashes_video_metadata_numpy_scalars():
     assert h_np["video"][0] == h_py["video"][0]
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_videodata_vs_framelist_distinguished():
     frames = [
         Image.new("RGB", (2, 2), (10, 20, 30)),
@@ -516,6 +529,7 @@ def test_apply_mm_hashes_videodata_vs_framelist_distinguished():
     assert h_video["video"][0] != h_list["video"][0]
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_identical_inputs_match():
     img = Image.new("RGBA", (8, 12), (1, 2, 3, 4))
     img_copy = Image.new("RGBA", (8, 12), (1, 2, 3, 4))
@@ -548,6 +562,7 @@ def test_apply_mm_hashes_identical_inputs_match():
     assert h_v["video"][0] == h_v_copy["video"][0]
 
 
+@pytest.mark.cpu_only
 def test_serialize_item_array_container_agnostic():
     # A torch.Tensor and an np.ndarray with identical dtype/shape/bytes are the
     # same multimodal content, so the container type is not part of the hash
@@ -560,11 +575,13 @@ def test_serialize_item_array_container_agnostic():
         np.arange(24, dtype=np.float64))
 
 
+@pytest.mark.cpu_only
 def test_serialize_item_sequence_container_agnostic():
     # A tuple and a list with identical elements are the same ordered sequence.
     assert serialize_item((1, 2.0, b"x")) == serialize_item([1, 2.0, b"x"])
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_audio_data_deterministic():
     """AudioData hashes are deterministic and include sample rate."""
     audio_a = AudioData(samples=np.array([0.0, 0.25, -0.5], dtype=np.float32),
@@ -586,6 +603,7 @@ def test_apply_mm_hashes_audio_data_deterministic():
     assert hashes_a["audio"][0] != hashes_a_different_rate["audio"][0]
 
 
+@pytest.mark.cpu_only
 def test_int32_hexdigest_roundtrip():
     """Test that hexdigest_to_int32 and int32_to_hexdigest are inverses."""
     from tensorrt_llm.inputs.multimodal import (hexdigest_to_int32,
@@ -605,6 +623,7 @@ def test_int32_hexdigest_roundtrip():
         assert recovered_hex == original_hex, f"Roundtrip failed for {original_hex}"
 
 
+@pytest.mark.cpu_only
 def test_multimodal_input_dataclass_with_uuids():
     """Test Python MultimodalInput dataclass with UUIDs."""
     from tensorrt_llm.inputs.multimodal import MultimodalInput
@@ -635,6 +654,7 @@ def test_multimodal_input_dataclass_with_uuids():
     assert mm_input_no_uuids.multimodal_uuids is None
 
 
+@pytest.mark.cpu_only
 def test_multimodal_input_dataclass_uuid_validation():
     """Test MultimodalInput validation for multimodal_uuids field."""
     from tensorrt_llm.inputs.multimodal import MultimodalInput
@@ -662,6 +682,7 @@ def test_multimodal_input_dataclass_uuid_validation():
                         multimodal_uuids="not-a-list")
 
 
+@pytest.mark.cpu_only
 def test_multimodal_input_dataclass_rejects_mismatched_item_arrays():
     with pytest.raises(ValueError, match="must all have the same length"):
         MultimodalInput(multimodal_hashes=[[1, 2, 3, 4, 5, 6, 7, 8]],
@@ -669,6 +690,7 @@ def test_multimodal_input_dataclass_rejects_mismatched_item_arrays():
                         multimodal_lengths=[50, 60])
 
 
+@pytest.mark.cpu_only
 def test_multimodal_input_from_components_with_uuids():
     """Test MultimodalInput.from_components factory method with UUIDs."""
     from tensorrt_llm.inputs.multimodal import MultimodalInput
@@ -692,6 +714,7 @@ def test_multimodal_input_from_components_with_uuids():
     assert mm_input_no_uuids.multimodal_uuids is None
 
 
+@pytest.mark.cpu_only
 def test_multimodal_input_exact_run_buffers():
     """Test optional exact run buffers on Python MultimodalInput."""
     mm_mask = torch.tensor(
@@ -735,6 +758,7 @@ def test_multimodal_input_exact_run_buffers():
         )
 
 
+@pytest.mark.cpu_only
 def test_multimodal_input_rejects_exact_run_int32_overflow():
     int32_max = 2_147_483_647
     with pytest.raises(ValueError, match="end position exceeds int32"):
@@ -757,6 +781,7 @@ def test_multimodal_input_rejects_exact_run_int32_overflow():
     )
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_uuid_length_mismatch():
     """Test apply_mm_hashes raises error on UUID list length mismatch."""
     import torch
@@ -775,6 +800,7 @@ def test_apply_mm_hashes_uuid_length_mismatch():
         apply_mm_hashes(mm_data, mm_uuids_wrong_length)
 
 
+@pytest.mark.cpu_only
 def test_apply_mm_hashes_multiple_modalities():
     """Test apply_mm_hashes with multiple modalities and UUIDs."""
     import torch
@@ -863,6 +889,7 @@ def test_cache_salt_in_stored_events():
         assert found_stored, "No stored events found"
 
 
+@pytest.mark.cpu_only
 def test_cache_salt_max_length_validation():
     """cache_salt longer than MAX_CACHE_SALT_LEN UTF-8 bytes is rejected."""
     from tensorrt_llm.executor.request import GenerationRequest

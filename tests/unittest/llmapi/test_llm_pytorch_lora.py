@@ -196,6 +196,7 @@ def nemo_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
     )
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("target_modules", [[], ["attn_qkv"]], ids=["inferred", "explicit"])
 def test_load_torch_nemo_lora_function(nemo_checkpoint: Path, target_modules: list[str]) -> None:
     from tensorrt_llm._torch.peft.lora.manager import load_torch_nemo_lora
@@ -212,6 +213,7 @@ def test_load_torch_nemo_lora_function(nemo_checkpoint: Path, target_modules: li
     assert lora_config.trtllm_modules_to_hf_modules == {"attn_qkv": "attn_qkv"}
 
 
+@pytest.mark.cpu_only
 def test_nemo_lora_unsupported_modules_validation(nemo_checkpoint: Path) -> None:
     """Test validation of unsupported modules in NeMo LoRA."""
     from tensorrt_llm._torch.peft.lora.manager import load_torch_nemo_lora

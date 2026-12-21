@@ -18,6 +18,8 @@ from types import SimpleNamespace
 import click
 import pytest
 
+pytestmark = pytest.mark.cpu_only
+
 _TOKEN_TYPE_IDS_SPEC = {"name": "token_type_ids", "shape": ["num_tokens"], "dtype": "int32"}
 
 
