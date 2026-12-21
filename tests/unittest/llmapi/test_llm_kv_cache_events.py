@@ -96,6 +96,7 @@ def flush_events(kv_cache_manager):
     time.sleep(0.001)
 
 
+@pytest.mark.post_merge
 def test_kv_cache_event_data_serialization():
     kv_cache_manager = create_kv_cache_manager()
     flush_events(kv_cache_manager)
@@ -138,6 +139,7 @@ def test_kv_cache_event_data_serialization():
     serialized_event = KVCacheEventSerializer.serialize(events)
 
 
+@pytest.mark.cpu_only
 def test_mm_keys_serialization():
     """Test serialization of multimodal keys (mm_keys) in KV cache events."""
     # Test _mm_key_to_json with a mock mm_key tuple (bytes, int, uuid)
@@ -166,6 +168,7 @@ def test_mm_keys_serialization():
     assert result2["hash"] == expected_hash
 
 
+@pytest.mark.cpu_only
 def test_mm_keys_deserialization():
     """Test deserialization of mm_keys JSON back to 32-byte hash."""
     # Test case 1: Simple hash pattern (no UUID)
@@ -220,6 +223,7 @@ def test_mm_keys_deserialization():
     assert len(recovered_hash4) == 32
 
 
+@pytest.mark.cpu_only
 def test_mm_key_with_uuid():
     """Test _mm_key_to_json returns UUID when provided in the tuple."""
     # Create a mock mm_key with new format (hash, offset, uuid)
@@ -628,6 +632,7 @@ def test_int32_hexdigest_roundtrip():
         int32_to_hexdigest([2**31] + [0] * 7)
 
 
+@pytest.mark.cpu_only
 def test_multimodal_input_dataclass_with_uuids():
     """Test Python MultimodalInput dataclass with UUIDs."""
     from tensorrt_llm.inputs.multimodal import MultimodalInput
@@ -658,6 +663,7 @@ def test_multimodal_input_dataclass_with_uuids():
     assert mm_input_no_uuids.multimodal_uuids is None
 
 
+@pytest.mark.cpu_only
 def test_multimodal_input_dataclass_uuid_validation():
     """Test MultimodalInput validation for multimodal_uuids field."""
     from tensorrt_llm.inputs.multimodal import MultimodalInput
@@ -685,6 +691,7 @@ def test_multimodal_input_dataclass_uuid_validation():
                         multimodal_uuids="not-a-list")
 
 
+@pytest.mark.cpu_only
 def test_multimodal_input_dataclass_rejects_mismatched_item_arrays():
     with pytest.raises(ValueError, match="must all have the same length"):
         MultimodalInput(multimodal_hashes=[[1, 2, 3, 4, 5, 6, 7, 8]],
@@ -692,6 +699,7 @@ def test_multimodal_input_dataclass_rejects_mismatched_item_arrays():
                         multimodal_lengths=[50, 60])
 
 
+@pytest.mark.cpu_only
 def test_multimodal_input_from_components_with_uuids():
     """Test MultimodalInput.from_components factory method with UUIDs."""
     from tensorrt_llm.inputs.multimodal import MultimodalInput
@@ -752,6 +760,7 @@ def test_multimodal_input_exact_run_buffers():
         )
 
 
+@pytest.mark.cpu_only
 def test_multimodal_input_rejects_exact_run_int32_overflow():
     int32_max = 2_147_483_647
     with pytest.raises(ValueError, match="end position exceeds int32"):
@@ -878,6 +887,7 @@ def test_cache_salt_in_stored_events():
         assert found_stored, "No stored events found"
 
 
+@pytest.mark.cpu_only
 def test_cache_salt_max_length_validation():
     """cache_salt longer than MAX_CACHE_SALT_LEN UTF-8 bytes is rejected."""
     from tensorrt_llm.executor.request import GenerationRequest

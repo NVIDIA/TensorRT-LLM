@@ -21,6 +21,7 @@ from .llm_test_utils import global_kvcache_config, prompts
 from .model_paths import get_model_path, llama_model_path
 
 
+@pytest.mark.post_merge
 @pytest.mark.threadleak(enabled=False)
 def test_llm_get_queued_stats():
     enable_iter_req_stats = True

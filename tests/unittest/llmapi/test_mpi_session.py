@@ -1550,6 +1550,7 @@ def _wait_workers_exit(identities, timeout: float) -> None:
     MpiPoolSession._wait_workers_exit(stand_in, timeout=timeout)
 
 
+@pytest.mark.cpu_only
 def test_process_start_time_live_and_gone():
     from tensorrt_llm.executor.mpi_session import _process_start_time
 
@@ -1559,6 +1560,7 @@ def test_process_start_time_live_and_gone():
     assert _process_start_time(child.pid) is None  # reaped: /proc entry gone
 
 
+@pytest.mark.cpu_only
 def test_wait_workers_exit_returns_once_workers_are_gone():
     from tensorrt_llm.executor.mpi_session import _process_start_time
 
@@ -1570,6 +1572,7 @@ def test_wait_workers_exit_returns_once_workers_are_gone():
     _wait_workers_exit((identity, (os.getpid(), None)), timeout=5.0)
 
 
+@pytest.mark.cpu_only
 def test_wait_workers_exit_bounded_by_timeout_on_live_worker():
     import time as _time
 
@@ -1622,6 +1625,7 @@ def _collect_identities(monkeypatch,
     return result, killed
 
 
+@pytest.mark.cpu_only
 def test_identity_collection_complete_returns_identities(monkeypatch):
     from tensorrt_llm.executor.mpi_session import _process_start_time
 
@@ -1631,6 +1635,7 @@ def test_identity_collection_complete_returns_identities(monkeypatch):
     assert set(ids) == {me, other} and not killed
 
 
+@pytest.mark.cpu_only
 def test_identity_collection_fails_closed_on_timeout(monkeypatch):
     # A pending barrier task means the pool cannot honor wait_shutdown:
     # the session must be torn down and rejected, NOT handed out with the
@@ -1644,6 +1649,7 @@ def test_identity_collection_fails_closed_on_timeout(monkeypatch):
         _collect_identities(monkeypatch, [me], pending=1)
 
 
+@pytest.mark.cpu_only
 def test_identity_collection_fails_closed_on_duplicate_pids(monkeypatch):
     import pytest as _pytest
 
@@ -1654,6 +1660,7 @@ def test_identity_collection_fails_closed_on_duplicate_pids(monkeypatch):
         _collect_identities(monkeypatch, [me, me])  # one worker answered twice
 
 
+@pytest.mark.cpu_only
 def test_identity_collection_uses_configured_timeout(monkeypatch):
     from tensorrt_llm.executor.mpi_session import _process_start_time
 
@@ -1666,6 +1673,7 @@ def test_identity_collection_uses_configured_timeout(monkeypatch):
     assert observed_timeouts == [123.5]
 
 
+@pytest.mark.cpu_only
 def test_identity_timeout_covers_worker_bootstrap(monkeypatch):
     # The deadline bounds spawn + `import tensorrt_llm`, not barrier latency:
     # it must exceed the slowest bootstrap the repo measures (~117s busy node).
@@ -1675,6 +1683,7 @@ def test_identity_timeout_covers_worker_bootstrap(monkeypatch):
 
 # Invalid values (unparsable, non-positive) fall back to the default rather
 # than turning the barrier into a busy-wait or an unbounded block.
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("raw, expected",
                          [("90", 90.0), ("0.5", 0.5),
                           ("", _DEFAULT_IDENTITY_TIMEOUT),
@@ -1690,6 +1699,7 @@ def test_identity_timeout_env_override(monkeypatch, raw, expected):
     assert _identity_barrier_timeout() == expected
 
 
+@pytest.mark.cpu_only
 def test_prefetch_fallback_identity_timeout_matches_mpi_default():
     from test_common.session_prefetcher import _FALLBACK_IDENTITY_TIMEOUT
 
