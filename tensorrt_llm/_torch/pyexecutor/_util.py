@@ -1609,7 +1609,10 @@ class KvCacheCreator:
 
     def _build_layerwise_kv_cache_specs(
             self) -> Optional[tuple[KVCacheLayerSpec, ...]]:
-        model_config = self._model_engine.model.model_config
+        model = self._model_engine.model
+        if model is None:
+            return None
+        model_config = model.model_config
         recipe = getattr(model_config, "layerwise_kv_cache_quant_algos", None)
         if not isinstance(recipe, dict) or not recipe:
             return None
@@ -1691,6 +1694,9 @@ class KvCacheCreator:
                 head_dim=layer.head_dim,
                 buffer_roles=self._layer_spec_roles(dtype, k_only=False),
             )
+        if model_config.pretrained_config is None:
+            raise ValueError(
+                "Missing decoder configuration for layer-wise KV cache.")
         config = model_config.pretrained_config.get_text_config()
         expected = list(range(config.num_hidden_layers))
         if sorted(specs) != expected:
@@ -5041,7 +5047,8 @@ class KvCacheCreator:
                 self._start_remote_donation()
 
         # V2 interprets None as an automatic host tier, including during profiling.
-        if self._layerwise_kv_specs and self_kv_cache_config.host_cache_size is None:
+        if (self._layerwise_kv_specs and self_kv_cache_config is not None
+                and self_kv_cache_config.host_cache_size is None):
             self_kv_cache_config = self_kv_cache_config.model_copy(
                 update={"host_cache_size": 0})
 
